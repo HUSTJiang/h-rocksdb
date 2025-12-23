@@ -1,0 +1,56 @@
+
+#include "utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.h"
+
+#include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
+
+namespace ROCKSDB_NAMESPACE {
+
+GaussdbTxnSnapshotChecker::GaussdbTxnSnapshotChecker(GaussdbTxnDB* txn_db)
+    : gaussdb_(txn_db),
+      zero_csn_maybe_aborted_(gaussdb_->db_impl_->immutable_db_options()
+                                  .txndb_keep_min_log_policy !=
+                              TxnDBKeepMinLogPolicy::kKeepEarliestWalLog){};
+
+// This function is used in compaction
+// For gaussdbtxn, the snapshot_sequence is oldestlsn returned by
+// GaussdbTxnDB::GetOldestSequenceNumber
+SnapshotCheckerResult GaussdbTxnSnapshotChecker::CheckInSnapshot(
+    SequenceNumber sequence, SequenceNumber snapshot_sequence) const {
+  bool in_snapshot = sequence < snapshot_sequence;
+  return in_snapshot ? SnapshotCheckerResult::kInSnapshot
+                     : SnapshotCheckerResult::kNotInSnapshot;
+}
+
+bool GaussdbTxnSnapshotChecker::UseCustomJobSnapshot() const { return true; }
+
+SequenceNumber GaussdbTxnSnapshotChecker::GetCustomJobSnapshotSequenceNumber()
+    const {
+  return gaussdb_->GetOldestSequenceNumber();
+}
+
+KeyState GaussdbTxnSnapshotChecker::GetKeyState(
+    SequenceNumber sequence, SequenceNumber snapshot_sequence) const {
+  if (sequence == 0) {
+    return KeyState::kCommittedAndInJobSnapshot;
+  }
+  CommitSequenceNumber csn;
+  Status s = gaussdb_->GetCommitSeqeunceNumber(sequence, csn);
+  if (!s.ok()) {
+    return KeyState::kUnknown;
+  }
+  // there are two cases in which key is aborted
+  //  1. csn is aborted
+  //  2. sequence < oldest_lsn and csn is zero
+  if (CSNIsAborted(csn) ||
+      (zero_csn_maybe_aborted_ && sequence < snapshot_sequence &&
+       (CSNIsInprogress(csn)))) {
+    return KeyState::kAborted;
+  } else if (CSNIsCommitting(csn) || CSNIsInprogress(csn)) {
+    return KeyState::kUnknown;
+  } else {
+    return sequence < snapshot_sequence ? KeyState::kCommittedAndInJobSnapshot
+                                        : KeyState::kCommitted;
+  }
+}
+
+}  // namespace ROCKSDB_NAMESPACE
