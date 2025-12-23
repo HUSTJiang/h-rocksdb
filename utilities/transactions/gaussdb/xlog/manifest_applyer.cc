@@ -51,7 +51,7 @@ ManifestApplyer::~ManifestApplyer() {}
 Status ManifestApplyer::Open() { return Recover(); }
 Status ManifestApplyer::Close() {
   for (auto &cf_iter : column_family_max_log_number_) {
-    ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer closed: column family id %u, max log number %lu",
+    ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer closed: column family id %u, max log number %llu",
                    cf_iter.first, cf_iter.second);
   }
   return Status::OK();
@@ -78,7 +78,7 @@ Status ManifestApplyer::InitManifestWriter(uint64_t manifest_file_number, uint64
       tmp_set.Contains(FileType::kDescriptorFile),
       tmp_set.Contains(FileType::kDescriptorFile)));
   manifest_writer_.reset(new log::Writer(std::move(file_writer), 0, false, file_offset));
-  ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer set writer file_offset %lu", file_offset);
+  ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer set writer file_offset %llu", file_offset);
 
   return Status::OK();
 }
@@ -120,7 +120,7 @@ Status ManifestApplyer::RecoverFromOneManifest(uint64_t manifest_file_number, ui
   last_xlog_lsn_ = std::max(last_xlog_lsn_, xlog_lsn);
 
   ROCKS_LOG_INFO(db_options_->info_log,
-                 "Recover from %s ok, xlog_lsn = %lu, last_xlog_lsn_ = %lu, offset = %lu",
+                 "Recover from %s ok, xlog_lsn = %llu, last_xlog_lsn_ = %llu, offset = %llu",
                  manifest_path.c_str(), xlog_lsn, last_xlog_lsn_, read_offset);
   return s;
 }
@@ -182,7 +182,7 @@ Status ManifestApplyer::RecoverFromManifest() {
       return s;
     }
     ROCKS_LOG_INFO(db_options_->info_log,
-                   "Manifest file number recovered from CURRENT file is %lu",
+                   "Manifest file number recovered from CURRENT file is %llu",
                    manifest_file_number_from_current);
   } else if (!s.IsNotFound()) {
     return s;
@@ -253,7 +253,7 @@ Status ManifestApplyer::NewManifest(const char* log_data, size_t log_data_len,
   uint64_t new_manifest_log_file_number = *((uint64_t*)log_data);
   // already create this new manfiest, skip it
   if (new_manifest_log_file_number <= manifest_file_number_) {
-    ROCKS_LOG_INFO(db_options_->info_log, "Skip creating new manifest with file number from %lu to %lu",
+    ROCKS_LOG_INFO(db_options_->info_log, "Skip creating new manifest with file number from %llu to %llu",
                    manifest_file_number_, new_manifest_log_file_number);
     return Status::OK();
   }
@@ -262,7 +262,7 @@ Status ManifestApplyer::NewManifest(const char* log_data, size_t log_data_len,
   const char* new_manfiest_log_file_content = log_data + sizeof(uint64_t);
   size_t new_manifest_log_file_size = log_data_len - sizeof(uint64_t);
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Switching new manifest with file number from %lu to %lu",
+  ROCKS_LOG_INFO(db_options_->info_log, "Switching new manifest with file number from %llu to %llu",
                  manifest_file_number_, new_manifest_log_file_number);
   Status s = SwitchNewManifest(
       new_manifest_log_file_number, new_manfiest_log_file_content,
@@ -331,12 +331,12 @@ IOStatus ManifestApplyer::UpdateCurrentFile(
   IOStatus s = SetCurrentFile(fs_.get(), dbname_, manifest_file_number_,
                               dir_contains_current_file);
   if (!s.ok()) {
-    ROCKS_LOG_ERROR(db_options_->info_log, "Set CURRENT file to %lu failed, error=%s",
+    ROCKS_LOG_ERROR(db_options_->info_log, "Set CURRENT file to %llu failed, error=%s",
                     new_manifest_log_file_number, s.ToString().c_str());
     return s;
   }
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Set CURRENT file to %lu succeed", new_manifest_log_file_number);
+  ROCKS_LOG_INFO(db_options_->info_log, "Set CURRENT file to %llu succeed", new_manifest_log_file_number);
 
   // after update current file, clean old manifests
   CleanOldManifest();
@@ -393,7 +393,7 @@ Status ManifestApplyer::ApplyVersionEdit(const Slice& record,
     return io_s;
   }
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Sync manifest %lu and update last xlog lsn from %lu to %lu",
+  ROCKS_LOG_INFO(db_options_->info_log, "Sync manifest %llu and update last xlog lsn from %llu to %llu",
                  manifest_file_number_, last_xlog_lsn_, xlog_lsn);
 
   last_xlog_lsn_ = xlog_lsn;
@@ -498,7 +498,7 @@ Status ManifestApplyer::UpdateNonZeroSmallestSeqWhenSwitchNewManifest(
   s = handler.status();
   if (!s.ok()) {
     ROCKS_LOG_INFO(db_options_->info_log,
-                   "Parse new manifest[%lu] failed, error=%s",
+                   "Parse new manifest[%llu] failed, error=%s",
                    new_manifest_log_file_number, s.ToString().c_str());
     return s;
   }

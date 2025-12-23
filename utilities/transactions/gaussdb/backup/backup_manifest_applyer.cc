@@ -35,8 +35,8 @@ LsmBackupManifestApplyer::LsmBackupManifestApplyer(
     const std::string& obs_path, const std::string& backup_path,
     const int dblevel)
     : db_options_(db_options),
-      cf_opts_map_(cf_opts_map),
       file_options_(file_options),
+      cf_opts_map_(cf_opts_map),
       dbname_(dbname),
       obs_path_(obs_path),
       backup_path_(backup_path),

@@ -290,14 +290,14 @@ Status TwoPhaseTxnManager::RecoverOneTwoPhaseFile(const std::string &filename) {
     DeleteTwoPhaseTxnFile(xid);
 
     ROCKS_LOG_INFO(logger_.get(),
-                   "Recovered txn[%lu] is finished, delete its state file",
+                   "Recovered txn[%llu] is finished, delete its state file",
                    xid);
   } else if (state == TwoPhaseTxnState::Prepared) {
     auto ret = two_phase_txns_.emplace(xid, handle.release());
     assert(ret.second);
     (void)ret;
   } else {
-    ROCKS_LOG_ERROR(logger_.get(), "Recovered txn[%lu] is not prepared!", xid);
+    ROCKS_LOG_ERROR(logger_.get(), "Recovered txn[%llu] is not prepared!", xid);
     s = Status::Corruption("Recovered txn is not prepared, xid " +
                            std::to_string(xid));
   }
@@ -483,7 +483,7 @@ Status TwoPhaseTxnManager::ReadTwoPhaseTxnFile(
   }
 
   SequenceNumber unprepare_batch_seq_start;
-  size_t unprepare_batch_cnt;
+  uint64_t unprepare_batch_cnt;
   std::map<SequenceNumber, size_t> unprepare_seqs;
   for (uint32_t i = 0; i < unprepare_seqs_cnt; ++i) {
     if (!GetFixed64(&data, &unprepare_batch_seq_start)) {
@@ -498,7 +498,7 @@ Status TwoPhaseTxnManager::ReadTwoPhaseTxnFile(
         unprepare_batch_seq_start > kMaxSequenceNumber) {
       ROCKS_LOG_ERROR(
           info_log.get(),
-          "Two phase file %s %uth unprepare_batch_seq_start %lu is invalid",
+          "Two phase file %s %uth unprepare_batch_seq_start %llu is invalid",
           two_phase_file_path.c_str(), i, unprepare_batch_seq_start);
       return Status::Corruption(two_phase_file_path +
                                 " unprepare_batch_seq_start is invalid");

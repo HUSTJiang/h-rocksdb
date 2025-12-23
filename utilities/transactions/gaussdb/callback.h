@@ -94,10 +94,10 @@ class GaussdbTxnReadCallback : public ReadCallback {
   const std::map<SequenceNumber, size_t>& unprep_seqs_;
   SequenceNumber snapshot_;
   CommitSequenceNumber csn_;
-  SequenceNumber oldest_lsn_;
+  [[maybe_unused]] SequenceNumber oldest_lsn_;
   bool snap_released_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
-  bool valid_checked_ = false;
+  [[maybe_unused]] bool valid_checked_ = false;
 };
 
 class GetLatestCommittedCsnReadCallback : public ReadCallback {

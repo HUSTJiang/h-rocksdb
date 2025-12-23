@@ -247,7 +247,7 @@ Status GaussdbTxnDB::RecoverTxnsFromTwoPhaseFiles(
     if (!s.ok()) {
       ROCKS_LOG_ERROR(
           info_log_,
-          "Recover prepared txn[%lu] failed from two phase files, error = %s",
+          "Recover prepared txn[%llu] failed from two phase files, error = %s",
           iter.first, s.ToString().c_str());
       return s;
     }
@@ -276,7 +276,7 @@ Status GaussdbTxnDB::Initialize(
     }
 
    private:
-    GaussdbTxnDB* db_;
+    [[maybe_unused]] GaussdbTxnDB* db_;
   };
   db_impl_->SetRecoverableStatePreReleaseCallback(
       new CommitSubBatchPreReleaseCallback(this));
@@ -379,7 +379,7 @@ Transaction* GaussdbTxnDB::BeginTransaction(
   if (recovered_prepared_txns_cnt_ > 0) {
     ROCKS_LOG_ERROR(
         info_log_,
-        "Can not begin new gaussdb transaction because %lu recovered "
+        "Can not begin new gaussdb transaction because %llu recovered "
         "prepared txns has not been cleaned",
         recovered_prepared_txns_cnt_.load());
     return nullptr;
@@ -832,7 +832,7 @@ Xid GaussdbTxnDB::GetOldestXid(const Xid xmin) {
     Xid oldest_xid_bak = oldest_xid;
     RefreshOldestXid();
     oldest_xid = xid_oldest_lsn_mapping_.GetOldestXid();
-    ROCKS_LOG_INFO(info_log_, "Update oldest xid from %lu to %lu", oldest_xid_bak, oldest_xid);
+    ROCKS_LOG_INFO(info_log_, "Update oldest xid from %llu to %llu", oldest_xid_bak, oldest_xid);
   }
 
   return oldest_xid;
@@ -968,8 +968,8 @@ void GaussdbTxnDB::UnregisterRecoveredPreparedTxn(GaussdbTxn* txn) {
   recovered_prepared_txns_cnt_.fetch_sub(1);
 
   ROCKS_LOG_INFO(info_log_,
-                 "One of recovered prepared txns [xid=%lu] has been cleaned, "
-                 "%lu left to be clean",
+                 "One of recovered prepared txns [xid=%llu] has been cleaned, "
+                 "%llu left to be clean",
                  txn->xid_, recovered_prepared_txns_cnt_.load());
 }
 
@@ -985,11 +985,11 @@ void GaussdbTxnDB::CleanRecoveredPreparedTxns() {
       GaussdbTxn* txn = iter.second;
       ROCKS_LOG_INFO(
           info_log_,
-          "recovered prepared txn [xid=%lu, state=%u] has been cleaned",
+          "recovered prepared txn [xid=%llu, state=%u] has been cleaned",
           iter.first, txn->GetState());
       txn->recovered_txn_ = false;
     }
-    ROCKS_LOG_INFO(info_log_, "%lu recovered prepared txn has been cleaned",
+    ROCKS_LOG_INFO(info_log_, "%llu recovered prepared txn has been cleaned",
                    recovered_prepared_txns_cnt_.load());
     recovered_prepared_txns_.clear();
     recovered_prepared_txns_cnt_.store(0);

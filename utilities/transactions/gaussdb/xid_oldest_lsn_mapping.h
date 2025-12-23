@@ -37,7 +37,7 @@ class XidOldestLsnMapping {
   static constexpr Xid TagXid = std::numeric_limits<Xid>::max();
   static constexpr SequenceNumber InvalidLsn = kMaxSequenceNumber;
 
-  const size_t ring_buffer_size_bits_;
+  [[maybe_unused]] const size_t ring_buffer_size_bits_;
   const size_t ring_buffer_size_;
   // store xid->oldest_lsn mapping every 1 << xid_step_size_bits_ xids
   const size_t xid_step_size_bits_;

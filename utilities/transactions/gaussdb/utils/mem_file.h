@@ -59,7 +59,7 @@ class MemSequentialFile : public FSSequentialFile {
   const char* buf_;
   size_t buf_len_;
   bool use_direct_io_;
-  bool use_mmap_read_;
+  [[maybe_unused]] bool use_mmap_read_;
   size_t pos_;
 };
 

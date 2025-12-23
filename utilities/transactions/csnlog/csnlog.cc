@@ -138,11 +138,11 @@ bool CSNLOGCtlData::CSNLogSetCSN(SlruCtlData *ctl, uint64_t lsn, CommitSequenceN
     if (db_options->allow_reuse_aborted_lsn_after_recovery) {
         // Do not allow set COMMIT to ABROT
         if (COMMITSEQNO_IS_COMMITTED(value) && COMMITSEQNO_IS_ABORTED(csn)) {
-            ROCKS_LOG_FATAL(log, "csn log state change from %lu to %lu is not allowed!", value, csn);
+            ROCKS_LOG_FATAL(log, "csn log state change from %llu to %llu is not allowed!", value, csn);
             abort();
         }
 
-        ROCKS_LOG_DEBUG(log, "CSNLogSetCSN lsn %lu csn %lu, old csn=%lu,", lsn, csn, value);
+        ROCKS_LOG_DEBUG(log, "CSNLogSetCSN lsn %llu csn %llu, old csn=%llu,", lsn, csn, value);
         *ptr = csn;
         return true;
     }
@@ -155,11 +155,11 @@ bool CSNLOGCtlData::CSNLogSetCSN(SlruCtlData *ctl, uint64_t lsn, CommitSequenceN
      */
     if (((COMMITSEQNO_IS_COMMITTED(value) && COMMITSEQNO_IS_ABORTED(csn)) ||
         (COMMITSEQNO_IS_ABORTED(value) && COMMITSEQNO_IS_COMMITTED(csn)))) {
-        ROCKS_LOG_FATAL(log, "csn log state change from %lu to %lu is not allowed!", value, csn);
+        ROCKS_LOG_FATAL(log, "csn log state change from %llu to %llu is not allowed!", value, csn);
         abort();
     }
 
-    ROCKS_LOG_DEBUG(log, "CSNLogSetCSN lsn %lu csn %lu", lsn, csn);
+    ROCKS_LOG_DEBUG(log, "CSNLogSetCSN lsn %llu csn %llu", lsn, csn);
     if (!COMMITSEQNO_IS_ABORTED(*ptr)) {
         *ptr = csn;
         return true;
@@ -186,7 +186,7 @@ Status CSNLOGCtlData::CSNLogGetCommitSeqNo(uint64_t lsn, CommitSequenceNumber &c
     }
 
     CSN_RWLOCK_RELEASE(pageno);
-    ROCKS_LOG_DEBUG(log, "CSNLogGetCommitSeqNo lsn %lu csn %lu", lsn, csn);
+    ROCKS_LOG_DEBUG(log, "CSNLogGetCommitSeqNo lsn %llu csn %llu", lsn, csn);
     return status;
 }
 
@@ -371,7 +371,7 @@ int CSNLOGCtlData::ZeroCSNLOGPage(int64_t pageno)
 void CSNLOGCtlData::StartupCSNLOG(uint64_t lsn)
 {
     this->lastExtendCSNLogpage = LSNToCSNPage(lsn);
-    ROCKS_LOG_INFO(log, "startup csnlog without extend at lsn:%ld, pageno:%ld", lsn, this->lastExtendCSNLogpage);
+    ROCKS_LOG_INFO(log, "startup csnlog without extend at lsn:%lld, pageno:%lld", lsn, this->lastExtendCSNLogpage);
 }
 
 /**
@@ -447,7 +447,7 @@ void CSNLOGCtlData::ExtendCSNLOG(uint64_t newestLsn)
         }
 
         this->lastExtendCSNLogpage = newExtendPage - 1;
-        ROCKS_LOG_INFO(log, "extend csnlog to lsn:%ld, pageno:%ld", newestLsn, this->lastExtendCSNLogpage);
+        ROCKS_LOG_INFO(log, "extend csnlog to lsn:%lld, pageno:%lld", newestLsn, this->lastExtendCSNLogpage);
     }
 }
 
@@ -550,7 +550,7 @@ void CSNLOGCtlData::TruncateCSNLOG(uint64_t oldestlsn)
     /* Now we can remove the old segment(s) */
     CsnlogCtl(0)->SlruScanDirectory(SlruCtlData::SlruScanDirCbDeleteCutoff, &cutoffPage);
 
-    ROCKS_LOG_INFO(log, "truncate CSN log oldestlsn %lu\n", oldestlsn);
+    ROCKS_LOG_INFO(log, "truncate CSN log oldestlsn %llu\n", oldestlsn);
 }
 
 void CSNLOGCtlData::TEST_Crash()

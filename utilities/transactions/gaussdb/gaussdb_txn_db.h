@@ -195,7 +195,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
             uint64_t db_id = db_impl_->immutable_db_options_.xlog_db_id;
             txn_db_options_.transaction_sync_timeout_callback(db_id, unprepare_seq);
             ROCKS_LOG_ERROR(info_log_,
-                      "db %lu sequence %lu sync time exceed %u s.",
+                      "db %llu sequence %llu sync time exceed %u s.",
                       db_id, unprepare_seq, trx_sync_timeout);
             return true;
           }
@@ -220,7 +220,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
     }
 
     bool ret = GetCSN(csn) < snap_csn;
-    ROCKS_LOG_DEBUG(info_log_, "IsInSnapshot return %s csn %lu snap csn %lu",
+    ROCKS_LOG_DEBUG(info_log_, "IsInSnapshot return %s csn %llu snap csn %llu",
                     ret ? "true" : "false", GetCSN(csn), snap_csn);
 
     return ret;
@@ -328,7 +328,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   void TEST_Crash() override;
 
-  uint64_t FetchAddLastAllocatedSequence(uint64_t seq_inc);
+  uint64_t FetchAddLastAllocatedSequence(uint64_t seq_inc) override;
 
  private:
   friend class GaussdbTxnCommitPreReleaseCallback;

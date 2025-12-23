@@ -328,7 +328,7 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
     new_db.SetDBId(temp_db_id);
   }
   new_db.SetLogNumber(0);
-  uint64_t new_log_number = std::max(2UL, logfile_number_);
+  uint64_t new_log_number = std::max(2ULL, logfile_number_);
   new_db.SetNextFile(new_log_number);
   new_db.SetLastSequence(0);
 

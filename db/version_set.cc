@@ -5313,7 +5313,7 @@ Status VersionSet::ProcessManifestWrites(
           break;
         }
 
-        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %lu and update log lsn %lu succeed",
+        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %llu and update log lsn %llu succeed",
                        new_descriptor_log ? pending_manifest_file_number_ : manifest_file_number_, e->GetXlogLsn());
       }
 
@@ -5332,7 +5332,7 @@ Status VersionSet::ProcessManifestWrites(
           ROCKS_LOG_FATAL(
               db_options_->info_log,
               "New version edit write to xlog succeed but some following "
-              "operation(manifest %lu) failed, error=%s",
+              "operation(manifest %llu) failed, error=%s",
               new_descriptor_log ? pending_manifest_file_number_
                                  : manifest_file_number_,
               s.ToString().c_str());

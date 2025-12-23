@@ -73,13 +73,13 @@
 #include "port/lang.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/system_clock.h"
+#include "rocksdb/utilities/write_batch_with_index.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/duplicate_detector.h"
 #include "util/string_util.h"
 #include "utilities/transactions/gaussdb/gaussdb_utils.h"
-#include "rocksdb/utilities/write_batch_with_index.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -529,8 +529,7 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
   return Status::OK();
 }
 
-bool IsMetaRecordFromWriteBatch(const Slice& input)
-{
+bool IsMetaRecordFromWriteBatch(const Slice& input) {
   if (input.empty()) {
     return false;
   }
@@ -576,7 +575,8 @@ bool IsMetaRecordFromWriteBatch(const Slice& input)
   return type > kDeleteRangeRecord;
 }
 
-Status WriteBatch::Iterate(Handler* handler, const WriteBatchWithIndex* wbwi) const {
+Status WriteBatch::Iterate(Handler* handler,
+                           const WriteBatchWithIndex* wbwi) const {
   if (rep_.size() < WriteBatchInternal::kHeader) {
     return Status::Corruption("malformed WriteBatch (too small)");
   }
@@ -596,9 +596,11 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
   Slice input(wb->rep_.data() + begin, static_cast<size_t>(end - begin));
   std::unique_ptr<WBWIIterator> wbwi_it;
   const char* wbwi_entry_begin = wb->rep_.data() + wb->rep_.size();
-  if ((wbwi != nullptr) && (const_cast<WriteBatchWithIndex*>(wbwi)->GetWriteBatch() == wb) &&
+  if ((wbwi != nullptr) &&
+      (const_cast<WriteBatchWithIndex*>(wbwi)->GetWriteBatch() == wb) &&
       (wbwi->SubBatchCnt() <= 1) && (wbwi->GetMixedMetaCount() == 0) &&
-      ((begin <= wbwi->GetFirstEntryOffset()) and (wbwi->GetNextEntryOffset() <= end))) {
+      ((begin <= wbwi->GetFirstEntryOffset()) and
+       (wbwi->GetNextEntryOffset() <= end))) {
     wbwi_it.reset(wbwi->NewIterator());
     wbwi_it->SeekToBegin();
     wbwi_entry_begin = wb->rep_.data() + wbwi->GetFirstEntryOffset();
@@ -622,7 +624,8 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
   uint32_t column_family = 0;  // default
   bool last_was_try_again = false;
   bool handler_continue = true;
-  while (((s.ok() && !(input.empty() && !wbwi_it)) || UNLIKELY(s.IsTryAgain()))) {
+  while (
+      ((s.ok() && !(input.empty() && !wbwi_it)) || UNLIKELY(s.IsTryAgain()))) {
     handler_continue = handler->Continue();
     if (!handler_continue) {
       break;
@@ -640,7 +643,8 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
           wbwi_it->Next();
         } else {
           wbwi_it.reset();
-          input = Slice(wb->rep_.data() + wbwi->GetNextEntryOffset(),  static_cast<size_t>(end - wbwi->GetNextEntryOffset()));
+          input = Slice(wb->rep_.data() + wbwi->GetNextEntryOffset(),
+                        static_cast<size_t>(end - wbwi->GetNextEntryOffset()));
           if (input.empty()) {
             break;
           }
@@ -3090,7 +3094,8 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkEndPrepareXIDAndLSN(
-      const Slice& xid, const std::map<SequenceNumber, size_t>& unprep_seqs) {
+      const Slice& xid,
+      const std::map<SequenceNumber, size_t>& unprep_seqs) override {
     assert(db_);
     assert((rebuilding_trx_ != nullptr) == (recovering_log_number_ != 0));
     assert(!write_after_commit_);
@@ -3144,9 +3149,8 @@ class MemTableInserter : public WriteBatch::Handler {
           return s;
         }
 
-        db_->SetRecoveredTransactionPrepared(xid.ToString(),
-                                             recovering_log_number_,
-                                             unprep_seqs);
+        db_->SetRecoveredTransactionPrepared(
+            xid.ToString(), recovering_log_number_, unprep_seqs);
         delete rebuilding_trx_;
         rebuilding_trx_ = nullptr;
       }
@@ -3161,7 +3165,7 @@ class MemTableInserter : public WriteBatch::Handler {
 
   Status MarkCommitXIDAndCSNAndLSN(
       const Slice& xid, CommitSequenceNumber csn,
-      const std::map<SequenceNumber, size_t>& unprep_seqs) {
+      const std::map<SequenceNumber, size_t>& unprep_seqs) override {
     // optimize: this WAL type is only used by GaussdbTxn, do not allocate
     // sequence if encounter commit only batch when two_write_queues = true
     bool batch_boundary = !db_->immutable_db_options().two_write_queues;
@@ -3199,7 +3203,8 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkRollbackXIDAndLSN(
-      const Slice& xid, const std::map<SequenceNumber, size_t>& unprep_seqs) {
+      const Slice& xid,
+      const std::map<SequenceNumber, size_t>& unprep_seqs) override {
     Status s;
     if (recovering_log_number_ != 0) {
       s = db_->RecoverCsnlog(unprep_seqs, COMMITSEQNO_ABORTED);
@@ -3216,7 +3221,8 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkRollbackToSavePointXIDAndLSN(
-      const Slice& xid, const std::map<SequenceNumber, size_t>& unprep_seqs) {
+      const Slice& xid,
+      const std::map<SequenceNumber, size_t>& unprep_seqs) override {
     Status s;
     if (recovering_log_number_ != 0) {
       s = db_->RecoverCsnlog(unprep_seqs, COMMITSEQNO_ABORTED);

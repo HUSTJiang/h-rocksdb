@@ -6,6 +6,8 @@
 
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
+#include <sys/endian.h>
+
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/merge_context.h"

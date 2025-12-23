@@ -23,7 +23,7 @@ bool GetUnprepareSeqs(Slice* input,
   }
 
   SequenceNumber batch_seq_start;
-  size_t batch_cnt;
+  uint64_t batch_cnt;
   for (uint32_t i = 0; i < unprep_seqs_cnt; i++) {
     if (!GetVarint64(input, &batch_seq_start) ||
         !GetVarint64(input, &batch_cnt)) {

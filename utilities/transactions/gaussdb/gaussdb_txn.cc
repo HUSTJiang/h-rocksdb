@@ -448,7 +448,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   if (batch->Count() == 0 &&
       ((!prepared) || (prepared && unprep_seqs_.empty()))) {
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
-                   "Txn[%lu]'s %s batch has no write, no need to flush to db",
+                   "Txn[%llu]'s %s batch has no write, no need to flush to db",
                    xid_, prepared ? "prepared" : "unprepared");
     return Status::OK();
   }
@@ -751,7 +751,7 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   const bool empty = working_batch->Count() == 0;
   if (!empty) {
     ROCKS_LOG_ERROR(db_impl_->immutable_db_options().info_log,
-                    "Txn[%lu] commit with data", xid_);
+                    "Txn[%llu] commit with data", xid_);
     return Status::Aborted("Txn commit with data, xid", name_);
   }
 
@@ -759,7 +759,7 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   // batch
   if (empty && unprep_seqs_.empty()) {
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
-                   "Txn[%lu] has no write, no need to commit", xid_);
+                   "Txn[%llu] has no write, no need to commit", xid_);
     return Status::OK();
   }
 
@@ -886,7 +886,7 @@ Status GaussdbTxn::WriteRollbackKeys(const LockTracker& lock_tracker,
 Status GaussdbTxn::RollbackInternal() {
   if (unprep_seqs_.empty()) {
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
-                   "Txn[%lu] has no write, no need to rollback", xid_);
+                   "Txn[%llu] has no write, no need to rollback", xid_);
     return Status::OK();
   }
 
