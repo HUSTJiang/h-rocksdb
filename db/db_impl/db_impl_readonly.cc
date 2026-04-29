@@ -9,6 +9,7 @@
 #include "db/db_impl/compacted_db_impl.h"
 #include "db/db_impl/db_impl.h"
 #include "db/db_iter.h"
+#include "db/hash_compaction_util.h"
 #include "db/merge_context.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
@@ -71,18 +72,21 @@ Status DBImplReadOnly::Get(const ReadOptions& read_options,
   Status s;
   SequenceNumber snapshot = versions_->LastSequence();
   GetWithTimestampReadCallback read_cb(snapshot);
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
   if (tracer_) {
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
-      tracer_->Get(column_family, key);
+      tracer_->Get(column_family, lookup_key);
     }
   }
   SuperVersion* super_version = cfd->GetSuperVersion();
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
-  LookupKey lkey(key, snapshot, read_options.timestamp);
+  LookupKey lkey(lookup_key, snapshot, read_options.timestamp);
   PERF_TIMER_STOP(get_snapshot_time);
   if (super_version->mem->Get(lkey, pinnable_val->GetSelf(),
                               /*columns=*/nullptr, ts, &s, &merge_context,
@@ -127,6 +131,10 @@ Iterator* DBImplReadOnly::NewIterator(const ReadOptions& read_options,
   }
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
+  if (UsesHashCompaction(cfd)) {
+    return NewErrorIterator(Status::NotSupported(
+        "Iterator API is not supported when hash compaction is enabled."));
+  }
   SuperVersion* super_version = cfd->GetSuperVersion()->Ref();
   SequenceNumber latest_snapshot = versions_->LastSequence();
   SequenceNumber read_seq =
@@ -167,6 +175,15 @@ Status DBImplReadOnly::NewIterators(
       if (!s.ok()) {
         return s;
       }
+    }
+  }
+
+  for (auto* cf : column_families) {
+    assert(cf);
+    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
+    if (UsesHashCompaction(cfd)) {
+      return Status::NotSupported(
+          "Iterator API is not supported when hash compaction is enabled.");
     }
   }
 
@@ -276,17 +293,29 @@ Status DBImplReadOnly::OpenForReadOnlyWithoutCheck(
     const std::vector<ColumnFamilyDescriptor>& column_families,
     std::vector<ColumnFamilyHandle*>* handles, DB** dbptr,
     bool error_if_wal_file_exists) {
+  const ImmutableDBOptions immutable_db_options(db_options);
+  std::vector<ColumnFamilyDescriptor> sanitized_column_families;
+  sanitized_column_families.reserve(column_families.size());
+  for (const auto& cf : column_families) {
+    sanitized_column_families.emplace_back(
+        cf.name,
+        IsIndexColumnFamilyName(cf.name)
+            ? SanitizeOptionsForCFName(immutable_db_options, cf.options,
+                                       cf.name)
+            : cf.options);
+  }
+
   *dbptr = nullptr;
   handles->clear();
 
   SuperVersionContext sv_context(/* create_superversion */ true);
   DBImplReadOnly* impl = new DBImplReadOnly(db_options, dbname);
   impl->mutex_.Lock();
-  Status s = impl->Recover(column_families, true /* read only */,
+  Status s = impl->Recover(sanitized_column_families, true /* read only */,
                            error_if_wal_file_exists);
   if (s.ok()) {
     // set column family handles
-    for (auto cf : column_families) {
+    for (const auto& cf : sanitized_column_families) {
       auto cfd =
           impl->versions_->GetColumnFamilySet()->GetColumnFamily(cf.name);
       if (cfd == nullptr) {

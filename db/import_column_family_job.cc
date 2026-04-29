@@ -149,7 +149,7 @@ Status ImportColumnFamilyJob::Run() {
           file_metadata.temperature, kInvalidBlobFileNumber,
           oldest_ancester_time, current_time, file_metadata.epoch_number,
           kUnknownFileChecksum, kUnknownFileChecksumFuncName, f.unique_id, 0,
-          file_metadata.origin_name);
+          0 /* logical_level */, file_metadata.origin_name);
 
       largest_seqno = std::max(largest_seqno, file_metadata.largest_seqno);
     }
@@ -200,7 +200,7 @@ Status ImportColumnFamilyJob::Run() {
         kInvalidBlobFileNumber, oldest_ancester_time, current_time,
         file_metadata.epoch_number, kUnknownFileChecksum,
         kUnknownFileChecksumFuncName, f.unique_id, 0,
-        file_metadata.origin_name);
+        0 /* logical_level */, file_metadata.origin_name);
     s = dummy_version_builder.Apply(&dummy_version_edit);
   }
   if (s.ok()) {
@@ -400,4 +400,3 @@ Status ImportColumnFamilyJob::GetIngestedFileInfo(
   return status;
 }
 }  // namespace ROCKSDB_NAMESPACE
-

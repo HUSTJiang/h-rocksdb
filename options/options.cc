@@ -110,7 +110,15 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
       blob_file_starting_level(options.blob_file_starting_level),
       blob_cache(options.blob_cache),
       prepopulate_blob_cache(options.prepopulate_blob_cache),
-      compact_delete_range_firstly(options.compact_delete_range_firstly) {
+      compact_delete_range_firstly(options.compact_delete_range_firstly),
+      hash_fanout(options.hash_fanout),
+      hash_cuckoo_filter_enabled(options.hash_cuckoo_filter_enabled),
+      hash_cuckoo_filter_capacity(options.hash_cuckoo_filter_capacity),
+      hash_filter_mmap_enabled(options.hash_filter_mmap_enabled),
+      hash_filter_max_resident_filter_bytes(
+          options.hash_filter_max_resident_filter_bytes),
+      hash_filter_min_residency_time_micros(
+          options.hash_filter_min_residency_time_micros) {
   assert(memtable_factory.get() != nullptr);
   if (max_bytes_for_level_multiplier_additional.size() <
       static_cast<unsigned int>(num_levels)) {
@@ -443,6 +451,21 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
               ? "flush only"
               : "disabled");
     }
+    ROCKS_LOG_HEADER(log, "                   Options.hash_fanout: %u", hash_fanout);
+    ROCKS_LOG_HEADER(
+        log, "         Options.hash_cuckoo_filter_enabled: %s",
+        hash_cuckoo_filter_enabled ? "true" : "false");
+    ROCKS_LOG_HEADER(
+        log, "        Options.hash_cuckoo_filter_capacity: %u",
+        hash_cuckoo_filter_capacity);
+    ROCKS_LOG_HEADER(log, "             Options.hash_filter_mmap_enabled: %s",
+                     hash_filter_mmap_enabled ? "true" : "false");
+    ROCKS_LOG_HEADER(
+        log, "Options.hash_filter_max_resident_filter_bytes: %" PRIu64,
+        hash_filter_max_resident_filter_bytes);
+    ROCKS_LOG_HEADER(
+        log, "Options.hash_filter_min_residency_time_micros: %" PRIu64,
+        hash_filter_min_residency_time_micros);
     ROCKS_LOG_HEADER(log, "Options.experimental_mempurge_threshold: %f",
                      experimental_mempurge_threshold);
     ROCKS_LOG_HEADER(log, "Options.compact_delete_range_firstly: %s",

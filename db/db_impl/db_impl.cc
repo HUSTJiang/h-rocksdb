@@ -36,6 +36,7 @@
 #include "db/external_sst_file_ingestion_job.h"
 #include "db/flush_job.h"
 #include "db/forward_iterator.h"
+#include "db/hash_compaction_util.h"
 #include "db/import_column_family_job.h"
 #include "db/job_context.h"
 #include "db/log_reader.h"
@@ -1961,7 +1962,12 @@ Status DBImpl::Get(const ReadOptions& read_options,
   get_impl_options.column_family = column_family;
   get_impl_options.value = value;
   get_impl_options.timestamp = timestamp;
-  Status s = GetImpl(read_options, key, get_impl_options);
+
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
+
+  Status s = GetImpl(read_options, lookup_key, get_impl_options);
   return s;
 }
 
@@ -1984,7 +1990,10 @@ Status DBImpl::GetEntity(const ReadOptions& read_options,
   get_impl_options.column_family = column_family;
   get_impl_options.columns = columns;
 
-  return GetImpl(read_options, key, get_impl_options);
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
+  return GetImpl(read_options, lookup_key, get_impl_options);
 }
 
 bool DBImpl::ShouldReferenceSuperVersion(const MergeContext& merge_context) {
@@ -2707,6 +2716,8 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
     }
   }
 
+  std::vector<Slice> lookup_keys(num_keys);
+  std::vector<std::string> hash_prefixed_keys(num_keys);
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_context;
   autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
   sorted_keys.resize(num_keys);
@@ -2724,7 +2735,9 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
       col->Reset();
     }
 
-    key_context.emplace_back(column_families[i], keys[i], val, col,
+    lookup_keys[i] = MaybeHashPrefixLookupKey(column_families[i], keys[i],
+                                              &hash_prefixed_keys[i]);
+    key_context.emplace_back(column_families[i], lookup_keys[i], val, col,
                              timestamps ? &timestamps[i] : nullptr,
                              &statuses[i]);
   }
@@ -2876,6 +2889,8 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
       tracer_->MultiGet(num_keys, column_family, keys).PermitUncheckedError();
     }
   }
+  std::vector<Slice> lookup_keys(num_keys);
+  std::vector<std::string> hash_prefixed_keys(num_keys);
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_context;
   autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
   sorted_keys.resize(num_keys);
@@ -2893,7 +2908,9 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
       col->Reset();
     }
 
-    key_context.emplace_back(column_family, keys[i], val, col,
+    lookup_keys[i] = MaybeHashPrefixLookupKey(column_family, keys[i],
+                                              &hash_prefixed_keys[i]);
+    key_context.emplace_back(column_family, lookup_keys[i], val, col,
                              timestamps ? &timestamps[i] : nullptr,
                              &statuses[i]);
   }
@@ -3181,9 +3198,12 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
 
   DBOptions db_options =
       BuildDBOptions(immutable_db_options_, mutable_db_options_);
-  s = ColumnFamilyData::ValidateOptions(db_options, cf_options);
+  const ColumnFamilyOptions validation_cf_options =
+      ValidationOptionsForCFName(immutable_db_options_, cf_options,
+                                 column_family_name);
+  s = ColumnFamilyData::ValidateOptions(db_options, validation_cf_options);
   if (s.ok()) {
-    for (auto& cf_path : cf_options.cf_paths) {
+    for (auto& cf_path : validation_cf_options.cf_paths) {
       s = env_->CreateDirIfMissing(cf_path.path);
       if (!s.ok()) {
         break;
@@ -3383,7 +3403,10 @@ bool DBImpl::KeyMayExist(const ReadOptions& read_options,
   get_impl_options.value = &pinnable_val;
   get_impl_options.value_found = value_found;
   get_impl_options.timestamp = timestamp;
-  auto s = GetImpl(roptions, key, get_impl_options);
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
+  auto s = GetImpl(roptions, lookup_key, get_impl_options);
   value->assign(pinnable_val.data(), pinnable_val.size());
 
   // If block_cache is enabled and the index block of the table didn't
@@ -3422,6 +3445,10 @@ Iterator* DBImpl::NewIterator(const ReadOptions& read_options,
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   ColumnFamilyData* cfd = cfh->cfd();
   assert(cfd != nullptr);
+  if (UsesHashCompaction(cfd)) {
+    return NewErrorIterator(Status::NotSupported(
+        "Iterator API is not supported when hash compaction is enabled."));
+  }
   ReadCallback* read_callback = nullptr;  // No read callback provided.
   if (read_options.tailing) {
     SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
@@ -3555,6 +3582,15 @@ Status DBImpl::NewIterators(
       if (!s.ok()) {
         return s;
       }
+    }
+  }
+
+  for (auto* cf : column_families) {
+    assert(cf);
+    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
+    if (UsesHashCompaction(cfd)) {
+      return Status::NotSupported(
+          "Iterator API is not supported when hash compaction is enabled.");
     }
   }
 

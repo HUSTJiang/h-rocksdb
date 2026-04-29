@@ -162,6 +162,9 @@ class CompactionOutputs {
 
   uint64_t NumEntries() const { return builder_->NumEntries(); }
 
+  void AddHashRouteEntry(uint32_t partition_id, uint32_t hash_value,
+                         uint16_t kse_value);
+
   void ResetBuilder() {
     builder_.reset();
     current_output_file_size_ = 0;

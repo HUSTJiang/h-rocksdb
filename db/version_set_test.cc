@@ -16,6 +16,7 @@
 #include "db/log_writer.h"
 #include "db/version_edit.h"
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/file_system.h"
 #include "table/block_based/block_based_table_factory.h"
@@ -23,6 +24,11 @@
 #include "table/unique_id_impl.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/hash_cuckoo_filter_manager.h"
+#include "util/hash_filter_types.h"
+#include "util/hash_key_adapter.h"
+#include "util/hash_tree_routing.h"
+#include "util/kse_helper.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -210,6 +216,91 @@ class VersionStorageInfoTest : public VersionStorageInfoTestBase {
   ~VersionStorageInfoTest() override {}
 };
 
+class HashVersionStorageInfoTest : public VersionStorageInfoTestBase {
+ public:
+  HashVersionStorageInfoTest() : VersionStorageInfoTestBase(BytewiseComparator()) {
+    options_.hash_fanout = 4;
+    ioptions_ = ImmutableOptions(options_);
+    mutable_cf_options_ = MutableCFOptions(options_);
+  }
+
+  InternalKey HashInternalKey(uint32_t hash_value, const std::string& suffix,
+                              SequenceNumber seq = 0) const {
+    std::string user_key;
+    user_key.reserve(HashKeyAdapter::kPrefixLen + suffix.size());
+    user_key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
+    user_key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
+    user_key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
+    user_key.push_back(static_cast<char>(hash_value & 0xff));
+    user_key.append(suffix);
+    return InternalKey(user_key, seq, kTypeValue);
+  }
+
+  void AddHashPartitionFile(int level, uint32_t file_number, uint32_t hash_value,
+                            const std::string& smallest_suffix,
+                            const std::string& largest_suffix,
+                            uint32_t logical_level,
+                            uint64_t epoch_number) {
+    FileMetaData* f = new FileMetaData(
+        file_number, 0, 1024, HashInternalKey(hash_value, smallest_suffix),
+        HashInternalKey(hash_value, largest_suffix), /* smallest_seq */ 0,
+        /* largest_seq */ 0, /* marked_for_compact */ false,
+        Temperature::kUnknown, kInvalidBlobFileNumber,
+        kUnknownOldestAncesterTime, kUnknownFileCreationTime, epoch_number,
+        kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2,
+        0);
+    f->compensated_file_size = 1024;
+    f->logical_level = logical_level;
+    vstorage_.AddFile(level, f);
+  }
+
+  int NumHashLevels() const { return vstorage_.num_levels() - 1; }
+
+  uint32_t OneRound() const {
+    return KSEHelper::OneRound(options_.hash_fanout, NumHashLevels());
+  }
+
+  const FileMetaData* LocateHashFileByKSE(
+      uint32_t hash_value, KSE kse,
+      KSEHelper::KeyLocation* location_out = nullptr,
+      std::vector<uint32_t>* sst_counts_out = nullptr,
+      uint16_t* current_epoch_out = nullptr) const {
+    auto sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
+        options_.hash_fanout, NumHashLevels(), vstorage_, hash_value);
+    const uint16_t current_epoch =
+        KSEHelper::ComputeEpoch(options_.hash_fanout, NumHashLevels(),
+                                sst_counts);
+    const auto location =
+        KSEHelper::Locate(options_.hash_fanout, NumHashLevels(), kse,
+                          current_epoch, sst_counts);
+
+    if (location_out != nullptr) {
+      *location_out = location;
+    }
+    if (sst_counts_out != nullptr) {
+      *sst_counts_out = sst_counts;
+    }
+    if (current_epoch_out != nullptr) {
+      *current_epoch_out = current_epoch;
+    }
+
+    if (location.is_bottom) {
+      return nullptr;
+    }
+
+    const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+        options_.hash_fanout, static_cast<uint32_t>(location.level),
+        hash_value);
+    const auto& files = vstorage_.FilesByPartition().at(partition_id);
+    const int array_index = static_cast<int>(files.size()) - 1 -
+                            static_cast<int>(location.sst_index);
+    if (array_index < 0 || array_index >= static_cast<int>(files.size())) {
+      return nullptr;
+    }
+    return files[array_index];
+  }
+};
+
 TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
   ioptions_.level_compaction_dynamic_level_bytes = false;
   mutable_cf_options_.max_bytes_for_level_base = 10;
@@ -226,6 +317,177 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
   ASSERT_EQ(vstorage_.MaxBytesForLevel(4), 1250U);
 
   ASSERT_EQ(0, logger_->log_count);
+}
+
+TEST_F(HashVersionStorageInfoTest, FilesByPartitionSortsBottomLevelByKeyRange) {
+  constexpr uint32_t kBottomLevel = 3;
+
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/11, /*hash_value=*/0x3,
+                       /*smallest_suffix=*/"c0",
+                       /*largest_suffix=*/"c9", kBottomLevel,
+                       /*epoch_number=*/100);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/12, /*hash_value=*/0x1,
+                       /*smallest_suffix=*/"a0",
+                       /*largest_suffix=*/"a9", kBottomLevel,
+                       /*epoch_number=*/300);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/13, /*hash_value=*/0x2,
+                       /*smallest_suffix=*/"b0",
+                       /*largest_suffix=*/"b9", kBottomLevel,
+                       /*epoch_number=*/200);
+
+  UpdateVersionStorageInfo();
+
+  const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+      options_.hash_fanout, kBottomLevel, /*hash=*/0x1);
+  const auto& files = vstorage_.FilesByPartition().at(partition_id);
+  ASSERT_EQ(files.size(), 3U);
+  EXPECT_EQ(files[0]->fd.GetNumber(), 12U);
+  EXPECT_EQ(files[1]->fd.GetNumber(), 13U);
+  EXPECT_EQ(files[2]->fd.GetNumber(), 11U);
+}
+
+TEST_F(HashVersionStorageInfoTest, KSECountsFollowOnlyMatchingHashPath) {
+  const uint32_t target_hash = 0x54000000;
+
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/11, target_hash, "a0", "a9",
+                       /*logical_level=*/0, /*epoch_number=*/101);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/12, target_hash, "b0", "b9",
+                       /*logical_level=*/0, /*epoch_number=*/102);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/13, target_hash, "c0", "c9",
+                       /*logical_level=*/0, /*epoch_number=*/103);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/21, target_hash, "d0", "d9",
+                       /*logical_level=*/1, /*epoch_number=*/201);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/22, target_hash, "e0", "e9",
+                       /*logical_level=*/1, /*epoch_number=*/202);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/31, target_hash, "f0", "f9",
+                       /*logical_level=*/2, /*epoch_number=*/301);
+
+  // Sibling partitions that share some prefix bits but are not on the exact
+  // target path must not affect the per-level SST counts for target_hash.
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/41, /*hash_value=*/0xD4000000,
+                       "x0", "x9", /*logical_level=*/0,
+                       /*epoch_number=*/401);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/42, /*hash_value=*/0x70000000,
+                       "y0", "y9", /*logical_level=*/1,
+                       /*epoch_number=*/402);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/43, /*hash_value=*/0x58000000,
+                       "z0", "z9", /*logical_level=*/2,
+                       /*epoch_number=*/403);
+
+  UpdateVersionStorageInfo();
+
+  const auto sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
+      options_.hash_fanout, NumHashLevels(), vstorage_, target_hash);
+
+  ASSERT_EQ(sst_counts.size(), 5U);
+  EXPECT_EQ(sst_counts[0], 3U);
+  EXPECT_EQ(sst_counts[1], 2U);
+  EXPECT_EQ(sst_counts[2], 1U);
+  EXPECT_EQ(sst_counts[3], 0U);
+  EXPECT_EQ(sst_counts[4], 0U);
+  EXPECT_EQ(
+      KSEHelper::ComputeEpoch(options_.hash_fanout, NumHashLevels(), sst_counts),
+      27U);
+}
+
+TEST_F(HashVersionStorageInfoTest, KSELocateMapsToExactFileInNewestFirstBuckets) {
+  const uint32_t target_hash = 0x54000000;
+
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/11, target_hash, "a0", "a9",
+                       /*logical_level=*/0, /*epoch_number=*/101);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/12, target_hash, "b0", "b9",
+                       /*logical_level=*/0, /*epoch_number=*/102);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/13, target_hash, "c0", "c9",
+                       /*logical_level=*/0, /*epoch_number=*/103);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/21, target_hash, "d0", "d9",
+                       /*logical_level=*/1, /*epoch_number=*/201);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/22, target_hash, "e0", "e9",
+                       /*logical_level=*/1, /*epoch_number=*/202);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/31, target_hash, "f0", "f9",
+                       /*logical_level=*/2, /*epoch_number=*/301);
+
+  UpdateVersionStorageInfo();
+
+  KSEHelper::KeyLocation location;
+  std::vector<uint32_t> sst_counts;
+  uint16_t current_epoch = 0;
+
+  const FileMetaData* file = LocateHashFileByKSE(
+      target_hash, KSEHelper::Encode(/*current_epoch=*/27), &location,
+      &sst_counts, &current_epoch);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(current_epoch, 27U);
+  EXPECT_EQ(file->fd.GetNumber(), 13U);
+  EXPECT_EQ(location.level, 0);
+  EXPECT_EQ(location.sst_index, 2U);
+  EXPECT_FALSE(location.is_bottom);
+
+  file = LocateHashFileByKSE(target_hash, KSEHelper::Encode(/*epoch=*/24),
+                             &location);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->fd.GetNumber(), 11U);
+  EXPECT_EQ(location.level, 0);
+  EXPECT_EQ(location.sst_index, 0U);
+
+  file = LocateHashFileByKSE(target_hash, KSEHelper::Encode(/*epoch=*/23),
+                             &location);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->fd.GetNumber(), 22U);
+  EXPECT_EQ(location.level, 1);
+  EXPECT_EQ(location.sst_index, 1U);
+
+  file = LocateHashFileByKSE(target_hash, KSEHelper::Encode(/*epoch=*/16),
+                             &location);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->fd.GetNumber(), 21U);
+  EXPECT_EQ(location.level, 1);
+  EXPECT_EQ(location.sst_index, 0U);
+
+  file = LocateHashFileByKSE(target_hash, KSEHelper::Encode(/*epoch=*/15),
+                             &location);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->fd.GetNumber(), 31U);
+  EXPECT_EQ(location.level, 2);
+  EXPECT_EQ(location.sst_index, 0U);
+}
+
+TEST_F(HashVersionStorageInfoTest, KSELocatePreservesFileMappingAcrossRoundWrap) {
+  options_.hash_fanout = 2;
+  ioptions_ = ImmutableOptions(options_);
+  mutable_cf_options_ = MutableCFOptions(options_);
+
+  const uint32_t target_hash = 0x40000000;
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/11, target_hash, "a0", "a9",
+                       /*logical_level=*/0, /*epoch_number=*/101);
+  AddHashPartitionFile(/*level=*/0, /*file_number=*/21, target_hash, "b0", "b9",
+                       /*logical_level=*/1, /*epoch_number=*/201);
+
+  UpdateVersionStorageInfo();
+
+  EXPECT_EQ(OneRound(), 32U);
+
+  KSEHelper::KeyLocation location;
+  std::vector<uint32_t> sst_counts;
+  uint16_t current_epoch = 0;
+
+  const FileMetaData* file =
+      LocateHashFileByKSE(target_hash, KSEHelper::Encode(/*epoch=*/33),
+                          &location, &sst_counts, &current_epoch);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(sst_counts[0], 1U);
+  EXPECT_EQ(sst_counts[1], 1U);
+  EXPECT_EQ(current_epoch, 3U);
+  EXPECT_EQ(file->fd.GetNumber(), 21U);
+  EXPECT_EQ(location.level, 1);
+  EXPECT_EQ(location.sst_index, 0U);
+  EXPECT_FALSE(location.is_bottom);
+
+  file = LocateHashFileByKSE(target_hash, KSEHelper::Encode(/*epoch=*/34),
+                             &location);
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->fd.GetNumber(), 11U);
+  EXPECT_EQ(location.level, 0);
+  EXPECT_EQ(location.sst_index, 0U);
 }
 
 TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_1) {
@@ -1119,6 +1381,7 @@ TEST_F(FindLevelFileTest, LevelOverlappingFiles) {
 
 class VersionSetTestBase {
  public:
+  const static std::string kIndexColumnFamilyName;
   const static std::string kColumnFamilyName1;
   const static std::string kColumnFamilyName2;
   const static std::string kColumnFamilyName3;
@@ -1283,6 +1546,15 @@ class VersionSetTestBase {
     return s;
   }
 
+  Status LogAndApplyToCF(ColumnFamilyData* cfd, VersionEdit& edit) {
+    assert(cfd != nullptr);
+    mutex_.Lock();
+    Status s = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+                                      &edit, &mutex_, nullptr);
+    mutex_.Unlock();
+    return s;
+  }
+
   Status LogAndApplyToDefaultCF(
       const autovector<std::unique_ptr<VersionEdit>>& edits) {
     autovector<VersionEdit*> vedits;
@@ -1308,6 +1580,18 @@ class VersionSetTestBase {
     mutex_.Unlock();
   }
 
+  void CreateNewManifest(ColumnFamilyData* cfd) {
+    assert(cfd != nullptr);
+    constexpr FSDirectory* db_directory = nullptr;
+    constexpr bool new_descriptor_log = true;
+    mutex_.Lock();
+    VersionEdit dummy;
+    ASSERT_OK(versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+                                     &dummy, &mutex_, db_directory,
+                                     new_descriptor_log));
+    mutex_.Unlock();
+  }
+
   ColumnFamilyData* CreateColumnFamily(const std::string& cf_name,
                                        const ColumnFamilyOptions& cf_options) {
     VersionEdit new_cf;
@@ -1327,6 +1611,9 @@ class VersionSetTestBase {
     ColumnFamilyData* cfd =
         versions_->GetColumnFamilySet()->GetColumnFamily(cf_name);
     EXPECT_NE(nullptr, cfd);
+    if (cfd != nullptr) {
+      cfd->set_initialized();
+    }
     return cfd;
   }
 
@@ -1352,6 +1639,7 @@ class VersionSetTestBase {
   std::vector<ColumnFamilyDescriptor> column_families_;
 };
 
+const std::string VersionSetTestBase::kIndexColumnFamilyName = "index";
 const std::string VersionSetTestBase::kColumnFamilyName1 = "alice";
 const std::string VersionSetTestBase::kColumnFamilyName2 = "bob";
 const std::string VersionSetTestBase::kColumnFamilyName3 = "charles";
@@ -1478,6 +1766,141 @@ TEST_F(VersionSetTest, PersistBlobFileStateInNewManifest) {
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(VersionSetTest, PublishHashFilterStateInNewManifest) {
+  NewDB();
+
+  assert(versions_);
+  assert(versions_->GetColumnFamilySet());
+
+  ColumnFamilyOptions index_cf_options = cf_options_;
+  index_cf_options.hash_fanout = 2;
+  index_cf_options.hash_cuckoo_filter_enabled = true;
+  index_cf_options.hash_cuckoo_filter_capacity = 1024;
+  ColumnFamilyData* const cfd =
+      CreateColumnFamily(kIndexColumnFamilyName, index_cf_options);
+  ASSERT_NE(cfd, nullptr);
+
+  Version* const version = cfd->current();
+  ASSERT_NE(version, nullptr);
+
+  version->set_hash_filter_state(std::make_shared<HashFilterVersionState>(
+      /*generation=*/77, /*bucket_miss_bucket_count=*/8));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  int publish_count = 0;
+  uint64_t observed_generation_key = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:PublishHashFilterState",
+      [&](void* arg) {
+        observed_generation_key = *reinterpret_cast<uint64_t*>(arg);
+        ++publish_count;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  CreateNewManifest(cfd);
+
+  const uint64_t expected_generation_key =
+      HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
+          *version->storage_info());
+  EXPECT_EQ(1, publish_count);
+  EXPECT_EQ(expected_generation_key, observed_generation_key);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
+  db_options_.db_paths.clear();
+
+  NewDB();
+
+  assert(versions_);
+  assert(versions_->GetColumnFamilySet());
+
+  ColumnFamilyOptions index_cf_options = cf_options_;
+  index_cf_options.hash_fanout = 2;
+  index_cf_options.hash_cuckoo_filter_enabled = true;
+  index_cf_options.hash_cuckoo_filter_capacity = 1024;
+  ColumnFamilyData* const cfd =
+      CreateColumnFamily(kIndexColumnFamilyName, index_cf_options);
+  ASSERT_NE(cfd, nullptr);
+
+  auto seed_filter_mutable = std::make_shared<CuckooFilter>(32);
+  ASSERT_EQ(cuckoofilter::Ok,
+            seed_filter_mutable->Add(/*item=*/100, KSE{11}));
+  std::shared_ptr<const CuckooFilter> seed_filter = seed_filter_mutable;
+
+  VersionEdit first_edit;
+  first_edit.SetDBId("hash_delta_1");
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  int seed_state_injections = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "Version::PrepareAppend:BeforeHashFilterRebuild",
+      [&](void* arg) {
+        auto* version = reinterpret_cast<Version*>(arg);
+        auto seed_state = std::make_shared<HashFilterVersionState>(
+            version->version_number(), /*bucket_miss_bucket_count=*/1024);
+        seed_state->SetPartitionBaseFilter(/*partition_id=*/0, seed_filter);
+        version->set_hash_filter_state(std::move(seed_state));
+        ++seed_state_injections;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(LogAndApplyToCF(cfd, first_edit));
+  ASSERT_EQ(1, seed_state_injections);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  Version* const first_version = cfd->current();
+  ASSERT_NE(first_version, nullptr);
+  ASSERT_NE(first_version->hash_filter_state(), nullptr);
+  ASSERT_EQ(first_version->version_number(),
+            first_version->hash_filter_state()->generation);
+  const auto first_base_it =
+      first_version->hash_filter_state()->partitions.find(0);
+  ASSERT_NE(first_base_it, first_version->hash_filter_state()->partitions.end());
+  ASSERT_TRUE(first_base_it->second != nullptr);
+  ASSERT_TRUE(first_version->hash_filter_state()->IsPartitionMissAuthoritative(
+      /*partition_id=*/0));
+
+  KSE kse{};
+  ASSERT_EQ(cuckoofilter::Ok,
+            first_base_it->second->Contain(/*item=*/100, &kse));
+  ASSERT_EQ(KSE{11}, kse);
+
+  VersionEdit second_edit;
+  second_edit.SetDBId("hash_delta_2");
+  auto second_delta = std::make_shared<HashFilterDelta>();
+  second_delta->AddDelete(/*partition_id=*/0, /*hash_key=*/100);
+  second_delta->AddUpsert(/*partition_id=*/0, /*hash_key=*/200, KSE{22});
+  second_edit.SetHashFilterDelta(second_delta);
+  ASSERT_OK(LogAndApplyToCF(cfd, second_edit));
+
+  Version* const second_version = cfd->current();
+  ASSERT_NE(second_version, nullptr);
+  ASSERT_NE(second_version->hash_filter_state(), nullptr);
+  ASSERT_EQ(second_version->version_number(),
+            second_version->hash_filter_state()->generation);
+  ASSERT_NE(first_version, second_version);
+
+  const auto second_base_it =
+      second_version->hash_filter_state()->partitions.find(0);
+  ASSERT_NE(second_base_it, second_version->hash_filter_state()->partitions.end());
+  ASSERT_EQ(cuckoofilter::Ok, second_base_it->second->Contain(200, &kse));
+  ASSERT_EQ(KSE{22}, kse);
+  ASSERT_NE(cuckoofilter::Ok, second_base_it->second->Contain(100, &kse));
+
+  ASSERT_EQ(cuckoofilter::Ok,
+            first_base_it->second->Contain(/*item=*/100, &kse));
+  ASSERT_EQ(KSE{11}, kse);
+  ASSERT_NE(cuckoofilter::Ok,
+            first_base_it->second->Contain(/*item=*/200, &kse));
 }
 
 TEST_F(VersionSetTest, AddLiveBlobFiles) {

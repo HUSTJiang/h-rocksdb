@@ -11,12 +11,15 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <iterator>
 #include <vector>
 
 #include "db/builder.h"
+#include "db/compaction/clipping_iterator.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
 #include "db/event_helpers.h"
+#include "db/hash_compaction_util.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "db/memtable.h"
@@ -44,6 +47,8 @@
 #include "table/two_level_iterator.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
+#include "util/hash_filter_types.h"
+#include "util/hash_key_adapter.h"
 #include "util/mutexlock.h"
 #include "util/stop_watch.h"
 
@@ -81,6 +86,64 @@ const char* GetFlushReasonString(FlushReason flush_reason) {
       return "Invalid";
   }
 }
+
+namespace {
+
+struct FlushOutputs {
+  std::vector<FileMetaData> metas;
+  std::vector<BlobFileAddition> blob_file_additions;
+  std::shared_ptr<HashFilterDelta> hash_filter_delta;
+  TableProperties flush_job_info_table_properties;
+};
+
+TableBuilderOptions WithFileNumber(const TableBuilderOptions& tboptions,
+                                   uint64_t file_number) {
+  TableBuilderOptions updated(
+      tboptions.ioptions, tboptions.moptions, tboptions.internal_comparator,
+      tboptions.int_tbl_prop_collector_factories, tboptions.compression_type,
+      tboptions.compression_opts, tboptions.column_family_id,
+      tboptions.column_family_name, tboptions.level_at_creation,
+      tboptions.is_bottommost, tboptions.reason, tboptions.oldest_key_time,
+      tboptions.file_creation_time, tboptions.db_id, tboptions.db_session_id,
+      tboptions.target_file_size, file_number);
+  updated.skip_filters = tboptions.skip_filters;
+  return updated;
+}
+
+struct PartitionBounds {
+  std::string start_bound_buf;
+  std::string limit_bound_buf;
+  Slice start_bound;
+  Slice limit_bound;
+
+  const Slice* start() const {
+    return start_bound_buf.empty() ? nullptr : &start_bound;
+  }
+
+  const Slice* limit() const {
+    return limit_bound_buf.empty() ? nullptr : &limit_bound;
+  }
+};
+
+PartitionBounds MakePartitionBounds(
+    const HashKeyAdapter::FlushPartitionRange& range) {
+  PartitionBounds bounds;
+  if (!range.start_user_key.empty()) {
+    InternalKey start_ikey(Slice(range.start_user_key), kMaxSequenceNumber,
+                           kValueTypeForSeek);
+    bounds.start_bound_buf = start_ikey.Encode().ToString();
+    bounds.start_bound = bounds.start_bound_buf;
+  }
+  if (!range.limit_user_key.empty()) {
+    InternalKey limit_ikey(Slice(range.limit_user_key), kMaxSequenceNumber,
+                           kValueTypeForSeek);
+    bounds.limit_bound_buf = limit_ikey.Encode().ToString();
+    bounds.limit_bound = bounds.limit_bound_buf;
+  }
+  return bounds;
+}
+
+}  // namespace
 
 FlushJob::FlushJob(
     const std::string& dbname, ColumnFamilyData* cfd,
@@ -825,6 +888,13 @@ Status FlushJob::WriteLevel0Table() {
   }
 
   std::vector<BlobFileAddition> blob_file_additions;
+  const uint32_t hash_fanout = cfd_->ioptions()->hash_fanout;
+  const bool partitioned = UsesHashCompaction(cfd_);
+  FlushOutputs flush_outputs;
+  uint64_t num_input_entries = 0;
+  uint64_t memtable_payload_bytes = 0;
+  uint64_t memtable_garbage_bytes = 0;
+  table_properties_ = TableProperties();
 
   {
     auto write_hint = cfd_->CalculateSSTWriteHint(0);
@@ -857,18 +927,19 @@ Status FlushJob::WriteLevel0Table() {
           db_options_.info_log,
           "[%s] [JOB %d] Flushing memtable with next log file: %" PRIu64 "\n",
           cfd_->GetName().c_str(), job_context_->job_id, m->GetNextLogNumber());
-      memtables.push_back(m->NewIterator(ro, &arena));
-      auto* range_del_iter = m->NewRangeTombstoneIterator(
-          ro, kMaxSequenceNumber, true /* immutable_memtable */);
-      if (range_del_iter != nullptr) {
-        range_del_iters.emplace_back(range_del_iter);
+      if (!partitioned) {
+        memtables.push_back(m->NewIterator(ro, &arena));
+        auto* range_del_iter = m->NewRangeTombstoneIterator(
+            ro, kMaxSequenceNumber, true /* immutable_memtable */);
+        if (range_del_iter != nullptr) {
+          range_del_iters.emplace_back(range_del_iter);
+        }
       }
       total_num_entries += m->num_entries();
       total_num_deletes += m->num_deletes();
       total_data_size += m->get_data_size();
       total_memory_usage += m->ApproximateMemoryUsage();
     }
-
     event_logger_->Log() << "job" << job_context_->job_id << "event"
                          << "flush_started"
                          << "num_memtables" << mems_.size() << "num_entries"
@@ -878,7 +949,32 @@ Status FlushJob::WriteLevel0Table() {
                          << total_memory_usage << "flush_reason"
                          << GetFlushReasonString(flush_reason_);
 
-    {
+    int64_t _current_time = 0;
+    auto status = clock_->GetCurrentTime(&_current_time);
+    // Safe to proceed even if GetCurrentTime fails. So, log and proceed.
+    if (!status.ok()) {
+      ROCKS_LOG_WARN(
+          db_options_.info_log,
+          "Failed to get current time to populate creation_time property. "
+          "Status: %s",
+          status.ToString().c_str());
+    }
+    const uint64_t current_time = static_cast<uint64_t>(_current_time);
+    uint64_t oldest_key_time = mems_.front()->ApproximateOldestKeyTime();
+
+    // It's not clear whether oldest_key_time is always available. In case
+    // it is not available, use current_time.
+    uint64_t oldest_ancester_time = std::min(current_time, oldest_key_time);
+
+    TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table:oldest_ancester_time",
+                             &oldest_ancester_time);
+
+    const std::string* const full_history_ts_low =
+        (full_history_ts_low_.empty()) ? nullptr : &full_history_ts_low_;
+    const SequenceNumber job_snapshot_seq =
+        job_context_->GetJobSnapshotSequence();
+
+    if (!partitioned) {
       ScopedArenaIterator iter(
           NewMergingIterator(&cfd_->internal_comparator(), memtables.data(),
                              static_cast<int>(memtables.size()), &arena));
@@ -889,37 +985,14 @@ Status FlushJob::WriteLevel0Table() {
 
       TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table:output_compression",
                                &output_compression_);
-      int64_t _current_time = 0;
-      auto status = clock_->GetCurrentTime(&_current_time);
-      // Safe to proceed even if GetCurrentTime fails. So, log and proceed.
-      if (!status.ok()) {
-        ROCKS_LOG_WARN(
-            db_options_.info_log,
-            "Failed to get current time to populate creation_time property. "
-            "Status: %s",
-            status.ToString().c_str());
-      }
-      const uint64_t current_time = static_cast<uint64_t>(_current_time);
-
-      uint64_t oldest_key_time = mems_.front()->ApproximateOldestKeyTime();
-
-      // It's not clear whether oldest_key_time is always available. In case
-      // it is not available, use current_time.
-      uint64_t oldest_ancester_time = std::min(current_time, oldest_key_time);
-
-      TEST_SYNC_POINT_CALLBACK(
-          "FlushJob::WriteLevel0Table:oldest_ancester_time",
-          &oldest_ancester_time);
       meta_.oldest_ancester_time = oldest_ancester_time;
-      meta_.file_creation_time = current_time;
+      if (meta_.file_creation_time == kUnknownFileCreationTime) {
+        meta_.file_creation_time = current_time;
+      }
+      TEST_SYNC_POINT_CALLBACK(
+          "FlushJob::WriteLevel0Table:FileCreationTime", &meta_);
 
-      uint64_t num_input_entries = 0;
-      uint64_t memtable_payload_bytes = 0;
-      uint64_t memtable_garbage_bytes = 0;
       IOStatus io_s;
-
-      const std::string* const full_history_ts_low =
-          (full_history_ts_low_.empty()) ? nullptr : &full_history_ts_low_;
       TableBuilderOptions tboptions(
           *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
           cfd_->int_tbl_prop_collector_factories(), output_compression_,
@@ -928,8 +1001,6 @@ Status FlushJob::WriteLevel0Table() {
           TableFileCreationReason::kFlush, oldest_key_time, current_time,
           db_id_, db_session_id_, 0 /* target_file_size */,
           meta_.fd.GetNumber());
-      const SequenceNumber job_snapshot_seq =
-          job_context_->GetJobSnapshotSequence();
       s = BuildTable(
           dbname_, versions_, db_options_, tboptions, file_options_,
           cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
@@ -955,23 +1026,167 @@ Status FlushJob::WriteLevel0Table() {
           s = Status::Corruption(msg);
         }
       }
-      if (tboptions.reason == TableFileCreationReason::kFlush) {
-        TEST_SYNC_POINT("DBImpl::FlushJob:Flush");
-        RecordTick(stats_, MEMTABLE_PAYLOAD_BYTES_AT_FLUSH,
-                   memtable_payload_bytes);
-        RecordTick(stats_, MEMTABLE_GARBAGE_BYTES_AT_FLUSH,
-                   memtable_garbage_bytes);
+      if (s.ok() && meta_.fd.GetFileSize() > 0) {
+        flush_outputs.metas.emplace_back(meta_);
+        flush_outputs.flush_job_info_table_properties = table_properties_;
       }
-      LogFlush(db_options_.info_log);
-    }
-    ROCKS_LOG_BUFFER(log_buffer_,
-                     "[%s] [JOB %d] Level-0 flush table #%" PRIu64 ": %" PRIu64
-                     " bytes %s"
-                     "%s",
+      if (s.ok()) {
+        flush_outputs.blob_file_additions = std::move(blob_file_additions);
+      }
+    } else {
+      ROCKS_LOG_INFO(db_options_.info_log,
+                     "[%s] [JOB %d] Level-0 partitioned flush (%u partitions): "
+                     "started",
                      cfd_->GetName().c_str(), job_context_->job_id,
-                     meta_.fd.GetNumber(), meta_.fd.GetFileSize(),
-                     s.ToString().c_str(),
-                     meta_.marked_for_compaction ? " (needs compaction)" : "");
+                     hash_fanout);
+
+      TableBuilderOptions tboptions(
+          *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
+          cfd_->int_tbl_prop_collector_factories(), output_compression_,
+          mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
+          0 /* level */, false /* is_bottommost */,
+          TableFileCreationReason::kFlush, oldest_key_time, current_time,
+          db_id_, db_session_id_, 0 /* target_file_size */,
+          meta_.fd.GetNumber());
+
+      std::vector<HashKeyAdapter::FlushPartitionRange> partition_ranges =
+          HashKeyAdapter::ComputePartitionRanges(hash_fanout);
+      std::vector<FileMetaData> target_metas(hash_fanout);
+      for (uint32_t i = 0; i < hash_fanout; ++i) {
+        const uint64_t file_number =
+            i == 0 ? meta_.fd.GetNumber() : versions_->NewFileNumber();
+        const uint64_t epoch_number =
+            i == 0 ? meta_.epoch_number : cfd_->NewEpochNumber();
+        partition_ranges[i].file_number = file_number;
+        target_metas[i].fd = FileDescriptor(file_number, 0, 0);
+        target_metas[i].epoch_number = epoch_number;
+        if (target_metas[i].file_creation_time == kUnknownFileCreationTime) {
+          target_metas[i].file_creation_time = current_time;
+        }
+        TEST_SYNC_POINT_CALLBACK(
+            "FlushJob::WriteLevel0Table:FileCreationTime", &target_metas[i]);
+        target_metas[i].oldest_ancester_time = oldest_ancester_time;
+      }
+
+      std::vector<FileMetaData> built_partition_metas;
+      built_partition_metas.reserve(target_metas.size());
+      bool captured_first_properties = false;
+      for (size_t i = 0; s.ok() && i < target_metas.size(); ++i) {
+        FileMetaData partition_meta = target_metas[i];
+        TableBuilderOptions partition_tboptions =
+            WithFileNumber(tboptions, partition_meta.fd.GetNumber());
+        Arena partition_arena;
+        std::vector<InternalIterator*> memtable_iters;
+        memtable_iters.reserve(mems_.size());
+        for (MemTable* m : mems_) {
+          memtable_iters.push_back(m->NewIterator(ro, &partition_arena));
+        }
+        ScopedArenaIterator partition_iter(NewMergingIterator(
+            &cfd_->internal_comparator(), memtable_iters.data(),
+            static_cast<int>(memtable_iters.size()), &partition_arena));
+        const PartitionBounds bounds = MakePartitionBounds(partition_ranges[i]);
+        ClippingIterator bounded(partition_iter.get(), bounds.start(),
+                                 bounds.limit(),
+                                 &tboptions.internal_comparator);
+
+        std::shared_ptr<HashFilterDelta> partition_hash_filter_delta =
+            cfd_->hash_cuckoo_filter_mgr() != nullptr
+                ? std::make_shared<HashFilterDelta>()
+                : nullptr;
+        IOStatus io_s;
+        TableProperties partition_table_properties;
+        uint64_t partition_num_input_entries = 0;
+        uint64_t partition_payload_bytes = 0;
+        uint64_t partition_garbage_bytes = 0;
+        std::vector<BlobFileAddition> partition_blob_file_additions;
+        s = BuildTable(
+            dbname_, versions_, db_options_, partition_tboptions, file_options_,
+            cfd_->table_cache(), &bounded, {}, &partition_meta,
+            &partition_blob_file_additions, existing_snapshots_,
+            earliest_write_conflict_snapshot_, job_snapshot_seq,
+            snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+            cfd_->internal_stats(), &io_s, io_tracer_,
+            BlobFileCreationReason::kFlush, seqno_to_time_mapping_,
+            event_logger_, job_context_->job_id, io_priority,
+            &partition_table_properties, write_hint, full_history_ts_low,
+            blob_callback_, base_, &partition_num_input_entries,
+            &partition_payload_bytes, &partition_garbage_bytes,
+            partition_hash_filter_delta.get());
+        io_s.PermitUncheckedError();
+        if (!s.ok()) {
+          break;
+        }
+
+        built_partition_metas.emplace_back(partition_meta);
+        num_input_entries += partition_num_input_entries;
+        memtable_payload_bytes += partition_payload_bytes;
+        memtable_garbage_bytes += partition_garbage_bytes;
+        if (partition_meta.fd.GetFileSize() > 0) {
+          flush_outputs.metas.emplace_back(partition_meta);
+          if (!captured_first_properties) {
+            flush_outputs.flush_job_info_table_properties =
+                partition_table_properties;
+            captured_first_properties = true;
+          }
+        }
+        flush_outputs.blob_file_additions.insert(
+            flush_outputs.blob_file_additions.end(),
+            std::make_move_iterator(partition_blob_file_additions.begin()),
+            std::make_move_iterator(partition_blob_file_additions.end()));
+        if (partition_hash_filter_delta != nullptr &&
+            !partition_hash_filter_delta->empty()) {
+          if (flush_outputs.hash_filter_delta == nullptr) {
+            flush_outputs.hash_filter_delta =
+                std::make_shared<HashFilterDelta>();
+          }
+          flush_outputs.hash_filter_delta->MergeFrom(
+              *partition_hash_filter_delta);
+        }
+      }
+
+      if (!s.ok()) {
+        for (const auto& partition_meta : built_partition_metas) {
+          if (partition_meta.fd.GetFileSize() > 0) {
+            db_options_.env
+                ->DeleteFile(TableFileName(tboptions.ioptions.cf_paths,
+                                           partition_meta.fd.GetNumber(),
+                                           partition_meta.fd.GetPathId()))
+                .PermitUncheckedError();
+          }
+        }
+        flush_outputs = FlushOutputs();
+        num_input_entries = 0;
+        memtable_payload_bytes = 0;
+        memtable_garbage_bytes = 0;
+      }
+
+      if (s.ok() && num_input_entries != total_num_entries) {
+        std::string msg = "Expected " + std::to_string(total_num_entries) +
+                          " entries in memtables, but read " +
+                          std::to_string(num_input_entries);
+        ROCKS_LOG_WARN(db_options_.info_log, "[%s] [JOB %d] Level-0 flush %s",
+                       cfd_->GetName().c_str(), job_context_->job_id,
+                       msg.c_str());
+      }
+
+      for (const auto& pm : flush_outputs.metas) {
+        ROCKS_LOG_BUFFER(log_buffer_,
+                         "[%s] [JOB %d] Level-0 flush table #%" PRIu64
+                         ": %" PRIu64 " bytes %s",
+                         cfd_->GetName().c_str(), job_context_->job_id,
+                         pm.fd.GetNumber(), pm.fd.GetFileSize(),
+                         s.ToString().c_str());
+      }
+    }
+
+    if (s.ok()) {
+      TEST_SYNC_POINT("DBImpl::FlushJob:Flush");
+      RecordTick(stats_, MEMTABLE_PAYLOAD_BYTES_AT_FLUSH,
+                 memtable_payload_bytes);
+      RecordTick(stats_, MEMTABLE_GARBAGE_BYTES_AT_FLUSH,
+                 memtable_garbage_bytes);
+    }
+    LogFlush(db_options_.info_log);
 
     if (s.ok() && output_file_directory_ != nullptr && sync_output_directory_) {
       s = output_file_directory_->FsyncWithDirOptions(
@@ -983,27 +1198,19 @@ Status FlushJob::WriteLevel0Table() {
   }
   base_->Unref();
 
-  // Note that if file_size is zero, the file has been deleted and
-  // should not be added to the manifest.
-  const bool has_output = meta_.fd.GetFileSize() > 0;
-
-  if (s.ok() && has_output) {
+  if (s.ok() && !flush_outputs.metas.empty()) {
     TEST_SYNC_POINT("DBImpl::FlushJob:SSTFileCreated");
-    // if we have more than 1 background thread, then we cannot
-    // insert files directly into higher levels because some other
-    // threads could be concurrently producing compacted files for
-    // that key range.
-    // Add file to L0
-    edit_->AddFile(0 /* level */, meta_.fd.GetNumber(), meta_.fd.GetPathId(),
-                   meta_.fd.GetFileSize(), meta_.smallest, meta_.largest,
-                   meta_.fd.smallest_seqno, meta_.fd.largest_seqno,
-                   meta_.fd.non_zero_smallest_seqno,
-                   meta_.marked_for_compaction, meta_.temperature,
-                   meta_.oldest_blob_file_number, meta_.oldest_ancester_time,
-                   meta_.file_creation_time, meta_.epoch_number,
-                   meta_.file_checksum, meta_.file_checksum_func_name,
-                   meta_.unique_id, meta_.compensated_range_deletion_size);
-    edit_->SetBlobFileAdditions(std::move(blob_file_additions));
+    for (const auto& output_meta : flush_outputs.metas) {
+      edit_->AddFile(0, output_meta);
+    }
+    edit_->SetBlobFileAdditions(std::move(flush_outputs.blob_file_additions));
+
+    if (partitioned) {
+      edit_->SetHashFilterDelta(flush_outputs.hash_filter_delta);
+    }
+    // Keep returning the first file's metadata for existing callers.
+    meta_ = flush_outputs.metas.front();
+    table_properties_ = flush_outputs.flush_job_info_table_properties;
   }
   // Piggyback FlushJobInfo on the first first flushed memtable.
   mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
@@ -1016,21 +1223,20 @@ Status FlushJob::WriteLevel0Table() {
   stats.cpu_micros = cpu_micros;
 
   ROCKS_LOG_INFO(db_options_.info_log,
-                 "[%s] [JOB %d] Flush lasted %" PRIu64
+                 "[%s] [JOB %d] %sFlush lasted %" PRIu64
                  " microseconds, and %" PRIu64 " cpu microseconds.\n",
-                 cfd_->GetName().c_str(), job_context_->job_id, micros,
-                 cpu_micros);
+                 cfd_->GetName().c_str(), job_context_->job_id,
+                 partitioned ? "Partitioned " : "", micros, cpu_micros);
 
-  if (has_output) {
-    stats.bytes_written = meta_.fd.GetFileSize();
-    stats.num_output_files = 1;
+  for (const auto& output_meta : flush_outputs.metas) {
+    stats.bytes_written += output_meta.fd.GetFileSize();
   }
+  stats.num_output_files = static_cast<int>(flush_outputs.metas.size());
 
   const auto& blobs = edit_->GetBlobFileAdditions();
   for (const auto& blob : blobs) {
     stats.bytes_written_blob += blob.GetTotalBlobBytes();
   }
-
   stats.num_output_files_blob = static_cast<int>(blobs.size());
 
   RecordTimeToHistogram(stats_, FLUSH_TIME, stats.micros);

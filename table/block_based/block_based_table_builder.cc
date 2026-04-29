@@ -270,6 +270,8 @@ struct BlockBasedTableBuilder::Rep {
   // compressing any data blocks.
   std::vector<std::string> data_block_buffers;
   BlockBuilder range_del_block;
+  HashRouteShardBuilder hash_route_shard_builder;
+  std::string hash_route_shard_block_contents;
 
   InternalKeySliceTransform internal_prefix_transform;
   std::unique_ptr<IndexBuilder> index_builder;
@@ -1027,6 +1029,13 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
   }
 }
 
+void BlockBasedTableBuilder::AddHashRouteEntry(uint32_t partition_id,
+                                               uint32_t hash_value,
+                                               uint16_t kse_value) {
+  assert(rep_->state != Rep::State::kClosed);
+  rep_->hash_route_shard_builder.Add(partition_id, hash_value, KSE(kse_value));
+}
+
 void BlockBasedTableBuilder::Flush() {
   Rep* r = rep_;
   assert(rep_->state != Rep::State::kClosed);
@@ -1704,6 +1713,22 @@ void BlockBasedTableBuilder::WriteRangeDelBlock(
   }
 }
 
+void BlockBasedTableBuilder::WriteHashRouteShardBlock(
+    MetaIndexBuilder* meta_index_builder) {
+  if (!ok() || rep_->hash_route_shard_builder.empty()) {
+    return;
+  }
+
+  BlockHandle route_block_handle;
+  Slice block_data =
+      rep_->hash_route_shard_builder.Finish(&rep_->hash_route_shard_block_contents);
+  WriteMaybeCompressedBlock(block_data, kNoCompression, &route_block_handle,
+                            BlockType::kMetaIndex);
+  if (ok()) {
+    meta_index_builder->Add(kHashRouteShardMetaBlockName, route_block_handle);
+  }
+}
+
 void BlockBasedTableBuilder::WriteFooter(BlockHandle& metaindex_block_handle,
                                          BlockHandle& index_block_handle) {
   Rep* r = rep_;
@@ -1908,7 +1933,8 @@ Status BlockBasedTableBuilder::Finish() {
   //    2. [meta block: index]
   //    3. [meta block: compression dictionary]
   //    4. [meta block: range deletion tombstone]
-  //    5. [meta block: properties]
+  //    5. [meta block: hash route shard]
+  //    6. [meta block: properties]
   //    6. [metaindex block]
   //    7. Footer
   BlockHandle metaindex_block_handle, index_block_handle;
@@ -1917,6 +1943,7 @@ Status BlockBasedTableBuilder::Finish() {
   WriteIndexBlock(&meta_index_builder, &index_block_handle);
   WriteCompressionDictBlock(&meta_index_builder);
   WriteRangeDelBlock(&meta_index_builder);
+  WriteHashRouteShardBlock(&meta_index_builder);
   WritePropertiesBlock(&meta_index_builder);
   if (ok()) {
     // flush the meta index block

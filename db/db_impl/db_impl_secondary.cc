@@ -8,6 +8,7 @@
 #include <cinttypes>
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/hash_compaction_util.h"
 #include "db/merge_context.h"
 #include "logging/auto_roll_logger.h"
 #include "logging/logging.h"
@@ -370,12 +371,15 @@ Status DBImplSecondary::GetImpl(const ReadOptions& read_options,
     timestamp->clear();
   }
 
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
   auto cfh = static_cast<ColumnFamilyHandleImpl*>(column_family);
   ColumnFamilyData* cfd = cfh->cfd();
   if (tracer_) {
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
-      tracer_->Get(column_family, key);
+      tracer_->Get(column_family, lookup_key);
     }
   }
   // Acquire SuperVersion
@@ -385,7 +389,7 @@ Status DBImplSecondary::GetImpl(const ReadOptions& read_options,
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
   Status s;
-  LookupKey lkey(key, snapshot, read_options.timestamp);
+  LookupKey lkey(lookup_key, snapshot, read_options.timestamp);
   PERF_TIMER_STOP(get_snapshot_time);
 
   bool done = false;
@@ -463,6 +467,10 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& read_options,
   Iterator* result = nullptr;
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
+  if (UsesHashCompaction(cfd)) {
+    return NewErrorIterator(Status::NotSupported(
+        "Iterator API is not supported when hash compaction is enabled."));
+  }
   ReadCallback* read_callback = nullptr;  // No read callback provided.
   if (read_options.tailing) {
     return NewErrorIterator(Status::NotSupported(
@@ -532,6 +540,15 @@ Status DBImplSecondary::NewIterators(
       if (!s.ok()) {
         return s;
       }
+    }
+  }
+
+  for (auto* cf : column_families) {
+    assert(cf);
+    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
+    if (UsesHashCompaction(cfd)) {
+      return Status::NotSupported(
+          "Iterator API is not supported when hash compaction is enabled.");
     }
   }
   iterators->clear();
@@ -719,6 +736,18 @@ Status DB::OpenAsSecondary(
     ROCKS_LOG_WARN(tmp_opts.info_log, "%s", oss.str().c_str());
   }
 
+  const ImmutableDBOptions immutable_db_options(tmp_opts);
+  std::vector<ColumnFamilyDescriptor> sanitized_column_families;
+  sanitized_column_families.reserve(column_families.size());
+  for (const auto& cf : column_families) {
+    sanitized_column_families.emplace_back(
+        cf.name,
+        IsIndexColumnFamilyName(cf.name)
+            ? SanitizeOptionsForCFName(immutable_db_options, cf.options,
+                                       cf.name)
+            : cf.options);
+  }
+
   handles->clear();
   DBImplSecondary* impl = new DBImplSecondary(tmp_opts, dbname, secondary_path);
   impl->versions_.reset(new ReactiveVersionSet(
@@ -730,9 +759,9 @@ Status DB::OpenAsSecondary(
   impl->wal_in_db_path_ = impl->immutable_db_options_.IsWalDirSameAsDBPath();
 
   impl->mutex_.Lock();
-  s = impl->Recover(column_families, true, false, false);
+  s = impl->Recover(sanitized_column_families, true, false, false);
   if (s.ok()) {
-    for (auto cf : column_families) {
+    for (const auto& cf : sanitized_column_families) {
       auto cfd =
           impl->versions_->GetColumnFamilySet()->GetColumnFamily(cf.name);
       if (nullptr == cfd) {

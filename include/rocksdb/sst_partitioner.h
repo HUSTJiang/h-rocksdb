@@ -75,6 +75,10 @@ class SstPartitioner {
     Slice smallest_user_key;
     // Largest key for compaction
     Slice largest_user_key;
+    // Logical output level for hash partitioning.
+    uint32_t logical_output_level = 0;
+    // Hash fanout for hash partitioning. Must be a power of 2.
+    uint32_t hash_fanout = 0;
   };
 };
 
@@ -138,5 +142,49 @@ class SstPartitionerFixedPrefixFactory : public SstPartitionerFactory {
 
 extern std::shared_ptr<SstPartitionerFactory>
 NewSstPartitionerFixedPrefixFactory(size_t prefix_len);
+
+/*
+ * Hash prefix partitioner for hash-based compaction.
+ * Splits output SST files when the hash partition changes.
+ * Keys must be hash-prefixed (4-byte big-endian hash prefix).
+ */
+class SstPartitionerHashPrefix : public SstPartitioner {
+ public:
+  SstPartitionerHashPrefix(uint32_t fanout, uint32_t logical_output_level);
+  ~SstPartitionerHashPrefix() override {}
+
+  const char* Name() const override { return "SstPartitionerHashPrefix"; }
+
+  PartitionerResult ShouldPartition(const PartitionerRequest& request) override;
+
+  bool CanDoTrivialMove(const Slice& smallest_user_key,
+                        const Slice& largest_user_key) override;
+
+ private:
+  uint32_t fanout_;
+  uint32_t output_level_;
+};
+
+/*
+ * Factory for hash prefix partitioner.
+ */
+class SstPartitionerHashPrefixFactory : public SstPartitionerFactory {
+ public:
+  explicit SstPartitionerHashPrefixFactory(uint32_t fanout);
+  ~SstPartitionerHashPrefixFactory() override {}
+
+  static const char* kClassName() { return "SstPartitionerHashPrefixFactory"; }
+  const char* Name() const override { return kClassName(); }
+  uint32_t GetFanout() const { return fanout_; }
+
+  std::unique_ptr<SstPartitioner> CreatePartitioner(
+      const SstPartitioner::Context& ctx) const override;
+
+ private:
+  uint32_t fanout_;
+};
+
+extern std::shared_ptr<SstPartitionerFactory>
+NewSstPartitionerHashPrefixFactory(uint32_t fanout);
 
 }  // namespace ROCKSDB_NAMESPACE
