@@ -115,6 +115,50 @@ TEST_F(VersionEditTest, EncodeDecodeNewFile4) {
   ASSERT_EQ(1001, new_files[3].second.oldest_blob_file_number);
 }
 
+TEST_F(VersionEditTest, EncodeDecodeLogicalLevel) {
+  static const uint64_t kBig = 1ull << 50;
+
+  VersionEdit edit;
+  FileMetaData f(300, 0, 100, InternalKey("foo", kBig + 500, kTypeValue),
+                 InternalKey("zoo", kBig + 600, kTypeDeletion), kBig + 500,
+                 kBig + 600, false, Temperature::kUnknown,
+                 kInvalidBlobFileNumber, kUnknownOldestAncesterTime,
+                 kUnknownFileCreationTime, 300 /* epoch_number */,
+                 kUnknownFileChecksum, kUnknownFileChecksumFuncName,
+                 kNullUniqueId64x2, 0);
+  f.logical_level = 3;
+  edit.AddFile(1, f);
+
+  std::string encoded;
+  edit.EncodeTo(&encoded);
+
+  VersionEdit parsed;
+  ASSERT_OK(parsed.DecodeFrom(encoded));
+  ASSERT_EQ(1u, parsed.GetNewFiles().size());
+  ASSERT_EQ(3u, parsed.GetNewFiles()[0].second.logical_level);
+}
+
+TEST_F(VersionEditTest, ScalarAddFilePreservesLogicalLevel) {
+  static const uint64_t kBig = 1ull << 50;
+
+  VersionEdit edit;
+  edit.AddFile(2, 300, 0, 100, InternalKey("foo", kBig + 500, kTypeValue),
+               InternalKey("zoo", kBig + 600, kTypeDeletion), kBig + 500,
+               kBig + 600, false, Temperature::kUnknown,
+               kInvalidBlobFileNumber, kUnknownOldestAncesterTime,
+               kUnknownFileCreationTime, 300 /* epoch_number */,
+               kUnknownFileChecksum, kUnknownFileChecksumFuncName,
+               kNullUniqueId64x2, 0, /*logical_level=*/3);
+
+  std::string encoded;
+  edit.EncodeTo(&encoded);
+
+  VersionEdit parsed;
+  ASSERT_OK(parsed.DecodeFrom(encoded));
+  ASSERT_EQ(1u, parsed.GetNewFiles().size());
+  ASSERT_EQ(3u, parsed.GetNewFiles()[0].second.logical_level);
+}
+
 TEST_F(VersionEditTest, ForwardCompatibleNewFile4) {
   static const uint64_t kBig = 1ull << 50;
   VersionEdit edit;

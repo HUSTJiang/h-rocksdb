@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 
 #include "db/blob/blob_file_addition.h"
@@ -22,6 +23,8 @@
 #include "db/range_del_aggregator.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+class HashFilterDelta;
 
 // Maintains state and outputs for each sub-compaction
 // It contains 2 `CompactionOutputs`:
@@ -61,6 +64,8 @@ class SubcompactionState {
 
   // The return IO Status of this sub-compaction
   IOStatus io_status;
+
+  std::shared_ptr<HashFilterDelta> hash_filter_delta;
 
   // Notify on sub-compaction completion only if listener was notified on
   // sub-compaction begin.
@@ -145,6 +150,7 @@ class SubcompactionState {
         end(state.end),
         status(std::move(state.status)),
         io_status(std::move(state.io_status)),
+        hash_filter_delta(std::move(state.hash_filter_delta)),
         notify_on_subcompaction_completion(
             state.notify_on_subcompaction_completion),
         compaction_job_stats(std::move(state.compaction_job_stats)),

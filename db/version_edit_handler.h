@@ -112,11 +112,13 @@ class VersionEditHandler : public VersionEditHandlerBase {
       bool no_error_if_files_missing,
       const std::shared_ptr<IOTracer>& io_tracer,
       EpochNumberRequirement epoch_number_requirement =
-          EpochNumberRequirement::kMustPresent)
+          EpochNumberRequirement::kMustPresent,
+      bool recovering_hash_filters = false)
       : VersionEditHandler(read_only, column_families, version_set,
                            track_missing_files, no_error_if_files_missing,
                            io_tracer, /*skip_load_table_files=*/false,
-                           epoch_number_requirement) {}
+                           epoch_number_requirement,
+                           recovering_hash_filters) {}
 
   ~VersionEditHandler() override {}
 
@@ -139,7 +141,8 @@ class VersionEditHandler : public VersionEditHandlerBase {
       bool no_error_if_files_missing,
       const std::shared_ptr<IOTracer>& io_tracer, bool skip_load_table_files,
       EpochNumberRequirement epoch_number_requirement =
-          EpochNumberRequirement::kMustPresent);
+          EpochNumberRequirement::kMustPresent,
+      bool recovering_hash_filters = false);
 
   Status ApplyVersionEdit(VersionEdit& edit, ColumnFamilyData** cfd) override;
 
@@ -195,6 +198,7 @@ class VersionEditHandler : public VersionEditHandlerBase {
   bool initialized_;
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   EpochNumberRequirement epoch_number_requirement_;
+  const bool recovering_hash_filters_;
 
  private:
   Status ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
@@ -213,7 +217,8 @@ class VersionEditHandlerPointInTime : public VersionEditHandler {
       bool read_only, std::vector<ColumnFamilyDescriptor> column_families,
       VersionSet* version_set, const std::shared_ptr<IOTracer>& io_tracer,
       EpochNumberRequirement epoch_number_requirement =
-          EpochNumberRequirement::kMustPresent);
+          EpochNumberRequirement::kMustPresent,
+      bool recovering_hash_filters = false);
   ~VersionEditHandlerPointInTime() override;
 
  protected:

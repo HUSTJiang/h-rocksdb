@@ -665,8 +665,8 @@ class DBOptionsConfigurable : public MutableDBConfigurable {
       const DBOptions& opts,
       const std::unordered_map<std::string, std::string>* map = nullptr)
       : MutableDBConfigurable(MutableDBOptions(opts), map), db_options_(opts) {
-    // The ImmutableDBOptions currently requires the env to be non-null.  Make
-    // sure it is
+    // Preserve the historical behavior of falling back to Env::Default()
+    // when the caller leaves env unset.
     if (opts.env != nullptr) {
       immutable_ = ImmutableDBOptions(opts);
     } else {
@@ -727,7 +727,7 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
           options.track_and_verify_wals_in_manifest),
       verify_sst_unique_id_in_manifest(
           options.verify_sst_unique_id_in_manifest),
-      env(options.env),
+      env(options.env != nullptr ? options.env : Env::Default()),
       rate_limiter(options.rate_limiter),
       sst_file_manager(options.sst_file_manager),
       info_log(options.info_log),

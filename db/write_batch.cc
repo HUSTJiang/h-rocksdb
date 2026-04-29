@@ -61,6 +61,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/flush_scheduler.h"
+#include "db/hash_compaction_util.h"
 #include "db/kv_checksum.h"
 #include "db/memtable.h"
 #include "db/merge_context.h"
@@ -1484,6 +1485,11 @@ Status WriteBatchInternal::DeleteRange(WriteBatch* b, uint32_t column_family_id,
 
 Status WriteBatch::DeleteRange(ColumnFamilyHandle* column_family,
                                const Slice& begin_key, const Slice& end_key) {
+  if (UsesHashCompaction(column_family)) {
+    return Status::NotSupported(
+        "DeleteRange is not supported when hash compaction is enabled.");
+  }
+
   size_t ts_sz = 0;
   uint32_t cf_id = 0;
   Status s;
@@ -1513,6 +1519,11 @@ Status WriteBatch::DeleteRange(ColumnFamilyHandle* column_family,
 Status WriteBatch::DeleteRange(ColumnFamilyHandle* column_family,
                                const Slice& begin_key, const Slice& end_key,
                                const Slice& ts) {
+  if (UsesHashCompaction(column_family)) {
+    return Status::NotSupported(
+        "DeleteRange is not supported when hash compaction is enabled.");
+  }
+
   const Status s = CheckColumnFamilyTimestampSize(column_family, ts);
   if (!s.ok()) {
     return s;
@@ -2171,24 +2182,37 @@ class MemTableInserter : public WriteBatch::Handler {
     }
     assert(ret_status.ok());
 
+    ColumnFamilyData* cfd = cf_mems_->current();
     MemTable* mem = cf_mems_->GetMemTable();
     auto* moptions = mem->GetImmutableMemTableOptions();
+    std::string memtable_key_storage;
+    ProtectionInfoKVOS64 mem_key_kv_prot_info;
+    ProtectionInfoKVOS64* mem_key_kv_prot_info_ptr = nullptr;
+    if (kv_prot_info != nullptr) {
+      mem_key_kv_prot_info = *kv_prot_info;
+      mem_key_kv_prot_info_ptr = &mem_key_kv_prot_info;
+    }
+    const Slice memtable_key = PrepareMemTableKey(
+        cfd, key, &memtable_key_storage, mem_key_kv_prot_info_ptr);
+
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);
     if (!moptions->inplace_update_support) {
-      ret_status =
-          mem->Add(sequence_, value_type, key, value, kv_prot_info,
-                   concurrent_memtable_writes_, get_post_process_info(mem),
-                   hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+      ret_status = mem->Add(
+          sequence_, value_type, memtable_key, value, mem_key_kv_prot_info_ptr,
+          concurrent_memtable_writes_, get_post_process_info(mem),
+          hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
     } else if (moptions->inplace_callback == nullptr ||
                value_type != kTypeValue) {
       assert(!concurrent_memtable_writes_);
-      ret_status = mem->Update(sequence_, value_type, key, value, kv_prot_info);
+      ret_status = mem->Update(sequence_, value_type, memtable_key, value,
+                               mem_key_kv_prot_info_ptr);
     } else {
       assert(!concurrent_memtable_writes_);
       assert(value_type == kTypeValue);
-      ret_status = mem->UpdateCallback(sequence_, key, value, kv_prot_info);
+      ret_status = mem->UpdateCallback(sequence_, memtable_key, value,
+                                       mem_key_kv_prot_info_ptr);
       if (ret_status.IsNotFound()) {
         // key not found in memtable. Do sst get, update, add
         SnapshotImpl read_from_snapshot;
@@ -2231,16 +2255,17 @@ class MemTableInserter : public WriteBatch::Handler {
           }
           if (update_status == UpdateStatus::UPDATED_INPLACE) {
             assert(get_status.ok());
-            if (kv_prot_info != nullptr) {
-              ProtectionInfoKVOS64 updated_kv_prot_info(*kv_prot_info);
+            if (mem_key_kv_prot_info_ptr != nullptr) {
+              ProtectionInfoKVOS64 updated_kv_prot_info(
+                  *mem_key_kv_prot_info_ptr);
               updated_kv_prot_info.UpdateV(value,
                                            Slice(prev_buffer, prev_size));
               // prev_value is updated in-place with final value.
-              ret_status = mem->Add(sequence_, value_type, key,
+              ret_status = mem->Add(sequence_, value_type, memtable_key,
                                     Slice(prev_buffer, prev_size),
                                     &updated_kv_prot_info);
             } else {
-              ret_status = mem->Add(sequence_, value_type, key,
+              ret_status = mem->Add(sequence_, value_type, memtable_key,
                                     Slice(prev_buffer, prev_size),
                                     nullptr /* kv_prot_info */);
             }
@@ -2248,17 +2273,18 @@ class MemTableInserter : public WriteBatch::Handler {
               RecordTick(moptions->statistics, NUMBER_KEYS_WRITTEN);
             }
           } else if (update_status == UpdateStatus::UPDATED) {
-            if (kv_prot_info != nullptr) {
-              ProtectionInfoKVOS64 updated_kv_prot_info(*kv_prot_info);
+            if (mem_key_kv_prot_info_ptr != nullptr) {
+              ProtectionInfoKVOS64 updated_kv_prot_info(
+                  *mem_key_kv_prot_info_ptr);
               updated_kv_prot_info.UpdateV(value, merged_value);
               // merged_value contains the final value.
-              ret_status = mem->Add(sequence_, value_type, key,
+              ret_status = mem->Add(sequence_, value_type, memtable_key,
                                     Slice(merged_value), &updated_kv_prot_info);
             } else {
               // merged_value contains the final value.
               ret_status =
-                  mem->Add(sequence_, value_type, key, Slice(merged_value),
-                           nullptr /* kv_prot_info */);
+                  mem->Add(sequence_, value_type, memtable_key,
+                           Slice(merged_value), nullptr /* kv_prot_info */);
             }
             if (ret_status.ok()) {
               RecordTick(moptions->statistics, NUMBER_KEYS_WRITTEN);
@@ -2393,15 +2419,20 @@ class MemTableInserter : public WriteBatch::Handler {
                              : 0;
     const ValueType delete_type =
         (0 == ts_sz) ? kTypeDeletion : kTypeDeletionWithTimestamp;
+    std::string memtable_key_storage;
     if (kv_prot_info != nullptr) {
       auto mem_kv_prot_info =
           kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
+      const Slice memtable_key = PrepareMemTableKey(
+          cfd, key, &memtable_key_storage, &mem_kv_prot_info);
       mem_kv_prot_info.UpdateO(kTypeDeletion, delete_type);
-      ret_status = DeleteImpl(column_family_id, key, Slice(), delete_type,
-                              &mem_kv_prot_info);
+      ret_status = DeleteImpl(column_family_id, memtable_key, Slice(),
+                              delete_type, &mem_kv_prot_info);
     } else {
-      ret_status = DeleteImpl(column_family_id, key, Slice(), delete_type,
-                              nullptr /* kv_prot_info */);
+      const Slice memtable_key =
+          MaybeGetMemTableKey(cfd, key, &memtable_key_storage);
+      ret_status = DeleteImpl(column_family_id, memtable_key, Slice(),
+                              delete_type, nullptr /* kv_prot_info */);
     }
     // optimize for non-recovery mode
     // If `ret_status` is `TryAgain` then the next (successful) try will add
@@ -2452,13 +2483,19 @@ class MemTableInserter : public WriteBatch::Handler {
     }
     assert(ret_status.ok());
 
+    ColumnFamilyData* cfd = cf_mems_->current();
+    std::string memtable_key_storage;
     if (kv_prot_info != nullptr) {
       auto mem_kv_prot_info =
           kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
-      ret_status = DeleteImpl(column_family_id, key, Slice(),
+      const Slice memtable_key = PrepareMemTableKey(
+          cfd, key, &memtable_key_storage, &mem_kv_prot_info);
+      ret_status = DeleteImpl(column_family_id, memtable_key, Slice(),
                               kTypeSingleDeletion, &mem_kv_prot_info);
     } else {
-      ret_status = DeleteImpl(column_family_id, key, Slice(),
+      const Slice memtable_key =
+          MaybeGetMemTableKey(cfd, key, &memtable_key_storage);
+      ret_status = DeleteImpl(column_family_id, memtable_key, Slice(),
                               kTypeSingleDeletion, nullptr /* kv_prot_info */);
     }
     // optimize for non-recovery mode
@@ -2511,13 +2548,9 @@ class MemTableInserter : public WriteBatch::Handler {
     }
     assert(ret_status.ok());
 
+    ColumnFamilyData* cfd = cf_mems_->current();
     if (db_ != nullptr) {
-      auto cf_handle = cf_mems_->GetColumnFamilyHandle();
-      if (cf_handle == nullptr) {
-        cf_handle = db_->DefaultColumnFamily();
-      }
-      auto* cfd =
-          static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+      assert(cfd != nullptr);
       if (!cfd->is_delete_range_supported()) {
         // TODO(ajkr): refactor `SeekToColumnFamily()` so it returns a `Status`.
         ret_status.PermitUncheckedError();
@@ -2525,6 +2558,11 @@ class MemTableInserter : public WriteBatch::Handler {
             std::string("DeleteRange not supported for table type ") +
             cfd->ioptions()->table_factory->Name() + " in CF " +
             cfd->GetName());
+      }
+      if (UsesHashCompaction(cfd)) {
+        ret_status.PermitUncheckedError();
+        return Status::NotSupported(
+            "DeleteRange is not supported when hash compaction is enabled.");
       }
       int cmp =
           cfd->user_comparator()->CompareWithoutTimestamp(begin_key, end_key);
@@ -2601,8 +2639,19 @@ class MemTableInserter : public WriteBatch::Handler {
     }
     assert(ret_status.ok());
 
+    ColumnFamilyData* cfd = cf_mems_->current();
     MemTable* mem = cf_mems_->GetMemTable();
     auto* moptions = mem->GetImmutableMemTableOptions();
+    std::string memtable_key_storage;
+    ProtectionInfoKVOS64 mem_key_kv_prot_info;
+    ProtectionInfoKVOS64* mem_key_kv_prot_info_ptr = nullptr;
+    if (kv_prot_info != nullptr) {
+      mem_key_kv_prot_info =
+          kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
+      mem_key_kv_prot_info_ptr = &mem_key_kv_prot_info;
+    }
+    const Slice memtable_key = PrepareMemTableKey(
+        cfd, key, &memtable_key_storage, mem_key_kv_prot_info_ptr);
     if (moptions->merge_operator == nullptr) {
       return Status::InvalidArgument(
           "Merge requires `ColumnFamilyOptions::merge_operator != nullptr`");
@@ -2618,7 +2667,7 @@ class MemTableInserter : public WriteBatch::Handler {
     if (moptions->max_successive_merges > 0 && db_ != nullptr &&
         recovering_log_number_ == 0) {
       assert(!concurrent_memtable_writes_);
-      LookupKey lkey(key, sequence_);
+      LookupKey lkey(memtable_key, sequence_);
 
       // Count the number of successive merges at the head
       // of the key in the memtable
@@ -2672,16 +2721,15 @@ class MemTableInserter : public WriteBatch::Handler {
         } else {
           // 3) Add value to memtable
           assert(!concurrent_memtable_writes_);
-          if (kv_prot_info != nullptr) {
-            auto merged_kv_prot_info =
-                kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
+          if (mem_key_kv_prot_info_ptr != nullptr) {
+            auto merged_kv_prot_info = *mem_key_kv_prot_info_ptr;
             merged_kv_prot_info.UpdateV(value, new_value);
             merged_kv_prot_info.UpdateO(kTypeMerge, kTypeValue);
-            ret_status = mem->Add(sequence_, kTypeValue, key, new_value,
-                                  &merged_kv_prot_info);
+            ret_status = mem->Add(sequence_, kTypeValue, memtable_key,
+                                  new_value, &merged_kv_prot_info);
           } else {
-            ret_status = mem->Add(sequence_, kTypeValue, key, new_value,
-                                  nullptr /* kv_prot_info */);
+            ret_status = mem->Add(sequence_, kTypeValue, memtable_key,
+                                  new_value, nullptr /* kv_prot_info */);
           }
         }
       }
@@ -2690,16 +2738,16 @@ class MemTableInserter : public WriteBatch::Handler {
     if (!perform_merge) {
       assert(ret_status.ok());
       // Add merge operand to memtable
-      if (kv_prot_info != nullptr) {
-        auto mem_kv_prot_info =
-            kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
+      if (mem_key_kv_prot_info_ptr != nullptr) {
         ret_status =
-            mem->Add(sequence_, kTypeMerge, key, value, &mem_kv_prot_info,
-                     concurrent_memtable_writes_, get_post_process_info(mem));
+            mem->Add(sequence_, kTypeMerge, memtable_key, value,
+                     mem_key_kv_prot_info_ptr, concurrent_memtable_writes_,
+                     get_post_process_info(mem));
       } else {
-        ret_status = mem->Add(
-            sequence_, kTypeMerge, key, value, nullptr /* kv_prot_info */,
-            concurrent_memtable_writes_, get_post_process_info(mem));
+        ret_status =
+            mem->Add(sequence_, kTypeMerge, memtable_key, value,
+                     nullptr /* kv_prot_info */, concurrent_memtable_writes_,
+                     get_post_process_info(mem));
       }
     }
 

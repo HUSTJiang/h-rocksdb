@@ -55,6 +55,9 @@
 #include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/hash_cuckoo_filter_manager.h"
+#include "util/hash_key_adapter.h"
+#include "util/hash_tree_routing.h"
 #include "util/stop_watch.h"
 #include "util/thread_guard.h"
 
@@ -80,6 +83,8 @@ const char* GetCompactionReasonString(CompactionReason compaction_reason) {
       return "FIFOReduceNumFiles";
     case CompactionReason::kFIFOTtl:
       return "FIFOTtl";
+    case CompactionReason::kHashCompaction:
+      return "HashCompaction";
     case CompactionReason::kManualCompaction:
       return "ManualCompaction";
     case CompactionReason::kFilesMarkedForCompaction:
@@ -126,6 +131,32 @@ const char* GetCompactionPenultimateOutputRangeTypeString(
       return "Invalid";
   }
 }
+
+namespace {
+
+bool HashFilterEntryBelongsToCompactedInputs(
+    const VersionStorageInfo& storage_info, const uint32_t hash_value,
+    const uint32_t input_logical_level, const uint32_t compacted_file_count,
+    const KSE& kse) {
+  const int num_hash_levels = storage_info.num_levels() - 1;
+  if (num_hash_levels <= 0 ||
+      input_logical_level >= static_cast<uint32_t>(num_hash_levels)) {
+    return false;
+  }
+
+  const auto sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
+      storage_info.hash_fanout(), num_hash_levels, storage_info, hash_value);
+  const uint16_t current_epoch = KSEHelper::ComputeEpoch(
+      storage_info.hash_fanout(), num_hash_levels, sst_counts);
+  const auto location =
+      KSEHelper::Locate(storage_info.hash_fanout(), num_hash_levels, kse,
+                        current_epoch, sst_counts);
+  return !location.is_bottom &&
+         static_cast<uint32_t>(location.level) == input_logical_level &&
+         location.sst_index < compacted_file_count;
+}
+
+}  // namespace
 
 CompactionJob::CompactionJob(
     int job_id, Compaction* compaction, const ImmutableDBOptions& db_options,
@@ -1015,12 +1046,10 @@ void CompactionJob::NotifyOnSubcompactionBegin(
     listener->OnSubcompactionBegin(info);
   }
   info.status.PermitUncheckedError();
-
 }
 
 void CompactionJob::NotifyOnSubcompactionCompleted(
     SubcompactionState* sub_compact) {
-
   if (db_options_.listeners.empty()) {
     return;
   }
@@ -1060,6 +1089,25 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   uint64_t prev_cpu_micros = db_options_.clock->CPUMicros();
 
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
+
+  // Hash compaction state
+  const bool is_hash_compaction =
+      sub_compact->compaction->compaction_reason() ==
+      CompactionReason::kHashCompaction;
+  int output_logical_level = 0;
+  uint32_t input_logical_level = 0;
+  uint32_t hash_fanout = 0;
+  const VersionStorageInfo* input_storage_info = nullptr;
+  if (is_hash_compaction) {
+    input_logical_level = sub_compact->compaction->hash_input_logical_level();
+    output_logical_level = static_cast<int>(input_logical_level) + 1;
+    hash_fanout = cfd->ioptions()->hash_fanout;
+    input_storage_info =
+        sub_compact->compaction->input_version()->storage_info();
+    if (cfd->hash_cuckoo_filter_mgr()) {
+      sub_compact->hash_filter_delta = std::make_shared<HashFilterDelta>();
+    }
+  }
 
   // Create compaction filter and fail the compaction if
   // IgnoreSnapshots() = false because it is not supported anymore
@@ -1317,6 +1365,43 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     status = sub_compact->AddToOutput(*c_iter, open_file_func, close_file_func);
     if (!status.ok()) {
       break;
+    }
+
+    // Populate cuckoo filters during hash compaction
+    if (sub_compact->hash_filter_delta && !c_iter->IsDeleteRangeSentinelKey()) {
+      if (const Slice user_key = c_iter->user_key();
+          user_key.size() >= HashKeyAdapter::kPrefixLen) {
+        const auto hash_value = HashKeyAdapter::ExtractHashValue(user_key);
+        const auto filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+        const auto source_partition_id = HashTreeRouting::GlobalPartitionIndex(
+            hash_fanout, input_logical_level, hash_value);
+        if (auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
+            filter_mgr != nullptr) {
+          KSE kse;
+          if (filter_mgr->LookupInFilter(
+                  sub_compact->compaction->input_version()->hash_filter_state(),
+                  source_partition_id, filter_key,
+                  &kse) == HashFilterLookupResult::kHit &&
+              input_storage_info != nullptr &&
+              HashFilterEntryBelongsToCompactedInputs(
+                  *input_storage_info, hash_value, input_logical_level,
+                  static_cast<uint32_t>(sub_compact->compaction->num_input_files(0)),
+                  kse)) {
+            sub_compact->hash_filter_delta->AddDelete(source_partition_id,
+                                                      filter_key);
+            if (output_logical_level < cfd->ioptions()->num_levels - 1) {
+              const auto destination_partition_id =
+                  HashTreeRouting::GlobalPartitionIndex(
+                      hash_fanout, static_cast<uint32_t>(output_logical_level),
+                      hash_value);
+              sub_compact->hash_filter_delta->AddUpsert(
+                  destination_partition_id, filter_key, kse);
+              sub_compact->Current().AddHashRouteEntry(destination_partition_id,
+                                                       hash_value, kse.value);
+            }
+          }
+        }
+      }
     }
 
     TEST_SYNC_POINT_CALLBACK(
@@ -1688,6 +1773,11 @@ Status CompactionJob::InstallCompactionResults(
   VersionEdit* const edit = compaction->edit();
   assert(edit);
 
+  std::shared_ptr<HashFilterDelta> hash_filter_delta;
+  if (compaction->column_family_data()->hash_cuckoo_filter_mgr()) {
+    hash_filter_delta = std::make_shared<HashFilterDelta>();
+  }
+
   // Add compaction inputs
   compaction->AddInputDeletions(edit);
 
@@ -1695,6 +1785,10 @@ Status CompactionJob::InstallCompactionResults(
 
   for (const auto& sub_compact : compact_->sub_compact_states) {
     sub_compact.AddOutputsEdit(edit);
+    if (hash_filter_delta && sub_compact.hash_filter_delta &&
+        !sub_compact.hash_filter_delta->empty()) {
+      hash_filter_delta->MergeFrom(*sub_compact.hash_filter_delta);
+    }
 
     for (const auto& blob : sub_compact.Current().GetBlobFileAdditions()) {
       edit->AddBlobFile(blob);
@@ -1722,6 +1816,10 @@ Status CompactionJob::InstallCompactionResults(
 
     edit->AddBlobFileGarbage(blob_file_number, stats.GetCount(),
                              stats.GetBytes());
+  }
+
+  if (hash_filter_delta && !hash_filter_delta->empty()) {
+    edit->SetHashFilterDelta(std::move(hash_filter_delta));
   }
 
   if ((compaction->compaction_reason() ==
@@ -1858,6 +1956,12 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
     meta.file_creation_time = current_time;
     meta.epoch_number = epoch_number;
     meta.temperature = temperature;
+    // Set logical_level for hash compaction output files
+    if (sub_compact->compaction->compaction_reason() ==
+        CompactionReason::kHashCompaction) {
+      meta.logical_level =
+          sub_compact->compaction->hash_input_logical_level() + 1;
+    }
     assert(!db_id_.empty());
     assert(!db_session_id_.empty());
     s = GetSstInternalUniqueId(db_id_, db_session_id_, meta.fd.GetNumber(),
@@ -1920,7 +2024,6 @@ void CopyPrefix(const Slice& src, size_t prefix_length, std::string* dst) {
   dst->assign(src.data(), length);
 }
 }  // namespace
-
 
 void CompactionJob::UpdateCompactionStats() {
   assert(compact_);

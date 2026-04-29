@@ -7,10 +7,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include <cinttypes>
+#include <iterator>
 
 #include "db/builder.h"
+#include "db/compaction/clipping_iterator.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
+#include "db/hash_compaction_util.h"
 #include "db/periodic_task_scheduler.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
@@ -23,6 +26,8 @@
 #include "rocksdb/table.h"
 #include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
+#include "util/hash_filter_types.h"
+#include "util/hash_key_adapter.h"
 #include "util/rate_limiter.h"
 #include "rocksdb/gaussdb/xlog.h"
 
@@ -215,26 +220,95 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
 }
 
 namespace {
+std::vector<ColumnFamilyDescriptor> SanitizeColumnFamilyDescriptors(
+    const ImmutableDBOptions& db_options,
+    const std::vector<ColumnFamilyDescriptor>& column_families) {
+  std::vector<ColumnFamilyDescriptor> sanitized;
+  sanitized.reserve(column_families.size());
+  for (const auto& cf : column_families) {
+    sanitized.emplace_back(
+        cf.name,
+        IsIndexColumnFamilyName(cf.name)
+            ? SanitizeOptionsForCFName(db_options, cf.options, cf.name)
+            : cf.options);
+  }
+  return sanitized;
+}
+
 Status ValidateOptionsByTable(
     const DBOptions& db_opts,
     const std::vector<ColumnFamilyDescriptor>& column_families) {
+  const ImmutableDBOptions immutable_db_options(db_opts);
   Status s;
   for (auto& cf : column_families) {
-    s = ValidateOptions(db_opts, cf.options);
+    const ColumnFamilyOptions cf_options =
+        ValidationOptionsForCFName(immutable_db_options, cf.options, cf.name);
+    s = ValidateOptions(db_opts, cf_options);
     if (!s.ok()) {
       return s;
     }
   }
   return Status::OK();
 }
+
+TableBuilderOptions WithFileNumber(const TableBuilderOptions& tboptions,
+                                   uint64_t file_number) {
+  TableBuilderOptions updated(
+      tboptions.ioptions, tboptions.moptions, tboptions.internal_comparator,
+      tboptions.int_tbl_prop_collector_factories, tboptions.compression_type,
+      tboptions.compression_opts, tboptions.column_family_id,
+      tboptions.column_family_name, tboptions.level_at_creation,
+      tboptions.is_bottommost, tboptions.reason, tboptions.oldest_key_time,
+      tboptions.file_creation_time, tboptions.db_id, tboptions.db_session_id,
+      tboptions.target_file_size, file_number);
+  updated.skip_filters = tboptions.skip_filters;
+  return updated;
+}
+
+struct PartitionBounds {
+  std::string start_bound_buf;
+  std::string limit_bound_buf;
+  Slice start_bound;
+  Slice limit_bound;
+
+  const Slice* start() const {
+    return start_bound_buf.empty() ? nullptr : &start_bound;
+  }
+
+  const Slice* limit() const {
+    return limit_bound_buf.empty() ? nullptr : &limit_bound;
+  }
+};
+
+PartitionBounds MakePartitionBounds(
+    const HashKeyAdapter::FlushPartitionRange& range) {
+  PartitionBounds bounds;
+  if (!range.start_user_key.empty()) {
+    InternalKey start_ikey(Slice(range.start_user_key), kMaxSequenceNumber,
+                           kValueTypeForSeek);
+    bounds.start_bound_buf = start_ikey.Encode().ToString();
+    bounds.start_bound = bounds.start_bound_buf;
+  }
+  if (!range.limit_user_key.empty()) {
+    InternalKey limit_ikey(Slice(range.limit_user_key), kMaxSequenceNumber,
+                           kValueTypeForSeek);
+    bounds.limit_bound_buf = limit_ikey.Encode().ToString();
+    bounds.limit_bound = bounds.limit_bound_buf;
+  }
+  return bounds;
+}
 }  // namespace
 
 Status DBImpl::ValidateOptions(
     const DBOptions& db_options,
     const std::vector<ColumnFamilyDescriptor>& column_families) {
+  const ImmutableDBOptions immutable_db_options(db_options);
   Status s;
   for (auto& cfd : column_families) {
-    s = ColumnFamilyData::ValidateOptions(db_options, cfd.options);
+    const ColumnFamilyOptions cf_options =
+        ValidationOptionsForCFName(immutable_db_options, cfd.options,
+                                   cfd.name);
+    s = ColumnFamilyData::ValidateOptions(db_options, cf_options);
     if (!s.ok()) {
       return s;
     }
@@ -328,7 +402,7 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
     new_db.SetDBId(temp_db_id);
   }
   new_db.SetLogNumber(0);
-  uint64_t new_log_number = std::max(2UL, logfile_number_);
+  uint64_t new_log_number = std::max<uint64_t>(uint64_t{2}, logfile_number_);
   new_db.SetNextFile(new_log_number);
   new_db.SetLastSequence(0);
 
@@ -871,7 +945,9 @@ Status DBImpl::LogAndApplyForRecovery(const RecoveryContext& recovery_ctx) {
          versions_->descriptor_log_ == nullptr);
   Status s = versions_->LogAndApply(
       recovery_ctx.cfds_, recovery_ctx.mutable_cf_opts_,
-      recovery_ctx.edit_lists_, &mutex_, directories_.GetDbDir());
+      recovery_ctx.edit_lists_, &mutex_, directories_.GetDbDir(),
+      /*new_descriptor_log=*/false, /*new_cf_options=*/nullptr,
+      /*recovering_hash_filters=*/true);
   if (s.ok() && !(recovery_ctx.files_to_delete_.empty())) {
     mutex_.Unlock();
     for (const auto& fname : recovery_ctx.files_to_delete_) {
@@ -1653,35 +1729,162 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
 
   const uint64_t start_micros = immutable_db_options_.clock->NowMicros();
 
-  FileMetaData meta;
+  std::vector<FileMetaData> metas;
   std::vector<BlobFileAddition> blob_file_additions;
 
   std::unique_ptr<std::list<uint64_t>::iterator> pending_outputs_inserted_elem(
       new std::list<uint64_t>::iterator(
           CaptureCurrentFileNumberInPendingOutputs()));
-  meta.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
   ReadOptions ro;
   ro.total_order_seek = true;
-  Arena arena;
   Status s;
-  TableProperties table_properties;
-  {
+  const MutableCFOptions mutable_cf_options = *cfd->GetLatestMutableCFOptions();
+  const bool paranoid_file_checks = mutable_cf_options.paranoid_file_checks;
+  const uint32_t hash_fanout = cfd->ioptions()->hash_fanout;
+  int64_t _current_time = 0;
+  immutable_db_options_.clock->GetCurrentTime(&_current_time)
+      .PermitUncheckedError();  // ignore error
+  const uint64_t current_time = static_cast<uint64_t>(_current_time);
+
+  if (UsesHashCompaction(cfd)) {
+    ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
+                    "[%s] [WriteLevel0TableForRecovery] "
+                    "Level-0 partitioned recovery flush (%u partitions): "
+                    "started",
+                    cfd->GetName().c_str(), hash_fanout);
+
+    auto write_hint = cfd->CalculateSSTWriteHint(0);
+    SequenceNumber earliest_write_conflict_snapshot;
+    std::vector<SequenceNumber> snapshot_seqs =
+        snapshots_.GetAll(&earliest_write_conflict_snapshot);
+    auto snapshot_checker = snapshot_checker_.get();
+    if (use_custom_gc_ && snapshot_checker == nullptr) {
+      snapshot_checker = DisableGCSnapshotChecker::Instance();
+    }
+
+    SeqnoToTimeMapping empty_seqno_time_mapping;
+    Version* version = cfd->current();
+    version->Ref();
+    TableBuilderOptions tboptions(
+        *cfd->ioptions(), mutable_cf_options, cfd->internal_comparator(),
+        cfd->int_tbl_prop_collector_factories(),
+        GetCompressionFlush(*cfd->ioptions(), mutable_cf_options),
+        mutable_cf_options.compression_opts, cfd->GetID(), cfd->GetName(),
+        0 /* level */, false /* is_bottommost */,
+        TableFileCreationReason::kRecovery, 0 /* oldest_key_time */,
+        current_time, db_id_, db_session_id_, 0 /* target_file_size */,
+        0 /* cur_file_num */);
+    mutex_.Unlock();
+    std::vector<HashKeyAdapter::FlushPartitionRange> partition_ranges =
+        HashKeyAdapter::ComputePartitionRanges(hash_fanout);
+    std::vector<FileMetaData> target_metas(hash_fanout);
+    for (uint32_t i = 0; i < hash_fanout; ++i) {
+      const uint64_t file_number = versions_->NewFileNumber();
+      partition_ranges[i].file_number = file_number;
+      target_metas[i].fd = FileDescriptor(file_number, 0, 0);
+      target_metas[i].epoch_number = cfd->NewEpochNumber();
+      target_metas[i].file_creation_time = current_time;
+      target_metas[i].oldest_ancester_time = current_time;
+    }
+
+    std::shared_ptr<HashFilterDelta> hash_filter_delta;
+    std::vector<FileMetaData> built_partition_metas;
+    built_partition_metas.reserve(target_metas.size());
+    for (size_t i = 0; s.ok() && i < target_metas.size(); ++i) {
+      FileMetaData partition_meta = target_metas[i];
+      TableBuilderOptions partition_tboptions =
+          WithFileNumber(tboptions, partition_meta.fd.GetNumber());
+      Arena partition_arena;
+      ScopedArenaIterator partition_iter(mem->NewIterator(ro, &partition_arena));
+      const PartitionBounds bounds = MakePartitionBounds(partition_ranges[i]);
+      ClippingIterator bounded(partition_iter.get(), bounds.start(),
+                               bounds.limit(),
+                               &tboptions.internal_comparator);
+
+      std::shared_ptr<HashFilterDelta> partition_hash_filter_delta =
+          cfd->hash_cuckoo_filter_mgr() != nullptr
+              ? std::make_shared<HashFilterDelta>()
+              : nullptr;
+      IOStatus partition_io_status;
+      std::vector<BlobFileAddition> partition_blob_file_additions;
+      s = BuildTable(
+          dbname_, versions_.get(), immutable_db_options_, partition_tboptions,
+          file_options_for_compaction_, cfd->table_cache(), &bounded, {},
+          &partition_meta, &partition_blob_file_additions, snapshot_seqs,
+          earliest_write_conflict_snapshot, kMaxSequenceNumber,
+          snapshot_checker, paranoid_file_checks, cfd->internal_stats(),
+          &partition_io_status, io_tracer_, BlobFileCreationReason::kRecovery,
+          empty_seqno_time_mapping, &event_logger_, job_id, Env::IO_HIGH,
+          nullptr /* table_properties */, write_hint,
+          nullptr /* full_history_ts_low */, &blob_callback_, version,
+          nullptr /* num_input_entries */, nullptr /* memtable_payload_bytes */,
+          nullptr /* memtable_garbage_bytes */,
+          partition_hash_filter_delta.get());
+      partition_io_status.PermitUncheckedError();
+      if (!s.ok()) {
+        break;
+      }
+
+      built_partition_metas.emplace_back(partition_meta);
+      if (partition_meta.fd.GetFileSize() > 0) {
+        metas.emplace_back(partition_meta);
+      }
+      blob_file_additions.insert(
+          blob_file_additions.end(),
+          std::make_move_iterator(partition_blob_file_additions.begin()),
+          std::make_move_iterator(partition_blob_file_additions.end()));
+      if (partition_hash_filter_delta != nullptr &&
+          !partition_hash_filter_delta->empty()) {
+        if (hash_filter_delta == nullptr) {
+          hash_filter_delta = std::make_shared<HashFilterDelta>();
+        }
+        hash_filter_delta->MergeFrom(*partition_hash_filter_delta);
+      }
+    }
+
+    if (!s.ok()) {
+      for (const auto& partition_meta : built_partition_metas) {
+        if (partition_meta.fd.GetFileSize() > 0) {
+          immutable_db_options_.env
+              ->DeleteFile(TableFileName(tboptions.ioptions.cf_paths,
+                                         partition_meta.fd.GetNumber(),
+                                         partition_meta.fd.GetPathId()))
+              .PermitUncheckedError();
+        }
+      }
+      metas.clear();
+      blob_file_additions.clear();
+      hash_filter_delta.reset();
+    }
+    mutex_.Lock();
+    version->Unref();
+
+    if (s.ok()) {
+      for (const auto& meta : metas) {
+        ROCKS_LOG_DEBUG(
+            immutable_db_options_.info_log,
+            "[%s] [WriteLevel0TableForRecovery] output table #%" PRIu64
+            ": %" PRIu64 " bytes %s",
+            cfd->GetName().c_str(), meta.fd.GetNumber(),
+            meta.fd.GetFileSize(), s.ToString().c_str());
+      }
+      LogFlush(immutable_db_options_.info_log);
+      if (hash_filter_delta != nullptr) {
+        edit->SetHashFilterDelta(std::move(hash_filter_delta));
+      }
+    }
+  } else {
+    metas.resize(1);
+    FileMetaData& meta = metas[0];
+    meta.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
+
+    Arena arena;
     ScopedArenaIterator iter(mem->NewIterator(ro, &arena));
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] [WriteLevel0TableForRecovery]"
                     " Level-0 table #%" PRIu64 ": started",
                     cfd->GetName().c_str(), meta.fd.GetNumber());
 
-    // Get the latest mutable cf options while the mutex is still locked
-    const MutableCFOptions mutable_cf_options =
-        *cfd->GetLatestMutableCFOptions();
-    bool paranoid_file_checks =
-        cfd->GetLatestMutableCFOptions()->paranoid_file_checks;
-
-    int64_t _current_time = 0;
-    immutable_db_options_.clock->GetCurrentTime(&_current_time)
-        .PermitUncheckedError();  // ignore error
-    const uint64_t current_time = static_cast<uint64_t>(_current_time);
     meta.oldest_ancester_time = current_time;
     meta.epoch_number = cfd->NewEpochNumber();
     {
@@ -1747,22 +1950,19 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   }
   ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
 
-  // Note that if file_size is zero, the file has been deleted and
-  // should not be added to the manifest.
-  const bool has_output = meta.fd.GetFileSize() > 0;
-
   constexpr int level = 0;
+  uint64_t bytes_written = 0;
+  int num_output_files = 0;
 
-  if (s.ok() && has_output) {
-    edit->AddFile(level, meta.fd.GetNumber(), meta.fd.GetPathId(),
-                  meta.fd.GetFileSize(), meta.smallest, meta.largest,
-                  meta.fd.smallest_seqno, meta.fd.largest_seqno,
-                  meta.fd.non_zero_smallest_seqno, meta.marked_for_compaction,
-                  meta.temperature, meta.oldest_blob_file_number,
-                  meta.oldest_ancester_time, meta.file_creation_time,
-                  meta.epoch_number, meta.file_checksum,
-                  meta.file_checksum_func_name, meta.unique_id,
-                  meta.compensated_range_deletion_size);
+  if (s.ok()) {
+    for (const auto& meta : metas) {
+      if (meta.fd.GetFileSize() == 0) {
+        continue;
+      }
+      edit->AddFile(level, meta);
+      bytes_written += meta.fd.GetFileSize();
+      num_output_files++;
+    }
 
     for (const auto& blob : blob_file_additions) {
       edit->AddBlobFile(blob);
@@ -1772,10 +1972,8 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   InternalStats::CompactionStats stats(CompactionReason::kFlush, 1);
   stats.micros = immutable_db_options_.clock->NowMicros() - start_micros;
 
-  if (has_output) {
-    stats.bytes_written = meta.fd.GetFileSize();
-    stats.num_output_files = 1;
-  }
+  stats.bytes_written = bytes_written;
+  stats.num_output_files = num_output_files;
 
   const auto& blobs = edit->GetBlobFileAdditions();
   for (const auto& blob : blobs) {
@@ -1788,7 +1986,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   cfd->internal_stats()->AddCFStats(
       InternalStats::BYTES_FLUSHED,
       stats.bytes_written + stats.bytes_written_blob);
-  RecordTick(stats_, COMPACT_WRITE_BYTES, meta.fd.GetFileSize());
+  RecordTick(stats_, COMPACT_WRITE_BYTES, bytes_written);
   return s;
 }
 
@@ -1904,6 +2102,7 @@ IOStatus DBImpl::CreateWAL(uint64_t log_file_num, uint64_t recycle_log_number,
     std::unique_ptr<WritableFileWriter> file_writer = nullptr;
     *new_log = new log::Writer(std::move(file_writer), log_file_num,
                                immutable_db_options_.recycle_log_file_num > 0,
+                               /*file_offset=*/0,
                                immutable_db_options_.manual_wal_flush,
                                immutable_db_options_.wal_compression);
     return IOStatus::OK();
@@ -1942,6 +2141,7 @@ IOStatus DBImpl::CreateWAL(uint64_t log_file_num, uint64_t recycle_log_number,
         tmp_set.Contains(FileType::kWalFile)));
     *new_log = new log::Writer(std::move(file_writer), log_file_num,
                                immutable_db_options_.recycle_log_file_num > 0,
+                               /*file_offset=*/0,
                                immutable_db_options_.manual_wal_flush,
                                immutable_db_options_.wal_compression);
     io_s = (*new_log)->AddCompressionTypeRecord();
@@ -1964,12 +2164,16 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     return s;
   }
 
+  const ImmutableDBOptions immutable_db_options(db_options);
+  std::vector<ColumnFamilyDescriptor> sanitized_column_families =
+      SanitizeColumnFamilyDescriptors(immutable_db_options, column_families);
+
   *dbptr = nullptr;
   assert(handles);
   handles->clear();
 
   size_t max_write_buffer_size = 0;
-  for (auto cf : column_families) {
+  for (const auto& cf : sanitized_column_families) {
     max_write_buffer_size =
         std::max(max_write_buffer_size, cf.options.write_buffer_size);
   }
@@ -1988,7 +2192,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     for (auto& db_path : impl->immutable_db_options_.db_paths) {
       paths.emplace_back(db_path.path);
     }
-    for (auto& cf : column_families) {
+    for (const auto& cf : sanitized_column_families) {
       for (auto& cf_path : cf.options.cf_paths) {
         paths.emplace_back(cf_path.path);
       }
@@ -2035,8 +2239,8 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
   // Handles create_if_missing, error_if_exists
   uint64_t recovered_seq(kMaxSequenceNumber);
-  s = impl->Recover(column_families, false, false, false, &recovered_seq,
-                    &recovery_ctx);
+  s = impl->Recover(sanitized_column_families, false, false, false,
+                    &recovered_seq, &recovery_ctx);
   if (s.ok()) {
     uint64_t new_log_number = impl->versions_->NewFileNumber();
     log::Writer* new_log = nullptr;
@@ -2100,7 +2304,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
   if (s.ok()) {
     // set column family handles
-    for (auto cf : column_families) {
+    for (const auto& cf : sanitized_column_families) {
       auto cfd =
           impl->versions_->GetColumnFamilySet()->GetColumnFamily(cf.name);
       if (cfd != nullptr) {
@@ -2218,7 +2422,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
       std::vector<std::string> paths;
       paths.emplace_back(impl->immutable_db_options_.db_paths[0].path);
-      for (auto& cf : column_families) {
+      for (const auto& cf : sanitized_column_families) {
         if (!cf.options.cf_paths.empty()) {
           paths.emplace_back(cf.options.cf_paths[0].path);
         }
@@ -2257,8 +2461,9 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
         for (const auto& lmd : md.levels) {
           for (const auto& fmd : lmd.files) {
             known_file_sizes[fmd.relative_filename] = fmd.size;
-            sfm->OnAddFile(fmd.directory + "/" + fmd.relative_filename, fmd.size)
-                  .PermitUncheckedError();
+            sfm->OnAddFile(fmd.directory + "/" + fmd.relative_filename,
+                           fmd.size)
+                .PermitUncheckedError();
           }
         }
         for (const auto& bmd : md.blob_files) {
@@ -2268,8 +2473,9 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
             name = name.substr(1);
           }
           known_file_sizes[name] = bmd.blob_file_size;
-          sfm->OnAddFile(bmd.blob_file_path + "/" + name, bmd.blob_file_size)
-                  .PermitUncheckedError();
+          sfm->OnAddFile(bmd.blob_file_path + "/" + name,
+                         bmd.blob_file_size)
+              .PermitUncheckedError();
         }
       }
     }

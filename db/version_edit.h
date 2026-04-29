@@ -101,9 +101,11 @@ enum NewFileCustomTag : uint32_t {
 
   // Forward incompatible (aka unignorable) fields
   kPathId,
+  kLogicalLevel,
 };
 
 class VersionSet;
+class HashFilterDelta;
 
 constexpr uint64_t kFileNumberMask = 0x3FFFFFFFFFFFFFFF;
 constexpr uint64_t kUnknownOldestAncesterTime = 0;
@@ -264,6 +266,12 @@ struct FileMetaData {
 
   // SST unique id
   UniqueId64x2 unique_id{};
+
+  // origin file name before importing
+  std::string origin_name;
+
+  // Hash-compaction-only level metadata recorded in MANIFEST.
+  uint32_t logical_level = 0;
 
   FileMetaData() = default;
 
@@ -508,29 +516,27 @@ class VersionEdit {
                uint64_t epoch_number, const std::string& file_checksum,
                const std::string& file_checksum_func_name,
                const UniqueId64x2& unique_id,
-               const uint64_t compensated_range_deletion_size) {
+               const uint64_t compensated_range_deletion_size,
+               uint32_t logical_level = 0,
+               const std::string& origin_name = std::string()) {
     assert(smallest_seqno <= largest_seqno);
     assert((non_zero_smallest_seqno == kMaxSequenceNumber &&
             smallest_seqno == 0 && largest_seqno == 0) ||
            (smallest_seqno <= non_zero_smallest_seqno &&
             non_zero_smallest_seqno <= largest_seqno));
-    new_files_.emplace_back(
-        level, FileMetaData(
-                   file, file_path_id, file_size, smallest, largest,
-                   smallest_seqno, largest_seqno, non_zero_smallest_seqno,
-                   marked_for_compaction, temperature, oldest_blob_file_number,
-                   oldest_ancester_time, file_creation_time, epoch_number,
-                   file_checksum, file_checksum_func_name, unique_id,
-                   compensated_range_deletion_size));
+    FileMetaData meta(file, file_path_id, file_size, smallest, largest,
+                      smallest_seqno, largest_seqno, non_zero_smallest_seqno,
+                      marked_for_compaction, temperature, oldest_blob_file_number,
+                      oldest_ancester_time, file_creation_time, epoch_number,
+                      file_checksum, file_checksum_func_name, unique_id,
+                      compensated_range_deletion_size, origin_name);
+    meta.logical_level = logical_level;
+    new_files_.emplace_back(level, std::move(meta));
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
     }
   }
 
-  // Add the specified table file at the specified level.
-  // REQUIRES: "smallest" and "largest" are smallest and largest keys in file
-  // REQUIRES: "oldest_blob_file_number" is the number of the oldest blob file
-  // referred to by this file if any, kInvalidBlobFileNumber otherwise.
   void AddFile(int level, uint64_t file, uint32_t file_path_id,
                uint64_t file_size, const InternalKey& smallest,
                const InternalKey& largest, const SequenceNumber& smallest_seqno,
@@ -541,7 +547,9 @@ class VersionEdit {
                uint64_t epoch_number, const std::string& file_checksum,
                const std::string& file_checksum_func_name,
                const UniqueId64x2& unique_id,
-               const uint64_t compensated_range_deletion_size) {
+               const uint64_t compensated_range_deletion_size,
+               uint32_t logical_level = 0,
+               const std::string& origin_name = std::string()) {
     assert(smallest_seqno <= largest_seqno);
     new_files_.emplace_back(
         level, FileMetaData(
@@ -550,19 +558,31 @@ class VersionEdit {
                    marked_for_compaction, temperature, oldest_blob_file_number,
                    oldest_ancester_time, file_creation_time, epoch_number,
                    file_checksum, file_checksum_func_name, unique_id,
-                   compensated_range_deletion_size));
+                   compensated_range_deletion_size, origin_name));
+    new_files_.back().second.logical_level = logical_level;
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
     }
   }
 
+  // Add the specified table file at the specified level.
+  // REQUIRES: "smallest" and "largest" are smallest and largest keys in file
+  // REQUIRES: "oldest_blob_file_number" is the number of the oldest blob file
+  // referred to by this file if any, kInvalidBlobFileNumber otherwise.
   void AddFile(int level, const FileMetaData& f) {
     assert(f.fd.smallest_seqno <= f.fd.largest_seqno);
     assert((f.fd.non_zero_smallest_seqno == kMaxSequenceNumber &&
             f.fd.smallest_seqno == 0 && f.fd.largest_seqno == 0) ||
            (f.fd.smallest_seqno <= f.fd.non_zero_smallest_seqno &&
             f.fd.non_zero_smallest_seqno <= f.fd.largest_seqno));
-    new_files_.emplace_back(level, f);
+    // VersionEdit is persisted in MANIFEST and must not carry runtime-only
+    // state such as cache handles, pinned table readers, or transient
+    // compaction markers.
+    FileMetaData copy(f);
+    copy.fd.table_reader = nullptr;
+    copy.table_reader_handle = nullptr;
+    copy.being_compacted = false;
+    new_files_.emplace_back(level, std::move(copy));
     if (!HasLastSequence() || f.fd.largest_seqno > GetLastSequence()) {
       SetLastSequence(f.fd.largest_seqno);
     }
@@ -721,6 +741,14 @@ class VersionEdit {
     full_history_ts_low_ = std::move(full_history_ts_low);
   }
 
+  void SetHashFilterDelta(std::shared_ptr<HashFilterDelta> hash_filter_delta) {
+    hash_filter_delta_ = std::move(hash_filter_delta);
+  }
+
+  const std::shared_ptr<HashFilterDelta>& GetHashFilterDelta() const {
+    return hash_filter_delta_;
+  }
+
   // return true on success.
   bool EncodeTo(std::string* dst) const;
   Status DecodeFrom(const Slice& src);
@@ -808,6 +836,9 @@ class VersionEdit {
 
   bool has_xlog_lsn_ = false;
   uint64_t xlog_lsn_ = 0;
+
+  // Non-persistent sidecar for version-scoped hash filter updates.
+  std::shared_ptr<HashFilterDelta> hash_filter_delta_;  // TODO 能不能移到其他位置
 };
 
 }  // namespace ROCKSDB_NAMESPACE

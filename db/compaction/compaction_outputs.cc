@@ -11,11 +11,30 @@
 #include "db/compaction/compaction_outputs.h"
 
 #include "db/builder.h"
+#include "rocksdb/table.h"
+#include "table/block_based/block_based_table_builder.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 void CompactionOutputs::NewBuilder(const TableBuilderOptions& tboptions) {
   builder_.reset(NewTableBuilder(tboptions, file_writer_.get()));
+}
+
+void CompactionOutputs::AddHashRouteEntry(uint32_t partition_id,
+                                          uint32_t hash_value,
+                                          uint16_t kse_value) {
+  assert(builder_ != nullptr);
+  if (builder_ == nullptr || compaction_ == nullptr ||
+      compaction_->immutable_options() == nullptr ||
+      compaction_->immutable_options()->table_factory == nullptr ||
+      !compaction_->immutable_options()->table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName())) {
+    return;
+  }
+  auto* route_shard_builder =
+      static_cast_with_check<BlockBasedTableBuilder>(builder_.get());
+  route_shard_builder->AddHashRouteEntry(partition_id, hash_value, kse_value);
 }
 
 Status CompactionOutputs::Finish(const Status& intput_status,
@@ -265,8 +284,10 @@ bool CompactionOutputs::ShouldStopBefore(const CompactionIterator& c_iter) {
     return true;
   }
 
-  // files output to Level 0 won't be split
-  if (compaction_->output_level() == 0) {
+  // files output to Level 0 won't be split, unless it's a hash level-style
+  // compaction (L5→L6) which needs file splitting within L6 partitions
+  if (compaction_->output_level() == 0 &&
+      !compaction_->is_hash_level_compaction()) {
     return false;
   }
 
@@ -770,7 +791,9 @@ void CompactionOutputs::FillFilesToCutForTtl() {
 CompactionOutputs::CompactionOutputs(const Compaction* compaction,
                                      const bool is_penultimate_level)
     : compaction_(compaction), is_penultimate_level_(is_penultimate_level) {
-  partitioner_ = compaction->output_level() == 0
+  partitioner_ = (compaction->output_level() == 0 &&
+                  !compaction->is_hash_scatter_compaction() &&
+                  !compaction->is_hash_level_compaction())
                      ? nullptr
                      : compaction->CreateSstPartitioner();
 

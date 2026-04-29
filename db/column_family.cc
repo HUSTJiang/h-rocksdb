@@ -18,8 +18,10 @@
 
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_source.h"
+#include "db/hash_compaction_util.h"
 #include "db/compaction/compaction_picker.h"
 #include "db/compaction/compaction_picker_fifo.h"
+#include "db/compaction/compaction_picker_hash.h"
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/db_impl/db_impl.h"
@@ -34,12 +36,16 @@
 #include "monitoring/thread_status_util.h"
 #include "options/options_helper.h"
 #include "port/port.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/table.h"
 #include "table/merging_iterator.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
+#include "util/hash_cuckoo_filter_manager.h"
+#include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -201,6 +207,62 @@ Status CheckCFPathsSupported(const DBOptions& db_options,
 namespace {
 const uint64_t kDefaultTtl = 0xfffffffffffffffe;
 const uint64_t kDefaultPeriodicCompSecs = 0xfffffffffffffffe;
+
+Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
+  if (cf_options.hash_fanout == 0) {
+    if (cf_options.hash_cuckoo_filter_enabled) {
+      return Status::InvalidArgument("hash cuckoo filter is not enabled");
+    }
+    return Status::OK();
+  }
+
+  if (!HashTreeRouting::IsValidFanout(cf_options.hash_fanout)) {
+    return Status::InvalidArgument(
+        "hash_fanout must be 0 or a power of 2 greater than 1");
+  }
+
+  if (cf_options.num_levels >
+      static_cast<int>(1u << HashTreeRouting::kPartitionLevelBits)) {
+    return Status::InvalidArgument("hash compaction requires num_levels <= 16");
+  }
+
+  const uint32_t bits_per_level = FloorLog2(cf_options.hash_fanout);
+  if (bits_per_level * static_cast<uint32_t>(cf_options.num_levels) >
+      HashTreeRouting::kPartitionBucketBits) {
+    return Status::InvalidArgument(
+        "hash compaction exceeds partition-id bucket encoding");
+  }
+  if (bits_per_level * static_cast<uint32_t>(cf_options.num_levels - 1) > 16) {
+    return Status::InvalidArgument(
+        "hash compaction exceeds 16-bit KSE/epoch range");
+  }
+
+  if (const Comparator* raw_comparator = cf_options.comparator;
+      raw_comparator != nullptr && raw_comparator != BytewiseComparator()) {
+    return Status::NotSupported(
+        "hash-based compaction only supports the default comparator");
+  }
+
+  const auto effective_partitioner =
+      GetColumnFamilySstPartitionerFactory(cf_options);
+  if (cf_options.sst_partitioner_factory != nullptr) {
+    const auto* hash_factory =
+        cf_options.sst_partitioner_factory
+            ->CheckedCast<SstPartitionerHashPrefixFactory>();
+    if (hash_factory == nullptr) {
+      return Status::NotSupported(
+          "hash compaction requires SstPartitionerHashPrefixFactory");
+    }
+    if (hash_factory->GetFanout() != cf_options.hash_fanout) {
+      return Status::InvalidArgument(
+          "SstPartitionerHashPrefixFactory fanout must match hash_fanout");
+    }
+  } else if (!effective_partitioner) {
+    return Status::InvalidArgument(
+        "hash compaction must resolve to a valid SST partitioner");
+  }
+  return Status::OK();
+}
 }  // anonymous namespace
 
 ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
@@ -538,7 +600,8 @@ ColumnFamilyData::ColumnFamilyData(
       initialized_(false),
       dropped_(false),
       internal_comparator_(cf_options.comparator),
-      initial_cf_options_(SanitizeOptions(db_options, cf_options)),
+      initial_cf_options_(
+          SanitizeOptionsForCFName(db_options, cf_options, name)),
       ioptions_(db_options, initial_cf_options_),
       mutable_cf_options_(initial_cf_options_),
       is_delete_range_supported_(
@@ -596,7 +659,11 @@ ColumnFamilyData::ColumnFamilyData(
     blob_source_.reset(new BlobSource(ioptions(), db_id, db_session_id,
                                       blob_file_cache_.get()));
 
-    if (ioptions_.compaction_style == kCompactionStyleLevel) {
+    const bool hash_compaction_enabled = UsesHashCompaction(this);
+    if (hash_compaction_enabled) {
+      compaction_picker_.reset(
+          new HashCompactionPicker(ioptions_, &internal_comparator_));
+    } else if (ioptions_.compaction_style == kCompactionStyleLevel) {
       compaction_picker_.reset(
           new LevelCompactionPicker(ioptions_, &internal_comparator_));
     } else if (ioptions_.compaction_style == kCompactionStyleUniversal) {
@@ -619,6 +686,28 @@ ColumnFamilyData::ColumnFamilyData(
                       ioptions_.compaction_style, GetName().c_str());
       compaction_picker_.reset(
           new LevelCompactionPicker(ioptions_, &internal_comparator_));
+    }
+
+    // Initialize cuckoo filter manager for hash compaction
+    if (hash_compaction_enabled &&
+        ioptions_.hash_cuckoo_filter_enabled) {
+      HashFilterManagerRuntimeOptions runtime_options;
+      runtime_options.max_resident_filter_bytes =
+        ioptions_.hash_filter_max_resident_filter_bytes;
+      runtime_options.min_residency_time_micros =
+        ioptions_.hash_filter_min_residency_time_micros;
+      runtime_options.env = ioptions_.env;
+      if (ioptions_.hash_filter_mmap_enabled && !ioptions_.db_paths.empty()) {
+        const std::string& store_identity =
+            db_id.empty() ? db_session_id : db_id;
+        runtime_options.generation_store_dir =
+            ioptions_.db_paths.front().path +
+            "/hash_filter_generation_store_" + store_identity + "_cf-" +
+            std::to_string(id_);
+      }
+      hash_cuckoo_filter_mgr_ = std::make_unique<HashCuckooFilterManager>(
+          ioptions_.hash_cuckoo_filter_capacity, ioptions_.stats,
+          runtime_options);
     }
 
     if (column_family_set_->NumberOfColumnFamilies() < 10) {
@@ -1133,6 +1222,32 @@ Compaction* ColumnFamilyData::PickCompaction(
   return result;
 }
 
+ColumnFamilyOptions SanitizeOptionsForCFName(
+    const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
+    const std::string& cf_name) {
+  ColumnFamilyOptions result = SanitizeOptions(db_options, src);
+  if (IsIndexColumnFamilyName(cf_name)) {
+    if (result.sst_partitioner_factory == nullptr &&
+        HashTreeRouting::IsValidFanout(result.hash_fanout)) {
+      result.sst_partitioner_factory =
+          NewSstPartitionerHashPrefixFactory(result.hash_fanout);
+    }
+  } else {
+    result.hash_fanout = 0;
+    result.hash_cuckoo_filter_enabled = false;
+    result.hash_cuckoo_filter_capacity = 0;
+    result.hash_filter_mmap_enabled = false;
+    result.hash_filter_max_resident_filter_bytes = 0;
+    result.hash_filter_min_residency_time_micros = 0;
+    if (result.sst_partitioner_factory != nullptr &&
+        result.sst_partitioner_factory
+                ->CheckedCast<SstPartitionerHashPrefixFactory>() != nullptr) {
+      result.sst_partitioner_factory = nullptr;
+    }
+  }
+  return result;
+}
+
 bool ColumnFamilyData::RangeOverlapWithCompaction(
     const Slice& smallest_user_key, const Slice& largest_user_key,
     int level) const {
@@ -1381,6 +1496,9 @@ Status ColumnFamilyData::ValidateOptions(
   }
   if (s.ok()) {
     s = CheckCFPathsSupported(db_options, cf_options);
+  }
+  if (s.ok()) {
+    s = ValidateHashCompactionOptions(cf_options);
   }
   if (!s.ok()) {
     return s;

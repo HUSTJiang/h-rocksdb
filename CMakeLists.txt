@@ -43,7 +43,14 @@ project(rocksdb
   DESCRIPTION "An embeddable persistent key-value store for fast storage"
   HOMEPAGE_URL https://rocksdb.org/
   LANGUAGES CXX C ASM)
-
+add_compile_options(
+    -Wno-redundant-move
+    -Wno-error=redundant-move
+    -Wno-error=format
+    -Wno-error=shadow
+    -Wno-sign-compare
+    -Wno-unused-but-set-variable
+)
 if(POLICY CMP0042)
   cmake_policy(SET CMP0042 NEW)
 endif()
@@ -689,6 +696,7 @@ set(SOURCES
         db/compaction/compaction_picker_fifo.cc
         db/compaction/compaction_picker_level.cc
         db/compaction/compaction_picker_universal.cc
+        db/compaction/compaction_picker_hash.cc
         db/compaction/compaction_service_job.cc
         db/compaction/compaction_state.cc
         db/compaction/compaction_outputs.cc
@@ -889,6 +897,10 @@ set(SOURCES
         util/data_structure.cc
         util/dynamic_bloom.cc
         util/hash.cc
+        util/hash_cuckoo_filter_manager.cc
+        util/hash_filter_file_format.cc
+        util/hash_filter_mmap_store.cc
+        util/kse_helper.cc
         util/murmurhash.cc
         util/random.cc
         util/rate_limiter.cc
@@ -1347,6 +1359,7 @@ if(WITH_TESTS)
         db/compaction/compaction_job_test.cc
         db/compaction/compaction_iterator_test.cc
         db/compaction/compaction_picker_test.cc
+        db/compaction/hash_compaction_integration_test.cc
         db/compaction/compaction_service_test.cc
         db/compaction/tiered_compaction_test.cc
         db/comparator_db_test.cc
@@ -1476,6 +1489,12 @@ if(WITH_TESTS)
         util/dynamic_bloom_test.cc
         util/file_reader_writer_test.cc
         util/filelock_test.cc
+        util/hash_key_adapter_test.cc
+        util/kse_helper_test.cc
+        util/hash_cuckoo_filter_manager_test.cc
+        util/hash_filter_mmap_store_test.cc
+        util/hash_tree_routing_test.cc
+        util/cuckoofilter_test.cc
         util/hash_test.cc
         util/heap_test.cc
         util/random_test.cc
@@ -1587,6 +1606,11 @@ if(WITH_BENCHMARK_TOOLS)
     tools/db_bench.cc
     tools/db_bench_tool.cc)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(hash_filter_mmap_example${ARTIFACT_SUFFIX}
+    tools/hash_filter_mmap_example.cc)
+  target_link_libraries(hash_filter_mmap_example${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}

@@ -643,6 +643,7 @@ Status BlockBasedTable::Open(
   // Meta-blocks are not dictionary compressed. Explicitly set the dictionary
   // handle to null, otherwise it may be seen as uninitialized during the below
   // meta-block reads.
+  rep->hash_route_handle = BlockHandle::NullBlockHandle();
   rep->compression_dict_handle = BlockHandle::NullBlockHandle();
 
   // Read metaindex
@@ -1053,9 +1054,16 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
   assert(rep_->filter_type != Rep::FilterType::kPartitionedFilter ||
          rep_->index_type == BlockBasedTableOptions::kTwoLevelIndexSearch);
 
+  Status s;
   // Find compression dictionary handle
-  Status s = FindOptionalMetaBlock(meta_iter, kCompressionDictBlockName,
-                                   &rep_->compression_dict_handle);
+  s = FindOptionalMetaBlock(meta_iter, kHashRouteShardMetaBlockName,
+                            &rep_->hash_route_handle);
+  if (!s.ok()) {
+    return s;
+  }
+
+  s = FindOptionalMetaBlock(meta_iter, kCompressionDictBlockName,
+                            &rep_->compression_dict_handle);
   if (!s.ok()) {
     return s;
   }
@@ -1198,6 +1206,31 @@ void BlockBasedTable::SetupForCompaction() {
 std::shared_ptr<const TableProperties> BlockBasedTable::GetTableProperties()
     const {
   return rep_->table_properties;
+}
+
+Status BlockBasedTable::GetHashRouteEntries(
+    uint32_t partition_id, std::vector<HashRouteEntry>* entries) const {
+  if (entries == nullptr) {
+    return Status::InvalidArgument("entries is null");
+  }
+  entries->clear();
+  if (rep_->hash_route_handle.IsNull()) {
+    return Status::NotFound("hash route shard missing");
+  }
+
+  CachableEntry<Block_kMetaIndex> route_block;
+  Status s = RetrieveBlock<Block_kMetaIndex>(
+      /*prefetch_buffer=*/nullptr, ReadOptions(), rep_->hash_route_handle,
+      UncompressionDict::GetEmptyDict(), &route_block,
+      /*get_context=*/nullptr, /*lookup_context=*/nullptr,
+      /*for_compaction=*/false,
+      rep_->table_options.cache_index_and_filter_blocks,
+      /*async_read=*/false);
+  if (!s.ok()) {
+    return s;
+  }
+  return HashRouteShardBuilder::ReadPartition(route_block.GetValue(),
+                                              partition_id, entries);
 }
 
 size_t BlockBasedTable::ApproximateMemoryUsage() const {

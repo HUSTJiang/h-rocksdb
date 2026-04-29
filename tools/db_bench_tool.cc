@@ -46,6 +46,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -78,6 +79,7 @@
 #include "util/crc32c.h"
 #include "util/file_checksum_helper.h"
 #include "util/gflags_compat.h"
+#include "util/hash_tree_routing.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
 #include "util/stderr_logger.h"
@@ -241,9 +243,11 @@ DEFINE_string(
     "operation includes a rare but possible retry in case it got "
     "`Status::Incomplete()`. This happens upon encountering more keys than "
     "have ever been seen by the thread (or eight initially)\n"
-    "\tbackup --  Create a backup of the current DB and verify that a new backup is corrected. "
+    "\tbackup --  Create a backup of the current DB and verify that a new "
+    "backup is corrected. "
     "Rate limit can be specified through --backup_rate_limit\n"
-    "\trestore -- Restore the DB from the latest backup available, rate limit can be specified through --restore_rate_limit\n");
+    "\trestore -- Restore the DB from the latest backup available, rate limit "
+    "can be specified through --restore_rate_limit\n");
 
 DEFINE_int64(num, 1000000, "Number of key/values to place in database");
 
@@ -322,6 +326,29 @@ DEFINE_int64(max_scan_distance, 0,
 
 DEFINE_bool(use_uint64_comparator, false, "use Uint64 user comparator");
 
+DEFINE_uint32(hash_fanout, 0,
+              "Hash-based compaction fanout. Must be 0 or a power of 2 "
+              "greater than 1. When greater than 1, enables hash-based "
+              "compaction. Default: 0 (disabled)");
+
+DEFINE_bool(hash_cuckoo_filter_enabled, false,
+            "Enable per-partition Cuckoo Filters for hash-based compaction. "
+            "Requires hash_fanout to be a power of 2 greater than 1. "
+            "Default: false");
+
+DEFINE_uint32(hash_cuckoo_filter_capacity, 1000000,
+              "Per-partition Cuckoo Filter capacity (number of entries). "
+              "Only used when hash_cuckoo_filter_enabled is true. "
+              "Default: 1000000");
+
+DEFINE_bool(hash_filter_mmap_enabled, false,
+            "Enable the mmap-backed secondary storage for hash filters. "
+            "When false, hash filters remain memory-only.");
+
+DEFINE_uint64(hash_filter_max_resident_filter_bytes, 0,
+              "Max in-memory bytes for resident hash partition filters. "
+              "0 means unlimited. Default: 0");
+
 DEFINE_int64(batch_size, 1, "Batch size");
 
 static bool ValidateKeySize(const char* /*flagname*/, int32_t /*value*/) {
@@ -336,6 +363,19 @@ static bool ValidateUint32Range(const char* flagname, uint64_t value) {
   }
   return true;
 }
+
+static bool ValidateHashFanout(const char* flagname, uint32_t value) {
+  if (value != 0 &&
+      !ROCKSDB_NAMESPACE::HashTreeRouting::IsValidFanout(value)) {
+    fprintf(stderr,
+            "Invalid value for --%s: %u, must be 0 or a power of 2 greater "
+            "than 1\n",
+            flagname, value);
+    return false;
+  }
+  return true;
+}
+DEFINE_validator(hash_fanout, &ValidateHashFanout);
 
 DEFINE_int32(key_size, 16, "size of each key");
 
@@ -1262,14 +1302,20 @@ static enum ROCKSDB_NAMESPACE::CompressionType StringToCompressionType(
   }
 }
 
+DEFINE_string(index_column_family_name, "",
+              "If set, use this name for the second column family when "
+              "num_column_families > 1.");
+
 static std::string ColumnFamilyName(size_t i) {
   if (i == 0) {
     return ROCKSDB_NAMESPACE::kDefaultColumnFamilyName;
-  } else {
-    char name[100];
-    snprintf(name, sizeof(name), "column_family_name_%06zu", i);
-    return std::string(name);
   }
+  if (i == 1 && !FLAGS_index_column_family_name.empty()) {
+    return FLAGS_index_column_family_name;
+  }
+  char name[100];
+  snprintf(name, sizeof(name), "column_family_name_%06zu", i);
+  return std::string(name);
 }
 
 DEFINE_string(compression_type, "snappy",
@@ -3555,6 +3601,7 @@ class Benchmark {
         PrintStats("rocksdb.block-cache-entry-stats");
       } else if (name == "stats") {
         PrintStats("rocksdb.stats");
+        PrintColumnFamilyStats("rocksdb.cfstats");
       } else if (name == "resetstats") {
         ResetStats();
       } else if (name == "verify") {
@@ -4104,7 +4151,17 @@ class Benchmark {
         FLAGS_fifo_compaction_allow_compaction);
     options.compaction_options_fifo.age_for_warm = FLAGS_fifo_age_for_warm;
     options.prefix_extractor = prefix_extractor_;
-    if (FLAGS_use_uint64_comparator) {
+
+    if (HashTreeRouting::IsValidFanout(FLAGS_hash_fanout)) {
+      options.hash_fanout = FLAGS_hash_fanout;
+      options.hash_cuckoo_filter_enabled = FLAGS_hash_cuckoo_filter_enabled;
+      options.hash_cuckoo_filter_capacity = FLAGS_hash_cuckoo_filter_capacity;
+      options.hash_filter_mmap_enabled = FLAGS_hash_filter_mmap_enabled;
+      options.hash_filter_max_resident_filter_bytes =
+        FLAGS_hash_filter_max_resident_filter_bytes;
+      fprintf(stdout, "Enabled hash-based compaction with hash_fanout=%u\n",
+              FLAGS_hash_fanout);
+    } else if (FLAGS_use_uint64_comparator) {
       options.comparator = test::Uint64Comparator();
       if (FLAGS_key_size != 8) {
         fprintf(stderr, "Using Uint64 comparator but key size is not 8.\n");
@@ -7263,8 +7320,18 @@ class Benchmark {
     }
     // the number of iterations is the larger of read_ or write_
     while (!duration.Done(1)) {
-      DB* db = SelectDB(thread);
-      GenerateKeyFromInt(thread->rand.Next() % FLAGS_num, FLAGS_num, &key);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
+      const int64_t key_rand = thread->rand.Next() % FLAGS_num;
+      GenerateKeyFromInt(key_rand, FLAGS_num, &key);
+
+      ColumnFamilyHandle* cfh = nullptr;
+      if (FLAGS_num_column_families > 1) {
+        // Keep updaterandom aligned with ReadRandom so multi-CF hash benches
+        // actually exercise the Index CF instead of falling back to default.
+        cfh = db_with_cfh->GetCfh(key_rand);
+      }
+
       Slice ts;
       if (user_timestamp_size_ > 0) {
         // Read with newest timestamp because we are doing rmw.
@@ -7272,7 +7339,12 @@ class Benchmark {
         options.timestamp = &ts;
       }
 
-      auto status = db->Get(options, key, &value);
+      Status status;
+      if (cfh != nullptr) {
+        status = db->Get(options, cfh, key, &value);
+      } else {
+        status = db->Get(options, key, &value);
+      }
       if (status.ok()) {
         ++found;
         bytes += key.size() + value.size() + user_timestamp_size_;
@@ -7292,9 +7364,17 @@ class Benchmark {
       Status s;
       if (user_timestamp_size_ > 0) {
         ts = mock_app_clock_->Allocate(ts_guard.get());
-        s = db->Put(write_options_, key, ts, val);
+        if (cfh != nullptr) {
+          s = db->Put(write_options_, cfh, key, ts, val);
+        } else {
+          s = db->Put(write_options_, key, ts, val);
+        }
       } else {
-        s = db->Put(write_options_, key, val);
+        if (cfh != nullptr) {
+          s = db->Put(write_options_, cfh, key, val);
+        } else {
+          s = db->Put(write_options_, key, val);
+        }
       }
       if (!s.ok()) {
         fprintf(stderr, "put error: %s\n", s.ToString().c_str());
@@ -8314,6 +8394,17 @@ class Benchmark {
         stats = "(failed)";
       }
       fprintf(stdout, "%s: %s\n", key.c_str(), stats.c_str());
+    }
+  }
+
+  void PrintColumnFamilyStats(const std::string& key) {
+    if (db_.db != nullptr && db_.num_created.load() > 0) {
+      for (size_t i = 0; i < db_.num_created.load(); ++i) {
+        std::string stats;
+        if (db_.db->GetProperty(db_.cfh[i], key, &stats)) {
+          fprintf(stdout, "\n%s\n", stats.c_str());
+        }
+      }
     }
   }
 

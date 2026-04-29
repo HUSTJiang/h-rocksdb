@@ -20,7 +20,25 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-namespace {}  // anonymous namespace
+namespace {
+
+void PutVarintCustomField(std::string* dst, NewFileCustomTag tag,
+                          uint32_t value) {
+  PutVarint32(dst, tag);
+  std::string encoded_value;
+  PutVarint32(&encoded_value, value);
+  PutLengthPrefixedSlice(dst, Slice(encoded_value));
+}
+
+void PutVarintCustomField(std::string* dst, NewFileCustomTag tag,
+                          uint64_t value) {
+  PutVarint32(dst, tag);
+  std::string encoded_value;
+  PutVarint64(&encoded_value, value);
+  PutLengthPrefixedSlice(dst, Slice(encoded_value));
+}
+
+}  // anonymous namespace
 
 uint64_t PackFileNumberAndPathId(uint64_t number, uint64_t path_id) {
   assert(number <= kFileNumberMask);
@@ -96,6 +114,7 @@ void VersionEdit::Clear() {
   full_history_ts_low_.clear();
   has_xlog_lsn_ = false;
   xlog_lsn_ = 0;
+  hash_filter_delta_.reset();
 }
 
 bool VersionEdit::EncodeTo(std::string* dst) const {
@@ -177,24 +196,26 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     //   tag kNeedCompaction:
     //        now only can take one char value 1 indicating need-compaction
     //
-    PutVarint32(dst, NewFileCustomTag::kOldestAncesterTime);
     std::string varint_oldest_ancester_time;
     PutVarint64(&varint_oldest_ancester_time, f.oldest_ancester_time);
     TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:VarintOldestAncesterTime",
                              &varint_oldest_ancester_time);
+    PutVarint32(dst, NewFileCustomTag::kOldestAncesterTime);
     PutLengthPrefixedSlice(dst, Slice(varint_oldest_ancester_time));
 
-    PutVarint32(dst, NewFileCustomTag::kFileCreationTime);
     std::string varint_file_creation_time;
     PutVarint64(&varint_file_creation_time, f.file_creation_time);
     TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:VarintFileCreationTime",
                              &varint_file_creation_time);
+    PutVarint32(dst, NewFileCustomTag::kFileCreationTime);
     PutLengthPrefixedSlice(dst, Slice(varint_file_creation_time));
 
-    PutVarint32(dst, NewFileCustomTag::kEpochNumber);
-    std::string varint_epoch_number;
-    PutVarint64(&varint_epoch_number, f.epoch_number);
-    PutLengthPrefixedSlice(dst, Slice(varint_epoch_number));
+    PutVarintCustomField(dst, NewFileCustomTag::kEpochNumber, f.epoch_number);
+
+    if (f.logical_level != 0) {
+      PutVarintCustomField(dst, NewFileCustomTag::kLogicalLevel,
+                           f.logical_level);
+    }
 
     PutVarint32(dst, NewFileCustomTag::kFileChecksum);
     PutLengthPrefixedSlice(dst, Slice(f.file_checksum));
@@ -374,6 +395,14 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
             return "path_id wrong vaue";
           }
           break;
+        case kLogicalLevel: {
+          uint32_t logical_level = 0;
+          if (!GetVarint32(&field, &logical_level)) {
+            return "invalid logical level";
+          }
+          f.logical_level = logical_level;
+          break;
+        }
         case kOldestAncesterTime:
           if (!GetVarint64(&field, &f.oldest_ancester_time)) {
             return "invalid oldest ancester time";
@@ -507,6 +536,14 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
             return "invalid epoch number";
           }
           break;
+        case kLogicalLevel: {
+          uint32_t logical_level = 0;
+          if (!GetVarint32(&field, &logical_level)) {
+            return "invalid logical level";
+          }
+          f.logical_level = logical_level;
+          break;
+        }
         case kFileChecksum:
           f.file_checksum = field.ToString();
           break;

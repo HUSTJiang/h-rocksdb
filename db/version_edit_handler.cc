@@ -155,7 +155,8 @@ VersionEditHandler::VersionEditHandler(
     bool read_only, std::vector<ColumnFamilyDescriptor> column_families,
     VersionSet* version_set, bool track_missing_files,
     bool no_error_if_files_missing, const std::shared_ptr<IOTracer>& io_tracer,
-    bool skip_load_table_files, EpochNumberRequirement epoch_number_requirement)
+    bool skip_load_table_files, EpochNumberRequirement epoch_number_requirement,
+    bool recovering_hash_filters)
     : VersionEditHandlerBase(),
       read_only_(read_only),
       column_families_(std::move(column_families)),
@@ -165,7 +166,8 @@ VersionEditHandler::VersionEditHandler(
       io_tracer_(io_tracer),
       skip_load_table_files_(skip_load_table_files),
       initialized_(false),
-      epoch_number_requirement_(epoch_number_requirement) {
+      epoch_number_requirement_(epoch_number_requirement),
+      recovering_hash_filters_(recovering_hash_filters) {
   assert(version_set_ != nullptr);
 }
 
@@ -173,7 +175,10 @@ Status VersionEditHandler::Initialize() {
   Status s;
   if (!initialized_) {
     for (const auto& cf_desc : column_families_) {
-      name_to_options_.emplace(cf_desc.name, cf_desc.options);
+      name_to_options_.emplace(
+          cf_desc.name,
+          SanitizeOptionsForCFName(*version_set_->db_options(),
+                                   cf_desc.options, cf_desc.name));
     }
     auto default_cf_iter = name_to_options_.find(kDefaultColumnFamilyName);
     if (default_cf_iter == name_to_options_.end()) {
@@ -486,7 +491,10 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
 
 ColumnFamilyData* VersionEditHandler::CreateCfAndInit(
     const ColumnFamilyOptions& cf_options, const VersionEdit& edit) {
-  ColumnFamilyData* cfd = version_set_->CreateColumnFamily(cf_options, &edit);
+  const ColumnFamilyOptions sanitized_cf_options = SanitizeOptionsForCFName(
+      *version_set_->db_options(), cf_options, edit.column_family_name_);
+  ColumnFamilyData* cfd =
+      version_set_->CreateColumnFamily(sanitized_cf_options, &edit);
   assert(cfd != nullptr);
   cfd->set_initialized();
   assert(builders_.find(edit.column_family_) == builders_.end());
@@ -544,7 +552,8 @@ Status VersionEditHandler::MaybeCreateVersion(const VersionEdit& /*edit*/,
       // Install new version
       v->PrepareAppend(
           *cfd->GetLatestMutableCFOptions(),
-          !(version_set_->db_options_->skip_stats_update_on_db_open));
+          !(version_set_->db_options_->skip_stats_update_on_db_open),
+          recovering_hash_filters_);
       version_set_->AppendVersion(cfd, v);
     } else {
       delete v;
@@ -659,11 +668,12 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
 VersionEditHandlerPointInTime::VersionEditHandlerPointInTime(
     bool read_only, std::vector<ColumnFamilyDescriptor> column_families,
     VersionSet* version_set, const std::shared_ptr<IOTracer>& io_tracer,
-    EpochNumberRequirement epoch_number_requirement)
+    EpochNumberRequirement epoch_number_requirement,
+    bool recovering_hash_filters)
     : VersionEditHandler(read_only, column_families, version_set,
                          /*track_missing_files=*/true,
                          /*no_error_if_files_missing=*/true, io_tracer,
-                         epoch_number_requirement) {}
+                         epoch_number_requirement, recovering_hash_filters) {}
 
 VersionEditHandlerPointInTime::~VersionEditHandlerPointInTime() {
   for (const auto& elem : versions_) {
@@ -840,7 +850,8 @@ Status VersionEditHandlerPointInTime::MaybeCreateVersion(
     if (s.ok()) {
       version->PrepareAppend(
           *cfd->GetLatestMutableCFOptions(),
-          !version_set_->db_options_->skip_stats_update_on_db_open);
+          !version_set_->db_options_->skip_stats_update_on_db_open,
+          recovering_hash_filters_);
       auto v_iter = versions_.find(cfd->GetID());
       if (v_iter != versions_.end()) {
         delete v_iter->second;

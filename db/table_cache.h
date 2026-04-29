@@ -172,6 +172,23 @@ class TableCache {
       size_t max_file_size_for_l0_meta_pin = 0,
       Temperature file_temperature = Temperature::kUnknown);
 
+  Status FindTable(
+      const ReadOptions& ro,
+      const InternalKeyComparator& internal_comparator,
+      const FileMetaData& file_meta, TypedHandle** handle,
+      const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr,
+      const bool no_io = false, bool record_read_stats = true,
+      HistogramImpl* file_read_hist = nullptr, bool skip_filters = false,
+      int level = -1, bool prefetch_index_and_filter_in_cache = true,
+      size_t max_file_size_for_l0_meta_pin = 0,
+      Temperature file_temperature = Temperature::kUnknown) {
+    return FindTable(ro, file_options_, internal_comparator, file_meta, handle,
+                     prefix_extractor, no_io, record_read_stats,
+                     file_read_hist, skip_filters, level,
+                     prefetch_index_and_filter_in_cache,
+                     max_file_size_for_l0_meta_pin, file_temperature);
+  }
+
   // Get the table properties of a given table.
   // @no_io: indicates if we should load table to the cache if it is not present
   //         in table cache yet.
@@ -214,6 +231,11 @@ class TableCache {
       const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr);
 
   CacheInterface& get_cache() { return cache_; }
+  bool IsBlockBasedTableFactory() const {
+    return ioptions_.table_factory != nullptr &&
+           ioptions_.table_factory->IsInstanceOf(
+               TableFactory::kBlockBasedTableName());
+  }
 
   // Capacity of the backing Cache that indicates infinite TableCache capacity.
   // For example when max_open_files is -1 we set the backing Cache to this.
