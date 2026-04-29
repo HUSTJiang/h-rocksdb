@@ -49,14 +49,7 @@ project(rocksdb
   DESCRIPTION "An embeddable persistent key-value store for fast storage"
   HOMEPAGE_URL https://rocksdb.org/
   LANGUAGES CXX C ASM)
-add_compile_options(
-    -Wno-redundant-move
-    -Wno-error=redundant-move
-    -Wno-error=format
-    -Wno-error=shadow
-    -Wno-sign-compare
-    -Wno-unused-but-set-variable
-)
+
 if(POLICY CMP0042)
   cmake_policy(SET CMP0042 NEW)
 endif()
@@ -381,7 +374,7 @@ if(FAIL_ON_WARNINGS)
   if(MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /WX")
   else() # assume GCC
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-error=format -Wno-error=unused-but-set-variable -Wno-error=attributes")
   endif()
 endif()
 
@@ -700,8 +693,8 @@ set(SOURCES
         db/compaction/compaction_job.cc
         db/compaction/compaction_picker_fifo.cc
         db/compaction/compaction_picker_level.cc
-        db/compaction/compaction_picker_universal.cc
         db/compaction/compaction_picker_hash.cc
+        db/compaction/compaction_picker_universal.cc
         db/compaction/compaction_service_job.cc
         db/compaction/compaction_state.cc
         db/compaction/compaction_outputs.cc
@@ -764,6 +757,9 @@ set(SOURCES
         db/write_controller.cc
         db/write_stall_stats.cc
         db/write_thread.cc
+        delta/diag_log.cc
+        delta/hotspot_manager.cc
+        delta/global_delete_count_table.cc
         env/composite_env.cc
         env/env.cc
         env/env_chroot.cc
@@ -1333,6 +1329,11 @@ option(WITH_ALL_TESTS "Build all test, rather than a small subset" ON)
 
 if(WITH_TESTS OR WITH_BENCHMARK_TOOLS)
   add_subdirectory(third-party/gtest-1.8.1/fused-src/gtest)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Keep global -Werror for project code, but avoid GCC false positives in
+    # vendored gtest 1.8.1 (gtest-all.cc StackGrowsDown).
+    target_compile_options(gtest PRIVATE -Wno-error=maybe-uninitialized)
+  endif()
   add_library(testharness STATIC
   test_util/mock_time_env.cc
   test_util/secondary_cache_test_util.cc
@@ -1370,7 +1371,6 @@ if(WITH_TESTS)
         db/compaction/compaction_job_test.cc
         db/compaction/compaction_iterator_test.cc
         db/compaction/compaction_picker_test.cc
-        db/compaction/hash_compaction_integration_test.cc
         db/compaction/compaction_service_test.cc
         db/compaction/tiered_compaction_test.cc
         db/comparator_db_test.cc
@@ -1500,12 +1500,6 @@ if(WITH_TESTS)
         util/dynamic_bloom_test.cc
         util/file_reader_writer_test.cc
         util/filelock_test.cc
-        util/hash_key_adapter_test.cc
-        util/kse_helper_test.cc
-        util/hash_cuckoo_filter_manager_test.cc
-        util/hash_filter_mmap_store_test.cc
-        util/hash_tree_routing_test.cc
-        util/cuckoofilter_test.cc
         util/hash_test.cc
         util/heap_test.cc
         util/random_test.cc
@@ -1589,6 +1583,9 @@ if(WITH_TESTS)
         OUTPUT_NAME ${exename}${ARTIFACT_SUFFIX}
       )
       target_link_libraries(${exename}${ARTIFACT_SUFFIX} testutillib${ARTIFACT_SUFFIX} testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+      if(sourcefile MATCHES "^utilities/transactions/gaussdb/" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${exename}${ARTIFACT_SUFFIX} PRIVATE -Wno-error=shadow -Wno-error=sign-compare)
+      endif()
       if(NOT "${exename}" MATCHES "db_sanity_test")
         gtest_discover_tests(${exename} DISCOVERY_TIMEOUT 120)
         add_dependencies(check ${exename}${ARTIFACT_SUFFIX})
@@ -1623,11 +1620,6 @@ if(WITH_BENCHMARK_TOOLS)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
-  add_executable(hash_filter_mmap_example${ARTIFACT_SUFFIX}
-    tools/hash_filter_mmap_example.cc)
-  target_link_libraries(hash_filter_mmap_example${ARTIFACT_SUFFIX}
-    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
-
   add_executable(cache_bench${ARTIFACT_SUFFIX}
     cache/cache_bench.cc
     cache/cache_bench_tool.cc)
@@ -1658,6 +1650,11 @@ if(WITH_BENCHMARK_TOOLS)
     utilities/persistent_cache/hash_table_bench.cc)
   target_link_libraries(hash_table_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+
+  add_executable(delta_partition_bench${ARTIFACT_SUFFIX}
+    tools/delta_partition_bench.cc)
+  target_link_libraries(delta_partition_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

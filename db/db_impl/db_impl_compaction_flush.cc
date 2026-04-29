@@ -1743,16 +1743,18 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
 
     for (const auto& f : vstorage->LevelFiles(level)) {
       edit.DeleteFile(level, f->fd.GetNumber());
+      const DeltaL0FileMeta delta_l0_meta =
+          cfd->IsDeltaColumnFamily() ? f->delta_l0_meta : DeltaL0FileMeta();
       edit.AddFile(
           to_level, f->fd.GetNumber(), f->fd.GetPathId(),
           f->fd.GetFileSize(), f->smallest, f->largest,
           f->fd.smallest_seqno, f->fd.largest_seqno,
           f->fd.non_zero_smallest_seqno, f->marked_for_compaction,
-          f->temperature, f->oldest_blob_file_number,
-          f->oldest_ancester_time, f->file_creation_time, f->epoch_number,
-          f->file_checksum, f->file_checksum_func_name, f->unique_id,
+          f->temperature, f->oldest_blob_file_number, f->oldest_ancester_time,
+          f->file_creation_time, f->epoch_number, f->file_checksum,
+          f->file_checksum_func_name, f->unique_id,
           f->compensated_range_deletion_size, f->logical_level,
-          f->origin_name);
+          f->origin_name, delta_l0_meta);
     }
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] Apply version edit:\n%s", cfd->GetName().c_str(),
@@ -3437,6 +3439,9 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
       for (size_t i = 0; i < c->num_input_files(l); i++) {
         FileMetaData* f = c->input(l, i);
         c->edit()->DeleteFile(c->level(l), f->fd.GetNumber());
+        const DeltaL0FileMeta delta_l0_meta =
+            c->column_family_data()->IsDeltaColumnFamily() ? f->delta_l0_meta
+                                                           : DeltaL0FileMeta();
         c->edit()->AddFile(
             c->output_level(), f->fd.GetNumber(), f->fd.GetPathId(),
             f->fd.GetFileSize(), f->smallest, f->largest,
@@ -3446,7 +3451,7 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
             f->oldest_ancester_time, f->file_creation_time, f->epoch_number,
             f->file_checksum, f->file_checksum_func_name, f->unique_id,
             f->compensated_range_deletion_size, f->logical_level,
-            f->origin_name);
+            f->origin_name, delta_l0_meta);
 
         ROCKS_LOG_BUFFER(
             log_buffer,

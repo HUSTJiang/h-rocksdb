@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 #include "db/arena_wrapped_db_iter.h"
+#include "delta/hotspot_manager.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
@@ -263,6 +264,11 @@ Status GaussdbTxnDB::Initialize(
   assert(dbimpl != nullptr);
 
   db_impl_->SetSnapshotChecker(new GaussdbTxnSnapshotChecker(this));
+  // for delta HUST
+  // Hook up GaussdbTxnDB into HotspotManager so it can look up commit CSNs.
+  if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+    hotspot_mgr->SetGaussdbTxnDB(this);
+  }
   // A callback to commit a single sub-batch
   class CommitSubBatchPreReleaseCallback : public PreReleaseCallback {
    public:

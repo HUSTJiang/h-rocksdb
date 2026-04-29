@@ -77,6 +77,7 @@ class ArenaWrappedDBIter;
 class InMemoryStatsHistoryIterator;
 class MemTable;
 class PersistentStatsHistoryIterator;
+class HotspotManager;
 class TableCache;
 class TaskLimiterToken;
 class Version;
@@ -86,6 +87,7 @@ class WriteCallback;
 struct JobContext;
 struct ExternalSstFileInfo;
 struct MemTableInfo;
+struct ImmutableOptions;
 
 // Class to maintain directories for all database paths other than main one.
 class Directories {
@@ -657,6 +659,8 @@ class DBImpl : public DB {
 
   // ---- End of implementations of the DB interface ----
   SystemClock* GetSystemClock() const;
+  // for delta
+  HotspotManager* GetHotspotManager() const { return hotspot_manager_.get(); }
 
   struct GetImplOptions {
     ColumnFamilyHandle* column_family = nullptr;
@@ -664,6 +668,8 @@ class DBImpl : public DB {
     PinnableWideColumns* columns = nullptr;
     std::string* timestamp = nullptr;
     bool* value_found = nullptr;
+    // for delta
+    SequenceNumber* seq = nullptr;
     ReadCallback* callback = nullptr;
     bool* is_blob_index = nullptr;
     // If true return value associated with key via value pointer else return
@@ -3035,10 +3041,21 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // Only called during initialization
   Status EnableAutoCompactionBatched(
       const std::vector<ColumnFamilyHandle*>& column_family_handles);
-  
+
   // used by GaussdbTxnDB
   // fetch_add next sequence number for a transaction 
   uint64_t FetchAddLastAllocatedSequence(uint64_t seq_inc);
+
+  // for delta
+  std::shared_ptr<HotspotManager> hotspot_manager_;
+
+  // Delta background work [TO ROCKSDB Env]
+  int bg_delta_scheduled_ = 0;
+  static void BGWorkDelta(void* arg);
+  void BackgroundDeltaWork();
+  void MaybeScheduleDeltaWork();
+  void InitializeHotspotManager(const ImmutableOptions& options,
+                                const std::string& delta_cf_name);
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

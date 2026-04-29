@@ -49,6 +49,7 @@ class InstrumentedMutexLock;
 struct SuperVersionContext;
 class BlobFileCache;
 class BlobSource;
+class DeltaL0PartitionDirectory;
 
 extern const double kIncSlowdownRatio;
 // This file contains a list of data structures for managing column family
@@ -525,6 +526,16 @@ class ColumnFamilyData {
 
   SequenceNumber GetFirstMemtableSequenceNumber() const;
 
+  bool IsDeltaColumnFamily() const;
+
+  DeltaL0PartitionDirectory* delta_l0_partition_directory() {
+    return delta_l0_partition_directory_.get();
+  }
+
+  const DeltaL0PartitionDirectory* delta_l0_partition_directory() const {
+    return delta_l0_partition_directory_.get();
+  }
+
   static const uint32_t kDummyColumnFamilyDataId;
 
   // Keep track of whether the mempurge feature was ever used.
@@ -548,6 +559,7 @@ class ColumnFamilyData {
   // Recover the next epoch number of this CF and epoch number
   // of its files (if missing)
   void RecoverEpochNumbers();
+  void RecoverDeltaL0PartitionDirectory();
 
   // Get the previous version of the same vgroup.
   Version* GetVgroupPrevVersion(Version* version);
@@ -667,6 +679,8 @@ class ColumnFamilyData {
   bool mempurge_used_;
 
   std::atomic<uint64_t> next_epoch_number_;
+
+  std::unique_ptr<DeltaL0PartitionDirectory> delta_l0_partition_directory_;
 
   // Caches the mapping between seq_no and version so that the version can be
   // quickly found by seq_no when read data by snapshot.

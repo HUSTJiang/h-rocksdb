@@ -11,6 +11,7 @@
 
 #include "db/builder.h"
 #include "db/compaction/clipping_iterator.h"
+#include "db/delta_l0.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/hash_compaction_util.h"
@@ -22,6 +23,7 @@
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
 #include "monitoring/persistent_stats_history.h"
+#include "options/cf_options.h"
 #include "options/options_helper.h"
 #include "rocksdb/table.h"
 #include "rocksdb/wal_filter.h"
@@ -227,10 +229,7 @@ std::vector<ColumnFamilyDescriptor> SanitizeColumnFamilyDescriptors(
   sanitized.reserve(column_families.size());
   for (const auto& cf : column_families) {
     sanitized.emplace_back(
-        cf.name,
-        IsIndexColumnFamilyName(cf.name)
-            ? SanitizeOptionsForCFName(db_options, cf.options, cf.name)
-            : cf.options);
+        cf.name, SanitizeOptionsForCFName(db_options, cf.options, cf.name));
   }
   return sanitized;
 }
@@ -2231,6 +2230,15 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   s = impl->Recover(sanitized_column_families, false, false, false,
                     &recovered_seq, &recovery_ctx);
   if (s.ok()) {
+    for (const auto& cf : column_families) {
+      if (!IsDeltaColumnFamilyName(cf.name)) {
+        continue;
+      }
+      ImmutableOptions hotspot_options(db_options, cf.options);
+      impl->InitializeHotspotManager(hotspot_options, cf.name);
+      break;
+    }
+
     uint64_t new_log_number = impl->versions_->NewFileNumber();
     log::Writer* new_log = nullptr;
     const size_t preallocate_block_size =

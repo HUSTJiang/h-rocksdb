@@ -171,6 +171,12 @@ class GaussdbTxn : public PessimisticTransaction {
 
   Status RollbackInternal() override;
 
+  // Returns the highest RocksDB LSN among all batches already flushed by this
+  // transaction (i.e. max(unprep_seqs_[k] + count - 1)).  Used as the GDCT
+  // own_write_barrier_seq so that InterceptDelete can capture the correct
+  // sequence-number boundary at delete-batch flush time.
+  SequenceNumber CalcMaxUnprepSeqBarrier() const;
+
   Status CommitWithoutPrepareInternalWithCsn(CommitSequenceNumber csn);
 
   Status CommitBatchInternal(WriteBatch* batch, size_t batch_cnt,
@@ -387,6 +393,9 @@ class GaussdbTxn : public PessimisticTransaction {
 
   // xid of this gaussdb txn
   Xid xid_ = kInvalidXid;
+
+  // for delta HUST
+  SequenceNumber merge_scan_seq_barrier_ = 0;
 
   // write_options for write Prepare/Commit/Rollback/RollbackToSavePoint only batch
   WriteOptions meta_write_options;

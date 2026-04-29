@@ -100,6 +100,8 @@ struct ImmutableCFOptions {
 
   uint64_t hash_filter_max_resident_filter_bytes;
   uint64_t hash_filter_min_residency_time_micros;
+
+  DeltaOptions delta_options;
 };
 
 struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {

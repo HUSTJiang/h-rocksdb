@@ -24,6 +24,7 @@
 #include "db/compaction/compaction_picker_hash.h"
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
+#include "db/delta_l0.h"
 #include "db/db_impl/db_impl.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
@@ -621,7 +622,10 @@ ColumnFamilyData::ColumnFamilyData(
       last_memtable_id_(0),
       db_paths_registered_(false),
       mempurge_used_(false),
-      next_epoch_number_(1) {
+      next_epoch_number_(1),
+      delta_l0_partition_directory_(
+          IsDeltaColumnFamilyName(name) ? new DeltaL0PartitionDirectory()
+                                        : nullptr) {
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -1246,6 +1250,9 @@ ColumnFamilyOptions SanitizeOptionsForCFName(
       result.sst_partitioner_factory = nullptr;
     }
   }
+  if (!IsDeltaColumnFamilyName(cf_name)) {
+    result.delta_options = DeltaOptions();
+  }
   return result;
 }
 
@@ -1636,6 +1643,29 @@ void ColumnFamilyData::RecoverEpochNumbers() {
   auto* vstorage = current_->storage_info();
   assert(vstorage);
   vstorage->RecoverEpochNumbers(this);
+}
+
+void ColumnFamilyData::RecoverDeltaL0PartitionDirectory() {
+  if (!IsDeltaColumnFamily() || delta_l0_partition_directory_ == nullptr ||
+      current_ == nullptr) {
+    return;
+  }
+
+  auto* vstorage = current_->storage_info();
+  assert(vstorage != nullptr);
+
+  bool restored = false;
+  if (vstorage->HasDeltaL0PartitionSnapshot()) {
+    restored = delta_l0_partition_directory_->RestoreFromSnapshot(
+        Slice(vstorage->GetDeltaL0PartitionSnapshot()));
+  }
+  if (!restored) {
+    delta_l0_partition_directory_->RestoreFromL0Files(vstorage->LevelFiles(0));
+  }
+}
+
+bool ColumnFamilyData::IsDeltaColumnFamily() const {
+  return IsDeltaColumnFamilyName(name_);
 }
 
 ColumnFamilySet::ColumnFamilySet(const std::string& dbname,

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "db/column_family.h"
+#include "db/delta_l0.h"
 #include "db/kv_checksum.h"
 #include "rocksdb/sst_partitioner.h"
 #include "util/cast_util.h"
@@ -19,6 +20,10 @@ inline bool IsIndexColumnFamilyName(const std::string& cf_name) {
 
 inline bool IsIndexCF(const ColumnFamilyData* cfd) {
   return cfd != nullptr && IsIndexColumnFamilyName(cfd->GetName());
+}
+
+inline bool IsDeltaCF(const ColumnFamilyData* cfd) {
+  return cfd != nullptr && IsDeltaColumnFamilyName(cfd->GetName());
 }
 
 inline bool UsesHashCompaction(const uint32_t hash_fanout) {
@@ -57,13 +62,25 @@ inline ColumnFamilyOptions StripHashCompactionOptions(
   return result;
 }
 
+inline ColumnFamilyOptions StripDeltaOptions(
+    const ColumnFamilyOptions& cf_options) {
+  ColumnFamilyOptions result = cf_options;
+  result.delta_options = DeltaOptions();
+  return result;
+}
+
 inline ColumnFamilyOptions ValidationOptionsForCFName(
     const ImmutableDBOptions& db_options, const ColumnFamilyOptions& cf_options,
     const std::string& cf_name) {
+  ColumnFamilyOptions result =
+      SanitizeOptionsForCFName(db_options, cf_options, cf_name);
   if (IsIndexColumnFamilyName(cf_name)) {
-    return SanitizeOptionsForCFName(db_options, cf_options, cf_name);
+    return StripDeltaOptions(result);
   }
-  return StripHashCompactionOptions(cf_options);
+  if (IsDeltaColumnFamilyName(cf_name)) {
+    return StripHashCompactionOptions(result);
+  }
+  return StripDeltaOptions(StripHashCompactionOptions(result));
 }
 
 inline Slice MaybeHashPrefixLookupKey(ColumnFamilyHandle* column_family,
