@@ -48,16 +48,22 @@ enum class GDCTRecordType : uint8_t {
   kPrunedCutoff = 2,
 };
 
+// One committed GDCT record (CSN-driven design).
+// A Put with put_csn <= merge_snap_csn OR put_seq <= own_write_barrier_seq
+// is invisible to readers whose reader_snap_csn >= delete_csn.
 struct GDCTRecord {
-  SequenceNumber cutoff_seq = 0;
-  uint64_t publish_epoch = 0;
+  uint64_t merge_snap_csn = 0;           // delta merge scan 时的读快照 CSN
+  uint64_t delete_csn = 0;               // delta merge 提交时分配的 CSN
+  SequenceNumber own_write_barrier_seq = 0; // merge scan 前 txn 最高已 flush LSN
 };
 
+// WAL serialisation helper (used by HotspotManager).
 struct GDCTDeleteRecord {
   GDCTRecordType record_type = GDCTRecordType::kMergeCommit;
   GDCTKey key;
-  SequenceNumber cutoff_seq = 0;
-  uint64_t publish_epoch = 0;
+  uint64_t merge_snap_csn = 0;
+  uint64_t delete_csn = 0;
+  SequenceNumber own_write_barrier_seq = 0;
 };
 
 struct GDCTFileRef {
@@ -65,11 +71,16 @@ struct GDCTFileRef {
 };
 
 struct GDCTEntry {
-  SequenceNumber max_pruned_cutoff_seq = 0;
+  // After pruning we keep the watermarks of removed records so that the
+  // fast-path can skip the active_records loop entirely.
+  uint64_t max_pruned_merge_snap_csn = 0;
+  SequenceNumber max_pruned_own_write_barrier_seq = 0;
+
+  // Sorted ascending by delete_csn.
   std::vector<GDCTRecord> active_records;
+
   std::vector<GDCTFileRef> file_refs;
   int32_t ref_count = 0;
-  uint64_t max_publish_epoch = 0;
 
   int GetRefCount() const { return ref_count; }
   bool Empty() const { return active_records.empty() && file_refs.empty(); }
@@ -86,21 +97,25 @@ class GlobalDeleteCountTable {
   void ResetTracking(const GDCTKey& key);
   bool IsTracked(const GDCTKey& key) const;
 
-  bool PublishRecord(const GDCTKey& key, SequenceNumber cutoff_seq,
-                     uint64_t publish_epoch,
-                     bool* newly_published = nullptr);
-  void SetPrunedCutoff(const GDCTKey& key, SequenceNumber cutoff_seq);
-  void PruneObsoleteRecords(uint64_t oldest_active_read_epoch);
+  // Publish a committed GDCT record.
+  bool PublishCommittedRecord(const GDCTKey& key, uint64_t merge_snap_csn,
+                              uint64_t delete_csn,
+                              SequenceNumber own_write_barrier_seq);
 
-  bool ShouldHideForRead(const GDCTKey& key, SequenceNumber put_seq,
-                         uint64_t read_epoch) const;
-  bool ShouldDropDuringCompaction(
-      const GDCTKey& key, SequenceNumber put_seq,
-      uint64_t oldest_active_read_epoch) const;
+  // Prune records whose delete_csn <= oldest_active_reader_snap_csn.
+  void PruneObsoleteRecords(uint64_t oldest_active_reader_snap_csn);
 
-  SequenceNumber GetMaxPrunedCutoffSeq(const GDCTKey& key) const;
-  uint64_t GetLatestPublishEpoch(const GDCTKey& key) const;
+  // Read-path: should this Put be hidden from a reader with reader_snap_csn?
+  bool ShouldHideForRead(const GDCTKey& key, uint64_t put_csn,
+                         SequenceNumber put_seq,
+                         uint64_t reader_snap_csn) const;
 
+  // Compaction-path: can this Put be dropped entirely?
+  bool ShouldDropDuringCompaction(const GDCTKey& key, uint64_t put_csn,
+                                  SequenceNumber put_seq,
+                                  uint64_t oldest_active_reader_snap_csn) const;
+
+  // Snapshot of all live records (used by WAL compaction).
   std::vector<GDCTDeleteRecord> GetAllDeleteRecords() const;
 
   int GetRefCount(const GDCTKey& key) const;

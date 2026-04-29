@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
 #include "db/db_impl/db_impl.h"
+#include "delta/hotspot_manager.h"
 #include "logging/logging.h"
 #include "rocksdb/status.h"
 #include "util/cast_util.h"
@@ -128,6 +129,14 @@ void GaussdbTxn::Initialize(const TransactionOptions& txn_options) {
   assert(active_internal_iterators_.empty());
   active_internal_iterators_.clear();
   untracked_keys_.clear();
+}
+
+SequenceNumber GaussdbTxn::CalcMaxUnprepSeqBarrier() const {
+  if (unprep_seqs_.empty()) {
+    return 0;
+  }
+  const auto& last = *unprep_seqs_.rbegin();
+  return last.first + static_cast<SequenceNumber>(last.second) - 1;
 }
 
 Status GaussdbTxn::HandleWrite(std::function<Status()> do_write) {
@@ -523,10 +532,30 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // from the current transaction. This means that if log_number_ is set,
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
+  // for delta HUST
+  // For non-prepared delete-containing batches that belong to a GDCT
+  // transaction (validation_csn_ is set), activate the TLS intercept context
+  // so that HotspotManager::InterceptDelete can capture the merge metadata
+  // and suppress the tombstone.
+  const bool set_gdct_tls =
+      (!prepared && include_data && validation_csn_ != kInvalidCsn);
+  if (set_gdct_tls) {
+    auto& ctx = GetGDCTInterceptContext();
+    ctx.xid = xid_;
+    ctx.merge_snap_csn = static_cast<uint64_t>(validation_csn_);
+    ctx.own_write_barrier_seq = CalcMaxUnprepSeqBarrier();
+    ctx.valid = true;
+  }
+
   s = db_impl_->WriteImpl(*write_options_ptr, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
+
+  if (set_gdct_tls) {
+    GetGDCTInterceptContext().valid = false;
+  }
+
   batch->SetIndex(nullptr);
   if (!s.ok()) {
     if (prepared && need_two_phase_handle_) {
@@ -802,6 +831,15 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   if (!s.ok()) {
     DeleteTwoPhaseTxn(false);
     return s;
+  }
+  // for delta HUST
+  // Phase 2 of GDCT two-phase publish: now that the commit CSN is durable,
+  // publish the pending merge record to GlobalDeleteCountTable.
+  if (validation_csn_ != kInvalidCsn) {
+    auto* hotspot_mgr = db_impl_->GetHotspotManager();
+    if (hotspot_mgr) {
+      hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+    }
   }
 
   InvariantCheckAfterDBWrite(WriteDBReason::Commit, csn);

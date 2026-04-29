@@ -1260,14 +1260,14 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   const SequenceNumber job_snapshot_seq =
       job_context_ ? job_context_->GetJobSnapshotSequence()
                    : kMaxSequenceNumber;
-  // for delta
+  // for delta HUST
   HotspotManager* hotspot_manager = db_options_.hotspot_manager.get();
   const bool enable_gdct_compaction_drop =
       hotspot_manager != nullptr &&
       hotspot_manager->IsDeltaColumnFamily(cfd->GetName());
   const uint64_t oldest_active_read_epoch =
       enable_gdct_compaction_drop
-          ? hotspot_manager->GetOldestActiveReadEpoch()
+          ? hotspot_manager->GetOldestActiveReaderSnapCsn()
           : 0;
 
   auto c_iter = std::make_unique<CompactionIterator>(

@@ -381,9 +381,9 @@ class DBIter final : public Iterator {
   bool expose_blob_index_;
   bool is_blob_;
   bool arena_mode_;
-  // for delta
+  // for delta HUST
   HotspotManager* hotspot_manager_;
-  uint64_t delta_read_epoch_;
+  uint64_t delta_snap_csn_;  // reader snapshot CSN for GDCT visibility
   bool delta_visibility_enabled_;
   // List of operands for merge operator.
   MergeContext merge_context_;

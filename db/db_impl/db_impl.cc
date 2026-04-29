@@ -153,17 +153,6 @@ void DumpSupportInfo(Logger* logger) {
   ROCKS_LOG_HEADER(logger, "DMutex implementation: %s", DMutex::kName());
 }
 
-// for delta, add a struct to manage the read epoch for delta visibility in DBIter
-struct ScopedDeltaReadEpoch {
-  HotspotManager* manager = nullptr;
-  uint64_t epoch = 0;
-
-  ~ScopedDeltaReadEpoch() {
-    if (manager != nullptr) {
-      manager->ReleaseReadEpoch(epoch);
-    }
-  }
-};
 }  // namespace
 
 DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
@@ -2128,7 +2117,6 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
       get_impl_options.column_family);
   auto cfd = cfh->cfd();
-  ScopedDeltaReadEpoch delta_read_epoch_guard;
   const bool use_delta_visibility =
       get_impl_options.get_value && hotspot_manager_ != nullptr &&
       hotspot_manager_->IsDeltaColumnFamily(cfd->GetName());
@@ -2166,51 +2154,22 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
       snapshot =
           reinterpret_cast<const SnapshotImpl*>(read_options.snapshot)->number_;
     }
-    if (use_delta_visibility) {
-      delta_read_epoch_guard.epoch = hotspot_manager_->FreezeReadEpoch();
-    }
   } else {
-    while (true) {
-      const uint64_t barrier_before =
-          use_delta_visibility ? hotspot_manager_->GetPublishBarrier() : 0;
-      if (use_delta_visibility && (barrier_before & 1U) != 0) {
-        continue;
-      }
+    // for delta HUST
+    snapshot = GetLastPublishedSequence();
+    if (get_impl_options.callback) {
+      // The unprep_seqs are not published for write unprepared, so it could
+      // be that max_visible_seq is larger. Seek to the std::max of the two.
+      // However, we still want our callback to contain the actual snapshot so
+      // that it can do the correct visibility filtering.
+      get_impl_options.callback->Refresh(snapshot);
 
-      // Note that the snapshot is assigned AFTER referencing the super
-      // version because otherwise a flush happening in between may compact away
-      // data for the snapshot, so the reader would see neither data that was be
-      // visible to the snapshot before compaction nor the newer data inserted
-      // afterwards.
-      snapshot = GetLastPublishedSequence();
-      if (get_impl_options.callback) {
-        // The unprep_seqs are not published for write unprepared, so it could
-        // be that max_visible_seq is larger. Seek to the std::max of the two.
-        // However, we still want our callback to contain the actual snapshot so
-        // that it can do the correct visibility filtering.
-        get_impl_options.callback->Refresh(snapshot);
-
-        // Internally, WriteUnpreparedTxnReadCallback::Refresh would set
-        // max_visible_seq = max(max_visible_seq, snapshot)
-        snapshot = get_impl_options.callback->max_visible_seq();
-      }
-
-      if (!use_delta_visibility) {
-        break;
-      }
-
-      delta_read_epoch_guard.epoch = hotspot_manager_->CurrentEpoch();
-      const uint64_t barrier_after = hotspot_manager_->GetPublishBarrier();
-      if (barrier_before == barrier_after) {
-        break;
-      }
+      // Internally, WriteUnpreparedTxnReadCallback::Refresh would set
+      // max_visible_seq = max(max_visible_seq, snapshot)
+      snapshot = get_impl_options.callback->max_visible_seq();
     }
   }
 
-  if (use_delta_visibility) {
-    delta_read_epoch_guard.manager = hotspot_manager_.get();
-    hotspot_manager_->AcquireReadEpoch(delta_read_epoch_guard.epoch);
-  }
   // If timestamp is used, we use read callback to ensure <key,t,s> is returned
   // only if t <= read_opts.timestamp and s <= snapshot.
   // HACK: temporarily overwrite input struct field but restore
@@ -2411,15 +2370,14 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
     }
 
     ReturnAndCleanupSuperVersion(cfd, sv);
-    //  在 delta CF 的点查开始时冻结一个 read epoch，
-    // 并在点查结束时释放。点查命中底层 KV 后，会拿到底层的 put_seq，
-    // 再调用 GDCT 可见性判断；如果这条记录对当前读视图不可见，
+    // for delta HUST
+    // 调用 GDCT 可见性判断；如果这条记录对当前读视图不可见，
     // 就把结果改成 NotFound
     if (s.ok() && get_impl_options.get_value && hotspot_manager_ != nullptr &&
         hotspot_manager_->IsDeltaColumnFamily(cfd->GetName()) &&
         lookup_seq != nullptr && *lookup_seq != kMaxSequenceNumber &&
         hotspot_manager_->ShouldHideForRead(
-          key, *lookup_seq, delta_read_epoch_guard.epoch)) {
+          key, *lookup_seq, static_cast<uint64_t>(read_options.snapshot_csn))) {
       if (get_impl_options.value != nullptr) {
         get_impl_options.value->Reset();
       }
@@ -3581,46 +3539,23 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
                                             bool expose_blob_index,
                                             bool allow_refresh) {
   SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
-  uint64_t frozen_delta_read_epoch = UINT64_MAX;
-  const bool use_delta_visibility = hotspot_manager_ != nullptr &&
-      hotspot_manager_->IsDeltaColumnFamily(cfd->GetName());
 
   TEST_SYNC_POINT("DBImpl::NewIterator:1");
   TEST_SYNC_POINT("DBImpl::NewIterator:2");
 
   if (snapshot == kMaxSequenceNumber) {
-    while (true) {
-      const uint64_t barrier_before =
-          use_delta_visibility ? hotspot_manager_->GetPublishBarrier() : 0;
-      if (use_delta_visibility && (barrier_before & 1U) != 0) {
-        continue;
-      }
-
-      // Note that the snapshot is assigned AFTER referencing the super
-      // version because otherwise a flush happening in between may compact away
-      // data for the snapshot, so the reader would see neither data that was be
-      // visible to the snapshot before compaction nor the newer data inserted
-      // afterwards.
-      // Note that the super version might not contain all the data available
-      // to this snapshot, but in that case it can see all the data in the
-      // super version, which is a valid consistent state after the user
-      // calls NewIterator().
-      snapshot = versions_->LastSequence();
-      TEST_SYNC_POINT("DBImpl::NewIterator:3");
-      TEST_SYNC_POINT("DBImpl::NewIterator:4");
-
-      if (!use_delta_visibility) {
-        break;
-      }
-
-      frozen_delta_read_epoch = hotspot_manager_->CurrentEpoch();
-      const uint64_t barrier_after = hotspot_manager_->GetPublishBarrier();
-      if (barrier_before == barrier_after) {
-        break;
-      }
-    }
-  } else if (use_delta_visibility) {
-    frozen_delta_read_epoch = hotspot_manager_->FreezeReadEpoch();
+    // Note that the snapshot is assigned AFTER referencing the super
+    // version because otherwise a flush happening in between may compact away
+    // data for the snapshot, so the reader would see neither data that was be
+    // visible to the snapshot before compaction nor the newer data inserted
+    // afterwards.
+    // Note that the super version might not contain all the data available
+    // to this snapshot, but in that case it can see all the data in the
+    // super version, which is a valid consistent state after the user
+    // calls NewIterator().
+    snapshot = versions_->LastSequence();
+    TEST_SYNC_POINT("DBImpl::NewIterator:3");
+    TEST_SYNC_POINT("DBImpl::NewIterator:4");
   }
 
   // Try to generate a DB iterator tree in continuous memory area to be
@@ -3665,12 +3600,18 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
   // Laying out the iterators in the order of being accessed makes it more
   // likely that any iterator pointer is close to the iterator it points to so
   // that they are likely to be in the same cache line and/or page.
+  
+
+  // for delta
+  // The snapshot_csn from read_options is passed through as frozen_delta_read_epoch
+  // (which is now actually a frozen delta snap CSN in the new CSN-based design).
+  // Pass UINT64_MAX to let DBIter pick it up from read_options.snapshot_csn directly.
   ArenaWrappedDBIter* db_iter = NewArenaWrappedDbIterator(
       env_, read_options, *cfd->ioptions(), sv->mutable_cf_options, sv->current,
       snapshot, sv->mutable_cf_options.max_sequential_skip_in_iterations,
       sv->version_number, read_callback, this, cfd, expose_blob_index,
       read_options.snapshot != nullptr ? false : allow_refresh,
-      frozen_delta_read_epoch);
+      UINT64_MAX);
 
   InternalIterator* internal_iter = NewInternalIterator(
       db_iter->GetReadOptions(), cfd, sv, db_iter->GetArena(), snapshot,

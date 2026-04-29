@@ -80,7 +80,9 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       is_blob_(false),
       arena_mode_(arena_mode),
       hotspot_manager_(nullptr),
-      delta_read_epoch_(0),
+      delta_snap_csn_(read_options.snapshot_csn != kInvalidCsn
+                          ? static_cast<uint64_t>(read_options.snapshot_csn)
+                          : 0),
       delta_visibility_enabled_(false),
       db_impl_(db_impl),
       cfd_(cfd),
@@ -99,17 +101,16 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
   assert(timestamp_size_ ==
          user_comparator_.user_comparator()->timestamp_size());
   
-  // for delta
+  // for delta HUST
   if (db_impl_ != nullptr && cfd_ != nullptr) {
     hotspot_manager_ = db_impl_->GetHotspotManager();
     if (hotspot_manager_ != nullptr &&
         hotspot_manager_->IsDeltaColumnFamily(cfd_->GetName())) {
       delta_visibility_enabled_ = true;
+      // If a frozen CSN was supplied (e.g. from a scan opened during a txn),
+      // prefer it over the snapshot_csn in read_options.
       if (frozen_delta_read_epoch != UINT64_MAX) {
-        delta_read_epoch_ = frozen_delta_read_epoch;
-        hotspot_manager_->AcquireReadEpoch(delta_read_epoch_);
-      } else {
-        delta_read_epoch_ = hotspot_manager_->AcquireReadEpoch();
+        delta_snap_csn_ = frozen_delta_read_epoch;
       }
     }
   }
@@ -272,10 +273,6 @@ uint64_t GetCurrentPhysUnitId(InternalIterator* internal_iter) {
 // NOTE: In between, saved_key_ can point to a user key that has
 
 DBIter::~DBIter() {
-  // for delta
-  if (hotspot_manager_ != nullptr && delta_visibility_enabled_) {
-    hotspot_manager_->ReleaseReadEpoch(delta_read_epoch_);
-  }
   // Initial Rocksdb implementation of DBIter::~DBIter()
   if (pinned_iters_mgr_.PinningEnabled()) {
     pinned_iters_mgr_.ReleasePinnedData();
@@ -1435,7 +1432,7 @@ bool DBIter::IsDeltaVisible(const Slice& user_key_without_ts,
     return true;
   }
   return !hotspot_manager_->ShouldHideForRead(user_key_without_ts, sequence,
-                                              delta_read_epoch_);
+                                              delta_snap_csn_);
 }
 
 // for delta, add user_key_without_ts

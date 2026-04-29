@@ -476,7 +476,7 @@ void CompactionIterator::ProcessAbortedKey() {
   ++iter_stats_.num_record_drop_aborted;
 }
 
-// for delta
+// for delta HUST
 bool CompactionIterator::ShouldDropForGDCTCompaction() const {
   if (hotspot_manager_ == nullptr) {
     return false;
@@ -487,7 +487,8 @@ bool CompactionIterator::ShouldDropForGDCTCompaction() const {
     return false;
   }
   return hotspot_manager_->ShouldDropDuringCompaction(
-      ikey_.user_key, ikey_.sequence, oldest_active_read_epoch_);
+      ikey_.user_key, ikey_.sequence,
+      hotspot_manager_->GetOldestActiveReaderSnapCsn());
 }
 
 void CompactionIterator::NextFromInput() {
