@@ -17,11 +17,11 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
-// WAL format v3: CSN-driven (merge_snap_csn + delete_csn + own_write_barrier).
-constexpr char kGDCTLogMagic[8] = {'G', 'D', 'C', 'T', 'V', '3', '\r', '\n'};
+// WAL format v4: LSN-barrier driven (scan_seq_barrier + commit_csn).
+constexpr char kGDCTLogMagic[8] = {'G', 'D', 'C', 'T', 'V', '4', '\r', '\n'};
 constexpr size_t kGDCTLogMagicSize = sizeof(kGDCTLogMagic);
-// payload: 1 (type) + 8*6 (dbid,tableid,cuid,merge_snap_csn,delete_csn,own_barrier)
-constexpr size_t kGDCTWalPayloadSize = 1 + sizeof(uint64_t) * 6;
+// payload: 1 (type) + 8*5 (dbid, tableid, cuid, scan_seq_barrier, commit_csn)
+constexpr size_t kGDCTWalPayloadSize = 1 + sizeof(uint64_t) * 5;
 constexpr size_t kGDCTWalRecordSize = kGDCTWalPayloadSize + sizeof(uint32_t);
 
 void EncodeWalRecord(const GDCTDeleteRecord& record, std::string* out) {
@@ -33,9 +33,8 @@ void EncodeWalRecord(const GDCTDeleteRecord& record, std::string* out) {
   EncodeFixed64(buf, record.key.dbid);   out->append(buf, sizeof(buf));
   EncodeFixed64(buf, record.key.tableid); out->append(buf, sizeof(buf));
   EncodeFixed64(buf, record.key.cuid);   out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.merge_snap_csn); out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.delete_csn);     out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.own_write_barrier_seq); out->append(buf, sizeof(buf));
+  EncodeFixed64(buf, record.scan_seq_barrier); out->append(buf, sizeof(buf));
+  EncodeFixed64(buf, record.commit_csn);       out->append(buf, sizeof(buf));
 
   const uint32_t checksum =
       crc32c::Mask(crc32c::Value(out->data(), out->size()));
@@ -63,9 +62,8 @@ bool DecodeWalRecord(const Slice& raw, GDCTDeleteRecord* record) {
   record->key.dbid    = DecodeFixed64(p); p += 8;
   record->key.tableid = DecodeFixed64(p); p += 8;
   record->key.cuid    = DecodeFixed64(p); p += 8;
-  record->merge_snap_csn        = DecodeFixed64(p); p += 8;
-  record->delete_csn            = DecodeFixed64(p); p += 8;
-  record->own_write_barrier_seq = DecodeFixed64(p);
+  record->scan_seq_barrier      = DecodeFixed64(p); p += 8;
+  record->commit_csn            = DecodeFixed64(p);
 
   return record->record_type == GDCTRecordType::kMergeCommit ||
          record->record_type == GDCTRecordType::kPrunedCutoff;
@@ -96,7 +94,7 @@ HotspotManager::HotspotManager(const ImmutableOptions& options,
   options_->env->CreateDirIfMissing(data_dir_);
   DiagLogOpen((data_dir_ + "/delta_diag.log").c_str());
   LifecycleLogOpen((data_dir_ + "/hotsst_lifecycle.log").c_str());
-  DiagLogf("[INFO] GDCT v3 (CSN-driven) HotspotManager initialized, shards=%u\n",
+  DiagLogf("[INFO] GDCT v4 (LSN-Barrier) HotspotManager initialized, shards=%u\n",
            delta_options_.sharding_count == 0 ? 1
                                               : delta_options_.sharding_count);
   RecoverGDCT();
@@ -134,16 +132,7 @@ bool HotspotManager::ShouldHideForRead(const Slice& key,
   if (!ExtractGDCTKey(key, &gdct_key)) {
     return false;
   }
-  // Look up the commit CSN for this LSN from the CSN log.
-  uint64_t put_csn = 0;
-  if (gaussdb_txn_db_ != nullptr) {
-    CommitSequenceNumber csn = kInvalidCsn;
-    Status s = gaussdb_txn_db_->GetCommitSeqeunceNumber(put_seq, csn);
-    if (s.ok() && csn != kInvalidCsn) {
-      put_csn = static_cast<uint64_t>(csn);
-    }
-  }
-  return delete_table_.ShouldHideForRead(gdct_key, put_csn, put_seq,
+  return delete_table_.ShouldHideForRead(gdct_key, put_seq,
                                          reader_snap_csn);
 }
 
@@ -154,16 +143,8 @@ bool HotspotManager::ShouldDropDuringCompaction(
   if (!ExtractGDCTKey(key, &gdct_key)) {
     return false;
   }
-  uint64_t put_csn = 0;
-  if (gaussdb_txn_db_ != nullptr) {
-    CommitSequenceNumber csn = kInvalidCsn;
-    Status s = gaussdb_txn_db_->GetCommitSeqeunceNumber(put_seq, csn);
-    if (s.ok() && csn != kInvalidCsn) {
-      put_csn = static_cast<uint64_t>(csn);
-    }
-  }
   return delete_table_.ShouldDropDuringCompaction(
-      gdct_key, put_csn, put_seq, oldest_active_reader_snap_csn);
+      gdct_key, put_seq, oldest_active_reader_snap_csn);
 }
 
 bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {
@@ -188,32 +169,28 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
     return Status::NotSupported("GDCT key not found");
   }
 
-  {
-    std::lock_guard<std::mutex> lock(pending_merges_mutex_);
-    auto it = pending_merges_.find(ctx.xid);
-    if (it == pending_merges_.end()) {
-      PendingMergeRecord rec;
-      rec.merge_snap_csn        = ctx.merge_snap_csn;
-      rec.gdct_key              = gdct_key;
-      rec.own_write_barrier_seq = ctx.own_write_barrier_seq;
-      pending_merges_[ctx.xid]  = rec;
-    } else {
-      // Same xid, same merge — update own_write_barrier_seq to max seen.
-      if (ctx.own_write_barrier_seq > it->second.own_write_barrier_seq) {
-        it->second.own_write_barrier_seq = ctx.own_write_barrier_seq;
-      }
+  std::lock_guard<std::mutex> lock(pending_merges_mutex_);
+  auto it = pending_merges_.find(ctx.xid);
+  if (it == pending_merges_.end()) {
+    PendingMergeRecord rec;
+    rec.gdct_key         = gdct_key;
+    rec.scan_seq_barrier = ctx.scan_seq_barrier;
+    pending_merges_[ctx.xid] = rec;
+  } else {
+    // If multiple merges happen in the same txn for the same cuid, we keep the max barrier.
+    if (ctx.scan_seq_barrier > it->second.scan_seq_barrier) {
+      it->second.scan_seq_barrier = ctx.scan_seq_barrier;
     }
   }
 
   DiagLogf("[GDCT] InterceptDelete xid=%" PRIu64 " cuid=%" PRIu64
-           " merge_snap_csn=%" PRIu64 " barrier_seq=%" PRIu64 "\n",
-           ctx.xid, gdct_key.cuid, ctx.merge_snap_csn,
-           ctx.own_write_barrier_seq);
+           " barrier_seq=%" PRIu64 "\n",
+           ctx.xid, gdct_key.cuid, ctx.scan_seq_barrier);
   return Status::OK();
 }
 
 // Phase 2: commit — publish to GlobalDeleteCountTable and write WAL.
-void HotspotManager::OnCUCommit(Xid xid, uint64_t delete_csn) {
+void HotspotManager::OnCUCommit(Xid xid, uint64_t commit_csn) {
   PendingMergeRecord pending;
   {
     std::lock_guard<std::mutex> lock(pending_merges_mutex_);
@@ -226,11 +203,10 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t delete_csn) {
   }
 
   GDCTDeleteRecord wal_record;
-  wal_record.record_type          = GDCTRecordType::kMergeCommit;
-  wal_record.key                  = pending.gdct_key;
-  wal_record.merge_snap_csn       = pending.merge_snap_csn;
-  wal_record.delete_csn           = delete_csn;
-  wal_record.own_write_barrier_seq = pending.own_write_barrier_seq;
+  wal_record.record_type      = GDCTRecordType::kMergeCommit;
+  wal_record.key              = pending.gdct_key;
+  wal_record.scan_seq_barrier = pending.scan_seq_barrier;
+  wal_record.commit_csn       = commit_csn;
 
   // Write to WAL first, then publish in-memory.
   Status s = PersistDelete(wal_record, /*sync=*/true);
@@ -239,18 +215,15 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t delete_csn) {
                     "[HotspotManager] OnCUCommit: failed to persist GDCT WAL "
                     "for xid=%" PRIu64 ": %s",
                     xid, s.ToString().c_str());
-    // Even on WAL failure publish in-memory so correctness is maintained.
-    // On recovery the record will be lost, but that is acceptable because a
-    // crash here will also prevent the commit from being durable.
   }
 
-  delete_table_.PublishCommittedRecord(pending.gdct_key, pending.merge_snap_csn,
-                                       delete_csn,
-                                       pending.own_write_barrier_seq);
+  delete_table_.PublishCommittedRecord(pending.gdct_key,
+                                       pending.scan_seq_barrier,
+                                       commit_csn);
 
   DiagLogf("[GDCT] OnCUCommit xid=%" PRIu64 " cuid=%" PRIu64
-           " delete_csn=%" PRIu64 "\n",
-           xid, pending.gdct_key.cuid, delete_csn);
+           " commit_csn=%" PRIu64 "\n",
+           xid, pending.gdct_key.cuid, commit_csn);
 }
 
 // Rollback: discard pending state without publishing.
@@ -423,21 +396,16 @@ void HotspotManager::RecoverGDCT() {
     }
 
     if (record.record_type == GDCTRecordType::kMergeCommit) {
-      delete_table_.PublishCommittedRecord(record.key, record.merge_snap_csn,
-                                           record.delete_csn,
-                                           record.own_write_barrier_seq);
+      delete_table_.PublishCommittedRecord(record.key, record.scan_seq_barrier,
+                                           record.commit_csn);
     } else if (record.record_type == GDCTRecordType::kPrunedCutoff) {
-      // Restore pruned watermarks by calling PruneObsoleteRecords with the
-      // saved delete_csn as the oldest-active-reader boundary.  We first
-      // publish a synthetic record so that pruning has something to remove.
-      if (record.delete_csn > 0 || record.merge_snap_csn > 0) {
-        // Publish a dummy record with delete_csn = stored watermark so that
+      // Restore pruned watermarks by calling PruneObsoleteRecords.
+      if (record.scan_seq_barrier > 0) {
+        // Publish a dummy record with commit_csn = 0 so that
         // pruning will advance the per-entry watermarks.
         delete_table_.PublishCommittedRecord(
-            record.key, record.merge_snap_csn,
-            record.delete_csn,  // delete_csn used as pruning anchor
-            record.own_write_barrier_seq);
-        delete_table_.PruneObsoleteRecords(record.delete_csn);
+            record.key, record.scan_seq_barrier, 0);
+        delete_table_.PruneObsoleteRecords(0);
       }
     }
     ++recovered_count;
@@ -445,7 +413,7 @@ void HotspotManager::RecoverGDCT() {
 
   ROCKS_LOG_INFO(options_->info_log,
                  "[HotspotManager] Recovered %zu CUID delete records from "
-                 "GDCT log (v3).",
+                 "GDCT log (v4).",
                  recovered_count);
 }
 

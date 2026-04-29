@@ -151,20 +151,23 @@ void GlobalDeleteCountTable::ApplyFlushChange(const GDCTKey& key,
 }
 
 bool GlobalDeleteCountTable::PublishCommittedRecord(
-    const GDCTKey& key, uint64_t merge_snap_csn, uint64_t delete_csn,
-    SequenceNumber own_write_barrier_seq) {
+    const GDCTKey& key, SequenceNumber scan_seq_barrier, uint64_t commit_csn) {
   auto& shard = GetShard(key);
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
   auto& entry = shard.table[key];
 
-  // Insert maintaining ascending order by delete_csn.
+  // Insert maintaining ascending order by commit_csn.
   auto it = std::lower_bound(
-      entry.active_records.begin(), entry.active_records.end(), delete_csn,
-      [](const GDCTRecord& rec, uint64_t csn) { return rec.delete_csn < csn; });
+      entry.active_records.begin(), entry.active_records.end(), commit_csn,
+      [](const GDCTRecord& rec, uint64_t csn) { return rec.commit_csn < csn; });
 
-  if (it == entry.active_records.end() || it->delete_csn != delete_csn) {
-    entry.active_records.insert(
-        it, GDCTRecord{merge_snap_csn, delete_csn, own_write_barrier_seq});
+  if (it == entry.active_records.end() || it->commit_csn != commit_csn) {
+    entry.active_records.insert(it, GDCTRecord{scan_seq_barrier, commit_csn});
+  } else {
+    // If multiple merges somehow get the same commit_csn, keep the max barrier.
+    if (scan_seq_barrier > it->scan_seq_barrier) {
+      it->scan_seq_barrier = scan_seq_barrier;
+    }
   }
   return true;
 }
@@ -176,21 +179,15 @@ void GlobalDeleteCountTable::PruneObsoleteRecords(
     for (auto it = shard.table.begin(); it != shard.table.end();) {
       auto& entry = it->second;
 
-      // Records are sorted by delete_csn ascending.
-      // Prune those whose delete_csn <= oldest_active_reader_snap_csn:
-      // every current and future reader has CSN > delete_csn, so the record
+      // Prune those whose commit_csn <= oldest_active_reader_snap_csn:
+      // every current and future reader has CSN > commit_csn, so the record
       // has already hidden everything it will ever need to hide.
       auto erase_end = entry.active_records.begin();
       while (erase_end != entry.active_records.end() &&
-             erase_end->delete_csn <= oldest_active_reader_snap_csn) {
-        if (erase_end->merge_snap_csn >
-            entry.max_pruned_merge_snap_csn) {
-          entry.max_pruned_merge_snap_csn = erase_end->merge_snap_csn;
-        }
-        if (erase_end->own_write_barrier_seq >
-            entry.max_pruned_own_write_barrier_seq) {
-          entry.max_pruned_own_write_barrier_seq =
-              erase_end->own_write_barrier_seq;
+             erase_end->commit_csn <= oldest_active_reader_snap_csn) {
+        if (erase_end->scan_seq_barrier >
+            entry.max_pruned_scan_seq_barrier) {
+          entry.max_pruned_scan_seq_barrier = erase_end->scan_seq_barrier;
         }
         ++erase_end;
       }
@@ -209,7 +206,6 @@ void GlobalDeleteCountTable::PruneObsoleteRecords(
 }
 
 bool GlobalDeleteCountTable::ShouldHideForRead(const GDCTKey& key,
-                                               uint64_t put_csn,
                                                SequenceNumber put_seq,
                                                uint64_t reader_snap_csn) const {
   const auto& shard = GetShard(key);
@@ -222,19 +218,17 @@ bool GlobalDeleteCountTable::ShouldHideForRead(const GDCTKey& key,
   const auto& entry = it->second;
 
   // Fast-path: pruned watermarks cover this Put entirely.
-  if (put_csn <= entry.max_pruned_merge_snap_csn ||
-      put_seq <= entry.max_pruned_own_write_barrier_seq) {
+  if (put_seq <= entry.max_pruned_scan_seq_barrier) {
     return true;
   }
 
   for (const auto& rec : entry.active_records) {
-    // Records are sorted by delete_csn ascending.  Once delete_csn exceeds
+    // Records are sorted by commit_csn ascending. Once commit_csn exceeds
     // the reader's snapshot CSN the delete hasn't been "seen" yet — stop.
-    if (rec.delete_csn > reader_snap_csn) {
+    if (rec.commit_csn > reader_snap_csn) {
       break;
     }
-    if (put_csn <= rec.merge_snap_csn ||
-        put_seq <= rec.own_write_barrier_seq) {
+    if (put_seq <= rec.scan_seq_barrier) {
       return true;
     }
   }
@@ -242,7 +236,7 @@ bool GlobalDeleteCountTable::ShouldHideForRead(const GDCTKey& key,
 }
 
 bool GlobalDeleteCountTable::ShouldDropDuringCompaction(
-    const GDCTKey& key, uint64_t put_csn, SequenceNumber put_seq,
+    const GDCTKey& key, SequenceNumber put_seq,
     uint64_t oldest_active_reader_snap_csn) const {
   const auto& shard = GetShard(key);
   std::shared_lock<std::shared_mutex> lock(shard.mutex);
@@ -253,17 +247,15 @@ bool GlobalDeleteCountTable::ShouldDropDuringCompaction(
 
   const auto& entry = it->second;
 
-  if (put_csn <= entry.max_pruned_merge_snap_csn ||
-      put_seq <= entry.max_pruned_own_write_barrier_seq) {
+  if (put_seq <= entry.max_pruned_scan_seq_barrier) {
     return true;
   }
 
   for (const auto& rec : entry.active_records) {
-    if (rec.delete_csn > oldest_active_reader_snap_csn) {
+    if (rec.commit_csn > oldest_active_reader_snap_csn) {
       break;
     }
-    if (put_csn <= rec.merge_snap_csn ||
-        put_seq <= rec.own_write_barrier_seq) {
+    if (put_seq <= rec.scan_seq_barrier) {
       return true;
     }
   }
@@ -280,22 +272,19 @@ std::vector<GDCTDeleteRecord> GlobalDeleteCountTable::GetAllDeleteRecords()
       const auto& entry = kv.second;
       // Persist pruned watermarks as a synthetic kPrunedCutoff record so that
       // after a WAL compaction the fast-path still works on recovery.
-      if (entry.max_pruned_merge_snap_csn > 0 ||
-          entry.max_pruned_own_write_barrier_seq > 0) {
+      if (entry.max_pruned_scan_seq_barrier > 0) {
         GDCTDeleteRecord r;
         r.record_type = GDCTRecordType::kPrunedCutoff;
         r.key = key;
-        r.merge_snap_csn = entry.max_pruned_merge_snap_csn;
-        r.own_write_barrier_seq = entry.max_pruned_own_write_barrier_seq;
+        r.scan_seq_barrier = entry.max_pruned_scan_seq_barrier;
         result.push_back(r);
       }
       for (const auto& rec : entry.active_records) {
         GDCTDeleteRecord r;
         r.record_type = GDCTRecordType::kMergeCommit;
         r.key = key;
-        r.merge_snap_csn = rec.merge_snap_csn;
-        r.delete_csn = rec.delete_csn;
-        r.own_write_barrier_seq = rec.own_write_barrier_seq;
+        r.scan_seq_barrier = rec.scan_seq_barrier;
+        r.commit_csn = rec.commit_csn;
         result.push_back(r);
       }
     }
@@ -308,7 +297,7 @@ std::vector<GDCTDeleteRecord> GlobalDeleteCountTable::GetAllDeleteRecords()
                 return static_cast<uint8_t>(lhs.record_type) <
                        static_cast<uint8_t>(rhs.record_type);
               }
-              return lhs.delete_csn < rhs.delete_csn;
+              return lhs.commit_csn < rhs.commit_csn;
             });
   return result;
 }

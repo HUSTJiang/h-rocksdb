@@ -394,6 +394,9 @@ class GaussdbTxn : public PessimisticTransaction {
   // xid of this gaussdb txn
   Xid xid_ = kInvalidXid;
 
+  // for delta HUST
+  SequenceNumber merge_scan_seq_barrier_ = 0;
+
   // write_options for write Prepare/Commit/Rollback/RollbackToSavePoint only batch
   WriteOptions meta_write_options;
 

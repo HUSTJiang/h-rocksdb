@@ -532,6 +532,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // from the current transaction. This means that if log_number_ is set,
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
+
   // for delta HUST
   // For non-prepared delete-containing batches that belong to a GDCT
   // transaction (validation_csn_ is set), activate the TLS intercept context
@@ -542,8 +543,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   if (set_gdct_tls) {
     auto& ctx = GetGDCTInterceptContext();
     ctx.xid = xid_;
-    ctx.merge_snap_csn = static_cast<uint64_t>(validation_csn_);
-    ctx.own_write_barrier_seq = CalcMaxUnprepSeqBarrier();
+    ctx.scan_seq_barrier = merge_scan_seq_barrier_;
     ctx.valid = true;
   }
 
@@ -1483,6 +1483,22 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
     return Status::InvalidArgument("Cannot decrease csn for validation");
   }
   validation_csn_ = csn;
+
+  // for delta HUST
+  // GDCT :Force flush the current WriteBatch to DB. This guarantees that all
+  // Updates appended prior to this snapshot get a concrete SequenceNumber <=
+  // CalcMaxUnprepSeqBarrier(). Any subsequent Update appended after this will
+  // land in a new WriteBatch and receive an LSN > the barrier.
+  Status s = FlushWriteBatchToDB(false);
+  if (!s.ok()) {
+    return s;
+  }
+
+  // The absolute LSN barrier for this Delta Merge scan is the max of the globally
+  // latest visible LSN and our transaction's internal flushed LSNs.
+  merge_scan_seq_barrier_ = std::max(db_impl_->GetLatestSequenceNumber(),
+                                     CalcMaxUnprepSeqBarrier());
+
   return Status::OK();
 }
 

@@ -26,16 +26,14 @@ class GaussdbTxnDB;
 // capture merge metadata without any extra function parameter threading.
 struct GDCTInterceptContext {
   Xid xid = kInvalidXid;
-  uint64_t merge_snap_csn = 0;      // validation_csn_ at flush time
-  SequenceNumber own_write_barrier_seq = 0;  // max LSN of already-flushed batches
+  SequenceNumber scan_seq_barrier = 0;
   bool valid = false;
 };
 
 // Per-xid record kept between InterceptDelete and OnCUCommit.
 struct PendingMergeRecord {
-  uint64_t merge_snap_csn = 0;
   GDCTKey gdct_key;
-  SequenceNumber own_write_barrier_seq = 0;
+  SequenceNumber scan_seq_barrier = 0;
 };
 
 // Accessor for the thread-local GDCT intercept context.
@@ -95,7 +93,7 @@ class HotspotManager {
 
   // Called from GaussdbTxn::CommitInternal after WriteImpl succeeds.
   // Publishes the pending record to GlobalDeleteCountTable and writes the WAL.
-  void OnCUCommit(Xid xid, uint64_t delete_csn);
+  void OnCUCommit(Xid xid, uint64_t commit_csn);
 
   // Called from GaussdbTxn::RollbackInternal to discard pending state.
   void OnCURollback(Xid xid);
