@@ -377,7 +377,7 @@ append_group_args() {
         --num_column_families=2
         --num_hot_column_families=2
         --column_family_distribution=0,100
-        --index_column_family_name=Index
+        --index_column_family_name=index
         --write_buffer_size="$hash_wb"
         --max_write_buffer_number="$hash_max_wb"
         --hash_fanout="$fanout"
@@ -388,7 +388,7 @@ append_group_args() {
         --num_column_families=2
         --num_hot_column_families=2
         --column_family_distribution=0,100
-        --index_column_family_name=Index
+        --index_column_family_name=index
         --write_buffer_size="$hash_wb"
         --max_write_buffer_number="$hash_max_wb"
         --hash_fanout="$fanout"
