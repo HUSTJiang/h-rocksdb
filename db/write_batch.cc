@@ -64,6 +64,7 @@
 #include "db/kv_checksum.h"
 #include "db/memtable.h"
 #include "db/merge_context.h"
+#include "delta/hotspot_manager.h"
 #include "db/snapshot_impl.h"
 #include "db/trim_history_scheduler.h"
 #include "db/wide/wide_column_serialization.h"

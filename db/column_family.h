@@ -432,6 +432,14 @@ class ColumnFamilyData {
     return &int_tbl_prop_collector_factories_;
   }
 
+  // for delta HUST
+  // Append a factory after construction.  Must only be called during DB open
+  // (InitializeHotspotManager), before any background flush/compaction starts.
+  void AppendIntTblPropCollectorFactory(
+      std::unique_ptr<IntTblPropCollectorFactory> factory) {
+    int_tbl_prop_collector_factories_.emplace_back(std::move(factory));
+  }
+
   SuperVersion* GetSuperVersion() { return super_version_; }
   // thread-safe
   // Return a already referenced SuperVersion to be used safely.

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "delta/hotspot_manager.h"
+#include "delta/delta_cuid_collector.h"
 #include "db/blob/blob_counting_iterator.h"
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_builder.h"
@@ -622,6 +623,30 @@ Status CompactionJob::Run() {
   TEST_SYNC_POINT("CompactionJob::Run():Start");
   log_buffer_->FlushBufferToLog();
   LogCompaction();
+  // for delta HUST
+  // Collect gdct_cuids from all input SSTs for the delta CF so that
+  // Install() can deref their GDCT entries after the compaction completes.
+  {
+    HotspotManager* hm = db_options_.hotspot_manager.get();
+    const auto* cfd = compact_->compaction->column_family_data();
+    if (hm != nullptr && hm->IsDeltaColumnFamily(cfd->GetName())) {
+      for (const auto& input_level : compact_->compaction->inputs()) {
+        for (const FileMetaData* fmeta : input_level.files) {
+          std::shared_ptr<const TableProperties> props;
+          Status ps = cfd->table_cache()->GetTableProperties(
+              file_options_for_read_, cfd->internal_comparator(), *fmeta,
+              &props, cfd->ioptions()->prefix_extractor, /*no_io=*/false);
+          if (ps.ok() && props) {
+            auto it = props->user_collected_properties.find(
+                kGDCTCUIDsPropertyKey);
+            if (it != props->user_collected_properties.end()) {
+              input_file_cuids_[fmeta->fd.GetNumber()] = it->second;
+            }
+          }
+        }
+      }
+    }
+  }
 
   const size_t num_threads = compact_->sub_compact_states.size();
   assert(num_threads > 0);
@@ -842,6 +867,17 @@ Status CompactionJob::Install(const MutableCFOptions& mutable_cf_options) {
 
   if (status.ok()) {
     status = InstallCompactionResults(mutable_cf_options);
+  }
+  // for delta HUST
+  // GDCT GC: deref all input SSTs consumed by this compaction.
+  if (status.ok() && !input_file_cuids_.empty()) {
+    HotspotManager* hm = db_options_.hotspot_manager.get();
+    if (hm != nullptr) {
+      for (const auto& [fid, blob] : input_file_cuids_) {
+        hm->RemoveSSTFromGDCT(fid, blob);
+      }
+    }
+    input_file_cuids_.clear();
   }
   if (!versions_->io_status().ok()) {
     io_status_ = versions_->io_status();
@@ -1588,6 +1624,20 @@ Status CompactionJob::FinishCompactionOutputFile(
   TableProperties tp;
   if (s.ok()) {
     tp = outputs.GetTableProperties();
+  }
+  // for delta HUST
+  // GDCT GC: register this output SST's cuids with HotspotManager.
+  if (s.ok() && current_entries > 0) {
+    HotspotManager* hm = db_options_.hotspot_manager.get();
+    if (hm != nullptr &&
+        hm->IsDeltaColumnFamily(
+            sub_compact->compaction->column_family_data()->GetName())) {
+      auto it =
+          tp.user_collected_properties.find(kGDCTCUIDsPropertyKey);
+      if (it != tp.user_collected_properties.end()) {
+        hm->ApplyNewSSTToGDCT(output_number, it->second);
+      }
+    }
   }
 
   if (s.ok() && current_entries == 0 && tp.num_range_deletions == 0) {

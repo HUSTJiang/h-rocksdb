@@ -134,6 +134,20 @@ class HotspotManager {
     delete_table_.ApplyFlushChange(key, output_file);
   }
 
+  // ---------- SST-level GDCT reference tracking (GC support) ----------
+
+  // Called immediately after a new SST is successfully written (flush output
+  // or compaction output).  Deserializes the gdct_cuids blob from the SST's
+  // user_collected_properties and calls ApplyFlushChange for every GDCTKey,
+  // creating new entries where necessary.
+  void ApplyNewSSTToGDCT(uint64_t file_id, const std::string& cuid_blob);
+
+  // Called during CompactionJob::Install for each input SST that was consumed
+  // by the compaction.  Deserializes the gdct_cuids blob and removes file_id
+  // from every GDCTKey's file_refs.  Entries whose file_refs and active_records
+  // are both empty are GC'd automatically by ApplyCompactionChange.
+  void RemoveSSTFromGDCT(uint64_t file_id, const std::string& cuid_blob);
+
   GlobalDeleteCountTable& GetDeleteTable() { return delete_table_; }
   const GlobalDeleteCountTable& GetDeleteTable() const { return delete_table_; }
 

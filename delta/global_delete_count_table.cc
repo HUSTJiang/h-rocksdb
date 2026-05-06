@@ -90,6 +90,9 @@ void GlobalDeleteCountTable::UntrackFiles(
   for (uint64_t fid : file_ids) {
     RemoveFileRef(&entry, fid);
   }
+  if (entry.Empty()) {
+    shard.table.erase(it);
+  }
 }
 
 void GlobalDeleteCountTable::ApplyCompactionChange(
@@ -130,6 +133,11 @@ void GlobalDeleteCountTable::ApplyCompactionChange(
   for (const auto& output : output_files) {
     UpsertFileRef(&entry, output);
   }
+  // GC: if the entry has no more file references and no active delete
+  // records, it is fully reclaimed.
+  if (entry.Empty()) {
+    shard.table.erase(it);
+  }
 }
 
 void GlobalDeleteCountTable::ApplyFlushChange(const GDCTKey& key,
@@ -143,10 +151,10 @@ void GlobalDeleteCountTable::ApplyFlushChange(const GDCTKey& key,
                                               const GDCTFileRef& output_file) {
   auto& shard = GetShard(key);
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
-  auto it = shard.table.find(key);
-  if (it == shard.table.end()) return;
-
-  auto& entry = it->second;
+  // Use operator[] to create the entry if it does not exist yet.
+  // This is the primary mechanism by which flush populates GDCT with
+  // cuid → SST file mappings for cuids that have no delete record yet.
+  auto& entry = shard.table[key];
   UpsertFileRef(&entry, output_file);
 }
 

@@ -758,6 +758,7 @@ set(SOURCES
         db/write_thread.cc
         delta/diag_log.cc
         delta/hotspot_manager.cc
+        delta/delta_cuid_collector.cc
         delta/global_delete_count_table.cc
         env/composite_env.cc
         env/env.cc

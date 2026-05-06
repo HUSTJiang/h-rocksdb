@@ -55,6 +55,8 @@
 #include "db/write_batch_internal.h"
 #include "db/write_callback.h"
 #include "delta/hotspot_manager.h"
+#include "delta/delta_cuid_collector.h"
+#include "db/table_properties_collector.h"
 #include "env/unique_id_gen.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -321,6 +323,15 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
       options, hotspot_dir, delta_cf_name,
       &delta_cfd->internal_comparator());
   immutable_db_options_.hotspot_manager = hotspot_manager_;
+  
+  // for delta HUST
+  // Inject DeltaCUIDCollectorFactory so every SST in the delta CF will embed
+  // a gdct_cuids property used for GDCT file-reference tracking and GC.
+  // This must be done before any flush/compaction background thread starts,
+  // which is satisfied here (DB open is still in progress).
+  delta_cfd->AppendIntTblPropCollectorFactory(
+      std::make_unique<UserKeyTablePropertiesCollectorFactory>(
+          std::make_shared<DeltaCUIDCollectorFactory>()));
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "[DBImpl] HotspotManager initialized at %s",
@@ -2188,12 +2199,25 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   // Prepare to store a list of merge operations if merge occurs.
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
-  // for delta 
+  // Delta visibility needs the found sequence number to decide whether
+  // a key should be hidden for the current read epoch. Memtable lookup
+  // has historically expected a non-null sequence pointer, while SST
+  // lookup should avoid sequence reads for ordinary point gets so row
+  // cache behavior remains unchanged on non-delta column families.
   SequenceNumber found_seq = kMaxSequenceNumber;
-  SequenceNumber* lookup_seq =
-      get_impl_options.get_value
-          ? (get_impl_options.seq != nullptr ? get_impl_options.seq : &found_seq)
-          : nullptr;
+  SequenceNumber* memtable_lookup_seq = nullptr;
+  SequenceNumber* lookup_seq = nullptr;
+  if (get_impl_options.get_value) {
+    if (get_impl_options.seq != nullptr) {
+      memtable_lookup_seq = get_impl_options.seq;
+      lookup_seq = get_impl_options.seq;
+    } else {
+      memtable_lookup_seq = &found_seq;
+      if (use_delta_visibility) {
+        lookup_seq = &found_seq;
+      }
+    }
+  }
 
   Status s;
   // First look in the memtable, then in the immutable memtable (if any).
@@ -2215,7 +2239,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
               get_impl_options.value ? get_impl_options.value->GetSelf()
                                      : nullptr,
               get_impl_options.columns, timestamp, &s, &merge_context,
-              &max_covering_tombstone_seq, lookup_seq, read_options,
+              &max_covering_tombstone_seq, memtable_lookup_seq, read_options,
               false /* immutable_memtable */, get_impl_options.callback,
               get_impl_options.is_blob_index)) {
         done = true;
@@ -2232,7 +2256,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
                                   : nullptr,
                               get_impl_options.columns, timestamp, &s,
                         &merge_context, &max_covering_tombstone_seq,
-                        lookup_seq,
+                        memtable_lookup_seq,
                               read_options, get_impl_options.callback,
                               get_impl_options.is_blob_index)) {
         done = true;

@@ -1,6 +1,7 @@
 #include "delta/hotspot_manager.h"
 
 #include <algorithm>
+#include "delta/delta_cuid_collector.h"
 #include <cinttypes>
 #include <cstring>
 
@@ -145,6 +146,25 @@ bool HotspotManager::ShouldDropDuringCompaction(
   }
   return delete_table_.ShouldDropDuringCompaction(
       gdct_key, put_seq, oldest_active_reader_snap_csn);
+}
+
+void HotspotManager::ApplyNewSSTToGDCT(uint64_t file_id,
+                                        const std::string& cuid_blob) {
+  const auto keys = DeserializeGDCTCUIDs(cuid_blob);
+  GDCTFileRef file_ref;
+  file_ref.file_id = file_id;
+  for (const auto& k : keys) {
+    delete_table_.ApplyFlushChange(k, file_ref);
+  }
+}
+
+void HotspotManager::RemoveSSTFromGDCT(uint64_t file_id,
+                                        const std::string& cuid_blob) {
+  const auto keys = DeserializeGDCTCUIDs(cuid_blob);
+  const std::vector<uint64_t> file_ids{file_id};
+  for (const auto& k : keys) {
+    delete_table_.UntrackFiles(k, file_ids);
+  }
 }
 
 bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {

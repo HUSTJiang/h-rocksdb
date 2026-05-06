@@ -15,6 +15,8 @@
 
 #include "db/builder.h"
 #include "db/delta_l0.h"
+#include "delta/delta_cuid_collector.h"
+#include "delta/hotspot_manager.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
 #include "db/event_helpers.h"
@@ -1254,7 +1256,17 @@ Status FlushJob::WriteLevel0Table() {
               file_meta.delta_l0_meta.partition_generation =
                   partitioned_iter.current_partition().generation;
             }
-            // 收集当前输出文件，最后统一 AddFile 到 VersionEdit。
+
+            // 更新 GDCT 文件引用计数：将本 SST 中包含的所有 cuid 注册到 GDCT。
+            HotspotManager* hm = db_options_.hotspot_manager.get();
+            if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
+              auto it = file_table_properties.user_collected_properties.find(
+                  kGDCTCUIDsPropertyKey);
+              if (it != file_table_properties.user_collected_properties.end()) {
+                hm->ApplyNewSSTToGDCT(file_meta.fd.GetNumber(), it->second);
+              }
+            }
+
             output_metas.emplace_back(file_meta);
             if (first_output) {
               // 兼容原有 flush 逻辑：
@@ -1307,6 +1319,15 @@ Status FlushJob::WriteLevel0Table() {
           assert(!s.ok() || io_s.ok());
           io_s.PermitUncheckedError();
           if (s.ok() && meta_.fd.GetFileSize() > 0) {
+            // 更新 GDCT 文件引用计数：将本 SST 中包含的所有 cuid 注册到 GDCT。
+            HotspotManager* hm = db_options_.hotspot_manager.get();
+            if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
+              auto it = table_properties_.user_collected_properties.find(
+                  kGDCTCUIDsPropertyKey);
+              if (it != table_properties_.user_collected_properties.end()) {
+                hm->ApplyNewSSTToGDCT(meta_.fd.GetNumber(), it->second);
+              }
+            }
             output_metas.emplace_back(meta_);
           }
       }
@@ -1338,7 +1359,22 @@ Status FlushJob::WriteLevel0Table() {
         // Delta partitioned flush 可能有多个 output_meta，
         // 每个文件都需要单独 AddFile，并携带各自的 delta_l0_meta。
         for (const auto& output_meta : output_metas) {
-          edit_->AddFile(0 /* level */, output_meta);
+          const DeltaL0FileMeta delta_l0_meta =
+              cfd_->IsDeltaColumnFamily() ? output_meta.delta_l0_meta
+                                          : DeltaL0FileMeta();
+          edit_->AddFile(
+              0 /* level */, output_meta.fd.GetNumber(),
+              output_meta.fd.GetPathId(), output_meta.fd.GetFileSize(),
+              output_meta.smallest, output_meta.largest,
+              output_meta.fd.smallest_seqno, output_meta.fd.largest_seqno,
+              output_meta.fd.non_zero_smallest_seqno,
+              output_meta.marked_for_compaction, output_meta.temperature,
+              output_meta.oldest_blob_file_number,
+              output_meta.oldest_ancester_time, output_meta.file_creation_time,
+              output_meta.epoch_number, output_meta.file_checksum,
+              output_meta.file_checksum_func_name, output_meta.unique_id,
+              output_meta.compensated_range_deletion_size,
+              output_meta.origin_name, delta_l0_meta);
         }
         if (use_delta_partitioned_flush) {
           edit_->SetDeltaL0PartitionSnapshot(
