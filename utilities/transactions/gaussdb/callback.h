@@ -83,6 +83,19 @@ class GaussdbTxnReadCallback : public ReadCallback {
 
   inline bool valid() { return snap_released_ == false; }
 
+  // for delta HUST
+  void SetPendingDeltaBarrier(SequenceNumber barrier) {
+    pending_delta_barrier_ = barrier;
+  }
+
+  bool HasDeltaPendingBarrier() const override {
+    return pending_delta_barrier_ != 0;
+  }
+
+  SequenceNumber GetDeltaPendingBarrier() const override {
+    return pending_delta_barrier_;
+  }
+
   void Refresh(SequenceNumber seq) override;
 
   static SequenceNumber CalcMaxVisibleSeq(
@@ -95,6 +108,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
   SequenceNumber snapshot_;
   CommitSequenceNumber csn_;
   [[maybe_unused]] SequenceNumber oldest_lsn_;
+  // for delta HUST
+  SequenceNumber pending_delta_barrier_ = 0;
   bool snap_released_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   [[maybe_unused]] bool valid_checked_ = false;
