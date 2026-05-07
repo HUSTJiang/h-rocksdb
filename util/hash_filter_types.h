@@ -51,6 +51,7 @@ struct HashFilterPartitionRuntimeState {
   uint64_t sst_bytes = 0;
   uint32_t bucket_miss_count = 0;
   size_t bucket_miss_bucket_count = 0;
+  uint64_t last_authoritative_rebuild_generation = 0;
   std::atomic<uint64_t> last_access_micros{0};
   std::atomic<uint64_t> last_promote_micros{0};
   bool base_loaded = false;
@@ -65,6 +66,8 @@ struct HashFilterPartitionRuntimeState {
         sst_bytes(other.sst_bytes),
         bucket_miss_count(other.bucket_miss_count),
         bucket_miss_bucket_count(other.bucket_miss_bucket_count),
+        last_authoritative_rebuild_generation(
+          other.last_authoritative_rebuild_generation),
         last_access_micros(
             other.last_access_micros.load(std::memory_order_relaxed)),
         last_promote_micros(
@@ -82,6 +85,8 @@ struct HashFilterPartitionRuntimeState {
     sst_bytes = other.sst_bytes;
     bucket_miss_count = other.bucket_miss_count;
     bucket_miss_bucket_count = other.bucket_miss_bucket_count;
+    last_authoritative_rebuild_generation =
+      other.last_authoritative_rebuild_generation;
     last_access_micros.store(
         other.last_access_micros.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
@@ -233,12 +238,16 @@ class HashFilterDelta {
   }
 
   void MergeFrom(const HashFilterDelta& other) {
+    from_compaction_ = from_compaction_ || other.from_compaction_;
     for (const auto& [partition_id, delta] : other.partitions_) {
       auto& [upserts, deletes] = partitions_[partition_id];
       upserts.insert(upserts.end(), delta.upserts.begin(), delta.upserts.end());
       deletes.insert(deletes.end(), delta.deletes.begin(), delta.deletes.end());
     }
   }
+
+  void MarkFromCompaction() { from_compaction_ = true; }
+  bool FromCompaction() const { return from_compaction_; }
 
   bool empty() const { return partitions_.empty(); }
   const std::unordered_map<uint32_t, PartitionDelta>& partitions() const {
@@ -247,6 +256,7 @@ class HashFilterDelta {
 
  private:
   std::unordered_map<uint32_t, PartitionDelta> partitions_;
+  bool from_compaction_ = false;
 };
 
 using CuckooFilter =
@@ -676,6 +686,12 @@ struct HashFilterVersionState {
     }
   }
 
+  void ClearPartitionInexactMiss(const uint32_t partition_id) {
+    if (inexact_miss_partitions.erase(partition_id) > 0) {
+      inexact_miss_partition_count_.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+
   void CopyPartitionMissStateFrom(const HashFilterVersionState& other) {
     unavailable_partitions = other.unavailable_partitions;
     inexact_miss_partitions = other.inexact_miss_partitions;
@@ -822,6 +838,18 @@ struct HashFilterVersionState {
 
   void RecordBucketMissInexact(const uint64_t filter_key) const {
     RecordBucketMissInexact(/*partition_id=*/0, filter_key);
+  }
+
+  void ClearBucketMissBits(const uint32_t partition_id) {
+    std::lock_guard<std::mutex> lock(bucket_miss_mutex_);
+    if (bucket_miss_buckets_.erase(partition_id) > 0) {
+      bucket_miss_partition_count_.fetch_sub(1, std::memory_order_relaxed);
+    }
+    bucket_miss_counts_.erase(partition_id);
+    auto& runtime_state = MutablePartitionRuntimeState(partition_id);
+    runtime_state.bucket_miss_count = 0;
+    runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
+    runtime_state.RefreshBenefitScore();
   }
 
   void CopyBucketMissBitsFrom(const HashFilterVersionState& other) {

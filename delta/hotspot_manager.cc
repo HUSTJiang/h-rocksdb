@@ -1,6 +1,7 @@
 #include "delta/hotspot_manager.h"
 
 #include <algorithm>
+#include "delta/delta_cuid_collector.h"
 #include <cinttypes>
 #include <cstring>
 
@@ -65,8 +66,8 @@ bool DecodeWalRecord(const Slice& raw, GDCTDeleteRecord* record) {
   record->scan_seq_barrier      = DecodeFixed64(p); p += 8;
   record->commit_csn            = DecodeFixed64(p);
 
-  return record->record_type == GDCTRecordType::kMergeCommit ||
-         record->record_type == GDCTRecordType::kPrunedCutoff;
+    return record->record_type == GDCTRecordType::kMergeCommit ||
+      record->record_type == GDCTRecordType::kPrunedCutoff;
 }
 
 // Thread-local intercept context written by GaussdbTxn before WriteImpl.
@@ -147,6 +148,25 @@ bool HotspotManager::ShouldDropDuringCompaction(
       gdct_key, put_seq, oldest_active_reader_snap_csn);
 }
 
+void HotspotManager::ApplyNewSSTToGDCT(uint64_t file_id,
+                                        const std::string& cuid_blob) {
+  const auto keys = DeserializeGDCTCUIDs(cuid_blob);
+  GDCTFileRef file_ref;
+  file_ref.file_id = file_id;
+  for (const auto& k : keys) {
+    delete_table_.ApplyFlushChange(k, file_ref);
+  }
+}
+
+void HotspotManager::RemoveSSTFromGDCT(uint64_t file_id,
+                                        const std::string& cuid_blob) {
+  const auto keys = DeserializeGDCTCUIDs(cuid_blob);
+  const std::vector<uint64_t> file_ids{file_id};
+  for (const auto& k : keys) {
+    delete_table_.UntrackFiles(k, file_ids);
+  }
+}
+
 bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {
   GDCTKey gdct_key;
   if (!ExtractGDCTKey(key, &gdct_key)) {
@@ -155,7 +175,8 @@ bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {
   return delete_table_.TrackPhysicalUnit(gdct_key, phys_id);
 }
 
-// Phase 1 of two-phase GDCT: intercept the Delete during WriteImpl.
+// Phase 1 of GDCT: intercept the Delete during WriteImpl and materialize the
+// newest pending barrier immediately.
 // The TLS context must be set by GaussdbTxn before calling WriteImpl.
 Status HotspotManager::InterceptDelete(const Slice& key) {
   const GDCTInterceptContext& ctx = tls_gdct_intercept_ctx;
@@ -168,6 +189,8 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   if (!ExtractGDCTKey(key, &gdct_key)) {
     return Status::NotSupported("GDCT key not found");
   }
+
+  delete_table_.SetPendingRecord(gdct_key, ctx.scan_seq_barrier);
 
   std::lock_guard<std::mutex> lock(pending_merges_mutex_);
   auto it = pending_merges_.find(ctx.xid);
@@ -189,7 +212,7 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   return Status::OK();
 }
 
-// Phase 2: commit — publish to GlobalDeleteCountTable and write WAL.
+// Commit: persist the record and attach commit_csn to the existing barrier.
 void HotspotManager::OnCUCommit(Xid xid, uint64_t commit_csn) {
   PendingMergeRecord pending;
   {
@@ -226,10 +249,15 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t commit_csn) {
            xid, pending.gdct_key.cuid, commit_csn);
 }
 
-// Rollback: discard pending state without publishing.
+// Rollback: discard pending state and clear the uncommitted barrier.
 void HotspotManager::OnCURollback(Xid xid) {
   std::lock_guard<std::mutex> lock(pending_merges_mutex_);
-  pending_merges_.erase(xid);
+  auto it = pending_merges_.find(xid);
+  if (it == pending_merges_.end()) {
+    return;
+  }
+  delete_table_.ClearPendingRecord(it->second.gdct_key);
+  pending_merges_.erase(it);
 }
 
 // ---------- WAL internals ----------
@@ -399,14 +427,8 @@ void HotspotManager::RecoverGDCT() {
       delete_table_.PublishCommittedRecord(record.key, record.scan_seq_barrier,
                                            record.commit_csn);
     } else if (record.record_type == GDCTRecordType::kPrunedCutoff) {
-      // Restore pruned watermarks by calling PruneObsoleteRecords.
-      if (record.scan_seq_barrier > 0) {
-        // Publish a dummy record with commit_csn = 0 so that
-        // pruning will advance the per-entry watermarks.
-        delete_table_.PublishCommittedRecord(
-            record.key, record.scan_seq_barrier, 0);
-        delete_table_.PruneObsoleteRecords(0);
-      }
+      // Legacy record from the old multi-record/pruned-cutoff design.
+      // The single-entry model no longer emits or relies on this record type.
     }
     ++recovered_count;
   }

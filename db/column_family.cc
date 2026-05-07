@@ -25,6 +25,8 @@
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/delta_l0.h"
+#include "delta/delta_cuid_collector.h"
+#include "delta/hotspot_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
@@ -645,6 +647,18 @@ ColumnFamilyData::ColumnFamilyData(
 
   // Convert user defined table properties collector factories to internal ones.
   GetIntTblPropCollectorFactory(ioptions_, &int_tbl_prop_collector_factories_);
+
+  // for delta HUST
+  // Automatically inject DeltaCUIDCollectorFactory for the delta CF so that
+  // every SST written for this CF will carry the gdct_cuids property.
+  // ioptions_.hotspot_manager is non-null only when HotspotManager has been
+  // initialised for this DB instance.
+  if (ioptions_.hotspot_manager != nullptr &&
+      ioptions_.hotspot_manager->IsDeltaColumnFamily(name_)) {
+    int_tbl_prop_collector_factories_.emplace_back(
+        new UserKeyTablePropertiesCollectorFactory(
+            std::make_shared<DeltaCUIDCollectorFactory>()));
+  }
 
   // if _dummy_versions is nullptr, then this is a dummy column family.
   if (_dummy_versions != nullptr) {

@@ -668,7 +668,7 @@ class DBImpl : public DB {
     PinnableWideColumns* columns = nullptr;
     std::string* timestamp = nullptr;
     bool* value_found = nullptr;
-    // for delta
+    // for delta HUST
     SequenceNumber* seq = nullptr;
     ReadCallback* callback = nullptr;
     bool* is_blob_index = nullptr;

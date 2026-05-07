@@ -481,7 +481,7 @@ bool CompactionIterator::ShouldDropForGDCTCompaction() const {
   if (hotspot_manager_ == nullptr) {
     return false;
   }
-  // 只对 value、blob index、wide-column 数据做 filter
+  // 只对 value、blob index、wide-column 数据做 filter？
   if (ikey_.type != kTypeValue && ikey_.type != kTypeBlobIndex &&
       ikey_.type != kTypeWideColumnEntity) {
     return false;
@@ -657,7 +657,7 @@ void CompactionIterator::NextFromInput() {
     if (need_skip) {
       // This case is handled below.
     } else if (ShouldDropForGDCTCompaction()) {
-      // for delta
+      // for delta HUST
       ++iter_stats_.num_record_drop_hidden;
       ++iter_stats_.num_record_drop_obsolete;
       AdvanceInputIter();

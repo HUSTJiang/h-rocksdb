@@ -258,7 +258,7 @@ bool DBIter::SetValueAndColumnsFromEntity(Slice slice) {
   return true;
 }
 
-// for delta, get fileid
+// for delta HUST, get fileid
 uint64_t GetCurrentPhysUnitId(InternalIterator* internal_iter) {
   if (internal_iter == nullptr) return 0;
   return internal_iter->GetPhysicalId();
@@ -1425,17 +1425,24 @@ bool DBIter::TooManyInternalKeysSkipped(bool increment) {
   return false;
 }
 
-// for delta
+// for delta HUST
 bool DBIter::IsDeltaVisible(const Slice& user_key_without_ts,
                             SequenceNumber sequence) const {
   if (!delta_visibility_enabled_ || hotspot_manager_ == nullptr) {
     return true;
   }
+
+  // for delta HUST
+  if (read_callback_ != nullptr && read_callback_->HasDeltaPendingBarrier() &&
+      sequence <= read_callback_->GetDeltaPendingBarrier()) {
+    return false;
+  }
+
   return !hotspot_manager_->ShouldHideForRead(user_key_without_ts, sequence,
                                               delta_snap_csn_);
 }
 
-// for delta, add user_key_without_ts
+// for delta HUST, add user_key_without_ts
 bool DBIter::IsVisible(const Slice& user_key_without_ts,
                        SequenceNumber sequence, const Slice& ts,
                        bool* more_recent) {
@@ -1457,7 +1464,7 @@ bool DBIter::IsVisible(const Slice& user_key_without_ts,
   if (!(visible_by_seq && visible_by_ts)) {
     return false;
   }
-  // for delta 
+  // for delta HUST
   return IsDeltaVisible(user_key_without_ts, sequence);
 }
 

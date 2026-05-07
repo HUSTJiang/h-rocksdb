@@ -17,6 +17,8 @@
 #include "db/builder.h"
 #include "db/compaction/clipping_iterator.h"
 #include "db/delta_l0.h"
+#include "delta/delta_cuid_collector.h"
+#include "delta/hotspot_manager.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
 #include "db/event_helpers.h"
@@ -1278,6 +1280,15 @@ Status FlushJob::WriteLevel0Table() {
               file_meta.delta_l0_meta.partition_generation =
                   partitioned_iter.current_partition().generation;
             }
+            // 更新 GDCT 文件引用计数：将本 SST 中包含的所有 cuid 注册到 GDCT。
+            HotspotManager* hm = db_options_.hotspot_manager.get();
+            if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
+              auto it = file_table_properties.user_collected_properties.find(
+                  kGDCTCUIDsPropertyKey);
+              if (it != file_table_properties.user_collected_properties.end()) {
+                hm->ApplyNewSSTToGDCT(file_meta.fd.GetNumber(), it->second);
+              }
+            }
             output_metas.emplace_back(file_meta);
             if (first_output) {
               meta_ = file_meta;
@@ -1320,6 +1331,14 @@ Status FlushJob::WriteLevel0Table() {
         io_s.PermitUncheckedError();
         if (s.ok() && meta_.fd.GetFileSize() > 0) {
           MaybePopulateDeltaL0FileMeta(cfd_->GetName(), 0, &meta_);
+          HotspotManager* hm = db_options_.hotspot_manager.get();
+          if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
+            auto it = table_properties_.user_collected_properties.find(
+                kGDCTCUIDsPropertyKey);
+            if (it != table_properties_.user_collected_properties.end()) {
+              hm->ApplyNewSSTToGDCT(meta_.fd.GetNumber(), it->second);
+            }
+          }
           output_metas.emplace_back(meta_);
         }
       }

@@ -239,7 +239,8 @@ class DBIter final : public Iterator {
   void PrevInternal(const Slice* prefix);
   bool TooManyInternalKeysSkipped(bool increment = true);
   
-  // for delta CF, we need to check if the record is visible by GDCT. 
+  // for delta HUST
+  // for delta CF, we need to check if the record is visible by GDCT.
   bool IsVisible(const Slice& user_key_without_ts, SequenceNumber sequence,
                  const Slice& ts,
                  bool* more_recent = nullptr);

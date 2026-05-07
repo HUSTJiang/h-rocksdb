@@ -56,6 +56,8 @@
 #include "db/write_batch_internal.h"
 #include "db/write_callback.h"
 #include "delta/hotspot_manager.h"
+#include "delta/delta_cuid_collector.h"
+#include "db/table_properties_collector.h"
 #include "env/unique_id_gen.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -322,6 +324,15 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
       options, hotspot_dir, delta_cf_name,
       &delta_cfd->internal_comparator());
   immutable_db_options_.hotspot_manager = hotspot_manager_;
+
+  // for delta HUST
+  // Inject DeltaCUIDCollectorFactory so every SST in the delta CF will embed
+  // a gdct_cuids property used for GDCT file-reference tracking and GC.
+  // This must be done before any flush/compaction background thread starts,
+  // which is satisfied here (DB open is still in progress).
+  delta_cfd->AppendIntTblPropCollectorFactory(
+      std::make_unique<UserKeyTablePropertiesCollectorFactory>(
+          std::make_shared<DeltaCUIDCollectorFactory>()));
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "[DBImpl] HotspotManager initialized at %s",
@@ -2164,7 +2175,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
           reinterpret_cast<const SnapshotImpl*>(read_options.snapshot)->number_;
     }
   } else {
-    // for delta HUST
+    // for delta HUST,
     snapshot = GetLastPublishedSequence();
     if (get_impl_options.callback) {
       // The unprep_seqs are not published for write unprepared, so it could
@@ -2393,13 +2404,23 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
 
     ReturnAndCleanupSuperVersion(cfd, sv);
     // for delta HUST
-    // 调用 GDCT 可见性判断；如果这条记录对当前读视图不可见，
-    // 就把结果改成 NotFound
+    // 先按 txn-local pending barrier 处理 self-read，再按 GDCT 的
+    // committed barrier 处理外部可见性。
     if (s.ok() && get_impl_options.get_value && hotspot_manager_ != nullptr &&
         hotspot_manager_->IsDeltaColumnFamily(cfd->GetName()) &&
-        lookup_seq != nullptr && *lookup_seq != kMaxSequenceNumber &&
-        hotspot_manager_->ShouldHideForRead(
-          key, *lookup_seq, static_cast<uint64_t>(read_options.snapshot_csn))) {
+        lookup_seq != nullptr && *lookup_seq != kMaxSequenceNumber) {
+      bool should_hide = false;
+      if (get_impl_options.callback != nullptr &&
+          get_impl_options.callback->HasDeltaPendingBarrier() &&
+          *lookup_seq <=
+              get_impl_options.callback->GetDeltaPendingBarrier()) {
+        should_hide = true;
+      } else if (hotspot_manager_->ShouldHideForRead(
+                     key, *lookup_seq,
+                     static_cast<uint64_t>(read_options.snapshot_csn))) {
+        should_hide = true;
+      }
+      if (should_hide) {
       if (get_impl_options.value != nullptr) {
         get_impl_options.value->Reset();
       }
@@ -2413,6 +2434,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
         *get_impl_options.value_found = false;
       }
       s = Status::NotFound();
+      }
     }
 
     RecordInHistogram(stats_, BYTES_PER_READ, size);
@@ -3642,7 +3664,7 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(const ReadOptions& read_options,
   // that they are likely to be in the same cache line and/or page.
   
 
-  // for delta
+  // for delta HUST
   // The snapshot_csn from read_options is passed through as frozen_delta_read_epoch
   // (which is now actually a frozen delta snap CSN in the new CSN-based design).
   // Pass UINT64_MAX to let DBIter pick it up from read_options.snapshot_csn directly.

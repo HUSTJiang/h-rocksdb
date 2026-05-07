@@ -923,6 +923,13 @@ Status GaussdbTxn::WriteRollbackKeys(const LockTracker& lock_tracker,
 
 Status GaussdbTxn::RollbackInternal() {
   if (unprep_seqs_.empty()) {
+    // for delta HUST, rollback logic
+    if (validation_csn_ != kInvalidCsn) {
+      auto* hotspot_mgr = db_impl_->GetHotspotManager();
+      if (hotspot_mgr) {
+        hotspot_mgr->OnCURollback(xid_);
+      }
+    }
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
                    "Txn[%llu] has no write, no need to rollback", xid_);
     return Status::OK();
@@ -956,6 +963,13 @@ Status GaussdbTxn::RollbackInternal() {
   if (!s.ok()) {
     DeleteTwoPhaseTxn(false);
     return s;
+  }
+  // for delta HUST
+  if (validation_csn_ != kInvalidCsn) {
+    auto* hotspot_mgr = db_impl_->GetHotspotManager();
+    if (hotspot_mgr) {
+      hotspot_mgr->OnCURollback(xid_);
+    }
   }
   InvariantCheckAfterDBWrite(WriteDBReason::Rollback);
 
@@ -992,6 +1006,8 @@ void GaussdbTxn::Clear() {
   }
   active_internal_iterators_.clear();
   untracked_keys_.clear();
+  // for delta HUST, reset merge_scan_seq_barrier_ to 0
+  merge_scan_seq_barrier_ = 0;
   TransactionBaseImpl::Clear();
 }
 
@@ -1174,6 +1190,8 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
+  // for delta HUST, set callback in read
+  callback.SetPendingDeltaBarrier(merge_scan_seq_barrier_);
   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
                                       keys, values, statuses, sorted_input,
                                       &callback);
@@ -1204,6 +1222,8 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
+  // for delta HUST, set callback in read
+  callback.SetPendingDeltaBarrier(merge_scan_seq_barrier_);
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
                                             value, &callback);
   if (LIKELY(callback.valid())) {
@@ -1504,7 +1524,10 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
 
 CommitSequenceNumber GaussdbTxn::GetValidationCsn() { return validation_csn_; }
 
-void GaussdbTxn::ClearSnapshot() { validation_csn_ = kInvalidCsn; }
+void GaussdbTxn::ClearSnapshot() {
+  validation_csn_ = kInvalidCsn;
+  merge_scan_seq_barrier_ = 0;
+}
 
 Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }
 

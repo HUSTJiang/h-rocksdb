@@ -1030,6 +1030,9 @@ class Version {
   const std::shared_ptr<HashFilterVersionState>& hash_filter_state() const {
     return hash_filter_state_;
   }
+  std::shared_ptr<HashFilterVersionState>& mutable_hash_filter_state() {
+    return hash_filter_state_;
+  }
   void set_hash_filter_state(
       std::shared_ptr<HashFilterVersionState> hash_filter_state) {
     hash_filter_state_ = std::move(hash_filter_state);

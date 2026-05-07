@@ -48,14 +48,6 @@ enum class GDCTRecordType : uint8_t {
   kPrunedCutoff = 2,
 };
 
-// One committed GDCT record (V2 LSN barrier design).
-// A Put with put_seq <= scan_seq_barrier
-// is invisible to readers whose reader_snap_csn > commit_csn.
-struct GDCTRecord {
-  SequenceNumber scan_seq_barrier = 0;   // Delta Merge Scan 开始时的 LSN
-  uint64_t commit_csn = 0;               // 事务提交时的 CSN
-};
-
 // WAL serialisation helper (used by HotspotManager).
 struct GDCTDeleteRecord {
   GDCTRecordType record_type = GDCTRecordType::kMergeCommit;
@@ -69,18 +61,15 @@ struct GDCTFileRef {
 };
 
 struct GDCTEntry {
-  // After pruning we keep the watermarks of removed records so that the
-  // fast-path can skip the active_records loop entirely.
-  SequenceNumber max_pruned_scan_seq_barrier = 0;
+  SequenceNumber scan_seq_barrier = 0; // 最近一次 delta merge scan 的 barrier seq
+  uint64_t commit_csn = 0; // 该事务的 commit csn
 
-  // Sorted ascending by commit_csn.
-  std::vector<GDCTRecord> active_records;
-
-  std::vector<GDCTFileRef> file_refs;
-  int32_t ref_count = 0;
+  std::vector<GDCTFileRef> file_refs;  // fileids
+  int32_t ref_count = 0; // optional cache of file_refs.size() for quick access
 
   int GetRefCount() const { return ref_count; }
-  bool Empty() const { return active_records.empty() && file_refs.empty(); }
+  bool HasDeleteRecord() const { return scan_seq_barrier != 0; }
+  bool Empty() const { return !HasDeleteRecord() && file_refs.empty(); }
 };
 
 class GlobalDeleteCountTable {
@@ -93,6 +82,13 @@ class GlobalDeleteCountTable {
   void UntrackFiles(const GDCTKey& key, const std::vector<uint64_t>& file_ids);
   void ResetTracking(const GDCTKey& key);
   bool IsTracked(const GDCTKey& key) const;
+
+  // Record the latest merge barrier before commit. This is visible to the
+  // owner transaction's self-read path, but compaction must still ignore it.
+  void SetPendingRecord(const GDCTKey& key, SequenceNumber scan_seq_barrier);
+
+  // Clear an uncommitted barrier on rollback.
+  void ClearPendingRecord(const GDCTKey& key);
 
   // Publish a committed GDCT record.
   bool PublishCommittedRecord(const GDCTKey& key,

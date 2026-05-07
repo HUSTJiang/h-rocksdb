@@ -374,7 +374,7 @@ if(FAIL_ON_WARNINGS)
   if(MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /WX")
   else() # assume GCC
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-error=format -Wno-error=unused-but-set-variable -Wno-error=attributes")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-error=format -Wno-error=unused-but-set-variable -Wno-error=attributes -Wno-error=unused-function")
   endif()
 endif()
 
@@ -759,6 +759,7 @@ set(SOURCES
         db/write_thread.cc
         delta/diag_log.cc
         delta/hotspot_manager.cc
+        delta/delta_cuid_collector.cc
         delta/global_delete_count_table.cc
         env/composite_env.cc
         env/env.cc
@@ -1545,6 +1546,7 @@ if(WITH_TESTS)
         utilities/util_merge_operators_test.cc
         utilities/write_batch_with_index/write_batch_with_index_test.cc
         utilities/transactions/gaussdb/gaussdb_txn_test.cc
+        delta/gdct_txn_test.cc
         utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc
         utilities/transactions/gaussdb/backup/backup_manifest_test.cc
 	${PLUGIN_TESTS}
