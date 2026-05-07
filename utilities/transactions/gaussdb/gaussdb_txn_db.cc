@@ -465,7 +465,11 @@ struct GaussdbTxnDB::IteratorState {
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                 GaussdbTxn* txn)
       : callback(txn_db, sequence, csn, oldest_lsn,
-                 txn->GetUnpreparedSequenceNumbers()) {}
+                 txn->GetUnpreparedSequenceNumbers()) {
+    // for delta HUST, iterators need the same txn-local pending barrier as
+    // point reads so self-read can hide pre-merge versions before commit.
+    callback.SetPendingDeltaBarrier(txn->merge_scan_seq_barrier_);
+  }
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;

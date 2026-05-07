@@ -177,6 +177,7 @@ class HotspotManager {
   const InternalKeyComparator* internal_comparator_;
   DeltaOptions delta_options_;
   GlobalDeleteCountTable delete_table_;
+  // currently not used
   GaussdbTxnDB* gaussdb_txn_db_ = nullptr;
 
   // Two-phase state: xid -> pending merge record.
