@@ -377,7 +377,7 @@ append_group_args() {
         --num_column_families=2
         --num_hot_column_families=2
         --column_family_distribution=0,100
-        --index_column_family_name=Index
+        --index_column_family_name=index
         --write_buffer_size="$hash_wb"
         --max_write_buffer_number="$hash_max_wb"
         --hash_fanout="$fanout"
@@ -388,7 +388,7 @@ append_group_args() {
         --num_column_families=2
         --num_hot_column_families=2
         --column_family_distribution=0,100
-        --index_column_family_name=Index
+        --index_column_family_name=index
         --write_buffer_size="$hash_wb"
         --max_write_buffer_number="$hash_max_wb"
         --hash_fanout="$fanout"
@@ -473,6 +473,7 @@ DETAIL_COLUMNS = [
     "filter_miss",
     "filter_overflow_miss",
     "filter_unavailable",
+    "compaction_rebuild_requests",
     "filter_hit_rate",
     "partition_count",
     "calc_filter_bytes",
@@ -500,6 +501,7 @@ SUMMARY_COLUMNS = [
     "filter_miss",
     "filter_overflow_miss",
     "filter_unavailable",
+    "compaction_rebuild_requests",
     "filter_hit_rate",
     "partition_count",
     "calc_filter_bytes",
@@ -585,6 +587,7 @@ def parse_hash_filter_stats(text: str, group: str):
         "filter_miss": 0,
         "filter_overflow_miss": 0,
         "filter_unavailable": 0,
+        "compaction_rebuild_requests": 0,
         "filter_hit_rate": None,
     }
     if group != "hash_filter":
@@ -604,6 +607,10 @@ def parse_hash_filter_stats(text: str, group: str):
         text,
         r"Hash filter probes:\s+([0-9]+) \(hit ([0-9]+), miss ([0-9]+), "
         r"overflow miss ([0-9]+), unavailable ([0-9]+)\)",
+    )
+    rebuilds = parse_optional_match(
+        text,
+        r"Hash filter compaction rebuild requests:\s+([0-9]+)",
     )
 
     if loaded:
@@ -629,6 +636,9 @@ def parse_hash_filter_stats(text: str, group: str):
             defaults["filter_hit_rate"] = (
                 100.0 * defaults["filter_hit"] / defaults["filter_queries"]
             )
+
+    if rebuilds:
+        defaults["compaction_rebuild_requests"] = int(rebuilds[0])
 
     if defaults["filter_hit_rate"] is None and defaults["filter_queries"]:
         defaults["filter_hit_rate"] = (

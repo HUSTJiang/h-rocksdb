@@ -1822,6 +1822,7 @@ Status CompactionJob::InstallCompactionResults(
   }
 
   if (hash_filter_delta && !hash_filter_delta->empty()) {
+    hash_filter_delta->MarkFromCompaction();
     edit->SetHashFilterDelta(std::move(hash_filter_delta));
   }
 

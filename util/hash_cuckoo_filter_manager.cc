@@ -278,6 +278,347 @@ void ApplyResidentBudgetAfterPublish(const HashCuckooFilterManager& mgr,
   }
 }
 
+void ApplyResidentBudgetUnified(const HashCuckooFilterManager& mgr,
+                                const std::shared_ptr<HashFilterVersionState>& state,
+                                const uint64_t reserve_bytes,
+                                const uint32_t excluded_partition_id) {
+  if (state == nullptr) {
+    return;
+  }
+
+  const auto& runtime_options = mgr.runtime_options();
+  if (runtime_options.env == nullptr ||
+      runtime_options.generation_store_dir.empty() ||
+      runtime_options.max_resident_filter_bytes == 0) {
+    return;
+  }
+
+  const uint64_t trigger_budget_bytes =
+      runtime_options.max_resident_filter_bytes > reserve_bytes
+          ? runtime_options.max_resident_filter_bytes - reserve_bytes
+          : 0;
+  const HashFilterMemoryStats memory_stats =
+      HashCuckooFilterManager::GetVersionStateMemoryStats(state);
+  if (memory_stats.filter_bytes <= trigger_budget_bytes) {
+    return;
+  }
+
+  const uint64_t now_micros = CurrentMicros(mgr);
+
+  HashFilterResidencyManagerOptions residency_options;
+  residency_options.max_resident_bytes =
+      runtime_options.max_resident_filter_bytes;
+  residency_options.min_residency_time_micros =
+      runtime_options.min_residency_time_micros;
+
+  HashFilterResidencyManager residency_manager(residency_options);
+  HashFilterResidencyManager::PartitionStateMap partition_states;
+  partition_states.reserve(state->partitions.size());
+  for (const auto& [resident_partition_id, resident_filter] : state->partitions) {
+    if (resident_partition_id == excluded_partition_id) {
+      continue;
+    }
+    if (resident_filter == nullptr) {
+      continue;
+    }
+    partition_states.emplace(resident_partition_id,
+                             state->GetPartitionState(resident_partition_id));
+  }
+
+  const uint64_t bucket_miss_bytes = state->BucketMissCacheBytes();
+  const uint64_t target_budget_bytes =
+      runtime_options.max_resident_filter_bytes > bucket_miss_bytes
+          ? runtime_options.max_resident_filter_bytes - bucket_miss_bytes
+          : 0;
+  residency_manager.EvictToBudgetBytes(&partition_states, now_micros,
+                                       target_budget_bytes);
+  for (const auto& [resident_partition_id, resident_state] : partition_states) {
+    (void)resident_partition_id;
+    state->ApplyPartitionState(resident_state);
+  }
+}
+
+std::shared_ptr<HashFilterVersionState> CloneVersionStateForCow(
+    const HashCuckooFilterManager& mgr,
+    const std::shared_ptr<HashFilterVersionState>& base_state) {
+  if (base_state == nullptr) {
+    return nullptr;
+  }
+  auto cloned =
+      mgr.NewVersionState(base_state->generation, base_state->generation_store_key);
+  cloned->partitions = base_state->partitions;
+  cloned->partition_runtime_states = base_state->partition_runtime_states;
+  cloned->CopyPartitionMissStateFrom(*base_state);
+  cloned->CopyBucketMissBitsFrom(*base_state);
+  return cloned;
+}
+
+bool ShouldTriggerAuthoritativeRebuild(
+    const HashCuckooFilterManager& mgr,
+    const std::shared_ptr<HashFilterVersionState>& state,
+    const uint32_t partition_id,
+    const HashFilterAuthoritativeRebuildOptions& options,
+    const bool after_compaction) {
+  if (state == nullptr) {
+    return false;
+  }
+  if (!after_compaction) {
+    return false;
+  }
+  if (options.expected_generation != 0 &&
+      state->generation != options.expected_generation) {
+    return false;
+  }
+  const size_t bucket_count = state->BucketMissBucketCount();
+  if (bucket_count == 0) {
+    return false;
+  }
+  const double pollution =
+      static_cast<double>(state->BucketMissSetCount(partition_id)) /
+      static_cast<double>(bucket_count);
+  if (pollution < options.bucket_miss_pollution_threshold) {
+    return false;
+  }
+  if (options.pre_compaction_total_entries <
+      static_cast<uint64_t>(mgr.default_capacity()) * 2) {
+    return false;
+  }
+  const auto* runtime_state = state->FindPartitionRuntimeState(partition_id);
+  if (runtime_state != nullptr &&
+      runtime_state->last_authoritative_rebuild_generation != 0 &&
+      options.min_generation_gap > 0 &&
+      state->generation <=
+          runtime_state->last_authoritative_rebuild_generation +
+              options.min_generation_gap - 1) {
+    return false;
+  }
+  return true;
+}
+
+struct AuthoritativeRebuildResult {
+  Status status;
+  std::unique_ptr<CuckooFilter> filter;
+  uint32_t sst_count = 0;
+  uint64_t sst_bytes = 0;
+  uint64_t total_sst_entries = 0;
+  uint64_t post_compaction_unique_entries = 0;
+};
+
+Status ReadHashRouteEntriesFromTableCache(
+    TableCache* table_cache, const ReadOptions& options,
+    const InternalKeyComparator& internal_comparator,
+    const FileMetaData& file_meta, uint32_t partition_id,
+    std::vector<HashRouteEntry>* entries,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    uint64_t max_file_size_for_l0_meta_pin);
+
+AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
+    const HashCuckooFilterManager& mgr,
+    const VersionStorageInfo& storage_info,
+    TableCache* table_cache,
+    const InternalKeyComparator& internal_comparator,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    const uint64_t max_file_size_for_l0_meta_pin,
+    const uint32_t partition_id) {
+  AuthoritativeRebuildResult result;
+  result.status = Status::OK();
+  if (table_cache == nullptr || !table_cache->IsBlockBasedTableFactory()) {
+    result.status = Status::NotSupported("hash route shard requires block-based table");
+    return result;
+  }
+  if (storage_info.num_levels() <= 1) {
+    result.status = Status::InvalidArgument("storage has insufficient levels");
+    return result;
+  }
+  const uint32_t bottom_level =
+      static_cast<uint32_t>(storage_info.num_levels() - 1);
+  if (HashTreeRouting::PartitionLevel(partition_id) >= bottom_level) {
+    result.status = Status::InvalidArgument("partition belongs to bottom level");
+    return result;
+  }
+
+  std::vector<const FileMetaData*> partition_files;
+  for (const auto& [pid, files] : storage_info.FilesByPartition()) {
+    if (pid != partition_id) {
+      continue;
+    }
+    for (const FileMetaData* file : files) {
+      if (file != nullptr) {
+        partition_files.push_back(file);
+        result.sst_bytes += file->fd.GetFileSize();
+      }
+    }
+    break;
+  }
+  result.sst_count = static_cast<uint32_t>(partition_files.size());
+  std::sort(partition_files.begin(), partition_files.end(),
+            [](const FileMetaData* left, const FileMetaData* right) {
+              if (left->fd.largest_seqno != right->fd.largest_seqno) {
+                return left->fd.largest_seqno < right->fd.largest_seqno;
+              }
+              if (left->fd.smallest_seqno != right->fd.smallest_seqno) {
+                return left->fd.smallest_seqno < right->fd.smallest_seqno;
+              }
+              return left->fd.GetNumber() < right->fd.GetNumber();
+            });
+
+  std::unordered_map<uint32_t, KSE> latest_entries;
+  for (const FileMetaData* file : partition_files) {
+    ReadOptions read_options;
+    std::vector<HashRouteEntry> entries;
+    Status s = ReadHashRouteEntriesFromTableCache(
+        table_cache, read_options, internal_comparator, *file, partition_id,
+        &entries, prefix_extractor, max_file_size_for_l0_meta_pin);
+    if (s.IsNotFound()) {
+      continue;
+    }
+    if (!s.ok()) {
+      result.status = s;
+      return result;
+    }
+    result.total_sst_entries += static_cast<uint64_t>(entries.size());
+    for (const auto& [hash_value, kse] : entries) {
+      latest_entries[hash_value] = kse;
+    }
+  }
+
+  result.post_compaction_unique_entries =
+      static_cast<uint64_t>(latest_entries.size());
+  if (result.post_compaction_unique_entries > mgr.default_capacity()) {
+    return result;
+  }
+  result.filter = std::make_unique<CuckooFilter>(mgr.default_capacity());
+  for (const auto& [hash_value, kse] : latest_entries) {
+    const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+    (void)result.filter->Add(filter_key, kse);
+  }
+  return result;
+}
+
+struct AuthoritativeRebuildTaskContext {
+  const HashCuckooFilterManager* mgr = nullptr;
+  std::shared_ptr<HashFilterVersionState>* current_state = nullptr;
+  uint32_t partition_id = 0;
+  const VersionStorageInfo* storage_info = nullptr;
+  TableCache* table_cache = nullptr;
+  const InternalKeyComparator* internal_comparator = nullptr;
+  std::shared_ptr<const SliceTransform> prefix_extractor;
+  uint64_t max_file_size_for_l0_meta_pin = 0;
+  HashFilterAuthoritativeRebuildOptions options;
+  bool after_compaction = false;
+  uint64_t expected_generation_key = 0;
+};
+
+void RunAuthoritativeRebuildTask(void* arg) {
+  std::unique_ptr<AuthoritativeRebuildTaskContext> context(
+      static_cast<AuthoritativeRebuildTaskContext*>(arg));
+  if (context == nullptr || context->mgr == nullptr) {
+    return;
+  }
+  const HashCuckooFilterManager* mgr = context->mgr;
+  const uint32_t partition_id = context->partition_id;
+  TEST_SYNC_POINT_CALLBACK(
+      "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskStart",
+      const_cast<uint32_t*>(&partition_id));
+  const auto finish_guard = [&]() {
+    TEST_SYNC_POINT_CALLBACK(
+        "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskDone",
+        const_cast<uint32_t*>(&partition_id));
+    mgr->FinishAuthoritativeRebuild(partition_id);
+  };
+
+  const std::shared_ptr<HashFilterVersionState> current_snapshot =
+      std::atomic_load(context->current_state);
+  if (!ShouldTriggerAuthoritativeRebuild(*mgr, current_snapshot, partition_id,
+                                         context->options,
+                                         context->after_compaction)) {
+    finish_guard();
+    return;
+  }
+  if (context->expected_generation_key != 0 && current_snapshot != nullptr &&
+      current_snapshot->generation_store_key != 0 &&
+      current_snapshot->generation_store_key != context->expected_generation_key) {
+    finish_guard();
+    return;
+  }
+
+  AuthoritativeRebuildResult rebuild_result = BuildAuthoritativeFilterFromSst(
+      *mgr, *context->storage_info, context->table_cache,
+      *context->internal_comparator, context->prefix_extractor,
+      context->max_file_size_for_l0_meta_pin, partition_id);
+  if (!rebuild_result.status.ok()) {
+    finish_guard();
+    return;
+  }
+  if (rebuild_result.post_compaction_unique_entries > mgr->default_capacity()) {
+    finish_guard();
+    return;
+  }
+  if (rebuild_result.sst_count > 0) {
+    const unsigned __int128 projected_items =
+        static_cast<unsigned __int128>(rebuild_result.total_sst_entries) *
+        static_cast<unsigned __int128>(context->storage_info->hash_fanout());
+    const unsigned __int128 capacity_bound =
+        static_cast<unsigned __int128>(mgr->default_capacity()) *
+        static_cast<unsigned __int128>(rebuild_result.sst_count);
+    if (projected_items < capacity_bound) {
+      finish_guard();
+      return;
+    }
+  }
+
+  std::shared_ptr<HashFilterVersionState> before_cas =
+      std::atomic_load(context->current_state);
+  if (!ShouldTriggerAuthoritativeRebuild(*mgr, before_cas, partition_id,
+                                         context->options,
+                                         context->after_compaction)) {
+    finish_guard();
+    return;
+  }
+  if (context->expected_generation_key != 0 && before_cas != nullptr &&
+      before_cas->generation_store_key != 0 &&
+      before_cas->generation_store_key != context->expected_generation_key) {
+    finish_guard();
+    return;
+  }
+
+  auto new_state = CloneVersionStateForCow(*mgr, before_cas);
+  if (new_state == nullptr) {
+    finish_guard();
+    return;
+  }
+  if (rebuild_result.filter != nullptr && rebuild_result.filter->Size() > 0) {
+    new_state->SetPartitionBaseFilter(
+        partition_id,
+        std::shared_ptr<const CuckooFilter>(rebuild_result.filter.release()));
+  } else {
+    new_state->SetPartitionBaseFilter(partition_id, nullptr);
+  }
+  new_state->ClearPartitionUnavailable(partition_id);
+  new_state->ClearPartitionInexactMiss(partition_id);
+  new_state->ClearBucketMissBits(partition_id);
+  auto& runtime_state = new_state->MutablePartitionRuntimeState(partition_id);
+  runtime_state.base_loaded =
+      new_state->FindPartitionBaseFilter(partition_id) != nullptr &&
+      *(new_state->FindPartitionBaseFilter(partition_id)) != nullptr;
+  runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
+  runtime_state.last_authoritative_rebuild_generation = new_state->generation;
+  const uint64_t now_micros = CurrentMicros(*mgr);
+  runtime_state.SetLastAccessMicros(now_micros);
+  runtime_state.SetLastPromoteMicros(now_micros);
+  UpdatePartitionBenefitProfile(new_state.get(), partition_id,
+                                rebuild_result.sst_count,
+                                rebuild_result.sst_bytes);
+  new_state->SyncPartitionResidencyProfile(partition_id);
+  ApplyResidentBudgetUnified(*mgr, new_state,
+                             /*reserve_bytes=*/0,
+                             /*excluded_partition_id=*/partition_id);
+  std::shared_ptr<HashFilterVersionState> expected = before_cas;
+  (void)std::atomic_compare_exchange_strong(context->current_state, &expected,
+                                            new_state);
+  finish_guard();
+}
+
 void RefreshPartitionBenefitScoresFromStorageInfo(
     HashFilterVersionState* state, const VersionStorageInfo& storage_info) {
   if (state == nullptr) {
@@ -421,7 +762,10 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
       !runtime_options.generation_store_dir.empty()) {
     const Status publish_status = mgr.PublishVersionState(*state, generation_key);
     if (publish_status.ok()) {
-      ApplyResidentBudgetAfterPublish(mgr, state);
+      ApplyResidentBudgetUnified(
+          mgr, state,
+          /*reserve_bytes=*/0,
+          /*excluded_partition_id=*/std::numeric_limits<uint32_t>::max());
     }
   }
 
@@ -794,44 +1138,10 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     RecordOperationStats(op_stats);
   }
 
-  // Enforce resident-budget continuously on runtime deltas as well, not only
-  // during full snapshot rebuilds. Otherwise partitions can remain hot and
-  // resident indefinitely, and strict cold/load paths never get exercised.
-  if (runtime_options_.env != nullptr &&
-      !runtime_options_.generation_store_dir.empty() &&
-      runtime_options_.max_resident_filter_bytes > 0) {
-    const HashFilterMemoryStats memory_stats =
-        GetVersionStateMemoryStats(new_state);
-    if (memory_stats.filter_bytes > runtime_options_.max_resident_filter_bytes) {
-      HashFilterResidencyManager::PartitionStateMap partition_states;
-      partition_states.reserve(new_state->partitions.size());
-      for (const auto& [partition_id, filter] : new_state->partitions) {
-        if (filter == nullptr) {
-          continue;
-        }
-        partition_states.emplace(partition_id,
-                                 new_state->GetPartitionState(partition_id));
-      }
-
-      HashFilterResidencyManagerOptions residency_options;
-      residency_options.min_residency_time_micros =
-          runtime_options_.min_residency_time_micros;
-
-      HashFilterResidencyManager residency_manager(residency_options);
-      const uint64_t bucket_miss_bytes = new_state->BucketMissCacheBytes();
-      const uint64_t resident_budget_bytes =
-          runtime_options_.max_resident_filter_bytes > bucket_miss_bytes
-              ? runtime_options_.max_resident_filter_bytes - bucket_miss_bytes
-              : 0;
-      residency_manager.EvictToBudgetBytes(&partition_states, now_micros,
-                                           resident_budget_bytes);
-
-      for (const auto& [partition_id, partition_state] : partition_states) {
-        (void)partition_id;
-        new_state->ApplyPartitionState(partition_state);
-      }
-    }
-  }
+  ApplyResidentBudgetUnified(*this, new_state,
+                             /*reserve_bytes=*/0,
+                             /*excluded_partition_id=*/
+                                 std::numeric_limits<uint32_t>::max());
   return new_state;
 }
 
@@ -1045,6 +1355,7 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
                                  (bucket_miss_found ? bucket_miss_snapshot.size()
                                                     : 0);
   const uint64_t estimated_bytes64 = static_cast<uint64_t>(estimated_bytes);
+  ApplyResidentBudgetUnified(*this, state, estimated_bytes64, partition_id);
   const HashFilterMemoryStats current_memory_stats =
       GetVersionStateMemoryStats(state);
   std::unique_ptr<LoadPartitionEvictionContext> eviction_context;
@@ -1138,6 +1449,84 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
   finish_guard();
   if (loaded != nullptr) {
     *loaded = true;
+  }
+  return Status::OK();
+}
+
+bool HashCuckooFilterManager::TryBeginAuthoritativeRebuild(
+    const uint32_t partition_id) const {
+  std::lock_guard<std::mutex> lock(authoritative_rebuild_mutex_);
+  return authoritative_rebuild_inflight_.insert(partition_id).second;
+}
+
+void HashCuckooFilterManager::FinishAuthoritativeRebuild(
+    const uint32_t partition_id) const {
+  std::lock_guard<std::mutex> lock(authoritative_rebuild_mutex_);
+  authoritative_rebuild_inflight_.erase(partition_id);
+}
+
+uint64_t HashCuckooFilterManager::GetAuthoritativeRebuildRequestCount() const {
+  return authoritative_rebuild_requests_.load(std::memory_order_relaxed);
+}
+
+Status HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync(
+    std::shared_ptr<HashFilterVersionState>* current_state,
+    const uint32_t partition_id, const VersionStorageInfo& storage_info,
+    TableCache* table_cache,
+    const InternalKeyComparator& internal_comparator,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    const uint64_t max_file_size_for_l0_meta_pin,
+    const HashFilterAuthoritativeRebuildOptions& options,
+    const bool after_compaction, bool* submitted) const {
+  if (submitted != nullptr) {
+    *submitted = false;
+  }
+  if (current_state == nullptr) {
+    return Status::InvalidArgument("current_state is null");
+  }
+  if (runtime_options_.env == nullptr) {
+    return Status::NotSupported("runtime env is null");
+  }
+  if (!after_compaction) {
+    return Status::OK();
+  }
+
+  const std::shared_ptr<HashFilterVersionState> current_snapshot =
+      std::atomic_load(current_state);
+  if (!ShouldTriggerAuthoritativeRebuild(*this, current_snapshot, partition_id,
+                                         options, after_compaction)) {
+    return Status::OK();
+  }
+
+  const uint64_t expected_generation_key =
+      ComputeGenerationKeyFromStorageInfo(storage_info);
+  if (current_snapshot != nullptr &&
+      current_snapshot->generation_store_key != 0 &&
+      current_snapshot->generation_store_key != expected_generation_key) {
+    return Status::Aborted("generation_store_key mismatch");
+  }
+
+  authoritative_rebuild_requests_.fetch_add(1, std::memory_order_relaxed);
+  if (!TryBeginAuthoritativeRebuild(partition_id)) {
+    return Status::TryAgain("authoritative rebuild already in progress");
+  }
+
+  auto* context = new AuthoritativeRebuildTaskContext();
+  context->mgr = this;
+  context->current_state = current_state;
+  context->partition_id = partition_id;
+  context->storage_info = &storage_info;
+  context->table_cache = table_cache;
+  context->internal_comparator = &internal_comparator;
+  context->prefix_extractor = prefix_extractor;
+  context->max_file_size_for_l0_meta_pin = max_file_size_for_l0_meta_pin;
+  context->options = options;
+  context->after_compaction = after_compaction;
+  context->expected_generation_key = expected_generation_key;
+  runtime_options_.env->Schedule(&RunAuthoritativeRebuildTask, context,
+                                 Env::Priority::LOW);
+  if (submitted != nullptr) {
+    *submitted = true;
   }
   return Status::OK();
 }

@@ -6067,6 +6067,38 @@ Status VersionSet::ProcessManifestWrites(
                                        version->version_number(),
                                        version->storage_info());
             version->set_hash_filter_state(std::move(new_state));
+            if (hash_filter_delta->FromCompaction()) {
+              const MutableCFOptions* latest_mutable_cf_options =
+                  last_writer->cfd->GetLatestMutableCFOptions();
+              auto* table_cache = const_cast<TableCache*>(
+                  last_writer->cfd->table_cache());
+              if (latest_mutable_cf_options != nullptr &&
+                  table_cache != nullptr) {
+                HashFilterAuthoritativeRebuildOptions rebuild_options;
+                rebuild_options.expected_generation = version->version_number();
+                rebuild_options.require_entries_below_capacity = true;
+                rebuild_options.bucket_miss_pollution_threshold = 0.5;
+                for (const auto& [partition_id, ignored_delta] :
+                     hash_filter_delta->partitions()) {
+                  (void)ignored_delta;
+                  const auto* base_partition_filter =
+                      base_state->FindPartitionBaseFilter(partition_id);
+                  rebuild_options.pre_compaction_total_entries =
+                      base_partition_filter != nullptr &&
+                              *base_partition_filter != nullptr
+                          ? static_cast<uint64_t>((*base_partition_filter)->Size())
+                          : 0ULL;
+                  bool submitted = false;
+                  (void)filter_mgr->SubmitAuthoritativeRebuildAsync(
+                      &version->mutable_hash_filter_state(), partition_id,
+                      *version->storage_info(), table_cache,
+                      last_writer->cfd->internal_comparator(),
+                      latest_mutable_cf_options->prefix_extractor,
+                      /*max_file_size_for_l0_meta_pin=*/0, rebuild_options,
+                      /*after_compaction=*/true, &submitted);
+                }
+              }
+            }
           }
         }
         batch_edits.push_back(e);
