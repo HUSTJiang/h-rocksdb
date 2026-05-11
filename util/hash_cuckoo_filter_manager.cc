@@ -227,57 +227,6 @@ std::shared_ptr<HashFilterVersionState> MakeUnavailableFallbackState(
   return fallback_state;
 }
 
-void ApplyResidentBudgetAfterPublish(const HashCuckooFilterManager& mgr,
-                                    std::shared_ptr<HashFilterVersionState>& state) {
-  if (state == nullptr) {
-    return;
-  }
-
-  const auto& runtime_options = mgr.runtime_options();
-  if (runtime_options.env == nullptr ||
-      runtime_options.generation_store_dir.empty() ||
-      runtime_options.max_resident_filter_bytes == 0) {
-    return;
-  }
-
-  const HashFilterMemoryStats memory_stats =
-      HashCuckooFilterManager::GetVersionStateMemoryStats(state);
-  if (memory_stats.filter_bytes <= runtime_options.max_resident_filter_bytes) {
-    return;
-  }
-
-  const uint64_t now_micros = CurrentMicros(mgr);
-
-  HashFilterResidencyManagerOptions residency_options;
-  residency_options.max_resident_bytes =
-      runtime_options.max_resident_filter_bytes;
-  residency_options.min_residency_time_micros =
-      runtime_options.min_residency_time_micros;
-
-  HashFilterResidencyManager residency_manager(residency_options);
-  HashFilterResidencyManager::PartitionStateMap partition_states;
-  partition_states.reserve(state->partitions.size());
-  for (const auto& [resident_partition_id, resident_filter] : state->partitions) {
-    if (resident_filter == nullptr) {
-      continue;
-    }
-    partition_states.emplace(resident_partition_id,
-                             state->GetPartitionState(resident_partition_id));
-  }
-
-  const uint64_t bucket_miss_bytes = state->BucketMissCacheBytes();
-  const uint64_t resident_budget_bytes =
-      runtime_options.max_resident_filter_bytes > bucket_miss_bytes
-          ? runtime_options.max_resident_filter_bytes - bucket_miss_bytes
-          : 0;
-  residency_manager.EvictToBudgetBytes(&partition_states, now_micros,
-                                       resident_budget_bytes);
-  for (const auto& [resident_partition_id, resident_state] : partition_states) {
-    (void)resident_partition_id;
-    state->ApplyPartitionState(resident_state);
-  }
-}
-
 void ApplyResidentBudgetUnified(const HashCuckooFilterManager& mgr,
                                 const std::shared_ptr<HashFilterVersionState>& state,
                                 const uint64_t reserve_bytes,
