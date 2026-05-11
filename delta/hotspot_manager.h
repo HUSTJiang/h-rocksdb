@@ -192,8 +192,8 @@ class HotspotManager {
   std::atomic<uint64_t> pending_gdct_records_{0};
   std::atomic<uint64_t> last_gdct_flush_time_us_{0};
   std::atomic<uint64_t> last_gdct_compact_time_us_{0};
-
-  mutable std::atomic<uint64_t> oldest_active_reader_snap_csn_{0};
+  // TODO: 如何设计这个值？目前使用 INT_MAX
+  mutable std::atomic<uint64_t> oldest_active_reader_snap_csn_{UINT64_MAX};
 };
 
 }  // namespace ROCKSDB_NAMESPACE

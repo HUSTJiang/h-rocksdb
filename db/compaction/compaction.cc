@@ -12,6 +12,8 @@
 #include <cinttypes>
 #include <vector>
 
+// for delta HUST
+#include "delta/hotspot_manager.h"
 #include "db/column_family.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/sst_partitioner.h"
@@ -464,6 +466,14 @@ bool Compaction::IsTrivialMove() const {
        immutable_options_.compaction_filter_factory != nullptr)) {
     // This is a manual compaction and we have a compaction filter that should
     // be executed, we cannot do a trivial move
+    return false;
+  }
+  // for delta HUST
+  // 禁止 delta 列族 compaction 退化成 trivial move，
+  // trivial move 不会真正进入到 compactionIter，也就不会执行 GDCT 的物理清理判定
+  if (immutable_options_.hotspot_manager != nullptr &&
+      immutable_options_.hotspot_manager->IsDeltaColumnFamily(
+          cfd_->GetName())) {
     return false;
   }
 

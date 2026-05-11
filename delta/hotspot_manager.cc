@@ -238,6 +238,7 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t commit_csn) {
                     "[HotspotManager] OnCUCommit: failed to persist GDCT WAL "
                     "for xid=%" PRIu64 ": %s",
                     xid, s.ToString().c_str());
+    // 这里如果写入 WAL 失败后的处理
   }
 
   delete_table_.PublishCommittedRecord(pending.gdct_key,

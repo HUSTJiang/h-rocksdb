@@ -705,6 +705,12 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         versions_.get(), &logs_with_prep_tracker_, &mutex_, tmp_file_meta,
         committed_flush_jobs_info, &job_context->memtables_to_free,
         directories_.GetDbDir(), log_buffer);
+    // for delta HUST
+    if (s.ok()) {
+      for (auto& job : jobs) {
+        job->InstallGDCTOutputFileRefs();
+      }
+    }
   }
 
   if (s.ok()) {

@@ -661,13 +661,10 @@ Status CompactionJob::Run() {
   {
     HotspotManager* hm = db_options_.hotspot_manager.get();
     const auto* cfd = compact_->compaction->column_family_data();
+    // for delta HUST
+    const auto& prefix_extractor =
+        compact_->compaction->mutable_cf_options()->prefix_extractor;
     if (hm != nullptr && hm->IsDeltaColumnFamily(cfd->GetName())) {
-      const MutableCFOptions* latest_mutable_cf_options =
-          cfd->GetLatestMutableCFOptions();
-      const std::shared_ptr<const SliceTransform> prefix_extractor =
-          latest_mutable_cf_options != nullptr
-              ? latest_mutable_cf_options->prefix_extractor
-              : nullptr;
       for (const auto& input_level : *compact_->compaction->inputs()) {
         for (const FileMetaData* fmeta : input_level.files) {
           std::shared_ptr<const TableProperties> props;
@@ -903,8 +900,26 @@ Status CompactionJob::Install(const MutableCFOptions& mutable_cf_options) {
   cfd->internal_stats()->AddCompactionStats(output_level, thread_pri_,
                                             compaction_stats_);
 
+  // for delta HUST
+  TEST_SYNC_POINT_CALLBACK("CompactionJob::GDCT:BeforeInstallResults",
+                           &status);
+
   if (status.ok()) {
     status = InstallCompactionResults(mutable_cf_options);
+  }
+  // for delta HUST
+  // GDCT GC: register output SSTs only after the compaction edit is installed.
+  if (status.ok()) {
+    std::lock_guard<std::mutex> lock(output_file_cuids_mutex_);
+    if (!output_file_cuids_.empty()) {
+      HotspotManager* hm = db_options_.hotspot_manager.get();
+      if (hm != nullptr && hm->IsDeltaColumnFamily(cfd->GetName())) {
+        for (const auto& [fid, blob] : output_file_cuids_) {
+          hm->ApplyNewSSTToGDCT(fid, blob);
+        }
+      }
+      output_file_cuids_.clear();
+    }
   }
   // for delta HUST
   // GDCT GC: deref all input SSTs consumed by this compaction.
@@ -1720,7 +1735,8 @@ Status CompactionJob::FinishCompactionOutputFile(
     tp = outputs.GetTableProperties();
   }
   // for delta HUST
-  // GDCT GC: register this output SST's cuids with HotspotManager.
+  // GDCT GC: collect this output SST's cuids. The refs are installed only
+  // after InstallCompactionResults() succeeds.
   if (s.ok() && current_entries > 0) {
     HotspotManager* hm = db_options_.hotspot_manager.get();
     if (hm != nullptr &&
@@ -1729,7 +1745,8 @@ Status CompactionJob::FinishCompactionOutputFile(
       auto it =
           tp.user_collected_properties.find(kGDCTCUIDsPropertyKey);
       if (it != tp.user_collected_properties.end()) {
-        hm->ApplyNewSSTToGDCT(output_number, it->second);
+        std::lock_guard<std::mutex> lock(output_file_cuids_mutex_);
+        output_file_cuids_[output_number] = it->second;
       }
     }
   }

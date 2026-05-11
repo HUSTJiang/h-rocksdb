@@ -226,7 +226,7 @@ bool GlobalDeleteCountTable::ShouldHideForRead(const GDCTKey& key,
     return false;
   }
 
-  if (reader_snap_csn < entry.commit_csn) {
+  if (reader_snap_csn <= entry.commit_csn) {
     return false;
   }
 
@@ -249,7 +249,7 @@ bool GlobalDeleteCountTable::ShouldDropDuringCompaction(
     return false;
   }
 
-  if (oldest_active_reader_snap_csn < entry.commit_csn) {
+  if (oldest_active_reader_snap_csn <= entry.commit_csn) {
     return false;
   }
 
