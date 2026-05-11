@@ -13,6 +13,8 @@
 #include <deque>
 #include <functional>
 #include <limits>
+// for delta HUST
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -342,6 +344,12 @@ class CompactionJob {
   // Populated at the start of Run() for delta CF compactions; consumed in
   // Install() to deref old GDCT file references.
   std::unordered_map<uint64_t, std::string> input_file_cuids_;
+  // for delta HUST
+  // Per-output-file serialized gdct_cuids blobs. Output refs are collected
+  // when the table is written, but only installed into GDCT after the
+  // compaction result is successfully installed into the VersionSet.
+  std::mutex output_file_cuids_mutex_;
+  std::unordered_map<uint64_t, std::string> output_file_cuids_;
 
   // Minimal sequence number for preserving the time information. The time info
   // older than this sequence number won't be preserved after the compaction and

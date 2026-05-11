@@ -508,6 +508,9 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     s = Status::ShutdownInProgress("Database shutdown");
   }
 
+  // for delta HUST
+  TEST_SYNC_POINT_CALLBACK("FlushJob::GDCT:BeforeInstallResults", &s);
+
   if (!s.ok()) {
     cfd_->imm()->RollbackMemtableFlush(mems_, meta_.fd.GetNumber());
   } else if (write_manifest_) {
@@ -520,6 +523,11 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
         !(mempurge_s.ok()) /* write_edit : true if no mempurge happened (or if aborted),
                               but 'false' if mempurge successful: no new min log number
                               or new level 0 file path to write to manifest. */);
+  }
+
+  // for delta HUST
+  if (s.ok() && write_manifest_) {
+    InstallGDCTOutputFileRefs();
   }
 
   if (s.ok() && file_meta != nullptr) {
@@ -1032,6 +1040,8 @@ Status FlushJob::WriteLevel0Table() {
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_FLUSH_WRITE_L0);
   db_mutex_->AssertHeld();
+  // for delta HUST
+  pending_gdct_output_file_refs_.clear();
   const uint64_t start_micros = clock_->NowMicros();
   const uint64_t start_cpu_micros = clock_->CPUMicros();
   Status s;
@@ -1257,13 +1267,16 @@ Status FlushJob::WriteLevel0Table() {
                   partitioned_iter.current_partition().generation;
             }
 
-            // 更新 GDCT 文件引用计数：将本 SST 中包含的所有 cuid 注册到 GDCT。
+            // for delta HUST
             HotspotManager* hm = db_options_.hotspot_manager.get();
             if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
-              auto it = file_table_properties.user_collected_properties.find(
-                  kGDCTCUIDsPropertyKey);
-              if (it != file_table_properties.user_collected_properties.end()) {
-                hm->ApplyNewSSTToGDCT(file_meta.fd.GetNumber(), it->second);
+              auto gdct_it =
+                  file_table_properties.user_collected_properties.find(
+                      kGDCTCUIDsPropertyKey);
+              if (gdct_it !=
+                  file_table_properties.user_collected_properties.end()) {
+                pending_gdct_output_file_refs_.emplace_back(
+                    file_meta.fd.GetNumber(), gdct_it->second);
               }
             }
 
@@ -1319,13 +1332,15 @@ Status FlushJob::WriteLevel0Table() {
           assert(!s.ok() || io_s.ok());
           io_s.PermitUncheckedError();
           if (s.ok() && meta_.fd.GetFileSize() > 0) {
-            // 更新 GDCT 文件引用计数：将本 SST 中包含的所有 cuid 注册到 GDCT。
+            // for delta HUST
             HotspotManager* hm = db_options_.hotspot_manager.get();
             if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
-              auto it = table_properties_.user_collected_properties.find(
+              auto gdct_it = table_properties_.user_collected_properties.find(
                   kGDCTCUIDsPropertyKey);
-              if (it != table_properties_.user_collected_properties.end()) {
-                hm->ApplyNewSSTToGDCT(meta_.fd.GetNumber(), it->second);
+              if (gdct_it !=
+                  table_properties_.user_collected_properties.end()) {
+                pending_gdct_output_file_refs_.emplace_back(meta_.fd.GetNumber(),
+                                                            gdct_it->second);
               }
             }
             output_metas.emplace_back(meta_);
@@ -1446,6 +1461,22 @@ Status FlushJob::WriteLevel0Table() {
   RecordFlushIOStats();
 
   return s;
+}
+
+// for delta HUST
+void FlushJob::InstallGDCTOutputFileRefs() {
+  if (pending_gdct_output_file_refs_.empty()) {
+    return;
+  }
+
+  HotspotManager* hm = db_options_.hotspot_manager.get();
+  if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
+    for (const auto& [file_number, cuid_blob] :
+         pending_gdct_output_file_refs_) {
+      hm->ApplyNewSSTToGDCT(file_number, cuid_blob);
+    }
+  }
+  pending_gdct_output_file_refs_.clear();
 }
 
 Env::IOPriority FlushJob::GetRateLimiterPriorityForWrite() {

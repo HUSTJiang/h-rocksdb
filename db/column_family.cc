@@ -24,6 +24,8 @@
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/delta_l0.h"
 #include "delta/delta_cuid_collector.h"
+// for delta HUST
+#include "delta/hotspot_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
