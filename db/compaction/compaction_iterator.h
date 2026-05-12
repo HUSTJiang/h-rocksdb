@@ -202,7 +202,9 @@ class CompactionIterator {
       const std::atomic<bool>& manual_compaction_canceled,
       const Compaction* compaction = nullptr,
       const CompactionFilter* compaction_filter = nullptr,
+      // for delta HUST
       HotspotManager* hotspot_manager = nullptr,
+      bool enable_gdct_compaction_drop = false,
       uint64_t oldest_active_read_epoch = 0,
       const std::atomic<bool>* shutting_down = nullptr,
       const std::shared_ptr<Logger> info_log = nullptr,
@@ -223,7 +225,9 @@ class CompactionIterator {
       const std::atomic<bool>& manual_compaction_canceled,
       std::unique_ptr<CompactionProxy> compaction,
       const CompactionFilter* compaction_filter = nullptr,
+      // for delta HUST
       HotspotManager* hotspot_manager = nullptr,
+      bool enable_gdct_compaction_drop = false,
       uint64_t oldest_active_read_epoch = 0,
       const std::atomic<bool>* shutting_down = nullptr,
       const std::shared_ptr<Logger> info_log = nullptr,
@@ -304,6 +308,9 @@ class CompactionIterator {
   // Return true on success, false on failures (e.g.: kIOError).
   bool InvokeFilterIfNeeded(bool* need_skip, Slice* skip_until);
 
+  // for delta HUST
+  bool IsGDCTCompactionDropEnabledForCF() const;
+
   bool ShouldDropForGDCTCompaction() const;
 
   // Given a sequence number, return the sequence number of the
@@ -378,8 +385,11 @@ class CompactionIterator {
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
   const CompactionFilter* compaction_filter_;
+  // for delta HUST
   HotspotManager* hotspot_manager_;
-  const uint64_t oldest_active_read_epoch_;
+  const bool enable_gdct_compaction_drop_;
+  const uint64_t oldest_active_read_epoch_; // not set now
+
   const std::atomic<bool>* shutting_down_;
   const std::atomic<bool>& manual_compaction_canceled_;
   const bool bottommost_level_;

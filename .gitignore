@@ -1,6 +1,8 @@
 make_config.mk
 rocksdb.pc
 *.md
+a_test_tmp
+build-release
 
 *.a
 *.arc

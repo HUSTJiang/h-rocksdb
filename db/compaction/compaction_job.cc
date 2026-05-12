@@ -1334,7 +1334,10 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       /*expect_valid_internal_key=*/true, range_del_agg.get(),
       blob_file_builder.get(), db_options_.allow_data_in_errors,
       db_options_.enforce_single_del_contracts, manual_compaction_canceled_,
-      sub_compact->compaction, compaction_filter, hotspot_manager,
+      sub_compact->compaction, compaction_filter,
+      // for delta HUST
+      enable_gdct_compaction_drop ? hotspot_manager : nullptr,
+      enable_gdct_compaction_drop,
       oldest_active_read_epoch, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
       preclude_last_level_min_seqno_);

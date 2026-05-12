@@ -1268,6 +1268,167 @@ TEST_F(GDCTTxnTest, SameTxnThreeMergeRoundsAcrossMultipleRowsPreserveFinalState)
   ExpectNotFoundAt(GetCurrentCsn(), key_c);
 }
 
+TEST_F(GDCTTxnTest, SameTxnLifecycleFinalUpdatesSurviveCompaction) {
+  constexpr uint64_t kCuid = 172;
+  constexpr Xid kTxnXid = 144;
+  const std::string key_a = MakeDeltaKey(1, 1, kCuid, 1, 1);
+  const std::string key_b = MakeDeltaKey(1, 1, kCuid, 2, 1);
+  const std::string key_c = MakeDeltaKey(1, 1, kCuid, 3, 1);
+  const std::string key_d = MakeDeltaKey(1, 1, kCuid, 4, 1);
+
+  Transaction* txn = BeginNamedTxn(kTxnXid);
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->Put(delta_cf_, key_a, "a-base"));
+  ASSERT_OK(txn->Put(delta_cf_, key_b, "b-base"));
+  ASSERT_OK(txn->Put(delta_cf_, key_c, "c-base"));
+  ASSERT_OK(txn->Put(delta_cf_, key_d, "d-base"));
+
+  ASSERT_OK(TxnSetSnapshot(txn));
+  ASSERT_OK(txn->Delete(delta_cf_, key_a));
+  ASSERT_OK(txn->Delete(delta_cf_, key_b));
+  ASSERT_OK(txn->Delete(delta_cf_, key_c));
+  ASSERT_OK(txn->Delete(delta_cf_, key_d));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+
+  ASSERT_OK(txn->Put(delta_cf_, key_a, "a-post1"));
+  ASSERT_OK(txn->Put(delta_cf_, key_b, "b-post1"));
+
+  ASSERT_OK(TxnSetSnapshot(txn));
+  ASSERT_OK(txn->Delete(delta_cf_, key_a));
+  ASSERT_OK(txn->Delete(delta_cf_, key_b));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+
+  // Match the benchmark lifecycle shape: the final post-barrier Put batch is
+  // left for CommitWithCsn() to flush, instead of being manually flushed here.
+  ASSERT_OK(txn->Put(delta_cf_, key_a, "a-final"));
+
+  const CommitSequenceNumber commit_csn =
+      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
+  delete txn;
+  ASSERT_NE(commit_csn, kInvalidCsn);
+
+  ExpectReadValueAt(GetCurrentCsn(), key_a, "a-final");
+  ExpectNotFoundAt(GetCurrentCsn(), key_b);
+  ExpectNotFoundAt(GetCurrentCsn(), key_c);
+  ExpectNotFoundAt(GetCurrentCsn(), key_d);
+
+  const auto versions_before = ReadAllVersions(key_a);
+  ASSERT_FALSE(versions_before.empty());
+
+  FlushDeltaCF();
+  CompactDeltaCF();
+
+  const auto versions_after = ReadAllVersions(key_a);
+  EXPECT_FALSE(versions_after.empty());
+  ExpectReadValueAt(GetCurrentCsn(), key_a, "a-final");
+  ExpectNotFoundAt(GetCurrentCsn(), key_b);
+  ExpectNotFoundAt(GetCurrentCsn(), key_c);
+  ExpectNotFoundAt(GetCurrentCsn(), key_d);
+}
+
+TEST_F(GDCTTxnTest, SameTxnLifecycleFinalUpdatesSurviveCompactionAcrossManyCUIDs) {
+  ASSERT_OK(db->SetOptions(delta_cf_, {{"disable_auto_compactions", "true"}}));
+  constexpr uint32_t kCuidCount = 24;
+  constexpr uint32_t kRowsPerCuid = 64;
+  constexpr uint32_t kPostUpdateRows = 8;
+  constexpr uint32_t kFinalUpdateRows = 4;
+  Xid next_xid = 500;
+
+  std::vector<std::string> final_keys;
+  std::vector<std::string> deleted_keys;
+  std::map<std::string, std::string> expected_values;
+
+  for (uint32_t cuid_idx = 0; cuid_idx < kCuidCount; ++cuid_idx) {
+    const uint64_t cuid = 300 + cuid_idx;
+    const Xid xid = next_xid++;
+    Transaction* txn = BeginNamedTxn(xid);
+    ASSERT_NE(txn, nullptr);
+
+    for (uint32_t row = 1; row <= kRowsPerCuid; ++row) {
+      ASSERT_OK(txn->Put(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1),
+                         "base-" + std::to_string(cuid) + "-" +
+                             std::to_string(row)));
+    }
+
+    ASSERT_OK(TxnSetSnapshot(txn));
+    for (uint32_t row = 1; row <= kRowsPerCuid; ++row) {
+      ASSERT_OK(txn->Delete(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1)));
+    }
+    ASSERT_OK(txn->FlushWriteBufferToDB());
+
+    for (uint32_t row = 1; row <= kPostUpdateRows; ++row) {
+      ASSERT_OK(txn->Put(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1),
+                         "post-" + std::to_string(cuid) + "-" +
+                             std::to_string(row)));
+    }
+
+    ASSERT_OK(TxnSetSnapshot(txn));
+    for (uint32_t row = 1; row <= kPostUpdateRows; ++row) {
+      ASSERT_OK(txn->Delete(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1)));
+    }
+    ASSERT_OK(txn->FlushWriteBufferToDB());
+
+    for (uint32_t row = 1; row <= kFinalUpdateRows; ++row) {
+      const std::string key = MakeDeltaKey(1, 1, cuid, row, 1);
+      const std::string value = "final-" + std::to_string(cuid) + "-" +
+                                std::to_string(row);
+      ASSERT_OK(txn->Put(delta_cf_, key, value));
+      final_keys.push_back(key);
+      expected_values[key] = value;
+    }
+    deleted_keys.push_back(
+        MakeDeltaKey(1, 1, cuid, kFinalUpdateRows + 1, 1));
+
+    ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, xid), kInvalidCsn);
+    delete txn;
+  }
+
+  ASSERT_FALSE(final_keys.empty());
+  ASSERT_FALSE(deleted_keys.empty());
+
+  const auto records = GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+  ASSERT_EQ(records.size(), kCuidCount);
+
+  for (const auto& key : final_keys) {
+    const auto versions = ReadAllVersions(key);
+    ASSERT_FALSE(versions.empty());
+    const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
+    auto record_it = std::find_if(
+        records.begin(), records.end(), [&](const GDCTDeleteRecord& record) {
+          return record.key == gdct_key;
+        });
+    ASSERT_NE(record_it, records.end());
+    const SequenceNumber newest_seq = versions.rbegin()->first;
+    ASSERT_GT(newest_seq, record_it->scan_seq_barrier)
+        << "final update seq must be after GDCT barrier before compaction"
+        << " cuid=" << gdct_key.cuid
+        << " newest_seq=" << newest_seq
+        << " barrier=" << record_it->scan_seq_barrier;
+    ExpectPointReadValueAt(GetCurrentCsn(), key, expected_values[key]);
+    ExpectReadValueAt(GetCurrentCsn(), key, expected_values[key]);
+  }
+
+  for (const auto& key : deleted_keys) {
+    ExpectNotFoundAt(GetCurrentCsn(), key);
+  }
+
+  FlushDeltaCF();
+  CompactDeltaCF();
+
+  for (const auto& key : final_keys) {
+    const auto versions = ReadAllVersions(key);
+    ASSERT_FALSE(versions.empty());
+    const SequenceNumber newest_seq = versions.rbegin()->first;
+    ASSERT_GT(newest_seq, 0U)
+        << "GDCT compaction must preserve post-barrier Put sequence numbers";
+    ExpectPointReadValueAt(GetCurrentCsn(), key, expected_values[key]);
+    ExpectReadValueAt(GetCurrentCsn(), key, expected_values[key]);
+  }
+  for (const auto& key : deleted_keys) {
+    ExpectNotFoundAt(GetCurrentCsn(), key);
+  }
+}
+
 TEST_F(GDCTTxnTest, SameTxnThreeMergeRoundsAcrossMultipleRowsCanEndEmpty) {
   const std::string key_a = MakeDeltaKey(1, 1, 73, 1, 1);
   const std::string key_b = MakeDeltaKey(1, 1, 73, 2, 1);

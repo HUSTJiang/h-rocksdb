@@ -438,11 +438,13 @@ TOOLS_MAIN_SOURCES =                                                    \
   tools/trace_analyzer.cc                                               \
   tools/io_tracer_parser_tool.cc                                        \
 
+# for delta HUST
 BENCH_MAIN_SOURCES =                                                    \
   cache/cache_bench.cc                                                  \
   db/range_del_aggregator_bench.cc                                      \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
+  tools/gdct_delta_bench.cc                                             \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \
   utilities/persistent_cache/persistent_cache_bench.cc                  \

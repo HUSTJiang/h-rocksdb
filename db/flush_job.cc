@@ -704,6 +704,8 @@ Status FlushJob::MemPurge() {
         /*manual_compaction_canceled=*/kManualCompactionCanceledFalse,
         /*compaction=*/nullptr, compaction_filter.get(),
         /*hotspot_manager=*/nullptr,
+        // for delta HUST
+        /*enable_gdct_compaction_drop=*/false,
         /*oldest_active_read_epoch=*/0,
         /*shutting_down=*/nullptr, ioptions->info_log, full_history_ts_low);
 
@@ -1464,6 +1466,7 @@ Status FlushJob::WriteLevel0Table() {
 }
 
 // for delta HUST
+// 改为 install 形式
 void FlushJob::InstallGDCTOutputFileRefs() {
   if (pending_gdct_output_file_refs_.empty()) {
     return;
