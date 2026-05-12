@@ -12,6 +12,7 @@
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_index.h"
+#include "db/column_family.h"
 #include "db/blob/prefetch_buffer_collection.h"
 #include "db/snapshot_checker.h"
 #include "db/wide/wide_column_serialization.h"
@@ -33,7 +34,9 @@ CompactionIterator::CompactionIterator(
     bool enforce_single_del_contracts,
     const std::atomic<bool>& manual_compaction_canceled,
     const Compaction* compaction, const CompactionFilter* compaction_filter,
-    HotspotManager* hotspot_manager, uint64_t oldest_active_read_epoch,
+    // for delta HUST
+    HotspotManager* hotspot_manager, bool enable_gdct_compaction_drop,
+    uint64_t oldest_active_read_epoch,
     const std::atomic<bool>* shutting_down,
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
@@ -47,8 +50,8 @@ CompactionIterator::CompactionIterator(
           manual_compaction_canceled,
           std::unique_ptr<CompactionProxy>(
               compaction ? new RealCompaction(compaction) : nullptr),
-          compaction_filter, hotspot_manager, oldest_active_read_epoch,
-          shutting_down, info_log, full_history_ts_low,
+          compaction_filter, hotspot_manager, enable_gdct_compaction_drop,
+          oldest_active_read_epoch, shutting_down, info_log, full_history_ts_low,
           preserve_time_min_seqno, preclude_last_level_min_seqno) {}
 
 CompactionIterator::CompactionIterator(
@@ -63,7 +66,9 @@ CompactionIterator::CompactionIterator(
     const std::atomic<bool>& manual_compaction_canceled,
     std::unique_ptr<CompactionProxy> compaction,
     const CompactionFilter* compaction_filter,
-    HotspotManager* hotspot_manager, uint64_t oldest_active_read_epoch,
+    // for delta HUST
+    HotspotManager* hotspot_manager, bool enable_gdct_compaction_drop,
+    uint64_t oldest_active_read_epoch,
     const std::atomic<bool>* shutting_down,
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
@@ -85,7 +90,9 @@ CompactionIterator::CompactionIterator(
       blob_file_builder_(blob_file_builder),
       compaction_(std::move(compaction)),
       compaction_filter_(compaction_filter),
+      // for delta HUST
       hotspot_manager_(hotspot_manager),
+      enable_gdct_compaction_drop_(enable_gdct_compaction_drop),
       oldest_active_read_epoch_(oldest_active_read_epoch),
       shutting_down_(shutting_down),
       manual_compaction_canceled_(manual_compaction_canceled),
@@ -477,8 +484,26 @@ void CompactionIterator::ProcessAbortedKey() {
 }
 
 // for delta HUST
+// 判断是否 delta CF + 存在 hm
+bool CompactionIterator::IsGDCTCompactionDropEnabledForCF() const {
+  // for delta HUST
+  if (!enable_gdct_compaction_drop_ || hotspot_manager_ == nullptr) {
+    return false;
+  }
+  const Compaction* real_compaction =
+      compaction_ == nullptr ? nullptr : compaction_->real_compaction();
+  if (real_compaction == nullptr ||
+      real_compaction->column_family_data() == nullptr ||
+      !real_compaction->column_family_data()->IsDeltaColumnFamily()) {
+    return false;
+  }
+  return true;
+}
+
+// for delta HUST
 bool CompactionIterator::ShouldDropForGDCTCompaction() const {
-  if (hotspot_manager_ == nullptr) {
+  // for delta HUST
+  if (!IsGDCTCompactionDropEnabledForCF()) {
     return false;
   }
   // 只对 value、blob index、wide-column 数据做 filter？
@@ -1310,6 +1335,9 @@ void CompactionIterator::PrepareOutput() {
       DecideOutputLevel();
     }
 
+    // for delta HUST
+    // GDCT delta CF compaction 需要禁用 seq-zeroing
+      
     // Zeroing out the sequence number leads to better compression.
     // If this is the bottommost level (no files in lower levels)
     // and the earliest snapshot is larger than this seqno
@@ -1326,7 +1354,13 @@ void CompactionIterator::PrepareOutput() {
         DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
         ikey_.type != kTypeMerge && current_key_committed_ &&
         !output_to_penultimate_level_ &&
-        ikey_.sequence < preserve_time_min_seqno_ && !is_range_del_) {
+        ikey_.sequence < preserve_time_min_seqno_ && !is_range_del_ &&
+        // for delta HUST
+        // barrier 需要 seq 来判断丢弃，需要取消 bottomost zero seq
+        // GDCT uses RocksDB sequence numbers as delete barriers.  Bottommost
+        // seq-zeroing would turn a post-barrier surviving Put into seq=0,
+        // making read/compaction filters indistinguishable from old data.
+        !IsGDCTCompactionDropEnabledForCF()) {
       if (ikey_.type == kTypeDeletion ||
           (ikey_.type == kTypeSingleDeletion && timestamp_size_ == 0)) {
         ROCKS_LOG_FATAL(

@@ -1656,6 +1656,12 @@ if(WITH_BENCHMARK_TOOLS)
     tools/delta_partition_bench.cc)
   target_link_libraries(delta_partition_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  # for delta HUST
+  add_executable(gdct_delta_bench${ARTIFACT_SUFFIX}
+    tools/gdct_delta_bench.cc)
+  target_link_libraries(gdct_delta_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)
