@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "db/column_family.h"
+#include "db/delta_l0.h"
 #include "file/filename.h"
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
@@ -680,7 +681,8 @@ Compaction* CompactionPicker::CompactRange(
         compact_range_options.blob_garbage_collection_age_cutoff);
 
     RegisterCompaction(c);
-    vstorage->ComputeCompactionScore(ioptions_, mutable_cf_options);
+    vstorage->ComputeCompactionScore(
+        ioptions_, mutable_cf_options, IsDeltaColumnFamilyName(cf_name));
     return c;
   }
 
@@ -872,7 +874,8 @@ Compaction* CompactionPicker::CompactRange(
   // takes running compactions into account (by skipping files that are already
   // being compacted). Since we just changed compaction score, we recalculate it
   // here
-  vstorage->ComputeCompactionScore(ioptions_, mutable_cf_options);
+  vstorage->ComputeCompactionScore(
+      ioptions_, mutable_cf_options, IsDeltaColumnFamilyName(cf_name));
 
   return compaction;
 }
@@ -1164,7 +1167,8 @@ void CompactionPicker::PickFilesMarkedForCompaction(
     *output_level =
         (*start_level == 0) ? vstorage->base_level() : *start_level + 1;
 
-    if (*start_level == 0 && !level0_compactions_in_progress()->empty()) {
+    if (*start_level == 0 && !IsDeltaColumnFamilyName(cf_name) &&
+        !level0_compactions_in_progress()->empty()) {
       return false;
     }
 

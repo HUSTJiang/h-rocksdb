@@ -110,6 +110,335 @@ bool UseDeltaL0PartitionPriority(const std::string& cf_name, int level) {
   return level == 0 && IsDeltaColumnFamilyName(cf_name);
 }
 
+struct DeltaL0CurrentPartitionRegion {
+  uint64_t partition_id = 0;
+  uint64_t partition_generation = 0;
+  uint64_t tableid_begin = 0;
+  uint64_t tableid_end = 0;
+};
+
+bool RestoreDeltaL0DirectoryFromStorage(const VersionStorageInfo& storage_info,
+                                        DeltaL0PartitionDirectory* directory) {
+  assert(directory != nullptr);
+  if (storage_info.HasDeltaL0PartitionSnapshot()) {
+    if (directory->RestoreFromSnapshot(
+            Slice(storage_info.GetDeltaL0PartitionSnapshot()))) {
+      return true;
+    }
+  }
+  directory->RestoreFromL0Files(storage_info.LevelFiles(0));
+  return true;
+}
+
+bool HasUnsafeDeltaL0FilesForParallelCompaction(
+    const VersionStorageInfo& storage_info,
+    const DeltaL0PartitionDirectory& directory) {
+  for (const auto* file_meta : storage_info.LevelFiles(0)) {
+    if (file_meta == nullptr || file_meta->being_compacted) {
+      continue;
+    }
+    if (DeltaL0FileIsLegacyWithoutMeta(*file_meta) ||
+        DeltaL0FileIsOldParent(*file_meta, directory)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TryGetDeltaL0CurrentPartitionRegion(
+    const DeltaL0PartitionDirectory& directory, const FileMetaData& file_meta,
+    DeltaL0CurrentPartitionRegion* region) {
+  assert(region != nullptr);
+  if (DeltaL0FileIsLegacyWithoutMeta(file_meta) ||
+      DeltaL0FileIsOldParent(file_meta, directory)) {
+    return false;
+  }
+
+  const DeltaL0Partition& current_min =
+      directory.Lookup(file_meta.delta_l0_meta.tableid_min);
+  const DeltaL0Partition& current_max =
+      directory.Lookup(file_meta.delta_l0_meta.tableid_max);
+  if (current_min.partition_id != current_max.partition_id ||
+      current_min.generation != current_max.generation) {
+    return false;
+  }
+  if (file_meta.delta_l0_meta.partition_id != current_min.partition_id ||
+      file_meta.delta_l0_meta.partition_generation != current_min.generation) {
+    return false;
+  }
+
+  region->partition_id = current_min.partition_id;
+  region->partition_generation = current_min.generation;
+  region->tableid_begin = current_min.tableid_begin;
+  region->tableid_end = current_min.tableid_end;
+  return true;
+}
+
+bool TryGetDeltaL0CurrentPartitionRegionForFiles(
+    const VersionStorageInfo& storage_info, const std::vector<FileMetaData*>& files,
+    DeltaL0CurrentPartitionRegion* region) {
+  assert(region != nullptr);
+  if (files.empty()) {
+    return false;
+  }
+
+  DeltaL0PartitionDirectory directory;
+  RestoreDeltaL0DirectoryFromStorage(storage_info, &directory);
+  if (HasUnsafeDeltaL0FilesForParallelCompaction(storage_info, directory)) {
+    return false;
+  }
+
+  DeltaL0CurrentPartitionRegion current_region;
+  bool initialized = false;
+  for (const auto* file_meta : files) {
+    if (file_meta == nullptr) {
+      return false;
+    }
+
+    DeltaL0CurrentPartitionRegion file_region;
+    if (!TryGetDeltaL0CurrentPartitionRegion(directory, *file_meta,
+                                             &file_region)) {
+      return false;
+    }
+
+    if (!initialized) {
+      current_region = file_region;
+      initialized = true;
+      continue;
+    }
+
+    if (current_region.partition_id != file_region.partition_id ||
+        current_region.partition_generation != file_region.partition_generation) {
+      return false;
+    }
+  }
+
+  if (!initialized) {
+    return false;
+  }
+  *region = current_region;
+  return true;
+}
+
+bool DeltaL0CurrentPartitionRegionsOverlap(
+    const DeltaL0CurrentPartitionRegion& lhs,
+    const DeltaL0CurrentPartitionRegion& rhs) {
+  return !(lhs.tableid_end < rhs.tableid_begin ||
+           rhs.tableid_end < lhs.tableid_begin);
+}
+
+bool SameDeltaL0CurrentPartition(
+    const DeltaL0CurrentPartitionRegion& lhs,
+    const DeltaL0CurrentPartitionRegion& rhs) {
+  return lhs.partition_id == rhs.partition_id &&
+         lhs.partition_generation == rhs.partition_generation;
+}
+
+int GetDeltaL0MaxConcurrentCompactions(
+    const MutableDBOptions& mutable_db_options) {
+  return std::max(1, mutable_db_options.delta_l0_max_concurrent_compactions);
+}
+
+bool CanRunParallelL0Compaction(
+    CompactionPicker* picker, const std::string& cf_name,
+    VersionStorageInfo* vstorage, const std::vector<FileMetaData*>& candidate_files,
+    const MutableDBOptions& mutable_db_options) {
+  if (!UseDeltaL0PartitionPriority(cf_name, 0 /* level */)) {
+    return picker->level0_compactions_in_progress()->empty();
+  }
+  const int max_concurrent_compactions =
+      GetDeltaL0MaxConcurrentCompactions(mutable_db_options);
+  if (picker->level0_compactions_in_progress()->empty()) {
+    return true;
+  }
+
+  DeltaL0CurrentPartitionRegion candidate_region;
+  if (!TryGetDeltaL0CurrentPartitionRegionForFiles(*vstorage, candidate_files,
+                                                   &candidate_region)) {
+    return false;
+  }
+
+  int running_compactions = 0;
+  for (Compaction* running : *picker->level0_compactions_in_progress()) {
+    if (running == nullptr || running->start_level() != 0) {
+      return false;
+    }
+    ++running_compactions;
+    if (running_compactions >= max_concurrent_compactions) {
+      return false;
+    }
+
+    std::vector<FileMetaData*> running_files;
+    running_files.reserve(running->num_input_files(0));
+    for (size_t i = 0; i < running->num_input_files(0); ++i) {
+      running_files.push_back(running->input(0, i));
+    }
+
+    const VersionStorageInfo* running_storage_info =
+        (running->input_version() != nullptr &&
+         running->input_version()->storage_info() != nullptr)
+            ? running->input_version()->storage_info()
+            : vstorage;
+    DeltaL0CurrentPartitionRegion running_region;
+    if (!TryGetDeltaL0CurrentPartitionRegionForFiles(
+            *running_storage_info, running_files, &running_region)) {
+      return false;
+    }
+
+    if (DeltaL0CurrentPartitionRegionsOverlap(candidate_region, running_region)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CanRunParallelL0Compaction(CompactionPicker* picker,
+                                const std::string& cf_name,
+                                VersionStorageInfo* vstorage,
+                                FileMetaData* candidate_file,
+                                const MutableDBOptions& mutable_db_options) {
+  std::vector<FileMetaData*> candidate_files{candidate_file};
+  return CanRunParallelL0Compaction(picker, cf_name, vstorage, candidate_files,
+                                    mutable_db_options);
+}
+
+bool TryPickDeltaParallelIntraL0Compaction(
+    CompactionPicker* picker, const std::string& cf_name,
+    VersionStorageInfo* vstorage,
+    const std::vector<FileMetaData*>& candidate_order,
+    const MutableCFOptions& mutable_cf_options,
+    const MutableDBOptions& mutable_db_options, size_t min_files_to_compact,
+    CompactionInputFiles* start_level_inputs) {
+  assert(start_level_inputs != nullptr);
+  if (picker->level0_compactions_in_progress()->empty()) {
+    return false;
+  }
+
+  DeltaL0PartitionDirectory directory;
+  RestoreDeltaL0DirectoryFromStorage(*vstorage, &directory);
+  if (HasUnsafeDeltaL0FilesForParallelCompaction(*vstorage, directory)) {
+    return false;
+  }
+
+  std::vector<DeltaL0CurrentPartitionRegion> tried_regions;
+  tried_regions.reserve(candidate_order.size());
+  for (FileMetaData* seed_file : candidate_order) {
+    if (seed_file == nullptr || seed_file->being_compacted) {
+      continue;
+    }
+
+    DeltaL0CurrentPartitionRegion seed_region;
+    if (!TryGetDeltaL0CurrentPartitionRegion(directory, *seed_file,
+                                             &seed_region)) {
+      return false;
+    }
+
+    bool already_tried = false;
+    for (const auto& region : tried_regions) {
+      if (SameDeltaL0CurrentPartition(region, seed_region)) {
+        already_tried = true;
+        break;
+      }
+    }
+    if (already_tried) {
+      continue;
+    }
+    tried_regions.push_back(seed_region);
+
+    std::vector<FileMetaData*> partition_files;
+    partition_files.reserve(candidate_order.size());
+    for (FileMetaData* file_meta : candidate_order) {
+      if (file_meta == nullptr || file_meta->being_compacted) {
+        continue;
+      }
+
+      DeltaL0CurrentPartitionRegion file_region;
+      if (!TryGetDeltaL0CurrentPartitionRegion(directory, *file_meta,
+                                               &file_region)) {
+        return false;
+      }
+      if (SameDeltaL0CurrentPartition(file_region, seed_region)) {
+        partition_files.push_back(file_meta);
+      }
+    }
+
+    CompactionInputFiles candidate_inputs;
+    if (!FindIntraL0Compaction(
+            partition_files, min_files_to_compact,
+            std::numeric_limits<uint64_t>::max(),
+            mutable_cf_options.max_compaction_bytes, &candidate_inputs)) {
+      continue;
+    }
+    if (!CanRunParallelL0Compaction(picker, cf_name, vstorage,
+                                    candidate_inputs.files,
+                                    mutable_db_options)) {
+      continue;
+    }
+
+    *start_level_inputs = std::move(candidate_inputs);
+    return true;
+  }
+
+  return false;
+}
+
+bool CollectDeltaL0CurrentPartitionFiles(
+    CompactionPicker* picker, const std::string& cf_name,
+    VersionStorageInfo* vstorage, FileMetaData* seed_file,
+    CompactionInputFiles* start_level_inputs, int output_level,
+    const MutableDBOptions& mutable_db_options,
+    int* parent_index) {
+  assert(seed_file != nullptr);
+  assert(start_level_inputs != nullptr);
+
+  DeltaL0PartitionDirectory directory;
+  RestoreDeltaL0DirectoryFromStorage(*vstorage, &directory);
+  if (HasUnsafeDeltaL0FilesForParallelCompaction(*vstorage, directory)) {
+    return false;
+  }
+
+  DeltaL0CurrentPartitionRegion region;
+  if (!TryGetDeltaL0CurrentPartitionRegion(directory, *seed_file, &region)) {
+    return false;
+  }
+
+  start_level_inputs->files.clear();
+  start_level_inputs->level = 0;
+  for (auto* file_meta : vstorage->LevelFiles(0)) {
+    if (file_meta->being_compacted) {
+      continue;
+    }
+
+    DeltaL0CurrentPartitionRegion file_region;
+    if (!TryGetDeltaL0CurrentPartitionRegion(directory, *file_meta,
+                                             &file_region)) {
+      return false;
+    }
+    if (file_region.partition_id == region.partition_id &&
+        file_region.partition_generation == region.partition_generation) {
+      start_level_inputs->files.push_back(file_meta);
+    }
+  }
+
+  if (start_level_inputs->files.empty()) {
+    return false;
+  }
+
+  if (!CanRunParallelL0Compaction(picker, cf_name, vstorage,
+                                  start_level_inputs->files,
+                                  mutable_db_options)) {
+    return false;
+  }
+
+  InternalKey smallest, largest;
+  picker->GetRange(*start_level_inputs, &smallest, &largest);
+  if (picker->IsRangeInCompaction(vstorage, &smallest, &largest, output_level,
+                                  parent_index)) {
+    return false;
+  }
+  return true;
+}
+
 // 根据单个 L0 文件的元信息生成 Delta L0 compaction partition key。
 // 如果文件带有有效的 delta_l0_meta，则使用 partition_id 和 generation
 // 作为分组依据；否则认为它是 legacy 文件，使用文件号作为 fallback，
@@ -354,6 +683,7 @@ void LevelCompactionBuilder::PickFileToCompact(
     if ((compact_to_next_level &&
          start_level_ == vstorage_->num_non_empty_levels() - 1) ||
         (start_level_ == 0 &&
+         !UseDeltaL0PartitionPriority(cf_name_, start_level_) &&
          !compaction_picker_->level0_compactions_in_progress()->empty())) {
       continue;
     }
@@ -365,6 +695,13 @@ void LevelCompactionBuilder::PickFileToCompact(
     }
     start_level_inputs_.files = {level_file.second};
     start_level_inputs_.level = start_level_;
+    if (start_level_ == 0 &&
+        !CanRunParallelL0Compaction(compaction_picker_, cf_name_, vstorage_,
+                                    start_level_inputs_.files,
+                                    mutable_db_options_)) {
+      start_level_inputs_.files.clear();
+      continue;
+    }
     if (compaction_picker_->ExpandInputsToCleanCut(cf_name_, vstorage_,
                                                    &start_level_inputs_)) {
       return;
@@ -492,6 +829,20 @@ void LevelCompactionBuilder::SetupInitialFiles() {
 
 bool LevelCompactionBuilder::SetupOtherL0FilesIfNeeded() {
   if (start_level_ == 0 && output_level_ != 0 && !is_l0_trivial_move_) {
+    if (UseDeltaL0PartitionPriority(cf_name_, start_level_)) {
+      assert(!start_level_inputs_.files.empty());
+      if (CollectDeltaL0CurrentPartitionFiles(
+              compaction_picker_, cf_name_, vstorage_,
+              start_level_inputs_.files[0], &start_level_inputs_,
+              output_level_, mutable_db_options_, &parent_index_)) {
+        return true;
+      }
+      if (!compaction_picker_->level0_compactions_in_progress()->empty()) {
+        return false;
+      }
+      return compaction_picker_->GetOverlappingL0Files(
+          vstorage_, &start_level_inputs_, output_level_, &parent_index_);
+    }
     return compaction_picker_->GetOverlappingL0Files(
         vstorage_, &start_level_inputs_, output_level_, &parent_index_);
   }
@@ -722,7 +1073,8 @@ Compaction* LevelCompactionBuilder::GetCompaction() {
   // takes running compactions into account (by skipping files that are already
   // being compacted). Since we just changed compaction score, we recalculate it
   // here
-  vstorage_->ComputeCompactionScore(ioptions_, mutable_cf_options_);
+  vstorage_->ComputeCompactionScore(
+      ioptions_, mutable_cf_options_, IsDeltaColumnFamilyName(cf_name_));
   return c;
 }
 
@@ -909,6 +1261,7 @@ bool LevelCompactionBuilder::PickFileToCompact() {
   // could be made better by looking at key-ranges that are
   // being compacted at level 0.
   if (start_level_ == 0 &&
+      !UseDeltaL0PartitionPriority(cf_name_, start_level_) &&
       !compaction_picker_->level0_compactions_in_progress()->empty()) {
     TEST_SYNC_POINT("LevelCompactionPicker::PickCompactionBySize:0");
     return false;
@@ -986,6 +1339,12 @@ bool LevelCompactionBuilder::PickFileToCompact() {
       continue;
     }
 
+    if (start_level_ == 0 &&
+        !CanRunParallelL0Compaction(compaction_picker_, cf_name_, vstorage_,
+                                    f, mutable_db_options_)) {
+      continue;
+    }
+
     start_level_inputs_.files.push_back(f);
     if (!compaction_picker_->ExpandInputsToCleanCut(cf_name_, vstorage_,
                                                     &start_level_inputs_) ||
@@ -1052,10 +1411,15 @@ bool LevelCompactionBuilder::PickIntraL0Compaction() {
   start_level_inputs_.clear();
   const std::vector<FileMetaData*>& level_files =
       vstorage_->LevelFiles(0 /* level */);
-  if (level_files.size() <
-          static_cast<size_t>(
-              mutable_cf_options_.level0_file_num_compaction_trigger + 2) ||
-      level_files[0]->being_compacted) {
+  const bool use_delta_l0_partition_priority =
+      UseDeltaL0PartitionPriority(cf_name_, 0 /* level */);
+  const bool has_running_l0_compactions =
+      !compaction_picker_->level0_compactions_in_progress()->empty();
+  if (level_files.size() < static_cast<size_t>(
+                               mutable_cf_options_
+                                   .level0_file_num_compaction_trigger +
+                               2) ||
+      (!use_delta_l0_partition_priority && level_files[0]->being_compacted)) {
     // If L0 isn't accumulating much files beyond the regular trigger, don't
     // resort to L0->L0 compaction yet.
     return false;
@@ -1065,10 +1429,16 @@ bool LevelCompactionBuilder::PickIntraL0Compaction() {
   //
   // 这样可以让文件数更多、总大小更大、compaction 压力更高的 Delta L0
   // partition 被优先整理，减少 L0 文件在多个 partition 之间无序堆积。
-  if (UseDeltaL0PartitionPriority(cf_name_, 0 /* level */)) {
+  if (use_delta_l0_partition_priority) {
     const std::vector<FileMetaData*> prioritized_level_files =
         BuildDeltaL0IntraL0CompactionCandidates(level_files,
                                                 mutable_cf_options_);
+    if (has_running_l0_compactions) {
+      return TryPickDeltaParallelIntraL0Compaction(
+          compaction_picker_, cf_name_, vstorage_, prioritized_level_files,
+          mutable_cf_options_, mutable_db_options_,
+          kMinFilesForIntraL0Compaction, &start_level_inputs_);
+    }
     // 构造按 Delta L0 partition 压力排序后的 L0 文件列表。
     // 这里返回的是 FileMetaData* 顺序，不改变 VersionStorage 中原始 L0 文件顺序。
     if (FindIntraL0Compaction(prioritized_level_files,

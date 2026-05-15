@@ -766,6 +766,18 @@ struct DBOptions {
   // Dynamically changeable through SetDBOptions() API.
   uint32_t max_subcompactions = 1;
 
+  // Maximum number of concurrent Delta L0->base_level compactions.
+  //
+  // This only affects the Delta column family. Non-Delta column families keep
+  // the original RocksDB behavior where level-0 compactions are serialized.
+  //
+  // Values <= 1 disable Delta L0 parallel compaction.
+  //
+  // Default: 2
+  //
+  // Dynamically changeable through SetDBOptions() API.
+  int delta_l0_max_concurrent_compactions = 2;
+
   // DEPRECATED: RocksDB automatically decides this based on the
   // value of max_background_jobs. For backwards compatibility we will set
   // `max_background_jobs = max_background_compactions + max_background_flushes`
