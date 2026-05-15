@@ -295,6 +295,7 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
         /*manual_compaction_canceled=*/kManualCompactionCanceledFalse_,
         std::move(compaction), filter,
         /*hotspot_manager=*/nullptr,
+        /*enable_gdct_compaction_drop=*/false,
         /*oldest_active_read_epoch=*/0,
         &shutting_down_, /*info_log=*/nullptr, full_history_ts_low));
   }

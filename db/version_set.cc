@@ -4042,8 +4042,120 @@ int VersionStorageInfo::MaxOutputLevel(bool allow_ingest_behind) const {
   return num_levels() - 1;
 }
 
-void VersionStorageInfo::EstimateCompactionBytesNeeded(
+namespace {
+struct DeltaL0CurrentPartitionStats {
+  uint64_t active_bytes = 0;
+  uint64_t active_file_count = 0;
+  uint64_t old_parent_file_count = 0;
+};
+
+struct DeltaL0CompactionPressure {
+  double max_partition_score = 0.0;
+  int max_active_file_count = 0;
+  uint64_t estimated_compaction_bytes = 0;
+};
+
+double ScoreDeltaL0CurrentPartition(
+    const DeltaL0CurrentPartitionStats& stats,
     const MutableCFOptions& mutable_cf_options) {
+  const double target_l0_bytes = static_cast<double>(
+      std::max<uint64_t>(1, mutable_cf_options.max_compaction_bytes));
+  const double target_l0_files = static_cast<double>(
+      std::max(1, mutable_cf_options.level0_file_num_compaction_trigger));
+  const double file_ratio =
+      static_cast<double>(stats.active_file_count) / target_l0_files;
+  const double byte_ratio =
+      static_cast<double>(stats.active_bytes) / target_l0_bytes;
+  double score = std::max(file_ratio, byte_ratio);
+
+  // After a partition split, aggressively compact stale parent files so
+  // read-path pruning can converge to the new directory layout quickly.
+  if (stats.old_parent_file_count > 0) {
+    score = std::max(score, 1.0 + file_ratio);
+  }
+  return score;
+}
+
+DeltaL0CompactionPressure ComputeDeltaL0CompactionPressure(
+    const VersionStorageInfo& storage_info,
+    const std::vector<FileMetaData*>& level0_files,
+    const MutableCFOptions& mutable_cf_options) {
+  DeltaL0CompactionPressure pressure;
+  if (level0_files.empty()) {
+    return pressure;
+  }
+
+  DeltaL0PartitionDirectory directory;
+  if (!(storage_info.HasDeltaL0PartitionSnapshot() &&
+        directory.RestoreFromSnapshot(
+            Slice(storage_info.GetDeltaL0PartitionSnapshot())))) {
+    directory.RestoreFromL0Files(level0_files);
+  }
+
+  const auto partitions = directory.GetPartitionsSnapshot();
+  if (partitions.empty()) {
+    return pressure;
+  }
+
+  std::vector<DeltaL0CurrentPartitionStats> partition_stats(partitions.size());
+  for (const auto* file_meta : level0_files) {
+    if (file_meta == nullptr || file_meta->being_compacted) {
+      continue;
+    }
+
+    const bool is_old_parent = DeltaL0FileIsOldParent(*file_meta, directory);
+    for (size_t i = 0; i < partitions.size(); ++i) {
+      const auto& partition = partitions[i];
+      if (!DeltaL0FileMayOverlapTableIdRange(
+              *file_meta, partition.tableid_begin, partition.tableid_end)) {
+        continue;
+      }
+
+      auto& stats = partition_stats[i];
+      stats.active_bytes += file_meta->fd.GetFileSize();
+      ++stats.active_file_count;
+      if (is_old_parent) {
+        ++stats.old_parent_file_count;
+      }
+    }
+  }
+
+  std::vector<bool> partition_triggered(partitions.size(), false);
+  for (size_t i = 0; i < partition_stats.size(); ++i) {
+    const auto& stats = partition_stats[i];
+    pressure.max_active_file_count = std::max(
+        pressure.max_active_file_count, static_cast<int>(stats.active_file_count));
+    const double score =
+        ScoreDeltaL0CurrentPartition(stats, mutable_cf_options);
+    pressure.max_partition_score =
+        std::max(pressure.max_partition_score, score);
+    partition_triggered[i] = score >= 1.0;
+  }
+
+  for (const auto* file_meta : level0_files) {
+    if (file_meta == nullptr || file_meta->being_compacted) {
+      continue;
+    }
+
+    for (size_t i = 0; i < partitions.size(); ++i) {
+      if (!partition_triggered[i]) {
+        continue;
+      }
+      const auto& partition = partitions[i];
+      if (DeltaL0FileMayOverlapTableIdRange(
+              *file_meta, partition.tableid_begin, partition.tableid_end)) {
+        pressure.estimated_compaction_bytes += file_meta->fd.GetFileSize();
+        break;
+      }
+    }
+  }
+
+  return pressure;
+}
+}  // namespace
+
+void VersionStorageInfo::EstimateCompactionBytesNeeded(
+    const MutableCFOptions& mutable_cf_options, bool is_delta_cf) {
   // Only implemented for level-based compaction
   if (compaction_style_ != kCompactionStyleLevel) {
     estimated_compaction_needed_bytes_ = 0;
@@ -4064,6 +4176,13 @@ void VersionStorageInfo::EstimateCompactionBytesNeeded(
       }
     }
     estimated_compaction_needed_bytes_ = total_excess_bytes;
+    return;
+  }
+
+  if (is_delta_cf) {
+    estimated_compaction_needed_bytes_ =
+        ComputeDeltaL0CompactionPressure(*this, files_[0], mutable_cf_options)
+            .estimated_compaction_bytes;
     return;
   }
 
@@ -4170,7 +4289,7 @@ uint32_t GetExpiredTtlFilesCount(const ImmutableOptions& ioptions,
 
 void VersionStorageInfo::ComputeCompactionScore(
     const ImmutableOptions& immutable_options,
-    const MutableCFOptions& mutable_cf_options) {
+    const MutableCFOptions& mutable_cf_options, bool is_delta_cf) {
   double total_downcompact_bytes = 0.0;
   // Historically, score is defined as actual bytes in a level divided by
   // the level's target size, and 1.0 is the threshold for triggering
@@ -4242,6 +4361,12 @@ void VersionStorageInfo::ComputeCompactionScore(
         }
       }
       set_l0_delay_trigger_count(excess);
+    } else if (level == 0 && is_delta_cf &&
+               compaction_style_ == kCompactionStyleLevel) {
+      const auto pressure =
+          ComputeDeltaL0CompactionPressure(*this, files_[0], mutable_cf_options);
+      score = pressure.max_partition_score;
+      set_l0_delay_trigger_count(pressure.max_active_file_count);
     } else if (level == 0) {
       // We treat level-0 specially by bounding the number of files
       // instead of number of bytes for two reasons:
@@ -4413,7 +4538,7 @@ void VersionStorageInfo::ComputeCompactionScore(
         mutable_cf_options.blob_garbage_collection_force_threshold);
   }
 
-  EstimateCompactionBytesNeeded(mutable_cf_options);
+  EstimateCompactionBytesNeeded(mutable_cf_options, is_delta_cf);
 }
 
 void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
@@ -5964,7 +6089,8 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   // compute new compaction score
   v->storage_info()->ComputeCompactionScore(
       *column_family_data->ioptions(),
-      *column_family_data->GetLatestMutableCFOptions());
+      *column_family_data->GetLatestMutableCFOptions(),
+      column_family_data->IsDeltaColumnFamily());
 
   // Mark v finalized
   v->storage_info_.SetFinalized();

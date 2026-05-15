@@ -13,6 +13,7 @@
 #include "db/compaction/compaction_picker_hash.h"
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
+#include "db/delta_l0.h"
 #include "db/compaction/file_pri.h"
 #include "rocksdb/advanced_options.h"
 #include "table/unique_id_impl.h"
@@ -29,6 +30,19 @@ class CountingLogger : public Logger {
   void Logv(const char* /*format*/, va_list /*ap*/) override { log_count++; }
   size_t log_count;
 };
+
+void CleanupTestCompaction(CompactionPicker* picker, Compaction* compaction) {
+  if (picker == nullptr || compaction == nullptr) {
+    return;
+  }
+  for (size_t level = 0; level < compaction->num_input_levels(); ++level) {
+    for (size_t index = 0; index < compaction->num_input_files(level);
+         ++index) {
+      compaction->input(level, index)->being_compacted = false;
+    }
+  }
+  picker->UnregisterCompaction(compaction);
+}
 
 class CompactionPickerTestBase : public testing::Test {
  public:
@@ -188,7 +202,8 @@ class CompactionPickerTestBase : public testing::Test {
       vstorage_ = std::move(temp_vstorage_);
     }
     vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_);
-    vstorage_->ComputeCompactionScore(ioptions_, mutable_cf_options_);
+    vstorage_->ComputeCompactionScore(
+        ioptions_, mutable_cf_options_, IsDeltaColumnFamilyName(cf_name_));
     vstorage_->SetFinalized();
   }
 
@@ -512,6 +527,319 @@ TEST_F(CompactionPickerTest, DeltaL0PriorityPrefersHotPartition) {
     ASSERT_EQ(1U, compaction->input(0, i)->delta_l0_meta.tableid_min);
     ASSERT_EQ(32U, compaction->input(0, i)->delta_l0_meta.tableid_max);
   }
+}
+
+TEST_F(CompactionPickerTest, DeltaL0TriggerUsesPerPartitionPressure) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  Add(0, 1U, "100", "149", 100U);
+  Add(0, 2U, "150", "199", 100U);
+  Add(0, 3U, "900", "949", 100U);
+  Add(0, 4U, "950", "999", 100U);
+
+  for (uint32_t file_number : {1U, 2U}) {
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {3U, 4U}) {
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  ASSERT_LT(vstorage_->CompactionScore(0), 1.0);
+  ASSERT_EQ(2, vstorage_->l0_delay_trigger_count());
+  ASSERT_EQ(0U, vstorage_->estimated_compaction_needed_bytes());
+  ASSERT_FALSE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+}
+
+TEST_F(CompactionPickerTest, DeltaL0TriggerCompactsOldParentAfterSplit) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  DeltaL0PartitionDirectory directory;
+  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
+    directory.Observe(tableid);
+  }
+  ASSERT_EQ(2U, directory.PartitionCount());
+
+  Add(0, 1U, "100", "999", 100U);
+  FileMetaData* const file = file_map_[1U].first;
+  file->delta_l0_meta.valid = true;
+  file->delta_l0_meta.partition_id = 1;
+  file->delta_l0_meta.partition_generation = 0;
+  file->delta_l0_meta.tableid_min = 1;
+  file->delta_l0_meta.tableid_max = 65;
+  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
+
+  UpdateVersionStorageInfo();
+
+  ASSERT_GE(vstorage_->CompactionScore(0), 1.0);
+  ASSERT_EQ(1, vstorage_->l0_delay_trigger_count());
+  ASSERT_EQ(100U, vstorage_->estimated_compaction_needed_bytes());
+  ASSERT_TRUE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+
+  std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_EQ(0, compaction->start_level());
+  ASSERT_EQ(1, compaction->output_level());
+  ASSERT_EQ(1U, compaction->num_input_files(0));
+  ASSERT_EQ(1U, compaction->input(0, 0)->fd.GetNumber());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0AllowsParallelCompactionAcrossPartitions) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(4U, first->num_input_files(0));
+  const uint64_t first_partition =
+      first->input(0, 0)->delta_l0_meta.partition_id;
+  for (size_t i = 0; i < first->num_input_files(0); ++i) {
+    ASSERT_EQ(first_partition, first->input(0, i)->delta_l0_meta.partition_id);
+  }
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(4U, second->num_input_files(0));
+  const uint64_t second_partition =
+      second->input(0, 0)->delta_l0_meta.partition_id;
+  ASSERT_NE(first_partition, second_partition);
+  for (size_t i = 0; i < second->num_input_files(0); ++i) {
+    ASSERT_EQ(second_partition,
+              second->input(0, i)->delta_l0_meta.partition_id);
+  }
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0AllowsParallelIntraL0AcrossPartitions) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 3;
+  mutable_cf_options_.max_compaction_bytes = 100;
+
+  for (uint32_t file_number : {1U, 2U, 3U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {4U, 5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 10U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+  Add(1, 9U, "900", "999", 10U);
+  vstorage_->LevelFiles(1)[0]->being_compacted = true;
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(0, first->start_level());
+  ASSERT_EQ(1, first->output_level());
+  ASSERT_EQ(3U, first->num_input_files(0));
+  ASSERT_EQ(11U, first->input(0, 0)->delta_l0_meta.partition_id);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(0, second->start_level());
+  ASSERT_EQ(0, second->output_level());
+  ASSERT_EQ(5U, second->num_input_files(0));
+  for (size_t i = 0; i < second->num_input_files(0); ++i) {
+    ASSERT_EQ(22U, second->input(0, i)->delta_l0_meta.partition_id);
+  }
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0RespectsConfiguredParallelismLimit) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+  mutable_db_options_.delta_l0_max_concurrent_compactions = 1;
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_EQ(second, nullptr);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+}
+
+TEST_F(CompactionPickerTest,
+       DeltaL0IntraL0CountsTowardConfiguredParallelismLimit) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 3;
+  mutable_cf_options_.max_compaction_bytes = 100;
+  mutable_db_options_.delta_l0_max_concurrent_compactions = 1;
+
+  for (uint32_t file_number : {1U, 2U, 3U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {4U, 5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 10U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+  Add(1, 9U, "900", "999", 10U);
+  vstorage_->LevelFiles(1)[0]->being_compacted = true;
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(1, first->output_level());
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_EQ(second, nullptr);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0OldParentDisablesParallelCompaction) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  DeltaL0PartitionDirectory directory;
+  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
+    directory.Observe(tableid);
+  }
+  ASSERT_EQ(2U, directory.PartitionCount());
+  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 1;
+    file->delta_l0_meta.partition_generation = 0;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 65;
+  }
+  for (uint32_t file_number : {5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_EQ(second, nullptr);
+  CleanupTestCompaction(&level_compaction_picker, first.get());
 }
 
 TEST_F(CompactionPickerTest, Level1Trigger) {

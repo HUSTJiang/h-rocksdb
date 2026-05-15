@@ -4605,7 +4605,8 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
           level_file->being_compacted = true;
         }
         vstorage->ComputeCompactionScore(*cfd->ioptions(),
-                                         *cfd->GetLatestMutableCFOptions());
+                                         *cfd->GetLatestMutableCFOptions(),
+                                         cfd->IsDeltaColumnFamily());
       }
     }
     if (edit.GetDeletedFiles().empty()) {
