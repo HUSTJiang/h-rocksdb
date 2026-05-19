@@ -3051,8 +3051,12 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
 
   // Delta background work [TO ROCKSDB Env]
   int bg_delta_scheduled_ = 0;
+  std::atomic<bool> bg_delta_request_scheduled_{false};
   static void BGWorkDelta(void* arg);
+  static void BGWorkDeltaRequest(void* arg);
   void BackgroundDeltaWork();
+  void BackgroundDeltaRequest();
+  void RequestDeltaWork();
   void MaybeScheduleDeltaWork();
   void InitializeHotspotManager(const ImmutableOptions& options,
                                 const std::string& delta_cf_name);

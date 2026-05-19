@@ -29,6 +29,8 @@
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn.h"
+#include "db/db_impl/db_impl.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -485,6 +487,13 @@ void MergeDeleteWorkload(const BenchConfig& config, const std::string& mode,
       RequireOk(txn->SetCsnForValidation(
                     ctx->next_csn.load(std::memory_order_acquire)),
                 "txn.SetCsnForValidation");
+      // for delta HUST: set scan barrier (simulates iter->GetMaxVisible*)
+      auto* gaussdb_txn =
+          static_cast<GaussdbTxn*>(txn);
+      auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
+      gaussdb_txn->SetDeltaMergeScanBarrier(
+          db_impl->GetLatestSequenceNumber(),
+          ctx->next_csn.load(std::memory_order_acquire) - 1);
     }
 
     for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
@@ -513,6 +522,12 @@ void SetLifecycleMergeBarrier(const std::string& mode, BenchContext* ctx,
     RequireOk(txn->SetCsnForValidation(
                   ctx->next_csn.load(std::memory_order_acquire)),
               step + ".SetCsnForValidation");
+    // for delta HUST: set scan barrier (simulates iter->GetMaxVisible*)
+    auto* gaussdb_txn = static_cast<GaussdbTxn*>(txn);
+    auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
+    gaussdb_txn->SetDeltaMergeScanBarrier(
+        db_impl->GetLatestSequenceNumber(),
+        ctx->next_csn.load(std::memory_order_acquire) - 1);
   } else {
     RequireOk(txn->FlushWriteBufferToDB(), step + ".FlushWriteBufferToDB");
   }
@@ -533,67 +548,138 @@ void LifecycleWorkload(const BenchConfig& config, const std::string& mode,
   const auto start = std::chrono::steady_clock::now();
   for (uint64_t cuid = 1; cuid <= config.cuid_count; ++cuid) {
     const auto txn_start = std::chrono::steady_clock::now();
-    Transaction* txn = BeginTxn(ctx);
 
-    for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
-      const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-      RequireOk(txn->Put(ctx->delta_cf, key,
-                         MakeValue(cuid, row, config.value_size)),
-                "lifecycle baseline Put");
-      ++result->inserted_rows;
+    // --- Phase 1: Insert (separate txn) ---
+    {
+      Transaction* insert_txn = BeginTxn(ctx);
+      for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
+        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
+        RequireOk(insert_txn->Put(ctx->delta_cf, key,
+                           MakeValue(cuid, row, config.value_size)),
+                  "lifecycle insert Put");
+        ++result->inserted_rows;
+      }
+      CommitTxn(ctx, insert_txn);
+      delete insert_txn;
     }
 
-    // for delta HUST
-    SimulateMergeScanIfNeeded(config, ctx, txn, cuid,
-                              "lifecycle.first_merge", result);
-    SetLifecycleMergeBarrier(mode, ctx, txn, "lifecycle.first_merge");
-    for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
-      const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-      RequireOk(txn->Delete(ctx->delta_cf, key),
-                "lifecycle first merge Delete");
-      ++result->merge_delete_rows;
-    }
-    RequireOk(txn->FlushWriteBufferToDB(),
-              "lifecycle first merge flush deletes");
-
-    for (uint32_t row = 1; row <= post_update_rows; ++row) {
-      const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-      RequireOk(txn->Put(ctx->delta_cf, key,
-                         "post1-" + MakeValue(cuid, row, config.value_size)),
-                "lifecycle post-barrier Put");
-      ++result->update_rows;
+    // --- Phase 2: Insert Merge (separate txn, deletes all inserted rows) ---
+    {
+      Transaction* merge_txn = BeginTxn(ctx);
+      SimulateMergeScanIfNeeded(config, ctx, merge_txn, cuid,
+                                "lifecycle.insert_merge", result);
+      SetLifecycleMergeBarrier(mode, ctx, merge_txn, "lifecycle.insert_merge");
+      for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
+        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
+        RequireOk(merge_txn->Delete(ctx->delta_cf, key),
+                  "lifecycle insert merge Delete");
+        ++result->merge_delete_rows;
+      }
+      RequireOk(merge_txn->FlushWriteBufferToDB(),
+                "lifecycle insert merge flush");
+      CommitTxn(ctx, merge_txn);
+      delete merge_txn;
     }
 
-    // for delta HUST
-    SimulateMergeScanIfNeeded(config, ctx, txn, cuid,
-                              "lifecycle.second_merge", result);
-    SetLifecycleMergeBarrier(mode, ctx, txn, "lifecycle.second_merge");
-    for (uint32_t row = 1; row <= post_update_rows; ++row) {
-      const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-      RequireOk(txn->Delete(ctx->delta_cf, key),
-                "lifecycle second merge Delete");
-      ++result->merge_delete_rows;
-    }
-    RequireOk(txn->FlushWriteBufferToDB(),
-              "lifecycle second merge flush deletes");
+    // --- Phase 3: Updates + concurrent scans (interleaved) ---
+    if (post_update_rows > 0) {
+      Transaction* update_txn = BeginTxn(ctx);
+      for (uint32_t row = 1; row <= post_update_rows; ++row) {
+        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
+        RequireOk(update_txn->Put(ctx->delta_cf, key,
+                           "upd1-" + MakeValue(cuid, row, config.value_size)),
+                  "lifecycle update Put");
+        ++result->update_rows;
+      }
+      CommitTxn(ctx, update_txn);
+      delete update_txn;
 
-    for (uint32_t row = 1; row <= final_update_rows; ++row) {
-      const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-      RequireOk(txn->Put(ctx->delta_cf, key,
-                         "final-" + MakeValue(cuid, row, config.value_size)),
-                "lifecycle final Put");
-      ++result->update_rows;
+      // Concurrent scan during update phase (simulates user queries)
+      {
+        Transaction* scan_reader = BeginTxn(ctx);
+        const ReadOptions ro = MakeReadOptions(
+            ctx->next_csn.load(std::memory_order_acquire),
+            ctx->oldest_xid_getter.GetOldestXid());
+        result->scan_rows += ScanWholeCUID(scan_reader, ctx->delta_cf, ro,
+                                           config.table_id, cuid,
+                                           "lifecycle concurrent scan");
+        delete scan_reader;
+      }
     }
 
-    CommitTxn(ctx, txn);
-    delete txn;
+    // --- Phase 4: Update Merge (deletes the update rows) ---
+    if (post_update_rows > 0) {
+      Transaction* merge_txn2 = BeginTxn(ctx);
+      SimulateMergeScanIfNeeded(config, ctx, merge_txn2, cuid,
+                                "lifecycle.update_merge", result);
+      SetLifecycleMergeBarrier(mode, ctx, merge_txn2, "lifecycle.update_merge");
+      for (uint32_t row = 1; row <= post_update_rows; ++row) {
+        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
+        RequireOk(merge_txn2->Delete(ctx->delta_cf, key),
+                  "lifecycle update merge Delete");
+        ++result->merge_delete_rows;
+      }
+      RequireOk(merge_txn2->FlushWriteBufferToDB(),
+                "lifecycle update merge flush");
+      CommitTxn(ctx, merge_txn2);
+      delete merge_txn2;
+    }
+
+    // --- Phase 5: More updates + scan ---
+    if (final_update_rows > 0) {
+      Transaction* final_update_txn = BeginTxn(ctx);
+      for (uint32_t row = 1; row <= final_update_rows; ++row) {
+        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
+        RequireOk(final_update_txn->Put(ctx->delta_cf, key,
+                           "final-" + MakeValue(cuid, row, config.value_size)),
+                  "lifecycle final update Put");
+        ++result->update_rows;
+      }
+      CommitTxn(ctx, final_update_txn);
+      delete final_update_txn;
+
+      // Scan during final update phase
+      {
+        Transaction* scan_reader = BeginTxn(ctx);
+        const ReadOptions ro = MakeReadOptions(
+            ctx->next_csn.load(std::memory_order_acquire),
+            ctx->oldest_xid_getter.GetOldestXid());
+        result->scan_rows += ScanWholeCUID(scan_reader, ctx->delta_cf, ro,
+                                           config.table_id, cuid,
+                                           "lifecycle final scan");
+        delete scan_reader;
+      }
+    }
+
+    // --- Phase 6: Final Merge (deletes ALL remaining data, CUID is gone) ---
+    {
+      const uint32_t remaining_rows =
+          (final_update_rows > 0) ? final_update_rows : 0;
+      if (remaining_rows > 0) {
+        Transaction* final_merge_txn = BeginTxn(ctx);
+        SimulateMergeScanIfNeeded(config, ctx, final_merge_txn, cuid,
+                                  "lifecycle.final_merge", result);
+        SetLifecycleMergeBarrier(mode, ctx, final_merge_txn,
+                                 "lifecycle.final_merge");
+        for (uint32_t row = 1; row <= remaining_rows; ++row) {
+          const std::string key =
+              MakeDeltaKey(1, config.table_id, cuid, row, 1);
+          RequireOk(final_merge_txn->Delete(ctx->delta_cf, key),
+                    "lifecycle final merge Delete");
+          ++result->merge_delete_rows;
+        }
+        RequireOk(final_merge_txn->FlushWriteBufferToDB(),
+                  "lifecycle final merge flush");
+        CommitTxn(ctx, final_merge_txn);
+        delete final_merge_txn;
+      }
+    }
+
     ++result->lifecycle_txns;
     lifecycle_txn_us.push_back(MicrosSince(txn_start));
   }
 
   result->lifecycle_seconds = SecondsSince(start);
-  // Reuse merge_* fields so existing summary scripts still compare the
-  // foreground CUID lifecycle transaction cost across modes.
   result->merge_seconds = result->lifecycle_seconds;
   result->merge_txn_p50_us = Percentile(&lifecycle_txn_us, 0.50);
   result->merge_txn_p95_us = Percentile(&lifecycle_txn_us, 0.95);

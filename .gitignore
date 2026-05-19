@@ -3,6 +3,10 @@ rocksdb.pc
 *.md
 a_test_tmp
 build-release
+build_release
+materials
+*.txt
+tools/run_gdct_simulation_5000x60000_release.sh
 
 *.a
 *.arc

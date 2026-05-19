@@ -1658,6 +1658,11 @@ if(WITH_BENCHMARK_TOOLS)
     tools/gdct_delta_bench.cc)
   target_link_libraries(gdct_delta_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    tools/gdct_simulation_bench.cc)
+  target_link_libraries(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

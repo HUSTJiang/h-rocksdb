@@ -101,6 +101,14 @@ class GaussdbTxn : public PessimisticTransaction {
 
   virtual void ClearSnapshot() override;
 
+  // for delta HUST
+  // Called by upper layer after GetAllVersionsForDelta scan completes.
+  // Sets the actual barrier from the iterator's tracked max values.
+  void SetDeltaMergeScanBarrier(SequenceNumber max_lsn, uint64_t max_csn) {
+    merge_scan_seq_barrier_ = max_lsn;
+    merge_scan_max_csn_ = max_csn;
+  }
+
   virtual Status FlushWriteBufferToDB() override;
 
   // Write the batch to the underlying DB and mark it as committed. Could be
@@ -396,6 +404,8 @@ class GaussdbTxn : public PessimisticTransaction {
 
   // for delta HUST
   SequenceNumber merge_scan_seq_barrier_ = 0;
+  // for delta HUST
+  uint64_t merge_scan_max_csn_ = 0;
 
   // write_options for write Prepare/Commit/Rollback/RollbackToSavePoint only batch
   WriteOptions meta_write_options;

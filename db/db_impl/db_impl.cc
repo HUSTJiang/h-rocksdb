@@ -322,6 +322,8 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
   hotspot_manager_ = std::make_shared<HotspotManager>(
       options, hotspot_dir, delta_cf_name,
       &delta_cfd->internal_comparator());
+    hotspot_manager_->SetScheduleDeltaWorkCallback(
+      [this]() { RequestDeltaWork(); });
   immutable_db_options_.hotspot_manager = hotspot_manager_;
   
   // for delta HUST
@@ -346,6 +348,11 @@ void DBImpl::BGWorkDelta(void* arg) {
   db->BackgroundDeltaWork();
 }
 
+void DBImpl::BGWorkDeltaRequest(void* arg) {
+  auto* db = reinterpret_cast<DBImpl*>(arg);
+  db->BackgroundDeltaRequest();
+}
+
 void DBImpl::MaybeScheduleDeltaWork() {
   mutex_.AssertHeld();
 
@@ -363,11 +370,28 @@ void DBImpl::MaybeScheduleDeltaWork() {
   env_->Schedule(&DBImpl::BGWorkDelta, this, Env::Priority::LOW, nullptr);
 }
 
+void DBImpl::RequestDeltaWork() {
+  bool expected = false;
+  if (!bg_delta_request_scheduled_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return;
+  }
+  env_->Schedule(&DBImpl::BGWorkDeltaRequest, this, Env::Priority::LOW,
+                 nullptr);
+}
+
+void DBImpl::BackgroundDeltaRequest() {
+  InstrumentedMutexLock l(&mutex_);
+  bg_delta_request_scheduled_.store(false, std::memory_order_release);
+  MaybeScheduleDeltaWork();
+}
+
 void DBImpl::BackgroundDeltaWork() {
   TEST_SYNC_POINT("DBImpl::BackgroundDeltaWork:Start");
 
   if (hotspot_manager_) {
-    hotspot_manager_->CompactAndFlushGDCTLogIfNeeded();
+    hotspot_manager_->PruneObsoleteBarriersIfNeeded();
   }
 
   InstrumentedMutexLock l(&mutex_);

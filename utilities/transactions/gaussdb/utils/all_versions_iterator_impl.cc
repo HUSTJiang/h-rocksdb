@@ -267,6 +267,18 @@ void AllVersionsIteratorForDelta::FindValid() {
       continue;
     }
 
+    // for delta HUST
+    // Track max visible LSN and CSN for GDCT barrier.
+    if (ikey.sequence > max_visible_lsn_) {
+      max_visible_lsn_ = ikey.sequence;
+    }
+    if (!CSNIsInprogress(csn) && !CSNIsCommitting(csn) && !CSNIsFrozen(csn)) {
+      uint64_t committed_csn = GetCSN(csn);
+      if (committed_csn > max_visible_csn_) {
+        max_visible_csn_ = committed_csn;
+      }
+    }
+
     entry_.key = ikey.user_key;
     StripTimestampFromUserKey();
     entry_.value = iter_->value();

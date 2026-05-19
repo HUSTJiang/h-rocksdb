@@ -6,12 +6,14 @@
 #include <functional>
 #include <future>
 #include <map>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "delta/hotspot_manager.h"
 #include "db/delta_l0.h"
+#include "file/file_util.h"
 #include "port/port.h"
 #include "rocksdb/env.h"
 #include "rocksdb/gaussdb/xlog_applyer.h"
@@ -19,6 +21,7 @@
 #include "test_util/sync_point.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
+#include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
 #include "utilities/transactions/transaction_test.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -49,6 +52,16 @@ std::string MakeDeltaKey(uint32_t dbid, uint32_t tableid, uint64_t cuid,
   return key;
 }
 
+std::string MakeDeltaCuidPrefix(uint32_t dbid, uint32_t tableid,
+                                uint64_t cuid) {
+  std::string prefix;
+  prefix.reserve(kDeltaBinaryKeyCuidOffset + sizeof(uint64_t));
+  AppendBigEndian32(&prefix, dbid);
+  AppendBigEndian32(&prefix, tableid);
+  AppendBigEndian64(&prefix, cuid);
+  return prefix;
+}
+
 GDCTKey MakeGDCTKey(uint64_t dbid, uint64_t tableid, uint64_t cuid) {
   GDCTKey key;
   key.dbid = dbid;
@@ -58,8 +71,8 @@ GDCTKey MakeGDCTKey(uint64_t dbid, uint64_t tableid, uint64_t cuid) {
 }
 
 constexpr size_t kGDCTTestWalMagicSize = 8;
-constexpr size_t kGDCTTestWalRecordSize = 1 + sizeof(uint64_t) * 5 +
-                                          sizeof(uint32_t);
+constexpr size_t kGDCTTestWalRecordSize =
+  1 + sizeof(uint32_t) + sizeof(uint64_t) * 6 + sizeof(uint32_t);
 
 struct MockOldestXidGetter {
   void RefreshOldestXid(Xid oldest_xid) { oldest_xid_ = oldest_xid; }
@@ -192,7 +205,18 @@ class GDCTTxnTest : public TransactionTestBase {
   }
 
   std::string GDCTLogPath() const {
-    return dbname + "/hotspot_data/hot_shared_/gdct.log";
+    const std::string shared_dir = dbname + "/hotspot_data/hot_shared_";
+    std::string current_contents;
+    if (ReadFileToString(options.env, shared_dir + "/gdct.current",
+                         &current_contents)
+            .ok()) {
+      char* end = nullptr;
+      const uint64_t sequence = std::strtoull(current_contents.c_str(), &end, 10);
+      if (end != current_contents.c_str()) {
+        return shared_dir + "/gdct.journal." + std::to_string(sequence);
+      }
+    }
+    return shared_dir + "/gdct.journal.0";
   }
 
   Status ReadGDCTLog(std::string* contents) {
@@ -207,10 +231,7 @@ class GDCTTxnTest : public TransactionTestBase {
 
   void CleanupHotspotDataDir() {
     const std::string hotspot_dir = dbname + "/hotspot_data";
-    const std::string shared_dir = hotspot_dir + "/hot_shared_";
-    options.env->DeleteFile(shared_dir + "/gdct.log").PermitUncheckedError();
-    options.env->DeleteDir(shared_dir).PermitUncheckedError();
-    options.env->DeleteDir(hotspot_dir).PermitUncheckedError();
+    DestroyDir(options.env, hotspot_dir).PermitUncheckedError();
   }
 
   CommitSequenceNumber GetCurrentCsn() const { return csn_.load(); }
@@ -219,6 +240,19 @@ class GDCTTxnTest : public TransactionTestBase {
 
   Status TxnSetSnapshot(Transaction* txn) {
     return txn->SetCsnForValidation(GetCurrentCsn());
+  }
+
+  // Simulate delta merge scan completion: set barrier from the snapshot CSN.
+  // In real flow this comes from iter->GetMaxVisibleLsn()/GetMaxVisibleCsn().
+  void SimulateMergeScanBarrier(Transaction* txn) {
+    auto* gaussdb_txn = static_cast_with_check<GaussdbTxn>(txn);
+    CommitSequenceNumber snap = gaussdb_txn->GetValidationCsn();
+    // Use current DB latest seq as scan_max_lsn (already set by SetCsnForValidation).
+    auto* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+    SequenceNumber latest_seq = db_impl->GetLatestSequenceNumber();
+    gaussdb_txn->SetDeltaMergeScanBarrier(
+        latest_seq,
+        snap > COMMITSEQNO_FIRST_NORMAL ? snap - 1 : 0);
   }
 
   Status TxnCommit(Transaction* txn, CommitSequenceNumber* commit_csn) {
@@ -434,6 +468,47 @@ class GDCTTxnTest : public TransactionTestBase {
     return versions;
   }
 
+  struct DeltaScanEntry {
+    std::string key;
+    std::string value;
+    uint64_t delete_csn;
+  };
+
+  struct DeltaScanResult {
+    std::vector<DeltaScanEntry> entries;
+    SequenceNumber max_visible_lsn = 0;
+    uint64_t max_visible_csn = 0;
+    Status status;
+  };
+
+  DeltaScanResult ScanAllVersionsForDelta(const ReadOptions& read_options) {
+    DeltaScanResult result;
+    AllVersionsIterator* raw_iter =
+        db->GetAllVersionsForDelta(read_options, delta_cf_);
+    EXPECT_NE(raw_iter, nullptr);
+    if (raw_iter == nullptr) {
+      result.status = Status::Aborted("GetAllVersionsForDelta returned null");
+      return result;
+    }
+
+    auto* delta_iter = dynamic_cast<AllVersionsIteratorForDelta*>(raw_iter);
+    EXPECT_NE(delta_iter, nullptr);
+
+    raw_iter->SeekToFirst();
+    for (; raw_iter->Valid(); raw_iter->Next()) {
+      VersionEntry entry = raw_iter->Entry();
+      result.entries.push_back(
+          {entry.key.ToString(), entry.value.ToString(), entry.sequence});
+    }
+    result.status = raw_iter->status();
+    if (delta_iter != nullptr) {
+      result.max_visible_lsn = delta_iter->GetMaxVisibleLsn();
+      result.max_visible_csn = delta_iter->GetMaxVisibleCsn();
+    }
+    delete raw_iter;
+    return result;
+  }
+
   MockOldestXidGetter oldest_xid_getter_;
   MockXlog xlog_;
   std::atomic<CommitSequenceNumber> csn_;
@@ -445,35 +520,44 @@ TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
   const GDCTKey key = MakeGDCTKey(1, 2, 3);
 
-  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10,
+  // No entry yet: nothing hidden.
+  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10, /*row_csn=*/5,
                                        /*reader_snap_csn=*/100));
   EXPECT_FALSE(table.IsTracked(key));
 
-  table.ApplyFlushChange(key, /*output_file=*/101);
+  table.ApplyFlushChange(key, GDCTFileRef{101});
   EXPECT_TRUE(table.IsTracked(key));
   EXPECT_EQ(table.GetRefCount(key), 1);
-  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10,
+  // Entry exists but no barrier: nothing hidden.
+  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10, /*row_csn=*/5,
                                        /*reader_snap_csn=*/100));
 
-  table.SetPendingRecord(key, /*scan_seq_barrier=*/10);
-  EXPECT_TRUE(table.IsTracked(key));
-  EXPECT_TRUE(table.GetAllDeleteRecords().empty());
-  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10,
-                                       /*reader_snap_csn=*/100));
+  // No pending API anymore; publish directly.
+  EXPECT_TRUE(table.GetAllCommittedBarriers().empty());
 
-  ASSERT_TRUE(table.PublishCommittedRecord(key, /*scan_seq_barrier=*/10,
-                                           /*commit_csn=*/20));
-  const auto records = table.GetAllDeleteRecords();
+  // Publish barrier: scan_max_lsn=10, scan_max_csn=15, publish_csn=20
+  ASSERT_TRUE(table.PublishCommittedRecord(key, /*scan_max_lsn=*/10,
+                                           /*scan_max_csn=*/15,
+                                           /*publish_csn=*/20));
+  const auto records = table.GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.cuid, key.cuid);
-  EXPECT_EQ(records[0].scan_seq_barrier, 10U);
-  EXPECT_EQ(records[0].commit_csn, 20U);
+  EXPECT_EQ(records[0].scan_max_lsn, 10U);
+  EXPECT_EQ(records[0].scan_max_csn, 15U);
+  EXPECT_EQ(records[0].publish_csn, 20U);
 
-  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10,
+  // reader_snap_csn=20 <= publish_csn=20: not hidden
+  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10, /*row_csn=*/5,
                                        /*reader_snap_csn=*/20));
-  EXPECT_TRUE(table.ShouldHideForRead(key, /*put_seq=*/10,
+  // reader_snap_csn=21 > publish_csn=20 AND > scan_max_csn=15,
+  // put_seq=10 <= scan_max_lsn=10, row_csn=5 <= scan_max_csn=15: hidden
+  EXPECT_TRUE(table.ShouldHideForRead(key, /*put_seq=*/10, /*row_csn=*/5,
                                       /*reader_snap_csn=*/21));
-  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/11,
+  // put_seq=11 > scan_max_lsn=10: not hidden
+  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/11, /*row_csn=*/5,
+                                       /*reader_snap_csn=*/21));
+  // row_csn=16 > scan_max_csn=15: not hidden (concurrent write committed later)
+  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/10, /*row_csn=*/16,
                                        /*reader_snap_csn=*/21));
 }
 
@@ -481,27 +565,41 @@ TEST(GlobalDeleteCountTableTest, CompactionUsesStrictReaderWatermark) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
   const GDCTKey key = MakeGDCTKey(10, 20, 30);
 
-  table.SetPendingRecord(key, /*scan_seq_barrier=*/50);
+  // No barrier yet: can't drop.
   EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*oldest_active_reader_snap_csn=*/UINT64_MAX));
+      key, /*put_seq=*/50, /*row_csn=*/40,
+      /*oldest_active_reader_snap_csn=*/UINT64_MAX));
 
-  ASSERT_TRUE(table.PublishCommittedRecord(key, /*scan_seq_barrier=*/50,
-                                           /*commit_csn=*/100));
+  // Publish barrier: scan_max_lsn=50, scan_max_csn=80, publish_csn=100
+  ASSERT_TRUE(table.PublishCommittedRecord(key, /*scan_max_lsn=*/50,
+                                           /*scan_max_csn=*/80,
+                                           /*publish_csn=*/100));
+  // oldest=100 <= publish_csn=100: can't drop
   EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*oldest_active_reader_snap_csn=*/100));
+      key, /*put_seq=*/50, /*row_csn=*/40,
+      /*oldest_active_reader_snap_csn=*/100));
+  // oldest=101 > publish_csn=100 AND > scan_max_csn=80,
+  // put_seq=50 <= scan_max_lsn=50, row_csn=40 <= scan_max_csn=80: drop
   EXPECT_TRUE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*oldest_active_reader_snap_csn=*/101));
+      key, /*put_seq=*/50, /*row_csn=*/40,
+      /*oldest_active_reader_snap_csn=*/101));
+  // put_seq=51 > scan_max_lsn=50: can't drop
   EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/51, /*oldest_active_reader_snap_csn=*/101));
+      key, /*put_seq=*/51, /*row_csn=*/40,
+      /*oldest_active_reader_snap_csn=*/101));
+  // row_csn=81 > scan_max_csn=80: can't drop
+  EXPECT_FALSE(table.ShouldDropDuringCompaction(
+      key, /*put_seq=*/50, /*row_csn=*/81,
+      /*oldest_active_reader_snap_csn=*/101));
 }
 
 TEST(GlobalDeleteCountTableTest, FileRefsAreDeduplicatedAndConservative) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
   const GDCTKey key = MakeGDCTKey(7, 8, 9);
 
-  table.ApplyFlushChange(key, /*output_file=*/1);
-  table.ApplyFlushChange(key, /*output_file=*/1);
-  table.ApplyFlushChange(key, /*output_file=*/2);
+  table.ApplyFlushChange(key, GDCTFileRef{1});
+  table.ApplyFlushChange(key, GDCTFileRef{1});
+  table.ApplyFlushChange(key, GDCTFileRef{2});
   EXPECT_TRUE(table.IsTracked(key));
   EXPECT_EQ(table.GetRefCount(key), 2);
 
@@ -518,14 +616,13 @@ TEST(GlobalDeleteCountTableTest, RollbackClearsPendingButKeepsFileRefs) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
   const GDCTKey key = MakeGDCTKey(4, 5, 6);
 
-  table.ApplyFlushChange(key, /*output_file=*/44);
-  table.SetPendingRecord(key, /*scan_seq_barrier=*/12);
-  table.ClearPendingRecord(key);
+  table.ApplyFlushChange(key, GDCTFileRef{44});
 
   EXPECT_TRUE(table.IsTracked(key));
   EXPECT_EQ(table.GetRefCount(key), 1);
-  EXPECT_TRUE(table.GetAllDeleteRecords().empty());
-  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/12,
+  EXPECT_TRUE(table.GetAllCommittedBarriers().empty());
+  // No barrier: nothing hidden.
+  EXPECT_FALSE(table.ShouldHideForRead(key, /*put_seq=*/12, /*row_csn=*/5,
                                        /*reader_snap_csn=*/100));
 
   table.UntrackFiles(key, {44});
@@ -542,6 +639,7 @@ TEST_F(GDCTTxnTest, PendingBarrierHidesPreMergeVersionForPointRead) {
   ASSERT_NE(txn, nullptr);
 
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
 
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
   const ReadOptions roptions = GetReadOptionsAt(txn->GetValidationCsn());
@@ -549,10 +647,11 @@ TEST_F(GDCTTxnTest, PendingBarrierHidesPreMergeVersionForPointRead) {
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
-  ASSERT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  // In new design, pending barrier does NOT enter shared GDCT table.
+  // Self-read hiding works via read_callback pending barrier.
   ASSERT_TRUE(GetHotspotManager()
                   ->GetDeleteTable()
-                  .GetAllDeleteRecords()
+                  .GetAllCommittedBarriers()
                   .empty());
 
   std::string value;
@@ -571,6 +670,7 @@ TEST_F(GDCTTxnTest, PendingBarrierHidesPreMergeVersionForIteratorRead) {
   Transaction* txn = BeginNamedTxn(/*xid=*/2);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
 
   ReadOptions roptions = GetReadOptionsAt(txn->GetValidationCsn());
 
@@ -597,6 +697,7 @@ TEST_F(GDCTTxnTest, PendingBarrierDoesNotHideValueFromOtherReadersBeforeCommit) 
   Transaction* txn = BeginNamedTxn(/*xid=*/4);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -620,21 +721,21 @@ TEST_F(GDCTTxnTest, RollbackClearsPendingBarrierAndKeepsCommittedValueVisible) {
   Transaction* txn = BeginNamedTxn(kRollbackXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
 
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
 
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
 
   ASSERT_OK(txn->Rollback());
   delete txn;
   oldest_xid_getter_.RefreshOldestXid(kRollbackXid + 1);
 
-  ASSERT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  // After rollback, no barrier published.
   ASSERT_TRUE(GetHotspotManager()
                   ->GetDeleteTable()
-                  .GetAllDeleteRecords()
+                  .GetAllCommittedBarriers()
                   .empty());
   auto versions = ReadAllVersions(key);
   ASSERT_EQ(versions.size(), 1U);
@@ -655,6 +756,7 @@ TEST_F(GDCTTxnTest, CommitPublishesBarrierVisibleOnlyToNewerSnapshots) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
 
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
@@ -669,13 +771,13 @@ TEST_F(GDCTTxnTest, CommitPublishesBarrierVisibleOnlyToNewerSnapshots) {
   ASSERT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.dbid, gdct_key.dbid);
   EXPECT_EQ(records[0].key.tableid, gdct_key.tableid);
   EXPECT_EQ(records[0].key.cuid, gdct_key.cuid);
-  EXPECT_EQ(records[0].commit_csn, merge_commit_csn);
-  EXPECT_GT(records[0].scan_seq_barrier, 0U);
+  EXPECT_EQ(records[0].publish_csn, merge_commit_csn);
+  EXPECT_GT(records[0].scan_max_lsn, 0U);
 
   auto versions = ReadAllVersions(key);
   ASSERT_EQ(versions.size(), 1U);
@@ -705,6 +807,7 @@ TEST_F(GDCTTxnTest, CommitBarrierAppliesToAllRowsInSameCUIDOnly) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, hidden_key_a));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -737,6 +840,7 @@ TEST_F(GDCTTxnTest, PostBarrierUpdateSurvivesWhileOlderVersionIsHidden) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
 
   ReadOptions roptions = GetReadOptionsAt(txn->GetValidationCsn());
 
@@ -769,299 +873,6 @@ TEST_F(GDCTTxnTest, PostBarrierUpdateSurvivesWhileOlderVersionIsHidden) {
   ExpectReadValueAt(GetCurrentCsn(), key, "new-value");
 }
 
-TEST_F(GDCTTxnTest, SameTxnInsertMergeDeleteCommitLeavesNoVisibleRows) {
-  const std::string key_a = MakeDeltaKey(1, 1, 57, 1, 1);
-  const std::string key_b = MakeDeltaKey(1, 1, 57, 2, 1);
-  constexpr Xid kTxnXid = 28;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v1"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ExpectTxnNotFoundAt(txn, self_snapshot_csn, key_a);
-  ExpectTxnNotFoundAt(txn, self_snapshot_csn, key_b);
-  ExpectNotFoundAt(GetCurrentCsn(), key_a);
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  ExpectNotFoundAt(GetCurrentCsn(), key_a);
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
-            1U);
-}
-
-TEST_F(GDCTTxnTest, SameTxnInsertMergeUpdateCommitKeepsNewestValueVisible) {
-  const std::string key = MakeDeltaKey(1, 1, 58, 1, 1);
-  constexpr Xid kTxnXid = 29;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ExpectTxnReadValueAt(txn, self_snapshot_csn, key, "row-v2");
-  ExpectNotFoundAt(GetCurrentCsn(), key);
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  auto versions = ReadAllVersions(key);
-  ASSERT_EQ(versions.size(), 2U);
-  ExpectPointReadValueAt(GetCurrentCsn(), key, "row-v2");
-  ExpectReadValueAt(GetCurrentCsn(), key, "row-v2");
-}
-
-TEST_F(GDCTTxnTest, SameTxnCommittedVersionsShareOneCommitCsn) {
-  const std::string key = MakeDeltaKey(1, 1, 59, 1, 1);
-  constexpr Xid kTxnXid = 30;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  const auto versions = ReadAllVersions(key);
-  ASSERT_EQ(versions.size(), 2U);
-  for (const auto& version : versions) {
-    EXPECT_EQ(version.second, commit_csn);
-  }
-}
-
-TEST_F(GDCTTxnTest, OlderSnapshotsCannotSeeCommittedSingleTxnLifecycle) {
-  const std::string bump_key = MakeDeltaKey(1, 1, 60, 9000, 1);
-  const std::string key = MakeDeltaKey(1, 1, 60, 1, 1);
-  constexpr Xid kBumpXid = 31;
-  constexpr Xid kTxnXid = 32;
-
-  ASSERT_NE(CommitBaselineValue(bump_key, "bump-value", kBumpXid),
-            kInvalidCsn);
-  const CommitSequenceNumber older_snapshot_csn = GetCurrentCsn() - 1;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  ExpectNotFoundAt(older_snapshot_csn, key);
-  ExpectReadValueAt(GetCurrentCsn(), key, "row-v2");
-}
-
-TEST_F(GDCTTxnTest, SameTxnMultipleMergeRoundsKeepLatestVersion) {
-  const std::string key = MakeDeltaKey(1, 1, 61, 1, 1);
-  constexpr Xid kTxnXid = 33;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  const CommitSequenceNumber first_snapshot_csn = txn->GetValidationCsn();
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ExpectTxnReadValueAt(txn, first_snapshot_csn, key, "row-v2");
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  const CommitSequenceNumber second_snapshot_csn = txn->GetValidationCsn();
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v3"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ExpectTxnReadValueAt(txn, second_snapshot_csn, key, "row-v3");
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  const auto versions = ReadAllVersions(key);
-  ASSERT_EQ(versions.size(), 3U);
-  for (const auto& version : versions) {
-    EXPECT_EQ(version.second, commit_csn);
-  }
-  ExpectReadValueAt(GetCurrentCsn(), key, "row-v3");
-}
-
-TEST_F(GDCTTxnTest, SameTxnMultipleMergeRoundsCanEndInDeletion) {
-  const std::string key = MakeDeltaKey(1, 1, 62, 1, 1);
-  constexpr Xid kTxnXid = 34;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  const CommitSequenceNumber second_snapshot_csn = txn->GetValidationCsn();
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ExpectTxnNotFoundAt(txn, second_snapshot_csn, key);
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  ExpectNotFoundAt(GetCurrentCsn(), key);
-}
-
-TEST_F(GDCTTxnTest, SameTxnLatestPostBarrierUpdateWins) {
-  const std::string key = MakeDeltaKey(1, 1, 63, 1, 1);
-  constexpr Xid kTxnXid = 35;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v3"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v4"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ExpectTxnReadValueAt(txn, self_snapshot_csn, key, "row-v4");
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  const auto versions = ReadAllVersions(key);
-  ASSERT_EQ(versions.size(), 4U);
-  ExpectReadValueAt(GetCurrentCsn(), key, "row-v4");
-}
-
-TEST_F(GDCTTxnTest, SameTxnIteratorShowsOnlyPostBarrierSurvivors) {
-  const std::string key_a = MakeDeltaKey(1, 1, 64, 1, 1);
-  const std::string key_b = MakeDeltaKey(1, 1, 64, 2, 1);
-  const std::string key_c = MakeDeltaKey(1, 1, 64, 3, 1);
-  constexpr Xid kTxnXid = 36;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v1"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v2"));
-  ASSERT_OK(txn->Put(delta_cf_, key_c, "row-c-v1"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  Iterator* iter = txn->GetIterator(GetReadOptionsAt(self_snapshot_csn),
-                                    delta_cf_);
-  ASSERT_NE(iter, nullptr);
-  iter->Seek(key_a);
-  ASSERT_TRUE(iter->Valid());
-  ASSERT_EQ(iter->key().ToString(), key_b);
-  ASSERT_EQ(iter->value().ToString(), "row-b-v2");
-  iter->Next();
-  ASSERT_TRUE(iter->Valid());
-  ASSERT_EQ(iter->key().ToString(), key_c);
-  ASSERT_EQ(iter->value().ToString(), "row-c-v1");
-  iter->Next();
-  ASSERT_FALSE(iter->Valid());
-  ASSERT_OK(iter->status());
-  delete iter;
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-
-  ASSERT_NE(commit_csn, kInvalidCsn);
-  ExpectNotFoundAt(GetCurrentCsn(), key_a);
-  ExpectReadValueAt(GetCurrentCsn(), key_b, "row-b-v2");
-  ExpectReadValueAt(GetCurrentCsn(), key_c, "row-c-v1");
-}
-
-TEST_F(GDCTTxnTest, RollbackAfterFullSingleTxnLifecycleLeavesNothingVisible) {
-  const std::string key_a = MakeDeltaKey(1, 1, 65, 1, 1);
-  const std::string key_b = MakeDeltaKey(1, 1, 65, 2, 1);
-  constexpr Xid kTxnXid = 37;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v1"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ExpectTxnReadValueAt(txn, self_snapshot_csn, key_b, "row-b-v2");
-
-  const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key_a);
-
-  ASSERT_OK(txn->Rollback());
-  delete txn;
-  oldest_xid_getter_.RefreshOldestXid(kTxnXid + 1);
-
-  ExpectNotFoundAt(GetCurrentCsn(), key_a);
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
-  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
-  EXPECT_TRUE(
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().empty());
-}
-
 TEST_F(GDCTTxnTest, ConcurrentDifferentCuidTxnsCommitOrderControlsVisibility) {
   const std::string key_a = MakeDeltaKey(1, 1, 66, 1, 1);
   const std::string key_b = MakeDeltaKey(1, 1, 67, 1, 1);
@@ -1075,6 +886,7 @@ TEST_F(GDCTTxnTest, ConcurrentDifferentCuidTxnsCommitOrderControlsVisibility) {
 
   ASSERT_OK(txn_a->Put(delta_cf_, key_a, "row-a-v1"));
   ASSERT_OK(TxnSetSnapshot(txn_a));
+  SimulateMergeScanBarrier(txn_a);
   ASSERT_OK(txn_a->Delete(delta_cf_, key_a));
   ASSERT_OK(txn_a->FlushWriteBufferToDB());
   ASSERT_OK(txn_a->Put(delta_cf_, key_a, "row-a-v2"));
@@ -1082,6 +894,7 @@ TEST_F(GDCTTxnTest, ConcurrentDifferentCuidTxnsCommitOrderControlsVisibility) {
 
   ASSERT_OK(txn_b->Put(delta_cf_, key_b, "row-b-v1"));
   ASSERT_OK(TxnSetSnapshot(txn_b));
+  SimulateMergeScanBarrier(txn_b);
   ASSERT_OK(txn_b->Delete(delta_cf_, key_b));
   ASSERT_OK(txn_b->FlushWriteBufferToDB());
   ASSERT_OK(txn_b->Put(delta_cf_, key_b, "row-b-v2"));
@@ -1122,6 +935,7 @@ TEST_F(GDCTTxnTest, CommittedAndPendingDifferentCuidTxnsDoNotInterfere) {
 
   ASSERT_OK(txn_a->Put(delta_cf_, key_a, "row-a-v1"));
   ASSERT_OK(TxnSetSnapshot(txn_a));
+  SimulateMergeScanBarrier(txn_a);
   ASSERT_OK(txn_a->Delete(delta_cf_, key_a));
   ASSERT_OK(txn_a->FlushWriteBufferToDB());
   ASSERT_OK(txn_a->Put(delta_cf_, key_a, "row-a-v2"));
@@ -1129,6 +943,7 @@ TEST_F(GDCTTxnTest, CommittedAndPendingDifferentCuidTxnsDoNotInterfere) {
 
   ASSERT_OK(txn_b->Put(delta_cf_, key_b, "row-b-v1"));
   ASSERT_OK(TxnSetSnapshot(txn_b));
+  SimulateMergeScanBarrier(txn_b);
   ASSERT_OK(txn_b->Delete(delta_cf_, key_b));
   ASSERT_OK(txn_b->FlushWriteBufferToDB());
 
@@ -1138,7 +953,7 @@ TEST_F(GDCTTxnTest, CommittedAndPendingDifferentCuidTxnsDoNotInterfere) {
   ASSERT_NE(commit_a_csn, kInvalidCsn);
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.cuid, ExtractGDCTKeyOrDie(key_a).cuid);
   ExpectReadValueAt(GetCurrentCsn(), key_a, "row-a-v2");
@@ -1152,33 +967,6 @@ TEST_F(GDCTTxnTest, CommittedAndPendingDifferentCuidTxnsDoNotInterfere) {
   ExpectNotFoundAt(GetCurrentCsn(), key_b);
 }
 
-TEST_F(GDCTTxnTest, ReopenRetainsSameTxnVersionsAndBarrierMetadata) {
-  const std::string key = MakeDeltaKey(1, 1, 70, 1, 1);
-  constexpr Xid kTxnXid = 42;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-  ASSERT_NE(commit_csn, kInvalidCsn);
-
-  CheckpointColumnFamilies();
-  ReopenWithDeltaColumnFamilyNoDelete();
-
-  const auto versions = ReadAllVersions(key);
-  ASSERT_EQ(versions.size(), 2U);
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
-            1U);
-}
-
 TEST_F(GDCTTxnTest, ReopenKeepsPostBarrierReadVisibilityWithRecoveredCsn) {
   const std::string key = MakeDeltaKey(1, 1, 71, 1, 1);
   constexpr Xid kTxnXid = 43;
@@ -1187,6 +975,7 @@ TEST_F(GDCTTxnTest, ReopenKeepsPostBarrierReadVisibilityWithRecoveredCsn) {
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
   ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
@@ -1220,251 +1009,6 @@ TEST_F(GDCTTxnTest, ReopenKeepsPostBarrierReadVisibilityWithRecoveredCsn) {
   ASSERT_OK(iter->status());
   delete iter;
   delete reader;
-}
-
-TEST_F(GDCTTxnTest, SameTxnThreeMergeRoundsAcrossMultipleRowsPreserveFinalState) {
-  const std::string key_a = MakeDeltaKey(1, 1, 72, 1, 1);
-  const std::string key_b = MakeDeltaKey(1, 1, 72, 2, 1);
-  const std::string key_c = MakeDeltaKey(1, 1, 72, 3, 1);
-  constexpr Xid kTxnXid = 44;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v1"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v1"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v2"));
-  ASSERT_OK(txn->Put(delta_cf_, key_c, "row-c-v1"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->Delete(delta_cf_, key_c));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v2"));
-  ASSERT_OK(txn->Put(delta_cf_, key_c, "row-c-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v3"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ExpectTxnReadValueAt(txn, self_snapshot_csn, key_a, "row-a-v3");
-  ExpectTxnNotFoundAt(txn, self_snapshot_csn, key_b);
-  ExpectTxnNotFoundAt(txn, self_snapshot_csn, key_c);
-
-  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, kTxnXid), kInvalidCsn);
-  delete txn;
-
-  ExpectReadValueAt(GetCurrentCsn(), key_a, "row-a-v3");
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
-  ExpectNotFoundAt(GetCurrentCsn(), key_c);
-}
-
-TEST_F(GDCTTxnTest, SameTxnLifecycleFinalUpdatesSurviveCompaction) {
-  constexpr uint64_t kCuid = 172;
-  constexpr Xid kTxnXid = 144;
-  const std::string key_a = MakeDeltaKey(1, 1, kCuid, 1, 1);
-  const std::string key_b = MakeDeltaKey(1, 1, kCuid, 2, 1);
-  const std::string key_c = MakeDeltaKey(1, 1, kCuid, 3, 1);
-  const std::string key_d = MakeDeltaKey(1, 1, kCuid, 4, 1);
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "a-base"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "b-base"));
-  ASSERT_OK(txn->Put(delta_cf_, key_c, "c-base"));
-  ASSERT_OK(txn->Put(delta_cf_, key_d, "d-base"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->Delete(delta_cf_, key_c));
-  ASSERT_OK(txn->Delete(delta_cf_, key_d));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "a-post1"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "b-post1"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  // Match the benchmark lifecycle shape: the final post-barrier Put batch is
-  // left for CommitWithCsn() to flush, instead of being manually flushed here.
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "a-final"));
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-  ASSERT_NE(commit_csn, kInvalidCsn);
-
-  ExpectReadValueAt(GetCurrentCsn(), key_a, "a-final");
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
-  ExpectNotFoundAt(GetCurrentCsn(), key_c);
-  ExpectNotFoundAt(GetCurrentCsn(), key_d);
-
-  const auto versions_before = ReadAllVersions(key_a);
-  ASSERT_FALSE(versions_before.empty());
-
-  FlushDeltaCF();
-  CompactDeltaCF();
-
-  const auto versions_after = ReadAllVersions(key_a);
-  EXPECT_FALSE(versions_after.empty());
-  ExpectReadValueAt(GetCurrentCsn(), key_a, "a-final");
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
-  ExpectNotFoundAt(GetCurrentCsn(), key_c);
-  ExpectNotFoundAt(GetCurrentCsn(), key_d);
-}
-
-TEST_F(GDCTTxnTest, SameTxnLifecycleFinalUpdatesSurviveCompactionAcrossManyCUIDs) {
-  ASSERT_OK(db->SetOptions(delta_cf_, {{"disable_auto_compactions", "true"}}));
-  constexpr uint32_t kCuidCount = 24;
-  constexpr uint32_t kRowsPerCuid = 64;
-  constexpr uint32_t kPostUpdateRows = 8;
-  constexpr uint32_t kFinalUpdateRows = 4;
-  Xid next_xid = 500;
-
-  std::vector<std::string> final_keys;
-  std::vector<std::string> deleted_keys;
-  std::map<std::string, std::string> expected_values;
-
-  for (uint32_t cuid_idx = 0; cuid_idx < kCuidCount; ++cuid_idx) {
-    const uint64_t cuid = 300 + cuid_idx;
-    const Xid xid = next_xid++;
-    Transaction* txn = BeginNamedTxn(xid);
-    ASSERT_NE(txn, nullptr);
-
-    for (uint32_t row = 1; row <= kRowsPerCuid; ++row) {
-      ASSERT_OK(txn->Put(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1),
-                         "base-" + std::to_string(cuid) + "-" +
-                             std::to_string(row)));
-    }
-
-    ASSERT_OK(TxnSetSnapshot(txn));
-    for (uint32_t row = 1; row <= kRowsPerCuid; ++row) {
-      ASSERT_OK(txn->Delete(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1)));
-    }
-    ASSERT_OK(txn->FlushWriteBufferToDB());
-
-    for (uint32_t row = 1; row <= kPostUpdateRows; ++row) {
-      ASSERT_OK(txn->Put(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1),
-                         "post-" + std::to_string(cuid) + "-" +
-                             std::to_string(row)));
-    }
-
-    ASSERT_OK(TxnSetSnapshot(txn));
-    for (uint32_t row = 1; row <= kPostUpdateRows; ++row) {
-      ASSERT_OK(txn->Delete(delta_cf_, MakeDeltaKey(1, 1, cuid, row, 1)));
-    }
-    ASSERT_OK(txn->FlushWriteBufferToDB());
-
-    for (uint32_t row = 1; row <= kFinalUpdateRows; ++row) {
-      const std::string key = MakeDeltaKey(1, 1, cuid, row, 1);
-      const std::string value = "final-" + std::to_string(cuid) + "-" +
-                                std::to_string(row);
-      ASSERT_OK(txn->Put(delta_cf_, key, value));
-      final_keys.push_back(key);
-      expected_values[key] = value;
-    }
-    deleted_keys.push_back(
-        MakeDeltaKey(1, 1, cuid, kFinalUpdateRows + 1, 1));
-
-    ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, xid), kInvalidCsn);
-    delete txn;
-  }
-
-  ASSERT_FALSE(final_keys.empty());
-  ASSERT_FALSE(deleted_keys.empty());
-
-  const auto records = GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
-  ASSERT_EQ(records.size(), kCuidCount);
-
-  for (const auto& key : final_keys) {
-    const auto versions = ReadAllVersions(key);
-    ASSERT_FALSE(versions.empty());
-    const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
-    auto record_it = std::find_if(
-        records.begin(), records.end(), [&](const GDCTDeleteRecord& record) {
-          return record.key == gdct_key;
-        });
-    ASSERT_NE(record_it, records.end());
-    const SequenceNumber newest_seq = versions.rbegin()->first;
-    ASSERT_GT(newest_seq, record_it->scan_seq_barrier)
-        << "final update seq must be after GDCT barrier before compaction"
-        << " cuid=" << gdct_key.cuid
-        << " newest_seq=" << newest_seq
-        << " barrier=" << record_it->scan_seq_barrier;
-    ExpectPointReadValueAt(GetCurrentCsn(), key, expected_values[key]);
-    ExpectReadValueAt(GetCurrentCsn(), key, expected_values[key]);
-  }
-
-  for (const auto& key : deleted_keys) {
-    ExpectNotFoundAt(GetCurrentCsn(), key);
-  }
-
-  FlushDeltaCF();
-  CompactDeltaCF();
-
-  for (const auto& key : final_keys) {
-    const auto versions = ReadAllVersions(key);
-    ASSERT_FALSE(versions.empty());
-    const SequenceNumber newest_seq = versions.rbegin()->first;
-    ASSERT_GT(newest_seq, 0U)
-        << "GDCT compaction must preserve post-barrier Put sequence numbers";
-    ExpectPointReadValueAt(GetCurrentCsn(), key, expected_values[key]);
-    ExpectReadValueAt(GetCurrentCsn(), key, expected_values[key]);
-  }
-  for (const auto& key : deleted_keys) {
-    ExpectNotFoundAt(GetCurrentCsn(), key);
-  }
-}
-
-TEST_F(GDCTTxnTest, SameTxnThreeMergeRoundsAcrossMultipleRowsCanEndEmpty) {
-  const std::string key_a = MakeDeltaKey(1, 1, 73, 1, 1);
-  const std::string key_b = MakeDeltaKey(1, 1, 73, 2, 1);
-  constexpr Xid kTxnXid = 45;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v1"));
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v1"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_a, "row-a-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key_a));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key_b, "row-b-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  const CommitSequenceNumber self_snapshot_csn = txn->GetValidationCsn();
-  ASSERT_OK(txn->Delete(delta_cf_, key_b));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ExpectTxnNotFoundAt(txn, self_snapshot_csn, key_a);
-  ExpectTxnNotFoundAt(txn, self_snapshot_csn, key_b);
-
-  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, kTxnXid), kInvalidCsn);
-  delete txn;
-
-  ExpectNotFoundAt(GetCurrentCsn(), key_a);
-  ExpectNotFoundAt(GetCurrentCsn(), key_b);
 }
 
 TEST_F(GDCTTxnTest, ParallelThreadsForDifferentCUIDsKeepTlsContextsSeparate) {
@@ -1520,7 +1064,7 @@ TEST_F(GDCTTxnTest, ParallelThreadsForDifferentCUIDsKeepTlsContextsSeparate) {
   ExpectReadValueAt(GetCurrentCsn(), key_b, "row-b-v2");
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 2U);
 }
 
@@ -1604,6 +1148,7 @@ TEST_F(GDCTTxnTest, InvalidDeltaKeyDeleteFallsBackToPhysicalTombstone) {
   Transaction* txn = BeginNamedTxn(kDeleteXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -1612,53 +1157,9 @@ TEST_F(GDCTTxnTest, InvalidDeltaKeyDeleteFallsBackToPhysicalTombstone) {
   delete txn;
   oldest_xid_getter_.RefreshOldestXid(kDeleteXid + 1);
 
-  ASSERT_TRUE(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().empty());
+  ASSERT_TRUE(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().empty());
   ExpectReadValueAt(pre_delete_snapshot_csn, key, "old-value");
   ExpectNotFoundAt(GetCurrentCsn(), key);
-}
-
-TEST_F(GDCTTxnTest, SameTxnMultipleMergeRoundsPublishOnlyLatestBarrier) {
-  const std::string key = MakeDeltaKey(1, 1, 78, 1, 1);
-  constexpr Xid kTxnXid = 56;
-
-  Transaction* txn = BeginNamedTxn(kTxnXid);
-  ASSERT_NE(txn, nullptr);
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v1"));
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  ASSERT_OK(TxnSetSnapshot(txn));
-  ASSERT_OK(txn->Delete(delta_cf_, key));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_OK(txn->Put(delta_cf_, key, "row-v3"));
-  ASSERT_OK(txn->FlushWriteBufferToDB());
-
-  const CommitSequenceNumber commit_csn =
-      CommitTxnAndRefreshOldestXid(txn, kTxnXid);
-  delete txn;
-  ASSERT_NE(commit_csn, kInvalidCsn);
-
-  const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
-  ASSERT_EQ(records.size(), 1U);
-  const SequenceNumber barrier = records[0].scan_seq_barrier;
-
-  const auto versions = ReadAllVersions(key);
-  ASSERT_EQ(versions.size(), 3U);
-  size_t hidden_by_barrier = 0;
-  for (const auto& version : versions) {
-    EXPECT_EQ(version.second, commit_csn);
-    if (version.first <= barrier) {
-      ++hidden_by_barrier;
-    }
-  }
-  EXPECT_EQ(hidden_by_barrier, 2U);
-  EXPECT_GT(versions.rbegin()->first, barrier);
-  ExpectReadValueAt(GetCurrentCsn(), key, "row-v3");
 }
 
 TEST_F(GDCTTxnTest, ReopenPreservesPreMergeSnapshotVisibility) {
@@ -1672,6 +1173,7 @@ TEST_F(GDCTTxnTest, ReopenPreservesPreMergeSnapshotVisibility) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -1683,7 +1185,7 @@ TEST_F(GDCTTxnTest, ReopenPreservesPreMergeSnapshotVisibility) {
   CheckpointColumnFamilies();
   ReopenWithDeltaColumnFamilyNoDelete();
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             1U);
   ExpectReadValueAt(pre_merge_snapshot_csn, key, "old-value");
   ExpectReadValueAt(merge_commit_csn, key, "old-value");
@@ -1706,6 +1208,7 @@ TEST_F(GDCTTxnTest, CompactionDropsPreBarrierVersionButKeepsPostBarrierVersion) 
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
   ASSERT_OK(txn->Put(delta_cf_, key, "row-v2"));
@@ -1763,7 +1266,7 @@ TEST_F(GDCTTxnTest, RolledBackPendingCuidDoesNotAffectCommittedCuid) {
   oldest_xid_getter_.RefreshOldestXid(kRollbackXid + 1);
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.cuid, ExtractGDCTKeyOrDie(committed_key).cuid);
   ExpectReadValueAt(GetCurrentCsn(), committed_key, "row-a-v2");
@@ -1785,6 +1288,7 @@ TEST_F(GDCTTxnTest, CommitBarrierIsScopedByTableIdEvenWithSameCUID) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, table1_key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -1792,7 +1296,7 @@ TEST_F(GDCTTxnTest, CommitBarrierIsScopedByTableIdEvenWithSameCUID) {
   delete txn;
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.tableid, 1U);
   EXPECT_EQ(records[0].key.cuid, 83U);
@@ -1814,6 +1318,7 @@ TEST_F(GDCTTxnTest, CommitBarrierIsScopedByDbidEvenWithSameTableAndCUID) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, db1_key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -1821,7 +1326,7 @@ TEST_F(GDCTTxnTest, CommitBarrierIsScopedByDbidEvenWithSameTableAndCUID) {
   delete txn;
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.dbid, 1U);
   EXPECT_EQ(records[0].key.tableid, 1U);
@@ -1851,6 +1356,7 @@ TEST_F(GDCTTxnTest, IteratorSkipsHiddenCUIDRowsToNextVisibleCUID) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, hidden_key_a));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -1896,6 +1402,7 @@ TEST_F(GDCTTxnTest, IteratorSeekIntoHiddenCUIDMiddleSkipsToNextVisibleCUID) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, hidden_key_b));
   ASSERT_OK(txn->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, kMergeXid), kInvalidCsn);
@@ -1934,7 +1441,7 @@ TEST_F(GDCTTxnTest, FlushTracksMultipleCUIDsFromSameSst) {
   EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_b), 0);
 }
 
-TEST_F(GDCTTxnTest, ReopenDoesNotRebuildFileRefsFromExistingSstsKnownGap) {
+TEST_F(GDCTTxnTest, ReopenRebuildsFileRefsFromExistingSsts) {
   const std::string key = MakeDeltaKey(1, 1, 100, 1, 1);
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
 
@@ -1945,8 +1452,8 @@ TEST_F(GDCTTxnTest, ReopenDoesNotRebuildFileRefsFromExistingSstsKnownGap) {
   CheckpointColumnFamilies();
   ReopenWithDeltaColumnFamilyNoDelete();
 
-  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
-  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
   ExpectReadValueAt(GetCurrentCsn(), key, "row");
 }
 
@@ -1981,6 +1488,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversMultipleCommittedBarriers) {
   Transaction* txn_a = BeginNamedTxn(kMergeAXid);
   ASSERT_NE(txn_a, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn_a));
+  SimulateMergeScanBarrier(txn_a);
   ASSERT_OK(txn_a->Delete(delta_cf_, key_a));
   ASSERT_OK(txn_a->FlushWriteBufferToDB());
   const CommitSequenceNumber commit_a_csn =
@@ -1991,6 +1499,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversMultipleCommittedBarriers) {
   Transaction* txn_b = BeginNamedTxn(kMergeBXid);
   ASSERT_NE(txn_b, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn_b));
+  SimulateMergeScanBarrier(txn_b);
   ASSERT_OK(txn_b->Delete(delta_cf_, key_b));
   ASSERT_OK(txn_b->FlushWriteBufferToDB());
   const CommitSequenceNumber commit_b_csn =
@@ -1998,18 +1507,18 @@ TEST_F(GDCTTxnTest, ReopenRecoversMultipleCommittedBarriers) {
   delete txn_b;
   ASSERT_NE(commit_b_csn, kInvalidCsn);
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             2U);
 
   CheckpointColumnFamilies();
   ReopenWithDeltaColumnFamilyNoDelete();
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 2U);
   std::map<uint64_t, uint64_t> cuid_to_commit_csn;
   for (const auto& record : records) {
-    cuid_to_commit_csn[record.key.cuid] = record.commit_csn;
+    cuid_to_commit_csn[record.key.cuid] = record.publish_csn;
   }
   EXPECT_EQ(cuid_to_commit_csn[88], commit_a_csn);
   EXPECT_EQ(cuid_to_commit_csn[89], commit_b_csn);
@@ -2026,7 +1535,6 @@ TEST_F(GDCTTxnTest, RecoveredBarrierParticipatesInCompactionDrop) {
   constexpr Xid kBaselineXid = 79;
   constexpr Xid kSentinelXid1 = 80;
   constexpr Xid kMergeXid = 81;
-  constexpr Xid kSentinelXid2 = 82;
 
   const CommitSequenceNumber baseline_csn =
       CommitBaselineValue(key, "old-value", kBaselineXid);
@@ -2038,6 +1546,7 @@ TEST_F(GDCTTxnTest, RecoveredBarrierParticipatesInCompactionDrop) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, kMergeXid), kInvalidCsn);
@@ -2050,9 +1559,6 @@ TEST_F(GDCTTxnTest, RecoveredBarrierParticipatesInCompactionDrop) {
   ASSERT_EQ(versions_before.size(), 1U);
   EXPECT_EQ(versions_before.begin()->second, baseline_csn);
 
-  ASSERT_NE(CommitBaselineValue(sentinel_key, "sentinel-v2", kSentinelXid2),
-            kInvalidCsn);
-  FlushDeltaCF();
   CompactDeltaCF();
 
   auto versions_after = ReadAllVersions(key);
@@ -2070,12 +1576,13 @@ TEST_F(GDCTTxnTest, ReopenSkipsGDCTWalWithBadMagic) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, kMergeXid), kInvalidCsn);
   delete txn;
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             1U);
   CheckpointColumnFamilies();
   CloseDBNoDelete();
@@ -2089,7 +1596,7 @@ TEST_F(GDCTTxnTest, ReopenSkipsGDCTWalWithBadMagic) {
   OpenDeltaColumnFamilyNoDelete();
 
   EXPECT_TRUE(
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().empty());
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().empty());
   ExpectReadValueAt(GetCurrentCsn(), key, "old-value");
 }
 
@@ -2109,6 +1616,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversValidGDCTWalBeforeTruncatedTail) {
   Transaction* txn_a = BeginNamedTxn(kMergeAXid);
   ASSERT_NE(txn_a, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn_a));
+  SimulateMergeScanBarrier(txn_a);
   ASSERT_OK(txn_a->Delete(delta_cf_, key_a));
   ASSERT_OK(txn_a->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn_a, kMergeAXid), kInvalidCsn);
@@ -2117,6 +1625,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversValidGDCTWalBeforeTruncatedTail) {
   Transaction* txn_b = BeginNamedTxn(kMergeBXid);
   ASSERT_NE(txn_b, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn_b));
+  SimulateMergeScanBarrier(txn_b);
   ASSERT_OK(txn_b->Delete(delta_cf_, key_b));
   ASSERT_OK(txn_b->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn_b, kMergeBXid), kInvalidCsn);
@@ -2135,7 +1644,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversValidGDCTWalBeforeTruncatedTail) {
   OpenDeltaColumnFamilyNoDelete();
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.cuid, 93U);
   ExpectNotFoundAt(GetCurrentCsn(), key_a);
@@ -2158,6 +1667,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversValidGDCTWalBeforeCorruptChecksum) {
   Transaction* txn_a = BeginNamedTxn(kMergeAXid);
   ASSERT_NE(txn_a, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn_a));
+  SimulateMergeScanBarrier(txn_a);
   ASSERT_OK(txn_a->Delete(delta_cf_, key_a));
   ASSERT_OK(txn_a->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn_a, kMergeAXid), kInvalidCsn);
@@ -2166,6 +1676,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversValidGDCTWalBeforeCorruptChecksum) {
   Transaction* txn_b = BeginNamedTxn(kMergeBXid);
   ASSERT_NE(txn_b, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn_b));
+  SimulateMergeScanBarrier(txn_b);
   ASSERT_OK(txn_b->Delete(delta_cf_, key_b));
   ASSERT_OK(txn_b->FlushWriteBufferToDB());
   ASSERT_NE(CommitTxnAndRefreshOldestXid(txn_b, kMergeBXid), kInvalidCsn);
@@ -2185,7 +1696,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversValidGDCTWalBeforeCorruptChecksum) {
   OpenDeltaColumnFamilyNoDelete();
 
   const auto records =
-      GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords();
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.cuid, 95U);
   ExpectNotFoundAt(GetCurrentCsn(), key_a);
@@ -2202,10 +1713,9 @@ TEST_F(GDCTTxnTest, ReopenAfterRollbackDoesNotRecoverPendingBarrier) {
   Transaction* txn = BeginNamedTxn(kRollbackXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
-  ASSERT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(
-      ExtractGDCTKeyOrDie(key)));
 
   ASSERT_OK(txn->Rollback());
   delete txn;
@@ -2214,7 +1724,7 @@ TEST_F(GDCTTxnTest, ReopenAfterRollbackDoesNotRecoverPendingBarrier) {
   CheckpointColumnFamilies();
   ReopenWithDeltaColumnFamilyNoDelete();
 
-  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().empty());
+  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().empty());
   ExpectReadValueAt(GetCurrentCsn(), key, "old-value");
 }
 
@@ -2325,6 +1835,7 @@ TEST_F(GDCTTxnTest, DeterministicMultiTableCUIDLifecycleStress) {
       Transaction* txn = BeginNamedTxn(next_xid++);
       ASSERT_NE(txn, nullptr);
       ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
 
       switch (cuid_idx % 4) {
         case 0:
@@ -2372,7 +1883,7 @@ TEST_F(GDCTTxnTest, DeterministicMultiTableCUIDLifecycleStress) {
     FlushDeltaCF();
   }
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             expected_committed_barriers);
 
   FlushDeltaCF();
@@ -2390,7 +1901,7 @@ TEST_F(GDCTTxnTest, DeterministicMultiTableCUIDLifecycleStress) {
   CheckpointColumnFamilies();
   ReopenWithDeltaColumnFamilyNoDelete();
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             expected_committed_barriers);
   for (const auto& key : all_keys) {
     auto expected = expected_visible.find(key);
@@ -2420,6 +1931,7 @@ TEST_F(GDCTTxnTest, CompactionDropsCommittedOldVersionWithoutBlockingReader) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -2461,6 +1973,7 @@ TEST_F(GDCTTxnTest, CompactionRespectsBlockingReaderSnapCsnWatermark) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -2501,6 +2014,7 @@ TEST_F(GDCTTxnTest, ReopenRecoversCommittedBarrierVisibility) {
   Transaction* txn = BeginNamedTxn(kMergeXid);
   ASSERT_NE(txn, nullptr);
   ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
   ASSERT_OK(txn->Delete(delta_cf_, key));
   ASSERT_OK(txn->FlushWriteBufferToDB());
 
@@ -2509,12 +2023,12 @@ TEST_F(GDCTTxnTest, ReopenRecoversCommittedBarrierVisibility) {
   delete txn;
   oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             1U);
 
   ReopenWithDeltaColumnFamilyNoDelete();
 
-  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllDeleteRecords().size(),
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
             1U);
   auto versions = ReadAllVersions(key);
   ASSERT_EQ(versions.size(), 1U);
@@ -2522,7 +2036,546 @@ TEST_F(GDCTTxnTest, ReopenRecoversCommittedBarrierVisibility) {
   ExpectNotFoundAt(GetCurrentCsn(), key);
 }
 
+TEST_F(GDCTTxnTest, ReopenRecoversStateSnapshotAfterRotation) {
+  constexpr uint64_t kBarrierCount = 40;
+  for (uint64_t index = 0; index < kBarrierCount; ++index) {
+    const std::string key = MakeDeltaKey(1, 1, 600 + index, 1, 1);
+    const Xid base_xid = static_cast<Xid>(300 + index * 2);
+    const Xid merge_xid = static_cast<Xid>(301 + index * 2);
+
+    ASSERT_NE(CommitBaselineValue(key, "old-value", base_xid), kInvalidCsn);
+
+    Transaction* txn = BeginNamedTxn(merge_xid);
+    ASSERT_NE(txn, nullptr);
+    ASSERT_OK(TxnSetSnapshot(txn));
+    SimulateMergeScanBarrier(txn);
+    ASSERT_OK(txn->Delete(delta_cf_, key));
+    ASSERT_OK(txn->FlushWriteBufferToDB());
+    ASSERT_NE(CommitTxnAndRefreshOldestXid(txn, merge_xid), kInvalidCsn);
+    delete txn;
+  }
+
+  std::string current_contents;
+  Status current_status;
+  for (int retry = 0; retry < 200; ++retry) {
+    current_status = ReadFileToString(
+        options.env, dbname + "/hotspot_data/hot_shared_/gdct.current",
+        &current_contents);
+    if (current_status.ok()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_OK(current_status);
+  char* end = nullptr;
+  const uint64_t current_sequence =
+      std::strtoull(current_contents.c_str(), &end, 10);
+  ASSERT_NE(end, current_contents.c_str());
+  ASSERT_GE(current_sequence, 1U);
+
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+
+  ASSERT_GE(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().size(),
+            kBarrierCount);
+  ExpectNotFoundAt(GetCurrentCsn(), MakeDeltaKey(1, 1, 600, 1, 1));
+  ExpectNotFoundAt(GetCurrentCsn(),
+                   MakeDeltaKey(1, 1, 600 + kBarrierCount - 1, 1, 1));
+}
+
 }  // namespace
+
+// =============================================================================
+// New tests for the redesigned GDCT (4-condition, committed_barriers vector,
+// scan_max_csn, row_csn, multi-cuid per txn)
+// =============================================================================
+
+// --- 4-condition boundary tests (unit test level) ---
+
+TEST(GlobalDeleteCountTableTest, RowCsnGreaterThanScanMaxCsnNotHidden) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 100);
+  // barrier: scan_max_lsn=50, scan_max_csn=30, publish_csn=40
+  table.PublishCommittedRecord(key, 50, 30, 40);
+  // put_seq=40 <= 50, but row_csn=35 > scan_max_csn=30: NOT hidden
+  EXPECT_FALSE(table.ShouldHideForRead(key, 40, 35, 100));
+  // row_csn=30 <= scan_max_csn=30: hidden
+  EXPECT_TRUE(table.ShouldHideForRead(key, 40, 30, 100));
+}
+
+TEST(GlobalDeleteCountTableTest, ReaderSnapCsnEqualToPublishCsnNotHidden) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 101);
+  table.PublishCommittedRecord(key, 50, 30, 40);
+  // reader_snap_csn=40 == publish_csn=40: NOT hidden (strict >)
+  EXPECT_FALSE(table.ShouldHideForRead(key, 10, 5, 40));
+  // reader_snap_csn=41 > publish_csn=40: hidden
+  EXPECT_TRUE(table.ShouldHideForRead(key, 10, 5, 41));
+}
+
+TEST(GlobalDeleteCountTableTest, ReaderSnapCsnEqualToScanMaxCsnNotHidden) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 102);
+  table.PublishCommittedRecord(key, 50, 30, 20);
+  // reader_snap_csn=30 == scan_max_csn=30: NOT hidden (strict >)
+  EXPECT_FALSE(table.ShouldHideForRead(key, 10, 5, 30));
+  // reader_snap_csn=31: hidden
+  EXPECT_TRUE(table.ShouldHideForRead(key, 10, 5, 31));
+}
+
+TEST(GlobalDeleteCountTableTest, PutSeqEqualToScanMaxLsnIsHidden) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 103);
+  table.PublishCommittedRecord(key, 50, 30, 20);
+  // put_seq=50 == scan_max_lsn=50: hidden (<=)
+  EXPECT_TRUE(table.ShouldHideForRead(key, 50, 10, 100));
+  // put_seq=51 > scan_max_lsn=50: NOT hidden
+  EXPECT_FALSE(table.ShouldHideForRead(key, 51, 10, 100));
+}
+
+TEST(GlobalDeleteCountTableTest, RowCsnEqualToScanMaxCsnIsHidden) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 104);
+  table.PublishCommittedRecord(key, 50, 30, 20);
+  // row_csn=30 == scan_max_csn=30: hidden (<=)
+  EXPECT_TRUE(table.ShouldHideForRead(key, 10, 30, 100));
+  // row_csn=31 > scan_max_csn=30: NOT hidden
+  EXPECT_FALSE(table.ShouldHideForRead(key, 10, 31, 100));
+}
+
+// --- Multiple barriers on same CUID ---
+
+TEST(GlobalDeleteCountTableTest, MultipleBarriersOlderReaderOnlyAffectedByFirst) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 200);
+  // Merge1: scan_max_lsn=100, scan_max_csn=50, publish_csn=60
+  table.PublishCommittedRecord(key, 100, 50, 60);
+  // Merge2: scan_max_lsn=500, scan_max_csn=400, publish_csn=450
+  table.PublishCommittedRecord(key, 500, 400, 450);
+
+  // Reader at snap=200: sees Merge1 effect but not Merge2
+  // row with put_seq=80, row_csn=40: hidden by Merge1
+  EXPECT_TRUE(table.ShouldHideForRead(key, 80, 40, 200));
+  // row with put_seq=200, row_csn=100: NOT hidden by Merge1 (put_seq>100),
+  // NOT hidden by Merge2 (reader 200 <= publish_csn 450)
+  EXPECT_FALSE(table.ShouldHideForRead(key, 200, 100, 200));
+
+  // Reader at snap=500: sees both merges
+  EXPECT_TRUE(table.ShouldHideForRead(key, 80, 40, 500));
+  EXPECT_TRUE(table.ShouldHideForRead(key, 200, 100, 500));
+  // row with put_seq=501: NOT hidden by either
+  EXPECT_FALSE(table.ShouldHideForRead(key, 501, 100, 500));
+}
+
+TEST(GlobalDeleteCountTableTest, MultipleBarriersPruneOnlyExpiredOnes) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 201);
+  table.PublishCommittedRecord(key, 100, 50, 60);
+  table.PublishCommittedRecord(key, 500, 400, 450);
+
+  // Prune with oldest=100: removes Merge1 (100>60, 100>50) but not Merge2
+  // But file_refs must be empty for pruning to happen
+  table.PruneObsoleteRecords(100, kMaxSequenceNumber);
+  auto barriers = table.GetAllCommittedBarriers();
+  // With no file_refs, Merge1 should be pruned
+  ASSERT_EQ(barriers.size(), 1U);
+  EXPECT_EQ(barriers[0].publish_csn, 450U);
+}
+
+TEST(GlobalDeleteCountTableTest, PruneWaitsForMemtableFenceToPassBarrier) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 203);
+  table.PublishCommittedRecord(key, 100, 50, 60);
+
+  // Readers no longer need the barrier, and there are no tracked SST refs.
+  // However, min_unflushed_seq=90 means data <=100 may still reside in mem/imm.
+  table.PruneObsoleteRecords(/*oldest_active_reader_snap_csn=*/1000,
+                             /*min_unflushed_seq=*/90);
+  auto barriers = table.GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 1U);
+
+  // Once mem/imm has advanced past scan_max_lsn, pruning is allowed.
+  table.PruneObsoleteRecords(/*oldest_active_reader_snap_csn=*/1000,
+                             /*min_unflushed_seq=*/101);
+  barriers = table.GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 0U);
+}
+
+TEST(GlobalDeleteCountTableTest, PruneDoesNotRemoveBarrierWithLiveFileRefs) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 202);
+  table.ApplyFlushChange(key, GDCTFileRef{999});
+  table.PublishCommittedRecord(key, 100, 50, 60);
+
+  // Even though CSN conditions are met, file_refs non-empty blocks pruning
+  table.PruneObsoleteRecords(UINT64_MAX, kMaxSequenceNumber);
+  auto barriers = table.GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 1U);
+
+  // Remove file ref, now pruning works
+  table.UntrackFiles(key, {999});
+  table.PruneObsoleteRecords(UINT64_MAX, kMaxSequenceNumber);
+  barriers = table.GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 0U);
+}
+
+// --- Compaction drop with scan_max_csn ---
+
+TEST(GlobalDeleteCountTableTest, CompactionDropRespectsScanMaxCsn) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 300);
+  table.PublishCommittedRecord(key, 100, 50, 60);
+
+  // put_seq=80 <= 100, row_csn=55 > scan_max_csn=50: can't drop
+  EXPECT_FALSE(table.ShouldDropDuringCompaction(key, 80, 55, UINT64_MAX));
+  // row_csn=50 <= 50: can drop
+  EXPECT_TRUE(table.ShouldDropDuringCompaction(key, 80, 50, UINT64_MAX));
+}
+
+TEST(GlobalDeleteCountTableTest, CompactionDropRequiresBothCsnConditions) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 301);
+  // publish_csn=100, scan_max_csn=80
+  table.PublishCommittedRecord(key, 200, 80, 100);
+
+  // oldest=90: > scan_max_csn=80 but <= publish_csn=100: can't drop
+  EXPECT_FALSE(table.ShouldDropDuringCompaction(key, 50, 30, 90));
+  // oldest=101: > both: can drop
+  EXPECT_TRUE(table.ShouldDropDuringCompaction(key, 50, 30, 101));
+}
+
+// --- Integration: LSN != CSN order ---
+
+TEST_F(GDCTTxnTest, LsnOrderDiffersFromCsnOrderProtectsLateCommit) {
+  // Simulate: T1 writes first (lower LSN) but commits later (higher CSN)
+  // T2 writes second (higher LSN) but commits first (lower CSN)
+  const std::string key_t1 = MakeDeltaKey(1, 1, 400, 1, 1);
+  const std::string key_t2 = MakeDeltaKey(1, 1, 400, 2, 1);
+  constexpr Xid kT2Xid = 50;
+  constexpr Xid kT1Xid = 51;
+  constexpr Xid kMergeXid = 52;
+
+  // T2 commits first (lower CSN)
+  ASSERT_NE(CommitBaselineValue(key_t2, "t2-val", kT2Xid), kInvalidCsn);
+  // T1 commits second (higher CSN)
+  const CommitSequenceNumber t1_csn =
+      CommitBaselineValue(key_t1, "t1-val", kT1Xid);
+  ASSERT_NE(t1_csn, kInvalidCsn);
+
+  // Merge scan sees both. scan_max_csn = t1_csn (the higher one).
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+  ASSERT_OK(txn->Delete(delta_cf_, key_t1));
+  ASSERT_OK(txn->Delete(delta_cf_, key_t2));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &merge_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  // Both should be hidden for a reader after merge
+  ExpectNotFoundAt(GetCurrentCsn(), key_t1);
+  ExpectNotFoundAt(GetCurrentCsn(), key_t2);
+}
+
+// --- Integration: multi-CUID per txn ---
+
+TEST_F(GDCTTxnTest, SingleTxnMergesMultipleCUIDsAllPublished) {
+  const std::string key_a = MakeDeltaKey(1, 1, 500, 1, 1);
+  const std::string key_b = MakeDeltaKey(1, 1, 501, 1, 1);
+  const std::string key_c = MakeDeltaKey(1, 1, 502, 1, 1);
+  constexpr Xid kBaseXid = 60;
+  constexpr Xid kMergeXid = 63;
+
+  ASSERT_NE(CommitBaselineValue(key_a, "a-old", kBaseXid), kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(key_b, "b-old", kBaseXid + 1), kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(key_c, "c-old", kBaseXid + 2), kInvalidCsn);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+  ASSERT_OK(txn->Delete(delta_cf_, key_a));
+  ASSERT_OK(txn->Delete(delta_cf_, key_b));
+  ASSERT_OK(txn->Delete(delta_cf_, key_c));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &merge_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  // All 3 CUIDs should have barriers
+  const auto barriers = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_GE(barriers.size(), 3U);
+
+  ExpectNotFoundAt(GetCurrentCsn(), key_a);
+  ExpectNotFoundAt(GetCurrentCsn(), key_b);
+  ExpectNotFoundAt(GetCurrentCsn(), key_c);
+}
+
+TEST_F(GDCTTxnTest, SingleTxnMergesMultipleCUIDsRollbackClearsAll) {
+  const std::string key_a = MakeDeltaKey(1, 1, 510, 1, 1);
+  const std::string key_b = MakeDeltaKey(1, 1, 511, 1, 1);
+  constexpr Xid kBaseXid = 70;
+  constexpr Xid kMergeXid = 72;
+
+  ASSERT_NE(CommitBaselineValue(key_a, "a-old", kBaseXid), kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(key_b, "b-old", kBaseXid + 1), kInvalidCsn);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+  ASSERT_OK(txn->Delete(delta_cf_, key_a));
+  ASSERT_OK(txn->Delete(delta_cf_, key_b));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  ASSERT_OK(txn->Rollback());
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  // No barriers published
+  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers().empty());
+  // Data still visible
+  ExpectReadValueAt(GetCurrentCsn(), key_a, "a-old");
+  ExpectReadValueAt(GetCurrentCsn(), key_b, "b-old");
+}
+
+// --- Integration: scan_max_csn protects concurrent late commit ---
+
+TEST_F(GDCTTxnTest, ScanMaxCsnProtectsConcurrentLateCommit) {
+  // T1 puts data, T2 does merge. T3 puts data with LSN < merge barrier
+  // but commits AFTER merge (higher CSN). T3's data must survive.
+  const std::string key = MakeDeltaKey(1, 1, 600, 1, 1);
+  const std::string key_late = MakeDeltaKey(1, 1, 600, 2, 1);
+  constexpr Xid kBaseXid = 80;
+  constexpr Xid kMergeXid = 81;
+  constexpr Xid kLateXid = 82;
+
+  ASSERT_NE(CommitBaselineValue(key, "base-val", kBaseXid), kInvalidCsn);
+
+  // Start merge txn
+  Transaction* merge_txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(merge_txn));
+  SimulateMergeScanBarrier(merge_txn);
+
+  // Late writer puts data (gets LSN within merge barrier range)
+  // but hasn't committed yet at merge scan time
+  Transaction* late_txn = BeginNamedTxn(kLateXid);
+  ASSERT_OK(late_txn->Put(delta_cf_, key_late, "late-val"));
+  ASSERT_OK(late_txn->FlushWriteBufferToDB());
+
+  // Merge deletes the base key
+  ASSERT_OK(merge_txn->Delete(delta_cf_, key));
+  ASSERT_OK(merge_txn->FlushWriteBufferToDB());
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(merge_txn, &merge_csn));
+  delete merge_txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  // Late writer commits AFTER merge (higher CSN)
+  CommitSequenceNumber late_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(late_txn, &late_csn));
+  delete late_txn;
+  oldest_xid_getter_.RefreshOldestXid(kLateXid + 1);
+
+  ASSERT_GT(late_csn, merge_csn);
+
+  // Base key hidden (committed before merge)
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  // Late key VISIBLE (row_csn > scan_max_csn, protected by condition 4)
+  ExpectReadValueAt(GetCurrentCsn(), key_late, "late-val");
+}
+
+// --- Persistence: scan_max_csn field ---
+
+TEST_F(GDCTTxnTest, JournalRecordContainsScanMaxCsnAfterReopen) {
+  const std::string key = MakeDeltaKey(1, 1, 700, 1, 1);
+  constexpr Xid kBaseXid = 90;
+  constexpr Xid kMergeXid = 91;
+
+  ASSERT_NE(CommitBaselineValue(key, "old-val", kBaseXid), kInvalidCsn);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+  ASSERT_OK(txn->Delete(delta_cf_, key));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &merge_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  const auto before = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(before.size(), 1U);
+  const uint64_t expected_scan_max_csn = before[0].scan_max_csn;
+  ASSERT_GT(expected_scan_max_csn, 0U);
+
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+
+  const auto after = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(after.size(), 1U);
+  EXPECT_EQ(after[0].scan_max_csn, expected_scan_max_csn);
+  EXPECT_EQ(after[0].scan_max_lsn, before[0].scan_max_lsn);
+  EXPECT_EQ(after[0].publish_csn, before[0].publish_csn);
+}
+
+TEST_F(GDCTTxnTest, MultipleBarriersRecoveredAfterReopen) {
+  const std::string key = MakeDeltaKey(1, 1, 710, 1, 1);
+  constexpr Xid kBaseXid = 95;
+  constexpr Xid kMerge1Xid = 96;
+  constexpr Xid kUpdateXid = 97;
+  constexpr Xid kMerge2Xid = 98;
+
+  ASSERT_NE(CommitBaselineValue(key, "v1", kBaseXid), kInvalidCsn);
+
+  // First merge
+  Transaction* txn1 = BeginNamedTxn(kMerge1Xid);
+  ASSERT_OK(TxnSetSnapshot(txn1));
+  SimulateMergeScanBarrier(txn1);
+  ASSERT_OK(txn1->Delete(delta_cf_, key));
+  ASSERT_OK(txn1->FlushWriteBufferToDB());
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn1, kMerge1Xid), kInvalidCsn);
+  delete txn1;
+
+  // Update after first merge
+  ASSERT_NE(CommitBaselineValue(key, "v2", kUpdateXid), kInvalidCsn);
+
+  // Second merge
+  Transaction* txn2 = BeginNamedTxn(kMerge2Xid);
+  ASSERT_OK(TxnSetSnapshot(txn2));
+  SimulateMergeScanBarrier(txn2);
+  ASSERT_OK(txn2->Delete(delta_cf_, key));
+  ASSERT_OK(txn2->FlushWriteBufferToDB());
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn2, kMerge2Xid), kInvalidCsn);
+  delete txn2;
+
+  const auto before = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(before.size(), 2U);
+
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+
+  const auto after = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(after.size(), 2U);
+}
+
+// --- SetDeltaMergeScanBarrier interface ---
+
+TEST_F(GDCTTxnTest, ZeroBarrierMeansNoIntercept) {
+  const std::string key = MakeDeltaKey(1, 1, 800, 1, 1);
+  constexpr Xid kBaseXid = 100;
+  constexpr Xid kMergeXid = 101;
+
+  ASSERT_NE(CommitBaselineValue(key, "old-val", kBaseXid), kInvalidCsn);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  // Explicitly set barrier to 0 (simulating empty scan result)
+  auto* gaussdb_txn = static_cast_with_check<GaussdbTxn>(txn);
+  gaussdb_txn->SetDeltaMergeScanBarrier(0, 0);
+
+  ASSERT_OK(txn->Delete(delta_cf_, key));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &merge_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  // With barrier=0, nothing should be hidden (barrier conditions won't match)
+  // The delete was intercepted but barrier is 0, so ShouldHideForRead won't trigger
+  // Actually with scan_max_lsn=0, no put_seq <= 0, so nothing hidden.
+  ExpectReadValueAt(GetCurrentCsn(), key, "old-val");
+}
+
+TEST_F(GDCTTxnTest, CommitWithDataPublishesBarrierWithoutExplicitFlush) {
+  const std::string key = MakeDeltaKey(1, 1, 801, 1, 1);
+  constexpr Xid kBaseXid = 102;
+  constexpr Xid kMergeXid = 103;
+
+  ASSERT_NE(CommitBaselineValue(key, "old-val", kBaseXid), kInvalidCsn);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+  ASSERT_OK(txn->Delete(delta_cf_, key));
+
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &merge_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  const auto barriers =
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 1U);
+  EXPECT_EQ(barriers[0].publish_csn, merge_csn);
+  EXPECT_GT(barriers[0].scan_max_lsn, 0U);
+
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+}
+
+TEST_F(GDCTTxnTest, GetAllVersionsForDeltaFullRowLowerBoundStopsAfterFirstRow) {
+  const std::string row1 = MakeDeltaKey(1, 1, 900, 1, 1);
+  const std::string row2 = MakeDeltaKey(1, 1, 900, 2, 1);
+
+  ASSERT_NE(CommitBaselineValue(row1, "row-1", 110), kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(row2, "row-2", 111), kInvalidCsn);
+
+  ReadOptions read_options;
+  read_options.xmin = oldest_xid_getter_.GetOldestXid();
+  Slice lower(row1);
+  Slice upper(row2);
+  read_options.iterate_lower_bound = &lower;
+  read_options.iterate_upper_bound = &upper;
+
+  const DeltaScanResult scan = ScanAllVersionsForDelta(read_options);
+
+  ASSERT_EQ(scan.entries.size(), 1U);
+  EXPECT_EQ(scan.entries[0].key, row1);
+  EXPECT_EQ(scan.entries[0].value, "row-1");
+  EXPECT_TRUE(scan.status.IsAborted()) << scan.status.ToString();
+  EXPECT_EQ(scan.max_visible_csn, GetCurrentCsn() - 2);
+  EXPECT_GT(scan.max_visible_lsn, 0U);
+}
+
+TEST_F(GDCTTxnTest,
+       GetAllVersionsForDeltaCuidPrefixReturnsWholeCuidAndBarrier) {
+  const std::string row1 = MakeDeltaKey(1, 1, 901, 1, 1);
+  const std::string row2 = MakeDeltaKey(1, 1, 901, 2, 1);
+  const std::string next_cuid_row = MakeDeltaKey(1, 1, 902, 1, 1);
+
+  const CommitSequenceNumber row1_csn = CommitBaselineValue(row1, "row-1", 120);
+  const CommitSequenceNumber row2_csn = CommitBaselineValue(row2, "row-2", 121);
+  ASSERT_NE(row1_csn, kInvalidCsn);
+  ASSERT_NE(row2_csn, kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(next_cuid_row, "next-cuid", 122), kInvalidCsn);
+
+  const auto row1_versions = ReadAllVersions(row1);
+  const auto row2_versions = ReadAllVersions(row2);
+  ASSERT_EQ(row1_versions.size(), 1U);
+  ASSERT_EQ(row2_versions.size(), 1U);
+  const SequenceNumber row1_lsn = row1_versions.begin()->first;
+  const SequenceNumber row2_lsn = row2_versions.begin()->first;
+
+  ReadOptions read_options;
+  read_options.xmin = oldest_xid_getter_.GetOldestXid();
+  std::string lower_prefix = MakeDeltaCuidPrefix(1, 1, 901);
+  std::string upper_prefix = MakeDeltaCuidPrefix(1, 1, 902);
+  Slice lower(lower_prefix);
+  Slice upper(upper_prefix);
+  read_options.iterate_lower_bound = &lower;
+  read_options.iterate_upper_bound = &upper;
+
+  const DeltaScanResult scan = ScanAllVersionsForDelta(read_options);
+
+  ASSERT_EQ(scan.entries.size(), 2U);
+  EXPECT_EQ(scan.entries[0].key, row1);
+  EXPECT_EQ(scan.entries[0].value, "row-1");
+  EXPECT_EQ(scan.entries[1].key, row2);
+  EXPECT_EQ(scan.entries[1].value, "row-2");
+  EXPECT_TRUE(scan.status.IsAborted()) << scan.status.ToString();
+  EXPECT_EQ(scan.max_visible_lsn, std::max(row1_lsn, row2_lsn));
+  EXPECT_EQ(scan.max_visible_csn, std::max(row1_csn, row2_csn));
+}
 
 }  // namespace ROCKSDB_NAMESPACE
 

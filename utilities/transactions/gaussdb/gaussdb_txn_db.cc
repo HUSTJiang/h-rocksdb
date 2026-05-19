@@ -720,9 +720,26 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   } else {
     pre_release_callback = &push_lsn_log;
   }
+  
+  // for delta HUST
+  // 统一的写入入口，去设置/清理 GDCT TLS，需要在拦截 delete 的时候使用 ctx 信息
+  const bool set_gdct_tls =
+      (txn != nullptr && txn->validation_csn_ != kInvalidCsn);
+  if (set_gdct_tls) {
+    auto& ctx = GetGDCTInterceptContext();
+    ctx.xid = txn->xid_;
+    ctx.scan_max_lsn = txn->merge_scan_seq_barrier_;
+    ctx.scan_max_csn = txn->merge_scan_max_csn_;
+    ctx.valid = true;
+  }
   s = db_impl_->WriteImpl(write_options, batch, nullptr, nullptr, no_log_ref,
                           !DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           pre_release_callback);
+  
+  if (set_gdct_tls) {
+    GetGDCTInterceptContext().valid = false;
+  }
+
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
   uint64_t prepare_seq = seq_used;
   if (txn != nullptr) {
@@ -813,6 +830,22 @@ void GaussdbTxnDB::UpdateCFComparatorMap(ColumnFamilyHandle* h) {
   (*handle_map)[id] = h;
   cf_map_.reset(cf_map);
   handle_map_.reset(handle_map);
+}
+
+// for delta HUST
+ColumnFamilyHandle* GaussdbTxnDB::FindColumnFamilyHandleByName(
+    const std::string& name) const {
+  auto handle_map = handle_map_;
+  if (!handle_map) {
+    return nullptr;
+  }
+  for (const auto& kv : *handle_map) {
+    ColumnFamilyHandle* handle = kv.second;
+    if (handle != nullptr && handle->GetName() == name) {
+      return handle;
+    }
+  }
+  return nullptr;
 }
 
 void GaussdbTxnDB::SetOldestXid(Xid oldestXid) {

@@ -533,28 +533,10 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
 
-  // for delta HUST
-  // For non-prepared delete-containing batches that belong to a GDCT
-  // transaction (validation_csn_ is set), activate the TLS intercept context
-  // so that HotspotManager::InterceptDelete can capture the merge metadata
-  // and suppress the tombstone.
-  const bool set_gdct_tls =
-      (!prepared && include_data && validation_csn_ != kInvalidCsn);
-  if (set_gdct_tls) {
-    auto& ctx = GetGDCTInterceptContext();
-    ctx.xid = xid_;
-    ctx.scan_seq_barrier = merge_scan_seq_barrier_;
-    ctx.valid = true;
-  }
-
   s = db_impl_->WriteImpl(*write_options_ptr, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
-
-  if (set_gdct_tls) {
-    GetGDCTInterceptContext().valid = false;
-  }
 
   batch->SetIndex(nullptr);
   if (!s.ok()) {
@@ -1008,6 +990,8 @@ void GaussdbTxn::Clear() {
   untracked_keys_.clear();
   // for delta HUST, reset merge_scan_seq_barrier_ to 0
   merge_scan_seq_barrier_ = 0;
+  // for delta HUST
+  merge_scan_max_csn_ = 0;
   TransactionBaseImpl::Clear();
 }
 
@@ -1509,6 +1493,7 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
   // Updates appended prior to this snapshot get a concrete SequenceNumber <=
   // CalcMaxUnprepSeqBarrier(). Any subsequent Update appended after this will
   // land in a new WriteBatch and receive an LSN > the barrier.
+  // 不能强制flush
   Status s = FlushWriteBatchToDB(false);
   if (!s.ok()) {
     return s;
@@ -1526,7 +1511,9 @@ CommitSequenceNumber GaussdbTxn::GetValidationCsn() { return validation_csn_; }
 
 void GaussdbTxn::ClearSnapshot() {
   validation_csn_ = kInvalidCsn;
+  // for delta HUST
   merge_scan_seq_barrier_ = 0;
+  merge_scan_max_csn_ = 0;
 }
 
 Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }
@@ -1535,7 +1522,25 @@ Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
     CommitSequenceNumber csn) {
   // For each duplicate key we account for a new sub-batch
   const size_t batch_cnt = GetWriteBatch()->SubBatchCnt();
-  return CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), batch_cnt, csn);
+  Status s =
+      CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), batch_cnt, csn);
+  if (!s.ok()) {
+    return s;
+  }
+
+  // for delta HUST
+  // When a delta-merge txn commits without any prior flushed batches, its
+  // merge deletes go through the commit-with-data path directly. The GDCT
+  // tombstone interception already happened during WriteImpl, so we must
+  // publish the committed barrier here as well instead of relying on the
+  // prepared-commit path only.
+  if (validation_csn_ != kInvalidCsn) {
+    auto* hotspot_mgr = db_impl_->GetHotspotManager();
+    if (hotspot_mgr) {
+      hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+    }
+  }
+  return s;
 }
 
 Status GaussdbTxn::CommitBatchInternal(WriteBatch* batch, size_t batch_cnt,

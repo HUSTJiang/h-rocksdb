@@ -1,15 +1,24 @@
 #include "delta/hotspot_manager.h"
 
 #include <algorithm>
-#include "delta/delta_cuid_collector.h"
+#include <array>
 #include <cinttypes>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
+#include "delta/delta_cuid_collector.h"
 #include "delta/diag_log.h"
+#include "db/column_family.h"
 #include "db/delta_l0.h"
+#include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
+#include "file/file_util.h"
 #include "logging/logging.h"
+#include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/metadata.h"
 #include "util/coding.h"
 #include "util/crc32c.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
@@ -18,73 +27,341 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
-// WAL format v4: LSN-barrier driven (scan_seq_barrier + commit_csn).
-constexpr char kGDCTLogMagic[8] = {'G', 'D', 'C', 'T', 'V', '4', '\r', '\n'};
-constexpr size_t kGDCTLogMagicSize = sizeof(kGDCTLogMagic);
-// payload: 1 (type) + 8*5 (dbid, tableid, cuid, scan_seq_barrier, commit_csn)
-constexpr size_t kGDCTWalPayloadSize = 1 + sizeof(uint64_t) * 5;
-constexpr size_t kGDCTWalRecordSize = kGDCTWalPayloadSize + sizeof(uint32_t);
+// Journal format: state+journal based persistence.
+constexpr char kGDCTJournalMagic[8] = {'G', 'D', 'C', 'T', 'J', '2', '\r', '\n'};
+constexpr char kGDCTStateMagic[8] = {'G', 'D', 'C', 'T', 'S', '2', '\r', '\n'};
+constexpr size_t kMagicSize = 8;
+constexpr char kGDCTCurrentFileName[] = "gdct.current";
+constexpr char kGDCTStateFilePrefix[] = "gdct.state.";
+constexpr char kGDCTJournalFilePrefix[] = "gdct.journal.";
+constexpr char kGDCTTmpSuffix[] = ".tmp";
+constexpr uint64_t kGDCTStateRotateRecordThreshold = 32;
+constexpr uint64_t kGDCTStateRotateByteThreshold = 64 * 1024;
+constexpr uint64_t kGDCTMinSnapshotIntervalMicros = 2 * 1000 * 1000;
+constexpr size_t kGDCTKeyEncodedSize = 3 * sizeof(uint64_t);
+constexpr size_t kBarrierEncodedSize = kGDCTKeyEncodedSize + 3 * sizeof(uint64_t);
+constexpr size_t kStateEntryHeaderSize = kGDCTKeyEncodedSize + sizeof(uint32_t);
+constexpr size_t kJournalV2HeaderSize = 1 + sizeof(uint32_t);
+constexpr size_t kJournalV2ChecksumSize = sizeof(uint32_t);
 
-void EncodeWalRecord(const GDCTDeleteRecord& record, std::string* out) {
+std::string JournalPath(const std::string& dir, uint64_t sequence) {
+  return dir + "/" + kGDCTJournalFilePrefix + std::to_string(sequence);
+}
+
+std::string StatePath(const std::string& dir, uint64_t sequence) {
+  return dir + "/" + kGDCTStateFilePrefix + std::to_string(sequence);
+}
+
+std::string CurrentPath(const std::string& dir) {
+  return dir + "/" + kGDCTCurrentFileName;
+}
+
+void AppendFixed32To(std::string* out, uint32_t value) {
+  char buf[4];
+  EncodeFixed32(buf, value);
+  out->append(buf, sizeof(buf));
+}
+
+void AppendFixed64To(std::string* out, uint64_t value) {
+  char buf[8];
+  EncodeFixed64(buf, value);
+  out->append(buf, sizeof(buf));
+}
+
+void AppendGDCTKeyTo(std::string* out, const GDCTKey& key) {
+  AppendFixed64To(out, key.dbid);
+  AppendFixed64To(out, key.tableid);
+  AppendFixed64To(out, key.cuid);
+}
+
+bool DecodeGDCTKey(const char** p, const char* limit, GDCTKey* key) {
+  if (limit - *p < static_cast<ptrdiff_t>(kGDCTKeyEncodedSize)) {
+    return false;
+  }
+  key->dbid = DecodeFixed64(*p);
+  *p += sizeof(uint64_t);
+  key->tableid = DecodeFixed64(*p);
+  *p += sizeof(uint64_t);
+  key->cuid = DecodeFixed64(*p);
+  *p += sizeof(uint64_t);
+  return true;
+}
+
+std::string NormalizeFileName(const std::string& path) {
+  const size_t pos = path.find_last_of('/');
+  if (pos == std::string::npos) {
+    return path;
+  }
+  return path.substr(pos + 1);
+}
+
+Status ReadEntireFile(Env* env, const std::string& path, std::string* out) {
   out->clear();
-  out->reserve(kGDCTWalRecordSize);
+  std::unique_ptr<SequentialFile> file;
+  EnvOptions env_options;
+  Status s = env->NewSequentialFile(path, &file, env_options);
+  if (!s.ok()) {
+    return s;
+  }
+
+  char scratch[4096];
+  Slice result;
+  while (true) {
+    s = file->Read(sizeof(scratch), &result, scratch);
+    if (!s.ok()) {
+      return s;
+    }
+    if (result.empty()) {
+      break;
+    }
+    out->append(result.data(), result.size());
+    if (result.size() < sizeof(scratch)) {
+      break;
+    }
+  }
+  return Status::OK();
+}
+
+Status WriteFileAtomically(Env* env, const std::string& path,
+                           const std::string& contents) {
+  const std::string tmp_path = path + kGDCTTmpSuffix;
+  EnvOptions env_options;
+  std::unique_ptr<WritableFile> file;
+  env->DeleteFile(tmp_path).PermitUncheckedError();
+  Status s = env->NewWritableFile(tmp_path, &file, env_options);
+  if (!s.ok()) {
+    return s;
+  }
+  s = file->Append(Slice(contents));
+  if (s.ok()) {
+    s = file->Sync();
+  }
+  Status close_status = file->Close();
+  if (s.ok()) {
+    s = close_status;
+  }
+  if (!s.ok()) {
+    env->DeleteFile(tmp_path).PermitUncheckedError();
+    return s;
+  }
+
+  env->DeleteFile(path).PermitUncheckedError();
+  s = env->RenameFile(tmp_path, path);
+  if (!s.ok()) {
+    env->DeleteFile(tmp_path).PermitUncheckedError();
+  }
+  return s;
+}
+
+void EncodeStateSnapshot(const std::vector<GDCTSnapshotEntry>& entries,
+                         std::string* out) {
+  std::string payload;
+  AppendFixed32To(&payload, static_cast<uint32_t>(entries.size()));
+  for (const auto& entry : entries) {
+    AppendGDCTKeyTo(&payload, entry.key);
+    AppendFixed32To(&payload,
+                    static_cast<uint32_t>(entry.committed_barriers.size()));
+    for (const auto& barrier : entry.committed_barriers) {
+      AppendFixed64To(&payload, barrier.scan_max_lsn);
+      AppendFixed64To(&payload, barrier.scan_max_csn);
+      AppendFixed64To(&payload, barrier.publish_csn);
+    }
+  }
+
+  out->clear();
+  out->reserve(kMagicSize + payload.size() + sizeof(uint32_t));
+  out->append(kGDCTStateMagic, kMagicSize);
+  out->append(payload);
+  AppendFixed32To(out,
+                  crc32c::Mask(crc32c::Value(payload.data(), payload.size())));
+}
+
+bool DecodeStateSnapshot(const std::string& encoded,
+                         std::vector<GDCTSnapshotEntry>* entries) {
+  entries->clear();
+  if (encoded.size() < kMagicSize + sizeof(uint32_t)) {
+    return false;
+  }
+  if (std::memcmp(encoded.data(), kGDCTStateMagic, kMagicSize) != 0) {
+    return false;
+  }
+
+  const size_t payload_size = encoded.size() - kMagicSize - sizeof(uint32_t);
+  const char* payload = encoded.data() + kMagicSize;
+  const uint32_t expected_checksum =
+      DecodeFixed32(encoded.data() + kMagicSize + payload_size);
+  const uint32_t actual_checksum =
+      crc32c::Mask(crc32c::Value(payload, payload_size));
+  if (expected_checksum != actual_checksum) {
+    return false;
+  }
+
+  const char* p = payload;
+  const char* limit = payload + payload_size;
+  if (limit - p < 4) {
+    return false;
+  }
+  const uint32_t entry_count = DecodeFixed32(p);
+  p += 4;
+  entries->reserve(entry_count);
+  for (uint32_t index = 0; index < entry_count; ++index) {
+    if (limit - p < static_cast<ptrdiff_t>(kStateEntryHeaderSize)) {
+      return false;
+    }
+    GDCTSnapshotEntry entry;
+    if (!DecodeGDCTKey(&p, limit, &entry.key)) {
+      return false;
+    }
+    const uint32_t barrier_count = DecodeFixed32(p);
+    p += 4;
+    if (limit - p < static_cast<ptrdiff_t>(barrier_count) * 24) {
+      return false;
+    }
+    entry.committed_barriers.reserve(barrier_count);
+    for (uint32_t barrier_index = 0; barrier_index < barrier_count;
+         ++barrier_index) {
+      GDCTBarrier barrier;
+      barrier.scan_max_lsn = DecodeFixed64(p);
+      p += 8;
+      barrier.scan_max_csn = DecodeFixed64(p);
+      p += 8;
+      barrier.publish_csn = DecodeFixed64(p);
+      p += 8;
+      entry.committed_barriers.push_back(barrier);
+    }
+    entries->push_back(std::move(entry));
+  }
+
+  return p == limit;
+}
+
+void EncodeJournalRecord(const GDCTJournalRecord& record, std::string* out) {
+  std::string payload;
+  switch (record.record_type) {
+    case GDCTRecordType::kMergeCommit:
+    case GDCTRecordType::kBarrierErase:
+      AppendGDCTKeyTo(&payload, record.key);
+      AppendFixed64To(&payload, record.scan_max_lsn);
+      AppendFixed64To(&payload, record.scan_max_csn);
+      AppendFixed64To(&payload, record.publish_csn);
+      break;
+    case GDCTRecordType::kFileRefAdd:
+    case GDCTRecordType::kFileRefDel:
+      AppendFixed64To(&payload, record.file_id);
+      AppendFixed32To(&payload,
+                      static_cast<uint32_t>(record.file_ref_keys.size()));
+      for (const auto& key : record.file_ref_keys) {
+        AppendGDCTKeyTo(&payload, key);
+      }
+      break;
+    case GDCTRecordType::kStateSnapshotMarker:
+      break;
+  }
+
+  out->clear();
+  out->reserve(kJournalV2HeaderSize + payload.size() + kJournalV2ChecksumSize);
   out->push_back(static_cast<char>(record.record_type));
-
-  char buf[sizeof(uint64_t)] = {};
-  EncodeFixed64(buf, record.key.dbid);   out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.key.tableid); out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.key.cuid);   out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.scan_seq_barrier); out->append(buf, sizeof(buf));
-  EncodeFixed64(buf, record.commit_csn);       out->append(buf, sizeof(buf));
-
-  const uint32_t checksum =
-      crc32c::Mask(crc32c::Value(out->data(), out->size()));
-  char cs_buf[sizeof(uint32_t)] = {};
-  EncodeFixed32(cs_buf, checksum);
-  out->append(cs_buf, sizeof(cs_buf));
+  AppendFixed32To(out, static_cast<uint32_t>(payload.size()));
+  out->append(payload);
+  AppendFixed32To(out,
+                  crc32c::Mask(crc32c::Value(out->data(), out->size())));
 }
 
-bool DecodeWalRecord(const Slice& raw, GDCTDeleteRecord* record) {
-  if (raw.size() != kGDCTWalRecordSize) {
-    return false;
-  }
-  const uint32_t expected =
-      DecodeFixed32(raw.data() + kGDCTWalPayloadSize);
-  const uint32_t actual =
-      crc32c::Mask(crc32c::Value(raw.data(), kGDCTWalPayloadSize));
-  if (expected != actual) {
+bool DecodeJournalRecordV2(const Slice& raw, GDCTJournalRecord* record) {
+  if (raw.size() < kJournalV2HeaderSize + kJournalV2ChecksumSize) {
     return false;
   }
 
-  const char* p = raw.data();
-  record->record_type = static_cast<GDCTRecordType>(
-      static_cast<uint8_t>(p[0]));
-  p += 1;
-  record->key.dbid    = DecodeFixed64(p); p += 8;
-  record->key.tableid = DecodeFixed64(p); p += 8;
-  record->key.cuid    = DecodeFixed64(p); p += 8;
-  record->scan_seq_barrier      = DecodeFixed64(p); p += 8;
-  record->commit_csn            = DecodeFixed64(p);
+  const uint32_t payload_size = DecodeFixed32(raw.data() + 1);
+  if (raw.size() != kJournalV2HeaderSize + payload_size +
+                        kJournalV2ChecksumSize) {
+    return false;
+  }
 
-    return record->record_type == GDCTRecordType::kMergeCommit ||
-      record->record_type == GDCTRecordType::kPrunedCutoff;
+  const uint32_t expected_checksum =
+      DecodeFixed32(raw.data() + raw.size() - kJournalV2ChecksumSize);
+  const uint32_t actual_checksum = crc32c::Mask(
+      crc32c::Value(raw.data(), raw.size() - kJournalV2ChecksumSize));
+  if (expected_checksum != actual_checksum) {
+    return false;
+  }
+
+  record->record_type =
+      static_cast<GDCTRecordType>(static_cast<uint8_t>(raw.data()[0]));
+  record->key = GDCTKey{};
+  record->scan_max_lsn = 0;
+  record->scan_max_csn = 0;
+  record->publish_csn = 0;
+  record->file_id = 0;
+  record->file_ref_keys.clear();
+
+  const char* p = raw.data() + kJournalV2HeaderSize;
+  const char* limit = p + payload_size;
+  switch (record->record_type) {
+    case GDCTRecordType::kMergeCommit:
+    case GDCTRecordType::kBarrierErase:
+      if (payload_size != kBarrierEncodedSize) {
+        return false;
+      }
+      if (!DecodeGDCTKey(&p, limit, &record->key)) {
+        return false;
+      }
+      record->scan_max_lsn = DecodeFixed64(p);
+      p += 8;
+      record->scan_max_csn = DecodeFixed64(p);
+      p += 8;
+      record->publish_csn = DecodeFixed64(p);
+      p += 8;
+      break;
+    case GDCTRecordType::kFileRefAdd:
+    case GDCTRecordType::kFileRefDel: {
+      if (limit - p < static_cast<ptrdiff_t>(sizeof(uint64_t) + sizeof(uint32_t))) {
+        return false;
+      }
+      record->file_id = DecodeFixed64(p);
+      p += 8;
+      const uint32_t key_count = DecodeFixed32(p);
+      p += 4;
+      if (limit - p != static_cast<ptrdiff_t>(key_count) *
+                           static_cast<ptrdiff_t>(kGDCTKeyEncodedSize)) {
+        return false;
+      }
+      record->file_ref_keys.reserve(key_count);
+      for (uint32_t index = 0; index < key_count; ++index) {
+        GDCTKey key;
+        if (!DecodeGDCTKey(&p, limit, &key)) {
+          return false;
+        }
+        record->file_ref_keys.push_back(key);
+      }
+      break;
+    }
+    case GDCTRecordType::kStateSnapshotMarker:
+      if (payload_size != 0) {
+        return false;
+      }
+      break;
+  }
+  return p == limit;
 }
 
-// Thread-local intercept context written by GaussdbTxn before WriteImpl.
+// Thread-local intercept context.
 thread_local GDCTInterceptContext tls_gdct_intercept_ctx;
 
 }  // namespace
 
-// Expose the TLS context so gaussdb_txn.cc can write it directly.
 GDCTInterceptContext& GetGDCTInterceptContext() {
   return tls_gdct_intercept_ctx;
 }
+
+// --- Constructor ---
 
 HotspotManager::HotspotManager(const ImmutableOptions& options,
                                const std::string& data_dir,
                                const std::string& delta_cf_name,
                                const InternalKeyComparator* internal_comparator)
-    : options_(&options),
+    : env_(options.env),
+      info_log_(options.info_log),
       data_dir_(data_dir),
       delta_cf_name_(delta_cf_name),
       internal_comparator_(internal_comparator),
@@ -92,453 +369,775 @@ HotspotManager::HotspotManager(const ImmutableOptions& options,
       delete_table_(delta_options_.sharding_count == 0
                         ? 1
                         : delta_options_.sharding_count) {
-  options_->env->CreateDirIfMissing(data_dir_);
+  env_->CreateDirIfMissing(data_dir_);
   DiagLogOpen((data_dir_ + "/delta_diag.log").c_str());
   LifecycleLogOpen((data_dir_ + "/hotsst_lifecycle.log").c_str());
-  DiagLogf("[INFO] GDCT v4 (LSN-Barrier) HotspotManager initialized, shards=%u\n",
-           delta_options_.sharding_count == 0 ? 1
-                                              : delta_options_.sharding_count);
   RecoverGDCT();
-  InitGDCTLog();
+  InitPersistence();
+  StartSnapshotWorker();
 }
 
-bool HotspotManager::ExtractGDCTKey(const Slice& key, GDCTKey* gdct_key) const {
-  if (gdct_key == nullptr) {
+HotspotManager::~HotspotManager() {
+  StopSnapshotWorker();
+}
+
+void HotspotManager::SetGaussdbTxnDB(GaussdbTxnDB* db) {
+  gaussdb_txn_db_ = db;
+  RecoverLiveFileRefs();
+}
+
+void HotspotManager::SetScheduleDeltaWorkCallback(
+    std::function<void()> callback) {
+  schedule_delta_work_callback_ = std::move(callback);
+}
+
+void HotspotManager::UpdateOldestActiveReaderSnapCsn(
+    uint64_t oldest_snap_csn) {
+  const uint64_t previous =
+      oldest_active_reader_snap_csn_.load(std::memory_order_acquire);
+  if (previous == oldest_snap_csn) {
+    return;
+  }
+  oldest_active_reader_snap_csn_.store(oldest_snap_csn,
+                                       std::memory_order_release);
+  if (previous == UINT64_MAX || oldest_snap_csn == UINT64_MAX ||
+      oldest_snap_csn > previous) {
+    MarkPruneDirty();
+  }
+}
+
+bool HotspotManager::HasPendingGDCTFlush() const {
+  if (!live_file_refs_ready_.load(std::memory_order_acquire)) {
     return false;
   }
-  uint32_t dbid = 0;
-  uint32_t relid = 0;
+  if (oldest_active_reader_snap_csn_.load(std::memory_order_acquire) ==
+      UINT64_MAX) {
+    return false;
+  }
+  return prune_completed_epoch_.load(std::memory_order_acquire) <
+         prune_requested_epoch_.load(std::memory_order_acquire);
+}
+
+// --- Key extraction ---
+
+bool HotspotManager::ExtractGDCTKey(const Slice& key,
+                                    GDCTKey* gdct_key) const {
+  if (gdct_key == nullptr) return false;
+  uint32_t dbid = 0, relid = 0;
   uint64_t cuid = 0;
-  if (!TryParseDeltaBinaryKeyPrefix(key, &dbid, &relid, &cuid)) {
-    return false;
-  }
-  gdct_key->dbid    = dbid;
+  if (!TryParseDeltaBinaryKeyPrefix(key, &dbid, &relid, &cuid)) return false;
+  gdct_key->dbid = dbid;
   gdct_key->tableid = relid;
-  gdct_key->cuid    = cuid;
+  gdct_key->cuid = cuid;
   return true;
 }
 
 uint64_t HotspotManager::ExtractCUID(const Slice& key) const {
   GDCTKey gdct_key;
-  if (!ExtractGDCTKey(key, &gdct_key)) {
-    return 0;
-  }
+  if (!ExtractGDCTKey(key, &gdct_key)) return 0;
   return gdct_key.cuid;
 }
+
+// --- CSNLog lookup ---
+
+uint64_t HotspotManager::LookupRowCsn(SequenceNumber put_seq) const {
+  if (gaussdb_txn_db_ == nullptr) return 0;
+
+  lookup_row_csn_calls_.fetch_add(1, std::memory_order_relaxed);
+  CommitSequenceNumber csn = 0;
+  Status s = gaussdb_txn_db_->GetCommitSeqeunceNumber(put_seq, csn);
+  if (!s.ok()) {
+    lookup_row_csn_failures_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  if (CSNIsAborted(csn) || CSNIsInprogress(csn) || CSNIsCommitting(csn)) {
+    lookup_row_csn_failures_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  // Frozen = system initial data, always visible. Treat as CSN=1 so it can
+  // be covered by any barrier with scan_max_csn >= 1.
+  return CSNIsFrozen(csn) ? 1 : GetCSN(csn);
+}
+
+// --- Read / compaction paths ---
 
 bool HotspotManager::ShouldHideForRead(const Slice& key,
                                        SequenceNumber put_seq,
                                        uint64_t reader_snap_csn) const {
+  read_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
-  if (!ExtractGDCTKey(key, &gdct_key)) {
+  if (!ExtractGDCTKey(key, &gdct_key)) return false;
+  // for delta HUST: fast path - check conditions 1,2,3 without CSNLog lookup
+  if (!delete_table_.MayHideForReader(gdct_key, put_seq, reader_snap_csn))
     return false;
-  }
-  return delete_table_.ShouldHideForRead(gdct_key, put_seq,
+  read_slow_path_checks_.fetch_add(1, std::memory_order_relaxed);
+  // Slow path: need row_csn from CSNLog
+  uint64_t row_csn = LookupRowCsn(put_seq);
+  if (row_csn == 0) return false;
+  return delete_table_.ShouldHideForRead(gdct_key, put_seq, row_csn,
                                          reader_snap_csn);
 }
 
 bool HotspotManager::ShouldDropDuringCompaction(
     const Slice& key, SequenceNumber put_seq,
     uint64_t oldest_active_reader_snap_csn) const {
+  compaction_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
-  if (!ExtractGDCTKey(key, &gdct_key)) {
+  if (!ExtractGDCTKey(key, &gdct_key)) return false;
+  // for delta HUST: fast path - check conditions 1,2,3 without CSNLog lookup
+  if (!delete_table_.MayDropForCompaction(gdct_key, put_seq,
+                                          oldest_active_reader_snap_csn))
     return false;
-  }
+  compaction_slow_path_checks_.fetch_add(1, std::memory_order_relaxed);
+  // Slow path: need row_csn from CSNLog
+  uint64_t row_csn = LookupRowCsn(put_seq);
+  if (row_csn == 0) return false;
   return delete_table_.ShouldDropDuringCompaction(
-      gdct_key, put_seq, oldest_active_reader_snap_csn);
+      gdct_key, put_seq, row_csn, oldest_active_reader_snap_csn);
 }
+
+// --- SST tracking ---
 
 void HotspotManager::ApplyNewSSTToGDCT(uint64_t file_id,
                                         const std::string& cuid_blob) {
   const auto keys = DeserializeGDCTCUIDs(cuid_blob);
+  if (keys.empty()) {
+    return;
+  }
+
   GDCTFileRef file_ref;
   file_ref.file_id = file_id;
   for (const auto& k : keys) {
     delete_table_.ApplyFlushChange(k, file_ref);
   }
+
+  GDCTJournalRecord record;
+  record.record_type = GDCTRecordType::kFileRefAdd;
+  record.file_id = file_id;
+  record.file_ref_keys = keys;
+
+  Status s = AppendJournalRecords({record});
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(info_log_,
+                   "[GDCT] Failed to persist file_ref add for file=%" PRIu64 ": %s",
+                   file_id, s.ToString().c_str());
+    return;
+  }
+  MaybeScheduleStateSnapshot();
 }
 
 void HotspotManager::RemoveSSTFromGDCT(uint64_t file_id,
                                         const std::string& cuid_blob) {
   const auto keys = DeserializeGDCTCUIDs(cuid_blob);
+  if (keys.empty()) {
+    return;
+  }
+
   const std::vector<uint64_t> file_ids{file_id};
   for (const auto& k : keys) {
     delete_table_.UntrackFiles(k, file_ids);
   }
+
+  GDCTJournalRecord record;
+  record.record_type = GDCTRecordType::kFileRefDel;
+  record.file_id = file_id;
+  record.file_ref_keys = keys;
+
+  Status s = AppendJournalRecords({record});
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(info_log_,
+                   "[GDCT] Failed to persist file_ref del for file=%" PRIu64 ": %s",
+                   file_id, s.ToString().c_str());
+    return;
+  }
+  MarkPruneDirty();
+  MaybeScheduleStateSnapshot();
 }
 
 bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {
   GDCTKey gdct_key;
-  if (!ExtractGDCTKey(key, &gdct_key)) {
-    return false;
-  }
+  if (!ExtractGDCTKey(key, &gdct_key)) return false;
   return delete_table_.TrackPhysicalUnit(gdct_key, phys_id);
 }
 
-// Phase 1 of GDCT: intercept the Delete during WriteImpl and materialize the
-// newest pending barrier immediately.
-// The TLS context must be set by GaussdbTxn before calling WriteImpl.
+// --- Two-phase GDCT intercept ---
+
 Status HotspotManager::InterceptDelete(const Slice& key) {
   const GDCTInterceptContext& ctx = tls_gdct_intercept_ctx;
   if (!ctx.valid) {
-    // No TLS context: not a GDCT-tracked transaction; fall back to tombstone.
     return Status::NotSupported("GDCT intercept context not set");
   }
 
   GDCTKey gdct_key;
   if (!ExtractGDCTKey(key, &gdct_key)) {
-    return Status::NotSupported("GDCT key not found");
+    return Status::NotSupported("not a delta key");
   }
 
-  delete_table_.SetPendingRecord(gdct_key, ctx.scan_seq_barrier);
-
+  // Record pending merge for this xid + cuid.
   std::lock_guard<std::mutex> lock(pending_merges_mutex_);
-  auto it = pending_merges_.find(ctx.xid);
-  if (it == pending_merges_.end()) {
-    PendingMergeRecord rec;
-    rec.gdct_key         = gdct_key;
-    rec.scan_seq_barrier = ctx.scan_seq_barrier;
-    pending_merges_[ctx.xid] = rec;
-  } else {
-    // If multiple merges happen in the same txn for the same cuid, we keep the max barrier.
-    if (ctx.scan_seq_barrier > it->second.scan_seq_barrier) {
-      it->second.scan_seq_barrier = ctx.scan_seq_barrier;
+  auto& records = pending_merges_[ctx.xid];
+
+  // Check if we already have a record for this cuid; if so, update max.
+  bool found = false;
+  for (auto& rec : records) {
+    if (rec.gdct_key == gdct_key) {
+      rec.scan_max_lsn = std::max(rec.scan_max_lsn, ctx.scan_max_lsn);
+      rec.scan_max_csn = std::max(rec.scan_max_csn, ctx.scan_max_csn);
+      found = true;
+      break;
     }
   }
+  if (!found) {
+    PendingMergeRecord rec;
+    rec.gdct_key = gdct_key;
+    rec.scan_max_lsn = ctx.scan_max_lsn;
+    rec.scan_max_csn = ctx.scan_max_csn;
+    records.push_back(rec);
+  }
 
-  DiagLogf("[GDCT] InterceptDelete xid=%" PRIu64 " cuid=%" PRIu64
-           " barrier_seq=%" PRIu64 "\n",
-           ctx.xid, gdct_key.cuid, ctx.scan_seq_barrier);
   return Status::OK();
 }
 
-// Commit: persist the record and attach commit_csn to the existing barrier.
-void HotspotManager::OnCUCommit(Xid xid, uint64_t commit_csn) {
-  PendingMergeRecord pending;
+void HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
+  std::vector<PendingMergeRecord> pending;
   {
     std::lock_guard<std::mutex> lock(pending_merges_mutex_);
     auto it = pending_merges_.find(xid);
-    if (it == pending_merges_.end()) {
-      return;  // nothing to publish (no Delete was intercepted)
-    }
-    pending = it->second;
+    if (it == pending_merges_.end()) return;
+    pending = std::move(it->second);
     pending_merges_.erase(it);
   }
 
-  GDCTDeleteRecord wal_record;
-  wal_record.record_type      = GDCTRecordType::kMergeCommit;
-  wal_record.key              = pending.gdct_key;
-  wal_record.scan_seq_barrier = pending.scan_seq_barrier;
-  wal_record.commit_csn       = commit_csn;
+  bool published_any = false;
+  for (const auto& rec : pending) {
+    // Persist barrier to journal BEFORE publishing in-memory.
+    GDCTJournalRecord journal_rec;
+    journal_rec.record_type = GDCTRecordType::kMergeCommit;
+    journal_rec.key = rec.gdct_key;
+    journal_rec.scan_max_lsn = rec.scan_max_lsn;
+    journal_rec.scan_max_csn = rec.scan_max_csn;
+    journal_rec.publish_csn = publish_csn;
 
-  // Write to WAL first, then publish in-memory.
-  Status s = PersistDelete(wal_record, /*sync=*/true);
-  if (!s.ok()) {
-    ROCKS_LOG_ERROR(options_->info_log,
-                    "[HotspotManager] OnCUCommit: failed to persist GDCT WAL "
-                    "for xid=%" PRIu64 ": %s",
-                    xid, s.ToString().c_str());
-    // 这里如果写入 WAL 失败后的处理？
+    Status s = PersistBarrier(journal_rec);
+    if (!s.ok()) {
+      ROCKS_LOG_ERROR(info_log_,
+                      "[GDCT] OnCUCommit: journal persist failed for "
+                      "xid=%" PRIu64 " cuid=%" PRIu64 ": %s",
+                      xid, rec.gdct_key.cuid, s.ToString().c_str());
+      // If journal fails, we must NOT publish the barrier in memory.
+      // The tombstones were already suppressed, but on restart WAL replay
+      // will re-apply them since GDCT barrier won't be recovered.
+      continue;
+    }
+
+    delete_table_.PublishCommittedRecord(rec.gdct_key, rec.scan_max_lsn,
+                                         rec.scan_max_csn, publish_csn);
+    published_any = true;
+
+    DiagLogf("[GDCT] OnCUCommit xid=%" PRIu64 " cuid=%" PRIu64
+             " scan_max_lsn=%" PRIu64 " scan_max_csn=%" PRIu64
+             " publish_csn=%" PRIu64 "\n",
+             xid, rec.gdct_key.cuid, rec.scan_max_lsn, rec.scan_max_csn,
+             publish_csn);
   }
 
-  delete_table_.PublishCommittedRecord(pending.gdct_key,
-                                       pending.scan_seq_barrier,
-                                       commit_csn);
-
-  DiagLogf("[GDCT] OnCUCommit xid=%" PRIu64 " cuid=%" PRIu64
-           " commit_csn=%" PRIu64 "\n",
-           xid, pending.gdct_key.cuid, commit_csn);
+  if (published_any) {
+    MarkPruneDirty();
+    ScheduleStateSnapshot();
+  }
 }
 
-// Rollback: discard pending state and clear the uncommitted barrier.
 void HotspotManager::OnCURollback(Xid xid) {
   std::lock_guard<std::mutex> lock(pending_merges_mutex_);
-  auto it = pending_merges_.find(xid);
-  if (it == pending_merges_.end()) {
-    return;
-  }
-  delete_table_.ClearPendingRecord(it->second.gdct_key);
-  pending_merges_.erase(it);
+  pending_merges_.erase(xid);
 }
 
-// ---------- WAL internals ----------
+// --- Persistence (state + journal) ---
 
-Status HotspotManager::InitGDCTLog() {
-  std::lock_guard<std::mutex> lock(gdct_log_mutex_);
-  return InitGDCTLogLocked();
+Status HotspotManager::InitPersistence() {
+  std::string dir = SharedDataDir();
+  env_->CreateDirIfMissing(dir);
+
+  return ReopenJournalWriter(journal_sequence_, true);
 }
 
-Status HotspotManager::InitGDCTLogLocked() {
-  if (gdct_log_writer_) {
-    return Status::OK();
+void HotspotManager::StartSnapshotWorker() {
+  snapshot_worker_ = std::thread(&HotspotManager::SnapshotWorkerMain, this);
+}
+
+void HotspotManager::StopSnapshotWorker() {
+  {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    snapshot_worker_shutdown_ = true;
+    snapshot_requested_ = true;
+  }
+  snapshot_cv_.notify_all();
+  if (snapshot_worker_.joinable()) {
+    snapshot_worker_.join();
   }
 
-  std::string log_dir = data_dir_ + "/hot_shared_";
-  options_->env->CreateDirIfMissing(log_dir);
-  std::string log_path = log_dir + "/gdct.log";
+  // Best effort final rotation on shutdown if enough journal pressure built up
+  // while the async worker was rate-limiting.
+  RotateStateSnapshot().PermitUncheckedError();
+}
 
-  EnvOptions env_options;
-  Status s =
-      options_->env->ReopenWritableFile(log_path, &gdct_log_writer_, env_options);
-  if (s.IsNotSupported()) {
-    s = options_->env->NewWritableFile(log_path, &gdct_log_writer_, env_options);
+void HotspotManager::ScheduleStateSnapshot() {
+  snapshot_schedule_calls_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    snapshot_requested_ = true;
   }
-  if (!s.ok()) {
-    ROCKS_LOG_ERROR(options_->info_log,
-                    "[HotspotManager] Failed to open GDCT log file: %s",
-                    s.ToString().c_str());
-    return s;
-  }
+  snapshot_cv_.notify_one();
+}
 
-  uint64_t file_size = 0;
-  s = options_->env->GetFileSize(log_path, &file_size);
-  if (!s.ok()) {
-    return s;
-  }
-  if (file_size == 0) {
-    s = gdct_log_writer_->Append(Slice(kGDCTLogMagic, kGDCTLogMagicSize));
-    if (s.ok()) {
-      s = gdct_log_writer_->Sync();
+void HotspotManager::MaybeScheduleStateSnapshot() {
+  {
+    std::lock_guard<std::mutex> lock(journal_mutex_);
+    if (!ShouldRotateStateSnapshot()) {
+      return;
     }
+  }
+  ScheduleStateSnapshot();
+}
+
+void HotspotManager::SnapshotWorkerMain() {
+  std::unique_lock<std::mutex> lock(snapshot_mutex_);
+  while (!snapshot_worker_shutdown_) {
+    snapshot_cv_.wait(lock, [this] {
+      return snapshot_worker_shutdown_ || snapshot_requested_;
+    });
+    if (snapshot_worker_shutdown_) {
+      break;
+    }
+
+    const uint64_t now_micros = env_->NowMicros();
+    const uint64_t last_micros = last_snapshot_micros_.load(std::memory_order_acquire);
+    if (last_micros != 0 &&
+        now_micros < last_micros + kGDCTMinSnapshotIntervalMicros) {
+      const uint64_t sleep_micros =
+          last_micros + kGDCTMinSnapshotIntervalMicros - now_micros;
+      snapshot_cv_.wait_for(lock, std::chrono::microseconds(sleep_micros),
+                            [this] { return snapshot_worker_shutdown_; });
+      continue;
+    }
+
+    snapshot_requested_ = false;
+    lock.unlock();
+    Status s = RotateStateSnapshot();
+    if (!s.ok()) {
+      ROCKS_LOG_WARN(info_log_,
+                     "[GDCT] Async state snapshot rotation failed: %s",
+                     s.ToString().c_str());
+    }
+    last_snapshot_micros_.store(env_->NowMicros(), std::memory_order_release);
+    lock.lock();
+  }
+}
+
+Status HotspotManager::AppendJournalRecord(const GDCTJournalRecord& record) {
+  std::string encoded;
+  EncodeJournalRecord(record, &encoded);
+  Status s = journal_writer_->Append(Slice(encoded));
+  if (s.ok()) {
+    ++journal_record_count_;
+    journal_bytes_ += encoded.size();
   }
   return s;
 }
 
-Status HotspotManager::FlushGDCTLogBuffer() {
-  if (pending_gdct_records_.load(std::memory_order_relaxed) == 0) {
+Status HotspotManager::AppendJournalRecords(
+    const std::vector<GDCTJournalRecord>& records) {
+  if (records.empty()) {
     return Status::OK();
   }
 
-  std::vector<GDCTDeleteRecord> local_buffer;
-  {
-    std::lock_guard<std::mutex> lock(gdct_append_mutex_);
-    if (gdct_append_buffer_.empty()) {
-      pending_gdct_records_.store(0, std::memory_order_relaxed);
-      return Status::OK();
-    }
-    local_buffer = std::move(gdct_append_buffer_);
-    gdct_append_buffer_.clear();
-    pending_gdct_records_.store(0, std::memory_order_relaxed);
-  }
+  journal_append_batches_.fetch_add(1, std::memory_order_relaxed);
+  journal_appended_records_.fetch_add(records.size(), std::memory_order_relaxed);
 
-  last_gdct_flush_time_us_.store(options_->env->NowMicros(),
-                                 std::memory_order_relaxed);
-
-  std::lock_guard<std::mutex> lock(gdct_log_mutex_);
-  if (!gdct_log_writer_) {
-    Status init = InitGDCTLogLocked();
-    if (!init.ok()) {
-      return init;
-    }
-  }
-
-  Status s;
-  for (const auto& record : local_buffer) {
-    s = AppendWalRecordLocked(record);
+  std::lock_guard<std::mutex> lock(journal_mutex_);
+  if (!journal_writer_) {
+    Status s = InitPersistence();
     if (!s.ok()) {
       return s;
     }
   }
-  return gdct_log_writer_->Sync();
+
+  for (const auto& record : records) {
+    Status s = AppendJournalRecord(record);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return SyncJournal();
 }
 
-Status HotspotManager::AppendWalRecordLocked(const GDCTDeleteRecord& record) {
-  std::string encoded;
-  EncodeWalRecord(record, &encoded);
-  return gdct_log_writer_->Append(Slice(encoded));
+Status HotspotManager::SyncJournal() {
+  if (!journal_writer_) return Status::IOError("journal not open");
+  journal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
+  return journal_writer_->Sync();
 }
 
-Status HotspotManager::PersistDelete(const GDCTDeleteRecord& record,
-                                     bool sync) {
-  if (sync) {
-    Status flush = FlushGDCTLogBuffer();
-    if (!flush.ok()) {
-      return flush;
-    }
-
-    std::lock_guard<std::mutex> lock(gdct_log_mutex_);
-    if (!gdct_log_writer_) {
-      Status init = InitGDCTLogLocked();
-      if (!init.ok()) {
-        return init;
-      }
-    }
-
-    Status s = AppendWalRecordLocked(record);
-    if (s.ok()) {
-      s = gdct_log_writer_->Sync();
-    }
-    return s;
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(gdct_append_mutex_);
-    gdct_append_buffer_.push_back(record);
-  }
-  pending_gdct_records_.fetch_add(1, std::memory_order_relaxed);
-  return Status::OK();
+Status HotspotManager::PersistBarrier(const GDCTJournalRecord& record) {
+  return AppendJournalRecords({record});
 }
 
 void HotspotManager::RecoverGDCT() {
-  std::string log_dir  = data_dir_ + "/hot_shared_";
-  std::string log_path = log_dir + "/gdct.log";
+  delete_table_.Clear();
+  journal_sequence_ = 0;
+  journal_record_count_ = 0;
+  journal_bytes_ = 0;
+  live_file_refs_ready_.store(false, std::memory_order_release);
 
-  std::unique_ptr<SequentialFile> file;
-  EnvOptions env_options;
-  Status s = options_->env->NewSequentialFile(log_path, &file, env_options);
-  if (!s.ok()) {
-    if (!s.IsNotFound()) {
-      ROCKS_LOG_WARN(options_->info_log,
-                     "[HotspotManager] Failed to open GDCT log for recovery: %s",
-                     s.ToString().c_str());
+  const std::string dir = SharedDataDir();
+  std::string current_contents;
+  Status s = ReadEntireFile(env_, CurrentPath(dir), &current_contents);
+  if (s.ok()) {
+    char* end = nullptr;
+    const uint64_t sequence = std::strtoull(current_contents.c_str(), &end, 10);
+    if (end != current_contents.c_str()) {
+      RecoverFromCurrentStateAndJournal(sequence);
+      journal_sequence_ = sequence;
     }
-    return;
+  } else {
+    size_t recovered = 0;
+    RecoverJournalFile(JournalPath(dir, 0), &recovered);
+    if (recovered > 0) {
+      ROCKS_LOG_INFO(info_log_,
+                     "[GDCT] Recovered %zu records from legacy journal.",
+                     recovered);
+    }
   }
 
-  char magic_buffer[kGDCTLogMagicSize] = {};
-  Slice magic_result;
-  s = file->Read(kGDCTLogMagicSize, &magic_result, magic_buffer);
-  if (!s.ok() || magic_result.size() < kGDCTLogMagicSize) {
-    return;
+  if (gaussdb_txn_db_ != nullptr) {
+    RecoverLiveFileRefs();
   }
-  if (std::memcmp(magic_result.data(), kGDCTLogMagic, kGDCTLogMagicSize) != 0) {
-    ROCKS_LOG_WARN(options_->info_log,
-                   "[HotspotManager] GDCT log magic mismatch (old format?). "
-                   "Recovery skipped.");
-    return;
-  }
-
-  size_t recovered_count = 0;
-  char buffer[kGDCTWalRecordSize] = {};
-  Slice result;
-  while (true) {
-    s = file->Read(kGDCTWalRecordSize, &result, buffer);
-    if (!s.ok() || result.size() < kGDCTWalRecordSize) {
-      break;
-    }
-
-    GDCTDeleteRecord record;
-    if (!DecodeWalRecord(result, &record)) {
-      ROCKS_LOG_WARN(options_->info_log,
-                     "[HotspotManager] Corrupted GDCT WAL record. Stop replay.");
-      break;
-    }
-
-    if (record.record_type == GDCTRecordType::kMergeCommit) {
-      delete_table_.PublishCommittedRecord(record.key, record.scan_seq_barrier,
-                                           record.commit_csn);
-    } else if (record.record_type == GDCTRecordType::kPrunedCutoff) {
-      // Legacy record from the old multi-record/pruned-cutoff design.
-      // The single-entry model no longer emits or relies on this record type.
-    }
-    ++recovered_count;
-  }
-
-  ROCKS_LOG_INFO(options_->info_log,
-                 "[HotspotManager] Recovered %zu CUID delete records from "
-                 "GDCT log (v4).",
-                 recovered_count);
 }
 
-void HotspotManager::CompactAndFlushGDCTLogIfNeeded() {
-  const uint64_t oldest =
-      oldest_active_reader_snap_csn_.load(std::memory_order_acquire);
-  if (oldest > 0) {
-    delete_table_.PruneObsoleteRecords(oldest);
-  }
-
-  uint64_t now = options_->env->NowMicros();
-  if (pending_gdct_records_.load(std::memory_order_relaxed) <
-          delta_options_.gdct_flush_threshold_records &&
-      now - last_gdct_flush_time_us_.load(std::memory_order_relaxed) <
-          delta_options_.gdct_flush_interval_us) {
-    return;
-  }
-
-  Status flush = FlushGDCTLogBuffer();
-  if (!flush.ok()) {
-    return;
-  }
-
-  if (now - last_gdct_compact_time_us_.load(std::memory_order_relaxed) <
-      delta_options_.gdct_compact_interval_us) {
-    return;
-  }
-  last_gdct_compact_time_us_.store(now, std::memory_order_relaxed);
-
-  std::string log_dir  = data_dir_ + "/hot_shared_";
-  std::string log_path = log_dir + "/gdct.log";
-
-  uint64_t file_size = 0;
-  Status s = options_->env->GetFileSize(log_path, &file_size);
-  if (!s.ok() || file_size < delta_options_.gdct_log_compact_size) {
-    return;
-  }
-
-  ROCKS_LOG_INFO(options_->info_log,
-                 "[HotspotManager] GDCT log size %" PRIu64
-                 " bytes, starting compaction.",
-                 file_size);
-
-  std::string new_log_path = log_dir + "/gdct.log.new";
-  std::unique_ptr<WritableFile> new_writer;
-  EnvOptions env_options;
-  s = options_->env->NewWritableFile(new_log_path, &new_writer, env_options);
-  if (!s.ok()) {
-    return;
-  }
-
-  s = new_writer->Append(Slice(kGDCTLogMagic, kGDCTLogMagicSize));
-  if (!s.ok()) {
-    return;
-  }
-
-  auto deleted_records = delete_table_.GetAllDeleteRecords();
-  for (const auto& record : deleted_records) {
-    std::string encoded;
-    EncodeWalRecord(record, &encoded);
-    s = new_writer->Append(Slice(encoded));
-    if (!s.ok()) {
-      break;
+void HotspotManager::RecoverFromCurrentStateAndJournal(uint64_t sequence) {
+  const std::string dir = SharedDataDir();
+  const std::string state_path = StatePath(dir, sequence);
+  std::string state_contents;
+  Status s = ReadEntireFile(env_, state_path, &state_contents);
+  if (s.ok()) {
+    std::vector<GDCTSnapshotEntry> entries;
+    if (DecodeStateSnapshot(state_contents, &entries)) {
+      delete_table_.Clear();
+      for (const auto& entry : entries) {
+        for (const auto& barrier : entry.committed_barriers) {
+          delete_table_.PublishCommittedRecord(entry.key, barrier.scan_max_lsn,
+                                               barrier.scan_max_csn,
+                                               barrier.publish_csn);
+        }
+      }
+    } else {
+      ROCKS_LOG_WARN(info_log_,
+                     "[GDCT] Failed to decode state snapshot: %s",
+                     state_path.c_str());
+      delete_table_.Clear();
     }
   }
 
-  if (s.ok()) s = new_writer->Sync();
-  if (s.ok()) s = new_writer->Close();
-  else        new_writer->Close();
+  size_t recovered = 0;
+  RecoverJournalFile(JournalPath(dir, sequence), &recovered);
+  ROCKS_LOG_INFO(info_log_,
+                 "[GDCT] Recovered %zu journal records from sequence=%" PRIu64,
+                 recovered, sequence);
+}
+
+void HotspotManager::RecoverJournalFile(const std::string& journal_path,
+                                        size_t* recovered) {
+  if (recovered != nullptr) {
+    *recovered = 0;
+  }
+
+  std::string contents;
+  Status s = ReadEntireFile(env_, journal_path, &contents);
   if (!s.ok()) {
     return;
   }
-
-  std::lock_guard<std::mutex> lock(gdct_log_mutex_);
-  if (gdct_log_writer_) {
-    gdct_log_writer_->Close();
-    gdct_log_writer_.reset();
+  if (contents.size() < kMagicSize ||
+      std::memcmp(contents.data(), kGDCTJournalMagic, kMagicSize) != 0) {
+    ROCKS_LOG_WARN(info_log_,
+                   "[GDCT] Journal magic mismatch, skipping recovery: %s",
+                   journal_path.c_str());
+    return;
   }
 
-  s = options_->env->RenameFile(new_log_path, log_path);
+  size_t offset = kMagicSize;
+  while (offset + kJournalV2HeaderSize + kJournalV2ChecksumSize <=
+         contents.size()) {
+    const uint32_t payload_size = DecodeFixed32(contents.data() + offset + 1);
+    const size_t record_size =
+        kJournalV2HeaderSize + payload_size + kJournalV2ChecksumSize;
+    if (offset + record_size > contents.size()) {
+      break;
+    }
+
+      GDCTJournalRecord record;
+    if (!DecodeJournalRecordV2(
+            Slice(contents.data() + offset, record_size), &record)) {
+      break;
+    }
+    delete_table_.ApplyRecoveredRecord(record);
+    offset += record_size;
+    if (recovered != nullptr) {
+      ++(*recovered);
+    }
+  }
+}
+
+void HotspotManager::RecoverLiveFileRefs() {
+  live_file_refs_ready_.store(false, std::memory_order_release);
+  if (gaussdb_txn_db_ == nullptr) {
+    return;
+  }
+
+  ColumnFamilyHandle* delta_cf =
+      gaussdb_txn_db_->FindColumnFamilyHandleByName(delta_cf_name_);
+  if (delta_cf == nullptr) {
+    return;
+  }
+
+  const auto snapshot = delete_table_.GetAllEntries();
+  delete_table_.Clear();
+  for (const auto& entry : snapshot) {
+    for (const auto& barrier : entry.committed_barriers) {
+      delete_table_.PublishCommittedRecord(entry.key, barrier.scan_max_lsn,
+                                           barrier.scan_max_csn,
+                                           barrier.publish_csn);
+    }
+  }
+
+  TablePropertiesCollection props;
+  Status s = gaussdb_txn_db_->GetPropertiesOfAllTables(delta_cf, &props);
   if (!s.ok()) {
-    ROCKS_LOG_WARN(options_->info_log,
-                   "[HotspotManager] Failed to swap compacted GDCT log: %s",
+    ROCKS_LOG_WARN(info_log_,
+                   "[GDCT] Failed to scan live table properties for file_ref recovery: %s",
                    s.ToString().c_str());
     return;
   }
 
-  Status reopen = options_->env->ReopenWritableFile(
-      log_path, &gdct_log_writer_, env_options);
-  if (reopen.IsNotSupported()) {
-    reopen = options_->env->NewWritableFile(log_path, &gdct_log_writer_,
-                                            env_options);
-  }
-  if (!reopen.ok()) {
-    ROCKS_LOG_WARN(options_->info_log,
-                   "[HotspotManager] Failed to reopen compacted GDCT log: %s",
-                   reopen.ToString().c_str());
-    return;
+  ColumnFamilyMetaData cf_meta;
+  gaussdb_txn_db_->GetColumnFamilyMetaData(delta_cf, &cf_meta);
+  std::unordered_map<std::string, uint64_t> live_file_numbers;
+  for (const auto& level : cf_meta.levels) {
+    for (const auto& file : level.files) {
+      live_file_numbers[file.name] = file.file_number;
+      live_file_numbers[NormalizeFileName(file.name)] = file.file_number;
+    }
   }
 
-  ROCKS_LOG_INFO(options_->info_log,
-                 "[HotspotManager] Successfully compacted GDCT log.");
+  for (const auto& kv : props) {
+    auto prop_it = kv.second->user_collected_properties.find(
+        kGDCTCUIDsPropertyKey);
+    if (prop_it == kv.second->user_collected_properties.end()) {
+      continue;
+    }
+
+    auto file_it = live_file_numbers.find(kv.first);
+    if (file_it == live_file_numbers.end()) {
+      file_it = live_file_numbers.find(NormalizeFileName(kv.first));
+    }
+    if (file_it == live_file_numbers.end()) {
+      continue;
+    }
+
+    GDCTFileRef file_ref;
+    file_ref.file_id = file_it->second;
+    for (const auto& key : DeserializeGDCTCUIDs(prop_it->second)) {
+      delete_table_.ApplyFlushChange(key, file_ref);
+    }
+  }
+
+  live_file_refs_ready_.store(true, std::memory_order_release);
+  MarkPruneDirty();
+}
+
+void HotspotManager::PruneObsoleteBarriersIfNeeded() {
+  while (HasPendingGDCTFlush()) {
+    const uint64_t requested_epoch =
+        prune_requested_epoch_.load(std::memory_order_acquire);
+    const uint64_t oldest =
+        oldest_active_reader_snap_csn_.load(std::memory_order_acquire);
+    SequenceNumber min_unflushed_seq = 0;
+    if (gaussdb_txn_db_ != nullptr) {
+      ColumnFamilyHandle* delta_cf_handle =
+          gaussdb_txn_db_->FindColumnFamilyHandleByName(delta_cf_name_);
+      if (delta_cf_handle != nullptr) {
+        auto* db_impl = static_cast_with_check<DBImpl>(
+            gaussdb_txn_db_->GetRootDB());
+        auto* cfd =
+            static_cast_with_check<ColumnFamilyHandleImpl>(delta_cf_handle)
+                ->cfd();
+        SuperVersion* sv = db_impl->GetAndRefSuperVersion(cfd);
+        if (sv != nullptr) {
+          min_unflushed_seq =
+              db_impl->GetEarliestMemTableSequenceNumber(
+                  sv, /*include_history=*/false);
+          db_impl->CleanupSuperVersion(sv);
+        }
+      }
+    }
+
+    const auto erased =
+        delete_table_.PruneObsoleteRecords(oldest, min_unflushed_seq);
+    if (!erased.empty()) {
+      Status s = AppendJournalRecords(erased);
+      if (!s.ok()) {
+        ROCKS_LOG_WARN(info_log_,
+                       "[GDCT] Failed to persist barrier erase records: %s",
+                       s.ToString().c_str());
+        return;
+      }
+      MaybeScheduleStateSnapshot();
+    }
+
+    const uint64_t latest_epoch =
+        prune_requested_epoch_.load(std::memory_order_acquire);
+    if (latest_epoch == requested_epoch) {
+      prune_completed_epoch_.store(requested_epoch, std::memory_order_release);
+      return;
+    }
+  }
+}
+
+Status HotspotManager::WriteStateSnapshot(uint64_t sequence) {
+  std::string encoded;
+  EncodeStateSnapshot(delete_table_.GetAllEntries(), &encoded);
+  return WriteFileAtomically(env_, StatePath(SharedDataDir(), sequence),
+                             encoded);
+}
+
+Status HotspotManager::WriteCurrentSequence(uint64_t sequence) {
+  return WriteFileAtomically(env_, CurrentPath(SharedDataDir()),
+                             std::to_string(sequence));
+}
+
+Status HotspotManager::ReopenJournalWriter(uint64_t sequence,
+                                           bool write_magic) {
+  const std::string path = JournalPath(SharedDataDir(), sequence);
+  EnvOptions env_options;
+  journal_writer_.reset();
+  Status s = env_->ReopenWritableFile(path, &journal_writer_, env_options);
+  if (s.IsNotSupported()) {
+    s = env_->NewWritableFile(path, &journal_writer_, env_options);
+  }
+  if (!s.ok()) {
+    ROCKS_LOG_ERROR(info_log_,
+                    "[GDCT] Failed to open journal: %s", s.ToString().c_str());
+    return s;
+  }
+
+  uint64_t file_size = 0;
+  s = env_->GetFileSize(path, &file_size);
+  if (!s.ok()) {
+    return s;
+  }
+  journal_sequence_ = sequence;
+  journal_record_count_ = 0;
+  journal_bytes_ = file_size;
+  if (write_magic && file_size == 0) {
+    s = journal_writer_->Append(Slice(kGDCTJournalMagic, kMagicSize));
+    if (s.ok()) {
+      s = journal_writer_->Sync();
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    journal_bytes_ = kMagicSize;
+  }
+  return Status::OK();
+}
+
+bool HotspotManager::ShouldRotateStateSnapshot() const {
+  return journal_record_count_ >= kGDCTStateRotateRecordThreshold ||
+         journal_bytes_ >= kGDCTStateRotateByteThreshold;
+}
+
+Status HotspotManager::RotateStateSnapshot() {
+  std::lock_guard<std::mutex> lock(journal_mutex_);
+  if (!ShouldRotateStateSnapshot()) {
+    return Status::OK();
+  }
+
+  snapshot_rotate_calls_.fetch_add(1, std::memory_order_relaxed);
+
+  const uint64_t next_sequence = journal_sequence_ + 1;
+  Status s = WriteStateSnapshot(next_sequence);
+  if (!s.ok()) {
+    return s;
+  }
+  s = WriteCurrentSequence(next_sequence);
+  if (!s.ok()) {
+    return s;
+  }
+
+  const uint64_t old_sequence = journal_sequence_;
+  if (journal_writer_ != nullptr) {
+    s = journal_writer_->Close();
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
+  s = ReopenJournalWriter(next_sequence, true);
+  if (!s.ok()) {
+    return s;
+  }
+
+  GDCTJournalRecord marker;
+  marker.record_type = GDCTRecordType::kStateSnapshotMarker;
+  s = AppendJournalRecord(marker);
+  if (s.ok()) {
+    s = SyncJournal();
+  }
+  if (!s.ok()) {
+    return s;
+  }
+
+    env_->DeleteFile(StatePath(SharedDataDir(), old_sequence))
+      .PermitUncheckedError();
+    env_->DeleteFile(JournalPath(SharedDataDir(), old_sequence))
+      .PermitUncheckedError();
+  return Status::OK();
+}
+
+std::string HotspotManager::SharedDataDir() const {
+  return data_dir_ + "/hot_shared_";
+}
+
+GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
+  GDCTRuntimeStats stats;
+  stats.read_visibility_checks =
+    read_visibility_checks_.load(std::memory_order_relaxed);
+  stats.read_slow_path_checks =
+    read_slow_path_checks_.load(std::memory_order_relaxed);
+  stats.compaction_visibility_checks =
+    compaction_visibility_checks_.load(std::memory_order_relaxed);
+  stats.compaction_slow_path_checks =
+    compaction_slow_path_checks_.load(std::memory_order_relaxed);
+  stats.lookup_row_csn_calls =
+    lookup_row_csn_calls_.load(std::memory_order_relaxed);
+  stats.lookup_row_csn_failures =
+    lookup_row_csn_failures_.load(std::memory_order_relaxed);
+  stats.journal_append_batches =
+    journal_append_batches_.load(std::memory_order_relaxed);
+  stats.journal_appended_records =
+    journal_appended_records_.load(std::memory_order_relaxed);
+  stats.journal_sync_calls =
+    journal_sync_calls_.load(std::memory_order_relaxed);
+  stats.snapshot_schedule_calls =
+    snapshot_schedule_calls_.load(std::memory_order_relaxed);
+  stats.snapshot_rotate_calls =
+    snapshot_rotate_calls_.load(std::memory_order_relaxed);
+  return stats;
+}
+
+void HotspotManager::MarkPruneDirty() {
+  prune_requested_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  if (schedule_delta_work_callback_) {
+    schedule_delta_work_callback_();
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE
