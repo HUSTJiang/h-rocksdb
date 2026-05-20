@@ -223,18 +223,63 @@ struct HashFilterOperationStats {
 
 class HashFilterDelta {
  public:
+  struct UpsertOp {
+    uint64_t hash_key = 0;
+    KSE kse;
+    bool require_source_match = false;
+    uint32_t required_source_partition_id = 0;
+    KSE required_source_kse;
+  };
+
+  struct DeleteOp {
+    uint64_t hash_key = 0;
+    bool require_existing_kse = false;
+    KSE expected_kse;
+  };
+
   struct PartitionDelta {
-    std::vector<std::pair<uint64_t, KSE>> upserts;
-    std::vector<uint64_t> deletes;
+    std::vector<UpsertOp> upserts;
+    std::vector<DeleteOp> deletes;
   };
 
   void AddUpsert(const uint32_t partition_id, uint64_t hash_key,
                  const KSE& kse) {
-    partitions_[partition_id].upserts.emplace_back(hash_key, kse);
+    auto& upserts = partitions_[partition_id].upserts;
+    UpsertOp op;
+    op.hash_key = hash_key;
+    op.kse = kse;
+    upserts.emplace_back(std::move(op));
+  }
+
+  void AddUpsertIfSourceMatches(const uint32_t partition_id, uint64_t hash_key,
+                                const KSE& kse,
+                                const uint32_t source_partition_id,
+                                const KSE& source_kse) {
+    auto& upserts = partitions_[partition_id].upserts;
+    UpsertOp op;
+    op.hash_key = hash_key;
+    op.kse = kse;
+    op.require_source_match = true;
+    op.required_source_partition_id = source_partition_id;
+    op.required_source_kse = source_kse;
+    upserts.emplace_back(std::move(op));
   }
 
   void AddDelete(const uint32_t partition_id, uint64_t hash_key) {
-    partitions_[partition_id].deletes.emplace_back(hash_key);
+    auto& deletes = partitions_[partition_id].deletes;
+    DeleteOp op;
+    op.hash_key = hash_key;
+    deletes.emplace_back(std::move(op));
+  }
+
+  void AddDeleteIfMatch(const uint32_t partition_id, uint64_t hash_key,
+                        const KSE& expected_kse) {
+    auto& deletes = partitions_[partition_id].deletes;
+    DeleteOp op;
+    op.hash_key = hash_key;
+    op.require_existing_kse = true;
+    op.expected_kse = expected_kse;
+    deletes.emplace_back(std::move(op));
   }
 
   void MergeFrom(const HashFilterDelta& other) {

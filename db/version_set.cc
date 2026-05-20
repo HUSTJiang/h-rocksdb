@@ -711,7 +711,14 @@ bool TryHashFastPath(
     const VersionStorageInfo& storage_info,
     const std::shared_ptr<HashFilterVersionState>& hash_filter_state,
     HashCuckooFilterManager* filter_mgr, const Slice& user_key,
-  const Comparator* user_comparator, ProbeFileFn&& probe_file) {
+    const Comparator* user_comparator, ProbeFileFn&& probe_file,
+    bool* definite_not_found, bool* probed_bottom_candidate_on_miss) {
+  if (definite_not_found != nullptr) {
+    *definite_not_found = false;
+  }
+  if (probed_bottom_candidate_on_miss != nullptr) {
+    *probed_bottom_candidate_on_miss = false;
+  }
   if (user_key.size() < HashKeyAdapter::kPrefixLen) {
     return false;
   }
@@ -914,12 +921,24 @@ bool TryHashFastPath(
       record_probe(HashFilterProbeResult::kMiss);
       const auto* files =
           FindHashPartitionFilesById(storage_info, bottom_partition_id);
+      if (files == nullptr || files->empty()) {
+        if (definite_not_found != nullptr) {
+          *definite_not_found = true;
+        }
+        return finish_with_stats(false);
+      }
       const FileMetaData* file =
-          files == nullptr
-              ? nullptr
-              : FindBottomLevelFile(*files, user_comparator, user_key);
+          FindBottomLevelFile(*files, user_comparator, user_key);
+      if (file == nullptr) {
+        if (definite_not_found != nullptr) {
+          *definite_not_found = true;
+        }
+        return finish_with_stats(false);
+      }
+      if (probed_bottom_candidate_on_miss != nullptr) {
+        *probed_bottom_candidate_on_miss = true;
+      }
       return finish_with_stats(
-          file != nullptr &&
           probe_file(const_cast<FileMetaData*>(file),
                      static_cast<unsigned int>(num_hash_levels),
                      /*is_file_last_in_level=*/false));
@@ -2895,8 +2914,14 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     pinned_iters_mgr->StartPinning();
   }
 
+  const unsigned int hash_bottom_level = static_cast<unsigned int>(
+      std::max(0, storage_info_.num_levels() - 1));
+  bool last_probe_bottom_not_found = false;
+  bool last_probe_was_bottom = false;
   auto probe_file = [&](FileMetaData* file_meta, unsigned int level,
                         bool is_file_last_in_level) {
+    last_probe_bottom_not_found = false;
+    last_probe_was_bottom = false;
     if (*max_covering_tombstone_seq > 0) {
       return false;
     }
@@ -2945,12 +2970,22 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     }
     switch (get_context.State()) {
       case GetContext::kNotFound:
+        if (level == hash_bottom_level) {
+          last_probe_was_bottom = true;
+          last_probe_bottom_not_found = true;
+        }
         // Keep searching in other files
         break;
       case GetContext::kMerge:
+        if (level == hash_bottom_level) {
+          last_probe_was_bottom = true;
+        }
         // TODO: update per-level perfcontext user_key_return_count for kMerge
         break;
       case GetContext::kFound:
+        if (level == hash_bottom_level) {
+          last_probe_was_bottom = true;
+        }
         if (level == 0) {
           RecordTick(db_statistics_, GET_HIT_L0);
         } else if (level == 1) {
@@ -3017,9 +3052,28 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
 
   bool early_return = false;
   if (UsesHashCompaction(cfd_)) {
+    bool fastpath_definite_not_found = false;
+    bool fastpath_probed_bottom_on_miss = false;
     early_return = TryHashFastPath(storage_info_, hash_filter_state_,
                                    cfd_->hash_cuckoo_filter_mgr(), user_key,
-                                   user_comparator(), probe_file);
+                                   user_comparator(), probe_file,
+                                   &fastpath_definite_not_found,
+                                   &fastpath_probed_bottom_on_miss);
+    if (fastpath_definite_not_found) {
+      if (key_exists != nullptr) {
+        *key_exists = false;
+      }
+      *status = Status::NotFound();
+      return;
+    }
+    if (!early_return && fastpath_probed_bottom_on_miss &&
+        last_probe_was_bottom && last_probe_bottom_not_found) {
+      if (key_exists != nullptr) {
+        *key_exists = false;
+      }
+      *status = Status::NotFound();
+      return;
+    }
     if (!early_return) {
       const int num_hash_levels = storage_info_.num_levels() - 1;
       if (user_key.size() < HashKeyAdapter::kPrefixLen) {
@@ -3937,12 +3991,14 @@ void VersionStorageInfo::EstimateCompactionBytesNeeded(
   if (HashTreeRouting::IsValidFanout(hash_fanout_)) {
     // Hash mode: sum bytes of excess files per non-bottom partition.
     uint64_t total_excess_bytes = 0;
+    const size_t drain_threshold =
+        hash_fanout_ > 0 ? static_cast<size_t>(hash_fanout_ - 1) : 0;
     for (const auto& [pid, pfiles] : files_by_partition_) {
       if (pfiles.empty()) continue;
       uint32_t logical_level = pfiles[0]->logical_level;
       if (static_cast<int>(logical_level) >= num_levels() - 1) continue;
-      if (pfiles.size() <= hash_fanout_) continue;
-      size_t excess = pfiles.size() - hash_fanout_;
+      if (pfiles.size() <= drain_threshold) continue;
+      size_t excess = pfiles.size() - drain_threshold;
       for (size_t i = pfiles.size() - excess; i < pfiles.size(); i++) {
         total_excess_bytes += pfiles[i]->fd.GetFileSize();
       }
@@ -4097,8 +4153,6 @@ void VersionStorageInfo::ComputeCompactionScore(
                        static_cast<double>(non_compacting) / hash_fanout_);
         }
       }
-      score = max_partition_score;
-
       int excess = 0;
       if (!non_compacting_counts.empty()) {
         for (const auto& [pid, count] : non_compacting_counts) {
@@ -4126,6 +4180,15 @@ void VersionStorageInfo::ComputeCompactionScore(
         }
       }
       set_l0_delay_trigger_count(excess);
+      // Keep canonical threshold semantics while boosting scheduling
+      // aggressiveness when hash backlog exists.
+      score = max_partition_score;
+      if (excess > 0) {
+        const double drain_boost =
+            std::min(4.0, static_cast<double>(excess) /
+                               static_cast<double>(std::max(1u, hash_fanout_)));
+        score = std::max(score, 1.0 + drain_boost);
+      }
     } else if (level == 0) {
       // We treat level-0 specially by bounding the number of files
       // instead of number of bytes for two reasons:
@@ -6064,7 +6127,7 @@ Status VersionSet::ProcessManifestWrites(
                 HashFilterAuthoritativeRebuildOptions rebuild_options;
                 rebuild_options.expected_generation = version->version_number();
                 rebuild_options.require_entries_below_capacity = true;
-                rebuild_options.bucket_miss_pollution_threshold = 0.5;
+                rebuild_options.bucket_miss_pollution_threshold = 0.6;
                 for (const auto& [partition_id, ignored_delta] :
                      hash_filter_delta->partitions()) {
                   (void)ignored_delta;

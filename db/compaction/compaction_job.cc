@@ -1389,15 +1389,16 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
                   *input_storage_info, hash_value, input_logical_level,
                   static_cast<uint32_t>(sub_compact->compaction->num_input_files(0)),
                   kse)) {
-            sub_compact->hash_filter_delta->AddDelete(source_partition_id,
-                                                      filter_key);
+            sub_compact->hash_filter_delta->AddDeleteIfMatch(
+                source_partition_id, filter_key, kse);
             if (output_logical_level < cfd->ioptions()->num_levels - 1) {
               const auto destination_partition_id =
                   HashTreeRouting::GlobalPartitionIndex(
                       hash_fanout, static_cast<uint32_t>(output_logical_level),
                       hash_value);
-              sub_compact->hash_filter_delta->AddUpsert(
-                  destination_partition_id, filter_key, kse);
+              sub_compact->hash_filter_delta->AddUpsertIfSourceMatches(
+                  destination_partition_id, filter_key, kse,
+                  source_partition_id, kse);
               sub_compact->Current().AddHashRouteEntry(destination_partition_id,
                                                        hash_value, kse.value);
             }

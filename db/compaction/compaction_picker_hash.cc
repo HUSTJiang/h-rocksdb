@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -100,10 +101,21 @@ HashCompactionBuilder::CalculateHashBuckets() const {
     ret.emplace_back(partition_id, logical_level, &files);
   }
 
-  // Sort buckets: deepest levels first, then by file count descending
-  std::sort(ret.begin(), ret.end(), [](const auto& a, const auto& b) {
+  // Sort buckets for legal drain mode:
+  // 1) deeper logical level first;
+  // 2) larger backlog groups first (files / fanout);
+  // 3) then larger raw file count.
+  // This preserves fanout-sized compaction semantics while draining hotspots
+  // more aggressively.
+  const size_t fanout = static_cast<size_t>(ioptions_.hash_fanout);
+  std::sort(ret.begin(), ret.end(), [fanout](const auto& a, const auto& b) {
     if (a.logical_level != b.logical_level) {
       return a.logical_level > b.logical_level;
+    }
+    const size_t a_groups = a.file_count() / fanout;
+    const size_t b_groups = b.file_count() / fanout;
+    if (a_groups != b_groups) {
+      return a_groups > b_groups;
     }
     if (a.file_count() != b.file_count()) {
       return a.file_count() > b.file_count();
@@ -216,12 +228,22 @@ Compaction* HashCompactionBuilder::PickScatterCompaction(
                    cf_name_.c_str(), b.partition_id, b.logical_level,
                    child_ids.size());
 
+  const uint64_t base_target_file_size = MaxFileSizeForLevel(
+      mutable_cf_options_, 0, ioptions_.compaction_style,
+      vstorage_->base_level(), ioptions_.level_compaction_dynamic_level_bytes);
+  uint64_t boosted_target_file_size = base_target_file_size;
+  if (ioptions_.hash_fanout > 1 &&
+      base_target_file_size <=
+          std::numeric_limits<uint64_t>::max() / ioptions_.hash_fanout) {
+    // Keep hash scatter outputs coarser to avoid small-SST amplification
+    // caused by frequent partition-boundary splits.
+    boosted_target_file_size =
+        base_target_file_size * ioptions_.hash_fanout;
+  }
+
   auto* c = new Compaction(
       vstorage_, ioptions_, mutable_cf_options_, mutable_db_options_,
-      {compaction_inputs}, 0,
-      MaxFileSizeForLevel(mutable_cf_options_, 0, ioptions_.compaction_style,
-                          vstorage_->base_level(),
-                          ioptions_.level_compaction_dynamic_level_bytes),
+      {compaction_inputs}, 0, boosted_target_file_size,
       mutable_cf_options_.max_compaction_bytes, 0,
       GetCompressionType(vstorage_, mutable_cf_options_, 0, 1,
                          true /* enable_compression */),
@@ -299,12 +321,22 @@ Compaction* HashCompactionBuilder::PickLevelStyleCompaction(
                    max_logical_level, input_penultimate.files.size(),
                    files.size());
 
+  const uint64_t base_target_file_size = MaxFileSizeForLevel(
+      mutable_cf_options_, 0, ioptions_.compaction_style,
+      vstorage_->base_level(), ioptions_.level_compaction_dynamic_level_bytes);
+  uint64_t boosted_target_file_size = base_target_file_size;
+  if (ioptions_.hash_fanout > 1 &&
+      base_target_file_size <=
+          std::numeric_limits<uint64_t>::max() / ioptions_.hash_fanout) {
+    // Bottom hash level-style output does not participate in KSE epoch math.
+    // A larger file target helps reduce bottom tiny SST count/metadata overhead.
+    boosted_target_file_size =
+        base_target_file_size * ioptions_.hash_fanout;
+  }
+
   auto* c = new Compaction(
       vstorage_, ioptions_, mutable_cf_options_, mutable_db_options_,
-      {std::move(merged_inputs)}, 0,
-      MaxFileSizeForLevel(mutable_cf_options_, 0, ioptions_.compaction_style,
-                          vstorage_->base_level(),
-                          ioptions_.level_compaction_dynamic_level_bytes),
+      {std::move(merged_inputs)}, 0, boosted_target_file_size,
       mutable_cf_options_.max_compaction_bytes, 0,
       GetCompressionType(vstorage_, mutable_cf_options_, 0, 1,
                          true /* enable_compression */),
