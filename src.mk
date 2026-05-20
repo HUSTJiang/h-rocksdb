@@ -336,6 +336,7 @@ LIB_SOURCES =                                                   \
   utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc\
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc      \
   utilities/transactions/gaussdb/callback.cc                    \
+  utilities/transactions/gaussdb/dump_write_batch.cc            \
   utilities/transactions/gaussdb/db_impl_gaussdb.cc             \
   utilities/transactions/gaussdb/xlog/xlog.cc                   \
   utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc      \

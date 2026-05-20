@@ -1903,6 +1903,88 @@ TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
             first_base_it->second->Contain(/*item=*/200, &kse));
 }
 
+TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
+  db_options_.db_paths.clear();
+
+  NewDB();
+
+  assert(versions_);
+  assert(versions_->GetColumnFamilySet());
+
+  ColumnFamilyOptions index_cf_options = cf_options_;
+  index_cf_options.hash_fanout = 2;
+  index_cf_options.hash_cuckoo_filter_enabled = true;
+  index_cf_options.hash_cuckoo_filter_capacity = 1024;
+  ColumnFamilyData* const cfd =
+      CreateColumnFamily(kIndexColumnFamilyName, index_cf_options);
+  ASSERT_NE(cfd, nullptr);
+
+  auto seed_filter_mutable = std::make_shared<CuckooFilter>(32);
+  ASSERT_EQ(cuckoofilter::Ok,
+            seed_filter_mutable->Add(/*item=*/100, KSE{11}));
+  std::shared_ptr<const CuckooFilter> seed_filter = seed_filter_mutable;
+
+  VersionEdit first_edit;
+  first_edit.SetDBId("hash_stale_delta_seed");
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  int seed_state_injections = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "Version::PrepareAppend:BeforeHashFilterRebuild",
+      [&](void* arg) {
+        auto* version = reinterpret_cast<Version*>(arg);
+        auto seed_state = std::make_shared<HashFilterVersionState>(
+            version->version_number(), /*bucket_miss_bucket_count=*/1024);
+        seed_state->SetPartitionBaseFilter(/*partition_id=*/0, seed_filter);
+        version->set_hash_filter_state(std::move(seed_state));
+        ++seed_state_injections;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(LogAndApplyToCF(cfd, first_edit));
+  ASSERT_EQ(1, seed_state_injections);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  VersionEdit second_edit;
+  second_edit.SetDBId("hash_stale_delta_newer_flush");
+  auto second_delta = std::make_shared<HashFilterDelta>();
+  second_delta->AddUpsert(/*partition_id=*/0, /*hash_key=*/100, KSE{22});
+  second_edit.SetHashFilterDelta(second_delta);
+  ASSERT_OK(LogAndApplyToCF(cfd, second_edit));
+
+  VersionEdit third_edit;
+  third_edit.SetDBId("hash_stale_delta_old_compaction");
+  auto stale_delta = std::make_shared<HashFilterDelta>();
+  stale_delta->MarkFromCompaction();
+  stale_delta->AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100, KSE{11});
+  stale_delta->AddUpsertIfSourceMatches(
+      /*partition_id=*/1, /*hash_key=*/100, KSE{11},
+      /*source_partition_id=*/0, KSE{11});
+  third_edit.SetHashFilterDelta(stale_delta);
+  ASSERT_OK(LogAndApplyToCF(cfd, third_edit));
+
+  Version* const final_version = cfd->current();
+  ASSERT_NE(final_version, nullptr);
+  ASSERT_NE(final_version->hash_filter_state(), nullptr);
+
+  const auto src_it = final_version->hash_filter_state()->partitions.find(0);
+  ASSERT_NE(src_it, final_version->hash_filter_state()->partitions.end());
+  ASSERT_TRUE(src_it->second != nullptr);
+
+  KSE kse{};
+  ASSERT_EQ(cuckoofilter::Ok, src_it->second->Contain(/*item=*/100, &kse));
+  ASSERT_EQ(KSE{22}, kse);
+
+  const auto dst_it = final_version->hash_filter_state()->partitions.find(1);
+  if (dst_it != final_version->hash_filter_state()->partitions.end() &&
+      dst_it->second != nullptr) {
+    ASSERT_NE(cuckoofilter::Ok, dst_it->second->Contain(/*item=*/100, &kse));
+  }
+}
+
 TEST_F(VersionSetTest, AddLiveBlobFiles) {
   // Initialize the database and add a blob file.
   NewDB();

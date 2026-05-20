@@ -150,6 +150,56 @@ TEST_F(HashCuckooFilterManagerTest, ApplyDeltaMaintainsVersionIsolation) {
 }
 
 TEST_F(HashCuckooFilterManagerTest,
+       CompactionStyleConditionalMoveSkipsWhenSourceChanged) {
+  HashCuckooFilterManager mgr(/*default_capacity=*/10000, stats_.get());
+
+  auto state = ApplyFilterDelta(&mgr, mgr.NewVersionState(/*generation=*/0),
+                                /*generation=*/1,
+                                {{/*partition_id=*/0, /*hash_key=*/100,
+                                  /*kse=*/11}});
+  // Simulate a newer flush updating the same key in the source partition.
+  state = ApplyFilterDelta(&mgr, state, /*generation=*/2,
+                           {{/*partition_id=*/0, /*hash_key=*/100,
+                             /*kse=*/22}});
+
+  HashFilterDelta stale_compaction_delta;
+  stale_compaction_delta.AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100,
+                                          KSE{11});
+  stale_compaction_delta.AddUpsertIfSourceMatches(
+      /*partition_id=*/1, /*hash_key=*/100, KSE{11},
+      /*source_partition_id=*/0, KSE{11});
+
+  const auto next_state = mgr.ApplyDelta(state, stale_compaction_delta,
+                                         /*generation=*/3);
+  AssertLookupHit(&mgr, next_state, /*partition_id=*/0, /*hash_key=*/100,
+                  /*kse=*/22);
+  AssertLookupMiss(&mgr, next_state, /*partition_id=*/1, /*hash_key=*/100);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
+       CompactionStyleConditionalMoveAppliesWhenSourceMatches) {
+  HashCuckooFilterManager mgr(/*default_capacity=*/10000, stats_.get());
+
+  const auto state = ApplyFilterDelta(
+      &mgr, mgr.NewVersionState(/*generation=*/0),
+      /*generation=*/1,
+      {{/*partition_id=*/0, /*hash_key=*/100, /*kse=*/11}});
+
+  HashFilterDelta compaction_delta;
+  compaction_delta.AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100,
+                                    KSE{11});
+  compaction_delta.AddUpsertIfSourceMatches(
+      /*partition_id=*/1, /*hash_key=*/100, KSE{11},
+      /*source_partition_id=*/0, KSE{11});
+
+  const auto next_state = mgr.ApplyDelta(state, compaction_delta,
+                                         /*generation=*/2);
+  AssertLookupMiss(&mgr, next_state, /*partition_id=*/0, /*hash_key=*/100);
+  AssertLookupHit(&mgr, next_state, /*partition_id=*/1, /*hash_key=*/100,
+                  /*kse=*/11);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
        MergeFromCombinesPartitionsAndLatestUpsertWins) {
   HashCuckooFilterManager mgr(/*default_capacity=*/10000, stats_.get());
 

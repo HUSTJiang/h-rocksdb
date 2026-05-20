@@ -97,3 +97,4 @@ cmake-build-*
 third-party/folly/
 
 !java/test-libs/*.jar
+docs/patent_ppt_materials
