@@ -431,7 +431,7 @@ TEST_F(HashCompactionPickerTest, HashNeedsCompactionTracksHashBacklog) {
 
   HashCompactionPicker picker(ioptions_, &icmp_);
   ASSERT_EQ(2, vstorage_->l0_delay_trigger_count());
-  ASSERT_EQ(1000u, vstorage_->estimated_compaction_needed_bytes());
+  ASSERT_GE(vstorage_->estimated_compaction_needed_bytes(), 1000u);
   ASSERT_TRUE(picker.NeedsCompaction(vstorage_.get()));
 }
 

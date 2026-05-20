@@ -2,6 +2,7 @@
 // read APIs, recovery, and filter lifecycle boundaries.
 
 #include <array>
+#include <unordered_map>
 #include <thread>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "rocksdb/table.h"
 #include "rocksdb/wide_columns.h"
 #include "test_util/testharness.h"
+#include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "util/hash_cuckoo_filter_manager.h"
 #include "util/kse_helper.h"
@@ -1009,6 +1011,297 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_EQ(after_ordinary.filter_probe_hits, after_overflow.filter_probe_hits);
   ASSERT_EQ(after_ordinary.filter_probe_unavailable,
             after_overflow.filter_probe_unavailable);
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       HashFastPathBottomOnlyProbeAndFallbackSemantics) {
+  Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.hash_cuckoo_filter_capacity = 256;
+  options.num_levels = 3;
+  options.statistics = CreateDBStatistics();
+  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
+  options.disable_auto_compactions = false;
+  options.level0_file_num_compaction_trigger = 2;
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+  auto* db_impl = dynamic_cast<DBImpl*>(db.get());
+  ASSERT_NE(db_impl, nullptr);
+
+  // Build enough historical files/data distribution to have both:
+  // 1) authoritative non-bottom misses,
+  // 2) overflow buckets that force fallback.
+  constexpr int kNumSeeds = 1024;
+  std::vector<std::string> inserted_keys;
+  inserted_keys.reserve(kNumSeeds);
+  for (int i = 0; i < kNumSeeds; ++i) {
+    inserted_keys.emplace_back("semantics_seed_" + std::to_string(i));
+    ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), inserted_keys.back(),
+                      "seed_value_" + std::to_string(i)));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  // Force one key's latest version to route from bottom while non-bottom filters
+  // can return authoritative miss.
+  const std::string present_key = "semantics_present_bottom_key";
+  for (int version = 1; version <= 4; ++version) {
+    ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), present_key,
+                      "value_" + std::to_string(version)));
+    ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+  }
+  ASSERT_OK(db_impl->TEST_WaitForCompact());
+  ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
+
+  auto* cfd = GetDefaultCfd(db.get());
+  ASSERT_NE(cfd, nullptr);
+  auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
+  ASSERT_NE(filter_mgr, nullptr);
+  auto hash_filter_state = cfd->current()->hash_filter_state();
+  ASSERT_NE(hash_filter_state, nullptr);
+
+  const uint32_t kBottomLevel = static_cast<uint32_t>(options.num_levels - 1);
+
+  const auto classify_probe_levels = [&](const std::vector<uint32_t>& levels,
+                                         bool* touched_non_bottom,
+                                         bool* touched_bottom) {
+    *touched_non_bottom = false;
+    *touched_bottom = false;
+    for (uint32_t level : levels) {
+      if (level == kBottomLevel) {
+        *touched_bottom = true;
+      } else if (level < kBottomLevel) {
+        *touched_non_bottom = true;
+      }
+    }
+  };
+
+  const auto bottom_has_candidate_for_key = [&](const std::string& key) {
+    const auto* storage_info = cfd->current()->storage_info();
+    if (storage_info == nullptr) {
+      return false;
+    }
+    const uint32_t hash_value = HashKeyAdapter::GetHashValue(key);
+    const uint32_t bottom_partition_id = HashTreeRouting::GlobalPartitionIndex(
+        options.hash_fanout, kBottomLevel, hash_value);
+    const auto& files_by_partition = storage_info->FilesByPartition();
+    const auto it = files_by_partition.find(bottom_partition_id);
+    if (it == files_by_partition.end() || it->second.empty()) {
+      return false;
+    }
+
+    const Comparator* user_comparator =
+        cfd->internal_comparator().user_comparator();
+    const Slice user_key(key);
+    const auto file_it = std::lower_bound(
+        it->second.begin(), it->second.end(), user_key,
+        [user_comparator](const FileMetaData* file, const Slice& target_key) {
+          return user_comparator->CompareWithoutTimestamp(
+                     file->largest.user_key(), target_key) < 0;
+        });
+    if (file_it == it->second.end()) {
+      return false;
+    }
+    return user_comparator->CompareWithoutTimestamp(
+               (*file_it)->smallest.user_key(), user_key) <= 0;
+  };
+
+  const auto check_non_bottom_miss_authoritative =
+      [&](const std::string& key, bool expect_bucket_authoritative,
+          bool* has_overflow_bucket) {
+    const uint32_t hash_value = HashKeyAdapter::GetHashValue(key);
+    const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+    KSE kse{};
+    *has_overflow_bucket = false;
+    for (uint32_t logical_level = 0; logical_level < kBottomLevel;
+         ++logical_level) {
+      const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+          options.hash_fanout, logical_level, hash_value);
+      if (!hash_filter_state->IsPartitionMissAuthoritative(partition_id)) {
+        return false;
+      }
+      const bool bucket_authoritative = hash_filter_state->IsBucketMissAuthoritative(
+          partition_id, filter_key);
+      if (!bucket_authoritative) {
+        *has_overflow_bucket = true;
+      }
+      if (expect_bucket_authoritative && !bucket_authoritative) {
+        return false;
+      }
+      if (filter_mgr->LookupInFilter(hash_filter_state, partition_id, filter_key,
+                                     &kse) != HashFilterLookupResult::kMiss) {
+        return false;
+      }
+    }
+    if (!expect_bucket_authoritative && !*has_overflow_bucket) {
+      return false;
+    }
+    return true;
+  };
+
+  std::vector<uint32_t> probe_levels;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "Version::Get::ProbeFile",
+      [&](void* arg) {
+        auto* file_meta = static_cast<FileMetaData*>(arg);
+        ASSERT_NE(file_meta, nullptr);
+        probe_levels.push_back(static_cast<uint32_t>(file_meta->logical_level));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto run_get_and_capture = [&](const std::string& key, Status* s,
+                                       std::string* value) {
+    probe_levels.clear();
+    *s = db->Get(ReadOptions(), index_cf.get(), key, value);
+  };
+
+  // Choose an existing key that satisfies non-bottom authoritative miss and
+  // bucket-authoritative requirements.
+  std::unordered_map<std::string, std::string> expected_values;
+  for (int i = 0; i < kNumSeeds; ++i) {
+    expected_values.emplace(inserted_keys[static_cast<size_t>(i)],
+                            "seed_value_" + std::to_string(i));
+  }
+  expected_values[present_key] = "value_4";
+
+  std::string authoritative_present_key;
+  {
+    for (const auto& [key, ignored_value] : expected_values) {
+      (void)ignored_value;
+      bool has_overflow_bucket = false;
+      if (check_non_bottom_miss_authoritative(
+              key, /*expect_bucket_authoritative=*/true,
+              &has_overflow_bucket)) {
+        authoritative_present_key = key;
+        break;
+      }
+    }
+    ASSERT_FALSE(authoritative_present_key.empty());
+  }
+
+  // 1) non-bottom authoritative miss + bottom candidate exists + key exists:
+  // should find key, and should not probe non-bottom files.
+  {
+    bool has_overflow_bucket = false;
+    ASSERT_TRUE(check_non_bottom_miss_authoritative(
+        authoritative_present_key, /*expect_bucket_authoritative=*/true,
+        &has_overflow_bucket));
+    ASSERT_FALSE(has_overflow_bucket);
+
+    Status s;
+    std::string value;
+    run_get_and_capture(authoritative_present_key, &s, &value);
+    ASSERT_OK(s);
+    ASSERT_EQ(value, expected_values[authoritative_present_key]);
+
+    bool touched_non_bottom = false;
+    bool touched_bottom = false;
+    classify_probe_levels(probe_levels, &touched_non_bottom, &touched_bottom);
+    ASSERT_FALSE(touched_non_bottom);
+    ASSERT_TRUE(touched_bottom);
+  }
+
+  // 2) non-bottom authoritative miss + bottom candidate exists + key missing:
+  // should return NotFound, and should not probe non-bottom files.
+  std::string missing_with_bottom_candidate;
+  {
+    for (uint32_t i = 0; i < 500000; ++i) {
+      const std::string candidate =
+          "semantics_missing_with_bottom_candidate_" + std::to_string(i);
+      bool has_overflow_bucket = false;
+      if (!check_non_bottom_miss_authoritative(
+              candidate, /*expect_bucket_authoritative=*/true,
+              &has_overflow_bucket)) {
+        continue;
+      }
+      Status s;
+      std::string value;
+      run_get_and_capture(candidate, &s, &value);
+      if (!s.IsNotFound()) {
+        continue;
+      }
+      bool touched_non_bottom = false;
+      bool touched_bottom = false;
+      classify_probe_levels(probe_levels, &touched_non_bottom, &touched_bottom);
+      if (!touched_non_bottom && touched_bottom) {
+        missing_with_bottom_candidate = candidate;
+        break;
+      }
+    }
+    ASSERT_FALSE(missing_with_bottom_candidate.empty());
+  }
+
+  // 3) non-bottom authoritative miss + no bottom candidate:
+  // should return NotFound directly without probing non-bottom.
+  std::string missing_without_bottom_candidate;
+  {
+    for (uint32_t i = 0; i < 500000; ++i) {
+      const std::string candidate =
+          "semantics_missing_without_bottom_candidate_" + std::to_string(i);
+      bool has_overflow_bucket = false;
+      if (!check_non_bottom_miss_authoritative(
+              candidate, /*expect_bucket_authoritative=*/true,
+              &has_overflow_bucket)) {
+        continue;
+      }
+      Status s;
+      std::string value;
+      run_get_and_capture(candidate, &s, &value);
+      if (!s.IsNotFound()) {
+        continue;
+      }
+      bool touched_non_bottom = false;
+      bool touched_bottom = false;
+      classify_probe_levels(probe_levels, &touched_non_bottom, &touched_bottom);
+      if (!touched_non_bottom && !touched_bottom) {
+        missing_without_bottom_candidate = candidate;
+        break;
+      }
+    }
+    ASSERT_FALSE(missing_without_bottom_candidate.empty());
+  }
+
+  // 4) non-bottom overflow (not authoritative miss):
+  // should fallback to probe non-bottom, and if bottom has candidate it should
+  // also probe bottom candidate.
+  std::string overflow_fallback_key;
+  {
+    for (uint32_t i = 0; i < 500000; ++i) {
+      const std::string candidate = "semantics_overflow_fallback_" +
+                                    std::to_string(i);
+      bool has_overflow_bucket = false;
+      if (!check_non_bottom_miss_authoritative(
+              candidate, /*expect_bucket_authoritative=*/false,
+              &has_overflow_bucket)) {
+        continue;
+      }
+      Status s;
+      std::string value;
+      run_get_and_capture(candidate, &s, &value);
+      if (!s.IsNotFound()) {
+        continue;
+      }
+      bool touched_non_bottom = false;
+      bool touched_bottom = false;
+      classify_probe_levels(probe_levels, &touched_non_bottom, &touched_bottom);
+      if (touched_non_bottom) {
+        overflow_fallback_key = candidate;
+        // If bottom has a candidate file for this key, fallback should probe it.
+        // If no candidate exists, it should not probe bottom.
+        ASSERT_EQ(bottom_has_candidate_for_key(candidate), touched_bottom);
+        break;
+      }
+    }
+    ASSERT_FALSE(overflow_fallback_key.empty());
+  }
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 TEST_F(HashCompactionIntegrationTest, RecoveryReplaysHashEncodedWrites) {
