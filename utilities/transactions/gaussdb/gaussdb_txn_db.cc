@@ -466,9 +466,11 @@ struct GaussdbTxnDB::IteratorState {
                 GaussdbTxn* txn)
       : callback(txn_db, sequence, csn, oldest_lsn,
                  txn->GetUnpreparedSequenceNumbers()) {
-    // for delta HUST, iterators need the same txn-local pending barrier as
-    // point reads so self-read can hide pre-merge versions before commit.
-    callback.SetPendingDeltaBarrier(txn->merge_scan_seq_barrier_);
+    // for delta HUST
+    // Pending self-read filtering is being migrated off the old sequence
+    // barrier path. Keep iterator callback neutral until the txn-local read
+    // visibility path is updated to the new scan_min_csn semantics.
+    callback.SetPendingDeltaBarrier(0);
   }
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
@@ -728,14 +730,16 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   if (set_gdct_tls) {
     auto& ctx = GetGDCTInterceptContext();
     ctx.xid = txn->xid_;
-    ctx.scan_max_lsn = txn->merge_scan_seq_barrier_;
-    ctx.scan_max_csn = txn->merge_scan_max_csn_;
+    ctx.scan_min_csn = txn->merge_scan_min_csn_;
+    ctx.intercepted_delete = false;
     ctx.valid = true;
   }
   s = db_impl_->WriteImpl(write_options, batch, nullptr, nullptr, no_log_ref,
                           !DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           pre_release_callback);
   
+  const bool intercepted_delete =
+      set_gdct_tls && GetGDCTInterceptContext().intercepted_delete;
   if (set_gdct_tls) {
     GetGDCTInterceptContext().valid = false;
   }
@@ -747,6 +751,13 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   }
   if (!s.ok()) {
     return s;
+  }
+  // for delta HUST
+  if (intercepted_delete) {
+    if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+      hotspot_mgr->UpdatePendingMergePublishLSN(
+          txn->xid_, seq_used + static_cast<SequenceNumber>(batch_cnt) - 1);
+    }
   }
   if (do_one_write) {
     return s;

@@ -38,7 +38,7 @@ constexpr char kGDCTTmpSuffix[] = ".tmp";
 constexpr uint64_t kGDCTStateRotateRecordThreshold = 32;
 constexpr uint64_t kGDCTStateRotateByteThreshold = 64 * 1024;
 constexpr uint64_t kGDCTMinSnapshotIntervalMicros = 2 * 1000 * 1000;
-constexpr size_t kGDCTKeyEncodedSize = 3 * sizeof(uint64_t);
+constexpr size_t kGDCTKeyEncodedSize = sizeof(uint64_t);
 constexpr size_t kBarrierEncodedSize = kGDCTKeyEncodedSize + 3 * sizeof(uint64_t);
 constexpr size_t kStateEntryHeaderSize = kGDCTKeyEncodedSize + sizeof(uint32_t);
 constexpr size_t kJournalV2HeaderSize = 1 + sizeof(uint32_t);
@@ -69,8 +69,6 @@ void AppendFixed64To(std::string* out, uint64_t value) {
 }
 
 void AppendGDCTKeyTo(std::string* out, const GDCTKey& key) {
-  AppendFixed64To(out, key.dbid);
-  AppendFixed64To(out, key.tableid);
   AppendFixed64To(out, key.cuid);
 }
 
@@ -78,10 +76,6 @@ bool DecodeGDCTKey(const char** p, const char* limit, GDCTKey* key) {
   if (limit - *p < static_cast<ptrdiff_t>(kGDCTKeyEncodedSize)) {
     return false;
   }
-  key->dbid = DecodeFixed64(*p);
-  *p += sizeof(uint64_t);
-  key->tableid = DecodeFixed64(*p);
-  *p += sizeof(uint64_t);
   key->cuid = DecodeFixed64(*p);
   *p += sizeof(uint64_t);
   return true;
@@ -162,9 +156,9 @@ void EncodeStateSnapshot(const std::vector<GDCTSnapshotEntry>& entries,
     AppendFixed32To(&payload,
                     static_cast<uint32_t>(entry.committed_barriers.size()));
     for (const auto& barrier : entry.committed_barriers) {
-      AppendFixed64To(&payload, barrier.scan_max_lsn);
-      AppendFixed64To(&payload, barrier.scan_max_csn);
+      AppendFixed64To(&payload, barrier.scan_min_csn);
       AppendFixed64To(&payload, barrier.publish_csn);
+      AppendFixed64To(&payload, barrier.publish_lsn);
     }
   }
 
@@ -221,11 +215,11 @@ bool DecodeStateSnapshot(const std::string& encoded,
     for (uint32_t barrier_index = 0; barrier_index < barrier_count;
          ++barrier_index) {
       GDCTBarrier barrier;
-      barrier.scan_max_lsn = DecodeFixed64(p);
-      p += 8;
-      barrier.scan_max_csn = DecodeFixed64(p);
+      barrier.scan_min_csn = DecodeFixed64(p);
       p += 8;
       barrier.publish_csn = DecodeFixed64(p);
+      p += 8;
+      barrier.publish_lsn = DecodeFixed64(p);
       p += 8;
       entry.committed_barriers.push_back(barrier);
     }
@@ -241,9 +235,9 @@ void EncodeJournalRecord(const GDCTJournalRecord& record, std::string* out) {
     case GDCTRecordType::kMergeCommit:
     case GDCTRecordType::kBarrierErase:
       AppendGDCTKeyTo(&payload, record.key);
-      AppendFixed64To(&payload, record.scan_max_lsn);
-      AppendFixed64To(&payload, record.scan_max_csn);
+      AppendFixed64To(&payload, record.scan_min_csn);
       AppendFixed64To(&payload, record.publish_csn);
+      AppendFixed64To(&payload, record.publish_lsn);
       break;
     case GDCTRecordType::kFileRefAdd:
     case GDCTRecordType::kFileRefDel:
@@ -289,9 +283,9 @@ bool DecodeJournalRecordV2(const Slice& raw, GDCTJournalRecord* record) {
   record->record_type =
       static_cast<GDCTRecordType>(static_cast<uint8_t>(raw.data()[0]));
   record->key = GDCTKey{};
-  record->scan_max_lsn = 0;
-  record->scan_max_csn = 0;
+  record->scan_min_csn = 0;
   record->publish_csn = 0;
+  record->publish_lsn = 0;
   record->file_id = 0;
   record->file_ref_keys.clear();
 
@@ -306,11 +300,11 @@ bool DecodeJournalRecordV2(const Slice& raw, GDCTJournalRecord* record) {
       if (!DecodeGDCTKey(&p, limit, &record->key)) {
         return false;
       }
-      record->scan_max_lsn = DecodeFixed64(p);
-      p += 8;
-      record->scan_max_csn = DecodeFixed64(p);
+      record->scan_min_csn = DecodeFixed64(p);
       p += 8;
       record->publish_csn = DecodeFixed64(p);
+      p += 8;
+      record->publish_lsn = DecodeFixed64(p);
       p += 8;
       break;
     case GDCTRecordType::kFileRefAdd:
@@ -426,8 +420,6 @@ bool HotspotManager::ExtractGDCTKey(const Slice& key,
   uint32_t dbid = 0, relid = 0;
   uint64_t cuid = 0;
   if (!TryParseDeltaBinaryKeyPrefix(key, &dbid, &relid, &cuid)) return false;
-  gdct_key->dbid = dbid;
-  gdct_key->tableid = relid;
   gdct_key->cuid = cuid;
   return true;
 }
@@ -455,7 +447,7 @@ uint64_t HotspotManager::LookupRowCsn(SequenceNumber put_seq) const {
     return 0;
   }
   // Frozen = system initial data, always visible. Treat as CSN=1 so it can
-  // be covered by any barrier with scan_max_csn >= 1.
+  // be covered by any barrier with scan_min_csn > 1.
   return CSNIsFrozen(csn) ? 1 : GetCSN(csn);
 }
 
@@ -467,33 +459,36 @@ bool HotspotManager::ShouldHideForRead(const Slice& key,
   read_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
   if (!ExtractGDCTKey(key, &gdct_key)) return false;
-  // for delta HUST: fast path - check conditions 1,2,3 without CSNLog lookup
-  if (!delete_table_.MayHideForReader(gdct_key, put_seq, reader_snap_csn))
+  // for delta HUST: fast path - only check publish_csn before CSNLog lookup
+  if (!delete_table_.MayHideForReader(gdct_key, reader_snap_csn))
     return false;
   read_slow_path_checks_.fetch_add(1, std::memory_order_relaxed);
   // Slow path: need row_csn from CSNLog
   uint64_t row_csn = LookupRowCsn(put_seq);
   if (row_csn == 0) return false;
-  return delete_table_.ShouldHideForRead(gdct_key, put_seq, row_csn,
-                                         reader_snap_csn);
+  return delete_table_.ShouldHideForRead(gdct_key, row_csn, reader_snap_csn);
 }
 
 bool HotspotManager::ShouldDropDuringCompaction(
     const Slice& key, SequenceNumber put_seq,
     uint64_t oldest_active_reader_snap_csn) const {
+  (void)oldest_active_reader_snap_csn;
   compaction_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
   if (!ExtractGDCTKey(key, &gdct_key)) return false;
-  // for delta HUST: fast path - check conditions 1,2,3 without CSNLog lookup
-  if (!delete_table_.MayDropForCompaction(gdct_key, put_seq,
-                                          oldest_active_reader_snap_csn))
+  if (!delete_table_.MayDropForCompaction(
+          gdct_key, gaussdb_txn_db_ == nullptr
+                        ? 0
+                        : gaussdb_txn_db_->GetOldestSequenceNumber()))
     return false;
   compaction_slow_path_checks_.fetch_add(1, std::memory_order_relaxed);
   // Slow path: need row_csn from CSNLog
   uint64_t row_csn = LookupRowCsn(put_seq);
   if (row_csn == 0) return false;
-  return delete_table_.ShouldDropDuringCompaction(
-      gdct_key, put_seq, row_csn, oldest_active_reader_snap_csn);
+  const SequenceNumber oldest_sequence_number =
+      gaussdb_txn_db_ == nullptr ? 0 : gaussdb_txn_db_->GetOldestSequenceNumber();
+  return delete_table_.ShouldDropDuringCompaction(gdct_key, row_csn,
+                                                  oldest_sequence_number);
 }
 
 // --- SST tracking ---
@@ -581,8 +576,7 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   bool found = false;
   for (auto& rec : records) {
     if (rec.gdct_key == gdct_key) {
-      rec.scan_max_lsn = std::max(rec.scan_max_lsn, ctx.scan_max_lsn);
-      rec.scan_max_csn = std::max(rec.scan_max_csn, ctx.scan_max_csn);
+      rec.scan_min_csn = ctx.scan_min_csn;
       found = true;
       break;
     }
@@ -590,12 +584,25 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   if (!found) {
     PendingMergeRecord rec;
     rec.gdct_key = gdct_key;
-    rec.scan_max_lsn = ctx.scan_max_lsn;
-    rec.scan_max_csn = ctx.scan_max_csn;
+    rec.scan_min_csn = ctx.scan_min_csn;
     records.push_back(rec);
   }
 
+  tls_gdct_intercept_ctx.intercepted_delete = true;
+
   return Status::OK();
+}
+
+void HotspotManager::UpdatePendingMergePublishLSN(Xid xid,
+                                                  SequenceNumber publish_lsn) {
+  std::lock_guard<std::mutex> lock(pending_merges_mutex_);
+  auto it = pending_merges_.find(xid);
+  if (it == pending_merges_.end()) {
+    return;
+  }
+  for (auto& rec : it->second) {
+    rec.publish_lsn = std::max(rec.publish_lsn, publish_lsn);
+  }
 }
 
 void HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
@@ -614,9 +621,9 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
     GDCTJournalRecord journal_rec;
     journal_rec.record_type = GDCTRecordType::kMergeCommit;
     journal_rec.key = rec.gdct_key;
-    journal_rec.scan_max_lsn = rec.scan_max_lsn;
-    journal_rec.scan_max_csn = rec.scan_max_csn;
+    journal_rec.scan_min_csn = rec.scan_min_csn;
     journal_rec.publish_csn = publish_csn;
+    journal_rec.publish_lsn = rec.publish_lsn;
 
     Status s = PersistBarrier(journal_rec);
     if (!s.ok()) {
@@ -630,15 +637,15 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
       continue;
     }
 
-    delete_table_.PublishCommittedRecord(rec.gdct_key, rec.scan_max_lsn,
-                                         rec.scan_max_csn, publish_csn);
+    delete_table_.PublishCommittedRecord(rec.gdct_key, rec.scan_min_csn,
+                                         publish_csn, rec.publish_lsn);
     published_any = true;
 
     DiagLogf("[GDCT] OnCUCommit xid=%" PRIu64 " cuid=%" PRIu64
-             " scan_max_lsn=%" PRIu64 " scan_max_csn=%" PRIu64
-             " publish_csn=%" PRIu64 "\n",
-             xid, rec.gdct_key.cuid, rec.scan_max_lsn, rec.scan_max_csn,
-             publish_csn);
+             " scan_min_csn=%" PRIu64 " publish_csn=%" PRIu64
+             " publish_lsn=%" PRIu64 "\n",
+             xid, rec.gdct_key.cuid, rec.scan_min_csn, publish_csn,
+             rec.publish_lsn);
   }
 
   if (published_any) {
@@ -824,9 +831,9 @@ void HotspotManager::RecoverFromCurrentStateAndJournal(uint64_t sequence) {
       delete_table_.Clear();
       for (const auto& entry : entries) {
         for (const auto& barrier : entry.committed_barriers) {
-          delete_table_.PublishCommittedRecord(entry.key, barrier.scan_max_lsn,
-                                               barrier.scan_max_csn,
-                                               barrier.publish_csn);
+          delete_table_.PublishCommittedRecord(entry.key, barrier.scan_min_csn,
+                                               barrier.publish_csn,
+                                               barrier.publish_lsn);
         }
       }
     } else {
@@ -902,9 +909,9 @@ void HotspotManager::RecoverLiveFileRefs() {
   delete_table_.Clear();
   for (const auto& entry : snapshot) {
     for (const auto& barrier : entry.committed_barriers) {
-      delete_table_.PublishCommittedRecord(entry.key, barrier.scan_max_lsn,
-                                           barrier.scan_max_csn,
-                                           barrier.publish_csn);
+      delete_table_.PublishCommittedRecord(entry.key, barrier.scan_min_csn,
+                                           barrier.publish_csn,
+                                           barrier.publish_lsn);
     }
   }
 
@@ -1131,6 +1138,10 @@ GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
   stats.snapshot_rotate_calls =
     snapshot_rotate_calls_.load(std::memory_order_relaxed);
   return stats;
+}
+
+uint64_t HotspotManager::ApproximateMemoryUsage() const {
+  return delete_table_.ApproximateMemoryUsage();
 }
 
 void HotspotManager::MarkPruneDirty() {

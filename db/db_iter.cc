@@ -1433,6 +1433,7 @@ bool DBIter::IsDeltaVisible(const Slice& user_key_without_ts,
   }
 
   // for delta HUST
+  // 事务内自读时，先把本次 delta merge 已经逻辑覆盖掉的旧版本挡掉
   if (read_callback_ != nullptr && read_callback_->HasDeltaPendingBarrier() &&
       sequence <= read_callback_->GetDeltaPendingBarrier()) {
     return false;

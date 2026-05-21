@@ -7,6 +7,7 @@ build_release
 materials
 *.txt
 tools/run_gdct_simulation_5000x60000_release.sh
+*.log
 
 *.a
 *.arc

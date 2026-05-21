@@ -988,10 +988,8 @@ void GaussdbTxn::Clear() {
   }
   active_internal_iterators_.clear();
   untracked_keys_.clear();
-  // for delta HUST, reset merge_scan_seq_barrier_ to 0
-  merge_scan_seq_barrier_ = 0;
-  // for delta HUST
-  merge_scan_max_csn_ = 0;
+  // for delta HUST, reset merge scan barrier to 0
+  merge_scan_min_csn_ = 0;
   TransactionBaseImpl::Clear();
 }
 
@@ -1174,8 +1172,11 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-  // for delta HUST, set callback in read
-  callback.SetPendingDeltaBarrier(merge_scan_seq_barrier_);
+  // for delta HUST
+  // Pending self-read filtering is being migrated off the old sequence
+  // barrier path. Keep point reads neutral until the txn-local read
+  // visibility path is updated to scan_min_csn semantics.
+  callback.SetPendingDeltaBarrier(0);
   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
                                       keys, values, statuses, sorted_input,
                                       &callback);
@@ -1206,8 +1207,8 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-  // for delta HUST, set callback in read 
-  callback.SetPendingDeltaBarrier(merge_scan_seq_barrier_);
+  // for delta HUST
+  callback.SetPendingDeltaBarrier(0);
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
                                             value, &callback);
   if (LIKELY(callback.valid())) {
@@ -1487,23 +1488,6 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
     return Status::InvalidArgument("Cannot decrease csn for validation");
   }
   validation_csn_ = csn;
-
-  // for delta HUST
-  // GDCT :Force flush the current WriteBatch to DB. This guarantees that all
-  // Updates appended prior to this snapshot get a concrete SequenceNumber <=
-  // CalcMaxUnprepSeqBarrier(). Any subsequent Update appended after this will
-  // land in a new WriteBatch and receive an LSN > the barrier.
-  // 不能强制flush
-  Status s = FlushWriteBatchToDB(false);
-  if (!s.ok()) {
-    return s;
-  }
-
-  // The absolute LSN barrier for this Delta Merge scan is the max of the globally
-  // latest visible LSN and our transaction's internal flushed LSNs.
-  merge_scan_seq_barrier_ = std::max(db_impl_->GetLatestSequenceNumber(),
-                                     CalcMaxUnprepSeqBarrier());
-
   return Status::OK();
 }
 
@@ -1512,8 +1496,7 @@ CommitSequenceNumber GaussdbTxn::GetValidationCsn() { return validation_csn_; }
 void GaussdbTxn::ClearSnapshot() {
   validation_csn_ = kInvalidCsn;
   // for delta HUST
-  merge_scan_seq_barrier_ = 0;
-  merge_scan_max_csn_ = 0;
+  merge_scan_min_csn_ = 0;
 }
 
 Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }

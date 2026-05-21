@@ -31,16 +31,16 @@ class Logger;
 // capture merge metadata without extra function parameter threading.
 struct GDCTInterceptContext {
   Xid xid = kInvalidXid;
-  SequenceNumber scan_max_lsn = 0;
-  uint64_t scan_max_csn = 0;
+  uint64_t scan_min_csn = 0;
+  bool intercepted_delete = false;
   bool valid = false;
 };
 
 // Per-xid per-cuid record kept between InterceptDelete and commit/rollback.
 struct PendingMergeRecord {
   GDCTKey gdct_key;
-  SequenceNumber scan_max_lsn = 0;
-  uint64_t scan_max_csn = 0;
+  uint64_t scan_min_csn = 0;
+  SequenceNumber publish_lsn = 0;
 };
 
 struct GDCTRuntimeStats {
@@ -107,6 +107,7 @@ class HotspotManager {
   // Called from MemTable insertion path during WriteImpl when TLS context
   // is valid. Returns OK if the delete was intercepted (tombstone suppressed).
   Status InterceptDelete(const Slice& key);
+  void UpdatePendingMergePublishLSN(Xid xid, SequenceNumber publish_lsn);
 
   // Called from GaussdbTxn::CommitInternal after WriteImpl succeeds.
   void OnCUCommit(Xid xid, uint64_t publish_csn);
@@ -141,6 +142,7 @@ class HotspotManager {
   }
 
   GDCTRuntimeStats GetRuntimeStats() const;
+  uint64_t ApproximateMemoryUsage() const;
 
   void SetScheduleDeltaWorkCallback(std::function<void()> callback);
 

@@ -83,6 +83,7 @@ struct SimResult {
   double manual_compact_seconds = 0;
 
   std::mutex latency_mutex;
+  std::vector<double> put_latency_us;
   std::vector<double> merge_txn_us;
   std::vector<double> scan_latency_us;
   std::vector<double> get_latency_us;
@@ -104,6 +105,7 @@ struct SimResult {
   uint64_t gdct_journal_sync_calls = 0;
   uint64_t gdct_snapshot_schedule_calls = 0;
   uint64_t gdct_snapshot_rotate_calls = 0;
+  uint64_t gdct_memory_bytes = 0;
 };
 
 struct MergeScanResult {
@@ -113,11 +115,18 @@ struct MergeScanResult {
 };
 
 struct MockOldestXidGetter {
+  struct ActiveReader {
+    Xid xmin = kInvalidXid;
+    CommitSequenceNumber snapshot_csn = kInvalidCsn;
+  };
+
   Xid GetOldestXid() const {
     std::lock_guard<std::mutex> lock(mu_);
     Xid oldest = writer_floor_xid_;
-    if (!active_readers_.empty()) {
-      oldest = std::min(oldest, active_readers_.begin()->first);
+    for (const auto& reader : active_readers_) {
+      if (reader.second.xmin != kInvalidXid) {
+        oldest = std::min(oldest, reader.second.xmin);
+      }
     }
     return oldest;
   }
@@ -127,9 +136,9 @@ struct MockOldestXidGetter {
     writer_floor_xid_ = xid;
   }
 
-  void RegisterReader(Xid xid, CommitSequenceNumber snapshot_csn) {
+  void RegisterReader(Xid xid, Xid xmin, CommitSequenceNumber snapshot_csn) {
     std::lock_guard<std::mutex> lock(mu_);
-    active_readers_[xid] = snapshot_csn;
+    active_readers_[xid] = ActiveReader{xmin, snapshot_csn};
   }
 
   void UnregisterReader(Xid xid) {
@@ -144,7 +153,7 @@ struct MockOldestXidGetter {
     }
     CommitSequenceNumber oldest = std::numeric_limits<CommitSequenceNumber>::max();
     for (const auto& reader : active_readers_) {
-      oldest = std::min(oldest, reader.second);
+      oldest = std::min(oldest, reader.second.snapshot_csn);
     }
     return oldest;
   }
@@ -152,7 +161,7 @@ struct MockOldestXidGetter {
  private:
   mutable std::mutex mu_;
   Xid writer_floor_xid_ = 1;
-  std::map<Xid, CommitSequenceNumber> active_readers_;
+  std::map<Xid, ActiveReader> active_readers_;
 };
 
 struct MockXlog {
@@ -349,10 +358,19 @@ void CommitTxn(SimContext* ctx, Transaction* txn) {
 }
 
 ReadOptions MakeReadOptions(SimContext* ctx,
-                            CommitSequenceNumber snapshot_csn) {
+                            CommitSequenceNumber snapshot_csn,
+                            Xid xmin = kInvalidXid) {
   ReadOptions ro;
   ro.snapshot_csn = snapshot_csn;
-  ro.xmin = ctx->oldest_xid_getter.GetOldestXid();
+  if (xmin != kInvalidXid) {
+    ro.xmin = xmin;
+    return ro;
+  }
+  Xid requested_xmin = ctx->oldest_xid_getter.GetOldestXid();
+  auto* gaussdb = static_cast<GaussdbTxnDB*>(ctx->db);
+  Xid normalized_xmin = gaussdb == nullptr ? requested_xmin
+                                           : gaussdb->GetOldestXid(requested_xmin);
+  ro.xmin = normalized_xmin == kInvalidXid ? requested_xmin : normalized_xmin;
   return ro;
 }
 
@@ -364,6 +382,40 @@ void UpdateReaderWatermark(SimContext* ctx) {
         ctx->oldest_xid_getter.GetOldestReaderSnapCsn());
   }
 }
+
+class ScopedRegisteredReader {
+ public:
+  ScopedRegisteredReader(SimContext* ctx, Xid xid,
+                         CommitSequenceNumber snapshot_csn)
+      : ctx_(ctx), xid_(xid) {
+    if (ctx_ != nullptr && xid_ != kInvalidXid) {
+      Xid requested_xmin = ctx_->oldest_xid_getter.GetOldestXid();
+      auto* gaussdb = static_cast<GaussdbTxnDB*>(ctx_->db);
+      Xid normalized_xmin =
+          gaussdb == nullptr ? requested_xmin
+                             : gaussdb->GetOldestXid(requested_xmin);
+      xmin_ = normalized_xmin == kInvalidXid ? requested_xmin : normalized_xmin;
+      ctx_->oldest_xid_getter.RegisterReader(xid_, xmin_, snapshot_csn);
+      UpdateReaderWatermark(ctx_);
+      registered_ = true;
+    }
+  }
+
+  ~ScopedRegisteredReader() {
+    if (registered_) {
+      ctx_->oldest_xid_getter.UnregisterReader(xid_);
+      UpdateReaderWatermark(ctx_);
+    }
+  }
+
+  Xid GetXmin() const { return xmin_; }
+
+ private:
+  SimContext* ctx_ = nullptr;
+  Xid xid_ = kInvalidXid;
+  Xid xmin_ = kInvalidXid;
+  bool registered_ = false;
+};
 
 std::string MakeDeltaCuidPrefix(uint32_t dbid, uint32_t tableid,
                                 uint64_t cuid) {
@@ -382,8 +434,11 @@ bool IsExpectedDeltaScanBoundary(const Status& status) {
 
 MergeScanResult ScanVisibleRowsForCuid(SimContext* ctx, uint32_t table_id,
                                        uint64_t cuid,
-                                       CommitSequenceNumber snapshot_csn) {
-  ReadOptions ro = MakeReadOptions(ctx, snapshot_csn);
+                                       CommitSequenceNumber snapshot_csn,
+                                       Xid reader_xid = kInvalidXid) {
+  ScopedRegisteredReader registered_reader(ctx, reader_xid, snapshot_csn);
+  ReadOptions ro =
+      MakeReadOptions(ctx, snapshot_csn, registered_reader.GetXmin());
   std::string lower_prefix = MakeDeltaCuidPrefix(1, table_id, cuid);
   std::string upper_prefix = MakeDeltaCuidPrefix(1, table_id, cuid + 1);
   Slice lower_slice(lower_prefix);
@@ -499,10 +554,10 @@ void ScanThreadFunc(SimContext* ctx, const SimConfig& config,
       ctx->next_csn.load(std::memory_order_acquire);
     Xid reader_xid = kInvalidXid;
     Transaction* reader = BeginTxn(ctx, &reader_xid);
-    ctx->oldest_xid_getter.RegisterReader(reader_xid, reader_snap_csn);
-    UpdateReaderWatermark(ctx);
+    ScopedRegisteredReader registered_reader(ctx, reader_xid, reader_snap_csn);
 
-    ReadOptions ro = MakeReadOptions(ctx, reader_snap_csn);
+    ReadOptions ro =
+        MakeReadOptions(ctx, reader_snap_csn, registered_reader.GetXmin());
     std::string lower = MakeDeltaKey(1, table_id, target_cuid, start_row, 0);
     std::string upper = MakeDeltaKey(1, table_id, target_cuid, end_row, 0);
     Slice lower_slice(lower), upper_slice(upper);
@@ -516,8 +571,6 @@ void ScanThreadFunc(SimContext* ctx, const SimConfig& config,
       ++rows;
     }
     delete iter;
-    ctx->oldest_xid_getter.UnregisterReader(reader_xid);
-    UpdateReaderWatermark(ctx);
     delete reader;
     const double scan_us = MicrosSince(scan_start);
     local_scan_us.push_back(scan_us);
@@ -546,6 +599,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
                       const std::string& mode, SimResult* result) {
   const std::string val = MakeValue(config.value_size);
   const uint32_t update_rows = config.rows_per_cuid * config.update_percent / 100;
+  std::vector<double> local_put_us;
   std::vector<double> local_merge_us;
   std::vector<double> local_get_us;
 
@@ -559,7 +613,11 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
       Transaction* txn = BeginTxn(ctx);
       for (uint32_t row = 0; row < config.rows_per_cuid; ++row) {
         std::string key = MakeDeltaKey(1, table_id, cuid, row, 1);
+        auto t0 = std::chrono::steady_clock::now();
         RequireOk(txn->Put(ctx->delta_cf, key, val), "insert");
+        if (row % config.get_sample_interval == 0) {
+          local_put_us.push_back(MicrosSince(t0));
+        }
       }
       CommitTxn(ctx, txn);
       delete txn;
@@ -614,7 +672,11 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
             local_get_us.push_back(MicrosSince(t0));
             result->get_samples.fetch_add(1, std::memory_order_relaxed);
           }
+          auto put_t0 = std::chrono::steady_clock::now();
           RequireOk(txn->Put(ctx->delta_cf, key, val), "update put");
+          if (row % config.get_sample_interval == 0) {
+            local_put_us.push_back(MicrosSince(put_t0));
+          }
         }
         CommitTxn(ctx, txn);
         delete txn;
@@ -623,9 +685,15 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
 
       // Verify: updated rows should be visible to a new reader
       {
-        Transaction* verify_txn = BeginTxn(ctx);
-        ReadOptions ro = MakeReadOptions(
-          ctx, ctx->next_csn.load(std::memory_order_acquire));
+        Xid verify_xid = kInvalidXid;
+        Transaction* verify_txn = BeginTxn(ctx, &verify_xid);
+        const CommitSequenceNumber verify_snapshot_csn =
+            ctx->next_csn.load(std::memory_order_acquire);
+        ScopedRegisteredReader registered_reader(ctx, verify_xid,
+                                                 verify_snapshot_csn);
+        ReadOptions ro =
+            MakeReadOptions(ctx, verify_snapshot_csn,
+                            registered_reader.GetXmin());
         // Sample a few rows to verify
         for (uint32_t row = 0; row < update_rows; row += config.get_sample_interval) {
           std::string key = MakeDeltaKey(1, table_id, cuid, row, 1);
@@ -646,14 +714,16 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
       // Update Merge
       {
         auto t0 = std::chrono::steady_clock::now();
-        Transaction* txn = BeginTxn(ctx);
+        Xid merge_xid = kInvalidXid;
+        Transaction* txn = BeginTxn(ctx, &merge_xid);
         const CommitSequenceNumber snapshot_csn =
             ctx->next_csn.load(std::memory_order_acquire);
         if (mode == "gdct") {
           RequireOk(txn->SetCsnForValidation(snapshot_csn), "SetCsn");
         }
         MergeScanResult scan =
-            ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn);
+            ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn,
+                                   merge_xid);
         if (mode == "gdct") {
           auto* gt = static_cast<GaussdbTxn*>(txn);
           gt->SetDeltaMergeScanBarrier(scan.max_visible_lsn,
@@ -673,14 +743,15 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
     CommitSequenceNumber final_merge_scan_max_csn = 0;
     {
       auto t0 = std::chrono::steady_clock::now();
-      Transaction* txn = BeginTxn(ctx);
+      Xid merge_xid = kInvalidXid;
+      Transaction* txn = BeginTxn(ctx, &merge_xid);
       const CommitSequenceNumber snapshot_csn =
           ctx->next_csn.load(std::memory_order_acquire);
       if (mode == "gdct") {
         RequireOk(txn->SetCsnForValidation(snapshot_csn), "SetCsn");
       }
       MergeScanResult scan =
-          ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn);
+          ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn, merge_xid);
       if (mode == "gdct") {
         final_merge_scan_max_csn = scan.max_visible_csn;
         auto* gt = static_cast<GaussdbTxn*>(txn);
@@ -700,9 +771,15 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
     // (only meaningful for gdct mode where GDCT hides rows immediately;
     //  vanilla/partition rely on compaction to remove tombstoned data)
     if (mode == "gdct") {
-      Transaction* verify_txn = BeginTxn(ctx);
-      ReadOptions ro = MakeReadOptions(
-        ctx, ctx->next_csn.load(std::memory_order_acquire));
+      Xid verify_xid = kInvalidXid;
+      Transaction* verify_txn = BeginTxn(ctx, &verify_xid);
+      const CommitSequenceNumber verify_snapshot_csn =
+          ctx->next_csn.load(std::memory_order_acquire);
+      ScopedRegisteredReader registered_reader(ctx, verify_xid,
+                                               verify_snapshot_csn);
+      ReadOptions ro =
+          MakeReadOptions(ctx, verify_snapshot_csn,
+                          registered_reader.GetXmin());
       for (uint32_t row = 0; row < update_rows; row += config.get_sample_interval) {
         std::string key = MakeDeltaKey(1, table_id, cuid, row, 1);
         std::string value;
@@ -773,6 +850,8 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
   // Merge local latencies into result
   {
     std::lock_guard<std::mutex> lock(result->latency_mutex);
+    result->put_latency_us.insert(result->put_latency_us.end(),
+                                  local_put_us.begin(), local_put_us.end());
     result->merge_txn_us.insert(result->merge_txn_us.end(),
                                 local_merge_us.begin(), local_merge_us.end());
     result->get_latency_us.insert(result->get_latency_us.end(),
@@ -929,6 +1008,7 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
     result->gdct_journal_sync_calls = gdct_stats.journal_sync_calls;
     result->gdct_snapshot_schedule_calls = gdct_stats.snapshot_schedule_calls;
     result->gdct_snapshot_rotate_calls = gdct_stats.snapshot_rotate_calls;
+    result->gdct_memory_bytes = hotspot_mgr->ApproximateMemoryUsage();
   }
 
   CloseDB(&ctx);
@@ -958,6 +1038,9 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"scan_rows\": " << r.scan_rows.load() << ",\n"
     << "  \"get_samples\": " << r.get_samples.load() << ",\n"
     << "  \"data_errors\": " << r.data_errors.load() << ",\n"
+    << "  \"put_p50_us\": " << Percentile(&r.put_latency_us, 0.50) << ",\n"
+    << "  \"put_p95_us\": " << Percentile(&r.put_latency_us, 0.95) << ",\n"
+    << "  \"put_p99_us\": " << Percentile(&r.put_latency_us, 0.99) << ",\n"
     << "  \"merge_txn_p50_us\": " << Percentile(&r.merge_txn_us, 0.50) << ",\n"
     << "  \"merge_txn_p95_us\": " << Percentile(&r.merge_txn_us, 0.95) << ",\n"
     << "  \"merge_txn_p99_us\": " << Percentile(&r.merge_txn_us, 0.99) << ",\n"
@@ -994,7 +1077,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"gdct_snapshot_schedule_calls\": "
     << r.gdct_snapshot_schedule_calls << ",\n"
     << "  \"gdct_snapshot_rotate_calls\": "
-    << r.gdct_snapshot_rotate_calls << "\n"
+    << r.gdct_snapshot_rotate_calls << ",\n"
+    << "  \"gdct_memory_bytes\": " << r.gdct_memory_bytes << "\n"
     << "}\n";
 }
 

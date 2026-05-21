@@ -11,12 +11,12 @@
 namespace ROCKSDB_NAMESPACE {
 
 // SST user_collected_properties key for the serialized GDCT CUID set.
-// Format: [count:uint32_le][(dbid:uint32_le)(tableid:uint32_le)(cuid:uint64_le)]...
-// Each entry is 16 bytes; total size = 4 + count * 16.
+// Format: [count:uint32_le][(cuid:uint64_le)]...
+// Each entry is 8 bytes; total size = 4 + count * 8.
 static constexpr const char* kGDCTCUIDsPropertyKey = "gdct_cuids";
 
-// Per-SST collector that accumulates the full set of (dbid, tableid, cuid)
-// triples seen during SST construction, then serializes them to
+// Per-SST collector that accumulates the full set of cuid values seen during
+// SST construction, then serializes them to
 // user_collected_properties["gdct_cuids"] in Finish().
 //
 // This data is used by HotspotManager to maintain GDCT file-level reference
