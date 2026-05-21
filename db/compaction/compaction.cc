@@ -725,7 +725,10 @@ std::unique_ptr<SstPartitioner> Compaction::CreateSstPartitioner() const {
   context.smallest_user_key = smallest_user_key_;
   context.largest_user_key = largest_user_key_;
   context.hash_fanout = immutable_options_.hash_fanout;
-  context.logical_output_level = hash_input_logical_level_ + 1;
+  const uint32_t max_logical_level =
+      static_cast<uint32_t>(std::max(0, immutable_options_.num_levels - 1));
+  context.logical_output_level =
+      std::min(hash_input_logical_level_ + 1, max_logical_level);
   return immutable_options_.sst_partitioner_factory->CreatePartitioner(context);
 }
 
