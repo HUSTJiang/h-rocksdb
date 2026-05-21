@@ -772,6 +772,7 @@ TEST_F(HashCompactionIntegrationTest,
     ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
                   hash_filter_state, partition_id, filter_key, &kse),
               HashFilterLookupResult::kMiss);
+    ASSERT_FALSE(hash_filter_state->IsPartitionMissAuthoritative(partition_id));
 
     std::string value;
     ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), key, &value));

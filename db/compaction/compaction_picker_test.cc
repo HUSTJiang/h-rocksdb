@@ -349,6 +349,33 @@ TEST_F(HashCompactionPickerTest,
 }
 
 TEST_F(HashCompactionPickerTest,
+       HashNeedsCompactionWaitsForBlockedFifoHeadAndRearmsAfterInstall) {
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/40);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/30);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/20);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/10);
+  UpdateVersionStorageInfo();
+
+  auto first = PickHashCompaction();
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{10, 20}), SortedInputEpochs(*first));
+
+  HashCompactionPicker picker(ioptions_, &icmp_);
+  ASSERT_FALSE(picker.NeedsCompaction(vstorage_.get()));
+
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/40);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/30);
+  UpdateVersionStorageInfo();
+
+  ASSERT_TRUE(picker.NeedsCompaction(vstorage_.get()));
+  auto second = PickHashCompaction();
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{30, 40}), SortedInputEpochs(*second));
+}
+
+TEST_F(HashCompactionPickerTest,
        HashPickerPrefersDeeperEligiblePartitionAndSkipsBottomFiles) {
   NewHashVersionStorage(4, /*hash_fanout=*/2);
 
@@ -393,6 +420,59 @@ TEST_F(HashCompactionPickerTest,
 }
 
 TEST_F(HashCompactionPickerTest,
+       HashPickerPenultimateCompactsAllCompleteFanoutGroups) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/4);
+  AddFileWithHash(0, 5, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/5);
+  AddFileWithHash(0, 10, 0x00000000, /*logical_level=*/2, 1000,
+                  /*epoch=*/10);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_level_compaction());
+  ASSERT_EQ(1u, compaction->hash_input_logical_level());
+  ASSERT_EQ(5u, compaction->num_input_files(0));
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4, 10}),
+            SortedInputFileNumbers(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPenultimateNeedsCompactionRearmsAfterInstallAndNewScatter) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  for (uint32_t i = 1; i <= 5; ++i) {
+    AddFileWithHash(0, i, 0x00000000, /*logical_level=*/1, 1000,
+                    /*epoch=*/i);
+  }
+  UpdateVersionStorageInfo();
+
+  auto first = PickHashCompaction();
+  ASSERT_NE(first, nullptr);
+  ASSERT_TRUE(first->is_hash_level_compaction());
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4}),
+            SortedInputFileNumbers(*first));
+
+  HashCompactionPicker picker(ioptions_, &icmp_);
+  ASSERT_FALSE(picker.NeedsCompaction(vstorage_.get()));
+
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  AddFileWithHash(0, 5, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/5);
+  AddFileWithHash(0, 6, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/6);
+  UpdateVersionStorageInfo();
+
+  ASSERT_TRUE(picker.NeedsCompaction(vstorage_.get()));
+  auto second = PickHashCompaction();
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(second->is_hash_level_compaction());
+  ASSERT_EQ((std::vector<uint64_t>{5, 6}), SortedInputFileNumbers(*second));
+}
+
+TEST_F(HashCompactionPickerTest,
        HashPickerSkipsPenultimateLevelCompactionWhenBottomOverlapBusy) {
   NewHashVersionStorage(3, /*hash_fanout=*/2);
 
@@ -400,6 +480,58 @@ TEST_F(HashCompactionPickerTest,
   AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/2);
   AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/2, 1000,
                   /*epoch=*/10, /*being_compacted=*/true);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_EQ(compaction, nullptr);
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerPicksBottomSelfCompactionAtFanoutThreshold) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/4);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_level_compaction());
+  ASSERT_FALSE(compaction->is_hash_scatter_compaction());
+  ASSERT_EQ(CompactionReason::kHashCompaction, compaction->compaction_reason());
+  ASSERT_EQ(3u, compaction->hash_input_logical_level());
+  ASSERT_EQ(4u, compaction->num_input_files(0));
+  ASSERT_TRUE(compaction->bottommost_level());
+  ASSERT_NE(compaction->CreateSstPartitioner(), nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4}),
+            SortedInputFileNumbers(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerDoesNotPickBottomSelfCompactionBelowThreshold) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x10000000, /*logical_level=*/3, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x20000000, /*logical_level=*/3, 1000, /*epoch=*/3);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_EQ(compaction, nullptr);
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerSkipsBottomSelfCompactionWhenAnyInputBusy) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x10000000, /*logical_level=*/3, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x20000000, /*logical_level=*/3, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x30000000, /*logical_level=*/3, 1000, /*epoch=*/4,
+                  /*being_compacted=*/true);
   UpdateVersionStorageInfo();
 
   auto compaction = PickHashCompaction();

@@ -1097,16 +1097,25 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       CompactionReason::kHashCompaction;
   int output_logical_level = 0;
   uint32_t input_logical_level = 0;
+  uint32_t compacted_hash_input_file_count = 0;
   uint32_t hash_fanout = 0;
   const VersionStorageInfo* input_storage_info = nullptr;
   if (is_hash_compaction) {
     input_logical_level = sub_compact->compaction->hash_input_logical_level();
-    output_logical_level = static_cast<int>(input_logical_level) + 1;
+    const uint32_t max_logical_level =
+        static_cast<uint32_t>(std::max(0, cfd->ioptions()->num_levels - 1));
+    output_logical_level =
+        static_cast<int>(std::min(input_logical_level + 1, max_logical_level));
     hash_fanout = cfd->ioptions()->hash_fanout;
     input_storage_info =
         sub_compact->compaction->input_version()->storage_info();
-    if (IsIndexColumnFamilyName(cfd->GetName()) &&
-        cfd->hash_cuckoo_filter_mgr()) {
+    for (const auto* f : *sub_compact->compaction->inputs(0)) {
+      if (f->logical_level == input_logical_level) {
+        ++compacted_hash_input_file_count;
+      }
+    }
+    if (cfd->hash_cuckoo_filter_mgr() &&
+        output_logical_level > static_cast<int>(input_logical_level)) {
       sub_compact->hash_filter_delta = std::make_shared<HashFilterDelta>();
     }
   }
@@ -1387,7 +1396,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
               input_storage_info != nullptr &&
               HashFilterEntryBelongsToCompactedInputs(
                   *input_storage_info, hash_value, input_logical_level,
-                  static_cast<uint32_t>(sub_compact->compaction->num_input_files(0)),
+                  compacted_hash_input_file_count,
                   kse)) {
             sub_compact->hash_filter_delta->AddDeleteIfMatch(
                 source_partition_id, filter_key, kse);
@@ -1964,8 +1973,11 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
     // Set logical_level for hash compaction output files
     if (sub_compact->compaction->compaction_reason() ==
         CompactionReason::kHashCompaction) {
-      meta.logical_level =
-          sub_compact->compaction->hash_input_logical_level() + 1;
+      const uint32_t max_logical_level = static_cast<uint32_t>(
+          std::max(0, cfd->ioptions()->num_levels - 1));
+      meta.logical_level = std::min(
+          sub_compact->compaction->hash_input_logical_level() + 1,
+          max_logical_level);
     }
     assert(!db_id_.empty());
     assert(!db_session_id_.empty());
