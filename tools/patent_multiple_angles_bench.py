@@ -4,8 +4,8 @@ NUM=4000000 \
 UPDATE_READS=4000000 \
 UPDATE_WRITES=4000000 \
 THREADS=8 \
-CAP_LOW=8192 \
-CAP_MEDIUM=32768 \
+CAP_LOW=32768 \
+CAP_MEDIUM=65536 \
 CAP_HIGH=131072 \
 python3 tools/patent_multiple_angles_bench.py
 '''
@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Tuple
 @dataclass(frozen=True)
 class CaseConfig:
     case_name: str
+    display_name: str
     group: str
     filter_capacity: int
 
@@ -46,6 +47,22 @@ class AngleConfig:
     workload_extra_args: Tuple[str, ...] = ()
     steady_benchmarks: Optional[str] = "waitforcompaction,stats"
     restart_before_workload: bool = False
+
+
+@dataclass(frozen=True)
+class BackgroundConfig:
+    max_background_jobs: int
+    max_background_compactions: int
+    num_low_pri_threads: int
+    num_high_pri_threads: int
+    subcompactions: int
+
+
+@dataclass(frozen=True)
+class TopologyConfig:
+    fanout: int
+    num_levels: int
+    level0_file_num_compaction_trigger: int
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -127,12 +144,44 @@ if HASH_MAX_WRITE_BUFFER_NUMBER < 2:
 LEVEL0_FILE_NUM_COMPACTION_TRIGGER = int(
     os.environ.get("LEVEL0_FILE_NUM_COMPACTION_TRIGGER", "4")
 )
-# Forced fixed settings for reproducibility/comparability.
-MAX_BACKGROUND_JOBS = 8
-MAX_BACKGROUND_COMPACTIONS = 6
-NUM_LOW_PRI_THREADS = 6
-NUM_HIGH_PRI_THREADS = 2
-SUBCOMPACTIONS = int(os.environ.get("SUBCOMPACTIONS", "4"))
+def validate_topology(name: str, topology: TopologyConfig) -> None:
+    if topology.fanout <= 1 or topology.fanout & (topology.fanout - 1):
+        raise SystemExit(f"{name}: fanout must be a power of 2 greater than 1.")
+    if topology.num_levels < 3:
+        raise SystemExit(f"{name}: num_levels must be >= 3 for hash compaction.")
+    if topology.level0_file_num_compaction_trigger <= 0:
+        raise SystemExit(f"{name}: level0 trigger must be positive.")
+    if TOTAL_MEMTABLE_MULTIPLIER % topology.fanout != 0:
+        raise SystemExit(
+            f"{name}: TOTAL_MEMTABLE_MULTIPLIER must be divisible by fanout "
+            f"(got {TOTAL_MEMTABLE_MULTIPLIER} and {topology.fanout})."
+        )
+
+
+DEFAULT_TOPOLOGY = TopologyConfig(
+    fanout=FANOUT,
+    num_levels=NUM_LEVELS,
+    level0_file_num_compaction_trigger=LEVEL0_FILE_NUM_COMPACTION_TRIGGER,
+)
+validate_topology("default topology", DEFAULT_TOPOLOGY)
+
+# Forced fixed settings for reproducibility/comparability. Leveling uses
+# subcompactions while hash compaction parallelizes through independent
+# background jobs.
+LEVELING_BACKGROUND = BackgroundConfig(
+    max_background_jobs=10,
+    max_background_compactions=8,
+    num_low_pri_threads=8,
+    num_high_pri_threads=2,
+    subcompactions=int(os.environ.get("LEVELING_SUBCOMPACTIONS", "4")),
+)
+HASH_BACKGROUND = BackgroundConfig(
+    max_background_jobs=40,
+    max_background_compactions=32,
+    num_low_pri_threads=32,
+    num_high_pri_threads=8,
+    subcompactions=int(os.environ.get("HASH_SUBCOMPACTIONS", "1")),
+)
 
 if PREFILL_OPS <= 0 or PREFILL_KEYSPACE <= 0:
     raise SystemExit("PREFILL_OPS and PREFILL_KEYSPACE must be positive.")
@@ -150,8 +199,8 @@ if HOT_KEYSPACE > NUM:
     )
 
 # Passed capacities, names aligned with latest wording.
-CAP_LOW = int(os.environ.get("CAP_LOW", "8192"))
-CAP_MEDIUM = int(os.environ.get("CAP_MEDIUM", "32768"))
+CAP_LOW = int(os.environ.get("CAP_LOW", "32768"))
+CAP_MEDIUM = int(os.environ.get("CAP_MEDIUM", "65536"))
 CAP_HIGH = int(os.environ.get("CAP_HIGH", "131072"))
 
 OUT_DIR = Path(
@@ -176,11 +225,26 @@ if PREFILL_MODE not in PREFILL_BENCH_BY_MODE:
 PREFILL_BENCH = PREFILL_BENCH_BY_MODE[PREFILL_MODE]
 
 CASES: List[CaseConfig] = [
-    CaseConfig("leveling", "leveling", 0),
-    CaseConfig("hash_nofilter", "hash_nofilter", 0),
-    CaseConfig("hash_low_filter", "hash_filter", CAP_LOW),
-    CaseConfig("hash_medium_filter", "hash_filter", CAP_MEDIUM),
-    CaseConfig("hash_high_filter", "hash_filter", CAP_HIGH),
+    CaseConfig("leveling", "leveling", "leveling", 0),
+    CaseConfig("hash_nofilter", "hash_no_filter", "hash_nofilter", 0),
+    CaseConfig(
+        "hash_low_filter",
+        f"hash_{CAP_LOW}(low)_filter",
+        "hash_filter",
+        CAP_LOW,
+    ),
+    CaseConfig(
+        "hash_medium_filter",
+        f"hash_{CAP_MEDIUM}(medium)_filter",
+        "hash_filter",
+        CAP_MEDIUM,
+    ),
+    CaseConfig(
+        "hash_high_filter",
+        f"hash_{CAP_HIGH}(high)_filter",
+        "hash_filter",
+        CAP_HIGH,
+    ),
 ]
 
 ANGLES: List[AngleConfig] = [
@@ -321,32 +385,59 @@ def run_cmd(cmd: List[str], log_path: Path) -> None:
         )
 
 
-def common_args(num_override: Optional[int] = None) -> List[str]:
+def background_config_for(case: CaseConfig) -> BackgroundConfig:
+    return LEVELING_BACKGROUND if case.group == "leveling" else HASH_BACKGROUND
+
+
+def topology_for(angle: AngleConfig, case: CaseConfig) -> TopologyConfig:
+    return DEFAULT_TOPOLOGY
+
+
+def hash_write_buffer_size(topology: TopologyConfig) -> int:
+    return TARGET_FILE_SIZE_BASE * topology.fanout
+
+
+def hash_max_write_buffer_number(topology: TopologyConfig) -> int:
+    return TOTAL_MEMTABLE_MULTIPLIER // topology.fanout
+
+
+def topology_label(topology: TopologyConfig) -> str:
+    return f"F{topology.fanout}/L{topology.num_levels}"
+
+
+def common_args(
+    angle: AngleConfig,
+    case: CaseConfig,
+    num_override: Optional[int] = None,
+) -> List[str]:
     phase_num = NUM if num_override is None else num_override
+    bg = background_config_for(case)
+    topology = topology_for(angle, case)
     return [
         f"--num={phase_num}",
         f"--key_size={KEY_SIZE}",
         f"--value_size={VALUE_SIZE}",
-        f"--num_levels={NUM_LEVELS}",
+        f"--num_levels={topology.num_levels}",
         "--compression_type=none",
         f"--target_file_size_base={TARGET_FILE_SIZE_BASE}",
         "--stats_interval_seconds=0",
         "--statistics",
-        f"--level0_file_num_compaction_trigger={LEVEL0_FILE_NUM_COMPACTION_TRIGGER}",
-        f"--max_bytes_for_level_base={MAX_BYTES_FOR_LEVEL_BASE}",
-        f"--max_bytes_for_level_multiplier={FANOUT}",
-        f"--max_background_jobs={MAX_BACKGROUND_JOBS}",
-        f"--max_background_compactions={MAX_BACKGROUND_COMPACTIONS}",
-        f"--num_low_pri_threads={NUM_LOW_PRI_THREADS}",
-        f"--num_high_pri_threads={NUM_HIGH_PRI_THREADS}",
-        f"--subcompactions={SUBCOMPACTIONS}",
+        f"--level0_file_num_compaction_trigger={topology.level0_file_num_compaction_trigger}",
+        f"--max_bytes_for_level_base={topology.fanout * TARGET_FILE_SIZE_BASE}",
+        f"--max_bytes_for_level_multiplier={topology.fanout}",
+        f"--max_background_jobs={bg.max_background_jobs}",
+        f"--max_background_compactions={bg.max_background_compactions}",
+        f"--num_low_pri_threads={bg.num_low_pri_threads}",
+        f"--num_high_pri_threads={bg.num_high_pri_threads}",
+        f"--subcompactions={bg.subcompactions}",
         "--secondary_cache_uri=",
         "--use_compressed_secondary_cache=false",
         "--compressed_secondary_cache_size=0",
     ]
 
 
-def case_args(case: CaseConfig) -> List[str]:
+def case_args(angle: AngleConfig, case: CaseConfig) -> List[str]:
+    topology = topology_for(angle, case)
     if case.group == "leveling":
         return [
             f"--write_buffer_size={LEVELING_WRITE_BUFFER_SIZE}",
@@ -357,9 +448,9 @@ def case_args(case: CaseConfig) -> List[str]:
         "--num_column_families=2",
         "--num_hot_column_families=2",
         "--column_family_distribution=0,100",
-        f"--hash_fanout={FANOUT}",
-        f"--write_buffer_size={HASH_WRITE_BUFFER_SIZE}",
-        f"--max_write_buffer_number={HASH_MAX_WRITE_BUFFER_NUMBER}",
+        f"--hash_fanout={topology.fanout}",
+        f"--write_buffer_size={hash_write_buffer_size(topology)}",
+        f"--max_write_buffer_number={hash_max_write_buffer_number(topology)}",
     ]
     # Upstream db_bench may not support this extended flag.
     if "index_column_family_name" in DB_BENCH_HELP:
@@ -546,6 +637,8 @@ def parse_hash_logical_shape(
         "hash_logical_sst_total_mb": None,
         "hash_logical_sst_total_count": None,
         "hash_logical_breakdown": None,
+        "hash_logical_state": None,
+        "hash_logical_levels": None,
     }
     section_pattern = re.compile(
         r"\*\* Hash Compaction Logical Level Stats \["
@@ -570,13 +663,34 @@ def parse_hash_logical_shape(
     total_files = 0
     total_mb = 0.0
     breakdown_parts: List[str] = []
-    for level_name, _, files, _, _, size_mb, _ in last_rows:
-        total_files += int(files)
-        total_mb += float(size_mb)
+    state_parts: List[str] = []
+    levels: List[Dict[str, object]] = []
+    for level_name, partitions, files, avg_per_part, max_per_part, size_mb, compacting in last_rows:
+        file_count = int(files)
+        size_value = float(size_mb)
+        total_files += file_count
+        total_mb += size_value
         breakdown_parts.append(f"{level_name}:{files}")
+        state_parts.append(
+            f"{level_name}:P{partitions}/F{files}/Avg{avg_per_part}/Max{max_per_part}/"
+            f"{size_mb}MB/C{compacting}"
+        )
+        levels.append(
+            {
+                "level": level_name,
+                "partitions": int(partitions),
+                "files": file_count,
+                "avg_per_part": float(avg_per_part),
+                "max_per_part": int(max_per_part),
+                "size_mb": size_value,
+                "compacting": int(compacting),
+            }
+        )
     out["hash_logical_sst_total_mb"] = total_mb
     out["hash_logical_sst_total_count"] = total_files
     out["hash_logical_breakdown"] = ",".join(breakdown_parts)
+    out["hash_logical_state"] = "; ".join(state_parts)
+    out["hash_logical_levels"] = levels
     return out
 
 
@@ -588,10 +702,10 @@ def scan_disk_sst(db_path: Path) -> Tuple[float, int]:
 
 def format_md_table(rows: List[Dict[str, object]]) -> str:
     header = (
-        "| Case | filter容量(传入) | ops/sec | micros/op | Get P95 | Get P99 | "
+        "| Case | Topology | filter容量(传入) | ops/sec | micros/op | Get P95 | Get P99 | "
         "filter命中率(%) | overflow丢弃率(%) | filter开销(MB) | filter占总SST(%) | "
         "LiveSST大小(MB) | LiveSST数 | LiveAvg(MB) | Hash逻辑分布 |\n"
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
     )
     lines = [header]
     for row in rows:
@@ -604,8 +718,9 @@ def format_md_table(rows: List[Dict[str, object]]) -> str:
             return str(v)
 
         lines.append(
-            "| {case} | {cap} | {ops} | {mop} | {p95} | {p99} | {hit} | {ovf} | {fmb} | {fratio} | {sst_mb} | {sst_cnt} | {avg_sst_mb} | {logical_dist} |".format(
-                case=row["case"],
+            "| {case} | {topology} | {cap} | {ops} | {mop} | {p95} | {p99} | {hit} | {ovf} | {fmb} | {fratio} | {sst_mb} | {sst_cnt} | {avg_sst_mb} | {logical_dist} |".format(
+                case=row.get("case_display", row["case"]),
+                topology=row.get("topology", "N/A"),
                 cap=row["filter_capacity"],
                 ops=f("ops_sec", 0),
                 mop=f("micros_op", 3),
@@ -786,8 +901,8 @@ def main() -> None:
 
             print(f"[RUN] {angle.title} / {case.case_name} prepare")
             prepare_cmd = [str(DB_BENCH)] + common_args(
-                angle.prepare_num_override
-            ) + case_args(case) + [
+                angle, case, angle.prepare_num_override
+            ) + case_args(angle, case) + [
                 f"--benchmarks={angle.prepare_benchmarks}",
                 f"--db={db_path}",
                 f"--threads={THREADS}",
@@ -806,8 +921,8 @@ def main() -> None:
 
             print(f"[RUN] {angle.title} / {case.case_name} workload")
             workload_cmd = [str(DB_BENCH)] + common_args(
-                angle.workload_num_override
-            ) + case_args(case) + [
+                angle, case, angle.workload_num_override
+            ) + case_args(angle, case) + [
                 f"--benchmarks={angle.workload_benchmarks}",
                 f"--db={db_path}",
                 "--use_existing_db=true",
@@ -866,6 +981,8 @@ def main() -> None:
                     "hash_logical_sst_total_mb": None,
                     "hash_logical_sst_total_count": None,
                     "hash_logical_breakdown": None,
+                    "hash_logical_state": None,
+                    "hash_logical_levels": None,
                 }
             )
             sst_total_mb = (
@@ -900,7 +1017,24 @@ def main() -> None:
                 "angle": angle.angle_id,
                 "angle_title": angle.title,
                 "case": case.case_name,
+                "case_display": case.display_name,
                 "group": case.group,
+                "topology": topology_label(topology),
+                "fanout": topology.fanout,
+                "num_levels": topology.num_levels,
+                "level0_file_num_compaction_trigger": topology.level0_file_num_compaction_trigger,
+                "max_bytes_for_level_base": topology.fanout * TARGET_FILE_SIZE_BASE,
+                "max_bytes_for_level_multiplier": topology.fanout,
+                "write_buffer_size": (
+                    LEVELING_WRITE_BUFFER_SIZE
+                    if case.group == "leveling"
+                    else hash_write_buffer_size(topology)
+                ),
+                "max_write_buffer_number": (
+                    LEVELING_MAX_WRITE_BUFFER_NUMBER
+                    if case.group == "leveling"
+                    else hash_max_write_buffer_number(topology)
+                ),
                 "filter_capacity": case.filter_capacity,
                 "ops_sec": ops_sec,
                 "micros_op": micros_op,
@@ -946,6 +1080,14 @@ def main() -> None:
                     "hot_keyspace": HOT_KEYSPACE,
                     "fanout": FANOUT,
                     "num_levels": NUM_LEVELS,
+                    "default_topology": {
+                        "fanout": DEFAULT_TOPOLOGY.fanout,
+                        "num_levels": DEFAULT_TOPOLOGY.num_levels,
+                        "level0_file_num_compaction_trigger": DEFAULT_TOPOLOGY.level0_file_num_compaction_trigger,
+                        "max_bytes_for_level_base": DEFAULT_TOPOLOGY.fanout
+                        * TARGET_FILE_SIZE_BASE,
+                        "max_bytes_for_level_multiplier": DEFAULT_TOPOLOGY.fanout,
+                    },
                     "target_file_size_base": TARGET_FILE_SIZE_BASE,
                     "total_memtable_multiplier": TOTAL_MEMTABLE_MULTIPLIER,
                     "leveling_write_buffer_size": LEVELING_WRITE_BUFFER_SIZE,
@@ -953,11 +1095,20 @@ def main() -> None:
                     "hash_write_buffer_size": HASH_WRITE_BUFFER_SIZE,
                     "hash_max_write_buffer_number": HASH_MAX_WRITE_BUFFER_NUMBER,
                     "level0_file_num_compaction_trigger": LEVEL0_FILE_NUM_COMPACTION_TRIGGER,
-                    "max_background_jobs": MAX_BACKGROUND_JOBS,
-                    "max_background_compactions": MAX_BACKGROUND_COMPACTIONS,
-                    "num_low_pri_threads": NUM_LOW_PRI_THREADS,
-                    "num_high_pri_threads": NUM_HIGH_PRI_THREADS,
-                    "subcompactions": SUBCOMPACTIONS,
+                    "leveling_background": {
+                        "max_background_jobs": LEVELING_BACKGROUND.max_background_jobs,
+                        "max_background_compactions": LEVELING_BACKGROUND.max_background_compactions,
+                        "num_low_pri_threads": LEVELING_BACKGROUND.num_low_pri_threads,
+                        "num_high_pri_threads": LEVELING_BACKGROUND.num_high_pri_threads,
+                        "subcompactions": LEVELING_BACKGROUND.subcompactions,
+                    },
+                    "hash_background": {
+                        "max_background_jobs": HASH_BACKGROUND.max_background_jobs,
+                        "max_background_compactions": HASH_BACKGROUND.max_background_compactions,
+                        "num_low_pri_threads": HASH_BACKGROUND.num_low_pri_threads,
+                        "num_high_pri_threads": HASH_BACKGROUND.num_high_pri_threads,
+                        "subcompactions": HASH_BACKGROUND.subcompactions,
+                    },
                     "cap_low": CAP_LOW,
                     "cap_medium": CAP_MEDIUM,
                     "cap_high": CAP_HIGH,
@@ -989,6 +1140,11 @@ def main() -> None:
             continue
         md_lines.append(f"## {title}")
         md_lines.append(format_md_table(rows))
+        hash_levels_table = format_hash_logical_levels_table(rows)
+        if hash_levels_table:
+            md_lines.append("")
+            md_lines.append("### Hash 多层级状态")
+            md_lines.append(hash_levels_table)
         md_lines.append("")
 
     result_md = OUT_DIR / "results.md"

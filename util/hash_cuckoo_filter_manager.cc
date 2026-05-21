@@ -643,6 +643,7 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     auto filter = std::make_shared<CuckooFilter>(mgr.default_capacity());
     std::unordered_map<uint32_t, KSE> latest_entries;
     bool unavailable = false;
+    bool missing_route_shard = false;
     bool partition_materialized = true;
 
     std::vector<const FileMetaData*> ordered_files;
@@ -670,6 +671,10 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
           table_cache, read_options, internal_comparator, *file, partition_id,
           &entries, prefix_extractor, max_file_size_for_l0_meta_pin);
       if (s.IsNotFound()) {
+        // This SST has no route shard materialized (e.g. written when hash
+        // filters were disabled). Keep whatever entries we have, but treat
+        // misses as inexact for safety.
+        missing_route_shard = true;
         continue;
       }
       if (!s.ok()) {
@@ -680,6 +685,10 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
       for (const auto& [hash_value, kse] : entries) {
         latest_entries[hash_value] = kse;
       }
+    }
+
+    if (missing_route_shard) {
+      state->MarkPartitionInexactMiss(partition_id);
     }
 
     for (const auto& [hash_value, kse] : latest_entries) {
