@@ -355,9 +355,14 @@ Status DBImpl::ApplyGDCTManifestEdit(ColumnFamilyData* cfd,
   Status status = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
                                          edit, &mutex_,
                                          directories_.GetDbDir());
-  if (!status.ok() && versions_->io_status().IsIOError()) {
-    status = error_handler_.SetBGError(versions_->io_status(),
-                                       BackgroundErrorReason::kManifestWrite);
+  if (!status.ok()) {
+    if (versions_->io_status().IsIOError()) {
+      status = error_handler_.SetBGError(
+          versions_->io_status(), BackgroundErrorReason::kManifestWrite);
+    } else {
+      status = error_handler_.SetBGError(status,
+                                         BackgroundErrorReason::kManifestWrite);
+    }
   }
   return status;
 }
@@ -409,7 +414,7 @@ void DBImpl::BackgroundDeltaRequest() {
 void DBImpl::BackgroundDeltaWork() {
   TEST_SYNC_POINT("DBImpl::BackgroundDeltaWork:Start");
 
-  if (hotspot_manager_) {
+  if (!shutting_down_.load(std::memory_order_acquire) && hotspot_manager_) {
     hotspot_manager_->PruneObsoleteBarriersIfNeeded();
   }
 
@@ -2444,22 +2449,15 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
       PERF_COUNTER_ADD(get_read_bytes, size);
     }
 
-    ReturnAndCleanupSuperVersion(cfd, sv);
     // for delta HUST
-    // 先按 txn-local pending barrier 处理 self-read，再按 GDCT 的
-    // committed barrier 处理外部可见性。
+    // Apply GDCT committed-barrier visibility before releasing SuperVersion,
+    // since hiding may reset PinnableSlice cleanups tied to this read.
     if (s.ok() && get_impl_options.get_value && hotspot_manager_ != nullptr &&
         hotspot_manager_->IsDeltaColumnFamily(cfd->GetName()) &&
         lookup_seq != nullptr && *lookup_seq != kMaxSequenceNumber) {
       bool should_hide = hotspot_manager_->ShouldHideForRead(
           key, *lookup_seq, static_cast<uint64_t>(read_options.snapshot_csn));
       if (should_hide) {
-        if (get_impl_options.value != nullptr) {
-          get_impl_options.value->Reset();
-        }
-        if (get_impl_options.columns != nullptr) {
-          get_impl_options.columns->Reset();
-        }
         if (get_impl_options.timestamp != nullptr) {
           get_impl_options.timestamp->clear();
         }
@@ -2469,6 +2467,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
         s = Status::NotFound();
       }
     }
+    ReturnAndCleanupSuperVersion(cfd, sv);
 
     RecordInHistogram(stats_, BYTES_PER_READ, size);
   }

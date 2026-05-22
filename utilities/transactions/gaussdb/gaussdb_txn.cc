@@ -533,10 +533,24 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
 
+  const bool set_gdct_tls =
+      include_data && validation_csn_ != kInvalidCsn;
+  if (set_gdct_tls) {
+    auto& ctx = GetGDCTInterceptContext();
+    ctx.xid = xid_;
+    ctx.scan_min_csn = merge_scan_min_csn_;
+    ctx.intercepted_delete = false;
+    ctx.valid = true;
+  }
   s = db_impl_->WriteImpl(*write_options_ptr, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
+  const bool intercepted_delete =
+      set_gdct_tls && GetGDCTInterceptContext().intercepted_delete;
+  if (set_gdct_tls) {
+    GetGDCTInterceptContext().valid = false;
+  }
 
   batch->SetIndex(nullptr);
   if (!s.ok()) {
@@ -571,6 +585,12 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // definition of unprep_seqs_.
   if (include_data) {
     unprep_seqs_[prepare_seq] = batch_cnt;
+  }
+  if (intercepted_delete) {
+    if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+      hotspot_mgr->UpdatePendingMergePublishLSN(
+          xid_, seq_used + static_cast<SequenceNumber>(batch_cnt) - 1);
+    }
   }
   InvariantCheckAfterDBWrite(prepared ? WriteDBReason::Prepare
                                       : WriteDBReason::Write);

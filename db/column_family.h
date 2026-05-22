@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
+#include "delta/global_delete_count_table.h"
 #include "db/memtable_list.h"
 #include "db/table_cache.h"
 #include "db/table_properties_collector.h"
@@ -45,6 +46,7 @@ class DBImpl;
 class LogBuffer;
 class InstrumentedMutex;
 class InstrumentedMutexLock;
+class VersionEdit;
 struct SuperVersionContext;
 class BlobFileCache;
 class BlobSource;
@@ -572,6 +574,17 @@ class ColumnFamilyData {
   void RecoverEpochNumbers();
   void RecoverDeltaL0PartitionDirectory();
 
+  // for delta HUST
+  // MANIFEST replay state for GDCT. HotspotManager loads this state after DB
+  // open; it is intentionally independent from HotspotManager initialization.
+  GlobalDeleteCountTable* gdct_manifest_table() {
+    return gdct_manifest_table_.get();
+  }
+  const GlobalDeleteCountTable* gdct_manifest_table() const {
+    return gdct_manifest_table_.get();
+  }
+  Status ApplyGDCTManifestRecords(const VersionEdit& edit);
+
   // Get the previous version of the same vgroup.
   Version* GetVgroupPrevVersion(Version* version);
 
@@ -690,6 +703,7 @@ class ColumnFamilyData {
   std::atomic<uint64_t> next_epoch_number_;
 
   std::unique_ptr<DeltaL0PartitionDirectory> delta_l0_partition_directory_;
+  std::unique_ptr<GlobalDeleteCountTable> gdct_manifest_table_;
 
   // Caches the mapping between seq_no and version so that the version can be
   // quickly found by seq_no when read data by snapshot.

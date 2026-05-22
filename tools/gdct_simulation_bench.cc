@@ -268,6 +268,7 @@ std::string SummarizeVersions(
 
 std::vector<GDCTJournalRecord> GetCommittedBarriersForCuid(
     SimContext* ctx, uint32_t table_id, uint64_t cuid) {
+  (void)table_id;
   std::vector<GDCTJournalRecord> records;
   auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
   auto* hotspot_mgr = db_impl == nullptr ? nullptr : db_impl->GetHotspotManager();
@@ -276,8 +277,7 @@ std::vector<GDCTJournalRecord> GetCommittedBarriersForCuid(
   }
 
   for (const auto& record : hotspot_mgr->GetDeleteTable().GetAllCommittedBarriers()) {
-    if (record.key.dbid == 1 && record.key.tableid == table_id &&
-        record.key.cuid == cuid) {
+    if (record.key.cuid == cuid) {
       records.push_back(record);
     }
   }
@@ -293,8 +293,8 @@ std::string SummarizeBarriers(const std::vector<GDCTJournalRecord>& records,
     if (emitted > 0) {
       oss << ",";
     }
-    oss << it->scan_max_lsn << "/" << it->scan_max_csn << "/"
-        << it->publish_csn;
+    oss << it->scan_min_csn << "/" << it->publish_csn << "/"
+        << it->publish_lsn;
   }
   if (records.size() > limit) {
     oss << ",...";
@@ -375,12 +375,7 @@ ReadOptions MakeReadOptions(SimContext* ctx,
 }
 
 void UpdateReaderWatermark(SimContext* ctx) {
-  auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
-  auto* hotspot_mgr = db_impl == nullptr ? nullptr : db_impl->GetHotspotManager();
-  if (hotspot_mgr != nullptr) {
-    hotspot_mgr->UpdateOldestActiveReaderSnapCsn(
-        ctx->oldest_xid_getter.GetOldestReaderSnapCsn());
-  }
+  (void)ctx;
 }
 
 class ScopedRegisteredReader {
@@ -643,8 +638,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
           ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn);
       if (mode == "gdct") {
         auto* gt = static_cast<GaussdbTxn*>(txn);
-        gt->SetDeltaMergeScanBarrier(scan.max_visible_lsn,
-                                     scan.max_visible_csn);
+        gt->SetDeltaMergeScanBarrier(snapshot_csn);
       }
       ApplyMergeDeletes(ctx, txn, scan, snapshot_csn, table_id, cuid,
                         "ins merge del");
@@ -726,8 +720,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
                                    merge_xid);
         if (mode == "gdct") {
           auto* gt = static_cast<GaussdbTxn*>(txn);
-          gt->SetDeltaMergeScanBarrier(scan.max_visible_lsn,
-                                       scan.max_visible_csn);
+          gt->SetDeltaMergeScanBarrier(snapshot_csn);
         }
         ApplyMergeDeletes(ctx, txn, scan, snapshot_csn, table_id, cuid,
                           "upd merge del");
@@ -740,7 +733,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
     }
 
     // --- Final Merge ---
-    CommitSequenceNumber final_merge_scan_max_csn = 0;
+    CommitSequenceNumber final_merge_observed_max_csn = 0;
     {
       auto t0 = std::chrono::steady_clock::now();
       Xid merge_xid = kInvalidXid;
@@ -753,10 +746,9 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
       MergeScanResult scan =
           ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn, merge_xid);
       if (mode == "gdct") {
-        final_merge_scan_max_csn = scan.max_visible_csn;
+        final_merge_observed_max_csn = scan.max_visible_csn;
         auto* gt = static_cast<GaussdbTxn*>(txn);
-        gt->SetDeltaMergeScanBarrier(scan.max_visible_lsn,
-                                     scan.max_visible_csn);
+        gt->SetDeltaMergeScanBarrier(snapshot_csn);
       }
       ApplyMergeDeletes(ctx, txn, scan, snapshot_csn, table_id, cuid,
                         "final merge del");
@@ -798,9 +790,9 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
               GetCommittedBarriersForCuid(ctx, table_id, cuid);
             std::cerr << "[ERROR] cuid=" << cuid << " row=" << row
                       << " should be hidden after final merge but got value"
-                  << " visible_seq=" << visible_seq
+                      << " visible_seq=" << visible_seq
                       << " visible_csn=" << visible_csn
-                      << " barrier_csn=" << final_merge_scan_max_csn
+                      << " observed_max_csn=" << final_merge_observed_max_csn
                       << " verify_snapshot_csn=" << ro.snapshot_csn
                       << " versions_status=" << versions_status.ToString()
                       << " version_count=" << versions.size()

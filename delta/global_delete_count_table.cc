@@ -112,11 +112,26 @@ bool GlobalDeleteCountTable::PublishCommittedRecord(
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
   auto& entry = shard.table[key];
 
+  auto existing = std::find_if(
+      entry.committed_barriers.begin(), entry.committed_barriers.end(),
+      [scan_min_csn, publish_csn, publish_lsn](const GDCTBarrier& barrier) {
+        return barrier.scan_min_csn == scan_min_csn &&
+               barrier.publish_csn == publish_csn &&
+               barrier.publish_lsn == publish_lsn;
+      });
+  if (existing != entry.committed_barriers.end()) {
+    return false;
+  }
+
   GDCTBarrier barrier;
   barrier.scan_min_csn = scan_min_csn;
   barrier.publish_csn = publish_csn;
   barrier.publish_lsn = publish_lsn;
-  entry.committed_barriers.push_back(barrier);
+  auto insert_pos = std::upper_bound(
+      entry.committed_barriers.begin(), entry.committed_barriers.end(),
+      publish_csn,
+      [](uint64_t csn, const GDCTBarrier& b) { return csn < b.publish_csn; });
+  entry.committed_barriers.insert(insert_pos, barrier);
   return true;
 }
 

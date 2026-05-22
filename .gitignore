@@ -106,3 +106,6 @@ third-party/folly/
 
 !java/test-libs/*.jar
 build-debug/
+
+!gdct-current-design.md
+!transfer.md

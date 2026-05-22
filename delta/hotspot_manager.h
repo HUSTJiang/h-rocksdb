@@ -1,14 +1,12 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -23,7 +21,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-class WritableFile;
 class GaussdbTxnDB;
 class Env;
 class Logger;
@@ -158,27 +155,9 @@ class HotspotManager {
   Status PersistFileRefDelta(uint64_t file_id, const std::vector<GDCTKey>& keys,
                              GDCTFileRefDeltaOp op);
   Status PersistBarrierErases(const std::vector<GDCTJournalRecord>& erased);
-  Status ReplayManifestState();
+  void LoadManifestStateFromColumnFamily(ColumnFamilyData* cfd);
   ColumnFamilyData* GetDeltaColumnFamilyData(DBImpl* db_impl) const;
-  Status InitPersistence();
-  void StartSnapshotWorker();
-  void StopSnapshotWorker();
-  void SnapshotWorkerMain();
-  void ScheduleStateSnapshot();
-  void MaybeScheduleStateSnapshot();
-  Status RotateStateSnapshot();
-  Status AppendJournalRecord(const GDCTJournalRecord& record);
-  Status AppendJournalRecords(const std::vector<GDCTJournalRecord>& records);
-  Status SyncJournal();
-  void RecoverGDCT();
-  void RecoverFromCurrentStateAndJournal(uint64_t sequence);
-  void RecoverJournalFile(const std::string& journal_path, size_t* recovered);
   void RecoverLiveFileRefs();
-  Status WriteStateSnapshot(uint64_t sequence);
-  Status WriteCurrentSequence(uint64_t sequence);
-  Status ReopenJournalWriter(uint64_t sequence, bool write_magic);
-  bool ShouldRotateStateSnapshot() const;
-  std::string SharedDataDir() const;
   void MarkPruneDirty();
 
   Env* env_ = nullptr;
@@ -194,18 +173,6 @@ class HotspotManager {
   std::unordered_map<Xid, std::vector<PendingMergeRecord>> pending_merges_;
   mutable std::mutex pending_merges_mutex_;
 
-  std::unique_ptr<WritableFile> journal_writer_;
-  mutable std::mutex journal_mutex_;
-  uint64_t journal_sequence_ = 0;
-  uint64_t journal_record_count_ = 0;
-  uint64_t journal_bytes_ = 0;
-
-  std::thread snapshot_worker_;
-  mutable std::mutex snapshot_mutex_;
-  std::condition_variable snapshot_cv_;
-  bool snapshot_requested_ = false;
-  bool snapshot_worker_shutdown_ = false;
-  std::atomic<uint64_t> last_snapshot_micros_{0};
   std::atomic<bool> live_file_refs_ready_{false};
 
   mutable std::atomic<uint64_t> read_visibility_checks_{0};
@@ -214,11 +181,6 @@ class HotspotManager {
   mutable std::atomic<uint64_t> compaction_slow_path_checks_{0};
   mutable std::atomic<uint64_t> lookup_row_csn_calls_{0};
   mutable std::atomic<uint64_t> lookup_row_csn_failures_{0};
-  mutable std::atomic<uint64_t> journal_append_batches_{0};
-  mutable std::atomic<uint64_t> journal_appended_records_{0};
-  mutable std::atomic<uint64_t> journal_sync_calls_{0};
-  mutable std::atomic<uint64_t> snapshot_schedule_calls_{0};
-  mutable std::atomic<uint64_t> snapshot_rotate_calls_{0};
 
   std::function<void()> schedule_delta_work_callback_;
   std::atomic<uint64_t> prune_requested_epoch_{0};

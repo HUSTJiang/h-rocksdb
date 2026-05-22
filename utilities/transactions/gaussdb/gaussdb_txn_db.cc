@@ -25,9 +25,7 @@ Status GaussdbTxnDB::Close() {
   // At this point there could be running compaction/flush holding a
   // SnapshotChecker, which holds a pointer back to GaussdbTxnDB.
   // Make sure those jobs finished before destructing GaussdbTxnDB.
-  if (!db_impl_->shutting_down_) {
-    db_impl_->CancelAllBackgroundWork(true /*wait*/);
-  }
+  db_impl_->CancelAllBackgroundWork(true /*wait*/);
 
   CleanRecoveredPreparedTxns();
 
@@ -745,6 +743,9 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   }
   if (!s.ok()) {
     return s;
+  }
+  if (txn != nullptr) {
+    MapXidToLsn(txn->xid_, seq_used);
   }
   // for delta HUST
   if (intercepted_delete) {

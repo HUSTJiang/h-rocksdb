@@ -214,6 +214,8 @@ return false;
 2. 内存中的 `GlobalDeleteCountTable` 只是 MANIFEST 状态的运行时镜像，不再单独作为持久化事实来源。
 3. 任何 barrier add / barrier erase / file_ref delta，都必须和对应的版本变更一起写入 `LogAndApply()`。
 4. recovery 只信任 MANIFEST replay 出来的 GDCT 状态，不再依赖平行的 state/journal 做最终一致性判断。
+5. MANIFEST rollover 时必须把当前仍然 live 的 committed barriers 作为 checkpoint 写入新 MANIFEST；不能依赖旧 MANIFEST 中的历史 add/erase 增量继续存在。
+6. `file_ref` 的最终恢复来源是当前 VersionSet 中 live SST 的 `gdct_cuids` property；MANIFEST 中的 file_ref delta 负责运行期一致性和增量 durable，但 recovery 必须用 live SST sweep 重新校准。
 
 #### 设计目标
 
@@ -222,9 +224,13 @@ return false;
 - **强原子性**
   - 要么“版本变更 + GDCT 元数据”一起 durable 并一起对内存可见；
   - 要么两者都不生效。
+  - 对无法天然纳入 VersionSet atomic group 的 commit marker 路径，若 commit marker 已 durable 而 GDCT manifest 写入失败，必须进入 fatal / background error，而不是继续正常服务。
 - **可重入 / 幂等恢复**
   - 同一个 MANIFEST 多次 replay，必须得到相同的 GDCT 状态；
   - crash 后重复恢复不能重复插入或重复删除 barrier。
+- **MANIFEST rollover 安全**
+  - 新 MANIFEST 必须包含当前 GDCT barrier checkpoint；
+  - 切换 MANIFEST 后，即便旧 MANIFEST 被删除，也不能丢失仍然 live 的 barrier。
 - **数据一致性**
   - 不能出现“merge 结果已经安装但 GDCT barrier 丢失”；
   - 也不能出现“GDCT barrier 已生效但对应版本元数据没有 durable”。
@@ -242,6 +248,7 @@ return false;
      - `publish_lsn`
    - 语义：
      - 表示一个 committed barrier 被 durable 写入 MANIFEST。
+     - 该 record 既可以来自一次 merge commit，也可以来自新 MANIFEST 创建时对当前 live barriers 的 checkpoint。
    - identity：
      - `(column_family_id, cuid, scan_min_csn, publish_csn, publish_lsn)`
 
@@ -272,7 +279,8 @@ return false;
 - `GDCTKey` 仍然只按 `cuid` 建模；
 - `column_family_id` 作为 `VersionEdit` 归属字段保留，用于恢复时精确路由到 delta CF；
 - `GDCTFileRefDelta` 中 `cuid_list` 可以直接复用当前 `gdct_cuids` 的序列化内容或其 decode 结果；
-- 不建议把全量 GDCT snapshot 周期性写进 MANIFEST；MANIFEST 应保持 append-only edit 风格，而不是频繁全量镜像。
+- 不建议把全量 GDCT snapshot 周期性写进 MANIFEST；但是 **新 MANIFEST 创建时必须写入当前 live barrier checkpoint**，这与周期性镜像不同，是 MANIFEST rollover 的正确性要求。
+- 新 MANIFEST checkpoint 不要求写入 file_ref 全量快照；file_ref 在 recovery 后通过 live SST property sweep 重建。
 
 #### `VersionEdit` 层的改造要求
 
@@ -306,7 +314,7 @@ return false;
 
 **GDCT barrier 的 durable 点，必须和这次版本变更的 durable 点绑定到同一次 `VersionSet::LogAndApply()`。**
 
-也就是说：
+对 flush、compaction、barrier erase、file_ref del 这类本身就有 VersionSet 元数据变更或 metadata edit 的路径，也就是说：
 
 - 不能再走“事务 commit 成功 -> 额外写 gdct journal -> 再发内存 barrier”这种两阶段旁路；
 - 必须改成：
@@ -328,6 +336,15 @@ return false;
 
 不会再出现“版本变更已 durable 但 GDCT 丢失”或反向分叉。
 
+但 merge txn commit 有一个额外问题：Gaussdb commit 本身主要写 WAL/CSN commit marker，不天然对应 RocksDB VersionSet 版本变更。因此 barrier add 不能简单地放在“commit WAL 已经 durable 之后再补写一条 MANIFEST”的普通后置步骤里。
+
+这里必须二选一：
+
+1. 把 `GDCTBarrierAdd` 纳入 commit 最终发布的同一原子提交协议中，保证 commit marker durable 与 barrier durable 之间没有可恢复的分叉窗口；
+2. 如果当前工程无法做到真正同原子提交，那么一旦 commit marker 已经 durable、但 `GDCTBarrierAdd` 写 MANIFEST 失败，必须把 DB 置为不可继续正常服务的 fatal / background error 状态，不能把它当作普通事务 commit 失败并尝试回滚。
+
+原因是：被 GDCT intercept 的 delete tombstone 已经被 suppress。如果 commit 已经对外成立而 barrier 没有 durable，crash 后旧数据会复活。这类状态不能靠返回一个普通 `Status` 修复。
+
 #### 写路径如何挂接到 `LogAndApply()`
 
 当前运行期仍保留三阶段语义：
@@ -340,7 +357,7 @@ return false;
 
 - `HotspotManager` 不再自己写 `gdct.journal`
 - 它只负责为某个 `xid` 产出待提交的 `GDCTBarrierAdd` 列表
-- 由上层 commit 路径把这些 GDCT records 挂到当前那次 `VersionEdit`
+- 由上层 commit 路径把这些 GDCT records 挂到 commit 的最终发布协议中；如果该路径没有天然 `VersionEdit`，则需要显式定义 metadata `LogAndApply()` 与 commit marker 的失败处理边界
 
 推荐接口：
 
@@ -355,9 +372,15 @@ return false;
     - 从 `pending_merges_` 中移除
 
 - `OnGDCTManifestCommitAbort(xid)`
-  - 在 `LogAndApply()` 失败或事务 rollback 时：
+  - 在事务 rollback 或 commit marker 尚未 durable 前的 `LogAndApply()` 失败时：
     - 不发布 barrier
     - 清理或保留 pending 供上层显式回滚
+
+- `OnGDCTManifestCommitFatal(xid, Status s)`
+  - 在 commit marker 已 durable、但 GDCT MANIFEST 写入失败时：
+    - 不得静默清理 pending
+    - 不得继续以“事务已提交但 GDCT 不生效”的状态服务
+    - 必须触发 DB 级错误处理，等待人工恢复或后续实现可证明正确的补偿流程
 
 关键点：
 
@@ -381,6 +404,7 @@ return false;
    - 不能在 compaction 输入文件退出最新 Version 时就写 `del`
    - 只有在 obsolete SST 真实删掉之后，才生成 `GDCTFileRefDelta(del)`
    - 这一步如果要走 MANIFEST，需要定义一条后台 metadata-apply 路径，把 `del` 写入新 `VersionEdit`
+   - 如果 `del` 的 metadata `LogAndApply()` 失败，运行期不能先扣减内存 file_ref；应保留重试任务或等待 recovery 的 live SST sweep 重新校准
 
 这里有一个实现取舍：
 
@@ -388,6 +412,8 @@ return false;
 - `file_ref del` 发生在文件实际删除阶段，不在原始 compaction `LogAndApply()` 之内
 
 因此 `file_ref del` 需要一条独立但仍然是 `VersionSet::LogAndApply()` 的后台 metadata 写入路径。
+
+注意：`file_ref del` 的失败不会影响读正确性，但会影响 barrier GC 进度。如果 SST 已经物理删除、但 `del` record 没有 durable，下一次 recovery 必须通过 live SST sweep 清掉这类 stale file_ref，否则 barrier 可能被永久阻塞。
 
 #### barrier GC 的 durable 方式
 
@@ -407,6 +433,25 @@ barrier prune 不能只删内存，否则 crash 后 recovery replay 还会把旧
 - durable first
 - memory publish/erase second
 
+#### MANIFEST rollover / checkpoint
+
+只把 GDCT 建模成 append-only 增量 record 还不够。RocksDB 会在 MANIFEST 过大或 descriptor log 不存在时创建新 MANIFEST，新 MANIFEST 写的是当前 VersionSet 状态快照，而不是复制旧 MANIFEST 中的所有历史增量。
+
+因此新 MANIFEST 创建时必须额外写入 GDCT checkpoint：
+
+1. 对每个 live delta CF，枚举当前仍然 committed 且未被 GC 的 barriers。
+2. 把这些 barriers 作为 `GDCTBarrierAdd` records 写入新 MANIFEST。
+3. 不需要把已经 GC 的 barrier erase 历史写入新 MANIFEST，因为 checkpoint 只表示当前 live 状态。
+4. 不需要把 file_ref 全量写入新 MANIFEST；recovery 后通过当前 live SST 的 `gdct_cuids` property 重建 file_ref。
+
+实现上可以在 `VersionSet::WriteCurrentStateToManifest()` 里追加 `WriteCurrentGDCTStateToManifest()`：
+
+- 该逻辑必须和当前 VersionSet snapshot 使用同一个新 MANIFEST writer；
+- 写入失败必须导致新 MANIFEST 创建失败；
+- checkpoint 写入后，旧 MANIFEST 是否还存在都不影响 GDCT barrier 恢复。
+
+这不是周期性 GDCT snapshot，也不是恢复独立 `state/journal`。它只是 MANIFEST rollover 时必须写入的当前状态 checkpoint，语义类似当前 Delta L0 partition directory snapshot。
+
 #### Recovery / replay 的要求
 
 恢复时，`VersionEditHandler` 必须识别新的 GDCT records。
@@ -414,11 +459,11 @@ barrier prune 不能只删内存，否则 crash 后 recovery replay 还会把旧
 推荐行为：
 
 - `GDCTBarrierAdd`
-  - replay 到运行期 GDCT：
+  - replay 到 GDCT manifest state，随后装载到运行期 GDCT：
     - `PublishCommittedRecord(cuid, scan_min_csn, publish_csn, publish_lsn)`
 
 - `GDCTBarrierErase`
-  - replay 到运行期 GDCT：
+  - replay 到 GDCT manifest state，随后装载到运行期 GDCT：
     - `EraseCommittedBarrier(cuid, scan_min_csn, publish_csn, publish_lsn)`
 
 - `GDCTFileRefDelta(add)`
@@ -440,6 +485,26 @@ barrier prune 不能只删内存，否则 crash 后 recovery replay 还会把旧
 - `barrier identity` 精确匹配
 - `file_ref` 使用 set / 去重语义维护
 - replay 顺序严格按 MANIFEST 顺序执行
+
+恢复流程需要分成两层：
+
+1. **barrier 恢复**
+   - 只信任 MANIFEST replay。
+   - replay 的结果应先落在 VersionSet / ColumnFamilyData 可持有的 GDCT manifest state，或者等价的 replay buffer 中。
+   - `HotspotManager` 初始化后再从这份 manifest state 构建运行期 `GlobalDeleteCountTable` 镜像。
+   - 不能因为 `HotspotManager` 尚未初始化就跳过 GDCT records；否则 DB open 阶段 MANIFEST replay 会丢状态。
+
+2. **file_ref 恢复**
+   - MANIFEST replay 中的 `GDCTFileRefDelta` 可以先按顺序应用。
+   - 但 recovery 完成前必须以当前 live SST 集合为准重新校准 file_ref：扫描 delta CF live SST 的 `gdct_cuids` user property，清空并重建 `file_refs`。
+   - 这个 live-file sweep 是正式恢复步骤，不是调试兜底。
+   - live-file sweep 只能修正 file_ref，不能合成、删除或修改 barriers。
+
+legacy SST 的保守规则：
+
+- 如果存在 live delta SST 缺少 `gdct_cuids` property，或者 property decode 失败，则不能把它视作“不包含任何 CUID”。
+- 在无法证明所有 live delta SST 都可被解析之前，应设置 `live_file_refs_ready=false` 或等价的阻塞标记，禁止 barrier GC。
+- 这会牺牲 GC 进度，但能避免 barrier 被提前 erase 后旧版本复活。
 
 #### Atomic group 的要求
 
@@ -467,7 +532,9 @@ barrier prune 不能只删内存，否则 crash 后 recovery replay 还会把旧
 
 2. `LogAndApply()` 阶段失败
    - barrier add / erase / file_ref delta 都不得发布到内存 committed 状态
-   - 事务 commit 应视为失败，或至少不允许继续以“GDCT 已生效”的方式推进
+   - 如果失败发生在 commit marker durable 之前，事务 commit 可以视为失败并走 abort / retry
+   - 如果失败发生在 commit marker durable 之后，不能再把事务当作可回滚失败处理，必须进入 DB 级 fatal / background error，避免继续服务时出现“事务已提交但 GDCT 不 durable”的分叉状态
+   - barrier erase / file_ref del 的失败不影响已提交事务的读语义，但必须阻止对应内存 erase/del，并保留重试或等待 recovery live-file sweep 修正
 
 换句话说：
 
@@ -537,11 +604,15 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 
 - `db/version_edit_handler.h`
 - `db/version_edit_handler.cc`
+- `db/version_set.h`
+- `db/version_set.cc`
+- `db/column_family.h`
+- `db/column_family.cc`
 
 需要完成：
 
 1. 在 `VersionEditHandler::ApplyVersionEdit()` / `OnNonCfOperation()` 路径里识别 GDCT records
-2. 将 replay 结果应用到运行期 GDCT 状态：
+2. 将 replay 结果应用到 VersionSet / ColumnFamilyData 持有的 GDCT manifest state，而不是直接依赖 HotspotManager 已经初始化：
    - barrier add -> `PublishCommittedRecord`
    - barrier erase -> `EraseCommittedBarrier`
    - file_ref add -> `ApplyFlushChange`
@@ -551,13 +622,45 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
    - 相同 barrier 不能重复插入
    - 相同 erase 不能造成状态漂移
    - file_ref add/del 要自然去重
+4. HotspotManager 初始化后，从 replay 完成的 GDCT manifest state 构建运行期镜像；不能在 MANIFEST replay 阶段因为 HotspotManager 为空而跳过 GDCT records
 
 删除清单：
 
 - 恢复时不再把 `gdct.state / gdct.journal / gdct.current` 作为正式事实来源；
 - `RecoverGDCT()` 这条平行恢复链在 MANIFEST replay 生效后应整体删除。
 
-##### 第三组：HotspotManager 的持久化职责收缩
+##### 第三组：MANIFEST rollover checkpoint
+
+文件：
+
+- `db/version_set.cc`
+- `db/version_set.h`
+- `delta/hotspot_manager.h`
+- `delta/hotspot_manager.cc`
+- `delta/global_delete_count_table.h`
+- `delta/global_delete_count_table.cc`
+
+需要完成：
+
+1. 在新 MANIFEST 创建路径中写入当前 GDCT barrier checkpoint
+   - 建议在 `VersionSet::WriteCurrentStateToManifest()` 中增加 `WriteCurrentGDCTStateToManifest()`
+   - 对每个 live delta CF 写出当前 committed barriers
+   - checkpoint 使用 `GDCTBarrierAdd` record，不需要新增独立 snapshot 文件
+
+2. 提供枚举当前 live barriers 的接口
+   - 可以从 VersionSet / ColumnFamilyData 的 GDCT manifest state 枚举
+   - 或从 HotspotManager 的运行期镜像枚举，但必须保证 DB open / recovery 阶段也可用
+
+3. 新 MANIFEST checkpoint 不写 file_ref 全量状态
+   - recovery 后通过 live SST property sweep 重建 file_ref
+   - 如果 live SST property 不完整，则阻塞 barrier GC
+
+4. 如果 GDCT checkpoint 写入失败
+   - 新 MANIFEST 创建失败
+   - 不能切 `CURRENT`
+   - 不能继续认为 descriptor log rollover 成功
+
+##### 第四组：HotspotManager 的持久化职责收缩
 
 文件：
 
@@ -598,6 +701,9 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
    - `CollectPendingGDCTManifestEdits(xid, publish_csn, VersionEdit*)`
    - `ApplyGDCTManifestCommitSuccess(...)`
    - `ApplyGDCTManifestEraseSuccess(...)`
+   - `LoadGDCTManifestState(...)` 或等价接口，用于从 VersionSet / ColumnFamilyData 的 replay state 初始化运行期镜像
+   - `RebuildLiveFileRefsFromSSTProperties(...)`，作为 recovery 正式步骤重建 file_ref
+   - `ExportCommittedBarriersForManifestCheckpoint(...)`，供新 MANIFEST 创建时写 barrier checkpoint
 
 删除清单：
 
@@ -613,7 +719,7 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 - `last_snapshot_micros_`
 - 所有 `gdct.current / gdct.state.* / gdct.journal.*` 路径与 magic 常量
 
-##### 第四组：merge commit 接线
+##### 第五组：merge commit 接线
 
 文件：
 
@@ -623,18 +729,20 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 
 需要完成：
 
-1. 在 commit 的 `VersionEdit` 生成阶段，把 pending barriers 挂进去
-2. 确保同一次事务的版本变更和 GDCT barrier 位于同一 atomic group
+1. 在 commit 最终发布协议中挂入 pending barriers
+   - 如果该路径有对应 `VersionEdit`，把 `GDCTBarrierAdd` 挂进去
+   - 如果该路径没有天然 `VersionEdit`，必须定义 metadata `LogAndApply()` 与 commit marker 的严格失败边界
+2. 确保同一次事务的版本变更和 GDCT barrier 位于同一 atomic group；如果无法做到，与 commit marker durable 之间不能留下可恢复的静默分叉窗口
 3. 只有 `LogAndApply()` 成功后，才把 barrier 发布到 shared committed GDCT
 4. 若 `LogAndApply()` 失败：
-   - barrier 不发布
-   - pending 走 abort / retry 路径
+   - commit marker 尚未 durable：barrier 不发布，pending 走 abort / retry 路径
+   - commit marker 已 durable：不能当普通事务失败处理，必须进入 DB 级 fatal / background error，防止 suppress tombstone 后没有 durable barrier
 
 删除清单：
 
 - `OnCUCommit()` 内部直接写 journal 再发内存 barrier 的旧逻辑
 
-##### 第五组：flush / compaction / obsolete delete 的 file_ref durable
+##### 第六组：flush / compaction / obsolete delete 的 file_ref durable
 
 文件：
 
@@ -655,16 +763,17 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 3. obsolete 文件真实删除后：
    - 生成 `GDCTFileRefDelta(del)`
    - 走一条新的 metadata `LogAndApply()` 路径 durable
+   - durable 失败时不能先从内存扣减，必须保留重试任务或等待 recovery live-file sweep 修正
 
 4. 运行期仍保持：
    - `file_ref +1` 在输出文件安装后进入内存
-   - `file_ref -1` 在真实删除成功后进入内存
+   - `file_ref -1` 在真实删除成功且 del record durable 成功后进入内存
 
 删除清单：
 
 - `ApplyNewSSTToGDCT()` / `RemoveSSTFromGDCT()` 内部直接追加 journal 的逻辑
 
-##### 第六组：barrier GC durable
+##### 第七组：barrier GC durable
 
 文件：
 
@@ -685,7 +794,7 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 
 - 当前 prune 后直接写 journal 的逻辑
 
-##### 第七组：恢复与兜底策略
+##### 第八组：恢复与兜底策略
 
 文件：
 
@@ -694,8 +803,16 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 
 需要完成：
 
-1. recovery 默认只走 MANIFEST replay
-2. `RecoverLiveFileRefs()` 仅保留为过渡期调试/兜底工具，不再作为正式持久化事实来源
+1. recovery 默认只用 MANIFEST replay 恢复 barrier 历史
+2. replay 结果必须先进入 VersionSet / ColumnFamilyData 可持有的 GDCT manifest state，HotspotManager 创建后再加载为运行期镜像
+3. `RecoverLiveFileRefs()` 或等价 live SST sweep 必须升级为正式恢复步骤：
+   - 扫描当前 live delta SST 的 `gdct_cuids` property
+   - 清空并重建所有 file_ref
+   - 只修正 file_ref，不修改 barrier add/erase 历史
+4. 如果发现 live delta SST 缺少 `gdct_cuids` property 或 decode 失败：
+   - 标记 file_ref 恢复不完整
+   - 禁止 barrier GC
+   - 等待迁移 / compaction 重写 / 人工确认后再打开 GC
 
 最终删除清单：
 
@@ -708,13 +825,14 @@ MANIFEST 持久化是 GDCT 的最终主方案，原因是：
 
 推荐实现顺序：
 
-1. `VersionEdit` / `VersionEditHandler` 扩展
-2. barrier add 挂接 commit 的 `LogAndApply()`
-3. file_ref add 挂接 flush / compaction 的 `LogAndApply()`
-4. barrier erase 挂接 metadata `LogAndApply()`
-5. file_ref del 挂接 obsolete delete 后的 metadata `LogAndApply()`
-6. recovery 全量切到 MANIFEST replay
-7. 删除 legacy `state + journal` 代码
+1. `VersionEdit` / `VersionEditHandler` 扩展，并让 replay 结果进入 VersionSet / ColumnFamilyData 可持有的 GDCT manifest state
+2. 实现新 MANIFEST 创建时的 GDCT barrier checkpoint，保证 MANIFEST rollover 不丢状态
+3. barrier add 挂接 commit 的最终发布协议，并明确 commit marker durable 后 MANIFEST 失败的 fatal 语义
+4. file_ref add 挂接 flush / compaction 的 `LogAndApply()`
+5. barrier erase 挂接 metadata `LogAndApply()`
+6. file_ref del 挂接 obsolete delete 后的 metadata `LogAndApply()`，并实现失败重试或 recovery sweep 兜底
+7. recovery 全量切到 MANIFEST barrier replay + live SST file_ref sweep
+8. 删除 legacy `state + journal` 代码
 
 #### GDCT 的生命周期与 SST 引用计数
 

@@ -31,6 +31,7 @@
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
 #include "file/sst_file_manager_impl.h"
@@ -568,7 +569,13 @@ ColumnFamilyData::ColumnFamilyData(
       // 普通 Column Family 不启用该功能，因此保持为 nullptr。
       delta_l0_partition_directory_(
           IsDeltaColumnFamilyName(name) ? new DeltaL0PartitionDirectory()
-                                        : nullptr) {
+                                        : nullptr),
+      // for delta HUST
+      gdct_manifest_table_(
+          IsDeltaColumnFamilyName(name)
+              ? new GlobalDeleteCountTable(
+                    cf_options.delta_options.sharding_count)
+              : nullptr) {
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -1581,6 +1588,48 @@ void ColumnFamilyData::RecoverDeltaL0PartitionDirectory() {
   if (!restored) {
     delta_l0_partition_directory_->RestoreFromL0Files(vstorage->LevelFiles(0));
   }
+}
+
+// for delta HUST
+Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
+  if (!IsDeltaColumnFamily() || gdct_manifest_table_ == nullptr) {
+    return Status::OK();
+  }
+
+  for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    gdct_manifest_table_->PublishCommittedRecord(
+        key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& barrier : edit.GetGDCTBarrierErases()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    gdct_manifest_table_->EraseCommittedBarrier(
+        key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
+    if (delta.cuids.empty()) {
+      continue;
+    }
+    if (delta.op == GDCTFileRefDeltaOp::kAdd) {
+      GDCTFileRef file_ref;
+      file_ref.file_id = delta.file_id;
+      for (uint64_t cuid : delta.cuids) {
+        GDCTKey key;
+        key.cuid = cuid;
+        gdct_manifest_table_->ApplyFlushChange(key, file_ref);
+      }
+    } else {
+      const std::vector<uint64_t> file_ids{delta.file_id};
+      for (uint64_t cuid : delta.cuids) {
+        GDCTKey key;
+        key.cuid = cuid;
+        gdct_manifest_table_->UntrackFiles(key, file_ids);
+      }
+    }
+  }
+  return Status::OK();
 }
 
 // 判断当前 Column Family 是否为 Delta Column Family。

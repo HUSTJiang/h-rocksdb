@@ -5580,6 +5580,10 @@ Status VersionSet::ProcessManifestWrites(
           if (e->HasFullHistoryTsLow()) {
             cfd->SetFullHistoryTsLow(e->GetFullHistoryTsLow());
           }
+          s = cfd->ApplyGDCTManifestRecords(*e);
+          if (!s.ok()) {
+            break;
+          }
         }
         if (e->has_min_log_number_to_keep_) {
           last_min_log_number_to_keep =
@@ -5587,15 +5591,19 @@ Status VersionSet::ProcessManifestWrites(
         }
       }
 
-      if (last_min_log_number_to_keep != 0) {
+      if (s.ok() && last_min_log_number_to_keep != 0) {
         MarkMinLogNumberToKeep(last_min_log_number_to_keep);
       }
 
-      for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
-        ColumnFamilyData* cfd = versions[i]->cfd_;
-        AppendVersion(cfd, versions[i]);
+      if (s.ok()) {
+        for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
+          ColumnFamilyData* cfd = versions[i]->cfd_;
+          AppendVersion(cfd, versions[i]);
+        }
       }
     }
+  }
+  if (s.ok()) {
     assert(max_last_sequence >= descriptor_last_sequence_);
     descriptor_last_sequence_ = max_last_sequence;
     manifest_file_number_ = pending_manifest_file_number_;
@@ -6579,6 +6587,23 @@ Status VersionSet::WriteCurrentStateToManifest(
       io_s = WriteVersionEditToManifest(edit, log);
       if (!io_s.ok()) {
         return io_s;
+      }
+    }
+
+    if (cfd->IsDeltaColumnFamily() && cfd->gdct_manifest_table() != nullptr) {
+      const auto barriers =
+          cfd->gdct_manifest_table()->GetAllCommittedBarriers();
+      if (!barriers.empty()) {
+        VersionEdit gdct_edit;
+        gdct_edit.SetColumnFamily(cfd->GetID());
+        for (const auto& barrier : barriers) {
+          gdct_edit.AddGDCTBarrier(barrier.key.cuid, barrier.scan_min_csn,
+                                   barrier.publish_csn, barrier.publish_lsn);
+        }
+        io_s = WriteVersionEditToManifest(gdct_edit, log);
+        if (!io_s.ok()) {
+          return io_s;
+        }
       }
     }
   }

@@ -487,13 +487,11 @@ void MergeDeleteWorkload(const BenchConfig& config, const std::string& mode,
       RequireOk(txn->SetCsnForValidation(
                     ctx->next_csn.load(std::memory_order_acquire)),
                 "txn.SetCsnForValidation");
-      // for delta HUST: set scan barrier (simulates iter->GetMaxVisible*)
+      // for delta HUST: set scan barrier at merge-scan snapshot CSN.
       auto* gaussdb_txn =
           static_cast<GaussdbTxn*>(txn);
-      auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
       gaussdb_txn->SetDeltaMergeScanBarrier(
-          db_impl->GetLatestSequenceNumber(),
-          ctx->next_csn.load(std::memory_order_acquire) - 1);
+          ctx->next_csn.load(std::memory_order_acquire));
     }
 
     for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
@@ -522,12 +520,10 @@ void SetLifecycleMergeBarrier(const std::string& mode, BenchContext* ctx,
     RequireOk(txn->SetCsnForValidation(
                   ctx->next_csn.load(std::memory_order_acquire)),
               step + ".SetCsnForValidation");
-    // for delta HUST: set scan barrier (simulates iter->GetMaxVisible*)
+    // for delta HUST: set scan barrier at merge-scan snapshot CSN.
     auto* gaussdb_txn = static_cast<GaussdbTxn*>(txn);
-    auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
     gaussdb_txn->SetDeltaMergeScanBarrier(
-        db_impl->GetLatestSequenceNumber(),
-        ctx->next_csn.load(std::memory_order_acquire) - 1);
+        ctx->next_csn.load(std::memory_order_acquire));
   } else {
     RequireOk(txn->FlushWriteBufferToDB(), step + ".FlushWriteBufferToDB");
   }
