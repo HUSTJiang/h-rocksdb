@@ -48,6 +48,22 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+DeltaL0PartitionDirectoryOptions BuildDeltaL0PartitionDirectoryOptions(
+    const DeltaOptions& options) {
+  DeltaL0PartitionDirectoryOptions directory_options;
+  directory_options.target_tables_per_partition =
+      options.l0_target_tables_per_partition;
+  directory_options.split_factor = options.l0_split_factor;
+  directory_options.min_tables_to_split = options.l0_min_tables_to_split;
+  directory_options.max_partition_count =
+      static_cast<size_t>(options.l0_max_partition_count);
+  directory_options.observed_table_ids_per_partition_snapshot =
+      options.l0_observed_table_ids_per_partition_snapshot;
+  return directory_options;
+}
+}  // namespace
+
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
     : cfd_(column_family_data), db_(db), mutex_(mutex) {
@@ -568,8 +584,11 @@ ColumnFamilyData::ColumnFamilyData(
       // 只有名为 "delta" 的 Column Family 才需要维护 Delta L0 分区目录；
       // 普通 Column Family 不启用该功能，因此保持为 nullptr。
       delta_l0_partition_directory_(
-          IsDeltaColumnFamilyName(name) ? new DeltaL0PartitionDirectory()
-                                        : nullptr),
+          IsDeltaColumnFamilyName(name)
+              ? new DeltaL0PartitionDirectory(
+                    BuildDeltaL0PartitionDirectoryOptions(
+                        cf_options.delta_options))
+              : nullptr),
       // for delta HUST
       gdct_manifest_table_(
           IsDeltaColumnFamilyName(name)

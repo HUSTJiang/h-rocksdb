@@ -192,7 +192,13 @@ class FilePicker {
     if (!search_ended_) {
       // Prefetch Level 0 table data to avoid cache miss if possible.
       for (unsigned int i = 0; i < (*level_files_brief_)[0].num_files; ++i) {
-        auto* r = (*level_files_brief_)[0].files[i].fd.table_reader;
+        const auto& file = (*level_files_brief_)[0].files[i];
+        if (delta_l0_pruning_enabled_ &&
+            !DeltaL0FileMayContainTableId(*file.file_metadata,
+                                          delta_l0_target_tableid_)) {
+          continue;
+        }
+        auto* r = file.fd.table_reader;
         if (r) {
           r->Prepare(ikey);
         }
@@ -3285,7 +3291,10 @@ double ScoreDeltaL0CurrentPartition(
     const DeltaL0CurrentPartitionStats& stats,
     const MutableCFOptions& mutable_cf_options) {
   const double target_l0_bytes = static_cast<double>(
-      std::max<uint64_t>(1, mutable_cf_options.max_compaction_bytes));
+      std::max<uint64_t>(
+          1, mutable_cf_options.delta_l0_partition_max_bytes == 0
+                 ? mutable_cf_options.max_compaction_bytes
+                 : mutable_cf_options.delta_l0_partition_max_bytes));
   const double target_l0_files = static_cast<double>(
       std::max(1, mutable_cf_options.level0_file_num_compaction_trigger));
   const double file_ratio =

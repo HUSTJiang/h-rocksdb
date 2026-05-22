@@ -237,12 +237,16 @@ class DeltaPartitionedFlushIterator : public InternalIterator {
       return;
     }
 
-    if (tableid != last_tableid_) {
-      directory_->Observe(tableid);
+    DeltaL0Partition key_partition;
+    if (tableid == last_tableid_) {
+      key_partition = directory_->Lookup(tableid);
+    } else {
+      key_partition = directory_->LookupAndRegister(tableid);
       last_tableid_ = tableid;
     }
 
-    valid_ = current_partition_.Contains(tableid);
+    valid_ = key_partition.partition_id == current_partition_.partition_id &&
+             key_partition.generation == current_partition_.generation;
   }
 
   // 被包装的底层 iterator，负责实际遍历 memtable/internal key-value。

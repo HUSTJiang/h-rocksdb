@@ -2235,7 +2235,7 @@ TEST_F(DBPropertiesTest, DeltaL0ReopenRestoresDirectoryState) {
     ASSERT_OK(Put(1, DeltaTestKey(tableid, 4), "high-after-split"));
   }
   ASSERT_OK(Flush(1));
-  ASSERT_EQ(4, NumTableFilesAtLevel(0, 1));
+  ASSERT_EQ(5, NumTableFilesAtLevel(0, 1));
 
   bool saw_low_child_before_reopen = false;
   bool saw_high_child_before_reopen = false;
@@ -2259,7 +2259,7 @@ TEST_F(DBPropertiesTest, DeltaL0ReopenRestoresDirectoryState) {
   directory = delta_cfd->delta_l0_partition_directory();
   ASSERT_NE(nullptr, directory);
   ASSERT_EQ(2U, directory->PartitionCount());
-  ASSERT_EQ(4, NumTableFilesAtLevel(0, 1));
+  ASSERT_EQ(5, NumTableFilesAtLevel(0, 1));
 
   bool saw_generation_one_file_after_reopen = false;
   for (FileMetaData* file_meta : delta_cfd->current()->storage_info()->LevelFiles(0)) {
@@ -2281,7 +2281,7 @@ TEST_F(DBPropertiesTest, DeltaL0ReopenRestoresDirectoryState) {
   ASSERT_EQ("2", delta_stats.at("partition_count"));
   ASSERT_EQ("1", delta_stats.at("split_count"));
   ASSERT_GT(std::stoull(delta_stats.at("directory_snapshot_bytes")), 0U);
-  ASSERT_EQ("4", delta_stats.at("get_l0_candidate_files_before_prune"));
+  ASSERT_EQ("5", delta_stats.at("get_l0_candidate_files_before_prune"));
   ASSERT_EQ("2", delta_stats.at("get_l0_candidate_files_after_prune"));
   ASSERT_EQ("2", delta_stats.at("old_parent_l0_file_count"));
 }

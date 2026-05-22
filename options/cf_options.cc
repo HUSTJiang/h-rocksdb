@@ -193,6 +193,27 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct DeltaOptions, sharding_count),
           OptionType::kUInt32T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"l0_target_tables_per_partition",
+         {offsetof(struct DeltaOptions, l0_target_tables_per_partition),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_split_factor",
+         {offsetof(struct DeltaOptions, l0_split_factor),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_min_tables_to_split",
+         {offsetof(struct DeltaOptions, l0_min_tables_to_split),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_max_partition_count",
+         {offsetof(struct DeltaOptions, l0_max_partition_count),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_observed_table_ids_per_partition_snapshot",
+         {offsetof(struct DeltaOptions,
+                   l0_observed_table_ids_per_partition_snapshot),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
 };
 
 static std::unordered_map<std::string, OptionTypeInfo>
@@ -292,6 +313,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionTypeFlags::kMutable}},
         {"max_compaction_bytes",
          {offsetof(struct MutableCFOptions, max_compaction_bytes),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"delta_l0_partition_max_bytes",
+         {offsetof(struct MutableCFOptions, delta_l0_partition_max_bytes),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
         {"ignore_max_compaction_bytes_for_input",
@@ -1073,6 +1098,8 @@ void MutableCFOptions::Dump(Logger* log) const {
                  level0_stop_writes_trigger);
   ROCKS_LOG_INFO(log, "                     max_compaction_bytes: %" PRIu64,
                  max_compaction_bytes);
+  ROCKS_LOG_INFO(log, "          delta_l0_partition_max_bytes: %" PRIu64,
+                 delta_l0_partition_max_bytes);
   ROCKS_LOG_INFO(log, "    ignore_max_compaction_bytes_for_input: %s",
                  ignore_max_compaction_bytes_for_input ? "true" : "false");
   ROCKS_LOG_INFO(log, "                    target_file_size_base: %" PRIu64,

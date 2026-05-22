@@ -117,6 +117,11 @@ struct DeltaL0CurrentPartitionRegion {
   uint64_t tableid_end = 0;
 };
 
+bool HasBlockingDeltaL0FilesForParallelRegion(
+    const VersionStorageInfo& storage_info,
+    const DeltaL0PartitionDirectory& directory,
+    const DeltaL0CurrentPartitionRegion& region);
+
 bool RestoreDeltaL0DirectoryFromStorage(const VersionStorageInfo& storage_info,
                                         DeltaL0PartitionDirectory* directory) {
   assert(directory != nullptr);
@@ -130,15 +135,13 @@ bool RestoreDeltaL0DirectoryFromStorage(const VersionStorageInfo& storage_info,
   return true;
 }
 
-bool HasUnsafeDeltaL0FilesForParallelCompaction(
-    const VersionStorageInfo& storage_info,
-    const DeltaL0PartitionDirectory& directory) {
+bool HasLegacyDeltaL0FilesForParallelCompaction(
+    const VersionStorageInfo& storage_info) {
   for (const auto* file_meta : storage_info.LevelFiles(0)) {
     if (file_meta == nullptr || file_meta->being_compacted) {
       continue;
     }
-    if (DeltaL0FileIsLegacyWithoutMeta(*file_meta) ||
-        DeltaL0FileIsOldParent(*file_meta, directory)) {
+    if (DeltaL0FileIsLegacyWithoutMeta(*file_meta)) {
       return true;
     }
   }
@@ -184,7 +187,7 @@ bool TryGetDeltaL0CurrentPartitionRegionForFiles(
 
   DeltaL0PartitionDirectory directory;
   RestoreDeltaL0DirectoryFromStorage(storage_info, &directory);
-  if (HasUnsafeDeltaL0FilesForParallelCompaction(storage_info, directory)) {
+  if (HasLegacyDeltaL0FilesForParallelCompaction(storage_info)) {
     return false;
   }
 
@@ -216,6 +219,10 @@ bool TryGetDeltaL0CurrentPartitionRegionForFiles(
   if (!initialized) {
     return false;
   }
+  if (HasBlockingDeltaL0FilesForParallelRegion(storage_info, directory,
+                                               current_region)) {
+    return false;
+  }
   *region = current_region;
   return true;
 }
@@ -225,6 +232,32 @@ bool DeltaL0CurrentPartitionRegionsOverlap(
     const DeltaL0CurrentPartitionRegion& rhs) {
   return !(lhs.tableid_end < rhs.tableid_begin ||
            rhs.tableid_end < lhs.tableid_begin);
+}
+
+bool DeltaL0CurrentPartitionRegionOverlapsFile(
+    const DeltaL0CurrentPartitionRegion& region,
+    const FileMetaData& file_meta) {
+  return DeltaL0FileMayOverlapTableIdRange(file_meta, region.tableid_begin,
+                                           region.tableid_end);
+}
+
+bool HasBlockingDeltaL0FilesForParallelRegion(
+    const VersionStorageInfo& storage_info,
+    const DeltaL0PartitionDirectory& directory,
+    const DeltaL0CurrentPartitionRegion& region) {
+  for (const auto* file_meta : storage_info.LevelFiles(0)) {
+    if (file_meta == nullptr || file_meta->being_compacted) {
+      continue;
+    }
+    if (DeltaL0FileIsLegacyWithoutMeta(*file_meta)) {
+      return true;
+    }
+    if (DeltaL0FileIsOldParent(*file_meta, directory) &&
+        DeltaL0CurrentPartitionRegionOverlapsFile(region, *file_meta)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool SameDeltaL0CurrentPartition(
@@ -316,7 +349,7 @@ bool TryPickDeltaParallelIntraL0Compaction(
 
   DeltaL0PartitionDirectory directory;
   RestoreDeltaL0DirectoryFromStorage(*vstorage, &directory);
-  if (HasUnsafeDeltaL0FilesForParallelCompaction(*vstorage, directory)) {
+  if (HasLegacyDeltaL0FilesForParallelCompaction(*vstorage)) {
     return false;
   }
 
@@ -330,7 +363,11 @@ bool TryPickDeltaParallelIntraL0Compaction(
     DeltaL0CurrentPartitionRegion seed_region;
     if (!TryGetDeltaL0CurrentPartitionRegion(directory, *seed_file,
                                              &seed_region)) {
-      return false;
+      continue;
+    }
+    if (HasBlockingDeltaL0FilesForParallelRegion(*vstorage, directory,
+                                                 seed_region)) {
+      continue;
     }
 
     bool already_tried = false;
@@ -355,7 +392,7 @@ bool TryPickDeltaParallelIntraL0Compaction(
       DeltaL0CurrentPartitionRegion file_region;
       if (!TryGetDeltaL0CurrentPartitionRegion(directory, *file_meta,
                                                &file_region)) {
-        return false;
+        continue;
       }
       if (SameDeltaL0CurrentPartition(file_region, seed_region)) {
         partition_files.push_back(file_meta);
@@ -393,12 +430,15 @@ bool CollectDeltaL0CurrentPartitionFiles(
 
   DeltaL0PartitionDirectory directory;
   RestoreDeltaL0DirectoryFromStorage(*vstorage, &directory);
-  if (HasUnsafeDeltaL0FilesForParallelCompaction(*vstorage, directory)) {
+  if (HasLegacyDeltaL0FilesForParallelCompaction(*vstorage)) {
     return false;
   }
 
   DeltaL0CurrentPartitionRegion region;
   if (!TryGetDeltaL0CurrentPartitionRegion(directory, *seed_file, &region)) {
+    return false;
+  }
+  if (HasBlockingDeltaL0FilesForParallelRegion(*vstorage, directory, region)) {
     return false;
   }
 
@@ -412,7 +452,7 @@ bool CollectDeltaL0CurrentPartitionFiles(
     DeltaL0CurrentPartitionRegion file_region;
     if (!TryGetDeltaL0CurrentPartitionRegion(directory, *file_meta,
                                              &file_region)) {
-      return false;
+      continue;
     }
     if (file_region.partition_id == region.partition_id &&
         file_region.partition_generation == region.partition_generation) {
@@ -468,7 +508,10 @@ double ScoreDeltaL0CompactionPartition(
     const DeltaL0CompactionPartitionStats& stats,
     const MutableCFOptions& mutable_cf_options) {
   const double target_l0_bytes = static_cast<double>(
-      std::max<uint64_t>(1, mutable_cf_options.max_compaction_bytes));
+      std::max<uint64_t>(
+          1, mutable_cf_options.delta_l0_partition_max_bytes == 0
+                 ? mutable_cf_options.max_compaction_bytes
+                 : mutable_cf_options.delta_l0_partition_max_bytes));
   const double target_l0_files = static_cast<double>(
       std::max(1, mutable_cf_options.level0_file_num_compaction_trigger));
   return static_cast<double>(stats.total_bytes) / target_l0_bytes +

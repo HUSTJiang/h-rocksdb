@@ -7018,10 +7018,11 @@ TEST_F(DBCompactionTestL0FilesMisorderCorruption,
       ASSERT_OK(Put(1, DeltaTestKey(1032, flush_round), "split-high"));
     }
     ASSERT_OK(Flush(1));
-    ASSERT_EQ(static_cast<int>(flush_round + 1), NumTableFilesAtLevel(0, 1));
+    ASSERT_EQ(flush_round == 6 ? 8 : static_cast<int>(flush_round + 1),
+              NumTableFilesAtLevel(0, 1));
     ASSERT_EQ(flush_round == 6 ? 2U : 1U, directory->PartitionCount());
   }
-  ASSERT_EQ(7, NumTableFilesAtLevel(0, 1));
+  ASSERT_EQ(8, NumTableFilesAtLevel(0, 1));
 
   SetupSyncPoints("FindIntraL0Compaction");
   ResumeCompactionThread();
@@ -7034,31 +7035,52 @@ TEST_F(DBCompactionTestL0FilesMisorderCorruption,
   dbfull()->TEST_GetFilesMetaData(handles_[1], &level_to_files);
   ASSERT_GE(level_to_files.size(), 1U);
 
-  const FileMetaData* low_file = nullptr;
-  const FileMetaData* high_file = nullptr;
+  bool saw_low_partition_file = false;
+  bool saw_high_partition_file = false;
+  bool saw_high_tail_tableid = false;
   bool saw_parent_file = false;
+  uint64_t low_partition_id = 0;
+  uint64_t high_partition_id = 0;
   for (const auto& file : level_to_files[0]) {
     ASSERT_TRUE(file.delta_l0_meta.valid);
     ASSERT_EQ(1U, file.delta_l0_meta.partition_generation);
     if (file.delta_l0_meta.tableid_max < 1000) {
-      low_file = &file;
+      ASSERT_EQ(1U, file.delta_l0_meta.tableid_min);
+      ASSERT_EQ(32U, file.delta_l0_meta.tableid_max);
+      if (saw_low_partition_file) {
+        ASSERT_EQ(low_partition_id, file.delta_l0_meta.partition_id);
+      } else {
+        low_partition_id = file.delta_l0_meta.partition_id;
+      }
+      saw_low_partition_file = true;
     } else {
-      high_file = &file;
+      if (saw_high_partition_file || saw_high_tail_tableid) {
+        ASSERT_EQ(high_partition_id, file.delta_l0_meta.partition_id);
+      } else {
+        high_partition_id = file.delta_l0_meta.partition_id;
+      }
+      if (file.delta_l0_meta.tableid_min == 1000) {
+        ASSERT_TRUE(file.delta_l0_meta.tableid_max == 1031 ||
+                    file.delta_l0_meta.tableid_max == 1032);
+        saw_high_tail_tableid =
+            saw_high_tail_tableid || file.delta_l0_meta.tableid_max == 1032;
+        saw_high_partition_file = true;
+      } else {
+        ASSERT_EQ(1032U, file.delta_l0_meta.tableid_min);
+        ASSERT_EQ(1032U, file.delta_l0_meta.tableid_max);
+        saw_high_tail_tableid = true;
+      }
     }
     saw_parent_file = saw_parent_file ||
                       (file.delta_l0_meta.tableid_min == 1 &&
                        file.delta_l0_meta.tableid_max == 1031);
   }
 
-  ASSERT_NE(nullptr, low_file);
-  ASSERT_NE(nullptr, high_file);
+  ASSERT_TRUE(saw_low_partition_file);
+  ASSERT_TRUE(saw_high_partition_file);
+  ASSERT_TRUE(saw_high_tail_tableid);
   ASSERT_FALSE(saw_parent_file);
-  ASSERT_EQ(1U, low_file->delta_l0_meta.tableid_min);
-  ASSERT_EQ(32U, low_file->delta_l0_meta.tableid_max);
-  ASSERT_EQ(1000U, high_file->delta_l0_meta.tableid_min);
-  ASSERT_EQ(1032U, high_file->delta_l0_meta.tableid_max);
-  ASSERT_NE(low_file->delta_l0_meta.partition_id,
-            high_file->delta_l0_meta.partition_id);
+  ASSERT_NE(low_partition_id, high_partition_id);
 }
 
 // DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: end-to-end persistence coverage
