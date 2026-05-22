@@ -14,7 +14,10 @@
 #include "db/delta_l0.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
+#include "db/log_reader.h"
+#include "db/version_edit.h"
 #include "file/file_util.h"
+#include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -366,17 +369,13 @@ HotspotManager::HotspotManager(const ImmutableOptions& options,
   env_->CreateDirIfMissing(data_dir_);
   DiagLogOpen((data_dir_ + "/delta_diag.log").c_str());
   LifecycleLogOpen((data_dir_ + "/hotsst_lifecycle.log").c_str());
-  RecoverGDCT();
-  InitPersistence();
-  StartSnapshotWorker();
 }
 
-HotspotManager::~HotspotManager() {
-  StopSnapshotWorker();
-}
+HotspotManager::~HotspotManager() = default;
 
 void HotspotManager::SetGaussdbTxnDB(GaussdbTxnDB* db) {
   gaussdb_txn_db_ = db;
+  ReplayManifestState().PermitUncheckedError();
   RecoverLiveFileRefs();
 }
 
@@ -385,27 +384,8 @@ void HotspotManager::SetScheduleDeltaWorkCallback(
   schedule_delta_work_callback_ = std::move(callback);
 }
 
-void HotspotManager::UpdateOldestActiveReaderSnapCsn(
-    uint64_t oldest_snap_csn) {
-  const uint64_t previous =
-      oldest_active_reader_snap_csn_.load(std::memory_order_acquire);
-  if (previous == oldest_snap_csn) {
-    return;
-  }
-  oldest_active_reader_snap_csn_.store(oldest_snap_csn,
-                                       std::memory_order_release);
-  if (previous == UINT64_MAX || oldest_snap_csn == UINT64_MAX ||
-      oldest_snap_csn > previous) {
-    MarkPruneDirty();
-  }
-}
-
 bool HotspotManager::HasPendingGDCTFlush() const {
   if (!live_file_refs_ready_.load(std::memory_order_acquire)) {
-    return false;
-  }
-  if (oldest_active_reader_snap_csn_.load(std::memory_order_acquire) ==
-      UINT64_MAX) {
     return false;
   }
   return prune_completed_epoch_.load(std::memory_order_acquire) <
@@ -469,10 +449,8 @@ bool HotspotManager::ShouldHideForRead(const Slice& key,
   return delete_table_.ShouldHideForRead(gdct_key, row_csn, reader_snap_csn);
 }
 
-bool HotspotManager::ShouldDropDuringCompaction(
-    const Slice& key, SequenceNumber put_seq,
-    uint64_t oldest_active_reader_snap_csn) const {
-  (void)oldest_active_reader_snap_csn;
+bool HotspotManager::ShouldDropDuringCompaction(const Slice& key,
+                                                SequenceNumber put_seq) const {
   compaction_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
   if (!ExtractGDCTKey(key, &gdct_key)) return false;
@@ -505,20 +483,6 @@ void HotspotManager::ApplyNewSSTToGDCT(uint64_t file_id,
   for (const auto& k : keys) {
     delete_table_.ApplyFlushChange(k, file_ref);
   }
-
-  GDCTJournalRecord record;
-  record.record_type = GDCTRecordType::kFileRefAdd;
-  record.file_id = file_id;
-  record.file_ref_keys = keys;
-
-  Status s = AppendJournalRecords({record});
-  if (!s.ok()) {
-    ROCKS_LOG_WARN(info_log_,
-                   "[GDCT] Failed to persist file_ref add for file=%" PRIu64 ": %s",
-                   file_id, s.ToString().c_str());
-    return;
-  }
-  MaybeScheduleStateSnapshot();
 }
 
 void HotspotManager::RemoveSSTFromGDCT(uint64_t file_id,
@@ -528,25 +492,19 @@ void HotspotManager::RemoveSSTFromGDCT(uint64_t file_id,
     return;
   }
 
+  Status s = PersistFileRefDelta(file_id, keys, GDCTFileRefDeltaOp::kDel);
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(info_log_,
+                   "[GDCT] Failed to persist file_ref del for file=%" PRIu64
+                   ": %s",
+                   file_id, s.ToString().c_str());
+    return;
+  }
   const std::vector<uint64_t> file_ids{file_id};
   for (const auto& k : keys) {
     delete_table_.UntrackFiles(k, file_ids);
   }
-
-  GDCTJournalRecord record;
-  record.record_type = GDCTRecordType::kFileRefDel;
-  record.file_id = file_id;
-  record.file_ref_keys = keys;
-
-  Status s = AppendJournalRecords({record});
-  if (!s.ok()) {
-    ROCKS_LOG_WARN(info_log_,
-                   "[GDCT] Failed to persist file_ref del for file=%" PRIu64 ": %s",
-                   file_id, s.ToString().c_str());
-    return;
-  }
   MarkPruneDirty();
-  MaybeScheduleStateSnapshot();
 }
 
 bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {
@@ -605,38 +563,51 @@ void HotspotManager::UpdatePendingMergePublishLSN(Xid xid,
   }
 }
 
-void HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
+Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
   std::vector<PendingMergeRecord> pending;
   {
     std::lock_guard<std::mutex> lock(pending_merges_mutex_);
     auto it = pending_merges_.find(xid);
-    if (it == pending_merges_.end()) return;
-    pending = std::move(it->second);
-    pending_merges_.erase(it);
+    if (it == pending_merges_.end()) {
+      return Status::OK();
+    }
+    pending = it->second;
+  }
+
+  if (gaussdb_txn_db_ == nullptr) {
+    return Status::InvalidArgument("GaussdbTxnDB not attached");
+  }
+
+  auto* db_impl = static_cast_with_check<DBImpl>(gaussdb_txn_db_->GetRootDB());
+  if (db_impl == nullptr || db_impl->GetVersionSet() == nullptr) {
+    return Status::InvalidArgument("DBImpl not ready for GDCT manifest edit");
+  }
+  auto* delta_cfd = db_impl->GetVersionSet()->GetColumnFamilySet()->GetColumnFamily(
+      delta_cf_name_);
+  if (delta_cfd == nullptr || delta_cfd->IsDropped()) {
+    return Status::NotFound("delta column family not found for GDCT");
+  }
+
+  VersionEdit edit;
+  // for delta HUST
+  // Stage committed barriers as MANIFEST metadata first. In-memory publish
+  // happens only after LogAndApply succeeds.
+  for (const auto& rec : pending) {
+    edit.AddGDCTBarrier(rec.gdct_key.cuid, rec.scan_min_csn, publish_csn,
+                        rec.publish_lsn);
+  }
+
+  Status s = db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+  if (!s.ok()) {
+    ROCKS_LOG_ERROR(info_log_,
+                    "[GDCT] OnCUCommit: manifest persist failed for xid=%" PRIu64
+                    ": %s",
+                    xid, s.ToString().c_str());
+    return s;
   }
 
   bool published_any = false;
   for (const auto& rec : pending) {
-    // Persist barrier to journal BEFORE publishing in-memory.
-    GDCTJournalRecord journal_rec;
-    journal_rec.record_type = GDCTRecordType::kMergeCommit;
-    journal_rec.key = rec.gdct_key;
-    journal_rec.scan_min_csn = rec.scan_min_csn;
-    journal_rec.publish_csn = publish_csn;
-    journal_rec.publish_lsn = rec.publish_lsn;
-
-    Status s = PersistBarrier(journal_rec);
-    if (!s.ok()) {
-      ROCKS_LOG_ERROR(info_log_,
-                      "[GDCT] OnCUCommit: journal persist failed for "
-                      "xid=%" PRIu64 " cuid=%" PRIu64 ": %s",
-                      xid, rec.gdct_key.cuid, s.ToString().c_str());
-      // If journal fails, we must NOT publish the barrier in memory.
-      // The tombstones were already suppressed, but on restart WAL replay
-      // will re-apply them since GDCT barrier won't be recovered.
-      continue;
-    }
-
     delete_table_.PublishCommittedRecord(rec.gdct_key, rec.scan_min_csn,
                                          publish_csn, rec.publish_lsn);
     published_any = true;
@@ -648,15 +619,137 @@ void HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
              rec.publish_lsn);
   }
 
+  {
+    std::lock_guard<std::mutex> lock(pending_merges_mutex_);
+    pending_merges_.erase(xid);
+  }
+
   if (published_any) {
     MarkPruneDirty();
-    ScheduleStateSnapshot();
   }
+  return Status::OK();
 }
 
 void HotspotManager::OnCURollback(Xid xid) {
   std::lock_guard<std::mutex> lock(pending_merges_mutex_);
   pending_merges_.erase(xid);
+}
+
+ColumnFamilyData* HotspotManager::GetDeltaColumnFamilyData(DBImpl* db_impl) const {
+  if (db_impl == nullptr || db_impl->GetVersionSet() == nullptr ||
+      db_impl->GetVersionSet()->GetColumnFamilySet() == nullptr) {
+    return nullptr;
+  }
+  return db_impl->GetVersionSet()->GetColumnFamilySet()->GetColumnFamily(
+      delta_cf_name_);
+}
+
+Status HotspotManager::PersistFileRefDelta(uint64_t file_id,
+                                           const std::vector<GDCTKey>& keys,
+                                           GDCTFileRefDeltaOp op) {
+  if (gaussdb_txn_db_ == nullptr) {
+    return Status::InvalidArgument("GaussdbTxnDB not attached");
+  }
+  auto* db_impl = static_cast_with_check<DBImpl>(gaussdb_txn_db_->GetRootDB());
+  auto* delta_cfd = GetDeltaColumnFamilyData(db_impl);
+  if (delta_cfd == nullptr || delta_cfd->IsDropped()) {
+    return Status::NotFound("delta column family not found for GDCT");
+  }
+
+  std::vector<uint64_t> cuids;
+  cuids.reserve(keys.size());
+  for (const auto& key : keys) {
+    cuids.push_back(key.cuid);
+  }
+
+  VersionEdit edit;
+  edit.AddGDCTFileRefDelta(file_id, op, std::move(cuids));
+  return db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+}
+
+Status HotspotManager::PersistBarrierErases(
+    const std::vector<GDCTJournalRecord>& erased) {
+  if (erased.empty()) {
+    return Status::OK();
+  }
+  if (gaussdb_txn_db_ == nullptr) {
+    return Status::InvalidArgument("GaussdbTxnDB not attached");
+  }
+  auto* db_impl = static_cast_with_check<DBImpl>(gaussdb_txn_db_->GetRootDB());
+  auto* delta_cfd = GetDeltaColumnFamilyData(db_impl);
+  if (delta_cfd == nullptr || delta_cfd->IsDropped()) {
+    return Status::NotFound("delta column family not found for GDCT");
+  }
+
+  VersionEdit edit;
+  for (const auto& record : erased) {
+    edit.EraseGDCTBarrier(record.key.cuid, record.scan_min_csn,
+                          record.publish_csn, record.publish_lsn);
+  }
+  return db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+}
+
+Status HotspotManager::ReplayManifestState() {
+  if (gaussdb_txn_db_ == nullptr) {
+    return Status::InvalidArgument("GaussdbTxnDB not attached");
+  }
+  auto* db_impl = static_cast_with_check<DBImpl>(gaussdb_txn_db_->GetRootDB());
+  auto* delta_cfd = GetDeltaColumnFamilyData(db_impl);
+  if (db_impl == nullptr || delta_cfd == nullptr || delta_cfd->IsDropped()) {
+    return Status::OK();
+  }
+
+  const uint64_t manifest_number = db_impl->GetVersionSet()->manifest_file_number();
+  if (manifest_number == 0) {
+    return Status::OK();
+  }
+
+  const std::string manifest_path =
+      DescriptorFileName(db_impl->GetName(), manifest_number);
+  std::unique_ptr<FSSequentialFile> file;
+  IOStatus io_s =
+      db_impl->immutable_db_options().fs->NewSequentialFile(
+          manifest_path, FileOptions(), &file, nullptr);
+  if (!io_s.ok()) {
+    return io_s;
+  }
+
+  delete_table_.Clear();
+  auto file_reader = std::make_unique<SequentialFileReader>(
+      std::move(file), manifest_path, /*io_tracer=*/nullptr);
+  VersionSet::LogReporter reporter;
+  Status log_read_status;
+  reporter.status = &log_read_status;
+  log::Reader reader(nullptr, std::move(file_reader), &reporter,
+                     true /* checksum */, 0 /* log_number */);
+
+  Slice record;
+  std::string scratch;
+  while (reader.ReadRecord(&record, &scratch) && log_read_status.ok()) {
+    VersionEdit edit;
+    Status s = edit.DecodeFrom(record);
+    if (!s.ok()) {
+      return s;
+    }
+    if (edit.GetColumnFamily() != delta_cfd->GetID()) {
+      continue;
+    }
+    for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
+      GDCTKey key;
+      key.cuid = barrier.cuid;
+      delete_table_.PublishCommittedRecord(key, barrier.scan_min_csn,
+                                           barrier.publish_csn,
+                                           barrier.publish_lsn);
+    }
+    for (const auto& barrier : edit.GetGDCTBarrierErases()) {
+      GDCTKey key;
+      key.cuid = barrier.cuid;
+      delete_table_.EraseCommittedBarrier(key, barrier.scan_min_csn,
+                                          barrier.publish_csn,
+                                          barrier.publish_lsn);
+    }
+  }
+  return log_read_status;
 }
 
 // --- Persistence (state + journal) ---
@@ -782,10 +875,6 @@ Status HotspotManager::SyncJournal() {
   if (!journal_writer_) return Status::IOError("journal not open");
   journal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
   return journal_writer_->Sync();
-}
-
-Status HotspotManager::PersistBarrier(const GDCTJournalRecord& record) {
-  return AppendJournalRecords({record});
 }
 
 void HotspotManager::RecoverGDCT() {
@@ -964,8 +1053,6 @@ void HotspotManager::PruneObsoleteBarriersIfNeeded() {
   while (HasPendingGDCTFlush()) {
     const uint64_t requested_epoch =
         prune_requested_epoch_.load(std::memory_order_acquire);
-    const uint64_t oldest =
-        oldest_active_reader_snap_csn_.load(std::memory_order_acquire);
     SequenceNumber min_unflushed_seq = 0;
     if (gaussdb_txn_db_ != nullptr) {
       ColumnFamilyHandle* delta_cf_handle =
@@ -987,16 +1074,20 @@ void HotspotManager::PruneObsoleteBarriersIfNeeded() {
     }
 
     const auto erased =
-        delete_table_.PruneObsoleteRecords(oldest, min_unflushed_seq);
+        delete_table_.GetObsoleteBarrierRecords(min_unflushed_seq);
     if (!erased.empty()) {
-      Status s = AppendJournalRecords(erased);
+      Status s = PersistBarrierErases(erased);
       if (!s.ok()) {
         ROCKS_LOG_WARN(info_log_,
                        "[GDCT] Failed to persist barrier erase records: %s",
                        s.ToString().c_str());
         return;
       }
-      MaybeScheduleStateSnapshot();
+      for (const auto& record : erased) {
+        delete_table_.EraseCommittedBarrier(record.key, record.scan_min_csn,
+                                            record.publish_csn,
+                                            record.publish_lsn);
+      }
     }
 
     const uint64_t latest_epoch =

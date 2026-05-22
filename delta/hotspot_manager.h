@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "delta/global_delete_count_table.h"
+#include "db/version_edit.h"
 #include "options/cf_options.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
@@ -26,6 +27,8 @@ class WritableFile;
 class GaussdbTxnDB;
 class Env;
 class Logger;
+class DBImpl;
+class ColumnFamilyData;
 
 // TLS context set by GaussdbTxn before WriteImpl so that InterceptDelete can
 // capture merge metadata without extra function parameter threading.
@@ -87,8 +90,8 @@ class HotspotManager {
                          uint64_t reader_snap_csn) const;
 
   // Returns true if the delta-CF key can be dropped during compaction.
-  bool ShouldDropDuringCompaction(const Slice& key, SequenceNumber put_seq,
-                                  uint64_t oldest_active_reader_snap_csn) const;
+  bool ShouldDropDuringCompaction(const Slice& key,
+                                  SequenceNumber put_seq) const;
 
   // --- File-tracking ---
 
@@ -110,7 +113,7 @@ class HotspotManager {
   void UpdatePendingMergePublishLSN(Xid xid, SequenceNumber publish_lsn);
 
   // Called from GaussdbTxn::CommitInternal after WriteImpl succeeds.
-  void OnCUCommit(Xid xid, uint64_t publish_csn);
+  Status OnCUCommit(Xid xid, uint64_t publish_csn);
 
   // Called from GaussdbTxn::RollbackInternal to discard pending state.
   void OnCURollback(Xid xid);
@@ -120,11 +123,6 @@ class HotspotManager {
   void ApplyNewSSTToGDCT(uint64_t file_id, const std::string& cuid_blob);
   void RemoveSSTFromGDCT(uint64_t file_id, const std::string& cuid_blob);
 
-  // --- Persistence ---
-
-  Status PersistBarrier(const GDCTJournalRecord& record);
-  void RecoverGDCT();
-
   // --- Helpers ---
 
   bool ExtractGDCTKey(const Slice& key, GDCTKey* gdct_key) const;
@@ -133,12 +131,6 @@ class HotspotManager {
   GlobalDeleteCountTable& GetDeleteTable() { return delete_table_; }
   const GlobalDeleteCountTable& GetDeleteTable() const {
     return delete_table_;
-  }
-
-  void UpdateOldestActiveReaderSnapCsn(uint64_t oldest_snap_csn);
-
-  uint64_t GetOldestActiveReaderSnapCsn() const {
-    return oldest_active_reader_snap_csn_.load(std::memory_order_acquire);
   }
 
   GDCTRuntimeStats GetRuntimeStats() const;
@@ -163,6 +155,11 @@ class HotspotManager {
   // Resolve LSN -> CSN via CSNLog. Returns 0 if lookup fails.
   uint64_t LookupRowCsn(SequenceNumber put_seq) const;
 
+  Status PersistFileRefDelta(uint64_t file_id, const std::vector<GDCTKey>& keys,
+                             GDCTFileRefDeltaOp op);
+  Status PersistBarrierErases(const std::vector<GDCTJournalRecord>& erased);
+  Status ReplayManifestState();
+  ColumnFamilyData* GetDeltaColumnFamilyData(DBImpl* db_impl) const;
   Status InitPersistence();
   void StartSnapshotWorker();
   void StopSnapshotWorker();
@@ -173,6 +170,7 @@ class HotspotManager {
   Status AppendJournalRecord(const GDCTJournalRecord& record);
   Status AppendJournalRecords(const std::vector<GDCTJournalRecord>& records);
   Status SyncJournal();
+  void RecoverGDCT();
   void RecoverFromCurrentStateAndJournal(uint64_t sequence);
   void RecoverJournalFile(const std::string& journal_path, size_t* recovered);
   void RecoverLiveFileRefs();
@@ -196,7 +194,6 @@ class HotspotManager {
   std::unordered_map<Xid, std::vector<PendingMergeRecord>> pending_merges_;
   mutable std::mutex pending_merges_mutex_;
 
-  // Persistence: state + journal
   std::unique_ptr<WritableFile> journal_writer_;
   mutable std::mutex journal_mutex_;
   uint64_t journal_sequence_ = 0;
@@ -223,7 +220,6 @@ class HotspotManager {
   mutable std::atomic<uint64_t> snapshot_schedule_calls_{0};
   mutable std::atomic<uint64_t> snapshot_rotate_calls_{0};
 
-  mutable std::atomic<uint64_t> oldest_active_reader_snap_csn_{UINT64_MAX};
   std::function<void()> schedule_delta_work_callback_;
   std::atomic<uint64_t> prune_requested_epoch_{0};
   std::atomic<uint64_t> prune_completed_epoch_{0};

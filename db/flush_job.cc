@@ -706,7 +706,6 @@ Status FlushJob::MemPurge() {
         /*hotspot_manager=*/nullptr,
         // for delta HUST
         /*enable_gdct_compaction_drop=*/false,
-        /*oldest_active_read_epoch=*/0,
         /*shutting_down=*/nullptr, ioptions->info_log, full_history_ts_low);
 
     // Set earliest sequence number in the new memtable
@@ -1396,6 +1395,16 @@ Status FlushJob::WriteLevel0Table() {
         if (use_delta_partitioned_flush) {
           edit_->SetDeltaL0PartitionSnapshot(
               cfd_->delta_l0_partition_directory()->EncodeSnapshot());
+        }
+        // for delta HUST
+        for (const auto& [file_number, cuid_blob] :
+             pending_gdct_output_file_refs_) {
+          std::vector<uint64_t> cuids;
+          for (const auto& key : DeserializeGDCTCUIDs(cuid_blob)) {
+            cuids.push_back(key.cuid);
+          }
+          edit_->AddGDCTFileRefDelta(file_number, GDCTFileRefDeltaOp::kAdd,
+                                     std::move(cuids));
         }
       }
     }

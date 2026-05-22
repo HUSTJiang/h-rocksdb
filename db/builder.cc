@@ -206,7 +206,6 @@ Status BuildTable(
         /*hotspot_manager=*/nullptr,
         // for delta HUST, add compaction drop option
         /*enable_gdct_compaction_drop=*/false,
-        /*oldest_active_read_epoch=*/0,
         /*shutting_down=*/nullptr, db_options.info_log, full_history_ts_low);
 
     c_iter.SeekToFirst();

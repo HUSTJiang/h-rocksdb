@@ -2785,10 +2785,13 @@ void DBImpl::SchedulePendingCompaction(ColumnFamilyData* cfd) {
   }
 }
 
+// for delta HUST
 void DBImpl::SchedulePendingPurge(std::string fname, std::string dir_to_sync,
-                                  FileType type, uint64_t number, int job_id) {
+                                  FileType type, uint64_t number, int job_id,
+                                  std::string gdct_cuid_blob) {
   mutex_.AssertHeld();
-  PurgeFileInfo file_info(fname, dir_to_sync, type, number, job_id);
+  PurgeFileInfo file_info(std::move(fname), std::move(dir_to_sync),
+                          std::move(gdct_cuid_blob), type, number, job_id);
   purge_files_.insert({{number, std::move(file_info)}});
 }
 

@@ -20,7 +20,67 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-namespace {}  // anonymous namespace
+namespace {
+
+// for delta HUST
+void EncodeGDCTBarrierManifestRecord(const GDCTBarrierManifestRecord& record,
+                                     std::string* dst) {
+  PutVarint64(dst, record.cuid);
+  PutVarint64(dst, record.scan_min_csn);
+  PutVarint64(dst, record.publish_csn);
+  PutVarint64(dst, record.publish_lsn);
+}
+
+// for delta HUST
+Status DecodeGDCTBarrierManifestRecord(Slice* src,
+                                       GDCTBarrierManifestRecord* record) {
+  if (!GetVarint64(src, &record->cuid) ||
+      !GetVarint64(src, &record->scan_min_csn) ||
+      !GetVarint64(src, &record->publish_csn) ||
+      !GetVarint64(src, &record->publish_lsn)) {
+    return Status::Corruption("Invalid GDCT barrier manifest record");
+  }
+  return Status::OK();
+}
+
+// for delta HUST
+void EncodeGDCTFileRefManifestRecord(const GDCTFileRefManifestRecord& record,
+                                     std::string* dst) {
+  PutVarint64(dst, record.file_id);
+  PutVarint32(dst, static_cast<uint32_t>(record.op));
+  PutVarint32(dst, static_cast<uint32_t>(record.cuids.size()));
+  for (uint64_t cuid : record.cuids) {
+    PutVarint64(dst, cuid);
+  }
+}
+
+// for delta HUST
+Status DecodeGDCTFileRefManifestRecord(Slice* src,
+                                       GDCTFileRefManifestRecord* record) {
+  uint32_t op = 0;
+  uint32_t cuid_count = 0;
+  if (!GetVarint64(src, &record->file_id) || !GetVarint32(src, &op) ||
+      !GetVarint32(src, &cuid_count)) {
+    return Status::Corruption("Invalid GDCT file_ref manifest record");
+  }
+  if (op != static_cast<uint32_t>(GDCTFileRefDeltaOp::kAdd) &&
+      op != static_cast<uint32_t>(GDCTFileRefDeltaOp::kDel)) {
+    return Status::Corruption("Unknown GDCT file_ref delta op");
+  }
+  record->op = static_cast<GDCTFileRefDeltaOp>(op);
+  record->cuids.clear();
+  record->cuids.reserve(cuid_count);
+  for (uint32_t index = 0; index < cuid_count; ++index) {
+    uint64_t cuid = 0;
+    if (!GetVarint64(src, &cuid)) {
+      return Status::Corruption("Invalid GDCT file_ref cuid list");
+    }
+    record->cuids.push_back(cuid);
+  }
+  return Status::OK();
+}
+
+}  // anonymous namespace
 
 uint64_t PackFileNumberAndPathId(uint64_t number, uint64_t path_id) {
   assert(number <= kFileNumberMask);
@@ -96,6 +156,10 @@ void VersionEdit::Clear() {
   full_history_ts_low_.clear();
   has_delta_l0_partition_snapshot_ = false;
   delta_l0_partition_snapshot_.clear();
+  // for delta HUST
+  gdct_barrier_adds_.clear();
+  gdct_barrier_erases_.clear();
+  gdct_file_ref_deltas_.clear();
   is_imported_ = false;
   seq_no_ = 0;
   checkpoint_meta_ = CheckpointMetaData();
@@ -337,6 +401,26 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
   if (HasDeltaL0PartitionSnapshot()) {
     PutVarint32(dst, kDeltaL0PartitionSnapshot);
     PutLengthPrefixedSlice(dst, delta_l0_partition_snapshot_);
+  }
+
+  // for delta HUST
+  for (const auto& barrier : gdct_barrier_adds_) {
+    PutVarint32(dst, kGDCTBarrierAdd);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecord(barrier, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+  for (const auto& barrier : gdct_barrier_erases_) {
+    PutVarint32(dst, kGDCTBarrierErase);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecord(barrier, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+  for (const auto& delta : gdct_file_ref_deltas_) {
+    PutVarint32(dst, kGDCTFileRefDelta);
+    std::string encoded;
+    EncodeGDCTFileRefManifestRecord(delta, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
   }
 
   if (is_imported_) {
@@ -1027,6 +1111,54 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         }
         break;
 
+      // for delta HUST
+      case kGDCTBarrierAdd: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_add";
+          break;
+        }
+        GDCTBarrierManifestRecord record;
+        const Status s = DecodeGDCTBarrierManifestRecord(&encoded, &record);
+        if (!s.ok()) {
+          return s;
+        }
+        gdct_barrier_adds_.push_back(std::move(record));
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTBarrierErase: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_erase";
+          break;
+        }
+        GDCTBarrierManifestRecord record;
+        const Status s = DecodeGDCTBarrierManifestRecord(&encoded, &record);
+        if (!s.ok()) {
+          return s;
+        }
+        gdct_barrier_erases_.push_back(std::move(record));
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTFileRefDelta: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_file_ref_delta";
+          break;
+        }
+        GDCTFileRefManifestRecord record;
+        const Status s = DecodeGDCTFileRefManifestRecord(&encoded, &record);
+        if (!s.ok()) {
+          return s;
+        }
+        gdct_file_ref_deltas_.push_back(std::move(record));
+        break;
+      }
+
       case kColumnFamilyImport:
         is_imported_ = true;
         break;
@@ -1251,6 +1383,35 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append("\n DeltaL0PartitionSnapshotBytes: ");
     AppendNumberTo(&r, delta_l0_partition_snapshot_.size());
   }
+  // for delta HUST
+  for (const auto& barrier : gdct_barrier_adds_) {
+    r.append("\n  GDCTBarrierAdd: cuid=");
+    AppendNumberTo(&r, barrier.cuid);
+    r.append(" scan_min_csn=");
+    AppendNumberTo(&r, barrier.scan_min_csn);
+    r.append(" publish_csn=");
+    AppendNumberTo(&r, barrier.publish_csn);
+    r.append(" publish_lsn=");
+    AppendNumberTo(&r, barrier.publish_lsn);
+  }
+  for (const auto& barrier : gdct_barrier_erases_) {
+    r.append("\n  GDCTBarrierErase: cuid=");
+    AppendNumberTo(&r, barrier.cuid);
+    r.append(" scan_min_csn=");
+    AppendNumberTo(&r, barrier.scan_min_csn);
+    r.append(" publish_csn=");
+    AppendNumberTo(&r, barrier.publish_csn);
+    r.append(" publish_lsn=");
+    AppendNumberTo(&r, barrier.publish_lsn);
+  }
+  for (const auto& delta : gdct_file_ref_deltas_) {
+    r.append("\n  GDCTFileRefDelta: file_id=");
+    AppendNumberTo(&r, delta.file_id);
+    r.append(" op=");
+    r.append(delta.op == GDCTFileRefDeltaOp::kAdd ? "add" : "del");
+    r.append(" cuid_count=");
+    AppendNumberTo(&r, delta.cuids.size());
+  }
   if (is_imported_) {
     r.append("\n  ColumnFamilyImport");
     r.append("\n  SequenceNumber: ");
@@ -1437,6 +1598,46 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
   if (HasDeltaL0PartitionSnapshot()) {
     jw << "DeltaL0PartitionSnapshotBytes"
        << static_cast<uint64_t>(delta_l0_partition_snapshot_.size());
+  }
+  // for delta HUST
+  if (!gdct_barrier_adds_.empty()) {
+    jw << "GDCTBarrierAdds";
+    jw.StartArray();
+    for (const auto& barrier : gdct_barrier_adds_) {
+      jw.StartArrayedObject();
+      jw << "CUID" << barrier.cuid;
+      jw << "ScanMinCSN" << barrier.scan_min_csn;
+      jw << "PublishCSN" << barrier.publish_csn;
+      jw << "PublishLSN" << barrier.publish_lsn;
+      jw.EndArrayedObject();
+    }
+    jw.EndArray();
+  }
+  if (!gdct_barrier_erases_.empty()) {
+    jw << "GDCTBarrierErases";
+    jw.StartArray();
+    for (const auto& barrier : gdct_barrier_erases_) {
+      jw.StartArrayedObject();
+      jw << "CUID" << barrier.cuid;
+      jw << "ScanMinCSN" << barrier.scan_min_csn;
+      jw << "PublishCSN" << barrier.publish_csn;
+      jw << "PublishLSN" << barrier.publish_lsn;
+      jw.EndArrayedObject();
+    }
+    jw.EndArray();
+  }
+  if (!gdct_file_ref_deltas_.empty()) {
+    jw << "GDCTFileRefDeltas";
+    jw.StartArray();
+    for (const auto& delta : gdct_file_ref_deltas_) {
+      jw.StartArrayedObject();
+      jw << "FileID" << delta.file_id;
+      jw << "Op"
+         << (delta.op == GDCTFileRefDeltaOp::kAdd ? "add" : "del");
+      jw << "CUIDCount" << static_cast<uint64_t>(delta.cuids.size());
+      jw.EndArrayedObject();
+    }
+    jw.EndArray();
   }
 
   jw.EndObject();

@@ -99,14 +99,13 @@ class GlobalDeleteCountTable {
                               uint64_t publish_csn,
                               SequenceNumber publish_lsn);
 
-  // Prune barriers that are no longer needed by any reader and whose
-  // file_refs have been fully consumed. `min_unflushed_seq` is the earliest
-  // sequence number that may still reside in mutable/immutable memtables for
-  // the delta CF. If it is not greater than a barrier's publish_lsn, that
-  // barrier must be retained even when file_refs are empty.
+  // Prune barriers only after all file_refs have been consumed and the
+  // barrier's publish_lsn is older than any sequence that may still exist in
+  // mutable/immutable memtables for the delta CF.
   std::vector<GDCTJournalRecord> PruneObsoleteRecords(
-      uint64_t oldest_active_reader_snap_csn,
       SequenceNumber min_unflushed_seq);
+  std::vector<GDCTJournalRecord> GetObsoleteBarrierRecords(
+      SequenceNumber min_unflushed_seq) const;
 
   // --- Visibility checks ---
 

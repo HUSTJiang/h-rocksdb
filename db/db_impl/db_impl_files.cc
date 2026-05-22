@@ -8,8 +8,11 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include <cinttypes>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
+#include "delta/delta_cuid_collector.h"
+#include "delta/hotspot_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "db/event_helpers.h"
 #include "db/memtable_list.h"
@@ -22,6 +25,54 @@
 #include "util/defer.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+// for delta HUST
+ColumnFamilyData* FindColumnFamilyDataByName(VersionSet* versions,
+                                             const std::string& cf_name) {
+  if (versions == nullptr || versions->GetColumnFamilySet() == nullptr) {
+    return nullptr;
+  }
+  for (auto* cfd : *versions->GetColumnFamilySet()) {
+    if (cfd != nullptr && cfd->GetName() == cf_name) {
+      return cfd;
+    }
+  }
+  return nullptr;
+}
+
+// for delta HUST
+void MaybeLoadGDCTCUIDBlobForObsoleteFile(VersionSet* versions,
+                                          const FileOptions& file_options,
+                                          ObsoleteFileInfo* file) {
+  if (versions == nullptr || file == nullptr || !file->is_delta_cf ||
+      file->only_delete_metadata || file->metadata == nullptr ||
+      !file->gdct_cuid_blob.empty()) {
+    return;
+  }
+
+  ColumnFamilyData* cfd =
+      FindColumnFamilyDataByName(versions, file->column_family_name);
+  if (cfd == nullptr) {
+    return;
+  }
+
+  std::shared_ptr<const TableProperties> props;
+  Status s = cfd->table_cache()->GetTableProperties(
+      file_options, cfd->internal_comparator(), *file->metadata, &props,
+      cfd->GetLatestMutableCFOptions()->prefix_extractor, /*no_io=*/false);
+  if (!s.ok() || !props) {
+    return;
+  }
+
+  auto it = props->user_collected_properties.find(kGDCTCUIDsPropertyKey);
+  if (it != props->user_collected_properties.end()) {
+    file->gdct_cuid_blob = it->second;
+  }
+}
+
+}  // namespace
 
 uint64_t DBImpl::MinLogNumberToKeep() {
   return versions_->min_log_number_to_keep();
@@ -353,9 +404,10 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
 }
 
 // Delete obsolete files and log status and information of file deletion
-void DBImpl::DeleteObsoleteFileImpl(int job_id, const std::string& fname,
-                                    const std::string& path_to_sync,
-                                    FileType type, uint64_t number) {
+// for delta HUST
+Status DBImpl::DeleteObsoleteFileImpl(int job_id, const std::string& fname,
+                                      const std::string& path_to_sync,
+                                      FileType type, uint64_t number) {
   TEST_SYNC_POINT_CALLBACK("DBImpl::DeleteObsoleteFileImpl::BeforeDeletion",
                            const_cast<std::string*>(&fname));
 
@@ -399,6 +451,7 @@ void DBImpl::DeleteObsoleteFileImpl(int job_id, const std::string& fname,
         &event_logger_, immutable_db_options_.listeners, job_id, number, fname,
         file_deletion_status, GetName());
   }
+  return file_deletion_status;
 }
 
 // Diffs the files listed in filenames and those that do not
@@ -426,11 +479,21 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       candidate_files.size() + state.sst_delete_files.size() +
       state.blob_delete_files.size() + state.log_delete_files.size() +
       state.manifest_delete_files.size());
+  // for delta HUST
+  std::unordered_map<uint64_t, std::string> gdct_cuid_blobs_by_file;
   // We may ignore the dbname when generating the file names.
   for (auto& file : state.sst_delete_files) {
+    // for delta HUST
+    MaybeLoadGDCTCUIDBlobForObsoleteFile(versions_.get(),
+                                         versions_->file_options(),
+                                         &file);
     if (!file.only_delete_metadata) {
       candidate_files.emplace_back(
           MakeTableFileName(file.metadata->fd.GetNumber()), file.path);
+      if (!file.gdct_cuid_blob.empty()) {
+        gdct_cuid_blobs_by_file.emplace(file.metadata->fd.GetNumber(),
+                                        file.gdct_cuid_blob);
+      }
     }
     if (file.metadata->table_reader_handle) {
       table_cache_->Release(file.metadata->table_reader_handle);
@@ -623,11 +686,26 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
     if (!own_files) {
       continue;
     }
+    // for delta HUST
+    auto gdct_blob_it = gdct_cuid_blobs_by_file.find(number);
+    const std::string gdct_cuid_blob =
+        gdct_blob_it == gdct_cuid_blobs_by_file.end() ? std::string()
+                                                      : gdct_blob_it->second;
     if (schedule_only) {
       InstrumentedMutexLock guard_lock(&mutex_);
-      SchedulePendingPurge(fname, dir_to_sync, type, number, state.job_id);
+      SchedulePendingPurge(fname, dir_to_sync, type, number, state.job_id,
+                           gdct_cuid_blob);
     } else {
-      DeleteObsoleteFileImpl(state.job_id, fname, dir_to_sync, type, number);
+      // for delta HUST
+      Status s =
+          DeleteObsoleteFileImpl(state.job_id, fname, dir_to_sync, type, number);
+      if (s.ok() && type == kTableFile && !gdct_cuid_blob.empty()) {
+        HotspotManager* hotspot_manager =
+            immutable_db_options_.hotspot_manager.get();
+        if (hotspot_manager != nullptr) {
+          hotspot_manager->RemoveSSTFromGDCT(number, gdct_cuid_blob);
+        }
+      }
     }
   }
 

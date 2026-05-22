@@ -343,6 +343,25 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
   MaybeScheduleDeltaWork();
 }
 
+// for delta HUST
+Status DBImpl::ApplyGDCTManifestEdit(ColumnFamilyData* cfd,
+                                     VersionEdit* edit) {
+  if (cfd == nullptr || edit == nullptr) {
+    return Status::InvalidArgument("invalid GDCT manifest edit");
+  }
+
+  edit->SetColumnFamily(cfd->GetID());
+  InstrumentedMutexLock l(&mutex_);
+  Status status = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+                                         edit, &mutex_,
+                                         directories_.GetDbDir());
+  if (!status.ok() && versions_->io_status().IsIOError()) {
+    status = error_handler_.SetBGError(versions_->io_status(),
+                                       BackgroundErrorReason::kManifestWrite);
+  }
+  return status;
+}
+
 void DBImpl::BGWorkDelta(void* arg) {
   auto* db = reinterpret_cast<DBImpl*>(arg);
   db->BackgroundDeltaWork();
@@ -1883,6 +1902,7 @@ void DBImpl::BackgroundCallPurge() {
 
     const std::string& fname = purge_file.fname;
     const std::string& dir_to_sync = purge_file.dir_to_sync;
+    const std::string& gdct_cuid_blob = purge_file.gdct_cuid_blob;
     FileType type = purge_file.type;
     uint64_t number = purge_file.number;
     int job_id = purge_file.job_id;
@@ -1890,7 +1910,14 @@ void DBImpl::BackgroundCallPurge() {
     purge_files_.erase(it);
 
     mutex_.Unlock();
-    DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    // for delta HUST
+    Status s = DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    if (s.ok() && type == kTableFile && !gdct_cuid_blob.empty()) {
+      HotspotManager* hotspot_manager = immutable_db_options_.hotspot_manager.get();
+      if (hotspot_manager != nullptr) {
+        hotspot_manager->RemoveSSTFromGDCT(number, gdct_cuid_blob);
+      }
+    }
     mutex_.Lock();
   }
 
@@ -2424,31 +2451,22 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
     if (s.ok() && get_impl_options.get_value && hotspot_manager_ != nullptr &&
         hotspot_manager_->IsDeltaColumnFamily(cfd->GetName()) &&
         lookup_seq != nullptr && *lookup_seq != kMaxSequenceNumber) {
-      bool should_hide = false;
-      if (get_impl_options.callback != nullptr &&
-          get_impl_options.callback->HasDeltaPendingBarrier() &&
-          *lookup_seq <=
-              get_impl_options.callback->GetDeltaPendingBarrier()) {
-        should_hide = true;
-      } else if (hotspot_manager_->ShouldHideForRead(
-                     key, *lookup_seq,
-                     static_cast<uint64_t>(read_options.snapshot_csn))) {
-        should_hide = true;
-      }
+      bool should_hide = hotspot_manager_->ShouldHideForRead(
+          key, *lookup_seq, static_cast<uint64_t>(read_options.snapshot_csn));
       if (should_hide) {
-      if (get_impl_options.value != nullptr) {
-        get_impl_options.value->Reset();
-      }
-      if (get_impl_options.columns != nullptr) {
-        get_impl_options.columns->Reset();
-      }
-      if (get_impl_options.timestamp != nullptr) {
-        get_impl_options.timestamp->clear();
-      }
-      if (get_impl_options.value_found != nullptr) {
-        *get_impl_options.value_found = false;
-      }
-      s = Status::NotFound();
+        if (get_impl_options.value != nullptr) {
+          get_impl_options.value->Reset();
+        }
+        if (get_impl_options.columns != nullptr) {
+          get_impl_options.columns->Reset();
+        }
+        if (get_impl_options.timestamp != nullptr) {
+          get_impl_options.timestamp->clear();
+        }
+        if (get_impl_options.value_found != nullptr) {
+          *get_impl_options.value_found = false;
+        }
+        s = Status::NotFound();
       }
     }
 

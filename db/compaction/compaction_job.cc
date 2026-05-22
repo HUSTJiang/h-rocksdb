@@ -623,34 +623,6 @@ Status CompactionJob::Run() {
   TEST_SYNC_POINT("CompactionJob::Run():Start");
   log_buffer_->FlushBufferToLog();
   LogCompaction();
-  // for delta HUST
-  // Collect gdct_cuids from all input SSTs for the delta CF so that
-  // Install() can deref their GDCT entries after the compaction completes.
-  {
-    HotspotManager* hm = db_options_.hotspot_manager.get();
-    const auto* cfd = compact_->compaction->column_family_data();
-    // for delta HUST
-    const auto& prefix_extractor =
-        compact_->compaction->mutable_cf_options()->prefix_extractor;
-    if (hm != nullptr && hm->IsDeltaColumnFamily(cfd->GetName())) {
-      for (const auto& input_level : *compact_->compaction->inputs()) {
-        for (const FileMetaData* fmeta : input_level.files) {
-          std::shared_ptr<const TableProperties> props;
-          Status ps = cfd->table_cache()->GetTableProperties(
-              file_options_for_read_, cfd->internal_comparator(), *fmeta,
-              &props, prefix_extractor, /*no_io=*/false);
-          if (ps.ok() && props) {
-            auto it = props->user_collected_properties.find(
-                kGDCTCUIDsPropertyKey);
-            if (it != props->user_collected_properties.end()) {
-              input_file_cuids_[fmeta->fd.GetNumber()] = it->second;
-            }
-          }
-        }
-      }
-    }
-  }
-
   const size_t num_threads = compact_->sub_compact_states.size();
   assert(num_threads > 0);
   const uint64_t start_micros = db_options_.clock->NowMicros();
@@ -888,17 +860,6 @@ Status CompactionJob::Install(const MutableCFOptions& mutable_cf_options) {
       }
       output_file_cuids_.clear();
     }
-  }
-  // for delta HUST
-  // GDCT GC: deref all input SSTs consumed by this compaction.
-  if (status.ok() && !input_file_cuids_.empty()) {
-    HotspotManager* hm = db_options_.hotspot_manager.get();
-    if (hm != nullptr) {
-      for (const auto& [fid, blob] : input_file_cuids_) {
-        hm->RemoveSSTFromGDCT(fid, blob);
-      }
-    }
-    input_file_cuids_.clear();
   }
   if (!versions_->io_status().ok()) {
     io_status_ = versions_->io_status();
@@ -1322,10 +1283,6 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   const bool enable_gdct_compaction_drop =
       hotspot_manager != nullptr &&
       hotspot_manager->IsDeltaColumnFamily(cfd->GetName());
-  const uint64_t oldest_active_read_epoch =
-      enable_gdct_compaction_drop
-          ? hotspot_manager->GetOldestActiveReaderSnapCsn()
-          : 0;
 
   auto c_iter = std::make_unique<CompactionIterator>(
       input, cfd->user_comparator(), &merge, versions_->LastSequence(),
@@ -1337,8 +1294,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       sub_compact->compaction, compaction_filter,
       // for delta HUST
       enable_gdct_compaction_drop ? hotspot_manager : nullptr,
-      enable_gdct_compaction_drop,
-      oldest_active_read_epoch, shutting_down_,
+      enable_gdct_compaction_drop, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
       preclude_last_level_min_seqno_);
   c_iter->SeekToFirst();
@@ -1835,6 +1791,15 @@ Status CompactionJob::InstallCompactionResults(
         compaction->column_family_data()->delta_l0_partition_directory();
     if (directory != nullptr) {
       edit->SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
+    }
+  }
+
+  // for delta HUST
+  {
+    std::lock_guard<std::mutex> lock(output_file_cuids_mutex_);
+    for (const auto& [file_id, cuid_blob] : output_file_cuids_) {
+      edit->AddGDCTFileRefDelta(file_id, GDCTFileRefDeltaOp::kAdd,
+                                DeserializeGDCTCUIDs(cuid_blob));
     }
   }
 

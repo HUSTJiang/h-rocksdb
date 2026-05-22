@@ -781,6 +781,12 @@ class VersionStorageInfo {
 struct ObsoleteFileInfo {
   FileMetaData* metadata;
   std::string path;
+  // for delta HUST
+  // Keep enough GDCT context so file_ref can be decremented only when this
+  // obsolete SST is physically deleted.
+  std::string column_family_name;
+  std::string gdct_cuid_blob;
+  bool is_delta_cf = false;
   // If true, the FileMataData should be destroyed but the file should
   // not be deleted. This is because another FileMetaData still references
   // the file, usually because the file is trivial moved so two FileMetadata
@@ -791,9 +797,13 @@ struct ObsoleteFileInfo {
       : metadata(nullptr), only_delete_metadata(false) {}
   ObsoleteFileInfo(FileMetaData* f, const std::string& file_path,
                    std::shared_ptr<CacheReservationManager>
-                       file_metadata_cache_res_mgr_arg = nullptr)
+                       file_metadata_cache_res_mgr_arg = nullptr,
+                   bool is_delta_cf_arg = false,
+                   std::string column_family_name_arg = std::string())
       : metadata(f),
         path(file_path),
+        column_family_name(std::move(column_family_name_arg)),
+        is_delta_cf(is_delta_cf_arg),
         only_delete_metadata(false),
         file_metadata_cache_res_mgr(file_metadata_cache_res_mgr_arg) {}
 
@@ -808,6 +818,10 @@ struct ObsoleteFileInfo {
     path = std::move(rhs.path);
     metadata = rhs.metadata;
     rhs.metadata = nullptr;
+    column_family_name = std::move(rhs.column_family_name);
+    gdct_cuid_blob = std::move(rhs.gdct_cuid_blob);
+    is_delta_cf = rhs.is_delta_cf;
+    rhs.is_delta_cf = false;
     file_metadata_cache_res_mgr = rhs.file_metadata_cache_res_mgr;
     rhs.file_metadata_cache_res_mgr = nullptr;
 

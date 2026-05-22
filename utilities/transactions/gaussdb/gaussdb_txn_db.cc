@@ -465,13 +465,7 @@ struct GaussdbTxnDB::IteratorState {
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                 GaussdbTxn* txn)
       : callback(txn_db, sequence, csn, oldest_lsn,
-                 txn->GetUnpreparedSequenceNumbers()) {
-    // for delta HUST
-    // Pending self-read filtering is being migrated off the old sequence
-    // barrier path. Keep iterator callback neutral until the txn-local read
-    // visibility path is updated to the new scan_min_csn semantics.
-    callback.SetPendingDeltaBarrier(0);
-  }
+                 txn->GetUnpreparedSequenceNumbers()) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;

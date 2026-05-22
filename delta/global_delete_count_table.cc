@@ -121,22 +121,21 @@ bool GlobalDeleteCountTable::PublishCommittedRecord(
 }
 
 std::vector<GDCTJournalRecord> GlobalDeleteCountTable::PruneObsoleteRecords(
-    uint64_t oldest_active_reader_snap_csn, SequenceNumber min_unflushed_seq) {
+    SequenceNumber min_unflushed_seq) {
   std::vector<GDCTJournalRecord> erased;
   for (auto& shard : shards_) {
     std::unique_lock<std::shared_mutex> lock(shard.mutex);
     for (auto it = shard.table.begin(); it != shard.table.end();) {
       auto& entry = it->second;
-      // Remove barriers that no reader can ever need again AND all file_refs
-      // are gone (conservative: only prune if file_refs empty).
+      // Only prune once all file-backed references are gone. Without a
+      // reliable reader watermark, barrier GC stays conservative and only
+      // depends on physical file retirement plus memtable lifetime.
       if (entry.file_refs.empty()) {
         auto keep_begin = std::remove_if(
             entry.committed_barriers.begin(),
             entry.committed_barriers.end(),
-            [oldest_active_reader_snap_csn,
-             min_unflushed_seq](const GDCTBarrier& b) {
-              return oldest_active_reader_snap_csn > b.publish_csn &&
-                     min_unflushed_seq > b.publish_lsn;
+            [min_unflushed_seq](const GDCTBarrier& b) {
+              return min_unflushed_seq > b.publish_lsn;
             });
         for (auto barrier_it = keep_begin;
              barrier_it != entry.committed_barriers.end(); ++barrier_it) {
@@ -154,6 +153,33 @@ std::vector<GDCTJournalRecord> GlobalDeleteCountTable::PruneObsoleteRecords(
         it = shard.table.erase(it);
       } else {
         ++it;
+      }
+    }
+  }
+  return erased;
+}
+
+std::vector<GDCTJournalRecord> GlobalDeleteCountTable::GetObsoleteBarrierRecords(
+    SequenceNumber min_unflushed_seq) const {
+  std::vector<GDCTJournalRecord> erased;
+  for (const auto& shard : shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    for (const auto& kv : shard.table) {
+      const auto& entry = kv.second;
+      if (!entry.file_refs.empty()) {
+        continue;
+      }
+      for (const auto& barrier : entry.committed_barriers) {
+        if (min_unflushed_seq <= barrier.publish_lsn) {
+          continue;
+        }
+        GDCTJournalRecord record;
+        record.record_type = GDCTRecordType::kBarrierErase;
+        record.key = kv.first;
+        record.scan_min_csn = barrier.scan_min_csn;
+        record.publish_csn = barrier.publish_csn;
+        record.publish_lsn = barrier.publish_lsn;
+        erased.push_back(record);
       }
     }
   }

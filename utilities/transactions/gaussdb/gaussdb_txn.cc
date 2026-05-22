@@ -820,7 +820,10 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   if (validation_csn_ != kInvalidCsn) {
     auto* hotspot_mgr = db_impl_->GetHotspotManager();
     if (hotspot_mgr) {
-      hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      if (!s.ok()) {
+        return s;
+      }
     }
   }
 
@@ -1172,11 +1175,6 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-  // for delta HUST
-  // Pending self-read filtering is being migrated off the old sequence
-  // barrier path. Keep point reads neutral until the txn-local read
-  // visibility path is updated to scan_min_csn semantics.
-  callback.SetPendingDeltaBarrier(0);
   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
                                       keys, values, statuses, sorted_input,
                                       &callback);
@@ -1207,8 +1205,6 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-  // for delta HUST
-  callback.SetPendingDeltaBarrier(0);
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
                                             value, &callback);
   if (LIKELY(callback.valid())) {
@@ -1520,7 +1516,10 @@ Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
   if (validation_csn_ != kInvalidCsn) {
     auto* hotspot_mgr = db_impl_->GetHotspotManager();
     if (hotspot_mgr) {
-      hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      if (!s.ok()) {
+        return s;
+      }
     }
   }
   return s;

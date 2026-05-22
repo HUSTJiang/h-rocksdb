@@ -872,9 +872,11 @@ Version::~Version() {
         assert(cfd_ != nullptr);
         uint32_t path_id = f->fd.GetPathId();
         assert(path_id < cfd_->ioptions()->cf_paths.size());
+        // for delta HUST
         vset_->obsolete_files_.push_back(
             ObsoleteFileInfo(f, cfd_->ioptions()->cf_paths[path_id].path,
-                             cfd_->GetFileMetadataCacheReservationManager()));
+                             cfd_->GetFileMetadataCacheReservationManager(),
+                             cfd_->IsDeltaColumnFamily(), cfd_->GetName()));
       }
     }
   }

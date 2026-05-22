@@ -12,6 +12,7 @@
 #include <cinttypes>
 #include <sstream>
 
+#include "delta/hotspot_manager.h"
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_source.h"
 #include "db/version_edit.h"
@@ -19,6 +20,59 @@
 #include "monitoring/persistent_stats_history.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+// for delta HUST
+Status ApplyGDCTManifestRecords(VersionSet* version_set, ColumnFamilyData* cfd,
+                                const VersionEdit& edit) {
+  if (cfd == nullptr || !cfd->IsDeltaColumnFamily()) {
+    return Status::OK();
+  }
+  HotspotManager* hotspot_manager = version_set->db_options()->hotspot_manager.get();
+  if (hotspot_manager == nullptr ||
+      !hotspot_manager->IsDeltaColumnFamily(cfd->GetName())) {
+    return Status::OK();
+  }
+
+  auto& table = hotspot_manager->GetDeleteTable();
+  for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    table.PublishCommittedRecord(key, barrier.scan_min_csn,
+                                 barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& barrier : edit.GetGDCTBarrierErases()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    table.EraseCommittedBarrier(key, barrier.scan_min_csn,
+                                barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
+    if (delta.cuids.empty()) {
+      continue;
+    }
+    if (delta.op == GDCTFileRefDeltaOp::kAdd) {
+      GDCTFileRef file_ref;
+      file_ref.file_id = delta.file_id;
+      for (uint64_t cuid : delta.cuids) {
+        GDCTKey key;
+        key.cuid = cuid;
+        table.ApplyFlushChange(key, file_ref);
+      }
+    } else {
+      const std::vector<uint64_t> file_ids{delta.file_id};
+      for (uint64_t cuid : delta.cuids) {
+        GDCTKey key;
+        key.cuid = cuid;
+        table.UntrackFiles(key, file_ids);
+      }
+    }
+  }
+  return Status::OK();
+}
+
+}  // namespace
 
 void VersionEditHandlerBase::Iterate(log::Reader& reader,
                                      Status* log_read_status) {
@@ -319,6 +373,10 @@ Status VersionEditHandler::OnNonCfOperation(VersionEdit& edit,
           mv_builder_iter->second->AddAllDeleteEdit(edit);
         } else {
           s = builder_iter->second->version_builder()->Apply(&edit);
+        }
+        // for delta HUST
+        if (s.ok()) {
+          s = ApplyGDCTManifestRecords(version_set_, tmp_cfd, edit);
         }
       }
     }

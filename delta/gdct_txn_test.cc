@@ -561,36 +561,26 @@ TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
                                        /*reader_snap_csn=*/21));
 }
 
-TEST(GlobalDeleteCountTableTest, CompactionUsesStrictReaderWatermark) {
+TEST(GlobalDeleteCountTableTest, CompactionDropUsesPublishLsnAndScanMinCsn) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
   const GDCTKey key = MakeGDCTKey(10, 20, 30);
 
   // No barrier yet: can't drop.
   EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*row_csn=*/40,
-      /*oldest_active_reader_snap_csn=*/UINT64_MAX));
+      key, /*row_csn=*/40, /*oldest_sequence_number=*/UINT64_MAX));
 
-  // Publish barrier: scan_max_lsn=50, scan_max_csn=80, publish_csn=100
-  ASSERT_TRUE(table.PublishCommittedRecord(key, /*scan_max_lsn=*/50,
-                                           /*scan_max_csn=*/80,
-                                           /*publish_csn=*/100));
-  // oldest=100 <= publish_csn=100: can't drop
+  ASSERT_TRUE(table.PublishCommittedRecord(key, /*scan_min_csn=*/50,
+                                           /*publish_csn=*/80,
+                                           /*publish_lsn=*/100));
+  // oldest=100 <= publish_lsn=100: can't drop
   EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*row_csn=*/40,
-      /*oldest_active_reader_snap_csn=*/100));
-  // oldest=101 > publish_csn=100 AND > scan_max_csn=80,
-  // put_seq=50 <= scan_max_lsn=50, row_csn=40 <= scan_max_csn=80: drop
+      key, /*row_csn=*/40, /*oldest_sequence_number=*/100));
+  // oldest=101 > publish_lsn=100 and row_csn=40 < scan_min_csn=50: drop
   EXPECT_TRUE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*row_csn=*/40,
-      /*oldest_active_reader_snap_csn=*/101));
-  // put_seq=51 > scan_max_lsn=50: can't drop
+      key, /*row_csn=*/40, /*oldest_sequence_number=*/101));
+  // row_csn=51 >= scan_min_csn=50: can't drop
   EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/51, /*row_csn=*/40,
-      /*oldest_active_reader_snap_csn=*/101));
-  // row_csn=81 > scan_max_csn=80: can't drop
-  EXPECT_FALSE(table.ShouldDropDuringCompaction(
-      key, /*put_seq=*/50, /*row_csn=*/81,
-      /*oldest_active_reader_snap_csn=*/101));
+      key, /*row_csn=*/51, /*oldest_sequence_number=*/101));
 }
 
 TEST(GlobalDeleteCountTableTest, FileRefsAreDeduplicatedAndConservative) {
@@ -1982,7 +1972,6 @@ TEST_F(GDCTTxnTest, CompactionRespectsBlockingReaderSnapCsnWatermark) {
   delete txn;
   oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
 
-  GetHotspotManager()->UpdateOldestActiveReaderSnapCsn(merge_commit_csn);
   ASSERT_NE(CommitBaselineValue(sentinel_key, "sentinel-v2", kSentinelXid2),
             kInvalidCsn);
   FlushDeltaCF();
@@ -1992,7 +1981,6 @@ TEST_F(GDCTTxnTest, CompactionRespectsBlockingReaderSnapCsnWatermark) {
   auto versions_blocked = ReadAllVersions(key);
   ASSERT_EQ(versions_blocked.size(), 1U);
 
-  GetHotspotManager()->UpdateOldestActiveReaderSnapCsn(UINT64_MAX);
   CompactDeltaCF();
 
   auto versions_after = ReadAllVersions(key);
@@ -2173,9 +2161,9 @@ TEST(GlobalDeleteCountTableTest, MultipleBarriersPruneOnlyExpiredOnes) {
   table.PublishCommittedRecord(key, 100, 50, 60);
   table.PublishCommittedRecord(key, 500, 400, 450);
 
-  // Prune with oldest=100: removes Merge1 (100>60, 100>50) but not Merge2
-  // But file_refs must be empty for pruning to happen
-  table.PruneObsoleteRecords(100, kMaxSequenceNumber);
+  // Prune with min_unflushed_seq past Merge1's publish_lsn but not Merge2's.
+  // file_refs must also be empty for pruning to happen.
+  table.PruneObsoleteRecords(100);
   auto barriers = table.GetAllCommittedBarriers();
   // With no file_refs, Merge1 should be pruned
   ASSERT_EQ(barriers.size(), 1U);
@@ -2189,14 +2177,12 @@ TEST(GlobalDeleteCountTableTest, PruneWaitsForMemtableFenceToPassBarrier) {
 
   // Readers no longer need the barrier, and there are no tracked SST refs.
   // However, min_unflushed_seq=90 means data <=100 may still reside in mem/imm.
-  table.PruneObsoleteRecords(/*oldest_active_reader_snap_csn=*/1000,
-                             /*min_unflushed_seq=*/90);
+  table.PruneObsoleteRecords(/*min_unflushed_seq=*/90);
   auto barriers = table.GetAllCommittedBarriers();
   ASSERT_EQ(barriers.size(), 1U);
 
-  // Once mem/imm has advanced past scan_max_lsn, pruning is allowed.
-  table.PruneObsoleteRecords(/*oldest_active_reader_snap_csn=*/1000,
-                             /*min_unflushed_seq=*/101);
+  // Once mem/imm has advanced past publish_lsn, pruning is allowed.
+  table.PruneObsoleteRecords(/*min_unflushed_seq=*/101);
   barriers = table.GetAllCommittedBarriers();
   ASSERT_EQ(barriers.size(), 0U);
 }
@@ -2207,41 +2193,40 @@ TEST(GlobalDeleteCountTableTest, PruneDoesNotRemoveBarrierWithLiveFileRefs) {
   table.ApplyFlushChange(key, GDCTFileRef{999});
   table.PublishCommittedRecord(key, 100, 50, 60);
 
-  // Even though CSN conditions are met, file_refs non-empty blocks pruning
-  table.PruneObsoleteRecords(UINT64_MAX, kMaxSequenceNumber);
+  // Even though the memtable fence is open, file_refs non-empty blocks pruning.
+  table.PruneObsoleteRecords(kMaxSequenceNumber);
   auto barriers = table.GetAllCommittedBarriers();
   ASSERT_EQ(barriers.size(), 1U);
 
   // Remove file ref, now pruning works
   table.UntrackFiles(key, {999});
-  table.PruneObsoleteRecords(UINT64_MAX, kMaxSequenceNumber);
+  table.PruneObsoleteRecords(kMaxSequenceNumber);
   barriers = table.GetAllCommittedBarriers();
   ASSERT_EQ(barriers.size(), 0U);
 }
 
-// --- Compaction drop with scan_max_csn ---
+// --- Compaction drop with scan_min_csn / publish_lsn ---
 
-TEST(GlobalDeleteCountTableTest, CompactionDropRespectsScanMaxCsn) {
+TEST(GlobalDeleteCountTableTest, CompactionDropRespectsScanMinCsn) {
   GlobalDeleteCountTable table(4);
   const GDCTKey key = MakeGDCTKey(1, 1, 300);
   table.PublishCommittedRecord(key, 100, 50, 60);
 
-  // put_seq=80 <= 100, row_csn=55 > scan_max_csn=50: can't drop
-  EXPECT_FALSE(table.ShouldDropDuringCompaction(key, 80, 55, UINT64_MAX));
-  // row_csn=50 <= 50: can drop
-  EXPECT_TRUE(table.ShouldDropDuringCompaction(key, 80, 50, UINT64_MAX));
+  // row_csn=100 >= scan_min_csn=100: can't drop
+  EXPECT_FALSE(table.ShouldDropDuringCompaction(key, 100, UINT64_MAX));
+  // row_csn=99 < scan_min_csn=100: can drop
+  EXPECT_TRUE(table.ShouldDropDuringCompaction(key, 99, UINT64_MAX));
 }
 
-TEST(GlobalDeleteCountTableTest, CompactionDropRequiresBothCsnConditions) {
+TEST(GlobalDeleteCountTableTest, CompactionDropRequiresPublishLsnFence) {
   GlobalDeleteCountTable table(4);
   const GDCTKey key = MakeGDCTKey(1, 1, 301);
-  // publish_csn=100, scan_max_csn=80
   table.PublishCommittedRecord(key, 200, 80, 100);
 
-  // oldest=90: > scan_max_csn=80 but <= publish_csn=100: can't drop
-  EXPECT_FALSE(table.ShouldDropDuringCompaction(key, 50, 30, 90));
-  // oldest=101: > both: can drop
-  EXPECT_TRUE(table.ShouldDropDuringCompaction(key, 50, 30, 101));
+  // oldest=90 <= publish_lsn=100: can't drop
+  EXPECT_FALSE(table.ShouldDropDuringCompaction(key, 30, 90));
+  // oldest=101 > publish_lsn=100: can drop
+  EXPECT_TRUE(table.ShouldDropDuringCompaction(key, 30, 101));
 }
 
 // --- Integration: LSN != CSN order ---

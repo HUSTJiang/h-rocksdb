@@ -21,7 +21,7 @@ static constexpr const char* kGDCTCUIDsPropertyKey = "gdct_cuids";
 //
 // This data is used by HotspotManager to maintain GDCT file-level reference
 // counts: ApplyNewSSTToGDCT() on flush/compaction output, and
-// RemoveSSTFromGDCT() on compaction input deref.
+// RemoveSSTFromGDCT() when an obsolete SST is physically deleted.
 class DeltaCUIDCollector : public TablePropertiesCollector {
  public:
   Status AddUserKey(const Slice& key, const Slice& value, EntryType type,

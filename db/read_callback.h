@@ -52,12 +52,6 @@ class ReadCallback {
   // Refresh to a more recent visible seq
   virtual void Refresh(SequenceNumber seq) { max_visible_seq_ = seq; }
 
-  // for delta HUST
-  // Default no-op accessors so read paths can query txn-local pending barrier
-  // without changing existing function signatures or relying on RTTI.
-  virtual bool HasDeltaPendingBarrier() const { return false; }
-  virtual SequenceNumber GetDeltaPendingBarrier() const { return 0; }
-
  protected:
   // The max visible seq, it is usually the snapshot but could be larger if
   // transaction has its own writes written to db.
