@@ -1,4 +1,4 @@
-# Hash KSE 增强方案对比
+# Hash KSE 增强方案对比（V1.1）
 
 ## 背景
 
@@ -21,6 +21,16 @@
 - [db/compaction/compaction_picker_hash.cc](/home/cky/h-rocksdb/db/compaction/compaction_picker_hash.cc)
 - [db/version_set.cc](/home/cky/h-rocksdb/db/version_set.cc)
 - [util/hash_cuckoo_filter_manager.cc](/home/cky/h-rocksdb/util/hash_cuckoo_filter_manager.cc)
+
+V1.1 说明（融合式改进，不替换原结构）：
+
+- 保留原文的 A-H 全量对比结构和详细分析。
+- 将评审中有价值且与代码一致的点并入正文，包括：
+  - `fanout=4` steady-state 的量化基线；
+  - A 方案的 epoch/delta/Locate 公式、溢出边界、并发 install 不变量；
+  - flush 路径、filter/manifest 兼容迁移策略；
+  - E/C/H 的边界条件细化。
+- 对评审里不够准确或过度泛化的表述（例如把当前 Locate 简化成纯 O(1)）做了修正后再吸收。
 
 ## 目标
 
@@ -153,6 +163,55 @@
 - `z = 8B` 时，filter 子系统约 `3.0x`
 
 这也是为什么本文会对需要“可重建逻辑索引”或“复杂 coverage 索引”的方案给出很高的空间成本评级。
+
+## F4/L4 steady-state 量化基线（V1.1 新增）
+
+为了避免“空间收益=高/中/低”只停留在定性表述，这里给出 `fanout=4, num_levels=4` 的统一基线。
+
+### 1. 理论质量上限与 backlog 指标
+
+设：
+
+- `f = 4`
+- `num_hash_levels = num_levels - 1 = 3`
+- `one_round = f^num_hash_levels = 64`
+
+在理想 steady-state 下，每层每路径非底层文件数接近 `f - 1 = 3`，对应：
+
+- `ideal_mass = Σ((f-1) * f^i), i=0..2 = 3*(1+4+16)=63`
+
+这个值与 `one_round=64` 非常接近，意味着：
+
+- `f=4` 下只要任一层路径文件数超过 `f-1`，很快就会累积成可观察的中层 backlog。
+
+现代码中的 hash compaction score 也在显式计算该风险：
+
+- `excess(path) = Σ max(0, n_i(path) - (f-1)) * f^i`
+- 见 [db/version_set.cc](/home/cky/h-rocksdb/db/version_set.cc)
+
+### 2. 现有实验快照（来自 four_angles_result）
+
+基于 [four_angles_result.md](/home/cky/h-rocksdb/four_angles_result.md) 的 `F4/L4` 数据：
+
+- `leveling` vs `hash_no_filter` 的 `LiveSST大小` 比值约 `1.13x ~ 2.25x`
+- `leveling` vs `hash_no_filter` 的 `LiveSST数` 比值约 `2.48x ~ 4.14x`
+- `hash_no_filter` 的非底层文件残留（四个角度）分别约：
+  - `136`（Hash-0:8 + Hash-2:128）
+  - `224`（Hash-1:32 + Hash-2:192）
+  - `40`（Hash-0:8 + Hash-1:32）
+  - `32`（Hash-1:32）
+
+结论不是“hash 一定比 leveling 差”，而是：
+
+- 当前 hash 语义在 F4/L4 下确实存在“容易形成非底层残留峰值”的结构性风险；
+- 是否触发峰值强依赖负载形态和 compaction 时机。
+
+### 3. 不增强的基线风险
+
+如果保持现状不做 KSE 增强，主要风险是：
+
+- 在高 churn 或 write-heavy 周期，中层残留可能显著抬高 `SST count`，放大读放大与元数据开销；
+- 仅靠调参数（如 filter 容量）通常难以彻底消除由“等权 FIFO 计数语义”导致的结构性残留。
 
 ## 采纳原则
 
@@ -302,9 +361,9 @@
    - 允许合并、允许收缩文件数
    - 但不允许把时间上较老的 span 块搬到较新的 span 块后面
 
-4. `对任意 (KSE, user_key)，非底层至多只能有一个候选 SST`
-   - 如果多个文件同时覆盖同一个 span 区间，那么它们必须还能靠内存态 key-range 把 user key 唯一分流
-   - 如果同一 span 区间下还存在 key-range 重叠，就不再能无 IO 精确定位
+4. `对任意 (KSE, user_key)，同一 span 区间内非底层至多只能有一个可解释候选 SST`
+   - 不同 span 区间之间可以共存并按顺序定位
+   - 但在同一 span 区间内，如果还存在不可分流的 key-range 重叠，就不再能无 IO 精确定位
 
 5. `overlap 的输入集合必须能压缩成一个或少数几个连续 span 块`
    - 如果 overlap 输入在逻辑时间线上是离散、交错、跨多个不连续块的，就不适合 `span-KSE`
@@ -358,6 +417,97 @@
 - 对“自由重写式 overlap”，`A` 的支持率会很低
 
 这也是为什么我把它叫“后续**有限度** overlap”，而不是“真正通用的 overlap”。
+
+#### A 的 epoch / delta / Locate 公式细化（V1.1 新增）
+
+在 `span-KSE` 下，建议把“按文件计数”改为“按带权质量”统一表达。
+
+设某 key 的 path 上，第 `i` 层总 span 质量为 `m_i`，则：
+
+- `epoch16 = (Σ(m_i * fanout^i)) & 0xFFFF`
+- `one_round = fanout^(num_hash_levels)`
+- `delta = (epoch16 - kse) & (one_round - 1)`
+
+Locate 的层边界由：
+
+- `D_i = Σ(m_j * fanout^j), j=0..i`
+
+决定。实现上建议：
+
+- 保持当前“先按层判断，再定位层内文件”的流程；
+- 但层内定位由“按索引”改为“按 span 前缀和”。
+
+另外需要明确一处现实细节：
+
+- 当前 `Locate()` 并非严格数学意义上的纯 O(1)，它至少要遍历 hash levels（上界很小）；  
+- `span-KSE` 第一版若每次线扫层内文件，复杂度会变成 `O(num_hash_levels + files_in_partition)`；
+- 因此更推荐在 `VersionStorageInfo` 构建 per-partition prefix-sum，定位用二分，避免热路径退化。
+
+#### A 的 16-bit 边界与 span 溢出策略（V1.1 新增）
+
+需要同时处理三类边界：
+
+1. `one_round` 边界  
+   - 仍必须满足现有 16-bit 几何约束（例如 `fanout=4` 时 hash levels 不能让 `f^L` 超过约束上限）。
+
+2. 单文件 span 边界  
+   - 不建议首版使用 `uint16_t span`，因为多轮 scatter/self-merge 后易溢出；
+   - 更稳妥是 `uint32_t span`，并用 64-bit 临时变量做乘加。
+
+3. 质量累计边界  
+   - epoch 仍最终折叠到 16-bit；
+   - 但内部计算必须避免隐式截断，并在 install 校验阶段检测异常增长（防止“静默回绕”）。
+
+#### A 的并发 compaction 与 install 语义（V1.1 新增）
+
+这里要区分“计算并发”和“版本发布”：
+
+- compaction 作业可并发执行；
+- 但版本发布经 `LogAndApply` 串行生效，flush 结果也通过 `TryInstallMemtableFlushResults` 串行提交。
+
+对应地，A 方案最关键的不是先加 partition 锁，而是补齐 install 不变量：
+
+- `span 守恒`：输入 span 总和 = 输出 span 总和（按目标分区分别校验）；
+- `顺序可解释`：install 后 path 内文件仍可线性化解释；
+- `manifest 可重建`：replay 后能重建一致 span 视图。
+
+#### A 的 flush 路径与元数据赋值（V1.1 新增）
+
+现有路径要点：
+
+- flush 文件先分配 `epoch_number`
+  - [db/flush_job.cc](/home/cky/h-rocksdb/db/flush_job.cc)
+- 写表时每个 key 的 KSE 来自 `ComputeEpochFromVersionStorage()`
+  - [db/builder.cc](/home/cky/h-rocksdb/db/builder.cc)
+
+建议的 A 方案最小改法：
+
+- 保持 `epoch_number` 语义不变（避免牵连现有排序/兼容逻辑）；
+- 新增 `hash_epoch_span`，flush 输出固定写 `1`；
+- compaction 输出写 `sum(input spans)`；
+- KSE 仍 16-bit，不改 filter entry 位宽。
+
+#### A 的 filter / manifest 兼容迁移（V1.1 新增）
+
+建议采用“在线渐进迁移”，避免强依赖 offline rebuild：
+
+1. `dual-read`：允许旧格式（count-KSE）和新格式（span-KSE）共存读取；
+2. `new-write`：新 flush/compaction 文件全部写 span 字段；
+3. `drain-upgrade`：依赖常规 compaction 渐进替换旧文件。
+
+实现上建议：
+
+- 在 manifest 新增轻量布局版本字段（如 `kse_layout_version`）；
+- Locate 按文件版本分派解释路径，避免在混合期做隐式推断。
+
+#### A 的 bottom 边界（V1.1 新增）
+
+为了避免“非底层 miss 后 bottom 是否必查”的语义模糊，建议补一条可校验约束：
+
+- 对任意 path，非底层可解释的逻辑质量窗口必须可被显式界定；
+- 若 KSE 不落在该窗口，必须进入现有 bottom key-range 路径。
+
+这条约束不要求重写 bottom 组织方式，但能把 A 的边界条件讲清楚，减少线上歧义。
 
 #### 结论
 
@@ -495,6 +645,14 @@ segment 方案的核心代价之一，就是文件之外还要维护“逻辑片
 
 所以它的空间风险主要取决于“segment 粒度是否继续细化”。
 
+V1.1 补充一个容易被忽略的点：
+
+- 上面的 `s` 讨论默认是“每文件有几个 segment”（`s >= 1`）；
+- 但如果工程上允许“segment 粗于文件”（多个文件共享一个 segment），理论上会出现 `s < 1` 的区间，此时文件元数据成本可能下降；
+- 代价是 segment->file 映射和恢复一致性复杂度上升，维护成本通常不会同步下降。
+
+因此，C 方案的关键参数不只是“是否做 segment”，而是“segment 粒度落在哪个区间”。
+
 #### 结论
 
 值得作为中长期方向，但不适合作为第一步落地。
@@ -572,6 +730,12 @@ segment 方案的核心代价之一，就是文件之外还要维护“逻辑片
 
 `weight_i = fanout[0] * fanout[1] * ... * fanout[i-1]`
 
+V1.1 补充边界：
+
+- profile 模式下同样存在 one-round 约束：
+  - `one_round = Π fanout[i], i=0..num_hash_levels-1`
+- 该乘积仍必须落在现有 16-bit KSE 语义可承受范围内，否则需要在配置校验阶段直接拒绝。
+
 #### 最多可支持的能力
 
 - 分层 fanout 的 scatter
@@ -626,6 +790,13 @@ segment 方案的核心代价之一，就是文件之外还要维护“逻辑片
 
 它更像“拓扑增强器”，不是独立主方案。  
 最适合和 `span-KSE` 一起用。
+
+当 `E + A` 叠加时，A 中的带权计算应同步改写为：
+
+- `epoch16 = (Σ(m_i * weight_i)) & 0xFFFF`
+- `D_i = Σ(m_j * weight_j), j=0..i`
+
+也就是说，E 不是只改 picker，还会改 A 的 epoch/Locate 权重解释。
 
 ### F. Generation-tag KSE
 
@@ -910,6 +1081,15 @@ KSE 只负责给出粗定位；精确到哪个文件、哪个逻辑片段，由�
 - `wraps`
   - 可选；标记该区间是否跨越 16-bit 环尾部，例如 `[65530, 10)`
 
+V1.1 补充：wraparound 需要统一规范化表示，避免 manifest/replay 出现多义。
+
+建议首版固定 canonical form：
+
+- 非跨环：`kse_begin < kse_end && wraps = 0`
+- 跨环：`kse_begin > kse_end && wraps = 1`
+- 全覆盖区间禁止用单文件表达（避免与空区间语义冲突），必须拆分
+- `[65530, 10)` 与 `[65530, 65536) + [0, 10)` 只允许前者作为持久化形式
+
 这里必须接受一个现实约束：**KSE 仍然只能是 16-bit，不能扩成更大位宽。**
 
 原因很直接：
@@ -961,6 +1141,11 @@ H 的终局能力可以非常激进，但 MVP 不应该一开始就允许“任�
 
 - [util/kse_helper.cc](/home/cky/h-rocksdb/util/kse_helper.cc)
 - [db/version_set.cc](/home/cky/h-rocksdb/db/version_set.cc)
+
+这里补充一个实现层面的精确说法：
+
+- 当前路径虽然是算术反推，但仍要按 hash levels 遍历边界；
+- 在现有限制下它接近常数成本，但并不是严格数学意义的 O(1) 直接索引。
 
 H 的 MVP 下，`Locate()` 应改成下面这套流程：
 
