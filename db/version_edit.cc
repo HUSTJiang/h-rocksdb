@@ -48,9 +48,10 @@ void EncodeGDCTFileRefManifestRecord(const GDCTFileRefManifestRecord& record,
                                      std::string* dst) {
   PutVarint64(dst, record.file_id);
   PutVarint32(dst, static_cast<uint32_t>(record.op));
-  PutVarint32(dst, static_cast<uint32_t>(record.cuids.size()));
-  for (uint64_t cuid : record.cuids) {
+  PutVarint32(dst, static_cast<uint32_t>(record.cuid_min_seqs.size()));
+  for (const auto& [cuid, min_seq] : record.cuid_min_seqs) {
     PutVarint64(dst, cuid);
+    PutVarint64(dst, min_seq);
   }
 }
 
@@ -68,14 +69,15 @@ Status DecodeGDCTFileRefManifestRecord(Slice* src,
     return Status::Corruption("Unknown GDCT file_ref delta op");
   }
   record->op = static_cast<GDCTFileRefDeltaOp>(op);
-  record->cuids.clear();
-  record->cuids.reserve(cuid_count);
+  record->cuid_min_seqs.clear();
+  record->cuid_min_seqs.reserve(cuid_count);
   for (uint32_t index = 0; index < cuid_count; ++index) {
     uint64_t cuid = 0;
-    if (!GetVarint64(src, &cuid)) {
+    uint64_t min_seq = 0;
+    if (!GetVarint64(src, &cuid) || !GetVarint64(src, &min_seq)) {
       return Status::Corruption("Invalid GDCT file_ref cuid list");
     }
-    record->cuids.push_back(cuid);
+    record->cuid_min_seqs.emplace_back(cuid, min_seq);
   }
   return Status::OK();
 }
@@ -1410,7 +1412,7 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append(" op=");
     r.append(delta.op == GDCTFileRefDeltaOp::kAdd ? "add" : "del");
     r.append(" cuid_count=");
-    AppendNumberTo(&r, delta.cuids.size());
+    AppendNumberTo(&r, delta.cuid_min_seqs.size());
   }
   if (is_imported_) {
     r.append("\n  ColumnFamilyImport");
@@ -1634,7 +1636,8 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
       jw << "FileID" << delta.file_id;
       jw << "Op"
          << (delta.op == GDCTFileRefDeltaOp::kAdd ? "add" : "del");
-      jw << "CUIDCount" << static_cast<uint64_t>(delta.cuids.size());
+      jw << "CUIDCount"
+         << static_cast<uint64_t>(delta.cuid_min_seqs.size());
       jw.EndArrayedObject();
     }
     jw.EndArray();

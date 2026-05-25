@@ -38,6 +38,7 @@ struct GDCTBarrier {
 
 struct GDCTFileRef {
   uint64_t file_id = 0;
+  SequenceNumber min_seq = 0;
 };
 
 struct GDCTEntry {

@@ -27,6 +27,8 @@ void UpsertFileRef(GDCTEntry* entry, const GDCTFileRef& file_ref) {
   auto it = FindFileRef(entry->file_refs, file_ref.file_id);
   if (it == entry->file_refs.end() || it->file_id != file_ref.file_id) {
     entry->file_refs.insert(it, file_ref);
+  } else {
+    it->min_seq = std::min(it->min_seq, file_ref.min_seq);
   }
   RecomputeRefCount(entry);
 }
@@ -142,18 +144,21 @@ std::vector<GDCTJournalRecord> GlobalDeleteCountTable::PruneObsoleteRecords(
     std::unique_lock<std::shared_mutex> lock(shard.mutex);
     for (auto it = shard.table.begin(); it != shard.table.end();) {
       auto& entry = it->second;
-      // Only prune once all file-backed references are gone. Without a
-      // reliable reader watermark, barrier GC stays conservative and only
-      // depends on physical file retirement plus memtable lifetime.
-      if (entry.file_refs.empty()) {
-        auto keep_begin = std::remove_if(
-            entry.committed_barriers.begin(),
-            entry.committed_barriers.end(),
-            [min_unflushed_seq](const GDCTBarrier& b) {
-              return min_unflushed_seq > b.publish_lsn;
-            });
-        for (auto barrier_it = keep_begin;
-             barrier_it != entry.committed_barriers.end(); ++barrier_it) {
+      auto keep_begin = std::remove_if(
+          entry.committed_barriers.begin(), entry.committed_barriers.end(),
+          [&entry, min_unflushed_seq](const GDCTBarrier& barrier) {
+            if (min_unflushed_seq <= barrier.publish_lsn) {
+              return false;
+            }
+            for (const auto& file_ref : entry.file_refs) {
+              if (file_ref.min_seq <= barrier.publish_lsn) {
+                return false;
+              }
+            }
+            return true;
+          });
+      for (auto barrier_it = keep_begin;
+           barrier_it != entry.committed_barriers.end(); ++barrier_it) {
           GDCTJournalRecord record;
           record.record_type = GDCTRecordType::kBarrierErase;
           record.key = it->first;
@@ -161,9 +166,8 @@ std::vector<GDCTJournalRecord> GlobalDeleteCountTable::PruneObsoleteRecords(
           record.publish_csn = barrier_it->publish_csn;
           record.publish_lsn = barrier_it->publish_lsn;
           erased.push_back(record);
-        }
-        entry.committed_barriers.erase(keep_begin, entry.committed_barriers.end());
       }
+      entry.committed_barriers.erase(keep_begin, entry.committed_barriers.end());
       if (entry.Empty()) {
         it = shard.table.erase(it);
       } else {
@@ -181,11 +185,18 @@ std::vector<GDCTJournalRecord> GlobalDeleteCountTable::GetObsoleteBarrierRecords
     std::shared_lock<std::shared_mutex> lock(shard.mutex);
     for (const auto& kv : shard.table) {
       const auto& entry = kv.second;
-      if (!entry.file_refs.empty()) {
-        continue;
-      }
       for (const auto& barrier : entry.committed_barriers) {
         if (min_unflushed_seq <= barrier.publish_lsn) {
+          continue;
+        }
+        bool blocked = false;
+        for (const auto& file_ref : entry.file_refs) {
+          if (file_ref.min_seq <= barrier.publish_lsn) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) {
           continue;
         }
         GDCTJournalRecord record;
@@ -350,10 +361,10 @@ void GlobalDeleteCountTable::ApplyRecoveredRecord(
       break;
     case GDCTRecordType::kFileRefAdd:
       if (record.file_ref_keys.empty()) {
-        ApplyFlushChange(record.key, GDCTFileRef{record.file_id});
+        ApplyFlushChange(record.key, GDCTFileRef{record.file_id, 0});
       } else {
         for (const auto& key : record.file_ref_keys) {
-          ApplyFlushChange(key, GDCTFileRef{record.file_id});
+          ApplyFlushChange(key, GDCTFileRef{record.file_id, 0});
         }
       }
       break;

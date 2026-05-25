@@ -108,7 +108,7 @@ struct GDCTBarrierManifestRecord {
 struct GDCTFileRefManifestRecord {
   uint64_t file_id = 0;
   GDCTFileRefDeltaOp op = GDCTFileRefDeltaOp::kAdd;
-  std::vector<uint64_t> cuids;
+  std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
 };
 
 enum NewFileCustomTag : uint32_t {
@@ -836,9 +836,10 @@ class VersionEdit {
   }
   // for delta HUST
   void AddGDCTFileRefDelta(uint64_t file_id, GDCTFileRefDeltaOp op,
-                           std::vector<uint64_t> cuids) {
+                           std::vector<std::pair<uint64_t, SequenceNumber>>
+                               cuid_min_seqs) {
     gdct_file_ref_deltas_.push_back(
-        GDCTFileRefManifestRecord{file_id, op, std::move(cuids)});
+        GDCTFileRefManifestRecord{file_id, op, std::move(cuid_min_seqs)});
   }
   // for delta HUST
   const std::vector<GDCTBarrierManifestRecord>& GetGDCTBarrierAdds() const {

@@ -1628,20 +1628,22 @@ Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
         key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
   }
   for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
-    if (delta.cuids.empty()) {
+    if (delta.cuid_min_seqs.empty()) {
       continue;
     }
     if (delta.op == GDCTFileRefDeltaOp::kAdd) {
-      GDCTFileRef file_ref;
-      file_ref.file_id = delta.file_id;
-      for (uint64_t cuid : delta.cuids) {
+      for (const auto& [cuid, min_seq] : delta.cuid_min_seqs) {
+        GDCTFileRef file_ref;
+        file_ref.file_id = delta.file_id;
+        file_ref.min_seq = min_seq;
         GDCTKey key;
         key.cuid = cuid;
         gdct_manifest_table_->ApplyFlushChange(key, file_ref);
       }
     } else {
       const std::vector<uint64_t> file_ids{delta.file_id};
-      for (uint64_t cuid : delta.cuids) {
+      for (const auto& [cuid, min_seq] : delta.cuid_min_seqs) {
+        (void)min_seq;
         GDCTKey key;
         key.cuid = cuid;
         gdct_manifest_table_->UntrackFiles(key, file_ids);

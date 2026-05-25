@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "delta/hotspot_manager.h"
 #include "db/delta_l0.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -39,12 +40,16 @@ struct BenchConfig {
   std::string db_root = "/home/wam/h-rocksdb/a_test_tmp";
   std::string mode = "both";
   std::string workload = "simple";
+  bool verify = true;
   uint32_t table_id = 1;
   uint64_t cuid_count = 1000;
   uint32_t rows_per_cuid = 100;
   uint64_t merge_percent = 50;
   uint32_t lifecycle_post_update_percent = 10;
   uint32_t lifecycle_final_update_percent = 5;
+  uint32_t lifecycle_active_cuid_percent = 50;
+  uint32_t lifecycle_update_merge_rounds = 3;
+  uint32_t lifecycle_concurrent_writer_percent = 5;
   uint32_t value_size = 128;
   uint32_t point_gets = 20000;
   uint32_t scan_cuids = 200;
@@ -57,6 +62,7 @@ struct BenchConfig {
   bool disable_auto_compactions = false;
   uint64_t write_buffer_size = 64ULL << 20;
   uint64_t target_file_size_base = 64ULL << 20;
+  bool verify_reopen = true;
 };
 
 struct MockOldestXidGetter {
@@ -94,6 +100,12 @@ struct BenchContext {
 struct BenchResult {
   std::string mode;
   std::string workload;
+  double verify_seconds = 0;
+  uint64_t verified_cuids = 0;
+  uint64_t verified_visible_rows = 0;
+  bool verification_passed = true;
+  double reopen_verify_seconds = 0;
+  uint64_t reopened_barriers = 0;
   uint64_t inserted_rows = 0;
   uint64_t merge_delete_rows = 0;
   uint64_t update_rows = 0;
@@ -178,9 +190,28 @@ void RequireOk(const Status& status, const std::string& step) {
   }
 }
 
+void RequireCondition(bool condition, const std::string& step,
+                      const std::string& detail) {
+  if (!condition) {
+    std::cerr << "step=" << step << " detail=" << detail << "\n";
+    std::exit(1);
+  }
+}
+
 bool ParseBool(const std::string& value) {
   return value == "1" || value == "true" || value == "TRUE" ||
          value == "yes" || value == "YES";
+}
+
+CommitSequenceNumber CurrentReaderSnapshotCsn(const BenchContext* ctx) {
+  return ctx->next_csn.load(std::memory_order_acquire);
+}
+
+CommitSequenceNumber CurrentScanMinCsn(const BenchContext* ctx) {
+  // In this benchmark we model scan_min_csn as the merge scan snapshot CSN
+  // boundary. This matches the current implementation/tests, where rows
+  // visible to the merge scan satisfy row_csn < scan_min_csn.
+  return CurrentReaderSnapshotCsn(ctx);
 }
 
 BenchConfig ParseArgs(int argc, char** argv) {
@@ -191,13 +222,18 @@ BenchConfig ParseArgs(int argc, char** argv) {
       std::cout
           << "Usage: gdct_delta_bench [--mode=both|tombstone|gdct] "
              "[--workload=simple|lifecycle] "
+           "[--verify=true] "
              "[--db_root=/home/wam/h-rocksdb/a_test_tmp] [--cuid_count=1000] "
              "[--rows_per_cuid=100] [--merge_percent=50] "
              "[--lifecycle_post_update_percent=10] "
              "[--lifecycle_final_update_percent=5] "
+             "[--lifecycle_active_cuid_percent=50] "
+             "[--lifecycle_update_merge_rounds=3] "
+             "[--lifecycle_concurrent_writer_percent=5] "
              "[--point_gets=20000] [--scan_cuids=200] "
              "[--simulate_merge_scan=false] "
              "[--range_scan_ops=0] [--range_scan_rows=1000] "
+             "[--verify_reopen=true] "
              "[--value_size=128]\n";
       std::exit(0);
     }
@@ -216,6 +252,10 @@ BenchConfig ParseArgs(int argc, char** argv) {
       config.mode = value;
     } else if (key == "workload") {
       config.workload = value;
+    } else if (key == "verify") {
+      config.verify = ParseBool(value);
+    } else if (key == "verify_reopen") {
+      config.verify_reopen = ParseBool(value);
     } else if (key == "table_id") {
       config.table_id = static_cast<uint32_t>(std::stoul(value));
     } else if (key == "cuid_count") {
@@ -229,6 +269,15 @@ BenchConfig ParseArgs(int argc, char** argv) {
           static_cast<uint32_t>(std::stoul(value));
     } else if (key == "lifecycle_final_update_percent") {
       config.lifecycle_final_update_percent =
+          static_cast<uint32_t>(std::stoul(value));
+    } else if (key == "lifecycle_active_cuid_percent") {
+      config.lifecycle_active_cuid_percent =
+          static_cast<uint32_t>(std::stoul(value));
+    } else if (key == "lifecycle_update_merge_rounds") {
+      config.lifecycle_update_merge_rounds =
+          static_cast<uint32_t>(std::stoul(value));
+    } else if (key == "lifecycle_concurrent_writer_percent") {
+      config.lifecycle_concurrent_writer_percent =
           static_cast<uint32_t>(std::stoul(value));
     } else if (key == "value_size") {
       config.value_size = static_cast<uint32_t>(std::stoul(value));
@@ -265,8 +314,14 @@ BenchConfig ParseArgs(int argc, char** argv) {
     std::exit(1);
   }
   if (config.lifecycle_post_update_percent > 100 ||
-      config.lifecycle_final_update_percent > 100) {
+      config.lifecycle_final_update_percent > 100 ||
+      config.lifecycle_active_cuid_percent > 100 ||
+      config.lifecycle_concurrent_writer_percent > 100) {
     std::cerr << "--lifecycle_*_percent values must be <= 100\n";
+    std::exit(1);
+  }
+  if (config.lifecycle_update_merge_rounds == 0) {
+    std::cerr << "--lifecycle_update_merge_rounds must be > 0\n";
     std::exit(1);
   }
   if (config.cuid_count == 0 || config.rows_per_cuid == 0) {
@@ -308,6 +363,14 @@ ReadOptions MakeReadOptions(CommitSequenceNumber csn, Xid xmin) {
   read_options.snapshot_csn = csn;
   read_options.xmin = xmin;
   return read_options;
+}
+
+DBImpl* GetDBImpl(BenchContext* ctx) {
+  return static_cast<DBImpl*>(ctx->db->GetRootDB());
+}
+
+HotspotManager* GetHotspotManager(BenchContext* ctx) {
+  return GetDBImpl(ctx)->GetHotspotManager();
 }
 
 // for delta HUST
@@ -373,8 +436,7 @@ void CloseDB(BenchContext* ctx) {
   ctx->db = nullptr;
 }
 
-void OpenDB(const BenchConfig& config, const std::string& db_path,
-            BenchContext* ctx) {
+void PopulateOptions(const BenchConfig& config, BenchContext* ctx) {
   ctx->options.create_if_missing = true;
   ctx->options.create_missing_column_families = true;
   ctx->options.statistics = CreateDBStatistics();
@@ -391,7 +453,11 @@ void OpenDB(const BenchConfig& config, const std::string& db_path,
   ctx->txn_db_options.write_policy = TxnDBWritePolicy::GAUSSDB;
   ctx->txn_db_options.get_oldest_xid_callback =
       std::bind(&MockOldestXidGetter::GetOldestXid, &ctx->oldest_xid_getter);
+}
 
+void OpenFreshDB(const BenchConfig& config, const std::string& db_path,
+                 BenchContext* ctx) {
+  PopulateOptions(config, ctx);
   DestroyDB(db_path, ctx->options).PermitUncheckedError();
   std::filesystem::remove_all(db_path);
   std::filesystem::create_directories(std::filesystem::path(db_path).parent_path());
@@ -422,6 +488,21 @@ void OpenDB(const BenchConfig& config, const std::string& db_path,
   ctx->delta_cf = ctx->handles[1];
 }
 
+void ReopenExistingDB(const BenchConfig& config, const std::string& db_path,
+                      BenchContext* ctx) {
+  PopulateOptions(config, ctx);
+  std::vector<ColumnFamilyDescriptor> cfs;
+  cfs.emplace_back(kDefaultColumnFamilyName, ColumnFamilyOptions(ctx->options));
+  cfs.emplace_back("delta", ColumnFamilyOptions(ctx->options));
+  RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path, cfs,
+                                &ctx->handles, &ctx->db),
+            "reopen DB with delta CF");
+  RequireCondition(ctx->handles.size() == 2, "reopen DB with delta CF",
+                   "expected 2 column families");
+  ctx->default_cf = ctx->handles[0];
+  ctx->delta_cf = ctx->handles[1];
+}
+
 uint64_t MergedCuidCount(const BenchConfig& config) {
   return config.cuid_count * config.merge_percent / 100;
 }
@@ -433,6 +514,21 @@ uint32_t RowsForPercent(uint32_t rows, uint32_t percent) {
   return std::max<uint32_t>(1, rows * percent / 100);
 }
 
+uint64_t LifecycleActiveCuidCount(const BenchConfig& config) {
+  if (config.workload != "lifecycle") {
+    return 0;
+  }
+  return config.cuid_count * config.lifecycle_active_cuid_percent / 100;
+}
+
+bool IsLifecycleActiveCuid(const BenchConfig& config, uint64_t cuid) {
+  const uint64_t active = LifecycleActiveCuidCount(config);
+  if (active == 0) {
+    return false;
+  }
+  return cuid > config.cuid_count - active;
+}
+
 // for delta HUST
 void SimulateMergeScanIfNeeded(const BenchConfig& config, BenchContext* ctx,
                                Transaction* txn, uint64_t cuid,
@@ -441,7 +537,7 @@ void SimulateMergeScanIfNeeded(const BenchConfig& config, BenchContext* ctx,
     return;
   }
   const ReadOptions read_options = MakeReadOptions(
-      ctx->next_csn.load(std::memory_order_acquire),
+      CurrentReaderSnapshotCsn(ctx),
       ctx->oldest_xid_getter.GetOldestXid());
   const uint64_t before_bytes = TickerCount(ctx, BYTES_READ);
   const auto start = std::chrono::steady_clock::now();
@@ -485,13 +581,12 @@ void MergeDeleteWorkload(const BenchConfig& config, const std::string& mode,
     SimulateMergeScanIfNeeded(config, ctx, txn, cuid, "simple.merge", result);
     if (mode == "gdct") {
       RequireOk(txn->SetCsnForValidation(
-                    ctx->next_csn.load(std::memory_order_acquire)),
+                    CurrentReaderSnapshotCsn(ctx)),
                 "txn.SetCsnForValidation");
-      // for delta HUST: set scan barrier at merge-scan snapshot CSN.
-      auto* gaussdb_txn =
-          static_cast<GaussdbTxn*>(txn);
-      gaussdb_txn->SetDeltaMergeScanBarrier(
-          ctx->next_csn.load(std::memory_order_acquire));
+      // for delta HUST: scan_min_csn models the latest committed CSN visible
+      // when merge scan starts.
+      auto* gaussdb_txn = static_cast<GaussdbTxn*>(txn);
+      gaussdb_txn->SetDeltaMergeScanBarrier(CurrentScanMinCsn(ctx));
     }
 
     for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
@@ -518,14 +613,50 @@ void SetLifecycleMergeBarrier(const std::string& mode, BenchContext* ctx,
                               Transaction* txn, const std::string& step) {
   if (mode == "gdct") {
     RequireOk(txn->SetCsnForValidation(
-                  ctx->next_csn.load(std::memory_order_acquire)),
+                  CurrentReaderSnapshotCsn(ctx)),
               step + ".SetCsnForValidation");
-    // for delta HUST: set scan barrier at merge-scan snapshot CSN.
+    // for delta HUST: scan_min_csn models the latest committed CSN visible
+    // when merge scan starts.
     auto* gaussdb_txn = static_cast<GaussdbTxn*>(txn);
-    gaussdb_txn->SetDeltaMergeScanBarrier(
-        ctx->next_csn.load(std::memory_order_acquire));
+    gaussdb_txn->SetDeltaMergeScanBarrier(CurrentScanMinCsn(ctx));
   } else {
     RequireOk(txn->FlushWriteBufferToDB(), step + ".FlushWriteBufferToDB");
+  }
+}
+
+void PutRowRange(Transaction* txn, ColumnFamilyHandle* delta_cf, uint32_t table_id,
+                 uint64_t cuid, uint32_t start_row, uint32_t row_count,
+                 uint32_t value_size, const std::string& prefix,
+                 const std::string& step, uint64_t* update_rows) {
+  if (row_count == 0) {
+    return;
+  }
+  for (uint32_t i = 0; i < row_count; ++i) {
+    const uint32_t row = start_row + i;
+    const std::string key = MakeDeltaKey(1, table_id, cuid, row, 1);
+    RequireOk(txn->Put(delta_cf, key,
+                       prefix + MakeValue(cuid, row, value_size)),
+              step);
+    if (update_rows != nullptr) {
+      ++(*update_rows);
+    }
+  }
+}
+
+void DeleteRowRange(Transaction* txn, ColumnFamilyHandle* delta_cf,
+                    uint32_t table_id, uint64_t cuid, uint32_t start_row,
+                    uint32_t row_count, const std::string& step,
+                    uint64_t* delete_rows) {
+  if (row_count == 0) {
+    return;
+  }
+  for (uint32_t i = 0; i < row_count; ++i) {
+    const uint32_t row = start_row + i;
+    const std::string key = MakeDeltaKey(1, table_id, cuid, row, 1);
+    RequireOk(txn->Delete(delta_cf, key), step);
+    if (delete_rows != nullptr) {
+      ++(*delete_rows);
+    }
   }
 }
 
@@ -535,15 +666,28 @@ void LifecycleWorkload(const BenchConfig& config, const std::string& mode,
   lifecycle_txn_us.reserve(static_cast<size_t>(config.cuid_count));
 
   const uint32_t post_update_rows =
-      RowsForPercent(config.rows_per_cuid,
-                     config.lifecycle_post_update_percent);
+      RowsForPercent(config.rows_per_cuid, config.lifecycle_post_update_percent);
   const uint32_t final_update_rows =
+      RowsForPercent(config.rows_per_cuid, config.lifecycle_final_update_percent);
+  const uint32_t concurrent_rows_requested =
       RowsForPercent(config.rows_per_cuid,
-                     config.lifecycle_final_update_percent);
+                     config.lifecycle_concurrent_writer_percent);
+  const uint32_t concurrent_rows =
+      config.rows_per_cuid > post_update_rows
+          ? std::min<uint32_t>(concurrent_rows_requested,
+                               (config.rows_per_cuid - post_update_rows) / 2)
+          : 0;
+  const uint32_t late_group_a_start =
+      concurrent_rows == 0 ? 1
+                           : config.rows_per_cuid - (2 * concurrent_rows) + 1;
+  const uint32_t late_group_b_start =
+      concurrent_rows == 0 ? 1
+                           : config.rows_per_cuid - concurrent_rows + 1;
 
   const auto start = std::chrono::steady_clock::now();
   for (uint64_t cuid = 1; cuid <= config.cuid_count; ++cuid) {
     const auto txn_start = std::chrono::steady_clock::now();
+    const bool active_cuid = IsLifecycleActiveCuid(config, cuid);
 
     // --- Phase 1: Insert (separate txn) ---
     {
@@ -565,105 +709,133 @@ void LifecycleWorkload(const BenchConfig& config, const std::string& mode,
       SimulateMergeScanIfNeeded(config, ctx, merge_txn, cuid,
                                 "lifecycle.insert_merge", result);
       SetLifecycleMergeBarrier(mode, ctx, merge_txn, "lifecycle.insert_merge");
-      for (uint32_t row = 1; row <= config.rows_per_cuid; ++row) {
-        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-        RequireOk(merge_txn->Delete(ctx->delta_cf, key),
-                  "lifecycle insert merge Delete");
-        ++result->merge_delete_rows;
-      }
+      DeleteRowRange(merge_txn, ctx->delta_cf, config.table_id, cuid,
+                     /*start_row=*/1, config.rows_per_cuid,
+                     "lifecycle insert merge Delete",
+                     &result->merge_delete_rows);
       RequireOk(merge_txn->FlushWriteBufferToDB(),
                 "lifecycle insert merge flush");
       CommitTxn(ctx, merge_txn);
       delete merge_txn;
     }
 
-    // --- Phase 3: Updates + concurrent scans (interleaved) ---
-    if (post_update_rows > 0) {
-      Transaction* update_txn = BeginTxn(ctx);
-      for (uint32_t row = 1; row <= post_update_rows; ++row) {
-        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-        RequireOk(update_txn->Put(ctx->delta_cf, key,
-                           "upd1-" + MakeValue(cuid, row, config.value_size)),
-                  "lifecycle update Put");
-        ++result->update_rows;
-      }
-      CommitTxn(ctx, update_txn);
-      delete update_txn;
+    // Retired CUIDs fully churn to zero. Active CUIDs keep going through more
+    // update-merge rounds and preserve rows written by a concurrent late
+    // writer that commits after each merge.
+    if (active_cuid) {
+      for (uint32_t round = 1; round <= config.lifecycle_update_merge_rounds;
+           ++round) {
+        const bool write_group_a = (round % 2) == 1;
+        const uint32_t current_late_start =
+            write_group_a ? late_group_a_start : late_group_b_start;
+        const uint32_t previous_late_start =
+            round == 1 ? 0
+                       : (write_group_a ? late_group_b_start
+                                        : late_group_a_start);
+        if (post_update_rows > 0) {
+          Transaction* update_txn = BeginTxn(ctx);
+          PutRowRange(update_txn, ctx->delta_cf, config.table_id, cuid,
+                      /*start_row=*/1, post_update_rows, config.value_size,
+                      "act-upd" + std::to_string(round) + "-",
+                      "lifecycle active update Put", &result->update_rows);
+          CommitTxn(ctx, update_txn);
+          delete update_txn;
+        }
 
-      // Concurrent scan during update phase (simulates user queries)
-      {
-        Transaction* scan_reader = BeginTxn(ctx);
-        const ReadOptions ro = MakeReadOptions(
-            ctx->next_csn.load(std::memory_order_acquire),
-            ctx->oldest_xid_getter.GetOldestXid());
-        result->scan_rows += ScanWholeCUID(scan_reader, ctx->delta_cf, ro,
-                                           config.table_id, cuid,
-                                           "lifecycle concurrent scan");
-        delete scan_reader;
-      }
-    }
+        {
+          Transaction* merge_txn = BeginTxn(ctx);
+          SimulateMergeScanIfNeeded(config, ctx, merge_txn, cuid,
+                                    "lifecycle.active_merge", result);
+          SetLifecycleMergeBarrier(mode, ctx, merge_txn,
+                                   "lifecycle.active_merge");
 
-    // --- Phase 4: Update Merge (deletes the update rows) ---
-    if (post_update_rows > 0) {
-      Transaction* merge_txn2 = BeginTxn(ctx);
-      SimulateMergeScanIfNeeded(config, ctx, merge_txn2, cuid,
-                                "lifecycle.update_merge", result);
-      SetLifecycleMergeBarrier(mode, ctx, merge_txn2, "lifecycle.update_merge");
-      for (uint32_t row = 1; row <= post_update_rows; ++row) {
-        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-        RequireOk(merge_txn2->Delete(ctx->delta_cf, key),
-                  "lifecycle update merge Delete");
-        ++result->merge_delete_rows;
-      }
-      RequireOk(merge_txn2->FlushWriteBufferToDB(),
-                "lifecycle update merge flush");
-      CommitTxn(ctx, merge_txn2);
-      delete merge_txn2;
-    }
+          Transaction* late_txn = nullptr;
+          if (concurrent_rows > 0) {
+            late_txn = BeginTxn(ctx);
+            PutRowRange(late_txn, ctx->delta_cf, config.table_id, cuid,
+                        current_late_start, concurrent_rows, config.value_size,
+                        "late-" + std::to_string(round) + "-",
+                        "lifecycle concurrent writer Put",
+                        &result->update_rows);
+            RequireOk(late_txn->FlushWriteBufferToDB(),
+                      "lifecycle concurrent writer flush");
+          }
 
-    // --- Phase 5: More updates + scan ---
-    if (final_update_rows > 0) {
-      Transaction* final_update_txn = BeginTxn(ctx);
-      for (uint32_t row = 1; row <= final_update_rows; ++row) {
-        const std::string key = MakeDeltaKey(1, config.table_id, cuid, row, 1);
-        RequireOk(final_update_txn->Put(ctx->delta_cf, key,
-                           "final-" + MakeValue(cuid, row, config.value_size)),
-                  "lifecycle final update Put");
-        ++result->update_rows;
-      }
-      CommitTxn(ctx, final_update_txn);
-      delete final_update_txn;
+          DeleteRowRange(merge_txn, ctx->delta_cf, config.table_id, cuid,
+                         /*start_row=*/1, post_update_rows,
+                         "lifecycle active merge Delete",
+                         &result->merge_delete_rows);
+          if (previous_late_start != 0) {
+            DeleteRowRange(merge_txn, ctx->delta_cf, config.table_id, cuid,
+                           previous_late_start, concurrent_rows,
+                           "lifecycle active merge Delete previous late rows",
+                           &result->merge_delete_rows);
+          }
+          RequireOk(merge_txn->FlushWriteBufferToDB(),
+                    "lifecycle active merge flush");
+          CommitTxn(ctx, merge_txn);
+          delete merge_txn;
 
-      // Scan during final update phase
-      {
-        Transaction* scan_reader = BeginTxn(ctx);
-        const ReadOptions ro = MakeReadOptions(
-            ctx->next_csn.load(std::memory_order_acquire),
-            ctx->oldest_xid_getter.GetOldestXid());
-        result->scan_rows += ScanWholeCUID(scan_reader, ctx->delta_cf, ro,
-                                           config.table_id, cuid,
-                                           "lifecycle final scan");
-        delete scan_reader;
-      }
-    }
+          if (late_txn != nullptr) {
+            CommitTxn(ctx, late_txn);
+            delete late_txn;
+          }
+        }
 
-    // --- Phase 6: Final Merge (deletes ALL remaining data, CUID is gone) ---
-    {
-      const uint32_t remaining_rows =
-          (final_update_rows > 0) ? final_update_rows : 0;
-      if (remaining_rows > 0) {
+        {
+          Transaction* scan_reader = BeginTxn(ctx);
+          const ReadOptions ro = MakeReadOptions(
+              CurrentReaderSnapshotCsn(ctx),
+              ctx->oldest_xid_getter.GetOldestXid());
+          result->scan_rows += ScanWholeCUID(scan_reader, ctx->delta_cf, ro,
+                                             config.table_id, cuid,
+                                             "lifecycle active scan");
+          delete scan_reader;
+        }
+      }
+    } else {
+      if (post_update_rows > 0) {
+        Transaction* update_txn = BeginTxn(ctx);
+        PutRowRange(update_txn, ctx->delta_cf, config.table_id, cuid,
+                    /*start_row=*/1, post_update_rows, config.value_size,
+                    "ret-upd-", "lifecycle retired update Put",
+                    &result->update_rows);
+        CommitTxn(ctx, update_txn);
+        delete update_txn;
+
+        Transaction* merge_txn = BeginTxn(ctx);
+        SimulateMergeScanIfNeeded(config, ctx, merge_txn, cuid,
+                                  "lifecycle.retired_merge", result);
+        SetLifecycleMergeBarrier(mode, ctx, merge_txn,
+                                 "lifecycle.retired_merge");
+        DeleteRowRange(merge_txn, ctx->delta_cf, config.table_id, cuid,
+                       /*start_row=*/1, post_update_rows,
+                       "lifecycle retired merge Delete",
+                       &result->merge_delete_rows);
+        RequireOk(merge_txn->FlushWriteBufferToDB(),
+                  "lifecycle retired merge flush");
+        CommitTxn(ctx, merge_txn);
+        delete merge_txn;
+      }
+
+      if (final_update_rows > 0) {
+        Transaction* final_update_txn = BeginTxn(ctx);
+        PutRowRange(final_update_txn, ctx->delta_cf, config.table_id, cuid,
+                    /*start_row=*/1, final_update_rows, config.value_size,
+                    "ret-final-", "lifecycle retired final update Put",
+                    &result->update_rows);
+        CommitTxn(ctx, final_update_txn);
+        delete final_update_txn;
+
         Transaction* final_merge_txn = BeginTxn(ctx);
         SimulateMergeScanIfNeeded(config, ctx, final_merge_txn, cuid,
                                   "lifecycle.final_merge", result);
         SetLifecycleMergeBarrier(mode, ctx, final_merge_txn,
                                  "lifecycle.final_merge");
-        for (uint32_t row = 1; row <= remaining_rows; ++row) {
-          const std::string key =
-              MakeDeltaKey(1, config.table_id, cuid, row, 1);
-          RequireOk(final_merge_txn->Delete(ctx->delta_cf, key),
-                    "lifecycle final merge Delete");
-          ++result->merge_delete_rows;
-        }
+        DeleteRowRange(final_merge_txn, ctx->delta_cf, config.table_id, cuid,
+                       /*start_row=*/1, final_update_rows,
+                       "lifecycle final merge Delete",
+                       &result->merge_delete_rows);
         RequireOk(final_merge_txn->FlushWriteBufferToDB(),
                   "lifecycle final merge flush");
         CommitTxn(ctx, final_merge_txn);
@@ -709,7 +881,7 @@ void PointGetWorkload(const BenchConfig& config, BenchContext* ctx,
 
   Transaction* reader = BeginTxn(ctx);
   const ReadOptions read_options = MakeReadOptions(
-      ctx->next_csn.load(std::memory_order_acquire),
+      CurrentReaderSnapshotCsn(ctx),
       ctx->oldest_xid_getter.GetOldestXid());
 
   for (uint32_t i = 0; i < config.point_gets; ++i) {
@@ -742,7 +914,7 @@ void ScanWorkload(const BenchConfig& config, BenchContext* ctx,
   const uint64_t before_bytes = TickerCount(ctx, BYTES_READ);
   Transaction* reader = BeginTxn(ctx);
   const ReadOptions read_options = MakeReadOptions(
-      ctx->next_csn.load(std::memory_order_acquire),
+      CurrentReaderSnapshotCsn(ctx),
       ctx->oldest_xid_getter.GetOldestXid());
 
   const uint64_t scan_count =
@@ -776,7 +948,7 @@ void RandomRangeScanWorkload(const BenchConfig& config, BenchContext* ctx,
   const uint64_t before_bytes = TickerCount(ctx, BYTES_READ);
   Transaction* reader = BeginTxn(ctx);
   const ReadOptions read_options = MakeReadOptions(
-      ctx->next_csn.load(std::memory_order_acquire),
+      CurrentReaderSnapshotCsn(ctx),
       ctx->oldest_xid_getter.GetOldestXid());
 
   uint64_t rng = 0x9e3779b97f4a7c15ULL ^
@@ -812,6 +984,221 @@ uint64_t GetIntPropertyOrZero(DB* db, ColumnFamilyHandle* cf,
     return 0;
   }
   return value;
+}
+
+uint64_t ExpectedVisibleRowsForCuid(const BenchConfig& config,
+                                    uint64_t cuid) {
+  if (config.workload == "simple") {
+    return cuid <= MergedCuidCount(config) ? 0 : config.rows_per_cuid;
+  }
+  return IsLifecycleActiveCuid(config, cuid)
+             ? RowsForPercent(config.rows_per_cuid,
+                              config.lifecycle_concurrent_writer_percent)
+             : 0;
+}
+
+void VerifyPointState(Transaction* reader, ColumnFamilyHandle* delta_cf,
+                      const ReadOptions& read_options,
+                      const std::string& key, const std::string& expected_value,
+                      bool should_exist, const std::string& step) {
+  std::string value;
+  const Status status = reader->Get(read_options, delta_cf, key, &value);
+  if (should_exist) {
+    RequireOk(status, step + ".Get");
+    RequireCondition(value == expected_value, step,
+                     "unexpected visible value");
+  } else {
+    RequireCondition(status.IsNotFound(), step,
+                     "expected key to be logically absent");
+  }
+}
+
+void VerifyFinalState(const BenchConfig& config, BenchContext* ctx,
+                      BenchResult* result) {
+  if (!config.verify) {
+    return;
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  Transaction* reader = BeginTxn(ctx);
+  const ReadOptions read_options = MakeReadOptions(
+      CurrentReaderSnapshotCsn(ctx),
+      ctx->oldest_xid_getter.GetOldestXid());
+
+  for (uint64_t cuid = 1; cuid <= config.cuid_count; ++cuid) {
+    const uint64_t expected_rows = ExpectedVisibleRowsForCuid(config, cuid);
+    const uint64_t actual_rows =
+        ScanWholeCUID(reader, ctx->delta_cf, read_options, config.table_id,
+                      cuid, "verify.final_state.scan");
+    RequireCondition(actual_rows == expected_rows, "verify.final_state.scan",
+                     "unexpected visible row count for cuid=" +
+                         std::to_string(cuid));
+    ++result->verified_cuids;
+    result->verified_visible_rows += actual_rows;
+  }
+
+  if (config.workload == "simple") {
+    const uint64_t merged_cuids = MergedCuidCount(config);
+    if (merged_cuids > 0) {
+      VerifyPointState(reader, ctx->delta_cf, read_options,
+                       MakeDeltaKey(1, config.table_id, 1, 1, 1),
+                       std::string(), false,
+                       "verify.simple.first_merged");
+      VerifyPointState(reader, ctx->delta_cf, read_options,
+                       MakeDeltaKey(1, config.table_id, merged_cuids, 1, 1),
+                       std::string(), false,
+                       "verify.simple.last_merged");
+    }
+    if (merged_cuids < config.cuid_count) {
+      const uint64_t live_cuid = merged_cuids + 1;
+      VerifyPointState(reader, ctx->delta_cf, read_options,
+                       MakeDeltaKey(1, config.table_id, live_cuid, 1, 1),
+                       MakeValue(live_cuid, 1, config.value_size), true,
+                       "verify.simple.first_live");
+      VerifyPointState(reader, ctx->delta_cf, read_options,
+                       MakeDeltaKey(1, config.table_id, config.cuid_count, 1,
+                                    1),
+                       MakeValue(config.cuid_count, 1, config.value_size),
+                       true, "verify.simple.last_live");
+    }
+  } else {
+    VerifyPointState(reader, ctx->delta_cf, read_options,
+                     MakeDeltaKey(1, config.table_id, 1, 1, 1),
+                     std::string(), false,
+                     "verify.lifecycle.first_retired_cuid_absent");
+    const uint64_t active_count = LifecycleActiveCuidCount(config);
+    if (active_count > 0) {
+      const uint64_t first_active_cuid = config.cuid_count - active_count + 1;
+      const uint32_t concurrent_rows_requested =
+          RowsForPercent(config.rows_per_cuid,
+                         config.lifecycle_concurrent_writer_percent);
+      const uint32_t concurrent_rows =
+          config.rows_per_cuid > RowsForPercent(config.rows_per_cuid,
+                                                config.lifecycle_post_update_percent)
+              ? std::min<uint32_t>(
+                    concurrent_rows_requested,
+                    (config.rows_per_cuid -
+                     RowsForPercent(config.rows_per_cuid,
+                                    config.lifecycle_post_update_percent)) /
+                        2)
+              : 0;
+      if (concurrent_rows > 0) {
+        const uint32_t late_group_a_start =
+            config.rows_per_cuid - (2 * concurrent_rows) + 1;
+        const uint32_t late_group_b_start =
+            config.rows_per_cuid - concurrent_rows + 1;
+        const uint32_t final_late_start =
+            (config.lifecycle_update_merge_rounds % 2) == 1
+                ? late_group_a_start
+                : late_group_b_start;
+        VerifyPointState(reader, ctx->delta_cf, read_options,
+                         MakeDeltaKey(1, config.table_id, first_active_cuid,
+                                      final_late_start, 1),
+                         "late-" +
+                             std::to_string(
+                                 config.lifecycle_update_merge_rounds) +
+                             "-" +
+                             MakeValue(first_active_cuid, final_late_start,
+                                       config.value_size),
+                         true, "verify.lifecycle.first_active_cuid_visible");
+        VerifyPointState(reader, ctx->delta_cf, read_options,
+                         MakeDeltaKey(1, config.table_id, config.cuid_count,
+                                      final_late_start, 1),
+                         "late-" +
+                             std::to_string(
+                                 config.lifecycle_update_merge_rounds) +
+                             "-" +
+                             MakeValue(config.cuid_count, final_late_start,
+                                       config.value_size),
+                         true, "verify.lifecycle.last_active_cuid_visible");
+      }
+    } else {
+      VerifyPointState(reader, ctx->delta_cf, read_options,
+                       MakeDeltaKey(1, config.table_id, config.cuid_count, 1,
+                                    1),
+                       std::string(), false,
+                       "verify.lifecycle.last_cuid_absent");
+    }
+  }
+
+  delete reader;
+  result->verify_seconds = SecondsSince(start);
+}
+
+void SortBarrierRecords(std::vector<GDCTJournalRecord>* records) {
+  std::sort(records->begin(), records->end(),
+            [](const GDCTJournalRecord& a, const GDCTJournalRecord& b) {
+              if (a.key.cuid != b.key.cuid) return a.key.cuid < b.key.cuid;
+              if (a.publish_csn != b.publish_csn) {
+                return a.publish_csn < b.publish_csn;
+              }
+              if (a.publish_lsn != b.publish_lsn) {
+                return a.publish_lsn < b.publish_lsn;
+              }
+              return a.scan_min_csn < b.scan_min_csn;
+            });
+}
+
+void VerifyGDCTPersistenceAfterReopen(const BenchConfig& config,
+                                      const std::string& db_path,
+                                      BenchContext* ctx,
+                                      BenchResult* result) {
+  if (!config.verify || !config.verify_reopen) {
+    return;
+  }
+
+  HotspotManager* hotspot_manager = GetHotspotManager(ctx);
+  RequireCondition(hotspot_manager != nullptr, "verify.gdct.reopen",
+                   "hotspot manager is null");
+  auto before = hotspot_manager->GetDeleteTable().GetAllCommittedBarriers();
+  for (const auto& record : before) {
+    RequireCondition(record.scan_min_csn > 0, "verify.gdct.reopen",
+                     "barrier scan_min_csn must be positive");
+    RequireCondition(record.publish_csn > 0, "verify.gdct.reopen",
+                     "barrier publish_csn must be positive");
+    RequireCondition(record.publish_lsn > 0, "verify.gdct.reopen",
+                     "barrier publish_lsn must be positive");
+  }
+  SortBarrierRecords(&before);
+
+  const auto start = std::chrono::steady_clock::now();
+  CloseDB(ctx);
+  ReopenExistingDB(config, db_path, ctx);
+  result->reopen_verify_seconds = SecondsSince(start);
+
+  hotspot_manager = GetHotspotManager(ctx);
+  RequireCondition(hotspot_manager != nullptr, "verify.gdct.reopen",
+                   "hotspot manager after reopen is null");
+  auto after = hotspot_manager->GetDeleteTable().GetAllCommittedBarriers();
+  SortBarrierRecords(&after);
+  result->reopened_barriers = after.size();
+  RequireCondition(before.size() == after.size(), "verify.gdct.reopen",
+                   "barrier count changed after reopen");
+  for (size_t i = 0; i < before.size(); ++i) {
+    RequireCondition(before[i].key.cuid == after[i].key.cuid,
+                     "verify.gdct.reopen", "barrier cuid mismatch");
+    RequireCondition(before[i].scan_min_csn == after[i].scan_min_csn,
+                     "verify.gdct.reopen", "barrier scan_min_csn mismatch");
+    RequireCondition(before[i].publish_csn == after[i].publish_csn,
+                     "verify.gdct.reopen", "barrier publish_csn mismatch");
+    RequireCondition(before[i].publish_lsn == after[i].publish_lsn,
+                     "verify.gdct.reopen", "barrier publish_lsn mismatch");
+  }
+
+  if (config.workload == "simple") {
+    const uint64_t merged_cuids = MergedCuidCount(config);
+    if (merged_cuids < config.cuid_count) {
+      GDCTKey sample_key;
+      sample_key.cuid = merged_cuids + 1;
+      RequireCondition(hotspot_manager->GetDeleteTable().IsTracked(sample_key),
+                       "verify.gdct.reopen",
+                       "live CUID lost tracking after reopen");
+      RequireCondition(
+          hotspot_manager->GetDeleteTable().GetRefCount(sample_key) > 0,
+          "verify.gdct.reopen",
+          "live CUID lost file_ref after reopen live sweep");
+    }
+  }
 }
 
 void CollectFinalStats(BenchContext* ctx, BenchResult* result) {
@@ -874,6 +1261,18 @@ void PrintJsonResult(const BenchConfig& config, const BenchResult& result) {
   std::cout << "{"
             << "\"mode\":" << JsonString(result.mode)
             << ",\"workload\":" << JsonString(result.workload)
+            << ",\"verify_enabled\":"
+            << (config.verify ? "true" : "false")
+            << ",\"verify_seconds\":" << result.verify_seconds
+            << ",\"verified_cuids\":" << result.verified_cuids
+            << ",\"verified_visible_rows\":"
+            << result.verified_visible_rows
+            << ",\"verification_passed\":"
+            << (result.verification_passed ? "true" : "false")
+            << ",\"verify_reopen\":"
+            << (config.verify_reopen ? "true" : "false")
+            << ",\"reopen_verify_seconds\":" << result.reopen_verify_seconds
+            << ",\"reopened_barriers\":" << result.reopened_barriers
             << ",\"cuid_count\":" << config.cuid_count
             << ",\"rows_per_cuid\":" << config.rows_per_cuid
             << ",\"merge_percent\":" << config.merge_percent
@@ -881,6 +1280,12 @@ void PrintJsonResult(const BenchConfig& config, const BenchResult& result) {
             << config.lifecycle_post_update_percent
             << ",\"lifecycle_final_update_percent\":"
             << config.lifecycle_final_update_percent
+            << ",\"lifecycle_active_cuid_percent\":"
+            << config.lifecycle_active_cuid_percent
+            << ",\"lifecycle_update_merge_rounds\":"
+            << config.lifecycle_update_merge_rounds
+            << ",\"lifecycle_concurrent_writer_percent\":"
+            << config.lifecycle_concurrent_writer_percent
             << ",\"simulate_merge_scan\":"
             << (config.simulate_merge_scan ? "true" : "false")
             << ",\"range_scan_ops\":" << config.range_scan_ops
@@ -941,7 +1346,7 @@ BenchResult RunOneMode(const BenchConfig& config, const std::string& mode) {
 
   const std::string db_path = config.db_root + "/" + config.workload + "/" +
                               mode;
-  OpenDB(config, db_path, &ctx);
+  OpenFreshDB(config, db_path, &ctx);
 
   if (config.workload == "simple") {
     InsertBaseline(config, &ctx, &result);
@@ -961,6 +1366,10 @@ BenchResult RunOneMode(const BenchConfig& config, const std::string& mode) {
   // for delta HUST
   RandomRangeScanWorkload(config, &ctx, &result);
   CollectFinalStats(&ctx, &result);
+  if (mode == "gdct") {
+    VerifyGDCTPersistenceAfterReopen(config, db_path, &ctx, &result);
+  }
+  VerifyFinalState(config, &ctx, &result);
 
   CloseDB(&ctx);
   if (config.destroy_after) {

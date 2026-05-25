@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include "delta/global_delete_count_table.h"
@@ -10,13 +10,19 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-// SST user_collected_properties key for the serialized GDCT CUID set.
-// Format: [count:uint32_le][(cuid:uint64_le)]...
-// Each entry is 8 bytes; total size = 4 + count * 8.
+// SST user_collected_properties key for the serialized GDCT per-cuid minimum
+// sequence map.
+// Format: [count:uint32_le][(cuid:uint64_le)(min_seq:uint64_le)]...
+// Each entry is 16 bytes; total size = 4 + count * 16.
 static constexpr const char* kGDCTCUIDsPropertyKey = "gdct_cuids";
 
-// Per-SST collector that accumulates the full set of cuid values seen during
-// SST construction, then serializes them to
+struct GDCTSSTFileRef {
+  GDCTKey key;
+  SequenceNumber min_seq = 0;
+};
+
+// Per-SST collector that accumulates the minimum sequence number for each
+// cuid seen during SST construction, then serializes it to
 // user_collected_properties["gdct_cuids"] in Finish().
 //
 // This data is used by HotspotManager to maintain GDCT file-level reference
@@ -31,18 +37,10 @@ class DeltaCUIDCollector : public TablePropertiesCollector {
 
   const char* Name() const override { return "DeltaCUIDCollector"; }
 
-  UserCollectedProperties GetReadableProperties() const override { return {}; }
+ UserCollectedProperties GetReadableProperties() const override { return {}; }
 
  private:
-  struct KeyHash {
-    size_t operator()(const GDCTKey& k) const { return GDCTKeyHash{}(k); }
-  };
-  struct KeyEq {
-    bool operator()(const GDCTKey& a, const GDCTKey& b) const {
-      return a == b;
-    }
-  };
-  std::unordered_set<GDCTKey, KeyHash, KeyEq> keys_;
+  std::unordered_map<GDCTKey, SequenceNumber, GDCTKeyHash> min_seq_by_key_;
 };
 
 // Factory that creates one DeltaCUIDCollector per SST build.
@@ -59,7 +57,8 @@ class DeltaCUIDCollectorFactory : public TablePropertiesCollectorFactory {
 };
 
 // Deserialize a gdct_cuids blob (written by DeltaCUIDCollector::Finish) back
-// to a vector of GDCTKeys.  Returns empty vector on any format error.
-std::vector<GDCTKey> DeserializeGDCTCUIDs(const std::string& blob);
+// to a vector of per-cuid minimum-sequence records. Returns empty vector on
+// any format error.
+std::vector<GDCTSSTFileRef> DeserializeGDCTSSTFileRefs(const std::string& blob);
 
 }  // namespace ROCKSDB_NAMESPACE

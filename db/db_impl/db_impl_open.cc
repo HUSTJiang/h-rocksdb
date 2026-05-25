@@ -2030,7 +2030,9 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
                     &recovery_ctx);
   if (s.ok()) {
     for (const auto& cf : column_families) {
-      if (!IsDeltaColumnFamilyName(cf.name)) {
+      // for delta HUST
+      // Only the "delta" CF should initialize HotspotManager/GDCT.
+      if (!IsGDCTColumnFamilyName(cf.name)) {
         continue;
       }
       ImmutableOptions hotspot_options(db_options, cf.options);

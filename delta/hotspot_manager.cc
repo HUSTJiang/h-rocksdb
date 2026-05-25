@@ -32,23 +32,23 @@ std::string NormalizeFileName(const std::string& path) {
 }
 
 bool DecodeGDCTCUIDBlobStrict(const std::string& blob,
-                              std::vector<GDCTKey>* keys) {
-  if (keys == nullptr) {
+                              std::vector<GDCTSSTFileRef>* refs) {
+  if (refs == nullptr) {
     return false;
   }
-  keys->clear();
+  refs->clear();
   if (blob.size() < sizeof(uint32_t)) {
     return false;
   }
   uint32_t count = 0;
   memcpy(&count, blob.data(), sizeof(count));
   const size_t payload_size = blob.size() - sizeof(uint32_t);
-  if (payload_size % sizeof(uint64_t) != 0 ||
-      payload_size / sizeof(uint64_t) != count) {
+  constexpr size_t kEntrySize = sizeof(uint64_t) + sizeof(uint64_t);
+  if (payload_size % kEntrySize != 0 || payload_size / kEntrySize != count) {
     return false;
   }
-  *keys = DeserializeGDCTCUIDs(blob);
-  return keys->size() == count;
+  *refs = DeserializeGDCTSSTFileRefs(blob);
+  return refs->size() == count;
 }
 
 // Thread-local intercept context.
@@ -203,25 +203,31 @@ bool HotspotManager::ShouldDropDuringCompaction(const Slice& key,
 
 void HotspotManager::ApplyNewSSTToGDCT(uint64_t file_id,
                                         const std::string& cuid_blob) {
-  const auto keys = DeserializeGDCTCUIDs(cuid_blob);
-  if (keys.empty()) {
+  const auto refs = DeserializeGDCTSSTFileRefs(cuid_blob);
+  if (refs.empty()) {
     return;
   }
 
-  GDCTFileRef file_ref;
-  file_ref.file_id = file_id;
-  for (const auto& k : keys) {
-    delete_table_.ApplyFlushChange(k, file_ref);
+  for (const auto& ref : refs) {
+    GDCTFileRef file_ref;
+    file_ref.file_id = file_id;
+    file_ref.min_seq = ref.min_seq;
+    delete_table_.ApplyFlushChange(ref.key, file_ref);
   }
 }
 
 void HotspotManager::RemoveSSTFromGDCT(uint64_t file_id,
                                         const std::string& cuid_blob) {
-  const auto keys = DeserializeGDCTCUIDs(cuid_blob);
-  if (keys.empty()) {
+  const auto refs = DeserializeGDCTSSTFileRefs(cuid_blob);
+  if (refs.empty()) {
     return;
   }
 
+  std::vector<GDCTKey> keys;
+  keys.reserve(refs.size());
+  for (const auto& ref : refs) {
+    keys.push_back(ref.key);
+  }
   Status s = PersistFileRefDelta(file_id, keys, GDCTFileRefDeltaOp::kDel);
   if (!s.ok()) {
     ROCKS_LOG_WARN(info_log_,
@@ -386,14 +392,14 @@ Status HotspotManager::PersistFileRefDelta(uint64_t file_id,
     return Status::NotFound("delta column family not found for GDCT");
   }
 
-  std::vector<uint64_t> cuids;
-  cuids.reserve(keys.size());
+  std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+  cuid_min_seqs.reserve(keys.size());
   for (const auto& key : keys) {
-    cuids.push_back(key.cuid);
+    cuid_min_seqs.emplace_back(key.cuid, 0);
   }
 
   VersionEdit edit;
-  edit.AddGDCTFileRefDelta(file_id, op, std::move(cuids));
+  edit.AddGDCTFileRefDelta(file_id, op, std::move(cuid_min_seqs));
   return db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
 }
 
@@ -485,8 +491,8 @@ void HotspotManager::RecoverLiveFileRefs() {
       continue;
     }
 
-    std::vector<GDCTKey> keys;
-    if (!DecodeGDCTCUIDBlobStrict(prop_it->second, &keys)) {
+    std::vector<GDCTSSTFileRef> refs;
+    if (!DecodeGDCTCUIDBlobStrict(prop_it->second, &refs)) {
       complete = false;
       ROCKS_LOG_WARN(info_log_,
                      "[GDCT] Live SST %" PRIu64
@@ -495,10 +501,11 @@ void HotspotManager::RecoverLiveFileRefs() {
       continue;
     }
 
-    GDCTFileRef file_ref;
-    file_ref.file_id = file_id;
-    for (const auto& key : keys) {
-      delete_table_.ApplyFlushChange(key, file_ref);
+    for (const auto& ref : refs) {
+      GDCTFileRef file_ref;
+      file_ref.file_id = file_id;
+      file_ref.min_seq = ref.min_seq;
+      delete_table_.ApplyFlushChange(ref.key, file_ref);
     }
     files_with_valid_properties.insert(file_id);
   }

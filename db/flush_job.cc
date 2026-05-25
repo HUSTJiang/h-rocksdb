@@ -1403,12 +1403,12 @@ Status FlushJob::WriteLevel0Table() {
         // for delta HUST
         for (const auto& [file_number, cuid_blob] :
              pending_gdct_output_file_refs_) {
-          std::vector<uint64_t> cuids;
-          for (const auto& key : DeserializeGDCTCUIDs(cuid_blob)) {
-            cuids.push_back(key.cuid);
+          std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+          for (const auto& ref : DeserializeGDCTSSTFileRefs(cuid_blob)) {
+            cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
           }
           edit_->AddGDCTFileRefDelta(file_number, GDCTFileRefDeltaOp::kAdd,
-                                     std::move(cuids));
+                                     std::move(cuid_min_seqs));
         }
       }
     }

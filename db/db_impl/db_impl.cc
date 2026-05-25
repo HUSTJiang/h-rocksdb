@@ -309,7 +309,11 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
   if (hotspot_manager_) {
     return;
   }
-  if (!IsDeltaColumnFamilyName(delta_cf_name)) {
+  // for delta HUST
+  // Only the dedicated "delta" CF enables GDCT/HotspotManager. The
+  // "delta_partition" CF is a partition-only baseline and should not pay any
+  // GDCT-related cost.
+  if (!IsGDCTColumnFamilyName(delta_cf_name)) {
     return;
   }
 

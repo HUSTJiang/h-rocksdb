@@ -1541,6 +1541,7 @@ if(WITH_TESTS)
         utilities/util_merge_operators_test.cc
         utilities/write_batch_with_index/write_batch_with_index_test.cc
         utilities/transactions/gaussdb/gaussdb_txn_test.cc
+        delta/delta_cuid_collector_test.cc
         delta/gdct_txn_test.cc
         utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc
         utilities/transactions/gaussdb/backup/backup_manifest_test.cc

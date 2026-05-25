@@ -22,9 +22,17 @@ namespace ROCKSDB_NAMESPACE {
 // DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: marker for non-functional
 // observability/test scaffolding that can be removed later if desired.
 
-// 判断给定 Column Family 名称是否为 Delta 专用列族。
-// 返回 true 表示该列族需要启用 Delta L0 分区相关逻辑。
+// 判断给定 Column Family 名称是否为启用 Delta L0 分区逻辑的列族。
+// "delta" 用于完整 Delta + GDCT 路径；"delta_partition" 用于仅启用
+// Delta 分区相关逻辑、不接入 GDCT 的基线/对照场景。
 inline bool IsDeltaColumnFamilyName(const std::string& cf_name) {
+  return cf_name == "delta" || cf_name == "delta_partition";
+}
+
+// for delta HUST
+// 仅 "delta" 列族启用 GDCT / HotspotManager 相关逻辑；"delta_partition"
+// 只用于分区对照，不应接入 GDCT。
+inline bool IsGDCTColumnFamilyName(const std::string& cf_name) {
   return cf_name == "delta";
 }
 

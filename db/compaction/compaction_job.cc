@@ -1798,12 +1798,12 @@ Status CompactionJob::InstallCompactionResults(
   {
     std::lock_guard<std::mutex> lock(output_file_cuids_mutex_);
     for (const auto& [file_id, cuid_blob] : output_file_cuids_) {
-      std::vector<uint64_t> cuids;
-      for (const auto& key : DeserializeGDCTCUIDs(cuid_blob)) {
-        cuids.push_back(key.cuid);
+      std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+      for (const auto& ref : DeserializeGDCTSSTFileRefs(cuid_blob)) {
+        cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
       }
       edit->AddGDCTFileRefDelta(file_id, GDCTFileRefDeltaOp::kAdd,
-                                std::move(cuids));
+                                std::move(cuid_min_seqs));
     }
   }
 

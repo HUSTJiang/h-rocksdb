@@ -1176,6 +1176,12 @@ uint32_t LevelCompactionBuilder::GetPathId(
 }
 
 bool LevelCompactionBuilder::TryPickL0TrivialMove() {
+  // for delta HUST
+  // Delta CF relies on partition-aware L0 compaction and must not use
+  // generic RocksDB L0 trivial move.
+  if (IsDeltaColumnFamilyName(cf_name_)) {
+    return false;
+  }
   if (vstorage_->base_level() <= 0) {
     return false;
   }
