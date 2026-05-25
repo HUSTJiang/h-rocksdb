@@ -88,6 +88,33 @@ inline bool TryParseDeltaBinaryKeyPrefix(const Slice& user_key, uint32_t* dbid,
   return true;
 }
 
+inline bool SliceLooksLikeLegacyDeltaTextKey(const Slice& user_key) {
+  for (size_t i = 0; i < user_key.size(); ++i) {
+    if (user_key[i] == '_') {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool IsSupportedDeltaBinaryKeyOrPrefixSize(size_t size) {
+  return size == kDeltaBinaryKeyRelIdOffset + kDeltaBinaryKeyRelIdSize ||
+         size == kDeltaBinaryKeyCuidOffset + kDeltaBinaryKeyCuidSize ||
+         size == kDeltaBinaryKeyOffsetOffset + kDeltaBinaryKeyOffsetSize ||
+         size == kDeltaBinaryKeySize;
+}
+
+inline bool TryParseDeltaBinaryKeyOrPrefixTableId(const Slice& user_key,
+                                                  uint64_t* tableid) {
+  if (!IsSupportedDeltaBinaryKeyOrPrefixSize(user_key.size()) ||
+      SliceLooksLikeLegacyDeltaTextKey(user_key)) {
+    return false;
+  }
+  *tableid =
+      DecodeDeltaBigEndian32(user_key.data() + kDeltaBinaryKeyRelIdOffset);
+  return true;
+}
+
 // 尝试从历史测试用的文本格式 user key 中解析 table id。
 // 该函数只作为兼容旧测试数据的 fallback；真实 Delta key 使用固定宽度二进制格式。
 inline bool TryParseLegacyDeltaTableIdFromUserKey(const Slice& user_key,
@@ -121,13 +148,17 @@ inline bool TryParseLegacyDeltaTableIdFromUserKey(const Slice& user_key,
   return true;
 }
 
-// 从用户 key 中解析 Delta L0 分区使用的 table id。
+// 从用户 key 或 Delta 前缀边界中解析 Delta L0 分区使用的 table id。
 // Delta 实际 user key 格式为固定宽度二进制：
 //   dbid[4] relid[4] cuid[8] offset[4] udseq[8]
-// 当前分区逻辑使用 relid 作为 table id。
+// 当前分区逻辑使用 relid 作为 table id。range scan / all-version scan
+// 可能只传入 dbid+relid+cuid 前缀作为 iterate bound，也需要支持。
 // 如果不是二进制 key，则回退到历史测试数据使用的文本格式解析。
 inline bool TryParseDeltaTableIdFromUserKey(const Slice& user_key,
                                             uint64_t* tableid) {
+  if (TryParseDeltaBinaryKeyOrPrefixTableId(user_key, tableid)) {
+    return true;
+  }
   uint32_t relid = 0;
   if (TryParseDeltaBinaryKeyPrefix(user_key, nullptr, &relid, nullptr)) {
     *tableid = relid;

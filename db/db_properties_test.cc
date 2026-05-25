@@ -2160,7 +2160,8 @@ TEST_F(DBPropertiesTest, DeltaL0StatsProperty) {
 
   std::map<std::string, std::string> delta_stats;
   ASSERT_TRUE(
-      db_->GetMapProperty(handles_[1], DB::Properties::kDeltaL0Stats, &delta_stats));
+      db_->GetMapProperty(handles_[1], DB::Properties::kDeltaL0Stats,
+                          &delta_stats));
   ASSERT_EQ("2", delta_stats.at("partition_count"));
   ASSERT_EQ("1", delta_stats.at("split_count"));
   ASSERT_GT(std::stoull(delta_stats.at("directory_snapshot_bytes")), 0U);
@@ -2174,6 +2175,29 @@ TEST_F(DBPropertiesTest, DeltaL0StatsProperty) {
   ASSERT_EQ("1", delta_stats.at("partition.0.l0_file_count"));
   ASSERT_EQ("33", delta_stats.at("partition.1.observed_table_count"));
   ASSERT_EQ("1", delta_stats.at("partition.1.l0_file_count"));
+
+  const std::string prefix_lower_full = DeltaTestKey(1, 0, 0, 1);
+  const std::string prefix_upper_full = DeltaTestKey(1, 0, 0, 2);
+  const std::string prefix_lower =
+      prefix_lower_full.substr(0, kDeltaBinaryKeyCuidOffset +
+                                      kDeltaBinaryKeyCuidSize);
+  const std::string prefix_upper =
+      prefix_upper_full.substr(0, kDeltaBinaryKeyCuidOffset +
+                                      kDeltaBinaryKeyCuidSize);
+  const Slice prefix_lower_slice(prefix_lower);
+  const Slice prefix_upper_slice(prefix_upper);
+  ReadOptions prefix_read_options;
+  prefix_read_options.iterate_lower_bound = &prefix_lower_slice;
+  prefix_read_options.iterate_upper_bound = &prefix_upper_slice;
+  std::unique_ptr<Iterator> prefix_iter(
+      db_->NewIterator(prefix_read_options, handles_[1]));
+  prefix_iter->Seek(prefix_lower);
+  ASSERT_TRUE(prefix_iter->Valid());
+
+  ASSERT_TRUE(
+      db_->GetMapProperty(handles_[1], DB::Properties::kDeltaL0Stats, &delta_stats));
+  ASSERT_EQ("4", delta_stats.at("scan_l0_candidate_files_before_prune"));
+  ASSERT_EQ("2", delta_stats.at("scan_l0_candidate_files_after_prune"));
 
   std::string delta_stats_text;
   ASSERT_TRUE(

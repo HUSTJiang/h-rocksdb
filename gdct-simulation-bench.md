@@ -63,14 +63,17 @@ make -C build-debug gdct_simulation_bench -j72
   --scan_range_rows=3000 \
   --get_sample_interval=256 \
   --value_size=64 \
-  --compact_after_write=true \
+  --max_background_jobs=8 \
+  --max_subcompactions=8 \
+  --l0_split_factor=1 \
+  --compact_after_write=false \
   > gdct.result.json \
   2> gdct.run.log
 ```
 
 注意：每个 mode 的数据库路径是 `db_root/mode`，打开前会先删除这个目录。不要把 `--db_root` 指向已有重要数据目录。
 
-仓库里也有脚本 `tools/run_gdct_simulation_release.sh`，会依次运行 `vanilla`、`partition`、`gdct` 三个 mode，并把日志放到 `a_test_tmp/bench_runs/<run_id>`。脚本里的 `BIN` 当前写的是 `build_release/gdct_simulation_bench`，使用前需要确认本机实际构建目录是否一致。
+仓库里也有脚本 `tools/run_gdct_simulation_release.sh`，会依次运行 `vanilla`、`partition`、`gdct_only`、`gdct` 四个 mode，并把日志放到 `a_test_tmp/bench_runs/<run_id>`。脚本里的 `BIN` 当前使用 `build/gdct_simulation_bench`。
 
 ## 4. Mode 与开关
 
@@ -82,7 +85,7 @@ make -C build-debug gdct_simulation_bench -j72
 | `partition` | 只启用 Delta L0 partition | true | false |
 | `gdct` | 同时启用 Delta L0 partition 和 GDCT | true | true |
 | `gdct_only` | 只启用 GDCT，不启用 L0 partition | false | true |
-| `all` | 依次运行 `vanilla`、`partition`、`gdct` | 按子 mode | 按子 mode |
+| `all` | 依次运行 `vanilla`、`partition`、`gdct_only`、`gdct` | 按子 mode | 按子 mode |
 | `both` | 兼容旧参数，等价于依次运行 `partition`、`gdct` | 按子 mode | 按子 mode |
 | `tombstone` | 兼容旧参数，等价于 `vanilla` | false | false |
 
@@ -109,7 +112,7 @@ make -C build-debug gdct_simulation_bench -j72
 5. 关闭后重新以 default CF + delta CF 打开。
 6. 设置 mock xlog、mock oldest xid、GAUSSDB transaction write policy 和 RocksDB statistics。
 
-当前 bench 会把 `disable_auto_compactions` 设为 false，`level0_file_num_compaction_trigger` 设为 4，`max_background_jobs` 设为 4。
+当前 bench 会把 `disable_auto_compactions` 设为 false，`level0_file_num_compaction_trigger` 设为 4，`max_background_jobs` 默认为 8，`max_subcompactions` 默认为 1。Delta L0 partition 的默认拆分参数为：`l0_target_tables_per_partition=32`、`l0_split_factor=2`、`l0_min_tables_to_split=16`、`l0_max_partition_count=256`。
 
 ### 5.2 Writer 生命周期
 
@@ -223,7 +226,13 @@ writer 全部结束后：
 | --- | --- | --- |
 | `--write_buffer_size` | `67108864` | RocksDB `write_buffer_size`。 |
 | `--target_file_size_base` | `67108864` | RocksDB `target_file_size_base`。 |
+| `--max_background_jobs` | `8` | RocksDB 后台 flush/compaction 任务线程上限。 |
+| `--max_subcompactions` | `1` | 单个 compaction 可拆分出的 subcompaction 数量；调高后需要配合足够的 `max_background_jobs`。 |
 | `--compact_after_write` | `false` | writer 完成后手动 compact delta CF，并统计耗时。 |
+| `--l0_target_tables_per_partition` | `32` | Delta L0 partition 的目标 tableid 数量。 |
+| `--l0_split_factor` | `2` | 触发 split 的倍数阈值；条件大致为 observed table 数量超过 `target * split_factor`。在 `table_count=512` 这类 table 较多的测试中，可设为 `1` 让分区更早拆细。 |
+| `--l0_min_tables_to_split` | `16` | 触发 split 前要求观察到的最小 tableid 数量。 |
+| `--l0_max_partition_count` | `256` | Delta L0 partition 最大分区数量。 |
 
 ### 6.6 消融开关
 
@@ -263,11 +272,14 @@ jq -s . result.jsonl
 | `live_sst_bytes` | live SST 文件大小。 |
 | `wal_bytes` | WAL 写入字节数。 |
 | `compact_read_bytes` / `compact_write_bytes` | compaction 读写字节数。 |
+| `flush_write_bytes` / `flush_time_micros` / `flush_count` | flush 写入字节、累计耗时和次数。 |
+| `compaction_time_micros` / `compaction_count` | compaction 累计耗时和次数。 |
+| `delta_l0_precompact` / `delta_l0_postcompact` | Delta L0 partition 统计，包括 partition 数、split 数、Get/Scan 的 L0 候选文件剪枝前后数量，以及各分区 L0 文件分布。 |
 | `gdct_*` | HotspotManager/GDCT 的运行期计数和内存占用。非 GDCT mode 通常为 0。 |
 
 ## 8. 常用场景
 
-### 8.1 标准三组对比
+### 8.1 标准四组对比
 
 ```bash
 ./build/gdct_simulation_bench \
@@ -286,12 +298,15 @@ jq -s . result.jsonl
   --scan_range_rows=3000 \
   --get_sample_interval=256 \
   --value_size=64 \
-  --compact_after_write=true \
+  --max_background_jobs=8 \
+  --max_subcompactions=8 \
+  --l0_split_factor=1 \
+  --compact_after_write=false \
   > result.jsonl \
   2> run.log
 ```
 
-该命令会依次输出 `vanilla`、`partition`、`gdct` 三个结果。
+该命令会依次输出 `vanilla`、`partition`、`gdct_only`、`gdct` 四个结果。
 
 ### 8.2 单独测试 GDCT 不带 L0 partition
 
@@ -338,4 +353,4 @@ jq -s . result.jsonl
    - `live_sst_bytes` / `estimate_live_data_size`：最终空间占用。
    - `gdct_read_slow_path_checks`、`gdct_compaction_slow_path_checks`：GDCT 判定是否频繁走慢路径。
 4. 开启 `scan_threads` 后，读写会互相影响，更接近混合负载；只看写入吞吐时可以先设为 0。
-5. `compact_after_write=true` 会让结果包含一次最终全量 compact 的成本，适合观察空间回收和 compaction drop 行为；只比较前台写入阶段时可以关闭。
+5. `compact_after_write=true` 会让结果包含一次最终全量 compact 的成本，适合观察空间回收和 compaction drop 行为；只比较在线写入和读放大收益时建议关闭。

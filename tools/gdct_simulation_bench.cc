@@ -63,12 +63,42 @@ struct SimConfig {
   uint32_t scan_range_rows = 3000;
   uint32_t get_sample_interval = 200; // sample one Get every N rows
   uint32_t value_size = 200;
+  uint32_t max_background_jobs = 8;
+  uint32_t max_subcompactions = 1;
   bool destroy_after = false;
   bool compact_after_write = false;
   uint64_t write_buffer_size = 64ULL << 20;
   uint64_t target_file_size_base = 64ULL << 20;
+  uint64_t l0_target_tables_per_partition = 32;
+  uint64_t l0_split_factor = 2;
+  uint64_t l0_min_tables_to_split = 16;
+  uint64_t l0_max_partition_count = 256;
   int enable_partition_override = -1;
   int enable_gdct_override = -1;
+};
+
+struct DeltaL0StatsSummary {
+  bool available = false;
+  uint64_t partition_count = 0;
+  uint64_t split_count = 0;
+  uint64_t directory_snapshot_bytes = 0;
+  uint64_t get_l0_candidate_files_before_prune = 0;
+  uint64_t get_l0_candidate_files_after_prune = 0;
+  uint64_t get_l0_candidate_files_pruned = 0;
+  double get_l0_candidate_file_prune_pct = 0;
+  uint64_t scan_l0_candidate_files_before_prune = 0;
+  uint64_t scan_l0_candidate_files_after_prune = 0;
+  uint64_t scan_l0_candidate_files_pruned = 0;
+  double scan_l0_candidate_file_prune_pct = 0;
+  uint64_t legacy_l0_file_count_without_meta = 0;
+  uint64_t old_parent_l0_file_count = 0;
+  uint64_t total_partition_observed_table_count = 0;
+  uint64_t non_empty_partition_count = 0;
+  uint64_t total_partition_l0_file_count = 0;
+  uint64_t total_partition_l0_bytes = 0;
+  uint64_t max_partition_observed_table_count = 0;
+  uint64_t max_partition_l0_file_count = 0;
+  uint64_t max_partition_l0_bytes = 0;
 };
 
 struct SimResult {
@@ -102,8 +132,16 @@ struct SimResult {
   uint64_t live_sst_files = 0;
   uint64_t live_sst_bytes = 0;
   uint64_t wal_bytes = 0;
+  uint64_t flush_write_bytes = 0;
   uint64_t compact_read_bytes = 0;
   uint64_t compact_write_bytes = 0;
+  uint64_t flush_time_micros = 0;
+  uint64_t flush_count = 0;
+  uint64_t compaction_time_micros = 0;
+  uint64_t compaction_count = 0;
+  uint64_t subcompaction_setup_micros = 0;
+  uint64_t subcompaction_setup_count = 0;
+  uint64_t num_subcompactions_scheduled = 0;
   uint64_t estimate_live_data_size = 0;
   uint64_t gdct_read_visibility_checks = 0;
   uint64_t gdct_read_slow_path_checks = 0;
@@ -117,6 +155,8 @@ struct SimResult {
   uint64_t gdct_snapshot_schedule_calls = 0;
   uint64_t gdct_snapshot_rotate_calls = 0;
   uint64_t gdct_memory_bytes = 0;
+  DeltaL0StatsSummary delta_l0_precompact;
+  DeltaL0StatsSummary delta_l0_postcompact;
 };
 
 struct MergeScanResult {
@@ -353,6 +393,32 @@ double Percentile(std::vector<double>* v, double p) {
   return (*v)[idx];
 }
 
+double ReductionPercent(uint64_t before, uint64_t after) {
+  if (before == 0 || after >= before) {
+    return 0;
+  }
+  return static_cast<double>(before - after) * 100.0 /
+         static_cast<double>(before);
+}
+
+uint64_t GetMapUInt64(const std::map<std::string, std::string>& values,
+                      const std::string& key) {
+  const auto it = values.find(key);
+  if (it == values.end()) {
+    return 0;
+  }
+  return std::stoull(it->second);
+}
+
+HistogramData GetHistogramData(const std::shared_ptr<Statistics>& stats,
+                               Histograms type) {
+  HistogramData data{};
+  if (stats != nullptr) {
+    stats->histogramData(type, &data);
+  }
+  return data;
+}
+
 bool ParseBool(const std::string& value) {
   return value == "1" || value == "true" || value == "TRUE" ||
          value == "yes" || value == "YES";
@@ -397,6 +463,10 @@ void ArchiveRocksDBLogs(const std::string& db_path,
   const auto maybe_copy = [&](const fs::path& src_path) {
     const std::string filename = src_path.filename().string();
     if (!(filename == "LOG" || filename.rfind("LOG.old", 0) == 0)) {
+      return;
+    }
+    std::error_code status_ec;
+    if (!fs::is_regular_file(src_path, status_ec)) {
       return;
     }
     fs::path dst_path = dst_dir / (mode + ".rocksdb." + filename);
@@ -976,6 +1046,13 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
   const ModeFeatures features = FeaturesForMode(config, mode);
   cf_options.delta_options.enable_l0_partition = features.enable_partition;
   cf_options.delta_options.enable_gdct = features.enable_gdct;
+  cf_options.delta_options.l0_target_tables_per_partition =
+      config.l0_target_tables_per_partition;
+  cf_options.delta_options.l0_split_factor = config.l0_split_factor;
+  cf_options.delta_options.l0_min_tables_to_split =
+      config.l0_min_tables_to_split;
+  cf_options.delta_options.l0_max_partition_count =
+      config.l0_max_partition_count;
   return cf_options;
 }
 
@@ -990,7 +1067,8 @@ void OpenDB(const SimConfig& config, const std::string& mode,
   ctx->options.target_file_size_base = config.target_file_size_base;
   ctx->options.disable_auto_compactions = false;
   ctx->options.level0_file_num_compaction_trigger = 4;
-  ctx->options.max_background_jobs = 4;
+  ctx->options.max_background_jobs = config.max_background_jobs;
+  ctx->options.max_subcompactions = config.max_subcompactions;
 
   using namespace std::placeholders;
   ctx->options.write_to_xlog_func =
@@ -1049,6 +1127,77 @@ void CloseDB(SimContext* ctx) {
   ctx->db = nullptr;
 }
 
+DeltaL0StatsSummary CollectDeltaL0Stats(DB* db, ColumnFamilyHandle* delta_cf) {
+  DeltaL0StatsSummary summary;
+  if (db == nullptr || delta_cf == nullptr) {
+    return summary;
+  }
+
+  std::map<std::string, std::string> stats;
+  if (!db->GetMapProperty(delta_cf, DB::Properties::kDeltaL0Stats, &stats)) {
+    return summary;
+  }
+
+  summary.available = true;
+  summary.partition_count = GetMapUInt64(stats, "partition_count");
+  summary.split_count = GetMapUInt64(stats, "split_count");
+  summary.directory_snapshot_bytes =
+      GetMapUInt64(stats, "directory_snapshot_bytes");
+  summary.get_l0_candidate_files_before_prune =
+      GetMapUInt64(stats, "get_l0_candidate_files_before_prune");
+  summary.get_l0_candidate_files_after_prune =
+      GetMapUInt64(stats, "get_l0_candidate_files_after_prune");
+  summary.get_l0_candidate_files_pruned =
+      summary.get_l0_candidate_files_before_prune >
+              summary.get_l0_candidate_files_after_prune
+          ? summary.get_l0_candidate_files_before_prune -
+                summary.get_l0_candidate_files_after_prune
+          : 0;
+  summary.get_l0_candidate_file_prune_pct = ReductionPercent(
+      summary.get_l0_candidate_files_before_prune,
+      summary.get_l0_candidate_files_after_prune);
+  summary.scan_l0_candidate_files_before_prune =
+      GetMapUInt64(stats, "scan_l0_candidate_files_before_prune");
+  summary.scan_l0_candidate_files_after_prune =
+      GetMapUInt64(stats, "scan_l0_candidate_files_after_prune");
+  summary.scan_l0_candidate_files_pruned =
+      summary.scan_l0_candidate_files_before_prune >
+              summary.scan_l0_candidate_files_after_prune
+          ? summary.scan_l0_candidate_files_before_prune -
+                summary.scan_l0_candidate_files_after_prune
+          : 0;
+  summary.scan_l0_candidate_file_prune_pct = ReductionPercent(
+      summary.scan_l0_candidate_files_before_prune,
+      summary.scan_l0_candidate_files_after_prune);
+  summary.legacy_l0_file_count_without_meta =
+      GetMapUInt64(stats, "legacy_l0_file_count_without_meta");
+  summary.old_parent_l0_file_count =
+      GetMapUInt64(stats, "old_parent_l0_file_count");
+
+  for (uint64_t index = 0; index < summary.partition_count; ++index) {
+    const std::string prefix = "partition." + std::to_string(index) + ".";
+    const uint64_t observed =
+        GetMapUInt64(stats, prefix + "observed_table_count");
+    const uint64_t l0_files =
+        GetMapUInt64(stats, prefix + "l0_file_count");
+    const uint64_t l0_bytes =
+        GetMapUInt64(stats, prefix + "l0_bytes");
+    summary.total_partition_observed_table_count += observed;
+    summary.total_partition_l0_file_count += l0_files;
+    summary.total_partition_l0_bytes += l0_bytes;
+    if (l0_files > 0) {
+      ++summary.non_empty_partition_count;
+    }
+    summary.max_partition_observed_table_count =
+        std::max(summary.max_partition_observed_table_count, observed);
+    summary.max_partition_l0_file_count =
+        std::max(summary.max_partition_l0_file_count, l0_files);
+    summary.max_partition_l0_bytes =
+        std::max(summary.max_partition_l0_bytes, l0_bytes);
+  }
+  return summary;
+}
+
 // --- Run ---
 
 void RunOneMode(const SimConfig& config, const std::string& mode,
@@ -1092,16 +1241,21 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   ctx.all_done.store(true, std::memory_order_release);
   for (auto& t : scan_threads) t.join();
 
+  result->delta_l0_precompact = CollectDeltaL0Stats(ctx.db, ctx.delta_cf);
+
   if (config.compact_after_write) {
     const auto compact_start = std::chrono::steady_clock::now();
     CompactRangeOptions compact_options;
     compact_options.change_level = true;
     compact_options.allow_write_stall = true;
+    compact_options.max_subcompactions = config.max_subcompactions;
     RequireOk(ctx.db->CompactRange(compact_options, ctx.delta_cf, nullptr,
                                    nullptr),
               "manual compact");
     result->manual_compact_seconds = SecondsSince(compact_start);
   }
+
+  result->delta_l0_postcompact = CollectDeltaL0Stats(ctx.db, ctx.delta_cf);
 
   // Collect stats
   std::string val;
@@ -1112,8 +1266,24 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
 
   auto* stats = ctx.options.statistics.get();
   result->wal_bytes = stats->getTickerCount(WAL_FILE_BYTES);
+  result->flush_write_bytes = stats->getTickerCount(FLUSH_WRITE_BYTES);
   result->compact_read_bytes = stats->getTickerCount(COMPACT_READ_BYTES);
   result->compact_write_bytes = stats->getTickerCount(COMPACT_WRITE_BYTES);
+  result->num_subcompactions_scheduled =
+      GetHistogramData(ctx.options.statistics, NUM_SUBCOMPACTIONS_SCHEDULED)
+          .sum;
+  const HistogramData flush_time =
+      GetHistogramData(ctx.options.statistics, FLUSH_TIME);
+  result->flush_time_micros = flush_time.sum;
+  result->flush_count = flush_time.count;
+  const HistogramData compaction_time =
+      GetHistogramData(ctx.options.statistics, COMPACTION_TIME);
+  result->compaction_time_micros = compaction_time.sum;
+  result->compaction_count = compaction_time.count;
+  const HistogramData subcompaction_setup =
+      GetHistogramData(ctx.options.statistics, SUBCOMPACTION_SETUP_TIME);
+  result->subcompaction_setup_micros = subcompaction_setup.sum;
+  result->subcompaction_setup_count = subcompaction_setup.count;
 
   auto* db_impl = static_cast<DBImpl*>(ctx.db->GetRootDB());
   auto* hotspot_mgr = db_impl == nullptr ? nullptr : db_impl->GetHotspotManager();
@@ -1144,6 +1314,52 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   }
 }
 
+void PrintDeltaL0StatsJson(const char* name, const DeltaL0StatsSummary& s,
+                           bool trailing_comma) {
+  std::cout
+      << "  \"" << name << "\": {\n"
+      << "    \"available\": " << (s.available ? "true" : "false") << ",\n"
+      << "    \"partition_count\": " << s.partition_count << ",\n"
+      << "    \"split_count\": " << s.split_count << ",\n"
+      << "    \"directory_snapshot_bytes\": "
+      << s.directory_snapshot_bytes << ",\n"
+      << "    \"get_l0_candidate_files_before_prune\": "
+      << s.get_l0_candidate_files_before_prune << ",\n"
+      << "    \"get_l0_candidate_files_after_prune\": "
+      << s.get_l0_candidate_files_after_prune << ",\n"
+      << "    \"get_l0_candidate_files_pruned\": "
+      << s.get_l0_candidate_files_pruned << ",\n"
+      << "    \"get_l0_candidate_file_prune_pct\": "
+      << s.get_l0_candidate_file_prune_pct << ",\n"
+      << "    \"scan_l0_candidate_files_before_prune\": "
+      << s.scan_l0_candidate_files_before_prune << ",\n"
+      << "    \"scan_l0_candidate_files_after_prune\": "
+      << s.scan_l0_candidate_files_after_prune << ",\n"
+      << "    \"scan_l0_candidate_files_pruned\": "
+      << s.scan_l0_candidate_files_pruned << ",\n"
+      << "    \"scan_l0_candidate_file_prune_pct\": "
+      << s.scan_l0_candidate_file_prune_pct << ",\n"
+      << "    \"legacy_l0_file_count_without_meta\": "
+      << s.legacy_l0_file_count_without_meta << ",\n"
+      << "    \"old_parent_l0_file_count\": "
+      << s.old_parent_l0_file_count << ",\n"
+      << "    \"total_partition_observed_table_count\": "
+      << s.total_partition_observed_table_count << ",\n"
+      << "    \"non_empty_partition_count\": "
+      << s.non_empty_partition_count << ",\n"
+      << "    \"total_partition_l0_file_count\": "
+      << s.total_partition_l0_file_count << ",\n"
+      << "    \"total_partition_l0_bytes\": "
+      << s.total_partition_l0_bytes << ",\n"
+      << "    \"max_partition_observed_table_count\": "
+      << s.max_partition_observed_table_count << ",\n"
+      << "    \"max_partition_l0_file_count\": "
+      << s.max_partition_l0_file_count << ",\n"
+      << "    \"max_partition_l0_bytes\": "
+      << s.max_partition_l0_bytes << "\n"
+      << "  }" << (trailing_comma ? "," : "") << "\n";
+}
+
 void PrintResult(const SimConfig& config, SimResult& r) {
   std::cout << std::fixed << std::setprecision(1);
   std::cout << "{\n"
@@ -1161,6 +1377,15 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"lifecycle_concurrent_writer_percent\": "
     << config.lifecycle_concurrent_writer_percent << ",\n"
     << "  \"writer_threads\": " << config.writer_threads << ",\n"
+    << "  \"max_background_jobs\": " << config.max_background_jobs << ",\n"
+    << "  \"max_subcompactions\": " << config.max_subcompactions << ",\n"
+    << "  \"l0_target_tables_per_partition\": "
+    << config.l0_target_tables_per_partition << ",\n"
+    << "  \"l0_split_factor\": " << config.l0_split_factor << ",\n"
+    << "  \"l0_min_tables_to_split\": "
+    << config.l0_min_tables_to_split << ",\n"
+    << "  \"l0_max_partition_count\": "
+    << config.l0_max_partition_count << ",\n"
     << "  \"total_seconds\": " << r.total_seconds << ",\n"
     << "  \"writer_seconds\": " << r.writer_seconds << ",\n"
     << "  \"mode_wall_seconds\": " << r.mode_wall_seconds << ",\n"
@@ -1203,8 +1428,19 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"estimate_live_data_size\": " << r.estimate_live_data_size << ",\n"
     << "  \"live_sst_bytes\": " << r.live_sst_bytes << ",\n"
     << "  \"wal_bytes\": " << r.wal_bytes << ",\n"
+    << "  \"flush_write_bytes\": " << r.flush_write_bytes << ",\n"
     << "  \"compact_read_bytes\": " << r.compact_read_bytes << ",\n"
     << "  \"compact_write_bytes\": " << r.compact_write_bytes << ",\n"
+    << "  \"flush_time_micros\": " << r.flush_time_micros << ",\n"
+    << "  \"flush_count\": " << r.flush_count << ",\n"
+    << "  \"compaction_time_micros\": " << r.compaction_time_micros << ",\n"
+    << "  \"compaction_count\": " << r.compaction_count << ",\n"
+    << "  \"subcompaction_setup_micros\": "
+    << r.subcompaction_setup_micros << ",\n"
+    << "  \"subcompaction_setup_count\": "
+    << r.subcompaction_setup_count << ",\n"
+    << "  \"num_subcompactions_scheduled\": "
+    << r.num_subcompactions_scheduled << ",\n"
     << "  \"gdct_read_visibility_checks\": "
     << r.gdct_read_visibility_checks << ",\n"
     << "  \"gdct_read_slow_path_checks\": "
@@ -1227,8 +1463,10 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << r.gdct_snapshot_schedule_calls << ",\n"
     << "  \"gdct_snapshot_rotate_calls\": "
     << r.gdct_snapshot_rotate_calls << ",\n"
-    << "  \"gdct_memory_bytes\": " << r.gdct_memory_bytes << "\n"
-    << "}\n";
+    << "  \"gdct_memory_bytes\": " << r.gdct_memory_bytes << ",\n";
+  PrintDeltaL0StatsJson("delta_l0_precompact", r.delta_l0_precompact, true);
+  PrintDeltaL0StatsJson("delta_l0_postcompact", r.delta_l0_postcompact, false);
+  std::cout << "}\n";
 }
 
 SimConfig ParseArgs(int argc, char** argv) {
@@ -1264,6 +1502,12 @@ SimConfig ParseArgs(int argc, char** argv) {
     else if (key == "scan_range_rows") c.scan_range_rows = std::stoul(val);
     else if (key == "get_sample_interval") c.get_sample_interval = std::stoul(val);
     else if (key == "value_size") c.value_size = std::stoul(val);
+    else if (key == "max_background_jobs") {
+      c.max_background_jobs = std::stoul(val);
+    }
+    else if (key == "max_subcompactions") {
+      c.max_subcompactions = std::stoul(val);
+    }
     else if (key == "destroy_after") c.destroy_after = ParseBool(val);
     else if (key == "compact_after_write") {
       c.compact_after_write = ParseBool(val);
@@ -1275,6 +1519,14 @@ SimConfig ParseArgs(int argc, char** argv) {
       c.write_buffer_size = std::stoull(val);
     } else if (key == "target_file_size_base") {
       c.target_file_size_base = std::stoull(val);
+    } else if (key == "l0_target_tables_per_partition") {
+      c.l0_target_tables_per_partition = std::stoull(val);
+    } else if (key == "l0_split_factor") {
+      c.l0_split_factor = std::stoull(val);
+    } else if (key == "l0_min_tables_to_split") {
+      c.l0_min_tables_to_split = std::stoull(val);
+    } else if (key == "l0_max_partition_count") {
+      c.l0_max_partition_count = std::stoull(val);
     }
   }
   if (c.update_percent > 100 || c.lifecycle_active_cuid_percent > 100 ||
@@ -1307,6 +1559,15 @@ int main(int argc, char** argv) {
             << " concurrent_writer_percent="
             << config.lifecycle_concurrent_writer_percent
             << " writers=" << config.writer_threads
+            << " max_background_jobs=" << config.max_background_jobs
+            << " max_subcompactions=" << config.max_subcompactions
+            << " l0_target_tables_per_partition="
+            << config.l0_target_tables_per_partition
+            << " l0_split_factor=" << config.l0_split_factor
+            << " l0_min_tables_to_split="
+            << config.l0_min_tables_to_split
+            << " l0_max_partition_count="
+            << config.l0_max_partition_count
             << " scanners=" << config.scan_threads
             << " scan_interval_ms=" << config.scan_interval_ms
             << " compact_after_write="
@@ -1328,14 +1589,14 @@ int main(int argc, char** argv) {
     RunOneMode(config, "partition", r.get());
     PrintResult(config, *r);
   }
+  if (run_all || config.mode == "gdct_only") {
+    auto r = std::make_unique<SimResult>();
+    RunOneMode(config, "gdct_only", r.get());
+    PrintResult(config, *r);
+  }
   if (run_all || config.mode == "gdct") {
     auto r = std::make_unique<SimResult>();
     RunOneMode(config, "gdct", r.get());
-    PrintResult(config, *r);
-  }
-  if (config.mode == "gdct_only") {
-    auto r = std::make_unique<SimResult>();
-    RunOneMode(config, "gdct_only", r.get());
     PrintResult(config, *r);
   }
   // Legacy compat: "both" = partition + gdct, "tombstone" = vanilla

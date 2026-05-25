@@ -236,15 +236,13 @@ class DeltaPartitionedFlushIterator : public InternalIterator {
       valid_ = false;
       return;
     }
-
-    DeltaL0Partition key_partition;
     if (tableid == last_tableid_) {
-      key_partition = directory_->Lookup(tableid);
-    } else {
-      key_partition = directory_->LookupAndRegister(tableid);
-      last_tableid_ = tableid;
+      valid_ = true;
+      return;
     }
 
+    DeltaL0Partition key_partition = directory_->LookupAndRegister(tableid);
+    last_tableid_ = tableid;
     valid_ = key_partition.partition_id == current_partition_.partition_id &&
              key_partition.generation == current_partition_.generation;
   }
@@ -264,7 +262,7 @@ class DeltaPartitionedFlushIterator : public InternalIterator {
   // valid_ 为 false 可能表示底层耗尽，也可能表示跨出了当前 partition。
   bool valid_ = false;
   // 上一次观察到的 tableid。
-  // 用于避免连续相同 tableid 重复调用 directory_->Observe()。
+  // 用于避免连续相同 tableid 重复解析目录、加锁和 Observe。
   uint64_t last_tableid_ = 0;
 };
 

@@ -112,6 +112,7 @@ class ForwardIterator : public InternalIterator {
                            uint32_t right);
 
   bool IsOverUpperBound(const Slice& internal_key) const;
+  bool ShouldSkipDeltaL0FileForReadBounds(const FileMetaData& file) const;
 
   // Set PinnedIteratorsManager for all children Iterators, this function should
   // be called whenever we update children Iterators or pinned_iters_mgr_.

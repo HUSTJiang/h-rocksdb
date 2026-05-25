@@ -170,7 +170,8 @@ class FilePicker {
              FileIndexer* file_indexer, const Comparator* user_comparator,
              const InternalKeyComparator* internal_comparator,
              bool delta_l0_pruning_enabled = false,
-             uint64_t delta_l0_target_tableid = 0)
+             uint64_t delta_l0_target_tableid = 0,
+             uint64_t* delta_l0_candidates_after_prune = nullptr)
       : num_levels_(num_levels),
         curr_level_(static_cast<unsigned int>(-1)),
         returned_file_level_(static_cast<unsigned int>(-1)),
@@ -187,6 +188,9 @@ class FilePicker {
         internal_comparator_(internal_comparator),
         delta_l0_pruning_enabled_(delta_l0_pruning_enabled),
         delta_l0_target_tableid_(delta_l0_target_tableid) {
+    if (delta_l0_candidates_after_prune != nullptr) {
+      *delta_l0_candidates_after_prune = 0;
+    }
     // Setup member variables to search first level.
     search_ended_ = !PrepareNextLevel();
     if (!search_ended_) {
@@ -197,6 +201,9 @@ class FilePicker {
             !DeltaL0FileMayContainTableId(*file.file_metadata,
                                           delta_l0_target_tableid_)) {
           continue;
+        }
+        if (delta_l0_candidates_after_prune != nullptr) {
+          ++*delta_l0_candidates_after_prune;
         }
         auto* r = file.fd.table_reader;
         if (r) {
@@ -2414,28 +2421,25 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
       cfd_->delta_l0_partition_directory() != nullptr &&
       GetDeltaL0PointLookupTableId(cfd_->GetName(), user_key,
                                    &delta_l0_target_tableid);
+
+  uint64_t delta_l0_candidates_after_prune = 0;
+  FilePicker fp(user_key, ikey, &storage_info_.level_files_brief_,
+                storage_info_.num_non_empty_levels_,
+                &storage_info_.file_indexer_, user_comparator(),
+                internal_comparator(), delta_l0_pruning_enabled,
+                delta_l0_target_tableid,
+                delta_l0_pruning_enabled ? &delta_l0_candidates_after_prune
+                                         : nullptr);
   if (delta_l0_pruning_enabled) {
     const DeltaL0PartitionDirectory* const directory =
         cfd_->delta_l0_partition_directory();
     if (directory != nullptr) {
       // DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: candidate counting for
       // temporary Delta L0 pruning introspection.
-      uint64_t l0_candidates_after_prune = 0;
-      for (FileMetaData* file_meta : storage_info_.LevelFiles(0)) {
-        if (DeltaL0FileMayContainTableId(*file_meta, delta_l0_target_tableid)) {
-          ++l0_candidates_after_prune;
-        }
-      }
-      directory->RecordGetL0CandidateFiles(storage_info_.LevelFiles(0).size(),
-                                           l0_candidates_after_prune);
+      directory->RecordGetL0CandidateFiles(
+          storage_info_.LevelFiles(0).size(), delta_l0_candidates_after_prune);
     }
   }
-
-  FilePicker fp(user_key, ikey, &storage_info_.level_files_brief_,
-                storage_info_.num_non_empty_levels_,
-                &storage_info_.file_indexer_, user_comparator(),
-                internal_comparator(), delta_l0_pruning_enabled,
-                delta_l0_target_tableid);
   FdWithKeyRange* f = fp.GetNextFile();
 
   while (f != nullptr) {
