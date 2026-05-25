@@ -100,4 +100,3 @@ cmake-build-*
 third-party/folly/
 
 !java/test-libs/*.jar
-build-debug/*

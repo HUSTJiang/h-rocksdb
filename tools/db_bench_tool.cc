@@ -112,6 +112,7 @@ DEFINE_string(
     "fillseqdeterministic,"
     "fillsync,"
     "fillrandom,"
+    "filluniquerandommt,"
     "filluniquerandomdeterministic,"
     "overwrite,"
     "readrandom,"
@@ -169,6 +170,8 @@ DEFINE_string(
     " key order and keep the shape of the LSM tree\n"
     "\tfillrandom    -- write N values in random key order in async"
     " mode\n"
+    "\tfilluniquerandommt -- write N unique keys in random order with "
+    "concurrent threads\n"
     "\tfilluniquerandomdeterministic       -- write N values in a random"
     " key order and keep the shape of the LSM tree\n"
     "\toverwrite     -- overwrite N values in random key order in "
@@ -952,6 +955,10 @@ DEFINE_bool(
     mix_put_if_unique_readonly, false,
     "If true, put_if_unique branch in randommixupdputdel becomes read-only: "
     "on NotFound it will skip Put and only count the probe.");
+DEFINE_bool(
+    mix_delete_if_exists, false,
+    "If true, delete branch in randommixupdputdel becomes conditional: "
+    "it does a Get first and deletes only when key exists.");
 
 DEFINE_bool(optimize_filters_for_hits,
             ROCKSDB_NAMESPACE::Options().optimize_filters_for_hits,
@@ -2743,6 +2750,8 @@ class Benchmark {
   bool use_blob_db_;    // Stacked BlobDB
   bool read_operands_;  // read via GetMergeOperands()
   std::vector<std::string> keys_;
+  std::vector<uint64_t> unique_random_mt_values_;
+  std::atomic<uint64_t> unique_random_mt_next_{0};
 
   class ErrorHandlerListener : public EventListener {
    public:
@@ -3457,6 +3466,9 @@ class Benchmark {
       } else if (name == "fillrandom") {
         fresh_db = true;
         method = &Benchmark::WriteRandom;
+      } else if (name == "filluniquerandommt") {
+        fresh_db = true;
+        method = &Benchmark::WriteUniqueRandomMT;
       } else if (name == "filluniquerandom" ||
                  name == "fillanddeleteuniquerandom") {
         fresh_db = true;
@@ -3775,6 +3787,9 @@ class Benchmark {
         }
 
         for (int i = 0; i < num_warmup; i++) {
+          if (method == &Benchmark::WriteUniqueRandomMT) {
+            PrepareUniqueRandomMtKeys();
+          }
           RunBenchmark(num_threads, name, method);
         }
 
@@ -3784,6 +3799,9 @@ class Benchmark {
 
         CombinedStats combined_stats;
         for (int i = 0; i < num_repeat; i++) {
+          if (method == &Benchmark::WriteUniqueRandomMT) {
+            PrepareUniqueRandomMtKeys();
+          }
           Stats stats = RunBenchmark(num_threads, name, method);
           combined_stats.AddStats(stats);
           if (FLAGS_confidence_interval_only) {
@@ -4950,6 +4968,92 @@ class Benchmark {
 
   void WriteUniqueRandom(ThreadState* thread) {
     DoWrite(thread, UNIQUE_RANDOM);
+  }
+
+  void PrepareUniqueRandomMtKeys() {
+    const uint64_t num_per_key_gen =
+        static_cast<uint64_t>(num_ + max_num_range_tombstones_);
+    unique_random_mt_values_.resize(num_per_key_gen);
+    for (uint64_t i = 0; i < num_per_key_gen; ++i) {
+      unique_random_mt_values_[i] = i;
+    }
+    RandomShuffle(unique_random_mt_values_.begin(), unique_random_mt_values_.end(),
+                  static_cast<uint32_t>(seed_base));
+    unique_random_mt_next_.store(0, std::memory_order_relaxed);
+  }
+
+  void WriteUniqueRandomMT(ThreadState* thread) {
+    if (FLAGS_num_multi_db > 0) {
+      fprintf(stderr,
+              "filluniquerandommt does not support num_multi_db > 0 for now.\n");
+      ErrorExit();
+    }
+    if (FLAGS_overwrite_probability > 0.0 || writes_per_range_tombstone_ > 0 ||
+        FLAGS_disposable_entries_batch_size > 0 ||
+        FLAGS_persistent_entries_batch_size > 0) {
+      fprintf(
+          stderr,
+          "filluniquerandommt currently doesn't support overwrite_probability, "
+          "range tombstones, or disposable/persistent delete simulation.\n");
+      ErrorExit();
+    }
+
+    RandomGenerator gen;
+    WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                     FLAGS_write_batch_protection_bytes_per_key,
+                     user_timestamp_size_);
+    Status s;
+    int64_t bytes = 0;
+    const uint64_t total = unique_random_mt_values_.size();
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+
+    while (true) {
+      const uint64_t begin = unique_random_mt_next_.fetch_add(
+          static_cast<uint64_t>(entries_per_batch_), std::memory_order_relaxed);
+      if (begin >= total) {
+        break;
+      }
+
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      batch.Clear();
+      int64_t batch_bytes = 0;
+      int64_t done_in_batch = 0;
+
+      for (int64_t j = 0; j < entries_per_batch_; ++j) {
+        const uint64_t pos = begin + static_cast<uint64_t>(j);
+        if (pos >= total) {
+          break;
+        }
+        const uint64_t rand_num = unique_random_mt_values_[pos];
+        GenerateKeyFromInt(rand_num, FLAGS_num, &key);
+        Slice val = gen.Generate();
+
+        if (FLAGS_num_column_families <= 1) {
+          batch.Put(key, val);
+        } else {
+          batch.Put(SelectColumnFamily(db_with_cfh, static_cast<int64_t>(rand_num)),
+                    key, val);
+        }
+        batch_bytes += val.size() + key_size_ + user_timestamp_size_;
+        bytes += val.size() + key_size_ + user_timestamp_size_;
+        ++done_in_batch;
+      }
+
+      if (done_in_batch == 0) {
+        break;
+      }
+
+      s = db_with_cfh->db->Write(write_options_, &batch);
+      if (!s.ok()) {
+        fprintf(stderr, "put error: %s\n", s.ToString().c_str());
+        ErrorExit();
+      }
+
+      thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db, done_in_batch,
+                                kWrite);
+      thread->stats.AddBytes(batch_bytes);
+    }
   }
 
   class KeyGenerator {
@@ -7435,16 +7539,40 @@ class Benchmark {
         ++txns_done;
         thread->stats.FinishedOps(nullptr, db, 1, kOthers);
       } else {
-        Status s;
-        if (user_timestamp_size_ > 0) {
-          Slice ts = mock_app_clock_->Allocate(ts_guard.get());
-          s = db->Delete(write_options_, cfh, key, ts);
-        } else {
-          s = db->Delete(write_options_, cfh, key);
+        bool should_delete = true;
+        if (FLAGS_mix_delete_if_exists) {
+          Slice ts;
+          if (user_timestamp_size_ > 0) {
+            ts = mock_app_clock_->Allocate(ts_guard.get());
+            options.timestamp = &ts;
+          } else {
+            options.timestamp = nullptr;
+          }
+          update_value.Reset();
+          Status gs = db->Get(options, cfh, key, &update_value);
+          if (gs.ok()) {
+            ++found;
+            should_delete = true;
+          } else if (gs.IsNotFound()) {
+            should_delete = false;
+          } else {
+            fprintf(stderr, "delete pre-read error: %s\n", gs.ToString().c_str());
+            ErrorExit();
+          }
         }
-        if (!s.ok()) {
-          fprintf(stderr, "delete error: %s\n", s.ToString().c_str());
-          ErrorExit();
+
+        if (should_delete) {
+          Status s;
+          if (user_timestamp_size_ > 0) {
+            Slice ts = mock_app_clock_->Allocate(ts_guard.get());
+            s = db->Delete(write_options_, cfh, key, ts);
+          } else {
+            s = db->Delete(write_options_, cfh, key);
+          }
+          if (!s.ok()) {
+            fprintf(stderr, "delete error: %s\n", s.ToString().c_str());
+            ErrorExit();
+          }
         }
         ++deletes_done;
         thread->stats.FinishedOps(nullptr, db, 1, kDelete);

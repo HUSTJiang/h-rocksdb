@@ -7,7 +7,7 @@ THREADS=8 \
 CAP_LOW=8192 \
 CAP_MEDIUM=32768 \
 CAP_HIGH=131072 \
-python3 tools/patent_four_angles_bench.py
+python3 tools/patent_multiple_angles_bench.py
 '''
 
 import csv
@@ -44,6 +44,8 @@ class AngleConfig:
     prepare_num_override: Optional[int] = None
     workload_num_override: Optional[int] = None
     workload_extra_args: Tuple[str, ...] = ()
+    steady_benchmarks: Optional[str] = "waitforcompaction,stats"
+    restart_before_workload: bool = False
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,6 +70,12 @@ A1_DELETE_PERCENT = int(os.environ.get("A1_DELETE_PERCENT", "19"))
 A1_MIX_UPDATE_PERCENT = int(os.environ.get("A1_MIX_UPDATE_PERCENT", "32"))
 A1_MIX_PUT_PERCENT = int(os.environ.get("A1_MIX_PUT_PERCENT", "49"))
 A1_MIX_DELETE_PERCENT = int(os.environ.get("A1_MIX_DELETE_PERCENT", "19"))
+A1_MIX_DELETE_IF_EXISTS = os.environ.get("A1_MIX_DELETE_IF_EXISTS", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 FANOUT = int(os.environ.get("FANOUT", "4"))
 NUM_LEVELS = int(os.environ.get("NUM_LEVELS", "4"))
@@ -133,6 +141,13 @@ if PREFILL_KEYSPACE >= PREFILL_OPS:
         "PREFILL_KEYSPACE should be smaller than PREFILL_OPS to increase "
         "file/version complexity."
     )
+HOT_KEYSPACE = int(os.environ.get("HOT_KEYSPACE", str(PREFILL_KEYSPACE)))
+if HOT_KEYSPACE <= 0:
+    raise SystemExit("HOT_KEYSPACE must be positive.")
+if HOT_KEYSPACE > NUM:
+    raise SystemExit(
+        f"HOT_KEYSPACE ({HOT_KEYSPACE}) must be <= NUM ({NUM})."
+    )
 
 # Passed capacities, names aligned with latest wording.
 CAP_LOW = int(os.environ.get("CAP_LOW", "8192"))
@@ -142,12 +157,23 @@ CAP_HIGH = int(os.environ.get("CAP_HIGH", "131072"))
 OUT_DIR = Path(
     os.environ.get(
         "OUT_DIR",
-        f"/tmp/patent_four_angles_{time.strftime('%Y%m%d_%H%M%S')}",
+        f"/tmp/patent_multiple_angles_{time.strftime('%Y%m%d_%H%M%S')}",
     )
 )
 LOG_DIR = OUT_DIR / "logs"
 DB_DIR = OUT_DIR / "dbs"
 CMD_TIMEOUT_SEC = int(os.environ.get("CMD_TIMEOUT_SEC", "1800"))
+PREFILL_MODE = os.environ.get("PREFILL_MODE", "unique_random_mt").strip().lower()
+PREFILL_BENCH_BY_MODE = {
+    "unique_random_mt": "filluniquerandommt",
+    "seq": "fillseq",
+}
+if PREFILL_MODE not in PREFILL_BENCH_BY_MODE:
+    raise SystemExit(
+        "PREFILL_MODE must be one of: "
+        + ",".join(sorted(PREFILL_BENCH_BY_MODE.keys()))
+    )
+PREFILL_BENCH = PREFILL_BENCH_BY_MODE[PREFILL_MODE]
 
 CASES: List[CaseConfig] = [
     CaseConfig("leveling", "leveling", 0),
@@ -161,15 +187,15 @@ ANGLES: List[AngleConfig] = [
     AngleConfig(
         angle_id="A1",
         title="角度1_生产型随机混合读写",
-        # Build a random-key base first; no stats are collected in this phase.
-        prepare_benchmarks="fillrandom",
+        # Build a unique-random-key base first; no stats are collected in this phase.
+        prepare_benchmarks=PREFILL_BENCH,
         workload_benchmarks="resetstats,randommixupdputdel,stats",
         workload_bench_name="randommixupdputdel",
         prepare_reads=None,
-        prepare_writes=PREFILL_OPS,
+        prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=UPDATE_WRITES,
-        # Prefill keeps 2M operations but on a smaller key-space.
+        # Prefill uses unique-random insertion on a smaller key-space.
         prepare_num_override=PREFILL_KEYSPACE,
         workload_extra_args=(
             f"--numdistinct={A1_NUMDISTINCT}",
@@ -177,40 +203,62 @@ ANGLES: List[AngleConfig] = [
             f"--mix_putpercent={A1_MIX_PUT_PERCENT}",
             f"--mix_deletepercent={A1_MIX_DELETE_PERCENT}",
             "--mix_put_if_unique_readonly=true",
+            f"--mix_delete_if_exists={'true' if A1_MIX_DELETE_IF_EXISTS else 'false'}",
         ),
+        workload_num_override=HOT_KEYSPACE,
     ),
     AngleConfig(
         angle_id="A2",
         title="角度2_混合负载稳定性",
-        prepare_benchmarks="fillseq,waitforcompaction,resetstats,updaterandom,waitforcompaction",
+        prepare_benchmarks=f"{PREFILL_BENCH},waitforcompaction",
         workload_benchmarks="resetstats,readwhilewriting,stats",
         workload_bench_name="readwhilewriting",
-        prepare_reads=UPDATE_READS,
-        prepare_writes=UPDATE_WRITES,
+        prepare_reads=None,
+        prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=UPDATE_WRITES,
+        workload_num_override=HOT_KEYSPACE,
+        steady_benchmarks=None,
     ),
     AngleConfig(
         angle_id="A3",
         title="角度3_压实期性能保持",
-        prepare_benchmarks="fillseq,waitforcompaction,resetstats,updaterandom",
+        prepare_benchmarks=PREFILL_BENCH,
         workload_benchmarks="resetstats,readrandom,stats",
         workload_bench_name="readrandom",
-        prepare_reads=UPDATE_READS,
-        prepare_writes=UPDATE_WRITES,
+        prepare_reads=None,
+        prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=None,
+        prepare_num_override=NUM,
+        workload_num_override=HOT_KEYSPACE,
+        steady_benchmarks=None,
     ),
     AngleConfig(
         angle_id="A4",
         title="角度4_重启恢复效率",
-        prepare_benchmarks="fillseq,waitforcompaction,resetstats,updaterandom,waitforcompaction",
+        prepare_benchmarks=f"{PREFILL_BENCH},waitforcompaction",
         workload_benchmarks="resetstats,readrandom,stats",
         workload_bench_name="readrandom",
-        prepare_reads=UPDATE_READS,
-        prepare_writes=UPDATE_WRITES,
+        prepare_reads=None,
+        prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=None,
+        restart_before_workload=True,
+        steady_benchmarks=None,
+    ),
+    AngleConfig(
+        angle_id="A5",
+        title="角度5_更新压测吞吐",
+        prepare_benchmarks=f"{PREFILL_BENCH},waitforcompaction",
+        workload_benchmarks="resetstats,updaterandom,stats",
+        workload_bench_name="updaterandom",
+        prepare_reads=None,
+        prepare_writes=None,
+        workload_reads=UPDATE_READS,
+        workload_writes=UPDATE_WRITES,
+        workload_num_override=HOT_KEYSPACE,
+        steady_benchmarks=None,
     ),
 ]
 
@@ -218,14 +266,48 @@ ONLY_ANGLES = {
     token.strip() for token in os.environ.get("ONLY_ANGLES", "").split(",")
     if token.strip()
 }
+ONLY_CASES = {
+    token.strip() for token in os.environ.get("ONLY_CASES", "").split(",")
+    if token.strip()
+}
+TSV_CASES = [
+    token.strip()
+    for token in os.environ.get(
+        "TSV_CASES",
+        "leveling,hash_low_filter,hash_medium_filter,hash_high_filter",
+    ).split(",")
+    if token.strip()
+]
+TSV_STRICT_ROWS = os.environ.get("TSV_STRICT_ROWS", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 if ONLY_ANGLES:
     ANGLES = [angle for angle in ANGLES if angle.angle_id in ONLY_ANGLES]
     if not ANGLES:
         raise SystemExit(
             "ONLY_ANGLES is set but no angle matched. "
-            "Expected values like A1,A2,A3,A4."
+            "Expected values like A1,A2,A3,A4,A5."
         )
+
+if ONLY_CASES:
+    CASES = [case for case in CASES if case.case_name in ONLY_CASES]
+    if not CASES:
+        raise SystemExit(
+            "ONLY_CASES is set but no case matched. "
+            "Expected values like leveling,hash_high_filter."
+        )
+
+KNOWN_CASE_NAMES = {case.case_name for case in CASES}
+unknown_tsv_cases = [name for name in TSV_CASES if name not in KNOWN_CASE_NAMES]
+if unknown_tsv_cases:
+    raise SystemExit(
+        "TSV_CASES contains unknown or filtered-out cases: "
+        + ",".join(unknown_tsv_cases)
+    )
 
 
 def run_cmd(cmd: List[str], log_path: Path) -> None:
@@ -542,6 +624,129 @@ def format_md_table(rows: List[Dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
+def format_metric_value(
+    row: Dict[str, object],
+    key: str,
+    digits: int = 2,
+    is_int: bool = False,
+) -> str:
+    value = row.get(key)
+    if value is None:
+        return "N/A"
+    if is_int:
+        try:
+            return str(int(round(float(value))))
+        except (TypeError, ValueError):
+            return str(value)
+    if isinstance(value, float):
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+def write_summary_tsv(rows: List[Dict[str, object]], output_path: Path) -> None:
+    headers = [
+        "Case",
+        "Topology",
+        "filter容量(传入)",
+        "ops/sec",
+        "Get P95",
+        "Get P99",
+        "filter命中率(%)",
+        "overflow丢弃率(%)",
+        "filter开销(MB)",
+        "filter占总SST(%)",
+        "LiveSST大小(MB)",
+        "LiveSST数",
+    ]
+    with output_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow(headers)
+        for row in rows:
+            writer.writerow(
+                [
+                    row.get("case_display", row.get("case", "N/A")),
+                    row.get("topology", "N/A"),
+                    row.get("filter_capacity", "N/A"),
+                    format_metric_value(row, "ops_sec", is_int=True),
+                    format_metric_value(row, "get_p95", digits=3),
+                    format_metric_value(row, "get_p99", digits=3),
+                    format_metric_value(row, "filter_hit_rate", digits=2),
+                    format_metric_value(row, "overflow_drop_ratio", digits=2),
+                    format_metric_value(row, "filter_overhead_mb", digits=2),
+                    format_metric_value(row, "filter_overhead_ratio_pct", digits=2),
+                    format_metric_value(row, "sst_total_mb", digits=2),
+                    format_metric_value(row, "sst_total_count", is_int=True),
+                ]
+            )
+
+
+def select_tsv_rows(
+    all_rows: List[Dict[str, object]],
+    angle_order: List[str],
+    case_order: List[str],
+    strict_rows: bool,
+) -> List[Dict[str, object]]:
+    matrix: Dict[Tuple[str, str], Dict[str, object]] = {}
+    for row in all_rows:
+        angle = str(row.get("angle", ""))
+        case = str(row.get("case", ""))
+        matrix[(angle, case)] = row
+
+    selected: List[Dict[str, object]] = []
+    missing: List[Tuple[str, str]] = []
+    for angle in angle_order:
+        for case in case_order:
+            key = (angle, case)
+            row = matrix.get(key)
+            if row is None:
+                missing.append(key)
+                continue
+            selected.append(row)
+
+    expected = len(angle_order) * len(case_order)
+    if strict_rows and (missing or len(selected) != expected):
+        missing_text = ", ".join([f"{a}:{c}" for a, c in missing]) or "none"
+        raise SystemExit(
+            "TSV summary row-matrix is incomplete. "
+            f"expected={expected}, got={len(selected)}, missing={missing_text}. "
+            "Adjust ONLY_ANGLES/ONLY_CASES/TSV_CASES or set TSV_STRICT_ROWS=false."
+        )
+    return selected
+
+
+def format_hash_logical_levels_table(rows: List[Dict[str, object]]) -> str:
+    hash_rows: List[Tuple[str, Dict[str, object]]] = []
+    for row in rows:
+        levels = row.get("hash_logical_levels")
+        if not isinstance(levels, list):
+            continue
+        for level in levels:
+            if isinstance(level, dict):
+                hash_rows.append((str(row.get("case_display", row["case"])), level))
+
+    if not hash_rows:
+        return ""
+
+    lines = [
+        "| Case | LogicalLevel | Partitions | Files | Avg/Part | Max/Part | Size(MB) | Compacting |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for case_name, level in hash_rows:
+        lines.append(
+            "| {case} | {level} | {partitions} | {files} | {avg:.1f} | {max_part} | {size:.1f} | {compacting} |".format(
+                case=case_name,
+                level=level["level"],
+                partitions=level["partitions"],
+                files=level["files"],
+                avg=float(level["avg_per_part"]),
+                max_part=level["max_per_part"],
+                size=float(level["size_mb"]),
+                compacting=level["compacting"],
+            )
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
     global DB_BENCH_HELP
     if not DB_BENCH.exists():
@@ -574,7 +779,10 @@ def main() -> None:
 
             prepare_log = LOG_DIR / f"{angle.angle_id}__{case_id}__prepare.log"
             workload_log = LOG_DIR / f"{angle.angle_id}__{case_id}__work.log"
-            steady_log = LOG_DIR / f"{angle.angle_id}__{case_id}__steady.log"
+            steady_log: Optional[Path] = None
+            if angle.steady_benchmarks:
+                steady_log = LOG_DIR / f"{angle.angle_id}__{case_id}__steady.log"
+            topology = topology_for(angle, case)
 
             print(f"[RUN] {angle.title} / {case.case_name} prepare")
             prepare_cmd = [str(DB_BENCH)] + common_args(
@@ -589,6 +797,12 @@ def main() -> None:
             if angle.prepare_writes is not None:
                 prepare_cmd.append(f"--writes={angle.prepare_writes}")
             run_cmd(prepare_cmd, prepare_log)
+
+            if angle.restart_before_workload:
+                print(
+                    f"[RUN] {angle.title} / {case.case_name} reopen db "
+                    "(prepare->workload via separate db_bench process)"
+                )
 
             print(f"[RUN] {angle.title} / {case.case_name} workload")
             workload_cmd = [str(DB_BENCH)] + common_args(
@@ -609,17 +823,20 @@ def main() -> None:
                 workload_cmd.extend(angle.workload_extra_args)
             run_cmd(workload_cmd, workload_log)
 
-            print(f"[RUN] {angle.title} / {case.case_name} steady")
-            steady_cmd = [str(DB_BENCH)] + common_args() + case_args(case) + [
-                "--benchmarks=waitforcompaction,stats",
-                f"--db={db_path}",
-                "--use_existing_db=true",
-                f"--threads={THREADS}",
-            ]
-            run_cmd(steady_cmd, steady_log)
+            steady_text = ""
+            if angle.steady_benchmarks and steady_log is not None:
+                print(f"[RUN] {angle.title} / {case.case_name} steady")
+                steady_cmd = [str(DB_BENCH)] + common_args(angle, case) + case_args(angle, case) + [
+                    f"--benchmarks={angle.steady_benchmarks}",
+                    f"--db={db_path}",
+                    "--use_existing_db=true",
+                    f"--threads={THREADS}",
+                ]
+                run_cmd(steady_cmd, steady_log)
+                steady_text = steady_log.read_text(encoding="utf-8", errors="replace")
 
             work_text = workload_log.read_text(encoding="utf-8", errors="replace")
-            steady_text = steady_log.read_text(encoding="utf-8", errors="replace")
+            sst_text = steady_text if steady_text else work_text
 
             micros_op, ops_sec = parse_bench_metrics(
                 work_text, angle.workload_bench_name
@@ -635,15 +852,15 @@ def main() -> None:
 
             stats_cf = "default" if case.group == "leveling" else "index"
             sst_total_mb_physical, sst_total_count_physical, l0_mb_physical = (
-                parse_sst_shape_by_cf(steady_text, stats_cf)
+                parse_sst_shape_by_cf(sst_text, stats_cf)
             )
             if sst_total_mb_physical is None:
                 sst_total_mb_physical, sst_total_count_physical, l0_mb_physical = (
-                    parse_sst_shape(steady_text)
+                    parse_sst_shape(sst_text)
                 )
 
             hash_logical_shape = (
-                parse_hash_logical_shape(steady_text, "index")
+                parse_hash_logical_shape(sst_text, "index")
                 if case.group != "leveling"
                 else {
                     "hash_logical_sst_total_mb": None,
@@ -699,7 +916,7 @@ def main() -> None:
                 "filter_overhead_ratio_pct": filter_overhead_ratio_pct,
                 "prepare_log": str(prepare_log),
                 "work_log": str(workload_log),
-                "steady_log": str(steady_log),
+                "steady_log": str(steady_log) if steady_log is not None else None,
             }
             row.update(hash_logical_shape)
             row.update(filter_stats)
@@ -725,6 +942,8 @@ def main() -> None:
                     "a1_mix_updatepercent": A1_MIX_UPDATE_PERCENT,
                     "a1_mix_putpercent": A1_MIX_PUT_PERCENT,
                     "a1_mix_deletepercent": A1_MIX_DELETE_PERCENT,
+                    "a1_mix_delete_if_exists": A1_MIX_DELETE_IF_EXISTS,
+                    "hot_keyspace": HOT_KEYSPACE,
                     "fanout": FANOUT,
                     "num_levels": NUM_LEVELS,
                     "target_file_size_base": TARGET_FILE_SIZE_BASE,
@@ -742,6 +961,8 @@ def main() -> None:
                     "cap_low": CAP_LOW,
                     "cap_medium": CAP_MEDIUM,
                     "cap_high": CAP_HIGH,
+                    "prefill_mode": PREFILL_MODE,
+                    "prefill_bench": PREFILL_BENCH,
                 },
                 "rows": all_rows,
             },
@@ -772,6 +993,16 @@ def main() -> None:
 
     result_md = OUT_DIR / "results.md"
     result_md.write_text("\n".join(md_lines), encoding="utf-8")
+    multiple_angles_result_md = OUT_DIR / "multiple_angles_result.md"
+    multiple_angles_result_md.write_text("\n".join(md_lines), encoding="utf-8")
+    summary_tsv = OUT_DIR / "multiple_angles_summary.tsv"
+    tsv_rows = select_tsv_rows(
+        all_rows,
+        [a.angle_id for a in ANGLES],
+        TSV_CASES,
+        TSV_STRICT_ROWS,
+    )
+    write_summary_tsv(tsv_rows, summary_tsv)
 
     print("")
     print("=== Done ===")
@@ -779,6 +1010,13 @@ def main() -> None:
     print(f"results_json={result_json}")
     print(f"results_csv={result_csv}")
     print(f"results_md={result_md}")
+    print(f"multiple_angles_result_md={multiple_angles_result_md}")
+    print(f"multiple_angles_summary_tsv={summary_tsv}")
+    print(
+        "multiple_angles_summary_tsv_rows="
+        f"{len(tsv_rows)} (expected {len(ANGLES)}*{len(TSV_CASES)}="
+        f"{len(ANGLES) * len(TSV_CASES)})"
+    )
 
 
 if __name__ == "__main__":
