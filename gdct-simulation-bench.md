@@ -1,0 +1,341 @@
+# GDCT Simulation Bench 使用说明
+
+本文介绍 `tools/gdct_simulation_bench.cc` 的用途、执行流程、参数和常见运行方式。该工具用于模拟 Delta 表的多线程写入、merge delete、并发读 scan 场景，对比普通 tombstone、L0 partition、GDCT 以及二者组合后的表现。
+
+## 1. 基本定位
+
+`gdct_simulation_bench` 是一个固定业务模型的宏观 benchmark。它不是单点 API microbench，而是按 CUID 组织 Delta 表生命周期：
+
+1. 批量插入一个 CUID 的所有行。
+2. 执行一次 insert merge：先通过 `GetAllVersionsForDelta()` 扫描该 CUID 可见行，再对扫描到的 key 下发 delete。
+3. 执行若干轮 update + update merge。
+4. 可选启动 scan 线程，在 writer 运行期间对 active CUID 做随机范围读。
+5. 可选在写完后手动 compact。
+6. 输出每个 mode 的耗时、延迟、写入/删除行数、SST/WAL/compaction 字节数和 GDCT 运行期统计。
+
+该 bench 始终创建名为 `"delta"` 的 Column Family。是否启用 L0 partition 和 GDCT 由 `DeltaOptions` 的开关控制，而不是通过不同 CF 名称区分。
+
+## 2. 构建方式
+
+Release 构建示例：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+make -C build gdct_simulation_bench -j72
+```
+
+Debug 构建示例：
+
+```bash
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug
+make -C build-debug gdct_simulation_bench -j72
+```
+
+如果已经完整执行过 `make -C build -j72` 或 `make -C build-debug -j72`，对应目录下也会生成该二进制。
+
+## 3. 运行方式
+
+最小示例：
+
+```bash
+./build/gdct_simulation_bench \
+  --db_root=/tmp/gdct_simulation \
+  --mode=all \
+  --cuid_count=20 \
+  --rows_per_cuid=1000 \
+  --writer_threads=4
+```
+
+输出 JSON 写到 stdout，运行日志和进度写到 stderr。建议正式跑时分开保存：
+
+```bash
+./build/gdct_simulation_bench \
+  --db_root=/tmp/gdct_simulation \
+  --mode=gdct \
+  --table_count=512 \
+  --cuid_count=10000 \
+  --rows_per_cuid=60000 \
+  --update_percent=25 \
+  --update_merge_rounds=5 \
+  --writer_threads=12 \
+  --scan_threads=1 \
+  --scan_interval_ms=500 \
+  --scan_range_rows=3000 \
+  --get_sample_interval=256 \
+  --value_size=64 \
+  --compact_after_write=true \
+  > gdct.result.json \
+  2> gdct.run.log
+```
+
+注意：每个 mode 的数据库路径是 `db_root/mode`，打开前会先删除这个目录。不要把 `--db_root` 指向已有重要数据目录。
+
+仓库里也有脚本 `tools/run_gdct_simulation_release.sh`，会依次运行 `vanilla`、`partition`、`gdct` 三个 mode，并把日志放到 `a_test_tmp/bench_runs/<run_id>`。脚本里的 `BIN` 当前写的是 `build_release/gdct_simulation_bench`，使用前需要确认本机实际构建目录是否一致。
+
+## 4. Mode 与开关
+
+`--mode` 决定运行哪些消融组合：
+
+| mode | 运行内容 | enable_l0_partition | enable_gdct |
+| --- | --- | --- | --- |
+| `vanilla` | 普通 tombstone merge baseline | false | false |
+| `partition` | 只启用 Delta L0 partition | true | false |
+| `gdct` | 同时启用 Delta L0 partition 和 GDCT | true | true |
+| `gdct_only` | 只启用 GDCT，不启用 L0 partition | false | true |
+| `all` | 依次运行 `vanilla`、`partition`、`gdct` | 按子 mode | 按子 mode |
+| `both` | 兼容旧参数，等价于依次运行 `partition`、`gdct` | 按子 mode | 按子 mode |
+| `tombstone` | 兼容旧参数，等价于 `vanilla` | false | false |
+
+也可以用下面这些参数强制覆盖 mode 默认开关：
+
+- `--enable_partition=true|false`
+- `--enable_l0_partition=true|false`，同 `--enable_partition`
+- `--enable_gdct=true|false`
+
+覆盖开关会作用到本次选择的所有子 mode。例如 `--mode=all --enable_gdct=false` 会让 `all` 中每个子 mode 都关闭 GDCT；这类用法适合临时验证，不建议作为标准对比结果的命名方式。标准消融优先使用 `vanilla`、`partition`、`gdct`、`gdct_only`。
+
+## 5. Bench 流程
+
+每个 mode 独立运行一次完整流程。
+
+### 5.1 初始化 DB
+
+1. 删除 `db_root/mode`。
+2. 以 `TransactionDB` 打开 bootstrap DB。
+3. 创建 `"delta"` Column Family。
+4. 根据 mode 设置：
+   - `cf_options.delta_options.enable_l0_partition`
+   - `cf_options.delta_options.enable_gdct`
+5. 关闭后重新以 default CF + delta CF 打开。
+6. 设置 mock xlog、mock oldest xid、GAUSSDB transaction write policy 和 RocksDB statistics。
+
+当前 bench 会把 `disable_auto_compactions` 设为 false，`level0_file_num_compaction_trigger` 设为 4，`max_background_jobs` 设为 4。
+
+### 5.2 Writer 生命周期
+
+writer 线程通过全局递增计数分配 CUID。每个 CUID 的流程如下：
+
+1. Insert 阶段：
+   - 写入 `rows_per_cuid` 行。
+   - key 格式为 Delta 二进制 key：`dbid[4] tableid[4] cuid[8] rowid[4] udseq[8]`。
+   - insert 使用 `udseq=1`。
+
+2. Insert merge 阶段：
+   - 以当前 CSN 作为 merge scan snapshot。
+   - 调用 `GetAllVersionsForDelta()` 扫描当前 CUID 可见行。
+   - 将扫描得到的 key 逐条 `Delete()`。
+   - GDCT 开启时，会设置 validation CSN 和 merge scan barrier，让 delete 被 GDCT suppress 成 barrier。
+
+3. Update + merge 阶段：
+   - 对前 `rows_per_cuid * update_percent / 100` 行写新版本。
+   - update 使用偶数 `udseq`：`2 + round * 2`。
+   - 每轮 update 后执行一次 merge scan + delete。
+   - active CUID 会执行 `update_merge_rounds` 轮；非 active CUID 只执行 1 轮。
+
+4. 并发 late writer 模拟：
+   - 只对 active CUID 生效。
+   - 每轮 update merge 期间，在 merge scan 之后、merge commit 之前写入尾部一段 row。
+   - late writer 使用奇数 `udseq`：`3 + round * 2`。
+   - 用于模拟 merge 并发写入，验证 GDCT barrier 不应隐藏 merge scan 之后才写入的行。
+
+5. GDCT 校验：
+   - 仅在 GDCT 开启时执行抽样校验。
+   - merge 覆盖的 update 行应不可见。
+   - active CUID 的 late writer 行应仍然可见。
+   - 失败次数累计到输出字段 `data_errors`。
+
+### 5.3 Scan 线程
+
+`--scan_threads` 大于 0 时启动 scan 线程。scan 线程会：
+
+1. 从当前 active CUID 集合中随机选一个 CUID。
+2. 在该 CUID 内随机选择一个 row range。
+3. 用当前 CSN 构造读 snapshot。
+4. 通过普通 iterator 做范围扫描。
+5. 记录 scan 次数、扫描行数和 scan 延迟。
+6. 按 `--scan_interval_ms` 间隔重复，直到 writer 全部结束。
+
+scan 线程用于制造读路径压力，也会影响 oldest xid / reader watermark 相关行为。
+
+### 5.4 收尾与统计
+
+writer 全部结束后：
+
+1. 通知 scan 线程退出。
+2. 如果 `--compact_after_write=true`，对 delta CF 执行一次 `CompactRange()`。
+3. 读取 RocksDB property：
+   - `rocksdb.estimate-live-data-size`
+   - `rocksdb.live-sst-files-size`
+4. 从 statistics 中读取 WAL、compaction read/write 字节数。
+5. 如果 GDCT/HotspotManager 存在，读取 GDCT runtime stats 和内存占用。
+6. 关闭 DB。
+7. 如果设置 `--archive_log_dir`，复制 RocksDB `LOG`/`LOG.old*`。
+8. 如果 `--destroy_after=true`，删除 `db_root/mode`。
+
+## 6. 参数说明
+
+所有参数都使用 `--key=value` 形式。当前代码对未知参数不会报错，拼写错误会被静默忽略，运行前建议检查 stderr 开头打印的 `Config:`。
+
+### 6.1 路径与 mode
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--db_root` | `/home/wam/h-rocksdb/a_test_tmp/simulation` | benchmark 数据目录。每个 mode 使用 `db_root/mode`，运行前会删除该目录。建议显式设置。 |
+| `--mode` | `all` | 选择运行 mode，见上文 mode 表。 |
+| `--archive_log_dir` | 空 | 非空时，运行后复制 RocksDB LOG 文件到该目录，文件名前缀带 mode。 |
+| `--destroy_after` | `false` | 运行结束后删除 `db_root/mode`。 |
+
+### 6.2 数据规模
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--table_id` | `1` | 起始 table id，等价于 `--table_id_base`。 |
+| `--table_id_base` | `1` | 起始 table id。 |
+| `--table_count` | `1` | table 数量。CUID 会按 `(cuid - 1) % table_count` 分布到 table。 |
+| `--cuid_count` | `500` | CUID 总数。 |
+| `--num_cuids` | `500` | `--cuid_count` 的别名。 |
+| `--rows_per_cuid` | `60000` | 每个 CUID 初始插入的 row 数。 |
+| `--value_size` | `200` | value 字节数。 |
+
+### 6.3 写入与 merge 生命周期
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--update_percent` | `80` | 每轮 update 覆盖每个 CUID 前多少比例的 row。必须小于等于 100。 |
+| `--update_merge_rounds` | `2` | active CUID 的 update + merge 轮数，必须大于 0。非 active CUID 当前只跑 1 轮。 |
+| `--lifecycle_active_cuid_percent` | `50` | 最后一段 CUID 被视为 active CUID 的比例。必须小于等于 100。 |
+| `--lifecycle_concurrent_writer_percent` | `5` | active CUID 中 late writer 每轮写入的 row 比例。必须小于等于 100。 |
+| `--writer_threads` | `4` | 并发 writer 线程数。 |
+| `--get_sample_interval` | `200` | update 阶段每隔多少行采样一次 point Get 和 Put 延迟。当前实现要求大于 0。 |
+| `--report_interval_seconds` | `10` | 进度日志最小输出间隔；同时每完成 50 个 CUID 也会输出进度。 |
+
+### 6.4 Scan 压力
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--scan_threads` | `0` | 并发 scan 线程数。0 表示不启动 scan。 |
+| `--scan_interval_ms` | `2000` | 每个 scan 线程两次扫描之间的间隔。 |
+| `--scan_range_rows` | `3000` | 每次随机 range scan 的最大行数。 |
+
+### 6.5 RocksDB 配置
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--write_buffer_size` | `67108864` | RocksDB `write_buffer_size`。 |
+| `--target_file_size_base` | `67108864` | RocksDB `target_file_size_base`。 |
+| `--compact_after_write` | `false` | writer 完成后手动 compact delta CF，并统计耗时。 |
+
+### 6.6 消融开关
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--enable_partition` | 未覆盖 | 强制设置 `DeltaOptions::enable_l0_partition`。 |
+| `--enable_l0_partition` | 未覆盖 | `--enable_partition` 的别名。 |
+| `--enable_gdct` | 未覆盖 | 强制设置 `DeltaOptions::enable_gdct`。 |
+
+未设置覆盖参数时，开关由 `--mode` 决定。
+
+## 7. 输出说明
+
+每个 mode 输出一个 JSON object。`--mode=all` 和 `--mode=both` 会连续输出多个 JSON object，不会包成 JSON array；可以用 `jq -s` 收集：
+
+```bash
+jq -s . result.jsonl
+```
+
+主要字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `mode` | 本次结果的 mode 名称。 |
+| `enable_partition` / `enable_gdct` | 实际启用的两个开关。做覆盖实验时应以这两个字段为准。 |
+| `total_seconds` / `writer_seconds` | writer 阶段总耗时。 |
+| `mode_wall_seconds` | 包含 open、writer、scan 退出、可选 compact、统计和 close 的整轮耗时。 |
+| `manual_compact_seconds` | `compact_after_write=true` 时的手动 compact 耗时。 |
+| `inserted_rows` | insert 阶段写入行数。 |
+| `update_rows` | update 和 late writer 写入行数。 |
+| `merge_delete_rows` | merge 阶段下发的 delete key 数。GDCT mode 中这些 delete 可能被 suppress 成 barrier。 |
+| `scan_ops` / `scan_rows` | scan 线程执行的扫描次数和返回行数。 |
+| `get_samples` | update 阶段采样 Get 次数。 |
+| `data_errors` | GDCT 抽样校验失败次数，应为 0。 |
+| `*_p50_us` / `*_p95_us` / `*_p99_us` | insert/update put、merge txn、merge prescan、scan、get 的延迟分位。 |
+| `estimate_live_data_size` | RocksDB 估计 live data size。 |
+| `live_sst_bytes` | live SST 文件大小。 |
+| `wal_bytes` | WAL 写入字节数。 |
+| `compact_read_bytes` / `compact_write_bytes` | compaction 读写字节数。 |
+| `gdct_*` | HotspotManager/GDCT 的运行期计数和内存占用。非 GDCT mode 通常为 0。 |
+
+## 8. 常用场景
+
+### 8.1 标准三组对比
+
+```bash
+./build/gdct_simulation_bench \
+  --db_root=/tmp/gdct_simulation \
+  --mode=all \
+  --table_count=512 \
+  --cuid_count=10000 \
+  --rows_per_cuid=60000 \
+  --update_percent=25 \
+  --update_merge_rounds=5 \
+  --lifecycle_active_cuid_percent=50 \
+  --lifecycle_concurrent_writer_percent=5 \
+  --writer_threads=12 \
+  --scan_threads=1 \
+  --scan_interval_ms=500 \
+  --scan_range_rows=3000 \
+  --get_sample_interval=256 \
+  --value_size=64 \
+  --compact_after_write=true \
+  > result.jsonl \
+  2> run.log
+```
+
+该命令会依次输出 `vanilla`、`partition`、`gdct` 三个结果。
+
+### 8.2 单独测试 GDCT 不带 L0 partition
+
+```bash
+./build/gdct_simulation_bench \
+  --db_root=/tmp/gdct_simulation \
+  --mode=gdct_only \
+  --cuid_count=1000 \
+  --rows_per_cuid=10000 \
+  --writer_threads=8
+```
+
+### 8.3 用覆盖开关做临时验证
+
+```bash
+./build/gdct_simulation_bench \
+  --db_root=/tmp/gdct_simulation \
+  --mode=gdct \
+  --enable_partition=false \
+  --enable_gdct=true
+```
+
+这会以 `mode="gdct"` 的结果名运行，但实际开关是 `enable_partition=false`、`enable_gdct=true`。分析结果时以 JSON 中的开关字段为准。
+
+### 8.4 保留 RocksDB LOG
+
+```bash
+./build/gdct_simulation_bench \
+  --db_root=/tmp/gdct_simulation \
+  --archive_log_dir=/tmp/gdct_logs \
+  --mode=partition
+```
+
+运行结束后会复制类似 `partition.rocksdb.LOG` 的文件到 archive 目录。
+
+## 9. 结果解读建议
+
+1. 先确认 `data_errors == 0`。非 0 表示 GDCT 可见性抽样校验失败，性能数据不应直接使用。
+2. 对比 `mode_wall_seconds` 或 `writer_seconds` 时，确保各 mode 的 `inserted_rows`、`update_rows`、`merge_delete_rows` 一致或差异符合预期。
+3. 看 GDCT 效果时重点关注：
+   - `merge_txn_*`：merge delete 事务耗时。
+   - `merge_prescan_*`：merge 前 all-versions scan 耗时。
+   - `compact_read_bytes` / `compact_write_bytes`：后台或手动 compaction I/O。
+   - `live_sst_bytes` / `estimate_live_data_size`：最终空间占用。
+   - `gdct_read_slow_path_checks`、`gdct_compaction_slow_path_checks`：GDCT 判定是否频繁走慢路径。
+4. 开启 `scan_threads` 后，读写会互相影响，更接近混合负载；只看写入吞吐时可以先设为 0。
+5. `compact_after_write=true` 会让结果包含一次最终全量 compact 的成本，适合观察空间回收和 compaction drop 行为；只比较前台写入阶段时可以关闭。

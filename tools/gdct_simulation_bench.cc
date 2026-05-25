@@ -67,10 +67,14 @@ struct SimConfig {
   bool compact_after_write = false;
   uint64_t write_buffer_size = 64ULL << 20;
   uint64_t target_file_size_base = 64ULL << 20;
+  int enable_partition_override = -1;
+  int enable_gdct_override = -1;
 };
 
 struct SimResult {
   std::string mode;
+  bool enable_partition = false;
+  bool enable_gdct = false;
   uint64_t cuid_count = 0;
   std::atomic<uint64_t> completed_cuids{0};
   std::atomic<uint64_t> last_progress_report_micros{0};
@@ -119,6 +123,11 @@ struct MergeScanResult {
   std::vector<std::string> keys_to_delete;
   SequenceNumber max_visible_lsn = 0;
   CommitSequenceNumber max_visible_csn = 0;
+};
+
+struct ModeFeatures {
+  bool enable_partition = false;
+  bool enable_gdct = false;
 };
 
 CommitSequenceNumber CurrentReaderSnapshotCsn(const SimContext* ctx);
@@ -347,6 +356,24 @@ double Percentile(std::vector<double>* v, double p) {
 bool ParseBool(const std::string& value) {
   return value == "1" || value == "true" || value == "TRUE" ||
          value == "yes" || value == "YES";
+}
+
+ModeFeatures FeaturesForMode(const SimConfig& config,
+                             const std::string& mode) {
+  ModeFeatures features;
+  if (mode == "partition" || mode == "gdct") {
+    features.enable_partition = true;
+  }
+  if (mode == "gdct" || mode == "gdct_only") {
+    features.enable_gdct = true;
+  }
+  if (config.enable_partition_override >= 0) {
+    features.enable_partition = config.enable_partition_override != 0;
+  }
+  if (config.enable_gdct_override >= 0) {
+    features.enable_gdct = config.enable_gdct_override != 0;
+  }
+  return features;
 }
 
 // for delta HUST
@@ -705,6 +732,7 @@ void ScanThreadFunc(SimContext* ctx, const SimConfig& config,
 
 void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
                       const std::string& mode, SimResult* result) {
+  const ModeFeatures features = FeaturesForMode(config, mode);
   const std::string val = MakeValue(config.value_size);
   const uint32_t update_rows = RowsForPercent(config.rows_per_cuid,
                                               config.update_percent);
@@ -750,14 +778,14 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
       Transaction* txn = BeginTxn(ctx, &merge_xid);
       const CommitSequenceNumber snapshot_csn = CurrentReaderSnapshotCsn(ctx);
       const CommitSequenceNumber scan_min_csn = CurrentScanMinCsn(ctx);
-      if (mode == "gdct") {
+      if (features.enable_gdct) {
         RequireOk(txn->SetCsnForValidation(snapshot_csn), "SetCsn");
       }
       const auto prescan_start = std::chrono::steady_clock::now();
       MergeScanResult scan =
           ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn, merge_xid);
       local_merge_prescan_us.push_back(MicrosSince(prescan_start));
-      if (mode == "gdct") {
+      if (features.enable_gdct) {
         auto* gt = static_cast<GaussdbTxn*>(txn);
         gt->SetDeltaMergeScanBarrier(scan_min_csn);
       }
@@ -810,7 +838,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
         Transaction* txn = BeginTxn(ctx, &merge_xid);
         const CommitSequenceNumber snapshot_csn = CurrentReaderSnapshotCsn(ctx);
         const CommitSequenceNumber scan_min_csn = CurrentScanMinCsn(ctx);
-        if (mode == "gdct") {
+        if (features.enable_gdct) {
           RequireOk(txn->SetCsnForValidation(snapshot_csn), "SetCsn");
         }
         const auto prescan_start = std::chrono::steady_clock::now();
@@ -818,7 +846,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
             ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn,
                                    merge_xid);
         local_merge_prescan_us.push_back(MicrosSince(prescan_start));
-        if (mode == "gdct") {
+        if (features.enable_gdct) {
           auto* gt = static_cast<GaussdbTxn*>(txn);
           gt->SetDeltaMergeScanBarrier(scan_min_csn);
         }
@@ -853,7 +881,7 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
 
     // Verify: retired CUIDs should be empty; active CUIDs should retain only
     // the newest concurrent-writer rows after the last merge.
-    if (mode == "gdct") {
+    if (features.enable_gdct) {
       Xid verify_xid = kInvalidXid;
       Transaction* verify_txn = BeginTxn(ctx, &verify_xid);
       const CommitSequenceNumber verify_snapshot_csn =
@@ -942,24 +970,18 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
 
 // --- Open/Close DB ---
 
-// Returns the CF name to use for the delta workload based on mode.
-// "vanilla" uses "delta_raw" to bypass all delta-specific optimizations.
-// "partition" uses "delta_partition" to enable Delta partition logic without
-// enabling GDCT / HotspotManager.
-// "gdct" uses "delta" to enable full Delta + GDCT behavior.
-std::string DeltaCFName(const std::string& mode) {
-  if (mode == "vanilla") {
-    return "delta_raw";
-  }
-  if (mode == "partition") {
-    return "delta_partition";
-  }
-  return "delta";
+ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
+    const Options& options, const SimConfig& config, const std::string& mode) {
+  ColumnFamilyOptions cf_options(options);
+  const ModeFeatures features = FeaturesForMode(config, mode);
+  cf_options.delta_options.enable_l0_partition = features.enable_partition;
+  cf_options.delta_options.enable_gdct = features.enable_gdct;
+  return cf_options;
 }
 
 void OpenDB(const SimConfig& config, const std::string& mode,
             const std::string& db_path, SimContext* ctx) {
-  const std::string cf_name = DeltaCFName(mode);
+  const std::string cf_name = "delta";
 
   ctx->options.create_if_missing = true;
   ctx->options.create_missing_column_families = true;
@@ -994,15 +1016,17 @@ void OpenDB(const SimConfig& config, const std::string& mode,
   RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path,
                                 &ctx->db), "open bootstrap");
   ColumnFamilyHandle* cf = nullptr;
-  RequireOk(ctx->db->CreateColumnFamily(ColumnFamilyOptions(ctx->options),
-                                        cf_name, &cf), "create delta CF");
+  ColumnFamilyOptions delta_cf_options =
+      DeltaColumnFamilyOptionsForMode(ctx->options, config, mode);
+  RequireOk(ctx->db->CreateColumnFamily(delta_cf_options, cf_name, &cf),
+            "create delta CF");
   delete cf;
   delete ctx->db;
   ctx->db = nullptr;
 
   std::vector<ColumnFamilyDescriptor> cfs;
   cfs.emplace_back(kDefaultColumnFamilyName, ColumnFamilyOptions(ctx->options));
-  cfs.emplace_back(cf_name, ColumnFamilyOptions(ctx->options));
+  cfs.emplace_back(cf_name, delta_cf_options);
   RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path, cfs,
                                 &ctx->handles, &ctx->db), "open with delta CF");
   ctx->delta_cf = ctx->handles[1];
@@ -1031,7 +1055,10 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
                 SimResult* result) {
   const auto mode_start = std::chrono::steady_clock::now();
   SimContext ctx;
+  const ModeFeatures features = FeaturesForMode(config, mode);
   result->mode = mode;
+  result->enable_partition = features.enable_partition;
+  result->enable_gdct = features.enable_gdct;
   result->cuid_count = config.cuid_count;
   result->last_progress_report_micros.store(
       NowSteadyMicros(), std::memory_order_release);
@@ -1121,6 +1148,9 @@ void PrintResult(const SimConfig& config, SimResult& r) {
   std::cout << std::fixed << std::setprecision(1);
   std::cout << "{\n"
     << "  \"mode\": \"" << r.mode << "\",\n"
+    << "  \"enable_partition\": "
+    << (r.enable_partition ? "true" : "false") << ",\n"
+    << "  \"enable_gdct\": " << (r.enable_gdct ? "true" : "false") << ",\n"
     << "  \"table_count\": " << config.table_count << ",\n"
     << "  \"cuid_count\": " << r.cuid_count << ",\n"
     << "  \"rows_per_cuid\": " << config.rows_per_cuid << ",\n"
@@ -1237,6 +1267,10 @@ SimConfig ParseArgs(int argc, char** argv) {
     else if (key == "destroy_after") c.destroy_after = ParseBool(val);
     else if (key == "compact_after_write") {
       c.compact_after_write = ParseBool(val);
+    } else if (key == "enable_partition" || key == "enable_l0_partition") {
+      c.enable_partition_override = ParseBool(val) ? 1 : 0;
+    } else if (key == "enable_gdct") {
+      c.enable_gdct_override = ParseBool(val) ? 1 : 0;
     } else if (key == "write_buffer_size") {
       c.write_buffer_size = std::stoull(val);
     } else if (key == "target_file_size_base") {
@@ -1277,6 +1311,9 @@ int main(int argc, char** argv) {
             << " scan_interval_ms=" << config.scan_interval_ms
             << " compact_after_write="
             << (config.compact_after_write ? "true" : "false")
+            << " enable_partition_override="
+            << config.enable_partition_override
+            << " enable_gdct_override=" << config.enable_gdct_override
             << " archive_log_dir=" << config.archive_log_dir
             << " mode=" << config.mode << "\n";
 
@@ -1294,6 +1331,11 @@ int main(int argc, char** argv) {
   if (run_all || config.mode == "gdct") {
     auto r = std::make_unique<SimResult>();
     RunOneMode(config, "gdct", r.get());
+    PrintResult(config, *r);
+  }
+  if (config.mode == "gdct_only") {
+    auto r = std::make_unique<SimResult>();
+    RunOneMode(config, "gdct_only", r.get());
     PrintResult(config, *r);
   }
   // Legacy compat: "both" = partition + gdct, "tombstone" = vanilla

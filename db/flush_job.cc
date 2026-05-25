@@ -1259,7 +1259,9 @@ Status FlushJob::WriteLevel0Table() {
           if (file_meta.fd.GetFileSize() > 0) {
             // 为当前输出 L0 文件填充 Delta L0 tableid 范围元信息。
             // 该函数会根据文件 smallest/largest key 解析 tableid_min/tableid_max。
-            MaybePopulateDeltaL0FileMeta(cfd_->GetName(), 0, &file_meta);
+            MaybePopulateDeltaL0FileMeta(
+                cfd_->GetName(), 0,
+                cfd_->delta_l0_partition_directory() != nullptr, &file_meta);
             if (file_meta.delta_l0_meta.valid) {
               // 将当前 SST 绑定到 partitioned_iter 当前处理的 Delta L0 partition。
               //

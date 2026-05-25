@@ -173,6 +173,14 @@ static std::unordered_map<std::string, OptionTypeInfo>
 
 static std::unordered_map<std::string, OptionTypeInfo>
     delta_options_type_info = {
+        {"enable_l0_partition",
+         {offsetof(struct DeltaOptions, enable_l0_partition),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_gdct",
+         {offsetof(struct DeltaOptions, enable_gdct),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"gdct_log_compact_size",
          {offsetof(struct DeltaOptions, gdct_log_compact_size),
           OptionType::kUInt64T, OptionVerificationType::kNormal,

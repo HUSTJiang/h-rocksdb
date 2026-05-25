@@ -581,17 +581,17 @@ ColumnFamilyData::ColumnFamilyData(
       mempurge_used_(false),
       next_epoch_number_(1),
       // 初始化 Delta L0 partition directory。
-      // 只有名为 "delta" 的 Column Family 才需要维护 Delta L0 分区目录；
-      // 普通 Column Family 不启用该功能，因此保持为 nullptr。
+      // 只有 Delta key 格式列族且显式启用 L0 partition 时才维护目录。
       delta_l0_partition_directory_(
-          IsDeltaColumnFamilyName(name)
+          IsDeltaColumnFamilyName(name) &&
+                  cf_options.delta_options.enable_l0_partition
               ? new DeltaL0PartitionDirectory(
                     BuildDeltaL0PartitionDirectoryOptions(
                         cf_options.delta_options))
               : nullptr),
       // for delta HUST
       gdct_manifest_table_(
-          IsDeltaColumnFamilyName(name)
+          IsDeltaColumnFamilyName(name) && cf_options.delta_options.enable_gdct
               ? new GlobalDeleteCountTable(
                     cf_options.delta_options.sharding_count)
               : nullptr) {
@@ -1653,12 +1653,18 @@ Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
   return Status::OK();
 }
 
-// 判断当前 Column Family 是否为 Delta Column Family。
-// 目前通过 Column Family 名称是否等于 "delta" 来识别。
-// Delta Column Family 会启用 L0 partition directory、
-// Delta L0 文件元信息、partition-aware compaction 等特殊逻辑。
+// 判断当前 Column Family 是否使用 Delta key 格式。
+// L0 partition / GDCT 是否实际启用由 DeltaOptions 控制。
 bool ColumnFamilyData::IsDeltaColumnFamily() const {
   return IsDeltaColumnFamilyName(name_);
+}
+
+bool ColumnFamilyData::IsDeltaL0PartitionEnabled() const {
+  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_l0_partition;
+}
+
+bool ColumnFamilyData::IsGDCTEnabled() const {
+  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_gdct;
 }
 
 ColumnFamilySet::ColumnFamilySet(const std::string& dbname,

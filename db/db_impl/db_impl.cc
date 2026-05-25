@@ -310,10 +310,9 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
     return;
   }
   // for delta HUST
-  // Only the dedicated "delta" CF enables GDCT/HotspotManager. The
-  // "delta_partition" CF is a partition-only baseline and should not pay any
-  // GDCT-related cost.
-  if (!IsGDCTColumnFamilyName(delta_cf_name)) {
+  // GDCT/HotspotManager is controlled by the DeltaOptions on the delta CF.
+  if (!IsDeltaColumnFamilyName(delta_cf_name) ||
+      !options.delta_options.enable_gdct) {
     return;
   }
 
@@ -4615,7 +4614,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
         }
         vstorage->ComputeCompactionScore(*cfd->ioptions(),
                                          *cfd->GetLatestMutableCFOptions(),
-                                         cfd->IsDeltaColumnFamily());
+                                         cfd->IsDeltaL0PartitionEnabled());
       }
     }
     if (edit.GetDeletedFiles().empty()) {

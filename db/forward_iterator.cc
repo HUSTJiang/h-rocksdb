@@ -443,6 +443,7 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
       // 如果目标 key 不是合法 Delta key，解析失败时保持 pruning disabled，
       // 后续会退回原始逻辑，扫描所有 L0 iter。
       delta_l0_pruning_enabled =
+          cfd_->delta_l0_partition_directory() != nullptr &&
           IsDeltaColumnFamilyName(cfd_->GetName()) &&
           TryParseDeltaTableIdFromUserKey(target_user_key,
                                           &delta_l0_target_tableid);

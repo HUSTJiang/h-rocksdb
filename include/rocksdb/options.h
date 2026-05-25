@@ -59,6 +59,9 @@ class WalFilter;
 class FileSystem;
 
 struct DeltaOptions {
+  bool enable_l0_partition = true;
+  bool enable_gdct = true;
+
   uint64_t gdct_log_compact_size = 33554432;
   uint32_t gdct_flush_threshold_records = 15;
   uint64_t gdct_flush_interval_us = 30000000;
@@ -72,7 +75,9 @@ struct DeltaOptions {
   uint64_t l0_observed_table_ids_per_partition_snapshot = 128;
 
   bool operator==(const DeltaOptions& other) const {
-    return gdct_log_compact_size == other.gdct_log_compact_size &&
+    return enable_l0_partition == other.enable_l0_partition &&
+           enable_gdct == other.enable_gdct &&
+           gdct_log_compact_size == other.gdct_log_compact_size &&
            gdct_flush_threshold_records ==
                other.gdct_flush_threshold_records &&
            gdct_flush_interval_us == other.gdct_flush_interval_us &&

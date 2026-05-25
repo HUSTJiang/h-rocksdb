@@ -528,10 +528,11 @@ class ColumnFamilyData {
   }
 
   SequenceNumber GetFirstMemtableSequenceNumber() const;
-  // 判断当前 Column Family 是否为 Delta Column Family。
-  // Delta Column Family 会启用额外的 L0 partition 元信息维护、
-  // 读路径剪枝以及 partition-aware compaction 逻辑。
+  // 判断当前 Column Family 是否使用 Delta key 格式。
+  // L0 partition 和 GDCT 功能由 DeltaOptions 的开关分别控制。
   bool IsDeltaColumnFamily() const;
+  bool IsDeltaL0PartitionEnabled() const;
+  bool IsGDCTEnabled() const;
 
   // 返回当前 Column Family 的 Delta L0 分区目录。
   // 仅当 IsDeltaColumnFamily() 为 true 时通常非空；

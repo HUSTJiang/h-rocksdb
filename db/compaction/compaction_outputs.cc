@@ -111,6 +111,8 @@ Status CompactionOutputs::Finish(const Status& intput_status,
         compaction_->column_family_data()->GetName(),
         is_penultimate_level_ ? compaction_->GetPenultimateLevel()
                               : compaction_->output_level(),
+        compaction_->column_family_data()->delta_l0_partition_directory() !=
+            nullptr,
         meta);
     // 对 Delta L0 内部 compaction 生成的输出文件，额外记录其所属的
     // Delta L0 partition_id 和 partition_generation。

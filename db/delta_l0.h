@@ -22,17 +22,9 @@ namespace ROCKSDB_NAMESPACE {
 // DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: marker for non-functional
 // observability/test scaffolding that can be removed later if desired.
 
-// 判断给定 Column Family 名称是否为启用 Delta L0 分区逻辑的列族。
-// "delta" 用于完整 Delta + GDCT 路径；"delta_partition" 用于仅启用
-// Delta 分区相关逻辑、不接入 GDCT 的基线/对照场景。
+// 判断给定 Column Family 名称是否为使用 Delta key 格式的列族。
+// 具体是否启用 L0 partition / GDCT 由 DeltaOptions 控制。
 inline bool IsDeltaColumnFamilyName(const std::string& cf_name) {
-  return cf_name == "delta" || cf_name == "delta_partition";
-}
-
-// for delta HUST
-// 仅 "delta" 列族启用 GDCT / HotspotManager 相关逻辑；"delta_partition"
-// 只用于分区对照，不应接入 GDCT。
-inline bool IsGDCTColumnFamilyName(const std::string& cf_name) {
   return cf_name == "delta";
 }
 
@@ -169,8 +161,10 @@ inline DeltaL0FileMeta BuildDeltaL0FileMetaFromBounds(
 // 按条件填充 FileMetaData 中的 Delta L0 元信息。
 // 仅对 Delta Column Family 的 L0 文件生成 table id 范围；其他情况清空该元信息。
 inline void MaybePopulateDeltaL0FileMeta(const std::string& cf_name, int level,
+                                         bool enable_delta_l0_partition,
                                          FileMetaData* file_meta) {
-  if (level != 0 || !IsDeltaColumnFamilyName(cf_name)) {
+  if (level != 0 || !IsDeltaColumnFamilyName(cf_name) ||
+      !enable_delta_l0_partition) {
     file_meta->delta_l0_meta = {};
     return;
   }

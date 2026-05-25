@@ -1449,7 +1449,8 @@ Status DBImpl::CompactFilesImpl(
   // being compacted). Since we just changed compaction score, we recalculate it
   // here.
   version->storage_info()->ComputeCompactionScore(
-      *cfd->ioptions(), *c->mutable_cf_options(), cfd->IsDeltaColumnFamily());
+      *cfd->ioptions(), *c->mutable_cf_options(),
+      cfd->IsDeltaL0PartitionEnabled());
 
   compaction_job.Prepare();
 
@@ -3340,7 +3341,7 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
               ->storage_info()
               ->ComputeCompactionScore(*(c->immutable_options()),
                                        *(c->mutable_cf_options()),
-                                       cfd->IsDeltaColumnFamily());
+                                       cfd->IsDeltaL0PartitionEnabled());
           AddToCompactionQueue(cfd);
           ++unscheduled_compactions_;
 
@@ -3634,7 +3635,8 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
           ->storage_info()
           ->ComputeCompactionScore(*(c->immutable_options()),
                                    *(c->mutable_cf_options()),
-                                   c->column_family_data()->IsDeltaColumnFamily());
+                                   c->column_family_data()
+                                       ->IsDeltaL0PartitionEnabled());
       if (!cfd->queued_for_compaction()) {
         AddToCompactionQueue(cfd);
         ++unscheduled_compactions_;

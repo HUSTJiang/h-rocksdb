@@ -1983,8 +1983,10 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
   if (level == 0) {
     uint64_t l0_tableid_min = 0;
     uint64_t l0_tableid_max = 0;
-    const bool has_delta_l0_range = GetDeltaL0IterateTableIdRange(
-        cfd_->GetName(), read_options, &l0_tableid_min, &l0_tableid_max);
+    const bool has_delta_l0_range =
+        cfd_->delta_l0_partition_directory() != nullptr &&
+        GetDeltaL0IterateTableIdRange(cfd_->GetName(), read_options,
+                                      &l0_tableid_min, &l0_tableid_max);
     uint64_t l0_candidates_after_prune = 0;
     // Merge all level zero files together since they may overlap
     TruncatedRangeDelIterator* tombstone_iter = nullptr;
@@ -2081,11 +2083,11 @@ Status Version::OverlapWithLevelIterator(const ReadOptions& read_options,
   if (level == 0) {
     uint64_t l0_tableid_min = 0;
     uint64_t l0_tableid_max = 0;
-    const bool has_delta_l0_range = IsDeltaColumnFamilyName(cfd_->GetName()) &&
-                                    TryParseDeltaTableIdFromUserKey(
-                                        smallest_user_key, &l0_tableid_min) &&
-                                    TryParseDeltaTableIdFromUserKey(
-                                        largest_user_key, &l0_tableid_max);
+    const bool has_delta_l0_range =
+        cfd_->delta_l0_partition_directory() != nullptr &&
+        IsDeltaColumnFamilyName(cfd_->GetName()) &&
+        TryParseDeltaTableIdFromUserKey(smallest_user_key, &l0_tableid_min) &&
+        TryParseDeltaTableIdFromUserKey(largest_user_key, &l0_tableid_max);
     if (has_delta_l0_range && l0_tableid_max < l0_tableid_min) {
       std::swap(l0_tableid_min, l0_tableid_max);
     }
@@ -2408,8 +2410,10 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   }
 
   uint64_t delta_l0_target_tableid = 0;
-  const bool delta_l0_pruning_enabled = GetDeltaL0PointLookupTableId(
-      cfd_->GetName(), user_key, &delta_l0_target_tableid);
+  const bool delta_l0_pruning_enabled =
+      cfd_->delta_l0_partition_directory() != nullptr &&
+      GetDeltaL0PointLookupTableId(cfd_->GetName(), user_key,
+                                   &delta_l0_target_tableid);
   if (delta_l0_pruning_enabled) {
     const DeltaL0PartitionDirectory* const directory =
         cfd_->delta_l0_partition_directory();
@@ -5172,7 +5176,7 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   v->storage_info()->ComputeCompactionScore(
       *column_family_data->ioptions(),
       *column_family_data->GetLatestMutableCFOptions(),
-      column_family_data->IsDeltaColumnFamily());
+      column_family_data->IsDeltaL0PartitionEnabled());
 
   // Mark v finalized
   v->storage_info_.SetFinalized();

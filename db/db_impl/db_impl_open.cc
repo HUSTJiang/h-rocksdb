@@ -2031,8 +2031,8 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   if (s.ok()) {
     for (const auto& cf : column_families) {
       // for delta HUST
-      // Only the "delta" CF should initialize HotspotManager/GDCT.
-      if (!IsGDCTColumnFamilyName(cf.name)) {
+      if (!IsDeltaColumnFamilyName(cf.name) ||
+          !cf.options.delta_options.enable_gdct) {
         continue;
       }
       ImmutableOptions hotspot_options(db_options, cf.options);
