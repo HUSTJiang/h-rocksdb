@@ -283,8 +283,17 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   }
 
   tls_gdct_intercept_ctx.intercepted_delete = true;
+  gdct_intercepted_delete_records_.fetch_add(1, std::memory_order_relaxed);
 
   return Status::OK();
+}
+
+void HotspotManager::RecordGDCTDeleteFastPath(bool new_marker) {
+  gdct_delete_fast_path_rows_.fetch_add(1, std::memory_order_relaxed);
+  if (new_marker) {
+    gdct_delete_fast_path_markers_.fetch_add(1, std::memory_order_relaxed);
+    gdct_delete_fast_path_cuids_.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void HotspotManager::UpdatePendingMergePublishLSN(Xid xid,
@@ -346,6 +355,7 @@ Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
   for (const auto& rec : pending) {
     delete_table_.PublishCommittedRecord(rec.gdct_key, rec.scan_min_csn,
                                          publish_csn, rec.publish_lsn);
+    gdct_committed_barriers_.fetch_add(1, std::memory_order_relaxed);
     published_any = true;
 
     DiagLogf("[GDCT] OnCUCommit xid=%" PRIu64 " cuid=%" PRIu64
@@ -595,6 +605,16 @@ GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
     lookup_row_csn_calls_.load(std::memory_order_relaxed);
   stats.lookup_row_csn_failures =
     lookup_row_csn_failures_.load(std::memory_order_relaxed);
+  stats.gdct_delete_fast_path_rows =
+      gdct_delete_fast_path_rows_.load(std::memory_order_relaxed);
+  stats.gdct_delete_fast_path_markers =
+      gdct_delete_fast_path_markers_.load(std::memory_order_relaxed);
+  stats.gdct_delete_fast_path_cuids =
+      gdct_delete_fast_path_cuids_.load(std::memory_order_relaxed);
+  stats.gdct_intercepted_delete_records =
+      gdct_intercepted_delete_records_.load(std::memory_order_relaxed);
+  stats.gdct_committed_barriers =
+      gdct_committed_barriers_.load(std::memory_order_relaxed);
   return stats;
 }
 

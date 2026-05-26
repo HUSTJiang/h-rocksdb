@@ -1,7 +1,9 @@
 #pragma once
 
 #include <set>
+#include <vector>
 
+#include "delta/global_delete_count_table.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
@@ -239,6 +241,12 @@ class GaussdbTxn : public PessimisticTransaction {
   Status FlushWriteBatchWithSavePointToDB();
   Status RollbackToSavePointInternal();
   Status HandleWrite(std::function<Status()> do_write);
+  bool CanAttemptGDCTDeleteFastPath(ColumnFamilyHandle* column_family) const;
+  bool ShouldUseGDCTDeleteFastPath(ColumnFamilyHandle* column_family,
+                                   const Slice& key, GDCTKey* gdct_key) const;
+  Status RecordGDCTDeleteFastPathMarker(ColumnFamilyHandle* column_family,
+                                        const Slice& key,
+                                        const GDCTKey& gdct_key);
 
   Status CommitWithoutPrepareInternal() override;
   Status CommitBatchInternal(WriteBatch* batch, size_t batch_cnt = 0) override;
@@ -403,6 +411,11 @@ class GaussdbTxn : public PessimisticTransaction {
 
   // for delta HUST
   uint64_t merge_scan_min_csn_ = 0;
+
+  struct PendingGDCTFastPathDelete {
+    GDCTKey gdct_key;
+  };
+  std::vector<PendingGDCTFastPathDelete> pending_gdct_fast_path_deletes_;
 
   // write_options for write Prepare/Commit/Rollback/RollbackToSavePoint only batch
   WriteOptions meta_write_options;

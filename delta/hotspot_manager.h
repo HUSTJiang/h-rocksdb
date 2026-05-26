@@ -55,6 +55,11 @@ struct GDCTRuntimeStats {
   uint64_t journal_sync_calls = 0;
   uint64_t snapshot_schedule_calls = 0;
   uint64_t snapshot_rotate_calls = 0;
+  uint64_t gdct_delete_fast_path_rows = 0;
+  uint64_t gdct_delete_fast_path_markers = 0;
+  uint64_t gdct_delete_fast_path_cuids = 0;
+  uint64_t gdct_intercepted_delete_records = 0;
+  uint64_t gdct_committed_barriers = 0;
 };
 
 // Accessor for the thread-local GDCT intercept context.
@@ -74,6 +79,10 @@ class HotspotManager {
 
   const std::string& GetDeltaColumnFamilyName() const {
     return delta_cf_name_;
+  }
+
+  bool IsGDCTDeleteFastPathEnabled() const {
+    return delta_options_.enable_gdct_delete_fast_path;
   }
 
   // Pass the GaussdbTxnDB so we can look up row_csn from CSNLog.
@@ -108,6 +117,7 @@ class HotspotManager {
   // is valid. Returns OK if the delete was intercepted (tombstone suppressed).
   Status InterceptDelete(const Slice& key);
   void UpdatePendingMergePublishLSN(Xid xid, SequenceNumber publish_lsn);
+  void RecordGDCTDeleteFastPath(bool new_marker);
 
   // Called from GaussdbTxn::CommitInternal after WriteImpl succeeds.
   Status OnCUCommit(Xid xid, uint64_t publish_csn);
@@ -181,6 +191,11 @@ class HotspotManager {
   mutable std::atomic<uint64_t> compaction_slow_path_checks_{0};
   mutable std::atomic<uint64_t> lookup_row_csn_calls_{0};
   mutable std::atomic<uint64_t> lookup_row_csn_failures_{0};
+  mutable std::atomic<uint64_t> gdct_delete_fast_path_rows_{0};
+  mutable std::atomic<uint64_t> gdct_delete_fast_path_markers_{0};
+  mutable std::atomic<uint64_t> gdct_delete_fast_path_cuids_{0};
+  mutable std::atomic<uint64_t> gdct_intercepted_delete_records_{0};
+  mutable std::atomic<uint64_t> gdct_committed_barriers_{0};
 
   std::function<void()> schedule_delta_work_callback_;
   std::atomic<uint64_t> prune_requested_epoch_{0};

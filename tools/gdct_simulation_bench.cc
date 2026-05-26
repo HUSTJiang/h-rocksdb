@@ -75,6 +75,7 @@ struct SimConfig {
   uint64_t l0_max_partition_count = 256;
   int enable_partition_override = -1;
   int enable_gdct_override = -1;
+  int enable_gdct_delete_fast_path_override = -1;
 };
 
 struct DeltaL0StatsSummary {
@@ -105,6 +106,7 @@ struct SimResult {
   std::string mode;
   bool enable_partition = false;
   bool enable_gdct = false;
+  bool enable_gdct_delete_fast_path = false;
   uint64_t cuid_count = 0;
   std::atomic<uint64_t> completed_cuids{0};
   std::atomic<uint64_t> last_progress_report_micros{0};
@@ -154,6 +156,11 @@ struct SimResult {
   uint64_t gdct_journal_sync_calls = 0;
   uint64_t gdct_snapshot_schedule_calls = 0;
   uint64_t gdct_snapshot_rotate_calls = 0;
+  uint64_t gdct_delete_fast_path_rows = 0;
+  uint64_t gdct_delete_fast_path_markers = 0;
+  uint64_t gdct_delete_fast_path_cuids = 0;
+  uint64_t gdct_intercepted_delete_records = 0;
+  uint64_t gdct_committed_barriers = 0;
   uint64_t gdct_memory_bytes = 0;
   DeltaL0StatsSummary delta_l0_precompact;
   DeltaL0StatsSummary delta_l0_postcompact;
@@ -1046,6 +1053,10 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
   const ModeFeatures features = FeaturesForMode(config, mode);
   cf_options.delta_options.enable_l0_partition = features.enable_partition;
   cf_options.delta_options.enable_gdct = features.enable_gdct;
+  cf_options.delta_options.enable_gdct_delete_fast_path =
+      config.enable_gdct_delete_fast_path_override < 0
+          ? true
+          : config.enable_gdct_delete_fast_path_override != 0;
   cf_options.delta_options.l0_target_tables_per_partition =
       config.l0_target_tables_per_partition;
   cf_options.delta_options.l0_split_factor = config.l0_split_factor;
@@ -1208,6 +1219,10 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   result->mode = mode;
   result->enable_partition = features.enable_partition;
   result->enable_gdct = features.enable_gdct;
+  result->enable_gdct_delete_fast_path =
+      features.enable_gdct &&
+      (config.enable_gdct_delete_fast_path_override < 0 ||
+       config.enable_gdct_delete_fast_path_override != 0);
   result->cuid_count = config.cuid_count;
   result->last_progress_report_micros.store(
       NowSteadyMicros(), std::memory_order_release);
@@ -1302,6 +1317,15 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
     result->gdct_journal_sync_calls = gdct_stats.journal_sync_calls;
     result->gdct_snapshot_schedule_calls = gdct_stats.snapshot_schedule_calls;
     result->gdct_snapshot_rotate_calls = gdct_stats.snapshot_rotate_calls;
+    result->gdct_delete_fast_path_rows =
+        gdct_stats.gdct_delete_fast_path_rows;
+    result->gdct_delete_fast_path_markers =
+        gdct_stats.gdct_delete_fast_path_markers;
+    result->gdct_delete_fast_path_cuids =
+        gdct_stats.gdct_delete_fast_path_cuids;
+    result->gdct_intercepted_delete_records =
+        gdct_stats.gdct_intercepted_delete_records;
+    result->gdct_committed_barriers = gdct_stats.gdct_committed_barriers;
     result->gdct_memory_bytes = hotspot_mgr->ApproximateMemoryUsage();
   }
 
@@ -1367,6 +1391,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"enable_partition\": "
     << (r.enable_partition ? "true" : "false") << ",\n"
     << "  \"enable_gdct\": " << (r.enable_gdct ? "true" : "false") << ",\n"
+    << "  \"enable_gdct_delete_fast_path\": "
+    << (r.enable_gdct_delete_fast_path ? "true" : "false") << ",\n"
     << "  \"table_count\": " << config.table_count << ",\n"
     << "  \"cuid_count\": " << r.cuid_count << ",\n"
     << "  \"rows_per_cuid\": " << config.rows_per_cuid << ",\n"
@@ -1463,6 +1489,16 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << r.gdct_snapshot_schedule_calls << ",\n"
     << "  \"gdct_snapshot_rotate_calls\": "
     << r.gdct_snapshot_rotate_calls << ",\n"
+    << "  \"gdct_delete_fast_path_rows\": "
+    << r.gdct_delete_fast_path_rows << ",\n"
+    << "  \"gdct_delete_fast_path_markers\": "
+    << r.gdct_delete_fast_path_markers << ",\n"
+    << "  \"gdct_delete_fast_path_cuids\": "
+    << r.gdct_delete_fast_path_cuids << ",\n"
+    << "  \"gdct_intercepted_delete_records\": "
+    << r.gdct_intercepted_delete_records << ",\n"
+    << "  \"gdct_committed_barriers\": "
+    << r.gdct_committed_barriers << ",\n"
     << "  \"gdct_memory_bytes\": " << r.gdct_memory_bytes << ",\n";
   PrintDeltaL0StatsJson("delta_l0_precompact", r.delta_l0_precompact, true);
   PrintDeltaL0StatsJson("delta_l0_postcompact", r.delta_l0_postcompact, false);
@@ -1515,6 +1551,9 @@ SimConfig ParseArgs(int argc, char** argv) {
       c.enable_partition_override = ParseBool(val) ? 1 : 0;
     } else if (key == "enable_gdct") {
       c.enable_gdct_override = ParseBool(val) ? 1 : 0;
+    } else if (key == "enable_gdct_delete_fast_path" ||
+               key == "gdct_delete_fast_path") {
+      c.enable_gdct_delete_fast_path_override = ParseBool(val) ? 1 : 0;
     } else if (key == "write_buffer_size") {
       c.write_buffer_size = std::stoull(val);
     } else if (key == "target_file_size_base") {
@@ -1575,6 +1614,8 @@ int main(int argc, char** argv) {
             << " enable_partition_override="
             << config.enable_partition_override
             << " enable_gdct_override=" << config.enable_gdct_override
+            << " enable_gdct_delete_fast_path_override="
+            << config.enable_gdct_delete_fast_path_override
             << " archive_log_dir=" << config.archive_log_dir
             << " mode=" << config.mode << "\n";
 

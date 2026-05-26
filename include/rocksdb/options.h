@@ -61,6 +61,7 @@ class FileSystem;
 struct DeltaOptions {
   bool enable_l0_partition = true;
   bool enable_gdct = true;
+  bool enable_gdct_delete_fast_path = true;
 
   uint64_t gdct_log_compact_size = 33554432;
   uint32_t gdct_flush_threshold_records = 15;
@@ -77,6 +78,8 @@ struct DeltaOptions {
   bool operator==(const DeltaOptions& other) const {
     return enable_l0_partition == other.enable_l0_partition &&
            enable_gdct == other.enable_gdct &&
+           enable_gdct_delete_fast_path ==
+               other.enable_gdct_delete_fast_path &&
            gdct_log_compact_size == other.gdct_log_compact_size &&
            gdct_flush_threshold_records ==
                other.gdct_flush_threshold_records &&

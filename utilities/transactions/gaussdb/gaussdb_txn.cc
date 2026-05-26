@@ -75,6 +75,7 @@ GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
   assert(active_internal_iterators_.empty());
   active_internal_iterators_.clear();
   untracked_keys_.clear();
+  pending_gdct_fast_path_deletes_.clear();
 }
 
 GaussdbTxn::~GaussdbTxn() {
@@ -129,6 +130,7 @@ void GaussdbTxn::Initialize(const TransactionOptions& txn_options) {
   assert(active_internal_iterators_.empty());
   active_internal_iterators_.clear();
   untracked_keys_.clear();
+  pending_gdct_fast_path_deletes_.clear();
 }
 
 SequenceNumber GaussdbTxn::CalcMaxUnprepSeqBarrier() const {
@@ -210,9 +212,75 @@ Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
   });
 }
 
+bool GaussdbTxn::CanAttemptGDCTDeleteFastPath(
+    ColumnFamilyHandle* column_family) const {
+  if (validation_csn_ == kInvalidCsn || merge_scan_min_csn_ == 0) {
+    return false;
+  }
+  if (save_points_ != nullptr && !save_points_->empty()) {
+    return false;
+  }
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  if (hotspot_mgr == nullptr) {
+    return false;
+  }
+  if (!hotspot_mgr->IsGDCTDeleteFastPathEnabled()) {
+    return false;
+  }
+
+  ColumnFamilyHandle* cfh =
+      column_family != nullptr ? column_family : db_impl_->DefaultColumnFamily();
+  return cfh != nullptr && hotspot_mgr->IsDeltaColumnFamily(cfh->GetName());
+}
+
+bool GaussdbTxn::ShouldUseGDCTDeleteFastPath(
+    ColumnFamilyHandle* column_family, const Slice& key,
+    GDCTKey* gdct_key) const {
+  if (!CanAttemptGDCTDeleteFastPath(column_family)) return false;
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  assert(hotspot_mgr != nullptr);
+  return hotspot_mgr->ExtractGDCTKey(key, gdct_key);
+}
+
+Status GaussdbTxn::RecordGDCTDeleteFastPathMarker(
+    ColumnFamilyHandle* column_family, const Slice& key,
+    const GDCTKey& gdct_key) {
+  bool found = false;
+  for (const auto& pending : pending_gdct_fast_path_deletes_) {
+    if (pending.gdct_key == gdct_key) {
+      found = true;
+      break;
+    }
+  }
+
+  if (!found) {
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (!s.ok()) {
+      return s;
+    }
+    pending_gdct_fast_path_deletes_.push_back({gdct_key});
+  }
+
+  if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+    hotspot_mgr->RecordGDCTDeleteFastPath(!found);
+  }
+  ++num_deletes_;
+  return Status::OK();
+}
+
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
                           const bool assume_tracked) {
   return HandleWrite([&]() {
+    GDCTKey gdct_key;
+    if (ShouldUseGDCTDeleteFastPath(column_family, key, &gdct_key)) {
+      const bool do_validate = !assume_tracked;
+      Status s = TryLock(column_family, key, false /* read_only */,
+                         true /* exclusive */, do_validate, assume_tracked);
+      if (!s.ok()) {
+        return s;
+      }
+      return RecordGDCTDeleteFastPathMarker(column_family, key, gdct_key);
+    }
     return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
 }
@@ -220,6 +288,30 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
                           const SliceParts& key, const bool assume_tracked) {
   return HandleWrite([&]() {
+    if (CanAttemptGDCTDeleteFastPath(column_family)) {
+      size_t key_size = 0;
+      for (int i = 0; i < key.num_parts; ++i) {
+        key_size += key.parts[i].size();
+      }
+      std::string key_buf;
+      key_buf.reserve(key_size);
+      for (int i = 0; i < key.num_parts; ++i) {
+        key_buf.append(key.parts[i].data(), key.parts[i].size());
+      }
+
+      GDCTKey gdct_key;
+      Slice key_slice(key_buf);
+      if (ShouldUseGDCTDeleteFastPath(column_family, key_slice, &gdct_key)) {
+        const bool do_validate = !assume_tracked;
+        Status s = TryLock(column_family, key_slice, false /* read_only */,
+                           true /* exclusive */, do_validate, assume_tracked);
+        if (!s.ok()) {
+          return s;
+        }
+        return RecordGDCTDeleteFastPathMarker(column_family, key_slice,
+                                             gdct_key);
+      }
+    }
     return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
 }
@@ -1013,6 +1105,7 @@ void GaussdbTxn::Clear() {
   untracked_keys_.clear();
   // for delta HUST, reset merge scan barrier to 0
   merge_scan_min_csn_ = 0;
+  pending_gdct_fast_path_deletes_.clear();
   TransactionBaseImpl::Clear();
 }
 
@@ -1513,6 +1606,7 @@ void GaussdbTxn::ClearSnapshot() {
   validation_csn_ = kInvalidCsn;
   // for delta HUST
   merge_scan_min_csn_ = 0;
+  pending_gdct_fast_path_deletes_.clear();
 }
 
 Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }

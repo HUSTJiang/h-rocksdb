@@ -11,8 +11,8 @@ mkdir -p "${OUT_DIR}"
 COMMON_ARGS=(
   --db_root="${OUT_DIR}/db"
   --table_count=512
-  --cuid_count=1024
-  --rows_per_cuid=6000
+  --cuid_count=10240
+  --rows_per_cuid=60000
   --update_percent=25
   --update_merge_rounds=5
   --lifecycle_active_cuid_percent=50
@@ -28,6 +28,7 @@ COMMON_ARGS=(
   --value_size=64
   --report_interval_seconds=60
   --compact_after_write=false
+  --enable_gdct_delete_fast_path="${ENABLE_GDCT_DELETE_FAST_PATH:-true}"
   --archive_log_dir="${OUT_DIR}"
   --destroy_after=true
 )
@@ -38,7 +39,8 @@ echo "binary=${BIN}"
 printf 'common_args=%q ' "${COMMON_ARGS[@]}"
 echo
 
-for mode in vanilla partition gdct_only gdct; do
+read -r -a MODES <<< "${MODES:-gdct}"
+for mode in "${MODES[@]}"; do
   log_file="${OUT_DIR}/${mode}.log"
   echo "[$(date '+%F %T')] start mode=${mode} log=${log_file}"
   printf 'command=%q ' "${BIN}" "--mode=${mode}" "${COMMON_ARGS[@]}"

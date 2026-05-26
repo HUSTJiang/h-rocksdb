@@ -73,7 +73,7 @@ make -C build-debug gdct_simulation_bench -j72
 
 注意：每个 mode 的数据库路径是 `db_root/mode`，打开前会先删除这个目录。不要把 `--db_root` 指向已有重要数据目录。
 
-仓库里也有脚本 `tools/run_gdct_simulation_release.sh`，会依次运行 `vanilla`、`partition`、`gdct_only`、`gdct` 四个 mode，并把日志放到 `a_test_tmp/bench_runs/<run_id>`。脚本里的 `BIN` 当前使用 `build/gdct_simulation_bench`。
+仓库里也有脚本 `tools/run_gdct_simulation_release.sh`，默认只运行 `gdct` mode，并把日志放到 `a_test_tmp/bench_runs/<run_id>`。如需恢复四组对比，可以用 `MODES="vanilla partition gdct_only gdct"` 覆盖。脚本里的 `BIN` 当前使用 `build/gdct_simulation_bench`。
 
 ## 4. Mode 与开关
 
@@ -94,6 +94,7 @@ make -C build-debug gdct_simulation_bench -j72
 - `--enable_partition=true|false`
 - `--enable_l0_partition=true|false`，同 `--enable_partition`
 - `--enable_gdct=true|false`
+- `--enable_gdct_delete_fast_path=true|false`，默认开启；关闭后回退到 WAL/Memtable 层逐条拦截 delete 的旧路径
 
 覆盖开关会作用到本次选择的所有子 mode。例如 `--mode=all --enable_gdct=false` 会让 `all` 中每个子 mode 都关闭 GDCT；这类用法适合临时验证，不建议作为标准对比结果的命名方式。标准消融优先使用 `vanilla`、`partition`、`gdct`、`gdct_only`。
 
@@ -109,6 +110,7 @@ make -C build-debug gdct_simulation_bench -j72
 4. 根据 mode 设置：
    - `cf_options.delta_options.enable_l0_partition`
    - `cf_options.delta_options.enable_gdct`
+   - `cf_options.delta_options.enable_gdct_delete_fast_path`
 5. 关闭后重新以 default CF + delta CF 打开。
 6. 设置 mock xlog、mock oldest xid、GAUSSDB transaction write policy 和 RocksDB statistics。
 
@@ -241,6 +243,7 @@ writer 全部结束后：
 | `--enable_partition` | 未覆盖 | 强制设置 `DeltaOptions::enable_l0_partition`。 |
 | `--enable_l0_partition` | 未覆盖 | `--enable_partition` 的别名。 |
 | `--enable_gdct` | 未覆盖 | 强制设置 `DeltaOptions::enable_gdct`。 |
+| `--enable_gdct_delete_fast_path` / `--gdct_delete_fast_path` | 默认开启 | 控制 GDCT merge delete fast path；关闭后仍使用旧的 WAL/Memtable delete intercept 路径。 |
 
 未设置覆盖参数时，开关由 `--mode` 决定。
 
@@ -257,13 +260,17 @@ jq -s . result.jsonl
 | 字段 | 含义 |
 | --- | --- |
 | `mode` | 本次结果的 mode 名称。 |
-| `enable_partition` / `enable_gdct` | 实际启用的两个开关。做覆盖实验时应以这两个字段为准。 |
+| `enable_partition` / `enable_gdct` / `enable_gdct_delete_fast_path` | 实际启用的开关。做覆盖实验时应以这些字段为准。 |
 | `total_seconds` / `writer_seconds` | writer 阶段总耗时。 |
 | `mode_wall_seconds` | 包含 open、writer、scan 退出、可选 compact、统计和 close 的整轮耗时。 |
 | `manual_compact_seconds` | `compact_after_write=true` 时的手动 compact 耗时。 |
 | `inserted_rows` | insert 阶段写入行数。 |
 | `update_rows` | update 和 late writer 写入行数。 |
 | `merge_delete_rows` | merge 阶段下发的 delete key 数。GDCT mode 中这些 delete 可能被 suppress 成 barrier。 |
+| `gdct_delete_fast_path_rows` | 被 GDCT delete fast path 折叠的逻辑 delete 数量。 |
+| `gdct_delete_fast_path_markers` / `gdct_delete_fast_path_cuids` | fast path 实际写入的 marker 数量和涉及的 CUID 数量。 |
+| `gdct_intercepted_delete_records` | 到达 WAL/Memtable delete intercept 路径的 delete record 数量；fast path 开启后应接近 marker 数量。 |
+| `gdct_committed_barriers` | 成功发布到 GDCT 的 committed barrier 数量。 |
 | `scan_ops` / `scan_rows` | scan 线程执行的扫描次数和返回行数。 |
 | `get_samples` | update 阶段采样 Get 次数。 |
 | `data_errors` | GDCT 抽样校验失败次数，应为 0。 |
