@@ -76,6 +76,7 @@ struct SimConfig {
   int enable_partition_override = -1;
   int enable_gdct_override = -1;
   int enable_gdct_delete_fast_path_override = -1;
+  int enable_gdct_delete_fast_path_skip_duplicate_locks_override = -1;
 };
 
 struct DeltaL0StatsSummary {
@@ -107,6 +108,7 @@ struct SimResult {
   bool enable_partition = false;
   bool enable_gdct = false;
   bool enable_gdct_delete_fast_path = false;
+  bool enable_gdct_delete_fast_path_skip_duplicate_locks = false;
   uint64_t cuid_count = 0;
   std::atomic<uint64_t> completed_cuids{0};
   std::atomic<uint64_t> last_progress_report_micros{0};
@@ -159,6 +161,7 @@ struct SimResult {
   uint64_t gdct_delete_fast_path_rows = 0;
   uint64_t gdct_delete_fast_path_markers = 0;
   uint64_t gdct_delete_fast_path_cuids = 0;
+  uint64_t gdct_delete_fast_path_skipped_locks = 0;
   uint64_t gdct_intercepted_delete_records = 0;
   uint64_t gdct_committed_barriers = 0;
   uint64_t gdct_memory_bytes = 0;
@@ -406,6 +409,10 @@ double ReductionPercent(uint64_t before, uint64_t after) {
   }
   return static_cast<double>(before - after) * 100.0 /
          static_cast<double>(before);
+}
+
+double RatePerSecond(uint64_t count, double seconds) {
+  return seconds > 0 ? static_cast<double>(count) / seconds : 0;
 }
 
 uint64_t GetMapUInt64(const std::map<std::string, std::string>& values,
@@ -861,7 +868,8 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
       const auto prescan_start = std::chrono::steady_clock::now();
       MergeScanResult scan =
           ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn, merge_xid);
-      local_merge_prescan_us.push_back(MicrosSince(prescan_start));
+      const double prescan_us = MicrosSince(prescan_start);
+      local_merge_prescan_us.push_back(prescan_us);
       if (features.enable_gdct) {
         auto* gt = static_cast<GaussdbTxn*>(txn);
         gt->SetDeltaMergeScanBarrier(scan_min_csn);
@@ -922,7 +930,8 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
         MergeScanResult scan =
             ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn,
                                    merge_xid);
-        local_merge_prescan_us.push_back(MicrosSince(prescan_start));
+        const double prescan_us = MicrosSince(prescan_start);
+        local_merge_prescan_us.push_back(prescan_us);
         if (features.enable_gdct) {
           auto* gt = static_cast<GaussdbTxn*>(txn);
           gt->SetDeltaMergeScanBarrier(scan_min_csn);
@@ -1057,6 +1066,11 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
       config.enable_gdct_delete_fast_path_override < 0
           ? true
           : config.enable_gdct_delete_fast_path_override != 0;
+  cf_options.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks =
+      config.enable_gdct_delete_fast_path_skip_duplicate_locks_override < 0
+          ? true
+          : config.enable_gdct_delete_fast_path_skip_duplicate_locks_override !=
+                0;
   cf_options.delta_options.l0_target_tables_per_partition =
       config.l0_target_tables_per_partition;
   cf_options.delta_options.l0_split_factor = config.l0_split_factor;
@@ -1223,6 +1237,10 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
       features.enable_gdct &&
       (config.enable_gdct_delete_fast_path_override < 0 ||
        config.enable_gdct_delete_fast_path_override != 0);
+  result->enable_gdct_delete_fast_path_skip_duplicate_locks =
+      result->enable_gdct_delete_fast_path &&
+      (config.enable_gdct_delete_fast_path_skip_duplicate_locks_override < 0 ||
+       config.enable_gdct_delete_fast_path_skip_duplicate_locks_override != 0);
   result->cuid_count = config.cuid_count;
   result->last_progress_report_micros.store(
       NowSteadyMicros(), std::memory_order_release);
@@ -1323,6 +1341,8 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
         gdct_stats.gdct_delete_fast_path_markers;
     result->gdct_delete_fast_path_cuids =
         gdct_stats.gdct_delete_fast_path_cuids;
+    result->gdct_delete_fast_path_skipped_locks =
+        gdct_stats.gdct_delete_fast_path_skipped_locks;
     result->gdct_intercepted_delete_records =
         gdct_stats.gdct_intercepted_delete_records;
     result->gdct_committed_barriers = gdct_stats.gdct_committed_barriers;
@@ -1385,6 +1405,14 @@ void PrintDeltaL0StatsJson(const char* name, const DeltaL0StatsSummary& s,
 }
 
 void PrintResult(const SimConfig& config, SimResult& r) {
+  const uint64_t completed_cuids = r.completed_cuids.load();
+  const uint64_t inserted_rows = r.inserted_rows.load();
+  const uint64_t update_rows = r.update_rows.load();
+  const uint64_t merge_delete_rows = r.merge_delete_rows.load();
+  const uint64_t logical_write_ops =
+      inserted_rows + update_rows + merge_delete_rows;
+  const uint64_t merge_txns = r.merge_txn_us.size();
+
   std::cout << std::fixed << std::setprecision(1);
   std::cout << "{\n"
     << "  \"mode\": \"" << r.mode << "\",\n"
@@ -1393,6 +1421,10 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"enable_gdct\": " << (r.enable_gdct ? "true" : "false") << ",\n"
     << "  \"enable_gdct_delete_fast_path\": "
     << (r.enable_gdct_delete_fast_path ? "true" : "false") << ",\n"
+    << "  \"enable_gdct_delete_fast_path_skip_duplicate_locks\": "
+    << (r.enable_gdct_delete_fast_path_skip_duplicate_locks ? "true"
+                                                            : "false")
+    << ",\n"
     << "  \"table_count\": " << config.table_count << ",\n"
     << "  \"cuid_count\": " << r.cuid_count << ",\n"
     << "  \"rows_per_cuid\": " << config.rows_per_cuid << ",\n"
@@ -1416,9 +1448,24 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"writer_seconds\": " << r.writer_seconds << ",\n"
     << "  \"mode_wall_seconds\": " << r.mode_wall_seconds << ",\n"
     << "  \"manual_compact_seconds\": " << r.manual_compact_seconds << ",\n"
-    << "  \"inserted_rows\": " << r.inserted_rows.load() << ",\n"
-    << "  \"merge_delete_rows\": " << r.merge_delete_rows.load() << ",\n"
-    << "  \"update_rows\": " << r.update_rows.load() << ",\n"
+    << "  \"completed_cuids\": " << completed_cuids << ",\n"
+    << "  \"merge_txns\": " << merge_txns << ",\n"
+    << "  \"inserted_rows\": " << inserted_rows << ",\n"
+    << "  \"merge_delete_rows\": " << merge_delete_rows << ",\n"
+    << "  \"update_rows\": " << update_rows << ",\n"
+    << "  \"logical_write_ops\": " << logical_write_ops << ",\n"
+    << "  \"cuid_per_sec\": "
+    << RatePerSecond(completed_cuids, r.writer_seconds) << ",\n"
+    << "  \"merge_txns_per_sec\": "
+    << RatePerSecond(merge_txns, r.writer_seconds) << ",\n"
+    << "  \"insert_rows_per_sec\": "
+    << RatePerSecond(inserted_rows, r.writer_seconds) << ",\n"
+    << "  \"update_rows_per_sec\": "
+    << RatePerSecond(update_rows, r.writer_seconds) << ",\n"
+    << "  \"merge_delete_rows_per_sec\": "
+    << RatePerSecond(merge_delete_rows, r.writer_seconds) << ",\n"
+    << "  \"logical_write_ops_per_sec\": "
+    << RatePerSecond(logical_write_ops, r.writer_seconds) << ",\n"
     << "  \"scan_ops\": " << r.scan_ops.load() << ",\n"
     << "  \"scan_rows\": " << r.scan_rows.load() << ",\n"
     << "  \"get_samples\": " << r.get_samples.load() << ",\n"
@@ -1495,6 +1542,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << r.gdct_delete_fast_path_markers << ",\n"
     << "  \"gdct_delete_fast_path_cuids\": "
     << r.gdct_delete_fast_path_cuids << ",\n"
+    << "  \"gdct_delete_fast_path_skipped_locks\": "
+    << r.gdct_delete_fast_path_skipped_locks << ",\n"
     << "  \"gdct_intercepted_delete_records\": "
     << r.gdct_intercepted_delete_records << ",\n"
     << "  \"gdct_committed_barriers\": "
@@ -1554,6 +1603,11 @@ SimConfig ParseArgs(int argc, char** argv) {
     } else if (key == "enable_gdct_delete_fast_path" ||
                key == "gdct_delete_fast_path") {
       c.enable_gdct_delete_fast_path_override = ParseBool(val) ? 1 : 0;
+    } else if (key ==
+                   "enable_gdct_delete_fast_path_skip_duplicate_locks" ||
+               key == "gdct_delete_fast_path_skip_duplicate_locks") {
+      c.enable_gdct_delete_fast_path_skip_duplicate_locks_override =
+          ParseBool(val) ? 1 : 0;
     } else if (key == "write_buffer_size") {
       c.write_buffer_size = std::stoull(val);
     } else if (key == "target_file_size_base") {
@@ -1616,6 +1670,8 @@ int main(int argc, char** argv) {
             << " enable_gdct_override=" << config.enable_gdct_override
             << " enable_gdct_delete_fast_path_override="
             << config.enable_gdct_delete_fast_path_override
+            << " enable_gdct_delete_fast_path_skip_duplicate_locks_override="
+            << config.enable_gdct_delete_fast_path_skip_duplicate_locks_override
             << " archive_log_dir=" << config.archive_log_dir
             << " mode=" << config.mode << "\n";
 

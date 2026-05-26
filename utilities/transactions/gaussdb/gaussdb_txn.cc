@@ -242,18 +242,26 @@ bool GaussdbTxn::ShouldUseGDCTDeleteFastPath(
   return hotspot_mgr->ExtractGDCTKey(key, gdct_key);
 }
 
-Status GaussdbTxn::RecordGDCTDeleteFastPathMarker(
-    ColumnFamilyHandle* column_family, const Slice& key,
-    const GDCTKey& gdct_key) {
-  bool found = false;
+bool GaussdbTxn::HasPendingGDCTDeleteFastPathMarker(
+    const GDCTKey& gdct_key) const {
   for (const auto& pending : pending_gdct_fast_path_deletes_) {
     if (pending.gdct_key == gdct_key) {
-      found = true;
-      break;
+      return true;
     }
   }
+  return false;
+}
 
-  if (!found) {
+bool GaussdbTxn::ShouldSkipDuplicateGDCTDeleteFastPathLocks() const {
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  return hotspot_mgr != nullptr &&
+         hotspot_mgr->ShouldSkipDuplicateGDCTDeleteFastPathLocks();
+}
+
+Status GaussdbTxn::RecordGDCTDeleteFastPathMarker(
+    ColumnFamilyHandle* column_family, const Slice& key,
+    const GDCTKey& gdct_key, bool marker_exists, bool skipped_lock) {
+  if (!marker_exists) {
     Status s = GetBatchForWrite()->Delete(column_family, key);
     if (!s.ok()) {
       return s;
@@ -262,7 +270,7 @@ Status GaussdbTxn::RecordGDCTDeleteFastPathMarker(
   }
 
   if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
-    hotspot_mgr->RecordGDCTDeleteFastPath(!found);
+    hotspot_mgr->RecordGDCTDeleteFastPath(!marker_exists, skipped_lock);
   }
   ++num_deletes_;
   return Status::OK();
@@ -273,13 +281,20 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
   return HandleWrite([&]() {
     GDCTKey gdct_key;
     if (ShouldUseGDCTDeleteFastPath(column_family, key, &gdct_key)) {
-      const bool do_validate = !assume_tracked;
-      Status s = TryLock(column_family, key, false /* read_only */,
-                         true /* exclusive */, do_validate, assume_tracked);
-      if (!s.ok()) {
-        return s;
+      const bool marker_exists =
+          HasPendingGDCTDeleteFastPathMarker(gdct_key);
+      const bool skipped_lock =
+          marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
+      if (!skipped_lock) {
+        const bool do_validate = !assume_tracked;
+        Status s = TryLock(column_family, key, false /* read_only */,
+                           true /* exclusive */, do_validate, assume_tracked);
+        if (!s.ok()) {
+          return s;
+        }
       }
-      return RecordGDCTDeleteFastPathMarker(column_family, key, gdct_key);
+      return RecordGDCTDeleteFastPathMarker(
+          column_family, key, gdct_key, marker_exists, skipped_lock);
     }
     return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
@@ -302,14 +317,22 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
       GDCTKey gdct_key;
       Slice key_slice(key_buf);
       if (ShouldUseGDCTDeleteFastPath(column_family, key_slice, &gdct_key)) {
-        const bool do_validate = !assume_tracked;
-        Status s = TryLock(column_family, key_slice, false /* read_only */,
-                           true /* exclusive */, do_validate, assume_tracked);
-        if (!s.ok()) {
-          return s;
+        const bool marker_exists =
+            HasPendingGDCTDeleteFastPathMarker(gdct_key);
+        const bool skipped_lock =
+            marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
+        if (!skipped_lock) {
+          const bool do_validate = !assume_tracked;
+          Status s = TryLock(column_family, key_slice, false /* read_only */,
+                             true /* exclusive */, do_validate,
+                             assume_tracked);
+          if (!s.ok()) {
+            return s;
+          }
         }
         return RecordGDCTDeleteFastPathMarker(column_family, key_slice,
-                                             gdct_key);
+                                             gdct_key, marker_exists,
+                                             skipped_lock);
       }
     }
     return TransactionBaseImpl::Delete(column_family, key, assume_tracked);

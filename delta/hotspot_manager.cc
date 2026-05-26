@@ -288,11 +288,16 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   return Status::OK();
 }
 
-void HotspotManager::RecordGDCTDeleteFastPath(bool new_marker) {
+void HotspotManager::RecordGDCTDeleteFastPath(bool new_marker,
+                                              bool skipped_lock) {
   gdct_delete_fast_path_rows_.fetch_add(1, std::memory_order_relaxed);
   if (new_marker) {
     gdct_delete_fast_path_markers_.fetch_add(1, std::memory_order_relaxed);
     gdct_delete_fast_path_cuids_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (skipped_lock) {
+    gdct_delete_fast_path_skipped_locks_.fetch_add(
+        1, std::memory_order_relaxed);
   }
 }
 
@@ -611,6 +616,8 @@ GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
       gdct_delete_fast_path_markers_.load(std::memory_order_relaxed);
   stats.gdct_delete_fast_path_cuids =
       gdct_delete_fast_path_cuids_.load(std::memory_order_relaxed);
+  stats.gdct_delete_fast_path_skipped_locks =
+      gdct_delete_fast_path_skipped_locks_.load(std::memory_order_relaxed);
   stats.gdct_intercepted_delete_records =
       gdct_intercepted_delete_records_.load(std::memory_order_relaxed);
   stats.gdct_committed_barriers =

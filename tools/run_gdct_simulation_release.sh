@@ -29,6 +29,7 @@ COMMON_ARGS=(
   --report_interval_seconds=60
   --compact_after_write=false
   --enable_gdct_delete_fast_path="${ENABLE_GDCT_DELETE_FAST_PATH:-true}"
+  --enable_gdct_delete_fast_path_skip_duplicate_locks="${ENABLE_GDCT_DELETE_FAST_PATH_SKIP_DUPLICATE_LOCKS:-true}"
   --archive_log_dir="${OUT_DIR}"
   --destroy_after=true
 )
@@ -39,7 +40,7 @@ echo "binary=${BIN}"
 printf 'common_args=%q ' "${COMMON_ARGS[@]}"
 echo
 
-read -r -a MODES <<< "${MODES:-gdct}"
+read -r -a MODES <<< "${MODES:-vanilla partition gdct_only gdct}"
 for mode in "${MODES[@]}"; do
   log_file="${OUT_DIR}/${mode}.log"
   echo "[$(date '+%F %T')] start mode=${mode} log=${log_file}"

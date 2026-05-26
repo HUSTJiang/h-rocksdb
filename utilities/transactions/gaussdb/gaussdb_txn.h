@@ -244,9 +244,13 @@ class GaussdbTxn : public PessimisticTransaction {
   bool CanAttemptGDCTDeleteFastPath(ColumnFamilyHandle* column_family) const;
   bool ShouldUseGDCTDeleteFastPath(ColumnFamilyHandle* column_family,
                                    const Slice& key, GDCTKey* gdct_key) const;
+  bool HasPendingGDCTDeleteFastPathMarker(const GDCTKey& gdct_key) const;
+  bool ShouldSkipDuplicateGDCTDeleteFastPathLocks() const;
   Status RecordGDCTDeleteFastPathMarker(ColumnFamilyHandle* column_family,
                                         const Slice& key,
-                                        const GDCTKey& gdct_key);
+                                        const GDCTKey& gdct_key,
+                                        bool marker_exists,
+                                        bool skipped_lock);
 
   Status CommitWithoutPrepareInternal() override;
   Status CommitBatchInternal(WriteBatch* batch, size_t batch_cnt = 0) override;

@@ -11,7 +11,7 @@
 3. 执行若干轮 update + update merge。
 4. 可选启动 scan 线程，在 writer 运行期间对 active CUID 做随机范围读。
 5. 可选在写完后手动 compact。
-6. 输出每个 mode 的耗时、延迟、写入/删除行数、SST/WAL/compaction 字节数和 GDCT 运行期统计。
+6. 输出每个 mode 的耗时、吞吐量、延迟、写入/删除行数、SST/WAL/compaction 字节数和 GDCT 运行期统计。
 
 该 bench 始终创建名为 `"delta"` 的 Column Family。是否启用 L0 partition 和 GDCT 由 `DeltaOptions` 的开关控制，而不是通过不同 CF 名称区分。
 
@@ -95,6 +95,7 @@ make -C build-debug gdct_simulation_bench -j72
 - `--enable_l0_partition=true|false`，同 `--enable_partition`
 - `--enable_gdct=true|false`
 - `--enable_gdct_delete_fast_path=true|false`，默认开启；关闭后回退到 WAL/Memtable 层逐条拦截 delete 的旧路径
+- `--enable_gdct_delete_fast_path_skip_duplicate_locks=true|false`，默认开启；控制同一事务同一 CUID 后续 fast path delete 是否跳过重复 `TryLock()`
 
 覆盖开关会作用到本次选择的所有子 mode。例如 `--mode=all --enable_gdct=false` 会让 `all` 中每个子 mode 都关闭 GDCT；这类用法适合临时验证，不建议作为标准对比结果的命名方式。标准消融优先使用 `vanilla`、`partition`、`gdct`、`gdct_only`。
 
@@ -244,6 +245,7 @@ writer 全部结束后：
 | `--enable_l0_partition` | 未覆盖 | `--enable_partition` 的别名。 |
 | `--enable_gdct` | 未覆盖 | 强制设置 `DeltaOptions::enable_gdct`。 |
 | `--enable_gdct_delete_fast_path` / `--gdct_delete_fast_path` | 默认开启 | 控制 GDCT merge delete fast path；关闭后仍使用旧的 WAL/Memtable delete intercept 路径。 |
+| `--enable_gdct_delete_fast_path_skip_duplicate_locks` / `--gdct_delete_fast_path_skip_duplicate_locks` | 默认开启 | 控制 fast path 命中同一 CUID 的后续 delete 是否跳过重复 row 级 `TryLock()`。 |
 
 未设置覆盖参数时，开关由 `--mode` 决定。
 
@@ -260,15 +262,18 @@ jq -s . result.jsonl
 | 字段 | 含义 |
 | --- | --- |
 | `mode` | 本次结果的 mode 名称。 |
-| `enable_partition` / `enable_gdct` / `enable_gdct_delete_fast_path` | 实际启用的开关。做覆盖实验时应以这些字段为准。 |
+| `enable_partition` / `enable_gdct` / `enable_gdct_delete_fast_path` / `enable_gdct_delete_fast_path_skip_duplicate_locks` | 实际启用的开关。做覆盖实验时应以这些字段为准。 |
 | `total_seconds` / `writer_seconds` | writer 阶段总耗时。 |
 | `mode_wall_seconds` | 包含 open、writer、scan 退出、可选 compact、统计和 close 的整轮耗时。 |
 | `manual_compact_seconds` | `compact_after_write=true` 时的手动 compact 耗时。 |
+| `completed_cuids` / `merge_txns` / `logical_write_ops` | 完成的 CUID 数、merge 事务数、insert/update/delete 逻辑写操作总数。 |
+| `cuid_per_sec` / `merge_txns_per_sec` / `insert_rows_per_sec` / `update_rows_per_sec` / `merge_delete_rows_per_sec` / `logical_write_ops_per_sec` | 基于 `writer_seconds` 计算的端到端吞吐量。 |
 | `inserted_rows` | insert 阶段写入行数。 |
 | `update_rows` | update 和 late writer 写入行数。 |
 | `merge_delete_rows` | merge 阶段下发的 delete key 数。GDCT mode 中这些 delete 可能被 suppress 成 barrier。 |
 | `gdct_delete_fast_path_rows` | 被 GDCT delete fast path 折叠的逻辑 delete 数量。 |
 | `gdct_delete_fast_path_markers` / `gdct_delete_fast_path_cuids` | fast path 实际写入的 marker 数量和涉及的 CUID 数量。 |
+| `gdct_delete_fast_path_skipped_locks` | fast path 命中同一 CUID 后跳过的重复 `TryLock()` 次数。 |
 | `gdct_intercepted_delete_records` | 到达 WAL/Memtable delete intercept 路径的 delete record 数量；fast path 开启后应接近 marker 数量。 |
 | `gdct_committed_barriers` | 成功发布到 GDCT 的 committed barrier 数量。 |
 | `scan_ops` / `scan_rows` | scan 线程执行的扫描次数和返回行数。 |

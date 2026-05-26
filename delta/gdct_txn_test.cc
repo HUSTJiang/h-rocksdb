@@ -2864,6 +2864,7 @@ TEST_F(GDCTTxnTest, GDCTDeleteFastPathFoldsSameCUIDDeletesIntoSingleMarker) {
   EXPECT_EQ(stats.gdct_delete_fast_path_rows, 3U);
   EXPECT_EQ(stats.gdct_delete_fast_path_markers, 1U);
   EXPECT_EQ(stats.gdct_delete_fast_path_cuids, 1U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_skipped_locks, 2U);
   EXPECT_EQ(stats.gdct_intercepted_delete_records, 1U);
   EXPECT_EQ(stats.gdct_committed_barriers, 1U);
 
@@ -2909,11 +2910,64 @@ TEST_F(GDCTTxnTest, GDCTDeleteFastPathCanBeDisabled) {
   EXPECT_EQ(stats.gdct_delete_fast_path_rows, 0U);
   EXPECT_EQ(stats.gdct_delete_fast_path_markers, 0U);
   EXPECT_EQ(stats.gdct_delete_fast_path_cuids, 0U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_skipped_locks, 0U);
   EXPECT_EQ(stats.gdct_intercepted_delete_records, 2U);
   EXPECT_EQ(stats.gdct_committed_barriers, 1U);
 
   ExpectNotFoundAt(GetCurrentCsn(), row1);
   ExpectNotFoundAt(GetCurrentCsn(), row2);
+}
+
+TEST_F(GDCTTxnTest, GDCTDeleteFastPathDuplicateLockSkipCanBeDisabled) {
+  options.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks =
+      false;
+  ReopenWithDeltaColumnFamily();
+
+  const std::string row1 = MakeDeltaKey(1, 1, 804, 1, 1);
+  const std::string row2 = MakeDeltaKey(1, 1, 804, 2, 1);
+  const std::string row3 = MakeDeltaKey(1, 1, 804, 3, 1);
+  constexpr Xid kBaseXid1 = 111;
+  constexpr Xid kBaseXid2 = 112;
+  constexpr Xid kBaseXid3 = 113;
+  constexpr Xid kMergeXid = 114;
+
+  ASSERT_NE(CommitBaselineValue(row1, "row1", kBaseXid1), kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(row2, "row2", kBaseXid2), kInvalidCsn);
+  ASSERT_NE(CommitBaselineValue(row3, "row3", kBaseXid3), kInvalidCsn);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+
+  const size_t before_delete_bytes = txn->GetWriteBatch()->GetDataSize();
+  ASSERT_OK(txn->Delete(delta_cf_, row1));
+  const size_t after_first_delete_bytes = txn->GetWriteBatch()->GetDataSize();
+  ASSERT_GT(after_first_delete_bytes, before_delete_bytes);
+  ASSERT_OK(txn->Delete(delta_cf_, row2));
+  ASSERT_OK(txn->Delete(delta_cf_, row3));
+  ASSERT_EQ(txn->GetNumDeletes(), 3U);
+
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &merge_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  const auto barriers =
+      GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 1U);
+  EXPECT_EQ(barriers[0].publish_csn, merge_csn);
+
+  const auto stats = GetHotspotManager()->GetRuntimeStats();
+  EXPECT_EQ(stats.gdct_delete_fast_path_rows, 3U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_markers, 1U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_cuids, 1U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_skipped_locks, 0U);
+  EXPECT_EQ(stats.gdct_intercepted_delete_records, 1U);
+  EXPECT_EQ(stats.gdct_committed_barriers, 1U);
+
+  ExpectNotFoundAt(GetCurrentCsn(), row1);
+  ExpectNotFoundAt(GetCurrentCsn(), row2);
+  ExpectNotFoundAt(GetCurrentCsn(), row3);
 }
 
 TEST_F(GDCTTxnTest, GetAllVersionsForDeltaFullRowLowerBoundStopsAfterFirstRow) {
