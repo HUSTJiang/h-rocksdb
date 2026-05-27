@@ -242,6 +242,28 @@ bool GaussdbTxn::ShouldUseGDCTDeleteFastPath(
   return hotspot_mgr->ExtractGDCTKey(key, gdct_key);
 }
 
+Status GaussdbTxn::ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+    ColumnFamilyHandle* column_family, const Slice& key, bool* skip) {
+  assert(skip != nullptr);
+  *skip = false;
+  if (validation_csn_ == kInvalidCsn || xid_ == kInvalidXid) {
+    return Status::OK();
+  }
+
+  ReadOptions read_options;
+  read_options.snapshot_csn = validation_csn_;
+  read_options.xmin = xid_;
+
+  std::string value_buf;
+  PinnableSlice value(&value_buf);
+  Status s = Get(read_options, column_family, key, &value);
+  if (s.IsNotFound()) {
+    *skip = true;
+    return Status::OK();
+  }
+  return s;
+}
+
 bool GaussdbTxn::HasPendingGDCTDeleteFastPathMarker(
     const GDCTKey& gdct_key) const {
   for (const auto& pending : pending_gdct_fast_path_deletes_) {
@@ -283,6 +305,17 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
     if (ShouldUseGDCTDeleteFastPath(column_family, key, &gdct_key)) {
       const bool marker_exists =
           HasPendingGDCTDeleteFastPathMarker(gdct_key);
+      if (!marker_exists) {
+        bool skip_invisible_key = false;
+        Status visible = ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+            column_family, key, &skip_invisible_key);
+        if (!visible.ok()) {
+          return visible;
+        }
+        if (skip_invisible_key) {
+          return Status::OK();
+        }
+      }
       const bool skipped_lock =
           marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
       if (!skipped_lock) {
@@ -319,6 +352,17 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
       if (ShouldUseGDCTDeleteFastPath(column_family, key_slice, &gdct_key)) {
         const bool marker_exists =
             HasPendingGDCTDeleteFastPathMarker(gdct_key);
+        if (!marker_exists) {
+          bool skip_invisible_key = false;
+          Status visible = ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+              column_family, key_slice, &skip_invisible_key);
+          if (!visible.ok()) {
+            return visible;
+          }
+          if (skip_invisible_key) {
+            return Status::OK();
+          }
+        }
         const bool skipped_lock =
             marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
         if (!skipped_lock) {
