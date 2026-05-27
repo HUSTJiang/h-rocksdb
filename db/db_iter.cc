@@ -84,6 +84,10 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                           ? static_cast<uint64_t>(read_options.snapshot_csn)
                           : 0),
       delta_visibility_enabled_(false),
+      delta_read_barrier_cache_valid_(false),
+      delta_read_barrier_cache_cuid_(0),
+      delta_read_barrier_cache_snap_csn_(0),
+      delta_read_barrier_cache_hide_before_csn_(0),
       db_impl_(db_impl),
       cfd_(cfd),
       timestamp_ub_(read_options.timestamp),
@@ -1427,13 +1431,31 @@ bool DBIter::TooManyInternalKeysSkipped(bool increment) {
 
 // for delta HUST
 bool DBIter::IsDeltaVisible(const Slice& user_key_without_ts,
-                            SequenceNumber sequence) const {
+                            SequenceNumber sequence) {
   if (!delta_visibility_enabled_ || hotspot_manager_ == nullptr) {
     return true;
   }
 
-  return !hotspot_manager_->ShouldHideForRead(user_key_without_ts, sequence,
-                                              delta_snap_csn_);
+  GDCTReadBarrierSummary summary;
+  GDCTKey gdct_key;
+  if (hotspot_manager_->ExtractGDCTKey(user_key_without_ts, &gdct_key)) {
+    if (delta_read_barrier_cache_valid_ &&
+        delta_read_barrier_cache_snap_csn_ == delta_snap_csn_ &&
+        delta_read_barrier_cache_cuid_ == gdct_key.cuid) {
+      summary.hide_before_csn = delta_read_barrier_cache_hide_before_csn_;
+    } else {
+      summary =
+          hotspot_manager_->GetReadBarrierSummary(gdct_key, delta_snap_csn_);
+      delta_read_barrier_cache_valid_ = true;
+      delta_read_barrier_cache_cuid_ = gdct_key.cuid;
+      delta_read_barrier_cache_snap_csn_ = delta_snap_csn_;
+      delta_read_barrier_cache_hide_before_csn_ = summary.hide_before_csn;
+    }
+  } else {
+    delta_read_barrier_cache_valid_ = false;
+  }
+
+  return !hotspot_manager_->ShouldHideForRead(summary, sequence);
 }
 
 // for delta HUST, add user_key_without_ts

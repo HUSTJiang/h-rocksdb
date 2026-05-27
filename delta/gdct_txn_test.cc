@@ -2479,6 +2479,29 @@ TEST(GlobalDeleteCountTableTest, MultipleBarriersOlderReaderOnlyAffectedByFirst)
   EXPECT_FALSE(table.ShouldHideForRead(key, 400, 500));
 }
 
+TEST(GlobalDeleteCountTableTest, ReadBarrierSummaryPreservesReadSemantics) {
+  GlobalDeleteCountTable table(4);
+  const GDCTKey key = MakeGDCTKey(1, 1, 205);
+  table.PublishCommittedRecord(key, 50, 60, 100);
+  table.PublishCommittedRecord(key, 400, 450, 500);
+
+  GDCTReadBarrierSummary at_publish = table.GetReadBarrierSummary(key, 60);
+  EXPECT_FALSE(at_publish.MayHide());
+  EXPECT_FALSE(at_publish.ShouldHide(40));
+
+  GDCTReadBarrierSummary older_reader = table.GetReadBarrierSummary(key, 200);
+  EXPECT_EQ(older_reader.hide_before_csn, 50U);
+  EXPECT_TRUE(older_reader.ShouldHide(40));
+  EXPECT_FALSE(older_reader.ShouldHide(50));
+  EXPECT_FALSE(older_reader.ShouldHide(100));
+
+  GDCTReadBarrierSummary newer_reader = table.GetReadBarrierSummary(key, 500);
+  EXPECT_EQ(newer_reader.hide_before_csn, 400U);
+  EXPECT_TRUE(newer_reader.ShouldHide(40));
+  EXPECT_TRUE(newer_reader.ShouldHide(100));
+  EXPECT_FALSE(newer_reader.ShouldHide(400));
+}
+
 TEST(GlobalDeleteCountTableTest, MultipleBarriersPruneOnlyExpiredOnes) {
   GlobalDeleteCountTable table(4);
   const GDCTKey key = MakeGDCTKey(1, 1, 201);
@@ -2968,6 +2991,49 @@ TEST_F(GDCTTxnTest, GDCTDeleteFastPathDuplicateLockSkipCanBeDisabled) {
   ExpectNotFoundAt(GetCurrentCsn(), row1);
   ExpectNotFoundAt(GetCurrentCsn(), row2);
   ExpectNotFoundAt(GetCurrentCsn(), row3);
+}
+
+TEST_F(GDCTTxnTest, GDCTDeleteFastPathIgnoresDefaultColumnFamily) {
+  ColumnFamilyHandle* default_cf = handles_[0];
+  ASSERT_NE(default_cf, nullptr);
+
+  const std::string key = MakeDeltaKey(1, 1, 805, 1, 1);
+  constexpr Xid kBaseXid = 115;
+  constexpr Xid kMergeXid = 116;
+
+  Transaction* base_txn = BeginNamedTxn(kBaseXid);
+  ASSERT_OK(base_txn->Put(default_cf, key, "default-value"));
+  CommitSequenceNumber base_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(base_txn, &base_csn));
+  delete base_txn;
+  oldest_xid_getter_.RefreshOldestXid(kBaseXid + 1);
+
+  Transaction* txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);
+  ASSERT_OK(txn->Delete(default_cf, key));
+
+  CommitSequenceNumber delete_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(txn, &delete_csn));
+  delete txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  Transaction* reader =
+      db->BeginTransaction(WriteOptions(), TransactionOptions());
+  ASSERT_NE(reader, nullptr);
+  std::string value;
+  Status s = reader->Get(GetReadOptionsAt(GetCurrentCsn()), default_cf, key,
+                         &value);
+  delete reader;
+  ASSERT_TRUE(s.IsNotFound()) << s.ToString();
+
+  const auto stats = GetHotspotManager()->GetRuntimeStats();
+  EXPECT_EQ(stats.gdct_delete_fast_path_rows, 0U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_markers, 0U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_cuids, 0U);
+  EXPECT_EQ(stats.gdct_delete_fast_path_skipped_locks, 0U);
+  EXPECT_EQ(stats.gdct_intercepted_delete_records, 0U);
+  EXPECT_EQ(stats.gdct_committed_barriers, 0U);
 }
 
 TEST_F(GDCTTxnTest, GetAllVersionsForDeltaFullRowLowerBoundStopsAfterFirstRow) {

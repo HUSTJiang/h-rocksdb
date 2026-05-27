@@ -166,17 +166,27 @@ uint64_t HotspotManager::LookupRowCsn(SequenceNumber put_seq) const {
 bool HotspotManager::ShouldHideForRead(const Slice& key,
                                        SequenceNumber put_seq,
                                        uint64_t reader_snap_csn) const {
-  read_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
-  if (!ExtractGDCTKey(key, &gdct_key)) return false;
-  // for delta HUST: fast path - only check publish_csn before CSNLog lookup
-  if (!delete_table_.MayHideForReader(gdct_key, reader_snap_csn))
-    return false;
+  GDCTReadBarrierSummary summary;
+  if (ExtractGDCTKey(key, &gdct_key)) {
+    summary = GetReadBarrierSummary(gdct_key, reader_snap_csn);
+  }
+  return ShouldHideForRead(summary, put_seq);
+}
+
+GDCTReadBarrierSummary HotspotManager::GetReadBarrierSummary(
+    const GDCTKey& key, uint64_t reader_snap_csn) const {
+  return delete_table_.GetReadBarrierSummary(key, reader_snap_csn);
+}
+
+bool HotspotManager::ShouldHideForRead(
+    const GDCTReadBarrierSummary& summary, SequenceNumber put_seq) const {
+  read_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
+  if (!summary.MayHide()) return false;
   read_slow_path_checks_.fetch_add(1, std::memory_order_relaxed);
-  // Slow path: need row_csn from CSNLog
   uint64_t row_csn = LookupRowCsn(put_seq);
   if (row_csn == 0) return false;
-  return delete_table_.ShouldHideForRead(gdct_key, row_csn, reader_snap_csn);
+  return summary.ShouldHide(row_csn);
 }
 
 bool HotspotManager::ShouldDropDuringCompaction(const Slice& key,

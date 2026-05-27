@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -13,14 +14,15 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
-#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
@@ -48,17 +50,24 @@ struct SimConfig {
   std::string db_root = "/home/wam/h-rocksdb/a_test_tmp/simulation";
   std::string archive_log_dir;
   std::string mode = "all";
+  std::string workload_model = "table_active";
+  std::string table_assignment = "contiguous";
   uint32_t table_id_base = 1;
   uint32_t table_count = 1;
   uint64_t cuid_count = 500;
   uint32_t rows_per_cuid = 60000;
-  uint32_t update_percent = 80;       // each round updates 80% rows
+  uint32_t active_table_count = 4;
+  uint32_t writer_threads_per_table = 8;
+  uint32_t update_rows_per_merge = 5000;
+  uint32_t late_writer_rows_per_merge = 0;
+  uint32_t update_percent = 80;       // legacy: each round updates 80% rows
   uint32_t update_merge_rounds = 2;   // fewer rounds, more rows per round
-  uint32_t lifecycle_active_cuid_percent = 50;
-  uint32_t lifecycle_concurrent_writer_percent = 5;
-  uint32_t writer_threads = 4;        // parallel CUID processing
+  uint32_t lifecycle_active_cuid_percent = 50;       // legacy
+  uint32_t lifecycle_concurrent_writer_percent = 5;  // legacy
+  uint32_t writer_threads = 32;        // legacy, or derived for table_active
   uint32_t scan_threads = 0;
   uint32_t scan_interval_ms = 2000;   // low-frequency user scan
+  uint32_t scans_per_cuid = 0;        // 0 keeps legacy time-based scan mode
   uint32_t report_interval_seconds = 10;
   uint32_t scan_range_rows = 3000;
   uint32_t get_sample_interval = 200; // sample one Get every N rows
@@ -105,13 +114,16 @@ struct DeltaL0StatsSummary {
 
 struct SimResult {
   std::string mode;
+  std::string workload_cf;
   bool enable_partition = false;
   bool enable_gdct = false;
   bool enable_gdct_delete_fast_path = false;
   bool enable_gdct_delete_fast_path_skip_duplicate_locks = false;
   uint64_t cuid_count = 0;
   std::atomic<uint64_t> completed_cuids{0};
+  std::atomic<uint64_t> completed_tables{0};
   std::atomic<uint64_t> last_progress_report_micros{0};
+  std::mutex progress_mutex;
   std::atomic<uint64_t> inserted_rows{0};
   std::atomic<uint64_t> merge_delete_rows{0};
   std::atomic<uint64_t> update_rows{0};
@@ -202,6 +214,20 @@ bool IsLifecycleActiveCuid(const SimConfig& config, uint64_t cuid) {
   return cuid > config.cuid_count - active_count;
 }
 
+bool UseTableActiveWorkload(const SimConfig& config) {
+  return config.workload_model == "table_active";
+}
+
+uint32_t EffectiveWriterThreads(const SimConfig& config) {
+  if (!UseTableActiveWorkload(config)) {
+    return config.writer_threads;
+  }
+  const uint32_t active_tables =
+      std::max<uint32_t>(1, std::min(config.active_table_count,
+                                     config.table_count));
+  return active_tables * config.writer_threads_per_table;
+}
+
 struct MockOldestXidGetter {
   struct ActiveReader {
     Xid xmin = kInvalidXid;
@@ -261,8 +287,17 @@ struct MockXlog {
   std::atomic<uint64_t> next_log_number{1};
 };
 
+struct CuidScanProgress {
+  uint32_t quota = 0;
+  uint32_t scheduled = 0;
+  uint32_t completed = 0;
+  bool in_flight = false;
+};
+
 struct SimContext {
   TransactionDB* db = nullptr;
+  ColumnFamilyHandle* workload_cf = nullptr;
+  std::string workload_cf_name;
   ColumnFamilyHandle* delta_cf = nullptr;
   std::vector<ColumnFamilyHandle*> handles;
   Options options;
@@ -274,7 +309,8 @@ struct SimContext {
 
   // Active CUIDs for scan threads
   std::mutex active_mutex;
-  std::set<uint64_t> active_cuids;
+  std::condition_variable active_cv;
+  std::map<uint64_t, CuidScanProgress> active_cuids;
   std::atomic<bool> all_done{false};
 
   // CUID dispatch for writer threads
@@ -317,10 +353,44 @@ std::string MakeDeltaKey(uint32_t dbid, uint32_t tableid, uint64_t cuid,
   return key;
 }
 
+uint64_t CuidsPerTable(const SimConfig& config) {
+  const uint32_t table_count = std::max<uint32_t>(config.table_count, 1);
+  return std::max<uint64_t>(1,
+                            (config.cuid_count + table_count - 1) /
+                                table_count);
+}
+
+uint64_t FirstCuidForTableOffset(const SimConfig& config,
+                                 uint32_t table_offset) {
+  return static_cast<uint64_t>(table_offset) * CuidsPerTable(config) + 1;
+}
+
+uint64_t LastCuidForTableOffset(const SimConfig& config,
+                                uint32_t table_offset) {
+  const uint64_t last =
+      static_cast<uint64_t>(table_offset + 1) * CuidsPerTable(config);
+  return std::min<uint64_t>(config.cuid_count, last);
+}
+
+uint32_t NonEmptyTableCount(const SimConfig& config) {
+  const uint64_t cuids_per_table = CuidsPerTable(config);
+  const uint64_t non_empty =
+      (config.cuid_count + cuids_per_table - 1) / cuids_per_table;
+  return static_cast<uint32_t>(
+      std::min<uint64_t>(config.table_count, non_empty));
+}
+
 uint32_t TableIdForCuid(const SimConfig& config, uint64_t cuid) {
   const uint32_t table_count = std::max<uint32_t>(config.table_count, 1);
-  return config.table_id_base +
-         static_cast<uint32_t>((cuid - 1) % table_count);
+  const uint64_t zero_based_cuid = cuid - 1;
+  if (config.table_assignment == "round_robin") {
+    return config.table_id_base +
+           static_cast<uint32_t>(zero_based_cuid % table_count);
+  }
+  const uint64_t table_offset =
+      std::min<uint64_t>(table_count - 1,
+                         zero_based_cuid / CuidsPerTable(config));
+  return config.table_id_base + static_cast<uint32_t>(table_offset);
 }
 
 std::string MakeValue(uint32_t value_size) {
@@ -454,6 +524,10 @@ ModeFeatures FeaturesForMode(const SimConfig& config,
     features.enable_gdct = config.enable_gdct_override != 0;
   }
   return features;
+}
+
+bool UseDefaultColumnFamilyForWorkload(const std::string& mode) {
+  return mode == "vanilla";
 }
 
 // for delta HUST
@@ -619,7 +693,7 @@ MergeScanResult ScanVisibleRowsForCuid(SimContext* ctx, uint32_t table_id,
   ro.iterate_upper_bound = &upper_slice;
 
   AllVersionsIterator* raw_iter =
-      ctx->db->GetAllVersionsForDelta(ro, ctx->delta_cf);
+      ctx->db->GetAllVersionsForDelta(ro, ctx->workload_cf);
   if (raw_iter == nullptr) {
     std::cerr << "FAIL at GetAllVersionsForDelta: returned null for cuid "
               << cuid << " xmin=" << ro.xmin
@@ -663,15 +737,16 @@ void ApplyMergeDeletes(SimContext* ctx, Transaction* txn,
                        uint32_t table_id, uint64_t cuid,
                        const char* step_name) {
   for (const auto& key : scan.keys_to_delete) {
-    Status s = txn->Delete(ctx->delta_cf, key);
+    Status s = txn->Delete(ctx->workload_cf, key);
     if (!s.ok()) {
       ReadOptions ro = MakeReadOptions(ctx, snapshot_csn);
       std::string point_value;
-      const Status point_status = txn->Get(ro, ctx->delta_cf, key, &point_value);
+      const Status point_status =
+          txn->Get(ro, ctx->workload_cf, key, &point_value);
       std::map<SequenceNumber, CommitSequenceNumber> versions;
       const Status versions_status =
-          static_cast<GaussdbTxn*>(txn)->GetAllVersions(ro, ctx->delta_cf, key,
-                                                        &versions);
+          static_cast<GaussdbTxn*>(txn)->GetAllVersions(
+              ro, ctx->workload_cf, key, &versions);
       const auto barriers = GetCommittedBarriersForCuid(ctx, table_id, cuid);
       std::cerr << "FAIL at " << step_name << ": " << s.ToString()
                 << " key_size=" << key.size()
@@ -737,71 +812,193 @@ void VerifyPointState(Transaction* reader, ColumnFamilyHandle* delta_cf,
 
 // --- Scan Thread ---
 
+void RunUserScanForCuid(SimContext* ctx, const SimConfig& config,
+                        SimResult* result, std::mt19937* rng,
+                        uint64_t target_cuid,
+                        std::vector<double>* local_scan_us,
+                        double* local_scan_seconds) {
+  const uint32_t table_id = TableIdForCuid(config, target_cuid);
+  const uint32_t max_scan_rows = std::max<uint32_t>(config.scan_range_rows, 1);
+  uint32_t start_row = (*rng)() % config.rows_per_cuid;
+  uint32_t scan_rows = 1 + ((*rng)() % max_scan_rows);
+  uint32_t end_row = std::min(start_row + scan_rows, config.rows_per_cuid);
+
+  const CommitSequenceNumber reader_snap_csn =
+      ctx->next_csn.load(std::memory_order_acquire);
+  Xid reader_xid = kInvalidXid;
+  Transaction* reader = BeginTxn(ctx, &reader_xid);
+  ScopedRegisteredReader registered_reader(ctx, reader_xid, reader_snap_csn);
+
+  ReadOptions ro =
+      MakeReadOptions(ctx, reader_snap_csn, registered_reader.GetXmin());
+  std::string lower = MakeDeltaKey(1, table_id, target_cuid, start_row, 0);
+  std::string upper = MakeDeltaKey(1, table_id, target_cuid, end_row, 0);
+  Slice lower_slice(lower), upper_slice(upper);
+  ro.iterate_lower_bound = &lower_slice;
+  ro.iterate_upper_bound = &upper_slice;
+
+  const auto scan_start = std::chrono::steady_clock::now();
+  Iterator* iter = reader->GetIterator(ro, ctx->workload_cf);
+  uint64_t rows = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    ++rows;
+  }
+  delete iter;
+  delete reader;
+  const double scan_us = MicrosSince(scan_start);
+  local_scan_us->push_back(scan_us);
+  *local_scan_seconds += scan_us / 1000000.0;
+  result->scan_ops.fetch_add(1, std::memory_order_relaxed);
+  result->scan_rows.fetch_add(rows, std::memory_order_relaxed);
+}
+
+uint32_t ScanQuotaForCheckpoint(const SimConfig& config, uint32_t checkpoint,
+                                uint32_t total_checkpoints) {
+  if (config.scans_per_cuid == 0 || total_checkpoints == 0) {
+    return 0;
+  }
+  return static_cast<uint32_t>(
+      (static_cast<uint64_t>(config.scans_per_cuid) * checkpoint +
+       total_checkpoints - 1) /
+      total_checkpoints);
+}
+
+void SetCuidScanQuota(SimContext* ctx, uint64_t cuid, uint32_t quota) {
+  if (quota == 0) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(ctx->active_mutex);
+    auto it = ctx->active_cuids.find(cuid);
+    if (it != ctx->active_cuids.end()) {
+      it->second.quota = std::max(it->second.quota, quota);
+    }
+  }
+  ctx->active_cv.notify_all();
+}
+
+void WaitForCuidScans(SimContext* ctx, uint64_t cuid, uint32_t target) {
+  if (target == 0) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(ctx->active_mutex);
+  ctx->active_cv.wait(lock, [&]() {
+    auto it = ctx->active_cuids.find(cuid);
+    return it == ctx->active_cuids.end() || it->second.completed >= target;
+  });
+}
+
+void AdvanceCuidScanCheckpoint(SimContext* ctx, const SimConfig& config,
+                               uint64_t cuid, uint32_t checkpoint,
+                               uint32_t total_checkpoints) {
+  const uint32_t quota =
+      ScanQuotaForCheckpoint(config, checkpoint, total_checkpoints);
+  SetCuidScanQuota(ctx, cuid, quota);
+  WaitForCuidScans(ctx, cuid, quota);
+}
+
+std::vector<uint32_t> RandomUpdateRowsForRound(const SimConfig& config,
+                                               uint64_t cuid,
+                                               uint32_t round,
+                                               uint32_t row_count) {
+  std::vector<uint32_t> rows;
+  if (row_count == 0) {
+    return rows;
+  }
+  if (row_count >= config.rows_per_cuid) {
+    rows.resize(config.rows_per_cuid);
+    std::iota(rows.begin(), rows.end(), 0);
+    return rows;
+  }
+
+  rows.reserve(row_count);
+  std::unordered_set<uint32_t> selected;
+  selected.reserve(row_count * 2);
+  std::mt19937_64 rng(0x9e3779b97f4a7c15ULL ^
+                      (cuid * 0xbf58476d1ce4e5b9ULL) ^
+                      ((static_cast<uint64_t>(round) + 1) *
+                       0x94d049bb133111ebULL));
+  if (static_cast<uint64_t>(row_count) * 2 > config.rows_per_cuid) {
+    rows.resize(config.rows_per_cuid);
+    std::iota(rows.begin(), rows.end(), 0);
+    std::shuffle(rows.begin(), rows.end(), rng);
+    rows.resize(row_count);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  }
+
+  while (rows.size() < row_count) {
+    const uint32_t row =
+        static_cast<uint32_t>(rng() % config.rows_per_cuid);
+    if (selected.insert(row).second) {
+      rows.push_back(row);
+    }
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
 void ScanThreadFunc(SimContext* ctx, const SimConfig& config,
                     SimResult* result, uint32_t seed) {
   std::mt19937 rng(seed);
   std::vector<double> local_scan_us;
   double local_scan_seconds = 0;
+  const bool quota_scan_mode = config.scans_per_cuid > 0;
 
-  while (!ctx->all_done.load(std::memory_order_acquire)) {
+  while (true) {
     uint64_t target_cuid = 0;
-    bool need_wait_for_active = false;
+    bool has_target = false;
     {
-      std::lock_guard<std::mutex> lock(ctx->active_mutex);
-      if (ctx->active_cuids.empty()) {
-        need_wait_for_active = true;
-      } else {
+      std::unique_lock<std::mutex> lock(ctx->active_mutex);
+      if (quota_scan_mode) {
+        for (auto& entry : ctx->active_cuids) {
+          CuidScanProgress& progress = entry.second;
+          if (progress.scheduled < progress.quota && !progress.in_flight) {
+            target_cuid = entry.first;
+            ++progress.scheduled;
+            progress.in_flight = true;
+            has_target = true;
+            break;
+          }
+        }
+      } else if (!ctx->active_cuids.empty()) {
         auto it = ctx->active_cuids.begin();
         std::advance(it, rng() % ctx->active_cuids.size());
-        target_cuid = *it;
+        target_cuid = it->first;
+        has_target = true;
+      }
+
+      if (!has_target) {
+        if (ctx->all_done.load(std::memory_order_acquire)) {
+          break;
+        }
+        ctx->active_cv.wait_for(lock, std::chrono::milliseconds(1));
+        continue;
       }
     }
-    if (need_wait_for_active) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      continue;
-    }
 
-    const uint32_t table_id = TableIdForCuid(config, target_cuid);
-    const uint32_t max_scan_rows =
-        std::max<uint32_t>(config.scan_range_rows, 1);
-    uint32_t start_row = rng() % config.rows_per_cuid;
-    uint32_t scan_rows = 1 + (rng() % max_scan_rows);
-    uint32_t end_row =
-        std::min(start_row + scan_rows, config.rows_per_cuid);
+    RunUserScanForCuid(ctx, config, result, &rng, target_cuid,
+                       &local_scan_us, &local_scan_seconds);
 
-    const CommitSequenceNumber reader_snap_csn =
-      ctx->next_csn.load(std::memory_order_acquire);
-    Xid reader_xid = kInvalidXid;
-    Transaction* reader = BeginTxn(ctx, &reader_xid);
-    ScopedRegisteredReader registered_reader(ctx, reader_xid, reader_snap_csn);
-
-    ReadOptions ro =
-        MakeReadOptions(ctx, reader_snap_csn, registered_reader.GetXmin());
-    std::string lower = MakeDeltaKey(1, table_id, target_cuid, start_row, 0);
-    std::string upper = MakeDeltaKey(1, table_id, target_cuid, end_row, 0);
-    Slice lower_slice(lower), upper_slice(upper);
-    ro.iterate_lower_bound = &lower_slice;
-    ro.iterate_upper_bound = &upper_slice;
-
-    const auto scan_start = std::chrono::steady_clock::now();
-    Iterator* iter = reader->GetIterator(ro, ctx->delta_cf);
-    uint64_t rows = 0;
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-      ++rows;
-    }
-    delete iter;
-    delete reader;
-    const double scan_us = MicrosSince(scan_start);
-    local_scan_us.push_back(scan_us);
-    local_scan_seconds += scan_us / 1000000.0;
-    result->scan_ops.fetch_add(1, std::memory_order_relaxed);
-    result->scan_rows.fetch_add(rows, std::memory_order_relaxed);
-
-    // ~500ms between scans, but exit promptly when writers finish.
-    for (int w = 0; w < static_cast<int>(config.scan_interval_ms / 10) &&
-                    !ctx->all_done.load(std::memory_order_acquire);
-         ++w) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (quota_scan_mode) {
+      {
+        std::lock_guard<std::mutex> lock(ctx->active_mutex);
+        auto it = ctx->active_cuids.find(target_cuid);
+        if (it != ctx->active_cuids.end()) {
+          ++it->second.completed;
+          it->second.in_flight = false;
+        }
+      }
+      ctx->active_cv.notify_all();
+    } else {
+      // Time-based scan mode keeps the historical low-frequency background read.
+      uint32_t remaining_ms = config.scan_interval_ms;
+      while (remaining_ms > 0 &&
+             !ctx->all_done.load(std::memory_order_acquire)) {
+        const uint32_t sleep_ms = std::min<uint32_t>(remaining_ms, 10);
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+        remaining_ms -= sleep_ms;
+      }
     }
   }
   {
@@ -812,50 +1009,211 @@ void ScanThreadFunc(SimContext* ctx, const SimConfig& config,
   }
 }
 
-// --- Writer Thread: processes CUIDs from shared counter ---
+// --- Writer Thread: processes CUID lifecycles ---
 
-void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
-                      const std::string& mode, SimResult* result) {
+struct WriterLocalMetrics {
+  std::vector<double> insert_put_us;
+  std::vector<double> update_put_us;
+  std::vector<double> merge_us;
+  std::vector<double> merge_prescan_us;
+  std::vector<double> get_us;
+};
+
+void MergeWriterLocalMetrics(SimResult* result,
+                             const WriterLocalMetrics& local) {
+  std::lock_guard<std::mutex> lock(result->latency_mutex);
+  result->insert_put_latency_us.insert(result->insert_put_latency_us.end(),
+                                       local.insert_put_us.begin(),
+                                       local.insert_put_us.end());
+  result->update_put_latency_us.insert(result->update_put_latency_us.end(),
+                                       local.update_put_us.begin(),
+                                       local.update_put_us.end());
+  result->merge_txn_us.insert(result->merge_txn_us.end(),
+                              local.merge_us.begin(), local.merge_us.end());
+  result->merge_prescan_latency_us.insert(
+      result->merge_prescan_latency_us.end(), local.merge_prescan_us.begin(),
+      local.merge_prescan_us.end());
+  result->get_latency_us.insert(result->get_latency_us.end(),
+                                local.get_us.begin(), local.get_us.end());
+}
+
+void ReportCuidProgress(const SimConfig& config, const std::string& mode,
+                        SimResult* result) {
+  const uint64_t completed =
+      result->completed_cuids.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (UseTableActiveWorkload(config)) {
+    return;
+  }
+  bool should_report = (completed == config.cuid_count) ||
+                       (completed % 50 == 0);
+  if (!should_report && config.report_interval_seconds > 0) {
+    const uint64_t now_micros = NowSteadyMicros();
+    const uint64_t interval_micros =
+        static_cast<uint64_t>(config.report_interval_seconds) * 1000000ULL;
+    uint64_t last =
+        result->last_progress_report_micros.load(std::memory_order_acquire);
+    while (now_micros >= last + interval_micros) {
+      if (result->last_progress_report_micros.compare_exchange_weak(
+              last, now_micros, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        should_report = true;
+        break;
+      }
+    }
+  }
+  if (should_report) {
+    std::lock_guard<std::mutex> lock(result->progress_mutex);
+    std::cerr << "[" << mode << "] " << completed << "/"
+              << config.cuid_count << " CUIDs done\n";
+  }
+}
+
+void ReportTableProgress(const SimConfig& config, const std::string& mode,
+                         SimResult* result, uint32_t first_table_id,
+                         uint32_t last_table_id, uint64_t first_cuid,
+                         uint64_t last_cuid, uint64_t completed_in_wave) {
+  if (completed_in_wave == 0) {
+    return;
+  }
+  const uint64_t completed_tables =
+      result->completed_tables.fetch_add(completed_in_wave,
+                                         std::memory_order_relaxed) +
+      completed_in_wave;
+  const uint64_t completed_cuids =
+      result->completed_cuids.load(std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(result->progress_mutex);
+  std::cerr << "[" << mode << "] " << completed_tables << "/"
+            << NonEmptyTableCount(config) << " tableids done"
+            << " tableid=" << first_table_id;
+  if (last_table_id != first_table_id) {
+    std::cerr << "-" << last_table_id;
+  }
+  std::cerr << " cuid=" << first_cuid;
+  if (last_cuid != first_cuid) {
+    std::cerr << "-" << last_cuid;
+  }
+  std::cerr << " completed_cuids=" << completed_cuids << "/"
+            << config.cuid_count << "\n";
+}
+
+void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
+                          const std::string& mode, SimResult* result,
+                          uint64_t cuid, uint32_t table_id, bool active_cuid,
+                          WriterLocalMetrics* local) {
   const ModeFeatures features = FeaturesForMode(config, mode);
+  const bool table_active_workload = UseTableActiveWorkload(config);
   const std::string val = MakeValue(config.value_size);
-  const uint32_t update_rows = RowsForPercent(config.rows_per_cuid,
-                                              config.update_percent);
-  const uint32_t concurrent_rows = RowsForPercent(
-      config.rows_per_cuid, config.lifecycle_concurrent_writer_percent);
+  const uint32_t update_rows_per_round =
+      table_active_workload
+          ? config.update_rows_per_merge
+          : RowsForPercent(config.rows_per_cuid, config.update_percent);
+  const uint32_t concurrent_rows =
+      table_active_workload
+          ? config.late_writer_rows_per_merge
+          : RowsForPercent(config.rows_per_cuid,
+                           config.lifecycle_concurrent_writer_percent);
   const uint32_t late_group_a_start =
       concurrent_rows == 0 ? 0 : config.rows_per_cuid - (2 * concurrent_rows);
   const uint32_t late_group_b_start =
       concurrent_rows == 0 ? 0 : config.rows_per_cuid - concurrent_rows;
-  std::vector<double> local_insert_put_us;
-  std::vector<double> local_update_put_us;
-  std::vector<double> local_merge_us;
-  std::vector<double> local_merge_prescan_us;
-  std::vector<double> local_get_us;
+  const uint32_t rounds =
+      active_cuid ? config.update_merge_rounds
+                  : std::min<uint32_t>(config.update_merge_rounds, 1);
+  const uint32_t scan_checkpoints = 2 + rounds;
+  uint32_t scan_checkpoint = 0;
+  std::vector<uint32_t> final_update_rows;
+  uint64_t final_update_udseq = 1;
 
-  while (true) {
-    uint64_t cuid = ctx->next_cuid.fetch_add(1, std::memory_order_relaxed);
-    if (cuid > config.cuid_count) break;
-    const uint32_t table_id = TableIdForCuid(config, cuid);
-    const bool active_cuid = IsLifecycleActiveCuid(config, cuid);
+  // --- Phase 1: Insert ---
+  {
+    Transaction* txn = BeginTxn(ctx);
+    PutRowRange(txn, ctx->workload_cf, table_id, cuid, /*start_row=*/0,
+                config.rows_per_cuid, /*udseq=*/1, val, "insert",
+                &local->insert_put_us, config.get_sample_interval, nullptr);
+    CommitTxn(ctx, txn);
+    delete txn;
+    result->inserted_rows.fetch_add(config.rows_per_cuid,
+                                    std::memory_order_relaxed);
+  }
 
-    // --- Phase 1: Insert ---
-    {
+  {
+    std::lock_guard<std::mutex> lock(ctx->active_mutex);
+    ctx->active_cuids.emplace(cuid, CuidScanProgress{});
+  }
+  ctx->active_cv.notify_all();
+  AdvanceCuidScanCheckpoint(ctx, config, cuid, ++scan_checkpoint,
+                            scan_checkpoints);
+
+  // --- Phase 2: Insert Merge ---
+  {
+    auto t0 = std::chrono::steady_clock::now();
+    Xid merge_xid = kInvalidXid;
+    Transaction* txn = BeginTxn(ctx, &merge_xid);
+    const CommitSequenceNumber snapshot_csn = CurrentReaderSnapshotCsn(ctx);
+    const CommitSequenceNumber scan_min_csn = CurrentScanMinCsn(ctx);
+    if (features.enable_gdct) {
+      RequireOk(txn->SetCsnForValidation(snapshot_csn), "SetCsn");
+    }
+    const auto prescan_start = std::chrono::steady_clock::now();
+    MergeScanResult scan =
+        ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn, merge_xid);
+    local->merge_prescan_us.push_back(MicrosSince(prescan_start));
+    if (features.enable_gdct) {
+      auto* gt = static_cast<GaussdbTxn*>(txn);
+      gt->SetDeltaMergeScanBarrier(scan_min_csn);
+    }
+    ApplyMergeDeletes(ctx, txn, scan, snapshot_csn, table_id, cuid,
+                      "ins merge del");
+    result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
+                                        std::memory_order_relaxed);
+    CommitTxn(ctx, txn);
+    delete txn;
+    local->merge_us.push_back(MicrosSince(t0));
+  }
+  AdvanceCuidScanCheckpoint(ctx, config, cuid, ++scan_checkpoint,
+                            scan_checkpoints);
+
+  // --- Phase 3~N: Update + Merge rounds ---
+  for (uint32_t round = 0; round < rounds; ++round) {
+    std::vector<uint32_t> update_rows;
+    if (table_active_workload) {
+      update_rows =
+          RandomUpdateRowsForRound(config, cuid, round, update_rows_per_round);
+    } else {
+      update_rows.resize(update_rows_per_round);
+      std::iota(update_rows.begin(), update_rows.end(), 0);
+    }
+
+    if (!update_rows.empty()) {
+      const uint64_t update_udseq = 2 + (static_cast<uint64_t>(round) * 2);
       Transaction* txn = BeginTxn(ctx);
-      PutRowRange(txn, ctx->delta_cf, table_id, cuid, /*start_row=*/0,
-                  config.rows_per_cuid, /*udseq=*/1, val, "insert",
-                  &local_insert_put_us, config.get_sample_interval, nullptr);
+      ReadOptions ro = MakeReadOptions(ctx, CurrentReaderSnapshotCsn(ctx));
+      for (size_t index = 0; index < update_rows.size(); ++index) {
+        const uint32_t row = update_rows[index];
+        std::string key = MakeDeltaKey(1, table_id, cuid, row, update_udseq);
+        if (index % config.get_sample_interval == 0) {
+          std::string existing;
+          auto t0 = std::chrono::steady_clock::now();
+          txn->Get(ro, ctx->workload_cf, key, &existing)
+              .PermitUncheckedError();
+          local->get_us.push_back(MicrosSince(t0));
+          result->get_samples.fetch_add(1, std::memory_order_relaxed);
+        }
+        auto put_t0 = std::chrono::steady_clock::now();
+        RequireOk(txn->Put(ctx->workload_cf, key, val), "update put");
+        if (index % config.get_sample_interval == 0) {
+          local->update_put_us.push_back(MicrosSince(put_t0));
+        }
+      }
       CommitTxn(ctx, txn);
       delete txn;
-      result->inserted_rows.fetch_add(config.rows_per_cuid, std::memory_order_relaxed);
+      result->update_rows.fetch_add(update_rows.size(),
+                                    std::memory_order_relaxed);
+      final_update_rows = std::move(update_rows);
+      final_update_udseq = update_udseq;
     }
 
-    // Add to active set
-    {
-      std::lock_guard<std::mutex> lock(ctx->active_mutex);
-      ctx->active_cuids.insert(cuid);
-    }
-
-    // --- Phase 2: Insert Merge ---
+    // Update Merge
     {
       auto t0 = std::chrono::steady_clock::now();
       Xid merge_xid = kInvalidXid;
@@ -868,190 +1226,182 @@ void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
       const auto prescan_start = std::chrono::steady_clock::now();
       MergeScanResult scan =
           ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn, merge_xid);
-      const double prescan_us = MicrosSince(prescan_start);
-      local_merge_prescan_us.push_back(prescan_us);
+      local->merge_prescan_us.push_back(MicrosSince(prescan_start));
       if (features.enable_gdct) {
         auto* gt = static_cast<GaussdbTxn*>(txn);
         gt->SetDeltaMergeScanBarrier(scan_min_csn);
       }
+      Transaction* late_txn = nullptr;
+      if (active_cuid && concurrent_rows > 0) {
+        late_txn = BeginTxn(ctx);
+        const bool write_group_a = (round % 2) == 0;
+        const uint32_t late_start =
+            write_group_a ? late_group_a_start : late_group_b_start;
+        const uint64_t late_udseq = 3 + (static_cast<uint64_t>(round) * 2);
+        PutRowRange(late_txn, ctx->workload_cf, table_id, cuid, late_start,
+                    concurrent_rows, late_udseq, val, "concurrent writer put",
+                    &local->update_put_us, config.get_sample_interval,
+                    &result->update_rows);
+        RequireOk(late_txn->FlushWriteBufferToDB(), "concurrent writer flush");
+      }
       ApplyMergeDeletes(ctx, txn, scan, snapshot_csn, table_id, cuid,
-                        "ins merge del");
+                        "upd merge del");
       result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
                                           std::memory_order_relaxed);
       CommitTxn(ctx, txn);
       delete txn;
-      local_merge_us.push_back(MicrosSince(t0));
-    }
-
-    const uint32_t rounds =
-        active_cuid ? config.update_merge_rounds
-                    : std::min<uint32_t>(config.update_merge_rounds, 1);
-
-    // --- Phase 3~N: Update + Merge rounds ---
-    for (uint32_t round = 0; round < rounds; ++round) {
-      // Update: Put with sampled Get for latency measurement
-      if (update_rows > 0) {
-        const uint64_t update_udseq = 2 + (static_cast<uint64_t>(round) * 2);
-        Transaction* txn = BeginTxn(ctx);
-        ReadOptions ro = MakeReadOptions(
-            ctx, CurrentReaderSnapshotCsn(ctx));
-        for (uint32_t row = 0; row < update_rows; ++row) {
-          std::string key = MakeDeltaKey(1, table_id, cuid, row, update_udseq);
-          // Sampled Get for latency measurement
-          if (row % config.get_sample_interval == 0) {
-            std::string existing;
-            auto t0 = std::chrono::steady_clock::now();
-            txn->Get(ro, ctx->delta_cf, key, &existing).PermitUncheckedError();
-            local_get_us.push_back(MicrosSince(t0));
-            result->get_samples.fetch_add(1, std::memory_order_relaxed);
-          }
-          auto put_t0 = std::chrono::steady_clock::now();
-          RequireOk(txn->Put(ctx->delta_cf, key, val), "update put");
-          if (row % config.get_sample_interval == 0) {
-            local_update_put_us.push_back(MicrosSince(put_t0));
-          }
-        }
-        CommitTxn(ctx, txn);
-        delete txn;
-        result->update_rows.fetch_add(update_rows, std::memory_order_relaxed);
+      if (late_txn != nullptr) {
+        CommitTxn(ctx, late_txn);
+        delete late_txn;
       }
-
-      // Update Merge
-      {
-        auto t0 = std::chrono::steady_clock::now();
-        Xid merge_xid = kInvalidXid;
-        Transaction* txn = BeginTxn(ctx, &merge_xid);
-        const CommitSequenceNumber snapshot_csn = CurrentReaderSnapshotCsn(ctx);
-        const CommitSequenceNumber scan_min_csn = CurrentScanMinCsn(ctx);
-        if (features.enable_gdct) {
-          RequireOk(txn->SetCsnForValidation(snapshot_csn), "SetCsn");
-        }
-        const auto prescan_start = std::chrono::steady_clock::now();
-        MergeScanResult scan =
-            ScanVisibleRowsForCuid(ctx, table_id, cuid, snapshot_csn,
-                                   merge_xid);
-        const double prescan_us = MicrosSince(prescan_start);
-        local_merge_prescan_us.push_back(prescan_us);
-        if (features.enable_gdct) {
-          auto* gt = static_cast<GaussdbTxn*>(txn);
-          gt->SetDeltaMergeScanBarrier(scan_min_csn);
-        }
-        Transaction* late_txn = nullptr;
-        if (active_cuid && concurrent_rows > 0) {
-          late_txn = BeginTxn(ctx);
-          const bool write_group_a = (round % 2) == 0;
-          const uint32_t late_start =
-              write_group_a ? late_group_a_start : late_group_b_start;
-          const uint64_t late_udseq = 3 + (static_cast<uint64_t>(round) * 2);
-          PutRowRange(late_txn, ctx->delta_cf, table_id, cuid, late_start,
-                      concurrent_rows, late_udseq, val,
-                      "concurrent writer put",
-                      &local_update_put_us, config.get_sample_interval,
-                      &result->update_rows);
-          RequireOk(late_txn->FlushWriteBufferToDB(),
-                    "concurrent writer flush");
-        }
-        ApplyMergeDeletes(ctx, txn, scan, snapshot_csn, table_id, cuid,
-                          "upd merge del");
-        result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
-                                            std::memory_order_relaxed);
-        CommitTxn(ctx, txn);
-        delete txn;
-        if (late_txn != nullptr) {
-          CommitTxn(ctx, late_txn);
-          delete late_txn;
-        }
-        local_merge_us.push_back(MicrosSince(t0));
-      }
+      local->merge_us.push_back(MicrosSince(t0));
     }
-
-    // Verify: retired CUIDs should be empty; active CUIDs should retain only
-    // the newest concurrent-writer rows after the last merge.
-    if (features.enable_gdct) {
-      Xid verify_xid = kInvalidXid;
-      Transaction* verify_txn = BeginTxn(ctx, &verify_xid);
-      const CommitSequenceNumber verify_snapshot_csn =
-          CurrentReaderSnapshotCsn(ctx);
-      ScopedRegisteredReader registered_reader(ctx, verify_xid,
-                                               verify_snapshot_csn);
-      ReadOptions ro =
-          MakeReadOptions(ctx, verify_snapshot_csn,
-                          registered_reader.GetXmin());
-      const uint64_t final_update_udseq =
-          rounds == 0 ? 1 : 2 + (static_cast<uint64_t>(rounds - 1) * 2);
-      for (uint32_t row = 0; row < update_rows;
-           row += std::max<uint32_t>(1, config.get_sample_interval)) {
-        VerifyPointState(verify_txn, ctx->delta_cf, ro,
-                         MakeDeltaKey(1, table_id, cuid, row,
-                                      final_update_udseq),
-                         false, result, "verify post-merge update rows");
-      }
-      if (active_cuid && concurrent_rows > 0) {
-        const uint32_t final_late_start =
-            (rounds % 2) == 1 ? late_group_a_start : late_group_b_start;
-        const uint64_t final_late_udseq =
-            3 + (static_cast<uint64_t>(rounds - 1) * 2);
-        for (uint32_t offset = 0;
-             offset < concurrent_rows;
-             offset += std::max<uint32_t>(1, config.get_sample_interval)) {
-          VerifyPointState(verify_txn, ctx->delta_cf, ro,
-                           MakeDeltaKey(1, table_id, cuid,
-                                        final_late_start + offset,
-                                        final_late_udseq),
-                           true, result, "verify active late-writer rows");
-        }
-      }
-      delete verify_txn;
-    }
-
-    // Remove from active set
-    {
-      std::lock_guard<std::mutex> lock(ctx->active_mutex);
-      ctx->active_cuids.erase(cuid);
-    }
-
-    const uint64_t completed =
-        result->completed_cuids.fetch_add(1, std::memory_order_relaxed) + 1;
-    bool should_report = (completed == config.cuid_count) ||
-                         (completed % 50 == 0);
-    if (!should_report && config.report_interval_seconds > 0) {
-      const uint64_t now_micros = NowSteadyMicros();
-      const uint64_t interval_micros =
-          static_cast<uint64_t>(config.report_interval_seconds) * 1000000ULL;
-      uint64_t last =
-          result->last_progress_report_micros.load(std::memory_order_acquire);
-      while (now_micros >= last + interval_micros) {
-        if (result->last_progress_report_micros.compare_exchange_weak(
-                last, now_micros, std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-          should_report = true;
-          break;
-        }
-      }
-    }
-    if (should_report) {
-      std::cerr << "[" << mode << "] " << completed << "/"
-                << config.cuid_count << " CUIDs done\n";
-    }
+    AdvanceCuidScanCheckpoint(ctx, config, cuid, ++scan_checkpoint,
+                              scan_checkpoints);
   }
 
-  // Merge local latencies into result
+  // Verify: retired CUIDs should be empty; active CUIDs should retain only
+  // the newest concurrent-writer rows after the last merge.
+  if (features.enable_gdct) {
+    Xid verify_xid = kInvalidXid;
+    Transaction* verify_txn = BeginTxn(ctx, &verify_xid);
+    const CommitSequenceNumber verify_snapshot_csn =
+        CurrentReaderSnapshotCsn(ctx);
+    ScopedRegisteredReader registered_reader(ctx, verify_xid,
+                                             verify_snapshot_csn);
+    ReadOptions ro =
+        MakeReadOptions(ctx, verify_snapshot_csn, registered_reader.GetXmin());
+    for (size_t index = 0; index < final_update_rows.size();
+         index += std::max<uint32_t>(1, config.get_sample_interval)) {
+      VerifyPointState(verify_txn, ctx->workload_cf, ro,
+                       MakeDeltaKey(1, table_id, cuid, final_update_rows[index],
+                                    final_update_udseq),
+                       false, result, "verify post-merge update rows");
+    }
+    if (active_cuid && concurrent_rows > 0) {
+      const uint32_t final_late_start =
+          (rounds % 2) == 1 ? late_group_a_start : late_group_b_start;
+      const uint64_t final_late_udseq =
+          3 + (static_cast<uint64_t>(rounds - 1) * 2);
+      for (uint32_t offset = 0; offset < concurrent_rows;
+           offset += std::max<uint32_t>(1, config.get_sample_interval)) {
+        VerifyPointState(verify_txn, ctx->workload_cf, ro,
+                         MakeDeltaKey(1, table_id, cuid,
+                                      final_late_start + offset,
+                                      final_late_udseq),
+                         true, result, "verify active late-writer rows");
+      }
+    }
+    delete verify_txn;
+  }
+
+  if (config.scans_per_cuid > 0) {
+    SetCuidScanQuota(ctx, cuid, config.scans_per_cuid);
+    WaitForCuidScans(ctx, cuid, config.scans_per_cuid);
+  }
+
   {
-    std::lock_guard<std::mutex> lock(result->latency_mutex);
-    result->insert_put_latency_us.insert(result->insert_put_latency_us.end(),
-                                         local_insert_put_us.begin(),
-                                         local_insert_put_us.end());
-    result->update_put_latency_us.insert(result->update_put_latency_us.end(),
-                                         local_update_put_us.begin(),
-                                         local_update_put_us.end());
-    result->merge_txn_us.insert(result->merge_txn_us.end(),
-                                local_merge_us.begin(), local_merge_us.end());
-    result->merge_prescan_latency_us.insert(
-        result->merge_prescan_latency_us.end(), local_merge_prescan_us.begin(),
-        local_merge_prescan_us.end());
-    result->get_latency_us.insert(result->get_latency_us.end(),
-                                  local_get_us.begin(), local_get_us.end());
+    std::lock_guard<std::mutex> lock(ctx->active_mutex);
+    ctx->active_cuids.erase(cuid);
   }
+  ctx->active_cv.notify_all();
+
+  ReportCuidProgress(config, mode, result);
+}
+
+void WriterThreadFunc(SimContext* ctx, const SimConfig& config,
+                      const std::string& mode, SimResult* result) {
+  WriterLocalMetrics local;
+  while (true) {
+    uint64_t cuid = ctx->next_cuid.fetch_add(1, std::memory_order_relaxed);
+    if (cuid > config.cuid_count) break;
+    ProcessCuidLifecycle(ctx, config, mode, result, cuid,
+                         TableIdForCuid(config, cuid),
+                         IsLifecycleActiveCuid(config, cuid), &local);
+  }
+  MergeWriterLocalMetrics(result, local);
+}
+
+struct TableWork {
+  TableWork(uint64_t first, uint64_t last, uint32_t table_id_arg)
+      : next_cuid(first), last_cuid(last), table_id(table_id_arg) {}
+
+  std::atomic<uint64_t> next_cuid;
+  uint64_t last_cuid;
+  uint32_t table_id;
+};
+
+void TableActiveWriterThreadFunc(SimContext* ctx, const SimConfig& config,
+                                 const std::string& mode, SimResult* result,
+                                 TableWork* work) {
+  WriterLocalMetrics local;
+  while (true) {
+    uint64_t cuid = work->next_cuid.fetch_add(1, std::memory_order_relaxed);
+    if (cuid > work->last_cuid) break;
+    ProcessCuidLifecycle(ctx, config, mode, result, cuid, work->table_id,
+                         /*active_cuid=*/true, &local);
+  }
+  MergeWriterLocalMetrics(result, local);
+}
+
+void RunLegacyWriters(SimContext* ctx, const SimConfig& config,
+                      const std::string& mode, SimResult* result) {
+  std::vector<std::thread> writer_threads;
+  for (uint32_t i = 0; i < config.writer_threads; ++i) {
+    writer_threads.emplace_back(WriterThreadFunc, ctx, std::cref(config),
+                                std::cref(mode), result);
+  }
+  for (auto& t : writer_threads) t.join();
+}
+
+void RunOneTableActiveTable(SimContext* ctx, const SimConfig& config,
+                            const std::string& mode, SimResult* result,
+                            uint32_t table_offset) {
+  const uint64_t first_cuid = FirstCuidForTableOffset(config, table_offset);
+  if (first_cuid > config.cuid_count) {
+    return;
+  }
+  const uint64_t last_cuid = LastCuidForTableOffset(config, table_offset);
+  const uint32_t table_id = config.table_id_base + table_offset;
+  TableWork work(first_cuid, last_cuid, table_id);
+
+  std::vector<std::thread> writer_threads;
+  for (uint32_t i = 0; i < config.writer_threads_per_table; ++i) {
+    writer_threads.emplace_back(TableActiveWriterThreadFunc, ctx,
+                                std::cref(config), std::cref(mode), result,
+                                &work);
+  }
+  for (auto& t : writer_threads) t.join();
+  ReportTableProgress(config, mode, result, table_id, table_id, first_cuid,
+                      last_cuid, 1);
+}
+
+void TableActiveSlotThreadFunc(SimContext* ctx, const SimConfig& config,
+                               const std::string& mode, SimResult* result,
+                               std::atomic<uint32_t>* next_table_offset) {
+  while (true) {
+    const uint32_t table_offset =
+        next_table_offset->fetch_add(1, std::memory_order_relaxed);
+    if (table_offset >= config.table_count ||
+        FirstCuidForTableOffset(config, table_offset) > config.cuid_count) {
+      break;
+    }
+    RunOneTableActiveTable(ctx, config, mode, result, table_offset);
+  }
+}
+
+void RunTableActiveWriters(SimContext* ctx, const SimConfig& config,
+                           const std::string& mode, SimResult* result) {
+  const uint32_t active_tables =
+      std::max<uint32_t>(1, std::min(config.active_table_count,
+                                     NonEmptyTableCount(config)));
+  std::atomic<uint32_t> next_table_offset{0};
+  std::vector<std::thread> table_slots;
+  for (uint32_t i = 0; i < active_tables; ++i) {
+    table_slots.emplace_back(TableActiveSlotThreadFunc, ctx, std::cref(config),
+                             std::cref(mode), result, &next_table_offset);
+  }
+  for (auto& t : table_slots) t.join();
 }
 
 // --- Open/Close DB ---
@@ -1084,6 +1434,7 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
 void OpenDB(const SimConfig& config, const std::string& mode,
             const std::string& db_path, SimContext* ctx) {
   const std::string cf_name = "delta";
+  const bool use_default_cf = UseDefaultColumnFamilyForWorkload(mode);
 
   ctx->options.create_if_missing = true;
   ctx->options.create_missing_column_families = true;
@@ -1116,6 +1467,16 @@ void OpenDB(const SimConfig& config, const std::string& mode,
   std::filesystem::create_directories(
       std::filesystem::path(db_path).parent_path());
 
+  if (use_default_cf) {
+    RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path,
+                                  &ctx->db),
+              "open vanilla default CF");
+    ctx->workload_cf = ctx->db->DefaultColumnFamily();
+    ctx->workload_cf_name = kDefaultColumnFamilyName;
+    ctx->delta_cf = nullptr;
+    return;
+  }
+
   RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path,
                                 &ctx->db), "open bootstrap");
   ColumnFamilyHandle* cf = nullptr;
@@ -1133,6 +1494,8 @@ void OpenDB(const SimConfig& config, const std::string& mode,
   RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path, cfs,
                                 &ctx->handles, &ctx->db), "open with delta CF");
   ctx->delta_cf = ctx->handles[1];
+  ctx->workload_cf = ctx->delta_cf;
+  ctx->workload_cf_name = cf_name;
 
   auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
   auto* hotspot_mgr = db_impl == nullptr ? nullptr : db_impl->GetHotspotManager();
@@ -1147,6 +1510,8 @@ void OpenDB(const SimConfig& config, const std::string& mode,
 void CloseDB(SimContext* ctx) {
   for (auto* h : ctx->handles) delete h;
   ctx->handles.clear();
+  ctx->workload_cf = nullptr;
+  ctx->workload_cf_name.clear();
   ctx->delta_cf = nullptr;
   delete ctx->db;
   ctx->db = nullptr;
@@ -1248,6 +1613,7 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   std::string db_path = config.db_root + "/" + mode;
   std::cerr << "[" << mode << "] opening db at " << db_path << "\n";
   OpenDB(config, mode, db_path, &ctx);
+  result->workload_cf = ctx.workload_cf_name;
   std::cerr << "[" << mode << "] db opened\n";
 
   // Start scan threads
@@ -1257,21 +1623,18 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
                               result, 42 + i);
   }
 
-  // Start writer threads
   const auto total_start = std::chrono::steady_clock::now();
-  std::vector<std::thread> writer_threads;
-  for (uint32_t i = 0; i < config.writer_threads; ++i) {
-    writer_threads.emplace_back(WriterThreadFunc, &ctx, std::cref(config),
-                                std::cref(mode), result);
+  if (UseTableActiveWorkload(config)) {
+    RunTableActiveWriters(&ctx, config, mode, result);
+  } else {
+    RunLegacyWriters(&ctx, config, mode, result);
   }
-
-  // Wait for writers
-  for (auto& t : writer_threads) t.join();
   result->writer_seconds = SecondsSince(total_start);
   result->total_seconds = result->writer_seconds;
 
   // Stop scan threads
   ctx.all_done.store(true, std::memory_order_release);
+  ctx.active_cv.notify_all();
   for (auto& t : scan_threads) t.join();
 
   result->delta_l0_precompact = CollectDeltaL0Stats(ctx.db, ctx.delta_cf);
@@ -1282,7 +1645,7 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
     compact_options.change_level = true;
     compact_options.allow_write_stall = true;
     compact_options.max_subcompactions = config.max_subcompactions;
-    RequireOk(ctx.db->CompactRange(compact_options, ctx.delta_cf, nullptr,
+    RequireOk(ctx.db->CompactRange(compact_options, ctx.workload_cf, nullptr,
                                    nullptr),
               "manual compact");
     result->manual_compact_seconds = SecondsSince(compact_start);
@@ -1292,9 +1655,9 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
 
   // Collect stats
   std::string val;
-  ctx.db->GetProperty(ctx.delta_cf, "rocksdb.estimate-live-data-size", &val);
+  ctx.db->GetProperty(ctx.workload_cf, "rocksdb.estimate-live-data-size", &val);
   result->estimate_live_data_size = std::stoull(val);
-  ctx.db->GetProperty(ctx.delta_cf, "rocksdb.live-sst-files-size", &val);
+  ctx.db->GetProperty(ctx.workload_cf, "rocksdb.live-sst-files-size", &val);
   result->live_sst_bytes = std::stoull(val);
 
   auto* stats = ctx.options.statistics.get();
@@ -1406,6 +1769,7 @@ void PrintDeltaL0StatsJson(const char* name, const DeltaL0StatsSummary& s,
 
 void PrintResult(const SimConfig& config, SimResult& r) {
   const uint64_t completed_cuids = r.completed_cuids.load();
+  const uint64_t completed_tables = r.completed_tables.load();
   const uint64_t inserted_rows = r.inserted_rows.load();
   const uint64_t update_rows = r.update_rows.load();
   const uint64_t merge_delete_rows = r.merge_delete_rows.load();
@@ -1416,6 +1780,7 @@ void PrintResult(const SimConfig& config, SimResult& r) {
   std::cout << std::fixed << std::setprecision(1);
   std::cout << "{\n"
     << "  \"mode\": \"" << r.mode << "\",\n"
+    << "  \"workload_cf\": \"" << r.workload_cf << "\",\n"
     << "  \"enable_partition\": "
     << (r.enable_partition ? "true" : "false") << ",\n"
     << "  \"enable_gdct\": " << (r.enable_gdct ? "true" : "false") << ",\n"
@@ -1425,9 +1790,19 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << (r.enable_gdct_delete_fast_path_skip_duplicate_locks ? "true"
                                                             : "false")
     << ",\n"
+    << "  \"workload_model\": \"" << config.workload_model << "\",\n"
+    << "  \"table_assignment\": \"" << config.table_assignment << "\",\n"
     << "  \"table_count\": " << config.table_count << ",\n"
+    << "  \"non_empty_table_count\": " << NonEmptyTableCount(config) << ",\n"
     << "  \"cuid_count\": " << r.cuid_count << ",\n"
     << "  \"rows_per_cuid\": " << config.rows_per_cuid << ",\n"
+    << "  \"active_table_count\": " << config.active_table_count << ",\n"
+    << "  \"writer_threads_per_table\": "
+    << config.writer_threads_per_table << ",\n"
+    << "  \"update_rows_per_merge\": "
+    << config.update_rows_per_merge << ",\n"
+    << "  \"late_writer_rows_per_merge\": "
+    << config.late_writer_rows_per_merge << ",\n"
     << "  \"update_percent\": " << config.update_percent << ",\n"
     << "  \"update_merge_rounds\": " << config.update_merge_rounds << ",\n"
     << "  \"lifecycle_active_cuid_percent\": "
@@ -1435,6 +1810,10 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"lifecycle_concurrent_writer_percent\": "
     << config.lifecycle_concurrent_writer_percent << ",\n"
     << "  \"writer_threads\": " << config.writer_threads << ",\n"
+    << "  \"scan_threads\": " << config.scan_threads << ",\n"
+    << "  \"scan_interval_ms\": " << config.scan_interval_ms << ",\n"
+    << "  \"scans_per_cuid\": " << config.scans_per_cuid << ",\n"
+    << "  \"scan_range_rows\": " << config.scan_range_rows << ",\n"
     << "  \"max_background_jobs\": " << config.max_background_jobs << ",\n"
     << "  \"max_subcompactions\": " << config.max_subcompactions << ",\n"
     << "  \"l0_target_tables_per_partition\": "
@@ -1449,6 +1828,7 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"mode_wall_seconds\": " << r.mode_wall_seconds << ",\n"
     << "  \"manual_compact_seconds\": " << r.manual_compact_seconds << ",\n"
     << "  \"completed_cuids\": " << completed_cuids << ",\n"
+    << "  \"completed_tables\": " << completed_tables << ",\n"
     << "  \"merge_txns\": " << merge_txns << ",\n"
     << "  \"inserted_rows\": " << inserted_rows << ",\n"
     << "  \"merge_delete_rows\": " << merge_delete_rows << ",\n"
@@ -1565,12 +1945,23 @@ SimConfig ParseArgs(int argc, char** argv) {
     if (key == "db_root") c.db_root = val;
     else if (key == "mode") c.mode = val;
     else if (key == "archive_log_dir") c.archive_log_dir = val;
+    else if (key == "workload_model") c.workload_model = val;
+    else if (key == "table_assignment") c.table_assignment = val;
     else if (key == "table_id") c.table_id_base = std::stoul(val);
     else if (key == "table_id_base") c.table_id_base = std::stoul(val);
     else if (key == "table_count") c.table_count = std::stoul(val);
     else if (key == "cuid_count") c.cuid_count = std::stoull(val);
     else if (key == "num_cuids") c.cuid_count = std::stoull(val);
     else if (key == "rows_per_cuid") c.rows_per_cuid = std::stoul(val);
+    else if (key == "active_table_count") {
+      c.active_table_count = std::stoul(val);
+    } else if (key == "writer_threads_per_table") {
+      c.writer_threads_per_table = std::stoul(val);
+    } else if (key == "update_rows_per_merge") {
+      c.update_rows_per_merge = std::stoul(val);
+    } else if (key == "late_writer_rows_per_merge") {
+      c.late_writer_rows_per_merge = std::stoul(val);
+    }
     else if (key == "update_percent") c.update_percent = std::stoul(val);
     else if (key == "update_merge_rounds") c.update_merge_rounds = std::stoul(val);
     else if (key == "lifecycle_active_cuid_percent") {
@@ -1581,6 +1972,9 @@ SimConfig ParseArgs(int argc, char** argv) {
     else if (key == "writer_threads") c.writer_threads = std::stoul(val);
     else if (key == "scan_threads") c.scan_threads = std::stoul(val);
     else if (key == "scan_interval_ms") c.scan_interval_ms = std::stoul(val);
+    else if (key == "scans_per_cuid" || key == "scan_per_cuid") {
+      c.scans_per_cuid = std::stoul(val);
+    }
     else if (key == "report_interval_seconds") {
       c.report_interval_seconds = std::stoul(val);
     }
@@ -1622,6 +2016,10 @@ SimConfig ParseArgs(int argc, char** argv) {
       c.l0_max_partition_count = std::stoull(val);
     }
   }
+  if (c.workload_model != "table_active" && c.workload_model != "legacy") {
+    std::cerr << "--workload_model must be table_active or legacy\n";
+    std::exit(1);
+  }
   if (c.update_percent > 100 || c.lifecycle_active_cuid_percent > 100 ||
       c.lifecycle_concurrent_writer_percent > 100) {
     std::cerr << "--update_percent, --lifecycle_active_cuid_percent and "
@@ -1630,6 +2028,47 @@ SimConfig ParseArgs(int argc, char** argv) {
   }
   if (c.update_merge_rounds == 0) {
     std::cerr << "--update_merge_rounds must be > 0\n";
+    std::exit(1);
+  }
+  if (c.table_count == 0 || c.cuid_count == 0 || c.rows_per_cuid == 0 ||
+      c.get_sample_interval == 0) {
+    std::cerr << "--table_count, --cuid_count, --rows_per_cuid, "
+                 "and --get_sample_interval must be > 0\n";
+    std::exit(1);
+  }
+  if (c.table_assignment != "contiguous" &&
+      c.table_assignment != "round_robin") {
+    std::cerr << "--table_assignment must be contiguous or round_robin\n";
+    std::exit(1);
+  }
+  if (UseTableActiveWorkload(c)) {
+    if (c.table_assignment != "contiguous") {
+      std::cerr << "--workload_model=table_active requires "
+                   "--table_assignment=contiguous\n";
+      std::exit(1);
+    }
+    if (c.active_table_count == 0 || c.writer_threads_per_table == 0) {
+      std::cerr << "--active_table_count and --writer_threads_per_table "
+                   "must be > 0\n";
+      std::exit(1);
+    }
+    if (c.update_rows_per_merge > c.rows_per_cuid) {
+      std::cerr << "--update_rows_per_merge must be <= --rows_per_cuid\n";
+      std::exit(1);
+    }
+    if (static_cast<uint64_t>(c.late_writer_rows_per_merge) * 2 >
+        c.rows_per_cuid) {
+      std::cerr << "--late_writer_rows_per_merge * 2 must be <= "
+                   "--rows_per_cuid\n";
+      std::exit(1);
+    }
+    c.writer_threads = EffectiveWriterThreads(c);
+  } else if (c.writer_threads == 0) {
+    std::cerr << "--writer_threads must be > 0 for --workload_model=legacy\n";
+    std::exit(1);
+  }
+  if (c.scans_per_cuid > 0 && c.scan_threads == 0) {
+    std::cerr << "--scan_threads must be > 0 when --scans_per_cuid > 0\n";
     std::exit(1);
   }
   return c;
@@ -1644,7 +2083,16 @@ int main(int argc, char** argv) {
 
   std::cerr << "Config: cuid_count=" << config.cuid_count
             << " rows_per_cuid=" << config.rows_per_cuid
+            << " workload_model=" << config.workload_model
+            << " table_assignment=" << config.table_assignment
             << " table_count=" << config.table_count
+            << " active_table_count=" << config.active_table_count
+            << " writer_threads_per_table="
+            << config.writer_threads_per_table
+            << " update_rows_per_merge="
+            << config.update_rows_per_merge
+            << " late_writer_rows_per_merge="
+            << config.late_writer_rows_per_merge
             << " update_percent=" << config.update_percent
             << " rounds=" << config.update_merge_rounds
             << " active_cuid_percent="
@@ -1663,6 +2111,8 @@ int main(int argc, char** argv) {
             << config.l0_max_partition_count
             << " scanners=" << config.scan_threads
             << " scan_interval_ms=" << config.scan_interval_ms
+            << " scans_per_cuid=" << config.scans_per_cuid
+            << " scan_range_rows=" << config.scan_range_rows
             << " compact_after_write="
             << (config.compact_after_write ? "true" : "false")
             << " enable_partition_override="

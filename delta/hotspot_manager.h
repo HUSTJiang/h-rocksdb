@@ -99,6 +99,10 @@ class HotspotManager {
   // put_seq is the RocksDB LSN; row_csn is looked up internally via CSNLog.
   bool ShouldHideForRead(const Slice& key, SequenceNumber put_seq,
                          uint64_t reader_snap_csn) const;
+  GDCTReadBarrierSummary GetReadBarrierSummary(
+      const GDCTKey& key, uint64_t reader_snap_csn) const;
+  bool ShouldHideForRead(const GDCTReadBarrierSummary& summary,
+                         SequenceNumber put_seq) const;
 
   // Returns true if the delta-CF key can be dropped during compaction.
   bool ShouldDropDuringCompaction(const Slice& key,

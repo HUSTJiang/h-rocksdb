@@ -232,7 +232,7 @@ class DBIter final : public Iterator {
   bool ParseKey(ParsedInternalKey* key);
   bool MergeValuesNewToOld();
   bool IsDeltaVisible(const Slice& user_key_without_ts,
-                      SequenceNumber sequence) const;
+                      SequenceNumber sequence);
 
   // If prefix is not null, we need to set the iterator to invalid if no more
   // entry can be found within the prefix.
@@ -386,6 +386,10 @@ class DBIter final : public Iterator {
   HotspotManager* hotspot_manager_;
   uint64_t delta_snap_csn_;  // reader snapshot CSN for GDCT visibility
   bool delta_visibility_enabled_;
+  bool delta_read_barrier_cache_valid_;
+  uint64_t delta_read_barrier_cache_cuid_;
+  uint64_t delta_read_barrier_cache_snap_csn_;
+  uint64_t delta_read_barrier_cache_hide_before_csn_;
   // List of operands for merge operator.
   MergeContext merge_context_;
   LocalStatistics local_stats_;

@@ -216,34 +216,31 @@ std::vector<GDCTJournalRecord> GlobalDeleteCountTable::GetObsoleteBarrierRecords
 
 bool GlobalDeleteCountTable::MayHideForReader(
     const GDCTKey& key, uint64_t reader_snap_csn) const {
+  return GetReadBarrierSummary(key, reader_snap_csn).MayHide();
+}
+
+GDCTReadBarrierSummary GlobalDeleteCountTable::GetReadBarrierSummary(
+    const GDCTKey& key, uint64_t reader_snap_csn) const {
+  GDCTReadBarrierSummary summary;
   const auto& shard = GetShard(key);
   std::shared_lock<std::shared_mutex> lock(shard.mutex);
   auto it = shard.table.find(key);
-  if (it == shard.table.end()) return false;
+  if (it == shard.table.end()) return summary;
 
   const auto& entry = it->second;
   for (const auto& barrier : entry.committed_barriers) {
-    if (reader_snap_csn > barrier.publish_csn) {
-      return true;  // publish_csn condition met; need row_csn to decide
+    if (reader_snap_csn <= barrier.publish_csn) {
+      continue;
     }
+    summary.hide_before_csn =
+        std::max(summary.hide_before_csn, barrier.scan_min_csn);
   }
-  return false;
+  return summary;
 }
 
 bool GlobalDeleteCountTable::ShouldHideForRead(
     const GDCTKey& key, uint64_t row_csn, uint64_t reader_snap_csn) const {
-  const auto& shard = GetShard(key);
-  std::shared_lock<std::shared_mutex> lock(shard.mutex);
-  auto it = shard.table.find(key);
-  if (it == shard.table.end()) return false;
-
-  const auto& entry = it->second;
-  for (const auto& barrier : entry.committed_barriers) {
-    if (reader_snap_csn <= barrier.publish_csn) continue;
-    if (row_csn >= barrier.scan_min_csn) continue;
-    return true;
-  }
-  return false;
+  return GetReadBarrierSummary(key, reader_snap_csn).ShouldHide(row_csn);
 }
 
 bool GlobalDeleteCountTable::MayDropForCompaction(

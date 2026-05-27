@@ -36,6 +36,18 @@ struct GDCTBarrier {
   SequenceNumber publish_lsn = 0;   // max LSN among intercepted deletes
 };
 
+// Read-path summary for all committed barriers that are visible to one reader
+// snapshot.  It deliberately contains no publish_lsn: read visibility is
+// decided only by reader_snap_csn > publish_csn and row_csn < scan_min_csn.
+struct GDCTReadBarrierSummary {
+  uint64_t hide_before_csn = 0;
+
+  bool MayHide() const { return hide_before_csn > 0; }
+  bool ShouldHide(uint64_t row_csn) const {
+    return MayHide() && row_csn < hide_before_csn;
+  }
+};
+
 struct GDCTFileRef {
   uint64_t file_id = 0;
   SequenceNumber min_seq = 0;
@@ -114,6 +126,8 @@ class GlobalDeleteCountTable {
   // 1,2 (no row_csn needed). Returns false if definitely not hidden.
   bool MayHideForReader(const GDCTKey& key,
                         uint64_t reader_snap_csn) const;
+  GDCTReadBarrierSummary GetReadBarrierSummary(
+      const GDCTKey& key, uint64_t reader_snap_csn) const;
 
   // Read-path: should this Put be hidden from a reader with reader_snap_csn?
   // row_csn = commit CSN of the row.

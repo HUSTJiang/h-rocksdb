@@ -111,3 +111,5 @@ build-debug/
 !transfer.md
 !l0-partition.md
 !gdct-simulation-bench.md
+!gdct-delete-fastpath-optimization-plan.md
+!gdct-read-path-csn-optimization.md

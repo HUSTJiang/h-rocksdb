@@ -8,22 +8,30 @@ OUT_DIR="${ROOT_DIR}/a_test_tmp/bench_runs/${RUN_ID}"
 
 mkdir -p "${OUT_DIR}"
 
+ACTIVE_TABLE_COUNT_VALUE="${ACTIVE_TABLE_COUNT:-4}"
+WRITER_THREADS_PER_TABLE_VALUE="${WRITER_THREADS_PER_TABLE:-8}"
+DEFAULT_SCAN_THREADS=$((ACTIVE_TABLE_COUNT_VALUE * WRITER_THREADS_PER_TABLE_VALUE))
+SCAN_THREADS_VALUE="${SCAN_THREADS:-${DEFAULT_SCAN_THREADS}}"
+
 COMMON_ARGS=(
   --db_root="${OUT_DIR}/db"
+  --workload_model="${WORKLOAD_MODEL:-table_active}"
+  --table_assignment="${TABLE_ASSIGNMENT:-contiguous}"
   --table_count=512
   --cuid_count=10240
   --rows_per_cuid=60000
-  --update_percent=25
+  --active_table_count="${ACTIVE_TABLE_COUNT_VALUE}"
+  --writer_threads_per_table="${WRITER_THREADS_PER_TABLE_VALUE}"
+  --update_rows_per_merge="${UPDATE_ROWS_PER_MERGE:-5000}"
+  --late_writer_rows_per_merge="${LATE_WRITER_ROWS_PER_MERGE:-0}"
   --update_merge_rounds=5
-  --lifecycle_active_cuid_percent=50
-  --lifecycle_concurrent_writer_percent=5
-  --writer_threads=32
   --max_background_jobs=8
-  --max_subcompactions=8
+  --max_subcompactions=1
   --l0_split_factor=1
-  --scan_threads=1
-  --scan_interval_ms=500
-  --scan_range_rows=3000
+  --scan_threads="${SCAN_THREADS_VALUE}"
+  --scan_interval_ms=100
+  --scans_per_cuid="${SCANS_PER_CUID:-200}"
+  --scan_range_rows=1000
   --get_sample_interval=256
   --value_size=64
   --report_interval_seconds=60
