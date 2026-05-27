@@ -2896,15 +2896,74 @@ TEST_F(GDCTTxnTest, GDCTDeleteFastPathFoldsSameCUIDDeletesIntoSingleMarker) {
   ExpectNotFoundAt(GetCurrentCsn(), row3);
 }
 
+TEST_F(GDCTTxnTest, GDCTDeleteFastPathSkipsAlreadyInvisibleKey) {
+  const std::string key = MakeDeltaKey(1, 1, 803, 1, 1);
+  constexpr Xid kBaseXid = 108;
+  constexpr Xid kMergeXid = 109;
+  constexpr Xid kRepeatMergeXid = 110;
+
+  ASSERT_NE(CommitBaselineValue(key, "row", kBaseXid), kInvalidCsn);
+
+  Transaction* merge_txn = BeginNamedTxn(kMergeXid);
+  ASSERT_OK(TxnSetSnapshot(merge_txn));
+  SimulateMergeScanBarrier(merge_txn);
+  ASSERT_OK(merge_txn->Delete(delta_cf_, key));
+  ASSERT_EQ(merge_txn->GetNumDeletes(), 1U);
+
+  CommitSequenceNumber merge_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(merge_txn, &merge_csn));
+  delete merge_txn;
+  oldest_xid_getter_.RefreshOldestXid(kMergeXid + 1);
+
+  auto barriers = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 1U);
+  EXPECT_EQ(barriers[0].publish_csn, merge_csn);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+
+  const auto stats_after_first_delete = GetHotspotManager()->GetRuntimeStats();
+  EXPECT_EQ(stats_after_first_delete.gdct_delete_fast_path_rows, 1U);
+  EXPECT_EQ(stats_after_first_delete.gdct_delete_fast_path_markers, 1U);
+  EXPECT_EQ(stats_after_first_delete.gdct_delete_fast_path_cuids, 1U);
+  EXPECT_EQ(stats_after_first_delete.gdct_committed_barriers, 1U);
+
+  Transaction* repeat_txn = BeginNamedTxn(kRepeatMergeXid);
+  ASSERT_OK(TxnSetSnapshot(repeat_txn));
+  SimulateMergeScanBarrier(repeat_txn);
+
+  const size_t before_delete_bytes = repeat_txn->GetWriteBatch()->GetDataSize();
+  ASSERT_OK(repeat_txn->Delete(delta_cf_, key));
+  ASSERT_EQ(repeat_txn->GetNumDeletes(), 0U);
+  ASSERT_EQ(repeat_txn->GetWriteBatch()->GetDataSize(), before_delete_bytes);
+
+  const auto stats_after_noop_delete = GetHotspotManager()->GetRuntimeStats();
+  EXPECT_EQ(stats_after_noop_delete.gdct_delete_fast_path_rows,
+            stats_after_first_delete.gdct_delete_fast_path_rows);
+  EXPECT_EQ(stats_after_noop_delete.gdct_delete_fast_path_markers,
+            stats_after_first_delete.gdct_delete_fast_path_markers);
+  EXPECT_EQ(stats_after_noop_delete.gdct_delete_fast_path_cuids,
+            stats_after_first_delete.gdct_delete_fast_path_cuids);
+
+  ASSERT_OK(repeat_txn->Put(handles_[0], "gdct-repeat-delete-sentinel",
+                            "sentinel"));
+  CommitSequenceNumber repeat_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(repeat_txn, &repeat_csn));
+  delete repeat_txn;
+  oldest_xid_getter_.RefreshOldestXid(kRepeatMergeXid + 1);
+
+  barriers = GetHotspotManager()->GetDeleteTable().GetAllCommittedBarriers();
+  ASSERT_EQ(barriers.size(), 1U);
+  EXPECT_EQ(barriers[0].publish_csn, merge_csn);
+}
+
 TEST_F(GDCTTxnTest, GDCTDeleteFastPathCanBeDisabled) {
   options.delta_options.enable_gdct_delete_fast_path = false;
   ReopenWithDeltaColumnFamily();
 
-  const std::string row1 = MakeDeltaKey(1, 1, 803, 1, 1);
-  const std::string row2 = MakeDeltaKey(1, 1, 803, 2, 1);
-  constexpr Xid kBaseXid1 = 108;
-  constexpr Xid kBaseXid2 = 109;
-  constexpr Xid kMergeXid = 110;
+  const std::string row1 = MakeDeltaKey(1, 1, 804, 1, 1);
+  const std::string row2 = MakeDeltaKey(1, 1, 804, 2, 1);
+  constexpr Xid kBaseXid1 = 111;
+  constexpr Xid kBaseXid2 = 112;
+  constexpr Xid kMergeXid = 113;
 
   ASSERT_NE(CommitBaselineValue(row1, "row1", kBaseXid1), kInvalidCsn);
   ASSERT_NE(CommitBaselineValue(row2, "row2", kBaseXid2), kInvalidCsn);
@@ -2946,13 +3005,13 @@ TEST_F(GDCTTxnTest, GDCTDeleteFastPathDuplicateLockSkipCanBeDisabled) {
       false;
   ReopenWithDeltaColumnFamily();
 
-  const std::string row1 = MakeDeltaKey(1, 1, 804, 1, 1);
-  const std::string row2 = MakeDeltaKey(1, 1, 804, 2, 1);
-  const std::string row3 = MakeDeltaKey(1, 1, 804, 3, 1);
-  constexpr Xid kBaseXid1 = 111;
-  constexpr Xid kBaseXid2 = 112;
-  constexpr Xid kBaseXid3 = 113;
-  constexpr Xid kMergeXid = 114;
+  const std::string row1 = MakeDeltaKey(1, 1, 805, 1, 1);
+  const std::string row2 = MakeDeltaKey(1, 1, 805, 2, 1);
+  const std::string row3 = MakeDeltaKey(1, 1, 805, 3, 1);
+  constexpr Xid kBaseXid1 = 114;
+  constexpr Xid kBaseXid2 = 115;
+  constexpr Xid kBaseXid3 = 116;
+  constexpr Xid kMergeXid = 117;
 
   ASSERT_NE(CommitBaselineValue(row1, "row1", kBaseXid1), kInvalidCsn);
   ASSERT_NE(CommitBaselineValue(row2, "row2", kBaseXid2), kInvalidCsn);
@@ -2997,9 +3056,9 @@ TEST_F(GDCTTxnTest, GDCTDeleteFastPathIgnoresDefaultColumnFamily) {
   ColumnFamilyHandle* default_cf = handles_[0];
   ASSERT_NE(default_cf, nullptr);
 
-  const std::string key = MakeDeltaKey(1, 1, 805, 1, 1);
-  constexpr Xid kBaseXid = 115;
-  constexpr Xid kMergeXid = 116;
+  const std::string key = MakeDeltaKey(1, 1, 806, 1, 1);
+  constexpr Xid kBaseXid = 118;
+  constexpr Xid kMergeXid = 119;
 
   Transaction* base_txn = BeginNamedTxn(kBaseXid);
   ASSERT_OK(base_txn->Put(default_cf, key, "default-value"));
