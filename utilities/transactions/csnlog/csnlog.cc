@@ -186,7 +186,9 @@ Status CSNLOGCtlData::CSNLogGetCommitSeqNo(uint64_t lsn, CommitSequenceNumber &c
     }
 
     CSN_RWLOCK_RELEASE(pageno);
-    ROCKS_LOG_DEBUG(log, "CSNLogGetCommitSeqNo lsn %llu csn %llu", lsn, csn);
+    // for delta HUST test, donot LOG currently
+    // ROCKS_LOG_DEBUG(log, "CSNLogGetCommitSeqNo lsn %llu csn %llu", lsn, csn);
+
     return status;
 }
 

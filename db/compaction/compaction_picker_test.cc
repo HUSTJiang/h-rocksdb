@@ -974,6 +974,69 @@ TEST_F(CompactionPickerTest, DeltaL0OldParentDisablesParallelCompaction) {
   CleanupTestCompaction(&level_compaction_picker, first.get());
 }
 
+TEST_F(CompactionPickerTest,
+       DeltaL0OldParentOnlyBlocksOverlappingParallelCompaction) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+  mutable_db_options_.delta_l0_max_concurrent_compactions = 2;
+
+  DeltaL0PartitionDirectory directory;
+  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
+    directory.Observe(tableid);
+  }
+  for (uint64_t tableid = 1000; tableid <= 1065; ++tableid) {
+    directory.Observe(tableid);
+  }
+  ASSERT_GE(directory.PartitionCount(), 3U);
+  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
+
+  auto add_current_partition_file = [&](uint32_t file_number,
+                                        uint64_t tableid_min,
+                                        uint64_t tableid_max) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    const DeltaL0Partition partition = directory.Lookup(tableid_min);
+    ASSERT_TRUE(partition.Contains(tableid_max));
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = partition.partition_id;
+    file->delta_l0_meta.partition_generation = partition.generation;
+    file->delta_l0_meta.tableid_min = tableid_min;
+    file->delta_l0_meta.tableid_max = tableid_max;
+  };
+
+  Add(0, 1U, "100", "199", 100U);
+  FileMetaData* const old_parent = file_map_[1U].first;
+  old_parent->delta_l0_meta.valid = true;
+  old_parent->delta_l0_meta.partition_id = 1;
+  old_parent->delta_l0_meta.partition_generation = 0;
+  old_parent->delta_l0_meta.tableid_min = 1;
+  old_parent->delta_l0_meta.tableid_max = 32;
+
+  for (uint32_t file_number : {2U, 3U, 4U, 5U}) {
+    add_current_partition_file(file_number, 1000, 1001);
+  }
+  for (uint32_t file_number : {6U, 7U, 8U, 9U}) {
+    add_current_partition_file(file_number, 1040, 1041);
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
+}
+
 TEST_F(CompactionPickerTest, Level1Trigger) {
   NewVersionStorage(6, kCompactionStyleLevel);
   Add(1, 66U, "150", "200", 1000000000U);

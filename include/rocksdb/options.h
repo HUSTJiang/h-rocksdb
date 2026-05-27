@@ -59,20 +59,43 @@ class WalFilter;
 class FileSystem;
 
 struct DeltaOptions {
+  bool enable_l0_partition = true;
+  bool enable_gdct = true;
+  bool enable_gdct_delete_fast_path = true;
+  bool enable_gdct_delete_fast_path_skip_duplicate_locks = true;
+
   uint64_t gdct_log_compact_size = 33554432;
   uint32_t gdct_flush_threshold_records = 15;
   uint64_t gdct_flush_interval_us = 30000000;
   uint64_t gdct_compact_interval_us = 600000000;
 
   uint32_t sharding_count = 128;
+  uint64_t l0_target_tables_per_partition = 32;
+  uint64_t l0_split_factor = 2;
+  uint64_t l0_min_tables_to_split = 16;
+  uint64_t l0_max_partition_count = 256;
+  uint64_t l0_observed_table_ids_per_partition_snapshot = 128;
 
   bool operator==(const DeltaOptions& other) const {
-  return gdct_log_compact_size == other.gdct_log_compact_size &&
+    return enable_l0_partition == other.enable_l0_partition &&
+           enable_gdct == other.enable_gdct &&
+           enable_gdct_delete_fast_path ==
+               other.enable_gdct_delete_fast_path &&
+           enable_gdct_delete_fast_path_skip_duplicate_locks ==
+               other.enable_gdct_delete_fast_path_skip_duplicate_locks &&
+           gdct_log_compact_size == other.gdct_log_compact_size &&
            gdct_flush_threshold_records ==
                other.gdct_flush_threshold_records &&
            gdct_flush_interval_us == other.gdct_flush_interval_us &&
            gdct_compact_interval_us == other.gdct_compact_interval_us &&
-       sharding_count == other.sharding_count;
+           sharding_count == other.sharding_count &&
+           l0_target_tables_per_partition ==
+               other.l0_target_tables_per_partition &&
+           l0_split_factor == other.l0_split_factor &&
+           l0_min_tables_to_split == other.l0_min_tables_to_split &&
+           l0_max_partition_count == other.l0_max_partition_count &&
+           l0_observed_table_ids_per_partition_snapshot ==
+               other.l0_observed_table_ids_per_partition_snapshot;
   }
 
   bool operator!=(const DeltaOptions& other) const {

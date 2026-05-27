@@ -32,6 +32,7 @@
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
 #include "file/sst_file_manager_impl.h"
@@ -51,6 +52,22 @@
 #include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+DeltaL0PartitionDirectoryOptions BuildDeltaL0PartitionDirectoryOptions(
+    const DeltaOptions& options) {
+  DeltaL0PartitionDirectoryOptions directory_options;
+  directory_options.target_tables_per_partition =
+      options.l0_target_tables_per_partition;
+  directory_options.split_factor = options.l0_split_factor;
+  directory_options.min_tables_to_split = options.l0_min_tables_to_split;
+  directory_options.max_partition_count =
+      static_cast<size_t>(options.l0_max_partition_count);
+  directory_options.observed_table_ids_per_partition_snapshot =
+      options.l0_observed_table_ids_per_partition_snapshot;
+  return directory_options;
+}
+}  // namespace
 
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
@@ -626,8 +643,18 @@ ColumnFamilyData::ColumnFamilyData(
       mempurge_used_(false),
       next_epoch_number_(1),
       delta_l0_partition_directory_(
-          IsDeltaColumnFamilyName(name) ? new DeltaL0PartitionDirectory()
-                                        : nullptr) {
+          IsDeltaColumnFamilyName(name) &&
+                  initial_cf_options_.delta_options.enable_l0_partition
+              ? new DeltaL0PartitionDirectory(
+                    BuildDeltaL0PartitionDirectoryOptions(
+                        initial_cf_options_.delta_options))
+              : nullptr),
+      gdct_manifest_table_(
+          IsDeltaColumnFamilyName(name) &&
+                  initial_cf_options_.delta_options.enable_gdct
+              ? new GlobalDeleteCountTable(
+                    initial_cf_options_.delta_options.sharding_count)
+              : nullptr) {
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -1678,8 +1705,59 @@ void ColumnFamilyData::RecoverDeltaL0PartitionDirectory() {
   }
 }
 
+Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
+  if (!IsDeltaColumnFamily() || gdct_manifest_table_ == nullptr) {
+    return Status::OK();
+  }
+
+  for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    gdct_manifest_table_->PublishCommittedRecord(
+        key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& barrier : edit.GetGDCTBarrierErases()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    gdct_manifest_table_->EraseCommittedBarrier(
+        key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
+    if (delta.cuid_min_seqs.empty()) {
+      continue;
+    }
+    if (delta.op == GDCTFileRefDeltaOp::kAdd) {
+      for (const auto& [cuid, min_seq] : delta.cuid_min_seqs) {
+        GDCTFileRef file_ref;
+        file_ref.file_id = delta.file_id;
+        file_ref.min_seq = min_seq;
+        GDCTKey key;
+        key.cuid = cuid;
+        gdct_manifest_table_->ApplyFlushChange(key, file_ref);
+      }
+    } else {
+      const std::vector<uint64_t> file_ids{delta.file_id};
+      for (const auto& [cuid, min_seq] : delta.cuid_min_seqs) {
+        (void)min_seq;
+        GDCTKey key;
+        key.cuid = cuid;
+        gdct_manifest_table_->UntrackFiles(key, file_ids);
+      }
+    }
+  }
+  return Status::OK();
+}
+
 bool ColumnFamilyData::IsDeltaColumnFamily() const {
   return IsDeltaColumnFamilyName(name_);
+}
+
+bool ColumnFamilyData::IsDeltaL0PartitionEnabled() const {
+  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_l0_partition;
+}
+
+bool ColumnFamilyData::IsGDCTEnabled() const {
+  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_gdct;
 }
 
 ColumnFamilySet::ColumnFamilySet(const std::string& dbname,

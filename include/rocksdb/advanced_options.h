@@ -683,6 +683,14 @@ struct AdvancedColumnFamilyOptions {
   // Dynamically changeable through SetOptions() API
   uint64_t max_compaction_bytes = 0;
 
+  // Delta L0 partition byte trigger. When non-zero, Delta column families use
+  // this value as the per-current-partition L0 byte threshold for compaction
+  // pressure. Value 0 keeps the historical behavior of reusing
+  // max_compaction_bytes.
+  //
+  // Dynamically changeable through SetOptions() API
+  uint64_t delta_l0_partition_max_bytes = 0;
+
   // When setting up compaction input files, we ignore the
   // `max_compaction_bytes` limit when pulling in input files that are entirely
   // within output key range.

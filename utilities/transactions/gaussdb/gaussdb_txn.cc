@@ -75,6 +75,7 @@ GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
   assert(active_internal_iterators_.empty());
   active_internal_iterators_.clear();
   untracked_keys_.clear();
+  pending_gdct_fast_path_deletes_.clear();
 }
 
 GaussdbTxn::~GaussdbTxn() {
@@ -129,6 +130,7 @@ void GaussdbTxn::Initialize(const TransactionOptions& txn_options) {
   assert(active_internal_iterators_.empty());
   active_internal_iterators_.clear();
   untracked_keys_.clear();
+  pending_gdct_fast_path_deletes_.clear();
 }
 
 SequenceNumber GaussdbTxn::CalcMaxUnprepSeqBarrier() const {
@@ -210,9 +212,121 @@ Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
   });
 }
 
+bool GaussdbTxn::CanAttemptGDCTDeleteFastPath(
+    ColumnFamilyHandle* column_family) const {
+  if (validation_csn_ == kInvalidCsn || merge_scan_min_csn_ == 0) {
+    return false;
+  }
+  if (save_points_ != nullptr && !save_points_->empty()) {
+    return false;
+  }
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  if (hotspot_mgr == nullptr) {
+    return false;
+  }
+  if (!hotspot_mgr->IsGDCTDeleteFastPathEnabled()) {
+    return false;
+  }
+
+  ColumnFamilyHandle* cfh =
+      column_family != nullptr ? column_family : db_impl_->DefaultColumnFamily();
+  return cfh != nullptr && hotspot_mgr->IsDeltaColumnFamily(cfh->GetName());
+}
+
+bool GaussdbTxn::ShouldUseGDCTDeleteFastPath(
+    ColumnFamilyHandle* column_family, const Slice& key,
+    GDCTKey* gdct_key) const {
+  if (!CanAttemptGDCTDeleteFastPath(column_family)) return false;
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  assert(hotspot_mgr != nullptr);
+  return hotspot_mgr->ExtractGDCTKey(key, gdct_key);
+}
+
+Status GaussdbTxn::ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+    ColumnFamilyHandle* column_family, const Slice& key, bool* skip) {
+  assert(skip != nullptr);
+  *skip = false;
+  if (validation_csn_ == kInvalidCsn || xid_ == kInvalidXid) {
+    return Status::OK();
+  }
+
+  ReadOptions read_options;
+  read_options.snapshot_csn = validation_csn_;
+  read_options.xmin = xid_;
+
+  std::string value_buf;
+  PinnableSlice value(&value_buf);
+  Status s = Get(read_options, column_family, key, &value);
+  if (s.IsNotFound()) {
+    *skip = true;
+    return Status::OK();
+  }
+  return s;
+}
+
+bool GaussdbTxn::HasPendingGDCTDeleteFastPathMarker(
+    const GDCTKey& gdct_key) const {
+  for (const auto& pending : pending_gdct_fast_path_deletes_) {
+    if (pending.gdct_key == gdct_key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GaussdbTxn::ShouldSkipDuplicateGDCTDeleteFastPathLocks() const {
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  return hotspot_mgr != nullptr &&
+         hotspot_mgr->ShouldSkipDuplicateGDCTDeleteFastPathLocks();
+}
+
+Status GaussdbTxn::RecordGDCTDeleteFastPathMarker(
+    ColumnFamilyHandle* column_family, const Slice& key,
+    const GDCTKey& gdct_key, bool marker_exists, bool skipped_lock) {
+  if (!marker_exists) {
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (!s.ok()) {
+      return s;
+    }
+    pending_gdct_fast_path_deletes_.push_back({gdct_key});
+  }
+
+  if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+    hotspot_mgr->RecordGDCTDeleteFastPath(!marker_exists, skipped_lock);
+  }
+  ++num_deletes_;
+  return Status::OK();
+}
+
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
                           const bool assume_tracked) {
   return HandleWrite([&]() {
+    GDCTKey gdct_key;
+    if (ShouldUseGDCTDeleteFastPath(column_family, key, &gdct_key)) {
+      bool skip_invisible_key = false;
+      Status visible = ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+          column_family, key, &skip_invisible_key);
+      if (!visible.ok()) {
+        return visible;
+      }
+      if (skip_invisible_key) {
+        return Status::OK();
+      }
+      const bool marker_exists =
+          HasPendingGDCTDeleteFastPathMarker(gdct_key);
+      const bool skipped_lock =
+          marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
+      if (!skipped_lock) {
+        const bool do_validate = !assume_tracked;
+        Status s = TryLock(column_family, key, false /* read_only */,
+                           true /* exclusive */, do_validate, assume_tracked);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+      return RecordGDCTDeleteFastPathMarker(
+          column_family, key, gdct_key, marker_exists, skipped_lock);
+    }
     return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
 }
@@ -220,6 +334,47 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
                           const SliceParts& key, const bool assume_tracked) {
   return HandleWrite([&]() {
+    if (CanAttemptGDCTDeleteFastPath(column_family)) {
+      size_t key_size = 0;
+      for (int i = 0; i < key.num_parts; ++i) {
+        key_size += key.parts[i].size();
+      }
+      std::string key_buf;
+      key_buf.reserve(key_size);
+      for (int i = 0; i < key.num_parts; ++i) {
+        key_buf.append(key.parts[i].data(), key.parts[i].size());
+      }
+
+      GDCTKey gdct_key;
+      Slice key_slice(key_buf);
+      if (ShouldUseGDCTDeleteFastPath(column_family, key_slice, &gdct_key)) {
+        bool skip_invisible_key = false;
+        Status visible = ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+            column_family, key_slice, &skip_invisible_key);
+        if (!visible.ok()) {
+          return visible;
+        }
+        if (skip_invisible_key) {
+          return Status::OK();
+        }
+        const bool marker_exists =
+            HasPendingGDCTDeleteFastPathMarker(gdct_key);
+        const bool skipped_lock =
+            marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
+        if (!skipped_lock) {
+          const bool do_validate = !assume_tracked;
+          Status s = TryLock(column_family, key_slice, false /* read_only */,
+                             true /* exclusive */, do_validate,
+                             assume_tracked);
+          if (!s.ok()) {
+            return s;
+          }
+        }
+        return RecordGDCTDeleteFastPathMarker(column_family, key_slice,
+                                             gdct_key, marker_exists,
+                                             skipped_lock);
+      }
+    }
     return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
 }
@@ -533,25 +688,21 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
 
-  // for delta HUST
-  // For non-prepared delete-containing batches that belong to a GDCT
-  // transaction (validation_csn_ is set), activate the TLS intercept context
-  // so that HotspotManager::InterceptDelete can capture the merge metadata
-  // and suppress the tombstone.
   const bool set_gdct_tls =
-      (!prepared && include_data && validation_csn_ != kInvalidCsn);
+      include_data && validation_csn_ != kInvalidCsn;
   if (set_gdct_tls) {
     auto& ctx = GetGDCTInterceptContext();
     ctx.xid = xid_;
-    ctx.scan_seq_barrier = merge_scan_seq_barrier_;
+    ctx.scan_min_csn = merge_scan_min_csn_;
+    ctx.intercepted_delete = false;
     ctx.valid = true;
   }
-
   s = db_impl_->WriteImpl(*write_options_ptr, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
-
+  const bool intercepted_delete =
+      set_gdct_tls && GetGDCTInterceptContext().intercepted_delete;
   if (set_gdct_tls) {
     GetGDCTInterceptContext().valid = false;
   }
@@ -589,6 +740,12 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // definition of unprep_seqs_.
   if (include_data) {
     unprep_seqs_[prepare_seq] = batch_cnt;
+  }
+  if (intercepted_delete) {
+    if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+      hotspot_mgr->UpdatePendingMergePublishLSN(
+          xid_, seq_used + static_cast<SequenceNumber>(batch_cnt) - 1);
+    }
   }
   InvariantCheckAfterDBWrite(prepared ? WriteDBReason::Prepare
                                       : WriteDBReason::Write);
@@ -838,7 +995,10 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   if (validation_csn_ != kInvalidCsn) {
     auto* hotspot_mgr = db_impl_->GetHotspotManager();
     if (hotspot_mgr) {
-      hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      if (!s.ok()) {
+        return s;
+      }
     }
   }
 
@@ -1006,8 +1166,9 @@ void GaussdbTxn::Clear() {
   }
   active_internal_iterators_.clear();
   untracked_keys_.clear();
-  // for delta HUST, reset merge_scan_seq_barrier_ to 0
-  merge_scan_seq_barrier_ = 0;
+  // for delta HUST, reset merge scan barrier to 0
+  merge_scan_min_csn_ = 0;
+  pending_gdct_fast_path_deletes_.clear();
   TransactionBaseImpl::Clear();
 }
 
@@ -1190,8 +1351,6 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-  // for delta HUST, set callback in read
-  callback.SetPendingDeltaBarrier(merge_scan_seq_barrier_);
   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
                                       keys, values, statuses, sorted_input,
                                       &callback);
@@ -1222,8 +1381,6 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-  // for delta HUST, set callback in read
-  callback.SetPendingDeltaBarrier(merge_scan_seq_barrier_);
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
                                             value, &callback);
   if (LIKELY(callback.valid())) {
@@ -1503,22 +1660,6 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
     return Status::InvalidArgument("Cannot decrease csn for validation");
   }
   validation_csn_ = csn;
-
-  // for delta HUST
-  // GDCT :Force flush the current WriteBatch to DB. This guarantees that all
-  // Updates appended prior to this snapshot get a concrete SequenceNumber <=
-  // CalcMaxUnprepSeqBarrier(). Any subsequent Update appended after this will
-  // land in a new WriteBatch and receive an LSN > the barrier.
-  Status s = FlushWriteBatchToDB(false);
-  if (!s.ok()) {
-    return s;
-  }
-
-  // The absolute LSN barrier for this Delta Merge scan is the max of the globally
-  // latest visible LSN and our transaction's internal flushed LSNs.
-  merge_scan_seq_barrier_ = std::max(db_impl_->GetLatestSequenceNumber(),
-                                     CalcMaxUnprepSeqBarrier());
-
   return Status::OK();
 }
 
@@ -1526,7 +1667,9 @@ CommitSequenceNumber GaussdbTxn::GetValidationCsn() { return validation_csn_; }
 
 void GaussdbTxn::ClearSnapshot() {
   validation_csn_ = kInvalidCsn;
-  merge_scan_seq_barrier_ = 0;
+  // for delta HUST
+  merge_scan_min_csn_ = 0;
+  pending_gdct_fast_path_deletes_.clear();
 }
 
 Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }
@@ -1535,7 +1678,28 @@ Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
     CommitSequenceNumber csn) {
   // For each duplicate key we account for a new sub-batch
   const size_t batch_cnt = GetWriteBatch()->SubBatchCnt();
-  return CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), batch_cnt, csn);
+  Status s =
+      CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), batch_cnt, csn);
+  if (!s.ok()) {
+    return s;
+  }
+
+  // for delta HUST
+  // When a delta-merge txn commits without any prior flushed batches, its
+  // merge deletes go through the commit-with-data path directly. The GDCT
+  // tombstone interception already happened during WriteImpl, so we must
+  // publish the committed barrier here as well instead of relying on the
+  // prepared-commit path only.
+  if (validation_csn_ != kInvalidCsn) {
+    auto* hotspot_mgr = db_impl_->GetHotspotManager();
+    if (hotspot_mgr) {
+      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  return s;
 }
 
 Status GaussdbTxn::CommitBatchInternal(WriteBatch* batch, size_t batch_cnt,

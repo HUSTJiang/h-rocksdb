@@ -270,6 +270,95 @@ TEST_F(VersionEditTest, ColumnFamilyTest) {
   TestEncodeDecode(edit);
 }
 
+TEST_F(VersionEditTest, EncodeDecodeGDCTManifestRecords) {
+  VersionEdit edit;
+  edit.SetColumnFamily(7);
+  edit.AddGDCTBarrier(/*cuid=*/101, /*scan_min_csn=*/11,
+                      /*publish_csn=*/21, /*publish_lsn=*/31);
+  edit.AddGDCTBarrier(/*cuid=*/102, /*scan_min_csn=*/12,
+                      /*publish_csn=*/22, /*publish_lsn=*/32);
+  edit.EraseGDCTBarrier(/*cuid=*/101, /*scan_min_csn=*/11,
+                        /*publish_csn=*/21, /*publish_lsn=*/31);
+  edit.AddGDCTFileRefDelta(/*file_id=*/9001, GDCTFileRefDeltaOp::kAdd,
+                           {{101, 55}, {102, 77}});
+  edit.AddGDCTFileRefDelta(/*file_id=*/9002, GDCTFileRefDeltaOp::kDel,
+                           {{101, 0}, {103, 0}});
+
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+
+  VersionEdit parsed;
+  ASSERT_OK(parsed.DecodeFrom(encoded));
+  ASSERT_EQ(parsed.GetColumnFamily(), 7U);
+
+  const auto& adds = parsed.GetGDCTBarrierAdds();
+  ASSERT_EQ(adds.size(), 2U);
+  EXPECT_EQ(adds[0].cuid, 101U);
+  EXPECT_EQ(adds[0].scan_min_csn, 11U);
+  EXPECT_EQ(adds[0].publish_csn, 21U);
+  EXPECT_EQ(adds[0].publish_lsn, 31U);
+  EXPECT_EQ(adds[1].cuid, 102U);
+
+  const auto& erases = parsed.GetGDCTBarrierErases();
+  ASSERT_EQ(erases.size(), 1U);
+  EXPECT_EQ(erases[0].cuid, 101U);
+  EXPECT_EQ(erases[0].publish_lsn, 31U);
+
+  const auto& deltas = parsed.GetGDCTFileRefDeltas();
+  ASSERT_EQ(deltas.size(), 2U);
+  EXPECT_EQ(deltas[0].file_id, 9001U);
+  EXPECT_EQ(deltas[0].op, GDCTFileRefDeltaOp::kAdd);
+  ASSERT_EQ(deltas[0].cuid_min_seqs.size(), 2U);
+  EXPECT_EQ(deltas[0].cuid_min_seqs[0].first, 101U);
+  EXPECT_EQ(deltas[0].cuid_min_seqs[0].second, 55U);
+  EXPECT_EQ(deltas[0].cuid_min_seqs[1].first, 102U);
+  EXPECT_EQ(deltas[0].cuid_min_seqs[1].second, 77U);
+  EXPECT_EQ(deltas[1].file_id, 9002U);
+  EXPECT_EQ(deltas[1].op, GDCTFileRefDeltaOp::kDel);
+  ASSERT_EQ(deltas[1].cuid_min_seqs.size(), 2U);
+  EXPECT_EQ(deltas[1].cuid_min_seqs[0].first, 101U);
+  EXPECT_EQ(deltas[1].cuid_min_seqs[1].first, 103U);
+}
+
+TEST_F(VersionEditTest, DecodeRejectsUnknownGDCTFileRefDeltaOp) {
+  std::string encoded;
+  PutVarint32(&encoded, Tag::kColumnFamily);
+  PutVarint32(&encoded, 9);
+  PutVarint32(&encoded, Tag::kGDCTFileRefDelta);
+
+  std::string payload;
+  PutVarint64(&payload, 1234);
+  PutVarint32(&payload, 99);
+  PutVarint32(&payload, 1);
+  PutVarint64(&payload, 77);
+  PutVarint64(&payload, 88);
+  PutLengthPrefixedSlice(&encoded, payload);
+
+  VersionEdit parsed;
+  Status s = parsed.DecodeFrom(encoded);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_NE(s.ToString().find("Unknown GDCT file_ref delta op"),
+            std::string::npos)
+      << s.ToString();
+}
+
+TEST_F(VersionEditTest, DecodeRejectsTruncatedGDCTBarrierRecord) {
+  std::string encoded;
+  PutVarint32(&encoded, Tag::kGDCTBarrierAdd);
+
+  std::string payload;
+  PutVarint64(&payload, 101);
+  PutVarint64(&payload, 202);
+  PutLengthPrefixedSlice(&encoded, payload);
+
+  VersionEdit parsed;
+  Status s = parsed.DecodeFrom(encoded);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_NE(s.ToString().find("Invalid GDCT barrier manifest record"),
+            std::string::npos)
+      << s.ToString();
+}
+
 TEST_F(VersionEditTest, MinLogNumberToKeep) {
   VersionEdit edit;
   edit.SetMinLogNumberToKeep(13);

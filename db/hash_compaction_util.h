@@ -72,15 +72,15 @@ inline ColumnFamilyOptions StripDeltaOptions(
 inline ColumnFamilyOptions ValidationOptionsForCFName(
     const ImmutableDBOptions& db_options, const ColumnFamilyOptions& cf_options,
     const std::string& cf_name) {
-  ColumnFamilyOptions result =
-      SanitizeOptionsForCFName(db_options, cf_options, cf_name);
   if (IsIndexColumnFamilyName(cf_name)) {
+    ColumnFamilyOptions result =
+        SanitizeOptionsForCFName(db_options, cf_options, cf_name);
     return StripDeltaOptions(result);
   }
   if (IsDeltaColumnFamilyName(cf_name)) {
-    return StripHashCompactionOptions(result);
+    return StripHashCompactionOptions(cf_options);
   }
-  return StripDeltaOptions(StripHashCompactionOptions(result));
+  return StripDeltaOptions(StripHashCompactionOptions(cf_options));
 }
 
 inline Slice MaybeHashPrefixLookupKey(ColumnFamilyHandle* column_family,

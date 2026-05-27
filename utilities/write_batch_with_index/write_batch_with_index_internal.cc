@@ -6,7 +6,12 @@
 
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
+#if defined(OS_FREEBSD) || defined(OS_OPENBSD) || defined(OS_NETBSD) || \
+    defined(OS_DRAGONFLYBSD) || defined(OS_ANDROID)
+#include <sys/endian.h>
+#else
 #include <endian.h>
+#endif
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"

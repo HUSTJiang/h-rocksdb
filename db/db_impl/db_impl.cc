@@ -310,7 +310,10 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
   if (hotspot_manager_) {
     return;
   }
-  if (!IsDeltaColumnFamilyName(delta_cf_name)) {
+  // for delta HUST
+  // GDCT/HotspotManager is controlled by the DeltaOptions on the delta CF.
+  if (!IsDeltaColumnFamilyName(delta_cf_name) ||
+      !options.delta_options.enable_gdct) {
     return;
   }
 
@@ -323,8 +326,9 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
   hotspot_manager_ = std::make_shared<HotspotManager>(
       options, hotspot_dir, delta_cf_name,
       &delta_cfd->internal_comparator());
+  hotspot_manager_->SetScheduleDeltaWorkCallback(
+      [this]() { RequestDeltaWork(); });
   immutable_db_options_.hotspot_manager = hotspot_manager_;
-
   // for delta HUST
   // Inject DeltaCUIDCollectorFactory so every SST in the delta CF will embed
   // a gdct_cuids property used for GDCT file-reference tracking and GC.
@@ -342,9 +346,38 @@ void DBImpl::InitializeHotspotManager(const ImmutableOptions& options,
   MaybeScheduleDeltaWork();
 }
 
+// for delta HUST
+Status DBImpl::ApplyGDCTManifestEdit(ColumnFamilyData* cfd,
+                                     VersionEdit* edit) {
+  if (cfd == nullptr || edit == nullptr) {
+    return Status::InvalidArgument("invalid GDCT manifest edit");
+  }
+
+  edit->SetColumnFamily(cfd->GetID());
+  InstrumentedMutexLock l(&mutex_);
+  Status status = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+                                         edit, &mutex_,
+                                         directories_.GetDbDir());
+  if (!status.ok()) {
+    if (versions_->io_status().IsIOError()) {
+      status = error_handler_.SetBGError(
+          versions_->io_status(), BackgroundErrorReason::kManifestWrite);
+    } else {
+      status = error_handler_.SetBGError(status,
+                                         BackgroundErrorReason::kManifestWrite);
+    }
+  }
+  return status;
+}
+
 void DBImpl::BGWorkDelta(void* arg) {
   auto* db = reinterpret_cast<DBImpl*>(arg);
   db->BackgroundDeltaWork();
+}
+
+void DBImpl::BGWorkDeltaRequest(void* arg) {
+  auto* db = reinterpret_cast<DBImpl*>(arg);
+  db->BackgroundDeltaRequest();
 }
 
 void DBImpl::MaybeScheduleDeltaWork() {
@@ -364,11 +397,28 @@ void DBImpl::MaybeScheduleDeltaWork() {
   env_->Schedule(&DBImpl::BGWorkDelta, this, Env::Priority::LOW, nullptr);
 }
 
+void DBImpl::RequestDeltaWork() {
+  bool expected = false;
+  if (!bg_delta_request_scheduled_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return;
+  }
+  env_->Schedule(&DBImpl::BGWorkDeltaRequest, this, Env::Priority::LOW,
+                 nullptr);
+}
+
+void DBImpl::BackgroundDeltaRequest() {
+  InstrumentedMutexLock l(&mutex_);
+  bg_delta_request_scheduled_.store(false, std::memory_order_release);
+  MaybeScheduleDeltaWork();
+}
+
 void DBImpl::BackgroundDeltaWork() {
   TEST_SYNC_POINT("DBImpl::BackgroundDeltaWork:Start");
 
-  if (hotspot_manager_) {
-    hotspot_manager_->CompactAndFlushGDCTLogIfNeeded();
+  if (!shutting_down_.load(std::memory_order_acquire) && hotspot_manager_) {
+    hotspot_manager_->PruneObsoleteBarriersIfNeeded();
   }
 
   InstrumentedMutexLock l(&mutex_);
@@ -1860,6 +1910,7 @@ void DBImpl::BackgroundCallPurge() {
 
     const std::string& fname = purge_file.fname;
     const std::string& dir_to_sync = purge_file.dir_to_sync;
+    const std::string& gdct_cuid_blob = purge_file.gdct_cuid_blob;
     FileType type = purge_file.type;
     uint64_t number = purge_file.number;
     int job_id = purge_file.job_id;
@@ -1867,7 +1918,14 @@ void DBImpl::BackgroundCallPurge() {
     purge_files_.erase(it);
 
     mutex_.Unlock();
-    DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    // for delta HUST
+    Status s = DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    if (s.ok() && type == kTableFile && !gdct_cuid_blob.empty()) {
+      HotspotManager* hotspot_manager = immutable_db_options_.hotspot_manager.get();
+      if (hotspot_manager != nullptr) {
+        hotspot_manager->RemoveSSTFromGDCT(number, gdct_cuid_blob);
+      }
+    }
     mutex_.Lock();
   }
 
@@ -2402,6 +2460,24 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
       PERF_COUNTER_ADD(get_read_bytes, size);
     }
 
+    // for delta HUST
+    // Apply GDCT committed-barrier visibility before releasing SuperVersion,
+    // since hiding may reset PinnableSlice cleanups tied to this read.
+    if (s.ok() && get_impl_options.get_value && hotspot_manager_ != nullptr &&
+        hotspot_manager_->IsDeltaColumnFamily(cfd->GetName()) &&
+        lookup_seq != nullptr && *lookup_seq != kMaxSequenceNumber) {
+      bool should_hide = hotspot_manager_->ShouldHideForRead(
+          key, *lookup_seq, static_cast<uint64_t>(read_options.snapshot_csn));
+      if (should_hide) {
+        if (get_impl_options.timestamp != nullptr) {
+          get_impl_options.timestamp->clear();
+        }
+        if (get_impl_options.value_found != nullptr) {
+          *get_impl_options.value_found = false;
+        }
+        s = Status::NotFound();
+      }
+    }
     ReturnAndCleanupSuperVersion(cfd, sv);
     // for delta HUST
     // 先按 txn-local pending barrier 处理 self-read，再按 GDCT 的
@@ -4606,7 +4682,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
         }
         vstorage->ComputeCompactionScore(*cfd->ioptions(),
                                          *cfd->GetLatestMutableCFOptions(),
-                                         cfd->IsDeltaColumnFamily());
+                                         cfd->IsDeltaL0PartitionEnabled());
       }
     }
     if (edit.GetDeletedFiles().empty()) {

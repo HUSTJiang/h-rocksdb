@@ -36,7 +36,6 @@ CompactionIterator::CompactionIterator(
     const Compaction* compaction, const CompactionFilter* compaction_filter,
     // for delta HUST
     HotspotManager* hotspot_manager, bool enable_gdct_compaction_drop,
-    uint64_t oldest_active_read_epoch,
     const std::atomic<bool>* shutting_down,
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
@@ -51,7 +50,7 @@ CompactionIterator::CompactionIterator(
           std::unique_ptr<CompactionProxy>(
               compaction ? new RealCompaction(compaction) : nullptr),
           compaction_filter, hotspot_manager, enable_gdct_compaction_drop,
-          oldest_active_read_epoch, shutting_down, info_log, full_history_ts_low,
+          shutting_down, info_log, full_history_ts_low,
           preserve_time_min_seqno, preclude_last_level_min_seqno) {}
 
 CompactionIterator::CompactionIterator(
@@ -68,7 +67,6 @@ CompactionIterator::CompactionIterator(
     const CompactionFilter* compaction_filter,
     // for delta HUST
     HotspotManager* hotspot_manager, bool enable_gdct_compaction_drop,
-    uint64_t oldest_active_read_epoch,
     const std::atomic<bool>* shutting_down,
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
@@ -93,7 +91,6 @@ CompactionIterator::CompactionIterator(
       // for delta HUST
       hotspot_manager_(hotspot_manager),
       enable_gdct_compaction_drop_(enable_gdct_compaction_drop),
-      oldest_active_read_epoch_(oldest_active_read_epoch),
       shutting_down_(shutting_down),
       manual_compaction_canceled_(manual_compaction_canceled),
       bottommost_level_(!compaction_ ? false
@@ -512,8 +509,7 @@ bool CompactionIterator::ShouldDropForGDCTCompaction() const {
     return false;
   }
   return hotspot_manager_->ShouldDropDuringCompaction(
-      ikey_.user_key, ikey_.sequence,
-      hotspot_manager_->GetOldestActiveReaderSnapCsn());
+      ikey_.user_key, ikey_.sequence);
 }
 
 void CompactionIterator::NextFromInput() {

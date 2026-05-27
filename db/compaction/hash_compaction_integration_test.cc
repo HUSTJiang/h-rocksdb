@@ -1047,8 +1047,57 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
 
   // Force one key's latest version to route from bottom while non-bottom filters
-  // can return authoritative miss.
-  const std::string present_key = "semantics_present_bottom_key";
+  // can return authoritative miss. Pick the key from the current seeded filter
+  // state instead of relying on a fixed key, since the seed data intentionally
+  // creates overflow buckets in a small filter.
+  const auto find_authoritative_miss_candidate =
+      [&](const std::string& prefix) {
+        auto* seeded_cfd = GetDefaultCfd(db.get());
+        EXPECT_NE(seeded_cfd, nullptr);
+        if (seeded_cfd == nullptr) {
+          return std::string();
+        }
+        auto* seeded_filter_mgr = seeded_cfd->hash_cuckoo_filter_mgr();
+        EXPECT_NE(seeded_filter_mgr, nullptr);
+        auto seeded_hash_filter_state =
+            seeded_cfd->current()->hash_filter_state();
+        EXPECT_NE(seeded_hash_filter_state, nullptr);
+        if (seeded_filter_mgr == nullptr ||
+            seeded_hash_filter_state == nullptr) {
+          return std::string();
+        }
+        for (uint32_t i = 0; i < 500000; ++i) {
+          const std::string candidate = prefix + std::to_string(i);
+          const uint32_t hash_value = HashKeyAdapter::GetHashValue(candidate);
+          const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+          KSE kse{};
+          bool authoritative_miss = true;
+          for (uint32_t logical_level = 0;
+               logical_level + 1 < static_cast<uint32_t>(options.num_levels);
+               ++logical_level) {
+            const uint32_t partition_id =
+                HashTreeRouting::GlobalPartitionIndex(
+                    options.hash_fanout, logical_level, hash_value);
+            if (!seeded_hash_filter_state->IsPartitionMissAuthoritative(
+                    partition_id) ||
+                !seeded_hash_filter_state->IsBucketMissAuthoritative(
+                    partition_id, filter_key) ||
+                seeded_filter_mgr->LookupInFilter(
+                    seeded_hash_filter_state, partition_id, filter_key, &kse) !=
+                    HashFilterLookupResult::kMiss) {
+              authoritative_miss = false;
+              break;
+            }
+          }
+          if (authoritative_miss) {
+            return candidate;
+          }
+        }
+        return std::string();
+      };
+  const std::string present_key =
+      find_authoritative_miss_candidate("semantics_present_bottom_key_");
+  ASSERT_FALSE(present_key.empty());
   for (int version = 1; version <= 4; ++version) {
     ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), present_key,
                       "value_" + std::to_string(version)));
@@ -1096,7 +1145,9 @@ TEST_F(HashCompactionIntegrationTest,
 
     const Comparator* user_comparator =
         cfd->internal_comparator().user_comparator();
-    const Slice user_key(key);
+    std::string stored_key;
+    HashKeyAdapter::MakeStoredUserKey(&stored_key, key);
+    const Slice user_key(stored_key);
     const auto file_it = std::lower_bound(
         it->second.begin(), it->second.end(), user_key,
         [user_comparator](const FileMetaData* file, const Slice& target_key) {
@@ -1164,20 +1215,25 @@ TEST_F(HashCompactionIntegrationTest,
   // Choose an existing key that satisfies non-bottom authoritative miss and
   // bucket-authoritative requirements.
   std::unordered_map<std::string, std::string> expected_values;
+  std::vector<std::pair<std::string, std::string>> expected_entries;
   for (int i = 0; i < kNumSeeds; ++i) {
-    expected_values.emplace(inserted_keys[static_cast<size_t>(i)],
-                            "seed_value_" + std::to_string(i));
+    const std::string value = "seed_value_" + std::to_string(i);
+    expected_values.emplace(inserted_keys[static_cast<size_t>(i)], value);
+    expected_entries.emplace_back(inserted_keys[static_cast<size_t>(i)],
+                                  value);
   }
   expected_values[present_key] = "value_4";
+  expected_entries.emplace_back(present_key, "value_4");
 
   std::string authoritative_present_key;
   {
-    for (const auto& [key, ignored_value] : expected_values) {
+    for (const auto& [key, ignored_value] : expected_entries) {
       (void)ignored_value;
       bool has_overflow_bucket = false;
       if (check_non_bottom_miss_authoritative(
               key, /*expect_bucket_authoritative=*/true,
-              &has_overflow_bucket)) {
+              &has_overflow_bucket) &&
+          bottom_has_candidate_for_key(key)) {
         authoritative_present_key = key;
         break;
       }

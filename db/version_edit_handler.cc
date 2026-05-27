@@ -20,6 +20,19 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+
+// for delta HUST
+Status ApplyGDCTManifestRecords(ColumnFamilyData* cfd,
+                                const VersionEdit& edit) {
+  if (cfd == nullptr || !cfd->IsDeltaColumnFamily()) {
+    return Status::OK();
+  }
+  return cfd->ApplyGDCTManifestRecords(edit);
+}
+
+}  // namespace
+
 void VersionEditHandlerBase::Iterate(log::Reader& reader,
                                      Status* log_read_status) {
   Slice record;
@@ -324,6 +337,10 @@ Status VersionEditHandler::OnNonCfOperation(VersionEdit& edit,
           mv_builder_iter->second->AddAllDeleteEdit(edit);
         } else {
           s = builder_iter->second->version_builder()->Apply(&edit);
+        }
+        // for delta HUST
+        if (s.ok()) {
+          s = ApplyGDCTManifestRecords(tmp_cfd, edit);
         }
       }
     }

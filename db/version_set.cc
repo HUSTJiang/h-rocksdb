@@ -181,7 +181,8 @@ class FilePicker {
              FileIndexer* file_indexer, const Comparator* user_comparator,
              const InternalKeyComparator* internal_comparator,
              bool delta_l0_pruning_enabled = false,
-             uint64_t delta_l0_target_tableid = 0)
+             uint64_t delta_l0_target_tableid = 0,
+             uint64_t* delta_l0_candidates_after_prune = nullptr)
       : num_levels_(num_levels),
         curr_level_(static_cast<unsigned int>(-1)),
         returned_file_level_(static_cast<unsigned int>(-1)),
@@ -198,12 +199,24 @@ class FilePicker {
         internal_comparator_(internal_comparator),
         delta_l0_pruning_enabled_(delta_l0_pruning_enabled),
         delta_l0_target_tableid_(delta_l0_target_tableid) {
+    if (delta_l0_candidates_after_prune != nullptr) {
+      *delta_l0_candidates_after_prune = 0;
+    }
     // Setup member variables to search first level.
     search_ended_ = !PrepareNextLevel();
     if (!search_ended_) {
       // Prefetch Level 0 table data to avoid cache miss if possible.
       for (unsigned int i = 0; i < (*level_files_brief_)[0].num_files; ++i) {
-        auto* r = (*level_files_brief_)[0].files[i].fd.table_reader;
+        const auto& file = (*level_files_brief_)[0].files[i];
+        if (delta_l0_pruning_enabled_ &&
+            !DeltaL0FileMayContainTableId(*file.file_metadata,
+                                          delta_l0_target_tableid_)) {
+          continue;
+        }
+        if (delta_l0_candidates_after_prune != nullptr) {
+          ++*delta_l0_candidates_after_prune;
+        }
+        auto* r = file.fd.table_reader;
         if (r) {
           r->Prepare(ikey);
         }
@@ -1480,9 +1493,11 @@ Version::~Version() {
         assert(cfd_ != nullptr);
         uint32_t path_id = f->fd.GetPathId();
         assert(path_id < cfd_->ioptions()->cf_paths.size());
+        // for delta HUST
         vset_->obsolete_files_.push_back(
             ObsoleteFileInfo(f, cfd_->ioptions()->cf_paths[path_id].path,
-                             cfd_->GetFileMetadataCacheReservationManager()));
+                             cfd_->GetFileMetadataCacheReservationManager(),
+                             cfd_->IsDeltaColumnFamily(), cfd_->GetName()));
       }
     }
   }
@@ -2583,8 +2598,10 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
   if (level == 0) {
     uint64_t l0_tableid_min = 0;
     uint64_t l0_tableid_max = 0;
-    const bool has_delta_l0_range = GetDeltaL0IterateTableIdRange(
-        cfd_->GetName(), read_options, &l0_tableid_min, &l0_tableid_max);
+    const bool has_delta_l0_range =
+        cfd_->delta_l0_partition_directory() != nullptr &&
+        GetDeltaL0IterateTableIdRange(cfd_->GetName(), read_options,
+                                      &l0_tableid_min, &l0_tableid_max);
     uint64_t l0_candidates_after_prune = 0;
     // Merge all level zero files together since they may overlap
     TruncatedRangeDelIterator* tombstone_iter = nullptr;
@@ -2681,11 +2698,11 @@ Status Version::OverlapWithLevelIterator(const ReadOptions& read_options,
   if (level == 0) {
     uint64_t l0_tableid_min = 0;
     uint64_t l0_tableid_max = 0;
-    const bool has_delta_l0_range = IsDeltaColumnFamilyName(cfd_->GetName()) &&
-                                    TryParseDeltaTableIdFromUserKey(
-                                        smallest_user_key, &l0_tableid_min) &&
-                                    TryParseDeltaTableIdFromUserKey(
-                                        largest_user_key, &l0_tableid_max);
+    const bool has_delta_l0_range =
+        cfd_->delta_l0_partition_directory() != nullptr &&
+        IsDeltaColumnFamilyName(cfd_->GetName()) &&
+        TryParseDeltaTableIdFromUserKey(smallest_user_key, &l0_tableid_min) &&
+        TryParseDeltaTableIdFromUserKey(largest_user_key, &l0_tableid_max);
     if (has_delta_l0_range && l0_tableid_max < l0_tableid_min) {
       std::swap(l0_tableid_min, l0_tableid_max);
     }
@@ -2992,8 +3009,10 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   // Note: the old StackableDB-based BlobDB passes in
   // GetImplOptions::is_blob_index; for the integrated BlobDB implementation, we
   // need to provide it here.
+  const bool caller_wants_blob_index = is_blob != nullptr;
   bool is_blob_index = false;
-  bool* const is_blob_to_use = is_blob ? is_blob : &is_blob_index;
+  bool* const is_blob_to_use =
+      caller_wants_blob_index ? is_blob : &is_blob_index;
   BlobFetcher blob_fetcher(this, read_options);
 
   assert(pinned_iters_mgr);
@@ -3012,8 +3031,10 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   }
 
   uint64_t delta_l0_target_tableid = 0;
-  const bool delta_l0_pruning_enabled = GetDeltaL0PointLookupTableId(
-      cfd_->GetName(), user_key, &delta_l0_target_tableid);
+  const bool delta_l0_pruning_enabled =
+      cfd_->delta_l0_partition_directory() != nullptr &&
+      GetDeltaL0PointLookupTableId(cfd_->GetName(), user_key,
+                                   &delta_l0_target_tableid);
   if (delta_l0_pruning_enabled) {
     const DeltaL0PartitionDirectory* const directory =
         cfd_->delta_l0_partition_directory();
@@ -3111,8 +3132,8 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
 
         PERF_COUNTER_BY_LEVEL_ADD(user_key_return_count, 1, level);
 
-        if (is_blob_to_use != nullptr && *is_blob_to_use && do_merge &&
-            (value || columns)) {
+        if (!caller_wants_blob_index && is_blob_to_use != nullptr &&
+            *is_blob_to_use && do_merge && (value || columns)) {
           assert(!columns ||
                  (!columns->columns().empty() &&
                   columns->columns().front().name() == kDefaultWideColumnName));
@@ -4113,7 +4134,10 @@ double ScoreDeltaL0CurrentPartition(
     const DeltaL0CurrentPartitionStats& stats,
     const MutableCFOptions& mutable_cf_options) {
   const double target_l0_bytes = static_cast<double>(
-      std::max<uint64_t>(1, mutable_cf_options.max_compaction_bytes));
+      std::max<uint64_t>(
+          1, mutable_cf_options.delta_l0_partition_max_bytes == 0
+                 ? mutable_cf_options.max_compaction_bytes
+                 : mutable_cf_options.delta_l0_partition_max_bytes));
   const double target_l0_files = static_cast<double>(
       std::max(1, mutable_cf_options.level0_file_num_compaction_trigger));
   const double file_ratio =
@@ -6153,7 +6177,7 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   v->storage_info()->ComputeCompactionScore(
       *column_family_data->ioptions(),
       *column_family_data->GetLatestMutableCFOptions(),
-      column_family_data->IsDeltaColumnFamily());
+      column_family_data->IsDeltaL0PartitionEnabled());
 
   // Mark v finalized
   v->storage_info_.SetFinalized();
@@ -6762,6 +6786,10 @@ Status VersionSet::ProcessManifestWrites(
           if (e->HasFullHistoryTsLow()) {
             cfd->SetFullHistoryTsLow(e->GetFullHistoryTsLow());
           }
+          s = cfd->ApplyGDCTManifestRecords(*e);
+          if (!s.ok()) {
+            break;
+          }
         }
         if (e->has_min_log_number_to_keep_) {
           last_min_log_number_to_keep =
@@ -6769,13 +6797,15 @@ Status VersionSet::ProcessManifestWrites(
         }
       }
 
-      if (last_min_log_number_to_keep != 0) {
+      if (s.ok() && last_min_log_number_to_keep != 0) {
         MarkMinLogNumberToKeep(last_min_log_number_to_keep);
       }
 
-      for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
-        ColumnFamilyData* cfd = versions[i]->cfd_;
-        AppendVersion(cfd, versions[i]);
+      if (s.ok()) {
+        for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
+          ColumnFamilyData* cfd = versions[i]->cfd_;
+          AppendVersion(cfd, versions[i]);
+        }
       }
 
       for (const auto* version : versions) {
@@ -6810,6 +6840,8 @@ Status VersionSet::ProcessManifestWrites(
         }
       }
     }
+  }
+  if (s.ok()) {
     assert(max_last_sequence >= descriptor_last_sequence_);
     descriptor_last_sequence_ = max_last_sequence;
     manifest_file_number_ = pending_manifest_file_number_;
@@ -7891,6 +7923,23 @@ Status VersionSet::WriteCurrentStateToManifest(
       io_s = WriteVersionEditToManifest(edit, log);
       if (!io_s.ok()) {
         return io_s;
+      }
+    }
+
+    if (cfd->IsDeltaColumnFamily() && cfd->gdct_manifest_table() != nullptr) {
+      const auto barriers =
+          cfd->gdct_manifest_table()->GetAllCommittedBarriers();
+      if (!barriers.empty()) {
+        VersionEdit gdct_edit;
+        gdct_edit.SetColumnFamily(cfd->GetID());
+        for (const auto& barrier : barriers) {
+          gdct_edit.AddGDCTBarrier(barrier.key.cuid, barrier.scan_min_csn,
+                                   barrier.publish_csn, barrier.publish_lsn);
+        }
+        io_s = WriteVersionEditToManifest(gdct_edit, log);
+        if (!io_s.ok()) {
+          return io_s;
+        }
       }
     }
   }

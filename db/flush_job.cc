@@ -242,12 +242,15 @@ class DeltaPartitionedFlushIterator : public InternalIterator {
       return;
     }
 
-    if (tableid != last_tableid_) {
-      directory_->Observe(tableid);
-      last_tableid_ = tableid;
+    if (tableid == last_tableid_) {
+      valid_ = true;
+      return;
     }
 
-    valid_ = current_partition_.Contains(tableid);
+    DeltaL0Partition key_partition = directory_->LookupAndRegister(tableid);
+    last_tableid_ = tableid;
+    valid_ = key_partition.partition_id == current_partition_.partition_id &&
+             key_partition.generation == current_partition_.generation;
   }
 
   // 被包装的底层 iterator，负责实际遍历 memtable/internal key-value。
@@ -265,7 +268,7 @@ class DeltaPartitionedFlushIterator : public InternalIterator {
   // valid_ 为 false 可能表示底层耗尽，也可能表示跨出了当前 partition。
   bool valid_ = false;
   // 上一次观察到的 tableid。
-  // 用于避免连续相同 tableid 重复调用 directory_->Observe()。
+  // 用于避免连续相同 tableid 重复解析目录、加锁和 Observe。
   uint64_t last_tableid_ = 0;
 };
 
@@ -769,7 +772,6 @@ Status FlushJob::MemPurge() {
         /*hotspot_manager=*/nullptr,
         // for delta HUST
         /*enable_gdct_compaction_drop=*/false,
-        /*oldest_active_read_epoch=*/0,
         /*shutting_down=*/nullptr, ioptions->info_log, full_history_ts_low);
 
     // Set earliest sequence number in the new memtable
@@ -1285,7 +1287,9 @@ Status FlushJob::WriteLevel0Table() {
           total_garbage_bytes += file_garbage_bytes;
 
           if (file_meta.fd.GetFileSize() > 0) {
-            MaybePopulateDeltaL0FileMeta(cfd_->GetName(), 0, &file_meta);
+            MaybePopulateDeltaL0FileMeta(
+                cfd_->GetName(), 0,
+                cfd_->delta_l0_partition_directory() != nullptr, &file_meta);
             if (file_meta.delta_l0_meta.valid) {
               file_meta.delta_l0_meta.partition_id =
                   partitioned_iter.current_partition().partition_id;
@@ -1344,15 +1348,20 @@ Status FlushJob::WriteLevel0Table() {
             &memtable_garbage_bytes);
         assert(!s.ok() || io_s.ok());
         io_s.PermitUncheckedError();
-        if (s.ok() && meta_.fd.GetFileSize() > 0) {
-          MaybePopulateDeltaL0FileMeta(cfd_->GetName(), 0, &meta_);
-          HotspotManager* hm = db_options_.hotspot_manager.get();
-          if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
-            auto gdct_it = table_properties_.user_collected_properties.find(
-                kGDCTCUIDsPropertyKey);
-            if (gdct_it != table_properties_.user_collected_properties.end()) {
-              pending_gdct_output_file_refs_.emplace_back(meta_.fd.GetNumber(),
-                                                          gdct_it->second);
+        if (meta_.fd.GetFileSize() > 0) {
+          MaybePopulateDeltaL0FileMeta(
+              cfd_->GetName(), 0,
+              cfd_->delta_l0_partition_directory() != nullptr, &meta_);
+          if (s.ok()) {
+            HotspotManager* hm = db_options_.hotspot_manager.get();
+            if (hm != nullptr && hm->IsDeltaColumnFamily(cfd_->GetName())) {
+              auto gdct_it = table_properties_.user_collected_properties.find(
+                  kGDCTCUIDsPropertyKey);
+              if (gdct_it !=
+                  table_properties_.user_collected_properties.end()) {
+                pending_gdct_output_file_refs_.emplace_back(
+                    meta_.fd.GetNumber(), gdct_it->second);
+              }
             }
           }
           output_metas.emplace_back(meta_);
@@ -1370,31 +1379,26 @@ Status FlushJob::WriteLevel0Table() {
           s = Status::Corruption(msg);
         }
       }
-      if (s.ok() && !output_metas.empty()) {
-        for (const auto& output_meta : output_metas) {
-          const DeltaL0FileMeta delta_l0_meta =
-              cfd_->IsDeltaColumnFamily() ? output_meta.delta_l0_meta
-                                          : DeltaL0FileMeta();
-          edit_->AddFile(
-              0 /* level */, output_meta.fd.GetNumber(),
-              output_meta.fd.GetPathId(), output_meta.fd.GetFileSize(),
-              output_meta.smallest, output_meta.largest,
-              output_meta.fd.smallest_seqno, output_meta.fd.largest_seqno,
-              output_meta.fd.non_zero_smallest_seqno,
-              output_meta.marked_for_compaction, output_meta.temperature,
-              output_meta.oldest_blob_file_number,
-              output_meta.oldest_ancester_time, output_meta.file_creation_time,
-              output_meta.epoch_number, output_meta.file_checksum,
-              output_meta.file_checksum_func_name, output_meta.unique_id,
-              output_meta.compensated_range_deletion_size,
-              output_meta.logical_level, output_meta.origin_name,
-              delta_l0_meta);
+      if (!output_metas.empty()) {
+        flush_outputs.metas = std::move(output_metas);
+        flush_outputs.flush_job_info_table_properties = table_properties_;
+        if (s.ok()) {
+          flush_outputs.blob_file_additions = std::move(blob_file_additions);
+          if (use_delta_partitioned_flush) {
+            edit_->SetDeltaL0PartitionSnapshot(
+                cfd_->delta_l0_partition_directory()->EncodeSnapshot());
+          }
+          for (const auto& [file_number, cuid_blob] :
+               pending_gdct_output_file_refs_) {
+            std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+            for (const auto& ref : DeserializeGDCTSSTFileRefs(cuid_blob)) {
+              cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
+            }
+            edit_->AddGDCTFileRefDelta(file_number, GDCTFileRefDeltaOp::kAdd,
+                                       std::move(cuid_min_seqs));
+          }
+          edit_->SetBlobFileAdditions(std::move(blob_file_additions));
         }
-        if (use_delta_partitioned_flush) {
-          edit_->SetDeltaL0PartitionSnapshot(
-              cfd_->delta_l0_partition_directory()->EncodeSnapshot());
-        }
-        edit_->SetBlobFileAdditions(std::move(blob_file_additions));
       }
     } else {
       ROCKS_LOG_INFO(db_options_.info_log,

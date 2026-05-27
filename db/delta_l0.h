@@ -11,17 +11,19 @@
 #include <vector>
 
 #include "db/version_edit.h"
+#include "port/port.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "util/coding.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 // DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: marker for non-functional
 // observability/test scaffolding that can be removed later if desired.
 
-// 判断给定 Column Family 名称是否为 Delta 专用列族。
-// 返回 true 表示该列族需要启用 Delta L0 分区相关逻辑。
+// 判断给定 Column Family 名称是否为使用 Delta key 格式的列族。
+// 具体是否启用 L0 partition / GDCT 由 DeltaOptions 控制。
 inline bool IsDeltaColumnFamilyName(const std::string& cf_name) {
   return cf_name == "delta";
 }
@@ -86,6 +88,33 @@ inline bool TryParseDeltaBinaryKeyPrefix(const Slice& user_key, uint32_t* dbid,
   return true;
 }
 
+inline bool SliceLooksLikeLegacyDeltaTextKey(const Slice& user_key) {
+  for (size_t i = 0; i < user_key.size(); ++i) {
+    if (user_key[i] == '_') {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool IsSupportedDeltaBinaryKeyOrPrefixSize(size_t size) {
+  return size == kDeltaBinaryKeyRelIdOffset + kDeltaBinaryKeyRelIdSize ||
+         size == kDeltaBinaryKeyCuidOffset + kDeltaBinaryKeyCuidSize ||
+         size == kDeltaBinaryKeyOffsetOffset + kDeltaBinaryKeyOffsetSize ||
+         size == kDeltaBinaryKeySize;
+}
+
+inline bool TryParseDeltaBinaryKeyOrPrefixTableId(const Slice& user_key,
+                                                  uint64_t* tableid) {
+  if (!IsSupportedDeltaBinaryKeyOrPrefixSize(user_key.size()) ||
+      SliceLooksLikeLegacyDeltaTextKey(user_key)) {
+    return false;
+  }
+  *tableid =
+      DecodeDeltaBigEndian32(user_key.data() + kDeltaBinaryKeyRelIdOffset);
+  return true;
+}
+
 // 尝试从历史测试用的文本格式 user key 中解析 table id。
 // 该函数只作为兼容旧测试数据的 fallback；真实 Delta key 使用固定宽度二进制格式。
 inline bool TryParseLegacyDeltaTableIdFromUserKey(const Slice& user_key,
@@ -119,13 +148,17 @@ inline bool TryParseLegacyDeltaTableIdFromUserKey(const Slice& user_key,
   return true;
 }
 
-// 从用户 key 中解析 Delta L0 分区使用的 table id。
+// 从用户 key 或 Delta 前缀边界中解析 Delta L0 分区使用的 table id。
 // Delta 实际 user key 格式为固定宽度二进制：
 //   dbid[4] relid[4] cuid[8] offset[4] udseq[8]
-// 当前分区逻辑使用 relid 作为 table id。
+// 当前分区逻辑使用 relid 作为 table id。range scan / all-version scan
+// 可能只传入 dbid+relid+cuid 前缀作为 iterate bound，也需要支持。
 // 如果不是二进制 key，则回退到历史测试数据使用的文本格式解析。
 inline bool TryParseDeltaTableIdFromUserKey(const Slice& user_key,
                                             uint64_t* tableid) {
+  if (TryParseDeltaBinaryKeyOrPrefixTableId(user_key, tableid)) {
+    return true;
+  }
   uint32_t relid = 0;
   if (TryParseDeltaBinaryKeyPrefix(user_key, nullptr, &relid, nullptr)) {
     *tableid = relid;
@@ -159,8 +192,10 @@ inline DeltaL0FileMeta BuildDeltaL0FileMetaFromBounds(
 // 按条件填充 FileMetaData 中的 Delta L0 元信息。
 // 仅对 Delta Column Family 的 L0 文件生成 table id 范围；其他情况清空该元信息。
 inline void MaybePopulateDeltaL0FileMeta(const std::string& cf_name, int level,
+                                         bool enable_delta_l0_partition,
                                          FileMetaData* file_meta) {
-  if (level != 0 || !IsDeltaColumnFamilyName(cf_name)) {
+  if (level != 0 || !IsDeltaColumnFamilyName(cf_name) ||
+      !enable_delta_l0_partition) {
     file_meta->delta_l0_meta = {};
     return;
   }
@@ -218,6 +253,14 @@ struct DeltaL0ReadPruneCountersSnapshot {
   uint64_t scan_l0_candidate_files_after_prune = 0;
 };
 
+struct DeltaL0PartitionDirectoryOptions {
+  uint64_t target_tables_per_partition = 32;
+  uint64_t split_factor = 2;
+  uint64_t min_tables_to_split = 16;
+  size_t max_partition_count = 256;
+  uint64_t observed_table_ids_per_partition_snapshot = 128;
+};
+
 // 维护 Delta L0 table id 分区目录。
 // 该目录支持按 table id 查找分区、观察访问模式后自动拆分、编码/恢复快照，以及记录读剪枝指标。
 class DeltaL0PartitionDirectory {
@@ -227,47 +270,60 @@ class DeltaL0PartitionDirectory {
   static constexpr uint64_t kSplitFactor = 2;
   static constexpr uint64_t kMinTablesToSplit = 16;
   static constexpr size_t kMaxPartitionCount = 256;
+  static constexpr size_t kHardMaxPartitionCount = 4096;
 
   // 构造函数：初始化为覆盖整个 table id 空间的单一分区。
-  DeltaL0PartitionDirectory() { ResetToSinglePartition(); }
+  explicit DeltaL0PartitionDirectory(
+      DeltaL0PartitionDirectoryOptions options = {})
+      : options_(SanitizeOptions(options)) {
+    ResetToSinglePartitionLocked();
+  }
 
   // 查找指定 table id 当前所属的分区。
-  // 返回内部 partitions_ 中的只读引用，调用方不应修改其内容。
-  const DeltaL0Partition& Lookup(uint64_t tableid) const {
-    return partitions_[FindPartitionIndex(tableid)];
+  // 返回分区拷贝，避免目录并发 split 后调用方持有失效引用。
+  DeltaL0Partition Lookup(uint64_t tableid) const {
+    ReadLock lock(&mutex_);
+    return LookupLocked(tableid);
   }
 
   // 先记录一次对 table id 的观察，再返回其所属分区。
   // 记录观察可能触发分区拆分，因此返回值使用拷贝以避免引用失效。
   DeltaL0Partition LookupAndRegister(uint64_t tableid) {
-    Observe(tableid);
-    return Lookup(tableid);
+    WriteLock lock(&mutex_);
+    ObserveLocked(tableid);
+    return LookupLocked(tableid);
   }
 
   // 将 table id 记录到当前所属分区的 observed_tableids 中。
   // 当分区内观察到的 table id 过多时，尝试触发分区拆分。
   void Observe(uint64_t tableid) {
-    const size_t index = FindPartitionIndex(tableid);
-    auto& partition = partitions_[index];
-    partition.observed_tableids.insert(tableid);
-    MaybeSplit(index);
+    WriteLock lock(&mutex_);
+    ObserveLocked(tableid);
   }
 
   // 返回当前分区数量。
-  size_t PartitionCount() const { return partitions_.size(); }
+  size_t PartitionCount() const {
+    ReadLock lock(&mutex_);
+    return partitions_.size();
+  }
 
   // 返回目录生命周期内已经成功执行的分区拆分次数。
-  uint64_t SplitCount() const { return split_count_; }
+  uint64_t SplitCount() const {
+    ReadLock lock(&mutex_);
+    return split_count_;
+  }
 
   // 返回当前分区列表的拷贝快照。
   // 调用方可以安全读取该快照，而不会影响目录内部状态。
   std::vector<DeltaL0Partition> GetPartitionsSnapshot() const {
+    ReadLock lock(&mutex_);
     return partitions_;
   }
 
   // 将当前分区目录编码为二进制快照。
-  // 快照包含格式版本、下一个分区 ID、拆分次数、各分区边界以及已观察到的 table id。
+  // 快照包含格式版本、下一个分区 ID、拆分次数、各分区边界以及有上限的已观察 table id。
   std::string EncodeSnapshot() const {
+    ReadLock lock(&mutex_);
     std::string encoded;
     PutVarint64(&encoded, kSnapshotFormatVersion);
     PutVarint64(&encoded, next_partition_id_);
@@ -278,17 +334,40 @@ class DeltaL0PartitionDirectory {
       PutVarint64(&encoded, partition.generation);
       PutVarint64(&encoded, partition.tableid_begin);
       PutVarint64(&encoded, partition.tableid_end);
+      const uint64_t observed_limit =
+          options_.observed_table_ids_per_partition_snapshot;
+      const uint64_t observed_count =
+          observed_limit == 0
+              ? 0
+              : std::min<uint64_t>(
+                    observed_limit,
+                    static_cast<uint64_t>(partition.observed_tableids.size()));
       PutVarint64(&encoded,
-                  static_cast<uint64_t>(partition.observed_tableids.size()));
+                  observed_count);
+      uint64_t emitted = 0;
+      uint64_t observed_index = 0;
+      const uint64_t observed_size =
+          static_cast<uint64_t>(partition.observed_tableids.size());
       for (uint64_t observed_tableid : partition.observed_tableids) {
-        PutVarint64(&encoded, observed_tableid);
+        if (emitted >= observed_count) {
+          break;
+        }
+        const bool emit =
+            observed_size <= observed_count || observed_count == 1 ||
+            observed_index ==
+                (emitted * (observed_size - 1)) / (observed_count - 1);
+        if (emit) {
+          PutVarint64(&encoded, observed_tableid);
+          ++emitted;
+        }
+        ++observed_index;
       }
     }
     return encoded;
   }
 
   // 返回当前编码快照的字节大小。
-  // 注意该函数会实际执行一次 EncodeSnapshot()，因此成本与分区数量和观察集合大小相关。
+  // 注意该函数会实际执行一次 EncodeSnapshot()，因此成本与分区数量和持久化观察集合大小相关。
   size_t GetEncodedSnapshotSize() const { return EncodeSnapshot().size(); }
 
   // 从 EncodeSnapshot() 生成的二进制快照恢复分区目录状态。
@@ -304,7 +383,7 @@ class DeltaL0PartitionDirectory {
         !GetVarint64(&input, &next_partition_id) ||
         !GetVarint64(&input, &split_count) ||
         !GetVarint64(&input, &partition_count) ||
-        partition_count == 0 || partition_count > kMaxPartitionCount) {
+        partition_count == 0 || partition_count > kHardMaxPartitionCount) {
       return false;
     }
 
@@ -337,6 +416,7 @@ class DeltaL0PartitionDirectory {
       return false;
     }
 
+    WriteLock lock(&mutex_);
     partitions_ = std::move(restored);
     next_partition_id_ = next_partition_id;
     split_count_ = split_count;
@@ -390,8 +470,9 @@ class DeltaL0PartitionDirectory {
       }
     }
 
+    WriteLock lock(&mutex_);
     if (grouped.empty()) {
-      ResetToSinglePartition();
+      ResetToSinglePartitionLocked();
       return;
     }
 
@@ -433,7 +514,7 @@ class DeltaL0PartitionDirectory {
     }
 
     if (selected.empty()) {
-      ResetToSinglePartition();
+      ResetToSinglePartitionLocked();
       return;
     }
 
@@ -469,7 +550,7 @@ class DeltaL0PartitionDirectory {
     }
 
     if (!ValidatePartitions(restored, max_partition_id + 1)) {
-      ResetToSinglePartition();
+      ResetToSinglePartitionLocked();
       return;
     }
 
@@ -518,9 +599,28 @@ class DeltaL0PartitionDirectory {
   }
 
  private:
+  static DeltaL0PartitionDirectoryOptions SanitizeOptions(
+      DeltaL0PartitionDirectoryOptions options) {
+    if (options.target_tables_per_partition == 0) {
+      options.target_tables_per_partition = kTargetTablesPerPartition;
+    }
+    if (options.split_factor == 0) {
+      options.split_factor = kSplitFactor;
+    }
+    if (options.min_tables_to_split == 0) {
+      options.min_tables_to_split = kMinTablesToSplit;
+    }
+    if (options.max_partition_count == 0) {
+      options.max_partition_count = kMaxPartitionCount;
+    }
+    options.max_partition_count =
+        std::min(options.max_partition_count, kHardMaxPartitionCount);
+    return options;
+  }
+
   // 将目录重置为初始状态：一个覆盖全 table id 空间的分区。
   // 同时重置 next_partition_id 和 split_count。
-  void ResetToSinglePartition() {
+  void ResetToSinglePartitionLocked() {
     partitions_.clear();
     partitions_.push_back(DeltaL0Partition{1, 0, 0,
                                            std::numeric_limits<uint64_t>::max(),
@@ -580,13 +680,25 @@ class DeltaL0PartitionDirectory {
     return static_cast<size_t>(it - partitions_.begin());
   }
 
+  DeltaL0Partition LookupLocked(uint64_t tableid) const {
+    return partitions_[FindPartitionIndex(tableid)];
+  }
+
+  void ObserveLocked(uint64_t tableid) {
+    const size_t index = FindPartitionIndex(tableid);
+    auto& partition = partitions_[index];
+    partition.observed_tableids.insert(tableid);
+    MaybeSplit(index);
+  }
+
   // 判断指定分区是否满足拆分条件。
   // 需要未超过最大分区数、观察到足够多 table id，并且超过目标分区大小的拆分阈值。
   bool ShouldSplit(const DeltaL0Partition& partition) const {
-    return partitions_.size() < kMaxPartitionCount &&
-           partition.observed_tableids.size() >= kMinTablesToSplit &&
+    return partitions_.size() < options_.max_partition_count &&
+           partition.observed_tableids.size() >=
+               options_.min_tables_to_split &&
            partition.observed_tableids.size() >
-               kTargetTablesPerPartition * kSplitFactor;
+               options_.target_tables_per_partition * options_.split_factor;
   }
 
   // 在指定分区满足条件时执行一次拆分。
@@ -639,6 +751,8 @@ class DeltaL0PartitionDirectory {
   std::vector<DeltaL0Partition> partitions_;
   uint64_t next_partition_id_ = 1;
   uint64_t split_count_ = 0;
+  DeltaL0PartitionDirectoryOptions options_;
+  mutable port::RWMutex mutex_;
   mutable DeltaL0ReadPruneCounters read_prune_counters_;
 };
 

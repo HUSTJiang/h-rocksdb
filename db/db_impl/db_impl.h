@@ -661,6 +661,8 @@ class DBImpl : public DB {
   SystemClock* GetSystemClock() const;
   // for delta
   HotspotManager* GetHotspotManager() const { return hotspot_manager_.get(); }
+  // for delta HUST
+  Status ApplyGDCTManifestEdit(ColumnFamilyData* cfd, VersionEdit* edit);
 
   struct GetImplOptions {
     ColumnFamilyHandle* column_family = nullptr;
@@ -1934,12 +1936,19 @@ class DBImpl : public DB {
   struct PurgeFileInfo {
     std::string fname;
     std::string dir_to_sync;
+    // for delta HUST
+    std::string gdct_cuid_blob;
     FileType type;
     uint64_t number;
     int job_id;
-    PurgeFileInfo(std::string fn, std::string d, FileType t, uint64_t num,
-                  int jid)
-        : fname(fn), dir_to_sync(d), type(t), number(num), job_id(jid) {}
+    PurgeFileInfo(std::string fn, std::string d, std::string gdct_blob,
+                  FileType t, uint64_t num, int jid)
+        : fname(std::move(fn)),
+          dir_to_sync(std::move(d)),
+          gdct_cuid_blob(std::move(gdct_blob)),
+          type(t),
+          number(num),
+          job_id(jid) {}
   };
 
   // Argument required by background flush thread.
@@ -2064,9 +2073,10 @@ class DBImpl : public DB {
   // Delete any unneeded files and stale in-memory entries.
   void DeleteObsoleteFiles();
   // Delete obsolete files and log status and information of file deletion
-  void DeleteObsoleteFileImpl(int job_id, const std::string& fname,
-                              const std::string& path_to_sync, FileType type,
-                              uint64_t number);
+  // for delta HUST
+  Status DeleteObsoleteFileImpl(int job_id, const std::string& fname,
+                                const std::string& path_to_sync, FileType type,
+                                uint64_t number);
   void BackgroundDeleteObsoleteFiles();
 
   // Background process needs to call
@@ -2352,8 +2362,10 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   void SchedulePendingFlush(const FlushRequest& req);
 
   void SchedulePendingCompaction(ColumnFamilyData* cfd);
+  // for delta HUST
   void SchedulePendingPurge(std::string fname, std::string dir_to_sync,
-                            FileType type, uint64_t number, int job_id);
+                            FileType type, uint64_t number, int job_id,
+                            std::string gdct_cuid_blob = std::string());
   static void BGWorkCompaction(void* arg);
   // Runs a pre-chosen universal compaction involving bottom level in a
   // separate, bottom-pri thread pool.
@@ -3051,8 +3063,12 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
 
   // Delta background work [TO ROCKSDB Env]
   int bg_delta_scheduled_ = 0;
+  std::atomic<bool> bg_delta_request_scheduled_{false};
   static void BGWorkDelta(void* arg);
+  static void BGWorkDeltaRequest(void* arg);
   void BackgroundDeltaWork();
+  void BackgroundDeltaRequest();
+  void RequestDeltaWork();
   void MaybeScheduleDeltaWork();
   void InitializeHotspotManager(const ImmutableOptions& options,
                                 const std::string& delta_cf_name);

@@ -681,8 +681,11 @@ Compaction* CompactionPicker::CompactRange(
         compact_range_options.blob_garbage_collection_age_cutoff);
 
     RegisterCompaction(c);
-    vstorage->ComputeCompactionScore(
-        ioptions_, mutable_cf_options, IsDeltaColumnFamilyName(cf_name));
+    const bool enable_delta_l0_partition =
+        IsDeltaColumnFamilyName(cf_name) &&
+        ioptions_.delta_options.enable_l0_partition;
+    vstorage->ComputeCompactionScore(ioptions_, mutable_cf_options,
+                                     enable_delta_l0_partition);
     return c;
   }
 
@@ -874,8 +877,11 @@ Compaction* CompactionPicker::CompactRange(
   // takes running compactions into account (by skipping files that are already
   // being compacted). Since we just changed compaction score, we recalculate it
   // here
-  vstorage->ComputeCompactionScore(
-      ioptions_, mutable_cf_options, IsDeltaColumnFamilyName(cf_name));
+  const bool enable_delta_l0_partition =
+      IsDeltaColumnFamilyName(cf_name) &&
+      ioptions_.delta_options.enable_l0_partition;
+  vstorage->ComputeCompactionScore(ioptions_, mutable_cf_options,
+                                   enable_delta_l0_partition);
 
   return compaction;
 }
@@ -1167,7 +1173,10 @@ void CompactionPicker::PickFilesMarkedForCompaction(
     *output_level =
         (*start_level == 0) ? vstorage->base_level() : *start_level + 1;
 
-    if (*start_level == 0 && !IsDeltaColumnFamilyName(cf_name) &&
+    const bool enable_delta_l0_partition =
+        IsDeltaColumnFamilyName(cf_name) &&
+        ioptions_.delta_options.enable_l0_partition;
+    if (*start_level == 0 && !enable_delta_l0_partition &&
         !level0_compactions_in_progress()->empty()) {
       return false;
     }

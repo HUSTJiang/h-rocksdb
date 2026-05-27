@@ -25,9 +25,7 @@ Status GaussdbTxnDB::Close() {
   // At this point there could be running compaction/flush holding a
   // SnapshotChecker, which holds a pointer back to GaussdbTxnDB.
   // Make sure those jobs finished before destructing GaussdbTxnDB.
-  if (!db_impl_->shutting_down_) {
-    db_impl_->CancelAllBackgroundWork(true /*wait*/);
-  }
+  db_impl_->CancelAllBackgroundWork(true /*wait*/);
 
   CleanRecoveredPreparedTxns();
 
@@ -465,11 +463,7 @@ struct GaussdbTxnDB::IteratorState {
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                 GaussdbTxn* txn)
       : callback(txn_db, sequence, csn, oldest_lsn,
-                 txn->GetUnpreparedSequenceNumbers()) {
-    // for delta HUST, iterators need the same txn-local pending barrier as
-    // point reads so self-read can hide pre-merge versions before commit.
-    callback.SetPendingDeltaBarrier(txn->merge_scan_seq_barrier_);
-  }
+                 txn->GetUnpreparedSequenceNumbers()) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;
@@ -720,9 +714,28 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   } else {
     pre_release_callback = &push_lsn_log;
   }
+
+  // for delta HUST
+  // 统一的写入入口，去设置/清理 GDCT TLS，需要在拦截 delete 的时候使用 ctx 信息
+  const bool set_gdct_tls =
+      (txn != nullptr && txn->validation_csn_ != kInvalidCsn);
+  if (set_gdct_tls) {
+    auto& ctx = GetGDCTInterceptContext();
+    ctx.xid = txn->xid_;
+    ctx.scan_min_csn = txn->merge_scan_min_csn_;
+    ctx.intercepted_delete = false;
+    ctx.valid = true;
+  }
   s = db_impl_->WriteImpl(write_options, batch, nullptr, nullptr, no_log_ref,
                           !DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           pre_release_callback);
+
+  const bool intercepted_delete =
+      set_gdct_tls && GetGDCTInterceptContext().intercepted_delete;
+  if (set_gdct_tls) {
+    GetGDCTInterceptContext().valid = false;
+  }
+
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
   uint64_t prepare_seq = seq_used;
   if (txn != nullptr) {
@@ -730,6 +743,16 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   }
   if (!s.ok()) {
     return s;
+  }
+  if (txn != nullptr) {
+    MapXidToLsn(txn->xid_, seq_used);
+  }
+  // for delta HUST
+  if (intercepted_delete) {
+    if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+      hotspot_mgr->UpdatePendingMergePublishLSN(
+          txn->xid_, seq_used + static_cast<SequenceNumber>(batch_cnt) - 1);
+    }
   }
   if (do_one_write) {
     return s;
@@ -813,6 +836,22 @@ void GaussdbTxnDB::UpdateCFComparatorMap(ColumnFamilyHandle* h) {
   (*handle_map)[id] = h;
   cf_map_.reset(cf_map);
   handle_map_.reset(handle_map);
+}
+
+// for delta HUST
+ColumnFamilyHandle* GaussdbTxnDB::FindColumnFamilyHandleByName(
+    const std::string& name) const {
+  auto handle_map = handle_map_;
+  if (!handle_map) {
+    return nullptr;
+  }
+  for (const auto& kv : *handle_map) {
+    ColumnFamilyHandle* handle = kv.second;
+    if (handle != nullptr && handle->GetName() == name) {
+      return handle;
+    }
+  }
+  return nullptr;
 }
 
 void GaussdbTxnDB::SetOldestXid(Xid oldestXid) {

@@ -2231,7 +2231,9 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
                     &recovered_seq, &recovery_ctx);
   if (s.ok()) {
     for (const auto& cf : column_families) {
-      if (!IsDeltaColumnFamilyName(cf.name)) {
+      // for delta HUST
+      if (!IsDeltaColumnFamilyName(cf.name) ||
+          !cf.options.delta_options.enable_gdct) {
         continue;
       }
       ImmutableOptions hotspot_options(db_options, cf.options);

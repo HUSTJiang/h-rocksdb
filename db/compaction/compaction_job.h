@@ -340,11 +340,6 @@ class CompactionJob {
   // it also collects the smallest_seqno -> oldest_ancester_time from the SST.
   SeqnoToTimeMapping seqno_time_mapping_;
   // for delta HUST
-  // Per-input-file serialized gdct_cuids blobs, keyed by file number.
-  // Populated at the start of Run() for delta CF compactions; consumed in
-  // Install() to deref old GDCT file references.
-  std::unordered_map<uint64_t, std::string> input_file_cuids_;
-  // for delta HUST
   // Per-output-file serialized gdct_cuids blobs. Output refs are collected
   // when the table is written, but only installed into GDCT after the
   // compaction result is successfully installed into the VersionSet.

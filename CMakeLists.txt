@@ -1370,6 +1370,7 @@ if(WITH_TESTS)
         db/compaction/compaction_job_stats_test.cc
         db/compaction/compaction_job_test.cc
         db/compaction/compaction_iterator_test.cc
+        db/compaction/hash_compaction_integration_test.cc
         db/compaction/compaction_picker_test.cc
         db/compaction/compaction_service_test.cc
         db/compaction/tiered_compaction_test.cc
@@ -1500,6 +1501,12 @@ if(WITH_TESTS)
         util/dynamic_bloom_test.cc
         util/file_reader_writer_test.cc
         util/filelock_test.cc
+        util/hash_key_adapter_test.cc
+        util/kse_helper_test.cc
+        util/hash_cuckoo_filter_manager_test.cc
+        util/hash_filter_mmap_store_test.cc
+        util/hash_tree_routing_test.cc
+        util/cuckoofilter_test.cc
         util/hash_test.cc
         util/heap_test.cc
         util/random_test.cc
@@ -1545,6 +1552,7 @@ if(WITH_TESTS)
         utilities/util_merge_operators_test.cc
         utilities/write_batch_with_index/write_batch_with_index_test.cc
         utilities/transactions/gaussdb/gaussdb_txn_test.cc
+        delta/delta_cuid_collector_test.cc
         delta/gdct_txn_test.cc
         utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc
         utilities/transactions/gaussdb/backup/backup_manifest_test.cc
@@ -1661,6 +1669,11 @@ if(WITH_BENCHMARK_TOOLS)
   add_executable(gdct_delta_bench${ARTIFACT_SUFFIX}
     tools/gdct_delta_bench.cc)
   target_link_libraries(gdct_delta_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    tools/gdct_simulation_bench.cc)
+  target_link_libraries(gdct_simulation_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 endif()
 

@@ -5,10 +5,10 @@
 
 namespace {
 
-using ROCKSDB_NAMESPACE::GDCTDeleteRecord;
 using ROCKSDB_NAMESPACE::GDCTEntry;
 using ROCKSDB_NAMESPACE::GDCTFileRef;
 using ROCKSDB_NAMESPACE::GDCTKey;
+using ROCKSDB_NAMESPACE::GDCTJournalRecord;
 using ROCKSDB_NAMESPACE::GDCTRecordType;
 using ROCKSDB_NAMESPACE::SequenceNumber;
 
@@ -27,6 +27,8 @@ void UpsertFileRef(GDCTEntry* entry, const GDCTFileRef& file_ref) {
   auto it = FindFileRef(entry->file_refs, file_ref.file_id);
   if (it == entry->file_refs.end() || it->file_id != file_ref.file_id) {
     entry->file_refs.insert(it, file_ref);
+  } else {
+    it->min_seq = std::min(it->min_seq, file_ref.min_seq);
   }
   RecomputeRefCount(entry);
 }
@@ -46,6 +48,8 @@ namespace ROCKSDB_NAMESPACE {
 GlobalDeleteCountTable::GlobalDeleteCountTable(size_t num_shards)
     : shards_(num_shards == 0 ? 1 : num_shards) {}
 
+// --- File tracking ---
+
 bool GlobalDeleteCountTable::TrackPhysicalUnit(const GDCTKey& key,
                                                uint64_t phys_id) {
   GDCTFileRef file_ref;
@@ -58,7 +62,6 @@ bool GlobalDeleteCountTable::TrackPhysicalUnit(const GDCTKey& key,
   auto& shard = GetShard(key);
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
   auto& entry = shard.table[key];
-
   auto it = FindFileRef(entry.file_refs, file_ref.file_id);
   if (it == entry.file_refs.end() || it->file_id != file_ref.file_id) {
     entry.file_refs.insert(it, file_ref);
@@ -66,33 +69,6 @@ bool GlobalDeleteCountTable::TrackPhysicalUnit(const GDCTKey& key,
     return true;
   }
   return false;
-}
-
-void GlobalDeleteCountTable::SetPendingRecord(const GDCTKey& key,
-                                              SequenceNumber scan_seq_barrier) {
-  auto& shard = GetShard(key);
-  std::unique_lock<std::shared_mutex> lock(shard.mutex);
-  auto& entry = shard.table[key];
-  if (scan_seq_barrier > entry.scan_seq_barrier) {
-    entry.scan_seq_barrier = scan_seq_barrier;
-  }
-}
-
-void GlobalDeleteCountTable::ClearPendingRecord(const GDCTKey& key) {
-  auto& shard = GetShard(key);
-  std::unique_lock<std::shared_mutex> lock(shard.mutex);
-  auto it = shard.table.find(key);
-  if (it == shard.table.end()) {
-    return;
-  }
-
-  auto& entry = it->second;
-  if (entry.commit_csn == 0) {
-    entry.scan_seq_barrier = 0;
-  }
-  if (entry.Empty()) {
-    shard.table.erase(it);
-  }
 }
 
 void GlobalDeleteCountTable::ResetTracking(const GDCTKey& key) {
@@ -114,7 +90,6 @@ void GlobalDeleteCountTable::UntrackFiles(
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
   auto it = shard.table.find(key);
   if (it == shard.table.end()) return;
-
   auto& entry = it->second;
   for (uint64_t fid : file_ids) {
     RemoveFileRef(&entry, fid);
@@ -124,19 +99,287 @@ void GlobalDeleteCountTable::UntrackFiles(
   }
 }
 
-void GlobalDeleteCountTable::ApplyCompactionChange(
-    const GDCTKey& key, int32_t input_count, int32_t output_count,
-    const std::vector<uint64_t>& input_files, uint64_t output_file) {
-  std::vector<GDCTFileRef> output_files;
-  if (output_file != 0) {
-    GDCTFileRef file_ref;
-    file_ref.file_id = output_file;
-    output_files.push_back(file_ref);
-  }
-  ApplyCompactionChange(key, input_files, output_files);
-  (void)input_count;
-  (void)output_count;
+bool GlobalDeleteCountTable::IsTracked(const GDCTKey& key) const {
+  const auto& shard = GetShard(key);
+  std::shared_lock<std::shared_mutex> lock(shard.mutex);
+  return shard.table.find(key) != shard.table.end();
 }
+
+// --- Barrier lifecycle ---
+
+bool GlobalDeleteCountTable::PublishCommittedRecord(
+    const GDCTKey& key, uint64_t scan_min_csn, uint64_t publish_csn,
+    SequenceNumber publish_lsn) {
+  auto& shard = GetShard(key);
+  std::unique_lock<std::shared_mutex> lock(shard.mutex);
+  auto& entry = shard.table[key];
+
+  auto existing = std::find_if(
+      entry.committed_barriers.begin(), entry.committed_barriers.end(),
+      [scan_min_csn, publish_csn, publish_lsn](const GDCTBarrier& barrier) {
+        return barrier.scan_min_csn == scan_min_csn &&
+               barrier.publish_csn == publish_csn &&
+               barrier.publish_lsn == publish_lsn;
+      });
+  if (existing != entry.committed_barriers.end()) {
+    return false;
+  }
+
+  GDCTBarrier barrier;
+  barrier.scan_min_csn = scan_min_csn;
+  barrier.publish_csn = publish_csn;
+  barrier.publish_lsn = publish_lsn;
+  auto insert_pos = std::upper_bound(
+      entry.committed_barriers.begin(), entry.committed_barriers.end(),
+      publish_csn,
+      [](uint64_t csn, const GDCTBarrier& b) { return csn < b.publish_csn; });
+  entry.committed_barriers.insert(insert_pos, barrier);
+  return true;
+}
+
+std::vector<GDCTJournalRecord> GlobalDeleteCountTable::PruneObsoleteRecords(
+    SequenceNumber min_unflushed_seq) {
+  std::vector<GDCTJournalRecord> erased;
+  for (auto& shard : shards_) {
+    std::unique_lock<std::shared_mutex> lock(shard.mutex);
+    for (auto it = shard.table.begin(); it != shard.table.end();) {
+      auto& entry = it->second;
+      auto keep_begin = std::remove_if(
+          entry.committed_barriers.begin(), entry.committed_barriers.end(),
+          [&entry, min_unflushed_seq](const GDCTBarrier& barrier) {
+            if (min_unflushed_seq <= barrier.publish_lsn) {
+              return false;
+            }
+            for (const auto& file_ref : entry.file_refs) {
+              if (file_ref.min_seq <= barrier.publish_lsn) {
+                return false;
+              }
+            }
+            return true;
+          });
+      for (auto barrier_it = keep_begin;
+           barrier_it != entry.committed_barriers.end(); ++barrier_it) {
+          GDCTJournalRecord record;
+          record.record_type = GDCTRecordType::kBarrierErase;
+          record.key = it->first;
+          record.scan_min_csn = barrier_it->scan_min_csn;
+          record.publish_csn = barrier_it->publish_csn;
+          record.publish_lsn = barrier_it->publish_lsn;
+          erased.push_back(record);
+      }
+      entry.committed_barriers.erase(keep_begin, entry.committed_barriers.end());
+      if (entry.Empty()) {
+        it = shard.table.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  return erased;
+}
+
+std::vector<GDCTJournalRecord> GlobalDeleteCountTable::GetObsoleteBarrierRecords(
+    SequenceNumber min_unflushed_seq) const {
+  std::vector<GDCTJournalRecord> erased;
+  for (const auto& shard : shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    for (const auto& kv : shard.table) {
+      const auto& entry = kv.second;
+      for (const auto& barrier : entry.committed_barriers) {
+        if (min_unflushed_seq <= barrier.publish_lsn) {
+          continue;
+        }
+        bool blocked = false;
+        for (const auto& file_ref : entry.file_refs) {
+          if (file_ref.min_seq <= barrier.publish_lsn) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) {
+          continue;
+        }
+        GDCTJournalRecord record;
+        record.record_type = GDCTRecordType::kBarrierErase;
+        record.key = kv.first;
+        record.scan_min_csn = barrier.scan_min_csn;
+        record.publish_csn = barrier.publish_csn;
+        record.publish_lsn = barrier.publish_lsn;
+        erased.push_back(record);
+      }
+    }
+  }
+  return erased;
+}
+
+// --- Visibility checks ---
+
+bool GlobalDeleteCountTable::MayHideForReader(
+    const GDCTKey& key, uint64_t reader_snap_csn) const {
+  return GetReadBarrierSummary(key, reader_snap_csn).MayHide();
+}
+
+GDCTReadBarrierSummary GlobalDeleteCountTable::GetReadBarrierSummary(
+    const GDCTKey& key, uint64_t reader_snap_csn) const {
+  GDCTReadBarrierSummary summary;
+  const auto& shard = GetShard(key);
+  std::shared_lock<std::shared_mutex> lock(shard.mutex);
+  auto it = shard.table.find(key);
+  if (it == shard.table.end()) return summary;
+
+  const auto& entry = it->second;
+  for (const auto& barrier : entry.committed_barriers) {
+    if (reader_snap_csn <= barrier.publish_csn) {
+      continue;
+    }
+    summary.hide_before_csn =
+        std::max(summary.hide_before_csn, barrier.scan_min_csn);
+  }
+  return summary;
+}
+
+bool GlobalDeleteCountTable::ShouldHideForRead(
+    const GDCTKey& key, uint64_t row_csn, uint64_t reader_snap_csn) const {
+  return GetReadBarrierSummary(key, reader_snap_csn).ShouldHide(row_csn);
+}
+
+bool GlobalDeleteCountTable::MayDropForCompaction(
+    const GDCTKey& key, SequenceNumber oldest_sequence_number) const {
+  const auto& shard = GetShard(key);
+  std::shared_lock<std::shared_mutex> lock(shard.mutex);
+  auto it = shard.table.find(key);
+  if (it == shard.table.end()) return false;
+
+  const auto& entry = it->second;
+  for (const auto& barrier : entry.committed_barriers) {
+    if (oldest_sequence_number > barrier.publish_lsn) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GlobalDeleteCountTable::ShouldDropDuringCompaction(
+    const GDCTKey& key, uint64_t row_csn,
+    SequenceNumber oldest_sequence_number) const {
+  const auto& shard = GetShard(key);
+  std::shared_lock<std::shared_mutex> lock(shard.mutex);
+  auto it = shard.table.find(key);
+  if (it == shard.table.end()) return false;
+
+  const auto& entry = it->second;
+  for (const auto& barrier : entry.committed_barriers) {
+    if (oldest_sequence_number <= barrier.publish_lsn) continue;
+    if (row_csn >= barrier.scan_min_csn) continue;
+    return true;
+  }
+  return false;
+}
+
+// --- Snapshot / persistence helpers ---
+
+std::vector<GDCTJournalRecord> GlobalDeleteCountTable::GetAllCommittedBarriers()
+    const {
+  std::vector<GDCTJournalRecord> result;
+  for (const auto& shard : shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    for (const auto& kv : shard.table) {
+      for (const auto& barrier : kv.second.committed_barriers) {
+        GDCTJournalRecord r;
+        r.record_type = GDCTRecordType::kMergeCommit;
+        r.key = kv.first;
+        r.scan_min_csn = barrier.scan_min_csn;
+        r.publish_csn = barrier.publish_csn;
+        r.publish_lsn = barrier.publish_lsn;
+        result.push_back(r);
+      }
+    }
+  }
+  return result;
+}
+
+std::vector<GDCTSnapshotEntry> GlobalDeleteCountTable::GetAllEntries() const {
+  std::vector<GDCTSnapshotEntry> result;
+  for (const auto& shard : shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    result.reserve(result.size() + shard.table.size());
+    for (const auto& kv : shard.table) {
+      GDCTSnapshotEntry entry;
+      entry.key = kv.first;
+      entry.committed_barriers = kv.second.committed_barriers;
+      result.push_back(std::move(entry));
+    }
+  }
+  return result;
+}
+
+uint64_t GlobalDeleteCountTable::ApproximateMemoryUsage() const {
+  uint64_t bytes = 0;
+  for (const auto& shard : shards_) {
+    std::shared_lock<std::shared_mutex> lock(shard.mutex);
+    bytes += sizeof(shard);
+    bytes += shard.table.size() *
+             (sizeof(std::pair<const GDCTKey, GDCTEntry>) + sizeof(void*) * 2);
+    bytes += shard.table.bucket_count() * sizeof(void*);
+    for (const auto& kv : shard.table) {
+      const auto& entry = kv.second;
+      bytes += entry.committed_barriers.capacity() * sizeof(GDCTBarrier);
+      bytes += entry.file_refs.capacity() * sizeof(GDCTFileRef);
+    }
+  }
+  return bytes;
+}
+
+int GlobalDeleteCountTable::GetRefCount(const GDCTKey& key) const {
+  const auto& shard = GetShard(key);
+  std::shared_lock<std::shared_mutex> lock(shard.mutex);
+  auto it = shard.table.find(key);
+  if (it != shard.table.end()) return it->second.GetRefCount();
+  return 0;
+}
+
+void GlobalDeleteCountTable::Clear() {
+  for (auto& shard : shards_) {
+    std::unique_lock<std::shared_mutex> lock(shard.mutex);
+    shard.table.clear();
+  }
+}
+
+void GlobalDeleteCountTable::ApplyRecoveredRecord(
+    const GDCTJournalRecord& record) {
+  switch (record.record_type) {
+    case GDCTRecordType::kMergeCommit:
+      PublishCommittedRecord(record.key, record.scan_min_csn,
+                             record.publish_csn, record.publish_lsn);
+      break;
+    case GDCTRecordType::kBarrierErase:
+      EraseCommittedBarrier(record.key, record.scan_min_csn,
+                            record.publish_csn, record.publish_lsn);
+      break;
+    case GDCTRecordType::kFileRefAdd:
+      if (record.file_ref_keys.empty()) {
+        ApplyFlushChange(record.key, GDCTFileRef{record.file_id, 0});
+      } else {
+        for (const auto& key : record.file_ref_keys) {
+          ApplyFlushChange(key, GDCTFileRef{record.file_id, 0});
+        }
+      }
+      break;
+    case GDCTRecordType::kFileRefDel:
+      if (record.file_ref_keys.empty()) {
+        UntrackFiles(record.key, {record.file_id});
+      } else {
+        for (const auto& key : record.file_ref_keys) {
+          UntrackFiles(key, {record.file_id});
+        }
+      }
+      break;
+    case GDCTRecordType::kStateSnapshotMarker:
+      break;
+  }
+}
+
+// --- Compaction/Flush file ref management ---
 
 void GlobalDeleteCountTable::ApplyCompactionChange(
     const GDCTKey& key, const std::vector<uint64_t>& input_files,
@@ -162,145 +405,46 @@ void GlobalDeleteCountTable::ApplyCompactionChange(
   for (const auto& output : output_files) {
     UpsertFileRef(&entry, output);
   }
-  // GC: if the entry has no more file references and no active delete
-  // records, it is fully reclaimed.
   if (entry.Empty()) {
     shard.table.erase(it);
   }
 }
 
 void GlobalDeleteCountTable::ApplyFlushChange(const GDCTKey& key,
-                                              uint64_t output_file) {
-  GDCTFileRef file_ref;
-  file_ref.file_id = output_file;
-  ApplyFlushChange(key, file_ref);
-}
-
-void GlobalDeleteCountTable::ApplyFlushChange(const GDCTKey& key,
                                               const GDCTFileRef& output_file) {
   auto& shard = GetShard(key);
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
-  // Use operator[] to create the entry if it does not exist yet.
-  // This is the primary mechanism by which flush populates GDCT with
-  // cuid → SST file mappings for cuids that have no delete record yet.
   auto& entry = shard.table[key];
   UpsertFileRef(&entry, output_file);
 }
 
-bool GlobalDeleteCountTable::PublishCommittedRecord(
-    const GDCTKey& key, SequenceNumber scan_seq_barrier, uint64_t commit_csn) {
+bool GlobalDeleteCountTable::EraseCommittedBarrier(const GDCTKey& key,
+                                                   uint64_t scan_min_csn,
+                                                   uint64_t publish_csn,
+                                                   SequenceNumber publish_lsn) {
   auto& shard = GetShard(key);
   std::unique_lock<std::shared_mutex> lock(shard.mutex);
-  auto& entry = shard.table[key];
-
-  if (scan_seq_barrier > entry.scan_seq_barrier) {
-    entry.scan_seq_barrier = scan_seq_barrier;
+  auto it = shard.table.find(key);
+  if (it == shard.table.end()) {
+    return false;
   }
-  entry.commit_csn = commit_csn;
+
+  auto& barriers = it->second.committed_barriers;
+  auto barrier_it = std::find_if(
+      barriers.begin(), barriers.end(),
+      [scan_min_csn, publish_csn, publish_lsn](const GDCTBarrier& barrier) {
+        return barrier.scan_min_csn == scan_min_csn &&
+               barrier.publish_lsn == publish_lsn &&
+               barrier.publish_csn == publish_csn;
+      });
+  if (barrier_it == barriers.end()) {
+    return false;
+  }
+  barriers.erase(barrier_it);
+  if (it->second.Empty()) {
+    shard.table.erase(it);
+  }
   return true;
-}
-
-void GlobalDeleteCountTable::PruneObsoleteRecords(
-    uint64_t /*oldest_active_reader_snap_csn*/) {
-  // In the single-entry model we keep the committed barrier until compaction
-  // removes all referenced files. There is no separate pruned watermark.
-}
-
-bool GlobalDeleteCountTable::ShouldHideForRead(const GDCTKey& key,
-                                               SequenceNumber put_seq,
-                                               uint64_t reader_snap_csn) const {
-  const auto& shard = GetShard(key);
-  std::shared_lock<std::shared_mutex> lock(shard.mutex);
-  auto it = shard.table.find(key);
-  if (it == shard.table.end()) {
-    return false;
-  }
-
-  const auto& entry = it->second;
-
-  if (entry.scan_seq_barrier == 0) {
-    return false;
-  }
-
-  if (entry.commit_csn == 0) {
-    return false;
-  }
-
-  if (reader_snap_csn <= entry.commit_csn) {
-    return false;
-  }
-
-  return put_seq <= entry.scan_seq_barrier;
-}
-
-bool GlobalDeleteCountTable::ShouldDropDuringCompaction(
-    const GDCTKey& key, SequenceNumber put_seq,
-    uint64_t oldest_active_reader_snap_csn) const {
-  const auto& shard = GetShard(key);
-  std::shared_lock<std::shared_mutex> lock(shard.mutex);
-  auto it = shard.table.find(key);
-  if (it == shard.table.end()) {
-    return false;
-  }
-
-  const auto& entry = it->second;
-
-  if (entry.scan_seq_barrier == 0 || entry.commit_csn == 0) {
-    return false;
-  }
-
-  if (oldest_active_reader_snap_csn <= entry.commit_csn) {
-    return false;
-  }
-
-  return put_seq <= entry.scan_seq_barrier;
-}
-
-std::vector<GDCTDeleteRecord> GlobalDeleteCountTable::GetAllDeleteRecords()
-    const {
-  std::vector<GDCTDeleteRecord> result;
-  for (const auto& shard : shards_) {
-    std::shared_lock<std::shared_mutex> lock(shard.mutex);
-    for (const auto& kv : shard.table) {
-      const auto& key = kv.first;
-      const auto& entry = kv.second;
-      if (entry.commit_csn != 0 && entry.scan_seq_barrier != 0) {
-        GDCTDeleteRecord r;
-        r.record_type = GDCTRecordType::kMergeCommit;
-        r.key = key;
-        r.scan_seq_barrier = entry.scan_seq_barrier;
-        r.commit_csn = entry.commit_csn;
-        result.push_back(r);
-      }
-    }
-  }
-  std::sort(result.begin(), result.end(),
-            [](const GDCTDeleteRecord& lhs, const GDCTDeleteRecord& rhs) {
-              if (lhs.key < rhs.key) return true;
-              if (rhs.key < lhs.key) return false;
-              if (lhs.record_type != rhs.record_type) {
-                return static_cast<uint8_t>(lhs.record_type) <
-                       static_cast<uint8_t>(rhs.record_type);
-              }
-              return lhs.commit_csn < rhs.commit_csn;
-            });
-  return result;
-}
-
-int GlobalDeleteCountTable::GetRefCount(const GDCTKey& key) const {
-  const auto& shard = GetShard(key);
-  std::shared_lock<std::shared_mutex> lock(shard.mutex);
-  auto it = shard.table.find(key);
-  if (it != shard.table.end()) {
-    return it->second.GetRefCount();
-  }
-  return 0;
-}
-
-bool GlobalDeleteCountTable::IsTracked(const GDCTKey& key) const {
-  const auto& shard = GetShard(key);
-  std::shared_lock<std::shared_mutex> lock(shard.mutex);
-  return shard.table.find(key) != shard.table.end();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

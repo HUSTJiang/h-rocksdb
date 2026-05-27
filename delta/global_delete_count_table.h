@@ -6,121 +6,157 @@
 #include <unordered_map>
 #include <vector>
 
-#include "rocksdb/types.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 struct GDCTKey {
-  uint64_t dbid = 0;
-  uint64_t tableid = 0;
   uint64_t cuid = 0;
 
   bool operator==(const GDCTKey& other) const {
-    return dbid == other.dbid && tableid == other.tableid &&
-           cuid == other.cuid;
+    return cuid == other.cuid;
   }
 
   bool operator<(const GDCTKey& other) const {
-    if (dbid != other.dbid) {
-      return dbid < other.dbid;
-    }
-    if (tableid != other.tableid) {
-      return tableid < other.tableid;
-    }
     return cuid < other.cuid;
   }
 };
 
 struct GDCTKeyHash {
   size_t operator()(const GDCTKey& key) const {
-    size_t hash = std::hash<uint64_t>{}(key.dbid);
-    hash ^= std::hash<uint64_t>{}(key.tableid) + 0x9e3779b97f4a7c15ULL +
-            (hash << 6) + (hash >> 2);
-    hash ^= std::hash<uint64_t>{}(key.cuid) + 0x9e3779b97f4a7c15ULL +
-            (hash << 6) + (hash >> 2);
-    return hash;
+    return std::hash<uint64_t>{}(key.cuid);
   }
 };
 
-enum class GDCTRecordType : uint8_t {
-  kMergeCommit = 1,
-  kPrunedCutoff = 2,
+// A single committed barrier produced by one delta merge operation.
+struct GDCTBarrier {
+  uint64_t scan_min_csn = 0;        // latest committed CSN before merge scan starts
+  uint64_t publish_csn = 0;         // commit CSN of the merge txn
+  SequenceNumber publish_lsn = 0;   // max LSN among intercepted deletes
 };
 
-// WAL serialisation helper (used by HotspotManager).
-struct GDCTDeleteRecord {
-  GDCTRecordType record_type = GDCTRecordType::kMergeCommit;
-  GDCTKey key;
-  SequenceNumber scan_seq_barrier = 0;
-  uint64_t commit_csn = 0;
+// Read-path summary for all committed barriers that are visible to one reader
+// snapshot.  It deliberately contains no publish_lsn: read visibility is
+// decided only by reader_snap_csn > publish_csn and row_csn < scan_min_csn.
+struct GDCTReadBarrierSummary {
+  uint64_t hide_before_csn = 0;
+
+  bool MayHide() const { return hide_before_csn > 0; }
+  bool ShouldHide(uint64_t row_csn) const {
+    return MayHide() && row_csn < hide_before_csn;
+  }
 };
 
 struct GDCTFileRef {
   uint64_t file_id = 0;
+  SequenceNumber min_seq = 0;
 };
 
 struct GDCTEntry {
-  SequenceNumber scan_seq_barrier = 0; // 最近一次 delta merge scan 的 barrier seq
-  uint64_t commit_csn = 0; // 该事务的 commit csn
+  // All committed barriers for this CUID, ordered by publish_csn ascending.
+  std::vector<GDCTBarrier> committed_barriers;
 
-  std::vector<GDCTFileRef> file_refs;  // fileids
-  int32_t ref_count = 0; // optional cache of file_refs.size() for quick access
+  // SST files that contain data for this CUID.
+  std::vector<GDCTFileRef> file_refs;
+  int32_t ref_count = 0;
 
   int GetRefCount() const { return ref_count; }
-  bool HasDeleteRecord() const { return scan_seq_barrier != 0; }
-  bool Empty() const { return !HasDeleteRecord() && file_refs.empty(); }
+  bool HasBarriers() const { return !committed_barriers.empty(); }
+  bool Empty() const { return !HasBarriers() && file_refs.empty(); }
+};
+
+// for GDCT recover
+struct GDCTSnapshotEntry {
+  GDCTKey key;
+  std::vector<GDCTBarrier> committed_barriers;
+};
+
+// Journal record types for GDCT persistence.
+enum class GDCTRecordType : uint8_t {
+  kMergeCommit = 1,
+  kBarrierErase = 2,
+  kFileRefAdd = 3,
+  kFileRefDel = 4,
+  kStateSnapshotMarker = 5,
+};
+
+// Serialization record for GDCT journal/state persistence.
+struct GDCTJournalRecord {
+  GDCTRecordType record_type = GDCTRecordType::kMergeCommit;
+  GDCTKey key;
+  uint64_t scan_min_csn = 0;
+  uint64_t publish_csn = 0;
+  SequenceNumber publish_lsn = 0;
+  uint64_t file_id = 0;
+  std::vector<GDCTKey> file_ref_keys;
+  uint32_t checksum = 0;
 };
 
 class GlobalDeleteCountTable {
  public:
   explicit GlobalDeleteCountTable(size_t num_shards = 128);
 
+  // --- File tracking ---
   bool TrackPhysicalUnit(const GDCTKey& key, uint64_t phys_id);
   bool TrackPhysicalUnit(const GDCTKey& key, const GDCTFileRef& file_ref);
-
   void UntrackFiles(const GDCTKey& key, const std::vector<uint64_t>& file_ids);
   void ResetTracking(const GDCTKey& key);
   bool IsTracked(const GDCTKey& key) const;
 
-  // Record the latest merge barrier before commit. This is visible to the
-  // owner transaction's self-read path, but compaction must still ignore it.
-  void SetPendingRecord(const GDCTKey& key, SequenceNumber scan_seq_barrier);
+  // --- Barrier lifecycle ---
 
-  // Clear an uncommitted barrier on rollback.
-  void ClearPendingRecord(const GDCTKey& key);
-
-  // Publish a committed GDCT record.
+  // Publish a committed barrier. Called from OnCUCommit after persistence.
   bool PublishCommittedRecord(const GDCTKey& key,
-                              SequenceNumber scan_seq_barrier,
-                              uint64_t commit_csn);
+                              uint64_t scan_min_csn,
+                              uint64_t publish_csn,
+                              SequenceNumber publish_lsn);
 
-  // Prune records whose delete_csn <= oldest_active_reader_snap_csn.
-  void PruneObsoleteRecords(uint64_t oldest_active_reader_snap_csn);
+  // Prune barriers only after all file_refs have been consumed and the
+  // barrier's publish_lsn is older than any sequence that may still exist in
+  // mutable/immutable memtables for the delta CF.
+  std::vector<GDCTJournalRecord> PruneObsoleteRecords(
+      SequenceNumber min_unflushed_seq);
+  std::vector<GDCTJournalRecord> GetObsoleteBarrierRecords(
+      SequenceNumber min_unflushed_seq) const;
+
+  // --- Visibility checks ---
+
+  // Fast pre-check: can this key possibly be hidden? Only checks conditions
+  // 1,2 (no row_csn needed). Returns false if definitely not hidden.
+  bool MayHideForReader(const GDCTKey& key,
+                        uint64_t reader_snap_csn) const;
+  GDCTReadBarrierSummary GetReadBarrierSummary(
+      const GDCTKey& key, uint64_t reader_snap_csn) const;
 
   // Read-path: should this Put be hidden from a reader with reader_snap_csn?
-  bool ShouldHideForRead(const GDCTKey& key, SequenceNumber put_seq,
+  // row_csn = commit CSN of the row.
+  bool ShouldHideForRead(const GDCTKey& key, uint64_t row_csn,
                          uint64_t reader_snap_csn) const;
 
-  // Compaction-path: can this Put be dropped entirely?
-  bool ShouldDropDuringCompaction(const GDCTKey& key, SequenceNumber put_seq,
-                                  uint64_t oldest_active_reader_snap_csn) const;
+  // Compaction-path: can this Put be physically dropped?
+  bool MayDropForCompaction(const GDCTKey& key,
+                            SequenceNumber oldest_sequence_number) const;
+  bool ShouldDropDuringCompaction(const GDCTKey& key, uint64_t row_csn,
+                                  SequenceNumber oldest_sequence_number) const;
 
-  // Snapshot of all live records (used by WAL compaction).
-  std::vector<GDCTDeleteRecord> GetAllDeleteRecords() const;
-
+  // --- Snapshot / persistence helpers ---
+  std::vector<GDCTJournalRecord> GetAllCommittedBarriers() const;
+  std::vector<GDCTSnapshotEntry> GetAllEntries() const;
+  uint64_t ApproximateMemoryUsage() const;
   int GetRefCount(const GDCTKey& key) const;
+  void Clear();
+  void ApplyRecoveredRecord(const GDCTJournalRecord& record);
 
-  void ApplyCompactionChange(const GDCTKey& key, int32_t input_count,
-                             int32_t output_count,
-                             const std::vector<uint64_t>& input_files,
-                             uint64_t output_file);
+  // --- Compaction/Flush file ref management ---
   void ApplyCompactionChange(const GDCTKey& key,
                              const std::vector<uint64_t>& input_files,
                              const std::vector<GDCTFileRef>& output_files);
-
-  void ApplyFlushChange(const GDCTKey& key, uint64_t output_file);
   void ApplyFlushChange(const GDCTKey& key, const GDCTFileRef& output_file);
+  bool EraseCommittedBarrier(const GDCTKey& key,
+                             uint64_t scan_min_csn,
+                             uint64_t publish_csn,
+                             SequenceNumber publish_lsn);
 
   size_t GetShardCount() const { return shards_.size(); }
 
@@ -133,11 +169,7 @@ class GlobalDeleteCountTable {
   size_t HashKey(const GDCTKey& key) const {
     return GDCTKeyHash{}(key) % shards_.size();
   }
-
-  Shard& GetShard(const GDCTKey& key) {
-    return shards_[HashKey(key)];
-  }
-
+  Shard& GetShard(const GDCTKey& key) { return shards_[HashKey(key)]; }
   const Shard& GetShard(const GDCTKey& key) const {
     return shards_[HashKey(key)];
   }
