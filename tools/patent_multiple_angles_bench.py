@@ -45,7 +45,9 @@ class AngleConfig:
     prepare_num_override: Optional[int] = None
     workload_num_override: Optional[int] = None
     workload_extra_args: Tuple[str, ...] = ()
-    steady_benchmarks: Optional[str] = "waitforcompaction,stats"
+    # By default, keep angle execution in a single workload process.
+    # Only A4 is allowed to model restart semantics.
+    steady_benchmarks: Optional[str] = None
     restart_before_workload: bool = False
 
 
@@ -253,14 +255,16 @@ ANGLES: List[AngleConfig] = [
         title="角度1_生产型随机混合读写",
         # Build a unique-random-key base first; no stats are collected in this phase.
         prepare_benchmarks=PREFILL_BENCH,
-        workload_benchmarks="resetstats,randommixupdputdel,stats",
+        # Keep A1 in a single workload process (no extra steady reopen):
+        # collect workload stats first, then wait for compaction and dump final LSM stats.
+        workload_benchmarks="resetstats,randommixupdputdel,stats,waitforcompaction,stats",
         workload_bench_name="randommixupdputdel",
         prepare_reads=None,
         prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=UPDATE_WRITES,
-        # Prefill uses unique-random insertion on a smaller key-space.
-        prepare_num_override=PREFILL_KEYSPACE,
+        # Prefill aligns with other angles: full NUM key-space, unique-random.
+        prepare_num_override=NUM,
         workload_extra_args=(
             f"--numdistinct={A1_NUMDISTINCT}",
             f"--mix_updatepercent={A1_MIX_UPDATE_PERCENT}",
@@ -270,6 +274,7 @@ ANGLES: List[AngleConfig] = [
             f"--mix_delete_if_exists={'true' if A1_MIX_DELETE_IF_EXISTS else 'false'}",
         ),
         workload_num_override=HOT_KEYSPACE,
+        steady_benchmarks=None,
     ),
     AngleConfig(
         angle_id="A2",
@@ -325,6 +330,25 @@ ANGLES: List[AngleConfig] = [
         steady_benchmarks=None,
     ),
 ]
+
+
+def validate_restart_policy(angles: List[AngleConfig]) -> None:
+    for angle in angles:
+        is_a4 = angle.angle_id == "A4"
+        if is_a4:
+            continue
+        if angle.restart_before_workload:
+            raise SystemExit(
+                f"{angle.angle_id}: only A4 may set restart_before_workload=true."
+            )
+        if angle.steady_benchmarks:
+            raise SystemExit(
+                f"{angle.angle_id}: only A4 may set steady_benchmarks; "
+                "other angles must complete without extra reopen stages."
+            )
+
+
+validate_restart_policy(ANGLES)
 
 ONLY_ANGLES = {
     token.strip() for token in os.environ.get("ONLY_ANGLES", "").split(",")
@@ -442,6 +466,7 @@ def case_args(angle: AngleConfig, case: CaseConfig) -> List[str]:
         return [
             f"--write_buffer_size={LEVELING_WRITE_BUFFER_SIZE}",
             f"--max_write_buffer_number={LEVELING_MAX_WRITE_BUFFER_NUMBER}",
+            "--whole_key_filtering=true",
         ]
 
     args = [
