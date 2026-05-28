@@ -1029,12 +1029,6 @@ Status FlushJob::WriteLevel0Table() {
       if (s.ok() && meta_.fd.GetFileSize() > 0) {
         flush_outputs.metas.emplace_back(meta_);
         flush_outputs.flush_job_info_table_properties = table_properties_;
-        ROCKS_LOG_BUFFER(log_buffer_,
-                         "[%s] [JOB %d] Level-0 flush table #%" PRIu64
-                         ": %" PRIu64 " bytes %s",
-                         cfd_->GetName().c_str(), job_context_->job_id,
-                         meta_.fd.GetNumber(), meta_.fd.GetFileSize(),
-                         s.ToString().c_str());
       }
       if (s.ok()) {
         flush_outputs.blob_file_additions = std::move(blob_file_additions);
