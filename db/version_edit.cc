@@ -17,8 +17,6 @@
 #include "test_util/sync_point.h"
 #include "util/coding.h"
 #include "util/string_util.h"
-#include "util/hash_key_adapter.h"
-#include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -1346,15 +1344,6 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append(f.smallest.DebugString(hex_key));
     r.append(" .. ");
     r.append(f.largest.DebugString(hex_key));
-    r.append(" logical_level:");
-    AppendNumberTo(&r, f.logical_level);
-    const Slice smallest_user_key = f.smallest.user_key();
-    if (smallest_user_key.size() >= HashKeyAdapter::kPrefixLen) {
-      const uint32_t hash_value =
-          HashKeyAdapter::ExtractHashValue(smallest_user_key);
-      r.append(" hash_value:");
-      AppendNumberTo(&r, hash_value);
-    }
     if (f.oldest_blob_file_number != kInvalidBlobFileNumber) {
       r.append(" blob_file:");
       AppendNumberTo(&r, f.oldest_blob_file_number);

@@ -376,20 +376,10 @@ Compaction* HashCompactionBuilder::PickBottomSelfCompaction(
   compaction_inputs.files.reserve(b.files->size());
   for (auto* f : *b.files) {
     if (f->being_compacted) {
-      ROCKS_LOG_BUFFER(
-          log_buffer_,
-          "[%s] HashCompact bottom-self: partition %u blocked by busy input",
-          cf_name_.c_str(), b.partition_id);
       return nullptr;
     }
     compaction_inputs.files.emplace_back(f);
   }
-
-  ROCKS_LOG_BUFFER(log_buffer_,
-                   "[%s] HashCompact bottom-self: partition %u, L%u -> L%u, "
-                   "%zu input files",
-                   cf_name_.c_str(), b.partition_id, b.logical_level,
-                   b.logical_level, compaction_inputs.files.size());
 
   const uint64_t base_target_file_size = MaxFileSizeForLevel(
       mutable_cf_options_, 0, ioptions_.compaction_style,
@@ -469,22 +459,11 @@ Compaction* HashCompactionBuilder::PickScatterCompaction(
   // output one SST per child partition at next level.
   CompactionInputFiles compaction_inputs;
   if (!TrySelectOldestFiles(b, &compaction_inputs)) {
-    ROCKS_LOG_BUFFER(
-        log_buffer_,
-        "[%s] HashCompact scatter: partition %u blocked, oldest %u files "
-        "include file(s) being compacted",
-        cf_name_.c_str(), b.partition_id, ioptions_.hash_fanout);
     return nullptr;
   }
 
   // Compute target child partition IDs
   auto child_ids = ComputeChildPartitionIds(b.logical_level, b.partition_id);
-
-  ROCKS_LOG_BUFFER(log_buffer_,
-                   "[%s] HashCompact scatter: partition %u, logical level %u "
-                   "-> %zu children",
-                   cf_name_.c_str(), b.partition_id, b.logical_level,
-                   child_ids.size());
 
   const uint64_t base_target_file_size = MaxFileSizeForLevel(
       mutable_cf_options_, 0, ioptions_.compaction_style,
@@ -525,15 +504,8 @@ Compaction* HashCompactionBuilder::PickLevelStyleCompaction(
   // L(max-1) → L(max) level-style compaction: take as many complete fanout
   // groups as possible from the FIFO head, find overlapping files in L(max)
   // child partitions, merge all.
-  const int max_logical_level = ioptions_.num_levels - 1;
-
   CompactionInputFiles input_penultimate;
   if (!TrySelectOldestFanoutGroups(b, &input_penultimate)) {
-    ROCKS_LOG_BUFFER(
-        log_buffer_,
-        "[%s] HashCompact level-style: partition %u blocked, no complete "
-        "eligible group of %u oldest files",
-        cf_name_.c_str(), b.partition_id, ioptions_.hash_fanout);
     return nullptr;
   }
 
@@ -563,10 +535,6 @@ Compaction* HashCompactionBuilder::PickLevelStyleCompaction(
       break;
     }
     if (input_penultimate.files.size() == ioptions_.hash_fanout) {
-      ROCKS_LOG_BUFFER(log_buffer_,
-                       "[%s] HashCompact level-style: partition %u skipped, "
-                       "L%d overlap file being compacted",
-                       cf_name_.c_str(), b.partition_id, max_logical_level);
       return nullptr;
     }
 
@@ -585,13 +553,6 @@ Compaction* HashCompactionBuilder::PickLevelStyleCompaction(
   merged_inputs.files.insert(merged_inputs.files.end(),
                              input_penultimate.files.begin(),
                              input_penultimate.files.end());
-
-  ROCKS_LOG_BUFFER(log_buffer_,
-                   "[%s] HashCompact level-style: partition %u, L%u -> L%d, "
-                   "%zu input + %zu overlap files",
-                   cf_name_.c_str(), b.partition_id, b.logical_level,
-                   max_logical_level, input_penultimate.files.size(),
-                   overlap.files.size());
 
   const uint64_t base_target_file_size = MaxFileSizeForLevel(
       mutable_cf_options_, 0, ioptions_.compaction_style,
@@ -631,8 +592,6 @@ Compaction* HashCompactionBuilder::PickCompaction() {
   hash_buckets_ = CalculateHashBuckets();
   bottom_buckets_ = CalculateBottomBuckets();
   if (hash_buckets_.empty() && bottom_buckets_.empty()) {
-    ROCKS_LOG_BUFFER(log_buffer_, "[%s] HashCompact: nothing to do\n",
-                     cf_name_.c_str());
     return nullptr;
   }
 

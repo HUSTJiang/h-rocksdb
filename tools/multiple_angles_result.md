@@ -1,31 +1,27 @@
 ## 角度1_生产型随机混合读写
 | Case | Topology | filter容量(传入) | ops/sec | micros/op | Get P95 | Get P99 | filter命中率(%) | overflow丢弃率(%) | filter开销(MB) | filter占总SST(%) | LiveSST大小(MB) | LiveSST数 | LiveAvg(MB) | Hash逻辑分布 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| leveling | F4/L4 | 0 | 323908 | 23.476 | 33.313 | 47.052 | N/A | N/A | N/A | N/A | 47.49 | 23 | 2.06 | N/A |
-| hash_no_filter | F4/L4 | 0 | 324227 | 23.110 | 37.184 | 49.277 | N/A | N/A | N/A | N/A | 171.20 | 408 | 0.42 | Hash-0:8,Hash-1:16,Hash-2:128,Bottom:256 |
-| hash_32768(low)_filter | F4/L4 | 32768 | 461411 | 16.223 | 18.859 | 38.383 | 93.63 | 13.44 | 20.00 | 12.03 | 166.30 | 404 | 0.41 | Hash-0:4,Hash-1:16,Hash-2:128,Bottom:256 |
-| hash_65536(medium)_filter | F4/L4 | 65536 | 479066 | 15.798 | 14.493 | 26.269 | 98.61 | 0.00 | 40.00 | 24.39 | 164.00 | 404 | 0.41 | Hash-0:4,Hash-1:16,Hash-2:128,Bottom:256 |
-| hash_131072(high)_filter | F4/L4 | 131072 | 478540 | 15.650 | 14.492 | 27.002 | 98.40 | 0.00 | 80.00 | 47.28 | 169.20 | 404 | 0.42 | Hash-0:4,Hash-1:16,Hash-2:128,Bottom:256 |
+| leveling | F4/L4 | 0 | 306991 | 25.324 | 39.186 | 50.049 | N/A | N/A | N/A | N/A | 363.59 | 114 | 3.19 | N/A |
+| hash_no_filter | F4/L4 | 0 | 324869 | 23.948 | 40.473 | 50.264 | N/A | N/A | N/A | N/A | 522.60 | 416 | 1.26 | Hash-1:32,Hash-2:128,Bottom:256 |
+| hash_32768(low)_filter | F4/L4 | 32768 | 419849 | 17.940 | 26.373 | 47.695 | 90.43 | 22.51 | 20.00 | 3.76 | 531.80 | 416 | 1.28 | Hash-1:32,Hash-2:128,Bottom:256 |
+| hash_65536(medium)_filter | F4/L4 | 65536 | 449395 | 17.298 | 16.800 | 40.120 | 96.73 | 3.77 | 42.00 | 7.89 | 532.30 | 416 | 1.28 | Hash-1:32,Hash-2:128,Bottom:256 |
+| hash_131072(high)_filter | F4/L4 | 131072 | 458093 | 17.268 | 14.875 | 33.918 | 98.37 | 1.66 | 84.10 | 15.80 | 532.30 | 416 | 1.28 | Hash-1:32,Hash-2:128,Bottom:256 |
 
 ### Hash 多层级状态
 | Case | LogicalLevel | Partitions | Files | Avg/Part | Max/Part | Size(MB) | Compacting |
 |---|---|---:|---:|---:|---:|---:|---:|
-| hash_no_filter | Hash-0 | 4 | 8 | 2.0 | 2 | 19.7 | 0 |
-| hash_no_filter | Hash-1 | 16 | 16 | 1.0 | 1 | 31.3 | 0 |
-| hash_no_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 89.9 | 0 |
-| hash_no_filter | Bottom | 256 | 256 | 1.0 | 1 | 30.3 | 0 |
-| hash_32768(low)_filter | Hash-0 | 4 | 4 | 1.0 | 1 | 6.8 | 0 |
-| hash_32768(low)_filter | Hash-1 | 16 | 16 | 1.0 | 1 | 33.0 | 0 |
-| hash_32768(low)_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 95.3 | 0 |
-| hash_32768(low)_filter | Bottom | 256 | 256 | 1.0 | 1 | 31.2 | 0 |
-| hash_65536(medium)_filter | Hash-0 | 4 | 4 | 1.0 | 1 | 5.1 | 0 |
-| hash_65536(medium)_filter | Hash-1 | 16 | 16 | 1.0 | 1 | 33.1 | 0 |
-| hash_65536(medium)_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 95.6 | 0 |
-| hash_65536(medium)_filter | Bottom | 256 | 256 | 1.0 | 1 | 30.2 | 0 |
-| hash_131072(high)_filter | Hash-0 | 4 | 4 | 1.0 | 1 | 10.0 | 0 |
-| hash_131072(high)_filter | Hash-1 | 16 | 16 | 1.0 | 1 | 33.4 | 0 |
-| hash_131072(high)_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 95.5 | 0 |
-| hash_131072(high)_filter | Bottom | 256 | 256 | 1.0 | 1 | 30.3 | 0 |
+| hash_no_filter | Hash-1 | 16 | 32 | 2.0 | 2 | 68.2 | 0 |
+| hash_no_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 90.7 | 0 |
+| hash_no_filter | Bottom | 256 | 256 | 1.0 | 1 | 363.7 | 0 |
+| hash_32768(low)_filter | Hash-1 | 16 | 32 | 2.0 | 2 | 71.1 | 0 |
+| hash_32768(low)_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 96.0 | 0 |
+| hash_32768(low)_filter | Bottom | 256 | 256 | 1.0 | 1 | 364.7 | 0 |
+| hash_65536(medium)_filter | Hash-1 | 16 | 32 | 2.0 | 2 | 72.3 | 0 |
+| hash_65536(medium)_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 96.3 | 0 |
+| hash_65536(medium)_filter | Bottom | 256 | 256 | 1.0 | 1 | 363.7 | 0 |
+| hash_131072(high)_filter | Hash-1 | 16 | 32 | 2.0 | 2 | 72.3 | 0 |
+| hash_131072(high)_filter | Hash-2 | 64 | 128 | 2.0 | 2 | 96.3 | 0 |
+| hash_131072(high)_filter | Bottom | 256 | 256 | 1.0 | 1 | 363.7 | 0 |
 
 ## 角度2_混合负载稳定性
 | Case | Topology | filter容量(传入) | ops/sec | micros/op | Get P95 | Get P99 | filter命中率(%) | overflow丢弃率(%) | filter开销(MB) | filter占总SST(%) | LiveSST大小(MB) | LiveSST数 | LiveAvg(MB) | Hash逻辑分布 |

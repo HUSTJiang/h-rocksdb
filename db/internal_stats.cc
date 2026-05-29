@@ -2471,11 +2471,6 @@ void InternalStats::DumpHashLevelStats(std::string* value) {
           op_stats.filter_probe_overflow_misses,
           op_stats.filter_probe_unavailable);
       value->append(buf);
-      snprintf(
-          buf, sizeof(buf),
-          "Hash filter compaction rebuild requests: %" PRIu64 "\n\n",
-          filter_mgr->GetAuthoritativeRebuildRequestCount());
-      value->append(buf);
     } else {
       value->append("Hash filter operation stats: disabled\n\n");
     }
