@@ -235,6 +235,8 @@ TEST_F(VersionEditTest, EncodeDecodeGDCTManifestRecords) {
                       /*publish_csn=*/22, /*publish_lsn=*/32);
   edit.EraseGDCTBarrier(/*cuid=*/101, /*scan_min_csn=*/11,
                         /*publish_csn=*/21, /*publish_lsn=*/31);
+  edit.EraseGDCTBarrier(/*cuid=*/102, /*scan_min_csn=*/12,
+                        /*publish_csn=*/22, /*publish_lsn=*/32);
   edit.AddGDCTFileRefDelta(/*file_id=*/9001, GDCTFileRefDeltaOp::kAdd,
                            {{101, 55}, {102, 77}});
   edit.AddGDCTFileRefDelta(/*file_id=*/9002, GDCTFileRefDeltaOp::kDel,
@@ -256,9 +258,11 @@ TEST_F(VersionEditTest, EncodeDecodeGDCTManifestRecords) {
   EXPECT_EQ(adds[1].cuid, 102U);
 
   const auto& erases = parsed.GetGDCTBarrierErases();
-  ASSERT_EQ(erases.size(), 1U);
+  ASSERT_EQ(erases.size(), 2U);
   EXPECT_EQ(erases[0].cuid, 101U);
   EXPECT_EQ(erases[0].publish_lsn, 31U);
+  EXPECT_EQ(erases[1].cuid, 102U);
+  EXPECT_EQ(erases[1].publish_lsn, 32U);
 
   const auto& deltas = parsed.GetGDCTFileRefDeltas();
   ASSERT_EQ(deltas.size(), 2U);
@@ -305,6 +309,27 @@ TEST_F(VersionEditTest, DecodeRejectsTruncatedGDCTBarrierRecord) {
   std::string payload;
   PutVarint64(&payload, 101);
   PutVarint64(&payload, 202);
+  PutLengthPrefixedSlice(&encoded, payload);
+
+  VersionEdit parsed;
+  Status s = parsed.DecodeFrom(encoded);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  ASSERT_NE(s.ToString().find("Invalid GDCT barrier manifest record"),
+            std::string::npos)
+      << s.ToString();
+}
+
+TEST_F(VersionEditTest, DecodeRejectsTruncatedGDCTBarrierBatch) {
+  std::string encoded;
+  PutVarint32(&encoded, Tag::kGDCTBarrierAddBatch);
+
+  std::string payload;
+  PutVarint32(&payload, 2);
+  PutVarint64(&payload, 101);
+  PutVarint64(&payload, 11);
+  PutVarint64(&payload, 21);
+  PutVarint64(&payload, 31);
+  PutVarint64(&payload, 102);
   PutLengthPrefixedSlice(&encoded, payload);
 
   VersionEdit parsed;

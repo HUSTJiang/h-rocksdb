@@ -1397,8 +1397,20 @@ Status FlushJob::WriteLevel0Table() {
               output_meta.origin_name, delta_l0_meta);
         }
         if (use_delta_partitioned_flush) {
-          edit_->SetDeltaL0PartitionSnapshot(
-              cfd_->delta_l0_partition_directory()->EncodeSnapshot());
+          DeltaL0PartitionDirectory* const directory =
+              cfd_->delta_l0_partition_directory();
+          Slice persisted_snapshot;
+          const VersionStorageInfo* const vstorage =
+              cfd_->current() == nullptr ? nullptr
+                                         : cfd_->current()->storage_info();
+          if (vstorage != nullptr &&
+              vstorage->HasDeltaL0PartitionSnapshot()) {
+            persisted_snapshot = Slice(vstorage->GetDeltaL0PartitionSnapshot());
+          }
+          if (directory != nullptr &&
+              directory->NeedsSnapshotPersist(persisted_snapshot)) {
+            edit_->SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
+          }
         }
         // for delta HUST
         for (const auto& [file_number, cuid_blob] :

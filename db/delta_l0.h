@@ -366,6 +366,44 @@ class DeltaL0PartitionDirectory {
     return encoded;
   }
 
+  // 只解码快照头部中的 split_count，用于判断是否需要再次持久化目录快照。
+  // 观察到的 table id 只影响后续 split 触发时机，目录边界变化由 split_count 捕获。
+  static bool TryDecodeSnapshotSplitCount(const Slice& encoded_snapshot,
+                                          uint64_t* split_count) {
+    if (split_count == nullptr) {
+      return false;
+    }
+    Slice input(encoded_snapshot);
+    uint64_t format_version = 0;
+    uint64_t next_partition_id = 0;
+    uint64_t decoded_split_count = 0;
+    uint64_t partition_count = 0;
+    if (!GetVarint64(&input, &format_version) ||
+        format_version != kSnapshotFormatVersion ||
+        !GetVarint64(&input, &next_partition_id) ||
+        !GetVarint64(&input, &decoded_split_count) ||
+        !GetVarint64(&input, &partition_count) || partition_count == 0 ||
+        partition_count > kHardMaxPartitionCount) {
+      return false;
+    }
+    *split_count = decoded_split_count;
+    return true;
+  }
+
+  bool NeedsSnapshotPersist(const Slice& persisted_snapshot) const {
+    const uint64_t current_split_count = SplitCount();
+    if (current_split_count == 0 && persisted_snapshot.empty()) {
+      return false;
+    }
+
+    uint64_t persisted_split_count = 0;
+    if (!TryDecodeSnapshotSplitCount(persisted_snapshot,
+                                     &persisted_split_count)) {
+      return current_split_count != 0 || !persisted_snapshot.empty();
+    }
+    return persisted_split_count != current_split_count;
+  }
+
   // 返回当前编码快照的字节大小。
   // 注意该函数会实际执行一次 EncodeSnapshot()，因此成本与分区数量和持久化观察集合大小相关。
   size_t GetEncodedSnapshotSize() const { return EncodeSnapshot().size(); }

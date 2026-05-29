@@ -8,6 +8,7 @@ materials
 *.txt
 tools/run_gdct_simulation_5000x60000_release.sh
 *.log
+*.pdf
 
 *.a
 *.arc
@@ -113,3 +114,4 @@ build-debug/
 !gdct-simulation-bench.md
 !gdct-delete-fastpath-optimization-plan.md
 !gdct-read-path-csn-optimization.md
+!gdct-manifest-io-optimization.md

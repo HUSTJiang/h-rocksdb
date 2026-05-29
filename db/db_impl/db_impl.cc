@@ -352,6 +352,10 @@ Status DBImpl::ApplyGDCTManifestEdit(ColumnFamilyData* cfd,
   if (cfd == nullptr || edit == nullptr) {
     return Status::InvalidArgument("invalid GDCT manifest edit");
   }
+  if (!cfd->IsDeltaColumnFamily()) {
+    return Status::InvalidArgument(
+        "GDCT manifest edit requires delta column family");
+  }
 
   edit->SetColumnFamily(cfd->GetID());
   InstrumentedMutexLock l(&mutex_);

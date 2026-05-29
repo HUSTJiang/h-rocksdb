@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -20,6 +21,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -82,6 +84,8 @@ struct SimConfig {
   uint64_t l0_split_factor = 2;
   uint64_t l0_min_tables_to_split = 16;
   uint64_t l0_max_partition_count = 256;
+  uint32_t gdct_manifest_group_commit_records = 32;
+  uint64_t gdct_manifest_group_commit_wait_us = 50000;
   int enable_partition_override = -1;
   int enable_gdct_override = -1;
   int enable_gdct_delete_fast_path_override = -1;
@@ -110,6 +114,13 @@ struct DeltaL0StatsSummary {
   uint64_t max_partition_observed_table_count = 0;
   uint64_t max_partition_l0_file_count = 0;
   uint64_t max_partition_l0_bytes = 0;
+};
+
+struct ManifestFileStats {
+  uint64_t write_io_count = 0;
+  uint64_t file_count = 0;
+  uint64_t total_bytes = 0;
+  uint64_t max_file_bytes = 0;
 };
 
 struct SimResult {
@@ -151,6 +162,10 @@ struct SimResult {
   uint64_t flush_write_bytes = 0;
   uint64_t compact_read_bytes = 0;
   uint64_t compact_write_bytes = 0;
+  uint64_t manifest_write_io_count = 0;
+  uint64_t manifest_file_count = 0;
+  uint64_t manifest_total_bytes = 0;
+  uint64_t manifest_max_file_bytes = 0;
   uint64_t flush_time_micros = 0;
   uint64_t flush_count = 0;
   uint64_t compaction_time_micros = 0;
@@ -176,6 +191,10 @@ struct SimResult {
   uint64_t gdct_delete_fast_path_skipped_locks = 0;
   uint64_t gdct_intercepted_delete_records = 0;
   uint64_t gdct_committed_barriers = 0;
+  uint64_t gdct_manifest_barrier_add_batches = 0;
+  uint64_t gdct_manifest_barrier_add_records = 0;
+  uint64_t gdct_manifest_barrier_add_waiters = 0;
+  double gdct_manifest_barrier_add_avg_batch_size = 0.0;
   uint64_t gdct_memory_bytes = 0;
   DeltaL0StatsSummary delta_l0_precompact;
   DeltaL0StatsSummary delta_l0_postcompact;
@@ -194,6 +213,140 @@ struct ModeFeatures {
 
 CommitSequenceNumber CurrentReaderSnapshotCsn(const SimContext* ctx);
 CommitSequenceNumber CurrentScanMinCsn(const SimContext* ctx);
+
+bool IsManifestFilePath(const std::string& path) {
+  return std::filesystem::path(path).filename().string().rfind("MANIFEST-", 0) ==
+         0;
+}
+
+class ManifestCountingWritableFile : public WritableFile {
+ public:
+  ManifestCountingWritableFile(std::unique_ptr<WritableFile>&& target,
+                               std::shared_ptr<std::atomic<uint64_t>> counter)
+      : target_(std::move(target)), counter_(std::move(counter)) {}
+
+  Status Append(const Slice& data) override {
+    counter_->fetch_add(1, std::memory_order_relaxed);
+    return target_->Append(data);
+  }
+
+  Status Append(const Slice& data,
+                const DataVerificationInfo& verification_info) override {
+    counter_->fetch_add(1, std::memory_order_relaxed);
+    return target_->Append(data, verification_info);
+  }
+
+  Status PositionedAppend(const Slice& data, uint64_t offset) override {
+    counter_->fetch_add(1, std::memory_order_relaxed);
+    return target_->PositionedAppend(data, offset);
+  }
+
+  Status PositionedAppend(
+      const Slice& data, uint64_t offset,
+      const DataVerificationInfo& verification_info) override {
+    counter_->fetch_add(1, std::memory_order_relaxed);
+    return target_->PositionedAppend(data, offset, verification_info);
+  }
+
+  Status Truncate(uint64_t size) override { return target_->Truncate(size); }
+  Status Close() override { return target_->Close(); }
+  Status Flush() override { return target_->Flush(); }
+  Status Sync() override { return target_->Sync(); }
+  Status Fsync() override { return target_->Fsync(); }
+  bool IsSyncThreadSafe() const override {
+    return target_->IsSyncThreadSafe();
+  }
+  bool use_direct_io() const override { return target_->use_direct_io(); }
+  size_t GetRequiredBufferAlignment() const override {
+    return target_->GetRequiredBufferAlignment();
+  }
+  Env::IOPriority GetIOPriority() override { return target_->GetIOPriority(); }
+  void SetIOPriority(Env::IOPriority pri) override {
+    target_->SetIOPriority(pri);
+  }
+  void SetWriteLifeTimeHint(Env::WriteLifeTimeHint hint) override {
+    target_->SetWriteLifeTimeHint(hint);
+  }
+  Env::WriteLifeTimeHint GetWriteLifeTimeHint() override {
+    return target_->GetWriteLifeTimeHint();
+  }
+  uint64_t GetFileSize() override { return target_->GetFileSize(); }
+  void SetPreallocationBlockSize(size_t size) override {
+    target_->SetPreallocationBlockSize(size);
+  }
+  void GetPreallocationStatus(size_t* block_size,
+                              size_t* last_allocated_block) override {
+    target_->GetPreallocationStatus(block_size, last_allocated_block);
+  }
+  size_t GetUniqueId(char* id, size_t max_size) const override {
+    return target_->GetUniqueId(id, max_size);
+  }
+  Status InvalidateCache(size_t offset, size_t length) override {
+    return target_->InvalidateCache(offset, length);
+  }
+  Status RangeSync(uint64_t offset, uint64_t nbytes) override {
+    return target_->RangeSync(offset, nbytes);
+  }
+  void PrepareWrite(size_t offset, size_t len) override {
+    target_->PrepareWrite(offset, len);
+  }
+  Status Allocate(uint64_t offset, uint64_t len) override {
+    return target_->Allocate(offset, len);
+  }
+  Status InitFileSizeForReopen() override {
+    return target_->InitFileSizeForReopen();
+  }
+
+ private:
+  std::unique_ptr<WritableFile> target_;
+  std::shared_ptr<std::atomic<uint64_t>> counter_;
+};
+
+class ManifestCountingEnv : public EnvWrapper {
+ public:
+  ManifestCountingEnv(Env* base_env,
+                      std::shared_ptr<std::atomic<uint64_t>> counter)
+      : EnvWrapper(base_env), counter_(std::move(counter)) {}
+
+  Status NewWritableFile(const std::string& fname,
+                         std::unique_ptr<WritableFile>* result,
+                         const EnvOptions& options) override {
+    Status s = target()->NewWritableFile(fname, result, options);
+    MaybeWrap(fname, result, s);
+    return s;
+  }
+
+  Status ReopenWritableFile(const std::string& fname,
+                            std::unique_ptr<WritableFile>* result,
+                            const EnvOptions& options) override {
+    Status s = target()->ReopenWritableFile(fname, result, options);
+    MaybeWrap(fname, result, s);
+    return s;
+  }
+
+  Status ReuseWritableFile(const std::string& fname,
+                           const std::string& old_fname,
+                           std::unique_ptr<WritableFile>* result,
+                           const EnvOptions& options) override {
+    Status s = target()->ReuseWritableFile(fname, old_fname, result, options);
+    MaybeWrap(fname, result, s);
+    return s;
+  }
+
+ private:
+  void MaybeWrap(const std::string& fname,
+                 std::unique_ptr<WritableFile>* result,
+                 const Status& status) {
+    if (!status.ok() || result == nullptr || *result == nullptr ||
+        !IsManifestFilePath(fname)) {
+      return;
+    }
+    result->reset(new ManifestCountingWritableFile(std::move(*result),
+                                                   counter_));
+  }
+
+  std::shared_ptr<std::atomic<uint64_t>> counter_;
+};
 
 uint32_t RowsForPercent(uint32_t rows, uint32_t percent) {
   if (percent == 0) {
@@ -237,6 +390,9 @@ struct MockOldestXidGetter {
   Xid GetOldestXid() const {
     std::lock_guard<std::mutex> lock(mu_);
     Xid oldest = writer_floor_xid_;
+    if (!active_writers_.empty() && *active_writers_.begin() != kInvalidXid) {
+      oldest = std::min(oldest, *active_writers_.begin());
+    }
     for (const auto& reader : active_readers_) {
       if (reader.second.xmin != kInvalidXid) {
         oldest = std::min(oldest, reader.second.xmin);
@@ -248,6 +404,22 @@ struct MockOldestXidGetter {
   void RefreshWriterFloorXid(Xid xid) {
     std::lock_guard<std::mutex> lock(mu_);
     writer_floor_xid_ = xid;
+  }
+
+  void RegisterWriter(Xid xid) {
+    if (xid == kInvalidXid) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    active_writers_.insert(xid);
+  }
+
+  void UnregisterWriter(Xid xid) {
+    if (xid == kInvalidXid) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    active_writers_.erase(xid);
   }
 
   void RegisterReader(Xid xid, Xid xmin, CommitSequenceNumber snapshot_csn) {
@@ -275,6 +447,7 @@ struct MockOldestXidGetter {
  private:
   mutable std::mutex mu_;
   Xid writer_floor_xid_ = 1;
+  std::set<Xid> active_writers_;
   std::map<Xid, ActiveReader> active_readers_;
 };
 
@@ -302,6 +475,8 @@ struct SimContext {
   std::vector<ColumnFamilyHandle*> handles;
   Options options;
   TransactionDBOptions txn_db_options;
+  std::shared_ptr<std::atomic<uint64_t>> manifest_write_io_count;
+  std::shared_ptr<Env> manifest_counting_env;
   MockOldestXidGetter oldest_xid_getter;
   MockXlog xlog;
   std::atomic<Xid> next_xid{1};
@@ -593,6 +768,7 @@ Transaction* BeginTxn(SimContext* ctx, Xid* xid_out) {
   Transaction* txn = ctx->db->BeginTransaction(wo, TransactionOptions());
   Xid xid = ctx->next_xid.fetch_add(1, std::memory_order_relaxed);
   RequireOk(txn->SetName(std::to_string(xid)), "SetName");
+  ctx->oldest_xid_getter.RegisterWriter(xid);
   if (xid_out != nullptr) {
     *xid_out = xid;
   }
@@ -602,8 +778,10 @@ Transaction* BeginTxn(SimContext* ctx, Xid* xid_out) {
 Transaction* BeginTxn(SimContext* ctx) { return BeginTxn(ctx, nullptr); }
 
 void CommitTxn(SimContext* ctx, Transaction* txn) {
+  const Xid xid = static_cast<Xid>(std::stoull(txn->GetName()));
   CommitSequenceNumber csn = ctx->next_csn.fetch_add(1, std::memory_order_relaxed);
   RequireOk(txn->CommitWithCsn(csn), "CommitWithCsn");
+  ctx->oldest_xid_getter.UnregisterWriter(xid);
   ctx->oldest_xid_getter.RefreshWriterFloorXid(
       ctx->next_xid.load(std::memory_order_acquire));
 }
@@ -1428,6 +1606,10 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
       config.l0_min_tables_to_split;
   cf_options.delta_options.l0_max_partition_count =
       config.l0_max_partition_count;
+  cf_options.delta_options.gdct_manifest_group_commit_records =
+      config.gdct_manifest_group_commit_records;
+  cf_options.delta_options.gdct_manifest_group_commit_wait_us =
+      config.gdct_manifest_group_commit_wait_us;
   return cf_options;
 }
 
@@ -1435,6 +1617,7 @@ void OpenDB(const SimConfig& config, const std::string& mode,
             const std::string& db_path, SimContext* ctx) {
   const std::string cf_name = "delta";
   const bool use_default_cf = UseDefaultColumnFamilyForWorkload(mode);
+  Env* base_env = ctx->options.env != nullptr ? ctx->options.env : Env::Default();
 
   ctx->options.create_if_missing = true;
   ctx->options.create_missing_column_families = true;
@@ -1445,7 +1628,6 @@ void OpenDB(const SimConfig& config, const std::string& mode,
   ctx->options.level0_file_num_compaction_trigger = 4;
   ctx->options.max_background_jobs = config.max_background_jobs;
   ctx->options.max_subcompactions = config.max_subcompactions;
-
   using namespace std::placeholders;
   ctx->options.write_to_xlog_func =
       std::bind(&MockXlog::WriteToXlog, &ctx->xlog, _1, _2, _3, _4, _5, _6);
@@ -1462,6 +1644,12 @@ void OpenDB(const SimConfig& config, const std::string& mode,
   ctx->txn_db_options.transaction_sync_timeout_callback =
       [](uint64_t, SequenceNumber) {};
   ctx->txn_db_options.interrupt_callback = []() { return false; };
+  ctx->manifest_write_io_count =
+      std::make_shared<std::atomic<uint64_t>>(0);
+  ctx->manifest_counting_env =
+      std::make_shared<ManifestCountingEnv>(base_env,
+                                            ctx->manifest_write_io_count);
+  ctx->options.env = ctx->manifest_counting_env.get();
 
   std::filesystem::remove_all(db_path);
   std::filesystem::create_directories(
@@ -1588,6 +1776,42 @@ DeltaL0StatsSummary CollectDeltaL0Stats(DB* db, ColumnFamilyHandle* delta_cf) {
   return summary;
 }
 
+ManifestFileStats CollectManifestFileStats(const std::string& db_path,
+                                           uint64_t write_io_count) {
+  ManifestFileStats stats;
+  stats.write_io_count = write_io_count;
+  namespace fs = std::filesystem;
+
+  const fs::path db_dir(db_path);
+  std::error_code ec;
+  if (!fs::exists(db_dir, ec) || ec) {
+    return stats;
+  }
+
+  for (const auto& entry : fs::directory_iterator(db_dir, ec)) {
+    if (ec) {
+      break;
+    }
+    const fs::path path = entry.path();
+    const std::string filename = path.filename().string();
+    if (filename.rfind("MANIFEST-", 0) != 0) {
+      continue;
+    }
+    std::error_code status_ec;
+    if (!entry.is_regular_file(status_ec) || status_ec) {
+      continue;
+    }
+    const uint64_t bytes = entry.file_size(status_ec);
+    if (status_ec) {
+      continue;
+    }
+    ++stats.file_count;
+    stats.total_bytes += bytes;
+    stats.max_file_bytes = std::max(stats.max_file_bytes, bytes);
+  }
+  return stats;
+}
+
 // --- Run ---
 
 void RunOneMode(const SimConfig& config, const std::string& mode,
@@ -1709,10 +1933,33 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
     result->gdct_intercepted_delete_records =
         gdct_stats.gdct_intercepted_delete_records;
     result->gdct_committed_barriers = gdct_stats.gdct_committed_barriers;
+    result->gdct_manifest_barrier_add_batches =
+        gdct_stats.gdct_manifest_barrier_add_batches;
+    result->gdct_manifest_barrier_add_records =
+        gdct_stats.gdct_manifest_barrier_add_records;
+    result->gdct_manifest_barrier_add_waiters =
+        gdct_stats.gdct_manifest_barrier_add_waiters;
+    result->gdct_manifest_barrier_add_avg_batch_size =
+        gdct_stats.gdct_manifest_barrier_add_batches == 0
+            ? 0.0
+            : static_cast<double>(
+                  gdct_stats.gdct_manifest_barrier_add_records) /
+                  static_cast<double>(
+                      gdct_stats.gdct_manifest_barrier_add_batches);
     result->gdct_memory_bytes = hotspot_mgr->ApproximateMemoryUsage();
   }
 
   CloseDB(&ctx);
+  const uint64_t manifest_write_io_count =
+      ctx.manifest_write_io_count == nullptr
+          ? 0
+          : ctx.manifest_write_io_count->load(std::memory_order_relaxed);
+  const ManifestFileStats manifest_stats =
+      CollectManifestFileStats(db_path, manifest_write_io_count);
+  result->manifest_write_io_count = manifest_stats.write_io_count;
+  result->manifest_file_count = manifest_stats.file_count;
+  result->manifest_total_bytes = manifest_stats.total_bytes;
+  result->manifest_max_file_bytes = manifest_stats.max_file_bytes;
   result->mode_wall_seconds = SecondsSince(mode_start);
   std::cerr << "[" << mode << "] db closed\n";
   ArchiveRocksDBLogs(db_path, config.archive_log_dir, mode);
@@ -1884,6 +2131,12 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"flush_write_bytes\": " << r.flush_write_bytes << ",\n"
     << "  \"compact_read_bytes\": " << r.compact_read_bytes << ",\n"
     << "  \"compact_write_bytes\": " << r.compact_write_bytes << ",\n"
+    << "  \"manifest_write_io_count\": " << r.manifest_write_io_count
+    << ",\n"
+    << "  \"manifest_file_count\": " << r.manifest_file_count << ",\n"
+    << "  \"manifest_total_bytes\": " << r.manifest_total_bytes << ",\n"
+    << "  \"manifest_max_file_bytes\": "
+    << r.manifest_max_file_bytes << ",\n"
     << "  \"flush_time_micros\": " << r.flush_time_micros << ",\n"
     << "  \"flush_count\": " << r.flush_count << ",\n"
     << "  \"compaction_time_micros\": " << r.compaction_time_micros << ",\n"
@@ -1928,6 +2181,15 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << r.gdct_intercepted_delete_records << ",\n"
     << "  \"gdct_committed_barriers\": "
     << r.gdct_committed_barriers << ",\n"
+    << "  \"gdct_manifest_barrier_add_batches\": "
+    << r.gdct_manifest_barrier_add_batches << ",\n"
+    << "  \"gdct_manifest_barrier_add_records\": "
+    << r.gdct_manifest_barrier_add_records << ",\n"
+    << "  \"gdct_manifest_barrier_add_waiters\": "
+    << r.gdct_manifest_barrier_add_waiters << ",\n"
+    << "  \"gdct_manifest_barrier_add_avg_batch_size\": "
+    << std::fixed << std::setprecision(1)
+    << r.gdct_manifest_barrier_add_avg_batch_size << ",\n"
     << "  \"gdct_memory_bytes\": " << r.gdct_memory_bytes << ",\n";
   PrintDeltaL0StatsJson("delta_l0_precompact", r.delta_l0_precompact, true);
   PrintDeltaL0StatsJson("delta_l0_postcompact", r.delta_l0_postcompact, false);
@@ -2014,6 +2276,10 @@ SimConfig ParseArgs(int argc, char** argv) {
       c.l0_min_tables_to_split = std::stoull(val);
     } else if (key == "l0_max_partition_count") {
       c.l0_max_partition_count = std::stoull(val);
+    } else if (key == "gdct_manifest_group_commit_records") {
+      c.gdct_manifest_group_commit_records = std::stoul(val);
+    } else if (key == "gdct_manifest_group_commit_wait_us") {
+      c.gdct_manifest_group_commit_wait_us = std::stoull(val);
     }
   }
   if (c.workload_model != "table_active" && c.workload_model != "legacy") {
@@ -2109,6 +2375,10 @@ int main(int argc, char** argv) {
             << config.l0_min_tables_to_split
             << " l0_max_partition_count="
             << config.l0_max_partition_count
+            << " gdct_manifest_group_commit_records="
+            << config.gdct_manifest_group_commit_records
+            << " gdct_manifest_group_commit_wait_us="
+            << config.gdct_manifest_group_commit_wait_us
             << " scanners=" << config.scan_threads
             << " scan_interval_ms=" << config.scan_interval_ms
             << " scans_per_cuid=" << config.scans_per_cuid

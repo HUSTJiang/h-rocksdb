@@ -44,6 +44,34 @@ Status DecodeGDCTBarrierManifestRecord(Slice* src,
 }
 
 // for delta HUST
+void EncodeGDCTBarrierManifestRecordBatch(
+    const std::vector<GDCTBarrierManifestRecord>& records, std::string* dst) {
+  PutVarint32(dst, static_cast<uint32_t>(records.size()));
+  for (const auto& record : records) {
+    EncodeGDCTBarrierManifestRecord(record, dst);
+  }
+}
+
+// for delta HUST
+Status DecodeGDCTBarrierManifestRecordBatch(
+    Slice* src, std::vector<GDCTBarrierManifestRecord>* records) {
+  uint32_t record_count = 0;
+  if (!GetVarint32(src, &record_count)) {
+    return Status::Corruption("Invalid GDCT barrier manifest batch");
+  }
+  records->reserve(records->size() + record_count);
+  for (uint32_t index = 0; index < record_count; ++index) {
+    GDCTBarrierManifestRecord record;
+    Status s = DecodeGDCTBarrierManifestRecord(src, &record);
+    if (!s.ok()) {
+      return s;
+    }
+    records->push_back(std::move(record));
+  }
+  return Status::OK();
+}
+
+// for delta HUST
 void EncodeGDCTFileRefManifestRecord(const GDCTFileRefManifestRecord& record,
                                      std::string* dst) {
   PutVarint64(dst, record.file_id);
@@ -406,16 +434,26 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
   }
 
   // for delta HUST
-  for (const auto& barrier : gdct_barrier_adds_) {
+  if (gdct_barrier_adds_.size() == 1) {
     PutVarint32(dst, kGDCTBarrierAdd);
     std::string encoded;
-    EncodeGDCTBarrierManifestRecord(barrier, &encoded);
+    EncodeGDCTBarrierManifestRecord(gdct_barrier_adds_.front(), &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  } else if (!gdct_barrier_adds_.empty()) {
+    PutVarint32(dst, kGDCTBarrierAddBatch);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecordBatch(gdct_barrier_adds_, &encoded);
     PutLengthPrefixedSlice(dst, encoded);
   }
-  for (const auto& barrier : gdct_barrier_erases_) {
+  if (gdct_barrier_erases_.size() == 1) {
     PutVarint32(dst, kGDCTBarrierErase);
     std::string encoded;
-    EncodeGDCTBarrierManifestRecord(barrier, &encoded);
+    EncodeGDCTBarrierManifestRecord(gdct_barrier_erases_.front(), &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  } else if (!gdct_barrier_erases_.empty()) {
+    PutVarint32(dst, kGDCTBarrierEraseBatch);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecordBatch(gdct_barrier_erases_, &encoded);
     PutLengthPrefixedSlice(dst, encoded);
   }
   for (const auto& delta : gdct_file_ref_deltas_) {
@@ -1130,6 +1168,21 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
       }
 
       // for delta HUST
+      case kGDCTBarrierAddBatch: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_add_batch";
+          break;
+        }
+        const Status s = DecodeGDCTBarrierManifestRecordBatch(
+            &encoded, &gdct_barrier_adds_);
+        if (!s.ok()) {
+          return s;
+        }
+        break;
+      }
+
+      // for delta HUST
       case kGDCTBarrierErase: {
         Slice encoded;
         if (!GetLengthPrefixedSlice(&input, &encoded)) {
@@ -1142,6 +1195,21 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
           return s;
         }
         gdct_barrier_erases_.push_back(std::move(record));
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTBarrierEraseBatch: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_erase_batch";
+          break;
+        }
+        const Status s = DecodeGDCTBarrierManifestRecordBatch(
+            &encoded, &gdct_barrier_erases_);
+        if (!s.ok()) {
+          return s;
+        }
         break;
       }
 
