@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -61,6 +63,9 @@ struct GDCTRuntimeStats {
   uint64_t gdct_delete_fast_path_skipped_locks = 0;
   uint64_t gdct_intercepted_delete_records = 0;
   uint64_t gdct_committed_barriers = 0;
+  uint64_t gdct_manifest_barrier_add_batches = 0;
+  uint64_t gdct_manifest_barrier_add_records = 0;
+  uint64_t gdct_manifest_barrier_add_waiters = 0;
 };
 
 // Accessor for the thread-local GDCT intercept context.
@@ -173,6 +178,11 @@ class HotspotManager {
 
   Status PersistFileRefDelta(uint64_t file_id, const std::vector<GDCTKey>& keys,
                              GDCTFileRefDeltaOp op);
+  Status PersistBarrierAddsGroupCommit(
+      DBImpl* db_impl, ColumnFamilyData* delta_cfd, Xid xid,
+      uint64_t publish_csn, const std::vector<PendingMergeRecord>& pending);
+  Status RunBarrierAddManifestGroupCommit(DBImpl* db_impl,
+                                          ColumnFamilyData* delta_cfd);
   Status PersistBarrierErases(const std::vector<GDCTJournalRecord>& erased);
   void LoadManifestStateFromColumnFamily(ColumnFamilyData* cfd);
   ColumnFamilyData* GetDeltaColumnFamilyData(DBImpl* db_impl) const;
@@ -192,6 +202,20 @@ class HotspotManager {
   std::unordered_map<Xid, std::vector<PendingMergeRecord>> pending_merges_;
   mutable std::mutex pending_merges_mutex_;
 
+  struct GDCTManifestCommitRequest {
+    Xid xid = kInvalidXid;
+    uint64_t publish_csn = 0;
+    std::vector<PendingMergeRecord> pending;
+    Status status;
+    bool done = false;
+  };
+
+  mutable std::mutex gdct_manifest_commit_mutex_;
+  std::condition_variable gdct_manifest_commit_cv_;
+  std::deque<std::shared_ptr<GDCTManifestCommitRequest>>
+      gdct_manifest_commit_queue_;
+  bool gdct_manifest_commit_in_progress_ = false;
+
   std::atomic<bool> live_file_refs_ready_{false};
 
   mutable std::atomic<uint64_t> read_visibility_checks_{0};
@@ -206,6 +230,9 @@ class HotspotManager {
   mutable std::atomic<uint64_t> gdct_delete_fast_path_skipped_locks_{0};
   mutable std::atomic<uint64_t> gdct_intercepted_delete_records_{0};
   mutable std::atomic<uint64_t> gdct_committed_barriers_{0};
+  mutable std::atomic<uint64_t> gdct_manifest_barrier_add_batches_{0};
+  mutable std::atomic<uint64_t> gdct_manifest_barrier_add_records_{0};
+  mutable std::atomic<uint64_t> gdct_manifest_barrier_add_waiters_{0};
 
   std::function<void()> schedule_delta_work_callback_;
   std::atomic<uint64_t> prune_requested_epoch_{0};

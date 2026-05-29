@@ -68,6 +68,8 @@ struct DeltaOptions {
   uint32_t gdct_flush_threshold_records = 15;
   uint64_t gdct_flush_interval_us = 30000000;
   uint64_t gdct_compact_interval_us = 600000000;
+  uint32_t gdct_manifest_group_commit_records = 32;
+  uint64_t gdct_manifest_group_commit_wait_us = 100;
 
   uint32_t sharding_count = 128;
   uint64_t l0_target_tables_per_partition = 32;
@@ -88,6 +90,10 @@ struct DeltaOptions {
                other.gdct_flush_threshold_records &&
            gdct_flush_interval_us == other.gdct_flush_interval_us &&
            gdct_compact_interval_us == other.gdct_compact_interval_us &&
+           gdct_manifest_group_commit_records ==
+               other.gdct_manifest_group_commit_records &&
+           gdct_manifest_group_commit_wait_us ==
+               other.gdct_manifest_group_commit_wait_us &&
            sharding_count == other.sharding_count &&
            l0_target_tables_per_partition ==
                other.l0_target_tables_per_partition &&

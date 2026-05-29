@@ -1896,18 +1896,28 @@ Status CompactionJob::InstallCompactionResults(
     }
   }
 
-  // 将当前 Delta L0 分区目录编码成快照并写入 version edit，用于保证 L0 分区元数据随版本变更一起记录和恢复
+  // 仅当目录 split_count 变化时持久化快照，避免每次 L0->L0 compaction
+  // 重复把完整分区目录写入 MANIFEST。
   if (compaction->start_level() == 0 && compaction->output_level() == 0 &&
       compaction->column_family_data()->IsDeltaColumnFamily()) {
     DeltaL0PartitionDirectory* const directory =
         compaction->column_family_data()->delta_l0_partition_directory();
-    if (directory != nullptr) {
+    const VersionStorageInfo* const vstorage =
+        compaction->input_version() == nullptr
+            ? nullptr
+            : compaction->input_version()->storage_info();
+    Slice persisted_snapshot;
+    if (vstorage != nullptr && vstorage->HasDeltaL0PartitionSnapshot()) {
+      persisted_snapshot = Slice(vstorage->GetDeltaL0PartitionSnapshot());
+    }
+    if (directory != nullptr &&
+        directory->NeedsSnapshotPersist(persisted_snapshot)) {
       edit->SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
     }
   }
 
   // for delta HUST
-  {
+  if (compaction->column_family_data()->IsDeltaColumnFamily()) {
     std::lock_guard<std::mutex> lock(output_file_cuids_mutex_);
     for (const auto& [file_id, cuid_blob] : output_file_cuids_) {
       std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;

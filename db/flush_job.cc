@@ -1386,19 +1386,33 @@ Status FlushJob::WriteLevel0Table() {
         if (s.ok()) {
           flush_outputs.blob_file_additions = std::move(blob_file_additions);
           if (use_delta_partitioned_flush) {
-            edit_->SetDeltaL0PartitionSnapshot(
-                cfd_->delta_l0_partition_directory()->EncodeSnapshot());
-          }
-          for (const auto& [file_number, cuid_blob] :
-               pending_gdct_output_file_refs_) {
-            std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
-            for (const auto& ref : DeserializeGDCTSSTFileRefs(cuid_blob)) {
-              cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
+            DeltaL0PartitionDirectory* const directory =
+                cfd_->delta_l0_partition_directory();
+            Slice persisted_snapshot;
+            const VersionStorageInfo* const vstorage =
+                cfd_->current() == nullptr ? nullptr
+                                           : cfd_->current()->storage_info();
+            if (vstorage != nullptr &&
+                vstorage->HasDeltaL0PartitionSnapshot()) {
+              persisted_snapshot =
+                  Slice(vstorage->GetDeltaL0PartitionSnapshot());
             }
-            edit_->AddGDCTFileRefDelta(file_number, GDCTFileRefDeltaOp::kAdd,
-                                       std::move(cuid_min_seqs));
+            if (directory != nullptr &&
+                directory->NeedsSnapshotPersist(persisted_snapshot)) {
+              edit_->SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
+            }
           }
-          edit_->SetBlobFileAdditions(std::move(blob_file_additions));
+          if (cfd_->IsDeltaColumnFamily()) {
+            for (const auto& [file_number, cuid_blob] :
+                 pending_gdct_output_file_refs_) {
+              std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+              for (const auto& ref : DeserializeGDCTSSTFileRefs(cuid_blob)) {
+                cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
+              }
+              edit_->AddGDCTFileRefDelta(file_number, GDCTFileRefDeltaOp::kAdd,
+                                         std::move(cuid_min_seqs));
+            }
+          }
         }
       }
     } else {

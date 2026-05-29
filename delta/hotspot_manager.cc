@@ -1,6 +1,7 @@
 #include "delta/hotspot_manager.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstring>
 #include <unordered_map>
@@ -97,7 +98,8 @@ void HotspotManager::SetGaussdbTxnDB(GaussdbTxnDB* db) {
 void HotspotManager::LoadManifestStateFromColumnFamily(
     ColumnFamilyData* cfd) {
   delete_table_.Clear();
-  if (cfd == nullptr || cfd->gdct_manifest_table() == nullptr) {
+  if (cfd == nullptr || !cfd->IsDeltaColumnFamily() ||
+      cfd->gdct_manifest_table() == nullptr) {
     return;
   }
   for (const auto& entry : cfd->gdct_manifest_table()->GetAllEntries()) {
@@ -323,6 +325,125 @@ void HotspotManager::UpdatePendingMergePublishLSN(Xid xid,
   }
 }
 
+Status HotspotManager::PersistBarrierAddsGroupCommit(
+    DBImpl* db_impl, ColumnFamilyData* delta_cfd, Xid xid,
+    uint64_t publish_csn, const std::vector<PendingMergeRecord>& pending) {
+  if (pending.empty()) {
+    return Status::OK();
+  }
+
+  auto request = std::make_shared<GDCTManifestCommitRequest>();
+  request->xid = xid;
+  request->publish_csn = publish_csn;
+  request->pending = pending;
+
+  bool enqueued = false;
+  for (;;) {
+    bool run_leader = false;
+    {
+      std::unique_lock<std::mutex> lock(gdct_manifest_commit_mutex_);
+      if (!enqueued) {
+        gdct_manifest_commit_queue_.push_back(request);
+        enqueued = true;
+      }
+      if (request->done) {
+        return request->status;
+      }
+      if (!gdct_manifest_commit_in_progress_) {
+        gdct_manifest_commit_in_progress_ = true;
+        run_leader = true;
+      } else {
+        gdct_manifest_commit_cv_.notify_all();
+        gdct_manifest_commit_cv_.wait(lock, [&] {
+          return request->done || !gdct_manifest_commit_in_progress_;
+        });
+        if (request->done) {
+          return request->status;
+        }
+      }
+    }
+
+    if (run_leader) {
+      RunBarrierAddManifestGroupCommit(db_impl, delta_cfd).PermitUncheckedError();
+    }
+  }
+}
+
+Status HotspotManager::RunBarrierAddManifestGroupCommit(
+    DBImpl* db_impl, ColumnFamilyData* delta_cfd) {
+  std::vector<std::shared_ptr<GDCTManifestCommitRequest>> batch;
+  size_t record_count = 0;
+  const uint32_t max_records =
+      delta_options_.gdct_manifest_group_commit_records == 0
+          ? 1
+          : delta_options_.gdct_manifest_group_commit_records;
+
+  {
+    std::unique_lock<std::mutex> lock(gdct_manifest_commit_mutex_);
+    auto queued_record_count = [&] {
+      size_t count = 0;
+      for (const auto& request : gdct_manifest_commit_queue_) {
+        count += request->pending.size();
+      }
+      return count;
+    };
+
+    const uint64_t wait_us =
+        delta_options_.gdct_manifest_group_commit_wait_us;
+    if (wait_us > 0 && queued_record_count() < max_records) {
+      gdct_manifest_commit_cv_.wait_for(
+          lock, std::chrono::microseconds(wait_us),
+          [&] { return queued_record_count() >= max_records; });
+    }
+
+    while (!gdct_manifest_commit_queue_.empty()) {
+      auto request = gdct_manifest_commit_queue_.front();
+      const size_t request_records = request->pending.size();
+      if (!batch.empty() && record_count + request_records > max_records) {
+        break;
+      }
+      gdct_manifest_commit_queue_.pop_front();
+      batch.push_back(request);
+      record_count += request_records;
+      if (record_count >= max_records) {
+        break;
+      }
+    }
+  }
+
+  Status s;
+  if (record_count > 0) {
+    VersionEdit edit;
+    for (const auto& request : batch) {
+      for (const auto& rec : request->pending) {
+        edit.AddGDCTBarrier(rec.gdct_key.cuid, rec.scan_min_csn,
+                            request->publish_csn, rec.publish_lsn);
+      }
+    }
+    s = db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+    gdct_manifest_barrier_add_batches_.fetch_add(1,
+                                                 std::memory_order_relaxed);
+    gdct_manifest_barrier_add_records_.fetch_add(
+        record_count, std::memory_order_relaxed);
+    if (batch.size() > 1) {
+      gdct_manifest_barrier_add_waiters_.fetch_add(
+          static_cast<uint64_t>(batch.size() - 1),
+          std::memory_order_relaxed);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(gdct_manifest_commit_mutex_);
+    for (auto& request : batch) {
+      request->status = s;
+      request->done = true;
+    }
+    gdct_manifest_commit_in_progress_ = false;
+  }
+  gdct_manifest_commit_cv_.notify_all();
+  return s;
+}
+
 Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
   std::vector<PendingMergeRecord> pending;
   {
@@ -342,22 +463,15 @@ Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
   if (db_impl == nullptr || db_impl->GetVersionSet() == nullptr) {
     return Status::InvalidArgument("DBImpl not ready for GDCT manifest edit");
   }
-  auto* delta_cfd = db_impl->GetVersionSet()->GetColumnFamilySet()->GetColumnFamily(
-      delta_cf_name_);
+  auto* delta_cfd = GetDeltaColumnFamilyData(db_impl);
   if (delta_cfd == nullptr || delta_cfd->IsDropped()) {
     return Status::NotFound("delta column family not found for GDCT");
   }
 
-  VersionEdit edit;
-  // for delta HUST
   // Stage committed barriers as MANIFEST metadata first. In-memory publish
-  // happens only after LogAndApply succeeds.
-  for (const auto& rec : pending) {
-    edit.AddGDCTBarrier(rec.gdct_key.cuid, rec.scan_min_csn, publish_csn,
-                        rec.publish_lsn);
-  }
-
-  Status s = db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+  // happens only after the group-committed LogAndApply succeeds.
+  Status s = PersistBarrierAddsGroupCommit(db_impl, delta_cfd, xid, publish_csn,
+                                           pending);
   if (!s.ok()) {
     ROCKS_LOG_ERROR(info_log_,
                     "[GDCT] OnCUCommit: manifest persist failed for xid=%" PRIu64
@@ -401,8 +515,13 @@ ColumnFamilyData* HotspotManager::GetDeltaColumnFamilyData(DBImpl* db_impl) cons
       db_impl->GetVersionSet()->GetColumnFamilySet() == nullptr) {
     return nullptr;
   }
-  return db_impl->GetVersionSet()->GetColumnFamilySet()->GetColumnFamily(
+  ColumnFamilyData* cfd =
+      db_impl->GetVersionSet()->GetColumnFamilySet()->GetColumnFamily(
       delta_cf_name_);
+  if (cfd == nullptr || !cfd->IsDeltaColumnFamily()) {
+    return nullptr;
+  }
+  return cfd;
 }
 
 Status HotspotManager::PersistFileRefDelta(uint64_t file_id,
@@ -632,6 +751,12 @@ GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
       gdct_intercepted_delete_records_.load(std::memory_order_relaxed);
   stats.gdct_committed_barriers =
       gdct_committed_barriers_.load(std::memory_order_relaxed);
+  stats.gdct_manifest_barrier_add_batches =
+      gdct_manifest_barrier_add_batches_.load(std::memory_order_relaxed);
+  stats.gdct_manifest_barrier_add_records =
+      gdct_manifest_barrier_add_records_.load(std::memory_order_relaxed);
+  stats.gdct_manifest_barrier_add_waiters =
+      gdct_manifest_barrier_add_waiters_.load(std::memory_order_relaxed);
   return stats;
 }
 

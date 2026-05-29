@@ -88,6 +88,8 @@ enum Tag : uint32_t {
   kGDCTBarrierAdd,
   kGDCTBarrierErase,
   kGDCTFileRefDelta,
+  kGDCTBarrierAddBatch,
+  kGDCTBarrierEraseBatch,
 };
 
 // for delta HUST
