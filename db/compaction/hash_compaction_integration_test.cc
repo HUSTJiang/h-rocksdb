@@ -1057,6 +1057,21 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_OK(db_impl->TEST_WaitForCompact());
   ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
 
+  // Partitioned flush can leave the final single-key flush in L0. Compact the
+  // stored-key range to bottom so this test exercises bottom-only probing
+  // semantics instead of depending on automatic compaction timing.
+  std::string stored_present_key;
+  HashKeyAdapter::MakeStoredUserKey(&stored_present_key, present_key);
+  Slice stored_present_key_slice(stored_present_key);
+  ASSERT_OK(db_impl->TEST_CompactRange(
+      /*level=*/0, &stored_present_key_slice, &stored_present_key_slice,
+      index_cf.get()));
+  ASSERT_OK(db_impl->TEST_CompactRange(
+      /*level=*/1, &stored_present_key_slice, &stored_present_key_slice,
+      index_cf.get()));
+  ASSERT_OK(db_impl->TEST_WaitForCompact());
+  ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
+
   auto* cfd = GetDefaultCfd(db.get());
   ASSERT_NE(cfd, nullptr);
   auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
