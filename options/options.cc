@@ -71,6 +71,7 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
       max_bytes_for_level_multiplier_additional(
           options.max_bytes_for_level_multiplier_additional),
       max_compaction_bytes(options.max_compaction_bytes),
+      delta_l0_partition_max_bytes(options.delta_l0_partition_max_bytes),
       ignore_max_compaction_bytes_for_input(
           options.ignore_max_compaction_bytes_for_input),
       soft_pending_compaction_bytes_limit(
@@ -284,6 +285,9 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
     ROCKS_LOG_HEADER(
         log, "                   Options.max_compaction_bytes: %" PRIu64,
         max_compaction_bytes);
+    ROCKS_LOG_HEADER(
+        log, "        Options.delta_l0_partition_max_bytes: %" PRIu64,
+        delta_l0_partition_max_bytes);
     ROCKS_LOG_HEADER(log, "  Options.ignore_max_compaction_bytes_for_input: %s",
                      ignore_max_compaction_bytes_for_input ? "true" : "false");
     ROCKS_LOG_HEADER(
@@ -705,7 +709,10 @@ ReadOptions::ReadOptions()
       value_size_soft_limit(std::numeric_limits<uint64_t>::max()),
       adaptive_readahead(false),
       async_io(false),
-      optimize_multiget_for_io(true) {}
+      optimize_multiget_for_io(true),
+      delta_full_scan(false),
+      skip_hot_path(false),
+      enable_delta_diag_logging(false) {}
 
 ReadOptions::ReadOptions(bool cksum, bool cache)
     : snapshot(nullptr),
@@ -731,6 +738,9 @@ ReadOptions::ReadOptions(bool cksum, bool cache)
       value_size_soft_limit(std::numeric_limits<uint64_t>::max()),
       adaptive_readahead(false),
       async_io(false),
-      optimize_multiget_for_io(true) {}
+      optimize_multiget_for_io(true),
+      delta_full_scan(false),
+      skip_hot_path(false),
+      enable_delta_diag_logging(false) {}
 
 }  // namespace ROCKSDB_NAMESPACE

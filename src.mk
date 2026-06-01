@@ -438,11 +438,13 @@ TOOLS_MAIN_SOURCES =                                                    \
   tools/trace_analyzer.cc                                               \
   tools/io_tracer_parser_tool.cc                                        \
 
+# for delta HUST
 BENCH_MAIN_SOURCES =                                                    \
   cache/cache_bench.cc                                                  \
   db/range_del_aggregator_bench.cc                                      \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
+  tools/gdct_delta_bench.cc                                             \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \
   utilities/persistent_cache/persistent_cache_bench.cc                  \
@@ -647,6 +649,8 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/util_merge_operators_test.cc                                \
   utilities/write_batch_with_index/write_batch_with_index_test.cc       \
   utilities/transactions/gaussdb/gaussdb_txn_test.cc                    \
+  delta/delta_cuid_collector_test.cc                                    \
+  delta/gdct_txn_test.cc                                                \
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc         \
   utilities/transactions/gaussdb/backup/backup_manifest_test.cc                \
 

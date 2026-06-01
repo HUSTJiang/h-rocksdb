@@ -1,7 +1,9 @@
 #pragma once
 
 #include <set>
+#include <vector>
 
+#include "delta/global_delete_count_table.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
@@ -101,6 +103,13 @@ class GaussdbTxn : public PessimisticTransaction {
 
   virtual void ClearSnapshot() override;
 
+  // for delta HUST
+  // Called by upper layer before GetAllVersionsForDelta scan starts.
+  // Records the latest committed CSN seen at merge-scan start.
+  void SetDeltaMergeScanBarrier(uint64_t scan_min_csn) {
+    merge_scan_min_csn_ = scan_min_csn;
+  }
+
   virtual Status FlushWriteBufferToDB() override;
 
   // Write the batch to the underlying DB and mark it as committed. Could be
@@ -171,6 +180,12 @@ class GaussdbTxn : public PessimisticTransaction {
 
   Status RollbackInternal() override;
 
+  // Returns the highest RocksDB LSN among all batches already flushed by this
+  // transaction (i.e. max(unprep_seqs_[k] + count - 1)).  Used as the GDCT
+  // own_write_barrier_seq so that InterceptDelete can capture the correct
+  // sequence-number boundary at delete-batch flush time.
+  SequenceNumber CalcMaxUnprepSeqBarrier() const;
+
   Status CommitWithoutPrepareInternalWithCsn(CommitSequenceNumber csn);
 
   Status CommitBatchInternal(WriteBatch* batch, size_t batch_cnt,
@@ -226,6 +241,18 @@ class GaussdbTxn : public PessimisticTransaction {
   Status FlushWriteBatchWithSavePointToDB();
   Status RollbackToSavePointInternal();
   Status HandleWrite(std::function<Status()> do_write);
+  bool CanAttemptGDCTDeleteFastPath(ColumnFamilyHandle* column_family) const;
+  bool ShouldUseGDCTDeleteFastPath(ColumnFamilyHandle* column_family,
+                                   const Slice& key, GDCTKey* gdct_key) const;
+  Status ShouldSkipGDCTDeleteFastPathForInvisibleKey(
+      ColumnFamilyHandle* column_family, const Slice& key, bool* skip);
+  bool HasPendingGDCTDeleteFastPathMarker(const GDCTKey& gdct_key) const;
+  bool ShouldSkipDuplicateGDCTDeleteFastPathLocks() const;
+  Status RecordGDCTDeleteFastPathMarker(ColumnFamilyHandle* column_family,
+                                        const Slice& key,
+                                        const GDCTKey& gdct_key,
+                                        bool marker_exists,
+                                        bool skipped_lock);
 
   Status CommitWithoutPrepareInternal() override;
   Status CommitBatchInternal(WriteBatch* batch, size_t batch_cnt = 0) override;
@@ -387,6 +414,14 @@ class GaussdbTxn : public PessimisticTransaction {
 
   // xid of this gaussdb txn
   Xid xid_ = kInvalidXid;
+
+  // for delta HUST
+  uint64_t merge_scan_min_csn_ = 0;
+
+  struct PendingGDCTFastPathDelete {
+    GDCTKey gdct_key;
+  };
+  std::vector<PendingGDCTFastPathDelete> pending_gdct_fast_path_deletes_;
 
   // write_options for write Prepare/Commit/Rollback/RollbackToSavePoint only batch
   WriteOptions meta_write_options;

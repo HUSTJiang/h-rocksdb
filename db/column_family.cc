@@ -22,11 +22,16 @@
 #include "db/compaction/compaction_picker_fifo.h"
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
+#include "db/delta_l0.h"
+#include "delta/delta_cuid_collector.h"
+// for delta HUST
+#include "delta/hotspot_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
 #include "file/sst_file_manager_impl.h"
@@ -42,6 +47,22 @@
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+DeltaL0PartitionDirectoryOptions BuildDeltaL0PartitionDirectoryOptions(
+    const DeltaOptions& options) {
+  DeltaL0PartitionDirectoryOptions directory_options;
+  directory_options.target_tables_per_partition =
+      options.l0_target_tables_per_partition;
+  directory_options.split_factor = options.l0_split_factor;
+  directory_options.min_tables_to_split = options.l0_min_tables_to_split;
+  directory_options.max_partition_count =
+      static_cast<size_t>(options.l0_max_partition_count);
+  directory_options.observed_table_ids_per_partition_snapshot =
+      options.l0_observed_table_ids_per_partition_snapshot;
+  return directory_options;
+}
+}  // namespace
 
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
@@ -558,7 +579,22 @@ ColumnFamilyData::ColumnFamilyData(
       last_memtable_id_(0),
       db_paths_registered_(false),
       mempurge_used_(false),
-      next_epoch_number_(1) {
+      next_epoch_number_(1),
+      // 初始化 Delta L0 partition directory。
+      // 只有 Delta key 格式列族且显式启用 L0 partition 时才维护目录。
+      delta_l0_partition_directory_(
+          IsDeltaColumnFamilyName(name) &&
+                  cf_options.delta_options.enable_l0_partition
+              ? new DeltaL0PartitionDirectory(
+                    BuildDeltaL0PartitionDirectoryOptions(
+                        cf_options.delta_options))
+              : nullptr),
+      // for delta HUST
+      gdct_manifest_table_(
+          IsDeltaColumnFamilyName(name) && cf_options.delta_options.enable_gdct
+              ? new GlobalDeleteCountTable(
+                    cf_options.delta_options.sharding_count)
+              : nullptr) {
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -578,6 +614,18 @@ ColumnFamilyData::ColumnFamilyData(
 
   // Convert user defined table properties collector factories to internal ones.
   GetIntTblPropCollectorFactory(ioptions_, &int_tbl_prop_collector_factories_);
+
+  // for delta HUST
+  // Automatically inject DeltaCUIDCollectorFactory for the delta CF so that
+  // every SST written for this CF will carry the gdct_cuids property.
+  // ioptions_.hotspot_manager is non-null only when HotspotManager has been
+  // initialised for this DB instance.
+  if (ioptions_.hotspot_manager != nullptr &&
+      ioptions_.hotspot_manager->IsDeltaColumnFamily(name_)) {
+    int_tbl_prop_collector_factories_.emplace_back(
+        new UserKeyTablePropertiesCollectorFactory(
+            std::make_shared<DeltaCUIDCollectorFactory>()));
+  }
 
   // if _dummy_versions is nullptr, then this is a dummy column family.
   if (_dummy_versions != nullptr) {
@@ -1518,6 +1566,105 @@ void ColumnFamilyData::RecoverEpochNumbers() {
   auto* vstorage = current_->storage_info();
   assert(vstorage);
   vstorage->RecoverEpochNumbers(this);
+}
+
+// 恢复当前 Column Family 的 Delta L0 partition directory。
+// 该函数通常在 Version/VersionStorageInfo 恢复完成后调用，
+// 用于重建 Delta Column Family 的 L0 分区目录状态。
+//
+// 恢复优先级：
+// 1. 如果 VersionStorageInfo 中保存了 Delta L0 partition snapshot，
+//    优先从 snapshot 恢复；
+// 2. 如果没有 snapshot，或者 snapshot 恢复失败，
+//    则退化为根据当前 L0 文件的 delta_l0_meta 信息重建分区目录。
+//
+// 普通 Column Family 不需要维护 Delta L0 partition directory，
+// 因此会直接返回。
+void ColumnFamilyData::RecoverDeltaL0PartitionDirectory() {
+  if (!IsDeltaColumnFamily() || delta_l0_partition_directory_ == nullptr ||
+      current_ == nullptr) {
+    return;
+  }
+
+  // 从当前 Version 中获取 VersionStorageInfo。
+  // L0 文件列表以及可能持久化的 Delta L0 partition snapshot 都在这里读取。
+  auto* vstorage = current_->storage_info();
+  assert(vstorage != nullptr);
+
+  bool restored = false;
+
+  // 优先使用 manifest/version edit 中记录的 Delta L0 partition snapshot 恢复。
+  // snapshot 能保留完整的 partition 边界、partition_id、generation、
+  // observed_tableids 等信息，比仅从 L0 文件推断更准确。
+  if (vstorage->HasDeltaL0PartitionSnapshot()) {
+    restored = delta_l0_partition_directory_->RestoreFromSnapshot(
+        Slice(vstorage->GetDeltaL0PartitionSnapshot()));
+  }
+
+  // 如果没有 snapshot，或者 snapshot 格式不合法/校验失败，
+  // 则根据当前 L0 文件的 delta_l0_meta 信息尽力重建分区目录。
+  // 这是兼容旧版本 manifest 或异常恢复场景的 fallback。
+  if (!restored) {
+    delta_l0_partition_directory_->RestoreFromL0Files(vstorage->LevelFiles(0));
+  }
+}
+
+// for delta HUST
+Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
+  if (!IsDeltaColumnFamily() || gdct_manifest_table_ == nullptr) {
+    return Status::OK();
+  }
+
+  for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    gdct_manifest_table_->PublishCommittedRecord(
+        key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& barrier : edit.GetGDCTBarrierErases()) {
+    GDCTKey key;
+    key.cuid = barrier.cuid;
+    gdct_manifest_table_->EraseCommittedBarrier(
+        key, barrier.scan_min_csn, barrier.publish_csn, barrier.publish_lsn);
+  }
+  for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
+    if (delta.cuid_min_seqs.empty()) {
+      continue;
+    }
+    if (delta.op == GDCTFileRefDeltaOp::kAdd) {
+      for (const auto& [cuid, min_seq] : delta.cuid_min_seqs) {
+        GDCTFileRef file_ref;
+        file_ref.file_id = delta.file_id;
+        file_ref.min_seq = min_seq;
+        GDCTKey key;
+        key.cuid = cuid;
+        gdct_manifest_table_->ApplyFlushChange(key, file_ref);
+      }
+    } else {
+      const std::vector<uint64_t> file_ids{delta.file_id};
+      for (const auto& [cuid, min_seq] : delta.cuid_min_seqs) {
+        (void)min_seq;
+        GDCTKey key;
+        key.cuid = cuid;
+        gdct_manifest_table_->UntrackFiles(key, file_ids);
+      }
+    }
+  }
+  return Status::OK();
+}
+
+// 判断当前 Column Family 是否使用 Delta key 格式。
+// L0 partition / GDCT 是否实际启用由 DeltaOptions 控制。
+bool ColumnFamilyData::IsDeltaColumnFamily() const {
+  return IsDeltaColumnFamilyName(name_);
+}
+
+bool ColumnFamilyData::IsDeltaL0PartitionEnabled() const {
+  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_l0_partition;
+}
+
+bool ColumnFamilyData::IsGDCTEnabled() const {
+  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_gdct;
 }
 
 ColumnFamilySet::ColumnFamilySet(const std::string& dbname,

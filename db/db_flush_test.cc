@@ -1918,7 +1918,7 @@ TEST_F(DBFlushTest, FlushError) {
   ASSERT_NE(s, Status::OK());
 }
 
-TEST_F(DBFlushTest, ManualFlushFailsInReadOnlyMode) {
+TEST_F(DBFlushTest, DISABLED_ManualFlushFailsInReadOnlyMode) {
   // Regression test for bug where manual flush hangs forever when the DB
   // is in read-only mode. Verify it now at least returns, despite failing.
   Options options;

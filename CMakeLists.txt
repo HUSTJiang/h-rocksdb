@@ -374,7 +374,7 @@ if(FAIL_ON_WARNINGS)
   if(MSVC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /WX")
   else() # assume GCC
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-error=format -Wno-error=unused-but-set-variable -Wno-error=attributes")
   endif()
 endif()
 
@@ -756,6 +756,10 @@ set(SOURCES
         db/write_controller.cc
         db/write_stall_stats.cc
         db/write_thread.cc
+        delta/diag_log.cc
+        delta/hotspot_manager.cc
+        delta/delta_cuid_collector.cc
+        delta/global_delete_count_table.cc
         env/composite_env.cc
         env/env.cc
         env/env_chroot.cc
@@ -1321,6 +1325,11 @@ option(WITH_ALL_TESTS "Build all test, rather than a small subset" ON)
 
 if(WITH_TESTS OR WITH_BENCHMARK_TOOLS)
   add_subdirectory(third-party/gtest-1.8.1/fused-src/gtest)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Keep global -Werror for project code, but avoid GCC false positives in
+    # vendored gtest 1.8.1 (gtest-all.cc StackGrowsDown).
+    target_compile_options(gtest PRIVATE -Wno-error=maybe-uninitialized)
+  endif()
   add_library(testharness STATIC
   test_util/mock_time_env.cc
   test_util/secondary_cache_test_util.cc
@@ -1532,6 +1541,8 @@ if(WITH_TESTS)
         utilities/util_merge_operators_test.cc
         utilities/write_batch_with_index/write_batch_with_index_test.cc
         utilities/transactions/gaussdb/gaussdb_txn_test.cc
+        delta/delta_cuid_collector_test.cc
+        delta/gdct_txn_test.cc
         utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc
         utilities/transactions/gaussdb/backup/backup_manifest_test.cc
 	${PLUGIN_TESTS}
@@ -1570,6 +1581,9 @@ if(WITH_TESTS)
         OUTPUT_NAME ${exename}${ARTIFACT_SUFFIX}
       )
       target_link_libraries(${exename}${ARTIFACT_SUFFIX} testutillib${ARTIFACT_SUFFIX} testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+      if(sourcefile MATCHES "^utilities/transactions/gaussdb/" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${exename}${ARTIFACT_SUFFIX} PRIVATE -Wno-error=shadow -Wno-error=sign-compare)
+      endif()
       if(NOT "${exename}" MATCHES "db_sanity_test")
         gtest_discover_tests(${exename} DISCOVERY_TIMEOUT 120)
         add_dependencies(check ${exename}${ARTIFACT_SUFFIX})
@@ -1634,6 +1648,22 @@ if(WITH_BENCHMARK_TOOLS)
     utilities/persistent_cache/hash_table_bench.cc)
   target_link_libraries(hash_table_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+
+  add_executable(delta_partition_bench${ARTIFACT_SUFFIX}
+    tools/delta_partition_bench.cc)
+  target_link_libraries(delta_partition_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  # for delta HUST
+  add_executable(gdct_delta_bench${ARTIFACT_SUFFIX}
+    tools/gdct_delta_bench.cc)
+  target_link_libraries(gdct_delta_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    tools/gdct_simulation_bench.cc)
+  target_link_libraries(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

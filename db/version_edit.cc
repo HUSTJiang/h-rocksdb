@@ -20,7 +20,97 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-namespace {}  // anonymous namespace
+namespace {
+
+// for delta HUST
+void EncodeGDCTBarrierManifestRecord(const GDCTBarrierManifestRecord& record,
+                                     std::string* dst) {
+  PutVarint64(dst, record.cuid);
+  PutVarint64(dst, record.scan_min_csn);
+  PutVarint64(dst, record.publish_csn);
+  PutVarint64(dst, record.publish_lsn);
+}
+
+// for delta HUST
+Status DecodeGDCTBarrierManifestRecord(Slice* src,
+                                       GDCTBarrierManifestRecord* record) {
+  if (!GetVarint64(src, &record->cuid) ||
+      !GetVarint64(src, &record->scan_min_csn) ||
+      !GetVarint64(src, &record->publish_csn) ||
+      !GetVarint64(src, &record->publish_lsn)) {
+    return Status::Corruption("Invalid GDCT barrier manifest record");
+  }
+  return Status::OK();
+}
+
+// for delta HUST
+void EncodeGDCTBarrierManifestRecordBatch(
+    const std::vector<GDCTBarrierManifestRecord>& records, std::string* dst) {
+  PutVarint32(dst, static_cast<uint32_t>(records.size()));
+  for (const auto& record : records) {
+    EncodeGDCTBarrierManifestRecord(record, dst);
+  }
+}
+
+// for delta HUST
+Status DecodeGDCTBarrierManifestRecordBatch(
+    Slice* src, std::vector<GDCTBarrierManifestRecord>* records) {
+  uint32_t record_count = 0;
+  if (!GetVarint32(src, &record_count)) {
+    return Status::Corruption("Invalid GDCT barrier manifest batch");
+  }
+  records->reserve(records->size() + record_count);
+  for (uint32_t index = 0; index < record_count; ++index) {
+    GDCTBarrierManifestRecord record;
+    Status s = DecodeGDCTBarrierManifestRecord(src, &record);
+    if (!s.ok()) {
+      return s;
+    }
+    records->push_back(std::move(record));
+  }
+  return Status::OK();
+}
+
+// for delta HUST
+void EncodeGDCTFileRefManifestRecord(const GDCTFileRefManifestRecord& record,
+                                     std::string* dst) {
+  PutVarint64(dst, record.file_id);
+  PutVarint32(dst, static_cast<uint32_t>(record.op));
+  PutVarint32(dst, static_cast<uint32_t>(record.cuid_min_seqs.size()));
+  for (const auto& [cuid, min_seq] : record.cuid_min_seqs) {
+    PutVarint64(dst, cuid);
+    PutVarint64(dst, min_seq);
+  }
+}
+
+// for delta HUST
+Status DecodeGDCTFileRefManifestRecord(Slice* src,
+                                       GDCTFileRefManifestRecord* record) {
+  uint32_t op = 0;
+  uint32_t cuid_count = 0;
+  if (!GetVarint64(src, &record->file_id) || !GetVarint32(src, &op) ||
+      !GetVarint32(src, &cuid_count)) {
+    return Status::Corruption("Invalid GDCT file_ref manifest record");
+  }
+  if (op != static_cast<uint32_t>(GDCTFileRefDeltaOp::kAdd) &&
+      op != static_cast<uint32_t>(GDCTFileRefDeltaOp::kDel)) {
+    return Status::Corruption("Unknown GDCT file_ref delta op");
+  }
+  record->op = static_cast<GDCTFileRefDeltaOp>(op);
+  record->cuid_min_seqs.clear();
+  record->cuid_min_seqs.reserve(cuid_count);
+  for (uint32_t index = 0; index < cuid_count; ++index) {
+    uint64_t cuid = 0;
+    uint64_t min_seq = 0;
+    if (!GetVarint64(src, &cuid) || !GetVarint64(src, &min_seq)) {
+      return Status::Corruption("Invalid GDCT file_ref cuid list");
+    }
+    record->cuid_min_seqs.emplace_back(cuid, min_seq);
+  }
+  return Status::OK();
+}
+
+}  // anonymous namespace
 
 uint64_t PackFileNumberAndPathId(uint64_t number, uint64_t path_id) {
   assert(number <= kFileNumberMask);
@@ -94,6 +184,12 @@ void VersionEdit::Clear() {
   is_in_atomic_group_ = false;
   remaining_entries_ = 0;
   full_history_ts_low_.clear();
+  has_delta_l0_partition_snapshot_ = false;
+  delta_l0_partition_snapshot_.clear();
+  // for delta HUST
+  gdct_barrier_adds_.clear();
+  gdct_barrier_erases_.clear();
+  gdct_file_ref_deltas_.clear();
   is_imported_ = false;
   seq_no_ = 0;
   checkpoint_meta_ = CheckpointMetaData();
@@ -256,6 +352,28 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
       PutVarint32(dst, NewFileCustomTag::kOriginName);
       PutLengthPrefixedSlice(dst, Slice(f.origin_name));
     }
+    if (f.delta_l0_meta.valid) {
+      PutVarint32(dst, NewFileCustomTag::kDeltaL0PartitionId);
+      std::string partition_id;
+      PutVarint64(&partition_id, f.delta_l0_meta.partition_id);
+      PutLengthPrefixedSlice(dst, Slice(partition_id));
+
+      PutVarint32(dst, NewFileCustomTag::kDeltaL0PartitionGeneration);
+      std::string partition_generation;
+      PutVarint64(&partition_generation,
+                  f.delta_l0_meta.partition_generation);
+      PutLengthPrefixedSlice(dst, Slice(partition_generation));
+
+      PutVarint32(dst, NewFileCustomTag::kDeltaL0TableIdMin);
+      std::string tableid_min;
+      PutVarint64(&tableid_min, f.delta_l0_meta.tableid_min);
+      PutLengthPrefixedSlice(dst, Slice(tableid_min));
+
+      PutVarint32(dst, NewFileCustomTag::kDeltaL0TableIdMax);
+      std::string tableid_max;
+      PutVarint64(&tableid_max, f.delta_l0_meta.tableid_max);
+      PutLengthPrefixedSlice(dst, Slice(tableid_max));
+    }
     TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:NewFile4:CustomizeFields",
                              dst);
 
@@ -310,6 +428,41 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     PutLengthPrefixedSlice(dst, full_history_ts_low_);
   }
 
+  if (HasDeltaL0PartitionSnapshot()) {
+    PutVarint32(dst, kDeltaL0PartitionSnapshot);
+    PutLengthPrefixedSlice(dst, delta_l0_partition_snapshot_);
+  }
+
+  // for delta HUST
+  if (gdct_barrier_adds_.size() == 1) {
+    PutVarint32(dst, kGDCTBarrierAdd);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecord(gdct_barrier_adds_.front(), &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  } else if (!gdct_barrier_adds_.empty()) {
+    PutVarint32(dst, kGDCTBarrierAddBatch);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecordBatch(gdct_barrier_adds_, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+  if (gdct_barrier_erases_.size() == 1) {
+    PutVarint32(dst, kGDCTBarrierErase);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecord(gdct_barrier_erases_.front(), &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  } else if (!gdct_barrier_erases_.empty()) {
+    PutVarint32(dst, kGDCTBarrierEraseBatch);
+    std::string encoded;
+    EncodeGDCTBarrierManifestRecordBatch(gdct_barrier_erases_, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+  for (const auto& delta : gdct_file_ref_deltas_) {
+    PutVarint32(dst, kGDCTFileRefDelta);
+    std::string encoded;
+    EncodeGDCTFileRefManifestRecord(delta, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+
   if (is_imported_) {
     PutVarint32(dst, kColumnFamilyImport);
     PutVarint32Varint64(dst, kSequenceNumber, seq_no_);
@@ -345,7 +498,6 @@ bool VersionEdit::AppendXlogLsnEncodeTo(std::string* dst) {
   assert(has_xlog_lsn_ && dst);
 
   AppendXlogLsnEncodeTo(dst, xlog_lsn_);
-
   return true;
 }
 
@@ -381,6 +533,9 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
   uint64_t file_size = 0;
   SequenceNumber smallest_seqno = 0;
   SequenceNumber largest_seqno = kMaxSequenceNumber;
+  bool saw_delta_l0_meta = false;
+  bool saw_delta_l0_tableid_min = false;
+  bool saw_delta_l0_tableid_max = false;
   if (GetLevel(input, &level, &msg) && GetVarint64(input, &number) &&
       GetVarint64(input, &file_size) && GetInternalKey(input, &f.smallest) &&
       GetInternalKey(input, &f.largest) &&
@@ -473,6 +628,32 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
         case kOriginName:
           f.origin_name = field.ToString();
           break;
+        case kDeltaL0PartitionId:
+          saw_delta_l0_meta = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.partition_id)) {
+            return "invalid delta l0 partition id";
+          }
+          break;
+        case kDeltaL0PartitionGeneration:
+          saw_delta_l0_meta = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.partition_generation)) {
+            return "invalid delta l0 partition generation";
+          }
+          break;
+        case kDeltaL0TableIdMin:
+          saw_delta_l0_meta = true;
+          saw_delta_l0_tableid_min = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.tableid_min)) {
+            return "invalid delta l0 tableid min";
+          }
+          break;
+        case kDeltaL0TableIdMax:
+          saw_delta_l0_meta = true;
+          saw_delta_l0_tableid_max = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.tableid_max)) {
+            return "invalid delta l0 tableid max";
+          }
+          break;
         default:
           if ((custom_tag & kCustomTagNonSafeIgnoreMask) != 0) {
             // Should not proceed if cannot understand it
@@ -484,6 +665,13 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
   } else {
     return "new-file4 entry";
   }
+  if (saw_delta_l0_meta) {
+    if (!saw_delta_l0_tableid_min || !saw_delta_l0_tableid_max) {
+      return "incomplete delta l0 metadata";
+    }
+    f.delta_l0_meta.valid = true;
+  }
+  SanitizeDeltaL0MetaForLevel(level, &f);
   f.fd = FileDescriptor(number, path_id, file_size, smallest_seqno,
                         largest_seqno);
   new_files_.push_back(std::make_pair(level, f));
@@ -501,6 +689,9 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
   SequenceNumber smallest_seqno = 0;
   SequenceNumber largest_seqno = kMaxSequenceNumber;
   SequenceNumber non_zero_smallest_seqno = 1;
+  bool saw_delta_l0_meta = false;
+  bool saw_delta_l0_tableid_min = false;
+  bool saw_delta_l0_tableid_max = false;
   if (GetLevel(input, &level, &msg) && GetVarint64(input, &number) &&
       GetVarint64(input, &file_size) && GetInternalKey(input, &f.smallest) &&
       GetInternalKey(input, &f.largest) &&
@@ -558,8 +749,6 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
           f.marked_for_compaction = (field[0] == 1);
           break;
         case kMinLogNumberToKeepHack:
-          // This is a hack to encode kMinLogNumberToKeep in a
-          // forward-compatible fashion.
           if (!GetFixed64(&field, &min_log_number_to_keep_)) {
             return "deleted log number malformatted";
           }
@@ -594,9 +783,34 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
         case kOriginName:
           f.origin_name = field.ToString();
           break;
+        case kDeltaL0PartitionId:
+          saw_delta_l0_meta = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.partition_id)) {
+            return "invalid delta l0 partition id";
+          }
+          break;
+        case kDeltaL0PartitionGeneration:
+          saw_delta_l0_meta = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.partition_generation)) {
+            return "invalid delta l0 partition generation";
+          }
+          break;
+        case kDeltaL0TableIdMin:
+          saw_delta_l0_meta = true;
+          saw_delta_l0_tableid_min = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.tableid_min)) {
+            return "invalid delta l0 tableid min";
+          }
+          break;
+        case kDeltaL0TableIdMax:
+          saw_delta_l0_meta = true;
+          saw_delta_l0_tableid_max = true;
+          if (!GetVarint64(&field, &f.delta_l0_meta.tableid_max)) {
+            return "invalid delta l0 tableid max";
+          }
+          break;
         default:
           if ((custom_tag & kCustomTagNonSafeIgnoreMask) != 0) {
-            // Should not proceed if cannot understand it
             return "new-file5 custom field not supported";
           }
           break;
@@ -605,6 +819,13 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
   } else {
     return "new-file5 entry";
   }
+  if (saw_delta_l0_meta) {
+    if (!saw_delta_l0_tableid_min || !saw_delta_l0_tableid_max) {
+      return "incomplete delta l0 metadata";
+    }
+    f.delta_l0_meta.valid = true;
+  }
+  SanitizeDeltaL0MetaForLevel(level, &f);
   f.fd = FileDescriptor(number, path_id, file_size, smallest_seqno,
                         largest_seqno, non_zero_smallest_seqno);
   new_files_.push_back(std::make_pair(level, f));
@@ -731,6 +952,7 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
             GetInternalKey(&input, &f.smallest) &&
             GetInternalKey(&input, &f.largest)) {
           f.fd = FileDescriptor(number, 0, file_size);
+          SanitizeDeltaL0MetaForLevel(level, &f);
           new_files_.push_back(std::make_pair(level, f));
         } else {
           if (!msg) {
@@ -752,6 +974,7 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
             GetVarint64(&input, &largest_seqno)) {
           f.fd = FileDescriptor(number, 0, file_size, smallest_seqno,
                                 largest_seqno);
+          SanitizeDeltaL0MetaForLevel(level, &f);
           new_files_.push_back(std::make_pair(level, f));
         } else {
           if (!msg) {
@@ -775,6 +998,7 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
             GetVarint64(&input, &largest_seqno)) {
           f.fd = FileDescriptor(number, path_id, file_size, smallest_seqno,
                                 largest_seqno);
+          SanitizeDeltaL0MetaForLevel(level, &f);
           new_files_.push_back(std::make_pair(level, f));
         } else {
           if (!msg) {
@@ -915,6 +1139,95 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
           full_history_ts_low_.assign(str.data(), str.size());
         }
         break;
+
+      case kDeltaL0PartitionSnapshot:
+        if (!GetLengthPrefixedSlice(&input, &str)) {
+          msg = "delta_l0_partition_snapshot";
+        } else if (str.empty()) {
+          msg = "delta_l0_partition_snapshot: empty";
+        } else {
+          has_delta_l0_partition_snapshot_ = true;
+          delta_l0_partition_snapshot_.assign(str.data(), str.size());
+        }
+        break;
+
+      // for delta HUST
+      case kGDCTBarrierAdd: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_add";
+          break;
+        }
+        GDCTBarrierManifestRecord record;
+        const Status s = DecodeGDCTBarrierManifestRecord(&encoded, &record);
+        if (!s.ok()) {
+          return s;
+        }
+        gdct_barrier_adds_.push_back(std::move(record));
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTBarrierAddBatch: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_add_batch";
+          break;
+        }
+        const Status s = DecodeGDCTBarrierManifestRecordBatch(
+            &encoded, &gdct_barrier_adds_);
+        if (!s.ok()) {
+          return s;
+        }
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTBarrierErase: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_erase";
+          break;
+        }
+        GDCTBarrierManifestRecord record;
+        const Status s = DecodeGDCTBarrierManifestRecord(&encoded, &record);
+        if (!s.ok()) {
+          return s;
+        }
+        gdct_barrier_erases_.push_back(std::move(record));
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTBarrierEraseBatch: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_barrier_erase_batch";
+          break;
+        }
+        const Status s = DecodeGDCTBarrierManifestRecordBatch(
+            &encoded, &gdct_barrier_erases_);
+        if (!s.ok()) {
+          return s;
+        }
+        break;
+      }
+
+      // for delta HUST
+      case kGDCTFileRefDelta: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_file_ref_delta";
+          break;
+        }
+        GDCTFileRefManifestRecord record;
+        const Status s = DecodeGDCTFileRefManifestRecord(&encoded, &record);
+        if (!s.ok()) {
+          return s;
+        }
+        gdct_file_ref_deltas_.push_back(std::move(record));
+        break;
+      }
 
       case kColumnFamilyImport:
         is_imported_ = true;
@@ -1136,6 +1449,39 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append("\n FullHistoryTsLow: ");
     r.append(Slice(full_history_ts_low_).ToString(hex_key));
   }
+  if (HasDeltaL0PartitionSnapshot()) {
+    r.append("\n DeltaL0PartitionSnapshotBytes: ");
+    AppendNumberTo(&r, delta_l0_partition_snapshot_.size());
+  }
+  // for delta HUST
+  for (const auto& barrier : gdct_barrier_adds_) {
+    r.append("\n  GDCTBarrierAdd: cuid=");
+    AppendNumberTo(&r, barrier.cuid);
+    r.append(" scan_min_csn=");
+    AppendNumberTo(&r, barrier.scan_min_csn);
+    r.append(" publish_csn=");
+    AppendNumberTo(&r, barrier.publish_csn);
+    r.append(" publish_lsn=");
+    AppendNumberTo(&r, barrier.publish_lsn);
+  }
+  for (const auto& barrier : gdct_barrier_erases_) {
+    r.append("\n  GDCTBarrierErase: cuid=");
+    AppendNumberTo(&r, barrier.cuid);
+    r.append(" scan_min_csn=");
+    AppendNumberTo(&r, barrier.scan_min_csn);
+    r.append(" publish_csn=");
+    AppendNumberTo(&r, barrier.publish_csn);
+    r.append(" publish_lsn=");
+    AppendNumberTo(&r, barrier.publish_lsn);
+  }
+  for (const auto& delta : gdct_file_ref_deltas_) {
+    r.append("\n  GDCTFileRefDelta: file_id=");
+    AppendNumberTo(&r, delta.file_id);
+    r.append(" op=");
+    r.append(delta.op == GDCTFileRefDeltaOp::kAdd ? "add" : "del");
+    r.append(" cuid_count=");
+    AppendNumberTo(&r, delta.cuid_min_seqs.size());
+  }
   if (is_imported_) {
     r.append("\n  ColumnFamilyImport");
     r.append("\n  SequenceNumber: ");
@@ -1318,6 +1664,51 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
 
   if (HasFullHistoryTsLow()) {
     jw << "FullHistoryTsLow" << Slice(full_history_ts_low_).ToString(hex_key);
+  }
+  if (HasDeltaL0PartitionSnapshot()) {
+    jw << "DeltaL0PartitionSnapshotBytes"
+       << static_cast<uint64_t>(delta_l0_partition_snapshot_.size());
+  }
+  // for delta HUST
+  if (!gdct_barrier_adds_.empty()) {
+    jw << "GDCTBarrierAdds";
+    jw.StartArray();
+    for (const auto& barrier : gdct_barrier_adds_) {
+      jw.StartArrayedObject();
+      jw << "CUID" << barrier.cuid;
+      jw << "ScanMinCSN" << barrier.scan_min_csn;
+      jw << "PublishCSN" << barrier.publish_csn;
+      jw << "PublishLSN" << barrier.publish_lsn;
+      jw.EndArrayedObject();
+    }
+    jw.EndArray();
+  }
+  if (!gdct_barrier_erases_.empty()) {
+    jw << "GDCTBarrierErases";
+    jw.StartArray();
+    for (const auto& barrier : gdct_barrier_erases_) {
+      jw.StartArrayedObject();
+      jw << "CUID" << barrier.cuid;
+      jw << "ScanMinCSN" << barrier.scan_min_csn;
+      jw << "PublishCSN" << barrier.publish_csn;
+      jw << "PublishLSN" << barrier.publish_lsn;
+      jw.EndArrayedObject();
+    }
+    jw.EndArray();
+  }
+  if (!gdct_file_ref_deltas_.empty()) {
+    jw << "GDCTFileRefDeltas";
+    jw.StartArray();
+    for (const auto& delta : gdct_file_ref_deltas_) {
+      jw.StartArrayedObject();
+      jw << "FileID" << delta.file_id;
+      jw << "Op"
+         << (delta.op == GDCTFileRefDeltaOp::kAdd ? "add" : "del");
+      jw << "CUIDCount"
+         << static_cast<uint64_t>(delta.cuid_min_seqs.size());
+      jw.EndArrayedObject();
+    }
+    jw.EndArray();
   }
 
   jw.EndObject();

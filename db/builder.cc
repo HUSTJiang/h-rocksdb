@@ -203,6 +203,9 @@ Status BuildTable(
         ioptions.enforce_single_del_contracts,
         /*manual_compaction_canceled=*/kManualCompactionCanceledFalse,
         /*compaction=*/nullptr, compaction_filter.get(),
+        /*hotspot_manager=*/nullptr,
+        // for delta HUST, add compaction drop option
+        /*enable_gdct_compaction_drop=*/false,
         /*shutting_down=*/nullptr, db_options.info_log, full_history_ts_low);
 
     c_iter.SeekToFirst();

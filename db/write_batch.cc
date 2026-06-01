@@ -64,6 +64,7 @@
 #include "db/kv_checksum.h"
 #include "db/memtable.h"
 #include "db/merge_context.h"
+#include "delta/hotspot_manager.h"
 #include "db/snapshot_impl.h"
 #include "db/trim_history_scheduler.h"
 #include "db/wide/wide_column_serialization.h"
@@ -2166,6 +2167,21 @@ class MemTableInserter : public WriteBatch::Handler {
 
   SequenceNumber sequence() const { return sequence_; }
 
+  void LogData(const Slice& blob) override {
+    if (recovering_log_number_ == 0 || db_ == nullptr) {
+      return;
+    }
+    auto* hotspot_mgr = db_->GetHotspotManager();
+    if (hotspot_mgr == nullptr) {
+      return;
+    }
+    const SequenceNumber fallback_publish_lsn =
+        sequence_ == 0 ? 0 : sequence_ - 1;
+    hotspot_mgr
+        ->ApplyBarrierLogData(db_, blob, fallback_publish_lsn)
+        .PermitUncheckedError();
+  }
+
   void PostProcess() {
     assert(concurrent_memtable_writes_);
     // If post info was not created there is nothing
@@ -2462,6 +2478,21 @@ class MemTableInserter : public WriteBatch::Handler {
     }
 
     ColumnFamilyData* cfd = cf_mems_->current();
+    // for delta HUST
+    if (db_ != nullptr) {
+      auto* hotspot_mgr = db_->GetHotspotManager();
+      if (hotspot_mgr != nullptr &&
+          hotspot_mgr->IsDeltaColumnFamily(cfd->GetName())) {
+        Status s = hotspot_mgr->InterceptDelete(key);
+        if (s.ok()) {
+          // The delete was successfully intercepted by GDCT and will be tracked
+          // purely in memory/WAL. Suppress the physical tombstone.
+          MaybeAdvanceSeq();
+          return Status::OK();
+        }
+      }
+    }
+
     assert(!cfd || cfd->user_comparator());
     const size_t ts_sz = (cfd && cfd->user_comparator())
                              ? cfd->user_comparator()->timestamp_size()

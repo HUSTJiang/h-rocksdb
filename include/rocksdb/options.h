@@ -58,6 +58,60 @@ class InternalKeyComparator;
 class WalFilter;
 class FileSystem;
 
+struct DeltaOptions {
+  bool enable_l0_partition = true;
+  bool enable_gdct = true;
+  bool enable_gdct_delete_fast_path = true;
+  bool enable_gdct_delete_fast_path_skip_duplicate_locks = true;
+  bool enable_gdct_barrier_wal_persist = true;
+
+  uint64_t gdct_log_compact_size = 33554432;
+  uint32_t gdct_flush_threshold_records = 15;
+  uint64_t gdct_flush_interval_us = 30000000;
+  uint64_t gdct_compact_interval_us = 600000000;
+  uint32_t gdct_manifest_group_commit_records = 32;
+  uint64_t gdct_manifest_group_commit_wait_us = 100;
+
+  uint32_t sharding_count = 128;
+  uint64_t l0_target_tables_per_partition = 32;
+  uint64_t l0_split_factor = 2;
+  uint64_t l0_min_tables_to_split = 16;
+  uint64_t l0_max_partition_count = 256;
+  uint64_t l0_observed_table_ids_per_partition_snapshot = 128;
+
+  bool operator==(const DeltaOptions& other) const {
+    return enable_l0_partition == other.enable_l0_partition &&
+           enable_gdct == other.enable_gdct &&
+           enable_gdct_delete_fast_path ==
+               other.enable_gdct_delete_fast_path &&
+           enable_gdct_delete_fast_path_skip_duplicate_locks ==
+               other.enable_gdct_delete_fast_path_skip_duplicate_locks &&
+           enable_gdct_barrier_wal_persist ==
+               other.enable_gdct_barrier_wal_persist &&
+           gdct_log_compact_size == other.gdct_log_compact_size &&
+           gdct_flush_threshold_records ==
+               other.gdct_flush_threshold_records &&
+           gdct_flush_interval_us == other.gdct_flush_interval_us &&
+           gdct_compact_interval_us == other.gdct_compact_interval_us &&
+           gdct_manifest_group_commit_records ==
+               other.gdct_manifest_group_commit_records &&
+           gdct_manifest_group_commit_wait_us ==
+               other.gdct_manifest_group_commit_wait_us &&
+           sharding_count == other.sharding_count &&
+           l0_target_tables_per_partition ==
+               other.l0_target_tables_per_partition &&
+           l0_split_factor == other.l0_split_factor &&
+           l0_min_tables_to_split == other.l0_min_tables_to_split &&
+           l0_max_partition_count == other.l0_max_partition_count &&
+           l0_observed_table_ids_per_partition_snapshot ==
+               other.l0_observed_table_ids_per_partition_snapshot;
+  }
+
+  bool operator!=(const DeltaOptions& other) const {
+    return !(*this == other);
+  }
+};
+
 struct Options;
 struct DbPath;
 
@@ -333,6 +387,8 @@ struct ColumnFamilyOptions : public AdvancedColumnFamilyOptions {
   std::shared_ptr<SstPartitionerFactory> sst_partitioner_factory = nullptr;
 
   // Create ColumnFamilyOptions with default values for all fields
+  DeltaOptions delta_options;
+
   ColumnFamilyOptions();
   // Create ColumnFamilyOptions from Options
   explicit ColumnFamilyOptions(const Options& options);
@@ -741,6 +797,18 @@ struct DBOptions {
   //
   // Dynamically changeable through SetDBOptions() API.
   uint32_t max_subcompactions = 1;
+
+  // Maximum number of concurrent Delta L0->base_level compactions.
+  //
+  // This only affects the Delta column family. Non-Delta column families keep
+  // the original RocksDB behavior where level-0 compactions are serialized.
+  //
+  // Values <= 1 disable Delta L0 parallel compaction.
+  //
+  // Default: 2
+  //
+  // Dynamically changeable through SetDBOptions() API.
+  int delta_l0_max_concurrent_compactions = 2;
 
   // DEPRECATED: RocksDB automatically decides this based on the
   // value of max_background_jobs. For backwards compatibility we will set
@@ -1833,6 +1901,9 @@ struct ReadOptions {
   // If xmin < oldest_xid in GaussdbTxnDB, data older than oldst_xid may be
   // compacted. In this case, return "snapshot too old" error
   Xid xmin = kInvalidXid;
+  bool delta_full_scan = false;
+  bool skip_hot_path = false;
+  bool enable_delta_diag_logging = false;
 
   ReadOptions();
   ReadOptions(bool cksum, bool cache);
