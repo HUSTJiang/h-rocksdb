@@ -3,19 +3,23 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <algorithm>
 #include <limits>
 #include <string>
 #include <utility>
 
 #include "db/compaction/compaction.h"
 #include "db/compaction/compaction_picker_fifo.h"
+#include "db/compaction/compaction_picker_hash.h"
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
+#include "db/delta_l0.h"
 #include "db/compaction/file_pri.h"
 #include "rocksdb/advanced_options.h"
 #include "table/unique_id_impl.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/hash_key_adapter.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -26,6 +30,19 @@ class CountingLogger : public Logger {
   void Logv(const char* /*format*/, va_list /*ap*/) override { log_count++; }
   size_t log_count;
 };
+
+void CleanupTestCompaction(CompactionPicker* picker, Compaction* compaction) {
+  if (picker == nullptr || compaction == nullptr) {
+    return;
+  }
+  for (size_t level = 0; level < compaction->num_input_levels(); ++level) {
+    for (size_t index = 0; index < compaction->num_input_files(level);
+         ++index) {
+      compaction->input(level, index)->being_compacted = false;
+    }
+  }
+  picker->UnregisterCompaction(compaction);
+}
 
 class CompactionPickerTestBase : public testing::Test {
  public:
@@ -185,7 +202,8 @@ class CompactionPickerTestBase : public testing::Test {
       vstorage_ = std::move(temp_vstorage_);
     }
     vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_);
-    vstorage_->ComputeCompactionScore(ioptions_, mutable_cf_options_);
+    vstorage_->ComputeCompactionScore(
+        ioptions_, mutable_cf_options_, IsDeltaColumnFamilyName(cf_name_));
     vstorage_->SetFinalized();
   }
 
@@ -214,6 +232,340 @@ class CompactionPickerU64TsTest : public CompactionPickerTestBase {
 
   ~CompactionPickerU64TsTest() override {}
 };
+
+class HashCompactionPickerTest : public CompactionPickerTestBase {
+ public:
+  HashCompactionPickerTest() : CompactionPickerTestBase(BytewiseComparator()) {}
+
+  void NewHashVersionStorage(int num_levels, uint32_t hash_fanout) {
+    DeleteVersionStorage();
+    options_.num_levels = num_levels;
+    ioptions_.num_levels = num_levels;
+    ioptions_.hash_fanout = hash_fanout;
+    ioptions_.compaction_pri = kByCompensatedSize;
+    mutable_cf_options_.RefreshDerivedOptions(ioptions_);
+    vstorage_.reset(new VersionStorageInfo(
+        &icmp_, ucmp_, num_levels, kCompactionStyleLevel, nullptr, false,
+        EpochNumberRequirement::kMustPresent));
+    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_);
+  }
+
+  void AddFileWithHash(int level, uint32_t file_number, uint32_t hash_value,
+                       uint32_t logical_level = 0, uint64_t file_size = 1000,
+                       uint64_t epoch_number = kUnknownEpochNumber,
+                       bool being_compacted = false) {
+    auto make_key = [hash_value](const Slice& suffix) {
+      std::string key;
+      key.reserve(HashKeyAdapter::kPrefixLen + suffix.size());
+      key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
+      key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
+      key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
+      key.push_back(static_cast<char>(hash_value & 0xff));
+      key.append(suffix.data(), suffix.size());
+      return key;
+    };
+    std::string smallest_key = make_key(Slice("a"));
+    std::string largest_key = make_key(Slice("z"));
+
+    InternalKey smallest_ikey(Slice(smallest_key), 100, kTypeValue);
+    InternalKey largest_ikey(Slice(largest_key), 100, kTypeValue);
+
+    auto* file = new FileMetaData(
+        file_number, 0, file_size, smallest_ikey, largest_ikey, 100, 100, false,
+        Temperature::kUnknown, kInvalidBlobFileNumber,
+        kUnknownOldestAncesterTime, kUnknownFileCreationTime, epoch_number,
+        kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2,
+        0);
+    file->compensated_file_size = file_size;
+    file->logical_level = logical_level;
+    file->being_compacted = being_compacted;
+
+    vstorage_->AddFile(level, file);
+    files_.emplace_back(file);
+    file_map_.insert({file_number, {file, level}});
+  }
+
+  std::unique_ptr<Compaction> PickHashCompaction() {
+    HashCompactionPicker picker(ioptions_, &icmp_);
+    return std::unique_ptr<Compaction>(picker.PickCompaction(
+        cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+        &log_buffer_));
+  }
+
+  static std::vector<uint64_t> SortedInputEpochs(const Compaction& compaction) {
+    std::vector<uint64_t> epochs;
+    epochs.reserve(compaction.num_input_files(0));
+    for (size_t i = 0; i < compaction.num_input_files(0); ++i) {
+      epochs.push_back(compaction.input(0, i)->epoch_number);
+    }
+    std::sort(epochs.begin(), epochs.end());
+    return epochs;
+  }
+
+  static std::vector<uint64_t> SortedInputFileNumbers(
+      const Compaction& compaction) {
+    std::vector<uint64_t> file_numbers;
+    file_numbers.reserve(compaction.num_input_files(0));
+    for (size_t i = 0; i < compaction.num_input_files(0); ++i) {
+      file_numbers.push_back(compaction.input(0, i)->fd.GetNumber());
+    }
+    std::sort(file_numbers.begin(), file_numbers.end());
+    return file_numbers;
+  }
+};
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerSelectsOldestFilesAndMarksScatterMetadata) {
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/10);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/20);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/5);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/15);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_scatter_compaction());
+  ASSERT_FALSE(compaction->is_hash_level_compaction());
+  ASSERT_EQ(CompactionReason::kHashCompaction, compaction->compaction_reason());
+  ASSERT_EQ(0, compaction->output_level());
+  ASSERT_EQ(0u, compaction->hash_input_logical_level());
+  ASSERT_NE(compaction->CreateSstPartitioner(), nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{5, 10}), SortedInputEpochs(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerIgnoresBusyFilesOutsideOldestSelection) {
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/30,
+                  /*being_compacted=*/true);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/20);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/10);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_scatter_compaction());
+  ASSERT_EQ((std::vector<uint64_t>{10, 20}), SortedInputEpochs(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerSkipsBucketWhenOldestSelectionContainsBusyFile) {
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/30);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/20,
+                  /*being_compacted=*/true);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/10);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_EQ(compaction, nullptr);
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashNeedsCompactionWaitsForBlockedFifoHeadAndRearmsAfterInstall) {
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/40);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/30);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/20);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/10);
+  UpdateVersionStorageInfo();
+
+  auto first = PickHashCompaction();
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{10, 20}), SortedInputEpochs(*first));
+
+  HashCompactionPicker picker(ioptions_, &icmp_);
+  ASSERT_FALSE(picker.NeedsCompaction(vstorage_.get()));
+
+  NewHashVersionStorage(6, /*hash_fanout=*/2);
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/40);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/30);
+  UpdateVersionStorageInfo();
+
+  ASSERT_TRUE(picker.NeedsCompaction(vstorage_.get()));
+  auto second = PickHashCompaction();
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{30, 40}), SortedInputEpochs(*second));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerPrefersDeeperEligiblePartitionAndSkipsBottomFiles) {
+  NewHashVersionStorage(4, /*hash_fanout=*/2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/0, 1000, /*epoch=*/2);
+
+  AddFileWithHash(0, 3, 0x80000000, /*logical_level=*/1, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x80000000, /*logical_level=*/1, 1000, /*epoch=*/4);
+
+  AddFileWithHash(0, 5, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/5);
+  AddFileWithHash(0, 6, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/6);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_EQ(1u, compaction->hash_input_logical_level());
+  ASSERT_EQ(1u, compaction->input(0, 0)->logical_level);
+  ASSERT_EQ(1u, compaction->input(0, 1)->logical_level);
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerIncludesBottomOverlapsForPenultimateLevelCompaction) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/2, 1000, /*epoch=*/10);
+  AddFileWithHash(0, 4, 0x20000000, /*logical_level=*/2, 1000, /*epoch=*/11);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_level_compaction());
+  ASSERT_TRUE(compaction->bottommost_level());
+  ASSERT_EQ(1u, compaction->hash_input_logical_level());
+  ASSERT_EQ(1u, compaction->num_input_levels());
+  ASSERT_EQ(3u, compaction->num_input_files(0));
+  ASSERT_NE(compaction->CreateSstPartitioner(), nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3}),
+            SortedInputFileNumbers(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerPenultimateCompactsAllCompleteFanoutGroups) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/4);
+  AddFileWithHash(0, 5, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/5);
+  AddFileWithHash(0, 10, 0x00000000, /*logical_level=*/2, 1000,
+                  /*epoch=*/10);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_level_compaction());
+  ASSERT_EQ(1u, compaction->hash_input_logical_level());
+  ASSERT_EQ(5u, compaction->num_input_files(0));
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4, 10}),
+            SortedInputFileNumbers(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPenultimateNeedsCompactionRearmsAfterInstallAndNewScatter) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  for (uint32_t i = 1; i <= 5; ++i) {
+    AddFileWithHash(0, i, 0x00000000, /*logical_level=*/1, 1000,
+                    /*epoch=*/i);
+  }
+  UpdateVersionStorageInfo();
+
+  auto first = PickHashCompaction();
+  ASSERT_NE(first, nullptr);
+  ASSERT_TRUE(first->is_hash_level_compaction());
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4}),
+            SortedInputFileNumbers(*first));
+
+  HashCompactionPicker picker(ioptions_, &icmp_);
+  ASSERT_FALSE(picker.NeedsCompaction(vstorage_.get()));
+
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  AddFileWithHash(0, 5, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/5);
+  AddFileWithHash(0, 6, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/6);
+  UpdateVersionStorageInfo();
+
+  ASSERT_TRUE(picker.NeedsCompaction(vstorage_.get()));
+  auto second = PickHashCompaction();
+  ASSERT_NE(second, nullptr);
+  ASSERT_TRUE(second->is_hash_level_compaction());
+  ASSERT_EQ((std::vector<uint64_t>{5, 6}), SortedInputFileNumbers(*second));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerSkipsPenultimateLevelCompactionWhenBottomOverlapBusy) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/2, 1000,
+                  /*epoch=*/10, /*being_compacted=*/true);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_EQ(compaction, nullptr);
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerPicksBottomSelfCompactionAtFanoutThreshold) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/4);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_level_compaction());
+  ASSERT_FALSE(compaction->is_hash_scatter_compaction());
+  ASSERT_EQ(CompactionReason::kHashCompaction, compaction->compaction_reason());
+  ASSERT_EQ(3u, compaction->hash_input_logical_level());
+  ASSERT_EQ(4u, compaction->num_input_files(0));
+  ASSERT_TRUE(compaction->bottommost_level());
+  ASSERT_NE(compaction->CreateSstPartitioner(), nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4}),
+            SortedInputFileNumbers(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerDoesNotPickBottomSelfCompactionBelowThreshold) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x10000000, /*logical_level=*/3, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x20000000, /*logical_level=*/3, 1000, /*epoch=*/3);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_EQ(compaction, nullptr);
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerSkipsBottomSelfCompactionWhenAnyInputBusy) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/3, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x10000000, /*logical_level=*/3, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x20000000, /*logical_level=*/3, 1000, /*epoch=*/3);
+  AddFileWithHash(0, 4, 0x30000000, /*logical_level=*/3, 1000, /*epoch=*/4,
+                  /*being_compacted=*/true);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_EQ(compaction, nullptr);
+}
+
+TEST_F(HashCompactionPickerTest, HashNeedsCompactionTracksHashBacklog) {
+  NewHashVersionStorage(4, /*hash_fanout=*/4);
+  for (uint32_t i = 1; i <= 5; ++i) {
+    AddFileWithHash(0, i, 0x00000000, /*logical_level=*/0, 1000,
+                    /*epoch=*/i);
+  }
+  UpdateVersionStorageInfo();
+
+  HashCompactionPicker picker(ioptions_, &icmp_);
+  ASSERT_EQ(2, vstorage_->l0_delay_trigger_count());
+  ASSERT_GE(vstorage_->estimated_compaction_needed_bytes(), 1000u);
+  ASSERT_TRUE(picker.NeedsCompaction(vstorage_.get()));
+}
 
 TEST_F(CompactionPickerTest, Empty) {
   NewVersionStorage(6, kCompactionStyleLevel);
@@ -251,6 +603,438 @@ TEST_F(CompactionPickerTest, Level0Trigger) {
   ASSERT_EQ(2U, compaction->num_input_files(0));
   ASSERT_EQ(1U, compaction->input(0, 0)->fd.GetNumber());
   ASSERT_EQ(2U, compaction->input(0, 1)->fd.GetNumber());
+}
+
+// DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: removable Delta feature
+// verification coverage.
+// 测试 Delta L0 partition-aware compaction priority 是否会优先选择“热点”分区。
+// 这里构造两个 Delta L0 partition：
+// 1. partition 11：包含 4 个文件；
+// 2. partition 22：包含 2 个文件。
+//
+// 在 level0_file_num_compaction_trigger = 4 的配置下，partition 11 的
+// 文件数压力更高，因此 compaction picker 应该优先选择 partition 11
+// 中的文件，而不是 partition 22。
+TEST_F(CompactionPickerTest, DeltaL0PriorityPrefersHotPartition) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+
+  Add(0, 1U, "100", "149", 10U);
+  Add(0, 2U, "150", "199", 10U);
+  Add(0, 3U, "200", "249", 10U);
+  Add(0, 4U, "250", "299", 10U);
+  Add(0, 5U, "900", "949", 15U);
+  Add(0, 6U, "950", "999", 15U);
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {5U, 6U}) {
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_TRUE(compaction.get() != nullptr);
+  ASSERT_EQ(0, compaction->start_level());
+  ASSERT_EQ(1, compaction->output_level());
+  ASSERT_GE(compaction->num_input_files(0), 1U);
+  for (size_t i = 0; i < compaction->num_input_files(0); ++i) {
+    ASSERT_EQ(11U, compaction->input(0, i)->delta_l0_meta.partition_id);
+    ASSERT_EQ(1U, compaction->input(0, i)->delta_l0_meta.partition_generation);
+    ASSERT_EQ(1U, compaction->input(0, i)->delta_l0_meta.tableid_min);
+    ASSERT_EQ(32U, compaction->input(0, i)->delta_l0_meta.tableid_max);
+  }
+}
+
+TEST_F(CompactionPickerTest, DeltaL0TriggerUsesPerPartitionPressure) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  Add(0, 1U, "100", "149", 100U);
+  Add(0, 2U, "150", "199", 100U);
+  Add(0, 3U, "900", "949", 100U);
+  Add(0, 4U, "950", "999", 100U);
+
+  for (uint32_t file_number : {1U, 2U}) {
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {3U, 4U}) {
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  ASSERT_LT(vstorage_->CompactionScore(0), 1.0);
+  ASSERT_EQ(2, vstorage_->l0_delay_trigger_count());
+  ASSERT_EQ(0U, vstorage_->estimated_compaction_needed_bytes());
+  ASSERT_FALSE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+}
+
+TEST_F(CompactionPickerTest, DeltaL0TriggerCompactsOldParentAfterSplit) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  DeltaL0PartitionDirectory directory;
+  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
+    directory.Observe(tableid);
+  }
+  ASSERT_EQ(2U, directory.PartitionCount());
+
+  Add(0, 1U, "100", "999", 100U);
+  FileMetaData* const file = file_map_[1U].first;
+  file->delta_l0_meta.valid = true;
+  file->delta_l0_meta.partition_id = 1;
+  file->delta_l0_meta.partition_generation = 0;
+  file->delta_l0_meta.tableid_min = 1;
+  file->delta_l0_meta.tableid_max = 65;
+  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
+
+  UpdateVersionStorageInfo();
+
+  ASSERT_GE(vstorage_->CompactionScore(0), 1.0);
+  ASSERT_EQ(1, vstorage_->l0_delay_trigger_count());
+  ASSERT_EQ(100U, vstorage_->estimated_compaction_needed_bytes());
+  ASSERT_TRUE(level_compaction_picker.NeedsCompaction(vstorage_.get()));
+
+  std::unique_ptr<Compaction> compaction(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_EQ(0, compaction->start_level());
+  ASSERT_EQ(1, compaction->output_level());
+  ASSERT_EQ(1U, compaction->num_input_files(0));
+  ASSERT_EQ(1U, compaction->input(0, 0)->fd.GetNumber());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0AllowsParallelCompactionAcrossPartitions) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(4U, first->num_input_files(0));
+  const uint64_t first_partition =
+      first->input(0, 0)->delta_l0_meta.partition_id;
+  for (size_t i = 0; i < first->num_input_files(0); ++i) {
+    ASSERT_EQ(first_partition, first->input(0, i)->delta_l0_meta.partition_id);
+  }
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(4U, second->num_input_files(0));
+  const uint64_t second_partition =
+      second->input(0, 0)->delta_l0_meta.partition_id;
+  ASSERT_NE(first_partition, second_partition);
+  for (size_t i = 0; i < second->num_input_files(0); ++i) {
+    ASSERT_EQ(second_partition,
+              second->input(0, i)->delta_l0_meta.partition_id);
+  }
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0AllowsParallelIntraL0AcrossPartitions) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 3;
+  mutable_cf_options_.max_compaction_bytes = 100;
+
+  for (uint32_t file_number : {1U, 2U, 3U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {4U, 5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 10U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+  Add(1, 9U, "900", "999", 10U);
+  vstorage_->LevelFiles(1)[0]->being_compacted = true;
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(0, first->start_level());
+  ASSERT_EQ(1, first->output_level());
+  ASSERT_EQ(3U, first->num_input_files(0));
+  ASSERT_EQ(11U, first->input(0, 0)->delta_l0_meta.partition_id);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(0, second->start_level());
+  ASSERT_EQ(0, second->output_level());
+  ASSERT_EQ(5U, second->num_input_files(0));
+  for (size_t i = 0; i < second->num_input_files(0); ++i) {
+    ASSERT_EQ(22U, second->input(0, i)->delta_l0_meta.partition_id);
+  }
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0RespectsConfiguredParallelismLimit) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+  mutable_db_options_.delta_l0_max_concurrent_compactions = 1;
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_EQ(second, nullptr);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+}
+
+TEST_F(CompactionPickerTest,
+       DeltaL0IntraL0CountsTowardConfiguredParallelismLimit) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 3;
+  mutable_cf_options_.max_compaction_bytes = 100;
+  mutable_db_options_.delta_l0_max_concurrent_compactions = 1;
+
+  for (uint32_t file_number : {1U, 2U, 3U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 11;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 32;
+  }
+  for (uint32_t file_number : {4U, 5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 10U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+  Add(1, 9U, "900", "999", 10U);
+  vstorage_->LevelFiles(1)[0]->being_compacted = true;
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(1, first->output_level());
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_EQ(second, nullptr);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+}
+
+TEST_F(CompactionPickerTest, DeltaL0OldParentDisablesParallelCompaction) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+
+  DeltaL0PartitionDirectory directory;
+  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
+    directory.Observe(tableid);
+  }
+  ASSERT_EQ(2U, directory.PartitionCount());
+  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
+
+  for (uint32_t file_number : {1U, 2U, 3U, 4U}) {
+    Add(0, file_number, "100", "199", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 1;
+    file->delta_l0_meta.partition_generation = 0;
+    file->delta_l0_meta.tableid_min = 1;
+    file->delta_l0_meta.tableid_max = 65;
+  }
+  for (uint32_t file_number : {5U, 6U, 7U, 8U}) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = 22;
+    file->delta_l0_meta.partition_generation = 1;
+    file->delta_l0_meta.tableid_min = 1000;
+    file->delta_l0_meta.tableid_max = 1032;
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_EQ(second, nullptr);
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+}
+
+TEST_F(CompactionPickerTest,
+       DeltaL0OldParentOnlyBlocksOverlappingParallelCompaction) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.max_compaction_bytes = 1024;
+  mutable_db_options_.delta_l0_max_concurrent_compactions = 2;
+
+  DeltaL0PartitionDirectory directory;
+  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
+    directory.Observe(tableid);
+  }
+  for (uint64_t tableid = 1000; tableid <= 1065; ++tableid) {
+    directory.Observe(tableid);
+  }
+  ASSERT_GE(directory.PartitionCount(), 3U);
+  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
+
+  auto add_current_partition_file = [&](uint32_t file_number,
+                                        uint64_t tableid_min,
+                                        uint64_t tableid_max) {
+    Add(0, file_number, "900", "999", 100U);
+    FileMetaData* const file = file_map_[file_number].first;
+    const DeltaL0Partition partition = directory.Lookup(tableid_min);
+    ASSERT_TRUE(partition.Contains(tableid_max));
+    file->delta_l0_meta.valid = true;
+    file->delta_l0_meta.partition_id = partition.partition_id;
+    file->delta_l0_meta.partition_generation = partition.generation;
+    file->delta_l0_meta.tableid_min = tableid_min;
+    file->delta_l0_meta.tableid_max = tableid_max;
+  };
+
+  Add(0, 1U, "100", "199", 100U);
+  FileMetaData* const old_parent = file_map_[1U].first;
+  old_parent->delta_l0_meta.valid = true;
+  old_parent->delta_l0_meta.partition_id = 1;
+  old_parent->delta_l0_meta.partition_generation = 0;
+  old_parent->delta_l0_meta.tableid_min = 1;
+  old_parent->delta_l0_meta.tableid_max = 32;
+
+  for (uint32_t file_number : {2U, 3U, 4U, 5U}) {
+    add_current_partition_file(file_number, 1000, 1001);
+  }
+  for (uint32_t file_number : {6U, 7U, 8U, 9U}) {
+    add_current_partition_file(file_number, 1040, 1041);
+  }
+
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
 }
 
 TEST_F(CompactionPickerTest, Level1Trigger) {
@@ -1242,7 +2026,6 @@ TEST_F(CompactionPickerTest, FIFOToWarmWithHotBetweenWarms) {
   ASSERT_EQ(1U, compaction->num_input_files(0));
   ASSERT_EQ(2U, compaction->input(0, 0)->fd.GetNumber());
 }
-
 
 TEST_F(CompactionPickerTest, CompactionPriMinOverlapping1) {
   NewVersionStorage(6, kCompactionStyleLevel);
@@ -3977,7 +4760,6 @@ TEST_P(PerKeyPlacementCompactionPickerTest,
 
 INSTANTIATE_TEST_CASE_P(PerKeyPlacementCompactionPickerTest,
                         PerKeyPlacementCompactionPickerTest, ::testing::Bool());
-
 
 }  // namespace ROCKSDB_NAMESPACE
 

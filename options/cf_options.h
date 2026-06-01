@@ -15,6 +15,9 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+std::shared_ptr<SstPartitionerFactory> GetColumnFamilySstPartitionerFactory(
+    const ColumnFamilyOptions& cf_options);
+
 // ImmutableCFOptions is a data struct used by RocksDB internal. It contains a
 // subset of Options that should not be changed during the entire lifetime
 // of DB. Raw pointers defined in this struct do not have ownership to the data
@@ -86,6 +89,19 @@ struct ImmutableCFOptions {
   std::shared_ptr<SstPartitionerFactory> sst_partitioner_factory;
 
   std::shared_ptr<Cache> blob_cache;
+
+  uint32_t hash_fanout;
+
+  bool hash_cuckoo_filter_enabled;
+
+  uint32_t hash_cuckoo_filter_capacity;
+
+  bool hash_filter_mmap_enabled;
+
+  uint64_t hash_filter_max_resident_filter_bytes;
+  uint64_t hash_filter_min_residency_time_micros;
+
+  DeltaOptions delta_options;
 };
 
 struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {
@@ -130,6 +146,7 @@ struct MutableCFOptions {
         level0_slowdown_writes_trigger(options.level0_slowdown_writes_trigger),
         level0_stop_writes_trigger(options.level0_stop_writes_trigger),
         max_compaction_bytes(options.max_compaction_bytes),
+        delta_l0_partition_max_bytes(options.delta_l0_partition_max_bytes),
         ignore_max_compaction_bytes_for_input(
             options.ignore_max_compaction_bytes_for_input),
         target_file_size_base(options.target_file_size_base),
@@ -195,6 +212,7 @@ struct MutableCFOptions {
         level0_slowdown_writes_trigger(0),
         level0_stop_writes_trigger(0),
         max_compaction_bytes(0),
+        delta_l0_partition_max_bytes(0),
         ignore_max_compaction_bytes_for_input(true),
         target_file_size_base(0),
         target_file_size_multiplier(0),
@@ -278,6 +296,7 @@ struct MutableCFOptions {
   int level0_slowdown_writes_trigger;
   int level0_stop_writes_trigger;
   uint64_t max_compaction_bytes;
+  uint64_t delta_l0_partition_max_bytes;
   bool ignore_max_compaction_bytes_for_input;
   uint64_t target_file_size_base;
   int target_file_size_multiplier;

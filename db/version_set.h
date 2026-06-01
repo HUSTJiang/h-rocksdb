@@ -63,6 +63,7 @@
 #include "util/coro_utils.h"
 #include "util/hash_containers.h"
 #include "rocksdb/gaussdb/xlog.h"
+#include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -79,6 +80,7 @@ class Version;
 class VersionSet;
 class WriteBufferManager;
 class MergeContext;
+struct HashFilterVersionState;
 class ColumnFamilySet;
 class MergeIteratorBuilder;
 class SystemClock;
@@ -181,7 +183,8 @@ class VersionStorageInfo {
   void AddBlobFile(std::shared_ptr<BlobFileMetaData> blob_file_meta);
 
   void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
-                               const MutableCFOptions& mutable_cf_options);
+                               const MutableCFOptions& mutable_cf_options,
+                               bool enable_hash_partitioning = true);
 
   // REQUIRES: PrepareForVersionAppend has been called
   void SetFinalized();
@@ -197,11 +200,12 @@ class VersionStorageInfo {
   // REQUIRES: db_mutex held!!
   // TODO find a better way to pass compaction_options_fifo.
   void ComputeCompactionScore(const ImmutableOptions& immutable_options,
-                              const MutableCFOptions& mutable_cf_options);
+                              const MutableCFOptions& mutable_cf_options,
+                              bool is_delta_cf = false);
 
   // Estimate est_comp_needed_bytes_
   void EstimateCompactionBytesNeeded(
-      const MutableCFOptions& mutable_cf_options);
+      const MutableCFOptions& mutable_cf_options, bool is_delta_cf = false);
 
   // This computes files_marked_for_compaction_ and is called by
   // ComputeCompactionScore()
@@ -338,6 +342,25 @@ class VersionStorageInfo {
   }
   void RecoverEpochNumbers(ColumnFamilyData* cfd);
 
+  bool HasDeltaL0PartitionSnapshot() const {
+    return has_delta_l0_partition_snapshot_;
+  }
+
+  const std::string& GetDeltaL0PartitionSnapshot() const {
+    assert(has_delta_l0_partition_snapshot_);
+    return delta_l0_partition_snapshot_;
+  }
+
+  void SetDeltaL0PartitionSnapshot(std::string delta_l0_partition_snapshot) {
+    has_delta_l0_partition_snapshot_ = true;
+    delta_l0_partition_snapshot_ = std::move(delta_l0_partition_snapshot);
+  }
+
+  void ClearDeltaL0PartitionSnapshot() {
+    has_delta_l0_partition_snapshot_ = false;
+    delta_l0_partition_snapshot_.clear();
+  }
+
   class FileLocation {
    public:
     FileLocation() = default;
@@ -450,6 +473,13 @@ class VersionStorageInfo {
     assert(finalized_);
     return files_by_compaction_pri_[level];
   }
+
+  // Hash compaction: files grouped by global partition id
+  const UnorderedMap<uint32_t, std::vector<FileMetaData*>>& FilesByPartition()
+      const {
+    return files_by_partition_;
+  }
+  uint32_t hash_fanout() const { return hash_fanout_; }
 
   // REQUIRES: ComputeCompactionScore has been called
   // REQUIRES: DB mutex held during access
@@ -619,6 +649,8 @@ class VersionStorageInfo {
   void GenerateLevel0NonOverlapping();
   void GenerateBottommostFiles();
   void GenerateFileLocationIndex();
+  void GenerateFilesByPartition(const ImmutableOptions& immutable_options,
+                                bool enable_hash_partitioning);
 
   const InternalKeyComparator* internal_comparator_;
   const Comparator* user_comparator_;
@@ -658,6 +690,13 @@ class VersionStorageInfo {
   // size. The file with the largest size is at the front.
   // This vector stores the index of the file from files_.
   std::vector<std::vector<int>> files_by_compaction_pri_;
+
+  // Hash compaction: L0 files grouped by global partition id.
+  // Non-bottom partitions preserve FIFO order by sorting newest-first on
+  // epoch_number. Bottom partitions are sorted by key range to preserve the
+  // level-style read assumptions used by HashFilePicker.
+  UnorderedMap<uint32_t, std::vector<FileMetaData*>> files_by_partition_;
+  uint32_t hash_fanout_ = 0;  // cached from ImmutableOptions
 
   // If true, means that files in L0 have keys with non overlapping ranges
   bool level0_non_overlapping_;
@@ -723,6 +762,9 @@ class VersionStorageInfo {
   // Compact cursors for round-robin compactions in each level
   std::vector<InternalKey> compact_cursor_;
 
+  bool has_delta_l0_partition_snapshot_ = false;
+  std::string delta_l0_partition_snapshot_;
+
   // the following are the sampled temporary stats.
   // the current accumulated size of sampled files.
   uint64_t accumulated_file_size_;
@@ -759,6 +801,12 @@ class VersionStorageInfo {
 struct ObsoleteFileInfo {
   FileMetaData* metadata;
   std::string path;
+  // for delta HUST
+  // Keep enough GDCT context so file_ref can be decremented only when this
+  // obsolete SST is physically deleted.
+  std::string column_family_name;
+  std::string gdct_cuid_blob;
+  bool is_delta_cf = false;
   // If true, the FileMataData should be destroyed but the file should
   // not be deleted. This is because another FileMetaData still references
   // the file, usually because the file is trivial moved so two FileMetadata
@@ -769,9 +817,13 @@ struct ObsoleteFileInfo {
       : metadata(nullptr), only_delete_metadata(false) {}
   ObsoleteFileInfo(FileMetaData* f, const std::string& file_path,
                    std::shared_ptr<CacheReservationManager>
-                       file_metadata_cache_res_mgr_arg = nullptr)
+                       file_metadata_cache_res_mgr_arg = nullptr,
+                   bool is_delta_cf_arg = false,
+                   std::string column_family_name_arg = std::string())
       : metadata(f),
         path(file_path),
+        column_family_name(std::move(column_family_name_arg)),
+        is_delta_cf(is_delta_cf_arg),
         only_delete_metadata(false),
         file_metadata_cache_res_mgr(file_metadata_cache_res_mgr_arg) {}
 
@@ -786,6 +838,10 @@ struct ObsoleteFileInfo {
     path = std::move(rhs.path);
     metadata = rhs.metadata;
     rhs.metadata = nullptr;
+    column_family_name = std::move(rhs.column_family_name);
+    gdct_cuid_blob = std::move(rhs.gdct_cuid_blob);
+    is_delta_cf = rhs.is_delta_cf;
+    rhs.is_delta_cf = false;
     file_metadata_cache_res_mgr = rhs.file_metadata_cache_res_mgr;
     rhs.file_metadata_cache_res_mgr = nullptr;
 
@@ -911,7 +967,8 @@ class Version {
   // populates derived data structures. Call without mutex held. It needs to be
   // called before appending the version to the version set.
   void PrepareAppend(const MutableCFOptions& mutable_cf_options,
-                     bool update_stats);
+                     bool update_stats,
+                     bool recovering_hash_filters = false);
 
   // Reference count management (so Versions do not disappear out from
   // under live iterators)
@@ -984,6 +1041,17 @@ class Version {
   const VersionStorageInfo* storage_info() const { return &storage_info_; }
 
   VersionSet* version_set() { return vset_; }
+  uint64_t version_number() const { return version_number_; }
+  const std::shared_ptr<HashFilterVersionState>& hash_filter_state() const {
+    return hash_filter_state_;
+  }
+  std::shared_ptr<HashFilterVersionState>& mutable_hash_filter_state() {
+    return hash_filter_state_;
+  }
+  void set_hash_filter_state(
+      std::shared_ptr<HashFilterVersionState> hash_filter_state) {
+    hash_filter_state_ = std::move(hash_filter_state);
+  }
 
   void GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta);
 
@@ -1100,6 +1168,7 @@ class Version {
   // A version number that uniquely represents this version. This is
   // used for debugging and logging purposes only.
   uint64_t version_number_;
+  std::shared_ptr<HashFilterVersionState> hash_filter_state_;
   std::shared_ptr<IOTracer> io_tracer_;
   bool use_async_io_;
 
@@ -1185,7 +1254,8 @@ class VersionSet {
       const MutableCFOptions& mutable_cf_options, VersionEdit* edit,
       InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
       bool new_descriptor_log = false,
-      const ColumnFamilyOptions* column_family_options = nullptr) {
+      const ColumnFamilyOptions* column_family_options = nullptr,
+      bool recovering_hash_filters = false) {
     autovector<ColumnFamilyData*> cfds;
     cfds.emplace_back(column_family_data);
     autovector<const MutableCFOptions*> mutable_cf_options_list;
@@ -1196,7 +1266,7 @@ class VersionSet {
     edit_lists.emplace_back(edit_list);
     return LogAndApply(cfds, mutable_cf_options_list, edit_lists, mu,
                        dir_contains_current_file, new_descriptor_log,
-                       column_family_options);
+                       column_family_options, recovering_hash_filters);
   }
   // The batch version. If edit_list.size() > 1, caller must ensure that
   // no edit in the list column family add or drop
@@ -1206,6 +1276,7 @@ class VersionSet {
       const autovector<VersionEdit*>& edit_list, InstrumentedMutex* mu,
       FSDirectory* dir_contains_current_file, bool new_descriptor_log = false,
       const ColumnFamilyOptions* column_family_options = nullptr,
+      bool recovering_hash_filters = false,
       const std::function<void(const Status&)>& manifest_wcb = {}) {
     autovector<ColumnFamilyData*> cfds;
     cfds.emplace_back(column_family_data);
@@ -1215,7 +1286,8 @@ class VersionSet {
     edit_lists.emplace_back(edit_list);
     return LogAndApply(cfds, mutable_cf_options_list, edit_lists, mu,
                        dir_contains_current_file, new_descriptor_log,
-                       column_family_options, {manifest_wcb});
+                       column_family_options, recovering_hash_filters,
+                       {manifest_wcb});
   }
 
   // The across-multi-cf batch version. If edit_lists contain more than
@@ -1228,6 +1300,7 @@ class VersionSet {
       InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
       bool new_descriptor_log = false,
       const ColumnFamilyOptions* new_cf_options = nullptr,
+      bool recovering_hash_filters = false,
       const std::vector<std::function<void(const Status&)>>& manifest_wcbs =
           {});
 
@@ -1259,6 +1332,7 @@ class VersionSet {
   // Recover the next epoch number of each CFs and epoch number
   // of their files (if missing)
   void RecoverEpochNumbers();
+  void RecoverDeltaL0PartitionDirectories();
 
   // Reads a manifest file and returns a list of column families in
   // column_families.
@@ -1288,7 +1362,6 @@ class VersionSet {
   // printf contents (for debugging)
   Status DumpManifest(Options& options, std::string& manifestFileName,
                       bool verbose, bool hex = false, bool json = false);
-
 
   const std::string& DbSessionId() const { return db_session_id_; }
 
@@ -1694,7 +1767,8 @@ class VersionSet {
                                InstrumentedMutex* mu,
                                FSDirectory* dir_contains_current_file,
                                bool new_descriptor_log,
-                               const ColumnFamilyOptions* new_cf_options);
+                               const ColumnFamilyOptions* new_cf_options,
+                               bool recovering_hash_filters);
 
   void LogAndApplyCFHelper(VersionEdit* edit,
                            SequenceNumber* max_last_sequence);
@@ -1756,6 +1830,7 @@ class ReactiveVersionSet : public VersionSet {
       const autovector<autovector<VersionEdit*>>& /*edit_lists*/,
       InstrumentedMutex* /*mu*/, FSDirectory* /*dir_contains_current_file*/,
       bool /*new_descriptor_log*/, const ColumnFamilyOptions* /*new_cf_option*/,
+      bool /*recovering_hash_filters*/,
       const std::vector<std::function<void(const Status&)>>& /*manifest_wcbs*/)
       override {
     return Status::NotSupported("not supported in reactive mode");

@@ -36,6 +36,7 @@ LIB_SOURCES =                                                   \
   db/compaction/compaction_picker.cc                            \
   db/compaction/compaction_picker_fifo.cc                       \
   db/compaction/compaction_picker_level.cc                      \
+  db/compaction/compaction_picker_hash.cc                       \
   db/compaction/compaction_picker_universal.cc                  \
   db/compaction/compaction_service_job.cc                       \
   db/compaction/compaction_state.cc                             \
@@ -242,6 +243,10 @@ LIB_SOURCES =                                                   \
   util/data_structure.cc                                        \
   util/dynamic_bloom.cc                                         \
   util/hash.cc                                                  \
+  util/hash_cuckoo_filter_manager.cc                            \
+  util/hash_filter_file_format.cc                               \
+  util/hash_filter_mmap_store.cc                                \
+  util/kse_helper.cc                                            \
   util/murmurhash.cc                                            \
   util/random.cc                                                \
   util/rate_limiter.cc                                          \
@@ -331,6 +336,7 @@ LIB_SOURCES =                                                   \
   utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc\
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc      \
   utilities/transactions/gaussdb/callback.cc                    \
+  utilities/transactions/gaussdb/dump_write_batch.cc            \
   utilities/transactions/gaussdb/db_impl_gaussdb.cc             \
   utilities/transactions/gaussdb/xlog/xlog.cc                   \
   utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc      \
@@ -438,11 +444,13 @@ TOOLS_MAIN_SOURCES =                                                    \
   tools/trace_analyzer.cc                                               \
   tools/io_tracer_parser_tool.cc                                        \
 
+# for delta HUST
 BENCH_MAIN_SOURCES =                                                    \
   cache/cache_bench.cc                                                  \
   db/range_del_aggregator_bench.cc                                      \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
+  tools/gdct_delta_bench.cc                                             \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \
   utilities/persistent_cache/persistent_cache_bench.cc                  \
@@ -647,6 +655,8 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/util_merge_operators_test.cc                                \
   utilities/write_batch_with_index/write_batch_with_index_test.cc       \
   utilities/transactions/gaussdb/gaussdb_txn_test.cc                    \
+  delta/delta_cuid_collector_test.cc                                    \
+  delta/gdct_txn_test.cc                                                \
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc         \
   utilities/transactions/gaussdb/backup/backup_manifest_test.cc                \
 

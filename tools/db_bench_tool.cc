@@ -36,6 +36,7 @@
 #include <queue>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "db/db_impl/db_impl.h"
 #include "db/malloc_stats.h"
@@ -46,6 +47,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -78,6 +80,7 @@
 #include "util/crc32c.h"
 #include "util/file_checksum_helper.h"
 #include "util/gflags_compat.h"
+#include "util/hash_tree_routing.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
 #include "util/stderr_logger.h"
@@ -109,6 +112,7 @@ DEFINE_string(
     "fillseqdeterministic,"
     "fillsync,"
     "fillrandom,"
+    "filluniquerandommt,"
     "filluniquerandomdeterministic,"
     "overwrite,"
     "readrandom,"
@@ -136,9 +140,11 @@ DEFINE_string(
     "readwhilescanning,"
     "readrandomwriterandom,"
     "updaterandom,"
+    "updaterandombatch,"
     "xorupdaterandom,"
     "approximatesizerandom,"
     "randomwithverify,"
+    "randommixupdputdel,"
     "fill100K,"
     "crc32c,"
     "xxhash,"
@@ -164,6 +170,8 @@ DEFINE_string(
     " key order and keep the shape of the LSM tree\n"
     "\tfillrandom    -- write N values in random key order in async"
     " mode\n"
+    "\tfilluniquerandommt -- write N unique keys in random order with "
+    "concurrent threads\n"
     "\tfilluniquerandomdeterministic       -- write N values in a random"
     " key order and keep the shape of the LSM tree\n"
     "\toverwrite     -- overwrite N values in random key order in "
@@ -189,8 +197,12 @@ DEFINE_string(
     "random-write\n"
     "\tupdaterandom  -- N threads doing read-modify-write for random "
     "keys\n"
+    "\tupdaterandombatch  -- N threads doing batched read-modify-write "
+    "using WriteBatch for random keys\n"
     "\txorupdaterandom  -- N threads doing read-XOR-write for "
     "random keys\n"
+    "\trandommixupdputdel -- N threads doing single-key random mix of "
+    "update+randomtransaction+delete (index-CF aware, no 3-key verify)\n"
     "\tappendrandom  -- N threads doing read-modify-write with "
     "growing values\n"
     "\tmergerandom   -- same as updaterandom/appendrandom using merge"
@@ -241,9 +253,11 @@ DEFINE_string(
     "operation includes a rare but possible retry in case it got "
     "`Status::Incomplete()`. This happens upon encountering more keys than "
     "have ever been seen by the thread (or eight initially)\n"
-    "\tbackup --  Create a backup of the current DB and verify that a new backup is corrected. "
+    "\tbackup --  Create a backup of the current DB and verify that a new "
+    "backup is corrected. "
     "Rate limit can be specified through --backup_rate_limit\n"
-    "\trestore -- Restore the DB from the latest backup available, rate limit can be specified through --restore_rate_limit\n");
+    "\trestore -- Restore the DB from the latest backup available, rate limit "
+    "can be specified through --restore_rate_limit\n");
 
 DEFINE_int64(num, 1000000, "Number of key/values to place in database");
 
@@ -322,6 +336,29 @@ DEFINE_int64(max_scan_distance, 0,
 
 DEFINE_bool(use_uint64_comparator, false, "use Uint64 user comparator");
 
+DEFINE_uint32(hash_fanout, 0,
+              "Hash-based compaction fanout. Must be 0 or a power of 2 "
+              "greater than 1. When greater than 1, enables hash-based "
+              "compaction. Default: 0 (disabled)");
+
+DEFINE_bool(hash_cuckoo_filter_enabled, false,
+            "Enable per-partition Cuckoo Filters for hash-based compaction. "
+            "Requires hash_fanout to be a power of 2 greater than 1. "
+            "Default: false");
+
+DEFINE_uint32(hash_cuckoo_filter_capacity, 1000000,
+              "Per-partition Cuckoo Filter capacity (number of entries). "
+              "Only used when hash_cuckoo_filter_enabled is true. "
+              "Default: 1000000");
+
+DEFINE_bool(hash_filter_mmap_enabled, false,
+            "Enable the mmap-backed secondary storage for hash filters. "
+            "When false, hash filters remain memory-only.");
+
+DEFINE_uint64(hash_filter_max_resident_filter_bytes, 0,
+              "Max in-memory bytes for resident hash partition filters. "
+              "0 means unlimited. Default: 0");
+
 DEFINE_int64(batch_size, 1, "Batch size");
 
 static bool ValidateKeySize(const char* /*flagname*/, int32_t /*value*/) {
@@ -336,6 +373,19 @@ static bool ValidateUint32Range(const char* flagname, uint64_t value) {
   }
   return true;
 }
+
+static bool ValidateHashFanout(const char* flagname, uint32_t value) {
+  if (value != 0 &&
+      !ROCKSDB_NAMESPACE::HashTreeRouting::IsValidFanout(value)) {
+    fprintf(stderr,
+            "Invalid value for --%s: %u, must be 0 or a power of 2 greater "
+            "than 1\n",
+            flagname, value);
+    return false;
+  }
+  return true;
+}
+DEFINE_validator(hash_fanout, &ValidateHashFanout);
 
 DEFINE_int32(key_size, 16, "size of each key");
 
@@ -895,6 +945,21 @@ DEFINE_int32(deletepercent, 2,
              "deletepercent), so deletepercent must be smaller than (100 - "
              "FLAGS_readwritepercent)");
 
+DEFINE_int32(mix_updatepercent, 32,
+             "Percentage of update operations in randommixupdputdel.");
+DEFINE_int32(mix_putpercent, 49,
+             "Weight of randomtransaction operations in randommixupdputdel.");
+DEFINE_int32(mix_deletepercent, 19,
+             "Percentage of delete operations in randommixupdputdel.");
+DEFINE_bool(
+    mix_put_if_unique_readonly, false,
+    "If true, put_if_unique branch in randommixupdputdel becomes read-only: "
+    "on NotFound it will skip Put and only count the probe.");
+DEFINE_bool(
+    mix_delete_if_exists, false,
+    "If true, delete branch in randommixupdputdel becomes conditional: "
+    "it does a Get first and deletes only when key exists.");
+
 DEFINE_bool(optimize_filters_for_hits,
             ROCKSDB_NAMESPACE::Options().optimize_filters_for_hits,
             "Optimizes bloom filters for workloads for most lookups return "
@@ -1262,14 +1327,20 @@ static enum ROCKSDB_NAMESPACE::CompressionType StringToCompressionType(
   }
 }
 
+DEFINE_string(index_column_family_name, "",
+              "If set, use this name for the second column family when "
+              "num_column_families > 1.");
+
 static std::string ColumnFamilyName(size_t i) {
   if (i == 0) {
     return ROCKSDB_NAMESPACE::kDefaultColumnFamilyName;
-  } else {
-    char name[100];
-    snprintf(name, sizeof(name), "column_family_name_%06zu", i);
-    return std::string(name);
   }
+  if (i == 1 && !FLAGS_index_column_family_name.empty()) {
+    return FLAGS_index_column_family_name;
+  }
+  char name[100];
+  snprintf(name, sizeof(name), "column_family_name_%06zu", i);
+  return std::string(name);
 }
 
 DEFINE_string(compression_type, "snappy",
@@ -1956,7 +2027,10 @@ struct DBWithColumnFamilies {
     if (!cfh_idx_to_prob.empty()) {
       assert(cfh_idx_to_prob.size() == num_hot);
       int sum = 0;
-      while (sum + cfh_idx_to_prob[rand_offset] < rand_num % 100) {
+      // Treat the probability list as cumulative buckets on [0, 100).
+      // Using <= here ensures a zero-weight first bucket receives no writes
+      // when the distribution is meant to be "all traffic to the second CF".
+      while (sum + cfh_idx_to_prob[rand_offset] <= rand_num % 100) {
         sum += cfh_idx_to_prob[rand_offset];
         ++rand_offset;
       }
@@ -2676,6 +2750,8 @@ class Benchmark {
   bool use_blob_db_;    // Stacked BlobDB
   bool read_operands_;  // read via GetMergeOperands()
   std::vector<std::string> keys_;
+  std::vector<uint64_t> unique_random_mt_values_;
+  std::atomic<uint64_t> unique_random_mt_next_{0};
 
   class ErrorHandlerListener : public EventListener {
    public:
@@ -3390,6 +3466,9 @@ class Benchmark {
       } else if (name == "fillrandom") {
         fresh_db = true;
         method = &Benchmark::WriteRandom;
+      } else if (name == "filluniquerandommt") {
+        fresh_db = true;
+        method = &Benchmark::WriteUniqueRandomMT;
       } else if (name == "filluniquerandom" ||
                  name == "fillanddeleteuniquerandom") {
         fresh_db = true;
@@ -3494,6 +3573,8 @@ class Benchmark {
         method = &Benchmark::ReadRandomMergeRandom;
       } else if (name == "updaterandom") {
         method = &Benchmark::UpdateRandom;
+      } else if (name == "updaterandombatch") {
+        method = &Benchmark::UpdateRandomBatch;
       } else if (name == "xorupdaterandom") {
         method = &Benchmark::XORUpdateRandom;
       } else if (name == "appendrandom") {
@@ -3507,6 +3588,8 @@ class Benchmark {
         method = &Benchmark::MergeRandom;
       } else if (name == "randomwithverify") {
         method = &Benchmark::RandomWithVerify;
+      } else if (name == "randommixupdputdel") {
+        method = &Benchmark::RandomMixUpdPutDel;
       } else if (name == "fillseekseq") {
         method = &Benchmark::WriteSeqSeekSeq;
       } else if (name == "compact") {
@@ -3555,6 +3638,7 @@ class Benchmark {
         PrintStats("rocksdb.block-cache-entry-stats");
       } else if (name == "stats") {
         PrintStats("rocksdb.stats");
+        PrintColumnFamilyStats("rocksdb.cfstats");
       } else if (name == "resetstats") {
         ResetStats();
       } else if (name == "verify") {
@@ -3703,6 +3787,9 @@ class Benchmark {
         }
 
         for (int i = 0; i < num_warmup; i++) {
+          if (method == &Benchmark::WriteUniqueRandomMT) {
+            PrepareUniqueRandomMtKeys();
+          }
           RunBenchmark(num_threads, name, method);
         }
 
@@ -3712,6 +3799,9 @@ class Benchmark {
 
         CombinedStats combined_stats;
         for (int i = 0; i < num_repeat; i++) {
+          if (method == &Benchmark::WriteUniqueRandomMT) {
+            PrepareUniqueRandomMtKeys();
+          }
           Stats stats = RunBenchmark(num_threads, name, method);
           combined_stats.AddStats(stats);
           if (FLAGS_confidence_interval_only) {
@@ -4104,7 +4194,17 @@ class Benchmark {
         FLAGS_fifo_compaction_allow_compaction);
     options.compaction_options_fifo.age_for_warm = FLAGS_fifo_age_for_warm;
     options.prefix_extractor = prefix_extractor_;
-    if (FLAGS_use_uint64_comparator) {
+
+    if (HashTreeRouting::IsValidFanout(FLAGS_hash_fanout)) {
+      options.hash_fanout = FLAGS_hash_fanout;
+      options.hash_cuckoo_filter_enabled = FLAGS_hash_cuckoo_filter_enabled;
+      options.hash_cuckoo_filter_capacity = FLAGS_hash_cuckoo_filter_capacity;
+      options.hash_filter_mmap_enabled = FLAGS_hash_filter_mmap_enabled;
+      options.hash_filter_max_resident_filter_bytes =
+        FLAGS_hash_filter_max_resident_filter_bytes;
+      fprintf(stdout, "Enabled hash-based compaction with hash_fanout=%u\n",
+              FLAGS_hash_fanout);
+    } else if (FLAGS_use_uint64_comparator) {
       options.comparator = test::Uint64Comparator();
       if (FLAGS_key_size != 8) {
         fprintf(stderr, "Using Uint64 comparator but key size is not 8.\n");
@@ -4870,6 +4970,92 @@ class Benchmark {
     DoWrite(thread, UNIQUE_RANDOM);
   }
 
+  void PrepareUniqueRandomMtKeys() {
+    const uint64_t num_per_key_gen =
+        static_cast<uint64_t>(num_ + max_num_range_tombstones_);
+    unique_random_mt_values_.resize(num_per_key_gen);
+    for (uint64_t i = 0; i < num_per_key_gen; ++i) {
+      unique_random_mt_values_[i] = i;
+    }
+    RandomShuffle(unique_random_mt_values_.begin(), unique_random_mt_values_.end(),
+                  static_cast<uint32_t>(seed_base));
+    unique_random_mt_next_.store(0, std::memory_order_relaxed);
+  }
+
+  void WriteUniqueRandomMT(ThreadState* thread) {
+    if (FLAGS_num_multi_db > 0) {
+      fprintf(stderr,
+              "filluniquerandommt does not support num_multi_db > 0 for now.\n");
+      ErrorExit();
+    }
+    if (FLAGS_overwrite_probability > 0.0 || writes_per_range_tombstone_ > 0 ||
+        FLAGS_disposable_entries_batch_size > 0 ||
+        FLAGS_persistent_entries_batch_size > 0) {
+      fprintf(
+          stderr,
+          "filluniquerandommt currently doesn't support overwrite_probability, "
+          "range tombstones, or disposable/persistent delete simulation.\n");
+      ErrorExit();
+    }
+
+    RandomGenerator gen;
+    WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                     FLAGS_write_batch_protection_bytes_per_key,
+                     user_timestamp_size_);
+    Status s;
+    int64_t bytes = 0;
+    const uint64_t total = unique_random_mt_values_.size();
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+
+    while (true) {
+      const uint64_t begin = unique_random_mt_next_.fetch_add(
+          static_cast<uint64_t>(entries_per_batch_), std::memory_order_relaxed);
+      if (begin >= total) {
+        break;
+      }
+
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      batch.Clear();
+      int64_t batch_bytes = 0;
+      int64_t done_in_batch = 0;
+
+      for (int64_t j = 0; j < entries_per_batch_; ++j) {
+        const uint64_t pos = begin + static_cast<uint64_t>(j);
+        if (pos >= total) {
+          break;
+        }
+        const uint64_t rand_num = unique_random_mt_values_[pos];
+        GenerateKeyFromInt(rand_num, FLAGS_num, &key);
+        Slice val = gen.Generate();
+
+        if (FLAGS_num_column_families <= 1) {
+          batch.Put(key, val);
+        } else {
+          batch.Put(SelectColumnFamily(db_with_cfh, static_cast<int64_t>(rand_num)),
+                    key, val);
+        }
+        batch_bytes += val.size() + key_size_ + user_timestamp_size_;
+        bytes += val.size() + key_size_ + user_timestamp_size_;
+        ++done_in_batch;
+      }
+
+      if (done_in_batch == 0) {
+        break;
+      }
+
+      s = db_with_cfh->db->Write(write_options_, &batch);
+      if (!s.ok()) {
+        fprintf(stderr, "put error: %s\n", s.ToString().c_str());
+        ErrorExit();
+      }
+
+      thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db, done_in_batch,
+                                kWrite);
+      thread->stats.AddBytes(batch_bytes);
+    }
+  }
+
   class KeyGenerator {
    public:
     KeyGenerator(Random64* rand, WriteMode mode, uint64_t num,
@@ -4930,6 +5116,23 @@ class Benchmark {
     } else {
       return &multi_dbs_[rand_int % multi_dbs_.size()];
     }
+  }
+
+  ColumnFamilyHandle* SelectColumnFamily(DBWithColumnFamilies* db_with_cfh,
+                                         int64_t key_seed) {
+    if (FLAGS_num_column_families <= 1) {
+      return db_with_cfh->db->DefaultColumnFamily();
+    }
+    // Hash-compaction benchmarks expect all user reads/writes/deletes to land
+    // in the named index CF. Avoid depending on probability routing state
+    // after reopen/use_existing_db workflows.
+    if (HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
+        !FLAGS_index_column_family_name.empty() &&
+        db_with_cfh->num_created.load(std::memory_order_acquire) > 1 &&
+        db_with_cfh->cfh.size() > 1 && db_with_cfh->cfh[1] != nullptr) {
+      return db_with_cfh->cfh[1];
+    }
+    return db_with_cfh->GetCfh(key_seed);
   }
 
   double SineRate(double x) {
@@ -5162,7 +5365,7 @@ class Benchmark {
                 // We use same rand_num as seed for key and column family so
                 // that we can deterministically find the cfh corresponding to a
                 // particular key while reading the key.
-                batch.Delete(db_with_cfh->GetCfh(rand_num), key);
+                batch.Delete(SelectColumnFamily(db_with_cfh, rand_num), key);
               }
               // A delete only includes Key+Timestamp (no value).
               batch_bytes += key_size_ + user_timestamp_size_;
@@ -5235,7 +5438,7 @@ class Benchmark {
           // We use same rand_num as seed for key and column family so that we
           // can deterministically find the cfh corresponding to a particular
           // key while reading the key.
-          batch.Put(db_with_cfh->GetCfh(rand_num), key, val);
+          batch.Put(SelectColumnFamily(db_with_cfh, rand_num), key, val);
         }
         batch_bytes += val.size() + key_size_ + user_timestamp_size_;
         bytes += val.size() + key_size_ + user_timestamp_size_;
@@ -5279,7 +5482,7 @@ class Benchmark {
               } else if (FLAGS_num_column_families <= 1) {
                 batch.Delete(expanded_keys[offset]);
               } else {
-                batch.Delete(db_with_cfh->GetCfh(rand_num),
+                batch.Delete(SelectColumnFamily(db_with_cfh, rand_num),
                              expanded_keys[offset]);
               }
             }
@@ -5295,8 +5498,8 @@ class Benchmark {
             } else if (FLAGS_num_column_families <= 1) {
               batch.DeleteRange(begin_key, end_key);
             } else {
-              batch.DeleteRange(db_with_cfh->GetCfh(rand_num), begin_key,
-                                end_key);
+              batch.DeleteRange(SelectColumnFamily(db_with_cfh, rand_num),
+                                begin_key, end_key);
             }
           }
         }
@@ -5741,7 +5944,8 @@ class Benchmark {
       read++;
       Status s;
       if (FLAGS_num_column_families > 1) {
-        s = db_with_cfh->db->Get(read_options_, db_with_cfh->GetCfh(key_rand),
+        s = db_with_cfh->db->Get(read_options_,
+                                 SelectColumnFamily(db_with_cfh, key_rand),
                                  key, &pinnable_val);
       } else {
         pinnable_val.Reset();
@@ -5945,12 +6149,7 @@ class Benchmark {
       for (size_t i = 0; i < pinnable_vals.size(); ++i) {
         pinnable_vals[i].Reset();
       }
-      ColumnFamilyHandle* cfh;
-      if (FLAGS_num_column_families > 1) {
-        cfh = db_with_cfh->GetCfh(key_rand);
-      } else {
-        cfh = db_with_cfh->db->DefaultColumnFamily();
-      }
+      ColumnFamilyHandle* cfh = SelectColumnFamily(db_with_cfh, key_rand);
       if (read_operands_) {
         GetMergeOperandsOptions get_merge_operands_options;
         get_merge_operands_options.expected_max_number_of_operands =
@@ -6475,8 +6674,9 @@ class Benchmark {
         // the Get query
         gets++;
         if (FLAGS_num_column_families > 1) {
-          s = db_with_cfh->db->Get(read_options_, db_with_cfh->GetCfh(key_rand),
-                                   key, &pinnable_val);
+          s = db_with_cfh->db->Get(
+              read_options_, SelectColumnFamily(db_with_cfh, key_rand), key,
+              &pinnable_val);
         } else {
           pinnable_val.Reset();
           s = db_with_cfh->db->Get(read_options_,
@@ -6745,12 +6945,17 @@ class Benchmark {
     }
 
     while (!duration.Done(entries_per_batch_)) {
-      DB* db = SelectDB(thread);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
       batch.Clear();
       for (int64_t j = 0; j < entries_per_batch_; ++j) {
         const int64_t k = seq ? i + j : (thread->rand.Next() % FLAGS_num);
         GenerateKeyFromInt(k, FLAGS_num, &key);
-        batch.Delete(key);
+        if (FLAGS_num_column_families > 1) {
+          batch.Delete(SelectColumnFamily(db_with_cfh, k), key);
+        } else {
+          batch.Delete(key);
+        }
       }
       Status s;
       if (user_timestamp_size_ > 0) {
@@ -6837,7 +7042,8 @@ class Benchmark {
     bool hint_printed = false;
 
     while (true) {
-      DB* db = SelectDB(thread);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
       {
         MutexLock l(&thread->shared->mu);
         if (FLAGS_finish_after_writes && written == writes_) {
@@ -6860,7 +7066,9 @@ class Benchmark {
         }
       }
 
-      GenerateKeyFromInt(thread->rand.Next() % FLAGS_num, FLAGS_num, &key);
+      const int64_t key_rand = thread->rand.Next() % FLAGS_num;
+      GenerateKeyFromInt(key_rand, FLAGS_num, &key);
+      ColumnFamilyHandle* cfh = SelectColumnFamily(db_with_cfh, key_rand);
       Status s;
 
       Slice val = gen.Generate();
@@ -6869,13 +7077,25 @@ class Benchmark {
         ts = mock_app_clock_->Allocate(ts_guard.get());
       }
       if (write_merge == kWrite) {
-        if (user_timestamp_size_ == 0) {
-          s = db->Put(write_options_, key, val);
+        if (FLAGS_num_column_families <= 1) {
+          if (user_timestamp_size_ == 0) {
+            s = db->Put(write_options_, key, val);
+          } else {
+            s = db->Put(write_options_, key, ts, val);
+          }
         } else {
-          s = db->Put(write_options_, key, ts, val);
+          if (user_timestamp_size_ == 0) {
+            s = db->Put(write_options_, cfh, key, val);
+          } else {
+            s = db->Put(write_options_, cfh, key, ts, val);
+          }
         }
       } else {
-        s = db->Merge(write_options_, key, val);
+        if (FLAGS_num_column_families <= 1) {
+          s = db->Merge(write_options_, key, val);
+        } else {
+          s = db->Merge(write_options_, cfh, key, val);
+        }
       }
       // Restore write_options_
       written++;
@@ -6885,7 +7105,7 @@ class Benchmark {
         exit(1);
       }
       bytes += key.size() + val.size() + user_timestamp_size_;
-      thread->stats.FinishedOps(&db_, db_.db, 1, kWrite);
+      thread->stats.FinishedOps(db_with_cfh, db, 1, kWrite);
 
       if (FLAGS_benchmark_write_rate_limit > 0) {
         write_rate_limiter->Request(key.size() + val.size(), Env::IO_HIGH,
@@ -6907,7 +7127,14 @@ class Benchmark {
           for (int64_t offset = 0; offset < range_tombstone_width_; ++offset) {
             GenerateKeyFromInt(begin_num + offset, FLAGS_num,
                                &expanded_keys[offset]);
-            if (!db->Delete(write_options_, expanded_keys[offset]).ok()) {
+            Status delete_status;
+            if (FLAGS_num_column_families <= 1) {
+              delete_status = db->Delete(write_options_, expanded_keys[offset]);
+            } else {
+              delete_status =
+                  db->Delete(write_options_, cfh, expanded_keys[offset]);
+            }
+            if (!delete_status.ok()) {
               fprintf(stderr, "delete error: %s\n", s.ToString().c_str());
               exit(1);
             }
@@ -6916,14 +7143,21 @@ class Benchmark {
           GenerateKeyFromInt(begin_num, FLAGS_num, &begin_key);
           GenerateKeyFromInt(begin_num + range_tombstone_width_, FLAGS_num,
                              &end_key);
-          if (!db->DeleteRange(write_options_, db->DefaultColumnFamily(),
-                               begin_key, end_key)
-                   .ok()) {
+          Status delete_range_status;
+          if (FLAGS_num_column_families <= 1) {
+            delete_range_status =
+                db->DeleteRange(write_options_, db->DefaultColumnFamily(),
+                                begin_key, end_key);
+          } else {
+            delete_range_status =
+                db->DeleteRange(write_options_, cfh, begin_key, end_key);
+          }
+          if (!delete_range_status.ok()) {
             fprintf(stderr, "deleterange error: %s\n", s.ToString().c_str());
             exit(1);
           }
         }
-        thread->stats.FinishedOps(&db_, db_.db, 1, kWrite);
+        thread->stats.FinishedOps(db_with_cfh, db, 1, kWrite);
         // TODO: DeleteRange is not included in calculcation of bytes/rate
         // limiter request
       }
@@ -6983,7 +7217,8 @@ class Benchmark {
 
   // Given a key K and value V, this puts (K+"0", V), (K+"1", V), (K+"2", V)
   // in DB atomically i.e in a single batch. Also refer GetMany.
-  Status PutMany(DB* db, const WriteOptions& writeoptions, const Slice& key,
+  Status PutMany(DB* db, ColumnFamilyHandle* cfh,
+                 const WriteOptions& writeoptions, const Slice& key,
                  const Slice& value) {
     std::string suffixes[3] = {"2", "1", "0"};
     std::string keys[3];
@@ -6994,7 +7229,7 @@ class Benchmark {
     Status s;
     for (int i = 0; i < 3; i++) {
       keys[i] = key.ToString() + suffixes[i];
-      batch.Put(keys[i], value);
+      batch.Put(cfh, keys[i], value);
     }
 
     std::unique_ptr<char[]> ts_guard;
@@ -7016,8 +7251,8 @@ class Benchmark {
 
   // Given a key K, this deletes (K+"0", V), (K+"1", V), (K+"2", V)
   // in DB atomically i.e in a single batch. Also refer GetMany.
-  Status DeleteMany(DB* db, const WriteOptions& writeoptions,
-                    const Slice& key) {
+  Status DeleteMany(DB* db, ColumnFamilyHandle* cfh,
+                    const WriteOptions& writeoptions, const Slice& key) {
     std::string suffixes[3] = {"1", "2", "0"};
     std::string keys[3];
 
@@ -7026,7 +7261,7 @@ class Benchmark {
     Status s;
     for (int i = 0; i < 3; i++) {
       keys[i] = key.ToString() + suffixes[i];
-      batch.Delete(keys[i]);
+      batch.Delete(cfh, keys[i]);
     }
 
     std::unique_ptr<char[]> ts_guard;
@@ -7049,7 +7284,8 @@ class Benchmark {
   // Given a key K and value V, this gets values for K+"0", K+"1" and K+"2"
   // in the same snapshot, and verifies that all the values are identical.
   // ASSUMES that PutMany was used to put (K, V) into the DB.
-  Status GetMany(DB* db, const Slice& key, std::string* value) {
+  Status GetMany(DB* db, ColumnFamilyHandle* cfh, const Slice& key,
+                 std::string* value) {
     std::string suffixes[3] = {"0", "1", "2"};
     std::string keys[3];
     Slice key_slices[3];
@@ -7069,7 +7305,7 @@ class Benchmark {
     for (int i = 0; i < 3; i++) {
       keys[i] = key.ToString() + suffixes[i];
       key_slices[i] = keys[i];
-      s = db->Get(readoptionscopy, key_slices[i], value);
+      s = db->Get(readoptionscopy, cfh, key_slices[i], value);
       if (!s.ok() && !s.IsNotFound()) {
         fprintf(stderr, "get error: %s\n", s.ToString().c_str());
         values[i] = "";
@@ -7117,18 +7353,19 @@ class Benchmark {
 
     // the number of iterations is the larger of read_ or write_
     for (int64_t i = 0; i < readwrites_; i++) {
-      DB* db = SelectDB(thread);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      int64_t key_rand = thread->rand.Next() % FLAGS_numdistinct;
+      ColumnFamilyHandle* cfh = SelectColumnFamily(db_with_cfh, key_rand);
       if (get_weight == 0 && put_weight == 0 && delete_weight == 0) {
         // one batch completed, reinitialize for next batch
         get_weight = FLAGS_readwritepercent;
         delete_weight = FLAGS_deletepercent;
         put_weight = 100 - get_weight - delete_weight;
       }
-      GenerateKeyFromInt(thread->rand.Next() % FLAGS_numdistinct,
-                         FLAGS_numdistinct, &key);
+      GenerateKeyFromInt(key_rand, FLAGS_numdistinct, &key);
       if (get_weight > 0) {
         // do all the gets first
-        Status s = GetMany(db, key, &value);
+        Status s = GetMany(db_with_cfh->db, cfh, key, &value);
         if (!s.ok() && !s.IsNotFound()) {
           fprintf(stderr, "getmany error: %s\n", s.ToString().c_str());
           // we continue after error rather than exiting so that we can
@@ -7138,27 +7375,28 @@ class Benchmark {
         }
         get_weight--;
         gets_done++;
-        thread->stats.FinishedOps(&db_, db_.db, 1, kRead);
+        thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db, 1, kRead);
       } else if (put_weight > 0) {
         // then do all the corresponding number of puts
         // for all the gets we have done earlier
-        Status s = PutMany(db, write_options_, key, gen.Generate());
+        Status s = PutMany(db_with_cfh->db, cfh, write_options_, key,
+                           gen.Generate());
         if (!s.ok()) {
           fprintf(stderr, "putmany error: %s\n", s.ToString().c_str());
           exit(1);
         }
         put_weight--;
         puts_done++;
-        thread->stats.FinishedOps(&db_, db_.db, 1, kWrite);
+        thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db, 1, kWrite);
       } else if (delete_weight > 0) {
-        Status s = DeleteMany(db, write_options_, key);
+        Status s = DeleteMany(db_with_cfh->db, cfh, write_options_, key);
         if (!s.ok()) {
           fprintf(stderr, "deletemany error: %s\n", s.ToString().c_str());
           exit(1);
         }
         delete_weight--;
         deletes_done++;
-        thread->stats.FinishedOps(&db_, db_.db, 1, kDelete);
+        thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db, 1, kDelete);
       }
     }
     char msg[128];
@@ -7167,6 +7405,201 @@ class Benchmark {
              " found:%" PRIu64 ")",
              gets_done, puts_done, deletes_done, readwrites_, found);
     thread->stats.AddMessage(msg);
+  }
+
+  // Single-key mixed workload for index-CF/hash-filter evaluation:
+  // update + put_if_unique + delete, without 3-key verify semantics.
+  // In hash cases, all operations are forced to the index CF.
+  void RandomMixUpdPutDel(ThreadState* thread) {
+    ReadOptions options = read_options_;
+    RandomGenerator gen;
+    // Correctness-preserving optimization:
+    // The workload only needs Get status (found/not found) before write/skip.
+    // Use pinnable slices to avoid copying value bytes into std::string.
+    PinnableSlice update_value;
+    PinnableSlice txn_old_value;
+    int64_t found = 0;
+    int64_t updates_done = 0;
+    int64_t txns_done = 0;
+    int64_t deletes_done = 0;
+    Duration duration(FLAGS_duration, readwrites_);
+
+    const int update_pct = FLAGS_mix_updatepercent;
+    const int txn_pct = FLAGS_mix_putpercent;
+    const int del_pct = FLAGS_mix_deletepercent;
+    const int total_weight = update_pct + txn_pct + del_pct;
+    if (update_pct < 0 || txn_pct < 0 || del_pct < 0 || total_weight <= 0) {
+      fprintf(stderr,
+              "randommixupdputdel requires non-negative mix_updatepercent/"
+              "mix_putpercent/mix_deletepercent and positive total weight\n");
+      ErrorExit();
+    }
+    if (FLAGS_num_multi_db > 1) {
+      fprintf(stderr,
+              "Cannot run RandomMixUpdPutDel with FLAGS_num_multi_db > 1.\n");
+      ErrorExit();
+    }
+
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+    std::unique_ptr<const char[]> txn_key_guard;
+    Slice txn_key = AllocateKey(&txn_key_guard);
+    std::unique_ptr<char[]> ts_guard;
+    if (user_timestamp_size_ > 0) {
+      ts_guard.reset(new char[user_timestamp_size_]);
+    }
+
+    while (!duration.Done(1)) {
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
+      const int64_t key_rand = thread->rand.Next() % FLAGS_num;
+      GenerateKeyFromInt(key_rand, FLAGS_num, &key);
+
+      ColumnFamilyHandle* cfh = SelectColumnFamily(db_with_cfh, key_rand);
+      const bool enforce_index_cf =
+          HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
+          !FLAGS_index_column_family_name.empty() &&
+          FLAGS_num_column_families > 1;
+
+      const int dice = thread->rand.Next() % total_weight;
+      if (dice < update_pct) {
+        Slice ts;
+        if (user_timestamp_size_ > 0) {
+          ts = mock_app_clock_->Allocate(ts_guard.get());
+          options.timestamp = &ts;
+        }
+
+        update_value.Reset();
+        Status status = db->Get(options, cfh, key, &update_value);
+        if (status.ok()) {
+          ++found;
+        } else if (!status.IsNotFound()) {
+          fprintf(stderr, "Get returned an error: %s\n",
+                  status.ToString().c_str());
+          ErrorExit();
+        }
+
+        Status s;
+        Slice val = gen.Generate();
+        if (user_timestamp_size_ > 0) {
+          ts = mock_app_clock_->Allocate(ts_guard.get());
+          s = db->Put(write_options_, cfh, key, ts, val);
+        } else {
+          s = db->Put(write_options_, cfh, key, val);
+        }
+        if (!s.ok()) {
+          fprintf(stderr, "update put error: %s\n", s.ToString().c_str());
+          ErrorExit();
+        }
+        ++updates_done;
+        thread->stats.FinishedOps(nullptr, db, 1, kUpdate);
+      } else if (dice < update_pct + txn_pct) {
+        // put_if_unique: Get first, Put only when key is absent.
+        const int64_t txn_rand = thread->rand.Next() % FLAGS_num;
+        GenerateKeyFromInt(txn_rand, FLAGS_num, &txn_key);
+        ColumnFamilyHandle* txn_cfh = SelectColumnFamily(db_with_cfh, txn_rand);
+        Status gs;
+        txn_old_value.Reset();
+        if (enforce_index_cf) {
+          gs = db->Get(options, txn_cfh, txn_key, &txn_old_value);
+        } else {
+          gs = db->Get(options, db->DefaultColumnFamily(), txn_key,
+                       &txn_old_value);
+        }
+        if (gs.ok()) {
+          ++found;
+        } else if (gs.IsNotFound()) {
+          if (!FLAGS_mix_put_if_unique_readonly) {
+            Status ps;
+            Slice val = gen.Generate();
+            if (user_timestamp_size_ > 0) {
+              Slice ts = mock_app_clock_->Allocate(ts_guard.get());
+              if (enforce_index_cf) {
+                ps = db->Put(write_options_, txn_cfh, txn_key, ts, val);
+              } else {
+                ps = db->Put(write_options_, txn_key, ts, val);
+              }
+            } else {
+              if (enforce_index_cf) {
+                ps = db->Put(write_options_, txn_cfh, txn_key, val);
+              } else {
+                ps = db->Put(write_options_, txn_key, val);
+              }
+            }
+            if (!ps.ok()) {
+              fprintf(stderr, "put_if_unique put error: %s\n",
+                      ps.ToString().c_str());
+              ErrorExit();
+            }
+          }
+        } else {
+          fprintf(stderr, "put_if_unique get error: %s\n", gs.ToString().c_str());
+          ErrorExit();
+        }
+        ++txns_done;
+        thread->stats.FinishedOps(nullptr, db, 1, kOthers);
+      } else {
+        bool should_delete = true;
+        if (FLAGS_mix_delete_if_exists) {
+          Slice ts;
+          if (user_timestamp_size_ > 0) {
+            ts = mock_app_clock_->Allocate(ts_guard.get());
+            options.timestamp = &ts;
+          } else {
+            options.timestamp = nullptr;
+          }
+          update_value.Reset();
+          Status gs = db->Get(options, cfh, key, &update_value);
+          if (gs.ok()) {
+            ++found;
+            should_delete = true;
+          } else if (gs.IsNotFound()) {
+            should_delete = false;
+          } else {
+            fprintf(stderr, "delete pre-read error: %s\n", gs.ToString().c_str());
+            ErrorExit();
+          }
+        }
+
+        if (should_delete) {
+          Status s;
+          if (user_timestamp_size_ > 0) {
+            Slice ts = mock_app_clock_->Allocate(ts_guard.get());
+            s = db->Delete(write_options_, cfh, key, ts);
+          } else {
+            s = db->Delete(write_options_, cfh, key);
+          }
+          if (!s.ok()) {
+            fprintf(stderr, "delete error: %s\n", s.ToString().c_str());
+            ErrorExit();
+          }
+        }
+        ++deletes_done;
+        thread->stats.FinishedOps(nullptr, db, 1, kDelete);
+      }
+    }
+
+    char msg[200];
+    snprintf(msg, sizeof(msg),
+             "( update:%" PRIu64 " txn:%" PRIu64 " del:%" PRIu64
+             " total:%" PRIu64 " found:%" PRIu64 " )",
+             updates_done, txns_done, deletes_done, readwrites_, found);
+    thread->stats.AddMessage(msg);
+
+    if (thread->tid == 0 && HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
+        FLAGS_num_column_families > 1) {
+      ColumnFamilyHandle* default_cfh = db_.db->DefaultColumnFamily();
+      ReadOptions ro = read_options_;
+      ro.total_order_seek = true;
+      std::unique_ptr<Iterator> default_it(db_.db->NewIterator(ro, default_cfh));
+      default_it->SeekToFirst();
+      if (default_it->Valid()) {
+        fprintf(stderr,
+                "ERROR: default CF is not empty in hash case. key_size=%zu\n",
+                default_it->key().size());
+        ErrorExit();
+      }
+    }
   }
 
   // This is different from ReadWhileWriting because it does not use
@@ -7192,8 +7625,11 @@ class Benchmark {
 
     // the number of iterations is the larger of read_ or write_
     while (!duration.Done(1)) {
-      DB* db = SelectDB(thread);
-      GenerateKeyFromInt(thread->rand.Next() % FLAGS_num, FLAGS_num, &key);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
+      const int64_t key_rand = thread->rand.Next() % FLAGS_num;
+      GenerateKeyFromInt(key_rand, FLAGS_num, &key);
+      ColumnFamilyHandle* cfh = SelectColumnFamily(db_with_cfh, key_rand);
       if (get_weight == 0 && put_weight == 0) {
         // one batch completed, reinitialize for next batch
         get_weight = FLAGS_readwritepercent;
@@ -7207,7 +7643,7 @@ class Benchmark {
                                                     ts_guard.get());
           options.timestamp = &ts;
         }
-        Status s = db->Get(options, key, &value);
+        Status s = db->Get(options, cfh, key, &value);
         if (!s.ok() && !s.IsNotFound()) {
           fprintf(stderr, "get error: %s\n", s.ToString().c_str());
           // we continue after error rather than exiting so that we can
@@ -7224,9 +7660,9 @@ class Benchmark {
         Status s;
         if (user_timestamp_size_ > 0) {
           Slice ts = mock_app_clock_->Allocate(ts_guard.get());
-          s = db->Put(write_options_, key, ts, gen.Generate());
+          s = db->Put(write_options_, cfh, key, ts, gen.Generate());
         } else {
-          s = db->Put(write_options_, key, gen.Generate());
+          s = db->Put(write_options_, cfh, key, gen.Generate());
         }
         if (!s.ok()) {
           fprintf(stderr, "put error: %s\n", s.ToString().c_str());
@@ -7263,8 +7699,16 @@ class Benchmark {
     }
     // the number of iterations is the larger of read_ or write_
     while (!duration.Done(1)) {
-      DB* db = SelectDB(thread);
-      GenerateKeyFromInt(thread->rand.Next() % FLAGS_num, FLAGS_num, &key);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
+      const int64_t key_rand = thread->rand.Next() % FLAGS_num;
+      GenerateKeyFromInt(key_rand, FLAGS_num, &key);
+
+      ColumnFamilyHandle* cfh = nullptr;
+      if (FLAGS_num_column_families > 1) {
+        cfh = SelectColumnFamily(db_with_cfh, key_rand);
+      }
+
       Slice ts;
       if (user_timestamp_size_ > 0) {
         // Read with newest timestamp because we are doing rmw.
@@ -7272,7 +7716,12 @@ class Benchmark {
         options.timestamp = &ts;
       }
 
-      auto status = db->Get(options, key, &value);
+      Status status;
+      if (cfh != nullptr) {
+        status = db->Get(options, cfh, key, &value);
+      } else {
+        status = db->Get(options, key, &value);
+      }
       if (status.ok()) {
         ++found;
         bytes += key.size() + value.size() + user_timestamp_size_;
@@ -7292,9 +7741,17 @@ class Benchmark {
       Status s;
       if (user_timestamp_size_ > 0) {
         ts = mock_app_clock_->Allocate(ts_guard.get());
-        s = db->Put(write_options_, key, ts, val);
+        if (cfh != nullptr) {
+          s = db->Put(write_options_, cfh, key, ts, val);
+        } else {
+          s = db->Put(write_options_, key, ts, val);
+        }
       } else {
-        s = db->Put(write_options_, key, val);
+        if (cfh != nullptr) {
+          s = db->Put(write_options_, cfh, key, val);
+        } else {
+          s = db->Put(write_options_, key, val);
+        }
       }
       if (!s.ok()) {
         fprintf(stderr, "put error: %s\n", s.ToString().c_str());
@@ -7306,6 +7763,83 @@ class Benchmark {
     char msg[100];
     snprintf(msg, sizeof(msg), "( updates:%" PRIu64 " found:%" PRIu64 ")",
              readwrites_, found);
+    thread->stats.AddBytes(bytes);
+    thread->stats.AddMessage(msg);
+  }
+
+  // Batched read-modify-write for random keys.
+  // Differs from UpdateRandom by grouping puts into a WriteBatch, while
+  // retaining per-key read-before-write semantics.
+  void UpdateRandomBatch(ThreadState* thread) {
+    if (user_timestamp_size_ > 0) {
+      fprintf(stderr,
+              "updaterandombatch does not support user_timestamp_size > 0\n");
+      ErrorExit();
+    }
+
+    ReadOptions options = read_options_;
+    RandomGenerator gen;
+    std::string value;
+    int64_t found = 0;
+    int64_t bytes = 0;
+    int64_t updates_done = 0;
+    Duration duration(FLAGS_duration, readwrites_);
+
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+
+    while (!duration.Done(entries_per_batch_)) {
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
+      WriteBatch batch(0, 0, FLAGS_write_batch_protection_bytes_per_key, 0);
+
+      for (int64_t j = 0; j < entries_per_batch_; ++j) {
+        const int64_t key_rand = thread->rand.Next() % FLAGS_num;
+        GenerateKeyFromInt(key_rand, FLAGS_num, &key);
+
+        ColumnFamilyHandle* cfh = nullptr;
+        if (FLAGS_num_column_families > 1) {
+          cfh = SelectColumnFamily(db_with_cfh, key_rand);
+        }
+
+        Status status;
+        if (cfh != nullptr) {
+          status = db->Get(options, cfh, key, &value);
+        } else {
+          status = db->Get(options, key, &value);
+        }
+        if (status.ok()) {
+          ++found;
+          bytes += key.size() + value.size();
+        } else if (!status.IsNotFound()) {
+          fprintf(stderr, "Get returned an error: %s\n",
+                  status.ToString().c_str());
+          ErrorExit();
+        }
+
+        Slice val = gen.Generate();
+        if (cfh != nullptr) {
+          batch.Put(cfh, key, val);
+        } else {
+          batch.Put(key, val);
+        }
+        bytes += key.size() + val.size();
+      }
+
+      Status s = db->Write(write_options_, &batch);
+      if (!s.ok()) {
+        fprintf(stderr, "WriteBatch write error: %s\n", s.ToString().c_str());
+        ErrorExit();
+      }
+
+      updates_done += entries_per_batch_;
+      thread->stats.FinishedOps(nullptr, db, entries_per_batch_, kUpdate);
+    }
+
+    char msg[120];
+    snprintf(msg, sizeof(msg),
+             "( updates:%" PRIu64 " found:%" PRIu64 " batch_size:%" PRIu64 " )",
+             updates_done, found, entries_per_batch_);
     thread->stats.AddBytes(bytes);
     thread->stats.AddMessage(msg);
   }
@@ -7475,7 +8009,8 @@ class Benchmark {
       Slice val = gen.Generate();
       if (FLAGS_num_column_families > 1) {
         s = db_with_cfh->db->Merge(write_options_,
-                                   db_with_cfh->GetCfh(key_rand), key, val);
+                                   SelectColumnFamily(db_with_cfh, key_rand),
+                                   key, val);
       } else {
         s = db_with_cfh->db->Merge(
             write_options_, db_with_cfh->db->DefaultColumnFamily(), key, val);
@@ -8314,6 +8849,17 @@ class Benchmark {
         stats = "(failed)";
       }
       fprintf(stdout, "%s: %s\n", key.c_str(), stats.c_str());
+    }
+  }
+
+  void PrintColumnFamilyStats(const std::string& key) {
+    if (db_.db != nullptr && db_.num_created.load() > 0) {
+      for (size_t i = 0; i < db_.num_created.load(); ++i) {
+        std::string stats;
+        if (db_.db->GetProperty(db_.cfh[i], key, &stats)) {
+          fprintf(stdout, "\n%s\n", stats.c_str());
+        }
+      }
     }
   }
 

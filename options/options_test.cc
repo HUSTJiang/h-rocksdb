@@ -13,20 +13,24 @@
 #include <unordered_map>
 
 #include "cache/lru_cache.h"
+#include "db/column_family.h"
 #include "cache/sharded_cache.h"
 #include "options/options_helper.h"
 #include "options/options_parser.h"
 #include "port/port.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/utilities/leveldb_options.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/hash_tree_routing.h"
 #include "util/random.h"
 #include "util/stderr_logger.h"
 #include "util/string_util.h"
@@ -2049,6 +2053,24 @@ TEST_F(OptionsTest, SstPartitionerTest) {
   ASSERT_OK(RocksDBOptionsParser::VerifyCFOptions(cfg_opts, cf_opts, new_opt));
   ASSERT_TRUE(cf_opts.sst_partitioner_factory->AreEquivalent(
       cfg_opts, new_opt.sst_partitioner_factory.get(), &mismatch));
+}
+
+TEST_F(OptionsTest, HashFanoutUsesDefaultComparatorAndAutoPartitionerForIndex) {
+  ColumnFamilyOptions cf_opts;
+  cf_opts.hash_fanout = 4;
+
+  ImmutableCFOptions i_opts(SanitizeOptionsForCFName(
+      ImmutableDBOptions(DBOptions()), cf_opts, "index"));
+
+  ASSERT_EQ(i_opts.user_comparator, BytewiseComparator());
+  ASSERT_EQ(i_opts.internal_comparator.user_comparator(),
+            BytewiseComparator());
+  ASSERT_NE(i_opts.sst_partitioner_factory, nullptr);
+  const auto* hash_factory =
+      i_opts.sst_partitioner_factory
+          ->CheckedCast<SstPartitionerHashPrefixFactory>();
+  ASSERT_NE(hash_factory, nullptr);
+  ASSERT_EQ(hash_factory->GetFanout(), 4u);
 }
 
 TEST_F(OptionsTest, FileChecksumGenFactoryTest) {

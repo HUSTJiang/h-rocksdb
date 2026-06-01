@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "db/column_family.h"
+#include "db/delta_l0.h"
 #include "db/db_impl/db_impl.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
@@ -359,6 +360,28 @@ bool ForwardIterator::IsOverUpperBound(const Slice& internal_key) const {
                *read_options_.iterate_upper_bound) < 0);
 }
 
+bool ForwardIterator::ShouldSkipDeltaL0FileForReadBounds(
+    const FileMetaData& file) const {
+  if (read_options_.iterate_lower_bound == nullptr ||
+      read_options_.iterate_upper_bound == nullptr ||
+      cfd_->delta_l0_partition_directory() == nullptr ||
+      !IsDeltaColumnFamilyName(cfd_->GetName())) {
+    return false;
+  }
+
+  uint64_t lower_tableid = 0;
+  uint64_t upper_tableid = 0;
+  if (!TryParseDeltaTableIdFromUserKey(*read_options_.iterate_lower_bound,
+                                       &lower_tableid) ||
+      !TryParseDeltaTableIdFromUserKey(*read_options_.iterate_upper_bound,
+                                       &upper_tableid) ||
+      lower_tableid != upper_tableid) {
+    return false;
+  }
+
+  return !DeltaL0FileMayContainTableId(file, lower_tableid);
+}
+
 void ForwardIterator::Seek(const Slice& internal_key) {
   if (sv_ == nullptr) {
     RebuildIterators(true);
@@ -425,14 +448,41 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
     }
 
     Slice target_user_key;
+
+    // Delta tableid parsed from the target user key. It is used to skip L0
+    // files whose Delta metadata proves they cannot contain that tableid.
+    uint64_t delta_l0_target_tableid = 0;
+
+    // Enable Delta L0 file pruning only when this is not SeekToFirst, the CF
+    // uses Delta keys, and the target user key carries a parseable tableid.
+    bool delta_l0_pruning_enabled = false;
     if (!seek_to_first) {
       target_user_key = ExtractUserKey(internal_key);
+      delta_l0_pruning_enabled =
+          cfd_->delta_l0_partition_directory() != nullptr &&
+          IsDeltaColumnFamilyName(cfd_->GetName()) &&
+          TryParseDeltaTableIdFromUserKey(target_user_key,
+                                          &delta_l0_target_tableid);
     }
     const VersionStorageInfo* vstorage = sv_->current->storage_info();
     const std::vector<FileMetaData*>& l0 = vstorage->LevelFiles(0);
+    uint64_t delta_l0_candidates_before_prune = 0;
+    uint64_t delta_l0_candidates_after_prune = 0;
     for (size_t i = 0; i < l0.size(); ++i) {
       if (!l0_iters_[i]) {
         continue;
+      }
+      if (delta_l0_pruning_enabled) {
+        ++delta_l0_candidates_before_prune;
+      }
+      // Delta L0 pruning. Files without valid Delta metadata are treated as
+      // possible matches by DeltaL0FileMayContainTableId().
+      if (delta_l0_pruning_enabled &&
+          !DeltaL0FileMayContainTableId(*l0[i], delta_l0_target_tableid)) {
+        continue;
+      }
+      if (delta_l0_pruning_enabled) {
+        ++delta_l0_candidates_after_prune;
       }
       if (seek_after_async_io) {
         if (!l0_iters_[i]->status().IsTryAgain()) {
@@ -470,6 +520,17 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
         has_iter_trimmed_for_upper_bound_ = true;
         DeleteIterator(l0_iters_[i]);
         l0_iters_[i] = nullptr;
+      }
+    }
+    if (delta_l0_pruning_enabled) {
+      const DeltaL0PartitionDirectory* const directory =
+          cfd_->delta_l0_partition_directory();
+      if (directory != nullptr) {
+        // DELTA_PARTITION_OBSERVABILITY_OR_TEST_ONLY: candidate counting for
+        // temporary Delta L0 pruning introspection.
+        directory->RecordScanL0CandidateFiles(
+            delta_l0_candidates_before_prune,
+            delta_l0_candidates_after_prune);
       }
     }
 
@@ -729,6 +790,10 @@ void ForwardIterator::RebuildIterators(bool refresh_sv) {
       l0_iters_.push_back(nullptr);
       continue;
     }
+    if (ShouldSkipDeltaL0FileForReadBounds(*l0)) {
+      l0_iters_.push_back(nullptr);
+      continue;
+    }
     l0_iters_.push_back(cfd_->table_cache()->NewIterator(
         read_options_, *cfd_->soptions(), cfd_->internal_comparator(), *l0,
         read_options_.ignore_range_deletions ? nullptr : &range_del_agg,
@@ -799,6 +864,11 @@ void ForwardIterator::RenewIterators() {
       }
     }
     if (found) {
+      if (ShouldSkipDeltaL0FileForReadBounds(*l0_files_new[inew])) {
+        l0_iters_new.push_back(nullptr);
+        TEST_SYNC_POINT_CALLBACK("ForwardIterator::RenewIterators:Null", this);
+        continue;
+      }
       if (l0_iters_[iold] == nullptr) {
         l0_iters_new.push_back(nullptr);
         TEST_SYNC_POINT_CALLBACK("ForwardIterator::RenewIterators:Null", this);
@@ -807,6 +877,10 @@ void ForwardIterator::RenewIterators() {
         l0_iters_[iold] = nullptr;
         TEST_SYNC_POINT_CALLBACK("ForwardIterator::RenewIterators:Copy", this);
       }
+      continue;
+    }
+    if (ShouldSkipDeltaL0FileForReadBounds(*l0_files_new[inew])) {
+      l0_iters_new.push_back(nullptr);
       continue;
     }
     l0_iters_new.push_back(cfd_->table_cache()->NewIterator(
@@ -1060,4 +1134,3 @@ void ForwardIterator::DeleteIterator(InternalIterator* iter, bool is_arena) {
 }
 
 }  // namespace ROCKSDB_NAMESPACE
-

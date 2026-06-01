@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
+#include "delta/global_delete_count_table.h"
 #include "db/memtable_list.h"
 #include "db/table_cache.h"
 #include "db/table_properties_collector.h"
@@ -37,6 +38,7 @@ class VersionStorageInfo;
 class MemTable;
 class MemTableListVersion;
 class CompactionPicker;
+class HashCuckooFilterManager;
 class Compaction;
 class InternalKey;
 class InternalStats;
@@ -45,9 +47,11 @@ class DBImpl;
 class LogBuffer;
 class InstrumentedMutex;
 class InstrumentedMutexLock;
+class VersionEdit;
 struct SuperVersionContext;
 class BlobFileCache;
 class BlobSource;
+class DeltaL0PartitionDirectory;
 
 extern const double kIncSlowdownRatio;
 // This file contains a list of data structures for managing column family
@@ -255,6 +259,9 @@ extern Status CheckCFPathsSupported(const DBOptions& db_options,
 
 extern ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
                                            const ColumnFamilyOptions& src);
+extern ColumnFamilyOptions SanitizeOptionsForCFName(
+    const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
+    const std::string& cf_name);
 // Wrap user defined table properties collector factories `from cf_options`
 // into internal ones in int_tbl_prop_collector_factories. Add a system internal
 // one too.
@@ -418,6 +425,9 @@ class ColumnFamilyData {
                            const std::string& trim_ts);
 
   CompactionPicker* compaction_picker() { return compaction_picker_.get(); }
+  HashCuckooFilterManager* hash_cuckoo_filter_mgr() const {
+    return hash_cuckoo_filter_mgr_.get();
+  }
   // thread-safe
   const Comparator* user_comparator() const {
     return internal_comparator_.user_comparator();
@@ -429,6 +439,14 @@ class ColumnFamilyData {
 
   const IntTblPropCollectorFactories* int_tbl_prop_collector_factories() const {
     return &int_tbl_prop_collector_factories_;
+  }
+
+  // for delta HUST
+  // Append a factory after construction.  Must only be called during DB open
+  // (InitializeHotspotManager), before any background flush/compaction starts.
+  void AppendIntTblPropCollectorFactory(
+      std::unique_ptr<IntTblPropCollectorFactory> factory) {
+    int_tbl_prop_collector_factories_.emplace_back(std::move(factory));
   }
 
   SuperVersion* GetSuperVersion() { return super_version_; }
@@ -517,6 +535,27 @@ class ColumnFamilyData {
   }
 
   SequenceNumber GetFirstMemtableSequenceNumber() const;
+  // 判断当前 Column Family 是否使用 Delta key 格式。
+  // L0 partition 和 GDCT 功能由 DeltaOptions 的开关分别控制。
+  bool IsDeltaColumnFamily() const;
+  bool IsDeltaL0PartitionEnabled() const;
+  bool IsGDCTEnabled() const;
+
+  // 返回当前 Column Family 的 Delta L0 分区目录。
+  // 仅当 IsDeltaColumnFamily() 为 true 时通常非空；
+  // 普通 Column Family 返回 nullptr。
+  // 非 const 版本用于需要更新目录状态的场景，例如记录 tableid、动态 split、恢复快照等。
+  DeltaL0PartitionDirectory* delta_l0_partition_directory() {
+    return delta_l0_partition_directory_.get();
+  }
+
+  // 返回当前 Column Family 的 Delta L0 分区目录。
+  // const 版本用于只读访问目录状态的场景，例如查询 partition、
+  // 编码快照或读取统计信息。
+  // 普通 Column Family 返回 nullptr。
+  const DeltaL0PartitionDirectory* delta_l0_partition_directory() const {
+    return delta_l0_partition_directory_.get();
+  }
 
   static const uint32_t kDummyColumnFamilyDataId;
 
@@ -541,6 +580,18 @@ class ColumnFamilyData {
   // Recover the next epoch number of this CF and epoch number
   // of its files (if missing)
   void RecoverEpochNumbers();
+  void RecoverDeltaL0PartitionDirectory();
+
+  // for delta HUST
+  // MANIFEST replay state for GDCT. HotspotManager loads this state after DB
+  // open; it is intentionally independent from HotspotManager initialization.
+  GlobalDeleteCountTable* gdct_manifest_table() {
+    return gdct_manifest_table_.get();
+  }
+  const GlobalDeleteCountTable* gdct_manifest_table() const {
+    return gdct_manifest_table_.get();
+  }
+  Status ApplyGDCTManifestRecords(const VersionEdit& edit);
 
   // Get the previous version of the same vgroup.
   Version* GetVgroupPrevVersion(Version* version);
@@ -626,6 +677,8 @@ class ColumnFamilyData {
   // and picks the next compaction
   std::unique_ptr<CompactionPicker> compaction_picker_;
 
+  std::unique_ptr<HashCuckooFilterManager> hash_cuckoo_filter_mgr_;
+
   ColumnFamilySet* column_family_set_;
 
   std::unique_ptr<WriteControllerToken> write_controller_token_;
@@ -658,6 +711,9 @@ class ColumnFamilyData {
   bool mempurge_used_;
 
   std::atomic<uint64_t> next_epoch_number_;
+
+  std::unique_ptr<DeltaL0PartitionDirectory> delta_l0_partition_directory_;
+  std::unique_ptr<GlobalDeleteCountTable> gdct_manifest_table_;
 
   // Caches the mapping between seq_no and version so that the version can be
   // quickly found by seq_no when read data by snapshot.

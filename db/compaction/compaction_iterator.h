@@ -24,6 +24,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class BlobFileBuilder;
 class BlobFetcher;
+class HotspotManager;
 class PrefetchBufferCollection;
 
 // A wrapper of internal iterator whose purpose is to count how
@@ -201,6 +202,9 @@ class CompactionIterator {
       const std::atomic<bool>& manual_compaction_canceled,
       const Compaction* compaction = nullptr,
       const CompactionFilter* compaction_filter = nullptr,
+      // for delta HUST
+      HotspotManager* hotspot_manager = nullptr,
+      bool enable_gdct_compaction_drop = false,
       const std::atomic<bool>* shutting_down = nullptr,
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
@@ -220,6 +224,9 @@ class CompactionIterator {
       const std::atomic<bool>& manual_compaction_canceled,
       std::unique_ptr<CompactionProxy> compaction,
       const CompactionFilter* compaction_filter = nullptr,
+      // for delta HUST
+      HotspotManager* hotspot_manager = nullptr,
+      bool enable_gdct_compaction_drop = false,
       const std::atomic<bool>* shutting_down = nullptr,
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
@@ -299,6 +306,11 @@ class CompactionIterator {
   // Return true on success, false on failures (e.g.: kIOError).
   bool InvokeFilterIfNeeded(bool* need_skip, Slice* skip_until);
 
+  // for delta HUST
+  bool IsGDCTCompactionDropEnabledForCF() const;
+
+  bool ShouldDropForGDCTCompaction() const;
+
   // Given a sequence number, return the sequence number of the
   // earliest snapshot that this sequence number is visible in.
   // The snapshots themselves are arranged in ascending order of
@@ -371,6 +383,10 @@ class CompactionIterator {
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
   const CompactionFilter* compaction_filter_;
+  // for delta HUST
+  HotspotManager* hotspot_manager_;
+  const bool enable_gdct_compaction_drop_;
+
   const std::atomic<bool>* shutting_down_;
   const std::atomic<bool>& manual_compaction_canceled_;
   const bool bottommost_level_;

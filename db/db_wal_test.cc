@@ -1313,7 +1313,9 @@ class RecoveryTestHelper {
                                            nullptr));
       log::Writer* log_writer =
           new log::Writer(std::move(file_writer), current_log_number,
-                          db_options.recycle_log_file_num > 0, false,
+                          db_options.recycle_log_file_num > 0,
+                          /*file_offset=*/0,
+                          /*manual_flush=*/false,
                           db_options.wal_compression);
       ASSERT_OK(log_writer->AddCompressionTypeRecord());
       current_log_writer.reset(log_writer);

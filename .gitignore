@@ -1,5 +1,14 @@
 make_config.mk
 rocksdb.pc
+*.md
+a_test_tmp
+build-release
+build_release
+materials
+*.txt
+tools/run_gdct_simulation_5000x60000_release.sh
+*.log
+*.pdf
 
 *.a
 *.arc
@@ -97,3 +106,12 @@ cmake-build-*
 third-party/folly/
 
 !java/test-libs/*.jar
+build-debug/
+
+!gdct-current-design.md
+!transfer.md
+!l0-partition.md
+!gdct-simulation-bench.md
+!gdct-delete-fastpath-optimization-plan.md
+!gdct-read-path-csn-optimization.md
+!gdct-manifest-io-optimization.md

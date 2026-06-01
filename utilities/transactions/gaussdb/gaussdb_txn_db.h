@@ -99,6 +99,9 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
     return handle_map_;
   }
 
+  // for delta HUST, recover
+  ColumnFamilyHandle* FindColumnFamilyHandleByName(const std::string& name) const;
+
   void UpdateCFComparatorMap(
       const std::vector<ColumnFamilyHandle*>& handles) override;
   void UpdateCFComparatorMap(ColumnFamilyHandle* handle) override;

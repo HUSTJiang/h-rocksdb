@@ -128,6 +128,8 @@ enum class CompactionReason : int {
   kFIFOReduceNumFiles,
   // [FIFO] files with creation time < (current_time - interval)
   kFIFOTtl,
+  // [Hash] Compacting for deeper hash partition buckets
+  kHashCompaction,
   // Manual compaction
   kManualCompaction,
   // DB::SuggestCompactRange() marked files for compaction

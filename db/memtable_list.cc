@@ -581,6 +581,7 @@ Status MemTableList::TryInstallMemtableFlushResults(
         s = vset->LogAndApply(cfd, mutable_cf_options, edit_list, mu,
                               db_directory, /*new_descriptor_log=*/false,
                               /*column_family_options=*/nullptr,
+                              /*recovering_hash_filters=*/false,
                               manifest_write_cb);
       } else {
         // If write_edit is false (e.g: successful mempurge),

@@ -9,9 +9,12 @@
 #pragma once
 
 #include <atomic>
+#include <unordered_map>
 #include <deque>
 #include <functional>
 #include <limits>
+// for delta HUST
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -336,6 +339,12 @@ class CompactionJob {
   // Stores the sequence number to time mapping gathered from all input files
   // it also collects the smallest_seqno -> oldest_ancester_time from the SST.
   SeqnoToTimeMapping seqno_time_mapping_;
+  // for delta HUST
+  // Per-output-file serialized gdct_cuids blobs. Output refs are collected
+  // when the table is written, but only installed into GDCT after the
+  // compaction result is successfully installed into the VersionSet.
+  std::mutex output_file_cuids_mutex_;
+  std::unordered_map<uint64_t, std::string> output_file_cuids_;
 
   // Minimal sequence number for preserving the time information. The time info
   // older than this sequence number won't be preserved after the compaction and

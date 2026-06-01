@@ -638,6 +638,10 @@ class InternalStats {
   void DumpCFStatsWriteStall(std::string* value,
                              uint64_t* total_stall_count = nullptr);
 
+  // Print per-logical-level stats for hash-based compaction.
+  // No-op when hash_fanout is not a valid hash-compaction fanout.
+  void DumpHashLevelStats(std::string* value);
+
   Cache* GetBlockCacheForStats();
   Cache* GetBlobCacheForStats();
 
@@ -765,6 +769,9 @@ class InternalStats {
   bool HandleCFStats(std::string* value, Slice suffix);
   bool HandleCFStatsNoFileHistogram(std::string* value, Slice suffix);
   bool HandleCFFileHistogram(std::string* value, Slice suffix);
+  bool HandleDeltaL0Stats(std::string* value, Slice suffix);
+  bool HandleDeltaL0StatsMap(std::map<std::string, std::string>* values,
+                             Slice suffix);
   bool HandleCFStatsPeriodic(std::string* value, Slice suffix);
   bool HandleCFWriteStallStats(std::string* value, Slice suffix);
   bool HandleCFWriteStallStatsMap(std::map<std::string, std::string>* values,

@@ -97,17 +97,25 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
 
   ~AllVersionsIteratorForDelta() override;
 
+  // for delta HUST
+  // GDCT barrier tracking: max LSN and CSN of visible rows returned.
+  SequenceNumber GetMaxVisibleLsn() const { return max_visible_lsn_; }
+  uint64_t GetMaxVisibleCsn() const { return max_visible_csn_; }
+
  private:
   void FindValid() override;
   void ClearBeforeSeek() override;
-  void KeepLastValidKey(const ParsedInternalKey& key, const Xid& xid);
+  void KeepLastValidKey(const ParsedInternalKey& key, const CommitSequenceNumber& csn);
 
  private:
-  // last_valid_key_.user_key is only valid before next Next()
-  // so keep last valid user key to a string
   ParsedInternalKey last_valid_key_;
   CommitSequenceNumber last_delete_csn_;
   std::string last_valid_user_key_;
+
+  // for delta HUST
+  // Track max visible LSN and CSN for GDCT barrier.
+  SequenceNumber max_visible_lsn_ = 0;
+  uint64_t max_visible_csn_ = 0;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
