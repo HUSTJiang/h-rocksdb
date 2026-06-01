@@ -14,6 +14,7 @@
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/version_set.h"
+#include "options/cf_options.h"
 #include "file/writable_file_writer.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/file_system.h"
@@ -21,6 +22,7 @@
 #include "table/mock_table.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/hash_key_adapter.h"
 #include "util/random.h"
 #include "util/string_util.h"
 
@@ -31,14 +33,17 @@ namespace ROCKSDB_NAMESPACE {
 // 2. Memtable
 class FlushJobTestBase : public testing::Test {
  protected:
-  FlushJobTestBase(std::string dbname, const Comparator* ucmp)
+  FlushJobTestBase(
+      std::string dbname, const Comparator* ucmp,
+      std::vector<std::string> column_family_names =
+          {kDefaultColumnFamilyName, "foo", "bar"})
       : env_(Env::Default()),
         fs_(env_->GetFileSystem()),
         dbname_(std::move(dbname)),
         ucmp_(ucmp),
         options_(),
         db_options_(options_),
-        column_family_names_({kDefaultColumnFamilyName, "foo", "bar"}),
+        column_family_names_(std::move(column_family_names)),
         table_cache_(NewLRUCache(50000, 16)),
         write_buffer_manager_(db_options_.db_write_buffer_size),
         shutting_down_(false),
@@ -732,6 +737,293 @@ TEST_F(FlushJobTimestampTest, NoKeyExpired) {
   }
   job_context.Clean();
   ASSERT_TRUE(to_delete.empty());
+}
+
+// ---------- Partitioned Flush Tests ----------
+
+class FlushJobPartitionedTest : public FlushJobTestBase {
+ public:
+  FlushJobPartitionedTest()
+      : FlushJobTestBase(test::PerThreadDBPath("flush_job_partitioned_test"),
+                         BytewiseComparator(),
+               {kDefaultColumnFamilyName, "index", "bar"}) {}
+
+  void SetUp() override {
+    cf_options_.hash_fanout = 4;
+    FlushJobTestBase::SetUp();
+  }
+
+  // Helper: create a hash-prefixed key from a user key string.
+  static std::string MakeHashKey(const std::string& user_key) {
+    std::string result;
+    HashKeyAdapter::MakeStoredUserKey(&result, Slice(user_key));
+    return result;
+  }
+
+  // Helper: extract the partition index (0..hash_fanout-1) for a user key.
+  uint32_t PartitionOf(const std::string& user_key) const {
+    uint32_t h = HashKeyAdapter::GetHashValue(Slice(user_key));
+    uint32_t k = FloorLog2(cf_options_.hash_fanout);
+    return h >> (32 - k);
+  }
+
+  ColumnFamilyData* GetIndexColumnFamilyData() const {
+    auto* cfd = versions_->GetColumnFamilySet()->GetColumnFamily("index");
+    EXPECT_NE(cfd, nullptr);
+    return cfd;
+  }
+};
+
+TEST_F(FlushJobPartitionedTest, Basic) {
+  // Insert keys that will land in different partitions.
+  JobContext job_context(0);
+  auto cfd = GetIndexColumnFamilyData();
+  auto new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),
+                                           kMaxSequenceNumber);
+  new_mem->Ref();
+
+  const int kNumKeys = 200;
+  for (int i = 0; i < kNumKeys; ++i) {
+    std::string user_key = "key" + std::to_string(i);
+    std::string hash_key = MakeHashKey(user_key);
+    std::string value = "val" + std::to_string(i);
+    ASSERT_OK(new_mem->Add(SequenceNumber(i + 1), kTypeValue, hash_key, value,
+                           nullptr));
+  }
+
+  autovector<MemTable*> to_delete;
+  new_mem->ConstructFragmentedRangeTombstones();
+  cfd->imm()->Add(new_mem, &to_delete);
+  for (auto& m : to_delete) {
+    delete m;
+  }
+
+  EventLogger event_logger(db_options_.info_log.get());
+  SnapshotChecker* snapshot_checker = nullptr;
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber, snapshot_checker,
+      &job_context, FlushReason::kTest, nullptr, nullptr, nullptr,
+      kNoCompression, db_options_.statistics.get(), &event_logger, true,
+      true /* sync_output_directory */, true /* write_manifest */,
+      Env::Priority::USER, nullptr, empty_seqno_to_time_mapping_);
+
+  FileMetaData file_meta;
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  ASSERT_OK(flush_job.Run(nullptr, &file_meta));
+  mutex_.Unlock();
+
+  // After partitioned flush, L0 should have multiple files.
+  auto* vstorage = cfd->current()->storage_info();
+  int num_l0_files = vstorage->NumLevelFiles(0);
+  // We expect > 1 file (keys should spread across partitions).
+  ASSERT_GT(num_l0_files, 1);
+  // With 200 keys and 4 partitions, it's statistically improbable that all
+  // keys land in 1 partition, but we can't guarantee exactly 4 files since
+  // some partitions might be empty by hash chance. At minimum we expect 2+.
+  ASSERT_LE(num_l0_files, 4);
+
+  // Verify that each L0 file's keys are within the correct hash partition range.
+  const auto& l0_files = vstorage->LevelFiles(0);
+  for (const auto* fmeta : l0_files) {
+    ASSERT_GT(fmeta->fd.GetFileSize(), 0);
+    // smallest and largest user keys should have valid hash prefixes.
+    Slice smallest_uk = fmeta->smallest.user_key();
+    Slice largest_uk = fmeta->largest.user_key();
+    ASSERT_GE(smallest_uk.size(), HashKeyAdapter::kPrefixLen);
+    ASSERT_GE(largest_uk.size(), HashKeyAdapter::kPrefixLen);
+  }
+
+  job_context.Clean();
+}
+
+TEST_F(FlushJobPartitionedTest, EmptyPartition) {
+  // Insert keys that only land in a subset of partitions.
+  JobContext job_context(0);
+  auto cfd = GetIndexColumnFamilyData();
+  auto new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),
+                                           kMaxSequenceNumber);
+  new_mem->Ref();
+
+  // Find keys that land in exactly 2 out of 4 partitions.
+  std::set<uint32_t> used_partitions;
+  std::vector<std::string> chosen_keys;
+  for (int i = 0; chosen_keys.size() < 20; ++i) {
+    std::string user_key = "emptytest" + std::to_string(i);
+    uint32_t part = PartitionOf(user_key);
+    // Only keep keys in the first 2 unique partitions we find.
+    if (used_partitions.size() < 2 || used_partitions.count(part)) {
+      used_partitions.insert(part);
+      chosen_keys.push_back(user_key);
+    }
+  }
+  ASSERT_EQ(used_partitions.size(), 2);
+
+  for (size_t i = 0; i < chosen_keys.size(); ++i) {
+    std::string hash_key = MakeHashKey(chosen_keys[i]);
+    std::string value = "v" + std::to_string(i);
+    ASSERT_OK(new_mem->Add(SequenceNumber(i + 1), kTypeValue, hash_key, value,
+                           nullptr));
+  }
+
+  autovector<MemTable*> to_delete;
+  new_mem->ConstructFragmentedRangeTombstones();
+  cfd->imm()->Add(new_mem, &to_delete);
+  for (auto& m : to_delete) {
+    delete m;
+  }
+
+  EventLogger event_logger(db_options_.info_log.get());
+  SnapshotChecker* snapshot_checker = nullptr;
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber, snapshot_checker,
+      &job_context, FlushReason::kTest, nullptr, nullptr, nullptr,
+      kNoCompression, db_options_.statistics.get(), &event_logger, true,
+      true /* sync_output_directory */, true /* write_manifest */,
+      Env::Priority::USER, nullptr, empty_seqno_to_time_mapping_);
+
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  ASSERT_OK(flush_job.Run());
+  mutex_.Unlock();
+
+  // Only 2 of 4 partitions should have files.
+  auto* vstorage = cfd->current()->storage_info();
+  ASSERT_EQ(vstorage->NumLevelFiles(0), 2);
+
+  job_context.Clean();
+}
+
+TEST_F(FlushJobPartitionedTest, Metadata) {
+  // Verify metadata (seqnos, key bounds) for each partition output.
+  JobContext job_context(0);
+  auto cfd = GetIndexColumnFamilyData();
+  auto new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),
+                                           kMaxSequenceNumber);
+  new_mem->Ref();
+
+  const int kNumKeys = 100;
+  for (int i = 0; i < kNumKeys; ++i) {
+    std::string user_key = "mdkey" + std::to_string(i);
+    std::string hash_key = MakeHashKey(user_key);
+    std::string value = "mdval" + std::to_string(i);
+    ASSERT_OK(new_mem->Add(SequenceNumber(i + 1), kTypeValue, hash_key, value,
+                           nullptr));
+  }
+
+  autovector<MemTable*> to_delete;
+  new_mem->ConstructFragmentedRangeTombstones();
+  cfd->imm()->Add(new_mem, &to_delete);
+  for (auto& m : to_delete) {
+    delete m;
+  }
+
+  EventLogger event_logger(db_options_.info_log.get());
+  SnapshotChecker* snapshot_checker = nullptr;
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber, snapshot_checker,
+      &job_context, FlushReason::kTest, nullptr, nullptr, nullptr,
+      kNoCompression, db_options_.statistics.get(), &event_logger, true,
+      true /* sync_output_directory */, true /* write_manifest */,
+      Env::Priority::USER, nullptr, empty_seqno_to_time_mapping_);
+
+  FileMetaData file_meta;
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  ASSERT_OK(flush_job.Run(nullptr, &file_meta));
+  mutex_.Unlock();
+
+  auto* vstorage = cfd->current()->storage_info();
+  const auto& l0_files = vstorage->LevelFiles(0);
+  ASSERT_GT(l0_files.size(), 0);
+
+  SequenceNumber global_min_seq = kMaxSequenceNumber;
+  SequenceNumber global_max_seq = 0;
+  for (const auto* fmeta : l0_files) {
+    // Each file must have valid sequence number range.
+    ASSERT_LE(fmeta->fd.smallest_seqno, fmeta->fd.largest_seqno);
+    ASSERT_GE(fmeta->fd.smallest_seqno, 1);
+    ASSERT_LE(fmeta->fd.largest_seqno,
+              static_cast<SequenceNumber>(kNumKeys));
+    global_min_seq = std::min(global_min_seq, fmeta->fd.smallest_seqno);
+    global_max_seq = std::max(global_max_seq, fmeta->fd.largest_seqno);
+
+    // File should have non-zero size.
+    ASSERT_GT(fmeta->fd.GetFileSize(), 0);
+    // File number should be valid.
+    ASSERT_GT(fmeta->fd.GetNumber(), 0);
+  }
+
+  // The union of all files should cover the full seqno range [1, kNumKeys].
+  ASSERT_EQ(global_min_seq, 1);
+  ASSERT_EQ(global_max_seq, static_cast<SequenceNumber>(kNumKeys));
+
+  // The file_meta returned by Run() should be one of the outputs.
+  ASSERT_GT(file_meta.fd.GetFileSize(), 0);
+
+  job_context.Clean();
+}
+
+// Test that hash_fanout=0 or 1 falls through to the normal single-file flush.
+class FlushJobPartitionedDisabledTest : public FlushJobTestBase {
+ public:
+  FlushJobPartitionedDisabledTest()
+      : FlushJobTestBase(
+            test::PerThreadDBPath("flush_job_partitioned_disabled_test"),
+            BytewiseComparator()) {}
+};
+
+TEST_F(FlushJobPartitionedDisabledTest, FanoutZero) {
+  // hash_fanout defaults to 0, so normal flush path is taken.
+  JobContext job_context(0);
+  auto cfd = versions_->GetColumnFamilySet()->GetDefault();
+  auto new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),
+                                           kMaxSequenceNumber);
+  new_mem->Ref();
+
+  for (int i = 0; i < 50; ++i) {
+    std::string key = std::to_string(i);
+    std::string value = "value" + key;
+    ASSERT_OK(new_mem->Add(SequenceNumber(i + 1), kTypeValue, key, value,
+                           nullptr));
+  }
+
+  autovector<MemTable*> to_delete;
+  new_mem->ConstructFragmentedRangeTombstones();
+  cfd->imm()->Add(new_mem, &to_delete);
+  for (auto& m : to_delete) {
+    delete m;
+  }
+
+  EventLogger event_logger(db_options_.info_log.get());
+  SnapshotChecker* snapshot_checker = nullptr;
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber, snapshot_checker,
+      &job_context, FlushReason::kTest, nullptr, nullptr, nullptr,
+      kNoCompression, db_options_.statistics.get(), &event_logger, true,
+      true /* sync_output_directory */, true /* write_manifest */,
+      Env::Priority::USER, nullptr, empty_seqno_to_time_mapping_);
+
+  FileMetaData file_meta;
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  ASSERT_OK(flush_job.Run(nullptr, &file_meta));
+  mutex_.Unlock();
+
+  // Normal flush: exactly 1 L0 file.
+  auto* vstorage = cfd->current()->storage_info();
+  ASSERT_EQ(vstorage->NumLevelFiles(0), 1);
+  ASSERT_GT(file_meta.fd.GetFileSize(), 0);
+
+  job_context.Clean();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

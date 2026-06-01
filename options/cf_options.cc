@@ -25,10 +25,12 @@
 #include "rocksdb/file_system.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "util/cast_util.h"
+#include "util/hash_tree_routing.h"
 
 // NOTE: in this file, many option flags that were deprecated
 // and removed from the rest of the code have to be kept here
@@ -36,6 +38,15 @@
 // OPTIONS files.
 
 namespace ROCKSDB_NAMESPACE {
+
+std::shared_ptr<SstPartitionerFactory> GetColumnFamilySstPartitionerFactory(
+    const ColumnFamilyOptions& cf_options) {
+  if (HashTreeRouting::IsValidFanout(cf_options.hash_fanout) &&
+      !cf_options.sst_partitioner_factory) {
+    return NewSstPartitionerHashPrefixFactory(cf_options.hash_fanout);
+  }
+  return cf_options.sst_partitioner_factory;
+}
 
 static Status ParseCompressionOptions(const std::string& value,
                                       const std::string& name,
@@ -779,6 +790,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
             auto* cache = static_cast<std::shared_ptr<Cache>*>(addr);
             return Cache::CreateFromString(opts, value, cache);
           }}},
+        {"hash_filter_mmap_enabled",
+         {offsetof(struct ImmutableCFOptions, hash_filter_mmap_enabled),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
 };
 
 const std::string OptionsHelper::kCFOptionsName = "ColumnFamilyOptions";
@@ -921,8 +936,17 @@ ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
           cf_options.memtable_insert_with_hint_prefix_extractor),
       cf_paths(cf_options.cf_paths),
       compaction_thread_limiter(cf_options.compaction_thread_limiter),
-      sst_partitioner_factory(cf_options.sst_partitioner_factory),
-      blob_cache(cf_options.blob_cache) {}
+      sst_partitioner_factory(GetColumnFamilySstPartitionerFactory(
+          cf_options)),
+      blob_cache(cf_options.blob_cache),
+      hash_fanout(cf_options.hash_fanout),
+      hash_cuckoo_filter_enabled(cf_options.hash_cuckoo_filter_enabled),
+      hash_cuckoo_filter_capacity(cf_options.hash_cuckoo_filter_capacity),
+      hash_filter_mmap_enabled(cf_options.hash_filter_mmap_enabled),
+      hash_filter_max_resident_filter_bytes(
+          cf_options.hash_filter_max_resident_filter_bytes),
+      hash_filter_min_residency_time_micros(
+          cf_options.hash_filter_min_residency_time_micros) {}
 
 ImmutableOptions::ImmutableOptions() : ImmutableOptions(Options()) {}
 
@@ -959,9 +983,9 @@ uint64_t MultiplyCheckOverflow(uint64_t op1, double op2) {
 // when level_compaction_dynamic_level_bytes is true and leveled compaction
 // is used, the base level is not always L1, so precomupted max_file_size can
 // no longer be used. Recompute file_size_for_level from base level.
-uint64_t MaxFileSizeForLevel(const MutableCFOptions& cf_options,
-    int level, CompactionStyle compaction_style, int base_level,
-    bool level_compaction_dynamic_level_bytes) {
+uint64_t MaxFileSizeForLevel(const MutableCFOptions& cf_options, int level,
+                             CompactionStyle compaction_style, int base_level,
+                             bool level_compaction_dynamic_level_bytes) {
   if (!level_compaction_dynamic_level_bytes || level < base_level ||
       compaction_style != kCompactionStyleLevel) {
     assert(level >= 0);

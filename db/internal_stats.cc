@@ -28,6 +28,8 @@
 #include "rocksdb/system_clock.h"
 #include "rocksdb/table.h"
 #include "table/block_based/cachable_entry.h"
+#include "util/hash_cuckoo_filter_manager.h"
+#include "util/hash_tree_routing.h"
 #include "util/hash_containers.h"
 #include "util/string_util.h"
 
@@ -2003,6 +2005,10 @@ void InternalStats::DumpCFStatsNoFileHistogram(bool is_periodic,
            blob_st.total_garbage_size / kGB, blob_st.space_amp);
   value->append(buf);
 
+  // Hash compaction per-logical-level stats (no-op when hash_fanout is not a
+  // valid hash-compaction fanout)
+  DumpHashLevelStats(value);
+
   uint64_t now_micros = clock_->NowMicros();
   double seconds_up = (now_micros - started_at_) / kMicrosInSec;
   double interval_seconds_up = seconds_up - cf_stats_snapshot_.seconds_up;
@@ -2114,6 +2120,152 @@ void InternalStats::DumpCFStatsNoFileHistogram(bool is_periodic,
     // Skip if stats are extremely old (> 1 day, incl not yet populated)
     if (now_micros - stats.last_end_time_micros_ < kDayInMicros) {
       value->append(stats.ToString(clock_));
+    }
+  }
+}
+
+void InternalStats::DumpHashLevelStats(std::string* value) {
+  assert(value);
+  assert(cfd_);
+
+  Version* current = cfd_->current();
+  const VersionStorageInfo* vstorage = current->storage_info();
+  const uint32_t fanout = vstorage->hash_fanout();
+  if (!HashTreeRouting::IsValidFanout(fanout)) return;
+
+  const int num_hash_levels = vstorage->num_levels() - 1;
+  int non_bottom_partitions = 0;
+  int ready_partitions = 0;
+  int overfull_partitions = 0;
+  int max_partition_files = 0;
+
+  // Aggregate per-logical-level stats from FilesByPartition
+  struct LevelInfo {
+    int num_partitions = 0;
+    int total_files = 0;
+    int max_files = 0;
+    int compacting_files = 0;
+    uint64_t total_bytes = 0;
+  };
+  std::map<uint32_t, LevelInfo> level_infos;
+
+  for (const auto& [partition_id, files] : vstorage->FilesByPartition()) {
+    if (files.empty()) continue;
+    uint32_t logical_level = files[0]->logical_level;
+    auto& info = level_infos[logical_level];
+    info.num_partitions++;
+    info.total_files += static_cast<int>(files.size());
+    if (static_cast<int>(files.size()) > info.max_files) {
+      info.max_files = static_cast<int>(files.size());
+    }
+    for (const FileMetaData* f : files) {
+      info.total_bytes += f->fd.GetFileSize();
+      if (f->being_compacted) info.compacting_files++;
+    }
+
+    if (static_cast<int>(logical_level) < num_hash_levels) {
+      non_bottom_partitions++;
+      if (static_cast<int>(files.size()) >= static_cast<int>(fanout)) {
+        ready_partitions++;
+      }
+      if (static_cast<int>(files.size()) > static_cast<int>(fanout)) {
+        overfull_partitions++;
+      }
+      if (static_cast<int>(files.size()) > max_partition_files) {
+        max_partition_files = static_cast<int>(files.size());
+      }
+    }
+  }
+
+  char buf[500];
+  snprintf(buf, sizeof(buf),
+           "\n** Hash Compaction Logical Level Stats [%s]"
+           " (fanout=%u, hash_levels=%d) **\n",
+           cfd_->GetName().c_str(), fanout, num_hash_levels);
+  value->append(buf);
+
+  snprintf(buf, sizeof(buf), "%-10s %10s %8s %10s %10s %12s %10s\n",
+           "LogLevel", "Partitions", "Files", "Avg/Part", "Max/Part",
+           "Size(MB)", "Compacting");
+  value->append(buf);
+
+  for (const auto& [logical_level, info] : level_infos) {
+    std::string level_str;
+    if (static_cast<int>(logical_level) == num_hash_levels) {
+      level_str = "Bottom";
+    } else {
+      level_str = "Hash-" + std::to_string(logical_level);
+    }
+    double avg_files = info.num_partitions > 0
+                           ? static_cast<double>(info.total_files) /
+                                 info.num_partitions
+                           : 0.0;
+    snprintf(buf, sizeof(buf), "%-10s %10d %8d %10.1f %10d %12.1f %10d\n",
+             level_str.c_str(), info.num_partitions, info.total_files,
+             avg_files, info.max_files,
+             static_cast<double>(info.total_bytes) / 1048576.0,
+             info.compacting_files);
+    value->append(buf);
+  }
+
+  // Hash compaction count (kHashCompaction reason, stored in comp_stats_[0])
+  const int reason_idx = static_cast<int>(CompactionReason::kHashCompaction);
+  const int hash_compaction_count = comp_stats_[0].counts[reason_idx];
+  snprintf(buf, sizeof(buf), "Hash compactions: %d total\n\n",
+           hash_compaction_count);
+  value->append(buf);
+
+  snprintf(buf, sizeof(buf),
+           "Hash compaction score: %.2f, pending bytes: %.1f MB\n",
+           vstorage->CompactionScore(0),
+           static_cast<double>(vstorage->estimated_compaction_needed_bytes()) /
+               1048576.0);
+  value->append(buf);
+
+  snprintf(buf, sizeof(buf),
+           "Hash path backlog (excess epochs): %d, non-bottom partitions: %d, "
+           "ready partitions: %d, overfull partitions: %d, hottest "
+           "non-bottom partition: %d files\n\n",
+           vstorage->l0_delay_trigger_count(), non_bottom_partitions,
+           ready_partitions, overfull_partitions, max_partition_files);
+  value->append(buf);
+
+  if (auto* filter_mgr = cfd_->hash_cuckoo_filter_mgr(); filter_mgr != nullptr) {
+    const HashFilterMemoryStats version_filter_stats =
+        HashCuckooFilterManager::GetVersionStateMemoryStats(current->hash_filter_state());
+
+    snprintf(
+      buf, sizeof(buf),
+      "Loaded hash routing filters and bucket miss bitset "
+      "(current version, approx in-memory): %zu partitions / %" PRIu64
+      " entries / %.1f MB\n",
+      version_filter_stats.filter_partitions,
+      version_filter_stats.filter_entries,
+      static_cast<double>(version_filter_stats.filter_bytes) / 1048576.0);
+    value->append(buf);
+    value->append("\n");
+
+    if (filter_mgr->IsOperationStatsEnabled()) {
+      const HashFilterOperationStats op_stats = filter_mgr->GetOperationStats();
+
+      snprintf(
+          buf, sizeof(buf),
+          "Hash filter insert attempts: %" PRIu64
+          " (overflow drops %" PRIu64 ")\n",
+          op_stats.filter_add_attempts, op_stats.filter_overflow_drops);
+      value->append(buf);
+
+      snprintf(
+          buf, sizeof(buf),
+          "Hash filter probes: %" PRIu64 " (hit %" PRIu64 ", miss %" PRIu64
+          ", overflow miss %" PRIu64 ", unavailable %" PRIu64 ")\n\n",
+          op_stats.filter_probe_queries, op_stats.filter_probe_hits,
+          op_stats.filter_probe_misses,
+          op_stats.filter_probe_overflow_misses,
+          op_stats.filter_probe_unavailable);
+      value->append(buf);
+    } else {
+      value->append("Hash filter operation stats: disabled\n\n");
     }
   }
 }

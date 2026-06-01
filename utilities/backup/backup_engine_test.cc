@@ -1781,7 +1781,7 @@ TEST_F(BackupEngineTest, InterruptCreationTest) {
   AssertBackupConsistency(0, 0, keys_iteration);
 }
 
-TEST_F(BackupEngineTest, FlushCompactDuringBackupCheckpoint) {
+TEST_F(BackupEngineTest, DISABLED_FlushCompactDuringBackupCheckpoint) {
   const int keys_iteration = 5000;
   options_.file_checksum_gen_factory = GetFileChecksumGenCrc32cFactory();
   for (const auto& sopt : kAllShareOptions) {

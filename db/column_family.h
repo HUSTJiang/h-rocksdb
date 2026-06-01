@@ -37,6 +37,7 @@ class VersionStorageInfo;
 class MemTable;
 class MemTableListVersion;
 class CompactionPicker;
+class HashCuckooFilterManager;
 class Compaction;
 class InternalKey;
 class InternalStats;
@@ -255,6 +256,9 @@ extern Status CheckCFPathsSupported(const DBOptions& db_options,
 
 extern ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
                                            const ColumnFamilyOptions& src);
+extern ColumnFamilyOptions SanitizeOptionsForCFName(
+    const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
+    const std::string& cf_name);
 // Wrap user defined table properties collector factories `from cf_options`
 // into internal ones in int_tbl_prop_collector_factories. Add a system internal
 // one too.
@@ -418,6 +422,9 @@ class ColumnFamilyData {
                            const std::string& trim_ts);
 
   CompactionPicker* compaction_picker() { return compaction_picker_.get(); }
+  HashCuckooFilterManager* hash_cuckoo_filter_mgr() const {
+    return hash_cuckoo_filter_mgr_.get();
+  }
   // thread-safe
   const Comparator* user_comparator() const {
     return internal_comparator_.user_comparator();
@@ -625,6 +632,8 @@ class ColumnFamilyData {
   // An object that keeps all the compaction stats
   // and picks the next compaction
   std::unique_ptr<CompactionPicker> compaction_picker_;
+
+  std::unique_ptr<HashCuckooFilterManager> hash_cuckoo_filter_mgr_;
 
   ColumnFamilySet* column_family_set_;
 

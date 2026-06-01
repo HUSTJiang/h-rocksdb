@@ -638,6 +638,10 @@ class InternalStats {
   void DumpCFStatsWriteStall(std::string* value,
                              uint64_t* total_stall_count = nullptr);
 
+  // Print per-logical-level stats for hash-based compaction.
+  // No-op when hash_fanout is not a valid hash-compaction fanout.
+  void DumpHashLevelStats(std::string* value);
+
   Cache* GetBlockCacheForStats();
   Cache* GetBlobCacheForStats();
 

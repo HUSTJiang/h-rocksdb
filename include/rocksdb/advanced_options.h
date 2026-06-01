@@ -8,7 +8,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <string>
 
 #include "rocksdb/cache.h"
 #include "rocksdb/compression_type.h"
@@ -1087,11 +1089,46 @@ struct AdvancedColumnFamilyOptions {
   uint32_t memtable_protection_bytes_per_key = 0;
 
   // If set, db will compact delete ranges as early as possible.
-  // 
+  //
   // Default: false
   //
   // Dynamically changeable through the SetOptions() API
   bool compact_delete_range_firstly = false;
+
+  // Hash-based compaction fanout. Must be a power of 2 (e.g., 2, 4, 8, 16).
+  // When set to a power-of-2 value greater than 1, enables hash-based
+  // compaction where keys are hashed and partitioned into buckets for more
+  // efficient compaction.
+  //
+  // Default: 0 (disabled)
+  uint32_t hash_fanout = 0;
+
+  // Enable cuckoo filter tracking for hash compaction.
+  // When enabled, maintains per-partition Filter (with KSE) to route point
+  // reads across logical compaction levels. Bottom-level membership falls back
+  // to RocksDB's normal SST filter path (for example, Bloom filters).
+  // Requires hash_fanout to be a power of 2 greater than 1.
+  //
+  // Default: false
+  bool hash_cuckoo_filter_enabled = false;
+
+  // Per-partition cuckoo filter capacity (max keys per partition filter).
+  // Only used when hash_cuckoo_filter_enabled is true.
+  //
+  // Default: 1000000
+  // TODO check this capacity
+  uint32_t hash_cuckoo_filter_capacity = 1000000;
+
+  // Enable the mmap-backed secondary storage for hash filters.
+  // When disabled, hash filters remain memory-only and no generation store is
+  // created for the column family.
+  //
+  // Default: false
+  bool hash_filter_mmap_enabled = false;
+
+  // Hash-filter residency tuning.
+  uint64_t hash_filter_max_resident_filter_bytes = 0;
+  uint64_t hash_filter_min_residency_time_micros = 30ULL * 1000ULL * 1000ULL;
 
   // Create ColumnFamilyOptions with default values for all fields
   AdvancedColumnFamilyOptions();

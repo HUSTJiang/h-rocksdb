@@ -11,11 +11,15 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cinttypes>
 #include <cstdio>
 #include <list>
 #include <map>
+#include <memory>
 #include <set>
+#include <mutex>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +32,7 @@
 #include "db/compaction/compaction.h"
 #include "db/compaction/file_pri.h"
 #include "db/dbformat.h"
+#include "db/hash_compaction_util.h"
 #include "db/internal_stats.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -39,6 +44,9 @@
 #include "db/version_builder.h"
 #include "db/version_edit_handler.h"
 #include "table/compaction_merging_iterator.h"
+#include "util/hash_cuckoo_filter_manager.h"
+#include "util/hash_key_adapter.h"
+#include "util/hash_tree_routing.h"
 
 #if USE_COROUTINES
 #include "folly/experimental/coro/BlockingWait.h"
@@ -67,9 +75,12 @@
 #include "table/two_level_iterator.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/coro_utils.h"
+#include "util/hash.h"
+#include "util/kse_helper.h"
 #include "util/stop_watch.h"
 #include "util/string_util.h"
 #include "util/user_comparator_wrapper.h"
@@ -342,6 +353,603 @@ class FilePicker {
     return false;
   }
 };
+
+// Hash-based file picker for hash compaction strategy.
+// Iterates through logical levels (all physically in L0), finding the
+// partition for the target key at each level.
+class HashFilePicker {
+ public:
+  HashFilePicker(const Slice& user_key,
+                 const UnorderedMap<uint32_t, std::vector<FileMetaData*>>*
+                     files_by_partition,
+                 uint32_t fanout, int min_logical_level, int max_logical_level,
+                 const InternalKeyComparator* internal_comparator)
+      : user_key_(user_key),
+        files_by_partition_(files_by_partition),
+        fanout_(fanout),
+        max_logical_level_(max_logical_level),
+        internal_comparator_(internal_comparator),
+        curr_logical_level_(min_logical_level),
+        curr_file_index_(0),
+        hit_logical_level_(0),
+        search_ended_(false),
+        current_partition_files_(nullptr) {
+    // Extract hash value from user key for partition lookup
+    if (user_key_.size() >= HashKeyAdapter::kPrefixLen) {
+      hash_value_ = HashKeyAdapter::ExtractHashValue(user_key_);
+    } else {
+      search_ended_ = true;
+      return;
+    }
+    PrepareNextLogicalLevel();
+  }
+
+  FdWithKeyRange* GetNextFile() {
+    while (!search_ended_) {
+      if (current_partition_files_ != nullptr &&
+          curr_file_index_ < current_partition_files_->size()) {
+        FileMetaData* file_meta = (*current_partition_files_)[curr_file_index_];
+
+        // Build cached FdWithKeyRange
+        cached_fd_.fd = file_meta->fd;
+        cached_fd_.file_metadata = file_meta;
+        cached_fd_.smallest_key = file_meta->smallest.Encode();
+        cached_fd_.largest_key = file_meta->largest.Encode();
+
+        hit_logical_level_ = curr_logical_level_;
+        is_hit_file_last_ =
+            (curr_file_index_ + 1 >= current_partition_files_->size());
+        curr_file_index_++;
+
+        // For last logical level, use key range filtering (sorted partition)
+        if (curr_logical_level_ == max_logical_level_) {
+          const Comparator* ucmp = internal_comparator_->user_comparator();
+          int cmp_smallest = ucmp->CompareWithoutTimestamp(
+              user_key_, ExtractUserKey(cached_fd_.smallest_key));
+          int cmp_largest = ucmp->CompareWithoutTimestamp(
+              user_key_, ExtractUserKey(cached_fd_.largest_key));
+          if (cmp_smallest < 0 || cmp_largest > 0) {
+            // Key outside this file's range
+            if (cmp_smallest < 0) {
+              // Past all possible files (sorted order), advance level
+              AdvanceLevel();
+            }
+            continue;
+          }
+        }
+
+        // If exhausted current partition, advance to next logical level
+        if (curr_file_index_ >= current_partition_files_->size()) {
+          AdvanceLevel();
+        }
+
+        return &cached_fd_;
+      }
+      // No more files in current partition, search ended or advance
+      search_ended_ = true;
+    }
+    return nullptr;
+  }
+
+  unsigned int GetHitFileLevel() const { return hit_logical_level_; }
+
+  bool IsHitFileLastInLevel() const { return is_hit_file_last_; }
+
+ private:
+  void AdvanceLevel() {
+    curr_logical_level_++;
+    curr_file_index_ = 0;
+    current_partition_files_ = nullptr;
+    PrepareNextLogicalLevel();
+  }
+
+  void PrepareNextLogicalLevel() {
+    current_partition_files_ = nullptr;
+    curr_file_index_ = 0;
+
+    while (curr_logical_level_ <= max_logical_level_) {
+      uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+          fanout_, curr_logical_level_, hash_value_);
+
+      auto it = files_by_partition_->find(partition_id);
+      if (it != files_by_partition_->end() && !it->second.empty()) {
+        current_partition_files_ = &it->second;
+        // Files are sorted by epoch_number descending (newest first).
+        // For non-last levels: iterate all (newest first for correctness).
+        // For last level: files should be sorted by key range; we do a
+        // linear scan with key range filtering in GetNextFile().
+        return;
+      }
+
+      curr_logical_level_++;
+    }
+
+    search_ended_ = true;
+  }
+
+  const Slice user_key_;
+  const UnorderedMap<uint32_t, std::vector<FileMetaData*>>* files_by_partition_;
+  uint32_t fanout_;
+  int max_logical_level_;
+  const InternalKeyComparator* internal_comparator_;
+  uint32_t hash_value_ = 0;
+
+  int curr_logical_level_;
+  size_t curr_file_index_;
+  unsigned int hit_logical_level_;
+  bool search_ended_;
+  bool is_hit_file_last_ = false;
+  const std::vector<FileMetaData*>* current_partition_files_;
+  FdWithKeyRange cached_fd_;
+};
+
+const FileMetaData* FindBottomLevelFile(const std::vector<FileMetaData*>& files,
+                                        const Comparator* user_comparator,
+                                        const Slice& user_key) {
+  if (files.empty()) {
+    return nullptr;
+  }
+
+  const auto it = std::lower_bound(
+      files.begin(), files.end(), user_key,
+      [user_comparator](const FileMetaData* file, const Slice& target_key) {
+        return user_comparator->CompareWithoutTimestamp(
+                   file->largest.user_key(), target_key) < 0;
+      });
+  if (it == files.end()) {
+    return nullptr;
+  }
+
+  return user_comparator->CompareWithoutTimestamp((*it)->smallest.user_key(),
+                                                  user_key) <= 0
+             ? *it
+             : nullptr;
+}
+
+FileMetaData* FindHashLevelFile(const std::vector<FileMetaData*>* files,
+                                uint32_t sst_index) {
+  if (files == nullptr || sst_index >= files->size()) {
+    return nullptr;
+  }
+
+  const size_t array_index = files->size() - 1 - sst_index;
+  return (*files)[array_index];
+}
+
+const std::vector<FileMetaData*>* FindHashPartitionFiles(
+    const VersionStorageInfo& storage_info, uint32_t hash_value,
+    int logical_level) {
+  if (logical_level < 0 || logical_level >= storage_info.num_levels()) {
+    return nullptr;
+  }
+
+  const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+      storage_info.hash_fanout(), static_cast<uint32_t>(logical_level),
+      hash_value);
+  const auto& files_by_partition = storage_info.FilesByPartition();
+  const auto it = files_by_partition.find(partition_id);
+  return it == files_by_partition.end() ? nullptr : &it->second;
+}
+
+const std::vector<FileMetaData*>* FindHashPartitionFilesById(
+    const VersionStorageInfo& storage_info, uint32_t partition_id) {
+  const auto& files_by_partition = storage_info.FilesByPartition();
+  const auto it = files_by_partition.find(partition_id);
+  return it == files_by_partition.end() ? nullptr : &it->second;
+}
+
+template <typename Counts>
+uint16_t ComputeEpochFromCounts(const uint32_t fanout,
+                                const int num_hash_levels,
+                                const Counts& sst_counts) {
+  assert(static_cast<int>(sst_counts.size()) == num_hash_levels);
+  uint32_t epoch = 0;
+  uint32_t power = 1;
+  for (int level = 0; level < num_hash_levels; ++level) {
+    epoch += sst_counts[static_cast<size_t>(level)] * power;
+    const uint64_t next = static_cast<uint64_t>(power) * fanout;
+    assert(next <= std::numeric_limits<uint32_t>::max());
+    power = static_cast<uint32_t>(next);
+  }
+  return static_cast<uint16_t>(epoch & 0xFFFF);
+}
+
+template <typename Counts>
+KSEHelper::KeyLocation LocateFromCounts(const uint32_t fanout,
+                                        const int num_hash_levels,
+                                        const uint32_t one_round,
+                                        const KSE kse,
+                                        const uint16_t current_epoch,
+                                        const Counts& sst_counts) {
+  assert(static_cast<int>(sst_counts.size()) == num_hash_levels);
+  const uint32_t delta =
+      static_cast<uint32_t>(current_epoch - kse.value) & (one_round - 1);
+
+  if (delta == 0) {
+    if (sst_counts[0] > 0) {
+      return {0, sst_counts[0] - 1, false};
+    }
+    return {0, 0, false};
+  }
+
+  uint32_t cumulative = 0;
+  uint32_t power = 1;
+  for (int level = 0; level < num_hash_levels; ++level) {
+    cumulative += sst_counts[static_cast<size_t>(level)] * power;
+    if (delta <= cumulative) {
+      const uint32_t offset_in_level = cumulative - delta;
+      return {level, offset_in_level / power, false};
+    }
+    const uint64_t next = static_cast<uint64_t>(power) * fanout;
+    assert(next <= std::numeric_limits<uint32_t>::max());
+    power = static_cast<uint32_t>(next);
+  }
+
+  return {num_hash_levels, 0, true};
+}
+
+template <typename Picker, typename ShouldStopFn, typename ProbeFileFn>
+bool RunPickerLoop(Picker* picker, ShouldStopFn&& should_stop,
+                   ProbeFileFn&& probe_file) {
+  FdWithKeyRange* f = picker->GetNextFile();
+  while (f != nullptr) {
+    if (should_stop()) {
+      break;
+    }
+    if (probe_file(f->file_metadata, picker->GetHitFileLevel(),
+                   picker->IsHitFileLastInLevel())) {
+      return true;
+    }
+    f = picker->GetNextFile();
+  }
+  return false;
+}
+
+bool HashPartitionLoadPriority(Env* env, Env::Priority* priority) {
+  assert(priority != nullptr);
+
+  if (env == nullptr) {
+    return false;
+  }
+
+  if (env->GetBackgroundThreads(Env::LOW) > 1) {
+    *priority = Env::LOW;
+    return true;
+  }
+  if (env->GetBackgroundThreads(Env::HIGH) > 1) {
+    *priority = Env::HIGH;
+    return true;
+  }
+  if (env->GetBackgroundThreads(Env::BOTTOM) > 1) {
+    *priority = Env::BOTTOM;
+    return true;
+  }
+
+  return false;
+}
+
+struct HashPartitionLoadState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  size_t pending = 0;
+  Status status;
+};
+
+struct HashPartitionLoadRequest {
+  TableCache* table_cache;
+  const ReadOptions* read_options;
+  const InternalKeyComparator* internal_comparator;
+  std::shared_ptr<const SliceTransform> prefix_extractor;
+  const FileMetaData* file_meta;
+  int level;
+  size_t max_file_size_for_l0_meta_pin;
+  HashPartitionLoadState* state;
+};
+
+void LoadHashPartitionTable(void* arg) {
+  std::unique_ptr<HashPartitionLoadRequest> request(
+      static_cast<HashPartitionLoadRequest*>(arg));
+
+  TableCache::TypedHandle* handle = nullptr;
+  Status s = request->table_cache->FindTable(
+      *request->read_options, *request->internal_comparator, *request->file_meta,
+      &handle, request->prefix_extractor, false /* no_io */,
+      false /* record_read_stats */, nullptr /* file_read_hist */,
+      false /* skip_filters */, request->level,
+      true /* prefetch_index_and_filter_in_cache */,
+      request->max_file_size_for_l0_meta_pin, request->file_meta->temperature);
+
+  if (handle != nullptr) {
+    request->table_cache->get_cache().Release(handle);
+  }
+
+  std::lock_guard<std::mutex> lock(request->state->mutex);
+  if (request->state->status.ok() && !s.ok()) {
+    request->state->status = s;
+  }
+  assert(request->state->pending > 0);
+  if (--request->state->pending == 0) {
+    request->state->cv.notify_one();
+  }
+}
+
+Status LoadHashPartitionTables(
+    Env* env, const ReadOptions& read_options,
+    TableCache* table_cache, const InternalKeyComparator& internal_comparator,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    const std::vector<const FileMetaData*>& files, int level,
+    size_t max_file_size_for_l0_meta_pin) {
+  if (files.size() <= 1) {
+    return Status::OK();
+  }
+
+  Env::Priority priority;
+  if (!HashPartitionLoadPriority(env, &priority)) {
+    return Status::OK();
+  }
+
+  HashPartitionLoadState state;
+  state.pending = files.size();
+
+  for (const auto* file_meta : files) {
+    env->Schedule(
+        &LoadHashPartitionTable,
+        new HashPartitionLoadRequest{table_cache, &read_options,
+                                     &internal_comparator, prefix_extractor,
+                                     file_meta, level,
+                                     max_file_size_for_l0_meta_pin, &state},
+        priority);
+  }
+
+  std::unique_lock<std::mutex> lock(state.mutex);
+  state.cv.wait(lock, [&state] { return state.pending == 0; });
+  return state.status;
+}
+
+template <typename ProbeFileFn>
+bool TryHashFastPath(
+    const VersionStorageInfo& storage_info,
+    const std::shared_ptr<HashFilterVersionState>& hash_filter_state,
+    HashCuckooFilterManager* filter_mgr, const Slice& user_key,
+    const Comparator* user_comparator, ProbeFileFn&& probe_file,
+    bool* definite_not_found, bool* probed_bottom_candidate_on_miss) {
+  if (definite_not_found != nullptr) {
+    *definite_not_found = false;
+  }
+  if (probed_bottom_candidate_on_miss != nullptr) {
+    *probed_bottom_candidate_on_miss = false;
+  }
+  if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+    return false;
+  }
+
+  const uint32_t fanout = storage_info.hash_fanout();
+  const int num_hash_levels = storage_info.num_levels() - 1;
+  if (num_hash_levels <= 0) {
+    return false;
+  }
+  const uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
+  const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+
+  if (filter_mgr == nullptr) {
+    return false;
+  }
+  const bool generation_store_enabled =
+      filter_mgr->IsGenerationStoreEnabled();
+  uint64_t generation_key =
+      hash_filter_state != nullptr ? hash_filter_state->generation_store_key : 0;
+  const uint32_t bottom_partition_id = HashTreeRouting::GlobalPartitionIndex(
+      fanout, static_cast<uint32_t>(num_hash_levels), hash_value);
+  const bool has_unavailable_partitions =
+      hash_filter_state != nullptr &&
+      hash_filter_state->HasUnavailablePartitions();
+  const bool has_inexact_miss_partitions =
+      hash_filter_state != nullptr &&
+      hash_filter_state->HasInexactMissPartitions();
+  const bool has_bucket_miss_entries =
+      hash_filter_state != nullptr &&
+      hash_filter_state->HasBucketMissEntries();
+
+  HashFilterOperationStats filter_stats;
+  HashFilterOperationStats* stats =
+      filter_mgr->IsOperationStatsEnabled() ? &filter_stats : nullptr;
+  const auto record_probe = [&](const HashFilterProbeResult result) {
+    if (stats != nullptr) {
+      stats->RecordFilterProbe(result);
+    }
+  };
+  KSE kse{};
+  auto lookup_result = HashFilterLookupResult::kMiss;
+  bool can_route_miss_to_bottom = true;
+  const auto finish_with_stats = [&](const bool result) {
+    if (stats != nullptr) {
+      filter_mgr->RecordOperationStats(filter_stats);
+    }
+    return result;
+  };
+
+  if (!generation_store_enabled) {
+    const auto lookup_no_generation_store = [&](const uint32_t partition_id,
+                                                KSE* out_kse) {
+      if (hash_filter_state == nullptr) {
+        return HashFilterLookupResult::kUnavailable;
+      }
+
+      if (has_unavailable_partitions &&
+          hash_filter_state->IsPartitionUnavailable(partition_id)) {
+        return HashFilterLookupResult::kUnavailable;
+      }
+
+      const auto* base_filter =
+          hash_filter_state->FindPartitionBaseFilter(partition_id);
+      if (base_filter == nullptr || *base_filter == nullptr) {
+        return HashFilterLookupResult::kMiss;
+      }
+
+      const auto s = (*base_filter)->Contain(filter_key, out_kse);
+      return s == cuckoofilter::Ok ? HashFilterLookupResult::kHit
+                                   : HashFilterLookupResult::kMiss;
+    };
+
+    for (int logical_level = 0; logical_level < num_hash_levels;
+         ++logical_level) {
+      const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+          fanout, static_cast<uint32_t>(logical_level), hash_value);
+      lookup_result = lookup_no_generation_store(partition_id, &kse);
+      if (lookup_result == HashFilterLookupResult::kUnavailable) {
+        record_probe(HashFilterProbeResult::kUnavailable);
+        return finish_with_stats(false);
+      }
+      if (lookup_result == HashFilterLookupResult::kMiss) {
+        if (can_route_miss_to_bottom && hash_filter_state != nullptr &&
+            !hash_filter_state->IsPartitionMissAuthoritative(
+                partition_id, has_unavailable_partitions,
+                has_inexact_miss_partitions)) {
+          can_route_miss_to_bottom = false;
+        }
+        if (can_route_miss_to_bottom && hash_filter_state != nullptr &&
+            !hash_filter_state->IsBucketMissAuthoritative(
+                partition_id, filter_key, has_bucket_miss_entries)) {
+          can_route_miss_to_bottom = false;
+        }
+        continue;
+      }
+      if (lookup_result != HashFilterLookupResult::kMiss) {
+        break;
+      }
+    }
+  } else {
+    for (int logical_level = 0; logical_level < num_hash_levels;
+         ++logical_level) {
+      const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+          fanout, static_cast<uint32_t>(logical_level), hash_value);
+      lookup_result = filter_mgr->LookupInFilter(hash_filter_state,
+                                                 partition_id, filter_key,
+                                                 &kse);
+      if (lookup_result == HashFilterLookupResult::kUnavailable) {
+        if (generation_key == 0) {
+          generation_key =
+              HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
+                  storage_info);
+        }
+        bool loaded = false;
+        const Status load_status = filter_mgr->LoadPartitionFromGenerationStore(
+            hash_filter_state, generation_key, partition_id, &loaded);
+        if (!load_status.ok() || !loaded) {
+          record_probe(HashFilterProbeResult::kUnavailable);
+          return finish_with_stats(false);
+        }
+
+        lookup_result = filter_mgr->LookupInFilter(hash_filter_state,
+                                                   partition_id, filter_key,
+                                                   &kse);
+        if (lookup_result == HashFilterLookupResult::kUnavailable) {
+          record_probe(HashFilterProbeResult::kUnavailable);
+          return finish_with_stats(false);
+        }
+      }
+      if (lookup_result == HashFilterLookupResult::kMiss) {
+        if (can_route_miss_to_bottom && hash_filter_state != nullptr &&
+            !hash_filter_state->IsPartitionMissAuthoritative(
+                partition_id, has_unavailable_partitions,
+                has_inexact_miss_partitions)) {
+          can_route_miss_to_bottom = false;
+        }
+        if (can_route_miss_to_bottom && hash_filter_state != nullptr &&
+            !hash_filter_state->IsBucketMissAuthoritative(
+                partition_id, filter_key, has_bucket_miss_entries)) {
+          can_route_miss_to_bottom = false;
+        }
+        continue;
+      }
+      if (lookup_result != HashFilterLookupResult::kMiss) {
+        break;
+      }
+    }
+  }
+
+  switch (lookup_result) {
+    case HashFilterLookupResult::kHit: {
+      record_probe(HashFilterProbeResult::kHit);
+      const uint32_t one_round = KSEHelper::OneRound(fanout, num_hash_levels);
+      autovector<uint32_t, 8> sst_counts;
+      sst_counts.resize(static_cast<size_t>(num_hash_levels));
+      const auto& files_by_partition = storage_info.FilesByPartition();
+      for (int level = 0; level < num_hash_levels; ++level) {
+        const uint32_t level_partition_id = HashTreeRouting::GlobalPartitionIndex(
+            fanout, static_cast<uint32_t>(level), hash_value);
+        const auto it = files_by_partition.find(level_partition_id);
+        sst_counts[static_cast<size_t>(level)] =
+            it == files_by_partition.end()
+                ? 0U
+                : static_cast<uint32_t>(it->second.size());
+      }
+      const uint16_t current_epoch =
+          ComputeEpochFromCounts(fanout, num_hash_levels, sst_counts);
+      const auto [level, sst_index, is_bottom] =
+          LocateFromCounts(fanout, num_hash_levels, one_round, kse,
+                           current_epoch, sst_counts);
+
+      if (is_bottom) {
+        const auto* files =
+            FindHashPartitionFilesById(storage_info, bottom_partition_id);
+        const FileMetaData* file =
+            files == nullptr
+                ? nullptr
+                : FindBottomLevelFile(*files, user_comparator, user_key);
+        return finish_with_stats(
+            file != nullptr &&
+            probe_file(const_cast<FileMetaData*>(file),
+                       static_cast<unsigned int>(num_hash_levels),
+                       /*is_file_last_in_level=*/false));
+      }
+
+      const uint32_t located_partition_id = HashTreeRouting::GlobalPartitionIndex(
+          fanout, static_cast<uint32_t>(level), hash_value);
+      const auto* files =
+          FindHashPartitionFilesById(storage_info, located_partition_id);
+      auto* file = FindHashLevelFile(files, sst_index);
+      return finish_with_stats(
+          file != nullptr && probe_file(file, static_cast<unsigned int>(level),
+                                        /*is_file_last_in_level=*/false));
+    }
+    case HashFilterLookupResult::kMiss: {
+      if (!can_route_miss_to_bottom) {
+        record_probe(HashFilterProbeResult::kOverflowMiss);
+        return finish_with_stats(false);
+      }
+      record_probe(HashFilterProbeResult::kMiss);
+      const auto* files =
+          FindHashPartitionFilesById(storage_info, bottom_partition_id);
+      if (files == nullptr || files->empty()) {
+        if (definite_not_found != nullptr) {
+          *definite_not_found = true;
+        }
+        return finish_with_stats(false);
+      }
+      const FileMetaData* file =
+          FindBottomLevelFile(*files, user_comparator, user_key);
+      if (file == nullptr) {
+        if (definite_not_found != nullptr) {
+          *definite_not_found = true;
+        }
+        return finish_with_stats(false);
+      }
+      if (probed_bottom_candidate_on_miss != nullptr) {
+        *probed_bottom_candidate_on_miss = true;
+      }
+      return finish_with_stats(
+          probe_file(const_cast<FileMetaData*>(file),
+                     static_cast<unsigned int>(num_hash_levels),
+                     /*is_file_last_in_level=*/false));
+    }
+    case HashFilterLookupResult::kUnavailable:
+      record_probe(HashFilterProbeResult::kUnavailable);
+      return finish_with_stats(false);
+  }
+  return finish_with_stats(false);
+}
+
 }  // anonymous namespace
 
 class FilePickerMultiGet {
@@ -2125,6 +2733,9 @@ Version::Version(ColumnFamilyData* column_family_data, VersionSet* vset,
       max_file_size_for_l0_meta_pin_(
           MaxFileSizeForL0MetaPin(mutable_cf_options_)),
       version_number_(version_number),
+      hash_filter_state_((cfd_ == nullptr || cfd_->current() == nullptr)
+                             ? nullptr
+                             : cfd_->current()->hash_filter_state()),
       io_tracer_(io_tracer),
       use_async_io_(env_->GetFileSystem()->use_async_io()) {}
 
@@ -2269,6 +2880,7 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   Slice user_key = k.user_key();
 
   assert(status->ok() || status->IsMergeInProgress());
+  TEST_SYNC_POINT_CALLBACK("Version::Get::Begin", this);
 
   if (key_exists != nullptr) {
     // will falsify below if not found
@@ -2303,46 +2915,56 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     pinned_iters_mgr->StartPinning();
   }
 
-  FilePicker fp(user_key, ikey, &storage_info_.level_files_brief_,
-                storage_info_.num_non_empty_levels_,
-                &storage_info_.file_indexer_, user_comparator(),
-                internal_comparator());
-  FdWithKeyRange* f = fp.GetNextFile();
+  const unsigned int hash_bottom_level = static_cast<unsigned int>(
+      std::max(0, storage_info_.num_levels() - 1));
+  bool last_probe_bottom_not_found = false;
+  bool last_probe_was_bottom = false;
 
-  while (f != nullptr) {
+  auto probe_file = [&](FileMetaData* file_meta, unsigned int level,
+                        bool is_file_last_in_level) {
+    last_probe_bottom_not_found = false;
+    last_probe_was_bottom = false;
     if (*max_covering_tombstone_seq > 0) {
-      // The remaining files we look at will only contain covered keys, so we
-      // stop here.
-      break;
-    }
-    if (get_context.sample()) {
-      sample_file_read_inc(f->file_metadata);
+      return false;
     }
 
-    bool timer_enabled =
+    FdWithKeyRange f;
+    f.fd = file_meta->fd;
+    f.file_metadata = file_meta;
+    f.smallest_key = file_meta->smallest.Encode();
+    f.largest_key = file_meta->largest.Encode();
+    TEST_SYNC_POINT_CALLBACK("Version::Get::ProbeFile", file_meta);
+
+    auto* r = f.fd.table_reader;
+    if (r != nullptr) {
+      r->Prepare(ikey);
+    }
+
+    if (get_context.sample()) {
+      sample_file_read_inc(f.file_metadata);
+    }
+
+    const bool timer_enabled =
         GetPerfLevel() >= PerfLevel::kEnableTimeExceptForMutex &&
         get_perf_context()->per_level_perf_context_enabled;
     StopWatchNano timer(clock_, timer_enabled /* auto_start */);
     *status = table_cache_->Get(
-        read_options, *internal_comparator(), *f->file_metadata, ikey,
+        read_options, *internal_comparator(), *f.file_metadata, ikey,
         &get_context, mutable_cf_options_.prefix_extractor,
-        cfd_->internal_stats()->GetFileReadHist(fp.GetHitFileLevel()),
-        IsFilterSkipped(static_cast<int>(fp.GetHitFileLevel()),
-                        fp.IsHitFileLastInLevel()),
-        fp.GetHitFileLevel(), max_file_size_for_l0_meta_pin_);
-    // TODO: examine the behavior for corrupted key
+        cfd_->internal_stats()->GetFileReadHist(level),
+        IsFilterSkipped(static_cast<int>(level), is_file_last_in_level), level,
+        max_file_size_for_l0_meta_pin_);
     if (timer_enabled) {
       PERF_COUNTER_BY_LEVEL_ADD(get_from_table_nanos, timer.ElapsedNanos(),
-                                fp.GetHitFileLevel());
+                                level);
     }
     if (!status->ok()) {
       if (db_statistics_ != nullptr) {
         get_context.ReportCounters();
       }
-      return;
+      return true;
     }
 
-    // report the counters before returning
     if (get_context.State() != GetContext::kNotFound &&
         get_context.State() != GetContext::kMerge &&
         db_statistics_ != nullptr) {
@@ -2350,24 +2972,34 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     }
     switch (get_context.State()) {
       case GetContext::kNotFound:
+        if (level == hash_bottom_level) {
+          last_probe_was_bottom = true;
+          last_probe_bottom_not_found = true;
+        }
         // Keep searching in other files
         break;
       case GetContext::kMerge:
+        if (level == hash_bottom_level) {
+          last_probe_was_bottom = true;
+        }
         // TODO: update per-level perfcontext user_key_return_count for kMerge
         break;
       case GetContext::kFound:
-        if (fp.GetHitFileLevel() == 0) {
+        if (level == hash_bottom_level) {
+          last_probe_was_bottom = true;
+        }
+        if (level == 0) {
           RecordTick(db_statistics_, GET_HIT_L0);
-        } else if (fp.GetHitFileLevel() == 1) {
+        } else if (level == 1) {
           RecordTick(db_statistics_, GET_HIT_L1);
-        } else if (fp.GetHitFileLevel() >= 2) {
+        } else if (level >= 2) {
           RecordTick(db_statistics_, GET_HIT_L2_AND_UP);
         }
 
-        PERF_COUNTER_BY_LEVEL_ADD(user_key_return_count, 1,
-                                  fp.GetHitFileLevel());
+        PERF_COUNTER_BY_LEVEL_ADD(user_key_return_count, 1, level);
 
-        if (is_blob_index && do_merge && (value || columns)) {
+        if (is_blob_to_use != nullptr && *is_blob_to_use && do_merge &&
+            (value || columns)) {
           assert(!columns ||
                  (!columns->columns().empty() &&
                   columns->columns().front().name() == kDefaultWideColumnName));
@@ -2379,18 +3011,16 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
                                    &blob_index);
 
           constexpr FilePrefetchBuffer* prefetch_buffer = nullptr;
-
-          PinnableSlice result;
-
           constexpr uint64_t* bytes_read = nullptr;
 
+          PinnableSlice result;
           *status = GetBlob(read_options, get_context.ukey_to_get_blob_value(),
                             blob_index, prefetch_buffer, &result, bytes_read);
           if (!status->ok()) {
             if (status->IsIncomplete()) {
               get_context.MarkKeyMayExist();
             }
-            return;
+            return true;
           }
 
           if (value) {
@@ -2401,25 +3031,198 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
           }
         }
 
-        return;
+        return true;
       case GetContext::kDeleted:
-        // Use empty error message for speed
         *status = Status::NotFound();
-        return;
+        return true;
       case GetContext::kCorrupt:
         *status = Status::Corruption("corrupted key for ", user_key);
-        return;
+        return true;
       case GetContext::kUnexpectedBlobIndex:
         ROCKS_LOG_ERROR(info_log_, "Encounter unexpected blob index.");
         *status = Status::NotSupported(
             "Encounter unexpected blob index. Please open DB with "
             "ROCKSDB_NAMESPACE::blob_db::BlobDB instead.");
-        return;
+        return true;
       case GetContext::kMergeOperatorFailed:
         *status = Status::Corruption(Status::SubCode::kMergeOperatorFailed);
-        return;
+        return true;
     }
-    f = fp.GetNextFile();
+    return false;
+  };
+  auto should_stop = [&]() { return *max_covering_tombstone_seq > 0; };
+
+  bool early_return = false;
+  if (UsesHashCompaction(cfd_)) {
+    bool fastpath_definite_not_found = false;
+    bool fastpath_probed_bottom_on_miss = false;
+    early_return = TryHashFastPath(storage_info_, hash_filter_state_,
+                                   cfd_->hash_cuckoo_filter_mgr(), user_key,
+                                   user_comparator(), probe_file,
+                                   &fastpath_definite_not_found,
+                                   &fastpath_probed_bottom_on_miss);
+    if (fastpath_definite_not_found) {
+      if (key_exists != nullptr) {
+        *key_exists = false;
+      }
+      *status = Status::NotFound();
+      return;
+    }
+    if (!early_return && fastpath_probed_bottom_on_miss &&
+        last_probe_was_bottom && last_probe_bottom_not_found) {
+      if (key_exists != nullptr) {
+        *key_exists = false;
+      }
+      *status = Status::NotFound();
+      return;
+    }
+    if (!early_return) {
+      const int num_hash_levels = storage_info_.num_levels() - 1;
+      if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+        HashFilePicker fp(user_key, &storage_info_.FilesByPartition(),
+                          storage_info_.hash_fanout(), /*min_logical_level=*/0,
+                          storage_info_.num_levels() - 1,
+                          internal_comparator());
+        early_return = RunPickerLoop(&fp, should_stop, probe_file);
+      } else {
+        const uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
+      HashFilePicker fp(user_key, &storage_info_.FilesByPartition(),
+                        storage_info_.hash_fanout(), /*min_logical_level=*/0,
+                        storage_info_.num_levels() - 1,
+                        internal_comparator());
+
+      struct HashPartitionLevelLoadPlan {
+        explicit HashPartitionLevelLoadPlan(TableCache* table_cache_in)
+            : table_cache(table_cache_in) {}
+
+        ~HashPartitionLevelLoadPlan() { Reset(); }
+
+        int logical_level = -1;
+        bool load_started = false;
+        std::vector<const FileMetaData*> miss_files;
+        std::vector<TableCache::TypedHandle*> cache_handles;
+        TableCache* table_cache = nullptr;
+
+        void Reset() {
+          if (table_cache != nullptr) {
+            for (auto* handle : cache_handles) {
+              if (handle != nullptr) {
+                table_cache->get_cache().Release(handle);
+              }
+            }
+          }
+          logical_level = -1;
+          load_started = false;
+          miss_files.clear();
+          cache_handles.clear();
+        }
+      } load_plan(table_cache_);
+
+      auto prepare_load_plan = [&](const unsigned int hit_file_level) -> Status {
+        const int logical_level = static_cast<int>(hit_file_level);
+        if (load_plan.logical_level == logical_level) {
+          return Status::OK();
+        }
+
+        load_plan.Reset();
+        load_plan.logical_level = logical_level;
+
+        const auto* partition_files = FindHashPartitionFiles(
+            storage_info_, hash_value, logical_level);
+        if (partition_files == nullptr || partition_files->empty()) {
+          return Status::OK();
+        }
+
+        std::vector<const FileMetaData*> candidate_files;
+        if (logical_level == num_hash_levels) {
+          const FileMetaData* bottom_file = FindBottomLevelFile(
+              *partition_files, user_comparator(), user_key);
+          if (bottom_file != nullptr) {
+            candidate_files.push_back(bottom_file);
+          }
+        } else {
+          candidate_files.reserve(partition_files->size());
+          for (const auto* file_meta : *partition_files) {
+            candidate_files.push_back(file_meta);
+          }
+        }
+
+        for (const auto* file_meta : candidate_files) {
+          TableCache::TypedHandle* handle = nullptr;
+          Status cache_status = table_cache_->FindTable(
+              read_options, file_options_, *internal_comparator(), *file_meta,
+              &handle, mutable_cf_options_.prefix_extractor,
+              true /* no_io */, false /* record_read_stats */,
+              nullptr /* file_read_hist */, false /* skip_filters */, logical_level,
+              true /* prefetch_index_and_filter_in_cache */,
+              max_file_size_for_l0_meta_pin_, file_meta->temperature);
+          if (cache_status.ok()) {
+            if (handle != nullptr) {
+              load_plan.cache_handles.push_back(handle);
+            }
+            continue;
+          }
+          if (cache_status.IsIncomplete()) {
+            load_plan.miss_files.push_back(file_meta);
+            continue;
+          }
+          if (handle != nullptr) {
+            table_cache_->get_cache().Release(handle);
+          }
+          return cache_status;
+        }
+
+        return Status::OK();
+      };
+
+      FdWithKeyRange* f = fp.GetNextFile();
+      while (f != nullptr) {
+        const unsigned int hit_file_level = fp.GetHitFileLevel();
+        Status cache_status = prepare_load_plan(hit_file_level);
+        if (!cache_status.ok()) {
+          *status = cache_status;
+          return;
+        }
+
+        if (should_stop()) {
+          break;
+        }
+
+        if (!load_plan.load_started && load_plan.miss_files.size() >= 2 &&
+            std::find(load_plan.miss_files.begin(), load_plan.miss_files.end(),
+                      f->file_metadata) != load_plan.miss_files.end()) {
+          Status load_status = LoadHashPartitionTables(
+              env_, read_options, table_cache_, *internal_comparator(),
+              mutable_cf_options_.prefix_extractor, load_plan.miss_files,
+              static_cast<int>(hit_file_level), max_file_size_for_l0_meta_pin_);
+          if (!load_status.ok()) {
+            *status = load_status;
+            return;
+          }
+          load_plan.load_started = true;
+        }
+
+        if (probe_file(f->file_metadata, hit_file_level,
+                       fp.IsHitFileLastInLevel())) {
+          load_plan.Reset();
+          early_return = true;
+          break;
+        }
+        f = fp.GetNextFile();
+      }
+
+      load_plan.Reset();
+      }
+    }
+  } else {
+    FilePicker fp(user_key, ikey, &storage_info_.level_files_brief_,
+                  storage_info_.num_non_empty_levels_,
+                  &storage_info_.file_indexer_, user_comparator(),
+                  internal_comparator());
+    early_return = RunPickerLoop(&fp, should_stop, probe_file);
+  }
+  if (early_return) {
+    return;
   }
   if (db_statistics_ != nullptr) {
     get_context.ReportCounters();
@@ -2957,9 +3760,11 @@ Status Version::MultiGetAsync(
 bool Version::IsFilterSkipped(int level, bool is_file_last_in_level) {
   // Reaching the bottom level implies misses at all upper levels, so we'll
   // skip checking the filters when we predict a hit.
+  const int filter_skip_level =
+      UsesHashCompaction(cfd_) ? storage_info_.num_levels() - 1
+                               : storage_info_.num_non_empty_levels() - 1;
   return cfd_->ioptions()->optimize_filters_for_hits &&
-         (level > 0 || is_file_last_in_level) &&
-         level == storage_info_.num_non_empty_levels() - 1;
+         (level > 0 || is_file_last_in_level) && level == filter_skip_level;
 }
 
 void VersionStorageInfo::GenerateLevelFilesBrief() {
@@ -2972,7 +3777,14 @@ void VersionStorageInfo::GenerateLevelFilesBrief() {
 
 void VersionStorageInfo::PrepareForVersionAppend(
     const ImmutableOptions& immutable_options,
-    const MutableCFOptions& mutable_cf_options) {
+    const MutableCFOptions& mutable_cf_options,
+    bool enable_hash_partitioning) {
+  hash_fanout_ =
+      enable_hash_partitioning ? immutable_options.hash_fanout : 0;
+  if (!HashTreeRouting::IsValidFanout(hash_fanout_)) {
+    hash_fanout_ = 0;
+  }
+
   ComputeCompensatedSizes();
   UpdateNumNonEmptyLevels();
   CalculateBaseBytes(immutable_options, mutable_cf_options);
@@ -2984,10 +3796,12 @@ void VersionStorageInfo::PrepareForVersionAppend(
     GenerateBottommostFiles();
   }
   GenerateFileLocationIndex();
+  GenerateFilesByPartition(immutable_options, enable_hash_partitioning);
 }
 
 void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
-                            bool update_stats) {
+                            bool update_stats,
+                            bool recovering_hash_filters) {
   TEST_SYNC_POINT_CALLBACK(
       "Version::PrepareAppend:forced_check",
       reinterpret_cast<void*>(&storage_info_.force_consistency_checks_));
@@ -2996,7 +3810,26 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
     UpdateAccumulatedStats();
   }
 
-  storage_info_.PrepareForVersionAppend(*cfd_->ioptions(), mutable_cf_options);
+  storage_info_.PrepareForVersionAppend(*cfd_->ioptions(), mutable_cf_options,
+                                        UsesHashCompaction(cfd_));
+  (void)recovering_hash_filters;
+
+  TEST_SYNC_POINT_CALLBACK("Version::PrepareAppend:BeforeHashFilterRebuild",
+                           this);
+
+  const bool needs_hash_filter_rebuild =
+      hash_filter_state_ == nullptr ||
+      hash_filter_state_->generation != version_number_ ||
+      (hash_filter_state_->partitions.empty() &&
+       !storage_info_.FilesByPartition().empty());
+  if (needs_hash_filter_rebuild && cfd_ != nullptr &&
+      cfd_->hash_cuckoo_filter_mgr() != nullptr) {
+    hash_filter_state_ =
+        cfd_->hash_cuckoo_filter_mgr()->BuildVersionStateFromRouteShards(
+            version_number_, storage_info_, table_cache_,
+            cfd_->internal_comparator(), mutable_cf_options.prefix_extractor,
+            max_file_size_for_l0_meta_pin_);
+  }
 }
 
 bool Version::MaybeInitializeFileMetaData(FileMetaData* file_meta) {
@@ -3157,6 +3990,25 @@ void VersionStorageInfo::EstimateCompactionBytesNeeded(
     return;
   }
 
+  if (HashTreeRouting::IsValidFanout(hash_fanout_)) {
+    // Hash mode: sum bytes of excess files per non-bottom partition.
+    uint64_t total_excess_bytes = 0;
+    const size_t drain_threshold =
+        hash_fanout_ > 0 ? static_cast<size_t>(hash_fanout_ - 1) : 0;
+    for (const auto& [pid, pfiles] : files_by_partition_) {
+      if (pfiles.empty()) continue;
+      uint32_t logical_level = pfiles[0]->logical_level;
+      if (static_cast<int>(logical_level) >= num_levels() - 1) continue;
+      if (pfiles.size() <= drain_threshold) continue;
+      size_t excess = pfiles.size() - drain_threshold;
+      for (size_t i = pfiles.size() - excess; i < pfiles.size(); i++) {
+        total_excess_bytes += pfiles[i]->fd.GetFileSize();
+      }
+    }
+    estimated_compaction_needed_bytes_ = total_excess_bytes;
+    return;
+  }
+
   // Start from Level 0, if level 0 qualifies compaction to level 1,
   // we estimate the size of compaction.
   // Then we move on to the next level and see whether it qualifies compaction
@@ -3273,7 +4125,74 @@ void VersionStorageInfo::ComputeCompactionScore(
   const double kScoreScale = 10.0;
   for (int level = 0; level <= MaxInputLevel(); level++) {
     double score;
-    if (level == 0) {
+    if (level == 0 && HashTreeRouting::IsValidFanout(hash_fanout_)) {
+      int num_hash_levels = num_levels() - 1;
+      // Hash compaction: score based on max partition file count vs fanout
+      double max_partition_score = 0.0;
+
+      // Compute the worst excess epoch over any single hash path.
+      // excess(path) = Σ max(0, n_i(path) - (f-1)) * f^i
+      // where n_i(path) is the non-compacting SST count of the unique
+      // partition on that path at logical level i.
+      UnorderedMap<uint32_t, uint32_t> non_compacting_counts;
+      for (const auto& [pid, pfiles] : files_by_partition_) {
+        if (pfiles.empty()) continue;
+        uint32_t logical_level = pid >> 28;
+        if (static_cast<int>(logical_level) >= num_hash_levels) {
+          continue;
+        }
+
+        uint32_t non_compacting = 0;
+        for (const auto* f : pfiles) {
+          if (!f->being_compacted) {
+            ++non_compacting;
+          }
+        }
+        if (non_compacting > 0) {
+          non_compacting_counts[pid] = non_compacting;
+          max_partition_score =
+              std::max(max_partition_score,
+                       static_cast<double>(non_compacting) / hash_fanout_);
+        }
+      }
+      int excess = 0;
+      if (!non_compacting_counts.empty()) {
+        for (const auto& [pid, count] : non_compacting_counts) {
+          (void)count;
+          const int leaf_level =
+              static_cast<int>(HashTreeRouting::PartitionLevel(pid));
+
+          int path_excess = 0;
+          uint32_t power = 1;
+          for (int level_idx = 0; level_idx <= leaf_level; ++level_idx) {
+            const uint32_t ancestor_pid =
+                HashTreeRouting::ProjectPartitionIdToLevel(
+                    hash_fanout_, pid, static_cast<uint32_t>(level_idx));
+            const auto it = non_compacting_counts.find(ancestor_pid);
+            const uint32_t level_count =
+                it == non_compacting_counts.end() ? 0 : it->second;
+            const int level_excess = static_cast<int>(level_count) -
+                                     static_cast<int>(hash_fanout_ - 1);
+            if (level_excess > 0) {
+              path_excess += level_excess * static_cast<int>(power);
+            }
+            power *= hash_fanout_;
+          }
+          excess = std::max(excess, path_excess);
+        }
+      }
+      set_l0_delay_trigger_count(excess);
+
+      // Keep canonical threshold semantics while boosting scheduling
+      // aggressiveness when hash backlog exists.
+      score = max_partition_score;
+      if (excess > 0) {
+        const double drain_boost =
+            std::min(4.0, static_cast<double>(excess) /
+                               static_cast<double>(std::max(1u, hash_fanout_)));
+        score = std::max(score, 1.0 + drain_boost);
+      }
+    } else if (level == 0) {
       // We treat level-0 specially by bounding the number of files
       // instead of number of bytes for two reasons:
       //
@@ -4013,6 +4932,70 @@ void VersionStorageInfo::GenerateFileLocationIndex() {
   }
 }
 
+void VersionStorageInfo::GenerateFilesByPartition(
+    const ImmutableOptions& immutable_options,
+    bool enable_hash_partitioning) {
+  files_by_partition_.clear();
+  if (!enable_hash_partitioning) {
+    hash_fanout_ = 0;
+    return;
+  }
+  hash_fanout_ = immutable_options.hash_fanout;
+
+  if (!HashTreeRouting::IsValidFanout(hash_fanout_)) {
+    return;
+  }
+
+  for (FileMetaData* f : files_[0]) {
+    Slice user_key = f->smallest.user_key();
+    if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+      continue;
+    }
+    uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
+    uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+        hash_fanout_, f->logical_level, hash_value);
+    files_by_partition_[partition_id].push_back(f);
+  }
+
+  const uint32_t bottom_level =
+      static_cast<uint32_t>(std::max(0, num_levels_ - 1));
+  for (auto& [partition_id, files] : files_by_partition_) {
+    const uint32_t logical_level =
+        HashTreeRouting::PartitionLevel(partition_id);
+    if (logical_level == bottom_level) {
+      std::sort(files.begin(), files.end(),
+                [this](const FileMetaData* a, const FileMetaData* b) {
+                  int cmp = user_comparator_->CompareWithoutTimestamp(
+                      a->smallest.user_key(), b->smallest.user_key());
+                  if (cmp != 0) {
+                    return cmp < 0;
+                  }
+                  cmp = user_comparator_->CompareWithoutTimestamp(
+                      a->largest.user_key(), b->largest.user_key());
+                  if (cmp != 0) {
+                    return cmp < 0;
+                  }
+                  return a->fd.GetNumber() < b->fd.GetNumber();
+                });
+      continue;
+    }
+
+    std::sort(files.begin(), files.end(),
+              [](const FileMetaData* a, const FileMetaData* b) {
+                if (a->epoch_number != b->epoch_number) {
+                  return a->epoch_number > b->epoch_number;
+                }
+                if (a->fd.largest_seqno != b->fd.largest_seqno) {
+                  return a->fd.largest_seqno > b->fd.largest_seqno;
+                }
+                if (a->fd.smallest_seqno != b->fd.smallest_seqno) {
+                  return a->fd.smallest_seqno > b->fd.smallest_seqno;
+                }
+                return a->fd.GetNumber() > b->fd.GetNumber();
+              });
+  }
+}
+
 void VersionStorageInfo::UpdateOldestSnapshot(SequenceNumber seqnum) {
   assert(seqnum >= oldest_snapshot_seqnum_);
   oldest_snapshot_seqnum_ = seqnum;
@@ -4447,7 +5430,11 @@ void VersionStorageInfo::CalculateBaseBytes(const ImmutableOptions& ioptions,
   // Special logic to set number of sorted runs.
   // It is to match the previous behavior when all files are in L0.
   int num_l0_count = static_cast<int>(files_[0].size());
-  if (compaction_style_ == kCompactionStyleUniversal) {
+  if (HashTreeRouting::IsValidFanout(hash_fanout_)) {
+    // Hash mode: accurate value computed later in ComputeCompactionScore().
+    // Set to 0 here to avoid spurious stall from raw physical L0 count.
+    num_l0_count = 0;
+  } else if (compaction_style_ == kCompactionStyleUniversal) {
     // For universal compaction, we use level0 score to indicate
     // compaction score for the whole DB. Adding other levels as if
     // they are L0 files.
@@ -4757,6 +5744,7 @@ struct VersionSet::ManifestWriter {
   ColumnFamilyData* cfd;
   const MutableCFOptions mutable_cf_options;
   const autovector<VersionEdit*>& edit_list;
+  autovector<std::shared_ptr<HashFilterDelta>> hash_filter_deltas;
   const std::function<void(const Status&)> manifest_write_callback;
 
   explicit ManifestWriter(
@@ -4770,6 +5758,14 @@ struct VersionSet::ManifestWriter {
         edit_list(e),
         manifest_write_callback(manifest_wcb) {}
   ~ManifestWriter() { status.PermitUncheckedError(); }
+
+  void CaptureHashFilterDeltas() {
+    hash_filter_deltas.clear();
+    hash_filter_deltas.reserve(edit_list.size());
+    for (const auto& edit : edit_list) {
+      hash_filter_deltas.push_back(edit->GetHashFilterDelta());
+    }
+  }
 
   bool IsAllWalEdits() const {
     bool all_wal_edits = true;
@@ -4943,7 +5939,8 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
 Status VersionSet::ProcessManifestWrites(
     std::deque<ManifestWriter>& writers, InstrumentedMutex* mu,
     FSDirectory* dir_contains_current_file, bool new_descriptor_log,
-    const ColumnFamilyOptions* new_cf_options) {
+    const ColumnFamilyOptions* new_cf_options,
+    bool recovering_hash_filters) {
   mu->AssertHeld();
   assert(!writers.empty());
   ManifestWriter& first_writer = writers.front();
@@ -5086,7 +6083,10 @@ Status VersionSet::ProcessManifestWrites(
         TEST_SYNC_POINT_CALLBACK("VersionSet::ProcessManifestWrites:NewVersion",
                                  version);
       }
-      for (const auto& e : last_writer->edit_list) {
+      for (size_t edit_index = 0; edit_index < last_writer->edit_list.size();
+           ++edit_index) {
+        VersionEdit* e = last_writer->edit_list[edit_index];
+        const auto& hash_filter_delta = last_writer->hash_filter_deltas[edit_index];
         if (e->is_in_atomic_group_) {
           if (batch_edits.empty() || !batch_edits.back()->is_in_atomic_group_ ||
               (batch_edits.back()->is_in_atomic_group_ &&
@@ -5105,6 +6105,66 @@ Status VersionSet::ProcessManifestWrites(
           }
           cleanupFn(s);
           return s;
+        }
+        if (version != nullptr && last_writer->cfd != nullptr) {
+          auto* filter_mgr = last_writer->cfd->hash_cuckoo_filter_mgr();
+          if (filter_mgr != nullptr && hash_filter_delta != nullptr &&
+              !hash_filter_delta->empty()) {
+            auto base_state = version->hash_filter_state();
+            if (!base_state) {
+              if (last_writer->cfd->current() != nullptr) {
+                base_state = last_writer->cfd->current()->hash_filter_state();
+              }
+            }
+            if (!base_state) {
+              uint64_t base_generation_key = 0;
+              if (last_writer->cfd->current() != nullptr &&
+                  last_writer->cfd->current()->storage_info() != nullptr) {
+                base_generation_key =
+                    HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
+                        *last_writer->cfd->current()->storage_info());
+              }
+              base_state = filter_mgr->NewVersionState(
+                  /*generation=*/0, base_generation_key);
+            }
+            auto new_state =
+                filter_mgr->ApplyDelta(base_state, *hash_filter_delta,
+                                       version->version_number(),
+                                       version->storage_info());
+            version->set_hash_filter_state(std::move(new_state));
+            if (hash_filter_delta->FromCompaction()) {
+              const MutableCFOptions* latest_mutable_cf_options =
+                  last_writer->cfd->GetLatestMutableCFOptions();
+              auto* table_cache = const_cast<TableCache*>(
+                  last_writer->cfd->table_cache());
+              if (latest_mutable_cf_options != nullptr &&
+                  table_cache != nullptr) {
+                HashFilterAuthoritativeRebuildOptions rebuild_options;
+                rebuild_options.expected_generation = version->version_number();
+                rebuild_options.require_entries_below_capacity = true;
+                rebuild_options.bucket_miss_pollution_threshold = 0.6;
+                for (const auto& [partition_id, ignored_delta] :
+                     hash_filter_delta->partitions()) {
+                  (void)ignored_delta;
+                  const auto* base_partition_filter =
+                      base_state->FindPartitionBaseFilter(partition_id);
+                  rebuild_options.pre_compaction_total_entries =
+                      base_partition_filter != nullptr &&
+                              *base_partition_filter != nullptr
+                          ? static_cast<uint64_t>((*base_partition_filter)->Size())
+                          : 0ULL;
+                  bool submitted = false;
+                  (void)filter_mgr->SubmitAuthoritativeRebuildAsync(
+                      &version->mutable_hash_filter_state(), partition_id,
+                      *version->storage_info(), table_cache,
+                      last_writer->cfd->internal_comparator(),
+                      latest_mutable_cf_options->prefix_extractor,
+                      /*max_file_size_for_l0_meta_pin=*/0, rebuild_options,
+                      /*after_compaction=*/true, &submitted);
+                }
+              }
+            }
+          }
         }
         batch_edits.push_back(e);
       }
@@ -5265,7 +6325,8 @@ Status VersionSet::ProcessManifestWrites(
         constexpr bool update_stats = true;
 
         for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
-          versions[i]->PrepareAppend(*mutable_cf_options_ptrs[i], update_stats);
+          versions[i]->PrepareAppend(*mutable_cf_options_ptrs[i], update_stats,
+                                     recovering_hash_filters);
         }
       }
 
@@ -5313,8 +6374,14 @@ Status VersionSet::ProcessManifestWrites(
           break;
         }
 
-        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %llu and update log lsn %llu succeed",
-                       new_descriptor_log ? pending_manifest_file_number_ : manifest_file_number_, e->GetXlogLsn());
+        ROCKS_LOG_INFO(
+            db_options_->info_log,
+            "Write manifest %" PRIu64 " and update log lsn %" PRIu64
+            " succeed",
+            static_cast<uint64_t>(new_descriptor_log
+                                      ? pending_manifest_file_number_
+                                      : manifest_file_number_),
+            static_cast<uint64_t>(e->GetXlogLsn()));
       }
 
       if (s.ok()) {
@@ -5332,9 +6399,10 @@ Status VersionSet::ProcessManifestWrites(
           ROCKS_LOG_FATAL(
               db_options_->info_log,
               "New version edit write to xlog succeed but some following "
-              "operation(manifest %llu) failed, error=%s",
-              new_descriptor_log ? pending_manifest_file_number_
-                                 : manifest_file_number_,
+              "operation(manifest %" PRIu64 ") failed, error=%s",
+              static_cast<uint64_t>(new_descriptor_log
+                                        ? pending_manifest_file_number_
+                                        : manifest_file_number_),
               s.ToString().c_str());
           LogFlush(db_options_->info_log);
           abort();
@@ -5467,6 +6535,38 @@ Status VersionSet::ProcessManifestWrites(
         ColumnFamilyData* cfd = versions[i]->cfd_;
         AppendVersion(cfd, versions[i]);
       }
+
+      for (const auto* version : versions) {
+        if (version == nullptr || version->hash_filter_state() == nullptr) {
+          continue;
+        }
+        uint64_t generation_key =
+            HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
+                *version->storage_info());
+        // SaveTo() has finalized the version layout, so publish the key from
+        // the finalized storage info that readers will use.
+        version->hash_filter_state()->generation_store_key = generation_key;
+        TEST_SYNC_POINT_CALLBACK(
+          "VersionSet::ProcessManifestWrites:PublishHashFilterState",
+          &generation_key);
+        ColumnFamilyData* cfd = version->cfd();
+        HashCuckooFilterManager* filter_mgr =
+            cfd != nullptr ? cfd->hash_cuckoo_filter_mgr() : nullptr;
+        if (filter_mgr == nullptr) {
+          continue;
+        }
+        const Status publish_status =
+            filter_mgr->PublishVersionState(*version->hash_filter_state(),
+                                            generation_key);
+        if (!publish_status.ok()) {
+          ROCKS_LOG_WARN(db_options_->info_log,
+                         "Failed to publish hash filter state for version %" PRIu64
+                         ": %s\n",
+                         version->version_number(),
+                         publish_status.ToString().c_str());
+          continue;
+        }
+      }
     }
     assert(max_last_sequence >= descriptor_last_sequence_);
     descriptor_last_sequence_ = max_last_sequence;
@@ -5573,6 +6673,7 @@ Status VersionSet::LogAndApply(
     const autovector<autovector<VersionEdit*>>& edit_lists,
     InstrumentedMutex* mu, FSDirectory* dir_contains_current_file,
     bool new_descriptor_log, const ColumnFamilyOptions* new_cf_options,
+    bool recovering_hash_filters,
     const std::vector<std::function<void(const Status&)>>& manifest_wcbs) {
   mu->AssertHeld();
   int num_edits = 0;
@@ -5607,6 +6708,7 @@ Status VersionSet::LogAndApply(
         manifest_wcbs.empty() ? [](const Status&) {} : manifest_wcbs[i];
     writers.emplace_back(mu, column_family_datas[i],
                          *mutable_cf_options_list[i], edit_lists[i], wcb);
+    writers.back().CaptureHashFilterDeltas();
     manifest_writers_.push_back(&writers[i]);
   }
   assert(!writers.empty());
@@ -5647,7 +6749,8 @@ Status VersionSet::LogAndApply(
     return Status::ColumnFamilyDropped();
   }
   return ProcessManifestWrites(writers, mu, dir_contains_current_file,
-                               new_descriptor_log, new_cf_options);
+                               new_descriptor_log, new_cf_options,
+                               recovering_hash_filters);
 }
 
 void VersionSet::LogAndApplyCFHelper(VersionEdit* edit,
@@ -5775,7 +6878,8 @@ Status VersionSet::Recover(
     VersionEditHandler handler(
         read_only, column_families, const_cast<VersionSet*>(this),
         /*track_missing_files=*/false, no_error_if_files_missing, io_tracer_,
-        EpochNumberRequirement::kMightMissing);
+        EpochNumberRequirement::kMightMissing,
+        /*recovering_hash_filters=*/true);
     handler.Iterate(reader, &log_read_status);
     s = handler.status();
     if (s.ok()) {
@@ -5947,7 +7051,8 @@ Status VersionSet::TryRecoverFromOneManifest(
                      /*checksum=*/true, /*log_num=*/0);
   VersionEditHandlerPointInTime handler_pit(
       read_only, column_families, const_cast<VersionSet*>(this), io_tracer_,
-      EpochNumberRequirement::kMightMissing);
+      EpochNumberRequirement::kMightMissing,
+      /*recovering_hash_filters=*/true);
 
   handler_pit.Iterate(reader, &s);
 
@@ -6339,13 +7444,48 @@ Status VersionSet::WriteCurrentStateToManifest(
 
       Version* prev_version = cfd->GetVgroupPrevVersion(version);
 
+      auto same_persisted_file_state = [](const FileMetaData* lhs,
+                                          const FileMetaData* rhs) {
+        assert(lhs != nullptr);
+        assert(rhs != nullptr);
+        return lhs->fd.GetPathId() == rhs->fd.GetPathId() &&
+               lhs->fd.GetFileSize() == rhs->fd.GetFileSize() &&
+               lhs->smallest.Encode() == rhs->smallest.Encode() &&
+               lhs->largest.Encode() == rhs->largest.Encode() &&
+               lhs->fd.smallest_seqno == rhs->fd.smallest_seqno &&
+               lhs->fd.largest_seqno == rhs->fd.largest_seqno &&
+               lhs->fd.non_zero_smallest_seqno ==
+                   rhs->fd.non_zero_smallest_seqno &&
+               lhs->marked_for_compaction == rhs->marked_for_compaction &&
+               lhs->temperature == rhs->temperature &&
+               lhs->oldest_blob_file_number == rhs->oldest_blob_file_number &&
+               lhs->oldest_ancester_time == rhs->oldest_ancester_time &&
+               lhs->file_creation_time == rhs->file_creation_time &&
+               lhs->epoch_number == rhs->epoch_number &&
+               lhs->file_checksum == rhs->file_checksum &&
+               lhs->file_checksum_func_name == rhs->file_checksum_func_name &&
+               lhs->unique_id == rhs->unique_id &&
+               lhs->compensated_range_deletion_size ==
+                   rhs->compensated_range_deletion_size &&
+               lhs->logical_level == rhs->logical_level &&
+               lhs->origin_name == rhs->origin_name;
+      };
+      const std::vector<FileMetaData*> empty_level_files;
+
       for (int level = 0; level < cfd->NumberLevels(); level++) {
-        for (const auto& f : version->storage_info()->LevelFiles(level)) {
+        const auto& level_files = version->storage_info()->LevelFiles(level);
+        const auto& prev_level_files =
+            prev_version != cfd->dummy_versions()
+                ? prev_version->storage_info()->LevelFiles(level)
+                : empty_level_files;
+
+        for (const auto& f : level_files) {
+          assert(f);
           bool found = false;
           if (prev_version != cfd->dummy_versions()) {
-            for (const auto& pf : prev_version->storage_info()->LevelFiles(level)) {
+            for (const auto& pf : prev_level_files) {
               if (f->fd.GetNumber() == pf->fd.GetNumber()) {
-                found = true;
+                found = same_persisted_file_state(f, pf);
                 break;
               }
             }
@@ -6357,47 +7497,107 @@ Status VersionSet::WriteCurrentStateToManifest(
                 f->fd.smallest_seqno, f->fd.largest_seqno,
                 f->fd.non_zero_smallest_seqno, f->marked_for_compaction,
                 f->temperature, f->oldest_blob_file_number,
-                f->oldest_ancester_time, f->file_creation_time, f->epoch_number,
-                f->file_checksum, f->file_checksum_func_name, f->unique_id,
-                f->compensated_range_deletion_size, f->origin_name);
+                f->oldest_ancester_time, f->file_creation_time,
+                f->epoch_number, f->file_checksum,
+                f->file_checksum_func_name, f->unique_id,
+                f->compensated_range_deletion_size, f->logical_level,
+                f->origin_name);
           }
         }
 
         if (prev_version != cfd->dummy_versions()) {
-          for (const auto& pf : prev_version->storage_info()->LevelFiles(level)) {
+          for (const auto& pf : prev_level_files) {
             bool found = false;
-            for (const auto& f : version->storage_info()->LevelFiles(level)) {
+            bool same_state = false;
+            for (const auto& f : level_files) {
               if (pf->fd.GetNumber() == f->fd.GetNumber()) {
                 found = true;
+                same_state = same_persisted_file_state(f, pf);
                 break;
               }
             }
-            if (!found) {
+            if (!found || !same_state) {
               edit.DeleteFile(level, pf->fd.GetNumber());
             }
           }
         }
       }
 
-      const auto* current = cfd->current();
-      assert(current);
-      const auto* vstorage = current->storage_info();
+      const auto* vstorage = version->storage_info();
       assert(vstorage);
-      
+
       edit.SetCompactCursors(vstorage->GetCompactCursors());
 
       const auto& blob_files = vstorage->GetBlobFiles();
-      for (const auto& meta : blob_files) {
-        assert(meta);
+      const auto* prev_vstorage =
+          prev_version != cfd->dummy_versions() ? prev_version->storage_info()
+                                                : nullptr;
+      assert(prev_vstorage != nullptr || prev_version == cfd->dummy_versions());
+      const VersionStorageInfo::BlobFiles empty_blob_files;
+      const auto& prev_blob_files =
+          prev_vstorage != nullptr ? prev_vstorage->GetBlobFiles()
+                                   : empty_blob_files;
 
-        const uint64_t blob_file_number = meta->GetBlobFileNumber();
+      auto blob_it = blob_files.begin();
+      auto prev_blob_it = prev_blob_files.begin();
+      while (blob_it != blob_files.end() || prev_blob_it != prev_blob_files.end()) {
+        if (prev_blob_it == prev_blob_files.end() ||
+            (blob_it != blob_files.end() &&
+             (*blob_it)->GetBlobFileNumber() <
+                 (*prev_blob_it)->GetBlobFileNumber())) {
+          const auto& meta = *blob_it++;
+          assert(meta);
 
-        edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
-                         meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
-                         meta->GetChecksumValue());
-        if (meta->GetGarbageBlobCount() > 0) {
-          edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
-                                  meta->GetGarbageBlobBytes());
+          const uint64_t blob_file_number = meta->GetBlobFileNumber();
+
+          edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
+                           meta->GetTotalBlobBytes(),
+                           meta->GetChecksumMethod(),
+                           meta->GetChecksumValue());
+          if (meta->GetGarbageBlobCount() > 0) {
+            edit.AddBlobFileGarbage(blob_file_number,
+                                    meta->GetGarbageBlobCount(),
+                                    meta->GetGarbageBlobBytes());
+          }
+          continue;
+        }
+
+        if (blob_it == blob_files.end() ||
+            (*prev_blob_it)->GetBlobFileNumber() <
+                (*blob_it)->GetBlobFileNumber()) {
+          const auto& meta = *prev_blob_it++;
+          assert(meta);
+
+          const uint64_t remaining_blob_count =
+              meta->GetTotalBlobCount() - meta->GetGarbageBlobCount();
+          const uint64_t remaining_blob_bytes =
+              meta->GetTotalBlobBytes() - meta->GetGarbageBlobBytes();
+          if (remaining_blob_count > 0 || remaining_blob_bytes > 0) {
+            edit.AddBlobFileGarbage(meta->GetBlobFileNumber(),
+                                    remaining_blob_count, remaining_blob_bytes);
+          }
+          continue;
+        }
+
+        const auto& curr_meta = *blob_it++;
+        const auto& prev_meta = *prev_blob_it++;
+        assert(curr_meta);
+        assert(prev_meta);
+        assert(curr_meta->GetBlobFileNumber() == prev_meta->GetBlobFileNumber());
+        assert(curr_meta->GetTotalBlobCount() == prev_meta->GetTotalBlobCount());
+        assert(curr_meta->GetTotalBlobBytes() == prev_meta->GetTotalBlobBytes());
+        assert(curr_meta->GetGarbageBlobCount() >=
+               prev_meta->GetGarbageBlobCount());
+        assert(curr_meta->GetGarbageBlobBytes() >=
+               prev_meta->GetGarbageBlobBytes());
+
+        const uint64_t garbage_blob_count =
+            curr_meta->GetGarbageBlobCount() - prev_meta->GetGarbageBlobCount();
+        const uint64_t garbage_blob_bytes =
+            curr_meta->GetGarbageBlobBytes() - prev_meta->GetGarbageBlobBytes();
+        if (garbage_blob_count > 0 || garbage_blob_bytes > 0) {
+          edit.AddBlobFileGarbage(curr_meta->GetBlobFileNumber(),
+                                  garbage_blob_count, garbage_blob_bytes);
         }
       }
 
@@ -6743,9 +7943,14 @@ InternalIterator* VersionSet::MakeInputIterator(
   // Level-0 files have to be merged together.  For other levels,
   // we will make a concatenating iterator per level.
   // TODO(opt): use concatenating iterator for level-0 if there is no overlap
-  const size_t space = (c->level() == 0 ? c->input_levels(0)->num_files +
-                                              c->num_input_levels() - 1
-                                        : c->num_input_levels());
+  // Compute iterator space: L0 inputs need one iterator per file; non-L0
+  // inputs use a single concatenating iterator per level.
+  size_t space;
+  if (c->level() == 0) {
+    space = c->input_levels(0)->num_files + c->num_input_levels() - 1;
+  } else {
+    space = c->num_input_levels();
+  }
   InternalIterator** list = new InternalIterator*[space];
   // First item in the pair is a pointer to range tombstones.
   // Second item is a pointer to a member of a LevelIterator,
@@ -6923,6 +8128,8 @@ void VersionSet::GetObsoleteFiles(std::vector<ObsoleteFileInfo>* files,
 ColumnFamilyData* VersionSet::CreateColumnFamily(
     const ColumnFamilyOptions& cf_options, const VersionEdit* edit) {
   assert(edit->is_column_family_add_);
+  const ColumnFamilyOptions sanitized_cf_options = SanitizeOptionsForCFName(
+      *db_options_, cf_options, edit->column_family_name_);
 
   MutableCFOptions dummy_cf_options;
   Version* dummy_versions =
@@ -6932,7 +8139,7 @@ ColumnFamilyData* VersionSet::CreateColumnFamily(
   dummy_versions->Ref();
   auto new_cfd = column_family_set_->CreateColumnFamily(
       edit->column_family_name_, edit->column_family_, dummy_versions,
-      cf_options);
+      sanitized_cf_options);
 
   Version* v = new Version(new_cfd, this, file_options_,
                            *new_cfd->GetLatestMutableCFOptions(), io_tracer_,

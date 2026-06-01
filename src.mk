@@ -36,6 +36,7 @@ LIB_SOURCES =                                                   \
   db/compaction/compaction_picker.cc                            \
   db/compaction/compaction_picker_fifo.cc                       \
   db/compaction/compaction_picker_level.cc                      \
+  db/compaction/compaction_picker_hash.cc                       \
   db/compaction/compaction_picker_universal.cc                  \
   db/compaction/compaction_service_job.cc                       \
   db/compaction/compaction_state.cc                             \
@@ -242,6 +243,10 @@ LIB_SOURCES =                                                   \
   util/data_structure.cc                                        \
   util/dynamic_bloom.cc                                         \
   util/hash.cc                                                  \
+  util/hash_cuckoo_filter_manager.cc                            \
+  util/hash_filter_file_format.cc                               \
+  util/hash_filter_mmap_store.cc                                \
+  util/kse_helper.cc                                            \
   util/murmurhash.cc                                            \
   util/random.cc                                                \
   util/rate_limiter.cc                                          \
@@ -331,6 +336,7 @@ LIB_SOURCES =                                                   \
   utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc\
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc      \
   utilities/transactions/gaussdb/callback.cc                    \
+  utilities/transactions/gaussdb/dump_write_batch.cc            \
   utilities/transactions/gaussdb/db_impl_gaussdb.cc             \
   utilities/transactions/gaussdb/xlog/xlog.cc                   \
   utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc      \

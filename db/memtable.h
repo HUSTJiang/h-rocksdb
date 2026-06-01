@@ -31,6 +31,7 @@
 #include "util/dynamic_bloom.h"
 #include "util/hash.h"
 #include "util/hash_containers.h"
+#include "util/math.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -601,6 +602,12 @@ class MemTable {
   // Timestamp of oldest key
   std::atomic<uint64_t> oldest_key_time_;
 
+  // Hash-compaction-only per-partition payload accounting used by
+  // partition-aware flush triggering.
+  const uint32_t hash_fanout_;
+  const uint32_t hash_partition_shift_;
+  std::unique_ptr<std::atomic<uint64_t>[]> partition_data_size_bytes_;
+
   // Memtable id to track flush.
   uint64_t id_ = 0;
 
@@ -621,6 +628,9 @@ class MemTable {
   void UpdateFlushState();
 
   void UpdateOldestKeyTime();
+  bool ShouldFlushNowByHashPartition(size_t write_buffer_size) const;
+  void AccountPartitionDataSize(ValueType type, const Slice& key,
+                                uint32_t encoded_len);
 
   void GetFromTable(const LookupKey& key,
                     SequenceNumber max_covering_tombstone_seq, bool do_merge,

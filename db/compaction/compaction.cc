@@ -217,7 +217,10 @@ Compaction::Compaction(
     bool _deletion_compaction, bool l0_files_might_overlap,
     CompactionReason _compaction_reason,
     BlobGarbageCollectionPolicy _blob_garbage_collection_policy,
-    double _blob_garbage_collection_age_cutoff)
+    double _blob_garbage_collection_age_cutoff,
+    bool _is_hash_scatter_compaction, bool _is_hash_level_compaction,
+    std::vector<uint32_t> _hash_target_partition_ids,
+    uint32_t _hash_input_logical_level)
     : input_vstorage_(vstorage),
       start_level_(_inputs[0].level),
       output_level_(_output_level),
@@ -239,19 +242,24 @@ Compaction::Compaction(
       grandparents_(std::move(_grandparents)),
       score_(_score),
       bottommost_level_(
+          _is_hash_level_compaction ||
           // For simplicity, we don't support the concept of "bottommost level"
           // with
           // `CompactionReason::kExternalSstIngestion` and
           // `CompactionReason::kRefitLevel`
-          (_compaction_reason == CompactionReason::kExternalSstIngestion ||
-           _compaction_reason == CompactionReason::kRefitLevel)
-              ? false
-              : IsBottommostLevel(output_level_, vstorage, inputs_)),
+          ((_compaction_reason == CompactionReason::kExternalSstIngestion ||
+            _compaction_reason == CompactionReason::kRefitLevel)
+               ? false
+               : IsBottommostLevel(output_level_, vstorage, inputs_))),
       is_full_compaction_(IsFullCompaction(vstorage, inputs_)),
       is_manual_compaction_(_manual_compaction),
       trim_ts_(_trim_ts),
       is_trivial_move_(false),
       compaction_reason_(_compaction_reason),
+      is_hash_scatter_compaction_(_is_hash_scatter_compaction),
+      is_hash_level_compaction_(_is_hash_level_compaction),
+      hash_target_partition_ids_(std::move(_hash_target_partition_ids)),
+      hash_input_logical_level_(_hash_input_logical_level),
       notify_on_compaction_completion_(false),
       enable_blob_garbage_collection_(
           _blob_garbage_collection_policy == BlobGarbageCollectionPolicy::kForce
@@ -716,6 +724,11 @@ std::unique_ptr<SstPartitioner> Compaction::CreateSstPartitioner() const {
   context.output_level = output_level_;
   context.smallest_user_key = smallest_user_key_;
   context.largest_user_key = largest_user_key_;
+  context.hash_fanout = immutable_options_.hash_fanout;
+  const uint32_t max_logical_level =
+      static_cast<uint32_t>(std::max(0, immutable_options_.num_levels - 1));
+  context.logical_output_level =
+      std::min(hash_input_logical_level_ + 1, max_logical_level);
   return immutable_options_.sst_partitioner_factory->CreatePartitioner(context);
 }
 

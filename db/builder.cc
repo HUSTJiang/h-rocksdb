@@ -16,6 +16,7 @@
 #include "db/blob/blob_file_builder.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/event_helpers.h"
+#include "db/hash_compaction_util.h"
 #include "db/internal_stats.h"
 #include "db/merge_helper.h"
 #include "db/output_validator.h"
@@ -39,11 +40,13 @@
 #include "table/internal_iterator.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/cast_util.h"
+#include "util/hash_filter_types.h"
+#include "util/hash_key_adapter.h"
+#include "util/hash_tree_routing.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
-
-class TableFactory;
 
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,
                               WritableFileWriter* file) {
@@ -73,7 +76,7 @@ Status BuildTable(
     const std::string* full_history_ts_low,
     BlobFileCompletionCallback* blob_callback, Version* version,
     uint64_t* num_input_entries, uint64_t* memtable_payload_bytes,
-    uint64_t* memtable_garbage_bytes) {
+    uint64_t* memtable_garbage_bytes, HashFilterDelta* hash_filter_delta) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -173,12 +176,27 @@ Status BuildTable(
 
       builder = NewTableBuilder(tboptions, file_writer.get());
     }
+    const bool enable_hash_metadata =
+        hash_filter_delta != nullptr &&
+        IsIndexColumnFamilyName(tboptions.column_family_name) &&
+        HashTreeRouting::IsValidFanout(tboptions.ioptions.hash_fanout);
+
+    BlockBasedTableBuilder* route_shard_builder = nullptr;
+    if (enable_hash_metadata && !tboptions.is_bottommost &&
+        builder != nullptr && tboptions.ioptions.table_factory != nullptr &&
+        tboptions.ioptions.table_factory->IsInstanceOf(
+            TableFactory::kBlockBasedTableName())) {
+      route_shard_builder = static_cast_with_check<BlockBasedTableBuilder>(
+          builder);
+    }
 
     auto ucmp = tboptions.internal_comparator.user_comparator();
     MergeHelper merge(
         env, ucmp, ioptions.merge_operator.get(), compaction_filter.get(),
         ioptions.logger, true /* internal key corruption is not ok */,
         snapshots.empty() ? 0 : snapshots.back(), snapshot_checker);
+
+    size_t hash_metadata_entry_count = 0;
 
     std::unique_ptr<BlobFileBuilder> blob_file_builder(
         (mutable_cf_options.enable_blob_files &&
@@ -218,6 +236,33 @@ Status BuildTable(
         break;
       }
       builder->Add(key, value);
+
+      // Populate cuckoo Filter during flush
+      if (enable_hash_metadata) {
+        ++hash_metadata_entry_count;
+        const Slice& user_key = ikey.user_key;
+        assert(user_key.size() >= HashKeyAdapter::kPrefixLen);
+        uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
+        KSE key_kse{};
+        if (version != nullptr &&
+            HashTreeRouting::IsValidFanout(ioptions.hash_fanout)) {
+          key_kse = KSEHelper::Encode(KSEHelper::ComputeEpochFromVersionStorage(
+              ioptions.hash_fanout, ioptions.num_levels - 1,
+              *version->storage_info(), hash_value));
+        }
+        // Route shards and filter deltas must use the actual logical level
+        // of the file being built. Flush output lives at level 0, while
+        // compaction output may target a higher logical level.
+        const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+            tboptions.ioptions.hash_fanout,
+            static_cast<uint32_t>(tboptions.level_at_creation), hash_value);
+        uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+        hash_filter_delta->AddUpsert(partition_id, filter_key, key_kse);
+        if (route_shard_builder != nullptr) {
+          route_shard_builder->AddHashRouteEntry(partition_id, hash_value,
+                                                 key_kse.value);
+        }
+      }
 
       s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
       if (!s.ok()) {
