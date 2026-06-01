@@ -593,6 +593,18 @@ Status DBImpl::Recover(
     }
   }
 
+  if (s.ok() && !read_only) {
+    for (const auto& cf : column_families) {
+      if (!IsDeltaColumnFamilyName(cf.name) ||
+          !cf.options.delta_options.enable_gdct) {
+        continue;
+      }
+      ImmutableOptions hotspot_options(immutable_db_options_, cf.options);
+      InitializeHotspotManager(hotspot_options, cf.name);
+      break;
+    }
+  }
+
   if (IsWalWriteToXlog() && recovery_ctx->stream_ != nullptr) {
     return RecoverFromXLOG(recovery_ctx);
   }

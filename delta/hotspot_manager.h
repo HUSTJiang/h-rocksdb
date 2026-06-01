@@ -28,6 +28,7 @@ class Env;
 class Logger;
 class DBImpl;
 class ColumnFamilyData;
+class WriteBatch;
 
 // TLS context set by GaussdbTxn before WriteImpl so that InterceptDelete can
 // capture merge metadata without extra function parameter threading.
@@ -95,6 +96,10 @@ class HotspotManager {
     return delta_options_.enable_gdct_delete_fast_path_skip_duplicate_locks;
   }
 
+  bool IsGDCTBarrierWALPersistEnabled() const {
+    return delta_options_.enable_gdct_barrier_wal_persist;
+  }
+
   // Pass the GaussdbTxnDB so we can look up row_csn from CSNLog.
   void SetGaussdbTxnDB(GaussdbTxnDB* db);
 
@@ -132,9 +137,19 @@ class HotspotManager {
   Status InterceptDelete(const Slice& key);
   void UpdatePendingMergePublishLSN(Xid xid, SequenceNumber publish_lsn);
   void RecordGDCTDeleteFastPath(bool new_marker, bool skipped_lock);
+  Status AppendBarrierRecoveryBeginLogData(
+      WriteBatch* batch, Xid xid, uint64_t scan_min_csn,
+      const std::vector<GDCTKey>& keys);
+  Status AppendBarrierRecoveryEndLogData(WriteBatch* batch);
+  Status AppendBarrierCommitLogData(
+      WriteBatch* batch, Xid xid, uint64_t publish_csn,
+      const std::vector<PendingMergeRecord>& pending);
+  Status ApplyBarrierLogData(DBImpl* db_impl, const Slice& blob,
+                             SequenceNumber fallback_publish_lsn);
 
   // Called from GaussdbTxn::CommitInternal after WriteImpl succeeds.
-  Status OnCUCommit(Xid xid, uint64_t publish_csn);
+  Status OnCUCommit(Xid xid, uint64_t publish_csn,
+                    bool barrier_durable_in_wal = false);
 
   // Called from GaussdbTxn::RollbackInternal to discard pending state.
   void OnCURollback(Xid xid);
@@ -161,6 +176,7 @@ class HotspotManager {
 
   bool HasPendingGDCTFlush() const;
   void PruneObsoleteBarriersIfNeeded();
+  Status CheckpointBarrierStateToManifest(DBImpl* db_impl);
 
   void UpdateCompactionRefCount(
       const GDCTKey& key, const std::vector<uint64_t>& input_files,
@@ -183,11 +199,19 @@ class HotspotManager {
       uint64_t publish_csn, const std::vector<PendingMergeRecord>& pending);
   Status RunBarrierAddManifestGroupCommit(DBImpl* db_impl,
                                           ColumnFamilyData* delta_cfd);
+  Status ApplyBarrierAddsToManifestTable(
+      ColumnFamilyData* delta_cfd, uint64_t publish_csn,
+      const std::vector<PendingMergeRecord>& pending,
+      bool track_manifest_checkpoint);
   Status PersistBarrierErases(const std::vector<GDCTJournalRecord>& erased);
   void LoadManifestStateFromColumnFamily(ColumnFamilyData* cfd);
   ColumnFamilyData* GetDeltaColumnFamilyData(DBImpl* db_impl) const;
   void RecoverLiveFileRefs();
   void MarkPruneDirty();
+  void AddManifestCheckpointPending(
+      const std::vector<GDCTJournalRecord>& records);
+  void RemoveManifestCheckpointPending(
+      const std::vector<GDCTJournalRecord>& records);
 
   Env* env_ = nullptr;
   std::shared_ptr<Logger> info_log_;
@@ -216,6 +240,9 @@ class HotspotManager {
       gdct_manifest_commit_queue_;
   bool gdct_manifest_commit_in_progress_ = false;
 
+  mutable std::mutex gdct_manifest_checkpoint_mutex_;
+  std::vector<GDCTJournalRecord> gdct_manifest_checkpoint_pending_;
+
   std::atomic<bool> live_file_refs_ready_{false};
 
   mutable std::atomic<uint64_t> read_visibility_checks_{0};
@@ -224,6 +251,11 @@ class HotspotManager {
   mutable std::atomic<uint64_t> compaction_slow_path_checks_{0};
   mutable std::atomic<uint64_t> lookup_row_csn_calls_{0};
   mutable std::atomic<uint64_t> lookup_row_csn_failures_{0};
+  mutable std::atomic<uint64_t> journal_append_batches_{0};
+  mutable std::atomic<uint64_t> journal_appended_records_{0};
+  mutable std::atomic<uint64_t> journal_sync_calls_{0};
+  mutable std::atomic<uint64_t> snapshot_schedule_calls_{0};
+  mutable std::atomic<uint64_t> snapshot_rotate_calls_{0};
   mutable std::atomic<uint64_t> gdct_delete_fast_path_rows_{0};
   mutable std::atomic<uint64_t> gdct_delete_fast_path_markers_{0};
   mutable std::atomic<uint64_t> gdct_delete_fast_path_cuids_{0};

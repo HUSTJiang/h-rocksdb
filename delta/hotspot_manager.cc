@@ -18,11 +18,63 @@
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
 #include "rocksdb/metadata.h"
+#include "rocksdb/write_batch.h"
+#include "util/coding.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
+
+constexpr char kGDCTBarrierLogDataMagic[] = "GDCTBARR1";
+constexpr size_t kGDCTBarrierLogDataMagicSize =
+    sizeof(kGDCTBarrierLogDataMagic) - 1;
+
+enum class GDCTBarrierLogDataType : uint32_t {
+  kRecoveryBegin = 1,
+  kRecoveryEnd = 2,
+  kCommit = 3,
+};
+
+struct GDCTRecoveryInterceptContext {
+  Xid xid = kInvalidXid;
+  uint64_t scan_min_csn = 0;
+  std::vector<GDCTKey> keys;
+  bool valid = false;
+};
+
+thread_local GDCTRecoveryInterceptContext tls_gdct_recovery_intercept_ctx;
+
+bool ContainsGDCTKey(const std::vector<GDCTKey>& keys, const GDCTKey& key) {
+  return std::find(keys.begin(), keys.end(), key) != keys.end();
+}
+
+void PutGDCTBarrierLogDataHeader(std::string* dst,
+                                 GDCTBarrierLogDataType type) {
+  dst->append(kGDCTBarrierLogDataMagic, kGDCTBarrierLogDataMagicSize);
+  PutVarint32(dst, static_cast<uint32_t>(type));
+}
+
+bool GetGDCTBarrierLogDataHeader(Slice* src, GDCTBarrierLogDataType* type) {
+  if (src->size() < kGDCTBarrierLogDataMagicSize ||
+      memcmp(src->data(), kGDCTBarrierLogDataMagic,
+             kGDCTBarrierLogDataMagicSize) != 0) {
+    return false;
+  }
+  src->remove_prefix(kGDCTBarrierLogDataMagicSize);
+  uint32_t raw_type = 0;
+  if (!GetVarint32(src, &raw_type)) {
+    return false;
+  }
+  switch (static_cast<GDCTBarrierLogDataType>(raw_type)) {
+    case GDCTBarrierLogDataType::kRecoveryBegin:
+    case GDCTBarrierLogDataType::kRecoveryEnd:
+    case GDCTBarrierLogDataType::kCommit:
+      *type = static_cast<GDCTBarrierLogDataType>(raw_type);
+      return true;
+  }
+  return false;
+}
 
 std::string NormalizeFileName(const std::string& path) {
   const size_t pos = path.find_last_of('/');
@@ -265,7 +317,9 @@ bool HotspotManager::TrackPhysicalUnit(const Slice& key, uint64_t phys_id) {
 
 Status HotspotManager::InterceptDelete(const Slice& key) {
   const GDCTInterceptContext& ctx = tls_gdct_intercept_ctx;
-  if (!ctx.valid) {
+  const GDCTRecoveryInterceptContext& recovery_ctx =
+      tls_gdct_recovery_intercept_ctx;
+  if (!ctx.valid && !recovery_ctx.valid) {
     return Status::NotSupported("GDCT intercept context not set");
   }
 
@@ -273,16 +327,22 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   if (!ExtractGDCTKey(key, &gdct_key)) {
     return Status::NotSupported("not a delta key");
   }
+  const Xid xid = ctx.valid ? ctx.xid : recovery_ctx.xid;
+  const uint64_t scan_min_csn =
+      ctx.valid ? ctx.scan_min_csn : recovery_ctx.scan_min_csn;
+  if (!ctx.valid && !ContainsGDCTKey(recovery_ctx.keys, gdct_key)) {
+    return Status::NotSupported("not a recovered GDCT fast-path key");
+  }
 
   // Record pending merge for this xid + cuid.
   std::lock_guard<std::mutex> lock(pending_merges_mutex_);
-  auto& records = pending_merges_[ctx.xid];
+  auto& records = pending_merges_[xid];
 
   // Check if we already have a record for this cuid; if so, update max.
   bool found = false;
   for (auto& rec : records) {
     if (rec.gdct_key == gdct_key) {
-      rec.scan_min_csn = ctx.scan_min_csn;
+      rec.scan_min_csn = scan_min_csn;
       found = true;
       break;
     }
@@ -290,11 +350,13 @@ Status HotspotManager::InterceptDelete(const Slice& key) {
   if (!found) {
     PendingMergeRecord rec;
     rec.gdct_key = gdct_key;
-    rec.scan_min_csn = ctx.scan_min_csn;
+    rec.scan_min_csn = scan_min_csn;
     records.push_back(rec);
   }
 
-  tls_gdct_intercept_ctx.intercepted_delete = true;
+  if (ctx.valid) {
+    tls_gdct_intercept_ctx.intercepted_delete = true;
+  }
   gdct_intercepted_delete_records_.fetch_add(1, std::memory_order_relaxed);
 
   return Status::OK();
@@ -323,6 +385,166 @@ void HotspotManager::UpdatePendingMergePublishLSN(Xid xid,
   for (auto& rec : it->second) {
     rec.publish_lsn = std::max(rec.publish_lsn, publish_lsn);
   }
+}
+
+Status HotspotManager::AppendBarrierRecoveryBeginLogData(
+    WriteBatch* batch, Xid xid, uint64_t scan_min_csn,
+    const std::vector<GDCTKey>& keys) {
+  if (batch == nullptr || keys.empty()) {
+    return Status::OK();
+  }
+  std::string blob;
+  PutGDCTBarrierLogDataHeader(&blob, GDCTBarrierLogDataType::kRecoveryBegin);
+  PutVarint64(&blob, xid);
+  PutVarint64(&blob, scan_min_csn);
+  PutVarint32(&blob, static_cast<uint32_t>(keys.size()));
+  for (const auto& key : keys) {
+    PutVarint64(&blob, key.cuid);
+  }
+  return batch->PutLogData(Slice(blob));
+}
+
+Status HotspotManager::AppendBarrierRecoveryEndLogData(WriteBatch* batch) {
+  if (batch == nullptr) {
+    return Status::OK();
+  }
+  std::string blob;
+  PutGDCTBarrierLogDataHeader(&blob, GDCTBarrierLogDataType::kRecoveryEnd);
+  return batch->PutLogData(Slice(blob));
+}
+
+Status HotspotManager::AppendBarrierCommitLogData(
+    WriteBatch* batch, Xid xid, uint64_t publish_csn,
+    const std::vector<PendingMergeRecord>& pending) {
+  if (batch == nullptr || pending.empty()) {
+    return Status::OK();
+  }
+  std::string blob;
+  PutGDCTBarrierLogDataHeader(&blob, GDCTBarrierLogDataType::kCommit);
+  PutVarint64(&blob, xid);
+  PutVarint64(&blob, publish_csn);
+  PutVarint32(&blob, static_cast<uint32_t>(pending.size()));
+  for (const auto& rec : pending) {
+    PutVarint64(&blob, rec.gdct_key.cuid);
+    PutVarint64(&blob, rec.scan_min_csn);
+    PutVarint64(&blob, rec.publish_lsn);
+  }
+  Status s = batch->PutLogData(Slice(blob));
+  if (s.ok()) {
+    journal_append_batches_.fetch_add(1, std::memory_order_relaxed);
+    journal_appended_records_.fetch_add(pending.size(),
+                                        std::memory_order_relaxed);
+  }
+  return s;
+}
+
+Status HotspotManager::ApplyBarrierLogData(
+    DBImpl* db_impl, const Slice& blob, SequenceNumber fallback_publish_lsn) {
+  Slice input = blob;
+  GDCTBarrierLogDataType type;
+  if (!GetGDCTBarrierLogDataHeader(&input, &type)) {
+    return Status::OK();
+  }
+
+  if (type == GDCTBarrierLogDataType::kRecoveryEnd) {
+    tls_gdct_recovery_intercept_ctx.valid = false;
+    tls_gdct_recovery_intercept_ctx.keys.clear();
+    tls_gdct_recovery_intercept_ctx.xid = kInvalidXid;
+    tls_gdct_recovery_intercept_ctx.scan_min_csn = 0;
+    return Status::OK();
+  }
+
+  uint64_t raw_xid = 0;
+  if (!GetVarint64(&input, &raw_xid)) {
+    return Status::Corruption("truncated GDCT barrier log data xid");
+  }
+  const Xid xid = raw_xid;
+
+  if (type == GDCTBarrierLogDataType::kRecoveryBegin) {
+    uint64_t scan_min_csn = 0;
+    uint32_t count = 0;
+    if (!GetVarint64(&input, &scan_min_csn) || !GetVarint32(&input, &count)) {
+      return Status::Corruption("truncated GDCT barrier recovery begin");
+    }
+    std::vector<GDCTKey> keys;
+    keys.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      uint64_t cuid = 0;
+      if (!GetVarint64(&input, &cuid)) {
+        return Status::Corruption("truncated GDCT barrier recovery key");
+      }
+      GDCTKey key;
+      key.cuid = cuid;
+      keys.push_back(key);
+    }
+    tls_gdct_recovery_intercept_ctx.xid = xid;
+    tls_gdct_recovery_intercept_ctx.scan_min_csn = scan_min_csn;
+    tls_gdct_recovery_intercept_ctx.keys = std::move(keys);
+    tls_gdct_recovery_intercept_ctx.valid = true;
+    return Status::OK();
+  }
+
+  assert(type == GDCTBarrierLogDataType::kCommit);
+  uint64_t publish_csn = 0;
+  uint32_t count = 0;
+  if (!GetVarint64(&input, &publish_csn) || !GetVarint32(&input, &count)) {
+    return Status::Corruption("truncated GDCT barrier commit");
+  }
+  std::vector<GDCTJournalRecord> records;
+  records.reserve(count);
+  VersionEdit edit;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint64_t cuid = 0;
+    uint64_t scan_min_csn = 0;
+    uint64_t publish_lsn = 0;
+    if (!GetVarint64(&input, &cuid) ||
+        !GetVarint64(&input, &scan_min_csn) ||
+        !GetVarint64(&input, &publish_lsn)) {
+      return Status::Corruption("truncated GDCT barrier commit record");
+    }
+    if (publish_lsn == kDisableGlobalSequenceNumber) {
+      publish_lsn = fallback_publish_lsn;
+    }
+    edit.AddGDCTBarrier(cuid, scan_min_csn, publish_csn, publish_lsn);
+
+    GDCTJournalRecord record;
+    record.record_type = GDCTRecordType::kMergeCommit;
+    record.key.cuid = cuid;
+    record.scan_min_csn = scan_min_csn;
+    record.publish_csn = publish_csn;
+    record.publish_lsn = publish_lsn;
+    records.push_back(record);
+  }
+
+  ColumnFamilyData* delta_cfd = GetDeltaColumnFamilyData(db_impl);
+  if (delta_cfd == nullptr || delta_cfd->IsDropped()) {
+    return Status::NotFound("delta column family not found for GDCT");
+  }
+  Status s = delta_cfd->ApplyGDCTManifestRecords(edit);
+  if (!s.ok()) {
+    return s;
+  }
+  AddManifestCheckpointPending(records);
+
+  bool published_any = false;
+  for (const auto& record : records) {
+    delete_table_.PublishCommittedRecord(record.key, record.scan_min_csn,
+                                         record.publish_csn,
+                                         record.publish_lsn);
+    published_any = true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(pending_merges_mutex_);
+    pending_merges_.erase(xid);
+  }
+  tls_gdct_recovery_intercept_ctx.valid = false;
+  tls_gdct_recovery_intercept_ctx.keys.clear();
+  tls_gdct_recovery_intercept_ctx.xid = kInvalidXid;
+  tls_gdct_recovery_intercept_ctx.scan_min_csn = 0;
+  if (published_any) {
+    MarkPruneDirty();
+  }
+  return Status::OK();
 }
 
 Status HotspotManager::PersistBarrierAddsGroupCommit(
@@ -444,7 +666,45 @@ Status HotspotManager::RunBarrierAddManifestGroupCommit(
   return s;
 }
 
-Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
+Status HotspotManager::ApplyBarrierAddsToManifestTable(
+    ColumnFamilyData* delta_cfd, uint64_t publish_csn,
+    const std::vector<PendingMergeRecord>& pending,
+    bool track_manifest_checkpoint) {
+  if (pending.empty()) {
+    return Status::OK();
+  }
+  if (delta_cfd == nullptr || delta_cfd->IsDropped() ||
+      !delta_cfd->IsDeltaColumnFamily()) {
+    return Status::NotFound("delta column family not found for GDCT");
+  }
+
+  VersionEdit edit;
+  std::vector<GDCTJournalRecord> records;
+  if (track_manifest_checkpoint) {
+    records.reserve(pending.size());
+  }
+  for (const auto& rec : pending) {
+    edit.AddGDCTBarrier(rec.gdct_key.cuid, rec.scan_min_csn, publish_csn,
+                        rec.publish_lsn);
+    if (track_manifest_checkpoint) {
+      GDCTJournalRecord record;
+      record.record_type = GDCTRecordType::kMergeCommit;
+      record.key = rec.gdct_key;
+      record.scan_min_csn = rec.scan_min_csn;
+      record.publish_csn = publish_csn;
+      record.publish_lsn = rec.publish_lsn;
+      records.push_back(record);
+    }
+  }
+  Status s = delta_cfd->ApplyGDCTManifestRecords(edit);
+  if (s.ok() && track_manifest_checkpoint) {
+    AddManifestCheckpointPending(records);
+  }
+  return s;
+}
+
+Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn,
+                                  bool barrier_durable_in_wal) {
   std::vector<PendingMergeRecord> pending;
   {
     std::lock_guard<std::mutex> lock(pending_merges_mutex_);
@@ -468,13 +728,17 @@ Status HotspotManager::OnCUCommit(Xid xid, uint64_t publish_csn) {
     return Status::NotFound("delta column family not found for GDCT");
   }
 
-  // Stage committed barriers as MANIFEST metadata first. In-memory publish
-  // happens only after the group-committed LogAndApply succeeds.
-  Status s = PersistBarrierAddsGroupCommit(db_impl, delta_cfd, xid, publish_csn,
-                                           pending);
+  // In the WAL-persisted mode, the commit record and GDCT barrier LogData are
+  // durable in the same WAL/XLOG batch. MANIFEST is only a checkpoint target.
+  Status s = barrier_durable_in_wal && IsGDCTBarrierWALPersistEnabled()
+                 ? ApplyBarrierAddsToManifestTable(
+                       delta_cfd, publish_csn, pending,
+                       /*track_manifest_checkpoint=*/true)
+                 : PersistBarrierAddsGroupCommit(db_impl, delta_cfd, xid,
+                                                 publish_csn, pending);
   if (!s.ok()) {
     ROCKS_LOG_ERROR(info_log_,
-                    "[GDCT] OnCUCommit: manifest persist failed for xid=%" PRIu64
+                    "[GDCT] OnCUCommit: barrier persist failed for xid=%" PRIu64
                     ": %s",
                     xid, s.ToString().c_str());
     return s;
@@ -547,6 +811,97 @@ Status HotspotManager::PersistFileRefDelta(uint64_t file_id,
   return db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
 }
 
+void HotspotManager::AddManifestCheckpointPending(
+    const std::vector<GDCTJournalRecord>& records) {
+  if (records.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(gdct_manifest_checkpoint_mutex_);
+  gdct_manifest_checkpoint_pending_.insert(
+      gdct_manifest_checkpoint_pending_.end(), records.begin(), records.end());
+}
+
+void HotspotManager::RemoveManifestCheckpointPending(
+    const std::vector<GDCTJournalRecord>& records) {
+  if (records.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(gdct_manifest_checkpoint_mutex_);
+  gdct_manifest_checkpoint_pending_.erase(
+      std::remove_if(gdct_manifest_checkpoint_pending_.begin(),
+                     gdct_manifest_checkpoint_pending_.end(),
+                     [&records](const GDCTJournalRecord& pending) {
+                       return std::any_of(
+                           records.begin(), records.end(),
+                           [&pending](const GDCTJournalRecord& erased) {
+                             return pending.key == erased.key &&
+                                    pending.scan_min_csn ==
+                                        erased.scan_min_csn &&
+                                    pending.publish_csn ==
+                                        erased.publish_csn &&
+                                    pending.publish_lsn ==
+                                        erased.publish_lsn;
+                           });
+                     }),
+      gdct_manifest_checkpoint_pending_.end());
+}
+
+Status HotspotManager::CheckpointBarrierStateToManifest(DBImpl* db_impl) {
+  snapshot_schedule_calls_.fetch_add(1, std::memory_order_relaxed);
+  if (!IsGDCTBarrierWALPersistEnabled()) {
+    return Status::OK();
+  }
+  if (db_impl == nullptr) {
+    return Status::InvalidArgument("DBImpl not ready for GDCT checkpoint");
+  }
+  auto* delta_cfd = GetDeltaColumnFamilyData(db_impl);
+  if (delta_cfd == nullptr || delta_cfd->IsDropped()) {
+    return Status::OK();
+  }
+
+  std::vector<GDCTJournalRecord> records;
+  {
+    std::lock_guard<std::mutex> lock(gdct_manifest_checkpoint_mutex_);
+    records = gdct_manifest_checkpoint_pending_;
+  }
+  if (records.empty()) {
+    return Status::OK();
+  }
+
+  VersionEdit edit;
+  for (const auto& record : records) {
+    edit.AddGDCTBarrier(record.key.cuid, record.scan_min_csn,
+                        record.publish_csn, record.publish_lsn);
+  }
+  Status s = db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+  if (!s.ok()) {
+    return s;
+  }
+
+  snapshot_rotate_calls_.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(gdct_manifest_checkpoint_mutex_);
+    gdct_manifest_checkpoint_pending_.erase(
+        std::remove_if(gdct_manifest_checkpoint_pending_.begin(),
+                       gdct_manifest_checkpoint_pending_.end(),
+                       [&records](const GDCTJournalRecord& pending) {
+                         return std::any_of(
+                             records.begin(), records.end(),
+                             [&pending](const GDCTJournalRecord& flushed) {
+                               return pending.key == flushed.key &&
+                                      pending.scan_min_csn ==
+                                          flushed.scan_min_csn &&
+                                      pending.publish_csn ==
+                                          flushed.publish_csn &&
+                                      pending.publish_lsn ==
+                                          flushed.publish_lsn;
+                             });
+                       }),
+        gdct_manifest_checkpoint_pending_.end());
+  }
+  return Status::OK();
+}
+
 Status HotspotManager::PersistBarrierErases(
     const std::vector<GDCTJournalRecord>& erased) {
   if (erased.empty()) {
@@ -566,7 +921,11 @@ Status HotspotManager::PersistBarrierErases(
     edit.EraseGDCTBarrier(record.key.cuid, record.scan_min_csn,
                           record.publish_csn, record.publish_lsn);
   }
-  return db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+  Status s = db_impl->ApplyGDCTManifestEdit(delta_cfd, &edit);
+  if (s.ok()) {
+    RemoveManifestCheckpointPending(erased);
+  }
+  return s;
 }
 
 void HotspotManager::RecoverLiveFileRefs() {
@@ -739,6 +1098,16 @@ GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
     lookup_row_csn_calls_.load(std::memory_order_relaxed);
   stats.lookup_row_csn_failures =
     lookup_row_csn_failures_.load(std::memory_order_relaxed);
+  stats.journal_append_batches =
+      journal_append_batches_.load(std::memory_order_relaxed);
+  stats.journal_appended_records =
+      journal_appended_records_.load(std::memory_order_relaxed);
+  stats.journal_sync_calls =
+      journal_sync_calls_.load(std::memory_order_relaxed);
+  stats.snapshot_schedule_calls =
+      snapshot_schedule_calls_.load(std::memory_order_relaxed);
+  stats.snapshot_rotate_calls =
+      snapshot_rotate_calls_.load(std::memory_order_relaxed);
   stats.gdct_delete_fast_path_rows =
       gdct_delete_fast_path_rows_.load(std::memory_order_relaxed);
   stats.gdct_delete_fast_path_markers =

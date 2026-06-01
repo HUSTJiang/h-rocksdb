@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/write_batch_internal.h"
 #include "delta/hotspot_manager.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/transaction_db.h"
@@ -690,9 +691,33 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
       std::make_pair(kDisableGlobalSequenceNumber, batch_cnt));
   assert(ret.second);
   (void)ret;
-  auto s = WriteBatchInternal::MarkCommitXIDAndCSNAndLSN(batch, txn_name, csn,
-                                                         unprep_seqs);
+  std::vector<PendingMergeRecord> gdct_barrier_records;
+  bool gdct_barrier_wal_persist = false;
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  if (txn != nullptr && txn->validation_csn_ != kInvalidCsn &&
+      hotspot_mgr != nullptr && hotspot_mgr->IsGDCTBarrierWALPersistEnabled() &&
+      !txn->pending_gdct_fast_path_deletes_.empty()) {
+    gdct_barrier_wal_persist = true;
+    gdct_barrier_records.reserve(txn->pending_gdct_fast_path_deletes_.size());
+    for (const auto& pending : txn->pending_gdct_fast_path_deletes_) {
+      PendingMergeRecord record;
+      record.gdct_key = pending.gdct_key;
+      record.scan_min_csn = txn->merge_scan_min_csn_;
+      record.publish_lsn = kDisableGlobalSequenceNumber;
+      gdct_barrier_records.push_back(record);
+    }
+  }
+
+  auto s = WriteBatchInternal::MarkCommitXIDAndCSNAndLSN(
+      batch, txn_name, csn, unprep_seqs);
   assert(s.ok());
+  if (gdct_barrier_wal_persist && !gdct_barrier_records.empty()) {
+    s = hotspot_mgr->AppendBarrierCommitLogData(
+        batch, txn->xid_, static_cast<uint64_t>(csn), gdct_barrier_records);
+    if (!s.ok()) {
+      return s;
+    }
+  }
   unprep_seqs.erase(kDisableGlobalSequenceNumber);
 
   const bool DISABLE_MEMTABLE = true;
@@ -749,7 +774,7 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   }
   // for delta HUST
   if (intercepted_delete) {
-    if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+    if (hotspot_mgr != nullptr) {
       hotspot_mgr->UpdatePendingMergePublishLSN(
           txn->xid_, seq_used + static_cast<SequenceNumber>(batch_cnt) - 1);
     }
@@ -939,6 +964,13 @@ Status GaussdbTxnDB::Checkpoint(
   Status s = db_impl_->Flush(flushOptions, column_families);
   if (!s.ok()) {
     return s;
+  }
+
+  if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
+    s = hotspot_mgr->CheckpointBarrierStateToManifest(db_impl_);
+    if (!s.ok()) {
+      return s;
+    }
   }
 
   if (min_log_policy == TxnDBKeepMinLogPolicy::kDoNotKeepLog) {

@@ -8,7 +8,7 @@ OUT_DIR="${ROOT_DIR}/a_test_tmp/bench_runs/${RUN_ID}"
 
 mkdir -p "${OUT_DIR}"
 
-ACTIVE_TABLE_COUNT_VALUE="${ACTIVE_TABLE_COUNT:-2}"
+ACTIVE_TABLE_COUNT_VALUE="${ACTIVE_TABLE_COUNT:-4}"
 WRITER_THREADS_PER_TABLE_VALUE="${WRITER_THREADS_PER_TABLE:-8}"
 DEFAULT_SCAN_THREADS=$((ACTIVE_TABLE_COUNT_VALUE * WRITER_THREADS_PER_TABLE_VALUE))
 SCAN_THREADS_VALUE="${SCAN_THREADS:-${DEFAULT_SCAN_THREADS}}"
@@ -17,9 +17,9 @@ COMMON_ARGS=(
   --db_root="${OUT_DIR}/db"
   --workload_model="${WORKLOAD_MODEL:-table_active}"
   --table_assignment="${TABLE_ASSIGNMENT:-contiguous}"
-  --table_count=128
-  --cuid_count=1280
-  --rows_per_cuid=10000
+  --table_count=512
+  --cuid_count=10240
+  --rows_per_cuid=60000
   --active_table_count="${ACTIVE_TABLE_COUNT_VALUE}"
   --writer_threads_per_table="${WRITER_THREADS_PER_TABLE_VALUE}"
   --update_rows_per_merge="${UPDATE_ROWS_PER_MERGE:-5000}"
@@ -41,6 +41,7 @@ COMMON_ARGS=(
   --compact_after_write=false
   --enable_gdct_delete_fast_path="${ENABLE_GDCT_DELETE_FAST_PATH:-true}"
   --enable_gdct_delete_fast_path_skip_duplicate_locks="${ENABLE_GDCT_DELETE_FAST_PATH_SKIP_DUPLICATE_LOCKS:-true}"
+  --enable_gdct_barrier_wal_persist="${ENABLE_GDCT_BARRIER_WAL_PERSIST:-true}"
   --archive_log_dir="${OUT_DIR}"
   --destroy_after=true
 )
@@ -51,6 +52,7 @@ echo "binary=${BIN}"
 printf 'common_args=%q ' "${COMMON_ARGS[@]}"
 echo
 
+# read -r -a MODES <<< "${MODES:-vanilla partition gdct_only gdct}"
 read -r -a MODES <<< "${MODES:-gdct}"
 for mode in "${MODES[@]}"; do
   log_file="${OUT_DIR}/${mode}.log"
