@@ -90,6 +90,7 @@ struct SimConfig {
   int enable_gdct_override = -1;
   int enable_gdct_delete_fast_path_override = -1;
   int enable_gdct_delete_fast_path_skip_duplicate_locks_override = -1;
+  int enable_gdct_barrier_wal_persist_override = -1;
 };
 
 struct DeltaL0StatsSummary {
@@ -130,6 +131,7 @@ struct SimResult {
   bool enable_gdct = false;
   bool enable_gdct_delete_fast_path = false;
   bool enable_gdct_delete_fast_path_skip_duplicate_locks = false;
+  bool enable_gdct_barrier_wal_persist = false;
   uint64_t cuid_count = 0;
   std::atomic<uint64_t> completed_cuids{0};
   std::atomic<uint64_t> completed_tables{0};
@@ -1599,6 +1601,10 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
           ? true
           : config.enable_gdct_delete_fast_path_skip_duplicate_locks_override !=
                 0;
+  cf_options.delta_options.enable_gdct_barrier_wal_persist =
+      config.enable_gdct_barrier_wal_persist_override < 0
+          ? true
+          : config.enable_gdct_barrier_wal_persist_override != 0;
   cf_options.delta_options.l0_target_tables_per_partition =
       config.l0_target_tables_per_partition;
   cf_options.delta_options.l0_split_factor = config.l0_split_factor;
@@ -1830,6 +1836,10 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
       result->enable_gdct_delete_fast_path &&
       (config.enable_gdct_delete_fast_path_skip_duplicate_locks_override < 0 ||
        config.enable_gdct_delete_fast_path_skip_duplicate_locks_override != 0);
+  result->enable_gdct_barrier_wal_persist =
+      result->enable_gdct &&
+      (config.enable_gdct_barrier_wal_persist_override < 0 ||
+       config.enable_gdct_barrier_wal_persist_override != 0);
   result->cuid_count = config.cuid_count;
   result->last_progress_report_micros.store(
       NowSteadyMicros(), std::memory_order_release);
@@ -2037,6 +2047,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << (r.enable_gdct_delete_fast_path_skip_duplicate_locks ? "true"
                                                             : "false")
     << ",\n"
+    << "  \"enable_gdct_barrier_wal_persist\": "
+    << (r.enable_gdct_barrier_wal_persist ? "true" : "false") << ",\n"
     << "  \"workload_model\": \"" << config.workload_model << "\",\n"
     << "  \"table_assignment\": \"" << config.table_assignment << "\",\n"
     << "  \"table_count\": " << config.table_count << ",\n"
@@ -2264,6 +2276,9 @@ SimConfig ParseArgs(int argc, char** argv) {
                key == "gdct_delete_fast_path_skip_duplicate_locks") {
       c.enable_gdct_delete_fast_path_skip_duplicate_locks_override =
           ParseBool(val) ? 1 : 0;
+    } else if (key == "enable_gdct_barrier_wal_persist" ||
+               key == "gdct_barrier_wal_persist") {
+      c.enable_gdct_barrier_wal_persist_override = ParseBool(val) ? 1 : 0;
     } else if (key == "write_buffer_size") {
       c.write_buffer_size = std::stoull(val);
     } else if (key == "target_file_size_base") {
@@ -2392,6 +2407,8 @@ int main(int argc, char** argv) {
             << config.enable_gdct_delete_fast_path_override
             << " enable_gdct_delete_fast_path_skip_duplicate_locks_override="
             << config.enable_gdct_delete_fast_path_skip_duplicate_locks_override
+            << " enable_gdct_barrier_wal_persist_override="
+            << config.enable_gdct_barrier_wal_persist_override
             << " archive_log_dir=" << config.archive_log_dir
             << " mode=" << config.mode << "\n";
 

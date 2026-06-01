@@ -2178,6 +2178,21 @@ class MemTableInserter : public WriteBatch::Handler {
 
   SequenceNumber sequence() const { return sequence_; }
 
+  void LogData(const Slice& blob) override {
+    if (recovering_log_number_ == 0 || db_ == nullptr) {
+      return;
+    }
+    auto* hotspot_mgr = db_->GetHotspotManager();
+    if (hotspot_mgr == nullptr) {
+      return;
+    }
+    const SequenceNumber fallback_publish_lsn =
+        sequence_ == 0 ? 0 : sequence_ - 1;
+    hotspot_mgr
+        ->ApplyBarrierLogData(db_, blob, fallback_publish_lsn)
+        .PermitUncheckedError();
+  }
+
   void PostProcess() {
     assert(concurrent_memtable_writes_);
     // If post info was not created there is nothing

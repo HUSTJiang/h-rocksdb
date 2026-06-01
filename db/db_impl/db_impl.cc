@@ -740,6 +740,15 @@ Status DBImpl::CloseHelper() {
     cfd->UnrefAndTryDelete();
   }
 
+  if (hotspot_manager_) {
+    mutex_.Unlock();
+    Status s = hotspot_manager_->CheckpointBarrierStateToManifest(this);
+    if (!s.ok() && ret.ok()) {
+      ret = s;
+    }
+    mutex_.Lock();
+  }
+
   if (default_cf_handle_ != nullptr || persist_stats_cf_handle_ != nullptr) {
     // we need to delete handle outside of lock because it does its own locking
     mutex_.Unlock();

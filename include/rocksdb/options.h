@@ -63,6 +63,7 @@ struct DeltaOptions {
   bool enable_gdct = true;
   bool enable_gdct_delete_fast_path = true;
   bool enable_gdct_delete_fast_path_skip_duplicate_locks = true;
+  bool enable_gdct_barrier_wal_persist = true;
 
   uint64_t gdct_log_compact_size = 33554432;
   uint32_t gdct_flush_threshold_records = 15;
@@ -85,6 +86,8 @@ struct DeltaOptions {
                other.enable_gdct_delete_fast_path &&
            enable_gdct_delete_fast_path_skip_duplicate_locks ==
                other.enable_gdct_delete_fast_path_skip_duplicate_locks &&
+           enable_gdct_barrier_wal_persist ==
+               other.enable_gdct_barrier_wal_persist &&
            gdct_log_compact_size == other.gdct_log_compact_size &&
            gdct_flush_threshold_records ==
                other.gdct_flush_threshold_records &&

@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
 #include "db/db_impl/db_impl.h"
+#include "db/write_batch_internal.h"
 #include "delta/hotspot_manager.h"
 #include "logging/logging.h"
 #include "rocksdb/status.h"
@@ -676,6 +677,38 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   if (include_data && batch_cnt == 1) {
     batch->SetIndex(GetWriteBatch());
   }
+  WriteBatch* write_batch = batch;
+  std::unique_ptr<WriteBatch> gdct_wal_batch;
+  bool batch_index_set = include_data && batch_cnt == 1;
+  if (include_data && validation_csn_ != kInvalidCsn &&
+      !pending_gdct_fast_path_deletes_.empty()) {
+    auto* hotspot_mgr = db_impl_->GetHotspotManager();
+    if (hotspot_mgr != nullptr &&
+        hotspot_mgr->IsGDCTBarrierWALPersistEnabled()) {
+      std::vector<GDCTKey> gdct_keys;
+      gdct_keys.reserve(pending_gdct_fast_path_deletes_.size());
+      for (const auto& pending : pending_gdct_fast_path_deletes_) {
+        gdct_keys.push_back(pending.gdct_key);
+      }
+      gdct_wal_batch.reset(new WriteBatch());
+      s = hotspot_mgr->AppendBarrierRecoveryBeginLogData(
+          gdct_wal_batch.get(), xid_, merge_scan_min_csn_, gdct_keys);
+      if (s.ok()) {
+        s = WriteBatchInternal::Append(gdct_wal_batch.get(), batch);
+      }
+      if (s.ok()) {
+        s = hotspot_mgr->AppendBarrierRecoveryEndLogData(
+            gdct_wal_batch.get());
+      }
+      if (!s.ok()) {
+        batch->SetIndex(nullptr);
+        return s;
+      }
+      batch->SetIndex(nullptr);
+      batch_index_set = false;
+      write_batch = gdct_wal_batch.get();
+    }
+  }
   // update_lsn_log better to be called in the pre-release callback otherwise
   // there is a non-zero chance of max advancing prepare_seq and readers assume
   // the data as committed. Also having it in the PreReleaseCallback allows
@@ -701,7 +734,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     ctx.intercepted_delete = false;
     ctx.valid = true;
   }
-  s = db_impl_->WriteImpl(*write_options_ptr, batch,
+  s = db_impl_->WriteImpl(*write_options_ptr, write_batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
@@ -711,7 +744,9 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     GetGDCTInterceptContext().valid = false;
   }
 
-  batch->SetIndex(nullptr);
+  if (batch_index_set) {
+    batch->SetIndex(nullptr);
+  }
   if (!s.ok()) {
     if (prepared && need_two_phase_handle_) {
       assert(two_phase_handle_);
@@ -956,9 +991,34 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   assert(GetId() != kMaxSequenceNumber);
   assert(GetId() > 0);
 
+  bool gdct_barrier_durable_in_wal = false;
+  std::vector<PendingMergeRecord> gdct_barrier_records;
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  if (validation_csn_ != kInvalidCsn && hotspot_mgr != nullptr &&
+      hotspot_mgr->IsGDCTBarrierWALPersistEnabled() &&
+      !pending_gdct_fast_path_deletes_.empty()) {
+    gdct_barrier_records.reserve(pending_gdct_fast_path_deletes_.size());
+    const SequenceNumber publish_lsn = CalcMaxUnprepSeqBarrier();
+    for (const auto& pending : pending_gdct_fast_path_deletes_) {
+      PendingMergeRecord record;
+      record.gdct_key = pending.gdct_key;
+      record.scan_min_csn = merge_scan_min_csn_;
+      record.publish_lsn = publish_lsn;
+      gdct_barrier_records.push_back(record);
+    }
+  }
+
   Status s = WriteBatchInternal::MarkCommitXIDAndCSNAndLSN(working_batch, name_,
                                                            csn, unprep_seqs_);
   assert(s.ok());
+  if (!gdct_barrier_records.empty()) {
+    s = hotspot_mgr->AppendBarrierCommitLogData(
+        working_batch, xid_, static_cast<uint64_t>(csn), gdct_barrier_records);
+    if (!s.ok()) {
+      return s;
+    }
+    gdct_barrier_durable_in_wal = true;
+  }
 
   // set committing to delay checkpoint to prevent txn state loss because below
   // concurrency:
@@ -997,9 +1057,9 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   // Phase 2 of GDCT two-phase publish: now that the commit CSN is durable,
   // publish the pending merge record to GlobalDeleteCountTable.
   if (validation_csn_ != kInvalidCsn) {
-    auto* hotspot_mgr = db_impl_->GetHotspotManager();
     if (hotspot_mgr) {
-      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn),
+                                  gdct_barrier_durable_in_wal);
       if (!s.ok()) {
         return s;
       }
@@ -1697,7 +1757,11 @@ Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
   if (validation_csn_ != kInvalidCsn) {
     auto* hotspot_mgr = db_impl_->GetHotspotManager();
     if (hotspot_mgr) {
-      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn));
+      const bool gdct_barrier_durable_in_wal =
+          hotspot_mgr->IsGDCTBarrierWALPersistEnabled() &&
+          !pending_gdct_fast_path_deletes_.empty();
+      s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn),
+                                  gdct_barrier_durable_in_wal);
       if (!s.ok()) {
         return s;
       }
