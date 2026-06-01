@@ -13,6 +13,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
+#include "db/hash_compaction_util.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "monitoring/iostats_context_imp.h"
@@ -704,6 +705,12 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         versions_.get(), &logs_with_prep_tracker_, &mutex_, tmp_file_meta,
         committed_flush_jobs_info, &job_context->memtables_to_free,
         directories_.GetDbDir(), log_buffer);
+    // for delta HUST
+    if (s.ok()) {
+      for (auto& job : jobs) {
+        job->InstallGDCTOutputFileRefs();
+      }
+    }
   }
 
   if (s.ok()) {
@@ -998,6 +1005,11 @@ Status DBImpl::CompactRangeInternal(const CompactRangeOptions& options,
 
   if (options.target_path_id >= cfd->ioptions()->cf_paths.size()) {
     return Status::InvalidArgument("Invalid target path ID");
+  }
+
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "CompactRange is not supported with hash-based compaction");
   }
 
   bool flush_needed = true;
@@ -1442,8 +1454,9 @@ Status DBImpl::CompactFilesImpl(
   // takes running compactions into account (by skipping files that are already
   // being compacted). Since we just changed compaction score, we recalculate it
   // here.
-  version->storage_info()->ComputeCompactionScore(*cfd->ioptions(),
-                                                  *c->mutable_cf_options());
+  version->storage_info()->ComputeCompactionScore(
+      *cfd->ioptions(), *c->mutable_cf_options(),
+      cfd->IsDeltaL0PartitionEnabled());
 
   compaction_job.Prepare();
 
@@ -1737,14 +1750,18 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
 
     for (const auto& f : vstorage->LevelFiles(level)) {
       edit.DeleteFile(level, f->fd.GetNumber());
+      const DeltaL0FileMeta delta_l0_meta =
+          cfd->IsDeltaColumnFamily() ? f->delta_l0_meta : DeltaL0FileMeta();
       edit.AddFile(
-          to_level, f->fd.GetNumber(), f->fd.GetPathId(), f->fd.GetFileSize(),
-          f->smallest, f->largest, f->fd.smallest_seqno, f->fd.largest_seqno,
+          to_level, f->fd.GetNumber(), f->fd.GetPathId(),
+          f->fd.GetFileSize(), f->smallest, f->largest,
+          f->fd.smallest_seqno, f->fd.largest_seqno,
           f->fd.non_zero_smallest_seqno, f->marked_for_compaction,
           f->temperature, f->oldest_blob_file_number, f->oldest_ancester_time,
           f->file_creation_time, f->epoch_number, f->file_checksum,
           f->file_checksum_func_name, f->unique_id,
-          f->compensated_range_deletion_size);
+          f->compensated_range_deletion_size, f->logical_level,
+          f->origin_name, delta_l0_meta);
     }
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] Apply version edit:\n%s", cfd->GetName().c_str(),
@@ -1967,15 +1984,18 @@ Status DBImpl::RunManualCompaction(
     assert(HasPendingManualCompaction());
     manual_conflict = false;
     Compaction* compaction = nullptr;
-    if (ShouldntRunManualCompaction(&manual) || (manual.in_progress == true) ||
-        scheduled ||
-        (((manual.manual_end = &manual.tmp_storage1) != nullptr) &&
-         ((compaction = manual.cfd->CompactRange(
-               *manual.cfd->GetLatestMutableCFOptions(), mutable_db_options_,
-               manual.input_level, manual.output_level, compact_range_options,
-               manual.begin, manual.end, &manual.manual_end, &manual_conflict,
-               max_file_num_to_ignore, trim_ts)) == nullptr &&
-          manual_conflict))) {
+    bool should_wait = ShouldntRunManualCompaction(&manual) ||
+                       (manual.in_progress == true) || scheduled;
+    if (!should_wait) {
+      manual.manual_end = &manual.tmp_storage1;
+      compaction = manual.cfd->CompactRange(
+          *manual.cfd->GetLatestMutableCFOptions(), mutable_db_options_,
+          manual.input_level, manual.output_level, compact_range_options,
+          manual.begin, manual.end, &manual.manual_end, &manual_conflict,
+          max_file_num_to_ignore, trim_ts);
+      should_wait = (compaction == nullptr && manual_conflict);
+    }
+    if (should_wait) {
       if (!scheduled) {
         // There is a conflicting compaction
         if (manual_compaction_paused_ > 0 || manual.canceled == true) {
@@ -2776,10 +2796,13 @@ void DBImpl::SchedulePendingCompaction(ColumnFamilyData* cfd) {
   }
 }
 
+// for delta HUST
 void DBImpl::SchedulePendingPurge(std::string fname, std::string dir_to_sync,
-                                  FileType type, uint64_t number, int job_id) {
+                                  FileType type, uint64_t number, int job_id,
+                                  std::string gdct_cuid_blob) {
   mutex_.AssertHeld();
-  PurgeFileInfo file_info(fname, dir_to_sync, type, number, job_id);
+  PurgeFileInfo file_info(std::move(fname), std::move(dir_to_sync),
+                          std::move(gdct_cuid_blob), type, number, job_id);
   purge_files_.insert({{number, std::move(file_info)}});
 }
 
@@ -3327,7 +3350,8 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
               ->current()
               ->storage_info()
               ->ComputeCompactionScore(*(c->immutable_options()),
-                                       *(c->mutable_cf_options()));
+                                       *(c->mutable_cf_options()),
+                                       cfd->IsDeltaL0PartitionEnabled());
           AddToCompactionQueue(cfd);
           ++unscheduled_compactions_;
 
@@ -3426,15 +3450,19 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
       for (size_t i = 0; i < c->num_input_files(l); i++) {
         FileMetaData* f = c->input(l, i);
         c->edit()->DeleteFile(c->level(l), f->fd.GetNumber());
-        c->edit()->AddFile(c->output_level(), f->fd.GetNumber(),
-                           f->fd.GetPathId(), f->fd.GetFileSize(), f->smallest,
-                           f->largest, f->fd.smallest_seqno,
-                           f->fd.largest_seqno, f->fd.non_zero_smallest_seqno,
-                           f->marked_for_compaction, f->temperature,
-                           f->oldest_blob_file_number, f->oldest_ancester_time,
-                           f->file_creation_time, f->epoch_number,
-                           f->file_checksum, f->file_checksum_func_name,
-                           f->unique_id, f->compensated_range_deletion_size);
+        const DeltaL0FileMeta delta_l0_meta =
+            c->column_family_data()->IsDeltaColumnFamily() ? f->delta_l0_meta
+                                                           : DeltaL0FileMeta();
+        c->edit()->AddFile(
+            c->output_level(), f->fd.GetNumber(), f->fd.GetPathId(),
+            f->fd.GetFileSize(), f->smallest, f->largest,
+            f->fd.smallest_seqno, f->fd.largest_seqno,
+            f->fd.non_zero_smallest_seqno, f->marked_for_compaction,
+            f->temperature, f->oldest_blob_file_number,
+            f->oldest_ancester_time, f->file_creation_time, f->epoch_number,
+            f->file_checksum, f->file_checksum_func_name, f->unique_id,
+            f->compensated_range_deletion_size, f->logical_level,
+            f->origin_name, delta_l0_meta);
 
         ROCKS_LOG_BUFFER(
             log_buffer,
@@ -3616,7 +3644,9 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
           ->current()
           ->storage_info()
           ->ComputeCompactionScore(*(c->immutable_options()),
-                                   *(c->mutable_cf_options()));
+                                   *(c->mutable_cf_options()),
+                                   c->column_family_data()
+                                       ->IsDeltaL0PartitionEnabled());
       if (!cfd->queued_for_compaction()) {
         AddToCompactionQueue(cfd);
         ++unscheduled_compactions_;

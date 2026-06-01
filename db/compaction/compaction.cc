@@ -12,6 +12,8 @@
 #include <cinttypes>
 #include <vector>
 
+// for delta HUST
+#include "delta/hotspot_manager.h"
 #include "db/column_family.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/sst_partitioner.h"
@@ -217,7 +219,10 @@ Compaction::Compaction(
     bool _deletion_compaction, bool l0_files_might_overlap,
     CompactionReason _compaction_reason,
     BlobGarbageCollectionPolicy _blob_garbage_collection_policy,
-    double _blob_garbage_collection_age_cutoff)
+    double _blob_garbage_collection_age_cutoff,
+    bool _is_hash_scatter_compaction, bool _is_hash_level_compaction,
+    std::vector<uint32_t> _hash_target_partition_ids,
+    uint32_t _hash_input_logical_level)
     : input_vstorage_(vstorage),
       start_level_(_inputs[0].level),
       output_level_(_output_level),
@@ -239,19 +244,24 @@ Compaction::Compaction(
       grandparents_(std::move(_grandparents)),
       score_(_score),
       bottommost_level_(
+          _is_hash_level_compaction ||
           // For simplicity, we don't support the concept of "bottommost level"
           // with
           // `CompactionReason::kExternalSstIngestion` and
           // `CompactionReason::kRefitLevel`
-          (_compaction_reason == CompactionReason::kExternalSstIngestion ||
-           _compaction_reason == CompactionReason::kRefitLevel)
-              ? false
-              : IsBottommostLevel(output_level_, vstorage, inputs_)),
+          ((_compaction_reason == CompactionReason::kExternalSstIngestion ||
+            _compaction_reason == CompactionReason::kRefitLevel)
+               ? false
+               : IsBottommostLevel(output_level_, vstorage, inputs_))),
       is_full_compaction_(IsFullCompaction(vstorage, inputs_)),
       is_manual_compaction_(_manual_compaction),
       trim_ts_(_trim_ts),
       is_trivial_move_(false),
       compaction_reason_(_compaction_reason),
+      is_hash_scatter_compaction_(_is_hash_scatter_compaction),
+      is_hash_level_compaction_(_is_hash_level_compaction),
+      hash_target_partition_ids_(std::move(_hash_target_partition_ids)),
+      hash_input_logical_level_(_hash_input_logical_level),
       notify_on_compaction_completion_(false),
       enable_blob_garbage_collection_(
           _blob_garbage_collection_policy == BlobGarbageCollectionPolicy::kForce
@@ -456,6 +466,14 @@ bool Compaction::IsTrivialMove() const {
        immutable_options_.compaction_filter_factory != nullptr)) {
     // This is a manual compaction and we have a compaction filter that should
     // be executed, we cannot do a trivial move
+    return false;
+  }
+  // for delta HUST
+  // 禁止 delta 列族 compaction 退化成 trivial move，
+  // trivial move 不会真正进入到 compactionIter，也就不会执行 GDCT 的物理清理判定
+  if (immutable_options_.hotspot_manager != nullptr &&
+      immutable_options_.hotspot_manager->IsDeltaColumnFamily(
+          cfd_->GetName())) {
     return false;
   }
 
@@ -716,6 +734,11 @@ std::unique_ptr<SstPartitioner> Compaction::CreateSstPartitioner() const {
   context.output_level = output_level_;
   context.smallest_user_key = smallest_user_key_;
   context.largest_user_key = largest_user_key_;
+  context.hash_fanout = immutable_options_.hash_fanout;
+  const uint32_t max_logical_level =
+      static_cast<uint32_t>(std::max(0, immutable_options_.num_levels - 1));
+  context.logical_output_level =
+      std::min(hash_input_logical_level_ + 1, max_logical_level);
   return immutable_options_.sst_partitioner_factory->CreatePartitioner(context);
 }
 

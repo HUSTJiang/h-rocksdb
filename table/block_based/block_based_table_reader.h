@@ -25,6 +25,7 @@
 #include "table/block_based/block_type.h"
 #include "table/block_based/cachable_entry.h"
 #include "table/block_based/filter_block.h"
+#include "table/block_based/hash_route_shard.h"
 #include "table/block_based/uncompression_dict_reader.h"
 #include "table/format.h"
 #include "table/persistent_cache_options.h"
@@ -193,6 +194,9 @@ class BlockBasedTable : public TableReader {
 
   Status VerifyChecksum(const ReadOptions& readOptions,
                         TableReaderCaller caller) override;
+
+  Status GetHashRouteEntries(uint32_t partition_id,
+                             std::vector<HashRouteEntry>* entries) const;
 
   ~BlockBasedTable();
 
@@ -564,6 +568,7 @@ struct BlockBasedTable::Rep {
   };
   FilterType filter_type;
   BlockHandle filter_handle;
+  BlockHandle hash_route_handle;
   BlockHandle compression_dict_handle;
 
   std::shared_ptr<const TableProperties> table_properties;

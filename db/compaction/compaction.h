@@ -85,7 +85,11 @@ class Compaction {
              CompactionReason compaction_reason = CompactionReason::kUnknown,
              BlobGarbageCollectionPolicy blob_garbage_collection_policy =
                  BlobGarbageCollectionPolicy::kUseDefault,
-             double blob_garbage_collection_age_cutoff = -1);
+             double blob_garbage_collection_age_cutoff = -1,
+             bool is_hash_scatter_compaction = false,
+             bool is_hash_level_compaction = false,
+             std::vector<uint32_t> hash_target_partition_ids = {},
+             uint32_t hash_input_logical_level = 0);
 
   // The type of the penultimate level output range
   enum class PenultimateOutputRangeType : int {
@@ -356,6 +360,22 @@ class Compaction {
 
   CompactionReason compaction_reason() const { return compaction_reason_; }
 
+  // Hash compaction scatter output (L0~L4)
+  bool is_hash_scatter_compaction() const {
+    return is_hash_scatter_compaction_;
+  }
+
+  // Hash compaction level-style (L5→L6)
+  bool is_hash_level_compaction() const { return is_hash_level_compaction_; }
+
+  const std::vector<uint32_t>& hash_target_partition_ids() const {
+    return hash_target_partition_ids_;
+  }
+
+  uint32_t hash_input_logical_level() const {
+    return hash_input_logical_level_;
+  }
+
   const std::vector<FileMetaData*>& grandparents() const {
     return grandparents_;
   }
@@ -512,6 +532,16 @@ class Compaction {
 
   // Reason for compaction
   CompactionReason compaction_reason_;
+
+  // Hash compaction: scatter output to fanout child partitions (L0~L4 → L1~L5)
+  const bool is_hash_scatter_compaction_;
+  // Hash compaction: level-style compaction from penultimate to last logical
+  // level (L5 → L6)
+  const bool is_hash_level_compaction_;
+  // Target child partition IDs for scatter compaction output
+  const std::vector<uint32_t> hash_target_partition_ids_;
+  // Input logical level for hash compaction
+  const uint32_t hash_input_logical_level_;
 
   // Notify on compaction completion only if listener was notified on compaction
   // begin.

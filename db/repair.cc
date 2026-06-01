@@ -102,12 +102,13 @@ class Repairer {
         db_options_(SanitizeOptions(dbname_, db_options)),
         immutable_db_options_(ImmutableDBOptions(db_options_)),
         icmp_(default_cf_opts.comparator),
-        default_cf_opts_(
-            SanitizeOptions(immutable_db_options_, default_cf_opts)),
+        default_cf_opts_(SanitizeOptionsForCFName(
+            immutable_db_options_, default_cf_opts, kDefaultColumnFamilyName)),
         default_iopts_(
             ImmutableOptions(immutable_db_options_, default_cf_opts_)),
         unknown_cf_opts_(
-            SanitizeOptions(immutable_db_options_, unknown_cf_opts)),
+            SanitizeOptionsForCFName(immutable_db_options_, unknown_cf_opts,
+                                     "__repair_unknown_cf__")),
         create_unknown_cfs_(create_unknown_cfs),
         raw_table_cache_(
             // TableCache can be small since we expect each table to be opened
@@ -150,7 +151,9 @@ class Repairer {
       return Status::Corruption("Encountered unknown column family with name=" +
                                 cf_name + ", id=" + std::to_string(cf_id));
     }
-    Options opts(db_options_, *cf_opts);
+    ColumnFamilyOptions sanitized_cf_opts = SanitizeOptionsForCFName(
+        immutable_db_options_, *cf_opts, cf_name);
+    Options opts(db_options_, sanitized_cf_opts);
     MutableCFOptions mut_cf_opts(opts);
 
     VersionEdit edit;
@@ -166,8 +169,9 @@ class Repairer {
     Status status = env_->GetFileSystem()->NewDirectory(dbname_, IOOptions(),
                                                         &db_dir, nullptr);
     if (status.ok()) {
-      status = vset_.LogAndApply(cfd, mut_cf_opts, &edit, &mutex_, db_dir.get(),
-                                 false /* new_descriptor_log */, cf_opts);
+      status = vset_.LogAndApply(cfd, mut_cf_opts, &edit, &mutex_,
+                                 db_dir.get(), false /* new_descriptor_log */,
+                                 &sanitized_cf_opts);
     }
     mutex_.Unlock();
     return status;
@@ -842,4 +846,3 @@ Status RepairDB(const std::string& dbname, const Options& options) {
 }
 
 }  // namespace ROCKSDB_NAMESPACE
-

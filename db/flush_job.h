@@ -88,6 +88,8 @@ class FlushJob {
              bool* switched_to_mempurge = nullptr);
   void Cancel();
   const autovector<MemTable*>& GetMemTables() const { return mems_; }
+  // for delta HUST
+  void InstallGDCTOutputFileRefs();
 
   std::list<std::unique_ptr<FlushJobInfo>>* GetCommittedFlushJobsInfo() {
     return &committed_flush_jobs_info_;
@@ -184,6 +186,8 @@ class FlushJob {
   Version* base_;
   bool pick_memtable_called;
   Env::Priority thread_pri_;
+  // for delta HUST
+  std::vector<std::pair<uint64_t, std::string>> pending_gdct_output_file_refs_;
 
   const std::shared_ptr<IOTracer> io_tracer_;
   SystemClock* clock_;

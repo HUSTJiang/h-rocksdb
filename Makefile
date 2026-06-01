@@ -548,6 +548,7 @@ endif
 
 ifndef DISABLE_WARNING_AS_ERROR
 	WARNING_FLAGS += -Werror
+	WARNING_FLAGS += -Wno-error=unused-function
 endif
 
 

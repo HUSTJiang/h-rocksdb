@@ -11,6 +11,8 @@
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
+#include "util/hash_key_adapter.h"
+#include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
 static std::unordered_map<std::string, OptionTypeInfo>
@@ -56,6 +58,51 @@ std::shared_ptr<SstPartitionerFactory> NewSstPartitionerFixedPrefixFactory(
   return std::make_shared<SstPartitionerFixedPrefixFactory>(prefix_len);
 }
 
+// SstPartitionerHashPrefix implementation
+SstPartitionerHashPrefix::SstPartitionerHashPrefix(
+    const uint32_t fanout, const uint32_t logical_output_level)
+    : fanout_(fanout), output_level_(logical_output_level) {}
+
+PartitionerResult SstPartitionerHashPrefix::ShouldPartition(
+    const PartitionerRequest& request) {
+  // Keys must be hash-prefixed (4-byte big-endian hash prefix)
+  assert(request.prev_user_key->size() >= HashKeyAdapter::kPrefixLen &&
+         request.current_user_key->size() >= HashKeyAdapter::kPrefixLen);
+
+  const uint32_t prev_partition = HashTreeRouting::GlobalPartitionIndex(
+      fanout_, output_level_,
+      HashKeyAdapter::ExtractHashValue(*request.prev_user_key));
+  const uint32_t curr_partition = HashTreeRouting::GlobalPartitionIndex(
+      fanout_, output_level_,
+      HashKeyAdapter::ExtractHashValue(*request.current_user_key));
+
+  // Partition boundary crossed if partition IDs differ
+  return prev_partition == curr_partition ? kNotRequired : kRequired;
+}
+
+bool SstPartitionerHashPrefix::CanDoTrivialMove(const Slice& smallest_user_key,
+                                                const Slice& largest_user_key) {
+  return ShouldPartition(PartitionerRequest(smallest_user_key, largest_user_key,
+                                            0)) == kNotRequired;
+}
+
+// SstPartitionerHashPrefixFactory implementation
+SstPartitionerHashPrefixFactory::SstPartitionerHashPrefixFactory(
+    const uint32_t fanout)
+    : fanout_(fanout) {}
+
+std::unique_ptr<SstPartitioner>
+SstPartitionerHashPrefixFactory::CreatePartitioner(
+    const SstPartitioner::Context& ctx) const {
+  return std::unique_ptr<SstPartitioner>(
+      new SstPartitionerHashPrefix(fanout_, ctx.logical_output_level));
+}
+
+std::shared_ptr<SstPartitionerFactory> NewSstPartitionerHashPrefixFactory(
+    uint32_t fanout) {
+  return std::make_shared<SstPartitionerHashPrefixFactory>(fanout);
+}
+
 namespace {
 static int RegisterSstPartitionerFactories(ObjectLibrary& library,
                                            const std::string& /*arg*/) {
@@ -67,7 +114,16 @@ static int RegisterSstPartitionerFactories(ObjectLibrary& library,
         guard->reset(new SstPartitionerFixedPrefixFactory(0));
         return guard->get();
       });
-  return 1;
+
+  library.AddFactory<SstPartitionerFactory>(
+      SstPartitionerHashPrefixFactory::kClassName(),
+      [](const std::string& /*uri*/,
+         std::unique_ptr<SstPartitionerFactory>* guard,
+         std::string* /* errmsg */) {
+        guard->reset(new SstPartitionerHashPrefixFactory(0));
+        return guard->get();
+      });
+  return 2;
 }
 }  // namespace
 
