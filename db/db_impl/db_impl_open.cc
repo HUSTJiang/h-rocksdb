@@ -328,7 +328,7 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
     new_db.SetDBId(temp_db_id);
   }
   new_db.SetLogNumber(0);
-  uint64_t new_log_number = std::max(2ULL, logfile_number_);
+  uint64_t new_log_number = std::max(2UL, logfile_number_);
   new_db.SetNextFile(new_log_number);
   new_db.SetLastSequence(0);
 
@@ -1525,6 +1525,9 @@ Status DBImpl::RecoverFromStream(Stream* stream) {
   }
 
   SequenceNumber next_sequence(versions_->LastSequence() + 1);
+  int firstRecord = true;
+  uint64_t firstLsn = 0;
+  uint64_t lastLsn = 0;
 
   while(true) {
     if(stream->empty()) {
@@ -1535,7 +1538,12 @@ Status DBImpl::RecoverFromStream(Stream* stream) {
     }
     StreamMsg msg = stream->front();
     if(msg.IsDataMsg()){
+      if (firstRecord) {
+        firstRecord =false;
+        firstLsn = msg.GetLSN();
+      }
       Status status = ReplayRecord(Slice(msg.GetData()), msg.GetLSN(), &next_sequence);
+      lastLsn = msg.GetLSN();
       if(!status.ok()){
         return status;
       }
@@ -1552,6 +1560,9 @@ Status DBImpl::RecoverFromStream(Stream* stream) {
           versions_->SetLastPublishedSequence(last_sequence);
           versions_->SetLastSequence(last_sequence);
         }
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                    "Recovering from XLOG, last_sequence: %lu, first lsn: %lu, last lsn: %lu.",
+                    versions_->LastSequence(), firstLsn, lastLsn);
         return Status::OK();
       }
       default:
@@ -1942,7 +1953,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
                     const std::vector<ColumnFamilyDescriptor>& column_families,
                     std::vector<ColumnFamilyHandle*>* handles, DB** dbptr,
                     const bool seq_per_batch, const bool batch_per_txn,
-                    const bool init_csn_log, const bool clearup_csn_log) {
+                    const bool init_csn_log) {
   Status s = ValidateOptionsByTable(db_options, column_families);
   if (!s.ok()) {
     return s;
@@ -2004,7 +2015,7 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   }
 
   if (init_csn_log) {
-    s = impl->InitCsnlog(clearup_csn_log);
+    s = impl->InitCsnlog();
     if (!s.ok()) {
       delete impl;
       return s;

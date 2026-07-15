@@ -167,8 +167,5 @@ class SstFileWriter {
   void InvalidatePageCache(bool closing);
   struct Rep;
   std::unique_ptr<Rep> rep_;
- public:
-  SequenceNumber sequence_number_;
 };
 }  // namespace ROCKSDB_NAMESPACE
-

@@ -134,6 +134,10 @@ class IOStatus : public Status {
     return IOStatus(kAborted, msg, msg2);
   }
 
+  static IOStatus OBSIOError(const Slice& msg, const Slice& msg2 = Slice()) {
+    return IOStatus(kIOError, kOBSIOError, msg, msg2);
+  }
+
   // Return a string representation of this status suitable for printing.
   // Returns the string "OK" for success.
   // std::string ToString() const;

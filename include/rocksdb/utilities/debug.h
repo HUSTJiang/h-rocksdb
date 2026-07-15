@@ -11,8 +11,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-std::string GetValueTypeName(int type);
-
 // Data associated with a particular version of a key. A database may internally
 // store multiple versions of a same user key due to snapshots, compaction not
 // happening yet, etc.
@@ -45,4 +43,3 @@ Status GetAllKeyVersions(DB* db, ColumnFamilyHandle* cfh, Slice begin_key,
                          std::vector<KeyVersion>* key_versions);
 
 }  // namespace ROCKSDB_NAMESPACE
-

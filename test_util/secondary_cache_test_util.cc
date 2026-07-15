@@ -23,7 +23,7 @@ Status SaveToCallback(Cache::ObjectPtr from_obj, size_t from_offset,
   auto item = static_cast<TestItem*>(from_obj);
   const char* buf = item->Buf();
   EXPECT_EQ(length, item->Size());
-  EXPECT_EQ(from_offset, (size_t)0);
+  EXPECT_EQ(from_offset, 0);
   memcpy(out, buf, length);
   return Status::OK();
 }

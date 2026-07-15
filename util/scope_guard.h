@@ -24,7 +24,7 @@ class ScopeGuard final {
   ScopeGuard &operator=(ScopeGuard &&) = delete;
 
   ~ScopeGuard() {
-    if (!isDismissed_ && func_) {
+    if (!isDismissed_) {
       func_();
     }
   }

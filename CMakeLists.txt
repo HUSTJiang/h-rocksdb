@@ -34,12 +34,6 @@
 
 cmake_minimum_required(VERSION 3.10)
 
-option(MOCK_LSN_CSN_LOG "compile using mock lsn csn log" off)
-if(MOCK_LSN_CSN_LOG)
-  add_definitions(-DMOCK_LSN_CSN_LOG)
-  message("compile using mock lsn csn log")
-endif()
-
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake/modules/")
 include(ReadVersion)
 include(GoogleTest)
@@ -197,6 +191,7 @@ if(MSVC)
 else()
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -W -Wextra -Wall -pthread")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wsign-compare -Wshadow -Wno-unused-parameter -Wno-unused-variable -Woverloaded-virtual -Wnon-virtual-dtor -Wno-missing-field-initializers -Wno-strict-aliasing -Wno-invalid-offsetof")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-redundant-move -Wno-error=redundant-move -Wno-error=format -Wno-error=shadow -Wno-sign-compare -Wno-unused-but-set-variable -Wno-error=maybe-uninitialized -Wno-error=reorder -Wno-error=attributes")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wstrict-prototypes")
   endif()
@@ -975,13 +970,9 @@ set(SOURCES
         utilities/wal_filter.cc
         utilities/write_batch_with_index/write_batch_with_index.cc
         utilities/write_batch_with_index/write_batch_with_index_internal.cc
-        cudesc/ckpt/multi_version_builder.cc
-        cudesc/ckpt/cudesc_checkpoint.cc
-        cudesc/gc/cudesc_gc.cc
         utilities/transactions/gaussdb/gaussdb_txn_db.cc
         utilities/transactions/gaussdb/gaussdb_txn.cc
         utilities/transactions/gaussdb/gaussdb_utils.cc
-        utilities/transactions/gaussdb/lsn_csn_log.cc
         utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc
         utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc
         utilities/transactions/gaussdb/callback.cc
@@ -992,12 +983,10 @@ set(SOURCES
         utilities/transactions/gaussdb/xlog/manifest_applyer.cc
         utilities/transactions/gaussdb/xlog/wal_applyer.cc
         utilities/transactions/gaussdb/thread_cleanup.cc
-        utilities/transactions/gaussdb/utils/txn_internal_iterator.cc
         utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
         utilities/transactions/gaussdb/backup/backup_manifest_applyer.cc
         utilities/transactions/gaussdb/backup/backup_manifest_handler.cc
-        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
-        utilities/transactions/gaussdb/elastic/elastic_manifest_applyer.cc)
+        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc)
 
 list(APPEND SOURCES
   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc
@@ -1521,7 +1510,6 @@ if(WITH_TESTS)
         utilities/table_properties_collectors/compact_on_deletion_collector_test.cc
         utilities/transactions/optimistic_transaction_test.cc
         utilities/transactions/transaction_test.cc
-        utilities/transactions/csnlog/csnlog_test.cc
         utilities/transactions/lock/point/point_lock_manager_test.cc
         utilities/transactions/write_committed_transaction_ts_test.cc
         utilities/transactions/write_prepared_transaction_test.cc
@@ -1531,9 +1519,6 @@ if(WITH_TESTS)
         utilities/ttl/ttl_test.cc
         utilities/util_merge_operators_test.cc
         utilities/write_batch_with_index/write_batch_with_index_test.cc
-        utilities/transactions/gaussdb/gaussdb_txn_test.cc
-        utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc
-        utilities/transactions/gaussdb/backup/backup_manifest_test.cc
 	${PLUGIN_TESTS}
     )
   endif()

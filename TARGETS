@@ -349,13 +349,9 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "utilities/wal_filter.cc",
         "utilities/write_batch_with_index/write_batch_with_index.cc",
         "utilities/write_batch_with_index/write_batch_with_index_internal.cc",
-        "cudesc/ckpt/multi_version_builder.cc",
-        "cudesc/ckpt/cudesc_checkpoint.cc",
-        "cudesc/gc/cudesc_gc.cc",
         "utilities/transactions/gaussdb/gaussdb_txn_db.cc"
         "utilities/transactions/gaussdb/gaussdb_txn.cc"
         "utilities/transactions/gaussdb/gaussdb_utils.cc"
-        "utilities/transactions/gaussdb/lsn_csn_log.cc"
         "utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc"
         "utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc"
         "utilities/transactions/gaussdb/callback.cc"
@@ -365,7 +361,6 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "utilities/transactions/gaussdb/xlog/manifest_applyer.cc"
         "utilities/transactions/gaussdb/xlog/wal_applyer.cc"
         "utilities/transactions/gaussdb/thread_cleanup.cc"
-        "utilities/transactions/gaussdb/utils/txn_internal_iterator.cc"
         "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc"
         "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc"
     ], deps=[
@@ -716,13 +711,9 @@ cpp_library_wrapper(name="rocksdb_whole_archive_lib", srcs=[
         "utilities/wal_filter.cc",
         "utilities/write_batch_with_index/write_batch_with_index.cc",
         "utilities/write_batch_with_index/write_batch_with_index_internal.cc",
-        "cudesc/ckpt/multi_version_builder.cc",
-        "cudesc/ckpt/cudesc_checkpoint.cc",
-        "cudesc/gc/cudesc_gc.cc",
         "utilities/transaction/gaussdb/gaussdb_txn_db.cc"
         "utilities/transaction/gaussdb/gaussdb_txn.cc"
         "utilities/transactions/gaussdb/gaussdb_utils.cc"
-        "utilities/transactions/gaussdb/lsn_csn_log.cc"
         "utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc"
         "utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc"
         "utilities/transactions/gaussdb/callback.cc"
@@ -732,7 +723,6 @@ cpp_library_wrapper(name="rocksdb_whole_archive_lib", srcs=[
         "utilities/transactions/gaussdb/xlog/manifest_applyer.cc"
         "utilities/transactions/gaussdb/xlog/wal_applyer.cc"
         "utilities/transactions/gaussdb/thread_cleanup.cc"
-        "utilities/transactions/gaussdb/utils/txn_internal_iterator.cc"
         "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc"
         "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc"
     ], deps=[
@@ -5870,11 +5860,6 @@ cpp_unittest_wrapper(name="timestamped_snapshot_test",
             deps=[":rocksdb_test_lib"],
             extra_compiler_flags=[])
 
-cpp_unittest_wrapper(name="csnlog_test",
-            srcs=["utilities/transactions/csnlog/csnlog_test.cc"],
-            deps=[":rocksdb_test_lib"],
-            extra_compiler_flags=[])
-
 cpp_unittest_wrapper(name="trace_analyzer_test",
             srcs=["tools/trace_analyzer_test.cc"],
             deps=[":rocksdb_test_lib"],
@@ -5979,20 +5964,5 @@ cpp_unittest_wrapper(name="write_prepared_transaction_test",
 
 cpp_unittest_wrapper(name="write_unprepared_transaction_test",
             srcs=["utilities/transactions/write_unprepared_transaction_test.cc"],
-            deps=[":rocksdb_test_lib"],
-            extra_compiler_flags=[])
-
-cpp_unittest_wrapper(name="gaussdb_txn_test",
-            srcs=["utilities/transactions/gaussdb/gaussdb_txn_test.cc"],
-            deps=[":rocksdb_test_lib"],
-            extra_compiler_flags=[])
-
-cpp_unittest_wrapper(name="xid_oldest_lsn_mapping_test",
-            srcs=["utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc"],
-            deps=[":rocksdb_test_lib"],
-            extra_compiler_flags=[])
-
-cpp_unittest_wrapper(name="backup_manifest_test",
-            srcs=["utilities/transactions/gaussdb/backup/backup_manifest_test.cc"],
             deps=[":rocksdb_test_lib"],
             extra_compiler_flags=[])

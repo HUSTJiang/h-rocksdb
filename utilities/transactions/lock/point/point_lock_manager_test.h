@@ -34,6 +34,8 @@ class MockColumnFamilyHandle : public ColumnFamilyHandle {
     return BytewiseComparator();
   }
 
+  uint64_t GetLogNumber() const override { return 0; }
+
  private:
   ColumnFamilyId cf_id_;
   std::string name_ = "MockCF";

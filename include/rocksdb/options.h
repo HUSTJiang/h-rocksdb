@@ -1473,30 +1473,6 @@ struct DBOptions {
   // Deprecated.
   std::function<void(uint64_t)> xlog_flush_callback;
 
-  // For GaussdbTxnDB, if aborted kv' seqno is largest seqno of to flush
-  // memtable, because aborted version will be compacted out when flushing, the
-  // output sst(may be empty if full of aborted kv) 's meta largest seqno
-  // will be smaller than memtable's largest seqno. If this flush is the last
-  // flush before db close(normally or abnormally), then seqno in manifest log
-  // is smaller than version set's last sequence, after recovery DB will start
-  // at the seqno in manifest log, cause seqno of aborted kv before recovery to
-  // be reused. To deal with this phenomenon, there is two solutions:
-  //    1. Think it is not a problem, it's safe to reuse seqno of aborted
-  //    vesions. But need to do sth extra to allow this kind of reuse.
-  //    2. Think it's a problem, should record largest seqno of flushing
-  //    memtable which include seqno of aborted or committed kvs to manifest log
-  //    instead of largest seqno of output sst
-  //
-  // Same problem happens to WAL-only batch
-  // (do not write to memtable,like prepare/commit/rollback/rollbacktosavepoint)
-  // if its sequence is max sequence in db which is larger than max sequence in
-  // sst then close and reopen. In this case, it's safe to reuse these
-  // sequence of WAL-only batch bacause sequence is not rollback and csn of them
-  // is zero in csnlog
-  //
-  // Default: false
-  bool allow_reuse_aborted_lsn_after_recovery = true;
-
   // If true, init manifest writer when new db instead of init lazily.
   // It will make the first manifest write after new db not to switch a new
   // manifest file, causing save a file number. Change it before db restart will
@@ -1512,15 +1488,7 @@ struct DBOptions {
   //
   // Default: false
   bool skip_delete_obsolete_files_on_db_open = false;
-
-  // If true, skip delete obsolete files when db close.
-  // It will not list sst directory and then reduce db close time if using
-  // remote file system. It will make RepairDB() running as not expectd because
-  // RepairDB() scans all existing files in the file system and builds manifest
-  // file.
-  //
-  // Default: false
-  bool skip_delete_obsolete_files_on_db_close = false;
+  bool skip_delete_obsolete_files_on_db_close = false; // not used right now
 };
 
 // Options to control the behavior of a database (passed to DB::Open)
@@ -1803,7 +1771,7 @@ struct ReadOptions {
   //
   // Default: `Env::IO_TOTAL`.
   Env::IOPriority rate_limiter_priority = Env::IO_TOTAL;
-
+  Env::DiskCachePriority disk_cache_priority = Env::DISK_CACHE_NORMAL;
   // Experimental
   //
   // If async_io is enabled, RocksDB will prefetch some of data asynchronously.
@@ -1943,14 +1911,6 @@ struct WriteOptions {
     friend class GaussdbTxn;
     friend class DBImpl;
     friend class GaussdbTxnDB;
-
-    // If true, db will assign order(allocate sequence number) to this
-    // data(single write or writebatch), otherwise not assign order. It will 
-    // save some sequence number if false.
-    // Only used by GAUSSDB
-    // 
-    // Default: true
-    bool assign_order = true;
 };
 
 // Options that control flush operations
@@ -2148,9 +2108,6 @@ struct IngestExternalFileOptions {
   //
   // ingest_behind takes precedence over fail_if_not_bottommost_level.
   bool fail_if_not_bottommost_level = false;
-  // Set to TRUE if gaussdb invoke ingest file for bulk load sst
-  bool use_for_gauss_ingest_file = false;
-  SequenceNumber last_allocated_seqno = 0;
 };
 
 enum TraceFilterType : uint64_t {

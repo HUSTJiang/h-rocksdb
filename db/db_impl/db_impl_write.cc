@@ -260,14 +260,10 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
   }
 
   if (two_write_queues_ && disable_memtable) {
-    AssignOrder assign_order = seq_per_batch_ && write_options.assign_order
-                                   ? kDoAssignOrder
-                                   : kDontAssignOrder;
+    AssignOrder assign_order =
+        seq_per_batch_ ? kDoAssignOrder : kDontAssignOrder;
     // Otherwise it is WAL-only Prepare batches in WriteCommitted policy and
     // they don't consume sequence.
-    // Or If assign_order = false, it's WAL-only
-    // batch(Prepare/Commit/Rollback...) in GAUSSDB policy and don't assign
-    // sequence to it.
     return WriteImplWALOnly(&nonmem_write_thread_, write_options, my_batch,
                             callback, log_used, log_ref, seq_used, batch_cnt,
                             pre_release_callback, assign_order,
@@ -1024,9 +1020,6 @@ Status DBImpl::WriteImplWALOnly(
 
   size_t memtable_write_cnt = 0;
   auto curr_seq = last_sequence + 1;
-  if (seq_inc == 0) {
-    curr_seq = last_sequence;
-  }
   for (auto* writer : write_group) {
     if (writer->CallbackFailed()) {
       continue;
@@ -1482,14 +1475,9 @@ IOStatus DBImpl::ConcurrentWriteToWAL(
       writer->log_used = logfile_number_;
     }
   }
-  if (seq_inc == 0) {
-    *last_sequence = versions_->LastAllocatedSequence();
-    WriteBatchInternal::SetSequence(merged_batch, *last_sequence);
-  } else {
-    *last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
-    auto sequence = *last_sequence + 1;
-    WriteBatchInternal::SetSequence(merged_batch, sequence);
-  }
+  *last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
+  auto sequence = *last_sequence + 1;
+  WriteBatchInternal::SetSequence(merged_batch, sequence);
 
   log::Writer* log_writer = logs_.back().writer;
   LogFileNumberSize& log_file_number_size = alive_log_files_.back();

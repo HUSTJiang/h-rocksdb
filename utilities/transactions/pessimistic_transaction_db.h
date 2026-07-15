@@ -216,8 +216,6 @@ class PessimisticTransactionDB : public TransactionDB {
   friend class GaussdbTxnRecoverTest_PrepareWithoutDataAndRecover_Test;
   friend class GaussdbTxnRecoverTest_DeleteObsoleteWalfileAndRecover_Test;
   friend class GaussdbTwoPhaseTxnFileTest_Recover_Test;
-  friend class GaussdbTxnTest_TruncateCsnlog_Test;
-  friend class GaussdbTxnTestBase;
 
   Transaction* BeginInternalTransaction(const WriteOptions& options);
 

@@ -43,13 +43,3 @@ add_executable(multi_processes_example
   multi_processes_example.cc)
 target_link_libraries(multi_processes_example
   ${ROCKSDB_LIB})
-
-add_executable(rocksdb_txn_hermirage
-  rocksdb_txn_hermirage.cc)
-target_link_libraries(rocksdb_txn_hermirage
-  ${ROCKSDB_LIB})
-
-add_executable(gaussdb_txn_bench
-  gaussdb_txn_bench.cc)
-target_link_libraries(gaussdb_txn_bench
-  ${ROCKSDB_LIB})

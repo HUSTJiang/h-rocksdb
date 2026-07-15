@@ -85,10 +85,6 @@ class TransactionTestBase : public ::testing::Test {
     // Write unprepared requires all transactions to be named. This setting
     // autogenerates the name so that existing tests can pass.
     txn_db_options.autogenerate_name = true;
-    // For gaussdb txn, don't wait another already prepared but committing txn
-    // so that single thread txn read can pass.
-    txn_db_options.wait_prepared = false;
-    txn_db_options.clear_csn_log_when_startup = true;
     Status s;
     if (use_stackable_db == false) {
       s = TransactionDB::Open(options, txn_db_options, dbname, &db);
@@ -121,14 +117,12 @@ class TransactionTestBase : public ::testing::Test {
     env->DropUnsyncedFileData();
     env->ResetState();
     Status s;
-    txn_db_options.clear_csn_log_when_startup = false;
     if (use_stackable_db_ == false) {
       s = TransactionDB::Open(options, txn_db_options, dbname, &db);
     } else {
       s = OpenWithStackableDB();
     }
     assert(!s.ok() || db != nullptr);
-    txn_db_options.clear_csn_log_when_startup = true;
     return s;
   }
 

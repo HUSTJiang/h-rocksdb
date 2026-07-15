@@ -85,62 +85,15 @@ class GaussdbTxnReadCallback : public ReadCallback {
 
   void Refresh(SequenceNumber seq) override;
 
-  static SequenceNumber CalcMaxVisibleSeq(
-      const std::map<SequenceNumber, size_t>& unprep_seqs,
-      SequenceNumber snapshot_seq);
-
  private:
   GaussdbTxnDB* gaussdb_;
   const std::map<SequenceNumber, size_t>& unprep_seqs_;
   SequenceNumber snapshot_;
   CommitSequenceNumber csn_;
-  [[maybe_unused]] SequenceNumber oldest_lsn_;
+  SequenceNumber oldest_lsn_;
   bool snap_released_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
-  [[maybe_unused]] bool valid_checked_ = false;
-};
-
-class GetLatestCommittedCsnReadCallback : public ReadCallback {
- public:
-  GetLatestCommittedCsnReadCallback(
-      GaussdbTxnDB* db, const std::map<SequenceNumber, size_t>& unprep_seqs);
-
-  virtual ~GetLatestCommittedCsnReadCallback() {}
-
-  CommitSequenceNumber GetLatestCommittedCsn() const;
-
-  virtual bool IsVisibleFullCheck(SequenceNumber seq) override;
-
-  inline bool valid() { return true; }
-
-  void Refresh([[maybe_unused]]SequenceNumber seq) override { return; }
-
- private:
-  GaussdbTxnDB* gaussdb_;
-  const std::map<SequenceNumber, size_t>& unprep_seqs_;
-  CommitSequenceNumber max_committed_csn_;
-};
-
-class GetAllVersionsCallback : public ReadCallback {
- public:
-  GetAllVersionsCallback(
-      GaussdbTxnDB* db, SequenceNumber oldest_lsn,
-      const std::map<SequenceNumber, size_t>& unprep_seqs,
-      std::map<SequenceNumber, CommitSequenceNumber>* versions);
-
-  virtual ~GetAllVersionsCallback() {}
-
-  virtual bool IsVisibleFullCheck(SequenceNumber seq) override;
-
-  inline bool valid() { return true; }
-
-  void Refresh([[maybe_unused]]SequenceNumber seq) override { return; }
-
- private:
-  GaussdbTxnDB* gaussdb_;
-  SequenceNumber oldest_lsn_;
-  const std::map<SequenceNumber, size_t>& unprep_seqs_;
-  std::map<SequenceNumber, CommitSequenceNumber>* versions_;
+  bool valid_checked_ = false;
 };
 
 class GaussdbTxnCommitPreReleaseCallback : public PreReleaseCallback {

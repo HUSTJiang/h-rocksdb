@@ -22,7 +22,6 @@ enum class PeriodicTaskType : uint8_t {
   kPersistStats,
   kFlushInfoLog,
   kRecordSeqnoTime,
-  kPurgeObsoleteFiles,
   kMax,
 };
 
@@ -50,10 +49,6 @@ class PeriodicTaskScheduler {
   // (kInvalidPeriodSec). To stop the task, please use Unregister() specifically
   Status Register(PeriodicTaskType task_type, const PeriodicTaskFunc& fn,
                   uint64_t repeat_period_seconds);
-
-  // Register a task that only execute once
-  Status RegisterOneTimeTask(PeriodicTaskType task_type,
-                             const PeriodicTaskFunc& fn);
 
   // Unregister the task
   Status Unregister(PeriodicTaskType task_type);
@@ -88,9 +83,6 @@ class PeriodicTaskScheduler {
   // default global Timer instance
   static Timer* Default();
 
-  Status RegisterImpl(PeriodicTaskType task_type, const PeriodicTaskFunc& fn,
-                      uint64_t repeat_period_seconds);
-
   // Internal structure to store task information
   struct TaskInfo {
     TaskInfo(std::string _name, uint64_t _repeat_every_sec)
@@ -113,4 +105,3 @@ class PeriodicTaskScheduler {
 };
 
 }  // namespace ROCKSDB_NAMESPACE
-

@@ -759,25 +759,8 @@ Status GetDefaultCFOptions(
 }
 }  // anonymous namespace
 
-Status CheckRepairDBSupported(const DBOptions& db_options) {
-  if (db_options.skip_delete_obsolete_files_on_db_close) {
-    return Status::NotSupported(
-        "skip_delete_obsolete_files_on_db_close is not compatiable with "
-        "RepairDB");
-  }
-
-  return Status::OK();
-}
-
 Status RepairDB(const std::string& dbname, const DBOptions& db_options,
                 const std::vector<ColumnFamilyDescriptor>& column_families) {
-  {
-    Status s = CheckRepairDBSupported(db_options);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-
   ColumnFamilyOptions default_cf_opts;
   Status status = GetDefaultCFOptions(column_families, &default_cf_opts);
   if (!status.ok()) {
@@ -797,13 +780,6 @@ Status RepairDB(const std::string& dbname, const DBOptions& db_options,
 Status RepairDB(const std::string& dbname, const DBOptions& db_options,
                 const std::vector<ColumnFamilyDescriptor>& column_families,
                 const ColumnFamilyOptions& unknown_cf_opts) {
-  {
-    Status s = CheckRepairDBSupported(db_options);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-
   ColumnFamilyOptions default_cf_opts;
   Status status = GetDefaultCFOptions(column_families, &default_cf_opts);
   if (!status.ok()) {
@@ -824,13 +800,6 @@ Status RepairDB(const std::string& dbname, const Options& options) {
   DBOptions db_options(opts);
   ColumnFamilyOptions cf_options(opts);
 
-  {
-    Status s = CheckRepairDBSupported(db_options);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-
   Repairer repairer(dbname, db_options, {}, cf_options /* default_cf_opts */,
                     cf_options /* unknown_cf_opts */,
                     true /* create_unknown_cfs */);
@@ -842,4 +811,3 @@ Status RepairDB(const std::string& dbname, const Options& options) {
 }
 
 }  // namespace ROCKSDB_NAMESPACE
-

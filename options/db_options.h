@@ -112,10 +112,8 @@ struct ImmutableDBOptions {
   XlogDBId xlog_db_id;
   uint16_t xlog_bucket_id;
   bool avoid_manifest_update_during_recovery;
-  bool allow_reuse_aborted_lsn_after_recovery;
   bool init_manifest_writer_when_new_db;
   bool skip_delete_obsolete_files_on_db_open;
-  bool skip_delete_obsolete_files_on_db_close;
 
   bool IsWalDirSameAsDBPath() const;
   bool IsWalDirSameAsDBPath(const std::string& path) const;

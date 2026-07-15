@@ -15,7 +15,6 @@
 #include "table/block_based/block_based_table_builder.h"
 #include "table/sst_file_writer_collectors.h"
 #include "test_util/sync_point.h"
-#include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -243,7 +242,6 @@ SstFileWriter::SstFileWriter(const EnvOptions& env_options,
   // in the table properties. The db_id is set to be "SST Writer" for clarity.
 
   rep_->file_info.file_size = 0;
-  sequence_number_ = 0;
 }
 
 SstFileWriter::~SstFileWriter() {

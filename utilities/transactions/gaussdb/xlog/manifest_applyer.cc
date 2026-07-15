@@ -51,9 +51,46 @@ ManifestApplyer::~ManifestApplyer() {}
 Status ManifestApplyer::Open() { return Recover(); }
 Status ManifestApplyer::Close() {
   for (auto &cf_iter : column_family_max_log_number_) {
-    ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer closed: column family id %u, max log number %llu",
+    ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer closed: column family id %u, max log number %lu",
                    cf_iter.first, cf_iter.second);
   }
+
+  uint64_t manifest_file_number_from_current = 0;
+  Status s = CheckCurrentAndManifest(manifest_file_number_from_current);
+  assert(s.ok());
+
+  const bool current_and_manifest_match = (manifest_file_number_from_current > 0) &&
+                                          (manifest_file_number_from_current == manifest_file_number_);
+  if (!current_and_manifest_match) {
+    ROCKS_LOG_WARN(db_options_->info_log,
+                   "CURRENT and MANIFEST files are not matched: manifest_file_number_from_current %lu manifest_file_number %lu.\n",
+                   manifest_file_number_from_current, manifest_file_number_);
+    return Status::Corruption("CURRENT and MANIFEST files are not matched");
+  }
+
+  return s;
+}
+
+Status ManifestApplyer::CheckCurrentAndManifest(uint64_t &manifest_file_number_from_current) {
+  assert(!wait_new_manifest_applied_);
+
+  std::string current_fname = CurrentFileName(dbname_);
+  Status s = env_->FileExists(current_fname);
+
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(db_options_->info_log, "Check CURRENT file failed: %s", s.ToString().c_str());
+    return s;
+  }
+
+  std::string manifest_path;
+  // Read "CURRENT" file, which contains a pointer to manifest file
+  s = VersionSet::GetCurrentManifestPath(dbname_, fs_.get(), &manifest_path,
+                                         &manifest_file_number_from_current);
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(db_options_->info_log, "Get MANIFEST file from CURRENT failed: error = %s", s.ToString().c_str());
+    return s;
+  }
+
   return Status::OK();
 }
 
@@ -78,7 +115,7 @@ Status ManifestApplyer::InitManifestWriter(uint64_t manifest_file_number, uint64
       tmp_set.Contains(FileType::kDescriptorFile),
       tmp_set.Contains(FileType::kDescriptorFile)));
   manifest_writer_.reset(new log::Writer(std::move(file_writer), 0, false, file_offset));
-  ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer set writer file_offset %llu", file_offset);
+  ROCKS_LOG_INFO(db_options_->info_log, "ManifestApplyer set writer file_offset %lu", file_offset);
 
   return Status::OK();
 }
@@ -114,19 +151,23 @@ Status ManifestApplyer::RecoverFromOneManifest(uint64_t manifest_file_number, ui
     return s;
   }
 
-  read_offset = reader.GetReadOffset();
-
   XlogLsn xlog_lsn = handler.GetLastXlogLsn();
+  if (xlog_lsn == kInvalidXlogLsn) {
+    ROCKS_LOG_INFO(db_options_->info_log, "Invalid MANIFEST file %s, xlog lsn read failed",
+                   manifest_path.c_str());
+    return Status::Corruption("Invalid xlog lsn");
+  }
+
+  read_offset = reader.GetReadOffset();
   last_xlog_lsn_ = std::max(last_xlog_lsn_, xlog_lsn);
 
   ROCKS_LOG_INFO(db_options_->info_log,
-                 "Recover from %s ok, xlog_lsn = %llu, last_xlog_lsn_ = %llu, offset = %llu",
+                 "Recover from %s ok, xlog_lsn = %lu, last_xlog_lsn_ = %lu, offset = %lu",
                  manifest_path.c_str(), xlog_lsn, last_xlog_lsn_, read_offset);
   return s;
 }
 
 Status ManifestApplyer::RecoverFromManifest() {
-  // try find newer "MANIFEST" file whether "CURRENT" file exists or not
   std::vector<std::string> files_in_dbname;
   IOOptions io_opts;
   io_opts.do_not_recurse = true;
@@ -135,71 +176,44 @@ Status ManifestApplyer::RecoverFromManifest() {
     return io_s;
   }
 
-  uint64_t max_manifest_file_number = 0;
-  uint64_t max_manifest_file_offset = 0;
   for (const std::string& file : files_in_dbname) {
     uint64_t number = 0;
     FileType type = kWalFile;
     if (ParseFileName(file, &number, &type) && type == kDescriptorFile) {
       manifest_file_numbers_.insert(number);
-
-      uint64_t read_offset = 0;
-      Status s = RecoverFromOneManifest(number, read_offset);
-      if (!s.ok()) {
-        // ignore this manifest file, because it may be corrupted
-        continue;
-      }
-
-      if (max_manifest_file_number < number) {
-        max_manifest_file_number = number;
-        max_manifest_file_offset = read_offset;
-      }
     }
   }
 
-  if (max_manifest_file_number != 0) {
-    manifest_file_number_ = max_manifest_file_number;
-    manifest_file_offset_ = max_manifest_file_offset;
-    return Status::OK();
-  }
-
-#ifndef NDEBUG
-  std::string current_fname = CurrentFileName(dbname_);
-  Status s = env_->FileExists(current_fname);
-
-  std::string manifest_path;
   uint64_t manifest_file_number_from_current = 0;
-  if (s.ok()) {
-    // Read "CURRENT" file, which contains a pointer to manifest file
-    s = VersionSet::GetCurrentManifestPath(dbname_, fs_.get(), &manifest_path,
-                                           &manifest_file_number_from_current);
-    if (!s.ok()) {
-      // It is better to assert(!s.IsNotFound()) here.
-      // However, to avoid risk, write info log instead.
-      if (UNLIKELY(s.IsNotFound())) {
-          ROCKS_LOG_WARN(db_options_->info_log, "CURRENT file not found.\n");
-      }
-      return s;
-    }
-    ROCKS_LOG_INFO(db_options_->info_log,
-                   "Manifest file number recovered from CURRENT file is %llu",
-                   manifest_file_number_from_current);
-  } else if (!s.IsNotFound()) {
-    return s;
+  Status s = CheckCurrentAndManifest(manifest_file_number_from_current);
+  if (!s.ok()) {
+    wait_new_manifest_applied_ = true;
+    last_xlog_lsn_ = kInvalidXlogLsn;
+    return Status::NotFound();
   }
-  assert((manifest_file_number_from_current == 0 &&
-          max_manifest_file_number == 0) ||
-         (max_manifest_file_number >= manifest_file_number_from_current));
-#endif
 
-  ROCKS_LOG_WARN(db_options_->info_log, "CURRENT file not found.\n");
-  return Status::NotFound();
+  uint64_t read_offset = 0;
+  s = RecoverFromOneManifest(manifest_file_number_from_current, read_offset);
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(db_options_->info_log, "Recover from current manifest file MANIFEST-%lu failed, error = %s",
+                   manifest_file_number_from_current, s.ToString().c_str());
+    wait_new_manifest_applied_ = true;
+    last_xlog_lsn_ = kInvalidXlogLsn;
+    return Status::NotFound();
+  }
+
+  manifest_file_number_ = manifest_file_number_from_current;
+  manifest_file_offset_ = read_offset;
+
+  ROCKS_LOG_INFO(db_options_->info_log,
+                 "Manifest file number recovered from CURRENT file is %lu", manifest_file_number_);
+  return Status::OK();
 }
 
 Status ManifestApplyer::Recover() {
   Status s = RecoverFromManifest();
   if (s.IsNotFound()) {
-    // no "MANIFEST", this is a new dbs
+    // no "MANIFEST", this is a new dbs, or manifest and current files will be recovered by next xlog applying
     return Status::OK();
   }
 
@@ -253,16 +267,15 @@ Status ManifestApplyer::NewManifest(const char* log_data, size_t log_data_len,
   uint64_t new_manifest_log_file_number = *((uint64_t*)log_data);
   // already create this new manfiest, skip it
   if (new_manifest_log_file_number <= manifest_file_number_) {
-    ROCKS_LOG_INFO(db_options_->info_log, "Skip creating new manifest with file number from %llu to %llu",
+    ROCKS_LOG_INFO(db_options_->info_log, "Skip creating new manifest with file number from %lu to %lu",
                    manifest_file_number_, new_manifest_log_file_number);
     return Status::OK();
   }
-  assert(new_manifest_log_file_number > manifest_file_number_);
 
   const char* new_manfiest_log_file_content = log_data + sizeof(uint64_t);
   size_t new_manifest_log_file_size = log_data_len - sizeof(uint64_t);
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Switching new manifest with file number from %llu to %llu",
+  ROCKS_LOG_INFO(db_options_->info_log, "Switching new manifest with file number from %lu to %lu",
                  manifest_file_number_, new_manifest_log_file_number);
   Status s = SwitchNewManifest(
       new_manifest_log_file_number, new_manfiest_log_file_content,
@@ -280,16 +293,18 @@ Status ManifestApplyer::NewManifest(const char* log_data, size_t log_data_len,
   // manifest_file_number_ has been updated in function SwitchNewManifest
   assert(manifest_file_number_ == new_manifest_log_file_number);
 
+  wait_new_manifest_applied_ = false;
+
   return s;
 }
 
-Status ManifestApplyer::CleanOldManifest() {
-  Status ret;
+void ManifestApplyer::CleanOldManifest() {
   for (auto iter = manifest_file_numbers_.begin();
        iter != manifest_file_numbers_.end();) {
     uint64_t manifest_file_number = *iter;
-    if (manifest_file_number >= manifest_file_number_) {
-      break;
+    if (manifest_file_number == manifest_file_number_) {
+      ++iter;
+      continue;
     }
 
     std::string old_manifest_path =
@@ -300,7 +315,6 @@ Status ManifestApplyer::CleanOldManifest() {
                       "Delete old manifest %s failed, error=%s",
                       old_manifest_path.c_str(), s.ToString().c_str());
       ++iter;
-      ret = s;
       continue;
     }
     iter = manifest_file_numbers_.erase(iter);
@@ -308,8 +322,6 @@ Status ManifestApplyer::CleanOldManifest() {
     ROCKS_LOG_INFO(db_options_->info_log, "Delete old manifest %s",
                    old_manifest_path.c_str());
   }
-
-  return Status::OK();
 }
 
 IOStatus ManifestApplyer::UpdateCurrentFile(
@@ -331,12 +343,12 @@ IOStatus ManifestApplyer::UpdateCurrentFile(
   IOStatus s = SetCurrentFile(fs_.get(), dbname_, manifest_file_number_,
                               dir_contains_current_file);
   if (!s.ok()) {
-    ROCKS_LOG_ERROR(db_options_->info_log, "Set CURRENT file to %llu failed, error=%s",
+    ROCKS_LOG_ERROR(db_options_->info_log, "Set CURRENT file to %lu failed, error=%s",
                     new_manifest_log_file_number, s.ToString().c_str());
     return s;
   }
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Set CURRENT file to %llu succeed", new_manifest_log_file_number);
+  ROCKS_LOG_INFO(db_options_->info_log, "Set CURRENT file to %lu succeed", new_manifest_log_file_number);
 
   // after update current file, clean old manifests
   CleanOldManifest();
@@ -345,6 +357,10 @@ IOStatus ManifestApplyer::UpdateCurrentFile(
 
 Status ManifestApplyer::ApplyVersionEdit(const Slice& record,
                                          XlogLsn xlog_lsn) {
+  if (wait_new_manifest_applied_) {
+    return Status::OK();
+  }
+
   // already apply to manifest, skip it
   if (xlog_lsn <= last_xlog_lsn_) {
     return Status::OK();
@@ -393,7 +409,7 @@ Status ManifestApplyer::ApplyVersionEdit(const Slice& record,
     return io_s;
   }
 
-  ROCKS_LOG_INFO(db_options_->info_log, "Sync manifest %llu and update last xlog lsn from %llu to %llu",
+  ROCKS_LOG_INFO(db_options_->info_log, "Sync manifest %lu and update last xlog lsn from %lu to %lu",
                  manifest_file_number_, last_xlog_lsn_, xlog_lsn);
 
   last_xlog_lsn_ = xlog_lsn;
@@ -498,7 +514,7 @@ Status ManifestApplyer::UpdateNonZeroSmallestSeqWhenSwitchNewManifest(
   s = handler.status();
   if (!s.ok()) {
     ROCKS_LOG_INFO(db_options_->info_log,
-                   "Parse new manifest[%llu] failed, error=%s",
+                   "Parse new manifest[%lu] failed, error=%s",
                    new_manifest_log_file_number, s.ToString().c_str());
     return s;
   }

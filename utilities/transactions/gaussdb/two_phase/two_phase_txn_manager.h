@@ -83,6 +83,7 @@ class TwoPhaseTxnManager {
   TwoPhaseTxnHandle *CreateTwoPhaseTxnHandle(Xid xid);
 
   void DeleteTwoPhaseHandle(TwoPhaseTxnHandle *handle);
+  void DeleteTwoPhaseXid(Xid xid);
 
   void DelayCheckpoint(XlogLsn checkpoint_redo);
   std::vector<Xid> DelayCheckpointTxns(XlogLsn checkpoint_redo);

@@ -348,7 +348,6 @@ class DBImpl : public DB {
       std::vector<Iterator*>* iterators) override;
 
   virtual const Snapshot* GetSnapshot() override;
-  virtual const Snapshot* GetSeqSnapshot(SequenceNumber seq) override;
   virtual void ReleaseSnapshot(const Snapshot* snapshot) override;
 
   // Create a timestamped snapshot. This snapshot can be shared by multiple
@@ -363,26 +362,6 @@ class DBImpl : public DB {
   Status GetTimestampedSnapshots(uint64_t ts_lb, uint64_t ts_ub,
                                  std::vector<std::shared_ptr<const Snapshot>>&
                                      timestamped_snapshots) const;
-
-  virtual std::vector<std::pair<SequenceNumber, CheckpointMetaData>>
-  GetCheckpointMetadatas(ColumnFamilyHandle* column_family) override;
-
-  virtual std::unordered_map<std::string, SimpleFileMetaData>
-  GetLastImportedSstFiles(ColumnFamilyHandle* column_family,
-                          uint64_t vgroup_cf_start) override;
-
-  virtual void GetLiveSstFileCountAndSize(ColumnFamilyHandle* column_family,
-                                          uint64_t vgroup_cf_start,
-                                          uint64_t* sst_file_count,
-                                          uint64_t* sst_file_size) override;
-
-  virtual void GetLiveSstFileCountAndSize(ColumnFamilyHandle* column_family,
-                                          uint64_t* sst_file_count,
-                                          uint64_t* sst_file_size) override;
-
-  virtual void GetAllVgroupSstStats(
-      ColumnFamilyHandle* column_family,
-      std::map<uint64_t, SstFileStats>& all_vgroup_stats) override;
 
   using DB::GetProperty;
   virtual bool GetProperty(ColumnFamilyHandle* column_family,
@@ -437,6 +416,8 @@ class DBImpl : public DB {
 
   virtual Status SetDBOptions(
       const std::unordered_map<std::string, std::string>& options_map) override;
+
+  virtual Status CheckpointNewManifest();
 
   using DB::NumberLevels;
   virtual int NumberLevels(ColumnFamilyHandle* column_family) override;
@@ -511,7 +492,8 @@ class DBImpl : public DB {
   virtual Status GetSortedWalFiles(VectorLogPtr& files) override;
   virtual Status GetCurrentWalFile(
       std::unique_ptr<LogFile>* current_log_file) override;
-  virtual Status GetCreationTimeOfOldestFile(uint64_t* creation_time) override;
+  virtual Status GetCreationTimeOfOldestFile(
+      uint64_t* creation_time) override;
 
   virtual Status GetUpdatesSince(
       SequenceNumber seq_number, std::unique_ptr<TransactionLogIterator>* iter,
@@ -536,10 +518,6 @@ class DBImpl : public DB {
   // TODO(yhchiang): output parameter is placed in the end in this codebase.
   virtual void GetColumnFamilyMetaData(ColumnFamilyHandle* column_family,
                                        ColumnFamilyMetaData* metadata) override;
-
-  virtual void GetVgroupColumnFamilyMetaData(
-      uint64_t vgroup_cf_start, ColumnFamilyHandle* column_family,
-      ColumnFamilyMetaData* metadata) override;
 
   void GetAllColumnFamilyMetaData(
       std::vector<ColumnFamilyMetaData>* metadata) override;
@@ -566,29 +544,6 @@ class DBImpl : public DB {
       const ImportColumnFamilyOptions& import_options,
       const ExportImportFilesMetaData& metadata,
       ColumnFamilyHandle** handle) override;
-
-  using DB::ImportColumnFamily;
-  virtual Status ImportColumnFamily(
-      ColumnFamilyHandle* handle,
-      const ImportColumnFamilyOptions& import_options,
-      const DeltaImportFilesMetaData& metadata,
-      SequenceNumber& version_seqno) override;
-
-  using DB::CreateColumnFamilyWithFullImport;
-  virtual Status CreateColumnFamilyWithFullImport(
-      const ColumnFamilyOptions& options, const std::string& column_family_name,
-      const ImportColumnFamilyOptions& import_options,
-      const ExportImportFilesMetaData& metadata,
-      ColumnFamilyHandle** handle) override;
-
-  using DB::DeleteExpiredVersions;
-  virtual Status DeleteExpiredVersions(ColumnFamilyHandle* handle,
-                                       uint64_t vgroup_cf_start,
-                                       uint64_t expired_csn) override;
-
-  using DB::DeleteAllVersions;
-  virtual Status DeleteAllVersions(ColumnFamilyHandle* handle,
-                                   uint64_t vgroup_cf_start) override;
 
   using DB::VerifyFileChecksums;
   Status VerifyFileChecksums(const ReadOptions& read_options) override;
@@ -1288,8 +1243,7 @@ class DBImpl : public DB {
                      const std::vector<ColumnFamilyDescriptor>& column_families,
                      std::vector<ColumnFamilyHandle*>* handles, DB** dbptr,
                      const bool seq_per_batch, const bool batch_per_txn,
-                     const bool init_csn_log = false,
-                     const bool clearup_csn_log = false);
+                     const bool init_csn_log = false);
 
   static IOStatus CreateAndNewDirectory(
       FileSystem* fs, const std::string& dirname,
@@ -2001,8 +1955,8 @@ class DBImpl : public DB {
     const InternalKey* begin = nullptr;  // nullptr means beginning of key range
     const InternalKey* end = nullptr;    // nullptr means end of key range
     InternalKey* manual_end = nullptr;   // how far we are compacting
-    InternalKey tmp_storage;   // Used to keep track of compaction progress
-    InternalKey tmp_storage1;  // Used to keep track of compaction progress
+    InternalKey tmp_storage;      // Used to keep track of compaction progress
+    InternalKey tmp_storage1;     // Used to keep track of compaction progress
 
     // When the user provides a canceled pointer in CompactRangeOptions, the
     // above varaibe is the reference of the user-provided
@@ -2061,7 +2015,6 @@ class DBImpl : public DB {
   void DeleteObsoleteFileImpl(int job_id, const std::string& fname,
                               const std::string& path_to_sync, FileType type,
                               uint64_t number);
-  void BackgroundDeleteObsoleteFiles();
 
   // Background process needs to call
   //     auto x = CaptureCurrentFileNumberInPendingOutputs()
@@ -2415,11 +2368,9 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
 
   SnapshotImpl* GetSnapshotImpl(bool is_write_conflict_boundary,
                                 bool lock = true);
-
   SnapshotImpl* GetSnapshotImpl(SequenceNumber seq,
                                 bool is_write_conflict_boundary,
-                                bool lock = true,
-                                bool use_last_seq_as_max_seq = false);
+                                bool lock = true);
 
   // If snapshot_seq != kMaxSequenceNumber, then this function can only be
   // called from the write thread that publishes sequence numbers to readers.
@@ -2587,10 +2538,6 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
                                       std::string ts_low);
 
   bool ShouldReferenceSuperVersion(const MergeContext& merge_context);
-
-  Version* GetVersionBySnapshot(ColumnFamilyData* cfd,
-                                SuperVersion* super_version,
-                                const Snapshot* snapshot);
 
   // Lock over the persistent DB state.  Non-nullptr iff successfully acquired.
   FileLock* db_lock_;
@@ -3004,14 +2951,10 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // the reason why place lsn_csn_log_ in DBImp instead of GaussdbTxnDB is to
   // reuse the recover wal files procedure for recovering csn log when reading
   // writebatch from wal
-  Status InitCsnlog(bool clearup_csn_log = false);
+  Status InitCsnlog();
 
   bool init_csn_log_ = false;
-#ifdef MOCK_LSN_CSN_LOG
-  LsnCsnLog lsn_csn_log_;
-#else
   CSNLOGCtlData lsn_csn_log_;
-#endif
 
   bool IsWalWriteToXlog() const;
   bool IsManifestWriteToXlog() const;
@@ -3035,10 +2978,6 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // Only called during initialization
   Status EnableAutoCompactionBatched(
       const std::vector<ColumnFamilyHandle*>& column_family_handles);
-  
-  // used by GaussdbTxnDB
-  // fetch_add next sequence number for a transaction 
-  uint64_t FetchAddLastAllocatedSequence(uint64_t seq_inc);
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

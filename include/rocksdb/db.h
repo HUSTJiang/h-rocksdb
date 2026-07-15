@@ -95,6 +95,8 @@ class ColumnFamilyHandle {
   // Returns the comparator of the column family associated with the
   // current handle.
   virtual const Comparator* GetComparator() const = 0;
+
+  virtual uint64_t GetLogNumber() const = 0;
 };
 
 static const int kMajorVersion = __ROCKSDB_MAJOR__;
@@ -911,49 +913,9 @@ class DB {
   // not support snapshot (eg: inplace_update_support enabled).
   virtual const Snapshot* GetSnapshot() = 0;
 
-  // Return a handle to DB state when DB in SequenceNumber seq
-  virtual const Snapshot* GetSeqSnapshot(SequenceNumber /*seq*/) {
-    return nullptr;
-  }
-
   // Release a previously acquired snapshot.  The caller must not
   // use "snapshot" after this call.
   virtual void ReleaseSnapshot(const Snapshot* snapshot) = 0;
-
-  virtual std::vector<std::pair<SequenceNumber, CheckpointMetaData>>
-  GetCheckpointMetadatas(ColumnFamilyHandle* /*column_family*/) {
-    return std::vector<std::pair<SequenceNumber, CheckpointMetaData>>();
-  }
-
-  // The key of the returned map is origin name of sst file, that is, the
-  // checkpoint relative path on OBS
-  virtual std::unordered_map<std::string, SimpleFileMetaData>
-  GetLastImportedSstFiles(ColumnFamilyHandle* /*column_family*/,
-                          uint64_t /*vgroup_cf_start*/) {
-    return std::unordered_map<std::string, SimpleFileMetaData>();
-  }
-
-  // For imported read rocksdb, Get count and total size of a column family's
-  // vgroup's sst files
-  virtual void GetLiveSstFileCountAndSize(ColumnFamilyHandle* /*column_family*/,
-                                          uint64_t /*vgroup_cf_start*/,
-                                          uint64_t* /*sst_file_count*/,
-                                          uint64_t* /*sst_file_size*/) {
-    return;
-  }
-
-  // For write rocksdb, Get count and total size of a column family's  sst files
-  virtual void GetLiveSstFileCountAndSize(ColumnFamilyHandle* /*column_family*/,
-                                          uint64_t* /*sst_file_count*/,
-                                          uint64_t* /*sst_file_size*/) {
-    return;
-  }
-
-  virtual void GetAllVgroupSstStats(
-      ColumnFamilyHandle* /*column_family*/,
-      std::map<uint64_t, SstFileStats>& /*all_vgroup_stats*/) {
-    return;
-  }
 
   // Contains all valid property arguments for GetProperty() or
   // GetMapProperty(). Each is a "string" property for retrieval with
@@ -1689,11 +1651,6 @@ class DB {
   virtual void GetColumnFamilyMetaData(ColumnFamilyHandle* /*column_family*/,
                                        ColumnFamilyMetaData* /*metadata*/) {}
 
-  // Obtain the meta data of the vgroup of the specified column family of the DB
-  virtual void GetVgroupColumnFamilyMetaData(
-      uint64_t /*vgroup_cf_start*/, ColumnFamilyHandle* /*column_family*/,
-      ColumnFamilyMetaData* /*metadata*/) {}
-
   // Get the metadata of the default column family.
   void GetColumnFamilyMetaData(ColumnFamilyMetaData* metadata) {
     GetColumnFamilyMetaData(DefaultColumnFamily(), metadata);
@@ -1810,40 +1767,6 @@ class DB {
       const ImportColumnFamilyOptions& import_options,
       const ExportImportFilesMetaData& metadata,
       ColumnFamilyHandle** handle) = 0;
-
-  // Import the SST files to an existing column family.
-  virtual Status ImportColumnFamily(
-      ColumnFamilyHandle* /*handle*/,
-      const ImportColumnFamilyOptions& /*import_options*/,
-      const DeltaImportFilesMetaData& /*metadata*/,
-      SequenceNumber& /*version_seqno*/) {
-    return Status::NotSupported("ImportColumnFamily not supported");
-  }
-
-  // Create column family with import sst files, return column family handle
-  // created
-  virtual Status CreateColumnFamilyWithFullImport(
-      const ColumnFamilyOptions& /*options*/,
-      const std::string& /*column_family_name*/,
-      const ImportColumnFamilyOptions& /*import_options*/,
-      const ExportImportFilesMetaData& /*metadata*/,
-      ColumnFamilyHandle** /*handle*/) {
-    return Status::NotSupported(
-        "CreateColumnFamilyWithFullImport not supported");
-  }
-
-  // Delete expired versions
-  virtual Status DeleteExpiredVersions(ColumnFamilyHandle* /*handle*/,
-                                       uint64_t /*vgroup_cf_start*/,
-                                       uint64_t /*expired_csn*/) {
-    return Status::NotSupported("DeleteExpiredVersions not supported");
-  }
-
-  // Delete all versions
-  virtual Status DeleteAllVersions(ColumnFamilyHandle* /*handle*/,
-                                   uint64_t /*vgroup_cf_start*/) {
-    return Status::NotSupported("DeleteAllVersions not supported");
-  }
 
   // Verify the checksums of files in db. Currently the whole-file checksum of
   // table files are checked.

@@ -321,13 +321,9 @@ LIB_SOURCES =                                                   \
   utilities/wal_filter.cc                                       \
   utilities/write_batch_with_index/write_batch_with_index.cc    \
   utilities/write_batch_with_index/write_batch_with_index_internal.cc    \
-  cudesc/ckpt/multi_version_builder.cc                          \
-  cudesc/ckpt/cudesc_checkpoint.cc                              \
-  cudesc/gc/cudesc_gc.cc                                        \
   utilities/transactions/gaussdb/gaussdb_txn_db.cc              \
   utilities/transactions/gaussdb/gaussdb_txn.cc                 \
   utilities/transactions/gaussdb/gaussdb_utils.cc               \
-  utilities/transactions/gaussdb/lsn_csn_log.cc                 \
   utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc\
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc      \
   utilities/transactions/gaussdb/callback.cc                    \
@@ -337,7 +333,6 @@ LIB_SOURCES =                                                   \
   utilities/transactions/gaussdb/xlog/manifest_applyer.cc       \
   utilities/transactions/gaussdb/xlog/wal_applyer.cc            \
   utilities/transactions/gaussdb/thread_cleanup.cc              \
-  utilities/transactions/gaussdb/utils/txn_internal_iterator.cc \
   utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc        \
   utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc         \
 
@@ -637,7 +632,6 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/transactions/optimistic_transaction_test.cc                 \
   utilities/transactions/lock/range/range_locking_test.cc               \
   utilities/transactions/transaction_test.cc                            \
-  utilities/transactions/csnlog/csnlog_test.cc                          \
   utilities/transactions/lock/point/point_lock_manager_test.cc          \
   utilities/transactions/write_prepared_transaction_test.cc             \
   utilities/transactions/write_unprepared_transaction_test.cc           \
@@ -646,9 +640,6 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/ttl/ttl_test.cc                                             \
   utilities/util_merge_operators_test.cc                                \
   utilities/write_batch_with_index/write_batch_with_index_test.cc       \
-  utilities/transactions/gaussdb/gaussdb_txn_test.cc                    \
-  utilities/transactions/gaussdb/xid_oldest_lsn_mapping_test.cc         \
-  utilities/transactions/gaussdb/backup/backup_manifest_test.cc                \
 
 TEST_MAIN_SOURCES_C = \
   db/c_test.c                                                           \

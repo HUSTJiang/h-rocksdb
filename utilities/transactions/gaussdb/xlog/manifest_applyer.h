@@ -73,7 +73,7 @@ class ManifestApplyer {
       size_t new_manifest_log_file_size);
 
   Status InitManifestWriter(uint64_t manifest_file_number, uint64_t file_offset);
-  Status CleanOldManifest();
+  void CleanOldManifest();
 
   IOStatus UpdateCurrentFile(uint64_t new_manifest_log_file_number,
                              FSDirectory* dir_contains_current_file);
@@ -82,6 +82,8 @@ class ManifestApplyer {
                            const char* new_manifest_log_file_content,
                            size_t new_manifest_log_file_size,
                            FSDirectory* dir_contains_current_file);
+
+  Status CheckCurrentAndManifest(uint64_t &manifest_file_number_from_current);
 
  private:
   const ImmutableDBOptions* const db_options_;
@@ -107,6 +109,10 @@ class ManifestApplyer {
 
   // column family id -> max log number
   std::unordered_map<uint32_t, uint64_t> column_family_max_log_number_;
+
+  // upon recovery starts, if CURRENT and MANIFEST file are not matched,
+  // wait for a kNewManifest xlog record to recover to a consistent state
+  bool wait_new_manifest_applied_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

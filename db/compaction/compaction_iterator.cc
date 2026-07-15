@@ -457,14 +457,6 @@ bool CompactionIterator::InvokeFilterIfNeeded(bool* need_skip,
 }
 
 void CompactionIterator::ProcessAbortedKey() {
-  // Update input statistics
-  if (ikey_.type == kTypeDeletion || ikey_.type == kTypeSingleDeletion ||
-      ikey_.type == kTypeDeletionWithTimestamp) {
-    iter_stats_.num_input_deletion_records++;
-  }
-  iter_stats_.total_input_raw_key_bytes += key_.size();
-  iter_stats_.total_input_raw_value_bytes += value_.size();
-
   // make output files does not have aborted records by advancing input iter
   AdvanceInputIter();
   ++iter_stats_.num_record_drop_aborted;
@@ -500,15 +492,11 @@ void CompactionIterator::NextFromInput() {
       break;
     }
     TEST_SYNC_POINT_CALLBACK("CompactionIterator:ProcessKV", &ikey_);
-    current_key_state_ = GetKeyState(ikey_.sequence);
-    if (current_key_state_ == KeyState::kAborted) {
-      ProcessAbortedKey();
-      continue;
-    }
     if (is_range_del_) {
       validity_info_.SetValid(kRangeDeletion);
       break;
     }
+
     // Update input statistics
     if (ikey_.type == kTypeDeletion || ikey_.type == kTypeSingleDeletion ||
         ikey_.type == kTypeDeletionWithTimestamp) {
@@ -517,6 +505,11 @@ void CompactionIterator::NextFromInput() {
     iter_stats_.total_input_raw_key_bytes += key_.size();
     iter_stats_.total_input_raw_value_bytes += value_.size();
 
+    current_key_state_ = GetKeyState(ikey_.sequence);
+    if (current_key_state_ == KeyState::kAborted) {
+      ProcessAbortedKey();
+      continue;
+    }
     // If need_skip is true, we should seek the input iterator
     // to internal key skip_until and continue from there.
     bool need_skip = false;
@@ -1296,6 +1289,7 @@ void CompactionIterator::PrepareOutput() {
     // KeyNotExistsBeyondOutputLevel() return true?
     if (Valid() && compaction_ != nullptr &&
         !compaction_->allow_ingest_behind() && bottommost_level_ &&
+        KeyCommitted(ikey_.sequence) &&
         DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
         ikey_.type != kTypeMerge && current_key_committed_ &&
         !output_to_penultimate_level_ &&

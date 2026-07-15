@@ -29,8 +29,7 @@ namespace ROCKSDB_NAMESPACE {
 class TransactionBaseImpl : public Transaction {
  public:
   TransactionBaseImpl(DB* db, const WriteOptions& write_options,
-                      const LockTrackerFactory& lock_tracker_factory,
-                      bool write_batch_with_index_overwrite_key = true);
+                      const LockTrackerFactory& lock_tracker_factory);
 
   ~TransactionBaseImpl() override;
 
@@ -126,25 +125,6 @@ class TransactionBaseImpl : public Transaction {
 
   Status Put(ColumnFamilyHandle* column_family, const Slice& key,
              const Slice& value, const bool assume_tracked = false) override;
-  Status PutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                     const Slice& key, const Slice& value,
-                     ReadCallback* callback,
-                     bool assume_tracked=false);
-  Status MultiPutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                          const size_t num_keys, const Slice* keys, const Slice* values,
-                          ReadCallback* callback,
-                          const bool sorted_input=false, const bool assume_tracked=false);
-  Status PutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                     const Slice& key, const Slice& value,
-                     const bool assume_tracked=false) override {
-      return PutIfUnique(read_options, column_family, key, value, nullptr, assume_tracked);
-  }
-  Status MultiPutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                          const size_t num_keys, const Slice* keys, const Slice* values,
-                          const bool sorted_input=false, const bool assume_tracked=false) override {
-      return MultiPutIfUnique(read_options, column_family, num_keys, keys, values,
-                              nullptr, sorted_input, assume_tracked);
-  }
   Status Put(const Slice& key, const Slice& value) override {
     return Put(nullptr, key, value);
   }
@@ -219,12 +199,6 @@ class TransactionBaseImpl : public Transaction {
                    const Slice& value) override;
   Status PutUnlock(const Slice& key, const Slice& value) override {
     return PutUnlock(nullptr, key, value);
-  }
-
-  Status DeleteUnlock(ColumnFamilyHandle* column_family,
-                      const Slice& key) override;
-  Status DeleteUnlock(const Slice& key) override {
-    return DeleteUnlock(nullptr, key);
   }
 
   void PutLogData(const Slice& blob) override;
@@ -413,4 +387,3 @@ class TransactionBaseImpl : public Transaction {
 };
 
 }  // namespace ROCKSDB_NAMESPACE
-

@@ -11,13 +11,16 @@ namespace ROCKSDB_NAMESPACE {
 enum class SequenceType : uint8_t {
     CSN,
     XID,
+    UNKNOWN,
 };
 
 struct VersionEntry {
     Slice key;
     Slice value;
-    uint64_t sequence;
-    SequenceType sequence_type;
+    uint64_t xmin;
+    SequenceType xmin_type;
+    uint64_t xmax;
+    SequenceType xmax_type;
 
     std::string DebugString();
 };

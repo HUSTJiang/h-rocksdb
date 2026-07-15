@@ -975,8 +975,6 @@ class Version {
 
   // Return the next Version in the linked list.
   Version* Next() const { return next_; }
-  // Return the prev Version in the linked list.
-  Version* Prev() const { return prev_; }
 
   int TEST_refs() const { return refs_; }
 
@@ -998,26 +996,6 @@ class Version {
   InternalIterator* TEST_GetLevelIterator(
       const ReadOptions& read_options, MergeIteratorBuilder* merge_iter_builder,
       int level, bool allow_unprepared_value);
-
-  void SetIsBase(bool is_base) { is_base_ = is_base; }
-
-  bool IsBase() const { return is_base_; }
-
-  void SetIsImported(bool is_imported) { is_imported_ = is_imported; }
-
-  bool IsImported() const { return is_imported_; }
-
-  // Set the sequence number of this version
-  void SetSequenceNumber(SequenceNumber seq_no) { seq_no_ = seq_no; }
-
-  // Get the sequence number of this version
-  SequenceNumber GetSequenceNumber() const { return seq_no_; }
-
-  void SetCheckpointMeta(const CheckpointMetaData& checkpoint_meta) {
-    checkpoint_meta_ = checkpoint_meta;
-  }
-
-  const CheckpointMetaData& GetCheckpointMeta() const { return checkpoint_meta_; }
 
  private:
   Env* env_;
@@ -1102,13 +1080,6 @@ class Version {
   uint64_t version_number_;
   std::shared_ptr<IOTracer> io_tracer_;
   bool use_async_io_;
-
-  // Whether is the base verison for all vgroups
-  bool is_base_ = false;
-  // Whether the version was created by ImportColumnFamily()
-  bool is_imported_ = false;
-  SequenceNumber seq_no_ = 0;
-  CheckpointMetaData checkpoint_meta_;
 
   Version(ColumnFamilyData* cfd, VersionSet* vset, const FileOptions& file_opt,
           MutableCFOptions mutable_cf_options,
@@ -1362,12 +1333,6 @@ class VersionSet {
     return last_allocated_sequence_.fetch_add(s, std::memory_order_seq_cst);
   }
 
-  //Note: memory_order_release must be sufficient
-  //Note: For GaussdbTxn
-  uint64_t FetchAddLastSequence(uint64_t s) {
-    return last_sequence_.fetch_add(s, std::memory_order_seq_cst);
-  }
-
   // Mark the specified file number as used.
   // REQUIRED: this is only called during single-threaded recovery or repair.
   void MarkFileNumberUsed(uint64_t number);
@@ -1544,7 +1509,7 @@ class VersionSet {
   friend class DBImpl;
   friend class DBImplReadOnly;
   friend class ManifestApplyer;
-  friend class LSMElasticManifestApplyer;
+  friend class GaussdbTxnDB;
 
   struct LogReporter : public log::Reader::Reporter {
     Status* status;

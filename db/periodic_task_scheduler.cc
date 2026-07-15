@@ -26,7 +26,6 @@ static const std::map<PeriodicTaskType, uint64_t> kDefaultPeriodSeconds = {
     {PeriodicTaskType::kPersistStats, kInvalidPeriodSec},
     {PeriodicTaskType::kFlushInfoLog, 10},
     {PeriodicTaskType::kRecordSeqnoTime, kInvalidPeriodSec},
-    {PeriodicTaskType::kPurgeObsoleteFiles, 0},
 };
 
 static const std::map<PeriodicTaskType, std::string> kPeriodicTaskTypeNames = {
@@ -34,15 +33,22 @@ static const std::map<PeriodicTaskType, std::string> kPeriodicTaskTypeNames = {
     {PeriodicTaskType::kPersistStats, "pst_st"},
     {PeriodicTaskType::kFlushInfoLog, "flush_info_log"},
     {PeriodicTaskType::kRecordSeqnoTime, "record_seq_time"},
-    {PeriodicTaskType::kPurgeObsoleteFiles, "purge_obsolete_files"},
 };
 
-Status PeriodicTaskScheduler::RegisterImpl(PeriodicTaskType task_type,
-                                           const PeriodicTaskFunc& fn,
-                                           uint64_t repeat_period_seconds) {
+Status PeriodicTaskScheduler::Register(PeriodicTaskType task_type,
+                                       const PeriodicTaskFunc& fn) {
+  return Register(task_type, fn, kDefaultPeriodSeconds.at(task_type));
+}
+
+Status PeriodicTaskScheduler::Register(PeriodicTaskType task_type,
+                                       const PeriodicTaskFunc& fn,
+                                       uint64_t repeat_period_seconds) {
   MutexLock l(&timer_mutex);
   static std::atomic<uint64_t> initial_delay(0);
 
+  if (repeat_period_seconds == kInvalidPeriodSec) {
+    return Status::InvalidArgument("Invalid task repeat period");
+  }
   auto it = tasks_map_.find(task_type);
   if (it != tasks_map_.end()) {
     // the task already exists and it's the same, no update needed
@@ -59,16 +65,10 @@ Status PeriodicTaskScheduler::RegisterImpl(PeriodicTaskType task_type,
   std::string unique_id =
       kPeriodicTaskTypeNames.at(task_type) + std::to_string(id_++);
 
-  uint64_t start_after_us = 0;
-  if (repeat_period_seconds != 0) {
-    start_after_us =
-        (initial_delay.fetch_add(1) % repeat_period_seconds) * kMicrosInSecond;
-  } else {
-    start_after_us = (initial_delay.fetch_add(1) % 2) * kMicrosInSecond;
-  }
-
-  bool succeeded = timer_->Add(fn, unique_id, start_after_us,
-                               repeat_period_seconds * kMicrosInSecond);
+  bool succeeded = timer_->Add(
+      fn, unique_id,
+      (initial_delay.fetch_add(1) % repeat_period_seconds) * kMicrosInSecond,
+      repeat_period_seconds * kMicrosInSecond);
   if (!succeeded) {
     return Status::Aborted("Failed to register periodic task");
   }
@@ -78,25 +78,6 @@ Status PeriodicTaskScheduler::RegisterImpl(PeriodicTaskType task_type,
     return Status::Aborted("Failed to add periodic task");
   };
   return Status::OK();
-}
-
-Status PeriodicTaskScheduler::Register(PeriodicTaskType task_type,
-                                       const PeriodicTaskFunc& fn) {
-  return Register(task_type, fn, kDefaultPeriodSeconds.at(task_type));
-}
-
-Status PeriodicTaskScheduler::RegisterOneTimeTask(PeriodicTaskType task_type,
-                                                  const PeriodicTaskFunc& fn) {
-  return RegisterImpl(task_type, fn, 0);
-}
-
-Status PeriodicTaskScheduler::Register(PeriodicTaskType task_type,
-                                       const PeriodicTaskFunc& fn,
-                                       uint64_t repeat_period_seconds) {
-  if (repeat_period_seconds == kInvalidPeriodSec) {
-    return Status::InvalidArgument("Invalid task repeat period");
-  }
-  return RegisterImpl(task_type, fn, repeat_period_seconds);
 }
 
 Status PeriodicTaskScheduler::Unregister(PeriodicTaskType task_type) {

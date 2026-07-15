@@ -30,8 +30,6 @@ PerfContext::PerfContext(const PerfContext& other) {
 #ifdef NPERF_CONTEXT
   (void)other;
 #else
-  writebatch_prefix_comparison_count = other.writebatch_prefix_comparison_count;
-  writebatch_sl_comparison_count = other.writebatch_sl_comparison_count;
   user_key_comparison_count = other.user_key_comparison_count;
   block_cache_hit_count = other.block_cache_hit_count;
   block_read_count = other.block_read_count;
@@ -152,8 +150,6 @@ PerfContext::PerfContext(PerfContext&& other) noexcept {
 #ifdef NPERF_CONTEXT
   (void)other;
 #else
-  writebatch_prefix_comparison_count = other.writebatch_prefix_comparison_count;
-  writebatch_sl_comparison_count = other.writebatch_sl_comparison_count;
   user_key_comparison_count = other.user_key_comparison_count;
   block_cache_hit_count = other.block_cache_hit_count;
   block_read_count = other.block_read_count;
@@ -276,8 +272,6 @@ PerfContext& PerfContext::operator=(const PerfContext& other) {
 #ifdef NPERF_CONTEXT
   (void)other;
 #else
-  writebatch_prefix_comparison_count = other.writebatch_prefix_comparison_count;
-  writebatch_sl_comparison_count = other.writebatch_sl_comparison_count;
   user_key_comparison_count = other.user_key_comparison_count;
   block_cache_hit_count = other.block_cache_hit_count;
   block_read_count = other.block_read_count;
@@ -397,8 +391,6 @@ PerfContext& PerfContext::operator=(const PerfContext& other) {
 
 void PerfContext::Reset() {
 #ifndef NPERF_CONTEXT
-  writebatch_prefix_comparison_count = 0;
-  writebatch_sl_comparison_count = 0;
   user_key_comparison_count = 0;
   block_cache_hit_count = 0;
   block_read_count = 0;
@@ -536,8 +528,6 @@ std::string PerfContext::ToString(bool exclude_zero_counters) const {
   return "";
 #else
   std::ostringstream ss;
-  PERF_CONTEXT_OUTPUT(writebatch_prefix_comparison_count);
-  PERF_CONTEXT_OUTPUT(writebatch_sl_comparison_count);
   PERF_CONTEXT_OUTPUT(user_key_comparison_count);
   PERF_CONTEXT_OUTPUT(block_cache_hit_count);
   PERF_CONTEXT_OUTPUT(block_read_count);

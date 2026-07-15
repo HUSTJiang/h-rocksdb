@@ -1086,13 +1086,6 @@ struct AdvancedColumnFamilyOptions {
   // Supported values: 0, 1, 2, 4, 8.
   uint32_t memtable_protection_bytes_per_key = 0;
 
-  // If set, db will compact delete ranges as early as possible.
-  // 
-  // Default: false
-  //
-  // Dynamically changeable through the SetOptions() API
-  bool compact_delete_range_firstly = false;
-
   // Create ColumnFamilyOptions with default values for all fields
   AdvancedColumnFamilyOptions();
   // Create ColumnFamilyOptions from Options

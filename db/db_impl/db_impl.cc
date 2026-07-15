@@ -273,12 +273,6 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
       PeriodicTaskType::kRecordSeqnoTime,
       [this]() { this->RecordSeqnoToTimeMapping(); });
 
-  if (immutable_db_options_.skip_delete_obsolete_files_on_db_open) {
-    periodic_task_functions_.emplace(
-        PeriodicTaskType::kPurgeObsoleteFiles,
-        [this]() { this->BackgroundDeleteObsoleteFiles(); });
-  }
-
   versions_.reset(new VersionSet(dbname_, &immutable_db_options_, file_options_,
                                  table_cache_.get(), write_buffer_manager_,
                                  &write_controller_, &block_cache_tracer_,
@@ -632,11 +626,7 @@ Status DBImpl::CloseHelper() {
   // manifest file), it is not able to identify live files correctly. As a
   // result, all "live" files can get deleted by accident. However, corrupted
   // manifest is recoverable by RepairDB().
-  //
-  // If skip_delete_obsolete_files_on_db_close = true, RepairDB() will not be
-  // trustable as the above reason.
-  if (opened_successfully_ &&
-      !immutable_db_options_.skip_delete_obsolete_files_on_db_close) {
+  if (opened_successfully_) {
     JobContext job_context(next_job_id_.fetch_add(1));
     FindObsoleteFiles(&job_context, true);
 
@@ -833,12 +823,6 @@ Status DBImpl::StartPeriodicTaskScheduler() {
   Status s = periodic_task_scheduler_.Register(
       PeriodicTaskType::kFlushInfoLog,
       periodic_task_functions_.at(PeriodicTaskType::kFlushInfoLog));
-
-  if (immutable_db_options_.skip_delete_obsolete_files_on_db_open) {
-    s = periodic_task_scheduler_.RegisterOneTimeTask(
-        PeriodicTaskType::kPurgeObsoleteFiles,
-        periodic_task_functions_.at(PeriodicTaskType::kPurgeObsoleteFiles));
-  }
 
   return s;
 }
@@ -1164,6 +1148,30 @@ FSDirectory* DBImpl::GetDataDir(ColumnFamilyData* cfd, size_t path_id) const {
     return directories_.GetDataDir(path_id);
   }
   return ret_dir;
+}
+
+Status DBImpl::CheckpointNewManifest() {
+  ROCKS_LOG_INFO(immutable_db_options_.info_log, "Checkpoint creates new manifest");
+
+  Status s;
+  SuperVersionContext sv_context(/* create_superversion */ true);
+  {
+    InstrumentedMutexLock l(&mutex_);
+    auto* cfd = versions_->GetColumnFamilySet()->GetDefault();
+    auto cf_options = cfd->GetLatestMutableCFOptions();
+    VersionEdit dummy_edit;
+    s = versions_->LogAndApply(cfd, *cf_options, &dummy_edit, &mutex_,
+                               directories_.GetDbDir(), true /* new_descriptor_log */);
+  }
+  sv_context.Clean();
+
+  if (s.ok()) {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log, "Checkpoint creates new manifest succeeded");
+  } else {
+    ROCKS_LOG_INFO(immutable_db_options_.info_log, "Checkpoint creates new manifest failed");
+  }
+  LogFlush(immutable_db_options_.info_log);
+  return s;
 }
 
 Status DBImpl::SetOptions(
@@ -1913,15 +1921,9 @@ InternalIterator* DBImpl::NewInternalIterator(
   if (s.ok()) {
     // Collect iterators for files in L0 - Ln
     if (read_options.read_tier != kMemtableTier) {
-      Version* version =
-          GetVersionBySnapshot(cfd, super_version, read_options.snapshot);
-      if (version == nullptr) {
-        CleanupSuperVersion(super_version);
-        return NewEmptyInternalIterator();
-      }
-      version->AddIterators(read_options, file_options_,
-                            &merge_iter_builder,
-                            allow_unprepared_value);
+      super_version->current->AddIterators(read_options, file_options_,
+                                           &merge_iter_builder,
+                                           allow_unprepared_value);
     }
     internal_iter = merge_iter_builder.Finish(
         read_options.ignore_range_deletions ? nullptr : db_iter);
@@ -2206,12 +2208,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   PinnedIteratorsManager pinned_iters_mgr;
   if (!done) {
     PERF_TIMER_GUARD(get_from_output_files_time);
-    Version* version = GetVersionBySnapshot(cfd, sv, read_options.snapshot);
-    if (version == nullptr) {
-      ReturnAndCleanupSuperVersion(cfd, sv);
-      return Status::NotFound();
-    }
-    version->Get(
+    sv->current->Get(
         read_options, lkey, get_impl_options.value, get_impl_options.columns,
         timestamp, &s, &merge_context, &max_covering_tombstone_seq,
         &pinned_iters_mgr,
@@ -3593,6 +3590,35 @@ Status DBImpl::NewIterators(
 }
 
 const Snapshot* DBImpl::GetSnapshot() { return GetSnapshotImpl(false); }
+
+SnapshotImpl* DBImpl::GetSnapshotImpl(SequenceNumber seq,
+                                      bool is_write_conflict_boundary,
+                                      bool lock) {
+  int64_t unix_time = 0;
+  immutable_db_options_.clock->GetCurrentTime(&unix_time)
+      .PermitUncheckedError();  // Ignore error
+  SnapshotImpl* s = new SnapshotImpl;
+
+  if (lock) {
+    mutex_.Lock();
+  }
+  // returns null if the underlying memtable does not support snapshot.
+  if (!is_snapshot_supported_) {
+    if (lock) {
+      mutex_.Unlock();
+    }
+    delete s;
+    return nullptr;
+  }
+
+  SnapshotImpl* snapshot =
+      snapshots_.New(s, seq, unix_time, is_write_conflict_boundary,
+                     std::numeric_limits<uint64_t>::max());
+  if (lock) {
+    mutex_.Unlock();
+  }
+  return snapshot;
+}
 
 const Snapshot* DBImpl::GetSnapshotForWriteConflictBoundary() {
   return GetSnapshotImpl(true);

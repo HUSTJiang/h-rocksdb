@@ -238,17 +238,6 @@ struct TransactionDBOptions {
       rollback_deletion_type_callback;
 
   // For GaussdbTxnDB
-  // 1 << 20 = 1MB entries, 16MB memory
-  // xid_oldest_lsn_mapping_ring_buffer can store
-  // [1 << (xid_oldest_lsn_mapping_ring_buffer_size_bits +
-  //    xid_oldest_lsn_mapping_xid_step_size_bits)] mappings
-  size_t xid_oldest_lsn_mapping_ring_buffer_size_bits = 20;
-
-  // For GaussdbTxnDB
-  // 1 << 6 = 64, every 64 xids will share the same slot in above ring buffer
-  size_t xid_oldest_lsn_mapping_xid_step_size_bits = 6;
-
-  // For GaussdbTxnDB
   // GaussdbTxnDB rely on this option to get oldest xid for compaction old data.
   // The application should ensure thread-safety of this callback.
   // The callback should not throw because RocksDB is not exception-safe.
@@ -261,6 +250,10 @@ struct TransactionDBOptions {
   // after transaction_sync_timeout, unit s, default 600s.
   int transaction_sync_timeout = 0;
   std::function<void(uint64_t, SequenceNumber)> transaction_sync_timeout_callback;
+
+  std::function<uint64_t(uint64_t)> get_dws_csn_callback;
+
+  std::function<bool(uint64_t)> dws_sync_xid_callback;
 
   // For GaussdbTxnDB
   // We need to check periodically to see if we have received cancel request when waiting for lock,
@@ -280,15 +273,6 @@ struct TransactionDBOptions {
   // For testing, whether transaction name should be auto-generated or not. This
   // is useful for write unprepared which requires named transactions.
   bool autogenerate_name = false;
-
-  // For testing, whether txn wait for another committing txn when check key
-  // visibility. This is useful for gaussdb txn which need wait already prepared
-  // but committing txn.
-  bool wait_prepared = true;
-
-  // For testing, whether clear csn_log_dir when GaussdbTxnDB startup. This is
-  // useful for value-parameterized google tests which use same csn_log_dir.
-  bool clear_csn_log_when_startup = false;
 
   friend class WritePreparedTxnDB;
   friend class WriteUnpreparedTxn;
@@ -517,32 +501,14 @@ class TransactionDB : public StackableDB {
     return {};
   }
 
-  virtual void SetOldestXid([[maybe_unused]]Xid oldestXid) { return; }
-
   // Write dirty data of column familes to disk in order to minimize the number
   // of log to replay when recover.
   //
   // Return the replay log start point.
   virtual Status Checkpoint([[maybe_unused]]uint64_t* redo_log_number,
-                            [[maybe_unused]]std::vector<ColumnFamilyHandle*> column_families) {
+                            [[maybe_unused]]std::vector<ColumnFamilyHandle*> column_families,
+                            [[maybe_unused]]bool recovery_in_progress = false) {
     return Status::NotSupported("Checkpoint only supported in GaussdbTxnDB");
-  }
-
-  // Return all versions in key range [start, end) in TransactionDB,
-  // except versions not visible for xmin and deleted/aborted
-  //
-  // key range is specifed by [read_options.iterate_lower_bound,
-  // read_options.iterate_upper_bound)
-  // xmin is specifed by read_options.xmin
-  //
-  // Only supported on GaussdbTxnDB
-  virtual AllVersionsIterator* GetAllVersionsForCUDesc(
-      [[maybe_unused]]const ReadOptions& read_options, [[maybe_unused]]ColumnFamilyHandle* column_family) {
-    return nullptr;
-  }
-  virtual AllVersionsIterator* GetAllVersionsForCUDesc(
-      const ReadOptions& read_options) {
-    return GetAllVersionsForCUDesc(read_options, DefaultColumnFamily());
   }
 
   // Return all versions in key range [start, end) in TransactionDB,
@@ -571,10 +537,11 @@ class TransactionDB : public StackableDB {
         "EnableAutoCompactionBatched only supported in GaussdbTxnDB");
   }
 
-  // fetch_add next sequence number for a transaction
+  // Returns the latest xlog lsn that has been persisted into the MANIFEST file
+  //
   // Only supported on GaussdbTxnDB
-  virtual uint64_t FetchAddLastAllocatedSequence([[maybe_unused]]uint64_t seq_inc) {
-    return 0;
+  virtual XlogLsn GetLastXlogLsn() const {
+    return kInvalidXlogLsn;
   }
 
   // Returns set of all locks held.

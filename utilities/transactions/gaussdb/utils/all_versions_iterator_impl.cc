@@ -4,14 +4,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-std::string VersionEntry::DebugString() {
-  std::stringstream ss;
-  ss << "key:" << key.ToString() << " "
-     << "value:" << value.ToString() << " "
-     << (sequence_type == SequenceType::CSN ? "csn:" : "xid:") << sequence;
-  return ss.str();
-}
-
 AllVersionsIterator* NewErrorAllVersionsIterator(const Status& status) {
   return new EmptyAllVersionsIterator(status);
 }
@@ -20,7 +12,7 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options)
     : gaussdb_(gaussdb),
-      oldest_lsn_(gaussdb->GetOldestSequenceNumber(read_options->xmin)),
+      oldest_lsn_(gaussdb->GetOldestSequenceNumber()),
       iterate_lower_bound_(read_options->iterate_lower_bound),
       iterate_upper_bound_(read_options->iterate_upper_bound) {
   assert(oldest_lsn_ != kMaxSequenceNumber);
@@ -44,14 +36,14 @@ AllVersionsIteratorImplBase::~AllVersionsIteratorImplBase() {
 }
 
 bool AllVersionsIteratorImplBase::Valid() const {
-  return status_.ok() && iter_ && iter_->Valid();
+  return !is_out_of_bound_ && iter_ && iter_->Valid();
 }
 
 void AllVersionsIteratorImplBase::SeekToFirst() {
   if (!iter_) {
     return;
   }
-
+  is_out_of_bound_ = false;
   ClearBeforeSeek();
 
   if (iterate_lower_bound_) {
@@ -96,114 +88,6 @@ void AllVersionsIteratorImplBase::StripTimestampFromUserKey() {
   }
 }
 
-AllVersionsIteratorForCUDesc::AllVersionsIteratorForCUDesc(
-    GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-    const ReadOptions* read_options)
-    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options) {}
-
-AllVersionsIteratorForCUDesc::~AllVersionsIteratorForCUDesc() {}
-
-void AllVersionsIteratorForCUDesc::FindValid() {
-  for (; iter_->Valid(); iter_->Next()) {
-    ParsedInternalKey ikey;
-    status_ = ParseInternalKey(iter_->key(), &ikey, true);
-    if (!status_.ok()) {
-      return;
-    }
-
-    if (iterate_lower_bound_ &&
-        memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), iterate_lower_bound_->size()) != 0) {
-      status_ = Status::Aborted("Out of range");
-      return;
-    }
-
-    if (!last_valid_user_key_.empty()) {
-      int cmp = ucmp_->Compare(
-          Slice(last_valid_user_key_.data(), last_valid_user_key_.length()),
-          ikey.user_key);
-      if (cmp == 0) {
-        if (last_valid_key_.sequence < oldest_lsn_) {
-          // only keep version visable to oldest_lsn and after
-          continue;
-        }
-      } else {
-        assert(cmp < 0);
-        ClearBeforeSeek();
-      }
-    }
-
-    if (ikey.sequence < oldest_lsn_) {
-      if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion) {
-        // ignore delete, but keep this visable version for oldestlsn
-        KeepLastValidKey(ikey);
-        continue;
-      }
-      // version visable to oldest_lsn
-      entry_.key = ikey.user_key;
-      StripTimestampFromUserKey();
-      entry_.value = iter_->value();
-      entry_.sequence = COMMITSEQNO_FROZEN;
-      entry_.sequence_type = SequenceType::CSN;
-
-      KeepLastValidKey(ikey);
-      return;
-    }
-
-    if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion) {
-      // ignore delete
-      continue;
-    }
-
-    CommitSequenceNumber csn = kInvalidCsn;
-    status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
-    if (!status_.ok()) {
-      return;
-    }
-
-    if (!CSNIsValid(csn)) {
-      assert(false);
-      status_ = Status::Aborted("get invalid csn");
-      return;
-    } else if (CSNIsAborted(csn)) {
-      // ignore aborted
-      continue;
-    } else if (CSNIsInprogress(csn)) {
-      // ignore unprepared
-      continue;
-    } else if (CSNIsCommitting(csn)) {
-      Xid key_xid = UnpackXidCommitInProgress(csn);
-      entry_.key = ikey.user_key;
-      StripTimestampFromUserKey();
-      entry_.value = iter_->value();
-      entry_.sequence = key_xid;
-      entry_.sequence_type = SequenceType::XID;
-
-      KeepLastValidKey(ikey);
-      return;
-    } else {
-      entry_.key = ikey.user_key;
-      StripTimestampFromUserKey();
-      entry_.value = iter_->value();
-      entry_.sequence = GetCSN(csn);
-      entry_.sequence_type = SequenceType::CSN;
-
-      KeepLastValidKey(ikey);
-      return;
-    }
-  }
-}
-
-void AllVersionsIteratorForCUDesc::ClearBeforeSeek() {
-  last_valid_key_.clear();
-  last_valid_user_key_.clear();
-}
-
-void AllVersionsIteratorForCUDesc::KeepLastValidKey(
-    const ParsedInternalKey& key) {
-  last_valid_key_ = key;
-  last_valid_user_key_ = key.user_key.ToString();
-}
-
 AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options)
@@ -221,7 +105,7 @@ void AllVersionsIteratorForDelta::FindValid() {
 
     if (iterate_lower_bound_ &&
         memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), iterate_lower_bound_->size()) != 0) {
-      status_ = Status::Aborted("Out of range");
+      is_out_of_bound_ = true;
       return;
     }
 
@@ -257,10 +141,10 @@ void AllVersionsIteratorForDelta::FindValid() {
     }
 
     if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion) {
-      if (CSNIsInprogress(csn) || CSNIsCommitting(csn)) {
-        currentCsn = COMMITSEQNO_INPROGRESS;
+      if (ikey.sequence == 0) {
+        currentCsn = COMMITSEQNO_FROZEN;
       } else {
-        currentCsn = GetCSN(csn);
+        currentCsn = csn;
       }
       KeepLastValidKey(ikey, currentCsn);
       // ignore delete
@@ -270,8 +154,39 @@ void AllVersionsIteratorForDelta::FindValid() {
     entry_.key = ikey.user_key;
     StripTimestampFromUserKey();
     entry_.value = iter_->value();
-    entry_.sequence = lastDeleteCsn;
-    entry_.sequence_type = SequenceType::CSN;
+    if (ikey.sequence == 0) {
+      entry_.xmin = COMMITSEQNO_FROZEN;
+      entry_.xmin_type = SequenceType::CSN;
+    } else if (COMMITSEQNO_IS_XID_IN_PROGRESS(csn)) {
+      entry_.xmin = UnpackXidInProgress(csn);
+      entry_.xmin_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTING(csn)) {
+      entry_.xmin = UnpackXidCommitInProgress(csn);
+      entry_.xmin_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTED(csn)) {
+      entry_.xmin = GetCSN(csn);
+      entry_.xmin_type = SequenceType::CSN;
+    } else {
+      continue;
+    }
+
+    if (lastDeleteCsn == COMMITSEQNO_INVALID) {
+      entry_.xmax = COMMITSEQNO_INVALID;
+      entry_.xmax_type = SequenceType::UNKNOWN;
+    } else if (COMMITSEQNO_IS_XID_IN_PROGRESS(lastDeleteCsn)) {
+      entry_.xmax = UnpackXidInProgress(lastDeleteCsn);
+      entry_.xmax_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTING(lastDeleteCsn)) {
+      entry_.xmax = UnpackXidCommitInProgress(lastDeleteCsn);
+      entry_.xmax_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTED(lastDeleteCsn)) {
+      entry_.xmax = GetCSN(lastDeleteCsn);
+      entry_.xmax_type = SequenceType::CSN;
+    } else {
+      entry_.xmax = COMMITSEQNO_INVALID;
+      entry_.xmax_type = SequenceType::UNKNOWN;
+    }
+
     return;
   }
 }

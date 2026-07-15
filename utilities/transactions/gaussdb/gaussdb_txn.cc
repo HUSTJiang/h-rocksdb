@@ -19,8 +19,7 @@ namespace ROCKSDB_NAMESPACE {
 
 GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
                        const TransactionOptions& txn_options)
-    // gaussdb txn use writebatchwithindex with overwrite = false
-    : PessimisticTransaction(txn_db, write_options, txn_options, false, false),
+    : PessimisticTransaction(txn_db, write_options, txn_options, false),
       gaussdb_(txn_db),
       last_log_number_(0),
       prepare_log_number_(0),
@@ -31,9 +30,6 @@ GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
           db_impl_->immutable_db_options_.txndb_keep_min_log_policy ==
           TxnDBKeepMinLogPolicy::kDoNotKeepLog),
       two_phase_handle_(nullptr) {
-  // Call Initialize outside PessimisticTransaction constructor otherwise it
-  // would skip overridden functions in GaussdbTxn since they are not
-  // defined yet in the constructor of PessimisticTransaction
   Initialize(txn_options);
   if (txn_options.write_batch_flush_threshold < 0) {
     write_batch_flush_threshold_ =
@@ -41,17 +37,13 @@ GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
   } else {
     write_batch_flush_threshold_ = txn_options.write_batch_flush_threshold;
   }
-
-  meta_write_options = write_options;
-  meta_write_options.disableWAL = false;
-  meta_write_options.assign_order = false;
+  write_options_.disableWAL = false;
 }
 
 GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
                        const TransactionOptions& txn_options,
                        Transaction* base_txn)
-    // gaussdb txn use writebatchwithindex with overwrite = false
-    : PessimisticTransaction(txn_db, write_options, txn_options, false, false),
+    : PessimisticTransaction(txn_db, write_options, txn_options, false),
       gaussdb_(txn_db),
       last_log_number_(0),
       prepare_log_number_(0),
@@ -71,15 +63,14 @@ GaussdbTxn::GaussdbTxn(GaussdbTxnDB* txn_db, const WriteOptions& write_options,
   recovered_txn_ = false;
   assert(active_iterators_.empty());
   active_iterators_.clear();
-  assert(active_internal_iterators_.empty());
-  active_internal_iterators_.clear();
+  assert(active_allversion_iterators_.empty());
+  active_allversion_iterators_.clear();
   untracked_keys_.clear();
 }
 
 GaussdbTxn::~GaussdbTxn() {
   if (!unprep_seqs_.empty()) {
-    // for recovered txn, WAL log may be truncated, in which case log_number_
-    // is 0
+    // for recovered txn, WAL log may be truncated, in which case log_number_ is 0
     InvariantCheckForLogNumber();
     assert(GetId() > 0);
     assert(!name_.empty());
@@ -125,14 +116,14 @@ void GaussdbTxn::Initialize(const TransactionOptions& txn_options) {
   recovered_txn_ = false;
   assert(active_iterators_.empty());
   active_iterators_.clear();
-  assert(active_internal_iterators_.empty());
-  active_internal_iterators_.clear();
+  assert(active_allversion_iterators_.empty());
+  active_allversion_iterators_.clear();
   untracked_keys_.clear();
 }
 
 Status GaussdbTxn::HandleWrite(std::function<Status()> do_write) {
   Status s;
-  if (active_iterators_.empty() && active_internal_iterators_.empty()) {
+  if (active_iterators_.empty()) {
     s = MaybeFlushWriteBatchToDB();
     if (!s.ok()) {
       return s;
@@ -156,41 +147,16 @@ Status GaussdbTxn::Put(ColumnFamilyHandle* column_family, const SliceParts& key,
   });
 }
 
-Status GaussdbTxn::PutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                               const Slice& key, const Slice& value, const bool assume_tracked) {
-  return HandleWrite([&]() {
-    if (read_options.snapshot_csn == kInvalidCsn) {
-      return Status::TxnSnapshotNotSet("GaussdbTxn Get must set snapshot_csn");
-    }
-
-    SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
-    SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
-    GaussdbTxnReadCallback callback(gaussdb_, snap_seq, read_options.snapshot_csn,
-                                    oldest_lsn, GetUnpreparedSequenceNumbers());
-
-    return TransactionBaseImpl::PutIfUnique(read_options, column_family, key, value,
-                                            &callback, assume_tracked);
+Status GaussdbTxn::PutUnlock(ColumnFamilyHandle* column_family,
+                             const Slice& key, const Slice& value) {
+  Status s = HandleWrite([&]() {
+    return TransactionBaseImpl::PutUnlock(column_family, key, value);
   });
+  return s;
 }
 
-Status GaussdbTxn::MultiPutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                                    const size_t num_keys, const Slice* keys, const Slice* values,
-                                    const bool sorted_input, const bool assume_tracked) {
-
-  return HandleWrite([&]() {
-    if (read_options.snapshot_csn == kInvalidCsn) {
-      return Status::TxnSnapshotNotSet("GaussdbTxn Get must set snapshot_csn");
-    }
-
-    SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
-    SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
-    GaussdbTxnReadCallback callback(gaussdb_, snap_seq, read_options.snapshot_csn,
-                                    oldest_lsn, GetUnpreparedSequenceNumbers());
-
-    return TransactionBaseImpl::MultiPutIfUnique(read_options, column_family,
-                                                 num_keys, keys, values,
-                                                 &callback, sorted_input, assume_tracked);
-  });
+Status GaussdbTxn::PutUnlock(const Slice& key, const Slice& value) {
+  return PutUnlock(db_impl_->DefaultColumnFamily(), key, value);
 }
 
 Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
@@ -204,22 +170,35 @@ Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
                           const bool assume_tracked) {
   return HandleWrite([&]() {
-    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
+    }
+    return s;
   });
 }
 
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
-                          const SliceParts& key, const bool assume_tracked) {
+                          const SliceParts& key,
+                          const bool assume_tracked) {
   return HandleWrite([&]() {
-    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
+    }
+    return s;
   });
 }
 
 Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
-                                const Slice& key, const bool assume_tracked) {
+                                const Slice& key,
+                                const bool assume_tracked) {
   return HandleWrite([&]() {
-    return TransactionBaseImpl::SingleDelete(column_family, key,
-                                             assume_tracked);
+    Status s = TransactionBaseImpl::GetBatchForWrite()->SingleDelete(column_family, key);
+    if (s.ok()) {
+      TransactionBaseImpl::num_deletes_++;
+    }
+    return s;
   });
 }
 
@@ -227,8 +206,11 @@ Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const SliceParts& key,
                                 const bool assume_tracked) {
   return HandleWrite([&]() {
-    return TransactionBaseImpl::SingleDelete(column_family, key,
-                                             assume_tracked);
+    Status s = TransactionBaseImpl::GetBatchForWrite()->SingleDelete(column_family, key);
+    if (s.ok()) {
+      TransactionBaseImpl::num_deletes_++;
+    }
+    return s;
   });
 }
 
@@ -362,83 +344,6 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     }
   }
 
-  struct UntrackedKeyHandler : public WriteBatch::Handler {
-    GaussdbTxn* txn_;
-    bool rollback_merge_operands_;
-
-    UntrackedKeyHandler(GaussdbTxn* txn, bool rollback_merge_operands)
-        : txn_(txn), rollback_merge_operands_(rollback_merge_operands) {}
-
-    Status AddUntrackedKey(uint32_t cf, const Slice& key) {
-      auto str = key.ToString();
-      PointLockStatus lock_status =
-          txn_->tracked_locks_->GetPointLockStatus(cf, str);
-      if (!lock_status.locked) {
-        txn_->untracked_keys_[cf].push_back(str);
-      }
-      return Status::OK();
-    }
-
-    Status PutCF(uint32_t cf, const Slice& key, const Slice&) override {
-      return AddUntrackedKey(cf, key);
-    }
-
-    Status DeleteCF(uint32_t cf, const Slice& key) override {
-      return AddUntrackedKey(cf, key);
-    }
-
-    Status SingleDeleteCF(uint32_t cf, const Slice& key) override {
-      return AddUntrackedKey(cf, key);
-    }
-
-    Status MergeCF(uint32_t cf, const Slice& key, const Slice&) override {
-      if (rollback_merge_operands_) {
-        return AddUntrackedKey(cf, key);
-      }
-      return Status::OK();
-    }
-
-    // The only expected 2PC marker is the initial Noop marker.
-    Status MarkNoop(bool empty_batch) override {
-      return empty_batch ? Status::OK() : Status::InvalidArgument();
-    }
-
-    Status MarkBeginPrepare(bool) override { return Status::InvalidArgument(); }
-
-    Status MarkEndPrepare(const Slice&) override {
-      return Status::InvalidArgument();
-    }
-
-    Status MarkCommit(const Slice&) override {
-      return Status::InvalidArgument();
-    }
-
-    Status MarkRollback(const Slice&) override {
-      return Status::InvalidArgument();
-    }
-
-    Status MarkEndPrepareXIDAndLSN(
-        const Slice&, const std::map<SequenceNumber, size_t>&) override {
-      return Status::InvalidArgument();
-    }
-
-    Status MarkCommitXIDAndCSNAndLSN(
-        const Slice&, CommitSequenceNumber,
-        const std::map<SequenceNumber, size_t>&) override {
-      return Status::InvalidArgument();
-    }
-
-    Status MarkRollbackXIDAndLSN(
-        const Slice&, const std::map<SequenceNumber, size_t>&) override {
-      return Status::InvalidArgument();
-    }
-
-    Status MarkRollbackToSavePointXIDAndLSN(
-        const Slice&, const std::map<SequenceNumber, size_t>&) override {
-      return Status::InvalidArgument();
-    }
-  };
-
   WriteBatch* batch = GetWriteBatch()->GetWriteBatch();
 
   // There is two cases in which no need to flush batch to db:
@@ -448,7 +353,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   if (batch->Count() == 0 &&
       ((!prepared) || (prepared && unprep_seqs_.empty()))) {
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
-                   "Txn[%llu]'s %s batch has no write, no need to flush to db",
+                   "Txn[%lu]'s %s batch has no write, no need to flush to db",
                    xid_, prepared ? "prepared" : "unprepared");
     return Status::OK();
   }
@@ -467,20 +372,16 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
 
   Status s;
   // TODO(lth): Reduce duplicate code with WritePrepared prepare logic.
-  WriteOptions *write_options_ptr = nullptr;
   const bool WRITE_AFTER_COMMIT = true;
   const bool first_prepare_batch = log_number_ == 0;
   // MarkEndPrepare will change Noop marker to the appropriate marker.
   if (!prepared) {
     s = WriteBatchInternal::MarkEndPrepare(batch, name_, !WRITE_AFTER_COMMIT,
                                            true);
-    write_options_ptr = &write_options_;
   } else {
     // NOTICE: because the seq of writebatch is allocated only after it's
     // written to wal, unprep_seqs does not include seq of data in prepare batch
     s = WriteBatchInternal::MarkEndPrepareXIDAndLSN(batch, name_, unprep_seqs_);
-    // there is no need to allocate sequence number to prepare only batch
-    write_options_ptr = &meta_write_options;
 
     if (need_two_phase_handle_) {
       two_phase_handle_ = gaussdb_->CreateTwoPhaseTxnHandle(xid_);
@@ -504,10 +405,6 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   const bool include_data = (batch->Count() != 0);
   // For each duplicate key we account for a new sub-batch
   size_t batch_cnt = include_data ? GetWriteBatch()->SubBatchCnt() : 1;
-  // if subbatchcnt = 1, optimize memtable write using writebachwithindex
-  if (include_data && batch_cnt == 1) {
-    batch->SetIndex(GetWriteBatch());
-  }
   // update_lsn_log better to be called in the pre-release callback otherwise
   // there is a non-zero chance of max advancing prepare_seq and readers assume
   // the data as committed. Also having it in the PreReleaseCallback allows
@@ -523,11 +420,10 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // from the current transaction. This means that if log_number_ is set,
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
-  s = db_impl_->WriteImpl(*write_options_ptr, batch,
+  s = db_impl_->WriteImpl(write_options_, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
-  batch->SetIndex(nullptr);
   if (!s.ok()) {
     if (prepared && need_two_phase_handle_) {
       assert(two_phase_handle_);
@@ -558,11 +454,11 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // unprep_seqs_ will also contain prepared seqnos since they are treated in
   // the same way in the prepare/commit callbacks. See the comment on the
   // definition of unprep_seqs_.
+  unprep_seqs_[prepare_seq] = batch_cnt;
   if (include_data) {
-    unprep_seqs_[prepare_seq] = batch_cnt;
-  }
-  InvariantCheckAfterDBWrite(prepared ? WriteDBReason::Prepare
+    InvariantCheckAfterDBWrite(prepared ? WriteDBReason::Prepare
                                       : WriteDBReason::Write);
+  }
 
   // Reset transaction state.
   if (!prepared) {
@@ -677,6 +573,9 @@ Status GaussdbTxn::FlushWriteBatchWithSavePointToDB() {
     Status s = WriteBatchInternal::Iterate(wb.GetWriteBatch(), &sp_handler,
                                            prev_boundary, curr_boundary);
     if (!s.ok()) {
+      ROCKS_LOG_ERROR(db_impl_->immutable_db_options().info_log,
+                      "Txn[%lu] Iterate Writebatch failed while FlushWriteBatchWithSavePointToDB", xid_);
+      CleanUnflushedSavePointsAfterFlushFailed(trailing_batch, prev_boundary);
       return s;
     }
 
@@ -684,6 +583,9 @@ Status GaussdbTxn::FlushWriteBatchWithSavePointToDB() {
       // Flush the write batch.
       s = FlushWriteBatchToDBInternal(!kPrepared);
       if (!s.ok()) {
+        ROCKS_LOG_ERROR(db_impl_->immutable_db_options().info_log,
+                "Txn[%lu] Iterate flush failed while FlushWriteBatchWithSavePointToDB", xid_);
+        CleanUnflushedSavePointsAfterFlushFailed(trailing_batch, prev_boundary);
         return s;
       }
     }
@@ -751,7 +653,7 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   const bool empty = working_batch->Count() == 0;
   if (!empty) {
     ROCKS_LOG_ERROR(db_impl_->immutable_db_options().info_log,
-                    "Txn[%llu] commit with data", xid_);
+                    "Txn[%lu] commit with data", xid_);
     return Status::Aborted("Txn commit with data, xid", name_);
   }
 
@@ -759,7 +661,7 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   // batch
   if (empty && unprep_seqs_.empty()) {
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
-                   "Txn[%llu] has no write, no need to commit", xid_);
+                   "Txn[%lu] has no write, no need to commit", xid_);
     return Status::OK();
   }
 
@@ -795,7 +697,7 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   // Since the prepared batch is directly written to memtable, there is
   // already a connection between the memtable and its WAL, so there is no
   // need to redundantly reference the log that contains the prepared data.
-  s = db_impl_->WriteImpl(meta_write_options, working_batch, nullptr, nullptr,
+  s = db_impl_->WriteImpl(write_options_, working_batch, nullptr, nullptr,
                           NO_REF_LOG, DISABLE_MEMTABLE, &seq_used,
                           ONE_BATCH, &update_lsn_log);
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
@@ -817,76 +719,10 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
   return s;
 }
 
-Status GaussdbTxn::WriteRollbackKeys(const LockTracker& lock_tracker,
-                                     WriteBatchWithIndex* rollback_batch,
-                                     ReadCallback* callback,
-                                     const ReadOptions& roptions) {
-  // This assertion can be removed when range lock is supported.
-  assert(lock_tracker.IsPointLockSupported());
-  const auto& cf_map = *gaussdb_->GetCFHandleMap();
-  auto WriteRollbackKey = [&](const std::string& key, uint32_t cfid) {
-    const auto& cf_handle = cf_map.at(cfid);
-    PinnableSlice pinnable_val;
-    bool not_used;
-    DBImpl::GetImplOptions get_impl_options;
-    get_impl_options.column_family = cf_handle;
-    get_impl_options.value = &pinnable_val;
-    get_impl_options.value_found = &not_used;
-    get_impl_options.callback = callback;
-    auto s = db_impl_->GetImpl(roptions, key, get_impl_options);
-
-    if (s.ok()) {
-      s = rollback_batch->Put(cf_handle, key, pinnable_val);
-      assert(s.ok());
-    } else if (s.IsNotFound()) {
-      if (gaussdb_->ShouldRollbackWithSingleDelete(cf_handle, key)) {
-        s = rollback_batch->SingleDelete(cf_handle, key);
-      } else {
-        s = rollback_batch->Delete(cf_handle, key);
-      }
-      assert(s.ok());
-    } else {
-      return s;
-    }
-
-    return Status::OK();
-  };
-
-  std::unique_ptr<LockTracker::ColumnFamilyIterator> cf_it(
-      lock_tracker.GetColumnFamilyIterator());
-  assert(cf_it != nullptr);
-  while (cf_it->HasNext()) {
-    ColumnFamilyId cf = cf_it->Next();
-    std::unique_ptr<LockTracker::KeyIterator> key_it(
-        lock_tracker.GetKeyIterator(cf));
-    assert(key_it != nullptr);
-    while (key_it->HasNext()) {
-      const std::string& key = key_it->Next();
-      auto s = WriteRollbackKey(key, cf);
-      if (!s.ok()) {
-        return s;
-      }
-    }
-  }
-
-  for (const auto& cfkey : untracked_keys_) {
-    const auto cfid = cfkey.first;
-    const auto& keys = cfkey.second;
-    for (const auto& key : keys) {
-      auto s = WriteRollbackKey(key, cfid);
-      if (!s.ok()) {
-        return s;
-      }
-    }
-  }
-
-  return Status::OK();
-}
-
 Status GaussdbTxn::RollbackInternal() {
   if (unprep_seqs_.empty()) {
     ROCKS_LOG_INFO(db_impl_->immutable_db_options().info_log,
-                   "Txn[%llu] has no write, no need to rollback", xid_);
+                   "Txn[%lu] has no write, no need to rollback", xid_);
     return Status::OK();
   }
 
@@ -911,7 +747,7 @@ Status GaussdbTxn::RollbackInternal() {
 
   SequenceNumber seq_used = kMaxSequenceNumber;
   // there is no need to allocate sequence number to rollback only batch
-  s = db_impl_->WriteImpl(meta_write_options, &empty_batch, nullptr, nullptr,
+  s = db_impl_->WriteImpl(write_options_, &empty_batch, nullptr, nullptr,
                           NO_REF_LOG, DISABLE_MEMTABLE, &seq_used, ONE_BATCH,
                           &update_csn_log_to_aborted);
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
@@ -942,17 +778,14 @@ void GaussdbTxn::Clear() {
   unflushed_save_points_.reset(nullptr);
   recovered_txn_ = false;
   for (auto& it : active_iterators_) {
-    auto bdit = static_cast<BaseDeltaIterator*>(it);
-    bdit->Invalidate(Status::InvalidArgument(
-        "Cannot use iterator after transaction has finished"));
+    delete it;
   }
   active_iterators_.clear();
-  for (auto& it : active_internal_iterators_) {
-    auto bdiit = static_cast<BaseDeltaInternalIterator*>(it);
-    bdiit->Invalidate(Status::InvalidArgument(
-        "Cannot use iterator after transaction has finished"));
+  for (auto& it : active_allversion_iterators_) {
+    auto abdit = static_cast<AllVersionsIterator*>(it);
+    delete abdit;
   }
-  active_internal_iterators_.clear();
+  active_allversion_iterators_.clear();
   untracked_keys_.clear();
   TransactionBaseImpl::Clear();
 }
@@ -962,7 +795,7 @@ void GaussdbTxn::SetSavePoint() {
 
   PessimisticTransaction::SetSavePoint();
   if (unflushed_save_points_ == nullptr) {
-    unflushed_save_points_.reset(new autovector<size_t>());
+    unflushed_save_points_.reset(new std::vector<size_t>);
   }
   unflushed_save_points_->push_back(write_batch_.GetDataSize());
 }
@@ -987,8 +820,6 @@ Status GaussdbTxn::RollbackToSavePoint() {
 Status GaussdbTxn::RollbackToSavePointInternal() {
   InvariantCheckForSavePoint();
 
-  assert(GetId() != kMaxSequenceNumber);
-  assert(GetId() > 0);
   Status s;
 
   // 1. clear data in writebatch
@@ -1014,6 +845,11 @@ Status GaussdbTxn::RollbackToSavePointInternal() {
     flushed_save_points_->pop_back();
     return s;
   }
+
+  // We assert GetId() here because in above condition which there are no data
+  // ever flushed to db, it is normal that GetId() = 0
+  assert(GetId() != kMaxSequenceNumber);
+  assert(GetId() > 0);
 
   std::map<SequenceNumber, size_t> unprep_seqs_during_savepoint;
   if (top.unprep_seqs_.empty()) {
@@ -1042,7 +878,7 @@ Status GaussdbTxn::RollbackToSavePointInternal() {
 
   SequenceNumber seq_used = kMaxSequenceNumber;
   // there is no need to allocate sequence number to rollback only batch
-  s = db_impl_->WriteImpl(meta_write_options, &empty_batch, nullptr, nullptr,
+  s = db_impl_->WriteImpl(write_options_, &empty_batch, nullptr, nullptr,
                           NO_REF_LOG, DISABLE_MEMTABLE, &seq_used, ONE_BATCH,
                           &update_csn_log_to_aborted);
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
@@ -1121,8 +957,8 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
     return;
   }
 
-  Xid oldest_xid = gaussdb_->GetOldestXid(options.xmin);
-  if (options.xmin < oldest_xid) {
+  Xid oldest_xid = gaussdb_->get_oldest_xid_callback_();
+  if (oldest_xid != kInvalidXid && options.xmin < oldest_xid) {
     Status s = Status::TxnSnapshotTooOld(
         "xmin[" + std::to_string(options.xmin) + "] < oldestxid[" +
         std::to_string(oldest_xid) + "]");
@@ -1134,6 +970,10 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
 
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
+  if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+    snap_seq = snapshot_->GetSequenceNumber();
+  }
+
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
@@ -1155,8 +995,8 @@ Status GaussdbTxn::Get(const ReadOptions& options,
         "GaussdbTxn Get must set snapshot_csn and xmin");
   }
 
-  Xid oldest_xid = gaussdb_->GetOldestXid(options.xmin);
-  if (options.xmin < oldest_xid) {
+  Xid oldest_xid = gaussdb_->get_oldest_xid_callback_();
+  if (oldest_xid != kInvalidXid && options.xmin < oldest_xid) {
     return Status::TxnSnapshotTooOld("xmin[" + std::to_string(options.xmin) +
                                      "] < oldestxid[" +
                                      std::to_string(oldest_xid) + "]");
@@ -1164,6 +1004,10 @@ Status GaussdbTxn::Get(const ReadOptions& options,
 
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
+  if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+    snap_seq = snapshot_->GetSequenceNumber();
+  }
+
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers());
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
@@ -1177,38 +1021,17 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   }
 }
 
-Status GaussdbTxn::GetAllVersions(
-    const ReadOptions& options, const Slice& key,
-    std::map<SequenceNumber, CommitSequenceNumber>* versions) {
-  return GetAllVersions(options, db_impl_->DefaultColumnFamily(), key,
-                        versions);
-}
-
-Status GaussdbTxn::GetAllVersions(
-    const ReadOptions& options, ColumnFamilyHandle* column_family,
-    const Slice& key,
-    std::map<SequenceNumber, CommitSequenceNumber>* versions) {
-  SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
-  GetAllVersionsCallback callback(gaussdb_, oldest_lsn,
-                                  GetUnpreparedSequenceNumbers(), versions);
-  std::string value;
-  PinnableSlice pinnable_val(&value);
-  auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
-                                            &pinnable_val, &callback);
-  if (LIKELY(callback.valid())) {
-    return res.IsNotFound() ? Status::OK() : res;
-  } else {
-    res.PermitUncheckedError();
-    gaussdb_->GaussdbTxnRecordTick(TXN_GET_TRY_AGAIN);
-    return Status::TryAgain();
-  }
-}
-
 namespace {
 static void CleanupGaussdbTxnWBWIIterator(void* arg1, void* arg2) {
   auto txn = reinterpret_cast<GaussdbTxn*>(arg1);
   auto iter = reinterpret_cast<Iterator*>(arg2);
   txn->RemoveActiveIterator(iter);
+}
+
+static void CleanupGaussdbTxnWBWIAllversionIterator(void* arg1, void* arg2) {
+  auto txn = reinterpret_cast<GaussdbTxn*>(arg1);
+  auto iter = reinterpret_cast<AllVersionsIterator*>(arg2);
+  txn->RemoveActiveAllversionIterator(iter);
 }
 }  // anonymous namespace
 
@@ -1222,8 +1045,8 @@ Iterator* GaussdbTxn::GetIterator(const ReadOptions& options,
     return NewErrorIterator(Status::TxnSnapshotNotSet());
   }
 
-  Xid oldest_xid = gaussdb_->GetOldestXid(options.xmin);
-  if (options.xmin < oldest_xid) {
+  Xid oldest_xid = gaussdb_->get_oldest_xid_callback_();
+  if (oldest_xid != kInvalidXid && options.xmin < oldest_xid) {
     return NewErrorIterator(Status::TxnSnapshotTooOld(
         "xmin[" + std::to_string(options.xmin) + "] < oldestxid[" +
         std::to_string(oldest_xid) + "]"));
@@ -1233,59 +1056,15 @@ Iterator* GaussdbTxn::GetIterator(const ReadOptions& options,
   Iterator* db_iter = gaussdb_->NewIterator(options, column_family, this);
   assert(db_iter);
 
-  auto iter =
-      write_batch_.NewIteratorWithBase(column_family, db_iter, &options);
-  active_iterators_.push_back(iter);
-  iter->RegisterCleanup(CleanupGaussdbTxnWBWIIterator, this, iter);
-  return iter;
+  active_iterators_.push_back(db_iter);
+  db_iter->RegisterCleanup(CleanupGaussdbTxnWBWIIterator, this, db_iter);
+  return db_iter;
 }
 
-Status GaussdbTxn::ValidateSnapshot(ColumnFamilyHandle* column_family,
-                                    const Slice& key,
-                                    SequenceNumber* tracked_at_seq) {
-  assert(validation_csn_ != kInvalidCsn);
-
-  // tracked_at_seq is either max or the last snapshot with which this key was
-  // trackeed so there is no need to apply the IsInSnapshot to this comparison
-  // here as tracked_at_seq is not a prepare seq.
-  if (*tracked_at_seq <= validation_csn_) {
-    // If the key has been previous validated at a sequence number earlier
-    // than the curent snapshot's sequence number, we already know it has not
-    // been modified.
-    return Status::OK();
-  }
-
-  // store validation_csn_(CommitSequenceNumber=uint64_t) to
-  // tracked_at_seq(SequenceNumber=uint64_t) for above optimization
-  *tracked_at_seq = validation_csn_;
-
-  ColumnFamilyHandle* cfh =
-      column_family ? column_family : db_impl_->DefaultColumnFamily();
-
-  GetLatestCommittedCsnReadCallback callback(gaussdb_, unprep_seqs_);
-
-  const static ReadOptions ConstReadOptions;
-  std::string value;
-  PinnableSlice pinnable_val(&value);
-  assert(!pinnable_val.IsPinned());
-  Status s = write_batch_.GetFromBatchAndDB(db_, ConstReadOptions, cfh, key,
-                                            &pinnable_val, &callback);
-
-  if (s.IsNotFound() || s.ok()) {
-    CommitSequenceNumber latest_commmited_csn =
-        callback.GetLatestCommittedCsn();
-    // can not find any committed version after lock this key
-    if (latest_commmited_csn == kInvalidCsn) {
-      return Status::OK();
-    }
-
-    // committed version whose csn > validate snapshot csn, find conflict
-    if (latest_commmited_csn >= validation_csn_) {
-      return Status::TxnConcurrentUpdate(
-          "Found conflict by snapshot validation");
-    }
-  }
-  return s;
+void GaussdbTxn::RegisterAllversionIterator(AllVersionsIterator *iter)
+{
+  active_allversion_iterators_.push_back(iter);
+  iter->RegisterCleanup(CleanupGaussdbTxnWBWIAllversionIterator, this, iter);
 }
 
 const std::map<SequenceNumber, size_t>&
@@ -1355,7 +1134,6 @@ Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
       s = Status::InvalidArgument(
           "Commit-time batch contains values that will not be committed.");
     } else {
-      txn_state_.store(AWAITING_COMMIT);
       s = CommitWithoutPrepareInternal(csn);
       if (!s.ok()) {
         ROCKS_LOG_WARN(db_impl_->immutable_db_options().info_log,
@@ -1372,8 +1150,6 @@ Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
       txn_state_.store(COMMITTED);
     }
   } else if (commit_prepared) {
-    txn_state_.store(AWAITING_COMMIT);
-
     s = CommitInternal(csn);
 
     if (!s.ok()) {
@@ -1447,8 +1223,6 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
   validation_csn_ = csn;
   return Status::OK();
 }
-
-CommitSequenceNumber GaussdbTxn::GetValidationCsn() { return validation_csn_; }
 
 void GaussdbTxn::ClearSnapshot() { validation_csn_ = kInvalidCsn; }
 
@@ -1574,281 +1348,6 @@ void GaussdbTxn::MarkLogAsHavingPrepSectionFlushed() {
           log_number_);
     }
   }
-}
-
-namespace {
-static void CleanupGaussdbTxnWBWIInternalIterator(void* arg1, void* arg2) {
-  auto txn = reinterpret_cast<GaussdbTxn*>(arg1);
-  auto iter = reinterpret_cast<BaseInternalIterator*>(arg2);
-  txn->RemoveActiveInternalIterator(iter);
-}
-}  // anonymous namespace
-
-BaseInternalIterator* GaussdbTxn::GetInternalIterator(
-    const ReadOptions& read_options) {
-  return GetInternalIterator(read_options, gaussdb_->DefaultColumnFamily());
-}
-
-BaseInternalIterator* GaussdbTxn::GetInternalIterator(
-    const ReadOptions& read_options, ColumnFamilyHandle* column_family) {
-  BaseInternalIterator* db_iter =
-      gaussdb_->NewInternalIterator(read_options, column_family);
-  if (!db_iter) {
-    return nullptr;
-  }
-
-  auto iter = write_batch_.NewIternalIteratorWithBase(column_family, db_iter,
-                                                      &read_options);
-  if (!iter) {
-    delete db_iter;
-    return nullptr;
-  }
-
-  iter->RegisterCleanup(CleanupGaussdbTxnWBWIInternalIterator, this, iter);
-  return iter;
-}
-
-Status GaussdbTxn::GetLastVisibleEntry(const ReadOptions& read_options,
-                                       ColumnFamilyHandle* column_family,
-                                       std::string* value, uint64_t* optional) {
-  assert(value && optional);
-  value->clear();
-  *optional = kInvalidCsn;
-  Status s;
-
-  std::unique_ptr<BaseInternalIterator> iter(GetInternalIterator(read_options, column_family));
-  if (!iter) {
-    return Status::Aborted("GetInternalIterator failed");
-  }
-
-  SequenceNumber oldest_lsn = gaussdb_->GetOldestSequenceNumber();
-  bool zero_csn_maybe_aborted =
-      gaussdb_->db_impl_->immutable_db_options().txndb_keep_min_log_policy !=
-      TxnDBKeepMinLogPolicy::kKeepEarliestWalLog;
-  bool xid_in_progress = false;
-  bool commit_in_progress = false;
-  uint64_t xid = 0;
-  // TODO(ljj): support merge/singledelete etc
-  iter->SeekToFirst();
-  for (; iter->Valid(); iter->Next()) {
-    KVEntry entry = iter->Entry();
-    if (entry.sequence == kMaxSequenceNumber) {
-      // key in writebatch, written by this txn
-      if (entry.type == kTypeDeletion || entry.type == kTypeSingleDeletion) {
-        // this txn delete key at last, return not found
-        return Status::NotFound();
-      }
-      *value = entry.value.ToString();
-      *optional = 0;
-      return Status::OK();
-    }
-
-    // key in column family
-    assert(entry.sequence != kMaxSequenceNumber);
-    if (entry.sequence == 0) {
-      // key's sequence is zero out, visable
-      *value = entry.value.ToString();
-      *optional = COMMITSEQNO_FROZEN;
-      return Status::OK();
-    }
-    CommitSequenceNumber csn = kInvalidCsn;
-    s = gaussdb_->GetCommitSeqeunceNumber(entry.sequence, csn);
-    if (!s.ok()) {
-      return s;
-    }
-
-    if (!CSNIsValid(csn)) {
-      assert(false);
-      return Status::Aborted("get invalid csn");
-    } else if (CSNIsAborted(csn)) {
-      // ignore aborted
-      continue;
-    } else if (CSNIsInprogress(csn)) {
-      if (!IsInUnprepareSeqs(unprep_seqs_, entry.sequence)) {
-        // writen by other txn
-        if (zero_csn_maybe_aborted && entry.sequence < oldest_lsn) {
-          // ignore aborted
-          continue;
-        }
-        xid = UnpackXidInProgress(csn);
-        xid_in_progress = true;
-        if (entry.type == kTypeDeletion || entry.type == kTypeSingleDeletion) {
-          // ignore delete and get previous entry
-          continue;
-        }
-        *value = entry.value.ToString();
-        *optional = xid;
-        return Status::VisibleEntry(Status::kXidInProgress);
-      }
-      // written by this txn
-      if (entry.type == kTypeDeletion || entry.type == kTypeSingleDeletion) {
-        // this txn delete key at last, return not found
-        return Status::NotFound();
-      }
-      *value = entry.value.ToString();
-      *optional = 0;
-      return Status::OK();
-    } else if (CSNIsCommitting(csn)) {
-      Xid key_xid = UnpackXidCommitInProgress(csn);
-      if (key_xid != xid_) {
-        // written other txn
-        xid = key_xid;
-        commit_in_progress = true;
-        if (entry.type == kTypeDeletion || entry.type == kTypeSingleDeletion) {
-          // ignore delete and get previous entry
-          continue;
-        }
-        *value = entry.value.ToString();
-        *optional = xid;
-        return Status::VisibleEntry(Status::kCommitInProgress);
-      }
-      // written by this txn
-      if (entry.type == kTypeDeletion || entry.type == kTypeSingleDeletion) {
-        // this txn delete key at last, return not found
-        return Status::NotFound();
-      }
-      *value = entry.value.ToString();
-      *optional = 0;
-      return Status::OK();
-    } else {
-      // written by other txn
-      if (entry.type == kTypeDeletion || entry.type == kTypeSingleDeletion) {
-        // ignore delete
-        continue;
-      }
-      *value = entry.value.ToString();
-      if (xid_in_progress) {
-        *optional = xid;
-        return Status::VisibleEntry(Status::kXidInProgress);
-      }
-      if (commit_in_progress) {
-        *optional = xid;
-        return Status::VisibleEntry(Status::kCommitInProgress);
-      }
-      *optional = GetCSN(csn);
-      return Status::OK();
-    }
-  }
-
-  s = iter->status();
-  return s.ok() ? Status::NotFound() : s;
-}
-
-Status GaussdbTxn::GetLastVisibleEntry(const ReadOptions& read_options,
-                                       std::string* value, uint64_t* optional) {
-  return GetLastVisibleEntry(read_options, gaussdb_->DefaultColumnFamily(),
-                             value, optional);
-}
-
-Status GaussdbTxn::LockForUpdate(ColumnFamilyHandle* column_family,
-                                 const Slice& key, int64_t lock_timeout) {
-  assert(tracked_locks_->IsPointLockSupported());
-  uint32_t cfh_id = GetColumnFamilyID(column_family);
-  std::string key_str = key.ToString();
-
-  PointLockStatus status = tracked_locks_->GetPointLockStatus(cfh_id, key_str);
-  if (status.locked) {
-    return Status::Conflict(key.ToString() + " is locked before");
-  }
-  // Lock this key if this transactions hasn't already locked it
-  int64_t prev_lock_timeout = GetLockTimeout() / 1000;
-  if (prev_lock_timeout != lock_timeout) {
-    SetLockTimeout(lock_timeout);
-  }
-  Status s = txn_db_impl_->TryLock(this, cfh_id, key_str, true);
-  if (prev_lock_timeout != lock_timeout) {
-    SetLockTimeout(prev_lock_timeout);
-  }
-
-  if (!s.ok()) {
-    return s;
-  }
-
-  // We must track all the locked keys so that we can unlock them later.
-  PointLockRequest r{cfh_id, key.ToString(),
-                     db_impl_->GetLatestSequenceNumber(), true, true};
-  tracked_locks_->Track(r);
-
-  if (save_points_ != nullptr && !save_points_->empty()) {
-    save_points_->top().new_locks_->Track(r);
-  }
-
-  return Status::OK();
-}
-
-Status GaussdbTxn::LockForUpdate(const Slice& key, int64_t lock_timeout) {
-  return LockForUpdate(gaussdb_->DefaultColumnFamily(), key, lock_timeout);
-}
-
-Status GaussdbTxn::UnlockForUpdate(ColumnFamilyHandle* column_family,
-                                   const Slice& key) {
-  PointLockRequest r;
-  r.column_family_id = GetColumnFamilyID(column_family);
-  r.key = key.ToString();
-  r.read_only = true;
-
-  UntrackStatus s = tracked_locks_->Untrack(r);
-  if (s == UntrackStatus::REMOVED) {
-    txn_db_impl_->UnLock(this, r.column_family_id, key.ToString());
-    return Status::OK();
-  } else {
-    return Status::NotFound(key.ToString() + " is not locked");
-  }
-}
-
-Status GaussdbTxn::UnlockForUpdate(const Slice& key) {
-  return UnlockForUpdate(gaussdb_->DefaultColumnFamily(), key);
-}
-
-Status GaussdbTxn::ValidateCSN(ColumnFamilyHandle* column_family,
-                               const Slice& key) {
-  if (validation_csn_ != kInvalidCsn) {
-    SequenceNumber default_track_seq = kMaxSequenceNumber;
-    return ValidateSnapshot(column_family, key, &default_track_seq);
-  }
-
-  return Status::OK();
-}
-
-Status GaussdbTxn::PutUnlock(ColumnFamilyHandle* column_family,
-                             const Slice& key, const Slice& value) {
-  TransactionBaseImpl::DisableIndexing();
-  Status s = HandleWrite([&]() {
-    return TransactionBaseImpl::PutUnlock(column_family, key, value);
-  });
-  TransactionBaseImpl::EnableIndexing();
-  return s;
-}
-
-Status GaussdbTxn::PutUnlock(const Slice& key, const Slice& value) {
-  return PutUnlock(db_impl_->DefaultColumnFamily(), key, value);
-}
-
-Status GaussdbTxn::DeleteUnlock(ColumnFamilyHandle* column_family,
-                                const Slice& key) {
-  Status s = ValidateCSN(column_family, key);
-  if (!s.ok()) {
-    return s;
-  }
-
-  return HandleWrite(
-      [&]() { return TransactionBaseImpl::DeleteUnlock(column_family, key); });
-}
-
-Status GaussdbTxn::DeleteUnlock(const Slice& key) {
-  return DeleteUnlock(db_impl_->DefaultColumnFamily(), key);
-}
-
-Status GaussdbTxn::FetchAddSequenceNumberForBulkLoad(uint64_t &seqno) {
-  seqno = gaussdb_->FetchAddLastAllocatedSequence(1);
-  seqno += 1;
-  // put seqno into unprepare_seq_ for map csn in prepare and commit phase
-  unprep_seqs_[seqno] = 1;
-
-  std::vector<SequenceNumber> unprepare_seqs;
-  unprepare_seqs.emplace_back(seqno);
-  gaussdb_->AddWritten(unprepare_seqs, xid_);
-  return Status::OK();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

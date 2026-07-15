@@ -56,9 +56,7 @@ class WBWIIterator {
   virtual ~WBWIIterator() {}
 
   virtual bool Valid() const = 0;
-  virtual bool IsEnd() const = 0;
 
-  virtual void SeekToBegin() = 0;
   virtual void SeekToFirst() = 0;
 
   virtual void SeekToLast() = 0;
@@ -75,12 +73,8 @@ class WBWIIterator {
   // WriteBatchWithIndex
   virtual WriteEntry Entry() const = 0;
 
-  virtual Slice RawSlice() const = 0;
-
   virtual Status status() const = 0;
 };
-
-class BaseInternalIterator;
 
 // A WriteBatchWithIndex with a binary searchable index built for all the keys
 // inserted.
@@ -112,15 +106,6 @@ class WriteBatchWithIndex : public WriteBatchBase {
   using WriteBatchBase::Put;
   Status Put(ColumnFamilyHandle* column_family, const Slice& key,
              const Slice& value) override;
-  Status PutIfUnique(DB* db, const ReadOptions& read_options,
-                     ColumnFamilyHandle* column_family,
-                     const Slice& key, const Slice& value,
-                     ReadCallback* callback);
-  Status MultiPutIfUnique(DB* db, const ReadOptions& read_options,
-                          ColumnFamilyHandle* column_family,
-                          const size_t num_keys,
-                          const Slice* keys, const Slice* values,
-                          ReadCallback* callback);
 
   Status Put(const Slice& key, const Slice& value) override;
 
@@ -197,11 +182,9 @@ class WriteBatchWithIndex : public WriteBatchBase {
   // time.
   //
   // The returned iterator should be deleted by the caller.
-  WBWIIterator* NewIterator(ColumnFamilyHandle* column_family) const;
+  WBWIIterator* NewIterator(ColumnFamilyHandle* column_family);
   // Create an iterator of the default column family.
-  WBWIIterator* NewIterator() const;
-
-  void MakeIterator(ColumnFamilyHandle* column_family, WBWIIterator* iter) const;
+  WBWIIterator* NewIterator();
 
   // Will create a new Iterator that will use WBWIIterator as a delta and
   // base_iterator as base.
@@ -297,14 +280,6 @@ class WriteBatchWithIndex : public WriteBatchBase {
   void SetMaxBytes(size_t max_bytes) override;
   size_t GetDataSize() const;
 
-  // Returns the number of sub-batches inside the write batch. A sub-batch
-  // starts right before inserting a key that is a duplicate of a key in the
-  // last sub-batch.
-  size_t SubBatchCnt() const;
-  size_t GetNextEntryOffset() const;
-  size_t GetFirstEntryOffset() const;
-  size_t GetMixedMetaCount() const;
-
  private:
   friend class PessimisticTransactionDB;
   friend class WritePreparedTxn;
@@ -312,10 +287,10 @@ class WriteBatchWithIndex : public WriteBatchBase {
   friend class GaussdbTxn;
   friend class WriteBatchWithIndex_SubBatchCnt_Test;
   friend class WriteBatchWithIndexInternal;
-
-  BaseInternalIterator* NewIternalIteratorWithBase(
-      ColumnFamilyHandle* column_family, BaseInternalIterator* base_iterator,
-      const ReadOptions* opts = nullptr);
+  // Returns the number of sub-batches inside the write batch. A sub-batch
+  // starts right before inserting a key that is a duplicate of a key in the
+  // last sub-batch.
+  size_t SubBatchCnt();
 
   Status GetFromBatchAndDB(DB* db, const ReadOptions& read_options,
                            ColumnFamilyHandle* column_family, const Slice& key,
@@ -330,4 +305,3 @@ class WriteBatchWithIndex : public WriteBatchBase {
 };
 
 }  // namespace ROCKSDB_NAMESPACE
-

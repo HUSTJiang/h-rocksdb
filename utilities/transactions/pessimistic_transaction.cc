@@ -37,13 +37,11 @@ TransactionID PessimisticTransaction::GenTxnID() {
 
 PessimisticTransaction::PessimisticTransaction(
     TransactionDB* txn_db, const WriteOptions& write_options,
-    const TransactionOptions& txn_options, const bool init,
-    bool write_batch_with_index_overwrite_key)
+    const TransactionOptions& txn_options, const bool init)
     : TransactionBaseImpl(
           txn_db->GetRootDB(), write_options,
           static_cast_with_check<PessimisticTransactionDB>(txn_db)
-              ->GetLockTrackerFactory(),
-          write_batch_with_index_overwrite_key),
+              ->GetLockTrackerFactory()),
       txn_db_impl_(nullptr),
       expiration_time_(0),
       txn_id_(0),
@@ -93,9 +91,8 @@ void PessimisticTransaction::Initialize(const TransactionOptions& txn_options) {
   if (txn_options.set_snapshot) {
     if (txn_options.csn != kInvalidCsn) {
       SetCsnForValidation(txn_options.csn);
-    } else {
-      SetSnapshot();
     }
+    SetSnapshot();
   }
 
   if (expiration_time_ > 0) {
@@ -114,8 +111,6 @@ PessimisticTransaction::~PessimisticTransaction() {
   if (expiration_time_ > 0) {
     txn_db_impl_->RemoveExpirableTransaction(txn_id_);
   }
-  TEST_SYNC_POINT("~PessimisticTransaction::BeforeUnregister:1");
-  TEST_SYNC_POINT("~PessimisticTransaction::BeforeUnregister:2");
   if (!name_.empty() && txn_state_ != COMMITTED) {
     txn_db_impl_->UnregisterTransaction(this);
   }

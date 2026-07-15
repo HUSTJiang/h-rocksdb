@@ -5,7 +5,7 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-Status DBImpl::InitCsnlog(bool clearup_csn_log) {
+Status DBImpl::InitCsnlog() {
   std::string csn_log_dir = GetName() + "/" + CSN_LOG_DIR;
   const std::shared_ptr<FileSystem>& fs = GetEnv()->GetFileSystem();
   IOOptions io_opts;
@@ -13,13 +13,6 @@ Status DBImpl::InitCsnlog(bool clearup_csn_log) {
   if (s.ok()) {
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "Csn log dir %s exists",
                    csn_log_dir.c_str());
-    if (clearup_csn_log) {
-      std::vector<std::string> files;
-      fs->GetChildren(csn_log_dir, io_opts, &files, nullptr);
-      for (std::string file : files) {
-        fs->DeleteFile(csn_log_dir + "/" + file, io_opts, nullptr);
-      }
-    }
     lsn_csn_log_.Init(csn_log_dir.c_str(), &initial_db_options_);
     SequenceNumber max_written_lsn = 0;
     s = lsn_csn_log_.RecoverMaxWrittenLsn(max_written_lsn);
@@ -182,14 +175,6 @@ Status DBImpl::EnableAutoCompactionBatched(
                    "persist enable auto compaction option failed");
     LogFlush(immutable_db_options_.info_log);
     return persist_options_status;
-  }
-}
-
-uint64_t DBImpl::FetchAddLastAllocatedSequence(uint64_t seq_inc) {
-  if (two_write_queues_) {
-    return versions_->FetchAddLastAllocatedSequence(seq_inc);
-  } else {
-    return versions_->FetchAddLastSequence(seq_inc);
   }
 }
 

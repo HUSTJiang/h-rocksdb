@@ -1417,7 +1417,7 @@ BaseReferencedVersionBuilder::BaseReferencedVersionBuilder(
           cfd->table_cache(), v->storage_info(), v->version_set(),
           cfd->GetFileMetadataCacheReservationManager())),
       version_(v) {
-  version_->Ref();
+  assert(version_ != cfd->current());
 }
 
 BaseReferencedVersionBuilder::~BaseReferencedVersionBuilder() {

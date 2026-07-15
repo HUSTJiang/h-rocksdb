@@ -673,8 +673,7 @@ TEST_F(DBRangeDelTest, TableEvictedDuringScan) {
   for (auto file_number : file_numbers) {
     // This puts table caches in the state of being externally referenced only
     // so they are destroyed immediately upon iterator unreferencing.
-    std::string file_name = MakeTableFileName(dbname_, file_number);
-    TableCache::Evict(dbfull()->TEST_table_cache(), file_name);
+    TableCache::Evict(dbfull()->TEST_table_cache(), file_number);
   }
   for (; iter->Valid(); iter->Next()) {
     ASSERT_EQ(GetNumericStr(expected), iter->key());

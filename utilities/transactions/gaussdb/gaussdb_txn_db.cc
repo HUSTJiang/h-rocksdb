@@ -322,16 +322,6 @@ Status GaussdbTxnDB::Initialize(
     return s;
   }
 
-  // before EnableAutoCompaction which will use init_oldest_lsn_ internally,
-  // must assign a valid value to init_oldest_lsn_.
-  if (s.ok()) {
-    if (min_prepared_seq != kMaxSequenceNumber) {
-      init_oldest_lsn_ = min_prepared_seq;
-    } else {
-      init_oldest_lsn_ = db_impl_->GetLatestSequenceNumber();
-    }
-  }
-
   dbimpl->SetGetOldestSnapshotCallback(new GaussdbTxnDBGetOldestSnapshot(this));
 
   // Re-enable compaction for the column families that initially had
@@ -575,6 +565,9 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   }
   snapshot_csn = options_cpy.snapshot_csn;
   snapshot_seq = db_->GetLatestSequenceNumber();
+  if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+    snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
+  }
 
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
@@ -739,7 +732,6 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   WriteBatch empty_batch;
   write_options.disableWAL = true;
   write_options.sync = false;
-  write_options.assign_order = false;
   const size_t ONE_BATCH = 1;  // Just to inc the seq
   s = db_impl_->WriteImpl(write_options, &empty_batch, nullptr, nullptr,
                           no_log_ref, DISABLE_MEMTABLE, &seq_used, ONE_BATCH,
@@ -805,46 +797,14 @@ void GaussdbTxnDB::UpdateCFComparatorMap(ColumnFamilyHandle* h) {
   handle_map_.reset(handle_map);
 }
 
-void GaussdbTxnDB::SetOldestXid(Xid oldestXid) {
-  xid_oldest_lsn_mapping_.SetOldestXid(oldestXid);
-}
-
-void GaussdbTxnDB::RefreshOldestXid()
-{
-  if (!get_oldest_xid_callback_) {
-    return;
-  }
-
-  Xid oldest_xid = get_oldest_xid_callback_();
-  if (oldest_xid != kInvalidXid) {
-    xid_oldest_lsn_mapping_.SetOldestXid(oldest_xid);
-  }
-}
-
-Xid GaussdbTxnDB::GetOldestXid(const Xid xmin) {
-  Xid oldest_xid = xid_oldest_lsn_mapping_.GetOldestXid();
-
-  if (xmin == kInvalidXid) {
-    return oldest_xid;
-  }
-
-  if (xmin < oldest_xid) {
-    Xid oldest_xid_bak = oldest_xid;
-    RefreshOldestXid();
-    oldest_xid = xid_oldest_lsn_mapping_.GetOldestXid();
-    ROCKS_LOG_INFO(info_log_, "Update oldest xid from %llu to %llu", oldest_xid_bak, oldest_xid);
-  }
-
-  return oldest_xid;
-}
-
 void GaussdbTxnDB::MapXidToLsn(Xid xid, SequenceNumber lsn) {
   xid_oldest_lsn_mapping_.MapXidToLsn(xid, lsn);
 }
 
 Status GaussdbTxnDB::Checkpoint(
     uint64_t* redo_log_number,
-    std::vector<ColumnFamilyHandle*> column_families) {
+    std::vector<ColumnFamilyHandle*> column_families,
+    bool recovery_in_progress) {
   if (!db_impl_->opened_successfully_) {
     return Status::TryAgain("GaussdbTxnDB not open");
   }
@@ -894,14 +854,22 @@ Status GaussdbTxnDB::Checkpoint(
 
   if (min_log_policy == TxnDBKeepMinLogPolicy::kDoNotKeepLog) {
     // step4: checkpoint two phase txns
-    return two_phase_txn_mgr_.CheckpointTwoPhaseTxns(*redo_log_number);
+    s = two_phase_txn_mgr_.CheckpointTwoPhaseTxns(*redo_log_number);
   } else {
     // step4: compute redo log point
     *redo_log_number =
         db_impl_->logs_with_prep_tracker_.FindMinLogContainingOutstandingPrep();
   }
 
-  return Status::OK();
+  if (!s.ok()) {
+    return s;
+  }
+
+  if (!recovery_in_progress) {
+    s = db_impl_->CheckpointNewManifest();
+  }
+
+  return s;
 }
 
 SequenceNumber GaussdbTxnDB::ComputeGlobalNonZeroSmallestSequenceNumber() {
@@ -917,41 +885,12 @@ Status GaussdbTxnDB::GetSortedCsnLogFiles(
   return db_impl_->lsn_csn_log_.GetSortedCsnLogFiles(csn_log_files);
 }
 
-void GaussdbTxnDB::TEST_SetOldestSequenceNumber(SequenceNumber oldest_lsn) {
-  assert(!get_oldest_xid_callback_);
-
-  init_oldest_lsn_ = oldest_lsn;
-}
-
-SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber() {
-  if (!get_oldest_xid_callback_) {
-    return init_oldest_lsn_;
-  }
-  assert(get_oldest_xid_callback_);
-
-  Xid oldest_xid = get_oldest_xid_callback_();
-  if (oldest_xid != kInvalidXid) {
-    xid_oldest_lsn_mapping_.SetOldestXid(oldest_xid);
-    SequenceNumber oldest_lsn = xid_oldest_lsn_mapping_.GetOldestLsn();
-    if (oldest_lsn != kMaxSequenceNumber) {
-      return oldest_lsn;
-    } else {
-      // can not get valid oldest lsn, may be never mapped before
-      // map oldest_xid to init_oldset_lsn anyway
-      xid_oldest_lsn_mapping_.MapXidToLsn(oldest_xid, init_oldest_lsn_);
-      return init_oldest_lsn_;
-    }
+SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber(bool calc) {
+  SequenceNumber lastSeq = db_impl_->versions_->LastSequence();
+  if (lastSeq == 0) {
+    return kMinUnCommittedSeq;
   } else {
-    return init_oldest_lsn_;
-  }
-}
-
-SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber(Xid xid) {
-  SequenceNumber oldest_lsn = xid_oldest_lsn_mapping_.GetOldestLsn(xid);
-  if (oldest_lsn != kMaxSequenceNumber) {
-    return oldest_lsn;
-  } else {
-    return init_oldest_lsn_;
+    return xid_oldest_lsn_mapping_.GetOldestLsn(lastSeq, calc);
   }
 }
 
@@ -996,27 +935,6 @@ void GaussdbTxnDB::CleanRecoveredPreparedTxns() {
   }
 }
 
-BaseInternalIterator* GaussdbTxnDB::NewInternalIterator(
-    const ReadOptions& read_options) {
-  return NewInternalIterator(read_options, DefaultColumnFamily());
-}
-
-BaseInternalIterator* GaussdbTxnDB::NewInternalIterator(
-    const ReadOptions& read_options, ColumnFamilyHandle* column_family) {
-  return new ColumnFamilyInternalIterator(db_impl_, column_family,
-                                          &read_options);
-}
-
-AllVersionsIterator* GaussdbTxnDB::GetAllVersionsForCUDesc(
-    const ReadOptions& read_options, ColumnFamilyHandle* column_family) {
-  if (read_options.xmin == kInvalidXid) {
-    ROCKS_LOG_ERROR(info_log_, "GaussdbTxnDB GetAllVersionsForCUDesc must set xmin");
-    return nullptr;
-  }
-
-  return new AllVersionsIteratorForCUDesc(this, column_family, &read_options);
-}
-
 AllVersionsIterator* GaussdbTxnDB::GetAllVersionsForDelta(
     const ReadOptions& read_options, ColumnFamilyHandle* column_family) {
   if (read_options.xmin == kInvalidXid) {
@@ -1032,6 +950,14 @@ Status GaussdbTxnDB::EnableAutoCompactionBatched(
   return db_impl_->EnableAutoCompactionBatched(column_family_handles);
 }
 
+XlogLsn GaussdbTxnDB::GetLastXlogLsn() const {
+  auto *vset = db_impl_->GetVersionSet();
+  if (!vset) {
+    return kInvalidXlogLsn;
+  }
+  return vset->last_xlog_lsn_;
+}
+
 TwoPhaseTxnHandle* GaussdbTxnDB::CreateTwoPhaseTxnHandle(Xid xid) {
   return two_phase_txn_mgr_.CreateTwoPhaseTxnHandle(xid);
 }
@@ -1040,29 +966,6 @@ void GaussdbTxnDB::DeleteTwoPhaseHandle(TwoPhaseTxnHandle* handle) {
   assert(handle);
 
   return two_phase_txn_mgr_.DeleteTwoPhaseHandle(handle);
-}
-
-std::unordered_map<Xid, TwoPhaseTxnHandle*>
-GaussdbTxnDB::Test_GetTwoPhaseTxns() const {
-  return two_phase_txn_mgr_.GetTwoPhaseTxns();
-}
-
-Status GaussdbTxnDB::Test_GetTwoPhaseTxnFiles(
-    std::vector<std::string>& files) {
-  return two_phase_txn_mgr_.GetTwoPhaseTxnFiles(files);
-}
-
-std::vector<Xid> GaussdbTxnDB::TEST_DelayCheckpointTxns(
-    XlogLsn checkpoint_redo) {
-  return two_phase_txn_mgr_.DelayCheckpointTxns(checkpoint_redo);
-}
-
-void GaussdbTxnDB::TEST_Crash() {
-  db_impl_->lsn_csn_log_.TEST_Crash();
-}
-
-uint64_t GaussdbTxnDB::FetchAddLastAllocatedSequence(uint64_t seq_inc) {
-  return db_impl_->FetchAddLastAllocatedSequence(seq_inc);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

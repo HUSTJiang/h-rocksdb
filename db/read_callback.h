@@ -16,13 +16,6 @@ class ReadCallback {
       : max_visible_seq_(last_visible_seq) {}
   ReadCallback(SequenceNumber last_visible_seq, SequenceNumber min_uncommitted)
       : max_visible_seq_(last_visible_seq), min_uncommitted_(min_uncommitted) {}
-  ReadCallback(SequenceNumber last_visible_seq, SequenceNumber min_uncommitted,
-               bool allow_min_uncommitted_is_zero)
-      : max_visible_seq_(last_visible_seq),
-        min_uncommitted_(min_uncommitted),
-        allow_min_uncommitted_is_zero_(allow_min_uncommitted_is_zero) {
-    assert(allow_min_uncommitted_is_zero_ && min_uncommitted == 0);
-  }
 
   virtual ~ReadCallback() {}
 
@@ -31,18 +24,16 @@ class ReadCallback {
   virtual bool IsVisibleFullCheck(SequenceNumber seq) = 0;
 
   inline bool IsVisible(SequenceNumber seq) {
-    assert(allow_min_uncommitted_is_zero_ || min_uncommitted_ > 0);
-    assert(allow_min_uncommitted_is_zero_ ||
-           min_uncommitted_ >= kMinUnCommittedSeq);
+    assert(min_uncommitted_ > 0);
+    assert(min_uncommitted_ >= kMinUnCommittedSeq);
     if (seq < min_uncommitted_) {  // handles seq == 0 as well
       assert(seq <= max_visible_seq_);
       return true;
     } else if (max_visible_seq_ < seq) {
-      assert(allow_min_uncommitted_is_zero_ || seq != 0);
+      assert(seq != 0);
       return false;
     } else {
-      assert(allow_min_uncommitted_is_zero_ ||
-             seq != 0);  // already handled in the first if-then clause
+      assert(seq != 0);  // already handled in the first if-then clause
       return IsVisibleFullCheck(seq);
     }
   }
@@ -58,12 +49,6 @@ class ReadCallback {
   SequenceNumber max_visible_seq_ = kMaxSequenceNumber;
   // Any seq less than min_uncommitted_ is committed.
   const SequenceNumber min_uncommitted_ = kMinUnCommittedSeq;
-  // Allow min_uncommmited_ is zero to let all sequence number pass
-  // IsVisibleFullCheck instead of early return in IsVisible
-  // Only used by GaussdbTxn::GetAllVersions
-  // allow_min_uncommitted_is_zero will not cause performance penalty
-  // because it's only used in debug mode
-  bool allow_min_uncommitted_is_zero_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

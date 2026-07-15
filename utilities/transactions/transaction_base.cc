@@ -59,16 +59,14 @@ Status Transaction::CommitAndTryCreateSnapshot(
 
 TransactionBaseImpl::TransactionBaseImpl(
     DB* db, const WriteOptions& write_options,
-    const LockTrackerFactory& lock_tracker_factory,
-    bool write_batch_with_index_overwrite_key)
+    const LockTrackerFactory& lock_tracker_factory)
     : db_(db),
       dbimpl_(static_cast_with_check<DBImpl>(db)),
       write_options_(write_options),
       cmp_(GetColumnFamilyUserComparator(db->DefaultColumnFamily())),
       lock_tracker_factory_(lock_tracker_factory),
       start_time_(dbimpl_->GetSystemClock()->NowMicros()),
-      write_batch_(cmp_, 0, write_batch_with_index_overwrite_key, 0,
-                   write_options.protection_bytes_per_key),
+      write_batch_(cmp_, 0, true, 0, write_options.protection_bytes_per_key),
       tracked_locks_(lock_tracker_factory_.Create()),
       commit_time_batch_(0 /* reserved_bytes */, 0 /* max_bytes */,
                          write_options.protection_bytes_per_key,
@@ -385,48 +383,6 @@ Status TransactionBaseImpl::Put(ColumnFamilyHandle* column_family,
   return s;
 }
 
-Status TransactionBaseImpl::PutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                                        const Slice& key, const Slice& value,
-                                        ReadCallback* callback,
-                                        const bool assume_tracked)
-{
-  const bool do_validate = !assume_tracked;
-  Status s = TryLock(column_family, key, false /* read_only */,
-                     true /* exclusive */, do_validate, assume_tracked);
-  if (s.ok()) {
-    s = write_batch_.PutIfUnique(db_, read_options, column_family, key, value, callback);
-    if (s.ok()) {
-      num_puts_++;
-    }
-  }
-
-  return s;
-}
-
-Status TransactionBaseImpl::MultiPutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                                             const size_t num_keys, const Slice* keys, const Slice* values,
-                                             ReadCallback* callback,
-                                             [[maybe_unused]]const bool sorted_input, const bool assume_tracked)
-{
-  const bool do_validate = !assume_tracked;
-  Status s;
-
-  for (size_t i = 0; i < num_keys; ++i) {
-    s = TryLock(column_family, keys[i], false /* read_only */,
-                true /* exclusive */, do_validate, assume_tracked);
-    if (!s.ok()) {
-      return s;
-    }
-  }
-
-  s = write_batch_.MultiPutIfUnique(db_, read_options, column_family, num_keys, keys, values, callback);
-  if (s.ok()) {
-    num_puts_ += num_keys;
-  }
-
-  return s;
-}
-
 Status TransactionBaseImpl::Put(ColumnFamilyHandle* column_family,
                                 const SliceParts& key, const SliceParts& value,
                                 const bool assume_tracked) {
@@ -631,16 +587,6 @@ Status TransactionBaseImpl::PutUnlock(ColumnFamilyHandle* column_family,
   return s;
 }
 
-Status TransactionBaseImpl::DeleteUnlock(ColumnFamilyHandle* column_family,
-                                         const Slice& key) {
-  Status s = GetBatchForWrite()->Delete(column_family, key);
-  if (s.ok()) {
-    num_deletes_++;
-  }
-
-  return s;
-}
-
 void TransactionBaseImpl::PutLogData(const Slice& blob) {
   auto s = write_batch_.PutLogData(blob);
   (void)s;
@@ -790,4 +736,3 @@ WriteBatch* TransactionBaseImpl::GetCommitTimeWriteBatch() {
   return &commit_time_batch_;
 }
 }  // namespace ROCKSDB_NAMESPACE
-

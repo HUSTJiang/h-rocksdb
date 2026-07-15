@@ -524,10 +524,6 @@ static std::unordered_map<std::string, OptionTypeInfo>
                      name, value, addr);
                }
              })},
-        {"compact_delete_range_firstly",
-         {offsetof(struct MutableCFOptions, compact_delete_range_firstly),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
-          OptionTypeFlags::kMutable}},
         // End special case properties
 };
 
@@ -1136,8 +1132,6 @@ void MutableCFOptions::Dump(Logger* log) const {
                      : "disable");
   ROCKS_LOG_INFO(log, "                   last_level_temperature: %d",
                  static_cast<int>(last_level_temperature));
-  ROCKS_LOG_INFO(log, "           compact_delete_range_firstly: %s",
-                 compact_delete_range_firstly ? "true" : "false");
 }
 
 MutableCFOptions::MutableCFOptions(const Options& options)

@@ -121,6 +121,7 @@ class PosixFileLock : public FileLock {
   }
 };
 
+__attribute__((noinline))
 int cloexec_flags(int flags, const EnvOptions* options) {
   // If the system supports opening the file with cloexec enabled,
   // do so, as this avoids a race condition if a db is opened around

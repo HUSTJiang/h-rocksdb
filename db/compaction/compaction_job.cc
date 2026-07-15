@@ -200,7 +200,9 @@ CompactionJob::CompactionJob(
 }
 
 CompactionJob::~CompactionJob() {
-  assert(compact_ == nullptr);
+  if (compact_ != nullptr) {
+    CleanupCompaction();
+  }
   ThreadStatusUtil::ResetThreadStatus();
 }
 
@@ -729,8 +731,6 @@ Status CompactionJob::Run() {
         // verification as user reads since the goal is to cache it here for
         // further user reads
         ReadOptions read_options;
-        // Do not use disk cache when compacting
-        read_options.ioType = static_cast<uint8_t>(rocksdb::IOType::kDelta);
         InternalIterator* iter = cfd->table_cache()->NewIterator(
             read_options, file_options_, cfd->internal_comparator(),
             files_output[file_idx]->meta, /*range_del_agg=*/nullptr,
@@ -1119,9 +1119,6 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       read_options.iterate_upper_bound = &end_without_ts.value();
     }
   }
-
-  // Do not use disk cache when compacting
-  read_options.ioType = static_cast<uint8_t>(rocksdb::IOType::kDelta);
 
   // Although the v2 aggregator is what the level iterator(s) know about,
   // the AddTombstones calls will be propagated down to the v1 aggregator.
