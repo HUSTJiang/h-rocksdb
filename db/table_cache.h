@@ -155,8 +155,8 @@ class TableCache {
       bool skip_range_deletions = false, int level = -1,
       TypedHandle* table_handle = nullptr);
 
-  // Evict any entry for the specified file name
-  static void Evict(Cache* cache, const std::string& file_name);
+  // Evict any entry for the specified file number
+  static void Evict(Cache* cache, uint64_t file_number);
 
   // Find table reader
   // @param skip_filters Disables loading/accessing the filter block

@@ -26,6 +26,7 @@ rocksdb.pc
 *.vcxproj.filters
 *.sln
 *.cmake
+!cmake/modules/*.cmake
 .watchmanconfig
 CMakeCache.txt
 CMakeFiles/
@@ -97,3 +98,7 @@ cmake-build-*
 third-party/folly/
 
 !java/test-libs/*.jar
+a_test_tmp
+build-debug
+design.md
+INDEX_TABLE_OPTIMIZATION.md

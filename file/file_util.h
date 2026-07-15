@@ -80,6 +80,7 @@ inline IOStatus PrepareIOFromReadOptions(const ReadOptions& ro,
   }
 
   opts.rate_limiter_priority = ro.rate_limiter_priority;
+  opts.disk_cache_priority = ro.disk_cache_priority;
   opts.type = (IOType)(ro.ioType);
   return IOStatus::OK();
 }

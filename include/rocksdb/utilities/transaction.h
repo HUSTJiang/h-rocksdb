@@ -18,6 +18,7 @@ namespace ROCKSDB_NAMESPACE {
 class Iterator;
 class TransactionDB;
 class WriteBatchWithIndex;
+class AllVersionsIterator;
 
 using TransactionName = std::string;
 
@@ -432,6 +433,7 @@ class Transaction {
 
   virtual Iterator* GetIterator(const ReadOptions& read_options,
                                 ColumnFamilyHandle* column_family) = 0;
+  virtual void RegisterAllversionIterator(AllVersionsIterator *iter) {}
 
   // Put, Merge, Delete, and SingleDelete behave similarly to the corresponding
   // functions in WriteBatch, but will also do conflict checking on the
@@ -455,12 +457,6 @@ class Transaction {
   // or other errors on unexpected failures.
   virtual Status Put(ColumnFamilyHandle* column_family, const Slice& key,
                      const Slice& value, const bool assume_tracked = false) = 0;
-  virtual Status PutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                             const Slice& key, const Slice& value,
-                             const bool assume_tracked=false) = 0;
-  virtual Status MultiPutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                                  const size_t num_keys, const Slice* keys, const Slice* values,
-                                  const bool sorted_input=false, const bool assume_tracked=false) = 0;
   virtual Status Put(const Slice& key, const Slice& value) = 0;
   virtual Status Put(ColumnFamilyHandle* column_family, const SliceParts& key,
                      const SliceParts& value,
@@ -669,86 +665,12 @@ class Transaction {
         "Set snapshot with commit sequence csn only supported on gaussdb txn");
   }
 
-  virtual CommitSequenceNumber GetValidationCsn() {
-    return kInvalidCsn;
-  }
-
   virtual Status FlushWriteBufferToDB() {
     return Status::NotSupported(
         "FlushWriteBufferToDB only supported on gaussdb txn");
   }
 
-  // Get last visible entry in range [lower_bound, upper_bound) of read_options.
-  // Range is visited by key order from smallest to largest defined by column
-  // family's comparator.
-  //
-  // value is set if found visible entry, otherwise value will be empty string.
-  // optional is set
-  //    to csn if found a commit entry
-  //    to 0 if value is written by current txn but not committed
-  //
-  // return Status::OK if found, Status::NotFound if not found
-  // commit entry or other errors on unexpected failures.
-  virtual Status GetLastVisibleEntry([[maybe_unused]]const ReadOptions& options,
-                                     [[maybe_unused]]ColumnFamilyHandle* column_family,
-                                     [[maybe_unused]]std::string* value,
-                                     [[maybe_unused]]uint64_t* optional) {
-    return Status::NotSupported(
-        "GetLastVisibleEntry only supported on gaussdb txn");
-  }
-
-  virtual Status GetLastVisibleEntry([[maybe_unused]]const ReadOptions& options,
-                                     [[maybe_unused]]std::string* value,
-                                     [[maybe_unused]]uint64_t* optional) {
-    return Status::NotSupported(
-        "GetLastVisibleEntry only supported on gaussdb txn");
-  }
-
-  // Lock this this key for updating in future.
-  // the lock will be released after transaction finish(commit/rollback)
-  // or released by UnlockForUpdate with same key.
-  //
-  // lock_timeout:
-  //  1. If positive, specifies the default wait timeout in milliseconds when a
-  //  transaction attempts to lock a key
-  //  2. If 0, no waiting is done if a lock cannot instantly be acquired.
-  //  3. If negative, there is no timeout.  Not using a timeout is not
-  //  recommended as it can lead to deadlocks.
-  //
-  // return
-  //  Status::OK() on success,
-  //  Status::Comflict() is key is already locked before,
-  //  Status::TimedOut() if a lock could not be acquired,
-  //  or other errors if this key could not be locked.
-  virtual Status LockForUpdate([[maybe_unused]]ColumnFamilyHandle* column_family,
-                               [[maybe_unused]]const Slice& key,
-                               [[maybe_unused]]int64_t lock_timeout) {
-    return Status::NotSupported("LockForUpdate only supported on gaussdb txn");
-  }
-  virtual Status LockForUpdate([[maybe_unused]]const Slice& key,
-                               [[maybe_unused]]int64_t lock_timeout) {
-    return Status::NotSupported("LockForUpdate only supported on gaussdb txn");
-  }
-
-  // If this key was previously locked in this transaction using
-  // LockForUpdate, calling UnlockForUpdate will tell the transaction that it no
-  // longer needs to do any conflict checking for this key.
-  //
-  // return
-  //  Status::OK if key is unlocked successfully
-  //  Status::NotFound if key is no locked before
-  //  or other errors if key could not be unlocked.
-  virtual Status UnlockForUpdate([[maybe_unused]]ColumnFamilyHandle* column_family,
-                                 [[maybe_unused]]const Slice& key) {
-    return Status::NotSupported(
-        "UnlockForUpdate only supported on gaussdb txn");
-  }
-  virtual Status UnlockForUpdate([[maybe_unused]]const Slice& key) {
-    return Status::NotSupported(
-        "UnlockForUpdate only supported on gaussdb txn");
-  }
-
-  // PutUnlock, DeleteUnlock behave similarly to the corresponding functions in WriteBatch,
+  // PutUnlock behave similarly to the corresponding functions in WriteBatch,
   // but will also do conflict checking on the keys being written.
   // But unlike Put/Delete, Unlock version will not require key locks
   //
@@ -765,17 +687,6 @@ class Transaction {
   }
   virtual Status PutUnlock([[maybe_unused]]const Slice& key, [[maybe_unused]]const Slice& value) {
     return Status::NotSupported("PutUnlock only supported on gaussdb txn");
-  }
-
-  virtual Status DeleteUnlock([[maybe_unused]]ColumnFamilyHandle* column_family,
-                              [[maybe_unused]]const Slice& key) {
-    return Status::NotSupported("DeleteUnlock only supported on gaussdb txn");
-  }
-  virtual Status DeleteUnlock([[maybe_unused]]const Slice& key) {
-    return Status::NotSupported("DeleteUnlock only supported on gaussdb txn");
-  }
-  virtual Status FetchAddSequenceNumberForBulkLoad([[maybe_unused]]uint64_t &seqno) {
-    return Status::NotSupported("Fetch and add seqno only supported on gaussdb txn");
   }
 
  protected:

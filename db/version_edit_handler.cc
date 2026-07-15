@@ -304,22 +304,12 @@ Status VersionEditHandler::OnNonCfOperation(VersionEdit& edit,
     if (s.ok()) {
       auto builder_iter = builders_.find(edit.column_family_);
       assert(builder_iter != builders_.end());
-      auto mv_builder_iter = mv_builders_.find(edit.column_family_);
-      assert(mv_builder_iter != mv_builders_.end());
       tmp_cfd = version_set_->GetColumnFamilySet()->GetColumnFamily(
           edit.column_family_);
       assert(tmp_cfd != nullptr);
       s = MaybeCreateVersion(edit, tmp_cfd, /*force_create_version=*/false);
       if (s.ok()) {
-        if (edit.IsImported()) {
-          mv_builder_iter->second->AddImportEdit(edit);
-        } else if (edit.IsExpiredVersionsDelete()) {
-          mv_builder_iter->second->AddExpiredDeleteEdit(edit);
-        } else if (edit.IsAllVersionsDelete()) {
-          mv_builder_iter->second->AddAllDeleteEdit(edit);
-        } else {
-          s = builder_iter->second->version_builder()->Apply(&edit);
-        }
+        s = builder_iter->second->version_builder()->Apply(&edit);
       }
     }
     *cfd = tmp_cfd;
@@ -450,12 +440,8 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
         continue;
       }
       assert(cfd->initialized());
-      if (HasImportEdits(cfd)) {
-        *s = CreateImportedVersions(cfd);
-      } else {
-        VersionEdit edit;
-        *s = MaybeCreateVersion(edit, cfd, /*force_create_version=*/true);
-      }
+      VersionEdit edit;
+      *s = MaybeCreateVersion(edit, cfd, /*force_create_version=*/true);
       if (!s->ok()) {
         break;
       }
@@ -464,6 +450,8 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
   if (s->ok()) {
     version_set_->manifest_file_size_ = reader.GetReadOffset();
     assert(version_set_->manifest_file_size_ > 0);
+    uint64_t next_file_number = version_set_->next_file_number_.load();
+    assert((!read_only_ && track_missing_files_) || next_file_number <= version_edit_params_.next_file_number_);
     version_set_->next_file_number_.store(
         version_edit_params_.next_file_number_ + 1);
     SequenceNumber last_seq = version_edit_params_.last_sequence_;
@@ -504,9 +492,6 @@ ColumnFamilyData* VersionEditHandler::CreateCfAndInit(
   assert(builders_.find(edit.column_family_) == builders_.end());
   builders_.emplace(edit.column_family_,
                     VersionBuilderUPtr(new BaseReferencedVersionBuilder(cfd)));
-  assert(mv_builders_.find(edit.column_family_) == mv_builders_.end());
-  mv_builders_.emplace(edit.column_family_,
-                       MultiVersionBuilderUPtr(new MultiVersionBuilder(cfd)));
   if (track_missing_files_) {
     cf_to_missing_files_.emplace(edit.column_family_,
                                  std::unordered_set<uint64_t>());
@@ -521,9 +506,6 @@ ColumnFamilyData* VersionEditHandler::DestroyCfAndCleanup(
   auto builder_iter = builders_.find(edit.column_family_);
   assert(builder_iter != builders_.end());
   builders_.erase(builder_iter);
-  auto mv_builder_iter = mv_builders_.find(edit.column_family_);
-  assert(mv_builder_iter != mv_builders_.end());
-  mv_builders_.erase(mv_builder_iter);
   if (track_missing_files_) {
     auto missing_files_iter = cf_to_missing_files_.find(edit.column_family_);
     assert(missing_files_iter != cf_to_missing_files_.end());
@@ -643,7 +625,10 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
       version_edit_params_.SetPrevLogNumber(edit.prev_log_number_);
     }
     if (edit.has_next_file_number_) {
-      version_edit_params_.SetNextFile(edit.next_file_number_);
+      const uint64_t num = version_edit_params_.GetNextFile();
+      if (num <= edit.next_file_number_) {
+        version_edit_params_.SetNextFile(edit.next_file_number_);
+      }
     }
     if (edit.has_max_column_family_) {
       version_edit_params_.SetMaxColumnFamily(edit.max_column_family_);
@@ -916,6 +901,7 @@ Status ManifestTailer::Initialize() {
     assert(dummy_version);
     Version* base_version = dummy_version->Next();
     assert(base_version);
+    base_version->Ref();
     VersionBuilderUPtr new_builder(
         new BaseReferencedVersionBuilder(default_cfd, base_version));
     builder_iter->second = std::move(new_builder);
@@ -959,6 +945,7 @@ Status ManifestTailer::OnColumnFamilyAdd(VersionEdit& edit,
   assert(dummy_version);
   Version* base_version = dummy_version->Next();
   assert(base_version);
+  base_version->Ref();
   VersionBuilderUPtr new_builder(
       new BaseReferencedVersionBuilder(tmp_cfd, base_version));
   builder_iter->second = std::move(new_builder);

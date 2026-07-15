@@ -96,6 +96,10 @@ const Comparator* ColumnFamilyHandleImpl::GetComparator() const {
   return cfd()->user_comparator();
 }
 
+uint64_t ColumnFamilyHandleImpl::GetLogNumber() const {
+    return cfd()->GetLogNumber();
+}
+
 void GetIntTblPropCollectorFactory(
     const ImmutableCFOptions& ioptions,
     IntTblPropCollectorFactories* int_tbl_prop_collector_factories) {
@@ -344,7 +348,7 @@ ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
   // were not deleted yet, when we open the DB we will find these .trash files
   // and schedule them to be deleted (or delete immediately if SstFileManager
   // was not used)
-  if (db_options.skip_delete_obsolete_files_on_db_open) {
+  if (!db_options.skip_delete_obsolete_files_on_db_open) {
     auto sfm =
         static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
     for (size_t i = 0; i < result.cf_paths.size(); i++) {
@@ -664,11 +668,6 @@ ColumnFamilyData::~ColumnFamilyData() {
     // If column_family_set_ == nullptr, this is dummy CFD and not in
     // ColumnFamilySet
     column_family_set_->RemoveColumnFamily(this);
-  }
-
-  // Unref the verions which created by ImportColumnFamily()
-  if (dummy_versions_ != nullptr) {
-    UnrefImportedVersions();
   }
 
   if (current_ != nullptr) {

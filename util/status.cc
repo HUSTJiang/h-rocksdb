@@ -50,6 +50,7 @@ static const char* msgs[static_cast<int>(Status::kMaxSubCode)] = {
     "Snapshot too old",       // kSnapshotTooOld
     "In progress with xid",   // kXidInProgress
     "Commit in progress",     // kCommitInProgress
+    "OBS IO error",           // kOBSIOError
 };
 
 Status::Status(Code _code, SubCode _subcode, const Slice& msg,
@@ -134,9 +135,6 @@ std::string Status::ToString() const {
       break;
     case kColumnFamilyDropped:
       type = "Column family dropped: ";
-      break;
-    case kConflict:
-      type = "Key conflict: ";
       break;
     case kCancelRequest:
       type = "Receive Cancel Request";

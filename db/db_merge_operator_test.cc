@@ -500,8 +500,7 @@ TEST_P(MergeOperatorPinningTest, EvictCacheBeforeMerge) {
     // Evict all tables from cache before every merge operation
     auto* table_cache = dbfull()->TEST_table_cache();
     for (uint64_t num : file_numbers) {
-      std::string file_name = MakeTableFileName(dbname_, num);
-      TableCache::Evict(table_cache, file_name);
+      TableCache::Evict(table_cache, num);
     }
     // Decrease cache capacity to force all unrefed blocks to be evicted
     if (bbto.block_cache) {

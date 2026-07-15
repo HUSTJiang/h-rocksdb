@@ -1779,7 +1779,6 @@ void Version::GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta) {
       files.back().num_deletions = file->num_deletions;
       files.back().smallest = file->smallest.Encode().ToString();
       files.back().largest = file->largest.Encode().ToString();
-      files.back().origin_name = file->origin_name;
       level_size += file->fd.GetFileSize();
     }
     cf_meta->levels.emplace_back(level, level_size, std::move(files));
@@ -4870,8 +4869,7 @@ VersionSet::~VersionSet() {
   for (auto& file : obsolete_files_) {
     if (file.metadata->table_reader_handle) {
       table_cache_->Release(file.metadata->table_reader_handle);
-      std::string file_name = MakeTableFileName(file.path, file.metadata->fd.GetNumber());
-      TableCache::Evict(table_cache_, file_name);
+      TableCache::Evict(table_cache_, file.metadata->fd.GetNumber());
     }
     file.DeleteMetadata();
   }
@@ -4924,10 +4922,8 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   assert(v->refs_ == 0);
   Version* current = column_family_data->current();
   assert(v != current);
-
   if (current != nullptr) {
     assert(current->refs_ > 0);
-    v->SetSequenceNumber(current->GetSequenceNumber());
     current->Unref();
   }
   column_family_data->SetCurrent(v);
@@ -4993,6 +4989,7 @@ Status VersionSet::ProcessManifestWrites(
   // recovery code's requirement. It also allows us to defer updating
   // `descriptor_last_sequence_` until the apply phase, after the log phase
   // succeeds.
+  descriptor_last_sequence_ = std::max(descriptor_last_sequence_, LastSequence());
   SequenceNumber max_last_sequence = descriptor_last_sequence_;
 
   if (first_writer.edit_list.front()->IsColumnFamilyManipulation()) {
@@ -5066,19 +5063,8 @@ Status VersionSet::ProcessManifestWrites(
                                 current_version_number_++);
           versions.push_back(version);
           mutable_cf_options_ptrs.push_back(&last_writer->mutable_cf_options);
-          VersionEdit* edit = last_writer->edit_list.back();
-          if (edit->IsImported()) {
-            // Create a version builder using the latest version of the
-            // vgroup as the base version.
-            CheckpointMetaData& meta = edit->checkpoint_meta_;
-            Version* base_version = last_writer->cfd->GetLatestVersionByVgroup(
-                meta.vgroup_cf_start);
-            builder_guards.emplace_back(new BaseReferencedVersionBuilder(
-                last_writer->cfd, base_version));
-          } else {
-            builder_guards.emplace_back(
-                new BaseReferencedVersionBuilder(last_writer->cfd));
-          }
+          builder_guards.emplace_back(
+              new BaseReferencedVersionBuilder(last_writer->cfd));
           builder = builder_guards.back()->version_builder();
         }
         assert(last_writer->IsAllWalEdits() || builder);
@@ -5313,7 +5299,7 @@ Status VersionSet::ProcessManifestWrites(
           break;
         }
 
-        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %llu and update log lsn %llu succeed",
+        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %lu and update log lsn %lu succeed",
                        new_descriptor_log ? pending_manifest_file_number_ : manifest_file_number_, e->GetXlogLsn());
       }
 
@@ -5332,7 +5318,7 @@ Status VersionSet::ProcessManifestWrites(
           ROCKS_LOG_FATAL(
               db_options_->info_log,
               "New version edit write to xlog succeed but some following "
-              "operation(manifest %llu) failed, error=%s",
+              "operation(manifest %lu) failed, error=%s",
               new_descriptor_log ? pending_manifest_file_number_
                                  : manifest_file_number_,
               s.ToString().c_str());
@@ -5422,16 +5408,6 @@ Status VersionSet::ProcessManifestWrites(
       assert(max_last_sequence == descriptor_last_sequence_);
       first_writer.cfd->SetDropped();
       first_writer.cfd->UnrefAndTryDelete();
-    } else if (first_writer.edit_list.front()->is_expired_versions_delete_) {
-      assert(batch_edits.size() == 1);
-      first_writer.cfd->DeleteExpiredVersions(
-          first_writer.edit_list.front()->vgroup_cf_start_,
-          first_writer.edit_list.front()->delete_csn_);
-    } else if (first_writer.edit_list.front()->is_all_versions_delete_) {
-      assert(batch_edits.size() == 1);
-      first_writer.cfd->DeleteAllVersions(
-          first_writer.edit_list.front()->vgroup_cf_start_,
-          first_writer.edit_list.front()->delete_csn_);
     } else {
       // Each version in versions corresponds to a column family.
       // For each column family, update its log number indicating that logs
@@ -5684,15 +5660,7 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
     edit->SetPrevLogNumber(prev_log_number_);
   }
   edit->SetNextFile(next_file_number_.load());
-  if (edit->IsImported()) {
-    SequenceNumber seq_no = edit->GetSequenceNumber();
-    if (seq_no > *max_last_sequence) {
-      edit->SetLastSequence(edit->GetSequenceNumber());
-      *max_last_sequence = seq_no;
-    } else {
-      edit->SetLastSequence(*max_last_sequence);
-    }
-  } else if (edit->HasLastSequence() && edit->GetLastSequence() > *max_last_sequence) {
+  if (edit->HasLastSequence() && edit->GetLastSequence() > *max_last_sequence) {
     *max_last_sequence = edit->GetLastSequence();
   } else {
     edit->SetLastSequence(*max_last_sequence);
@@ -6197,13 +6165,12 @@ Status VersionSet::DumpManifest(Options& options, std::string& dscname,
   Status s = ListColumnFamiliesFromManifest(
       dscname, options.env->GetFileSystem().get(), &column_families);
   if (!s.ok()) {
-    if (!verbose) {
-      return s;
-    } else {
+    if (verbose) {
       fprintf(stderr, "Error in processing file %s %s. Force setting column families to {default, index, delta, cudesc}\n",
               dscname.c_str(), s.ToString().c_str());
       column_families = { "default", "index", "delta", "cudesc" };
     }
+    return s;
   }
 
   // Open the specified manifest file.
@@ -6320,70 +6287,33 @@ Status VersionSet::WriteCurrentStateToManifest(
       }
     }
 
-    // Save files
-    for (Version* version = cfd->dummy_versions()->Next();
-         version != cfd->dummy_versions(); version = version->Next()) {
+    {
+      // Save files
       VersionEdit edit;
       edit.SetColumnFamily(cfd->GetID());
 
-      assert(version);
-      assert(version->storage_info());
-
-      if (version->IsImported()) {
-        edit.SetIsImported(true);
-        edit.SetSequenceNumber(version->seq_no_);
-        edit.SetCheckpointMeta(version->checkpoint_meta_);
-        edit.SetLastSequence(LastSequence());
-        edit.SetNextFile(current_next_file_number());
-      }
-
-      Version* prev_version = cfd->GetVgroupPrevVersion(version);
-
-      for (int level = 0; level < cfd->NumberLevels(); level++) {
-        for (const auto& f : version->storage_info()->LevelFiles(level)) {
-          bool found = false;
-          if (prev_version != cfd->dummy_versions()) {
-            for (const auto& pf : prev_version->storage_info()->LevelFiles(level)) {
-              if (f->fd.GetNumber() == pf->fd.GetNumber()) {
-                found = true;
-                break;
-              }
-            }
-          }
-          if (!found) {
-            edit.AddFile(
-                level, f->fd.GetNumber(), f->fd.GetPathId(),
-                f->fd.GetFileSize(), f->smallest, f->largest,
-                f->fd.smallest_seqno, f->fd.largest_seqno,
-                f->fd.non_zero_smallest_seqno, f->marked_for_compaction,
-                f->temperature, f->oldest_blob_file_number,
-                f->oldest_ancester_time, f->file_creation_time, f->epoch_number,
-                f->file_checksum, f->file_checksum_func_name, f->unique_id,
-                f->compensated_range_deletion_size, f->origin_name);
-          }
-        }
-
-        if (prev_version != cfd->dummy_versions()) {
-          for (const auto& pf : prev_version->storage_info()->LevelFiles(level)) {
-            bool found = false;
-            for (const auto& f : version->storage_info()->LevelFiles(level)) {
-              if (pf->fd.GetNumber() == f->fd.GetNumber()) {
-                found = true;
-                break;
-              }
-            }
-            if (!found) {
-              edit.DeleteFile(level, pf->fd.GetNumber());
-            }
-          }
-        }
-      }
-
       const auto* current = cfd->current();
       assert(current);
+
       const auto* vstorage = current->storage_info();
       assert(vstorage);
-      
+
+      for (int level = 0; level < cfd->NumberLevels(); level++) {
+        const auto& level_files = vstorage->LevelFiles(level);
+        for (const auto& f : level_files) {
+          assert(f);
+
+          edit.AddFile(level, f->fd.GetNumber(), f->fd.GetPathId(),
+                       f->fd.GetFileSize(), f->smallest, f->largest,
+                       f->fd.smallest_seqno, f->fd.largest_seqno, f->fd.non_zero_smallest_seqno,
+                       f->marked_for_compaction, f->temperature,
+                       f->oldest_blob_file_number, f->oldest_ancester_time,
+                       f->file_creation_time, f->epoch_number, f->file_checksum,
+                       f->file_checksum_func_name, f->unique_id,
+                       f->compensated_range_deletion_size);
+        }
+      }
+
       edit.SetCompactCursors(vstorage->GetCompactCursors());
 
       const auto& blob_files = vstorage->GetBlobFiles();
@@ -6943,9 +6873,6 @@ ColumnFamilyData* VersionSet::CreateColumnFamily(
   v->PrepareAppend(*new_cfd->GetLatestMutableCFOptions(), update_stats);
 
   AppendVersion(new_cfd, v);
-  // Make the first version be the base version for all vgroups
-  v->SetIsBase(true);
-  v->Ref();
   // GetLatestMutableCFOptions() is safe here without mutex since the
   // cfd is not available to client
   new_cfd->CreateNewMemtable(*new_cfd->GetLatestMutableCFOptions(),

@@ -165,10 +165,6 @@ struct SstFileMetaData : public FileStorageInfo {
 
   // DEPRECATED: replaced by `directory` in base struct
   std::string db_path;
-
-  // origin file name before importing, 
-  // that is, the checkpoint relative path on OBS
-  std::string origin_name;
 };
 
 // The full set of metadata associated with each SST file.
@@ -263,65 +259,4 @@ struct ExportImportFilesMetaData {
   std::vector<LiveFileMetaData> files;  // Vector of file metadata.
 };
 
-// Checkpoint metadata for gaussdb
-struct CheckpointMetaData {
-  uint64_t csn;
-  uint64_t xmin;
-  uint64_t xmax;
-  uint64_t vgroup_cf_start;
-  int64_t ckpt_time;
-  CheckpointMetaData(uint64_t _csn, uint64_t _xmin, uint64_t _xmax,
-                     uint64_t _vgroup_cf_start, int64_t _ckpt_time)
-      : csn(_csn),
-        xmin(_xmin),
-        xmax(_xmax),
-        vgroup_cf_start(_vgroup_cf_start),
-        ckpt_time(_ckpt_time) {}
-  CheckpointMetaData(const CheckpointMetaData& _meta)
-      : csn(_meta.csn),
-        xmin(_meta.xmin),
-        xmax(_meta.xmax),
-        vgroup_cf_start(_meta.vgroup_cf_start),
-        ckpt_time(_meta.ckpt_time) {}
-  CheckpointMetaData()
-      : csn(0),
-        xmin(0),
-        xmax(0),
-        vgroup_cf_start(std::numeric_limits<uint64_t>::max()),
-        ckpt_time(0) {}
-
-  CheckpointMetaData &operator=(const CheckpointMetaData &_meta) {
-    csn = _meta.csn;
-    xmin = _meta.xmin;
-    xmax = _meta.xmax;
-    vgroup_cf_start = _meta.vgroup_cf_start;
-    ckpt_time = _meta.ckpt_time;
-    return *this;
-  }
-};
-
-struct SimpleFileMetaData {
-  // origin file name before importing
-  std::string origin_name;
-  // new file number after importing
-  uint64_t file_number;
-  int level;
-};
-
-// Metadata used as input to ImportColumnFamily().
-struct DeltaImportFilesMetaData {
-  std::string db_comparator_name;                 // Used to safety check at import.
-  std::vector<LiveFileMetaData> added_files;      // Vector of file metadata of added files
-  std::vector<SimpleFileMetaData> deleted_files;  // Vector of file metadata of deleted files
-  CheckpointMetaData checkpoint_meta;
-};
-
-struct SstFileStats {
-  uint64_t live_size = 0;
-  uint64_t to_gc_size = 0;
-  uint64_t total_size = 0;
-  uint64_t live_file_count = 0;
-  uint64_t to_gc_file_count = 0;
-  uint64_t total_file_count = 0;
-};
 }  // namespace ROCKSDB_NAMESPACE

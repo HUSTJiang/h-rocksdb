@@ -31,11 +31,7 @@ class ImportColumnFamilyJob {
                         const EnvOptions& env_options,
                         const ImportColumnFamilyOptions& import_options,
                         const std::vector<LiveFileMetaData>& metadata,
-                        const std::shared_ptr<IOTracer>& io_tracer,
-                        const std::vector<SimpleFileMetaData>& deleted_files =
-                            std::vector<SimpleFileMetaData>(),
-                        const CheckpointMetaData& checkpoint_meta = CheckpointMetaData(),
-                        bool is_imported = false)
+                        const std::shared_ptr<IOTracer>& io_tracer)
       : clock_(db_options.clock),
         versions_(versions),
         cfd_(cfd),
@@ -44,10 +40,7 @@ class ImportColumnFamilyJob {
         env_options_(env_options),
         import_options_(import_options),
         metadata_(metadata),
-        io_tracer_(io_tracer),
-        deleted_files_(deleted_files),
-        checkpoint_meta_(checkpoint_meta),
-        is_imported_(is_imported) {}
+        io_tracer_(io_tracer) {}
 
   // Prepare the job by copying external files into the DB.
   Status Prepare(uint64_t next_file_number, SuperVersion* sv);
@@ -84,12 +77,6 @@ class ImportColumnFamilyJob {
   const ImportColumnFamilyOptions& import_options_;
   std::vector<LiveFileMetaData> metadata_;
   const std::shared_ptr<IOTracer> io_tracer_;
-  const std::vector<SimpleFileMetaData> deleted_files_;
-  const CheckpointMetaData& checkpoint_meta_;
-  // This job created by:
-  // 1) ImportColumnFamily(): is_imported_ == true
-  // 2) CreateColumnFamilyWithImport() or other: is_imported_ == false
-  bool is_imported_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

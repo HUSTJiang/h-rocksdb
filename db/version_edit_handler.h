@@ -9,7 +9,6 @@
 
 #pragma once
 
-#include "cudesc/ckpt/multi_version_builder.h"
 #include "db/version_builder.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
@@ -89,7 +88,6 @@ class FileChecksumRetriever : public VersionEditHandlerBase {
 };
 
 using VersionBuilderUPtr = std::unique_ptr<BaseReferencedVersionBuilder>;
-using MultiVersionBuilderUPtr = std::unique_ptr<MultiVersionBuilder>;
 
 // A class used for scanning MANIFEST file.
 // VersionEditHandler reads a MANIFEST file, parses the version edits, and
@@ -177,15 +175,10 @@ class VersionEditHandler : public VersionEditHandlerBase {
 
   virtual bool MustOpenAllColumnFamilies() const { return !read_only_; }
 
-  virtual bool HasImportEdits(ColumnFamilyData* cfd);
-
-  virtual Status CreateImportedVersions(ColumnFamilyData* cfd);
-
   const bool read_only_;
   std::vector<ColumnFamilyDescriptor> column_families_;
   VersionSet* version_set_;
   std::unordered_map<uint32_t, VersionBuilderUPtr> builders_;
-  std::unordered_map<uint32_t, MultiVersionBuilderUPtr> mv_builders_;
   std::unordered_map<std::string, ColumnFamilyOptions> name_to_options_;
   // Keeps track of column families in manifest that were not found in
   // column families parameters. if those column families are not dropped

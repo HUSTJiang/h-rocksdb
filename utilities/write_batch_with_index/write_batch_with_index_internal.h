@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "db/merge_context.h"
-#include "memtable/fast_skiplist.h"
+#include "memtable/skiplist.h"
 #include "options/db_options.h"
 #include "port/port.h"
 #include "rocksdb/comparator.h"
@@ -36,7 +36,8 @@ class BaseDeltaIterator : public Iterator {
  public:
   BaseDeltaIterator(ColumnFamilyHandle* column_family, Iterator* base_iterator,
                     WBWIIteratorImpl* delta_iterator,
-                    const Comparator* comparator);
+                    const Comparator* comparator,
+                    const ReadOptions* read_options = nullptr);
 
   ~BaseDeltaIterator() override {}
 
@@ -69,6 +70,7 @@ class BaseDeltaIterator : public Iterator {
   std::unique_ptr<Iterator> base_iterator_;
   std::unique_ptr<WBWIIteratorImpl> delta_iterator_;
   const Comparator* comparator_;  // not owned
+  const Slice* iterate_upper_bound_;
   mutable PinnableSlice merge_result_;
 };
 
@@ -154,9 +156,6 @@ class WriteBatchEntryComparator {
   // are equal, and a positive value if a is greater than b
   int operator()(const WriteBatchIndexEntry* entry1,
                  const WriteBatchIndexEntry* entry2) const;
-  int operator()(const WriteBatchIndexEntry* entry1,
-                 const WriteBatchIndexEntry* entry2,
-                 size_t skip_len) const;
 
   int CompareKey(uint32_t column_family, const Slice& key1,
                  const Slice& key2) const;
@@ -176,8 +175,6 @@ class WriteBatchEntryComparator {
 
   const Comparator* GetComparator(uint32_t column_family) const;
 
-  uint64_t ExtractPrefix(const WriteBatchIndexEntry* entry) const;
-
  private:
   const Comparator* const default_comparator_;
   std::vector<const Comparator*> cf_comparators_;
@@ -185,7 +182,7 @@ class WriteBatchEntryComparator {
 };
 
 using WriteBatchEntrySkipList =
-    FastSkipList<WriteBatchIndexEntry*, const WriteBatchEntryComparator&>;
+    SkipList<WriteBatchIndexEntry*, const WriteBatchEntryComparator&>;
 
 class WBWIIteratorImpl : public WBWIIterator {
  public:
@@ -199,133 +196,61 @@ class WBWIIteratorImpl : public WBWIIterator {
   WBWIIteratorImpl(uint32_t column_family_id,
                    WriteBatchEntrySkipList* skip_list,
                    const ReadableWriteBatch* write_batch,
-                   WriteBatchEntryComparator* comparator,
-                   const Slice* iterate_lower_bound = nullptr,
-                   const Slice* iterate_upper_bound = nullptr)
+                   WriteBatchEntryComparator* comparator)
       : column_family_id_(column_family_id),
         skip_list_iter_(skip_list),
         write_batch_(write_batch),
-        comparator_(comparator),
-        iterate_lower_bound_(iterate_lower_bound),
-        iterate_upper_bound_(iterate_upper_bound) {}
+        comparator_(comparator) {}
 
   ~WBWIIteratorImpl() override {}
 
   bool Valid() const override {
-    return !out_of_bound_ && ValidRegardlessOfBoundLimit();
-  }
-
-  bool IsEnd() const override {
-    return !skip_list_iter_.Valid();
-  }
-
-  void SeekToBegin() override {
-    skip_list_iter_.SeekToFirst();
+    if (!skip_list_iter_.Valid()) {
+      return false;
+    }
+    const WriteBatchIndexEntry* iter_entry = skip_list_iter_.key();
+    return (iter_entry != nullptr &&
+            iter_entry->column_family == column_family_id_);
   }
 
   void SeekToFirst() override {
-    if (iterate_lower_bound_ != nullptr) {
-      WriteBatchIndexEntry search_entry(
-          iterate_lower_bound_ /* search_key */, column_family_id_,
-          true /* is_forward_direction */, false /* is_seek_to_first */);
-      skip_list_iter_.Seek(&search_entry);
-    } else {
-      WriteBatchIndexEntry search_entry(
-          nullptr /* search_key */, column_family_id_,
-          true /* is_forward_direction */, true /* is_seek_to_first */);
-      skip_list_iter_.Seek(&search_entry);
-    }
-
-    if (ValidRegardlessOfBoundLimit()) {
-      out_of_bound_ = TestOutOfBound();
-    }
+    WriteBatchIndexEntry search_entry(
+        nullptr /* search_key */, column_family_id_,
+        true /* is_forward_direction */, true /* is_seek_to_first */);
+    skip_list_iter_.Seek(&search_entry);
   }
 
   void SeekToLast() override {
-    WriteBatchIndexEntry search_entry =
-        (iterate_upper_bound_ != nullptr)
-            ? WriteBatchIndexEntry(
-                  iterate_upper_bound_ /* search_key */, column_family_id_,
-                  true /* is_forward_direction */, false /* is_seek_to_first */)
-            : WriteBatchIndexEntry(
-                  nullptr /* search_key */, column_family_id_ + 1,
-                  true /* is_forward_direction */, true /* is_seek_to_first */);
-
+    WriteBatchIndexEntry search_entry(
+        nullptr /* search_key */, column_family_id_ + 1,
+        true /* is_forward_direction */, true /* is_seek_to_first */);
     skip_list_iter_.Seek(&search_entry);
     if (!skip_list_iter_.Valid()) {
       skip_list_iter_.SeekToLast();
     } else {
       skip_list_iter_.Prev();
     }
-
-    if (ValidRegardlessOfBoundLimit()) {
-      out_of_bound_ = TestOutOfBound();
-    }
   }
 
   void Seek(const Slice& key) override {
-    if (BeforeLowerBound(&key)) {  // cap to prevent out of bound
-      SeekToFirst();
-      return;
-    }
-
     WriteBatchIndexEntry search_entry(&key, column_family_id_,
                                       true /* is_forward_direction */,
                                       false /* is_seek_to_first */);
     skip_list_iter_.Seek(&search_entry);
-
-    if (ValidRegardlessOfBoundLimit()) {
-      out_of_bound_ = TestOutOfBound();
-    }
   }
 
   void SeekForPrev(const Slice& key) override {
-    if (AtOrAfterUpperBound(&key)) {  // cap to prevent out of bound
-      SeekToLast();
-      return;
-    }
-
     WriteBatchIndexEntry search_entry(&key, column_family_id_,
                                       false /* is_forward_direction */,
                                       false /* is_seek_to_first */);
     skip_list_iter_.SeekForPrev(&search_entry);
-
-    if (ValidRegardlessOfBoundLimit()) {
-      out_of_bound_ = TestOutOfBound();
-    }
   }
 
-  WriteBatchEntrySkipList::InsertionLocation SeekToLessThan(const Slice& key) {
-    WriteBatchIndexEntry search_entry(&key, column_family_id_,
-                                      true /* is_forward_direction */,
-                                      false /* is_seek_to_first */);
-    return skip_list_iter_.SeekToLessThan(&search_entry);
-  }
+  void Next() override { skip_list_iter_.Next(); }
 
-  void MoveForwardInsertLocationToCurrent(WriteBatchEntrySkipList::InsertionLocation* location) {
-    skip_list_iter_.MoveForwardInsertLocationToCurrent(location);
-  }
-
-  void SeekToLocation(const WriteBatchEntrySkipList::InsertionLocation& location) {
-    skip_list_iter_.SeekToLocation(location);
-  }
-
-  void Next() override {
-    skip_list_iter_.Next();
-    if (ValidRegardlessOfBoundLimit()) {
-      out_of_bound_ = TestOutOfBound();
-    }
-  }
-
-  void Prev() override {
-    skip_list_iter_.Prev();
-    if (ValidRegardlessOfBoundLimit()) {
-      out_of_bound_ = TestOutOfBound();
-    }
-  }
+  void Prev() override { skip_list_iter_.Prev(); }
 
   WriteEntry Entry() const override;
-  Slice RawSlice() const override;
 
   Status status() const override {
     // this is in-memory data structure, so the only way status can be non-ok is
@@ -364,51 +289,10 @@ class WBWIIteratorImpl : public WBWIIterator {
   WriteBatchEntrySkipList::Iterator skip_list_iter_;
   const ReadableWriteBatch* write_batch_;
   WriteBatchEntryComparator* comparator_;
-  const Slice* iterate_lower_bound_;
-  const Slice* iterate_upper_bound_;
-  bool out_of_bound_ = false;
-
-  bool TestOutOfBound() const {
-    const Slice& curKey = Entry().key;
-    return AtOrAfterUpperBound(&curKey) || BeforeLowerBound(&curKey);
-  }
-
-  bool ValidRegardlessOfBoundLimit() const {
-    if (!skip_list_iter_.Valid()) {
-      return false;
-    }
-    const WriteBatchIndexEntry* iter_entry = skip_list_iter_.key();
-    return iter_entry != nullptr &&
-           iter_entry->column_family == column_family_id_;
-  }
-
-  bool AtOrAfterUpperBound(const Slice* k) const {
-    if (iterate_upper_bound_ == nullptr) {
-      return false;
-    }
-
-    return comparator_->GetComparator(column_family_id_)
-               ->CompareWithoutTimestamp(*k, /*a_has_ts=*/false,
-                                         *iterate_upper_bound_,
-                                         /*b_has_ts=*/false) >= 0;
-  }
-
-  bool BeforeLowerBound(const Slice* k) const {
-    if (iterate_lower_bound_ == nullptr) {
-      return false;
-    }
-
-    return comparator_->GetComparator(column_family_id_)
-               ->CompareWithoutTimestamp(*k, /*a_has_ts=*/false,
-                                         *iterate_lower_bound_,
-                                         /*b_has_ts=*/false) < 0;
-  }
 };
 
 class WriteBatchWithIndexInternal {
  public:
-  static void SetComparatorForCF(const WriteBatchWithIndex& wbwi,
-                                 ColumnFamilyHandle* column_family);
   static const Comparator* GetUserComparator(const WriteBatchWithIndex& wbwi,
                                              uint32_t cf_id);
 
@@ -438,8 +322,6 @@ class WriteBatchWithIndexInternal {
                                         const Slice& key,
                                         MergeContext* merge_context,
                                         std::string* value, Status* s);
-  WBWIIteratorImpl::Result LocatePutIfUnique(WriteBatchWithIndex* batch, const Slice& key,
-                                             WriteBatchEntrySkipList::InsertionLocation* location, Status* s);
   Status MergeKey(const Slice& key, const Slice* value,
                   std::string* result) const {
     return MergeKey(key, value, merge_context_, result);

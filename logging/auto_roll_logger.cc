@@ -194,6 +194,11 @@ void AutoRollLogger::Logv(const char* format, va_list ap) {
     if ((kLogFileTimeToRoll > 0 && LogExpired()) ||
         (kMaxLogFileSize > 0 && logger_->GetLogFileSize() >= kMaxLogFileSize)) {
       RollLogFile();
+      status_ = fs_->CreateDirIfMissing(db_log_dir_, IOOptions(), &io_context_);
+      if (!status_.ok()) {
+        return;
+      }
+
       Status s = ResetLogger();
       Status s2 = TrimOldLogFiles();
 

@@ -3,6 +3,7 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+
 #include "utilities/transactions/transaction_test.h"
 #include "utilities/transactions/write_unprepared_txn.h"
 #include "utilities/transactions/write_unprepared_txn_db.h"
@@ -768,89 +769,6 @@ TEST_P(WriteUnpreparedTransactionTest, UntrackedKeys) {
   delete txn;
 }
 
-TEST_P(WriteUnpreparedTransactionTest, SetSnapshotThenRollback) {
-  TransactionOptions txn_options;
-  txn_options.write_batch_flush_threshold = 1;
-
-  WriteOptions woptions;
-  ReadOptions roptions;
-
-  Transaction* txn1 = db->BeginTransaction(woptions, txn_options);
-  txn1->SetSnapshot();
-
-  Transaction* txn2 = db->BeginTransaction(woptions, txn_options);
-  txn2->SetSnapshot();
-
-  Status s = txn1->Put("a", "");
-  ASSERT_TRUE(s.ok());
-
-  s = txn1->Put("b", "");
-  ASSERT_TRUE(s.ok());
-
-  s = txn1->Prepare();
-  ASSERT_TRUE(s.ok());
-
-  ASSERT_TRUE(txn1->Rollback().ok());
-
-  delete txn1;
-
-  s = txn2->Put("a", "");
-  std::cout << s.ToString() << std::endl;
-  ASSERT_TRUE(s.ok());
-
-  s = txn2->Put("b", "");
-  ASSERT_TRUE(s.ok());
-
-  delete txn2;
-}
-
-TEST_P(WriteUnpreparedTransactionTest, Flush) {
-  TransactionOptions txn_options;
-  txn_options.write_batch_flush_threshold = 1;
-
-  WriteOptions woptions;
-  ReadOptions roptions;
-
-  Transaction* txn1 = db->BeginTransaction(woptions, txn_options);
-
-  Transaction* txn2 = db->BeginTransaction(woptions, txn_options);
-
-  txn1->SetName("txn1");
-
-  txn2->SetName("txn2");
-
-  Status s = txn1->Put("a", "v1");
-  ASSERT_TRUE(s.ok());
-
-  s = txn1->Put("b", "v1");
-  ASSERT_TRUE(s.ok());
-
-  s = txn1->Prepare();
-  ASSERT_TRUE(s.ok());
-
-  ASSERT_TRUE(txn1->Commit().ok());
-
-  delete txn1;
-
-  ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
-
-  const Snapshot* snapshot = db->GetSnapshot();
-
-  s = txn2->Put("a", "v2");
-  ASSERT_TRUE(s.ok());
-
-  s = txn2->Prepare();
-  ASSERT_TRUE(s.ok());
-
-  ASSERT_TRUE(txn2->Commit().ok());
-
-  ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
-
-  ASSERT_TRUE(db->CompactRange(rocksdb::CompactRangeOptions(), nullptr, nullptr).ok());
-
-  delete txn2;
-}
-
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
@@ -858,4 +776,3 @@ int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
-

@@ -73,15 +73,6 @@ enum Tag : uint32_t {
   kWalAddition2,
   kWalDeletion2,
 
-  kColumnFamilyImport,
-  kSequenceNumber,
-  kCheckpointMeta,
-
-  kExpiredVersionsDelete,
-  kAllVersionsDelete,
-  kVgroupCfStart,
-  kDeleteCsn,
-
   kXlogLsn,
 };
 
@@ -103,7 +94,6 @@ enum NewFileCustomTag : uint32_t {
   kUniqueId = 12,
   kEpochNumber = 13,
   kCompensatedRangeDeletionSize = 14,
-  kOriginName = 15,
 
   // If this bit for the custom tag is set, opening DB should fail if
   // we don't know this field.
@@ -275,9 +265,6 @@ struct FileMetaData {
   // SST unique id
   UniqueId64x2 unique_id{};
 
-  // origin file name before importing
-  std::string origin_name;
-
   FileMetaData() = default;
 
   FileMetaData(uint64_t file, uint32_t file_path_id, uint64_t file_size,
@@ -306,8 +293,7 @@ struct FileMetaData {
         epoch_number(_epoch_number),
         file_checksum(_file_checksum),
         file_checksum_func_name(_file_checksum_func_name),
-        unique_id(std::move(_unique_id)),
-        origin_name(_origin_name) {
+        unique_id(std::move(_unique_id)) {
     TEST_SYNC_POINT_CALLBACK("FileMetaData::FileMetaData", this);
   }
 
@@ -320,8 +306,7 @@ struct FileMetaData {
                uint64_t _epoch_number, const std::string& _file_checksum,
                const std::string& _file_checksum_func_name,
                UniqueId64x2 _unique_id,
-               const uint64_t _compensated_range_deletion_size,
-               const std::string& _origin_name = std::string())
+               const uint64_t _compensated_range_deletion_size)
       : fd(file, file_path_id, file_size, smallest_seq, largest_seq),
         smallest(smallest_key),
         largest(largest_key),
@@ -334,8 +319,7 @@ struct FileMetaData {
         epoch_number(_epoch_number),
         file_checksum(_file_checksum),
         file_checksum_func_name(_file_checksum_func_name),
-        unique_id(std::move(_unique_id)),
-        origin_name(_origin_name) {
+        unique_id(std::move(_unique_id)) {
     TEST_SYNC_POINT_CALLBACK("FileMetaData::FileMetaData", this);
   }
 
@@ -524,8 +508,7 @@ class VersionEdit {
                uint64_t epoch_number, const std::string& file_checksum,
                const std::string& file_checksum_func_name,
                const UniqueId64x2& unique_id,
-               const uint64_t compensated_range_deletion_size,
-               const std::string& origin_name = std::string()) {
+               const uint64_t compensated_range_deletion_size) {
     assert(smallest_seqno <= largest_seqno);
     assert((non_zero_smallest_seqno == kMaxSequenceNumber &&
             smallest_seqno == 0 && largest_seqno == 0) ||
@@ -538,7 +521,7 @@ class VersionEdit {
                    marked_for_compaction, temperature, oldest_blob_file_number,
                    oldest_ancester_time, file_creation_time, epoch_number,
                    file_checksum, file_checksum_func_name, unique_id,
-                   compensated_range_deletion_size, origin_name));
+                   compensated_range_deletion_size));
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
     }
@@ -558,8 +541,7 @@ class VersionEdit {
                uint64_t epoch_number, const std::string& file_checksum,
                const std::string& file_checksum_func_name,
                const UniqueId64x2& unique_id,
-               const uint64_t compensated_range_deletion_size,
-               const std::string& origin_name = std::string()) {
+               const uint64_t compensated_range_deletion_size) {
     assert(smallest_seqno <= largest_seqno);
     new_files_.emplace_back(
         level, FileMetaData(
@@ -568,7 +550,7 @@ class VersionEdit {
                    marked_for_compaction, temperature, oldest_blob_file_number,
                    oldest_ancester_time, file_creation_time, epoch_number,
                    file_checksum, file_checksum_func_name, unique_id,
-                   compensated_range_deletion_size, origin_name));
+                   compensated_range_deletion_size));
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
     }
@@ -714,22 +696,8 @@ class VersionEdit {
     is_column_family_drop_ = true;
   }
 
-  void SetExpiredVersionsDelete(uint64_t vgroup_cf_start,
-                                uint64_t expired_csn) {
-    is_expired_versions_delete_ = true;
-    vgroup_cf_start_ = vgroup_cf_start;
-    delete_csn_ = expired_csn;
-  }
-
-  void SetAllVersionsDelete(uint64_t vgroup_cf_start, uint64_t latest_csn) {
-    is_all_versions_delete_ = true;
-    vgroup_cf_start_ = vgroup_cf_start;
-    delete_csn_ = latest_csn;
-  }
-
   bool IsColumnFamilyManipulation() const {
-    return is_column_family_add_ || is_column_family_drop_ ||
-           is_expired_versions_delete_ || is_all_versions_delete_;
+    return is_column_family_add_ || is_column_family_drop_;
   }
 
   bool IsColumnFamilyAdd() const { return is_column_family_add_; }
@@ -760,30 +728,6 @@ class VersionEdit {
   std::string DebugString(bool hex_key = false) const;
   std::string DebugJSON(int edit_num, bool hex_key = false) const;
 
-  void SetIsImported(bool is_imported) { is_imported_ = is_imported; }
-
-  bool IsImported() const { return is_imported_; }
-
-  void SetSequenceNumber(SequenceNumber seq_no) { seq_no_ = seq_no; }
-
-  SequenceNumber GetSequenceNumber() const { return seq_no_; }
-
-  void SetCheckpointMeta(const CheckpointMetaData& checkpoint_meta) {
-    checkpoint_meta_ = checkpoint_meta;
-  }
-
-  const CheckpointMetaData& GetCheckpointMeta() const {
-    return checkpoint_meta_;
-  }
-
-  bool IsExpiredVersionsDelete() const { return is_expired_versions_delete_; }
-
-  bool IsAllVersionsDelete() const { return is_all_versions_delete_; }
-
-  void SetLatest(bool is_latest) { is_latest_ = is_latest; }
-
-  bool IsLatest() const { return is_latest_; }
-
   void SetHasXlogLsn() { has_xlog_lsn_ = true; }
 
   void SetXlogLsn(uint64_t xlog_lsn) {
@@ -808,7 +752,6 @@ class VersionEdit {
   friend class DumpManifestHandler;
   friend class VersionSet;
   friend class Version;
-  friend class MultiVersionBuilder;
   friend class AtomicGroupReadBuffer;
 
   bool GetLevel(Slice* input, int* level, const char** msg);
@@ -862,23 +805,6 @@ class VersionEdit {
   uint32_t remaining_entries_ = 0;
 
   std::string full_history_ts_low_;
-
-  // If the version edit record was generated by ImportColumnFamily(),
-  // it should not be merged, and should be recovered to an alive version
-  // when DB Open().
-  bool is_imported_ = false;
-  SequenceNumber seq_no_ = 0;
-  CheckpointMetaData checkpoint_meta_;
-
-  // version edit for deleting expired versions.
-  bool is_expired_versions_delete_ = false;
-  // version edit for deleting all versions.
-  bool is_all_versions_delete_ = false;
-
-  uint64_t vgroup_cf_start_ = std::numeric_limits<uint64_t>::max();
-  uint64_t delete_csn_ = 0;
-
-  bool is_latest_ = false;
 
   bool has_xlog_lsn_ = false;
   uint64_t xlog_lsn_ = 0;

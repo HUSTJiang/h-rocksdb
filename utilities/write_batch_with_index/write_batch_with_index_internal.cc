@@ -6,8 +6,6 @@
 
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
-#include <sys/endian.h>
-
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/merge_context.h"
@@ -23,16 +21,17 @@ namespace ROCKSDB_NAMESPACE {
 BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
                                      Iterator* base_iterator,
                                      WBWIIteratorImpl* delta_iterator,
-                                     const Comparator* comparator)
+                                     const Comparator* comparator,
+                                     const ReadOptions* read_options)
     : forward_(true),
       current_at_base_(true),
       equal_keys_(false),
       status_(Status::OK()),
       base_iterator_(base_iterator),
       delta_iterator_(delta_iterator),
-      comparator_(comparator) {
-  assert(base_iterator_);
-  assert(delta_iterator_);
+      comparator_(comparator),
+      iterate_upper_bound_(read_options ? read_options->iterate_upper_bound
+                                        : nullptr) {
   assert(comparator_);
   wbwii_.reset(new WriteBatchWithIndexInternal(column_family));
 }
@@ -304,6 +303,14 @@ void BaseDeltaIterator::UpdateCurrent() {
         // Finished
         return;
       }
+      if (iterate_upper_bound_) {
+        if (comparator_->CompareWithoutTimestamp(
+                delta_entry.key, /*a_has_ts=*/false, *iterate_upper_bound_,
+                /*b_has_ts=*/false) >= 0) {
+          // out of upper bound -> finished.
+          return;
+        }
+      }
       if (delta_result == WBWIIteratorImpl::kDeleted &&
           wbwii_->GetNumOperands() == 0) {
         AdvanceDelta();
@@ -398,52 +405,48 @@ WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdate(
     // We want to iterate in the reverse order that the writes were added to the
     // batch.  Since we don't have a reverse iterator, we must seek past the
     // end. We do this by seeking to the next key, and then back one step
-    autovector<WriteBatchEntrySkipList::Iterator> its;
-    autovector<WriteEntry> entries;
-    WriteEntry entry = Entry();
-
-    bool tmp_out_of_bound = out_of_bound_;
-    do {
-      its.emplace_back(skip_list_iter_);
-      entries.emplace_back(std::move(entry));
-      Next();
-      if (!Valid()) {
-        break;
-      }
-      entry = Entry();
-    } while (comparator_->CompareKey(column_family_id_, entry.key, key) == 0);
-    out_of_bound_ = tmp_out_of_bound;
+    NextKey();
+    if (Valid()) {
+      Prev();
+    } else {
+      SeekToLast();
+    }
 
     // We are at the end of the iterator for this key.  Search backwards for the
     // last Put or Delete, accumulating merges along the way.
-    for (int32_t i = its.size() - 1; i >= 0; --i) {
-      switch (entries[i].type) {
+    while (Valid()) {
+      const WriteEntry entry = Entry();
+      if (comparator_->CompareKey(column_family_id_, entry.key, key) != 0) {
+        break;  // Unexpected error or we've reached a different next key
+      }
+      switch (entry.type) {
         case kPutRecord:
-          skip_list_iter_ = its[i];
           return WBWIIteratorImpl::kFound;
         case kDeleteRecord:
-          skip_list_iter_ = its[i];
           return WBWIIteratorImpl::kDeleted;
         case kSingleDeleteRecord:
-          skip_list_iter_ = its[i];
           return WBWIIteratorImpl::kDeleted;
         case kMergeRecord:
           result = WBWIIteratorImpl::kMergeInProgress;
-          merge_context->PushOperand(entries[i].value);
+          merge_context->PushOperand(entry.value);
           break;
         case kLogDataRecord:
           break;  // ignore
         case kXIDRecord:
           break;  // ignore
         default:
-          skip_list_iter_ = its[i];
           return WBWIIteratorImpl::kError;
       }  // end switch statement
+      Prev();
     }  // End while Valid()
     // At this point, we have been through the whole list and found no Puts or
     // Deletes. The iterator points to the previous key.  Move the iterator back
     // onto this one.
-    skip_list_iter_ = its[0];
+    if (Valid()) {
+      Next();
+    } else {
+      SeekToFirst();
+    }
   }
   return result;
 }
@@ -572,22 +575,6 @@ int WriteBatchEntryComparator::operator()(
   return 0;
 }
 
-int WriteBatchEntryComparator::operator()(
-    const WriteBatchIndexEntry* entry1,
-    const WriteBatchIndexEntry* entry2,
-    size_t skip_len) const {
-  assert(entry1->column_family == entry2->column_family);
-  PERF_COUNTER_ADD(writebatch_sl_comparison_count, 1);
-
-  const Slice& s1 = (entry1->search_key == nullptr) ? Slice(write_batch_->Data().data() + entry1->key_offset, entry1->key_size) : *entry1->search_key;
-  const Slice& s2 = (entry2->search_key == nullptr) ? Slice(write_batch_->Data().data() + entry2->key_offset, entry2->key_size) : *entry2->search_key;
-  int cmp = CompareKey(entry1->column_family, Slice(s1.data()+skip_len, s1.size() - skip_len), Slice(s2.data()+skip_len, s2.size() - skip_len));
-  if LIKELY(cmp != 0) {
-    return cmp;
-  }
-  return (entry1->offset > entry2->offset) - (entry1->offset < entry2->offset);
-}
-
 int WriteBatchEntryComparator::CompareKey(uint32_t column_family,
                                           const Slice& key1,
                                           const Slice& key2) const {
@@ -615,24 +602,6 @@ const Comparator* WriteBatchEntryComparator::GetComparator(
   return default_comparator_;
 }
 
-uint64_t WriteBatchEntryComparator::ExtractPrefix(const WriteBatchIndexEntry* entry) const
-{
-  assert(entry->column_family < 16);
-  if (UNLIKELY(entry->is_min_in_cf())) {
-    return ((uint64_t)entry->column_family << (sizeof(uint64_t)*8 - 4));
-  }
-
-  const Slice& key = (entry->search_key == nullptr) ? Slice(write_batch_->Data().data() + entry->key_offset, entry->key_size) : *entry->search_key;
-  uint64_t prefix = 0;
-  size_t len = std::min(key.size(), sizeof(prefix)-1);
-  memcpy(&prefix, key.data(), len);
-  prefix = be64toh(prefix);
-  prefix >>= 4;
-  prefix |= ((uint64_t)entry->column_family << (sizeof(prefix)*8 - 4));
-  prefix |= len;
-  return prefix;
-}
-
 WriteEntry WBWIIteratorImpl::Entry() const {
   WriteEntry ret;
   Slice blob, xid;
@@ -653,14 +622,6 @@ WriteEntry WBWIIteratorImpl::Entry() const {
     ret.key = StripTimestampFromUserKey(ret.key, ts_sz);
   }
   return ret;
-}
-
-Slice WBWIIteratorImpl::RawSlice() const {
-  const WriteBatchIndexEntry* iter_entry = skip_list_iter_.key();
-
-  assert(iter_entry->offset < write_batch_->GetDataSize());
-
-  return Slice(write_batch_->Data().data() + iter_entry->offset, write_batch_->Data().size() - iter_entry->offset);
 }
 
 bool WBWIIteratorImpl::MatchesKey(uint32_t cf_id, const Slice& key) {
@@ -779,52 +740,4 @@ WBWIIteratorImpl::Result WriteBatchWithIndexInternal::GetFromBatch(
   return result;
 }
 
-WBWIIteratorImpl::Result WriteBatchWithIndexInternal::LocatePutIfUnique(
-    WriteBatchWithIndex* batch, const Slice& key,
-    WriteBatchEntrySkipList::InsertionLocation* location, Status* s)
-{
-  *s = Status::OK();
-
-  std::aligned_storage_t<sizeof(WBWIIteratorImpl), alignof(WBWIIteratorImpl)> iter_buf;
-  WBWIIteratorImpl* iter = reinterpret_cast<WBWIIteratorImpl*>(&iter_buf);
-  batch->MakeIterator(column_family_, iter);
-
-  *location = iter->SeekToLessThan(key);
-  iter->Next(); // Seek to >= key
-
-  MergeContext context;
-  auto result = iter->FindLatestUpdate(key, &context);
-  if (result == WBWIIteratorImpl::kError) {
-    (*s) = Status::Corruption("Unexpected entry in WriteBatchWithIndex:",
-                              std::to_string(iter->Entry().type));
-    std::destroy_at(iter);
-    return result;
-  } else if (result == WBWIIteratorImpl::kNotFound) {
-    std::destroy_at(iter);
-    return result;
-  } else if (result == WBWIIteratorImpl::Result::kFound) {  // PUT
-    Slice entry_value = iter->Entry().value;
-    if (context.GetNumOperands() > 0) {
-      std::string value;
-      *s = MergeKey(key, &entry_value, context, &value);
-      if (!s->ok()) {
-        result = WBWIIteratorImpl::Result::kError;
-      }
-    }
-  } else if (result == WBWIIteratorImpl::kDeleted) {
-    iter->MoveForwardInsertLocationToCurrent(location);
-    if (context.GetNumOperands() > 0) {
-      std::string value;
-      *s = MergeKey(key, nullptr, context, &value);
-      if (s->ok()) {
-        result = WBWIIteratorImpl::Result::kFound;
-      } else {
-        result = WBWIIteratorImpl::Result::kError;
-      }
-    }
-  }
-  std::destroy_at(iter);
-  return result;
-}
 }  // namespace ROCKSDB_NAMESPACE
-

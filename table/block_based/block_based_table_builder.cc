@@ -1969,12 +1969,6 @@ bool BlockBasedTableBuilder::NeedCompact() const {
       return true;
     }
   }
-  // mark file need compaction if give top priority to compact delete ranges and
-  // it has delete ranges
-  if (rep_->moptions.compact_delete_range_firstly &&
-      rep_->props.num_range_deletions > 0) {
-    return true;
-  }
   return false;
 }
 

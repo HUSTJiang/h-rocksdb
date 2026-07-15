@@ -64,8 +64,6 @@ struct PerfContext {
   // free the space for PerfContextByLevel, also disable per level perf context
   void ClearPerLevelPerfContext();
 
-  uint64_t writebatch_prefix_comparison_count;
-  uint64_t writebatch_sl_comparison_count;
   uint64_t user_key_comparison_count;  // total number of user key comparisons
   uint64_t block_cache_hit_count;      // total number of block cache hits
   uint64_t block_read_count;           // total number of block reads (with IO)

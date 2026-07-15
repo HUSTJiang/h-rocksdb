@@ -68,9 +68,8 @@ enum class IOPriority : uint8_t {
 // for the FileSystem implementation to optionally handle different types in
 // different ways
 enum class IOType : uint8_t {
-  kData = 0,
+  kData,
   kFilter,
-  kDelta,
   kIndex,
   kMetadata,
   kWAL,
@@ -97,6 +96,7 @@ struct IOOptions {
   // Limitation: right now RocksDB internal does not consider this
   // rate_limiter_priority
   Env::IOPriority rate_limiter_priority;
+  Env::DiskCachePriority disk_cache_priority;
 
   // Type of data being read/written
   IOType type;

@@ -64,7 +64,11 @@ std::string UnprepareSeqsToString(
 }
 
 Status ParseXid(const Slice& xid_str, Xid& xid) {
-  Xid tmp_xid = std::strtoull(xid_str.data(), nullptr, 10);
+  // Slice is not guaranteed to be null-terminated. When xid comes from a WriteBatch,
+  // the bytes right after xid_str.data() + size() belong to the next field (e.g. unprepare_seqs),
+  // not '\0'. Copy into a std::string which appends '\0' automatically.
+  std::string tmp_xid_str(xid_str.data(), xid_str.size());
+  Xid tmp_xid = std::strtoull(tmp_xid_str.c_str(), nullptr, 10);
   if (errno == ERANGE || tmp_xid == 0) {
     return Status::InvalidArgument(
         "Name of gaussdb txn must be string of uint64");

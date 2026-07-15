@@ -440,6 +440,13 @@ class Env : public Customizable {
     IO_TOTAL = 4
   };
 
+  enum DiskCachePriority {
+    DISK_CACHE_QUICKEVICT = 0,  /* DELTA */
+    DISK_CACHE_NORMAL = 1,  /* CU/ROWGROUP/DFS */
+    DISK_CACHE_LOW = 2,     /* INDEX */
+    DISK_CACHE_HIGH = 3   /* CUDESC */
+  };
+
   // Arrange to run "(*function)(arg)" once in a background thread, in
   // the thread pool specified by pri. By default, jobs go to the 'LOW'
   // priority thread pool.

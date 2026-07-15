@@ -108,15 +108,9 @@ Status ExternalSstFileIngestionJob::Prepare(
     const std::string path_inside_db = TableFileName(
         cfd_->ioptions()->cf_paths, f.fd.GetNumber(), f.fd.GetPathId());
     if (ingestion_options_.move_files) {
-      // obs file system do not support link file, so we use rename faile instead
-      if (ingestion_options_.use_for_gauss_ingest_file) {
-        status =
-          fs_->RenameFile(path_outside_db, path_inside_db, IOOptions(), nullptr);
-      } else {
-        status =
+      status =
           fs_->LinkFile(path_outside_db, path_inside_db, IOOptions(), nullptr);
-      }
-      if (status.ok() && !ingestion_options_.use_for_gauss_ingest_file) {
+      if (status.ok()) {
         // It is unsafe to assume application had sync the file and file
         // directory before ingest the file. For integrity of RocksDB we need
         // to sync the file.
@@ -405,12 +399,7 @@ Status ExternalSstFileIngestionJob::Run() {
   }
   // It is safe to use this instead of LastAllocatedSequence since we are
   // the only active writer, and hence they are equal
-  SequenceNumber last_seqno;
-  if (!ingestion_options_.use_for_gauss_ingest_file) {
-    last_seqno = versions_->LastSequence();
-  } else {
-    last_seqno = ingestion_options_.last_allocated_seqno;
-  }
+  SequenceNumber last_seqno = versions_->LastSequence();
 
   edit_.SetColumnFamily(cfd_->GetID());
   // The levels that the files will be ingested into
@@ -422,7 +411,7 @@ Status ExternalSstFileIngestionJob::Run() {
     } else {
       status = AssignLevelAndSeqnoForIngestedFile(
           super_version, force_global_seqno, cfd_->ioptions()->compaction_style,
-          last_seqno, &f, &assigned_seqno, ingestion_options_.use_for_gauss_ingest_file);
+          last_seqno, &f, &assigned_seqno);
     }
 
     // Modify the smallest/largest internal key to include the sequence number
@@ -453,7 +442,7 @@ Status ExternalSstFileIngestionJob::Run() {
     status = AssignGlobalSeqnoForIngestedFile(&f, assigned_seqno);
     TEST_SYNC_POINT_CALLBACK("ExternalSstFileIngestionJob::Run",
                              &assigned_seqno);
-    if (assigned_seqno > last_seqno && !ingestion_options_.use_for_gauss_ingest_file) {
+    if (assigned_seqno > last_seqno) {
       assert(assigned_seqno == last_seqno + 1);
       last_seqno = assigned_seqno;
       ++consumed_seqno_count_;
@@ -487,15 +476,6 @@ Status ExternalSstFileIngestionJob::Run() {
         f.file_checksum, f.file_checksum_func_name, f.unique_id, 0);
     f_metadata.temperature = f.file_temperature;
     edit_.AddFile(f.picked_level, f_metadata);
-
-    // If incoming sequence number is higher, update local sequence number.
-    // If two_write_queues_ is false, f.assigned_seqno should not be larger 
-    // than versions_->LastSequence().
-    if (ingestion_options_.use_for_gauss_ingest_file && 
-        f.assigned_seqno > versions_->LastSequence()) {
-        versions_->SetLastPublishedSequence(f.assigned_seqno);
-        versions_->SetLastSequence(f.assigned_seqno);
-    }
   }
 
   CreateEquivalentFileIngestingCompactions();
@@ -857,7 +837,7 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
 Status ExternalSstFileIngestionJob::AssignLevelAndSeqnoForIngestedFile(
     SuperVersion* sv, bool force_global_seqno, CompactionStyle compaction_style,
     SequenceNumber last_seqno, IngestedFileInfo* file_to_ingest,
-    SequenceNumber* assigned_seqno, bool use_for_gauss_ingest_file) {
+    SequenceNumber* assigned_seqno) {
   Status status;
   *assigned_seqno = 0;
   if (force_global_seqno) {
@@ -961,10 +941,6 @@ Status ExternalSstFileIngestionJob::AssignLevelAndSeqnoForIngestedFile(
       &overlap_with_db);
   file_to_ingest->picked_level = target_level;
   if (overlap_with_db && *assigned_seqno == 0) {
-    *assigned_seqno = last_seqno + 1;
-  }
-
-  if (use_for_gauss_ingest_file) {
     *assigned_seqno = last_seqno + 1;
   }
   return status;
@@ -1113,4 +1089,3 @@ Status ExternalSstFileIngestionJob::SyncIngestedFile(TWritableFile* file) {
 }
 
 }  // namespace ROCKSDB_NAMESPACE
-

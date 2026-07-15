@@ -27,7 +27,6 @@ namespace ROCKSDB_NAMESPACE {
 class MemTable;
 class FlushScheduler;
 class ColumnFamilyData;
-class WriteBatchWithIndex;
 
 class ColumnFamilyMemTables {
  public:
@@ -234,7 +233,7 @@ class WriteBatchInternal {
 
   // Iterate over [begin, end) range of a write batch
   static Status Iterate(const WriteBatch* wb, WriteBatch::Handler* handler,
-                        size_t begin, size_t end, const WriteBatchWithIndex* wbwi=nullptr);
+                        size_t begin, size_t end);
 
   // This write batch includes the latest state that should be persisted. Such
   // state meant to be used only during recovery.

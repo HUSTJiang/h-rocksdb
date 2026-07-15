@@ -94,14 +94,6 @@ void VersionEdit::Clear() {
   is_in_atomic_group_ = false;
   remaining_entries_ = 0;
   full_history_ts_low_.clear();
-  is_imported_ = false;
-  seq_no_ = 0;
-  checkpoint_meta_ = CheckpointMetaData();
-  is_expired_versions_delete_ = false;
-  is_all_versions_delete_ = false;
-  vgroup_cf_start_ = std::numeric_limits<uint64_t>::max();
-  delete_csn_ = 0;
-  is_latest_ = false;
   has_xlog_lsn_ = false;
   xlog_lsn_ = 0;
 }
@@ -252,10 +244,6 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
                   f.compensated_range_deletion_size);
       PutLengthPrefixedSlice(dst, Slice(compensated_range_deletion_size));
     }
-    if (f.origin_name.length() > 0) {
-      PutVarint32(dst, NewFileCustomTag::kOriginName);
-      PutLengthPrefixedSlice(dst, Slice(f.origin_name));
-    }
     TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:NewFile4:CustomizeFields",
                              dst);
 
@@ -308,29 +296,6 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
   if (HasFullHistoryTsLow()) {
     PutVarint32(dst, kFullHistoryTsLow);
     PutLengthPrefixedSlice(dst, full_history_ts_low_);
-  }
-
-  if (is_imported_) {
-    PutVarint32(dst, kColumnFamilyImport);
-    PutVarint32Varint64(dst, kSequenceNumber, seq_no_);
-    PutVarint32(dst, kCheckpointMeta);
-    PutVarint64(dst, checkpoint_meta_.csn);
-    PutVarint64(dst, checkpoint_meta_.xmin);
-    PutVarint64(dst, checkpoint_meta_.xmax);
-    PutVarint64(dst, checkpoint_meta_.vgroup_cf_start);
-    PutVarsignedint64(dst, checkpoint_meta_.ckpt_time);
-  }
-
-  if (is_expired_versions_delete_) {
-    PutVarint32(dst, kExpiredVersionsDelete);
-    PutVarint32Varint64(dst, kVgroupCfStart, vgroup_cf_start_);
-    PutVarint32Varint64(dst, kDeleteCsn, delete_csn_);
-  }
-
-  if (is_all_versions_delete_) {
-    PutVarint32(dst, kAllVersionsDelete);
-    PutVarint32Varint64(dst, kVgroupCfStart, vgroup_cf_start_);
-    PutVarint32Varint64(dst, kDeleteCsn, delete_csn_);
   }
 
   return true;
@@ -470,9 +435,6 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
             return "Invalid compensated range deletion size";
           }
           break;
-        case kOriginName:
-          f.origin_name = field.ToString();
-          break;
         default:
           if ((custom_tag & kCustomTagNonSafeIgnoreMask) != 0) {
             // Should not proceed if cannot understand it
@@ -590,9 +552,6 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
           if (!GetVarint64(&field, &f.compensated_range_deletion_size)) {
             return "Invalid compensated range deletion size";
           }
-          break;
-        case kOriginName:
-          f.origin_name = field.ToString();
           break;
         default:
           if ((custom_tag & kCustomTagNonSafeIgnoreMask) != 0) {
@@ -916,46 +875,6 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         }
         break;
 
-      case kColumnFamilyImport:
-        is_imported_ = true;
-        break;
-
-      case kSequenceNumber:
-        if (!GetVarint64(&input, &seq_no_)) {
-          msg = "sequence number";
-        }
-        break;
-
-      case kCheckpointMeta:
-        if (!GetVarint64(&input, &checkpoint_meta_.csn) ||
-            !GetVarint64(&input, &checkpoint_meta_.xmin) ||
-            !GetVarint64(&input, &checkpoint_meta_.xmax) ||
-            !GetVarint64(&input, &checkpoint_meta_.vgroup_cf_start) ||
-            !GetVarsignedint64(&input, &checkpoint_meta_.ckpt_time)) {
-          msg = "checkpoint meta";
-        }
-        break;
-
-      case kExpiredVersionsDelete:
-        is_expired_versions_delete_ = true;
-        break;
-
-      case kAllVersionsDelete:
-        is_all_versions_delete_ = true;
-        break;
-
-      case kVgroupCfStart:
-        if (!GetVarint64(&input, &vgroup_cf_start_)) {
-          msg = "vgroup_cf_start";
-        }
-        break;
-
-      case kDeleteCsn:
-        if (!GetVarint64(&input, &delete_csn_)) {
-          msg = "delete_csn";
-        }
-        break;
-      
       case kXlogLsn:
         if (GetVarint64(&input, &xlog_lsn_)) {
           has_xlog_lsn_ = true;
@@ -1092,10 +1011,6 @@ std::string VersionEdit::DebugString(bool hex_key) const {
       InternalUniqueIdToExternal(&id);
       r.append(UniqueIdToHumanString(EncodeUniqueIdBytes(&id)));
     }
-    if (f.origin_name.length() > 0) {
-      r.append(" origin_name:");
-      r.append(f.origin_name);
-    }
   }
 
   for (const auto& blob_file_addition : blob_file_additions_) {
@@ -1135,41 +1050,6 @@ std::string VersionEdit::DebugString(bool hex_key) const {
   if (HasFullHistoryTsLow()) {
     r.append("\n FullHistoryTsLow: ");
     r.append(Slice(full_history_ts_low_).ToString(hex_key));
-  }
-  if (is_imported_) {
-    r.append("\n  ColumnFamilyImport");
-    r.append("\n  SequenceNumber: ");
-    AppendNumberTo(&r, seq_no_);
-    r.append("\n  CheckpointMeta: ");
-    r.append("csn:");
-    AppendNumberTo(&r, checkpoint_meta_.csn);
-    r.append(", xmin:");
-    AppendNumberTo(&r, checkpoint_meta_.xmin);
-    r.append(", xmax:");
-    AppendNumberTo(&r, checkpoint_meta_.xmax);
-    r.append(", vgroup_cf_start:");
-    AppendNumberTo(&r, checkpoint_meta_.vgroup_cf_start);
-    r.append(", ckpt_time:");
-    if (checkpoint_meta_.ckpt_time >= 0) {
-      AppendNumberTo(&r, static_cast<uint64_t>(checkpoint_meta_.ckpt_time));
-    } else {
-      r.append("-");
-      AppendNumberTo(&r, static_cast<uint64_t>(-1 * checkpoint_meta_.ckpt_time));
-    }
-  }
-  if (is_expired_versions_delete_) {
-    r.append("\n  ExpiredVersionsDelete");
-    r.append("\n  VgroupCfStart: ");
-    AppendNumberTo(&r, vgroup_cf_start_);
-    r.append("\n  DeleteCsn: ");
-    AppendNumberTo(&r, delete_csn_);
-  }
-  if (is_all_versions_delete_) {
-    r.append("\n  AllVersionsDelete");
-    r.append("\n  VgroupCfStart: ");
-    AppendNumberTo(&r, vgroup_cf_start_);
-    r.append("\n  DeleteCsn: ");
-    AppendNumberTo(&r, delete_csn_);
   }
   r.append("\n}\n");
   return r;

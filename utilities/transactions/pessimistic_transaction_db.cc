@@ -266,8 +266,7 @@ Status TransactionDB::Open(
       txn_db_options.write_policy == WRITE_PREPARED;
   s = DBImpl::Open(db_options_2pc, dbname, column_families_copy, handles, &db,
                    use_seq_per_batch, use_batch_per_txn,
-                   txn_db_options.write_policy == GAUSSDB,
-                   txn_db_options.clear_csn_log_when_startup);
+                   txn_db_options.write_policy == GAUSSDB);
   if (s.ok()) {
     ROCKS_LOG_WARN(db->GetDBOptions().info_log,
                    "Transaction write_policy is %" PRId32,

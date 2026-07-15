@@ -89,8 +89,7 @@ class Status {
     kTryAgain = 13,
     kCompactionTooLarge = 14,
     kColumnFamilyDropped = 15,
-    kConflict = 16,
-    kCancelRequest = 17,
+    kCancelRequest = 16,
     kMaxCode
   };
 
@@ -121,6 +120,7 @@ class Status {
     kSnapshotTooOld = 18,
     kXidInProgress = 19,
     kCommitInProgress = 20,
+    kOBSIOError = 21,
     kMaxSubCode
   };
 
@@ -302,42 +302,11 @@ class Status {
     return Status(kInvalidArgument, kSnapshotNotSet, msg, msg2);
   }
 
-  static Status TxnConcurrentUpdate() {
-    return Status(kBusy, kConcurrentUpdate);
-  }
-  static Status TxnConcurrentUpdate(const Slice& msg, const Slice& msg2 = Slice()) {
-    return Status(kBusy, kConcurrentUpdate, msg, msg2);
-  }
-
   static Status TxnSnapshotTooOld() {
     return Status(kInvalidArgument, kSnapshotTooOld);
   }
   static Status TxnSnapshotTooOld(const Slice& msg, const Slice& msg2 = Slice()) {
     return Status(kInvalidArgument, kSnapshotTooOld, msg, msg2);
-  }
-
-  static Status VisibleEntry(SubCode msg) {
-    return Status(kOk, msg);
-  }
-
-  bool IsVisbleEntryCommit() const {
-    MarkChecked();
-    return code() == kOk && subcode() == kNone;
-  }
-
-  bool IsVisbleEntryCommitInProgress() const {
-    MarkChecked();
-    return code() == kOk && subcode() == kCommitInProgress;
-  }
-
-  bool IsVisbleEntryXidInProgress() const {
-    MarkChecked();
-    return code() == kOk && subcode() == kXidInProgress;
-  }
-
-  static Status Conflict(SubCode msg = kNone) { return Status(kConflict, msg); }
-  static Status Conflict(const Slice& msg, const Slice& msg2 = Slice()) {
-    return Status(kConflict, msg, msg2);
   }
 
   static Status CancelRequest() {
@@ -347,21 +316,6 @@ class Status {
   bool IsCancelRequest() const {
     MarkChecked();
     return code() == kCancelRequest;
-  }
-
-  bool IsTxnSnapshotNotSet() const {
-    MarkChecked();
-    return code() == kInvalidArgument && subcode() == kSnapshotNotSet;
-  }
-
-  bool IsTxnConcurrentUpdate() const {
-    MarkChecked();
-    return code() == kBusy && subcode() == kConcurrentUpdate;
-  }
-
-  bool IsTxnSnapshotTooOld() const {
-    MarkChecked();
-    return code() == kInvalidArgument && subcode() == kSnapshotTooOld;
   }
 
   // Returns true iff the status indicates success.
@@ -523,11 +477,6 @@ class Status {
   bool IsIOFenced() const {
     MarkChecked();
     return (code() == kIOError) && (subcode() == kIOFenced);
-  }
-
-  bool IsConflict() const {
-    MarkChecked();
-    return code() == kConflict;
   }
 
   // Return a string representation of this status suitable for printing.

@@ -5,7 +5,6 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
-#include "utilities/transactions/gaussdb/utils/txn_internal_iterator.h"
 #include "utilities/transactions/pessimistic_transaction_db.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -30,11 +29,6 @@ class GaussdbTxn : public PessimisticTransaction {
   virtual Status Put(ColumnFamilyHandle* column_family, const SliceParts& key,
                      const SliceParts& value,
                      const bool assume_tracked = false) override;
-  Status PutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                     const Slice& key, const Slice& value, const bool assume_tracked=false) override;
-  Status MultiPutIfUnique(const ReadOptions& read_options, ColumnFamilyHandle* column_family,
-                          const size_t num_keys, const Slice* keys, const Slice* values,
-                          const bool sorted_input=false, const bool assume_tracked=false) override;
 
   using TransactionBaseImpl::Merge;
   virtual Status Merge(ColumnFamilyHandle* column_family, const Slice& key,
@@ -81,12 +75,13 @@ class GaussdbTxn : public PessimisticTransaction {
         active_iterators_.end());
   }
 
-  void RemoveActiveInternalIterator(BaseInternalIterator* iter) {
-    active_internal_iterators_.erase(
-        std::remove(active_internal_iterators_.begin(),
-                    active_internal_iterators_.end(), iter),
-        active_internal_iterators_.end());
+  void RemoveActiveAllversionIterator(AllVersionsIterator* iter) {
+    active_allversion_iterators_.erase(
+        std::remove(active_allversion_iterators_.begin(), active_allversion_iterators_.end(), iter),
+        active_allversion_iterators_.end());
   }
+
+  virtual void RegisterAllversionIterator(AllVersionsIterator *iter) override;
 
   virtual Status SetName(const TransactionName& name) override;
 
@@ -96,8 +91,6 @@ class GaussdbTxn : public PessimisticTransaction {
   virtual Status Rollback() override;
 
   virtual Status SetCsnForValidation(CommitSequenceNumber csn) override;
-
-  virtual CommitSequenceNumber GetValidationCsn() override;
 
   virtual void ClearSnapshot() override;
 
@@ -115,50 +108,15 @@ class GaussdbTxn : public PessimisticTransaction {
   //    2. clear unprep_seqs to prevent the destructor from rolling back the txn
   Status TEST_Crash();
 
-  // Get all versions of a key, one version is defined as a pair of sequence
-  // number of key version and its corresponding csn
-  Status GetAllVersions(
-      const ReadOptions& options, const Slice& key,
-      std::map<SequenceNumber, CommitSequenceNumber>* versions);
-
-  Status GetAllVersions(
-      const ReadOptions& options, ColumnFamilyHandle* column_family,
-      const Slice& key,
-      std::map<SequenceNumber, CommitSequenceNumber>* versions);
-
   size_t TEST_GetUnflushedSavePointsSize() const;
   size_t TEST_GetFlushedSavePointsSize() const;
-
-  BaseInternalIterator* GetInternalIterator(const ReadOptions& read_options);
-  BaseInternalIterator* GetInternalIterator(const ReadOptions& read_options,
-                                            ColumnFamilyHandle* column_family);
-
-  Status GetLastVisibleEntry(const ReadOptions& read_options,
-                             ColumnFamilyHandle* column_family,
-                             std::string* value, uint64_t* optional) override;
-  Status GetLastVisibleEntry(const ReadOptions& read_options,
-                             std::string* value, uint64_t* optional) override;
-
-  Status LockForUpdate(ColumnFamilyHandle* column_family, const Slice& key,
-                       int64_t lock_timeout) override;
-  Status LockForUpdate(const Slice& key, int64_t lock_timeout) override;
-
-  Status UnlockForUpdate(ColumnFamilyHandle* column_family,
-                         const Slice& key) override;
-  Status UnlockForUpdate(const Slice& key) override;
 
   Status PutUnlock(ColumnFamilyHandle* column_family, const Slice& key,
                    const Slice& value) override;
   Status PutUnlock(const Slice& key, const Slice& value) override;
 
-  Status DeleteUnlock(ColumnFamilyHandle* column_family,
-                      const Slice& key) override;
-  Status DeleteUnlock(const Slice& key) override;
-
   const std::map<SequenceNumber, size_t>& TEST_GetUnpreparedSequenceNumbers()
       const;
-
-  Status FetchAddSequenceNumberForBulkLoad(uint64_t &seqno) override;
 
  protected:
   void Initialize(const TransactionOptions& txn_options) override;
@@ -201,10 +159,6 @@ class GaussdbTxn : public PessimisticTransaction {
   virtual Iterator* GetIterator(const ReadOptions& options,
                                 ColumnFamilyHandle* column_family) override;
 
-  virtual Status ValidateSnapshot(ColumnFamilyHandle* column_family,
-                                  const Slice& key,
-                                  SequenceNumber* tracked_at_seq) override;
-
  private:
   friend class GaussdbTxnTest_ReadYourOwnWrite_Test;
   friend class GaussdbTxnRecoverTest_RecoveryTest_Test;
@@ -213,12 +167,7 @@ class GaussdbTxn : public PessimisticTransaction {
   friend class GaussdbTxnRecoverTest_PrepareWithoutDataAndRecover_Test;
   friend class GaussdbTxnRecoverTest_DeleteObsoleteWalfileAndRecover_Test;
 
-  Status ValidateCSN(ColumnFamilyHandle* column_family, const Slice& key);
-
   const std::map<SequenceNumber, size_t>& GetUnpreparedSequenceNumbers() const;
-  Status WriteRollbackKeys(const LockTracker& tracked_keys,
-                           WriteBatchWithIndex* rollback_batch,
-                           ReadCallback* callback, const ReadOptions& roptions);
 
   Status MaybeFlushWriteBatchToDB();
   Status FlushWriteBatchToDB(bool prepared);
@@ -259,6 +208,22 @@ class GaussdbTxn : public PessimisticTransaction {
     assert((unflushed_save_points_ ? unflushed_save_points_->size() : 0) +
                (flushed_save_points_ ? flushed_save_points_->size() : 0) ==
            (save_points_ ? save_points_->size() : 0));
+  }
+
+  inline void CleanUnflushedSavePointsAfterFlushFailed(const bool trailing_batch, const size_t prev_boundary) {
+    // if FlushWriteBatchWithSavePointToDB failed while iterating
+    // unflushed_save_points_, make sure counts of unflushed & flushed savepoints
+    // satisfy InvariantCheckForSavePoint
+    if (trailing_batch) {
+      unflushed_save_points_->clear();
+      return;
+    }
+
+    // every element in unflushed_save_points_ which <= prev_boundary was successfully flushed
+    unflushed_save_points_->erase(
+      std::remove_if(unflushed_save_points_->begin(), unflushed_save_points_->end(),
+        [=](size_t boundry) { return boundry <= prev_boundary; }
+      ));
   }
 
   void DeleteTwoPhaseTxn(bool finished);
@@ -341,7 +306,7 @@ class GaussdbTxn : public PessimisticTransaction {
   //   = size(save_points_)
   //
   std::unique_ptr<autovector<GaussdbTxn::SavePoint>> flushed_save_points_;
-  std::unique_ptr<autovector<size_t>> unflushed_save_points_;
+  std::unique_ptr<std::vector<size_t>> unflushed_save_points_;
 
   // It is currently unsafe to flush a write batch if there are active iterators
   // created from this transaction. This is because we use WriteBatchWithIndex
@@ -350,12 +315,7 @@ class GaussdbTxn : public PessimisticTransaction {
   // invalid memory.
   std::vector<Iterator*> active_iterators_;
 
-  // Like active_iterators_, it is currently unsafe to flush a write batch if
-  // there are active internal iterators created from this transaction. This is
-  // because we use WriteBatchWithIndex to do merging reads from the DB and the
-  // write batch. If we flush the write batch, it is possible that the delta
-  // internal iterator on the internal iterator will point to invalid memory.
-  std::vector<BaseInternalIterator*> active_internal_iterators_;
+  std::vector<AllVersionsIterator*> active_allversion_iterators_;
 
   // Untracked keys that we have to rollback.
   //
@@ -387,9 +347,6 @@ class GaussdbTxn : public PessimisticTransaction {
 
   // xid of this gaussdb txn
   Xid xid_ = kInvalidXid;
-
-  // write_options for write Prepare/Commit/Rollback/RollbackToSavePoint only batch
-  WriteOptions meta_write_options;
 
   // If TxnDBKeepMinLogPolicy is kDoNotKeepLog, must transfer txn's state to
   // file during checkpoint which will truncate wal log

@@ -187,14 +187,10 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.xlog_bucket_id = immutable_db_options.xlog_bucket_id;
   options.avoid_manifest_update_during_recovery =
       immutable_db_options.avoid_manifest_update_during_recovery;
-  options.allow_reuse_aborted_lsn_after_recovery =
-      immutable_db_options.allow_reuse_aborted_lsn_after_recovery;
   options.init_manifest_writer_when_new_db =
       immutable_db_options.init_manifest_writer_when_new_db;
   options.skip_delete_obsolete_files_on_db_open =
       immutable_db_options.skip_delete_obsolete_files_on_db_open;
-  options.skip_delete_obsolete_files_on_db_close =
-      immutable_db_options.skip_delete_obsolete_files_on_db_close;
   return options;
 }
 
@@ -287,7 +283,6 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
   cf_opts->compression_per_level = moptions.compression_per_level;
   cf_opts->last_level_temperature = moptions.last_level_temperature;
   cf_opts->bottommost_temperature = moptions.last_level_temperature;
-  cf_opts->compact_delete_range_firstly = moptions.compact_delete_range_firstly;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,

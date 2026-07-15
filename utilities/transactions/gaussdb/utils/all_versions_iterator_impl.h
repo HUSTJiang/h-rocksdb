@@ -63,28 +63,7 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
   Arena arena_;
   VersionEntry entry_;
   Status status_;
-};
-
-class AllVersionsIteratorForCUDesc : public AllVersionsIteratorImplBase {
- public:
-  AllVersionsIteratorForCUDesc(GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-                               const ReadOptions* read_options);
-  // No copying allowed
-  AllVersionsIteratorForCUDesc(const AllVersionsIteratorForCUDesc&) = delete;
-  void operator=(const AllVersionsIteratorForCUDesc&) = delete;
-
-  ~AllVersionsIteratorForCUDesc() override;
-
- private:
-  void FindValid() override;
-  void ClearBeforeSeek() override;
-  void KeepLastValidKey(const ParsedInternalKey &key);
-
- private:
-  // last_valid_key_.user_key is only valid before next Next()
-  // so keep last valid user key to a string
-  ParsedInternalKey last_valid_key_;
-  std::string last_valid_user_key_;
+  bool is_out_of_bound_ = false;
 };
 
 class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {

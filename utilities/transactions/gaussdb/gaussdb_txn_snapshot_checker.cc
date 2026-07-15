@@ -25,14 +25,15 @@ bool GaussdbTxnSnapshotChecker::UseCustomJobSnapshot() const { return true; }
 
 SequenceNumber GaussdbTxnSnapshotChecker::GetCustomJobSnapshotSequenceNumber()
     const {
-  return gaussdb_->GetOldestSequenceNumber();
+  return gaussdb_->GetOldestSequenceNumber(true);
 }
 
 KeyState GaussdbTxnSnapshotChecker::GetKeyState(
-    SequenceNumber sequence, SequenceNumber snapshot_sequence) const {
+    SequenceNumber sequence, SequenceNumber oldest_sequence) const {
   if (sequence == 0) {
     return KeyState::kCommittedAndInJobSnapshot;
   }
+
   CommitSequenceNumber csn;
   Status s = gaussdb_->GetCommitSeqeunceNumber(sequence, csn);
   if (!s.ok()) {
@@ -41,14 +42,20 @@ KeyState GaussdbTxnSnapshotChecker::GetKeyState(
   // there are two cases in which key is aborted
   //  1. csn is aborted
   //  2. sequence < oldest_lsn and csn is zero
-  if (CSNIsAborted(csn) ||
-      (zero_csn_maybe_aborted_ && sequence < snapshot_sequence &&
-       (CSNIsInprogress(csn)))) {
+  if (CSNIsAborted(csn)) {
     return KeyState::kAborted;
-  } else if (CSNIsCommitting(csn) || CSNIsInprogress(csn)) {
+  } else if (CSNIsCommitting(csn)) {
     return KeyState::kUnknown;
+  } else if (CSNIsInprogress(csn) || CSNIsSubtrans(csn)) {
+    assert(zero_csn_maybe_aborted_);
+    if (oldest_sequence > 100000 && sequence < oldest_sequence - 100000) {
+      return KeyState::kAborted;
+    } else {
+      return KeyState::kUnknown;
+    }
   } else {
-    return sequence < snapshot_sequence ? KeyState::kCommittedAndInJobSnapshot
+    assert(CSNIsCommitted(csn));
+    return sequence < oldest_sequence ? KeyState::kCommittedAndInJobSnapshot
                                         : KeyState::kCommitted;
   }
 }

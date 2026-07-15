@@ -73,7 +73,6 @@
 #include "port/lang.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/system_clock.h"
-#include "rocksdb/utilities/write_batch_with_index.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
@@ -529,82 +528,23 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
   return Status::OK();
 }
 
-bool IsMetaRecordFromWriteBatch(const Slice& input) {
-  if (input.empty()) {
-    return false;
-  }
-
-  uint32_t tag = input[0];
-  uint32_t type;
-  switch (tag) {
-    case kTypeColumnFamilyValue:
-    case kTypeValue:
-      type = kPutRecord;
-      break;
-    case kTypeColumnFamilyDeletion:
-    case kTypeDeletion:
-      type = kDeleteRecord;
-      break;
-    case kTypeColumnFamilySingleDeletion:
-    case kTypeSingleDeletion:
-      type = kSingleDeleteRecord;
-      break;
-    case kTypeColumnFamilyRangeDeletion:
-    case kTypeRangeDeletion:
-      type = kDeleteRangeRecord;
-      break;
-    case kTypeColumnFamilyMerge:
-    case kTypeMerge:
-      type = kMergeRecord;
-      break;
-    case kTypeLogData:
-      type = kLogDataRecord;
-      break;
-    case kTypeNoop:
-    case kTypeBeginPrepareXID:
-    case kTypeBeginPersistedPrepareXID:
-    case kTypeBeginUnprepareXID:
-    case kTypeEndPrepareXID:
-    case kTypeCommitXID:
-    case kTypeRollbackXID:
-      type = kXIDRecord;
-      break;
-    default:
-      return true;
-  }
-  return type > kDeleteRangeRecord;
-}
-
-Status WriteBatch::Iterate(Handler* handler,
-                           const WriteBatchWithIndex* wbwi) const {
+Status WriteBatch::Iterate(Handler* handler) const {
   if (rep_.size() < WriteBatchInternal::kHeader) {
     return Status::Corruption("malformed WriteBatch (too small)");
   }
 
   return WriteBatchInternal::Iterate(this, handler, WriteBatchInternal::kHeader,
-                                     rep_.size(), wbwi);
+                                     rep_.size());
 }
 
 Status WriteBatchInternal::Iterate(const WriteBatch* wb,
                                    WriteBatch::Handler* handler, size_t begin,
-                                   size_t end,
-                                   const WriteBatchWithIndex* wbwi) {
+                                   size_t end) {
   if (begin > wb->rep_.size() || end > wb->rep_.size() || end < begin) {
     return Status::Corruption("Invalid start/end bounds for Iterate");
   }
   assert(begin <= end);
   Slice input(wb->rep_.data() + begin, static_cast<size_t>(end - begin));
-  std::unique_ptr<WBWIIterator> wbwi_it;
-  const char* wbwi_entry_begin = wb->rep_.data() + wb->rep_.size();
-  if ((wbwi != nullptr) &&
-      (const_cast<WriteBatchWithIndex*>(wbwi)->GetWriteBatch() == wb) &&
-      (wbwi->SubBatchCnt() <= 1) && (wbwi->GetMixedMetaCount() == 0) &&
-      ((begin <= wbwi->GetFirstEntryOffset()) and
-       (wbwi->GetNextEntryOffset() <= end))) {
-    wbwi_it.reset(wbwi->NewIterator());
-    wbwi_it->SeekToBegin();
-    wbwi_entry_begin = wb->rep_.data() + wbwi->GetFirstEntryOffset();
-  }
   bool whole_batch =
       (begin == WriteBatchInternal::kHeader) && (end == wb->rep_.size());
 
@@ -624,8 +564,7 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
   uint32_t column_family = 0;  // default
   bool last_was_try_again = false;
   bool handler_continue = true;
-  while (
-      ((s.ok() && !(input.empty() && !wbwi_it)) || UNLIKELY(s.IsTryAgain()))) {
+  while (((s.ok() && !input.empty()) || UNLIKELY(s.IsTryAgain()))) {
     handler_continue = handler->Continue();
     if (!handler_continue) {
       break;
@@ -636,20 +575,6 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
       last_was_try_again = false;
       tag = 0;
       column_family = 0;  // default
-
-      if (wbwi_it && input.data() >= wbwi_entry_begin) {
-        if (LIKELY(!wbwi_it->IsEnd())) {
-          input = wbwi_it->RawSlice();
-          wbwi_it->Next();
-        } else {
-          wbwi_it.reset();
-          input = Slice(wb->rep_.data() + wbwi->GetNextEntryOffset(),
-                        static_cast<size_t>(end - wbwi->GetNextEntryOffset()));
-          if (input.empty()) {
-            break;
-          }
-        }
-      }
 
       s = ReadRecordFromWriteBatch(&input, &tag, &column_family, &key, &value,
                                    &blob, &xid, &csn, &unprep_seqs);
@@ -2939,10 +2864,6 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkCommit(const Slice& name) override {
-    return MarkCommit(name, true);
-  }
-
-  Status MarkCommit(const Slice& name, bool batch_boundary) {
     assert(db_);
 
     Status s;
@@ -2987,8 +2908,8 @@ class MemTableInserter : public WriteBatch::Handler {
       // need not reference any log as the only log to which it depends.
       assert(!write_after_commit_ || log_number_ref_ > 0);
     }
-
-    MaybeAdvanceSeq(batch_boundary);
+    const bool batch_boundry = true;
+    MaybeAdvanceSeq(batch_boundry);
 
     if (UNLIKELY(s.IsTryAgain())) {
       DecrementProtectionInfoIdxForTryAgain();
@@ -3069,10 +2990,6 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkRollback(const Slice& name) override {
-    return MarkRollback(name, true);
-  }
-
-  Status MarkRollback(const Slice& name, bool batch_boundary) {
     assert(db_);
 
     if (recovering_log_number_ != 0) {
@@ -3088,7 +3005,8 @@ class MemTableInserter : public WriteBatch::Handler {
       // in non recovery we simply ignore this tag
     }
 
-    MaybeAdvanceSeq(batch_boundary);
+    const bool batch_boundry = true;
+    MaybeAdvanceSeq(batch_boundry);
 
     return Status::OK();
   }
@@ -3100,9 +3018,6 @@ class MemTableInserter : public WriteBatch::Handler {
     assert((rebuilding_trx_ != nullptr) == (recovering_log_number_ != 0));
     assert(!write_after_commit_);
 
-    // optimize: this WAL type is only used by GaussdbTxn, do not allocate
-    // sequence if encounter prepare only batch when two_write_queues = true
-    bool batch_boundary = !db_->immutable_db_options().two_write_queues;
     Status s;
     if (recovering_log_number_ != 0) {
       db_->mutex()->AssertHeld();
@@ -3139,8 +3054,6 @@ class MemTableInserter : public WriteBatch::Handler {
                                         &unprep_seqs_copy);
         unprepared_batch_ = false;
         rebuilding_trx_ = nullptr;
-
-        batch_boundary = true;
       } else {
         // prepare batch does not include data then does not allocate sequence
         s = db_->RecoverCsnlog(unprep_seqs,
@@ -3158,7 +3071,7 @@ class MemTableInserter : public WriteBatch::Handler {
       assert(rebuilding_trx_ == nullptr);
     }
 
-    MaybeAdvanceSeq(batch_boundary);
+    MaybeAdvanceSeq(true);
 
     return Status::OK();
   }
@@ -3166,9 +3079,6 @@ class MemTableInserter : public WriteBatch::Handler {
   Status MarkCommitXIDAndCSNAndLSN(
       const Slice& xid, CommitSequenceNumber csn,
       const std::map<SequenceNumber, size_t>& unprep_seqs) override {
-    // optimize: this WAL type is only used by GaussdbTxn, do not allocate
-    // sequence if encounter commit only batch when two_write_queues = true
-    bool batch_boundary = !db_->immutable_db_options().two_write_queues;
     Status s;
     if (recovering_log_number_ != 0) {
       auto iter = unprep_seqs.find(kDisableGlobalSequenceNumber);
@@ -3186,20 +3096,13 @@ class MemTableInserter : public WriteBatch::Handler {
         (void)res;
         unprep_seqs_copy.erase(kDisableGlobalSequenceNumber);
         s = db_->RecoverCsnlog(unprep_seqs_copy, csn);
-
-        batch_boundary = true;
-      }
-    } else {
-      // commit batch with data in regular path, use it as batch boundary
-      if (unprep_seqs.find(kDisableGlobalSequenceNumber) != unprep_seqs.end()) {
-        batch_boundary = true;
       }
     }
 
     if (!s.ok()) {
       return s;
     }
-    return MarkCommit(xid, batch_boundary);
+    return MarkCommit(xid);
   }
 
   Status MarkRollbackXIDAndLSN(
@@ -3214,10 +3117,7 @@ class MemTableInserter : public WriteBatch::Handler {
       return s;
     }
 
-    // optimize: this WAL type is only used by GaussdbTxn, do not allocate
-    // sequence if encounter rollback only batch when two_write_queues = true
-    bool batch_boundary = !db_->immutable_db_options().two_write_queues;
-    return MarkRollback(xid, batch_boundary);
+    return MarkRollback(xid);
   }
 
   Status MarkRollbackToSavePointXIDAndLSN(
@@ -3233,11 +3133,7 @@ class MemTableInserter : public WriteBatch::Handler {
       db_->RecoveredRollbackToSavePoint(xid.ToString(), unprep_seqs);
     }
 
-    // optimize: this WAL type is only used by GaussdbTxn, do not allocate
-    // sequence if encounter rollbacktosavepoint only batch when
-    // two_write_queues = true
-    bool batch_boundary = !db_->immutable_db_options().two_write_queues;
-    MaybeAdvanceSeq(batch_boundary);
+    MaybeAdvanceSeq(true);
 
     return s;
   }
@@ -3283,7 +3179,7 @@ Status WriteBatchInternal::InsertInto(
     SetSequence(w->batch, inserter.sequence());
     inserter.set_log_number_ref(w->log_ref);
     inserter.set_prot_info(w->batch->prot_info_.get());
-    w->status = w->batch->Iterate(&inserter, w->batch->GetIndex());
+    w->status = w->batch->Iterate(&inserter);
     if (!w->status.ok()) {
       return w->status;
     }
@@ -3313,7 +3209,7 @@ Status WriteBatchInternal::InsertInto(
   SetSequence(writer->batch, sequence);
   inserter.set_log_number_ref(writer->log_ref);
   inserter.set_prot_info(writer->batch->prot_info_.get());
-  Status s = writer->batch->Iterate(&inserter, writer->batch->GetIndex());
+  Status s = writer->batch->Iterate(&inserter);
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
   if (concurrent_memtable_writes) {
@@ -3329,22 +3225,14 @@ Status WriteBatchInternal::InsertInto(
     bool ignore_missing_column_families, uint64_t log_number, DB* db,
     bool concurrent_memtable_writes, SequenceNumber* next_seq,
     bool* has_valid_writes, bool seq_per_batch, bool batch_per_txn) {
-  SequenceNumber batch_seq = Sequence(batch);
-  MemTableInserter inserter(batch_seq, memtables, flush_scheduler,
+  MemTableInserter inserter(Sequence(batch), memtables, flush_scheduler,
                             trim_history_scheduler,
                             ignore_missing_column_families, log_number, db,
                             concurrent_memtable_writes, batch->prot_info_.get(),
                             has_valid_writes, seq_per_batch, batch_per_txn);
   Status s = batch->Iterate(&inserter);
   if (next_seq != nullptr) {
-    if (batch_seq == inserter.sequence()) {
-      // batch do not consume sequnce, set next_seq as the next of batch
-      // sequence
-      assert(seq_per_batch);
-      *next_seq = batch_seq + 1;
-    } else {
-      *next_seq = inserter.sequence();
-    }
+    *next_seq = inserter.sequence();
   }
   if (concurrent_memtable_writes) {
     inserter.PostProcess();

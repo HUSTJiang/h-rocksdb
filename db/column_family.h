@@ -173,6 +173,7 @@ class ColumnFamilyHandleImpl : public ColumnFamilyHandle {
   virtual const std::string& GetName() const override;
   virtual Status GetDescriptor(ColumnFamilyDescriptor* desc) override;
   virtual const Comparator* GetComparator() const override;
+  virtual uint64_t GetLogNumber() const override;
 
  private:
   ColumnFamilyData* cfd_;
@@ -284,9 +285,6 @@ class ColumnFamilyData {
   // return true if this is freed else false, UnrefAndTryDelete() can only
   // be called while holding a DB mutex, or during single-threaded recovery.
   bool UnrefAndTryDelete();
-
-  // Unref the verions which created by ImportColumnFamily()
-  void UnrefImportedVersions();
 
   // SetDropped() can only be called under following conditions:
   // 1) Holding a DB mutex,
@@ -542,21 +540,6 @@ class ColumnFamilyData {
   // of its files (if missing)
   void RecoverEpochNumbers();
 
-  // Get the previous version of the same vgroup.
-  Version* GetVgroupPrevVersion(Version* version);
-
-  Version* GetLatestVersionByVgroup(uint64_t vgroup_cf_start);
-
-  void DeleteExpiredVersions(uint64_t vgroup_cf_start, uint64_t expired_csn);
-
-  void DeleteAllVersions(uint64_t vgroup_cf_start, uint64_t delete_csn);
-
-  void InsertVersionCache(SequenceNumber seq_no, Version* version);
-
-  Version* LookupVersionCache(SequenceNumber seq_no);
-
-  void EraseVersionCache(SequenceNumber seq_no);
-
  private:
   friend class ColumnFamilySet;
   ColumnFamilyData(uint32_t id, const std::string& name,
@@ -658,13 +641,6 @@ class ColumnFamilyData {
   bool mempurge_used_;
 
   std::atomic<uint64_t> next_epoch_number_;
-
-  // Caches the mapping between seq_no and version so that the version can be
-  // quickly found by seq_no when read data by snapshot.
-  std::map<SequenceNumber, Version*> imported_versions_cache_;
-
-  // Protect concurrent operations against imported_versions_cache_
-  port::RWMutex version_cache_lock_;
 };
 
 // ColumnFamilySet has interesting thread-safety requirements

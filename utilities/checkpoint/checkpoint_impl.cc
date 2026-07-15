@@ -387,7 +387,6 @@ Status CheckpointImpl::ExportColumnFamily(
         live_file_metadata.level = level_metadata.level;
         live_file_metadata.smallest = file_metadata.smallest;
         live_file_metadata.largest = file_metadata.largest;
-        live_file_metadata.origin_name = std::move(file_metadata.origin_name);
         result_metadata->files.push_back(live_file_metadata);
       }
       *metadata = result_metadata;
@@ -470,4 +469,3 @@ Status CheckpointImpl::ExportFilesInMetaData(
   return s;
 }
 }  // namespace ROCKSDB_NAMESPACE
-

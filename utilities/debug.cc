@@ -44,7 +44,7 @@ static std::unordered_map<std::string, ValueType> value_type_string_map = {
     {"TypekRollbackXIDAndLSN", ValueType::kTypeRollbackXIDAndLSN},
     {"TypekTypeRollbackToSavePointXIDAndLSN", ValueType::kTypeRollbackToSavePointXIDAndLSN}};
 
-std::string GetValueTypeName(int type) {
+std::string KeyVersion::GetTypeName() const {
   std::string type_name;
   if (SerializeEnum<ValueType>(value_type_string_map,
                                static_cast<ValueType>(type), &type_name)) {
@@ -53,8 +53,6 @@ std::string GetValueTypeName(int type) {
     return "Invalid";
   }
 }
-
-std::string KeyVersion::GetTypeName() const { return GetValueTypeName(type); }
 
 Status GetAllKeyVersions(DB* db, Slice begin_key, Slice end_key,
                          size_t max_num_ikeys,

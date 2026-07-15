@@ -5,8 +5,12 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+void EmptyFunc() {
+
+}
+
 // cleanup func for rocksdb thread
-ThreadCleanupFunc kvstore_thread_cleanup_func{nullptr};
+ThreadCleanupFunc kvstore_thread_cleanup_func = EmptyFunc;
 
 void SetThreadCleanupFunc(const ThreadCleanupFunc &func) {
   kvstore_thread_cleanup_func = func;

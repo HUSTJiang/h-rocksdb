@@ -593,11 +593,6 @@ static std::unordered_map<std::string, OptionTypeInfo>
                    avoid_manifest_update_during_recovery),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
-        {"allow_reuse_aborted_lsn_after_recovery",
-         {offsetof(struct ImmutableDBOptions,
-                   allow_reuse_aborted_lsn_after_recovery),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
-          OptionTypeFlags::kNone}},
         {"init_manifest_writer_when_new_db",
          {offsetof(struct ImmutableDBOptions, init_manifest_writer_when_new_db),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -605,11 +600,6 @@ static std::unordered_map<std::string, OptionTypeInfo>
         {"skip_delete_obsolete_files_on_db_open",
          {offsetof(struct ImmutableDBOptions,
                    skip_delete_obsolete_files_on_db_open),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
-          OptionTypeFlags::kNone}},
-        {"skip_delete_obsolete_files_on_db_close",
-         {offsetof(struct ImmutableDBOptions,
-                   skip_delete_obsolete_files_on_db_close),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
 };
@@ -820,14 +810,10 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       xlog_bucket_id(options.xlog_bucket_id),
       avoid_manifest_update_during_recovery(
           options.avoid_manifest_update_during_recovery),
-      allow_reuse_aborted_lsn_after_recovery(
-          options.allow_reuse_aborted_lsn_after_recovery),
       init_manifest_writer_when_new_db(
           options.init_manifest_writer_when_new_db),
       skip_delete_obsolete_files_on_db_open(
-          options.skip_delete_obsolete_files_on_db_open),
-      skip_delete_obsolete_files_on_db_close(
-          options.skip_delete_obsolete_files_on_db_close) {
+          options.skip_delete_obsolete_files_on_db_open) {
   fs = env->GetFileSystem();
   clock = env->GetSystemClock().get();
   logger = info_log.get();
@@ -971,7 +957,8 @@ void ImmutableDBOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log, "            Options.wal_compression: %d",
                    wal_compression);
   ROCKS_LOG_HEADER(log, "            Options.atomic_flush: %d", atomic_flush);
-  ROCKS_LOG_HEADER(log, "            Options.avoid_unnecessary_blocking_io: %d",
+  ROCKS_LOG_HEADER(log,
+                   "            Options.avoid_unnecessary_blocking_io: %d",
                    avoid_unnecessary_blocking_io);
   ROCKS_LOG_HEADER(log, "                Options.persist_stats_to_disk: %u",
                    persist_stats_to_disk);
@@ -1013,14 +1000,10 @@ void ImmutableDBOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log, "      Options.xlog_bucket_id: %" PRIu16, xlog_bucket_id);
   ROCKS_LOG_HEADER(log, "      avoid_manifest_update_during_recovery: %s",
                    avoid_manifest_update_during_recovery ? "true" : "false");
-  ROCKS_LOG_HEADER(log, "      allow_reuse_aborted_lsn_after_recovery: %s",
-                   allow_reuse_aborted_lsn_after_recovery ? "true" : "false");
   ROCKS_LOG_HEADER(log, "      init_manifest_writer_when_new_db: %s",
                    init_manifest_writer_when_new_db ? "true" : "false");
   ROCKS_LOG_HEADER(log, "      skip_delete_obsolete_files_on_db_open: %s",
                    skip_delete_obsolete_files_on_db_open ? "true" : "false");
-  ROCKS_LOG_HEADER(log, "      skip_delete_obsolete_files_on_db_close: %s",
-                   skip_delete_obsolete_files_on_db_close ? "true" : "false");
 }
 
 bool ImmutableDBOptions::IsWalDirSameAsDBPath() const {
@@ -1132,7 +1115,8 @@ void MutableDBOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log,
                    "                     Options.wal_bytes_per_sync: %" PRIu64,
                    wal_bytes_per_sync);
-  ROCKS_LOG_HEADER(log, "                  Options.strict_bytes_per_sync: %d",
+  ROCKS_LOG_HEADER(log,
+                   "                  Options.strict_bytes_per_sync: %d",
                    strict_bytes_per_sync);
   ROCKS_LOG_HEADER(log,
                    "      Options.compaction_readahead_size: %" ROCKSDB_PRIszt,

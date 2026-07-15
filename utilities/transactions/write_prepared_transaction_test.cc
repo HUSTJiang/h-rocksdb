@@ -193,13 +193,8 @@ TEST(PreparedHeap, Concurrent) {
   }
 }
 
-class WriteBatchWithIndexTest : public testing::Test,
-                                public testing::WithParamInterface<bool> {};
-
-INSTANTIATE_TEST_CASE_P(WriteBatchWithIndexTest, WriteBatchWithIndexTest, testing::Bool());
-
 // Test that WriteBatchWithIndex correctly counts the number of sub-batches
-TEST_P(WriteBatchWithIndexTest, SubBatchCnt) {
+TEST(WriteBatchWithIndex, SubBatchCnt) {
   ColumnFamilyOptions cf_options;
   std::string cf_name = "two";
   DB* db;
@@ -214,7 +209,7 @@ TEST_P(WriteBatchWithIndexTest, SubBatchCnt) {
   size_t batch_cnt = 1;
   size_t save_points = 0;
   std::vector<size_t> batch_cnt_at;
-  WriteBatchWithIndex batch(db->DefaultColumnFamily()->GetComparator(), 0, GetParam(),
+  WriteBatchWithIndex batch(db->DefaultColumnFamily()->GetComparator(), 0, true,
                             0);
   ASSERT_EQ(batch_cnt, batch.SubBatchCnt());
   batch_cnt_at.push_back(batch_cnt);
@@ -4069,4 +4064,3 @@ int main(int argc, char** argv) {
   }
   return RUN_ALL_TESTS();
 }
-

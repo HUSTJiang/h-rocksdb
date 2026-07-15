@@ -1083,8 +1083,6 @@ Status DBImpl::CompactRangeInternal(const CompactRangeOptions& options,
 
       ReadOptions ro;
       ro.total_order_seek = true;
-      // Do not use disk cache when compacting
-      ro.ioType = static_cast<uint8_t>(rocksdb::IOType::kDelta);
       bool overlap;
       for (int level = 0;
            level < current_version->storage_info()->num_non_empty_levels();
@@ -1803,10 +1801,6 @@ Status DBImpl::Flush(const FlushOptions& flush_options,
     s = AtomicFlushMemTables(flush_options, FlushReason::kManualFlush,
                              {cfh->cfd()});
   } else {
-    {
-      InstrumentedMutexLock l(&mutex_);
-      error_handler_.ClearBGError();
-    }
     s = FlushMemTable(cfh->cfd(), flush_options, FlushReason::kManualFlush);
   }
 
@@ -3929,7 +3923,7 @@ void DBImpl::GetSnapshotContext(
     if ((*snapshot_checker_ptr)->UseCustomJobSnapshot()) {
       SequenceNumber job_snapshot_seq =
           (*snapshot_checker_ptr)->GetCustomJobSnapshotSequenceNumber();
-      job_snapshot = GetSnapshotImpl(job_snapshot_seq, false, false, true);
+      job_snapshot = GetSnapshotImpl(job_snapshot_seq, false, false);
       assert(job_snapshot);
     } else {
       job_snapshot =

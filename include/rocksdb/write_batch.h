@@ -43,7 +43,6 @@ class Slice;
 class ColumnFamilyHandle;
 struct SavePoints;
 struct SliceParts;
-class WriteBatchWithIndex;
 
 struct SavePoint {
   size_t size;  // size of rep_
@@ -379,7 +378,7 @@ class WriteBatch : public WriteBatchBase {
       return OptionState::kUnknown;
     }
   };
-  Status Iterate(Handler* handler, const WriteBatchWithIndex* wbwi=nullptr) const;
+  Status Iterate(Handler* handler) const;
 
   // Retrieve the serialized version of this batch.
   const std::string& Data() const { return rep_; }
@@ -469,9 +468,6 @@ class WriteBatch : public WriteBatchBase {
   struct ProtectionInfo;
   size_t GetProtectionBytesPerKey() const;
 
-  void SetIndex(const WriteBatchWithIndex* wbwi) { wbwi_ = wbwi; }
-  const WriteBatchWithIndex* GetIndex() const { return wbwi_; }
-
  private:
   friend class WriteBatchInternal;
   friend class LocalSavePoint;
@@ -518,7 +514,6 @@ class WriteBatch : public WriteBatchBase {
 
   size_t default_cf_ts_sz_ = 0;
 
-  const WriteBatchWithIndex* wbwi_ = nullptr;
  protected:
   std::string rep_;  // See comment in write_batch.cc for the format of rep_
 };

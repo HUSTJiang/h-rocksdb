@@ -73,8 +73,6 @@ struct IngestedFileInfo {
   Temperature file_temperature = Temperature::kUnknown;
   // Unique id of the file to be ingested
   UniqueId64x2 unique_id{};
-  // Key to insert into file_mapping
-  std::string file_mapping_key;
 };
 class ExternalSstFileIngestionJob {
  public:
@@ -176,8 +174,7 @@ class ExternalSstFileIngestionJob {
                                             CompactionStyle compaction_style,
                                             SequenceNumber last_seqno,
                                             IngestedFileInfo* file_to_ingest,
-                                            SequenceNumber* assigned_seqno,
-                                            bool use_for_gauss_ingest_file = false);
+                                            SequenceNumber* assigned_seqno);
 
   // File that we want to ingest behind always goes to the lowest level;
   // we just check that it fits in the level, that DB allows ingest_behind,

@@ -30,16 +30,6 @@ Status ImportColumnFamilyJob::Prepare(uint64_t next_file_number,
                                       SuperVersion* sv) {
   Status status;
 
-  // no add files to import, only for persist checkpoint meta and delete files
-  bool no_import_files = is_imported_ && (metadata_.size() == 0);
-  if (no_import_files) {
-    ROCKS_LOG_WARN(db_options_.info_log,
-                   "No files to import to column family %s, only for persist "
-                   "checkpoint meta",
-                   cfd_->GetName().c_str());
-    return status;
-  }
-
   // Read the information of files we are importing
   for (const auto& file_metadata : metadata_) {
     const auto file_path = file_metadata.db_path + "/" + file_metadata.name;
@@ -129,52 +119,6 @@ Status ImportColumnFamilyJob::Run() {
         static_cast<uint64_t>(temp_current_time);
   }
 
-  if (is_imported_) {
-    edit_.SetColumnFamily(cfd_->GetID());
-
-    for (const auto& file : deleted_files_) {
-      edit_.DeleteFile(file.level, file.file_number);
-    }
-
-    SequenceNumber largest_seqno = 0;
-    for (size_t i = 0; i < files_to_import_.size(); ++i) {
-      const auto& f = files_to_import_[i];
-      const auto& file_metadata = metadata_[i];
-
-      edit_.AddFile(
-          file_metadata.level, f.fd.GetNumber(), f.fd.GetPathId(),
-          f.fd.GetFileSize(), f.smallest_internal_key, f.largest_internal_key,
-          file_metadata.smallest_seqno, file_metadata.largest_seqno,
-          file_metadata.non_zero_smallest_seqno, false,
-          file_metadata.temperature, kInvalidBlobFileNumber,
-          oldest_ancester_time, current_time, file_metadata.epoch_number,
-          kUnknownFileChecksum, kUnknownFileChecksumFuncName, f.unique_id, 0,
-          file_metadata.origin_name);
-
-      largest_seqno = std::max(largest_seqno, file_metadata.largest_seqno);
-    }
-
-    // ImportColumnFamily(): is_imported_ == true
-    // CreateColumnFamilyWithImport() or CreateColumnFamilyWithFullImport:
-    // is_imported_ == false
-    if (is_imported_) {
-      if (largest_seqno <= versions_->LastSequence()) {
-        largest_seqno = versions_->LastSequence() + 1;
-      }
-      edit_.SetIsImported(true);
-      edit_.SetSequenceNumber(largest_seqno);
-      edit_.SetCheckpointMeta(checkpoint_meta_);
-    }
-
-    // If incoming sequence number is higher, update local sequence number.
-    if (largest_seqno > versions_->LastSequence()) {
-      versions_->SetLastAllocatedSequence(largest_seqno);
-      versions_->SetLastPublishedSequence(largest_seqno);
-      versions_->SetLastSequence(largest_seqno);
-    }
-
-    return Status::OK();
-  }
   // Recover files' epoch number using dummy VersionStorageInfo
   VersionBuilder dummy_version_builder(
       cfd_->current()->version_set()->file_options(), cfd_->ioptions(),
@@ -195,12 +139,10 @@ Status ImportColumnFamilyJob::Run() {
     dummy_version_edit.AddFile(
         file_metadata.level, f.fd.GetNumber(), f.fd.GetPathId(),
         f.fd.GetFileSize(), f.smallest_internal_key, f.largest_internal_key,
-        file_metadata.smallest_seqno, file_metadata.largest_seqno,
-        file_metadata.non_zero_smallest_seqno, false, file_metadata.temperature,
-        kInvalidBlobFileNumber, oldest_ancester_time, current_time,
-        file_metadata.epoch_number, kUnknownFileChecksum,
-        kUnknownFileChecksumFuncName, f.unique_id, 0,
-        file_metadata.origin_name);
+        file_metadata.smallest_seqno, file_metadata.largest_seqno, file_metadata.non_zero_smallest_seqno, false,
+        file_metadata.temperature, kInvalidBlobFileNumber, oldest_ancester_time,
+        current_time, file_metadata.epoch_number, kUnknownFileChecksum,
+        kUnknownFileChecksumFuncName, f.unique_id, 0);
     s = dummy_version_builder.Apply(&dummy_version_edit);
   }
   if (s.ok()) {
@@ -317,16 +259,12 @@ Status ImportColumnFamilyJob::GetIngestedFileInfo(
 
   // Get the external file properties
   auto props = table_reader->GetTableProperties();
-  if (props->num_entries == 0 && props->num_range_deletions == 0) {
-    return Status::InvalidArgument("File contain no entries");
-  }
 
   // Set original_seqno to 0.
   file_to_import->original_seqno = 0;
 
   // Get number of entries in table
   file_to_import->num_entries = props->num_entries;
-  file_to_import->num_range_deletions = props->num_range_deletions;
 
   // If the importing files were exported with Checkpoint::ExportColumnFamily(),
   // we cannot simply recompute smallest and largest used to truncate range
@@ -400,4 +338,3 @@ Status ImportColumnFamilyJob::GetIngestedFileInfo(
   return status;
 }
 }  // namespace ROCKSDB_NAMESPACE
-

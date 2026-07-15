@@ -595,8 +595,8 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
     std::string dir_to_sync;
     if (type == kTableFile) {
       // evict from cache
+      TableCache::Evict(table_cache_.get(), number);
       fname = MakeTableFileName(candidate_file.file_path, number);
-      TableCache::Evict(table_cache_.get(), fname);
       dir_to_sync = candidate_file.file_path;
     } else if (type == kBlobFile) {
       fname = BlobFileName(candidate_file.file_path, number);
@@ -707,32 +707,6 @@ void DBImpl::DeleteObsoleteFiles() {
   }
   job_context.Clean();
   mutex_.Lock();
-}
-
-void DBImpl::BackgroundDeleteObsoleteFiles() {
-  TEST_SYNC_POINT("BackgroundDeleteObsoleteFiles::Begin");
-
-  if (disable_delete_obsolete_files_ > 0) {
-    return;
-  }
-
-  ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                 "Execute once background delete obsolete files");
-
-  // Job id == 0 means that this is not our background process, but rather
-  // user thread
-  JobContext job_context(0);
-  {
-    InstrumentedMutexLock l(&mutex_);
-    FindObsoleteFiles(&job_context, true);
-  }
-
-  if (job_context.HaveSomethingToDelete()) {
-    PurgeObsoleteFiles(job_context);
-  }
-  job_context.Clean();
-
-  TEST_SYNC_POINT("BackgroundDeleteObsoleteFiles::After");
 }
 
 uint64_t FindMinPrepLogReferencedByMemTable(

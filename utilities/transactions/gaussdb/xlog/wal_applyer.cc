@@ -150,7 +150,13 @@ Status WalApplyerHandlerWithTwoPhaseTxn::MarkEndPrepareXIDAndLSN(
     return s;
   }
 
-  TwoPhaseTxnHandle* handle = two_phase_txn_mgr_->CreateTwoPhaseTxnHandle(tmp_xid);
+  TwoPhaseTxnHandle* handle = two_phase_txn_mgr_->GetTwoPhaseTxnHandle(tmp_xid);
+  if (handle) {
+    assert(TwoPhaseTxnIsFinished(handle->state) || handle->state == TwoPhaseTxnState::Prepared);
+    return Status::OK();
+  }
+
+  handle = two_phase_txn_mgr_->CreateTwoPhaseTxnHandle(tmp_xid);
   assert(handle);
   handle->SetPreparing();
 
@@ -176,6 +182,12 @@ Status WalApplyerHandlerWithTwoPhaseTxn::MarkCommitXIDAndCSNAndLSN(
   }
 
   TwoPhaseTxnHandle* handle = two_phase_txn_mgr_->GetTwoPhaseTxnHandle(tmp_xid);
+  if (UNLIKELY(handle == nullptr)) {
+    s = ApplyToCsnlog(unprep_seqs, csn);
+    two_phase_txn_mgr_->DeleteTwoPhaseXid(tmp_xid);
+    return s;
+  }
+
   assert(handle);
   assert(handle->state == TwoPhaseTxnState::Prepared);
   handle->SetCommitting();

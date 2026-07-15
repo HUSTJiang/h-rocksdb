@@ -78,32 +78,4 @@ inline Xid UnpackXidCommitInProgress(CommitSequenceNumber csn) {
   return csn & MAX_COMMITSEQNO;
 }
 
-/*
- * map write log sequence number to commit sequence number
- */
-class LsnCsnLog {
- public:
-  LsnCsnLog();
-  ~LsnCsnLog();
-
-  Status CSNLogSetCommitSeqNo(uint64_t *lsnarray, size_t arraylen, CommitSequenceNumber csn);
-  Status CSNLogGetCommitSeqNo(uint64_t lsn, CommitSequenceNumber &csn);
-
-  void Init(const char *dir, std::shared_ptr<Logger> logger);
-  void CSNLOGShmemInit(const char *dir);
-  void BootStrapCSNLOG(void);
-  void StartupCSNLOG(uint64_t lsn);
-  void ShutdownCSNLOG(void);
-  void CheckPointCSNLOG(void);
-  void ExtendCSNLOG(uint64_t newestlsn);
-  void TruncateCSNLOG(uint64_t oldestlsn);
-
-  std::string ToString();
-
- private:
-  SpinMutex m_lock;
-  std::map<SequenceNumber, CommitSequenceNumber> m_mapping;
-  SequenceNumber m_oldestLsn{kMinUnCommittedSeq};
-};
-
 }  // namespace ROCKSDB_NAMESPACE

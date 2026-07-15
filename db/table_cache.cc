@@ -48,12 +48,9 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
-// static Slice GetSliceForFileNumber(const uint64_t* file_number) {
-//   return Slice(reinterpret_cast<const char*>(file_number),
-//                sizeof(*file_number));
-
-static Slice GetSliceForFileName(const std::string& file_name) {
-  return Slice(file_name);
+static Slice GetSliceForFileNumber(const uint64_t* file_number) {
+  return Slice(reinterpret_cast<const char*>(file_number),
+              sizeof(*file_number));
 }
 
 void AppendVarint64(IterKey* key, uint64_t v) {
@@ -163,12 +160,8 @@ Status TableCache::FindTable(
     bool skip_filters, int level, bool prefetch_index_and_filter_in_cache,
     size_t max_file_size_for_l0_meta_pin, Temperature file_temperature) {
   PERF_TIMER_GUARD_WITH_CLOCK(find_table_nanos, ioptions_.clock);
-  // uint64_t number = file_meta.fd.GetNumber();
-  // Slice key = GetSliceForFileNumber(&number);
-  // Support the same sst file name in different column family paths.
-  std::string file_name =
-      TableFileName(ioptions_.cf_paths, file_meta.fd.GetNumber(), file_meta.fd.GetPathId());
-  Slice key = GetSliceForFileName(file_name);
+  uint64_t number = file_meta.fd.GetNumber();
+  Slice key = GetSliceForFileNumber(&number);
   *handle = cache_.Lookup(key);
   TEST_SYNC_POINT_CALLBACK("TableCache::FindTable:0",
                            const_cast<bool*>(&no_io));
@@ -637,10 +630,8 @@ size_t TableCache::GetMemoryUsageByTableReader(
   return ret;
 }
 
-void TableCache::Evict(Cache* cache, const std::string& file_name) {
-  // cache->Erase(GetSliceForFileNumber(&file_number));
-  // Support the same sst file name in different column family paths.
-  cache->Erase(GetSliceForFileName(file_name));
+void TableCache::Evict(Cache* cache, uint64_t file_number) {
+  cache->Erase(GetSliceForFileNumber(&file_number));
 }
 
 uint64_t TableCache::ApproximateOffsetOf(
