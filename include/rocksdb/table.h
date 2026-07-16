@@ -661,6 +661,8 @@ struct BlockBasedTableOptions {
 struct BlockBasedTablePropertyNames {
   // value of this properties is a fixed int32 number.
   static const std::string kIndexType;
+  // value of this properties is a fixed int32 number.
+  static const std::string kIndexShorteningMode;
   // value is "1" for true and "0" for false.
   static const std::string kWholeKeyFiltering;
   // value is "1" for true and "0" for false.

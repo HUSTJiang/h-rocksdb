@@ -119,52 +119,6 @@ Status ImportColumnFamilyJob::Run() {
         static_cast<uint64_t>(temp_current_time);
   }
 
-  if (is_imported_) {
-    edit_.SetColumnFamily(cfd_->GetID());
-
-    for (const auto& file : deleted_files_) {
-      edit_.DeleteFile(file.level, file.file_number);
-    }
-
-    SequenceNumber largest_seqno = 0;
-    for (size_t i = 0; i < files_to_import_.size(); ++i) {
-      const auto& f = files_to_import_[i];
-      const auto& file_metadata = metadata_[i];
-
-      edit_.AddFile(
-          file_metadata.level, f.fd.GetNumber(), f.fd.GetPathId(),
-          f.fd.GetFileSize(), f.smallest_internal_key, f.largest_internal_key,
-          file_metadata.smallest_seqno, file_metadata.largest_seqno,
-          file_metadata.non_zero_smallest_seqno, false,
-          file_metadata.temperature, kInvalidBlobFileNumber,
-          oldest_ancester_time, current_time, file_metadata.epoch_number,
-          kUnknownFileChecksum, kUnknownFileChecksumFuncName, f.unique_id, 0,
-          0 /* logical_level */, file_metadata.origin_name);
-
-      largest_seqno = std::max(largest_seqno, file_metadata.largest_seqno);
-    }
-
-    // ImportColumnFamily(): is_imported_ == true
-    // CreateColumnFamilyWithImport() or CreateColumnFamilyWithFullImport:
-    // is_imported_ == false
-    if (is_imported_) {
-      if (largest_seqno <= versions_->LastSequence()) {
-        largest_seqno = versions_->LastSequence() + 1;
-      }
-      edit_.SetIsImported(true);
-      edit_.SetSequenceNumber(largest_seqno);
-      edit_.SetCheckpointMeta(checkpoint_meta_);
-    }
-
-    // If incoming sequence number is higher, update local sequence number.
-    if (largest_seqno > versions_->LastSequence()) {
-      versions_->SetLastAllocatedSequence(largest_seqno);
-      versions_->SetLastPublishedSequence(largest_seqno);
-      versions_->SetLastSequence(largest_seqno);
-    }
-
-    return Status::OK();
-  }
   // Recover files' epoch number using dummy VersionStorageInfo
   VersionBuilder dummy_version_builder(
       cfd_->current()->version_set()->file_options(), cfd_->ioptions(),
@@ -189,8 +143,7 @@ Status ImportColumnFamilyJob::Run() {
         file_metadata.non_zero_smallest_seqno, false, file_metadata.temperature,
         kInvalidBlobFileNumber, oldest_ancester_time, current_time,
         file_metadata.epoch_number, kUnknownFileChecksum,
-        kUnknownFileChecksumFuncName, f.unique_id, 0,
-        0 /* logical_level */, file_metadata.origin_name);
+        kUnknownFileChecksumFuncName, f.unique_id, 0);
     s = dummy_version_builder.Apply(&dummy_version_edit);
   }
   if (s.ok()) {

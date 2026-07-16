@@ -27,6 +27,7 @@
 #include <sys/sysctl.h>
 #endif
 #include <atomic>
+#include <array>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstddef>
@@ -145,6 +146,8 @@ DEFINE_string(
     "approximatesizerandom,"
     "randomwithverify,"
     "randommixupdputdel,"
+    "mixverifyinit,"
+    "verifygetall,"
     "fill100K,"
     "crc32c,"
     "xxhash,"
@@ -203,6 +206,9 @@ DEFINE_string(
     "random keys\n"
     "\trandommixupdputdel -- N threads doing single-key random mix of "
     "update+randomtransaction+delete (index-CF aware, no 3-key verify)\n"
+    "\tmixverifyinit -- initialize a shadow state with point Gets for the "
+    "random mix verifier\n"
+    "\tverifygetall -- verify every expected key with an individual DB::Get\n"
     "\tappendrandom  -- N threads doing read-modify-write with "
     "growing values\n"
     "\tmergerandom   -- same as updaterandom/appendrandom using merge"
@@ -350,6 +356,11 @@ DEFINE_uint32(hash_cuckoo_filter_capacity, 1000000,
               "Per-partition Cuckoo Filter capacity (number of entries). "
               "Only used when hash_cuckoo_filter_enabled is true. "
               "Default: 1000000");
+
+DEFINE_uint32(hash_overflow_bitset_capacity, 0,
+              "Per-partition bucket count for hash filter overflow "
+              "bucket-miss bitsets. 0 means 4 * "
+              "hash_cuckoo_filter_capacity. Default: 0");
 
 DEFINE_bool(hash_filter_mmap_enabled, false,
             "Enable the mmap-backed secondary storage for hash filters. "
@@ -959,6 +970,22 @@ DEFINE_bool(
     mix_delete_if_exists, false,
     "If true, delete branch in randommixupdputdel becomes conditional: "
     "it does a Get first and deletes only when key exists.");
+DEFINE_bool(
+    mix_verify_get_all, false,
+    "Track randommixupdputdel state and verify every key with point Gets. "
+    "Requires the mixverifyinit/verifygetall benchmarks.");
+DEFINE_int64(
+    mix_verify_key_count, 0,
+    "Number of integer keys checked by mixverifyinit/verifygetall. "
+    "Zero uses --num.");
+DEFINE_int64(
+    mix_verify_prefill_count, 0,
+    "Number of keys expected to exist before randommixupdputdel. "
+    "Zero uses --mix_verify_key_count.");
+DEFINE_bool(
+    mix_verify_deterministic_prefill, false,
+    "Write and verify key-derived deterministic values during the A1 "
+    "correctness prefill.");
 
 DEFINE_bool(optimize_filters_for_hits,
             ROCKSDB_NAMESPACE::Options().optimize_filters_for_hits,
@@ -2753,6 +2780,19 @@ class Benchmark {
   std::vector<uint64_t> unique_random_mt_values_;
   std::atomic<uint64_t> unique_random_mt_next_{0};
 
+  struct MixVerifyExpectedEntry {
+    bool present = false;
+    std::string value;
+  };
+  std::vector<MixVerifyExpectedEntry> mix_verify_expected_;
+  int64_t mix_verify_key_count_ = 0;
+  std::atomic<int64_t> mix_verify_operation_mismatches_{0};
+  bool mix_verify_state_ready_ = false;
+  static constexpr size_t kMixVerifyLockCount = 4096;
+  // Striped locks serialize the shadow state with the corresponding DB
+  // operation for a key while keeping unrelated keys concurrent.
+  std::array<std::mutex, kMixVerifyLockCount> mix_verify_key_mutexes_;
+
   class ErrorHandlerListener : public EventListener {
    public:
     ErrorHandlerListener()
@@ -3590,6 +3630,12 @@ class Benchmark {
         method = &Benchmark::RandomWithVerify;
       } else if (name == "randommixupdputdel") {
         method = &Benchmark::RandomMixUpdPutDel;
+      } else if (name == "mixverifyinit") {
+        method = &Benchmark::InitializeMixVerifyState;
+        num_threads = 1;
+      } else if (name == "verifygetall") {
+        method = &Benchmark::VerifyMixPointGets;
+        num_threads = 1;
       } else if (name == "fillseekseq") {
         method = &Benchmark::WriteSeqSeekSeq;
       } else if (name == "compact") {
@@ -4199,6 +4245,8 @@ class Benchmark {
       options.hash_fanout = FLAGS_hash_fanout;
       options.hash_cuckoo_filter_enabled = FLAGS_hash_cuckoo_filter_enabled;
       options.hash_cuckoo_filter_capacity = FLAGS_hash_cuckoo_filter_capacity;
+      options.hash_overflow_bitset_capacity =
+          FLAGS_hash_overflow_bitset_capacity;
       options.hash_filter_mmap_enabled = FLAGS_hash_filter_mmap_enabled;
       options.hash_filter_max_resident_filter_bytes =
         FLAGS_hash_filter_max_resident_filter_bytes;
@@ -4982,6 +5030,18 @@ class Benchmark {
     unique_random_mt_next_.store(0, std::memory_order_relaxed);
   }
 
+  void GenerateMixVerifyPrefillValue(uint64_t key_id,
+                                     std::string* value) const {
+    assert(value != nullptr);
+    value->resize(static_cast<size_t>(value_size));
+    for (size_t i = 0; i < static_cast<size_t>(value_size); ++i) {
+      const uint8_t key_byte =
+          static_cast<uint8_t>(key_id >> ((i % 8) * 8));
+      (*value)[static_cast<size_t>(i)] =
+          static_cast<char>(key_byte ^ static_cast<uint8_t>(0x5a + 17 * i));
+    }
+  }
+
   void WriteUniqueRandomMT(ThreadState* thread) {
     if (FLAGS_num_multi_db > 0) {
       fprintf(stderr,
@@ -5007,6 +5067,7 @@ class Benchmark {
     const uint64_t total = unique_random_mt_values_.size();
     std::unique_ptr<const char[]> key_guard;
     Slice key = AllocateKey(&key_guard);
+    std::string deterministic_value;
 
     while (true) {
       const uint64_t begin = unique_random_mt_next_.fetch_add(
@@ -5027,7 +5088,13 @@ class Benchmark {
         }
         const uint64_t rand_num = unique_random_mt_values_[pos];
         GenerateKeyFromInt(rand_num, FLAGS_num, &key);
-        Slice val = gen.Generate();
+        Slice val;
+        if (FLAGS_mix_verify_deterministic_prefill) {
+          GenerateMixVerifyPrefillValue(rand_num, &deterministic_value);
+          val = Slice(deterministic_value);
+        } else {
+          val = gen.Generate();
+        }
 
         if (FLAGS_num_column_families <= 1) {
           batch.Put(key, val);
@@ -5118,19 +5185,31 @@ class Benchmark {
     }
   }
 
+  bool IsHashIndexCase() const {
+    return HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
+           FLAGS_num_column_families > 1;
+  }
+
+  ColumnFamilyHandle* HashIndexColumnFamily(
+      DBWithColumnFamilies* db_with_cfh) {
+    if (db_with_cfh->num_created.load(std::memory_order_acquire) > 1 &&
+        db_with_cfh->cfh.size() > 1 && db_with_cfh->cfh[1] != nullptr) {
+      return db_with_cfh->cfh[1];
+    }
+    fprintf(stderr, "Hash benchmark requires an index column family.\n");
+    ErrorExit();
+    return nullptr;
+  }
+
   ColumnFamilyHandle* SelectColumnFamily(DBWithColumnFamilies* db_with_cfh,
                                          int64_t key_seed) {
     if (FLAGS_num_column_families <= 1) {
       return db_with_cfh->db->DefaultColumnFamily();
     }
-    // Hash-compaction benchmarks expect all user reads/writes/deletes to land
-    // in the named index CF. Avoid depending on probability routing state
-    // after reopen/use_existing_db workflows.
-    if (HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
-        !FLAGS_index_column_family_name.empty() &&
-        db_with_cfh->num_created.load(std::memory_order_acquire) > 1 &&
-        db_with_cfh->cfh.size() > 1 && db_with_cfh->cfh[1] != nullptr) {
-      return db_with_cfh->cfh[1];
+    // Hash-compaction benchmarks keep all user data in the index CF. Do not
+    // depend on the configured probability distribution or CF name here.
+    if (IsHashIndexCase()) {
+      return HashIndexColumnFamily(db_with_cfh);
     }
     return db_with_cfh->GetCfh(key_seed);
   }
@@ -7407,12 +7486,236 @@ class Benchmark {
     thread->stats.AddMessage(msg);
   }
 
+  bool IsHashMixVerifyCase() const {
+    return IsHashIndexCase();
+  }
+
+  std::mutex& MixVerifyKeyMutex(uint64_t key_id) {
+    return mix_verify_key_mutexes_[key_id % kMixVerifyLockCount];
+  }
+
+  void CheckMixVerifyRead(uint64_t key_id, const Status& status,
+                          const Slice& actual_value, const char* operation) {
+    if (!FLAGS_mix_verify_get_all) {
+      return;
+    }
+    bool matches = mix_verify_state_ready_ &&
+                   key_id < mix_verify_expected_.size();
+    if (matches) {
+      const MixVerifyExpectedEntry& expected = mix_verify_expected_[key_id];
+      matches = expected.present
+                    ? status.ok() && actual_value == Slice(expected.value)
+                    : status.IsNotFound();
+    }
+    if (matches) {
+      return;
+    }
+    const int64_t mismatch_count =
+        mix_verify_operation_mismatches_.fetch_add(1, std::memory_order_relaxed);
+    if (mismatch_count < 8) {
+      const char* expected = "out-of-range";
+      if (mix_verify_state_ready_ && key_id < mix_verify_expected_.size()) {
+        expected = mix_verify_expected_[key_id].present ? "value" : "NotFound";
+      }
+      fprintf(stderr,
+              "A1 point-Get mismatch during %s: key_id=%" PRIu64
+              " expected=%s actual=%s\n",
+              operation, key_id, expected, status.ToString().c_str());
+    }
+  }
+
+  void InitializeMixVerifyState(ThreadState* thread) {
+    if (!FLAGS_mix_verify_get_all) {
+      fprintf(stderr,
+              "mixverifyinit requires --mix_verify_get_all=true.\n");
+      ErrorExit();
+    }
+    if (FLAGS_num_multi_db > 1 || FLAGS_use_existing_keys ||
+        keys_per_prefix_ != 0 ||
+        user_timestamp_size_ != 0 ||
+        !FLAGS_mix_verify_deterministic_prefill) {
+      fprintf(stderr,
+              "mixverifyinit requires one DB, generated integer keys, "
+              "keys_per_prefix=0, no user timestamps, and deterministic "
+              "prefill values.\n");
+      ErrorExit();
+    }
+    if (db_.db == nullptr) {
+      fprintf(stderr, "mixverifyinit requires the primary DB handle.\n");
+      ErrorExit();
+    }
+
+    const int64_t key_count =
+        FLAGS_mix_verify_key_count > 0 ? FLAGS_mix_verify_key_count : FLAGS_num;
+    const int64_t prefill_count = FLAGS_mix_verify_prefill_count > 0
+                                      ? FLAGS_mix_verify_prefill_count
+                                      : key_count;
+    if (key_count <= 0 || prefill_count < 0 || prefill_count > key_count) {
+      fprintf(stderr,
+              "Invalid mix verification range: key_count=%" PRIi64
+              " prefill_count=%" PRIi64 "\n",
+              key_count, prefill_count);
+      ErrorExit();
+    }
+
+    mix_verify_expected_.clear();
+    mix_verify_expected_.resize(static_cast<size_t>(key_count));
+    mix_verify_key_count_ = key_count;
+    mix_verify_operation_mismatches_.store(0, std::memory_order_relaxed);
+    mix_verify_state_ready_ = false;
+
+    DBWithColumnFamilies* db_with_cfh = &db_;
+    DB* db = db_with_cfh->db;
+    ReadOptions options = read_options_;
+    const Snapshot* snapshot = db->GetSnapshot();
+    options.snapshot = snapshot;
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+    PinnableSlice actual_value;
+    std::string deterministic_value;
+    int64_t mismatches = 0;
+    int64_t present = 0;
+    int64_t not_found = 0;
+    const bool hash_case = IsHashMixVerifyCase();
+
+    for (int64_t key_id = 0; key_id < key_count; ++key_id) {
+      GenerateKeyFromInt(static_cast<uint64_t>(key_id), FLAGS_num, &key);
+      ColumnFamilyHandle* cfh =
+          hash_case ? HashIndexColumnFamily(db_with_cfh)
+                    : SelectColumnFamily(db_with_cfh, key_id);
+      actual_value.Reset();
+      Status status = db->Get(options, cfh, key, &actual_value);
+      thread->stats.FinishedOps(db_with_cfh, db, 1, kRead);
+      MixVerifyExpectedEntry& expected =
+          mix_verify_expected_[static_cast<size_t>(key_id)];
+      if (key_id < prefill_count) {
+        GenerateMixVerifyPrefillValue(static_cast<uint64_t>(key_id),
+                                      &deterministic_value);
+        if (status.ok() && actual_value == Slice(deterministic_value)) {
+          expected.present = true;
+          expected.value = deterministic_value;
+          ++present;
+        } else {
+          if (mismatches < 8) {
+            fprintf(stderr,
+                    "A1 initial point-Get mismatch: key_id=%" PRIi64
+                    " expected=deterministic-value actual=%s%s\n",
+                    key_id, status.ToString().c_str(),
+                    status.ok() ? "(value_mismatch)" : "");
+          }
+          ++mismatches;
+        }
+      } else if (status.IsNotFound()) {
+        ++not_found;
+      } else {
+        if (mismatches < 8) {
+          fprintf(stderr,
+                  "A1 initial point-Get mismatch: key_id=%" PRIi64
+                  " expected=NotFound actual=%s\n",
+                  key_id, status.ToString().c_str());
+        }
+        ++mismatches;
+      }
+    }
+    db->ReleaseSnapshot(snapshot);
+
+    if (mismatches != 0) {
+      fprintf(stdout,
+              "A1_POINT_GET_INIT FAIL checked=%" PRIi64
+              " present=%" PRIi64 " not_found=%" PRIi64
+              " mismatches=%" PRIi64 "\n",
+              key_count, present, not_found, mismatches);
+      ErrorExit();
+    }
+    mix_verify_state_ready_ = true;
+    fprintf(stdout,
+            "A1_POINT_GET_INIT PASS checked=%" PRIi64
+            " present=%" PRIi64 " not_found=%" PRIi64
+            " mismatches=0\n",
+            key_count, present, not_found);
+  }
+
+  void VerifyMixPointGets(ThreadState* thread) {
+    if (!FLAGS_mix_verify_get_all || !mix_verify_state_ready_ ||
+        db_.db == nullptr) {
+      fprintf(stderr,
+              "verifygetall requires a completed mixverifyinit and "
+              "--mix_verify_get_all=true.\n");
+      ErrorExit();
+    }
+
+    DBWithColumnFamilies* db_with_cfh = &db_;
+    DB* db = db_with_cfh->db;
+    ReadOptions options = read_options_;
+    const Snapshot* snapshot = db->GetSnapshot();
+    options.snapshot = snapshot;
+    std::unique_ptr<const char[]> key_guard;
+    Slice key = AllocateKey(&key_guard);
+    PinnableSlice actual_value;
+    int64_t mismatches = 0;
+    int64_t present = 0;
+    int64_t not_found = 0;
+    const bool hash_case = IsHashMixVerifyCase();
+
+    for (int64_t key_id = 0; key_id < mix_verify_key_count_; ++key_id) {
+      GenerateKeyFromInt(static_cast<uint64_t>(key_id), FLAGS_num, &key);
+      ColumnFamilyHandle* cfh =
+          hash_case ? HashIndexColumnFamily(db_with_cfh)
+                    : SelectColumnFamily(db_with_cfh, key_id);
+      actual_value.Reset();
+      Status status = db->Get(options, cfh, key, &actual_value);
+      thread->stats.FinishedOps(db_with_cfh, db, 1, kRead);
+      const MixVerifyExpectedEntry& expected =
+          mix_verify_expected_[static_cast<size_t>(key_id)];
+      bool matches = false;
+      if (expected.present) {
+        ++present;
+        matches = status.ok() && actual_value == Slice(expected.value);
+      } else {
+        ++not_found;
+        matches = status.IsNotFound();
+      }
+      if (!matches) {
+        if (mismatches < 8) {
+          fprintf(stderr,
+                  "A1 final point-Get mismatch: key_id=%" PRIi64
+                  " expected=%s actual=%s\n",
+                  key_id, expected.present ? "value" : "NotFound",
+                  status.ToString().c_str());
+        }
+        ++mismatches;
+      }
+    }
+    db->ReleaseSnapshot(snapshot);
+
+    const int64_t operation_mismatches =
+        mix_verify_operation_mismatches_.load(std::memory_order_relaxed);
+    const int64_t total_mismatches = mismatches + operation_mismatches;
+    fprintf(stdout,
+            "A1_POINT_GET_VERIFY %s checked=%" PRIi64
+            " present=%" PRIi64 " not_found=%" PRIi64
+            " operation_mismatches=%" PRIi64 " final_mismatches=%" PRIi64
+            "\n",
+            total_mismatches == 0 ? "PASS" : "FAIL", mix_verify_key_count_,
+            present, not_found, operation_mismatches, mismatches);
+    if (total_mismatches != 0) {
+      ErrorExit();
+    }
+  }
+
   // Single-key mixed workload for index-CF/hash-filter evaluation:
   // update + put_if_unique + delete, without 3-key verify semantics.
   // In hash cases, all operations are forced to the index CF.
   void RandomMixUpdPutDel(ThreadState* thread) {
     ReadOptions options = read_options_;
     RandomGenerator gen;
+    if (FLAGS_mix_verify_get_all &&
+        (!mix_verify_state_ready_ || mix_verify_key_count_ < FLAGS_num)) {
+      fprintf(stderr,
+              "randommixupdputdel point-Get verification requires "
+              "mixverifyinit and a verification range covering --num.\n");
+      ErrorExit();
+    }
     // Correctness-preserving optimization:
     // The workload only needs Get status (found/not found) before write/skip.
     // Use pinnable slices to avoid copying value bytes into std::string.
@@ -7456,13 +7759,15 @@ class Benchmark {
       GenerateKeyFromInt(key_rand, FLAGS_num, &key);
 
       ColumnFamilyHandle* cfh = SelectColumnFamily(db_with_cfh, key_rand);
-      const bool enforce_index_cf =
-          HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
-          !FLAGS_index_column_family_name.empty() &&
-          FLAGS_num_column_families > 1;
+      const bool enforce_index_cf = IsHashIndexCase();
 
       const int dice = thread->rand.Next() % total_weight;
       if (dice < update_pct) {
+        std::unique_lock<std::mutex> key_lock(MixVerifyKeyMutex(key_rand),
+                                              std::defer_lock);
+        if (FLAGS_mix_verify_get_all) {
+          key_lock.lock();
+        }
         Slice ts;
         if (user_timestamp_size_ > 0) {
           ts = mock_app_clock_->Allocate(ts_guard.get());
@@ -7471,6 +7776,8 @@ class Benchmark {
 
         update_value.Reset();
         Status status = db->Get(options, cfh, key, &update_value);
+        CheckMixVerifyRead(static_cast<uint64_t>(key_rand), status, update_value,
+                           "update");
         if (status.ok()) {
           ++found;
         } else if (!status.IsNotFound()) {
@@ -7491,12 +7798,23 @@ class Benchmark {
           fprintf(stderr, "update put error: %s\n", s.ToString().c_str());
           ErrorExit();
         }
+        if (FLAGS_mix_verify_get_all) {
+          MixVerifyExpectedEntry& expected =
+              mix_verify_expected_[static_cast<size_t>(key_rand)];
+          expected.present = true;
+          expected.value.assign(val.data(), val.size());
+        }
         ++updates_done;
         thread->stats.FinishedOps(nullptr, db, 1, kUpdate);
       } else if (dice < update_pct + txn_pct) {
         // put_if_unique: Get first, Put only when key is absent.
         const int64_t txn_rand = thread->rand.Next() % FLAGS_num;
         GenerateKeyFromInt(txn_rand, FLAGS_num, &txn_key);
+        std::unique_lock<std::mutex> key_lock(MixVerifyKeyMutex(txn_rand),
+                                              std::defer_lock);
+        if (FLAGS_mix_verify_get_all) {
+          key_lock.lock();
+        }
         ColumnFamilyHandle* txn_cfh = SelectColumnFamily(db_with_cfh, txn_rand);
         Status gs;
         txn_old_value.Reset();
@@ -7506,6 +7824,8 @@ class Benchmark {
           gs = db->Get(options, db->DefaultColumnFamily(), txn_key,
                        &txn_old_value);
         }
+        CheckMixVerifyRead(static_cast<uint64_t>(txn_rand), gs, txn_old_value,
+                           "put_if_unique");
         if (gs.ok()) {
           ++found;
         } else if (gs.IsNotFound()) {
@@ -7531,6 +7851,12 @@ class Benchmark {
                       ps.ToString().c_str());
               ErrorExit();
             }
+            if (FLAGS_mix_verify_get_all) {
+              MixVerifyExpectedEntry& expected =
+                  mix_verify_expected_[static_cast<size_t>(txn_rand)];
+              expected.present = true;
+              expected.value.assign(val.data(), val.size());
+            }
           }
         } else {
           fprintf(stderr, "put_if_unique get error: %s\n", gs.ToString().c_str());
@@ -7539,6 +7865,11 @@ class Benchmark {
         ++txns_done;
         thread->stats.FinishedOps(nullptr, db, 1, kOthers);
       } else {
+        std::unique_lock<std::mutex> key_lock(MixVerifyKeyMutex(key_rand),
+                                              std::defer_lock);
+        if (FLAGS_mix_verify_get_all) {
+          key_lock.lock();
+        }
         bool should_delete = true;
         if (FLAGS_mix_delete_if_exists) {
           Slice ts;
@@ -7550,6 +7881,8 @@ class Benchmark {
           }
           update_value.Reset();
           Status gs = db->Get(options, cfh, key, &update_value);
+          CheckMixVerifyRead(static_cast<uint64_t>(key_rand), gs, update_value,
+                             "delete_if_exists");
           if (gs.ok()) {
             ++found;
             should_delete = true;
@@ -7573,6 +7906,12 @@ class Benchmark {
             fprintf(stderr, "delete error: %s\n", s.ToString().c_str());
             ErrorExit();
           }
+          if (FLAGS_mix_verify_get_all) {
+            MixVerifyExpectedEntry& expected =
+                mix_verify_expected_[static_cast<size_t>(key_rand)];
+            expected.present = false;
+            expected.value.clear();
+          }
         }
         ++deletes_done;
         thread->stats.FinishedOps(nullptr, db, 1, kDelete);
@@ -7586,20 +7925,6 @@ class Benchmark {
              updates_done, txns_done, deletes_done, readwrites_, found);
     thread->stats.AddMessage(msg);
 
-    if (thread->tid == 0 && HashTreeRouting::IsValidFanout(FLAGS_hash_fanout) &&
-        FLAGS_num_column_families > 1) {
-      ColumnFamilyHandle* default_cfh = db_.db->DefaultColumnFamily();
-      ReadOptions ro = read_options_;
-      ro.total_order_seek = true;
-      std::unique_ptr<Iterator> default_it(db_.db->NewIterator(ro, default_cfh));
-      default_it->SeekToFirst();
-      if (default_it->Valid()) {
-        fprintf(stderr,
-                "ERROR: default CF is not empty in hash case. key_size=%zu\n",
-                default_it->key().size());
-        ErrorExit();
-      }
-    }
   }
 
   // This is different from ReadWhileWriting because it does not use

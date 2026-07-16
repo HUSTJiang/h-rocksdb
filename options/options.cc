@@ -114,6 +114,8 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
       hash_fanout(options.hash_fanout),
       hash_cuckoo_filter_enabled(options.hash_cuckoo_filter_enabled),
       hash_cuckoo_filter_capacity(options.hash_cuckoo_filter_capacity),
+      hash_overflow_bitset_capacity(
+          options.hash_overflow_bitset_capacity),
       hash_filter_mmap_enabled(options.hash_filter_mmap_enabled),
       hash_filter_max_resident_filter_bytes(
           options.hash_filter_max_resident_filter_bytes),
@@ -458,6 +460,9 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
     ROCKS_LOG_HEADER(
         log, "        Options.hash_cuckoo_filter_capacity: %u",
         hash_cuckoo_filter_capacity);
+    ROCKS_LOG_HEADER(
+        log, "Options.hash_overflow_bitset_capacity: %u",
+        hash_overflow_bitset_capacity);
     ROCKS_LOG_HEADER(log, "             Options.hash_filter_mmap_enabled: %s",
                      hash_filter_mmap_enabled ? "true" : "false");
     ROCKS_LOG_HEADER(

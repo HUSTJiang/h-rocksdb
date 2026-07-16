@@ -351,6 +351,29 @@ class SingleTable {
     return false;
   }
 
+  inline bool DeleteTagFromBucketWithData(const size_t i, const uint32_t tag,
+                                          const UserData& expected_data) {
+    for (size_t j = 0; j < kTagsPerBucket; j++) {
+      if (ReadTag(i, j) != tag) {
+        continue;
+      }
+      if constexpr (kHasUserData) {
+        if (!(userdata_buckets_[i].data[j] == expected_data)) {
+          continue;
+        }
+      } else {
+        (void)expected_data;
+      }
+      assert(FindTagInBucket(i, tag) == true);
+      WriteTag(i, j, 0);
+      if constexpr (kHasUserData) {
+        userdata_buckets_[i].data[j] = UserData{};
+      }
+      return true;
+    }
+    return false;
+  }
+
   // -----------------------------------------------------------------------
   // Insertion
   // -----------------------------------------------------------------------

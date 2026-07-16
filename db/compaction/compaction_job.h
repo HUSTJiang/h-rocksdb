@@ -249,6 +249,8 @@ class CompactionJob {
 
   CompactionServiceJobStatus ProcessKeyValueCompactionWithCompactionService(
       SubcompactionState* sub_compact);
+  bool TryProcessHashBlockRoutingCompaction(SubcompactionState* sub_compact,
+                                            uint64_t prev_cpu_micros);
 
   // update the thread status for starting a compaction.
   void ReportStartedCompaction(Compaction* compaction);

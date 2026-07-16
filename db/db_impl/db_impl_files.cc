@@ -426,11 +426,15 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       candidate_files.size() + state.sst_delete_files.size() +
       state.blob_delete_files.size() + state.log_delete_files.size() +
       state.manifest_delete_files.size());
+  std::unordered_set<uint64_t> hash_index_sst_files_to_evict;
   // We may ignore the dbname when generating the file names.
   for (auto& file : state.sst_delete_files) {
     if (!file.only_delete_metadata) {
       candidate_files.emplace_back(
           MakeTableFileName(file.metadata->fd.GetNumber()), file.path);
+      if (file.is_hash_index_cf) {
+        hash_index_sst_files_to_evict.insert(file.metadata->fd.GetNumber());
+      }
     }
     if (file.metadata->table_reader_handle) {
       table_cache_->Release(file.metadata->table_reader_handle);
@@ -597,6 +601,8 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       // evict from cache
       TableCache::Evict(table_cache_.get(), number);
       fname = MakeTableFileName(candidate_file.file_path, number);
+      TableCache::Evict(table_cache_.get(), fname,
+                        hash_index_sst_files_to_evict.count(number) != 0);
       dir_to_sync = candidate_file.file_path;
     } else if (type == kBlobFile) {
       fname = BlobFileName(candidate_file.file_path, number);

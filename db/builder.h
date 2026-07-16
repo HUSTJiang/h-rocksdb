@@ -6,6 +6,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +38,46 @@ class WritableFileWriter;
 class InternalStats;
 class BlobFileCompletionCallback;
 class HashFilterDelta;
+
+// Owns the final Sync, Close, and output validation steps for a successfully
+// built table file. BuildTable executes these steps inline unless a finalizer
+// is explicitly requested by the caller.
+class TableFileFinalizer {
+ public:
+  TableFileFinalizer();
+  ~TableFileFinalizer();
+
+  TableFileFinalizer(TableFileFinalizer&&) noexcept;
+  TableFileFinalizer& operator=(TableFileFinalizer&&) noexcept;
+
+  TableFileFinalizer(const TableFileFinalizer&) = delete;
+  TableFileFinalizer& operator=(const TableFileFinalizer&) = delete;
+
+  Status Finalize();
+  void AccumulateIOStats() const;
+  bool valid() const { return static_cast<bool>(finalize_); }
+
+ private:
+  friend Status BuildTable(
+      const std::string&, VersionSet*, const ImmutableDBOptions&,
+      const TableBuilderOptions&, const FileOptions&, TableCache*,
+      InternalIterator*,
+      std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>,
+      FileMetaData*, std::vector<BlobFileAddition>*,
+      std::vector<SequenceNumber>, SequenceNumber, SequenceNumber,
+      SnapshotChecker*, bool, InternalStats*, IOStatus*,
+      const std::shared_ptr<IOTracer>&, BlobFileCreationReason,
+      const SeqnoToTimeMapping&, EventLogger*, int, Env::IOPriority,
+      TableProperties*, Env::WriteLifeTimeHint, const std::string*,
+      BlobFileCompletionCallback*, Version*, uint64_t*, uint64_t*, uint64_t*,
+      HashFilterDelta*, TableFileFinalizer*);
+
+  TableFileFinalizer(std::function<Status()> finalize,
+                     std::function<void()> accumulate_io_stats);
+
+  std::function<Status()> finalize_;
+  std::function<void()> accumulate_io_stats_;
+};
 
 // Convenience function for NewTableBuilder on the embedded table_factory.
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,
@@ -74,6 +115,7 @@ extern Status BuildTable(
     Version* version = nullptr, uint64_t* num_input_entries = nullptr,
     uint64_t* memtable_payload_bytes = nullptr,
     uint64_t* memtable_garbage_bytes = nullptr,
-    HashFilterDelta* hash_filter_delta = nullptr);
+    HashFilterDelta* hash_filter_delta = nullptr,
+    TableFileFinalizer* table_file_finalizer = nullptr);
 
 }  // namespace ROCKSDB_NAMESPACE

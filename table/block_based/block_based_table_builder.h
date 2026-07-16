@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <cstddef>
 #include <limits>
 #include <string>
 #include <utility>
@@ -58,8 +59,12 @@ class BlockBasedTableBuilder : public TableBuilder {
   // REQUIRES: Finish(), Abandon() have not been called
   void Add(const Slice& key, const Slice& value) override;
 
-  void AddHashRouteEntry(uint32_t partition_id, uint32_t hash_value,
-                         uint16_t kse_value);
+  uint16_t AddHashRouteEntryForKey(const Slice& key, uint32_t partition_id,
+                                   uint32_t hash_value, uint16_t kse_value,
+                                   bool* route_entry_added = nullptr,
+                                   bool* hash_collision = nullptr);
+  void ReserveHashRouteEntries(uint32_t partition_id, size_t count);
+  void RequireHashRouteShardForPointKeys();
 
   // Return non-ok iff some error has been detected.
   Status status() const override;
@@ -151,6 +156,7 @@ class BlockBasedTableBuilder : public TableBuilder {
   void WriteCompressionDictBlock(MetaIndexBuilder* meta_index_builder);
   void WriteRangeDelBlock(MetaIndexBuilder* meta_index_builder);
   void WriteHashRouteShardBlock(MetaIndexBuilder* meta_index_builder);
+  void ValidateHashRouteShardCoverage();
   void WriteFooter(BlockHandle& metaindex_block_handle,
                    BlockHandle& index_block_handle);
 

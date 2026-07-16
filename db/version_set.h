@@ -56,6 +56,7 @@
 #include "port/port.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
+#include "util/kse_helper.h"
 #include "table/get_context.h"
 #include "table/multiget_context.h"
 #include "trace_replay/block_cache_tracer.h"
@@ -184,7 +185,7 @@ class VersionStorageInfo {
 
   void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
                                const MutableCFOptions& mutable_cf_options,
-                               bool enable_hash_partitioning = true);
+                               bool enable_hash_partitioning = false);
 
   // REQUIRES: PrepareForVersionAppend has been called
   void SetFinalized();
@@ -302,6 +303,8 @@ class VersionStorageInfo {
                              int level);
 
   int num_levels() const { return num_levels_; }
+
+  bool HasRangeDeletions() const { return has_range_deletions_; }
 
   // REQUIRES: PrepareForVersionAppend has been called
   int num_non_empty_levels() const {
@@ -629,6 +632,7 @@ class VersionStorageInfo {
   void GenerateLevel0NonOverlapping();
   void GenerateBottommostFiles();
   void GenerateFileLocationIndex();
+  void UpdateHasRangeDeletions();
   void GenerateFilesByPartition(const ImmutableOptions& immutable_options,
                                 bool enable_hash_partitioning);
 
@@ -677,6 +681,7 @@ class VersionStorageInfo {
   // level-style read assumptions used by HashFilePicker.
   UnorderedMap<uint32_t, std::vector<FileMetaData*>> files_by_partition_;
   uint32_t hash_fanout_ = 0;  // cached from ImmutableOptions
+  bool has_range_deletions_ = false;
 
   // If true, means that files in L0 have keys with non overlapping ranges
   bool level0_non_overlapping_;
@@ -778,6 +783,7 @@ class VersionStorageInfo {
 struct ObsoleteFileInfo {
   FileMetaData* metadata;
   std::string path;
+  bool is_hash_index_cf = false;
   // If true, the FileMataData should be destroyed but the file should
   // not be deleted. This is because another FileMetaData still references
   // the file, usually because the file is trivial moved so two FileMetadata
@@ -788,9 +794,11 @@ struct ObsoleteFileInfo {
       : metadata(nullptr), only_delete_metadata(false) {}
   ObsoleteFileInfo(FileMetaData* f, const std::string& file_path,
                    std::shared_ptr<CacheReservationManager>
-                       file_metadata_cache_res_mgr_arg = nullptr)
+                       file_metadata_cache_res_mgr_arg = nullptr,
+                   bool is_hash_index_cf_arg = false)
       : metadata(f),
         path(file_path),
+        is_hash_index_cf(is_hash_index_cf_arg),
         only_delete_metadata(false),
         file_metadata_cache_res_mgr(file_metadata_cache_res_mgr_arg) {}
 
@@ -805,6 +813,8 @@ struct ObsoleteFileInfo {
     path = std::move(rhs.path);
     metadata = rhs.metadata;
     rhs.metadata = nullptr;
+    is_hash_index_cf = rhs.is_hash_index_cf;
+    rhs.is_hash_index_cf = false;
     file_metadata_cache_res_mgr = rhs.file_metadata_cache_res_mgr;
     rhs.file_metadata_cache_res_mgr = nullptr;
 
@@ -1013,6 +1023,7 @@ class Version {
       std::shared_ptr<HashFilterVersionState> hash_filter_state) {
     hash_filter_state_ = std::move(hash_filter_state);
   }
+  const KSEHelper::RoutePathLocationCache* route_path_location_cache() const;
 
   void GetColumnFamilyMetaData(ColumnFamilyMetaData* cf_meta);
 
@@ -1110,6 +1121,8 @@ class Version {
   // used for debugging and logging purposes only.
   uint64_t version_number_;
   std::shared_ptr<HashFilterVersionState> hash_filter_state_;
+  std::unique_ptr<KSEHelper::RoutePathLocationCache>
+      route_path_location_cache_;
   std::shared_ptr<IOTracer> io_tracer_;
   bool use_async_io_;
 

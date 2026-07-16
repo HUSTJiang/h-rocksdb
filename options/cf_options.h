@@ -15,9 +15,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-std::shared_ptr<SstPartitionerFactory> GetColumnFamilySstPartitionerFactory(
-    const ColumnFamilyOptions& cf_options);
-
 // ImmutableCFOptions is a data struct used by RocksDB internal. It contains a
 // subset of Options that should not be changed during the entire lifetime
 // of DB. Raw pointers defined in this struct do not have ownership to the data
@@ -95,6 +92,8 @@ struct ImmutableCFOptions {
   bool hash_cuckoo_filter_enabled;
 
   uint32_t hash_cuckoo_filter_capacity;
+
+  uint32_t hash_overflow_bitset_capacity;
 
   bool hash_filter_mmap_enabled;
 

@@ -133,6 +133,34 @@ bool BottomSelfCompactionEligible(const std::vector<FileMetaData*>& files,
   });
 }
 
+size_t CountReadyPenultimateFanoutGroupFiles(
+    const std::vector<FileMetaData*>& files, const uint32_t fanout,
+    const uint32_t partition_id,
+    const UnorderedMap<uint32_t, std::vector<FileMetaData*>>&
+        files_by_partition,
+    const InternalKeyComparator* icmp) {
+  if (files.size() < fanout || icmp == nullptr) {
+    return 0;
+  }
+
+  const Comparator* ucmp = icmp->user_comparator();
+  const uint32_t logical_level = HashTreeRouting::PartitionLevel(partition_id);
+  const auto child_ids =
+      ComputeHashChildPartitionIds(fanout, logical_level, partition_id);
+
+  if (CountOldestAvailableFanoutGroupFiles(files, fanout) < fanout) {
+    return 0;
+  }
+
+  InternalKey smallest, largest;
+  GetOldestFilePrefixRange(files, fanout, icmp, &smallest, &largest);
+  if (!HasBusyBottomOverlap(files_by_partition, ucmp, child_ids, smallest,
+                            largest)) {
+    return fanout;
+  }
+  return 0;
+}
+
 bool HasReadyHashCompaction(const VersionStorageInfo* vstorage,
                             const ImmutableOptions& ioptions,
                             const InternalKeyComparator* icmp) {
@@ -144,7 +172,6 @@ bool HasReadyHashCompaction(const VersionStorageInfo* vstorage,
       static_cast<uint32_t>(std::max(0, ioptions.num_levels - 1));
   const uint32_t num_hash_levels = max_logical_level;
   const auto& files_by_partition = vstorage->FilesByPartition();
-  const Comparator* ucmp = icmp->user_comparator();
 
   for (const auto& [partition_id, files] : files_by_partition) {
     const uint32_t logical_level =
@@ -164,19 +191,10 @@ bool HasReadyHashCompaction(const VersionStorageInfo* vstorage,
       continue;
     }
 
-    const auto child_ids =
-        ComputeHashChildPartitionIds(fanout, logical_level, partition_id);
-    size_t selected_count =
-        CountOldestAvailableFanoutGroupFiles(files, fanout);
-    while (selected_count >= fanout) {
-      InternalKey smallest, largest;
-      GetOldestFilePrefixRange(files, selected_count, icmp, &smallest,
-                               &largest);
-      if (!HasBusyBottomOverlap(files_by_partition, ucmp, child_ids, smallest,
-                                largest)) {
-        return true;
-      }
-      selected_count -= fanout;
+    if (CountReadyPenultimateFanoutGroupFiles(files, fanout, partition_id,
+                                              files_by_partition, icmp) >=
+        fanout) {
+      return true;
     }
   }
 
@@ -257,7 +275,7 @@ class HashCompactionBuilder {
 std::vector<HashCompactionBuilder::HashBucket>
 HashCompactionBuilder::CalculateHashBuckets() const {
   const auto& files_by_partition = vstorage_->FilesByPartition();
-  const uint32_t max_logical_level =
+  const uint32_t bottom_logical_level =
       static_cast<uint32_t>(std::max(0, ioptions_.num_levels - 1));
 
   std::vector<HashBucket> ret;
@@ -265,7 +283,7 @@ HashCompactionBuilder::CalculateHashBuckets() const {
   for (const auto& [partition_id, files] : files_by_partition) {
     const uint32_t logical_level =
         HashTreeRouting::PartitionLevel(partition_id);
-    if (logical_level >= max_logical_level ||
+    if (logical_level >= bottom_logical_level ||
         files.size() < ioptions_.hash_fanout) {
       continue;
     }
@@ -275,25 +293,56 @@ HashCompactionBuilder::CalculateHashBuckets() const {
 
   // Sort buckets for legal drain mode:
   // 1) deeper logical level first;
-  // 2) larger backlog groups first (files / fanout);
-  // 3) then larger raw file count.
+  // 2) penultimate buckets with more overlap-safe runnable oldest fanout
+  //    groups first; non-penultimate buckets use raw ready groups;
+  // 3) then larger backlog groups first (files / fanout);
+  // 4) then larger raw file count.
   // This preserves fanout-sized compaction semantics while draining hotspots
   // more aggressively.
   const size_t fanout = static_cast<size_t>(ioptions_.hash_fanout);
-  std::sort(ret.begin(), ret.end(), [fanout](const auto& a, const auto& b) {
-    if (a.logical_level != b.logical_level) {
-      return a.logical_level > b.logical_level;
-    }
-    const size_t a_groups = a.file_count() / fanout;
-    const size_t b_groups = b.file_count() / fanout;
-    if (a_groups != b_groups) {
-      return a_groups > b_groups;
-    }
-    if (a.file_count() != b.file_count()) {
-      return a.file_count() > b.file_count();
-    }
-    return a.partition_id < b.partition_id;
-  });
+  const uint32_t penultimate_logical_level =
+      bottom_logical_level > 0 ? bottom_logical_level - 1 : 0;
+  const InternalKeyComparator* icmp = picker_->icmp();
+  std::sort(
+      ret.begin(), ret.end(),
+      [fanout, penultimate_logical_level, &files_by_partition, icmp](
+          const auto& a, const auto& b) {
+        if (a.logical_level != b.logical_level) {
+          return a.logical_level > b.logical_level;
+        }
+        const size_t a_ready_groups_raw =
+            CountOldestAvailableFanoutGroupFiles(*a.files,
+                                                 static_cast<uint32_t>(fanout));
+        const size_t b_ready_groups_raw =
+            CountOldestAvailableFanoutGroupFiles(*b.files,
+                                                 static_cast<uint32_t>(fanout));
+        size_t a_ready_groups = a_ready_groups_raw / fanout;
+        size_t b_ready_groups = b_ready_groups_raw / fanout;
+        if (a.logical_level == penultimate_logical_level) {
+          a_ready_groups = CountReadyPenultimateFanoutGroupFiles(
+                               *a.files, static_cast<uint32_t>(fanout),
+                               a.partition_id, files_by_partition, icmp) /
+                           fanout;
+        }
+        if (b.logical_level == penultimate_logical_level) {
+          b_ready_groups = CountReadyPenultimateFanoutGroupFiles(
+                               *b.files, static_cast<uint32_t>(fanout),
+                               b.partition_id, files_by_partition, icmp) /
+                           fanout;
+        }
+        if (a_ready_groups != b_ready_groups) {
+          return a_ready_groups > b_ready_groups;
+        }
+        const size_t a_groups = a.file_count() / fanout;
+        const size_t b_groups = b.file_count() / fanout;
+        if (a_groups != b_groups) {
+          return a_groups > b_groups;
+        }
+        if (a.file_count() != b.file_count()) {
+          return a.file_count() > b.file_count();
+        }
+        return a.partition_id < b.partition_id;
+      });
 
   return ret;
 }
@@ -350,25 +399,23 @@ bool HashCompactionBuilder::TrySelectOldestFanoutGroups(
   assert(b.files != nullptr);
 
   const auto& files = *b.files;
-  const size_t selected_count =
-      CountOldestAvailableFanoutGroupFiles(files, ioptions_.hash_fanout);
-  if (selected_count < ioptions_.hash_fanout) {
+  if (CountOldestAvailableFanoutGroupFiles(files, ioptions_.hash_fanout) <
+      ioptions_.hash_fanout) {
     return false;
   }
 
-  // Penultimate -> bottom can safely drain multiple complete fanout groups as
-  // long as they are one contiguous FIFO prefix. Each group contributes one
-  // full KSE round when removed from the last hash level.
-  SelectOldestFilePrefix(files, selected_count, compaction_inputs);
+  // Keep penultimate -> bottom shape fixed: one parent fanout group routes to
+  // exactly fanout bottom child partitions. This gives the block-routing fast
+  // path the strongest child-local merge constraints.
+  SelectOldestFilePrefix(files, ioptions_.hash_fanout, compaction_inputs);
   return true;
 }
 
 Compaction* HashCompactionBuilder::PickBottomSelfCompaction(
     const HashBucket& b) const {
   assert(b.files != nullptr);
-  const uint32_t bottom_logical_level =
-      static_cast<uint32_t>(std::max(0, ioptions_.num_levels - 1));
-  assert(b.logical_level == bottom_logical_level);
+  assert(b.logical_level ==
+         static_cast<uint32_t>(std::max(0, ioptions_.num_levels - 1)));
   assert(b.file_count() >= ioptions_.hash_fanout);
 
   CompactionInputFiles compaction_inputs;
@@ -501,9 +548,9 @@ Compaction* HashCompactionBuilder::PickScatterCompaction(
 
 Compaction* HashCompactionBuilder::PickLevelStyleCompaction(
     const HashBucket& b) const {
-  // L(max-1) → L(max) level-style compaction: take as many complete fanout
-  // groups as possible from the FIFO head, find overlapping files in L(max)
-  // child partitions, merge all.
+  // L(max-1) -> L(max) level-style compaction: take exactly one complete
+  // fanout group from the FIFO head, find overlapping files in L(max) child
+  // partitions, merge all.
   CompactionInputFiles input_penultimate;
   if (!TrySelectOldestFanoutGroups(b, &input_penultimate)) {
     return nullptr;
@@ -527,9 +574,7 @@ Compaction* HashCompactionBuilder::PickLevelStyleCompaction(
       }
     }
 
-    // Find overlapping files in those child partitions. If the maximal
-    // fanout-group prefix overlaps with a busy bottom file, shrink by one full
-    // fanout group and try the next largest legal FIFO prefix.
+    // Find overlapping files in those child partitions.
     overlap = FindOverlappingLastLevelFiles(child_ids, smallest, largest);
     if (!overlap.has_being_compacted) {
       break;

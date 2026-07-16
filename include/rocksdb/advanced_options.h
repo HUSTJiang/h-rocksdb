@@ -1119,6 +1119,17 @@ struct AdvancedColumnFamilyOptions {
   // TODO check this capacity
   uint32_t hash_cuckoo_filter_capacity = 1000000;
 
+  // Per-partition bucket count for the overflow bucket-miss bitset used by
+  // hash cuckoo filters. This is an internal miss-authoritative hint used to
+  // keep filter overflow from making unrelated misses non-authoritative.
+  // It does not change cuckoo filter capacity or SST/KSE semantics.
+  //
+  // When set to 0, the bucket-miss bitset uses
+  // 4 * hash_cuckoo_filter_capacity buckets.
+  //
+  // Default: 0
+  uint32_t hash_overflow_bitset_capacity = 0;
+
   // Enable the mmap-backed secondary storage for hash filters.
   // When disabled, hash filters remain memory-only and no generation store is
   // created for the column family.

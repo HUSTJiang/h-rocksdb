@@ -26,6 +26,7 @@
 #include "table/table_reader.h"
 #include "trace_replay/block_cache_tracer.h"
 #include "util/coro_utils.h"
+#include "util/kse_helper.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -54,7 +55,8 @@ class TableCache {
              const FileOptions* storage_options, Cache* cache,
              BlockCacheTracer* const block_cache_tracer,
              const std::shared_ptr<IOTracer>& io_tracer,
-             const std::string& db_session_id);
+             const std::string& db_session_id,
+             bool enable_hash_route_metadata = false);
   ~TableCache();
 
   // Cache interface for table cache
@@ -116,6 +118,15 @@ class TableCache {
       HistogramImpl* file_read_hist = nullptr, bool skip_filters = false,
       int level = -1, size_t max_file_size_for_l0_meta_pin = 0);
 
+  Status GetWithHashRouteDataBlock(
+      const ReadOptions& options,
+      const InternalKeyComparator& internal_comparator,
+      const FileMetaData& file_meta, const Slice& k, GetContext* get_context,
+      const std::shared_ptr<const SliceTransform>& prefix_extractor,
+      HistogramImpl* file_read_hist, bool skip_filters, int level,
+      size_t max_file_size_for_l0_meta_pin,
+      uint16_t hash_route_block_ordinal);
+
   // Return the range delete tombstone iterator of the file specified by
   // `file_meta`.
   Status GetRangeTombstoneIterator(
@@ -155,8 +166,12 @@ class TableCache {
       bool skip_range_deletions = false, int level = -1,
       TypedHandle* table_handle = nullptr);
 
-  // Evict any entry for the specified file number
+  // Evict the ordinary table-cache entry keyed by file number.
   static void Evict(Cache* cache, uint64_t file_number);
+
+  // Evict any entry for the specified file name.
+  static void Evict(Cache* cache, const std::string& file_name,
+                    bool evict_hash_route_direct = false);
 
   // Find table reader
   // @param skip_filters Disables loading/accessing the filter block
@@ -188,6 +203,15 @@ class TableCache {
                      prefetch_index_and_filter_in_cache,
                      max_file_size_for_l0_meta_pin, file_temperature);
   }
+
+  Status FindHashRouteDirectTable(
+      const ReadOptions& ro, const InternalKeyComparator& internal_comparator,
+      const FileMetaData& file_meta, TypedHandle** handle,
+      const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr,
+      const bool no_io = false, bool record_read_stats = true,
+      HistogramImpl* file_read_hist = nullptr, int level = -1,
+      Temperature file_temperature = Temperature::kUnknown,
+      bool allow_hash_route_handle_rebuild_from_index = false);
 
   // Get the table properties of a given table.
   // @no_io: indicates if we should load table to the cache if it is not present
@@ -261,7 +285,9 @@ class TableCache {
       bool skip_filters = false, int level = -1,
       bool prefetch_index_and_filter_in_cache = true,
       size_t max_file_size_for_l0_meta_pin = 0,
-      Temperature file_temperature = Temperature::kUnknown);
+      Temperature file_temperature = Temperature::kUnknown,
+      bool hash_route_direct_only = false,
+      bool allow_hash_route_handle_rebuild_from_index = false);
 
   // Update the max_covering_tombstone_seq in the GetContext for each key based
   // on the range deletions in the table
@@ -290,6 +316,7 @@ class TableCache {
   Striped<port::Mutex, Slice> loader_mutex_;
   std::shared_ptr<IOTracer> io_tracer_;
   std::string db_session_id_;
+  bool enable_hash_route_metadata_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

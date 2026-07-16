@@ -2,6 +2,7 @@
 // read APIs, recovery, and filter lifecycle boundaries.
 
 #include <array>
+#include <atomic>
 #include <unordered_map>
 #include <thread>
 #include <string>
@@ -12,7 +13,6 @@
 #include "rocksdb/cache.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
-#include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
 #include "rocksdb/wide_columns.h"
 #include "test_util/testharness.h"
@@ -852,13 +852,107 @@ TEST_F(HashCompactionIntegrationTest,
 }
 
 TEST_F(HashCompactionIntegrationTest,
-       OverflowBucketMissesAreCountedSeparatelyFromOrdinaryMisses) {
+       ColdHashRouteDirectOpenDoesNotCreateIndexOrFilterReaders) {
+  Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.num_levels = 3;
+
+  const std::string key = "direct_only_cold_open_key";
+  const std::string expected_value = "direct_only_cold_open_value";
+  const uint32_t hash_value = HashKeyAdapter::GetHashValue(key);
+  const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+
+  {
+    DB* db_raw = nullptr;
+    ASSERT_OK(OpenIndexDB(options, &db_raw));
+    std::unique_ptr<DB> db(db_raw);
+    auto index_cf = GetIndexColumnFamily(db.get());
+    ASSERT_NE(index_cf, nullptr);
+
+    ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, expected_value));
+    ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+  }
+
+  std::atomic<uint32_t> direct_open_begin{0};
+  std::atomic<uint32_t> direct_open_end{0};
+  std::atomic<uint32_t> direct_data_block_get{0};
+  std::atomic<uint32_t> tail_prefetch{0};
+  std::atomic<uint32_t> create_index_reader{0};
+  std::atomic<uint32_t> create_filter_reader{0};
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::Open::HashRouteDirectOnly:Begin",
+      [&](void*) { direct_open_begin.fetch_add(1, std::memory_order_relaxed); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::Open::HashRouteDirectOnly:End",
+      [&](void*) { direct_open_end.fetch_add(1, std::memory_order_relaxed); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::GetFromHashRouteDataBlock:Begin",
+      [&](void*) {
+        direct_data_block_get.fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::Open::TailPrefetchLen",
+      [&](void*) { tail_prefetch.fetch_add(1, std::memory_order_relaxed); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::PrefetchIndexAndFilterBlocks:"
+      "BeforeCreateIndexReader",
+      [&](void*) {
+        create_index_reader.fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::PrefetchIndexAndFilterBlocks:"
+      "BeforeCreateFilterBlockReader",
+      [&](void*) {
+        create_filter_reader.fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  DB* reopened_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &reopened_raw));
+  std::unique_ptr<DB> db(reopened_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  auto* cfd = GetDefaultCfd(db.get());
+  ASSERT_NE(cfd, nullptr);
+  ASSERT_NE(cfd->hash_cuckoo_filter_mgr(), nullptr);
+  auto hash_filter_state = cfd->current()->hash_filter_state();
+  ASSERT_NE(hash_filter_state, nullptr);
+
+  const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+      options.hash_fanout, /*level=*/0, hash_value);
+  KSE kse{};
+  uint16_t block_ordinal = kHashInvalidBlockOrdinal;
+  ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
+                hash_filter_state, partition_id, filter_key, &kse,
+                &block_ordinal),
+            HashFilterLookupResult::kHit);
+  ASSERT_NE(block_ordinal, kHashInvalidBlockOrdinal);
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), key, &value));
+  ASSERT_EQ(value, expected_value);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_GT(direct_open_begin.load(std::memory_order_relaxed), 0U);
+  ASSERT_GT(direct_open_end.load(std::memory_order_relaxed), 0U);
+  ASSERT_GT(direct_data_block_get.load(std::memory_order_relaxed), 0U);
+  ASSERT_EQ(tail_prefetch.load(std::memory_order_relaxed), 0U);
+  ASSERT_EQ(create_index_reader.load(std::memory_order_relaxed), 0U);
+  ASSERT_EQ(create_filter_reader.load(std::memory_order_relaxed), 0U);
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       OverflowBucketMissesKeepOrdinaryMissesAuthoritative) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
   options.hash_cuckoo_filter_capacity = 256;
   options.num_levels = 3;
-  options.statistics = CreateDBStatistics();
-  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -886,9 +980,11 @@ TEST_F(HashCompactionIntegrationTest,
 
   auto hash_filter_state = cfd->current()->hash_filter_state();
   ASSERT_NE(hash_filter_state, nullptr);
+  const size_t bucket_miss_bucket_count =
+      hash_filter_state->BucketMissBucketCount();
+  ASSERT_GT(bucket_miss_bucket_count, 0U);
 
   const auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
-  ASSERT_GT(filter_mgr->GetOperationStats().filter_overflow_drops, 0U);
 
   size_t overflow_bucket_index = 0;
   bool found_overflow_bucket = false;
@@ -908,7 +1004,7 @@ TEST_F(HashCompactionIntegrationTest,
       }
     }
     if (key_has_overflow_bucket) {
-      overflow_bucket_index = filter_key % options.hash_cuckoo_filter_capacity;
+      overflow_bucket_index = filter_key % bucket_miss_bucket_count;
       found_overflow_bucket = true;
       break;
     }
@@ -930,8 +1026,8 @@ TEST_F(HashCompactionIntegrationTest,
       candidate.hash_value = HashKeyAdapter::GetHashValue(candidate.key);
       candidate.filter_key =
           HashKeyAdapter::MakeFilterKey(candidate.hash_value);
-      if (target_bucket != options.hash_cuckoo_filter_capacity &&
-          candidate.filter_key % options.hash_cuckoo_filter_capacity !=
+      if (target_bucket != bucket_miss_bucket_count &&
+          candidate.filter_key % bucket_miss_bucket_count !=
               target_bucket) {
         continue;
       }
@@ -975,43 +1071,18 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_FALSE(overflow_probe.key.empty());
 
   const ProbeKey ordinary_probe = find_probe_key(
-      "ordinary_probe_", options.hash_cuckoo_filter_capacity,
+      "ordinary_probe_", bucket_miss_bucket_count,
       /*bucket_authoritative=*/true);
   ASSERT_FALSE(ordinary_probe.key.empty());
-
-  const HashFilterOperationStats before = filter_mgr->GetOperationStats();
 
   std::string value;
   ASSERT_TRUE(
       db->Get(ReadOptions(), index_cf.get(), overflow_probe.key, &value)
           .IsNotFound());
 
-  const HashFilterOperationStats after_overflow =
-      filter_mgr->GetOperationStats();
-  ASSERT_EQ(after_overflow.filter_probe_queries,
-            before.filter_probe_queries + 1);
-  ASSERT_EQ(after_overflow.filter_probe_overflow_misses,
-            before.filter_probe_overflow_misses + 1);
-  ASSERT_EQ(after_overflow.filter_probe_misses, before.filter_probe_misses);
-  ASSERT_EQ(after_overflow.filter_probe_hits, before.filter_probe_hits);
-  ASSERT_EQ(after_overflow.filter_probe_unavailable,
-            before.filter_probe_unavailable);
-
   ASSERT_TRUE(
       db->Get(ReadOptions(), index_cf.get(), ordinary_probe.key, &value)
           .IsNotFound());
-
-  const HashFilterOperationStats after_ordinary =
-      filter_mgr->GetOperationStats();
-  ASSERT_EQ(after_ordinary.filter_probe_queries,
-            after_overflow.filter_probe_queries + 1);
-  ASSERT_EQ(after_ordinary.filter_probe_misses,
-            after_overflow.filter_probe_misses + 1);
-  ASSERT_EQ(after_ordinary.filter_probe_overflow_misses,
-            after_overflow.filter_probe_overflow_misses);
-  ASSERT_EQ(after_ordinary.filter_probe_hits, after_overflow.filter_probe_hits);
-  ASSERT_EQ(after_ordinary.filter_probe_unavailable,
-            after_overflow.filter_probe_unavailable);
 }
 
 TEST_F(HashCompactionIntegrationTest,
@@ -1020,8 +1091,6 @@ TEST_F(HashCompactionIntegrationTest,
                                /*enable_filters=*/true);
   options.hash_cuckoo_filter_capacity = 256;
   options.num_levels = 3;
-  options.statistics = CreateDBStatistics();
-  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
 
@@ -1409,6 +1478,41 @@ TEST_F(HashCompactionIntegrationTest, DuplicateKeyFlushKeepsLatestKSE) {
 }
 
 TEST_F(HashCompactionIntegrationTest,
+       SnapshotRetainedDuplicateInOneSstKeepsNewestRouteBlock) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  BlockBasedTableOptions bbto;
+  bbto.block_size = 1024;
+  bbto.block_cache = NewLRUCache(32 << 20);
+  options.table_factory.reset(NewBlockBasedTableFactory(bbto));
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  const std::string key = "duplicate_key_in_one_sst";
+  const std::string older_value(4096, 'a');
+  const std::string newer_value(4096, 'b');
+
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, older_value));
+  const Snapshot* snapshot = db->GetSnapshot();
+  ASSERT_NE(snapshot, nullptr);
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, newer_value));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  // The active snapshot makes the flush retain both internal versions. They
+  // span data blocks, so a route to the later (older) record would return the
+  // wrong value on a latest read.
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), key, &value));
+  ASSERT_EQ(value, newer_value);
+
+  db->ReleaseSnapshot(snapshot);
+}
+
+TEST_F(HashCompactionIntegrationTest,
        NonBottomCompactionOnlyMovesEntriesFromSelectedOldestFiles) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
@@ -1590,6 +1694,96 @@ TEST_F(HashCompactionIntegrationTest,
 }
 
 TEST_F(HashCompactionIntegrationTest,
+       NonBottomCompactionRouteShardDoesNotDependOnSourceFilterMatch) {
+  Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.level0_file_num_compaction_trigger = 2;
+  options.num_levels = 4;
+
+  std::vector<std::string> keys;
+  for (uint32_t i = 0; keys.size() < 2 && i < 100000; ++i) {
+    std::string candidate = "route_independent_" + std::to_string(i);
+    if ((HashKeyAdapter::GetHashValue(candidate) >> 30) == 0) {
+      keys.push_back(candidate);
+    }
+  }
+  ASSERT_EQ(2U, keys.size());
+
+  const std::string target_key = keys.back();
+  const uint32_t hash_value = HashKeyAdapter::GetHashValue(target_key);
+  const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+  const uint32_t level0_partition_id = HashTreeRouting::GlobalPartitionIndex(
+      options.hash_fanout, /*level=*/0, hash_value);
+  const uint32_t level1_partition_id = HashTreeRouting::GlobalPartitionIndex(
+      options.hash_fanout, /*level=*/1, hash_value);
+
+  {
+    DB* db_raw = nullptr;
+    ASSERT_OK(OpenIndexDB(options, &db_raw));
+    std::unique_ptr<DB> db(db_raw);
+    auto index_cf = GetIndexColumnFamily(db.get());
+    ASSERT_NE(index_cf, nullptr);
+    auto* db_impl = static_cast<DBImpl*>(db.get());
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), keys[i],
+                        "value_" + std::to_string(i)));
+      ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+    }
+
+    auto* cfd = GetDefaultCfd(db.get());
+    ASSERT_NE(cfd, nullptr);
+    ASSERT_NE(cfd->hash_cuckoo_filter_mgr(), nullptr);
+    auto hash_filter_state = cfd->current()->hash_filter_state();
+    ASSERT_NE(hash_filter_state, nullptr);
+
+    KSE kse{};
+    ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
+                  hash_filter_state, level0_partition_id, filter_key, &kse),
+              HashFilterLookupResult::kHit);
+
+    hash_filter_state->SetPartitionBaseFilter(level0_partition_id, nullptr);
+    ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
+                  hash_filter_state, level0_partition_id, filter_key, &kse),
+              HashFilterLookupResult::kMiss);
+
+    ASSERT_OK(db->SetOptions(index_cf.get(),
+                             {{"disable_auto_compactions", "false"}}));
+    ASSERT_OK(db_impl->TEST_WaitForCompact());
+
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), target_key, &value));
+    ASSERT_EQ(value, "value_1");
+  }
+
+  {
+    DB* db_raw = nullptr;
+    ASSERT_OK(OpenIndexDB(options, &db_raw));
+    std::unique_ptr<DB> db(db_raw);
+    auto index_cf = GetIndexColumnFamily(db.get());
+    ASSERT_NE(index_cf, nullptr);
+
+    auto* cfd = GetDefaultCfd(db.get());
+    ASSERT_NE(cfd, nullptr);
+    ASSERT_NE(cfd->hash_cuckoo_filter_mgr(), nullptr);
+    auto hash_filter_state = cfd->current()->hash_filter_state();
+    ASSERT_NE(hash_filter_state, nullptr);
+
+    KSE rebuilt_kse{};
+    ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
+                  hash_filter_state, level1_partition_id, filter_key,
+                  &rebuilt_kse),
+              HashFilterLookupResult::kHit);
+    ASSERT_TRUE(
+        hash_filter_state->IsPartitionMissAuthoritative(level1_partition_id));
+
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), target_key, &value));
+    ASSERT_EQ(value, "value_1");
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
        BottomCompactionDropsFilterStateAndKeepsLatestValueForDuplicateKeys) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
@@ -1698,8 +1892,6 @@ TEST_F(HashCompactionIntegrationTest,
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 3;
-  options.statistics = CreateDBStatistics();
-  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -1738,20 +1930,9 @@ TEST_F(HashCompactionIntegrationTest,
               HashFilterLookupResult::kMiss);
   }
 
-  const HashFilterOperationStats before =
-      cfd->hash_cuckoo_filter_mgr()->GetOperationStats();
-
   std::string value;
   ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), key, &value));
   ASSERT_EQ(value, "value_4");
-
-  const HashFilterOperationStats after =
-      cfd->hash_cuckoo_filter_mgr()->GetOperationStats();
-  ASSERT_EQ(after.filter_probe_hits, before.filter_probe_hits);
-  ASSERT_GT(after.filter_probe_misses, before.filter_probe_misses);
-  ASSERT_EQ(after.filter_probe_overflow_misses,
-            before.filter_probe_overflow_misses);
-  ASSERT_EQ(after.filter_probe_unavailable, before.filter_probe_unavailable);
 }
 
 TEST_F(HashCompactionIntegrationTest,
@@ -1772,8 +1953,6 @@ TEST_F(HashCompactionIntegrationTest,
   options.write_buffer_size = 64 << 10;
   options.target_file_size_base = 64 << 10;
   options.max_background_jobs = 4;
-  options.statistics = CreateDBStatistics();
-  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
   options.hash_cuckoo_filter_enabled = true;
   options.hash_cuckoo_filter_capacity = 100000;
 
@@ -1824,12 +2003,6 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_EQ(counts_before.size(), options.num_levels);
   EXPECT_GE(counts_before[0], static_cast<size_t>(kWriteRounds));
 
-  auto* cfd = GetDefaultCfd(db.get());
-  ASSERT_NE(cfd, nullptr);
-  ASSERT_NE(cfd->hash_cuckoo_filter_mgr(), nullptr);
-  const HashFilterOperationStats stats_before =
-      cfd->hash_cuckoo_filter_mgr()->GetOperationStats();
-
   ASSERT_OK(db->SetOptions(index_cf.get(),
                            {{"disable_auto_compactions", "false"}}));
 
@@ -1866,13 +2039,9 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_EQ(counts_after.size(), options.num_levels);
   EXPECT_LT(counts_after[0], counts_before[0]);
 
-  cfd = GetDefaultCfd(db.get());
+  auto* cfd = GetDefaultCfd(db.get());
   ASSERT_NE(cfd, nullptr);
   ASSERT_NE(cfd->hash_cuckoo_filter_mgr(), nullptr);
-  const HashFilterOperationStats stats_after =
-      cfd->hash_cuckoo_filter_mgr()->GetOperationStats();
-  EXPECT_GT(stats_after.filter_probe_queries, stats_before.filter_probe_queries);
-  EXPECT_GT(stats_after.filter_probe_misses, stats_before.filter_probe_misses);
   ASSERT_NE(cfd->current(), nullptr);
   ASSERT_NE(cfd->current()->hash_filter_state(), nullptr);
   ASSERT_EQ(cfd->current()->hash_filter_state()->generation,

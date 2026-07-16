@@ -7,19 +7,28 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "db/blob/blob_index.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/version_set.h"
-#include "options/cf_options.h"
+#include "file/filename.h"
 #include "file/writable_file_writer.h"
+#include "options/cf_options.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/db.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/mock_table.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/hash_key_adapter.h"
@@ -772,6 +781,40 @@ class FlushJobPartitionedTest : public FlushJobTestBase {
     EXPECT_NE(cfd, nullptr);
     return cfd;
   }
+
+  std::vector<std::string> KeysForAllPartitions(
+      size_t keys_per_partition) const {
+    std::array<size_t, 4> counts{};
+    std::vector<std::string> keys;
+    for (uint64_t i = 0; keys.size() < 4 * keys_per_partition; ++i) {
+      std::string key = "parallel-key-" + std::to_string(i);
+      const uint32_t partition = PartitionOf(key);
+      if (counts[partition] < keys_per_partition) {
+        ++counts[partition];
+        keys.emplace_back(std::move(key));
+      }
+    }
+    return keys;
+  }
+
+  void InstallImmutableMemTable(ColumnFamilyData* cfd,
+                                const std::vector<std::string>& keys) {
+    auto new_mem = cfd->ConstructNewMemtable(
+        *cfd->GetLatestMutableCFOptions(), kMaxSequenceNumber);
+    new_mem->Ref();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const std::string hash_key = MakeHashKey(keys[i]);
+      ASSERT_OK(new_mem->Add(SequenceNumber(i + 1), kTypeValue, hash_key,
+                             "value-" + std::to_string(i), nullptr));
+    }
+
+    autovector<MemTable*> to_delete;
+    new_mem->ConstructFragmentedRangeTombstones();
+    cfd->imm()->Add(new_mem, &to_delete);
+    for (auto& mem : to_delete) {
+      delete mem;
+    }
+  }
 };
 
 TEST_F(FlushJobPartitionedTest, Basic) {
@@ -836,6 +879,171 @@ TEST_F(FlushJobPartitionedTest, Basic) {
     ASSERT_GE(largest_uk.size(), HashKeyAdapter::kPrefixLen);
   }
 
+  job_context.Clean();
+}
+
+TEST_F(FlushJobPartitionedTest, FinalizesPartitionsInParallel) {
+  JobContext job_context(0);
+  auto* cfd = GetIndexColumnFamilyData();
+  InstallImmutableMemTable(cfd, KeysForAllPartitions(8));
+
+  std::mutex callback_mutex;
+  std::condition_variable sync_barrier;
+  size_t sync_arrivals = 0;
+  std::set<std::thread::id> sync_threads;
+  std::set<std::thread::id> close_threads;
+  std::set<std::thread::id> validation_threads;
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeSyncTable", [&](void*) {
+        std::unique_lock<std::mutex> lock(callback_mutex);
+        sync_threads.insert(std::this_thread::get_id());
+        ++sync_arrivals;
+        sync_barrier.notify_all();
+        sync_barrier.wait(lock, [&]() { return sync_arrivals >= 4; });
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeCloseTableFile", [&](void*) {
+        std::lock_guard<std::mutex> lock(callback_mutex);
+        close_threads.insert(std::this_thread::get_id());
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeOutputValidation", [&](void*) {
+        std::lock_guard<std::mutex> lock(callback_mutex);
+        validation_threads.insert(std::this_thread::get_id());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  EventLogger event_logger(db_options_.info_log.get());
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber,
+      /*snapshot_checker=*/nullptr, &job_context, FlushReason::kTest, nullptr,
+      nullptr, nullptr, kNoCompression, db_options_.statistics.get(),
+      &event_logger, true, true /* sync_output_directory */,
+      true /* write_manifest */, Env::Priority::USER, nullptr,
+      empty_seqno_to_time_mapping_);
+
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  Status flush_status = flush_job.Run();
+  mutex_.Unlock();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(flush_status);
+  ASSERT_EQ(sync_arrivals, 4U);
+  ASSERT_EQ(sync_threads.size(), 4U);
+  ASSERT_EQ(close_threads, sync_threads);
+  ASSERT_EQ(validation_threads, sync_threads);
+  ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 4);
+  job_context.Clean();
+}
+
+TEST_F(FlushJobPartitionedTest, FinalizationFailurePublishesNoPartitions) {
+  JobContext job_context(0);
+  auto* cfd = GetIndexColumnFamilyData();
+  InstallImmutableMemTable(cfd, KeysForAllPartitions(8));
+
+  std::atomic<size_t> finalization_callbacks{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:ParallelFinalizationStatus", [&](void* arg) {
+        if (finalization_callbacks.fetch_add(1, std::memory_order_relaxed) ==
+            0) {
+          *static_cast<Status*>(arg) =
+              Status::IOError("injected parallel finalization failure");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  EventLogger event_logger(db_options_.info_log.get());
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber,
+      /*snapshot_checker=*/nullptr, &job_context, FlushReason::kTest, nullptr,
+      nullptr, nullptr, kNoCompression, db_options_.statistics.get(),
+      &event_logger, true, true /* sync_output_directory */,
+      true /* write_manifest */, Env::Priority::USER, nullptr,
+      empty_seqno_to_time_mapping_);
+
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  Status flush_status = flush_job.Run();
+  mutex_.Unlock();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_NOK(flush_status);
+  ASSERT_EQ(finalization_callbacks.load(std::memory_order_relaxed), 4U);
+  ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 0);
+  ASSERT_EQ(cfd->imm()->NumNotFlushed(), 1U);
+  job_context.Clean();
+}
+
+class FlushJobPartitionedBlobTest : public FlushJobPartitionedTest {
+ public:
+  void SetUp() override {
+    cf_options_.enable_blob_files = true;
+    cf_options_.min_blob_size = 0;
+    FlushJobPartitionedTest::SetUp();
+  }
+};
+
+TEST_F(FlushJobPartitionedBlobTest,
+       FinalizationFailureLeavesNoTableOrBlobFiles) {
+  JobContext job_context(0);
+  auto* cfd = GetIndexColumnFamilyData();
+  InstallImmutableMemTable(cfd, KeysForAllPartitions(8));
+
+  std::atomic<size_t> finalization_callbacks{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:ParallelFinalizationStatus", [&](void* arg) {
+        if (finalization_callbacks.fetch_add(1, std::memory_order_relaxed) ==
+            0) {
+          *static_cast<Status*>(arg) =
+              Status::IOError("injected parallel finalization failure");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  EventLogger event_logger(db_options_.info_log.get());
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber,
+      /*snapshot_checker=*/nullptr, &job_context, FlushReason::kTest, nullptr,
+      nullptr, nullptr, kNoCompression, db_options_.statistics.get(),
+      &event_logger, true, true /* sync_output_directory */,
+      true /* write_manifest */, Env::Priority::USER, nullptr,
+      empty_seqno_to_time_mapping_);
+
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  Status flush_status = flush_job.Run();
+  mutex_.Unlock();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_NOK(flush_status);
+  ASSERT_EQ(finalization_callbacks.load(std::memory_order_relaxed), 4U);
+  ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 0);
+  ASSERT_TRUE(cfd->current()->storage_info()->GetBlobFiles().empty());
+
+  std::vector<std::string> files;
+  ASSERT_OK(env_->GetChildren(dbname_, &files));
+  for (const auto& file : files) {
+    uint64_t number = 0;
+    FileType type = kTableFile;
+    if (ParseFileName(file, &number, &type)) {
+      ASSERT_NE(type, kTableFile) << file;
+      ASSERT_NE(type, kBlobFile) << file;
+    }
+  }
   job_context.Clean();
 }
 
@@ -968,6 +1176,225 @@ TEST_F(FlushJobPartitionedTest, Metadata) {
   ASSERT_GT(file_meta.fd.GetFileSize(), 0);
 
   job_context.Clean();
+}
+
+class ContinuousFlushPerformanceTest : public testing::Test {
+ protected:
+  static constexpr size_t kFanout = 4;
+  static constexpr size_t kHashFlushes = 10;
+  static constexpr size_t kKeysPerSst = 16;
+
+  struct WorkloadResult {
+    Status status;
+    size_t l0_files = 0;
+    size_t flush_job_starts = 0;
+    double elapsed_millis = 0;
+  };
+
+  static uint32_t PartitionOf(const std::string& user_key) {
+    return HashKeyAdapter::GetHashValue(Slice(user_key)) >> 30;
+  }
+
+  std::vector<std::string> MakeBalancedKeys() const {
+    std::vector<std::string> keys;
+    keys.reserve(kHashFlushes * kFanout * kKeysPerSst);
+    for (size_t group = 0; group < kHashFlushes; ++group) {
+      std::array<size_t, kFanout> counts{};
+      size_t accepted = 0;
+      for (uint64_t candidate = 0; accepted < kFanout * kKeysPerSst;
+           ++candidate) {
+        std::string key = "continuous-flush-key-" + std::to_string(group) +
+                          "-" + std::to_string(candidate);
+        const uint32_t partition = PartitionOf(key);
+        if (counts[partition] < kKeysPerSst) {
+          ++counts[partition];
+          ++accepted;
+          keys.emplace_back(std::move(key));
+        }
+      }
+    }
+    return keys;
+  }
+
+  WorkloadResult RunWorkload(bool hash_enabled, size_t workload_phase,
+                             const std::vector<std::string>& keys) {
+    WorkloadResult result;
+    const std::string dbname = test::PerThreadDBPath(
+        hash_enabled ? "continuous_hash_flush" : "continuous_leveling_flush");
+
+    Options options;
+    options.create_if_missing = true;
+    options.create_missing_column_families = true;
+    options.disable_auto_compactions = true;
+    options.write_buffer_size = 64 * 1024 * 1024;
+    options.max_write_buffer_number = 32;
+    options.min_write_buffer_number_to_merge = 1;
+    options.paranoid_file_checks = true;
+    options.compression = kNoCompression;
+    DestroyDB(dbname, options).PermitUncheckedError();
+
+    ColumnFamilyOptions default_cf_options(options);
+    ColumnFamilyOptions index_cf_options(options);
+    index_cf_options.hash_fanout = hash_enabled ? kFanout : 0;
+    index_cf_options.hash_cuckoo_filter_enabled = false;
+    std::vector<ColumnFamilyDescriptor> descriptors{
+        {kDefaultColumnFamilyName, default_cf_options},
+        {"index", index_cf_options}};
+
+    phase_.store(workload_phase, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(flush_start_mutex_);
+      flush_job_starts_[workload_phase] = 0;
+    }
+
+    DB* raw_db = nullptr;
+    std::vector<ColumnFamilyHandle*> handles;
+    result.status =
+        DB::Open(DBOptions(options), dbname, descriptors, &handles, &raw_db);
+    std::unique_ptr<DB> db(raw_db);
+    if (!result.status.ok()) {
+      DestroyDB(dbname, options).PermitUncheckedError();
+      return result;
+    }
+    assert(handles.size() == 2);
+    ColumnFamilyHandle* const index = handles[1];
+
+    // Hash writes 4x keys per flush so its four output SSTs match one
+    // leveling SST in size; both workloads therefore write the same data and
+    // produce the same total number of SSTs.
+    const size_t keys_per_flush =
+        hash_enabled ? kFanout * kKeysPerSst : kKeysPerSst;
+    const std::string value(4096, 'v');
+    WriteOptions write_options;
+    FlushOptions async_flush;
+    async_flush.wait = false;
+    async_flush.allow_write_stall = true;
+
+    const auto start = std::chrono::steady_clock::now();
+    size_t requested_flushes = 0;
+    for (size_t offset = 0; offset < keys.size() && result.status.ok();
+         offset += keys_per_flush) {
+      const size_t end = std::min(offset + keys_per_flush, keys.size());
+      for (size_t i = offset; i < end; ++i) {
+        result.status = db->Put(write_options, index, keys[i], value);
+        if (!result.status.ok()) {
+          break;
+        }
+      }
+      if (!result.status.ok()) {
+        break;
+      }
+
+      result.status = db->Flush(async_flush, index);
+      if (!result.status.ok()) {
+        break;
+      }
+      ++requested_flushes;
+
+      std::unique_lock<std::mutex> lock(flush_start_mutex_);
+      if (!flush_start_cv_.wait_for(lock, std::chrono::seconds(30), [&]() {
+            return flush_job_starts_[workload_phase] >= requested_flushes;
+          })) {
+        result.status = Status::TimedOut("waiting for background flush start");
+      }
+    }
+
+    if (result.status.ok()) {
+      FlushOptions final_flush;
+      final_flush.wait = true;
+      final_flush.allow_write_stall = true;
+      result.status = db->Flush(final_flush, index);
+    }
+    result.elapsed_millis = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+
+    if (result.status.ok()) {
+      ColumnFamilyMetaData metadata;
+      db->GetColumnFamilyMetaData(index, &metadata);
+      assert(!metadata.levels.empty());
+      result.l0_files = metadata.levels[0].files.size();
+    }
+    {
+      std::lock_guard<std::mutex> lock(flush_start_mutex_);
+      result.flush_job_starts = flush_job_starts_[workload_phase];
+    }
+
+    for (auto* handle : handles) {
+      delete handle;
+    }
+    db.reset();
+    DestroyDB(dbname, options).PermitUncheckedError();
+    return result;
+  }
+
+  std::atomic<size_t> phase_{0};
+  std::mutex flush_start_mutex_;
+  std::condition_variable flush_start_cv_;
+  std::array<size_t, 2> flush_job_starts_{};
+};
+
+TEST_F(ContinuousFlushPerformanceTest,
+       HashMatchesLevelingForContinuousWritesWithPersistentLatency) {
+  constexpr size_t kNumStages = 3;
+  constexpr size_t kExpectedFiles = kHashFlushes * kFanout;
+  const auto kStageDelay = std::chrono::milliseconds(50);
+  std::atomic<size_t> stage_calls[2][kNumStages];
+  for (size_t phase = 0; phase < 2; ++phase) {
+    for (size_t stage = 0; stage < kNumStages; ++stage) {
+      stage_calls[phase][stage].store(0, std::memory_order_relaxed);
+    }
+  }
+
+  SyncPoint::GetInstance()->SetCallBack("FlushJob::Start", [this](void*) {
+    const size_t phase = phase_.load(std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(flush_start_mutex_);
+      ++flush_job_starts_[phase];
+    }
+    flush_start_cv_.notify_all();
+  });
+  auto install_delay = [&](const char* sync_point, size_t stage) {
+    SyncPoint::GetInstance()->SetCallBack(sync_point, [&, stage](void*) {
+      const size_t phase = phase_.load(std::memory_order_relaxed);
+      stage_calls[phase][stage].fetch_add(1, std::memory_order_relaxed);
+      std::this_thread::sleep_for(kStageDelay);
+    });
+  };
+  install_delay("BuildTable:BeforeSyncTable", 0);
+  install_delay("BuildTable:BeforeCloseTableFile", 1);
+  install_delay("BuildTable:BeforeOutputValidation", 2);
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const std::vector<std::string> keys = MakeBalancedKeys();
+  const WorkloadResult leveling =
+      RunWorkload(/*hash_enabled=*/false, /*workload_phase=*/0, keys);
+  const WorkloadResult hash =
+      RunWorkload(/*hash_enabled=*/true, /*workload_phase=*/1, keys);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(leveling.status);
+  ASSERT_OK(hash.status);
+  ASSERT_EQ(leveling.l0_files, kExpectedFiles);
+  ASSERT_EQ(hash.l0_files, kExpectedFiles);
+  ASSERT_EQ(leveling.flush_job_starts, kExpectedFiles);
+  ASSERT_EQ(hash.flush_job_starts, kHashFlushes);
+  for (size_t phase = 0; phase < 2; ++phase) {
+    for (size_t stage = 0; stage < kNumStages; ++stage) {
+      ASSERT_EQ(stage_calls[phase][stage].load(std::memory_order_relaxed),
+                kExpectedFiles);
+    }
+  }
+
+  RecordProperty("total_keys", static_cast<int>(keys.size()));
+  RecordProperty("sst_files_per_workload", static_cast<int>(kExpectedFiles));
+  RecordProperty("leveling_total_millis", leveling.elapsed_millis);
+  RecordProperty("hash_total_millis", hash.elapsed_millis);
+  ASSERT_LE(hash.elapsed_millis, leveling.elapsed_millis * 1.20)
+      << "leveling total=" << leveling.elapsed_millis
+      << "ms hash total=" << hash.elapsed_millis << "ms";
 }
 
 // Test that hash_fanout=0 or 1 falls through to the normal single-file flush.

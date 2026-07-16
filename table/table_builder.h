@@ -42,7 +42,8 @@ struct TableReaderOptions {
       BlockCacheTracer* const _block_cache_tracer = nullptr,
       size_t _max_file_size_for_l0_meta_pin = 0,
       const std::string& _cur_db_session_id = "", uint64_t _cur_file_num = 0,
-      UniqueId64x2 _unique_id = {}, SequenceNumber _largest_seqno = 0)
+      UniqueId64x2 _unique_id = {}, SequenceNumber _largest_seqno = 0,
+      bool _enable_hash_route_metadata = false)
       : ioptions(_ioptions),
         prefix_extractor(_prefix_extractor),
         env_options(_env_options),
@@ -56,7 +57,8 @@ struct TableReaderOptions {
         max_file_size_for_l0_meta_pin(_max_file_size_for_l0_meta_pin),
         cur_db_session_id(_cur_db_session_id),
         cur_file_num(_cur_file_num),
-        unique_id(_unique_id) {}
+        unique_id(_unique_id),
+        enable_hash_route_metadata(_enable_hash_route_metadata) {}
 
   const ImmutableOptions& ioptions;
   const std::shared_ptr<const SliceTransform>& prefix_extractor;
@@ -86,6 +88,10 @@ struct TableReaderOptions {
 
   // Known unique_id or {}, kNullUniqueId64x2 means unknown
   UniqueId64x2 unique_id;
+
+  // Only hash index CF table readers need to load hash route metadata in the
+  // normal open path. Direct-route opens bypass this option.
+  bool enable_hash_route_metadata;
 };
 
 struct TableBuilderOptions {
@@ -101,7 +107,8 @@ struct TableBuilderOptions {
       const int64_t _oldest_key_time = 0,
       const uint64_t _file_creation_time = 0, const std::string& _db_id = "",
       const std::string& _db_session_id = "",
-      const uint64_t _target_file_size = 0, const uint64_t _cur_file_num = 0)
+      const uint64_t _target_file_size = 0, const uint64_t _cur_file_num = 0,
+      bool _enable_hash_route_metadata = false)
       : ioptions(_ioptions),
         moptions(_moptions),
         internal_comparator(_internal_comparator),
@@ -118,7 +125,8 @@ struct TableBuilderOptions {
         level_at_creation(_level),
         is_bottommost(_is_bottommost),
         reason(_reason),
-        cur_file_num(_cur_file_num) {}
+        cur_file_num(_cur_file_num),
+        enable_hash_route_metadata(_enable_hash_route_metadata) {}
 
   const ImmutableOptions& ioptions;
   const MutableCFOptions& moptions;
@@ -144,6 +152,9 @@ struct TableBuilderOptions {
   // in the table options of the ioptions.table_factory
   bool skip_filters = false;
   const uint64_t cur_file_num;
+
+  // Only hash index CF table builders need to emit hash route metadata.
+  bool enable_hash_route_metadata;
 };
 
 // TableBuilder provides the interface used to build a Table

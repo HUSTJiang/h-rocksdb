@@ -578,7 +578,9 @@ Status BlockBasedTableFactory::NewTableReader(
       table_reader_options.block_cache_tracer,
       table_reader_options.max_file_size_for_l0_meta_pin,
       table_reader_options.cur_db_session_id, table_reader_options.cur_file_num,
-      table_reader_options.unique_id);
+      table_reader_options.unique_id, BlockBasedTable::OpenMode::kFull,
+      false /* allow_hash_route_handle_rebuild_from_index */,
+      table_reader_options.enable_hash_route_metadata);
 }
 
 TableBuilder* BlockBasedTableFactory::NewTableBuilder(
@@ -951,6 +953,8 @@ TableFactory* NewBlockBasedTableFactory(
 
 const std::string BlockBasedTablePropertyNames::kIndexType =
     "rocksdb.block.based.table.index.type";
+const std::string BlockBasedTablePropertyNames::kIndexShorteningMode =
+    "rocksdb.block.based.table.index.shortening.mode";
 const std::string BlockBasedTablePropertyNames::kWholeKeyFiltering =
     "rocksdb.block.based.table.whole.key.filtering";
 const std::string BlockBasedTablePropertyNames::kPrefixFiltering =

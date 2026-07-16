@@ -301,7 +301,8 @@ struct FileMetaData {
         epoch_number(_epoch_number),
         file_checksum(_file_checksum),
         file_checksum_func_name(_file_checksum_func_name),
-        unique_id(std::move(_unique_id)) {
+        unique_id(std::move(_unique_id)),
+        origin_name(_origin_name) {
     TEST_SYNC_POINT_CALLBACK("FileMetaData::FileMetaData", this);
   }
 
@@ -558,7 +559,8 @@ class VersionEdit {
                    marked_for_compaction, temperature, oldest_blob_file_number,
                    oldest_ancester_time, file_creation_time, epoch_number,
                    file_checksum, file_checksum_func_name, unique_id,
-                   compensated_range_deletion_size, origin_name));
+                   compensated_range_deletion_size));
+    new_files_.back().second.origin_name = origin_name;
     new_files_.back().second.logical_level = logical_level;
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);

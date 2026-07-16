@@ -404,6 +404,11 @@ TEST_F(OptionsTest, GetColumnFamilyOptionsFromStringTest) {
       "write_buffer_size=11; max_write_buffer_number  =  12 ;", &new_cf_opt));
   ASSERT_EQ(new_cf_opt.write_buffer_size, 11U);
   ASSERT_EQ(new_cf_opt.max_write_buffer_number, 12);
+  ASSERT_OK(GetColumnFamilyOptionsFromString(
+      config_options, base_cf_opt,
+      "hash_overflow_bitset_capacity=2048",
+      &new_cf_opt));
+  ASSERT_EQ(new_cf_opt.hash_overflow_bitset_capacity, 2048U);
   // Wrong name "max_write_buffer_number_"
   ASSERT_NOK(GetColumnFamilyOptionsFromString(
       config_options, base_cf_opt,

@@ -323,6 +323,8 @@ void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
       ioptions.preclude_last_level_data_seconds;
   cf_opts->preserve_internal_time_seconds =
       ioptions.preserve_internal_time_seconds;
+  cf_opts->hash_overflow_bitset_capacity =
+      ioptions.hash_overflow_bitset_capacity;
 
   // TODO(yhchiang): find some way to handle the following derived options
   // * max_file_size

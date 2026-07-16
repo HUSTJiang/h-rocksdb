@@ -20,6 +20,7 @@
 #include "db/dbformat.h"
 #include "db/event_helpers.h"
 #include "db/hash_compaction_util.h"
+#include "db/hash_partitioned_flush_iterator.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "db/memtable.h"
@@ -48,7 +49,6 @@
 #include "test_util/sync_point.h"
 #include "util/coding.h"
 #include "util/hash_filter_types.h"
-#include "util/hash_key_adapter.h"
 #include "util/mutexlock.h"
 #include "util/stop_watch.h"
 
@@ -105,42 +105,10 @@ TableBuilderOptions WithFileNumber(const TableBuilderOptions& tboptions,
       tboptions.column_family_name, tboptions.level_at_creation,
       tboptions.is_bottommost, tboptions.reason, tboptions.oldest_key_time,
       tboptions.file_creation_time, tboptions.db_id, tboptions.db_session_id,
-      tboptions.target_file_size, file_number);
+      tboptions.target_file_size, file_number,
+      tboptions.enable_hash_route_metadata);
   updated.skip_filters = tboptions.skip_filters;
   return updated;
-}
-
-struct PartitionBounds {
-  std::string start_bound_buf;
-  std::string limit_bound_buf;
-  Slice start_bound;
-  Slice limit_bound;
-
-  const Slice* start() const {
-    return start_bound_buf.empty() ? nullptr : &start_bound;
-  }
-
-  const Slice* limit() const {
-    return limit_bound_buf.empty() ? nullptr : &limit_bound;
-  }
-};
-
-PartitionBounds MakePartitionBounds(
-    const HashKeyAdapter::FlushPartitionRange& range) {
-  PartitionBounds bounds;
-  if (!range.start_user_key.empty()) {
-    InternalKey start_ikey(Slice(range.start_user_key), kMaxSequenceNumber,
-                           kValueTypeForSeek);
-    bounds.start_bound_buf = start_ikey.Encode().ToString();
-    bounds.start_bound = bounds.start_bound_buf;
-  }
-  if (!range.limit_user_key.empty()) {
-    InternalKey limit_ikey(Slice(range.limit_user_key), kMaxSequenceNumber,
-                           kValueTypeForSeek);
-    bounds.limit_bound_buf = limit_ikey.Encode().ToString();
-    bounds.limit_bound = bounds.limit_bound_buf;
-  }
-  return bounds;
 }
 
 }  // namespace
@@ -1048,17 +1016,14 @@ Status FlushJob::WriteLevel0Table() {
           0 /* level */, false /* is_bottommost */,
           TableFileCreationReason::kFlush, oldest_key_time, current_time,
           db_id_, db_session_id_, 0 /* target_file_size */,
-          meta_.fd.GetNumber());
+          meta_.fd.GetNumber(), true /* enable_hash_route_metadata */);
 
-      std::vector<HashKeyAdapter::FlushPartitionRange> partition_ranges =
-          HashKeyAdapter::ComputePartitionRanges(hash_fanout);
       std::vector<FileMetaData> target_metas(hash_fanout);
       for (uint32_t i = 0; i < hash_fanout; ++i) {
         const uint64_t file_number =
             i == 0 ? meta_.fd.GetNumber() : versions_->NewFileNumber();
         const uint64_t epoch_number =
             i == 0 ? meta_.epoch_number : cfd_->NewEpochNumber();
-        partition_ranges[i].file_number = file_number;
         target_metas[i].fd = FileDescriptor(file_number, 0, 0);
         target_metas[i].epoch_number = epoch_number;
         if (target_metas[i].file_creation_time == kUnknownFileCreationTime) {
@@ -1069,89 +1034,155 @@ Status FlushJob::WriteLevel0Table() {
         target_metas[i].oldest_ancester_time = oldest_ancester_time;
       }
 
-      std::vector<FileMetaData> built_partition_metas;
-      built_partition_metas.reserve(target_metas.size());
-      bool captured_first_properties = false;
-      for (size_t i = 0; s.ok() && i < target_metas.size(); ++i) {
-        FileMetaData partition_meta = target_metas[i];
-        TableBuilderOptions partition_tboptions =
-            WithFileNumber(tboptions, partition_meta.fd.GetNumber());
-        Arena partition_arena;
-        std::vector<InternalIterator*> memtable_iters;
-        memtable_iters.reserve(mems_.size());
-        for (MemTable* m : mems_) {
-          memtable_iters.push_back(m->NewIterator(ro, &partition_arena));
-        }
-        ScopedArenaIterator partition_iter(NewMergingIterator(
-            &cfd_->internal_comparator(), memtable_iters.data(),
-            static_cast<int>(memtable_iters.size()), &partition_arena));
-        const PartitionBounds bounds = MakePartitionBounds(partition_ranges[i]);
-        ClippingIterator bounded(partition_iter.get(), bounds.start(),
-                                 bounds.limit(),
-                                 &tboptions.internal_comparator);
+      struct PendingPartitionOutput {
+        FileMetaData meta;
+        TableProperties table_properties;
+        uint64_t num_input_entries = 0;
+        uint64_t payload_bytes = 0;
+        uint64_t garbage_bytes = 0;
+        std::shared_ptr<HashFilterDelta> hash_filter_delta;
+        std::vector<BlobFileAddition> blob_file_additions;
+        IOStatus io_status;
+        TableFileFinalizer finalizer;
+      };
+      std::vector<PendingPartitionOutput> pending_outputs;
+      pending_outputs.reserve(target_metas.size());
+      Arena partition_arena;
+      std::vector<InternalIterator*> memtable_iters;
+      memtable_iters.reserve(mems_.size());
+      for (MemTable* m : mems_) {
+        memtable_iters.push_back(m->NewIterator(ro, &partition_arena));
+      }
+      ScopedArenaIterator merged_iter(NewMergingIterator(
+          &cfd_->internal_comparator(), memtable_iters.data(),
+          static_cast<int>(memtable_iters.size()), &partition_arena));
+      HashPartitionedFlushIterator partitioned_iter(merged_iter.get(),
+                                                    hash_fanout);
 
-        std::shared_ptr<HashFilterDelta> partition_hash_filter_delta =
-            cfd_->hash_cuckoo_filter_mgr() != nullptr
-                ? std::make_shared<HashFilterDelta>()
-                : nullptr;
-        IOStatus io_s;
-        TableProperties partition_table_properties;
-        uint64_t partition_num_input_entries = 0;
-        uint64_t partition_payload_bytes = 0;
-        uint64_t partition_garbage_bytes = 0;
-        std::vector<BlobFileAddition> partition_blob_file_additions;
-        s = BuildTable(
-            dbname_, versions_, db_options_, partition_tboptions, file_options_,
-            cfd_->table_cache(), &bounded, {}, &partition_meta,
-            &partition_blob_file_additions, existing_snapshots_,
-            earliest_write_conflict_snapshot_, job_snapshot_seq,
-            snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
-            cfd_->internal_stats(), &io_s, io_tracer_,
-            BlobFileCreationReason::kFlush, seqno_to_time_mapping_,
-            event_logger_, job_context_->job_id, io_priority,
-            &partition_table_properties, write_hint, full_history_ts_low,
-            blob_callback_, base_, &partition_num_input_entries,
-            &partition_payload_bytes, &partition_garbage_bytes,
-            partition_hash_filter_delta.get());
-        io_s.PermitUncheckedError();
-        if (!s.ok()) {
+      while (s.ok()) {
+        partitioned_iter.SeekToFirst();
+        if (!partitioned_iter.status().ok()) {
+          s = partitioned_iter.status();
+          break;
+        }
+        if (!partitioned_iter.Valid()) {
           break;
         }
 
-        built_partition_metas.emplace_back(partition_meta);
-        num_input_entries += partition_num_input_entries;
-        memtable_payload_bytes += partition_payload_bytes;
-        memtable_garbage_bytes += partition_garbage_bytes;
-        if (partition_meta.fd.GetFileSize() > 0) {
-          flush_outputs.metas.emplace_back(partition_meta);
-          if (!captured_first_properties) {
-            flush_outputs.flush_job_info_table_properties =
-                partition_table_properties;
-            captured_first_properties = true;
-          }
+        const uint32_t bucket = partitioned_iter.current_bucket();
+        assert(bucket < target_metas.size());
+        pending_outputs.emplace_back();
+        PendingPartitionOutput& pending = pending_outputs.back();
+        pending.meta = target_metas[bucket];
+        TableBuilderOptions partition_tboptions =
+            WithFileNumber(tboptions, pending.meta.fd.GetNumber());
+        pending.hash_filter_delta =
+            cfd_->hash_cuckoo_filter_mgr() != nullptr
+                ? std::make_shared<HashFilterDelta>()
+                : nullptr;
+        s = BuildTable(
+            dbname_, versions_, db_options_, partition_tboptions, file_options_,
+            cfd_->table_cache(), &partitioned_iter, {}, &pending.meta,
+            &pending.blob_file_additions, existing_snapshots_,
+            earliest_write_conflict_snapshot_, job_snapshot_seq,
+            snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+            cfd_->internal_stats(), &pending.io_status, io_tracer_,
+            BlobFileCreationReason::kFlush, seqno_to_time_mapping_,
+            event_logger_, job_context_->job_id, io_priority,
+            &pending.table_properties, write_hint, full_history_ts_low,
+            blob_callback_, base_, &pending.num_input_entries,
+            &pending.payload_bytes, &pending.garbage_bytes,
+            pending.hash_filter_delta.get(), &pending.finalizer);
+        pending.io_status.PermitUncheckedError();
+        if (!s.ok()) {
+          pending_outputs.pop_back();
+          break;
         }
-        flush_outputs.blob_file_additions.insert(
-            flush_outputs.blob_file_additions.end(),
-            std::make_move_iterator(partition_blob_file_additions.begin()),
-            std::make_move_iterator(partition_blob_file_additions.end()));
-        if (partition_hash_filter_delta != nullptr &&
-            !partition_hash_filter_delta->empty()) {
-          if (flush_outputs.hash_filter_delta == nullptr) {
-            flush_outputs.hash_filter_delta =
-                std::make_shared<HashFilterDelta>();
+        if (!partitioned_iter.status().ok()) {
+          s = partitioned_iter.status();
+          break;
+        }
+
+        if (!partitioned_iter.HasPendingData()) {
+          break;
+        }
+      }
+
+      constexpr size_t kMaxParallelFinalizations = 4;
+      std::vector<Status> finalization_statuses(pending_outputs.size());
+      for (size_t begin = 0; begin < pending_outputs.size();
+           begin += kMaxParallelFinalizations) {
+        const size_t end = std::min(begin + kMaxParallelFinalizations,
+                                    pending_outputs.size());
+        std::vector<port::Thread> finalization_threads;
+        finalization_threads.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) {
+          if (!pending_outputs[i].finalizer.valid()) {
+            continue;
           }
-          flush_outputs.hash_filter_delta->MergeFrom(
-              *partition_hash_filter_delta);
+          finalization_threads.emplace_back([&pending_outputs,
+                                             &finalization_statuses, i]() {
+            finalization_statuses[i] =
+                pending_outputs[i].finalizer.Finalize();
+          });
+        }
+        for (auto& thread : finalization_threads) {
+          thread.join();
+        }
+      }
+
+      for (size_t i = 0; i < pending_outputs.size(); ++i) {
+        pending_outputs[i].finalizer.AccumulateIOStats();
+        if (s.ok() && !finalization_statuses[i].ok()) {
+          s = finalization_statuses[i];
+        }
+      }
+
+      if (s.ok()) {
+        bool captured_first_properties = false;
+        for (auto& pending : pending_outputs) {
+          num_input_entries += pending.num_input_entries;
+          memtable_payload_bytes += pending.payload_bytes;
+          memtable_garbage_bytes += pending.garbage_bytes;
+          if (pending.meta.fd.GetFileSize() > 0) {
+            flush_outputs.metas.emplace_back(pending.meta);
+            if (!captured_first_properties) {
+              flush_outputs.flush_job_info_table_properties =
+                  pending.table_properties;
+              captured_first_properties = true;
+            }
+          }
+          flush_outputs.blob_file_additions.insert(
+              flush_outputs.blob_file_additions.end(),
+              std::make_move_iterator(pending.blob_file_additions.begin()),
+              std::make_move_iterator(pending.blob_file_additions.end()));
+          if (pending.hash_filter_delta != nullptr &&
+              !pending.hash_filter_delta->empty()) {
+            if (flush_outputs.hash_filter_delta == nullptr) {
+              flush_outputs.hash_filter_delta =
+                  std::make_shared<HashFilterDelta>();
+            }
+            flush_outputs.hash_filter_delta->MergeFrom(
+                *pending.hash_filter_delta);
+          }
         }
       }
 
       if (!s.ok()) {
-        for (const auto& partition_meta : built_partition_metas) {
-          if (partition_meta.fd.GetFileSize() > 0) {
+        for (const auto& pending : pending_outputs) {
+          if (pending.meta.fd.GetFileSize() > 0) {
             db_options_.env
                 ->DeleteFile(TableFileName(tboptions.ioptions.cf_paths,
-                                           partition_meta.fd.GetNumber(),
-                                           partition_meta.fd.GetPathId()))
+                                           pending.meta.fd.GetNumber(),
+                                           pending.meta.fd.GetPathId()))
+                .PermitUncheckedError();
+          }
+          for (const auto& blob_file : pending.blob_file_additions) {
+            DeleteDBFile(
+                &db_options_,
+                BlobFileName(cfd_->ioptions()->cf_paths.front().path,
+                             blob_file.GetBlobFileNumber()),
+                dbname_, /*force_bg=*/false, /*force_fg=*/false)
                 .PermitUncheckedError();
           }
         }

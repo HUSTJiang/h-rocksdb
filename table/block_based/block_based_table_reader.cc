@@ -49,6 +49,7 @@
 #include "table/block_based/binary_search_index_reader.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
+#include "table/block_based/block_based_table_reader_impl.h"
 #include "table/block_based/block_based_table_iterator.h"
 #include "table/block_based/block_prefix_index.h"
 #include "table/block_based/block_type.h"
@@ -569,7 +570,9 @@ Status BlockBasedTable::Open(
     TailPrefetchStats* tail_prefetch_stats,
     BlockCacheTracer* const block_cache_tracer,
     size_t max_file_size_for_l0_meta_pin, const std::string& cur_db_session_id,
-    uint64_t cur_file_num, UniqueId64x2 expected_unique_id) {
+    uint64_t cur_file_num, UniqueId64x2 expected_unique_id,
+    OpenMode open_mode, bool allow_hash_route_handle_rebuild_from_index,
+    bool enable_hash_route_metadata) {
   table_reader->reset();
 
   Status s;
@@ -585,11 +588,20 @@ Status BlockBasedTable::Open(
   ro.verify_checksums = read_options.verify_checksums;
   ro.ioType = read_options.ioType;
 
+  const bool hash_route_direct_only =
+      open_mode == OpenMode::kHashRouteDirectOnly;
   // prefetch both index and filters, down to all partitions
-  const bool prefetch_all = prefetch_index_and_filter_in_cache || level == 0;
-  const bool preload_all = !table_options.cache_index_and_filter_blocks;
+  const bool prefetch_all =
+      !hash_route_direct_only &&
+      (prefetch_index_and_filter_in_cache || level == 0);
+  const bool preload_all =
+      !hash_route_direct_only && !table_options.cache_index_and_filter_blocks;
 
-  if (!ioptions.allow_mmap_reads) {
+  if (hash_route_direct_only) {
+    prefetch_buffer.reset(new FilePrefetchBuffer(
+        0 /* readahead_size */, 0 /* max_readahead_size */, false /* enable */,
+        true /* track_min_offset */));
+  } else if (!ioptions.allow_mmap_reads) {
     s = PrefetchTail(ro, file.get(), file_size, force_direct_prefetch,
                      tail_prefetch_stats, prefetch_all, preload_all,
                      &prefetch_buffer, ioptions.stats);
@@ -643,7 +655,6 @@ Status BlockBasedTable::Open(
   // Meta-blocks are not dictionary compressed. Explicitly set the dictionary
   // handle to null, otherwise it may be seen as uninitialized during the below
   // meta-block reads.
-  rep->hash_route_handle = BlockHandle::NullBlockHandle();
   rep->compression_dict_handle = BlockHandle::NullBlockHandle();
 
   // Read metaindex
@@ -758,6 +769,76 @@ Status BlockBasedTable::Open(
   rep->persistent_cache_options =
       PersistentCacheOptions(rep->table_options.persistent_cache,
                              rep->base_cache_key, rep->ioptions.stats);
+
+  if (hash_route_direct_only || enable_hash_route_metadata) {
+    rep->hash_route_state.reset(new BlockBasedTable::Rep::HashRouteState());
+    s = FindOptionalMetaBlock(metaindex_iter.get(), kHashRouteShardMetaBlockName,
+                              &rep->hash_route_state->handle);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  s = FindOptionalMetaBlock(metaindex_iter.get(), kCompressionDictBlockName,
+                            &rep->compression_dict_handle);
+  if (!s.ok()) {
+    return s;
+  }
+
+  if (hash_route_direct_only) {
+    TEST_SYNC_POINT("BlockBasedTable::Open::HashRouteDirectOnly:Begin");
+    if (rep->hash_route_state == nullptr ||
+        rep->hash_route_state->handle.IsNull()) {
+      return Status::NotSupported("hash route shard missing");
+    }
+    s = new_table->ReadHashRouteDataBlockHandles(ro, false /* use_cache */);
+    if (s.IsNotFound() && allow_hash_route_handle_rebuild_from_index) {
+      s = new_table->BuildHashRouteDataBlockHandlesFromIndex(
+          ro, prefetch_buffer.get(), metaindex_iter.get(), &lookup_context);
+    }
+    if (s.IsNotFound()) {
+      return Status::NotSupported("hash route data block handles missing");
+    }
+    if (!s.ok()) {
+      return s;
+    }
+
+    if (!rep->compression_dict_handle.IsNull()) {
+      std::unique_ptr<UncompressionDictReader> uncompression_dict_reader;
+      s = UncompressionDictReader::Create(
+          new_table.get(), ro, prefetch_buffer.get(), false /* use_cache */,
+          false /* prefetch */, false /* pin */, &lookup_context,
+          &uncompression_dict_reader);
+      if (!s.ok()) {
+        return s;
+      }
+      rep->uncompression_dict_reader = std::move(uncompression_dict_reader);
+    }
+
+    if (tail_prefetch_stats != nullptr) {
+      assert(prefetch_buffer.get() != nullptr);
+      assert(prefetch_buffer->min_offset_read() < file_size);
+      tail_prefetch_stats->RecordEffectiveSize(
+          static_cast<size_t>(file_size) - prefetch_buffer->min_offset_read());
+    }
+    if (table_reader_cache_res_mgr) {
+      std::size_t mem_usage = new_table->ApproximateMemoryUsage();
+      s = table_reader_cache_res_mgr->MakeCacheReservation(
+          mem_usage, &(rep->table_reader_cache_res_handle));
+      if (s.IsMemoryLimit()) {
+        s = Status::MemoryLimit(
+            "Can't allocate " +
+            kCacheEntryRoleToCamelString[static_cast<std::uint32_t>(
+                CacheEntryRole::kBlockBasedTableReader)] +
+            " due to memory limit based on "
+            "cache capacity for memory allocation");
+      }
+    }
+    if (s.ok()) {
+      *table_reader = std::move(new_table);
+    }
+    TEST_SYNC_POINT("BlockBasedTable::Open::HashRouteDirectOnly:End");
+    return s;
+  }
 
   s = new_table->ReadRangeDelBlock(ro, prefetch_buffer.get(),
                                    metaindex_iter.get(), internal_comparator,
@@ -923,6 +1004,12 @@ Status BlockBasedTable::ReadPropertiesBlock(
       rep_->index_type = static_cast<BlockBasedTableOptions::IndexType>(
           DecodeFixed32(pos->second.c_str()));
     }
+    pos = props.find(BlockBasedTablePropertyNames::kIndexShorteningMode);
+    if (pos != props.end()) {
+      rep_->index_shortening =
+          static_cast<BlockBasedTableOptions::IndexShorteningMode>(
+              DecodeFixed32(pos->second.c_str()));
+    }
 
     rep_->index_has_first_key =
         rep_->index_type == BlockBasedTableOptions::kBinarySearchWithFirstKey;
@@ -1055,18 +1142,6 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
          rep_->index_type == BlockBasedTableOptions::kTwoLevelIndexSearch);
 
   Status s;
-  // Find compression dictionary handle
-  s = FindOptionalMetaBlock(meta_iter, kHashRouteShardMetaBlockName,
-                            &rep_->hash_route_handle);
-  if (!s.ok()) {
-    return s;
-  }
-
-  s = FindOptionalMetaBlock(meta_iter, kCompressionDictBlockName,
-                            &rep_->compression_dict_handle);
-  if (!s.ok()) {
-    return s;
-  }
 
   BlockBasedTableOptions::IndexType index_type = rep_->index_type;
 
@@ -1122,6 +1197,8 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
   // depending on prepopulate_block_cache option
   const bool prefetch_index = prefetch_all || pin_index;
 
+  TEST_SYNC_POINT("BlockBasedTable::PrefetchIndexAndFilterBlocks:"
+                  "BeforeCreateIndexReader");
   std::unique_ptr<IndexReader> index_reader;
   s = new_table->CreateIndexReader(ro, prefetch_buffer, meta_iter, use_cache,
                                    prefetch_index, pin_index, lookup_context,
@@ -1131,6 +1208,17 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
   }
 
   rep_->index_reader = std::move(index_reader);
+
+  if (rep_->hash_route_state != nullptr &&
+      !rep_->hash_route_state->handle.IsNull()) {
+    s = new_table->ReadHashRouteDataBlockHandles(ro, false /* use_cache */);
+    if (s.IsNotFound()) {
+      s = Status::OK();
+    }
+    if (!s.ok()) {
+      return s;
+    }
+  }
 
   // The partitions of partitioned index are always stored in cache. They
   // are hence follow the configuration for pin and prefetch regardless of
@@ -1153,6 +1241,8 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
   const bool prefetch_filter = prefetch_all || pin_filter;
 
   if (rep_->filter_policy) {
+    TEST_SYNC_POINT("BlockBasedTable::PrefetchIndexAndFilterBlocks:"
+                    "BeforeCreateFilterBlockReader");
     auto filter = new_table->CreateFilterBlockReader(
         ro, prefetch_buffer, use_cache, prefetch_filter, pin_filter,
         lookup_context);
@@ -1214,23 +1304,146 @@ Status BlockBasedTable::GetHashRouteEntries(
     return Status::InvalidArgument("entries is null");
   }
   entries->clear();
-  if (rep_->hash_route_handle.IsNull()) {
-    return Status::NotFound("hash route shard missing");
+  return VisitHashRouteEntries(
+      ReadOptions(), partition_id,
+      [entries](uint32_t hash_value, const HashFilterEntry& entry) {
+        entries->push_back(HashRouteEntry{hash_value, entry});
+        return Status::OK();
+      });
+}
+
+Status BlockBasedTable::ReadHashRouteDataBlockHandles(
+    const ReadOptions& read_options, bool use_cache) {
+  auto* hash_route_state = rep_->hash_route_state.get();
+  if (hash_route_state == nullptr || hash_route_state->handle.IsNull()) {
+    return Status::OK();
   }
 
   CachableEntry<Block_kMetaIndex> route_block;
   Status s = RetrieveBlock<Block_kMetaIndex>(
-      /*prefetch_buffer=*/nullptr, ReadOptions(), rep_->hash_route_handle,
+      /*prefetch_buffer=*/nullptr, read_options, hash_route_state->handle,
       UncompressionDict::GetEmptyDict(), &route_block,
       /*get_context=*/nullptr, /*lookup_context=*/nullptr,
-      /*for_compaction=*/false,
-      rep_->table_options.cache_index_and_filter_blocks,
+      /*for_compaction=*/false, use_cache,
       /*async_read=*/false);
   if (!s.ok()) {
     return s;
   }
-  return HashRouteShardBuilder::ReadPartition(route_block.GetValue(),
-                                              partition_id, entries);
+
+  std::vector<BlockHandle> handles;
+  s = HashRouteShardBuilder::ReadDataBlockHandles(route_block.GetValue(),
+                                                  &handles);
+  if (!s.ok()) {
+    return s;
+  }
+  {
+    std::lock_guard<std::mutex> lock(hash_route_state->data_block_handles_mutex);
+    hash_route_state->data_block_handles = std::move(handles);
+  }
+  return Status::OK();
+}
+
+Status BlockBasedTable::CollectHashRouteDataBlockHandlesFromIndex(
+    const ReadOptions& read_options, IndexReader* index_reader,
+    BlockCacheLookupContext* lookup_context,
+    std::vector<BlockHandle>* handles) const {
+  if (index_reader == nullptr || handles == nullptr) {
+    return Status::InvalidArgument("hash route index handle collection");
+  }
+  handles->clear();
+  ReadOptions scan_options = read_options;
+  scan_options.fill_cache = false;
+  scan_options.total_order_seek = true;
+  IndexBlockIter iiter_on_stack;
+  InternalIteratorBase<IndexValue>* iiter = index_reader->NewIterator(
+      scan_options, true /* disable_prefix_seek */, &iiter_on_stack,
+      nullptr /* get_context */, lookup_context);
+  std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_guard;
+  if (iiter != &iiter_on_stack) {
+    iiter_guard.reset(iiter);
+  }
+
+  for (iiter->SeekToFirst(); iiter->Valid(); iiter->Next()) {
+    if (handles->size() >= kHashInvalidBlockOrdinal) {
+      break;
+    }
+    handles->push_back(iiter->value().handle);
+  }
+  return iiter->status();
+}
+
+Status BlockBasedTable::BuildHashRouteDataBlockHandlesFromIndex(
+    const ReadOptions& read_options, FilePrefetchBuffer* prefetch_buffer,
+    InternalIterator* meta_iter, BlockCacheLookupContext* lookup_context) {
+  if (rep_->hash_route_state == nullptr) {
+    rep_->hash_route_state.reset(new BlockBasedTable::Rep::HashRouteState());
+  }
+  std::unique_ptr<IndexReader> index_reader;
+  Status s = CreateIndexReader(
+      read_options, prefetch_buffer, meta_iter, false /* use_cache */,
+      false /* prefetch */, false /* pin */, lookup_context, &index_reader);
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::vector<BlockHandle> handles;
+  s = CollectHashRouteDataBlockHandlesFromIndex(
+      read_options, index_reader.get(), lookup_context, &handles);
+  if (!s.ok()) {
+    return s;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(
+        rep_->hash_route_state->data_block_handles_mutex);
+    rep_->hash_route_state->data_block_handles = std::move(handles);
+  }
+  return Status::OK();
+}
+
+Status BlockBasedTable::EnsureHashRouteDataBlockHandlesForRebuild(
+    const ReadOptions& read_options) {
+  auto* hash_route_state = rep_->hash_route_state.get();
+  if (hash_route_state == nullptr || hash_route_state->handle.IsNull()) {
+    return Status::NotFound("hash route shard missing");
+  }
+  {
+    std::lock_guard<std::mutex> lock(
+        hash_route_state->data_block_handles_mutex);
+    if (!hash_route_state->data_block_handles.empty()) {
+      return Status::OK();
+    }
+  }
+
+  Status s = ReadHashRouteDataBlockHandles(read_options, false /* use_cache */);
+  if (!s.ok() && !s.IsNotFound()) {
+    return s;
+  }
+  {
+    std::lock_guard<std::mutex> lock(
+        hash_route_state->data_block_handles_mutex);
+    if (!hash_route_state->data_block_handles.empty()) {
+      return Status::OK();
+    }
+  }
+
+  if (rep_->index_reader == nullptr) {
+    return Status::NotFound("hash route data block handles missing");
+  }
+
+  BlockCacheLookupContext lookup_context{TableReaderCaller::kCompaction};
+  std::vector<BlockHandle> handles;
+  s = CollectHashRouteDataBlockHandlesFromIndex(
+      read_options, rep_->index_reader.get(), &lookup_context, &handles);
+  if (!s.ok()) {
+    return s;
+  }
+  {
+    std::lock_guard<std::mutex> lock(
+        hash_route_state->data_block_handles_mutex);
+    hash_route_state->data_block_handles = std::move(handles);
+  }
+  return Status::OK();
 }
 
 size_t BlockBasedTable::ApproximateMemoryUsage() const {
@@ -1251,6 +1464,13 @@ size_t BlockBasedTable::ApproximateMemoryUsage() const {
   }
   if (rep_->table_properties) {
     usage += rep_->table_properties->ApproximateMemoryUsage();
+  }
+  if (rep_->hash_route_state != nullptr) {
+    std::lock_guard<std::mutex> lock(
+        rep_->hash_route_state->data_block_handles_mutex);
+    usage += sizeof(*rep_->hash_route_state);
+    usage += rep_->hash_route_state->data_block_handles.capacity() *
+             sizeof(BlockHandle);
   }
   return usage;
 }
@@ -2191,6 +2411,86 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
   return s;
 }
 
+Status BlockBasedTable::GetFromHashRouteDataBlock(
+    const ReadOptions& read_options, const Slice& key, GetContext* get_context,
+    uint16_t block_ordinal) const {
+  TEST_SYNC_POINT("BlockBasedTable::GetFromHashRouteDataBlock:Begin");
+  assert(key.size() >= 8);
+  assert(get_context != nullptr);
+  const auto* hash_route_state = rep_->hash_route_state.get();
+  if (hash_route_state == nullptr) {
+    return Status::NotSupported("hash route block ordinal unavailable");
+  }
+  BlockHandle block_handle;
+  {
+    std::lock_guard<std::mutex> lock(
+        hash_route_state->data_block_handles_mutex);
+    if (block_ordinal == kHashInvalidBlockOrdinal ||
+        block_ordinal >= hash_route_state->data_block_handles.size()) {
+      return Status::NotSupported("hash route block ordinal unavailable");
+    }
+    block_handle =
+        hash_route_state->data_block_handles[static_cast<size_t>(block_ordinal)];
+  }
+
+  Status s;
+  const bool no_io = read_options.read_tier == kBlockCacheTier;
+  const uint64_t tracing_get_id = get_context->get_tracing_get_id();
+  BlockCacheLookupContext lookup_data_block_context{
+      TableReaderCaller::kUserGet, tracing_get_id,
+      /*get_from_user_specified_snapshot=*/read_options.snapshot != nullptr};
+  if (block_cache_tracer_ && block_cache_tracer_->is_tracing_enabled()) {
+    lookup_data_block_context.referenced_key = key.ToString();
+    lookup_data_block_context.get_from_user_specified_snapshot =
+        read_options.snapshot != nullptr;
+  }
+
+  DataBlockIter biter;
+  Status tmp_status;
+  NewDataBlockIterator<DataBlockIter>(
+      read_options, block_handle,
+      &biter, BlockType::kData, get_context, &lookup_data_block_context,
+      /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
+      /*async_read=*/false, tmp_status);
+
+  if (no_io && biter.status().IsIncomplete()) {
+    get_context->MarkKeyMayExist();
+    return biter.status();
+  }
+  if (!biter.status().ok()) {
+    return biter.status();
+  }
+
+  const size_t ts_sz =
+      rep_->internal_comparator.user_comparator()->timestamp_size();
+  bool matched = false;
+  const bool may_exist = biter.SeekForGet(key);
+  if (!may_exist && ts_sz == 0) {
+    return Status::NotSupported("hash route block ordinal did not match key");
+  }
+
+  for (; biter.Valid(); biter.Next()) {
+    ParsedInternalKey parsed_key;
+    Status pik_status =
+        ParseInternalKey(biter.key(), &parsed_key, false /* log_err_key */);
+    if (!pik_status.ok()) {
+      s = pik_status;
+    }
+
+    if (!get_context->SaveValue(parsed_key, biter.value(), &matched,
+                                biter.IsValuePinned() ? &biter : nullptr)) {
+      break;
+    }
+  }
+  if (s.ok()) {
+    s = biter.status();
+  }
+  if (s.ok() && get_context->State() == GetContext::kNotFound) {
+    return Status::NotSupported("hash route block ordinal did not match key");
+  }
+  return s;
+}
+
 Status BlockBasedTable::MultiGetFilter(const ReadOptions& read_options,
                                        const SliceTransform* prefix_extractor,
                                        MultiGetRange* mget_range) {
@@ -2698,6 +2998,261 @@ Status BlockBasedTable::GetKVPairsFromDataBlocks(
     kv_pair_blocks->push_back(std::move(kv_pair_block));
   }
   return Status::OK();
+}
+
+Status BlockBasedTable::VisitDataBlocks(const ReadOptions& read_options,
+                                        TableReaderCaller caller,
+                                        const DataBlockVisitor& visitor) const {
+  return VisitDataBlocks(read_options, caller, nullptr /* file_smallest */,
+                         nullptr /* file_largest */, visitor);
+}
+
+Status BlockBasedTable::VisitDataBlocks(const ReadOptions& read_options,
+                                        TableReaderCaller caller,
+                                        const InternalKey* file_smallest,
+                                        const InternalKey* file_largest,
+                                        const DataBlockVisitor& visitor) const {
+  if (!visitor) {
+    return Status::InvalidArgument("missing data block visitor");
+  }
+
+  BlockCacheLookupContext lookup_context{caller};
+  std::unique_ptr<InternalIteratorBase<IndexValue>> index_iter(
+      NewIndexIterator(read_options, /*disable_prefix_seek=*/false,
+                       /*input_iter=*/nullptr, /*get_context=*/nullptr,
+                       &lookup_context));
+  Status s = index_iter->status();
+  if (!s.ok()) {
+    return s;
+  }
+
+  auto read_exact_block_bounds = [&](const BlockHandle& handle,
+                                     DataBlockInfo* info) {
+    assert(info != nullptr);
+    Status bounds_status = ReadDataBlockBoundsForCompaction(
+        read_options, handle, &info->smallest, &info->largest);
+    if (!bounds_status.ok()) {
+      return bounds_status;
+    }
+    info->bounds_are_exact = true;
+    return Status::OK();
+  };
+
+  auto decode_index_bound = [&](const Slice& key, const bool upper_bound,
+                                InternalKey* out) {
+    assert(out != nullptr);
+    if (key.empty()) {
+      return false;
+    }
+    if (rep_->index_key_includes_seq) {
+      out->DecodeFrom(key);
+      return out->Valid();
+    }
+    if (upper_bound) {
+      out->SetMaxPossibleForUserKey(key);
+    } else {
+      out->SetMinPossibleForUserKey(key);
+    }
+    return out->Valid();
+  };
+
+  InternalKey previous_index_bound;
+  bool have_previous_index_bound = false;
+  for (index_iter->SeekToFirst(); index_iter->Valid(); index_iter->Next()) {
+    s = index_iter->status();
+    if (!s.ok()) {
+      return s;
+    }
+
+    const BlockHandle handle = index_iter->value().handle;
+    if (handle.IsNull()) {
+      continue;
+    }
+
+    DataBlockInfo info;
+    info.handle = handle;
+    info.bounds_are_exact = false;
+
+    const IndexValue index_value = index_iter->value();
+    bool have_smallest = false;
+    if (!index_value.first_internal_key.empty()) {
+      info.smallest.DecodeFrom(index_value.first_internal_key);
+      have_smallest = info.smallest.Valid();
+    }
+    if (!have_smallest && have_previous_index_bound) {
+      info.smallest = previous_index_bound;
+      have_smallest = true;
+    }
+    if (!have_smallest && file_smallest != nullptr &&
+        file_smallest->Valid()) {
+      info.smallest = *file_smallest;
+      have_smallest = true;
+    }
+
+    InternalKey next_lower_bound;
+    const bool have_index_bound =
+        decode_index_bound(index_iter->key(), true /* upper_bound */,
+                           &info.largest);
+    const bool have_next_lower_bound =
+        decode_index_bound(index_iter->key(), false /* upper_bound */,
+                           &next_lower_bound);
+
+    if (have_smallest && have_index_bound &&
+        rep_->internal_comparator.Compare(info.smallest, info.largest) <= 0) {
+      // With first-key indexes and disabled shortening, the index key is the
+      // real last internal key of this data block. Otherwise it is only a
+      // separator / upper bound and must not be used as output file metadata.
+      info.bounds_are_exact =
+          rep_->index_has_first_key &&
+          rep_->index_key_includes_seq &&
+          rep_->index_shortening ==
+              BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
+    } else if (have_smallest && file_largest != nullptr &&
+               file_largest->Valid() &&
+               rep_->internal_comparator.Compare(info.smallest,
+                                                 *file_largest) <= 0) {
+      info.largest = *file_largest;
+    } else {
+      s = read_exact_block_bounds(handle, &info);
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    if (!info.smallest.Valid() || !info.largest.Valid()) {
+      continue;
+    }
+
+    s = visitor(info);
+    if (!s.ok()) {
+      return s;
+    }
+
+    if (have_next_lower_bound) {
+      previous_index_bound = next_lower_bound;
+      have_previous_index_bound = true;
+    } else if (info.bounds_are_exact && info.largest.Valid()) {
+      previous_index_bound = info.largest;
+      have_previous_index_bound = true;
+    } else {
+      have_previous_index_bound = false;
+    }
+  }
+
+  return index_iter->status();
+}
+
+Status BlockBasedTable::ExtractDataBlockBoundsForCompaction(
+    Block* block, InternalKey* smallest, InternalKey* largest) const {
+  if (block == nullptr || smallest == nullptr || largest == nullptr) {
+    return Status::InvalidArgument("missing data block bound output");
+  }
+
+  std::unique_ptr<DataBlockIter> data_iter(block->NewDataIterator(
+      rep_->internal_comparator.user_comparator(),
+      rep_->get_global_seqno(BlockType::kData), nullptr /* iter */,
+      rep_->ioptions.stats, true /* block_contents_pinned */));
+  if (data_iter == nullptr) {
+    return Status::Corruption("failed to create data block iterator");
+  }
+
+  data_iter->SeekToFirst();
+  if (!data_iter->Valid()) {
+    Status iter_status = data_iter->status();
+    if (!iter_status.ok()) {
+      return iter_status;
+    }
+    smallest->Clear();
+    largest->Clear();
+    return Status::OK();
+  }
+  smallest->DecodeFrom(data_iter->key());
+  if (!smallest->Valid()) {
+    return Status::Corruption("data block first key is invalid");
+  }
+
+  data_iter->SeekToLast();
+  if (!data_iter->Valid()) {
+    Status iter_status = data_iter->status();
+    if (!iter_status.ok()) {
+      return iter_status;
+    }
+    return Status::Corruption("data block lost last key");
+  }
+  largest->DecodeFrom(data_iter->key());
+  if (!largest->Valid()) {
+    return Status::Corruption("data block last key is invalid");
+  }
+  return data_iter->status();
+}
+
+Status BlockBasedTable::ReadDataBlockBoundsForCompaction(
+    const ReadOptions& read_options, const BlockHandle& handle,
+    InternalKey* smallest, InternalKey* largest) const {
+  BlockContents contents;
+  Status s = ReadDataBlockContentsForCompaction(read_options, handle, &contents);
+  if (!s.ok()) {
+    return s;
+  }
+  Block block(std::move(contents));
+  return ExtractDataBlockBoundsForCompaction(&block, smallest, largest);
+}
+
+Status BlockBasedTable::ReadDataBlockContentsForCompaction(
+    const ReadOptions& read_options, const BlockHandle& handle,
+    BlockContents* contents) const {
+  if (contents == nullptr) {
+    return Status::InvalidArgument("missing data block contents output");
+  }
+
+  CachableEntry<UncompressionDict> uncompression_dict_entry;
+  const UncompressionDict* uncompression_dict =
+      &UncompressionDict::GetEmptyDict();
+  Status s;
+  if (rep_->uncompression_dict_reader) {
+    BlockCacheLookupContext lookup_context{TableReaderCaller::kCompaction};
+    s = rep_->uncompression_dict_reader->GetOrReadUncompressionDictionary(
+        nullptr /* prefetch_buffer */,
+        read_options.read_tier == kBlockCacheTier /* no_io */,
+        read_options.verify_checksums, nullptr /* get_context */,
+        &lookup_context, &uncompression_dict_entry);
+    if (!s.ok()) {
+      return s;
+    }
+    if (uncompression_dict_entry.GetValue() == nullptr) {
+      return Status::Corruption("uncompression dictionary missing");
+    }
+    uncompression_dict = uncompression_dict_entry.GetValue();
+  }
+
+  const bool maybe_compressed = rep_->blocks_maybe_compressed;
+  BlockFetcher block_fetcher(
+      rep_->file.get(), nullptr /* prefetch_buffer */, rep_->footer,
+      read_options, handle, contents, rep_->ioptions,
+      /*do_uncompress=*/maybe_compressed, maybe_compressed, BlockType::kData,
+      *uncompression_dict, rep_->persistent_cache_options,
+      GetMemoryAllocator(rep_->table_options), nullptr /* compressed alloc */,
+      true /* for_compaction */);
+  s = block_fetcher.ReadBlockContents();
+  if (!s.ok()) {
+    return s;
+  }
+  return Status::OK();
+}
+
+InternalIterator* BlockBasedTable::NewDataBlockIteratorForCompaction(
+    const ReadOptions& read_options, const BlockHandle& handle,
+    Status* status) const {
+  Status local_status;
+  BlockCacheLookupContext lookup_context{TableReaderCaller::kCompaction};
+  InternalIterator* iter = NewDataBlockIterator<DataBlockIter>(
+      read_options, handle, /*input_iter=*/nullptr, BlockType::kData,
+      /*get_context=*/nullptr, &lookup_context, /*prefetch_buffer=*/nullptr,
+      /*for_compaction=*/true, /*async_read=*/false, local_status);
+  if (status != nullptr) {
+    *status = local_status.ok() && iter != nullptr ? iter->status()
+                                                   : local_status;
+  }
+  return iter;
 }
 
 Status BlockBasedTable::DumpTable(WritableFile* out_file) {

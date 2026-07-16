@@ -23,6 +23,7 @@
 #include "cache/cache_entry_stats.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "db/write_stall_stats.h"
 #include "port/port.h"
 #include "rocksdb/system_clock.h"
@@ -2005,9 +2006,9 @@ void InternalStats::DumpCFStatsNoFileHistogram(bool is_periodic,
            blob_st.total_garbage_size / kGB, blob_st.space_amp);
   value->append(buf);
 
-  // Hash compaction per-logical-level stats (no-op when hash_fanout is not a
-  // valid hash-compaction fanout)
-  DumpHashLevelStats(value);
+  if (UsesHashCompaction(cfd_)) {
+    DumpHashLevelStats(value);
+  }
 
   uint64_t now_micros = clock_->NowMicros();
   double seconds_up = (now_micros - started_at_) / kMicrosInSec;
@@ -2245,28 +2246,22 @@ void InternalStats::DumpHashLevelStats(std::string* value) {
     value->append(buf);
     value->append("\n");
 
-    if (filter_mgr->IsOperationStatsEnabled()) {
-      const HashFilterOperationStats op_stats = filter_mgr->GetOperationStats();
+    const HashFilterOperationStats op_stats = filter_mgr->GetOperationStats();
 
-      snprintf(
-          buf, sizeof(buf),
-          "Hash filter insert attempts: %" PRIu64
-          " (overflow drops %" PRIu64 ")\n",
-          op_stats.filter_add_attempts, op_stats.filter_overflow_drops);
-      value->append(buf);
+    snprintf(buf, sizeof(buf),
+             "Hash filter insert attempts: %" PRIu64
+             " (overflow drops %" PRIu64 ")\n",
+             op_stats.filter_add_attempts, op_stats.filter_overflow_drops);
+    value->append(buf);
 
-      snprintf(
-          buf, sizeof(buf),
-          "Hash filter probes: %" PRIu64 " (hit %" PRIu64 ", miss %" PRIu64
-          ", overflow miss %" PRIu64 ", unavailable %" PRIu64 ")\n\n",
-          op_stats.filter_probe_queries, op_stats.filter_probe_hits,
-          op_stats.filter_probe_misses,
-          op_stats.filter_probe_overflow_misses,
-          op_stats.filter_probe_unavailable);
-      value->append(buf);
-    } else {
-      value->append("Hash filter operation stats: disabled\n\n");
-    }
+    snprintf(buf, sizeof(buf),
+             "Hash filter probes: %" PRIu64 " (hit %" PRIu64 ", miss %" PRIu64
+             ", overflow miss %" PRIu64 ", unavailable %" PRIu64 ")\n\n",
+             op_stats.filter_probe_queries, op_stats.filter_probe_hits,
+             op_stats.filter_probe_misses,
+             op_stats.filter_probe_overflow_misses,
+             op_stats.filter_probe_unavailable);
+    value->append(buf);
   }
 }
 

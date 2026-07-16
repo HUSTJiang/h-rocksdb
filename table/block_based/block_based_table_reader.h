@@ -10,7 +10,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include "cache/cache_entry_roles.h"
 #include "cache/cache_key.h"
@@ -72,6 +76,11 @@ class BlockBasedTable : public TableReader {
   static const std::string kFullFilterBlockPrefix;
   static const std::string kPartitionedFilterBlockPrefix;
 
+  enum class OpenMode {
+    kFull,
+    kHashRouteDirectOnly,
+  };
+
   // 1-byte compression type + 32-bit checksum
   static constexpr size_t kBlockTrailerSize = 5;
 
@@ -111,7 +120,10 @@ class BlockBasedTable : public TableReader {
       BlockCacheTracer* const block_cache_tracer = nullptr,
       size_t max_file_size_for_l0_meta_pin = 0,
       const std::string& cur_db_session_id = "", uint64_t cur_file_num = 0,
-      UniqueId64x2 expected_unique_id = {});
+      UniqueId64x2 expected_unique_id = {},
+      OpenMode open_mode = OpenMode::kFull,
+      bool allow_hash_route_handle_rebuild_from_index = false,
+      bool enable_hash_route_metadata = false);
 
   bool PrefixRangeMayMatch(const Slice& internal_key,
                            const ReadOptions& read_options,
@@ -140,6 +152,10 @@ class BlockBasedTable : public TableReader {
   Status Get(const ReadOptions& readOptions, const Slice& key,
              GetContext* get_context, const SliceTransform* prefix_extractor,
              bool skip_filters = false) override;
+
+  Status GetFromHashRouteDataBlock(const ReadOptions& read_options,
+                                   const Slice& key, GetContext* get_context,
+                                   uint16_t block_ordinal) const;
 
   Status MultiGetFilter(const ReadOptions& read_options,
                         const SliceTransform* prefix_extractor,
@@ -197,6 +213,13 @@ class BlockBasedTable : public TableReader {
 
   Status GetHashRouteEntries(uint32_t partition_id,
                              std::vector<HashRouteEntry>* entries) const;
+  Status EnsureHashRouteDataBlockHandlesForRebuild(
+      const ReadOptions& read_options);
+
+  template <typename EntryVisitor>
+  Status VisitHashRouteEntries(const ReadOptions& read_options,
+                               uint32_t partition_id,
+                               EntryVisitor&& visitor) const;
 
   ~BlockBasedTable();
 
@@ -270,6 +293,47 @@ class BlockBasedTable : public TableReader {
   // Retrieve all key value pairs from data blocks in the table.
   // The key retrieved are internal keys.
   Status GetKVPairsFromDataBlocks(std::vector<KVPairBlock>* kv_pair_blocks);
+
+  struct DataBlockInfo {
+    BlockHandle handle;
+    InternalKey smallest;
+    InternalKey largest;
+    bool bounds_are_exact = false;
+  };
+
+  using DataBlockVisitor = std::function<Status(const DataBlockInfo&)>;
+
+  Status VisitDataBlocks(const ReadOptions& read_options,
+                         TableReaderCaller caller,
+                         const DataBlockVisitor& visitor) const;
+  Status VisitDataBlocks(const ReadOptions& read_options,
+                         TableReaderCaller caller,
+                         const InternalKey* file_smallest,
+                         const InternalKey* file_largest,
+                         const DataBlockVisitor& visitor) const;
+
+  InternalIterator* NewDataBlockIteratorForCompaction(
+      const ReadOptions& read_options, const BlockHandle& handle,
+      Status* status) const;
+
+  Status ExtractDataBlockBoundsForCompaction(Block* block,
+                                             InternalKey* smallest,
+                                             InternalKey* largest) const;
+
+  Status ReadDataBlockBoundsForCompaction(const ReadOptions& read_options,
+                                          const BlockHandle& handle,
+                                          InternalKey* smallest,
+                                          InternalKey* largest) const;
+
+  Status ReadDataBlockContentsForCompaction(const ReadOptions& read_options,
+                                            const BlockHandle& handle,
+                                            BlockContents* contents) const;
+
+  Status ReadHashRouteDataBlockHandles(const ReadOptions& read_options,
+                                       bool use_cache);
+  Status BuildHashRouteDataBlockHandlesFromIndex(
+      const ReadOptions& read_options, FilePrefetchBuffer* prefetch_buffer,
+      InternalIterator* meta_iter, BlockCacheLookupContext* lookup_context);
 
   struct Rep;
 
@@ -467,6 +531,10 @@ class BlockBasedTable : public TableReader {
       bool prefetch_all, const BlockBasedTableOptions& table_options,
       const int level, size_t file_size, size_t max_file_size_for_l0_meta_pin,
       BlockCacheLookupContext* lookup_context);
+  Status CollectHashRouteDataBlockHandlesFromIndex(
+      const ReadOptions& read_options, IndexReader* index_reader,
+      BlockCacheLookupContext* lookup_context,
+      std::vector<BlockHandle>* handles) const;
 
   static BlockType GetBlockTypeForMetaBlockByName(const Slice& meta_block_name);
 
@@ -537,6 +605,9 @@ struct BlockBasedTable::Rep {
         internal_comparator(_internal_comparator),
         filter_type(FilterType::kNoFilter),
         index_type(BlockBasedTableOptions::IndexType::kBinarySearch),
+        index_shortening(
+            BlockBasedTableOptions::IndexShorteningMode::
+                kShortenSeparatorsAndSuccessor),
         whole_key_filtering(_table_opt.whole_key_filtering),
         prefix_filtering(true),
         global_seqno(kDisableGlobalSequenceNumber),
@@ -568,11 +639,18 @@ struct BlockBasedTable::Rep {
   };
   FilterType filter_type;
   BlockHandle filter_handle;
-  BlockHandle hash_route_handle;
   BlockHandle compression_dict_handle;
+
+  struct HashRouteState {
+    BlockHandle handle = BlockHandle::NullBlockHandle();
+    mutable std::mutex data_block_handles_mutex;
+    std::vector<BlockHandle> data_block_handles;
+  };
+  std::unique_ptr<HashRouteState> hash_route_state;
 
   std::shared_ptr<const TableProperties> table_properties;
   BlockBasedTableOptions::IndexType index_type;
+  BlockBasedTableOptions::IndexShorteningMode index_shortening;
   bool whole_key_filtering;
   bool prefix_filtering;
   std::shared_ptr<const SliceTransform> table_prefix_extractor;
@@ -673,6 +751,31 @@ struct BlockBasedTable::Rep {
     return usage;
   }
 };
+
+template <typename EntryVisitor>
+Status BlockBasedTable::VisitHashRouteEntries(const ReadOptions& read_options,
+                                              uint32_t partition_id,
+                                              EntryVisitor&& visitor) const {
+  if (rep_->hash_route_state == nullptr ||
+      rep_->hash_route_state->handle.IsNull()) {
+    return Status::NotFound("hash route shard missing");
+  }
+
+  CachableEntry<Block_kMetaIndex> route_block;
+  Status s = RetrieveBlock<Block_kMetaIndex>(
+      /*prefetch_buffer=*/nullptr, read_options,
+      rep_->hash_route_state->handle,
+      UncompressionDict::GetEmptyDict(), &route_block,
+      /*get_context=*/nullptr, /*lookup_context=*/nullptr,
+      /*for_compaction=*/false, false /* use_cache */,
+      /*async_read=*/false);
+  if (!s.ok()) {
+    return s;
+  }
+  return HashRouteShardBuilder::ReadPartition(
+      route_block.GetValue(), partition_id,
+      std::forward<EntryVisitor>(visitor));
+}
 
 // This is an adapter class for `WritableFile` to be used for `std::ostream`.
 // The adapter wraps a `WritableFile`, which can be passed to a `std::ostream`

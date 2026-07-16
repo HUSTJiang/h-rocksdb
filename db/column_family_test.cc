@@ -3379,6 +3379,7 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   cf_options.hash_fanout = 4;
   cf_options.hash_cuckoo_filter_enabled = true;
   cf_options.hash_cuckoo_filter_capacity = 1024;
+  cf_options.hash_overflow_bitset_capacity = 2048;
   cf_options.hash_filter_mmap_enabled = true;
   cf_options.hash_filter_max_resident_filter_bytes = 4096;
   cf_options.hash_filter_min_residency_time_micros = 8192;
@@ -3388,6 +3389,7 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   ASSERT_EQ(index_opts.hash_fanout, 4u);
   ASSERT_TRUE(index_opts.hash_cuckoo_filter_enabled);
   ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity, 1024u);
+  ASSERT_EQ(index_opts.hash_overflow_bitset_capacity, 2048u);
   ASSERT_TRUE(index_opts.hash_filter_mmap_enabled);
   ASSERT_EQ(index_opts.hash_filter_max_resident_filter_bytes, 4096u);
   ASSERT_EQ(index_opts.hash_filter_min_residency_time_micros, 8192u);
@@ -3402,6 +3404,7 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   ASSERT_EQ(default_opts.hash_fanout, 0u);
   ASSERT_FALSE(default_opts.hash_cuckoo_filter_enabled);
   ASSERT_EQ(default_opts.hash_cuckoo_filter_capacity, 0u);
+  ASSERT_EQ(default_opts.hash_overflow_bitset_capacity, 0u);
   ASSERT_FALSE(default_opts.hash_filter_mmap_enabled);
   ASSERT_EQ(default_opts.hash_filter_max_resident_filter_bytes, 0u);
   ASSERT_EQ(default_opts.hash_filter_min_residency_time_micros, 0u);

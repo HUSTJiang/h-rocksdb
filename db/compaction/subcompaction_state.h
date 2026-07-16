@@ -183,6 +183,16 @@ class SubcompactionState {
     }
   }
 
+  void MergeFinishedOutputsFrom(SubcompactionState&& other) {
+    assert(compaction == other.compaction);
+    compaction_outputs_.MergeFinishedOutputsFrom(
+        std::move(other.compaction_outputs_));
+    penultimate_level_outputs_.MergeFinishedOutputsFrom(
+        std::move(other.penultimate_level_outputs_));
+    has_penultimate_level_outputs_ =
+        has_penultimate_level_outputs_ || other.has_penultimate_level_outputs_;
+  }
+
   void Cleanup(Cache* cache);
 
   void AggregateCompactionStats(

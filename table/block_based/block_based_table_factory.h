@@ -77,6 +77,10 @@ class BlockBasedTableFactory : public TableFactory {
   bool IsDeleteRangeSupported() const override { return true; }
 
   TailPrefetchStats* tail_prefetch_stats() { return &tail_prefetch_stats_; }
+  const BlockBasedTableOptions& table_options() const { return table_options_; }
+  std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr() const {
+    return table_reader_cache_res_mgr_;
+  }
 
  protected:
   const void* GetOptionsPtr(const std::string& name) const override;

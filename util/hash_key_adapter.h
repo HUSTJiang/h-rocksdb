@@ -48,12 +48,11 @@ class HashKeyAdapter {
     out->append(user_key.data(), user_key.size());
   }
 
-  // TODO 用现有的 filter hash，不能和 key 的 hash 冲突
+  // Keep the original 32-bit hash intact. Hash-route Cuckoo filters encode a
+  // reversible permutation of this value into (tag, bucket-edge), making the
+  // route identity exact without storing another per-key hash in the slot.
   static uint64_t MakeFilterKey(const uint32_t hash_value) {
-    uint64_t x = static_cast<uint64_t>(hash_value) + 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+    return static_cast<uint64_t>(hash_value);
   }
 
   static std::vector<FlushPartitionRange> ComputePartitionRanges(

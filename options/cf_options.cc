@@ -30,7 +30,6 @@
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "util/cast_util.h"
-#include "util/hash_tree_routing.h"
 
 // NOTE: in this file, many option flags that were deprecated
 // and removed from the rest of the code have to be kept here
@@ -38,15 +37,6 @@
 // OPTIONS files.
 
 namespace ROCKSDB_NAMESPACE {
-
-std::shared_ptr<SstPartitionerFactory> GetColumnFamilySstPartitionerFactory(
-    const ColumnFamilyOptions& cf_options) {
-  if (HashTreeRouting::IsValidFanout(cf_options.hash_fanout) &&
-      !cf_options.sst_partitioner_factory) {
-    return NewSstPartitionerHashPrefixFactory(cf_options.hash_fanout);
-  }
-  return cf_options.sst_partitioner_factory;
-}
 
 static Status ParseCompressionOptions(const std::string& value,
                                       const std::string& name,
@@ -790,6 +780,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableCFOptions, hash_filter_mmap_enabled),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"hash_overflow_bitset_capacity",
+         {offsetof(struct ImmutableCFOptions, hash_overflow_bitset_capacity),
+          OptionType::kUInt32T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
 };
 
 const std::string OptionsHelper::kCFOptionsName = "ColumnFamilyOptions";
@@ -932,12 +926,13 @@ ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
           cf_options.memtable_insert_with_hint_prefix_extractor),
       cf_paths(cf_options.cf_paths),
       compaction_thread_limiter(cf_options.compaction_thread_limiter),
-      sst_partitioner_factory(GetColumnFamilySstPartitionerFactory(
-          cf_options)),
+      sst_partitioner_factory(cf_options.sst_partitioner_factory),
       blob_cache(cf_options.blob_cache),
       hash_fanout(cf_options.hash_fanout),
       hash_cuckoo_filter_enabled(cf_options.hash_cuckoo_filter_enabled),
       hash_cuckoo_filter_capacity(cf_options.hash_cuckoo_filter_capacity),
+      hash_overflow_bitset_capacity(
+          cf_options.hash_overflow_bitset_capacity),
       hash_filter_mmap_enabled(cf_options.hash_filter_mmap_enabled),
       hash_filter_max_resident_filter_bytes(
           cf_options.hash_filter_max_resident_filter_bytes),
