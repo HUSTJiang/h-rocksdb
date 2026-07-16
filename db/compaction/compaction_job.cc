@@ -27,6 +27,7 @@
 #include "db/dbformat.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
+#include "db/hash_compaction_util.h"
 #include "db/history_trimming_iterator.h"
 #include "db/log_writer.h"
 #include "db/merge_helper.h"
@@ -1104,7 +1105,8 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     hash_fanout = cfd->ioptions()->hash_fanout;
     input_storage_info =
         sub_compact->compaction->input_version()->storage_info();
-    if (cfd->hash_cuckoo_filter_mgr()) {
+    if (IsIndexColumnFamilyName(cfd->GetName()) &&
+        cfd->hash_cuckoo_filter_mgr()) {
       sub_compact->hash_filter_delta = std::make_shared<HashFilterDelta>();
     }
   }
@@ -1774,7 +1776,8 @@ Status CompactionJob::InstallCompactionResults(
   assert(edit);
 
   std::shared_ptr<HashFilterDelta> hash_filter_delta;
-  if (compaction->column_family_data()->hash_cuckoo_filter_mgr()) {
+  if (IsIndexColumnFamilyName(compaction->column_family_data()->GetName()) &&
+      compaction->column_family_data()->hash_cuckoo_filter_mgr()) {
     hash_filter_delta = std::make_shared<HashFilterDelta>();
   }
 
@@ -1819,6 +1822,7 @@ Status CompactionJob::InstallCompactionResults(
   }
 
   if (hash_filter_delta && !hash_filter_delta->empty()) {
+    hash_filter_delta->MarkFromCompaction();
     edit->SetHashFilterDelta(std::move(hash_filter_delta));
   }
 

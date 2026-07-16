@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <cstdint>
-#include <string>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
 #include "port/port.h"
 #include "rocksdb/slice.h"
@@ -24,6 +26,14 @@ struct HashFilterManagerRuntimeOptions {
     uint64_t min_residency_time_micros = 30ULL * 1000 * 1000;
     Env* env = nullptr;
     std::string generation_store_dir;
+};
+
+struct HashFilterAuthoritativeRebuildOptions {
+    uint64_t expected_generation = 0;
+    bool require_entries_below_capacity = true;
+    double bucket_miss_pollution_threshold = 0.5;
+    uint64_t min_generation_gap = 2;
+    uint64_t pre_compaction_total_entries = 0;
 };
 
 // Manages per-logical-partition routing Cuckoo Filters for hash compaction.
@@ -89,6 +99,17 @@ class HashCuckooFilterManager {
   Status LoadPartitionFromGenerationStore(
       const std::shared_ptr<HashFilterVersionState>& state,
       uint64_t generation_key, uint32_t partition_id, bool* loaded) const;
+  Status SubmitAuthoritativeRebuildAsync(
+      std::shared_ptr<HashFilterVersionState>* current_state,
+      uint32_t partition_id, const VersionStorageInfo& storage_info,
+      TableCache* table_cache,
+      const InternalKeyComparator& internal_comparator,
+      const std::shared_ptr<const SliceTransform>& prefix_extractor,
+      uint64_t max_file_size_for_l0_meta_pin,
+      const HashFilterAuthoritativeRebuildOptions& options,
+      bool after_compaction,
+      bool* submitted) const;
+  uint64_t GetAuthoritativeRebuildRequestCount() const;
   static bool IsPartitionMissAuthoritative(
       const std::shared_ptr<HashFilterVersionState>& state,
       uint32_t partition_id);
@@ -106,6 +127,9 @@ class HashCuckooFilterManager {
   uint32_t default_capacity() const { return default_capacity_; }
   // Flush a request-local stats batch into the manager's per-core counters.
   void RecordOperationStats(const HashFilterOperationStats& stats) const;
+
+    bool TryBeginAuthoritativeRebuild(uint32_t partition_id) const;
+    void FinishAuthoritativeRebuild(uint32_t partition_id) const;
 
  private:
   struct ALIGN_AS(CACHE_LINE_SIZE) PerCoreOperationStats {
@@ -126,6 +150,9 @@ class HashCuckooFilterManager {
   const bool generation_store_enabled_;
   HashFilterManagerRuntimeOptions runtime_options_;
   mutable CoreLocalArray<PerCoreOperationStats> per_core_stats_;
+    mutable std::mutex authoritative_rebuild_mutex_;
+    mutable std::unordered_set<uint32_t> authoritative_rebuild_inflight_;
+    mutable std::atomic<uint64_t> authoritative_rebuild_requests_{0};
 };
 
 }  // namespace ROCKSDB_NAMESPACE

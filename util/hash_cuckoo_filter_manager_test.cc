@@ -2013,6 +2013,119 @@ TEST_F(HashCuckooFilterManagerTest,
   ASSERT_TRUE(state->inexact_miss_partitions.count(0) > 0);
 }
 
+TEST_F(HashCuckooFilterManagerTest,
+       SubmitAuthoritativeRebuildAsyncSkipsWhenNotAfterCompaction) {
+  HashFilterManagerRuntimeOptions runtime_options;
+  runtime_options.env = env_;
+  HashCuckooFilterManager mgr(/*default_capacity=*/32, stats_.get(),
+                              runtime_options);
+  auto state = mgr.NewVersionState(/*generation=*/100);
+  state->SetPartitionBaseFilter(/*partition_id=*/3,
+                                MakeSharedFilter({{333, 19}}));
+  state->RecordBucketMissInexact(/*partition_id=*/3, /*filter_key=*/333);
+  std::shared_ptr<HashFilterVersionState> current_state = state;
+  InternalKeyComparator internal_comparator(BytewiseComparator());
+  VersionStorageInfo storage_info(&internal_comparator, BytewiseComparator(),
+                                  /*num_levels=*/2,
+                                  kCompactionStyleLevel,
+                                  /*src_vstorage=*/nullptr,
+                                  /*force_consistency_checks=*/false);
+  HashFilterAuthoritativeRebuildOptions rebuild_options;
+  rebuild_options.expected_generation = 100;
+  rebuild_options.require_entries_below_capacity = true;
+  rebuild_options.bucket_miss_pollution_threshold = 0.01;
+  rebuild_options.pre_compaction_total_entries = 64;
+  bool submitted = true;
+  ASSERT_OK(mgr.SubmitAuthoritativeRebuildAsync(
+      &current_state, /*partition_id=*/3, storage_info,
+      /*table_cache=*/nullptr, internal_comparator,
+      /*prefix_extractor=*/std::shared_ptr<const SliceTransform>(),
+      /*max_file_size_for_l0_meta_pin=*/0, rebuild_options,
+      /*after_compaction=*/false, &submitted));
+  ASSERT_FALSE(submitted);
+  ASSERT_EQ(mgr.GetAuthoritativeRebuildRequestCount(), 0U);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
+       SubmitAuthoritativeRebuildAsyncUsesSingleFlightAndDoubleCheck) {
+  HashFilterManagerRuntimeOptions runtime_options;
+  runtime_options.env = env_;
+  HashCuckooFilterManager mgr(/*default_capacity=*/32, stats_.get(),
+                              runtime_options);
+  auto state = mgr.NewVersionState(/*generation=*/100);
+  state->SetPartitionBaseFilter(/*partition_id=*/3,
+                                MakeSharedFilter({{333, 19}}));
+  state->RecordBucketMissInexact(/*partition_id=*/3, /*filter_key=*/333);
+  std::shared_ptr<HashFilterVersionState> current_state = state;
+  InternalKeyComparator internal_comparator(BytewiseComparator());
+  VersionStorageInfo storage_info(&internal_comparator, BytewiseComparator(),
+                                  /*num_levels=*/2,
+                                  kCompactionStyleLevel,
+                                  /*src_vstorage=*/nullptr,
+                                  /*force_consistency_checks=*/false);
+  HashFilterAuthoritativeRebuildOptions rebuild_options;
+  rebuild_options.expected_generation = 100;
+  rebuild_options.require_entries_below_capacity = true;
+  rebuild_options.bucket_miss_pollution_threshold = 0.01;
+  rebuild_options.pre_compaction_total_entries = 64;
+  std::promise<void> task_entered;
+  std::promise<void> release_task;
+  std::promise<void> task_done;
+  auto entered_future = task_entered.get_future().share();
+  auto release_future = release_task.get_future().share();
+  auto done_future = task_done.get_future().share();
+  SyncPoint::GetInstance()->SetCallBack(
+      "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskStart",
+      [&](void*) {
+        task_entered.set_value();
+        release_future.wait();
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskDone",
+      [&](void*) { task_done.set_value(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool first_submitted = false;
+  ASSERT_OK(mgr.SubmitAuthoritativeRebuildAsync(
+      &current_state, /*partition_id=*/3, storage_info,
+      /*table_cache=*/nullptr, internal_comparator,
+      /*prefix_extractor=*/std::shared_ptr<const SliceTransform>(),
+      /*max_file_size_for_l0_meta_pin=*/0, rebuild_options,
+      /*after_compaction=*/true, &first_submitted));
+  ASSERT_TRUE(first_submitted);
+  ASSERT_EQ(mgr.GetAuthoritativeRebuildRequestCount(), 1U);
+  entered_future.wait();
+  bool second_submitted = true;
+  const Status second = mgr.SubmitAuthoritativeRebuildAsync(
+      &current_state, /*partition_id=*/3, storage_info,
+      /*table_cache=*/nullptr, internal_comparator,
+      /*prefix_extractor=*/std::shared_ptr<const SliceTransform>(),
+      /*max_file_size_for_l0_meta_pin=*/0, rebuild_options,
+      /*after_compaction=*/true, &second_submitted);
+  ASSERT_TRUE(second.IsTryAgain());
+  ASSERT_FALSE(second_submitted);
+  ASSERT_EQ(mgr.GetAuthoritativeRebuildRequestCount(), 1U);
+  auto bumped_state = mgr.NewVersionState(/*generation=*/101);
+  bumped_state->SetPartitionBaseFilter(/*partition_id=*/3,
+                                       MakeSharedFilter({{333, 19}}));
+  std::atomic_store(&current_state, bumped_state);
+  release_task.set_value();
+  done_future.wait();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  auto final_state = std::atomic_load(&current_state);
+  ASSERT_NE(final_state, nullptr);
+  ASSERT_EQ(final_state->generation, 101U);
+  bool third_submitted = false;
+  ASSERT_OK(mgr.SubmitAuthoritativeRebuildAsync(
+      &current_state, /*partition_id=*/3, storage_info,
+      /*table_cache=*/nullptr, internal_comparator,
+      /*prefix_extractor=*/std::shared_ptr<const SliceTransform>(),
+      /*max_file_size_for_l0_meta_pin=*/0, rebuild_options,
+      /*after_compaction=*/true, &third_submitted));
+  ASSERT_FALSE(third_submitted);
+  ASSERT_EQ(mgr.GetAuthoritativeRebuildRequestCount(), 1U);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
