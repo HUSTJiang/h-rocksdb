@@ -12,6 +12,7 @@
 
 #include "db/builder.h"
 #include "db/delta_l0.h"
+#include "db/hash_compaction_util.h"
 #include "rocksdb/table.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "util/cast_util.h"
@@ -80,11 +81,39 @@ void CompactionOutputs::NewBuilder(const TableBuilderOptions& tboptions) {
   builder_.reset(NewTableBuilder(tboptions, file_writer_.get()));
 }
 
-void CompactionOutputs::AddHashRouteEntry(uint32_t partition_id,
-                                          uint32_t hash_value,
-                                          uint16_t kse_value) {
+uint16_t CompactionOutputs::AddHashRouteEntryForKey(const Slice& key,
+                                                    uint32_t partition_id,
+                                                    uint32_t hash_value,
+                                                    uint16_t kse_value,
+                                                    bool* route_entry_added,
+                                                    bool* hash_collision) {
+  if (route_entry_added != nullptr) {
+    *route_entry_added = true;
+  }
+  if (hash_collision != nullptr) {
+    *hash_collision = false;
+  }
   assert(builder_ != nullptr);
   if (builder_ == nullptr || compaction_ == nullptr ||
+      !UsesHashCompaction(compaction_->column_family_data()) ||
+      compaction_->immutable_options() == nullptr ||
+      compaction_->immutable_options()->table_factory == nullptr ||
+      !compaction_->immutable_options()->table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName())) {
+    return kHashInvalidBlockOrdinal;
+  }
+  auto* route_shard_builder =
+      static_cast_with_check<BlockBasedTableBuilder>(builder_.get());
+  return route_shard_builder->AddHashRouteEntryForKey(
+      key, partition_id, hash_value, kse_value, route_entry_added,
+      hash_collision);
+}
+
+void CompactionOutputs::ReserveHashRouteEntries(uint32_t partition_id,
+                                                size_t count) {
+  assert(builder_ != nullptr);
+  if (count == 0 || builder_ == nullptr || compaction_ == nullptr ||
+      !UsesHashCompaction(compaction_->column_family_data()) ||
       compaction_->immutable_options() == nullptr ||
       compaction_->immutable_options()->table_factory == nullptr ||
       !compaction_->immutable_options()->table_factory->IsInstanceOf(
@@ -93,7 +122,42 @@ void CompactionOutputs::AddHashRouteEntry(uint32_t partition_id,
   }
   auto* route_shard_builder =
       static_cast_with_check<BlockBasedTableBuilder>(builder_.get());
-  route_shard_builder->AddHashRouteEntry(partition_id, hash_value, kse_value);
+  route_shard_builder->ReserveHashRouteEntries(partition_id, count);
+}
+
+void CompactionOutputs::RequireHashRouteShardForPointKeys() {
+  assert(builder_ != nullptr);
+  if (builder_ == nullptr || compaction_ == nullptr ||
+      !UsesHashCompaction(compaction_->column_family_data()) ||
+      compaction_->immutable_options() == nullptr ||
+      compaction_->immutable_options()->table_factory == nullptr ||
+      !compaction_->immutable_options()->table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName())) {
+    return;
+  }
+  auto* route_shard_builder =
+      static_cast_with_check<BlockBasedTableBuilder>(builder_.get());
+  route_shard_builder->RequireHashRouteShardForPointKeys();
+}
+
+Status CompactionOutputs::AddHashRoutingKeyValue(
+    const Slice& key, const Slice& value, const ParsedInternalKey& ikey) {
+  assert(builder_ != nullptr);
+  Status s = current_output().validator.Add(key, value);
+  if (!s.ok()) {
+    return s;
+  }
+
+  builder_->Add(key, value);
+  s = builder_->status();
+  if (!s.ok()) {
+    return s;
+  }
+  stats_.num_output_records++;
+  current_output_file_size_ = builder_->EstimatedFileSize();
+
+  return current_output().meta.UpdateBoundaries(key, value, ikey.sequence,
+                                                ikey.type);
 }
 
 Status CompactionOutputs::Finish(const Status& intput_status,
@@ -539,6 +603,10 @@ Status CompactionOutputs::AddToOutput(
     return s;
   }
   builder_->Add(key, value);
+  s = builder_->status();
+  if (!s.ok()) {
+    return s;
+  }
 
   stats_.num_output_records++;
   current_output_file_size_ = builder_->EstimatedFileSize();

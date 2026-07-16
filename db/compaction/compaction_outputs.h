@@ -68,6 +68,21 @@ class CompactionOutputs {
   void SetTotalBytes(uint64_t bytes) { stats_.bytes_written += bytes; }
   void SetNumOutputRecords(uint64_t num) { stats_.num_output_records = num; }
 
+  void MergeFinishedOutputsFrom(CompactionOutputs&& other) {
+    assert(builder_ == nullptr);
+    assert(other.builder_ == nullptr);
+    assert(file_writer_ == nullptr);
+    assert(other.file_writer_ == nullptr);
+    outputs_.reserve(outputs_.size() + other.outputs_.size());
+    for (auto& output : other.outputs_) {
+      assert(output.finished);
+      outputs_.emplace_back(std::move(output));
+    }
+    stats_.Add(other.stats_);
+    other.outputs_.clear();
+    other.stats_ = InternalStats::CompactionOutputsStats();
+  }
+
   // TODO: Move the BlobDB builder into CompactionOutputs
   const std::vector<BlobFileAddition>& GetBlobFileAdditions() const {
     if (is_penultimate_level_) {
@@ -163,8 +178,15 @@ class CompactionOutputs {
 
   uint64_t NumEntries() const { return builder_->NumEntries(); }
 
-  void AddHashRouteEntry(uint32_t partition_id, uint32_t hash_value,
-                         uint16_t kse_value);
+  uint16_t AddHashRouteEntryForKey(const Slice& key, uint32_t partition_id,
+                                   uint32_t hash_value, uint16_t kse_value,
+                                   bool* route_entry_added = nullptr,
+                                   bool* hash_collision = nullptr);
+  void ReserveHashRouteEntries(uint32_t partition_id, size_t count);
+  void RequireHashRouteShardForPointKeys();
+
+  Status AddHashRoutingKeyValue(const Slice& key, const Slice& value,
+                                const ParsedInternalKey& ikey);
 
   void ResetBuilder() {
     builder_.reset();

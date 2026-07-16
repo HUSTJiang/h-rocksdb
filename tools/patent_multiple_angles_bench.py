@@ -71,21 +71,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DB_BENCH = Path(os.environ.get("DB_BENCH", ROOT / "build" / "db_bench"))
 DB_BENCH_HELP = ""
 
-# Baseline invariants requested by user:
-# fanout=4, num_levels=4, target_file_size_base=4MB
 NUM = int(os.environ.get("NUM", "4000000"))
-# Keep prefill operation count fixed at 2M, while allowing a smaller
-# key-space to increase version overlap/file complexity.
-PREFILL_OPS = int(os.environ.get("PREFILL_OPS", "2000000"))
-PREFILL_KEYSPACE = int(os.environ.get("PREFILL_KEYSPACE", "500000"))
 KEY_SIZE = int(os.environ.get("KEY_SIZE", "74"))
 VALUE_SIZE = int(os.environ.get("VALUE_SIZE", "12"))
 THREADS = int(os.environ.get("THREADS", "8"))
 UPDATE_READS = int(os.environ.get("UPDATE_READS", "4000000"))
 UPDATE_WRITES = int(os.environ.get("UPDATE_WRITES", "4000000"))
-A1_NUMDISTINCT = int(os.environ.get("A1_NUMDISTINCT", str(NUM)))
-A1_READWRITE_PERCENT = int(os.environ.get("A1_READWRITE_PERCENT", "32"))
-A1_DELETE_PERCENT = int(os.environ.get("A1_DELETE_PERCENT", "19"))
+A1_FILL_NUM = int(os.environ.get("A1_FILL_NUM", str(NUM)))
+A1_WORKLOAD_NUM = int(os.environ.get("A1_WORKLOAD_NUM", str(NUM)))
+A1_NUMDISTINCT = int(os.environ.get("A1_NUMDISTINCT", str(A1_WORKLOAD_NUM)))
 A1_MIX_UPDATE_PERCENT = int(os.environ.get("A1_MIX_UPDATE_PERCENT", "32"))
 A1_MIX_PUT_PERCENT = int(os.environ.get("A1_MIX_PUT_PERCENT", "49"))
 A1_MIX_DELETE_PERCENT = int(os.environ.get("A1_MIX_DELETE_PERCENT", "19"))
@@ -95,69 +89,91 @@ A1_MIX_DELETE_IF_EXISTS = os.environ.get("A1_MIX_DELETE_IF_EXISTS", "true").lowe
     "yes",
     "on",
 )
+A1_VERIFY_GET_ALL = os.environ.get("A1_VERIFY_GET_ALL", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+A1_VERIFY_KEY_COUNT = int(
+    os.environ.get("A1_VERIFY_KEY_COUNT", str(max(A1_FILL_NUM, A1_WORKLOAD_NUM)))
+)
+A1_VERIFY_PREFILL_COUNT = int(
+    os.environ.get("A1_VERIFY_PREFILL_COUNT", str(A1_FILL_NUM))
+)
+DB_BENCH_SEED = os.environ.get("DB_BENCH_SEED", "").strip()
+
+if A1_VERIFY_KEY_COUNT <= 0 or A1_VERIFY_PREFILL_COUNT < 0:
+    raise SystemExit("A1 verification key counts must be positive/non-negative.")
+if A1_VERIFY_PREFILL_COUNT > A1_VERIFY_KEY_COUNT:
+    raise SystemExit(
+        "A1_VERIFY_PREFILL_COUNT must not exceed A1_VERIFY_KEY_COUNT."
+    )
 
 FANOUT = int(os.environ.get("FANOUT", "4"))
 NUM_LEVELS = int(os.environ.get("NUM_LEVELS", "4"))
 TARGET_FILE_SIZE_BASE = int(
     os.environ.get("TARGET_FILE_SIZE_BASE", str(4 * 1024 * 1024))
 )
-if FANOUT != 4 or NUM_LEVELS != 4 or TARGET_FILE_SIZE_BASE != 4 * 1024 * 1024:
-    raise SystemExit(
-        "Baseline locked: require FANOUT=4, NUM_LEVELS=4, "
-        "TARGET_FILE_SIZE_BASE=4194304 (4MB)."
+MAX_BYTES_FOR_LEVEL_BASE = int(
+    os.environ.get(
+        "MAX_BYTES_FOR_LEVEL_BASE",
+        str(FANOUT * TARGET_FILE_SIZE_BASE),
     )
-
-MAX_BYTES_FOR_LEVEL_BASE = FANOUT * TARGET_FILE_SIZE_BASE
+)
+MAX_BYTES_FOR_LEVEL_MULTIPLIER = int(
+    os.environ.get("MAX_BYTES_FOR_LEVEL_MULTIPLIER", str(FANOUT))
+)
 
 TOTAL_MEMTABLE_MULTIPLIER = int(
     os.environ.get("TOTAL_MEMTABLE_MULTIPLIER", "8")
 )
-LEVELING_WRITE_BUFFER_SIZE = TARGET_FILE_SIZE_BASE
-LEVELING_MAX_WRITE_BUFFER_NUMBER = TOTAL_MEMTABLE_MULTIPLIER
-HASH_WRITE_BUFFER_SIZE = TARGET_FILE_SIZE_BASE * FANOUT
-HASH_MAX_WRITE_BUFFER_NUMBER = TOTAL_MEMTABLE_MULTIPLIER // FANOUT
-
-# Disallow conflicting env overrides so every run stays comparable.
-if "WRITE_BUFFER_SIZE" in os.environ and int(os.environ["WRITE_BUFFER_SIZE"]) != TARGET_FILE_SIZE_BASE:
-    raise SystemExit(
-        "Baseline locked: WRITE_BUFFER_SIZE must equal TARGET_FILE_SIZE_BASE."
+LEVELING_WRITE_BUFFER_SIZE = int(
+    os.environ.get(
+        "LEVELING_WRITE_BUFFER_SIZE",
+        os.environ.get("WRITE_BUFFER_SIZE", str(TARGET_FILE_SIZE_BASE)),
     )
-if "LEVELING_WRITE_BUFFER_SIZE" in os.environ and int(os.environ["LEVELING_WRITE_BUFFER_SIZE"]) != LEVELING_WRITE_BUFFER_SIZE:
-    raise SystemExit(
-        "Baseline locked: LEVELING_WRITE_BUFFER_SIZE must equal TARGET_FILE_SIZE_BASE."
+)
+LEVELING_MAX_WRITE_BUFFER_NUMBER = int(
+    os.environ.get(
+        "LEVELING_MAX_WRITE_BUFFER_NUMBER",
+        os.environ.get("MAX_WRITE_BUFFER_NUMBER", str(TOTAL_MEMTABLE_MULTIPLIER)),
     )
-if "HASH_WRITE_BUFFER_SIZE" in os.environ and int(os.environ["HASH_WRITE_BUFFER_SIZE"]) != HASH_WRITE_BUFFER_SIZE:
-    raise SystemExit(
-        "Baseline locked: HASH_WRITE_BUFFER_SIZE must equal FANOUT*TARGET_FILE_SIZE_BASE."
-    )
-if TOTAL_MEMTABLE_MULTIPLIER <= 0:
-    raise SystemExit("TOTAL_MEMTABLE_MULTIPLIER must be a positive integer.")
-if TOTAL_MEMTABLE_MULTIPLIER % FANOUT != 0:
-    raise SystemExit(
-        "TOTAL_MEMTABLE_MULTIPLIER must be divisible by FANOUT "
-        f"(got {TOTAL_MEMTABLE_MULTIPLIER} and {FANOUT})."
-    )
-if HASH_MAX_WRITE_BUFFER_NUMBER < 2:
-    raise SystemExit(
-        "hash max_write_buffer_number would be < 2; "
-        f"got TOTAL_MEMTABLE_MULTIPLIER={TOTAL_MEMTABLE_MULTIPLIER}, FANOUT={FANOUT}."
-    )
+)
+HASH_WRITE_BUFFER_SIZE = int(
+    os.environ.get("HASH_WRITE_BUFFER_SIZE", str(TARGET_FILE_SIZE_BASE * FANOUT))
+)
 
 LEVEL0_FILE_NUM_COMPACTION_TRIGGER = int(
     os.environ.get("LEVEL0_FILE_NUM_COMPACTION_TRIGGER", "4")
 )
-def validate_topology(name: str, topology: TopologyConfig) -> None:
-    if topology.fanout <= 1 or topology.fanout & (topology.fanout - 1):
-        raise SystemExit(f"{name}: fanout must be a power of 2 greater than 1.")
-    if topology.num_levels < 3:
-        raise SystemExit(f"{name}: num_levels must be >= 3 for hash compaction.")
-    if topology.level0_file_num_compaction_trigger <= 0:
-        raise SystemExit(f"{name}: level0 trigger must be positive.")
-    if TOTAL_MEMTABLE_MULTIPLIER % topology.fanout != 0:
+
+
+def check_int_alias_conflict(primary: str, alias: str) -> None:
+    if primary not in os.environ or alias not in os.environ:
+        return
+    if int(os.environ[primary]) != int(os.environ[alias]):
         raise SystemExit(
-            f"{name}: TOTAL_MEMTABLE_MULTIPLIER must be divisible by fanout "
-            f"(got {TOTAL_MEMTABLE_MULTIPLIER} and {topology.fanout})."
+            f"Conflicting values for {primary} and {alias}: "
+            f"{os.environ[primary]} vs {os.environ[alias]}."
         )
+
+
+check_int_alias_conflict("LEVELING_WRITE_BUFFER_SIZE", "WRITE_BUFFER_SIZE")
+check_int_alias_conflict(
+    "LEVELING_MAX_WRITE_BUFFER_NUMBER", "MAX_WRITE_BUFFER_NUMBER"
+)
+if FANOUT != 0 and TOTAL_MEMTABLE_MULTIPLIER % FANOUT != 0:
+    raise SystemExit(
+        "TOTAL_MEMTABLE_MULTIPLIER must be divisible by FANOUT "
+        f"(got {TOTAL_MEMTABLE_MULTIPLIER} and {FANOUT})."
+    )
+HASH_MAX_WRITE_BUFFER_NUMBER = int(
+    os.environ.get(
+        "HASH_MAX_WRITE_BUFFER_NUMBER",
+        str(TOTAL_MEMTABLE_MULTIPLIER // FANOUT if FANOUT != 0 else TOTAL_MEMTABLE_MULTIPLIER),
+    )
+)
 
 
 DEFAULT_TOPOLOGY = TopologyConfig(
@@ -165,11 +181,9 @@ DEFAULT_TOPOLOGY = TopologyConfig(
     num_levels=NUM_LEVELS,
     level0_file_num_compaction_trigger=LEVEL0_FILE_NUM_COMPACTION_TRIGGER,
 )
-validate_topology("default topology", DEFAULT_TOPOLOGY)
 
-# Forced fixed settings for reproducibility/comparability. Leveling uses
-# subcompactions while hash compaction parallelizes through independent
-# background jobs.
+# Default background settings. Leveling uses subcompactions while hash
+# compaction parallelizes through independent background jobs.
 LEVELING_BACKGROUND = BackgroundConfig(
     max_background_jobs=10,
     max_background_compactions=8,
@@ -184,21 +198,6 @@ HASH_BACKGROUND = BackgroundConfig(
     num_high_pri_threads=8,
     subcompactions=int(os.environ.get("HASH_SUBCOMPACTIONS", "1")),
 )
-
-if PREFILL_OPS <= 0 or PREFILL_KEYSPACE <= 0:
-    raise SystemExit("PREFILL_OPS and PREFILL_KEYSPACE must be positive.")
-if PREFILL_KEYSPACE >= PREFILL_OPS:
-    raise SystemExit(
-        "PREFILL_KEYSPACE should be smaller than PREFILL_OPS to increase "
-        "file/version complexity."
-    )
-HOT_KEYSPACE = int(os.environ.get("HOT_KEYSPACE", str(PREFILL_KEYSPACE)))
-if HOT_KEYSPACE <= 0:
-    raise SystemExit("HOT_KEYSPACE must be positive.")
-if HOT_KEYSPACE > NUM:
-    raise SystemExit(
-        f"HOT_KEYSPACE ({HOT_KEYSPACE}) must be <= NUM ({NUM})."
-    )
 
 # Passed capacities, names aligned with latest wording.
 CAP_LOW = int(os.environ.get("CAP_LOW", "32768"))
@@ -215,6 +214,20 @@ LOG_DIR = OUT_DIR / "logs"
 DB_DIR = OUT_DIR / "dbs"
 CMD_TIMEOUT_SEC = int(os.environ.get("CMD_TIMEOUT_SEC", "1800"))
 PREFILL_MODE = os.environ.get("PREFILL_MODE", "unique_random_mt").strip().lower()
+DISABLE_BLOCK_CACHE = os.environ.get("DISABLE_BLOCK_CACHE", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+HASH_FILTER_DISABLE_BLOCK_CACHE = os.environ.get(
+    "HASH_FILTER_DISABLE_BLOCK_CACHE", "true"
+).lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 PREFILL_BENCH_BY_MODE = {
     "unique_random_mt": "filluniquerandommt",
     "seq": "fillseq",
@@ -224,6 +237,8 @@ if PREFILL_MODE not in PREFILL_BENCH_BY_MODE:
         "PREFILL_MODE must be one of: "
         + ",".join(sorted(PREFILL_BENCH_BY_MODE.keys()))
     )
+if A1_VERIFY_GET_ALL and PREFILL_MODE != "unique_random_mt":
+    raise SystemExit("A1_VERIFY_GET_ALL requires PREFILL_MODE=unique_random_mt.")
 PREFILL_BENCH = PREFILL_BENCH_BY_MODE[PREFILL_MODE]
 
 CASES: List[CaseConfig] = [
@@ -263,8 +278,9 @@ ANGLES: List[AngleConfig] = [
         prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=UPDATE_WRITES,
-        # Prefill aligns with other angles: full NUM key-space, unique-random.
-        prepare_num_override=NUM,
+        # filluniquerandommt inserts a unique random permutation over
+        # [0, A1_FILL_NUM), so fill range and fill count stay identical.
+        prepare_num_override=A1_FILL_NUM,
         workload_extra_args=(
             f"--numdistinct={A1_NUMDISTINCT}",
             f"--mix_updatepercent={A1_MIX_UPDATE_PERCENT}",
@@ -273,7 +289,7 @@ ANGLES: List[AngleConfig] = [
             "--mix_put_if_unique_readonly=true",
             f"--mix_delete_if_exists={'true' if A1_MIX_DELETE_IF_EXISTS else 'false'}",
         ),
-        workload_num_override=HOT_KEYSPACE,
+        workload_num_override=A1_WORKLOAD_NUM,
         steady_benchmarks=None,
     ),
     AngleConfig(
@@ -286,7 +302,6 @@ ANGLES: List[AngleConfig] = [
         prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=UPDATE_WRITES,
-        workload_num_override=HOT_KEYSPACE,
         steady_benchmarks=None,
     ),
     AngleConfig(
@@ -300,7 +315,6 @@ ANGLES: List[AngleConfig] = [
         workload_reads=UPDATE_READS,
         workload_writes=None,
         prepare_num_override=NUM,
-        workload_num_override=HOT_KEYSPACE,
         steady_benchmarks=None,
     ),
     AngleConfig(
@@ -326,29 +340,10 @@ ANGLES: List[AngleConfig] = [
         prepare_writes=None,
         workload_reads=UPDATE_READS,
         workload_writes=UPDATE_WRITES,
-        workload_num_override=HOT_KEYSPACE,
         steady_benchmarks=None,
     ),
 ]
 
-
-def validate_restart_policy(angles: List[AngleConfig]) -> None:
-    for angle in angles:
-        is_a4 = angle.angle_id == "A4"
-        if is_a4:
-            continue
-        if angle.restart_before_workload:
-            raise SystemExit(
-                f"{angle.angle_id}: only A4 may set restart_before_workload=true."
-            )
-        if angle.steady_benchmarks:
-            raise SystemExit(
-                f"{angle.angle_id}: only A4 may set steady_benchmarks; "
-                "other angles must complete without extra reopen stages."
-            )
-
-
-validate_restart_policy(ANGLES)
 
 ONLY_ANGLES = {
     token.strip() for token in os.environ.get("ONLY_ANGLES", "").split(",")
@@ -366,7 +361,7 @@ TSV_CASES = [
     ).split(",")
     if token.strip()
 ]
-TSV_STRICT_ROWS = os.environ.get("TSV_STRICT_ROWS", "true").lower() in (
+TSV_STRICT_ROWS = os.environ.get("TSV_STRICT_ROWS", "false").lower() in (
     "1",
     "true",
     "yes",
@@ -391,11 +386,13 @@ if ONLY_CASES:
 
 KNOWN_CASE_NAMES = {case.case_name for case in CASES}
 unknown_tsv_cases = [name for name in TSV_CASES if name not in KNOWN_CASE_NAMES]
-if unknown_tsv_cases:
+if unknown_tsv_cases and TSV_STRICT_ROWS:
     raise SystemExit(
         "TSV_CASES contains unknown or filtered-out cases: "
         + ",".join(unknown_tsv_cases)
     )
+if unknown_tsv_cases:
+    TSV_CASES = [name for name in TSV_CASES if name in KNOWN_CASE_NAMES]
 
 
 def run_cmd(cmd: List[str], log_path: Path) -> None:
@@ -418,11 +415,13 @@ def topology_for(angle: AngleConfig, case: CaseConfig) -> TopologyConfig:
 
 
 def hash_write_buffer_size(topology: TopologyConfig) -> int:
-    return TARGET_FILE_SIZE_BASE * topology.fanout
+    _ = topology
+    return HASH_WRITE_BUFFER_SIZE
 
 
 def hash_max_write_buffer_number(topology: TopologyConfig) -> int:
-    return TOTAL_MEMTABLE_MULTIPLIER // topology.fanout
+    _ = topology
+    return HASH_MAX_WRITE_BUFFER_NUMBER
 
 
 def topology_label(topology: TopologyConfig) -> str:
@@ -437,7 +436,7 @@ def common_args(
     phase_num = NUM if num_override is None else num_override
     bg = background_config_for(case)
     topology = topology_for(angle, case)
-    return [
+    args = [
         f"--num={phase_num}",
         f"--key_size={KEY_SIZE}",
         f"--value_size={VALUE_SIZE}",
@@ -447,8 +446,8 @@ def common_args(
         "--stats_interval_seconds=0",
         "--statistics",
         f"--level0_file_num_compaction_trigger={topology.level0_file_num_compaction_trigger}",
-        f"--max_bytes_for_level_base={topology.fanout * TARGET_FILE_SIZE_BASE}",
-        f"--max_bytes_for_level_multiplier={topology.fanout}",
+        f"--max_bytes_for_level_base={MAX_BYTES_FOR_LEVEL_BASE}",
+        f"--max_bytes_for_level_multiplier={MAX_BYTES_FOR_LEVEL_MULTIPLIER}",
         f"--max_background_jobs={bg.max_background_jobs}",
         f"--max_background_compactions={bg.max_background_compactions}",
         f"--num_low_pri_threads={bg.num_low_pri_threads}",
@@ -458,6 +457,21 @@ def common_args(
         "--use_compressed_secondary_cache=false",
         "--compressed_secondary_cache_size=0",
     ]
+    if DISABLE_BLOCK_CACHE or (
+        case.group == "hash_filter" and HASH_FILTER_DISABLE_BLOCK_CACHE
+    ):
+        args.extend(
+            [
+                "--cache_size=-1",
+                "--compressed_cache_size=-1",
+                "--cache_index_and_filter_blocks=false",
+                "--prepopulate_block_cache=0",
+                "--row_cache_size=0",
+            ]
+        )
+    if DB_BENCH_SEED:
+        args.append(f"--seed={DB_BENCH_SEED}")
+    return args
 
 
 def case_args(angle: AngleConfig, case: CaseConfig) -> List[str]:
@@ -719,12 +733,6 @@ def parse_hash_logical_shape(
     return out
 
 
-def scan_disk_sst(db_path: Path) -> Tuple[float, int]:
-    files = list(db_path.glob("*.sst"))
-    total_bytes = sum(f.stat().st_size for f in files)
-    return total_bytes / (1024.0 * 1024.0), len(files)
-
-
 def format_md_table(rows: List[Dict[str, object]]) -> str:
     header = (
         "| Case | Topology | filter容量(传入) | ops/sec | micros/op | Get P95 | Get P99 | "
@@ -936,6 +944,8 @@ def main() -> None:
                 prepare_cmd.append(f"--reads={angle.prepare_reads}")
             if angle.prepare_writes is not None:
                 prepare_cmd.append(f"--writes={angle.prepare_writes}")
+            if angle.angle_id == "A1" and A1_VERIFY_GET_ALL:
+                prepare_cmd.append("--mix_verify_deterministic_prefill=true")
             run_cmd(prepare_cmd, prepare_log)
 
             if angle.restart_before_workload:
@@ -945,10 +955,30 @@ def main() -> None:
                 )
 
             print(f"[RUN] {angle.title} / {case.case_name} workload")
+            workload_benchmarks = angle.workload_benchmarks
+            workload_extra_args = list(angle.workload_extra_args)
+            if angle.angle_id == "A1" and A1_VERIFY_GET_ALL:
+                workload_benchmarks = workload_benchmarks.replace(
+                    ",waitforcompaction,stats",
+                    ",flush,waitforcompaction,verifygetall,stats",
+                )
+                if workload_benchmarks == angle.workload_benchmarks:
+                    raise SystemExit(
+                        "A1 verification requires waitforcompaction in the workload sequence."
+                    )
+                workload_benchmarks = "mixverifyinit," + workload_benchmarks
+                workload_extra_args.extend(
+                    [
+                        "--mix_verify_get_all=true",
+                        "--mix_verify_deterministic_prefill=true",
+                        f"--mix_verify_key_count={A1_VERIFY_KEY_COUNT}",
+                        f"--mix_verify_prefill_count={A1_VERIFY_PREFILL_COUNT}",
+                    ]
+                )
             workload_cmd = [str(DB_BENCH)] + common_args(
                 angle, case, angle.workload_num_override
             ) + case_args(angle, case) + [
-                f"--benchmarks={angle.workload_benchmarks}",
+                f"--benchmarks={workload_benchmarks}",
                 f"--db={db_path}",
                 "--use_existing_db=true",
                 f"--threads={THREADS}",
@@ -959,8 +989,8 @@ def main() -> None:
                 workload_cmd.append(f"--writes={angle.workload_writes}")
             if angle.workload_batch_size is not None:
                 workload_cmd.append(f"--batch_size={angle.workload_batch_size}")
-            if angle.workload_extra_args:
-                workload_cmd.extend(angle.workload_extra_args)
+            if workload_extra_args:
+                workload_cmd.extend(workload_extra_args)
             run_cmd(workload_cmd, workload_log)
 
             steady_text = ""
@@ -976,6 +1006,14 @@ def main() -> None:
                 steady_text = steady_log.read_text(encoding="utf-8", errors="replace")
 
             work_text = workload_log.read_text(encoding="utf-8", errors="replace")
+            if (
+                angle.angle_id == "A1"
+                and A1_VERIFY_GET_ALL
+                and "A1_POINT_GET_VERIFY PASS" not in work_text
+            ):
+                raise SystemExit(
+                    f"A1 point-Get verification did not report PASS: {workload_log}"
+                )
             sst_text = steady_text if steady_text else work_text
 
             micros_op, ops_sec = parse_bench_metrics(
@@ -1048,8 +1086,8 @@ def main() -> None:
                 "fanout": topology.fanout,
                 "num_levels": topology.num_levels,
                 "level0_file_num_compaction_trigger": topology.level0_file_num_compaction_trigger,
-                "max_bytes_for_level_base": topology.fanout * TARGET_FILE_SIZE_BASE,
-                "max_bytes_for_level_multiplier": topology.fanout,
+                "max_bytes_for_level_base": MAX_BYTES_FOR_LEVEL_BASE,
+                "max_bytes_for_level_multiplier": MAX_BYTES_FOR_LEVEL_MULTIPLIER,
                 "write_buffer_size": (
                     LEVELING_WRITE_BUFFER_SIZE
                     if case.group == "leveling"
@@ -1061,6 +1099,12 @@ def main() -> None:
                     else hash_max_write_buffer_number(topology)
                 ),
                 "filter_capacity": case.filter_capacity,
+                "point_get_verification": (
+                    "PASS"
+                    if "A1_POINT_GET_VERIFY PASS" in work_text
+                    else ("NOT_RUN" if not A1_VERIFY_GET_ALL else "FAIL_OR_MISSING")
+                ),
+                "point_get_verification_enabled": A1_VERIFY_GET_ALL,
                 "ops_sec": ops_sec,
                 "micros_op": micros_op,
                 "get_p95": get_p95,
@@ -1088,30 +1132,30 @@ def main() -> None:
                 "config": {
                     "db_bench": str(DB_BENCH),
                     "num": NUM,
-                    "prefill_ops": PREFILL_OPS,
-                    "prefill_keyspace": PREFILL_KEYSPACE,
+                    "a1_fill_num": A1_FILL_NUM,
+                    "a1_workload_num": A1_WORKLOAD_NUM,
                     "key_size": KEY_SIZE,
                     "value_size": VALUE_SIZE,
                     "threads": THREADS,
                     "update_reads": UPDATE_READS,
                     "update_writes": UPDATE_WRITES,
                     "a1_numdistinct": A1_NUMDISTINCT,
-                    "a1_readwritepercent": A1_READWRITE_PERCENT,
-                    "a1_deletepercent": A1_DELETE_PERCENT,
                     "a1_mix_updatepercent": A1_MIX_UPDATE_PERCENT,
                     "a1_mix_putpercent": A1_MIX_PUT_PERCENT,
                     "a1_mix_deletepercent": A1_MIX_DELETE_PERCENT,
                     "a1_mix_delete_if_exists": A1_MIX_DELETE_IF_EXISTS,
-                    "hot_keyspace": HOT_KEYSPACE,
+                    "a1_verify_get_all": A1_VERIFY_GET_ALL,
+                    "a1_verify_key_count": A1_VERIFY_KEY_COUNT,
+                    "a1_verify_prefill_count": A1_VERIFY_PREFILL_COUNT,
+                    "db_bench_seed": DB_BENCH_SEED or None,
                     "fanout": FANOUT,
                     "num_levels": NUM_LEVELS,
                     "default_topology": {
                         "fanout": DEFAULT_TOPOLOGY.fanout,
                         "num_levels": DEFAULT_TOPOLOGY.num_levels,
                         "level0_file_num_compaction_trigger": DEFAULT_TOPOLOGY.level0_file_num_compaction_trigger,
-                        "max_bytes_for_level_base": DEFAULT_TOPOLOGY.fanout
-                        * TARGET_FILE_SIZE_BASE,
-                        "max_bytes_for_level_multiplier": DEFAULT_TOPOLOGY.fanout,
+                        "max_bytes_for_level_base": MAX_BYTES_FOR_LEVEL_BASE,
+                        "max_bytes_for_level_multiplier": MAX_BYTES_FOR_LEVEL_MULTIPLIER,
                     },
                     "target_file_size_base": TARGET_FILE_SIZE_BASE,
                     "total_memtable_multiplier": TOTAL_MEMTABLE_MULTIPLIER,
@@ -1139,6 +1183,8 @@ def main() -> None:
                     "cap_high": CAP_HIGH,
                     "prefill_mode": PREFILL_MODE,
                     "prefill_bench": PREFILL_BENCH,
+                    "disable_block_cache": DISABLE_BLOCK_CACHE,
+                    "hash_filter_disable_block_cache": HASH_FILTER_DISABLE_BLOCK_CACHE,
                 },
                 "rows": all_rows,
             },

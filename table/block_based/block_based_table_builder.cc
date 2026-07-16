@@ -51,10 +51,12 @@
 #include "table/table_builder.h"
 #include "util/coding.h"
 #include "util/compression.h"
+#include "util/hash_key_adapter.h"
 #include "util/stop_watch.h"
 #include "util/string_util.h"
 #include "util/work_queue.h"
 #include "util/thread_guard.h"
+#include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -65,6 +67,13 @@ extern const std::string kHashIndexPrefixesMetadataBlock;
 namespace {
 
 constexpr size_t kBlockTrailerSize = BlockBasedTable::kBlockTrailerSize;
+
+bool ShouldBuildHashRouteShard(const TableBuilderOptions& tbo) {
+  return tbo.enable_hash_route_metadata &&
+         tbo.column_family_name == "index" &&
+         tbo.ioptions.hash_cuckoo_filter_enabled &&
+         HashTreeRouting::IsValidFanout(tbo.ioptions.hash_fanout);
+}
 
 // Create a filter block builder based on its type.
 FilterBlockBuilder* CreateFilterBlockBuilder(
@@ -208,9 +217,12 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
     : public IntTblPropCollector {
  public:
   explicit BlockBasedTablePropertiesCollector(
-      BlockBasedTableOptions::IndexType index_type, bool whole_key_filtering,
+      BlockBasedTableOptions::IndexType index_type,
+      BlockBasedTableOptions::IndexShorteningMode index_shortening,
+      bool whole_key_filtering,
       bool prefix_filtering)
       : index_type_(index_type),
+        index_shortening_(index_shortening),
         whole_key_filtering_(whole_key_filtering),
         prefix_filtering_(prefix_filtering) {}
 
@@ -233,6 +245,10 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
     std::string val;
     PutFixed32(&val, static_cast<uint32_t>(index_type_));
     properties->insert({BlockBasedTablePropertyNames::kIndexType, val});
+    val.clear();
+    PutFixed32(&val, static_cast<uint32_t>(index_shortening_));
+    properties->insert(
+        {BlockBasedTablePropertyNames::kIndexShorteningMode, val});
     properties->insert({BlockBasedTablePropertyNames::kWholeKeyFiltering,
                         whole_key_filtering_ ? kPropTrue : kPropFalse});
     properties->insert({BlockBasedTablePropertyNames::kPrefixFiltering,
@@ -252,6 +268,7 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
 
  private:
   BlockBasedTableOptions::IndexType index_type_;
+  BlockBasedTableOptions::IndexShorteningMode index_shortening_;
   bool whole_key_filtering_;
   bool prefix_filtering_;
 };
@@ -270,8 +287,20 @@ struct BlockBasedTableBuilder::Rep {
   // compressing any data blocks.
   std::vector<std::string> data_block_buffers;
   BlockBuilder range_del_block;
-  HashRouteShardBuilder hash_route_shard_builder;
+  std::unique_ptr<HashRouteShardBuilder> hash_route_shard_builder;
   std::string hash_route_shard_block_contents;
+  // Hash-route metadata is a latest-version route. A single SST can retain
+  // several internal versions of the same user key for snapshots, but only
+  // the first one in internal-key order (the largest sequence number) may
+  // publish a route entry.
+  std::string last_hash_route_user_key;
+  bool has_last_hash_route_user_key = false;
+  uint32_t last_hash_route_hash_value = 0;
+  std::string last_hash_route_point_user_key;
+  bool has_last_hash_route_point_user_key = false;
+  uint64_t hash_route_unique_point_key_count = 0;
+  uint64_t logical_data_block_count = 0;
+  bool hash_route_shard_required_for_point_keys = false;
 
   InternalKeySliceTransform internal_prefix_transform;
   std::unique_ptr<IndexBuilder> index_builder;
@@ -525,6 +554,10 @@ struct BlockBasedTableBuilder::Rep {
           use_delta_encoding_for_index_values, p_index_builder_));
     }
 
+    if (ShouldBuildHashRouteShard(tbo)) {
+      hash_route_shard_builder.reset(new HashRouteShardBuilder());
+    }
+
     assert(tbo.int_tbl_prop_collector_factories);
     for (auto& factory : *tbo.int_tbl_prop_collector_factories) {
       assert(factory);
@@ -535,8 +568,8 @@ struct BlockBasedTableBuilder::Rep {
     }
     table_properties_collectors.emplace_back(
         new BlockBasedTablePropertiesCollector(
-            table_options.index_type, table_options.whole_key_filtering,
-            moptions.prefix_extractor != nullptr));
+            table_options.index_type, table_options.index_shortening,
+            table_options.whole_key_filtering, moptions.prefix_extractor != nullptr));
     const Comparator* ucmp = tbo.internal_comparator.user_comparator();
     assert(ucmp);
     if (ucmp->timestamp_size() > 0) {
@@ -932,6 +965,17 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
     }
 #endif  // !NDEBUG
 
+    if (r->hash_route_shard_required_for_point_keys) {
+      const Slice user_key = ExtractUserKey(key);
+      if (!r->has_last_hash_route_point_user_key ||
+          Slice(r->last_hash_route_point_user_key) != user_key) {
+        r->last_hash_route_point_user_key.assign(user_key.data(),
+                                                  user_key.size());
+        r->has_last_hash_route_point_user_key = true;
+        ++r->hash_route_unique_point_key_count;
+      }
+    }
+
     auto should_flush = r->flush_block_policy->Update(key, value);
     if (should_flush) {
       assert(!r->data_block.empty());
@@ -1029,11 +1073,81 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
   }
 }
 
-void BlockBasedTableBuilder::AddHashRouteEntry(uint32_t partition_id,
-                                               uint32_t hash_value,
-                                               uint16_t kse_value) {
+uint16_t BlockBasedTableBuilder::AddHashRouteEntryForKey(
+    const Slice& key, uint32_t partition_id, uint32_t hash_value,
+    uint16_t kse_value, bool* route_entry_added, bool* hash_collision) {
+  if (route_entry_added != nullptr) {
+    *route_entry_added = true;
+  }
+  if (hash_collision != nullptr) {
+    *hash_collision = false;
+  }
   assert(rep_->state != Rep::State::kClosed);
-  rep_->hash_route_shard_builder.Add(partition_id, hash_value, KSE(kse_value));
+  if (!ok()) {
+    return kHashInvalidBlockOrdinal;
+  }
+  HashRouteShardBuilder* const shard_builder =
+      rep_->hash_route_shard_builder.get();
+  if (shard_builder == nullptr) {
+    return kHashInvalidBlockOrdinal;
+  }
+  const Slice user_key = ExtractUserKey(key);
+  if (rep_->hash_route_shard_required_for_point_keys) {
+    if (!IsValueType(ExtractValueType(key)) || Slice(rep_->last_key) != key) {
+      rep_->SetStatus(Status::Corruption(
+          "hash route-shard entry without matching point key"));
+      return kHashInvalidBlockOrdinal;
+    }
+    if (user_key.size() < HashKeyAdapter::kPrefixLen ||
+        HashKeyAdapter::ExtractHashValue(user_key) != hash_value) {
+      rep_->SetStatus(
+          Status::Corruption("hash route-shard entry hash mismatch"));
+      return kHashInvalidBlockOrdinal;
+    }
+  }
+  if (rep_->has_last_hash_route_user_key &&
+      Slice(rep_->last_hash_route_user_key) == user_key) {
+    if (route_entry_added != nullptr) {
+      *route_entry_added = false;
+    }
+    return kHashInvalidBlockOrdinal;
+  }
+  if (hash_collision != nullptr && rep_->has_last_hash_route_user_key &&
+      rep_->last_hash_route_hash_value == hash_value) {
+    // Stored user keys sort by their big-endian 32-bit hash prefix. Thus two
+    // distinct adjacent user keys with the same prefix are an exact raw-hash
+    // collision in this partition, not merely a fingerprint collision.
+    *hash_collision = true;
+  }
+  rep_->last_hash_route_user_key.assign(user_key.data(), user_key.size());
+  rep_->has_last_hash_route_user_key = true;
+  rep_->last_hash_route_hash_value = hash_value;
+  const uint16_t block_ordinal =
+      rep_->logical_data_block_count >= kHashInvalidBlockOrdinal
+          ? kHashInvalidBlockOrdinal
+          : static_cast<uint16_t>(rep_->logical_data_block_count);
+  shard_builder->Add(partition_id, hash_value,
+                     HashFilterEntry(KSE(kse_value), block_ordinal));
+  return block_ordinal;
+}
+
+void BlockBasedTableBuilder::ReserveHashRouteEntries(uint32_t partition_id,
+                                                     size_t count) {
+  assert(rep_->state != Rep::State::kClosed);
+  HashRouteShardBuilder* const shard_builder =
+      rep_->hash_route_shard_builder.get();
+  if (shard_builder == nullptr) {
+    return;
+  }
+  shard_builder->ReserveEntries(partition_id, count);
+}
+
+void BlockBasedTableBuilder::RequireHashRouteShardForPointKeys() {
+  assert(rep_->state != Rep::State::kClosed);
+  if (rep_->hash_route_shard_builder == nullptr) {
+    return;
+  }
+  rep_->hash_route_shard_required_for_point_keys = true;
 }
 
 void BlockBasedTableBuilder::Flush() {
@@ -1052,6 +1166,9 @@ void BlockBasedTableBuilder::Flush() {
     r->pc_rep->EmitBlock(block_rep);
   } else {
     WriteBlock(&r->data_block, &r->pending_handle, BlockType::kData);
+  }
+  if (ok()) {
+    ++r->logical_data_block_count;
   }
 }
 
@@ -1334,6 +1451,14 @@ void BlockBasedTableBuilder::WriteMaybeCompressedBlock(
     }
   }
 
+  HashRouteShardBuilder* const shard_builder =
+      r->hash_route_shard_builder.get();
+  if (is_data_block && shard_builder != nullptr &&
+      (r->hash_route_shard_required_for_point_keys ||
+       !shard_builder->empty())) {
+    shard_builder->AddDataBlockHandle(*handle);
+  }
+
   if (r->IsParallelCompressionEnabled()) {
     if (is_data_block) {
       r->pc_rep->file_size_estimator.ReapBlock(block_contents.size(),
@@ -1395,7 +1520,6 @@ void BlockBasedTableBuilder::BGWorkWriteMaybeCompressedBlock() {
                                       &first_key_in_next_block,
                                       r->pending_handle);
     }
-
     r->pc_rep->ReapBlock(block_rep);
   }
 }
@@ -1715,17 +1839,33 @@ void BlockBasedTableBuilder::WriteRangeDelBlock(
 
 void BlockBasedTableBuilder::WriteHashRouteShardBlock(
     MetaIndexBuilder* meta_index_builder) {
-  if (!ok() || rep_->hash_route_shard_builder.empty()) {
+  HashRouteShardBuilder* const shard_builder =
+      rep_->hash_route_shard_builder.get();
+  if (!ok() || shard_builder == nullptr || shard_builder->empty()) {
     return;
   }
 
   BlockHandle route_block_handle;
   Slice block_data =
-      rep_->hash_route_shard_builder.Finish(&rep_->hash_route_shard_block_contents);
+      shard_builder->Finish(&rep_->hash_route_shard_block_contents);
   WriteMaybeCompressedBlock(block_data, kNoCompression, &route_block_handle,
                             BlockType::kMetaIndex);
   if (ok()) {
     meta_index_builder->Add(kHashRouteShardMetaBlockName, route_block_handle);
+  }
+}
+
+void BlockBasedTableBuilder::ValidateHashRouteShardCoverage() {
+  Rep* r = rep_;
+  HashRouteShardBuilder* const shard_builder =
+      r->hash_route_shard_builder.get();
+  if (!ok() || shard_builder == nullptr ||
+      !r->hash_route_shard_required_for_point_keys) {
+    return;
+  }
+  if (shard_builder->entry_count() != r->hash_route_unique_point_key_count) {
+    r->SetStatus(Status::Corruption(
+        "hash route-shard point key coverage mismatch"));
   }
 }
 
@@ -1939,11 +2079,16 @@ Status BlockBasedTableBuilder::Finish() {
   //    7. Footer
   BlockHandle metaindex_block_handle, index_block_handle;
   MetaIndexBuilder meta_index_builder;
+  if (r->hash_route_shard_builder != nullptr) {
+    ValidateHashRouteShardCoverage();
+  }
   WriteFilterBlock(&meta_index_builder);
   WriteIndexBlock(&meta_index_builder, &index_block_handle);
   WriteCompressionDictBlock(&meta_index_builder);
   WriteRangeDelBlock(&meta_index_builder);
-  WriteHashRouteShardBlock(&meta_index_builder);
+  if (r->hash_route_shard_builder != nullptr) {
+    WriteHashRouteShardBlock(&meta_index_builder);
+  }
   WritePropertiesBlock(&meta_index_builder);
   if (ok()) {
     // flush the meta index block

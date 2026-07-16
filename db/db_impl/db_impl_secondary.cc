@@ -741,11 +741,8 @@ Status DB::OpenAsSecondary(
   sanitized_column_families.reserve(column_families.size());
   for (const auto& cf : column_families) {
     sanitized_column_families.emplace_back(
-        cf.name,
-        IsIndexColumnFamilyName(cf.name)
-            ? SanitizeOptionsForCFName(immutable_db_options, cf.options,
-                                       cf.name)
-            : cf.options);
+        cf.name, SanitizeOptionsForCFName(immutable_db_options, cf.options,
+                                          cf.name));
   }
 
   handles->clear();

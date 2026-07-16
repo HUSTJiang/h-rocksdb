@@ -10,6 +10,7 @@
 
 #include "db/compaction/subcompaction_state.h"
 
+#include "db/hash_compaction_util.h"
 #include "rocksdb/sst_partitioner.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -40,7 +41,8 @@ void SubcompactionState::Cleanup(Cache* cache) {
       std::string file_name = TableFileName(compaction->immutable_options()->cf_paths,
                                             out.meta.fd.GetNumber(),
                                             compaction->output_path_id());
-      TableCache::Evict(cache, file_name);
+      TableCache::Evict(cache, file_name,
+                        UsesHashCompaction(compaction->column_family_data()));
     }
   }
   // TODO: sub_compact.io_status is not checked like status. Not sure if thats

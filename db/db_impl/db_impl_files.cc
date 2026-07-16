@@ -481,6 +481,7 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       state.manifest_delete_files.size());
   // for delta HUST
   std::unordered_map<uint64_t, std::string> gdct_cuid_blobs_by_file;
+  std::unordered_set<uint64_t> hash_index_sst_files_to_evict;
   // We may ignore the dbname when generating the file names.
   for (auto& file : state.sst_delete_files) {
     // for delta HUST
@@ -493,6 +494,9 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       if (!file.gdct_cuid_blob.empty()) {
         gdct_cuid_blobs_by_file.emplace(file.metadata->fd.GetNumber(),
                                         file.gdct_cuid_blob);
+      }
+      if (file.is_hash_index_cf) {
+        hash_index_sst_files_to_evict.insert(file.metadata->fd.GetNumber());
       }
     }
     if (file.metadata->table_reader_handle) {
@@ -659,7 +663,8 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
     if (type == kTableFile) {
       // evict from cache
       fname = MakeTableFileName(candidate_file.file_path, number);
-      TableCache::Evict(table_cache_.get(), fname);
+      TableCache::Evict(table_cache_.get(), fname,
+                        hash_index_sst_files_to_evict.count(number) != 0);
       dir_to_sync = candidate_file.file_path;
     } else if (type == kBlobFile) {
       fname = BlobFileName(candidate_file.file_path, number);

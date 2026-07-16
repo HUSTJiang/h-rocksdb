@@ -58,6 +58,7 @@ class CompactionPickerTestBase : public testing::Test {
   LogBuffer log_buffer_;
   uint32_t file_num_;
   CompactionOptionsFIFO fifo_options_;
+  bool enable_hash_partitioning_;
   std::unique_ptr<VersionStorageInfo> vstorage_;
   std::vector<std::unique_ptr<FileMetaData>> files_;
   // does not own FileMetaData
@@ -77,6 +78,7 @@ class CompactionPickerTestBase : public testing::Test {
         cf_name_("dummy"),
         log_buffer_(InfoLogLevel::INFO_LEVEL, &logger_),
         file_num_(1),
+        enable_hash_partitioning_(false),
         vstorage_(nullptr) {
     mutable_cf_options_.ttl = 0;
     mutable_cf_options_.periodic_compaction_seconds = 0;
@@ -93,11 +95,13 @@ class CompactionPickerTestBase : public testing::Test {
 
   void NewVersionStorage(int num_levels, CompactionStyle style) {
     DeleteVersionStorage();
+    enable_hash_partitioning_ = false;
     options_.num_levels = num_levels;
     vstorage_.reset(new VersionStorageInfo(
         &icmp_, ucmp_, options_.num_levels, style, nullptr, false,
         EpochNumberRequirement::kMustPresent));
-    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_);
+    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_,
+                                       enable_hash_partitioning_);
   }
 
   // Create a new VersionStorageInfo object so we can add mode files and then
@@ -201,7 +205,8 @@ class CompactionPickerTestBase : public testing::Test {
       ASSERT_OK(builder.SaveTo(temp_vstorage_.get()));
       vstorage_ = std::move(temp_vstorage_);
     }
-    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_);
+    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_,
+                                       enable_hash_partitioning_);
     vstorage_->ComputeCompactionScore(
         ioptions_, mutable_cf_options_, IsDeltaColumnFamilyName(cf_name_));
     vstorage_->SetFinalized();
@@ -239,6 +244,7 @@ class HashCompactionPickerTest : public CompactionPickerTestBase {
 
   void NewHashVersionStorage(int num_levels, uint32_t hash_fanout) {
     DeleteVersionStorage();
+    enable_hash_partitioning_ = true;
     options_.num_levels = num_levels;
     ioptions_.num_levels = num_levels;
     ioptions_.hash_fanout = hash_fanout;
@@ -247,7 +253,8 @@ class HashCompactionPickerTest : public CompactionPickerTestBase {
     vstorage_.reset(new VersionStorageInfo(
         &icmp_, ucmp_, num_levels, kCompactionStyleLevel, nullptr, false,
         EpochNumberRequirement::kMustPresent));
-    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_);
+    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_,
+                                       enable_hash_partitioning_);
   }
 
   void AddFileWithHash(int level, uint32_t file_number, uint32_t hash_value,
@@ -435,7 +442,7 @@ TEST_F(HashCompactionPickerTest,
 }
 
 TEST_F(HashCompactionPickerTest,
-       HashPickerPenultimateCompactsAllCompleteFanoutGroups) {
+       HashPickerPenultimateCompactsOneCompleteFanoutGroup) {
   NewHashVersionStorage(3, /*hash_fanout=*/2);
   ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
 
@@ -452,8 +459,8 @@ TEST_F(HashCompactionPickerTest,
   ASSERT_NE(compaction, nullptr);
   ASSERT_TRUE(compaction->is_hash_level_compaction());
   ASSERT_EQ(1u, compaction->hash_input_logical_level());
-  ASSERT_EQ(5u, compaction->num_input_files(0));
-  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4, 10}),
+  ASSERT_EQ(3u, compaction->num_input_files(0));
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 10}),
             SortedInputFileNumbers(*compaction));
 }
 
@@ -469,7 +476,7 @@ TEST_F(HashCompactionPickerTest,
   auto first = PickHashCompaction();
   ASSERT_NE(first, nullptr);
   ASSERT_TRUE(first->is_hash_level_compaction());
-  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3, 4}),
+  ASSERT_EQ((std::vector<uint64_t>{1, 2}),
             SortedInputFileNumbers(*first));
 
   HashCompactionPicker picker(ioptions_, &icmp_);

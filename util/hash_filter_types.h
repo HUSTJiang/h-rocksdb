@@ -221,47 +221,75 @@ struct HashFilterOperationStats {
   }
 };
 
+struct HashFilterEntry {
+  KSE kse;
+  uint16_t block_ordinal = kHashInvalidBlockOrdinal;
+
+  HashFilterEntry() = default;
+  HashFilterEntry(const KSE& kse_in)
+      : kse(kse_in), block_ordinal(kHashInvalidBlockOrdinal) {}
+  HashFilterEntry(const KSE& kse_in, const uint16_t block_ordinal_in)
+      : kse(kse_in), block_ordinal(block_ordinal_in) {}
+
+  bool HasValidBlockOrdinal() const {
+    return block_ordinal != kHashInvalidBlockOrdinal;
+  }
+
+  bool operator==(const HashFilterEntry& other) const {
+    return kse == other.kse && block_ordinal == other.block_ordinal;
+  }
+
+  bool operator!=(const HashFilterEntry& other) const {
+    return !(*this == other);
+  }
+};
+static_assert(sizeof(HashFilterEntry) == 4,
+              "HashFilterEntry must stay a compact 4-byte cuckoo payload");
+
 class HashFilterDelta {
  public:
+  // Hash-filter keys are the original 32-bit raw hash, so the high marker bit
+  // is available in this transient delta representation.
+  static constexpr uint64_t kHashCollisionMarker = uint64_t{1} << 63;
+
   struct UpsertOp {
     uint64_t hash_key = 0;
-    KSE kse;
-    bool require_source_match = false;
-    uint32_t required_source_partition_id = 0;
-    KSE required_source_kse;
+    HashFilterEntry entry;
   };
 
   struct DeleteOp {
     uint64_t hash_key = 0;
-    bool require_existing_kse = false;
-    KSE expected_kse;
+    bool require_existing_entry = false;
+    HashFilterEntry expected_entry;
   };
 
   struct PartitionDelta {
     std::vector<UpsertOp> upserts;
     std::vector<DeleteOp> deletes;
+    std::vector<uint64_t> bucket_miss_inexact_keys;
   };
+
+  void MarkPartitionInexactMiss(const uint32_t partition_id) {
+    inexact_miss_partitions_.insert(partition_id);
+  }
 
   void AddUpsert(const uint32_t partition_id, uint64_t hash_key,
                  const KSE& kse) {
-    auto& upserts = partitions_[partition_id].upserts;
-    UpsertOp op;
-    op.hash_key = hash_key;
-    op.kse = kse;
-    upserts.emplace_back(std::move(op));
+    AddUpsert(partition_id, hash_key, HashFilterEntry(kse));
   }
 
-  void AddUpsertIfSourceMatches(const uint32_t partition_id, uint64_t hash_key,
-                                const KSE& kse,
-                                const uint32_t source_partition_id,
-                                const KSE& source_kse) {
+  void AddUpsert(const uint32_t partition_id, uint64_t hash_key,
+                 const KSE& kse, const uint16_t block_ordinal) {
+    AddUpsert(partition_id, hash_key,
+              HashFilterEntry(kse, block_ordinal));
+  }
+
+  void AddUpsert(const uint32_t partition_id, uint64_t hash_key,
+                 const HashFilterEntry& entry) {
     auto& upserts = partitions_[partition_id].upserts;
     UpsertOp op;
     op.hash_key = hash_key;
-    op.kse = kse;
-    op.require_source_match = true;
-    op.required_source_partition_id = source_partition_id;
-    op.required_source_kse = source_kse;
+    op.entry = entry;
     upserts.emplace_back(std::move(op));
   }
 
@@ -274,39 +302,90 @@ class HashFilterDelta {
 
   void AddDeleteIfMatch(const uint32_t partition_id, uint64_t hash_key,
                         const KSE& expected_kse) {
+    AddDeleteIfMatch(partition_id, hash_key, HashFilterEntry(expected_kse));
+  }
+
+  void AddDeleteIfMatch(const uint32_t partition_id, uint64_t hash_key,
+                        const HashFilterEntry& expected_entry) {
     auto& deletes = partitions_[partition_id].deletes;
     DeleteOp op;
     op.hash_key = hash_key;
-    op.require_existing_kse = true;
-    op.expected_kse = expected_kse;
+    op.require_existing_entry = true;
+    op.expected_entry = expected_entry;
     deletes.emplace_back(std::move(op));
+  }
+
+  void RecordBucketMissInexact(const uint32_t partition_id, uint64_t hash_key) {
+    auto& entries = partitions_[partition_id].bucket_miss_inexact_keys;
+    entries.push_back(hash_key);
+  }
+
+  // A 32-bit raw-hash collision is unsafe for both positive and negative
+  // filter answers. Reuse the existing per-partition overflow bitmap: lookup
+  // treats this marked position as unavailable and takes the ordinary path.
+  // This adds no per-key memory beyond the bitmap already allocated for
+  // overflow handling.
+  void RecordHashCollision(const uint32_t partition_id,
+                           const uint64_t hash_key) {
+    RecordBucketMissInexact(partition_id, hash_key | kHashCollisionMarker);
+  }
+
+  static bool IsHashCollisionMarker(const uint64_t encoded_hash_key) {
+    return (encoded_hash_key & kHashCollisionMarker) != 0;
+  }
+
+  static uint64_t DecodeFilterKey(const uint64_t encoded_hash_key) {
+    return encoded_hash_key & ~kHashCollisionMarker;
+  }
+
+  void ReserveUpserts(const uint32_t partition_id, size_t count) {
+    partitions_[partition_id].upserts.reserve(count);
+  }
+
+  void ReserveDeletes(const uint32_t partition_id, size_t count) {
+    partitions_[partition_id].deletes.reserve(count);
   }
 
   void MergeFrom(const HashFilterDelta& other) {
     from_compaction_ = from_compaction_ || other.from_compaction_;
+    inexact_miss_partitions_.insert(other.inexact_miss_partitions_.begin(),
+                                    other.inexact_miss_partitions_.end());
     for (const auto& [partition_id, delta] : other.partitions_) {
-      auto& [upserts, deletes] = partitions_[partition_id];
-      upserts.insert(upserts.end(), delta.upserts.begin(), delta.upserts.end());
-      deletes.insert(deletes.end(), delta.deletes.begin(), delta.deletes.end());
+      auto& target = partitions_[partition_id];
+      target.upserts.insert(target.upserts.end(), delta.upserts.begin(),
+                            delta.upserts.end());
+      target.deletes.insert(target.deletes.end(), delta.deletes.begin(),
+                            delta.deletes.end());
+      target.bucket_miss_inexact_keys.insert(
+          target.bucket_miss_inexact_keys.end(),
+          delta.bucket_miss_inexact_keys.begin(),
+          delta.bucket_miss_inexact_keys.end());
     }
   }
 
   void MarkFromCompaction() { from_compaction_ = true; }
   bool FromCompaction() const { return from_compaction_; }
 
-  bool empty() const { return partitions_.empty(); }
+  bool empty() const {
+    return partitions_.empty() && inexact_miss_partitions_.empty();
+  }
   const std::unordered_map<uint32_t, PartitionDelta>& partitions() const {
     return partitions_;
+  }
+  const std::unordered_set<uint32_t>& inexact_miss_partitions() const {
+    return inexact_miss_partitions_;
   }
 
  private:
   std::unordered_map<uint32_t, PartitionDelta> partitions_;
+  std::unordered_set<uint32_t> inexact_miss_partitions_;
   bool from_compaction_ = false;
 };
 
 using CuckooFilter =
-    cuckoofilter::CuckooFilter<uint64_t, 16, KSE, cuckoofilter::SingleTable,
-                               cuckoofilter::MixedIdentity64>;
+    cuckoofilter::CuckooFilter<uint64_t, 16, HashFilterEntry,
+                               cuckoofilter::SingleTable,
+                               cuckoofilter::ExactHash32RouteHasher>;
 
 inline uint64_t ApproximateCuckooFilterMemoryUsage(const CuckooFilter& filter) {
   uint64_t bytes = sizeof(filter);
@@ -545,7 +624,9 @@ struct HashFilterVersionState {
   }
 
   std::string SerializeBucketMissBits(const uint32_t partition_id) const {
-    std::string encoded((bucket_miss_bucket_count_ + 7) / 8, '\0');
+    constexpr char kSnapshotLayoutVersion = static_cast<char>(0xa1);
+    std::string encoded(1 + (bucket_miss_bucket_count_ + 7) / 8, '\0');
+    encoded[0] = kSnapshotLayoutVersion;
     if (!HasBucketMissEntries()) {
       return encoded;
     }
@@ -560,7 +641,7 @@ struct HashFilterVersionState {
       if (!bucket_miss_buckets.test(bit_index, std::memory_order_relaxed)) {
         continue;
       }
-      encoded[bit_index / 8] |= static_cast<char>(1u << (bit_index % 8));
+      encoded[1 + bit_index / 8] |= static_cast<char>(1u << (bit_index % 8));
     }
     return encoded;
   }
@@ -568,7 +649,17 @@ struct HashFilterVersionState {
   Status DeserializeBucketMissBits(const uint32_t partition_id,
                                    const Slice& encoded) {
     const size_t expected_bytes = (bucket_miss_bucket_count_ + 7) / 8;
-    if (encoded.size() != expected_bytes) {
+    constexpr char kSnapshotLayoutVersion = static_cast<char>(0xa1);
+    if (encoded.size() == expected_bytes) {
+      // Old snapshots used one undifferentiated bitmap. Its entries cannot be
+      // safely reinterpreted as the split overflow/collision layout below, so
+      // make misses conservative until the next authoritative rebuild.
+      ClearBucketMissBits(partition_id);
+      MarkPartitionInexactMiss(partition_id);
+      return Status::OK();
+    }
+    if (encoded.size() != expected_bytes + 1 ||
+        encoded[0] != kSnapshotLayoutVersion) {
       return Status::Corruption("bucket miss bitmap size mismatch");
     }
 
@@ -578,7 +669,7 @@ struct HashFilterVersionState {
     for (size_t bit_index = 0; bit_index < bucket_miss_bucket_count_;
          ++bit_index) {
       const bool bit_set =
-          (static_cast<unsigned char>(encoded[bit_index / 8]) >>
+          (static_cast<unsigned char>(encoded[1 + bit_index / 8]) >>
            (bit_index % 8)) &
           1u;
       if (bit_set) {
@@ -669,8 +760,19 @@ struct HashFilterVersionState {
     if (it == bucket_miss_buckets_.end()) {
       return true;
     }
-    return !it->second.test(BucketMissBucketIndex(filter_key),
+    return !it->second.test(BucketMissOverflowBitIndex(filter_key),
                             std::memory_order_relaxed);
+  }
+
+  bool HasHashCollision(const uint32_t partition_id,
+                        const uint64_t filter_key) const {
+    if (!HasBucketMissEntries()) {
+      return false;
+    }
+    const auto it = bucket_miss_buckets_.find(partition_id);
+    return it != bucket_miss_buckets_.end() &&
+           it->second.test(BucketMissCollisionBitIndex(filter_key),
+                           std::memory_order_relaxed);
   }
 
   bool IsBucketMissAuthoritative(const uint64_t filter_key) const {
@@ -865,8 +967,31 @@ struct HashFilterVersionState {
     runtime_state.RefreshBenefitScore();
   }
 
-  void RecordBucketMissInexact(const uint32_t partition_id,
+  bool RecordBucketMissInexact(const uint32_t partition_id,
                                const uint64_t filter_key) const {
+    return RecordBucketMissInexactBucketIndex(
+        partition_id, BucketMissKeyBucketIndex(filter_key));
+  }
+
+  bool RecordHashCollision(const uint32_t partition_id,
+                           const uint64_t filter_key) const {
+    return RecordBucketMissBitIndex(partition_id,
+                                    BucketMissCollisionBitIndex(filter_key));
+  }
+
+  // Record a miss directly by its overflow-bitset position. This is used
+  // when the filter has retained only a victim fingerprint and the original
+  // filter key is not available after snapshot/eviction restore.
+  bool RecordBucketMissInexactBucketIndex(
+      const uint32_t partition_id, const size_t bucket_index) const {
+    return RecordBucketMissBitIndex(
+        partition_id, BucketMissOverflowBitIndexFromBucket(
+                          bucket_index % BucketMissKeyBucketCount()));
+  }
+
+  bool RecordBucketMissBitIndex(const uint32_t partition_id,
+                                const size_t bit_index) const {
+    assert(bit_index < bucket_miss_bucket_count_);
     std::lock_guard<std::mutex> lock(bucket_miss_mutex_);
     auto [it, inserted] = bucket_miss_buckets_.try_emplace(
         partition_id, bucket_miss_bucket_count_);
@@ -874,15 +999,16 @@ struct HashFilterVersionState {
       bucket_miss_partition_count_.fetch_add(1, std::memory_order_relaxed);
     }
     const bool already_set =
-        it->second.set(BucketMissBucketIndex(filter_key), true,
+        it->second.set(bit_index, true,
                        std::memory_order_relaxed);
     if (!already_set) {
       ++bucket_miss_counts_[partition_id];
     }
+    return !already_set;
   }
 
-  void RecordBucketMissInexact(const uint64_t filter_key) const {
-    RecordBucketMissInexact(/*partition_id=*/0, filter_key);
+  bool RecordBucketMissInexact(const uint64_t filter_key) const {
+    return RecordBucketMissInexact(/*partition_id=*/0, filter_key);
   }
 
   void ClearBucketMissBits(const uint32_t partition_id) {
@@ -930,6 +1056,126 @@ struct HashFilterVersionState {
     runtime_state.RefreshBenefitScore();
   }
 
+  bool HasInactivePartitionState(
+      const std::unordered_set<uint32_t>& active_partitions) const {
+    const auto inactive = [&](const uint32_t partition_id) {
+      return active_partitions.find(partition_id) == active_partitions.end();
+    };
+
+    for (const auto& [partition_id, _] : partitions) {
+      if (inactive(partition_id)) {
+        return true;
+      }
+    }
+    for (const auto& [partition_id, _] : partition_runtime_states) {
+      if (inactive(partition_id)) {
+        return true;
+      }
+    }
+    for (const uint32_t partition_id : inexact_miss_partitions) {
+      if (inactive(partition_id)) {
+        return true;
+      }
+    }
+    for (const uint32_t partition_id : unavailable_partitions) {
+      if (inactive(partition_id)) {
+        return true;
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> loading_lock(partition_loading_mutex_);
+      for (const uint32_t partition_id : partition_loading_) {
+        if (inactive(partition_id)) {
+          return true;
+        }
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> bucket_lock(bucket_miss_mutex_);
+      for (const auto& [partition_id, _] : bucket_miss_buckets_) {
+        if (inactive(partition_id)) {
+          return true;
+        }
+      }
+      for (const auto& [partition_id, _] : bucket_miss_counts_) {
+        if (inactive(partition_id)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  void PruneToActivePartitions(
+      const std::unordered_set<uint32_t>& active_partitions) {
+    for (auto it = partitions.begin(); it != partitions.end();) {
+      if (active_partitions.find(it->first) == active_partitions.end()) {
+        it = partitions.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    for (auto it = partition_runtime_states.begin();
+         it != partition_runtime_states.end();) {
+      if (active_partitions.find(it->first) == active_partitions.end()) {
+        it = partition_runtime_states.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    PruneSetToActivePartitions(&inexact_miss_partitions,
+                               &inexact_miss_partition_count_,
+                               active_partitions);
+    PruneSetToActivePartitions(&unavailable_partitions,
+                               &unavailable_partition_count_,
+                               active_partitions);
+
+    {
+      std::lock_guard<std::mutex> loading_lock(partition_loading_mutex_);
+      PruneSetToActivePartitionsLocked(&partition_loading_,
+                                       &partition_loading_count_,
+                                       active_partitions);
+    }
+
+    std::unordered_map<uint32_t, uint32_t> bucket_miss_counts;
+    {
+      std::lock_guard<std::mutex> bucket_lock(bucket_miss_mutex_);
+      for (auto it = bucket_miss_buckets_.begin();
+           it != bucket_miss_buckets_.end();) {
+        if (active_partitions.find(it->first) == active_partitions.end()) {
+          it = bucket_miss_buckets_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto it = bucket_miss_counts_.begin();
+           it != bucket_miss_counts_.end();) {
+        if (active_partitions.find(it->first) == active_partitions.end()) {
+          it = bucket_miss_counts_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      bucket_miss_partition_count_.store(
+          static_cast<uint32_t>(bucket_miss_buckets_.size()),
+          std::memory_order_relaxed);
+      bucket_miss_counts = bucket_miss_counts_;
+    }
+
+    for (auto& [partition_id, runtime_state] : partition_runtime_states) {
+      const auto bucket_it = bucket_miss_counts.find(partition_id);
+      runtime_state.bucket_miss_count =
+          bucket_it == bucket_miss_counts.end() ? 0U : bucket_it->second;
+      runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
+      runtime_state.RefreshBenefitScore();
+    }
+  }
+
   size_t BucketMissCacheBytes() const {
     if (!HasBucketMissEntries()) {
       return 0;
@@ -969,14 +1215,37 @@ struct HashFilterVersionState {
   std::atomic<uint32_t> partition_loading_count_{0};
 
  private:
-  size_t BucketMissBucketIndex(const uint64_t filter_key) const {
-    assert(bucket_miss_bucket_count_ > 0);
-    return static_cast<size_t>(filter_key % bucket_miss_bucket_count_);
+  size_t BucketMissKeyBucketCount() const {
+    // One allocation is shared by two logical namespaces: even bits are
+    // overflow-miss hints and odd bits are raw-hash collision markers.
+    return std::max<size_t>(1, bucket_miss_bucket_count_ / 2);
   }
 
-  // Bucket-level miss hint caused by Cuckoo filter overflow. Collisions are
-  // acceptable because the fast path only uses this as a conservative miss
-  // guard.
+  size_t BucketMissKeyBucketIndex(const uint64_t filter_key) const {
+    return static_cast<size_t>(filter_key % BucketMissKeyBucketCount());
+  }
+
+  size_t BucketMissOverflowBitIndexFromBucket(const size_t bucket_index) const {
+    if (bucket_miss_bucket_count_ == 1) {
+      return 0;
+    }
+    return 2 * bucket_index;
+  }
+
+  size_t BucketMissOverflowBitIndex(const uint64_t filter_key) const {
+    return BucketMissOverflowBitIndexFromBucket(
+        BucketMissKeyBucketIndex(filter_key));
+  }
+
+  size_t BucketMissCollisionBitIndex(const uint64_t filter_key) const {
+    if (bucket_miss_bucket_count_ == 1) {
+      return 0;
+    }
+    return 2 * BucketMissKeyBucketIndex(filter_key) + 1;
+  }
+
+  // One physical bitset per partition, split into overflow-miss and
+  // collision-marker namespaces. Its size remains unchanged.
   size_t bucket_miss_bucket_count_ = 0;
   std::atomic<uint32_t> unavailable_partition_count_{0};
   std::atomic<uint32_t> inexact_miss_partition_count_{0};
@@ -984,6 +1253,29 @@ struct HashFilterVersionState {
   mutable std::mutex bucket_miss_mutex_;
   mutable std::unordered_map<uint32_t, BucketMissBitSet> bucket_miss_buckets_;
   mutable std::unordered_map<uint32_t, uint32_t> bucket_miss_counts_;
+
+  static void PruneSetToActivePartitions(
+      std::unordered_set<uint32_t>* partitions,
+      std::atomic<uint32_t>* partition_count,
+      const std::unordered_set<uint32_t>& active_partitions) {
+    PruneSetToActivePartitionsLocked(partitions, partition_count,
+                                     active_partitions);
+  }
+
+  static void PruneSetToActivePartitionsLocked(
+      std::unordered_set<uint32_t>* partitions,
+      std::atomic<uint32_t>* partition_count,
+      const std::unordered_set<uint32_t>& active_partitions) {
+    for (auto it = partitions->begin(); it != partitions->end();) {
+      if (active_partitions.find(*it) == active_partitions.end()) {
+        it = partitions->erase(it);
+      } else {
+        ++it;
+      }
+    }
+    partition_count->store(static_cast<uint32_t>(partitions->size()),
+                           std::memory_order_relaxed);
+  }
 };
 
 }  // namespace ROCKSDB_NAMESPACE

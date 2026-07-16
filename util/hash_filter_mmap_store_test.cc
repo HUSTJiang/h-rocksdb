@@ -210,13 +210,13 @@ TEST_F(HashFilterMmapStoreTest, CuckooFilterSnapshotRoundTripThroughStore) {
   ASSERT_NE(restored, nullptr);
   ASSERT_EQ(filter.Size(), restored->Size());
 
-  KSE kse = KSE(0);
-  ASSERT_EQ(cuckoofilter::Ok, restored->Contain(11, &kse));
-  ASSERT_EQ(KSE(7), kse);
-  ASSERT_EQ(cuckoofilter::Ok, restored->Contain(29, &kse));
-  ASSERT_EQ(KSE(9), kse);
-  ASSERT_EQ(cuckoofilter::Ok, restored->Contain(41, &kse));
-  ASSERT_EQ(KSE(13), kse);
+  HashFilterEntry entry;
+  ASSERT_EQ(cuckoofilter::Ok, restored->Contain(11, &entry));
+  ASSERT_EQ(KSE(7), entry.kse);
+  ASSERT_EQ(cuckoofilter::Ok, restored->Contain(29, &entry));
+  ASSERT_EQ(KSE(9), entry.kse);
+  ASSERT_EQ(cuckoofilter::Ok, restored->Contain(41, &entry));
+  ASSERT_EQ(KSE(13), entry.kse);
 }
 
 TEST_F(HashFilterMmapStoreTest, MultiPartitionGenerationRoundTrip) {
@@ -264,13 +264,13 @@ TEST_F(HashFilterMmapStoreTest, MultiPartitionGenerationRoundTrip) {
   ASSERT_NE(restored_a, nullptr);
   ASSERT_NE(restored_b, nullptr);
 
-  KSE kse{};
-  ASSERT_EQ(cuckoofilter::Ok, restored_a->Contain(101, &kse));
-  ASSERT_EQ(KSE(3), kse);
-  ASSERT_EQ(cuckoofilter::Ok, restored_a->Contain(202, &kse));
-  ASSERT_EQ(KSE(5), kse);
-  ASSERT_EQ(cuckoofilter::Ok, restored_b->Contain(303, &kse));
-  ASSERT_EQ(KSE(7), kse);
+  HashFilterEntry entry;
+  ASSERT_EQ(cuckoofilter::Ok, restored_a->Contain(101, &entry));
+  ASSERT_EQ(KSE(3), entry.kse);
+  ASSERT_EQ(cuckoofilter::Ok, restored_a->Contain(202, &entry));
+  ASSERT_EQ(KSE(5), entry.kse);
+  ASSERT_EQ(cuckoofilter::Ok, restored_b->Contain(303, &entry));
+  ASSERT_EQ(KSE(7), entry.kse);
 }
 
 TEST_F(HashFilterMmapStoreTest, UnavailablePartitionRoundTrip) {

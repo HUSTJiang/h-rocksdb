@@ -51,6 +51,7 @@ inline ColumnFamilyOptions StripHashCompactionOptions(
   result.hash_fanout = 0;
   result.hash_cuckoo_filter_enabled = false;
   result.hash_cuckoo_filter_capacity = 0;
+  result.hash_overflow_bitset_capacity = 0;
   result.hash_filter_mmap_enabled = false;
   result.hash_filter_max_resident_filter_bytes = 0;
   result.hash_filter_min_residency_time_micros = 0;

@@ -120,6 +120,7 @@ class VersionStorageInfoTestBase : public testing::Test {
   ImmutableOptions ioptions_;
   MutableCFOptions mutable_cf_options_;
   VersionStorageInfo vstorage_;
+  bool enable_hash_partitioning_ = false;
 
   InternalKey GetInternalKey(const char* ukey,
                              SequenceNumber smallest_seq = 100) {
@@ -189,7 +190,8 @@ class VersionStorageInfoTestBase : public testing::Test {
   }
 
   void UpdateVersionStorageInfo() {
-    vstorage_.PrepareForVersionAppend(ioptions_, mutable_cf_options_);
+    vstorage_.PrepareForVersionAppend(ioptions_, mutable_cf_options_,
+                                      enable_hash_partitioning_);
     vstorage_.SetFinalized();
   }
 
@@ -219,6 +221,7 @@ class VersionStorageInfoTest : public VersionStorageInfoTestBase {
 class HashVersionStorageInfoTest : public VersionStorageInfoTestBase {
  public:
   HashVersionStorageInfoTest() : VersionStorageInfoTestBase(BytewiseComparator()) {
+    enable_hash_partitioning_ = true;
     options_.hash_fanout = 4;
     ioptions_ = ImmutableOptions(options_);
     mutable_cf_options_ = MutableCFOptions(options_);
@@ -388,6 +391,51 @@ TEST_F(HashVersionStorageInfoTest, KSECountsFollowOnlyMatchingHashPath) {
   EXPECT_EQ(
       KSEHelper::ComputeEpoch(options_.hash_fanout, NumHashLevels(), sst_counts),
       27U);
+}
+
+TEST_F(HashVersionStorageInfoTest, RoutePathLocationCacheMatchesStorageCounts) {
+  const std::vector<uint32_t> hashes = {
+      0x00000000, 0x14000000, 0x54000000, 0x70000000, 0xD4000000};
+
+  uint32_t file_number = 10;
+  for (size_t i = 0; i < hashes.size(); ++i) {
+    AddHashPartitionFile(/*level=*/0, ++file_number, hashes[i], "a0", "a9",
+                         /*logical_level=*/0, /*epoch_number=*/100 + i);
+    if (i % 2 == 0) {
+      AddHashPartitionFile(/*level=*/0, ++file_number, hashes[i], "b0", "b9",
+                           /*logical_level=*/1, /*epoch_number=*/200 + i);
+    }
+    if (i % 3 == 0) {
+      AddHashPartitionFile(/*level=*/0, ++file_number, hashes[i], "c0", "c9",
+                           /*logical_level=*/2, /*epoch_number=*/300 + i);
+    }
+  }
+
+  UpdateVersionStorageInfo();
+
+  KSEHelper::RoutePathLocationCache cache(vstorage_);
+  for (const uint32_t hash : hashes) {
+    const auto expected_counts =
+        KSEHelper::ComputeSSTCountsFromVersionStorage(
+            options_.hash_fanout, NumHashLevels(), vstorage_, hash);
+    const auto& context = cache.Get(hash);
+    EXPECT_EQ(context.sst_counts, expected_counts);
+    EXPECT_EQ(context.current_epoch,
+              KSEHelper::ComputeEpoch(options_.hash_fanout, NumHashLevels(),
+                                      expected_counts));
+    uint32_t expected_total = 0;
+    for (const uint32_t count : expected_counts) {
+      expected_total += count;
+    }
+    EXPECT_EQ(context.total_sst_count, expected_total);
+    ASSERT_EQ(context.partition_id_count, NumHashLevels() + 1);
+    for (uint32_t level = 0; level <= static_cast<uint32_t>(NumHashLevels());
+         ++level) {
+      EXPECT_EQ(context.PartitionId(level),
+                HashTreeRouting::GlobalPartitionIndex(options_.hash_fanout,
+                                                      level, hash));
+    }
+  }
 }
 
 TEST_F(HashVersionStorageInfoTest, KSELocateMapsToExactFileInNewestFirstBuckets) {
@@ -1555,6 +1603,41 @@ class VersionSetTestBase {
     return s;
   }
 
+  InternalKey HashTestInternalKey(uint32_t hash_value,
+                                  const std::string& suffix,
+                                  SequenceNumber seq = 0) {
+    std::string user_key;
+    user_key.reserve(HashKeyAdapter::kPrefixLen + suffix.size());
+    user_key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
+    user_key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
+    user_key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
+    user_key.push_back(static_cast<char>(hash_value & 0xff));
+    user_key.append(suffix);
+    return InternalKey(user_key, seq, kTypeValue);
+  }
+
+  void AddHashTestFile(VersionEdit* edit, uint64_t file_number,
+                       uint32_t hash_value, uint32_t logical_level) {
+    assert(edit != nullptr);
+    versions_->MarkFileNumberUsed(file_number);
+    const InternalKey smallest = HashTestInternalKey(hash_value, "a");
+    const InternalKey largest = HashTestInternalKey(hash_value, "z");
+    const std::string fname = MakeTableFileName(dbname_, file_number);
+    ASSERT_OK(mock_table_factory_->CreateMockTable(
+        env_, fname,
+        mock::MakeMockFile({{smallest.Encode().ToString(), "value"}})));
+    uint64_t file_size = 0;
+    ASSERT_OK(fs_->GetFileSize(fname, IOOptions(), &file_size, nullptr));
+    edit->AddFile(/*level=*/0, file_number, /*file_path_id=*/0, file_size,
+                  smallest, largest, /*smallest_seqno=*/0,
+                  /*largest_seqno=*/0, /*marked_for_compaction=*/false,
+                  Temperature::kUnknown, kInvalidBlobFileNumber,
+                  kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+                  file_number, kUnknownFileChecksum,
+                  kUnknownFileChecksumFuncName, kNullUniqueId64x2,
+                  /*compensated_range_deletion_size=*/0, logical_level);
+  }
+
   Status LogAndApplyToDefaultCF(
       const autovector<std::unique_ptr<VersionEdit>>& edits) {
     autovector<VersionEdit*> vedits;
@@ -1813,8 +1896,6 @@ TEST_F(VersionSetTest, PublishHashFilterStateInNewManifest) {
 }
 
 TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
-  db_options_.db_paths.clear();
-
   NewDB();
 
   assert(versions_);
@@ -1835,6 +1916,8 @@ TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
 
   VersionEdit first_edit;
   first_edit.SetDBId("hash_delta_1");
+  AddHashTestFile(&first_edit, /*file_number=*/100, /*hash_value=*/0,
+                  /*logical_level=*/0);
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -1843,8 +1926,9 @@ TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
       "Version::PrepareAppend:BeforeHashFilterRebuild",
       [&](void* arg) {
         auto* version = reinterpret_cast<Version*>(arg);
-        auto seed_state = std::make_shared<HashFilterVersionState>(
-            version->version_number(), /*bucket_miss_bucket_count=*/1024);
+        auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
+        ASSERT_NE(filter_mgr, nullptr);
+        auto seed_state = filter_mgr->NewVersionState(version->version_number());
         seed_state->SetPartitionBaseFilter(/*partition_id=*/0, seed_filter);
         version->set_hash_filter_state(std::move(seed_state));
         ++seed_state_injections;
@@ -1869,10 +1953,10 @@ TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
   ASSERT_TRUE(first_version->hash_filter_state()->IsPartitionMissAuthoritative(
       /*partition_id=*/0));
 
-  KSE kse{};
+  HashFilterEntry entry;
   ASSERT_EQ(cuckoofilter::Ok,
-            first_base_it->second->Contain(/*item=*/100, &kse));
-  ASSERT_EQ(KSE{11}, kse);
+            first_base_it->second->Contain(/*item=*/100, &entry));
+  ASSERT_EQ(KSE{11}, entry.kse);
 
   VersionEdit second_edit;
   second_edit.SetDBId("hash_delta_2");
@@ -1892,20 +1976,18 @@ TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
   const auto second_base_it =
       second_version->hash_filter_state()->partitions.find(0);
   ASSERT_NE(second_base_it, second_version->hash_filter_state()->partitions.end());
-  ASSERT_EQ(cuckoofilter::Ok, second_base_it->second->Contain(200, &kse));
-  ASSERT_EQ(KSE{22}, kse);
-  ASSERT_NE(cuckoofilter::Ok, second_base_it->second->Contain(100, &kse));
+  ASSERT_EQ(cuckoofilter::Ok, second_base_it->second->Contain(200, &entry));
+  ASSERT_EQ(KSE{22}, entry.kse);
+  ASSERT_NE(cuckoofilter::Ok, second_base_it->second->Contain(100, &entry));
 
   ASSERT_EQ(cuckoofilter::Ok,
-            first_base_it->second->Contain(/*item=*/100, &kse));
-  ASSERT_EQ(KSE{11}, kse);
+            first_base_it->second->Contain(/*item=*/100, &entry));
+  ASSERT_EQ(KSE{11}, entry.kse);
   ASSERT_NE(cuckoofilter::Ok,
-            first_base_it->second->Contain(/*item=*/200, &kse));
+            first_base_it->second->Contain(/*item=*/200, &entry));
 }
 
 TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
-  db_options_.db_paths.clear();
-
   NewDB();
 
   assert(versions_);
@@ -1923,9 +2005,16 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
   ASSERT_EQ(cuckoofilter::Ok,
             seed_filter_mutable->Add(/*item=*/100, KSE{11}));
   std::shared_ptr<const CuckooFilter> seed_filter = seed_filter_mutable;
+  auto stale_filter_mutable = std::make_shared<CuckooFilter>(32);
+  ASSERT_EQ(cuckoofilter::Ok,
+            stale_filter_mutable->Add(/*item=*/300, KSE{33}));
+  std::shared_ptr<const CuckooFilter> stale_filter = stale_filter_mutable;
+  constexpr uint64_t kStaleBucketMissKey = 12345;
 
   VersionEdit first_edit;
   first_edit.SetDBId("hash_stale_delta_seed");
+  AddHashTestFile(&first_edit, /*file_number=*/110, /*hash_value=*/0,
+                  /*logical_level=*/0);
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -1934,9 +2023,16 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
       "Version::PrepareAppend:BeforeHashFilterRebuild",
       [&](void* arg) {
         auto* version = reinterpret_cast<Version*>(arg);
-        auto seed_state = std::make_shared<HashFilterVersionState>(
-            version->version_number(), /*bucket_miss_bucket_count=*/1024);
+        auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
+        ASSERT_NE(filter_mgr, nullptr);
+        auto seed_state = filter_mgr->NewVersionState(version->version_number());
         seed_state->SetPartitionBaseFilter(/*partition_id=*/0, seed_filter);
+        seed_state->SetPartitionBaseFilter(/*partition_id=*/1, stale_filter);
+        seed_state->RecordBucketMissInexact(/*partition_id=*/1,
+                                            kStaleBucketMissKey);
+        seed_state->MarkPartitionInexactMiss(/*partition_id=*/1);
+        seed_state->MarkPartitionUnavailable(/*partition_id=*/1);
+        ASSERT_TRUE(seed_state->TryBeginPartitionLoad(/*partition_id=*/1));
         version->set_hash_filter_state(std::move(seed_state));
         ++seed_state_injections;
       });
@@ -1960,9 +2056,7 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
   auto stale_delta = std::make_shared<HashFilterDelta>();
   stale_delta->MarkFromCompaction();
   stale_delta->AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100, KSE{11});
-  stale_delta->AddUpsertIfSourceMatches(
-      /*partition_id=*/1, /*hash_key=*/100, KSE{11},
-      /*source_partition_id=*/0, KSE{11});
+  stale_delta->AddUpsert(/*partition_id=*/1, /*hash_key=*/100, KSE{11});
   third_edit.SetHashFilterDelta(stale_delta);
   ASSERT_OK(LogAndApplyToCF(cfd, third_edit));
 
@@ -1974,15 +2068,23 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
   ASSERT_NE(src_it, final_version->hash_filter_state()->partitions.end());
   ASSERT_TRUE(src_it->second != nullptr);
 
-  KSE kse{};
-  ASSERT_EQ(cuckoofilter::Ok, src_it->second->Contain(/*item=*/100, &kse));
-  ASSERT_EQ(KSE{22}, kse);
+  HashFilterEntry entry;
+  ASSERT_EQ(cuckoofilter::Ok,
+            src_it->second->Contain(/*item=*/100, &entry));
+  ASSERT_EQ(KSE{22}, entry.kse);
 
   const auto dst_it = final_version->hash_filter_state()->partitions.find(1);
-  if (dst_it != final_version->hash_filter_state()->partitions.end() &&
-      dst_it->second != nullptr) {
-    ASSERT_NE(cuckoofilter::Ok, dst_it->second->Contain(/*item=*/100, &kse));
-  }
+  ASSERT_NE(dst_it, final_version->hash_filter_state()->partitions.end());
+  ASSERT_TRUE(dst_it->second != nullptr);
+  ASSERT_EQ(cuckoofilter::Ok,
+            dst_it->second->Contain(/*item=*/100, &entry));
+  ASSERT_EQ(KSE{11}, entry.kse);
+  ASSERT_TRUE(final_version->hash_filter_state()->IsBucketMissAuthoritative(
+      /*partition_id=*/1, kStaleBucketMissKey));
+  ASSERT_FALSE(final_version->hash_filter_state()->IsPartitionLoading(
+      /*partition_id=*/1));
+  ASSERT_EQ(0U, final_version->hash_filter_state()->BucketMissSetCount(
+                    /*partition_id=*/1));
 }
 
 TEST_F(VersionSetTest, AddLiveBlobFiles) {

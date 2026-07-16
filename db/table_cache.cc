@@ -19,6 +19,7 @@
 #include "monitoring/perf_context_imp.h"
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/statistics.h"
+#include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/get_context.h"
 #include "table/internal_iterator.h"
@@ -56,6 +57,10 @@ static Slice GetSliceForFileName(const std::string& file_name) {
   return Slice(file_name);
 }
 
+std::string HashRouteDirectTableReaderCacheKey(const std::string& file_name) {
+  return file_name + "#hash-route-direct";
+}
+
 void AppendVarint64(IterKey* key, uint64_t v) {
   char buf[10];
   auto ptr = EncodeVarint64(buf, v);
@@ -71,7 +76,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
                        const FileOptions* file_options, Cache* const cache,
                        BlockCacheTracer* const block_cache_tracer,
                        const std::shared_ptr<IOTracer>& io_tracer,
-                       const std::string& db_session_id)
+                       const std::string& db_session_id,
+                       bool enable_hash_route_metadata)
     : ioptions_(ioptions),
       file_options_(*file_options),
       cache_(cache),
@@ -79,7 +85,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
       block_cache_tracer_(block_cache_tracer),
       loader_mutex_(kLoadConcurency, kGetSliceNPHash64UnseededFnPtr),
       io_tracer_(io_tracer),
-      db_session_id_(db_session_id) {
+      db_session_id_(db_session_id),
+      enable_hash_route_metadata_(enable_hash_route_metadata) {
   if (ioptions_.row_cache) {
     // If the same cache is shared by multiple instances, we need to
     // disambiguate its entries.
@@ -96,7 +103,25 @@ Status TableCache::GetTableReader(
     HistogramImpl* file_read_hist, std::unique_ptr<TableReader>* table_reader,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     bool skip_filters, int level, bool prefetch_index_and_filter_in_cache,
-    size_t max_file_size_for_l0_meta_pin, Temperature file_temperature) {
+    size_t max_file_size_for_l0_meta_pin, Temperature file_temperature,
+    bool hash_route_direct_only,
+    bool allow_hash_route_handle_rebuild_from_index) {
+  const BlockBasedTableFactory* block_based_factory = nullptr;
+  if (hash_route_direct_only) {
+    if (!enable_hash_route_metadata_) {
+      return Status::NotSupported(
+          "hash route direct lookup requires hash route metadata");
+    }
+    block_based_factory =
+        ioptions_.table_factory == nullptr
+            ? nullptr
+            : ioptions_.table_factory->CheckedCast<BlockBasedTableFactory>();
+    if (block_based_factory == nullptr) {
+      return Status::NotSupported("hash route direct lookup requires "
+                                  "block-based table factory");
+    }
+  }
+
   std::string fname = TableFileName(
       ioptions_.cf_paths, file_meta.fd.GetNumber(), file_meta.fd.GetPathId());
   std::unique_ptr<FSRandomAccessFile> file;
@@ -139,16 +164,35 @@ Status TableCache::GetTableReader(
     } else {
       expected_unique_id = kNullUniqueId64x2;  // null ID == no verification
     }
-    s = ioptions_.table_factory->NewTableReader(
-        ro,
-        TableReaderOptions(ioptions_, prefix_extractor, file_options,
-                           internal_comparator, skip_filters, immortal_tables_,
-                           false /* force_direct_prefetch */, level,
-                           block_cache_tracer_, max_file_size_for_l0_meta_pin,
-                           db_session_id_, file_meta.fd.GetNumber(),
-                           expected_unique_id, file_meta.fd.largest_seqno),
-        std::move(file_reader), file_meta.fd.GetFileSize(), table_reader,
-        prefetch_index_and_filter_in_cache);
+    if (hash_route_direct_only) {
+      s = BlockBasedTable::Open(
+          ro, ioptions_, file_options, block_based_factory->table_options(),
+          internal_comparator, std::move(file_reader),
+          file_meta.fd.GetFileSize(), table_reader,
+          block_based_factory->table_reader_cache_res_mgr(), prefix_extractor,
+          false /* prefetch_index_and_filter_in_cache */,
+          true /* skip_filters */, level, immortal_tables_,
+          file_meta.fd.largest_seqno, false /* force_direct_prefetch */,
+          nullptr /* tail_prefetch_stats */, block_cache_tracer_,
+          0 /* max_file_size_for_l0_meta_pin */, db_session_id_,
+          file_meta.fd.GetNumber(), expected_unique_id,
+          BlockBasedTable::OpenMode::kHashRouteDirectOnly,
+          allow_hash_route_handle_rebuild_from_index,
+          true /* enable_hash_route_metadata */);
+    } else {
+      s = ioptions_.table_factory->NewTableReader(
+          ro,
+          TableReaderOptions(ioptions_, prefix_extractor, file_options,
+                             internal_comparator, skip_filters,
+                             immortal_tables_,
+                             false /* force_direct_prefetch */, level,
+                             block_cache_tracer_, max_file_size_for_l0_meta_pin,
+                             db_session_id_, file_meta.fd.GetNumber(),
+                             expected_unique_id, file_meta.fd.largest_seqno,
+                             enable_hash_route_metadata_),
+          std::move(file_reader), file_meta.fd.GetFileSize(), table_reader,
+          prefetch_index_and_filter_in_cache);
+    }
     TEST_SYNC_POINT("TableCache::GetTableReader:0");
   }
   return s;
@@ -206,6 +250,75 @@ Status TableCache::FindTable(
     return s;
   }
   return Status::OK();
+}
+
+Status TableCache::FindHashRouteDirectTable(
+    const ReadOptions& ro, const InternalKeyComparator& internal_comparator,
+    const FileMetaData& file_meta, TypedHandle** handle,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    const bool no_io, bool record_read_stats, HistogramImpl* file_read_hist,
+    int level, Temperature file_temperature,
+    bool allow_hash_route_handle_rebuild_from_index) {
+  PERF_TIMER_GUARD_WITH_CLOCK(find_table_nanos, ioptions_.clock);
+  *handle = nullptr;
+  if (!enable_hash_route_metadata_) {
+    return Status::NotSupported(
+        "hash route direct lookup requires hash route metadata");
+  }
+  if (!IsBlockBasedTableFactory()) {
+    return Status::NotSupported(
+        "hash route direct lookup requires block-based table factory");
+  }
+
+  const std::string file_name = TableFileName(
+      ioptions_.cf_paths, file_meta.fd.GetNumber(), file_meta.fd.GetPathId());
+  const std::string cache_key = HashRouteDirectTableReaderCacheKey(file_name);
+  Slice key = GetSliceForFileName(cache_key);
+  *handle = cache_.Lookup(key);
+  auto ensure_hash_route_handles = [&]() {
+    if (!allow_hash_route_handle_rebuild_from_index || *handle == nullptr) {
+      return Status::OK();
+    }
+    auto* block_based_table =
+        static_cast_with_check<BlockBasedTable>(cache_.Value(*handle));
+    return block_based_table->EnsureHashRouteDataBlockHandlesForRebuild(ro);
+  };
+
+  if (*handle == nullptr) {
+    if (no_io) {
+      return Status::Incomplete(
+          "Hash route direct table not found in table_cache, no_io is set");
+    }
+
+    MutexLock load_lock(loader_mutex_.get(key));
+    *handle = cache_.Lookup(key);
+    if (*handle != nullptr) {
+      return ensure_hash_route_handles();
+    }
+
+    std::unique_ptr<TableReader> table_reader;
+    Status s = GetTableReader(
+        ro, file_options_, internal_comparator, file_meta,
+        false /* sequential mode */, record_read_stats, file_read_hist,
+        &table_reader, prefix_extractor, true /* skip_filters */, level,
+        false /* prefetch_index_and_filter_in_cache */,
+        0 /* max_file_size_for_l0_meta_pin */, file_temperature,
+        true /* hash_route_direct_only */,
+        allow_hash_route_handle_rebuild_from_index);
+    if (!s.ok()) {
+      assert(table_reader == nullptr);
+      if (!s.IsNotSupported()) {
+        RecordTick(ioptions_.stats, NO_FILE_ERRORS);
+      }
+    } else {
+      s = cache_.Insert(key, table_reader.get(), 1, handle);
+      if (s.ok()) {
+        table_reader.release();
+      }
+    }
+    return s;
+  }
+  return ensure_hash_route_handles();
 }
 
 InternalIterator* TableCache::NewIterator(
@@ -465,7 +578,8 @@ Status TableCache::Get(
     }
     if (s.ok()) {
       get_context->SetReplayLog(row_cache_entry);  // nullptr if no cache.
-      s = t->Get(options, k, get_context, prefix_extractor.get(), skip_filters);
+      s = t->Get(options, k, get_context, prefix_extractor.get(),
+                 skip_filters);
       get_context->SetReplayLog(nullptr);
     } else if (options.read_tier == kBlockCacheTier && s.IsIncomplete()) {
       // Couldn't find Table in cache but treat as kFound if no_io set
@@ -487,6 +601,152 @@ Status TableCache::Get(
 
   if (handle != nullptr) {
     cache_.Release(handle);
+  }
+  return s;
+}
+
+Status TableCache::GetWithHashRouteDataBlock(
+    const ReadOptions& options,
+    const InternalKeyComparator& internal_comparator,
+    const FileMetaData& file_meta, const Slice& k, GetContext* get_context,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    HistogramImpl* file_read_hist, bool skip_filters, int level,
+    size_t max_file_size_for_l0_meta_pin,
+    uint16_t hash_route_block_ordinal) {
+  if (!enable_hash_route_metadata_) {
+    return Status::NotSupported(
+        "hash route data-block lookup requires hash route metadata");
+  }
+  auto& fd = file_meta.fd;
+  std::string* row_cache_entry = nullptr;
+  bool done = false;
+  IterKey row_cache_key;
+  std::string row_cache_entry_buffer;
+
+  // Check row cache if enabled. Since row cache does not currently store
+  // sequence numbers, we cannot use it if we need to fetch the sequence.
+  if (ioptions_.row_cache && !get_context->NeedToReadSequence()) {
+    auto user_key = ExtractUserKey(k);
+    CreateRowCacheKeyPrefix(options, fd, k, get_context, row_cache_key);
+    done = GetFromRowCache(user_key, row_cache_key, row_cache_key.Size(),
+                           get_context);
+    if (!done) {
+      row_cache_entry = &row_cache_entry_buffer;
+    }
+  }
+  Status s;
+  TableReader* t = fd.table_reader;
+  TypedHandle* handle = nullptr;
+  TypedHandle* direct_handle = nullptr;
+  if (!done) {
+    assert(s.ok());
+    bool lookup_done = false;
+    bool hash_route_direct_failed = false;
+    const bool use_hash_route_direct =
+        hash_route_block_ordinal != kHashInvalidBlockOrdinal &&
+        IsBlockBasedTableFactory();
+    const bool can_skip_range_deletions =
+        options.ignore_range_deletions || file_meta.num_range_deletions == 0;
+    if (t == nullptr && use_hash_route_direct && can_skip_range_deletions) {
+      s = FindHashRouteDirectTable(
+          options, internal_comparator, file_meta, &direct_handle,
+          prefix_extractor, options.read_tier == kBlockCacheTier /* no_io */,
+          true /* record_read_stats */, file_read_hist, level,
+          file_meta.temperature);
+      if (s.ok()) {
+        auto* block_based_table =
+            static_cast_with_check<BlockBasedTable>(cache_.Value(direct_handle));
+        get_context->SetReplayLog(row_cache_entry);
+        s = block_based_table->GetFromHashRouteDataBlock(
+            options, k, get_context, hash_route_block_ordinal);
+        get_context->SetReplayLog(nullptr);
+        if (s.ok()) {
+          lookup_done = true;
+        } else if (s.IsNotSupported()) {
+          hash_route_direct_failed = true;
+          s = Status::OK();
+        }
+      } else if (s.IsNotSupported()) {
+        s = Status::OK();
+      } else if (options.read_tier == kBlockCacheTier && s.IsIncomplete()) {
+        get_context->MarkKeyMayExist();
+        s = Status::OK();
+        done = true;
+        lookup_done = true;
+      }
+      if (direct_handle != nullptr) {
+        cache_.Release(direct_handle);
+        direct_handle = nullptr;
+      }
+    }
+
+    if (!lookup_done && t == nullptr) {
+      s = FindTable(options, file_options_, internal_comparator, file_meta,
+                    &handle, prefix_extractor,
+                    options.read_tier == kBlockCacheTier /* no_io */,
+                    true /* record_read_stats */, file_read_hist, skip_filters,
+                    level, true /* prefetch_index_and_filter_in_cache */,
+                    max_file_size_for_l0_meta_pin, file_meta.temperature);
+      if (s.ok()) {
+        t = cache_.Value(handle);
+      }
+    }
+    SequenceNumber* max_covering_tombstone_seq =
+        get_context->max_covering_tombstone_seq();
+    if (!lookup_done && s.ok() && max_covering_tombstone_seq != nullptr &&
+        !options.ignore_range_deletions) {
+      std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+          t->NewRangeTombstoneIterator(options));
+      if (range_del_iter != nullptr) {
+        SequenceNumber seq =
+            range_del_iter->MaxCoveringTombstoneSeqnum(ExtractUserKey(k));
+        if (seq > *max_covering_tombstone_seq) {
+          *max_covering_tombstone_seq = seq;
+          if (get_context->NeedTimestamp()) {
+            get_context->SetTimestampFromRangeTombstone(
+                range_del_iter->timestamp());
+          }
+        }
+      }
+    }
+    if (!lookup_done && s.ok()) {
+      get_context->SetReplayLog(row_cache_entry);  // nullptr if no cache.
+      if (use_hash_route_direct && !hash_route_direct_failed) {
+        auto* block_based_table = static_cast_with_check<BlockBasedTable>(t);
+        s = block_based_table->GetFromHashRouteDataBlock(
+            options, k, get_context, hash_route_block_ordinal);
+        if (s.IsNotSupported()) {
+          s = t->Get(options, k, get_context, prefix_extractor.get(),
+                     skip_filters);
+        }
+      } else {
+        s = t->Get(options, k, get_context, prefix_extractor.get(),
+                   skip_filters);
+      }
+      get_context->SetReplayLog(nullptr);
+    } else if (options.read_tier == kBlockCacheTier && s.IsIncomplete()) {
+      // Couldn't find Table in cache but treat as kFound if no_io set
+      get_context->MarkKeyMayExist();
+      s = Status::OK();
+      done = true;
+    }
+  }
+
+  // Put the replay log in row cache only if something was found.
+  if (!done && s.ok() && row_cache_entry && !row_cache_entry->empty()) {
+    RowCacheInterface row_cache{ioptions_.row_cache.get()};
+    size_t charge = row_cache_entry->capacity() + sizeof(std::string);
+    auto row_ptr = new std::string(std::move(*row_cache_entry));
+    // If row cache is full, it's OK to continue.
+    row_cache.Insert(row_cache_key.GetUserKey(), row_ptr, charge)
+        .PermitUncheckedError();
+  }
+
+  if (handle != nullptr) {
+    cache_.Release(handle);
+  }
+  if (direct_handle != nullptr) {
+    cache_.Release(direct_handle);
   }
   return s;
 }
@@ -637,10 +897,15 @@ size_t TableCache::GetMemoryUsageByTableReader(
   return ret;
 }
 
-void TableCache::Evict(Cache* cache, const std::string& file_name) {
+void TableCache::Evict(Cache* cache, const std::string& file_name,
+                       bool evict_hash_route_direct) {
   // cache->Erase(GetSliceForFileNumber(&file_number));
   // Support the same sst file name in different column family paths.
   cache->Erase(GetSliceForFileName(file_name));
+  if (evict_hash_route_direct) {
+    const std::string direct_key = HashRouteDirectTableReaderCacheKey(file_name);
+    cache->Erase(GetSliceForFileName(direct_key));
+  }
 }
 
 uint64_t TableCache::ApproximateOffsetOf(

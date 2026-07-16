@@ -10,11 +10,11 @@
 #include <iterator>
 
 #include "db/builder.h"
-#include "db/compaction/clipping_iterator.h"
 #include "db/delta_l0.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/hash_compaction_util.h"
+#include "db/hash_partitioned_flush_iterator.h"
 #include "db/periodic_task_scheduler.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
@@ -29,7 +29,6 @@
 #include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
 #include "util/hash_filter_types.h"
-#include "util/hash_key_adapter.h"
 #include "util/rate_limiter.h"
 #include "rocksdb/gaussdb/xlog.h"
 
@@ -259,43 +258,12 @@ TableBuilderOptions WithFileNumber(const TableBuilderOptions& tboptions,
       tboptions.column_family_name, tboptions.level_at_creation,
       tboptions.is_bottommost, tboptions.reason, tboptions.oldest_key_time,
       tboptions.file_creation_time, tboptions.db_id, tboptions.db_session_id,
-      tboptions.target_file_size, file_number);
+      tboptions.target_file_size, file_number,
+      tboptions.enable_hash_route_metadata);
   updated.skip_filters = tboptions.skip_filters;
   return updated;
 }
 
-struct PartitionBounds {
-  std::string start_bound_buf;
-  std::string limit_bound_buf;
-  Slice start_bound;
-  Slice limit_bound;
-
-  const Slice* start() const {
-    return start_bound_buf.empty() ? nullptr : &start_bound;
-  }
-
-  const Slice* limit() const {
-    return limit_bound_buf.empty() ? nullptr : &limit_bound;
-  }
-};
-
-PartitionBounds MakePartitionBounds(
-    const HashKeyAdapter::FlushPartitionRange& range) {
-  PartitionBounds bounds;
-  if (!range.start_user_key.empty()) {
-    InternalKey start_ikey(Slice(range.start_user_key), kMaxSequenceNumber,
-                           kValueTypeForSeek);
-    bounds.start_bound_buf = start_ikey.Encode().ToString();
-    bounds.start_bound = bounds.start_bound_buf;
-  }
-  if (!range.limit_user_key.empty()) {
-    InternalKey limit_ikey(Slice(range.limit_user_key), kMaxSequenceNumber,
-                           kValueTypeForSeek);
-    bounds.limit_bound_buf = limit_ikey.Encode().ToString();
-    bounds.limit_bound = bounds.limit_bound_buf;
-  }
-  return bounds;
-}
 }  // namespace
 
 Status DBImpl::ValidateOptions(
@@ -1773,14 +1741,11 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
         0 /* level */, false /* is_bottommost */,
         TableFileCreationReason::kRecovery, 0 /* oldest_key_time */,
         current_time, db_id_, db_session_id_, 0 /* target_file_size */,
-        0 /* cur_file_num */);
+        0 /* cur_file_num */, true /* enable_hash_route_metadata */);
     mutex_.Unlock();
-    std::vector<HashKeyAdapter::FlushPartitionRange> partition_ranges =
-        HashKeyAdapter::ComputePartitionRanges(hash_fanout);
     std::vector<FileMetaData> target_metas(hash_fanout);
     for (uint32_t i = 0; i < hash_fanout; ++i) {
       const uint64_t file_number = versions_->NewFileNumber();
-      partition_ranges[i].file_number = file_number;
       target_metas[i].fd = FileDescriptor(file_number, 0, 0);
       target_metas[i].epoch_number = cfd->NewEpochNumber();
       target_metas[i].file_creation_time = current_time;
@@ -1790,26 +1755,35 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
     std::shared_ptr<HashFilterDelta> hash_filter_delta;
     std::vector<FileMetaData> built_partition_metas;
     built_partition_metas.reserve(target_metas.size());
-    for (size_t i = 0; s.ok() && i < target_metas.size(); ++i) {
-      FileMetaData partition_meta = target_metas[i];
+    Arena partition_arena;
+    ScopedArenaIterator base_iter(mem->NewIterator(ro, &partition_arena));
+    HashPartitionedFlushIterator partitioned_iter(base_iter.get(),
+                                                  hash_fanout);
+    while (s.ok()) {
+      partitioned_iter.SeekToFirst();
+      if (!partitioned_iter.status().ok()) {
+        s = partitioned_iter.status();
+        break;
+      }
+      if (!partitioned_iter.Valid()) {
+        break;
+      }
+
+      const uint32_t bucket = partitioned_iter.current_bucket();
+      assert(bucket < target_metas.size());
+      FileMetaData partition_meta = target_metas[bucket];
       TableBuilderOptions partition_tboptions =
           WithFileNumber(tboptions, partition_meta.fd.GetNumber());
-      Arena partition_arena;
-      ScopedArenaIterator partition_iter(mem->NewIterator(ro, &partition_arena));
-      const PartitionBounds bounds = MakePartitionBounds(partition_ranges[i]);
-      ClippingIterator bounded(partition_iter.get(), bounds.start(),
-                               bounds.limit(),
-                               &tboptions.internal_comparator);
-
+      IOStatus partition_io_status;
       std::shared_ptr<HashFilterDelta> partition_hash_filter_delta =
           cfd->hash_cuckoo_filter_mgr() != nullptr
               ? std::make_shared<HashFilterDelta>()
               : nullptr;
-      IOStatus partition_io_status;
       std::vector<BlobFileAddition> partition_blob_file_additions;
       s = BuildTable(
           dbname_, versions_.get(), immutable_db_options_, partition_tboptions,
-          file_options_for_compaction_, cfd->table_cache(), &bounded, {},
+          file_options_for_compaction_, cfd->table_cache(), &partitioned_iter,
+          {},
           &partition_meta, &partition_blob_file_additions, snapshot_seqs,
           earliest_write_conflict_snapshot, kMaxSequenceNumber,
           snapshot_checker, paranoid_file_checks, cfd->internal_stats(),
@@ -1822,6 +1796,10 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           partition_hash_filter_delta.get());
       partition_io_status.PermitUncheckedError();
       if (!s.ok()) {
+        break;
+      }
+      if (!partitioned_iter.status().ok()) {
+        s = partitioned_iter.status();
         break;
       }
 
@@ -1839,6 +1817,9 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           hash_filter_delta = std::make_shared<HashFilterDelta>();
         }
         hash_filter_delta->MergeFrom(*partition_hash_filter_delta);
+      }
+      if (!partitioned_iter.HasPendingData()) {
+        break;
       }
     }
 
@@ -1870,7 +1851,15 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
       }
       LogFlush(immutable_db_options_.info_log);
       if (hash_filter_delta != nullptr) {
-        edit->SetHashFilterDelta(std::move(hash_filter_delta));
+        const auto& accumulated_delta = edit->GetHashFilterDelta();
+        if (accumulated_delta != nullptr) {
+          // WAL recovery can flush the same CF more than once before its
+          // VersionEdit is installed. Keep every batch in lockstep with the
+          // SST additions instead of replacing the previous filter delta.
+          accumulated_delta->MergeFrom(*hash_filter_delta);
+        } else {
+          edit->SetHashFilterDelta(std::move(hash_filter_delta));
+        }
       }
     }
   } else {

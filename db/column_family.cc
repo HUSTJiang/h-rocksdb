@@ -259,8 +259,6 @@ Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
         "hash-based compaction only supports the default comparator");
   }
 
-  const auto effective_partitioner =
-      GetColumnFamilySstPartitionerFactory(cf_options);
   if (cf_options.sst_partitioner_factory != nullptr) {
     const auto* hash_factory =
         cf_options.sst_partitioner_factory
@@ -273,9 +271,9 @@ Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
       return Status::InvalidArgument(
           "SstPartitionerHashPrefixFactory fanout must match hash_fanout");
     }
-  } else if (!effective_partitioner) {
+  } else {
     return Status::InvalidArgument(
-        "hash compaction must resolve to a valid SST partitioner");
+        "hash compaction requires SstPartitionerHashPrefixFactory");
   }
   return Status::OK();
 }
@@ -689,18 +687,19 @@ ColumnFamilyData::ColumnFamilyData(
 
   // if _dummy_versions is nullptr, then this is a dummy column family.
   if (_dummy_versions != nullptr) {
+    const bool hash_compaction_enabled = UsesHashCompaction(this);
     internal_stats_.reset(
         new InternalStats(ioptions_.num_levels, ioptions_.clock, this));
     table_cache_.reset(new TableCache(ioptions_, file_options, _table_cache,
                                       block_cache_tracer, io_tracer,
-                                      db_session_id));
+                                      db_session_id,
+                                      hash_compaction_enabled));
     blob_file_cache_.reset(
         new BlobFileCache(_table_cache, ioptions(), soptions(), id_,
                           internal_stats_->GetBlobFileReadHist(), io_tracer));
     blob_source_.reset(new BlobSource(ioptions(), db_id, db_session_id,
                                       blob_file_cache_.get()));
 
-    const bool hash_compaction_enabled = UsesHashCompaction(this);
     if (hash_compaction_enabled) {
       compaction_picker_.reset(
           new HashCompactionPicker(ioptions_, &internal_comparator_));
@@ -737,6 +736,8 @@ ColumnFamilyData::ColumnFamilyData(
         ioptions_.hash_filter_max_resident_filter_bytes;
       runtime_options.min_residency_time_micros =
         ioptions_.hash_filter_min_residency_time_micros;
+      runtime_options.bucket_miss_bitset_capacity =
+          ioptions_.hash_overflow_bitset_capacity;
       runtime_options.env = ioptions_.env;
       if (ioptions_.hash_filter_mmap_enabled && !ioptions_.db_paths.empty()) {
         const std::string& store_identity =
@@ -747,8 +748,7 @@ ColumnFamilyData::ColumnFamilyData(
             std::to_string(id_);
       }
       hash_cuckoo_filter_mgr_ = std::make_unique<HashCuckooFilterManager>(
-          ioptions_.hash_cuckoo_filter_capacity, ioptions_.stats,
-          runtime_options);
+          ioptions_.hash_cuckoo_filter_capacity, runtime_options);
     }
 
     if (column_family_set_->NumberOfColumnFamilies() < 10) {
@@ -1283,6 +1283,7 @@ ColumnFamilyOptions SanitizeOptionsForCFName(
     result.hash_fanout = 0;
     result.hash_cuckoo_filter_enabled = false;
     result.hash_cuckoo_filter_capacity = 0;
+    result.hash_overflow_bitset_capacity = 0;
     result.hash_filter_mmap_enabled = false;
     result.hash_filter_max_resident_filter_bytes = 0;
     result.hash_filter_min_residency_time_micros = 0;

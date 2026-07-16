@@ -16,7 +16,6 @@ namespace ROCKSDB_NAMESPACE {
 
 class InternalKeyComparator;
 class SliceTransform;
-class Statistics;
 class TableCache;
 class VersionStorageInfo;
 class Env;
@@ -24,16 +23,14 @@ class Env;
 struct HashFilterManagerRuntimeOptions {
     uint64_t max_resident_filter_bytes = 0;
     uint64_t min_residency_time_micros = 30ULL * 1000 * 1000;
+    uint32_t bucket_miss_bitset_capacity = 0;
     Env* env = nullptr;
     std::string generation_store_dir;
 };
 
 struct HashFilterAuthoritativeRebuildOptions {
     uint64_t expected_generation = 0;
-    bool require_entries_below_capacity = true;
-    double bucket_miss_pollution_threshold = 0.5;
     uint64_t min_generation_gap = 2;
-    uint64_t pre_compaction_total_entries = 0;
 };
 
 // Manages per-logical-partition routing Cuckoo Filters for hash compaction.
@@ -50,10 +47,9 @@ struct HashFilterAuthoritativeRebuildOptions {
 // block RocksDB main operations (flush, compaction).
 class HashCuckooFilterManager {
  public:
-    explicit HashCuckooFilterManager(
-      uint32_t default_capacity, Statistics* statistics = nullptr);
+  explicit HashCuckooFilterManager(uint32_t default_capacity);
   HashCuckooFilterManager(
-      uint32_t default_capacity, Statistics* statistics,
+      uint32_t default_capacity,
       const HashFilterManagerRuntimeOptions& runtime_options);
   ~HashCuckooFilterManager();
 
@@ -67,8 +63,7 @@ class HashCuckooFilterManager {
   std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShards(
       uint64_t generation, const VersionStorageInfo& storage_info,
       TableCache* table_cache, const InternalKeyComparator& internal_comparator,
-      const std::shared_ptr<const SliceTransform>& prefix_extractor,
-      uint64_t max_file_size_for_l0_meta_pin) const;
+      const std::shared_ptr<const SliceTransform>& prefix_extractor) const;
   static uint64_t ComputeGenerationKeyFromStorageInfo(
       const VersionStorageInfo& storage_info);
   Status PublishVersionState(const HashFilterVersionState& state,
@@ -85,11 +80,13 @@ class HashCuckooFilterManager {
   std::shared_ptr<HashFilterVersionState> ApplyDelta(
       const std::shared_ptr<HashFilterVersionState>& base_state,
       const HashFilterDelta& delta, uint64_t generation,
-      const VersionStorageInfo* storage_info = nullptr) const;
+      const VersionStorageInfo* storage_info = nullptr,
+      uint32_t hash_fanout = 0) const;
 
   HashFilterLookupResult LookupInFilter(
       const std::shared_ptr<HashFilterVersionState>& state,
-      uint32_t partition_id, uint64_t hash_key, KSE* kse) const;
+      uint32_t partition_id, uint64_t hash_key, KSE* kse,
+      uint16_t* block_ordinal = nullptr) const;
   bool TryStartPartitionLoad(
       const std::shared_ptr<HashFilterVersionState>& state,
       uint32_t partition_id) const;
@@ -105,11 +102,10 @@ class HashCuckooFilterManager {
       TableCache* table_cache,
       const InternalKeyComparator& internal_comparator,
       const std::shared_ptr<const SliceTransform>& prefix_extractor,
-      uint64_t max_file_size_for_l0_meta_pin,
       const HashFilterAuthoritativeRebuildOptions& options,
       bool after_compaction,
-      bool* submitted) const;
-  uint64_t GetAuthoritativeRebuildRequestCount() const;
+      bool* submitted,
+      std::shared_ptr<void> keep_alive_token = nullptr) const;
   static bool IsPartitionMissAuthoritative(
       const std::shared_ptr<HashFilterVersionState>& state,
       uint32_t partition_id);
@@ -128,8 +124,8 @@ class HashCuckooFilterManager {
   // Flush a request-local stats batch into the manager's per-core counters.
   void RecordOperationStats(const HashFilterOperationStats& stats) const;
 
-    bool TryBeginAuthoritativeRebuild(uint32_t partition_id) const;
-    void FinishAuthoritativeRebuild(uint32_t partition_id) const;
+  bool TryBeginAuthoritativeRebuild(uint32_t partition_id) const;
+  void FinishAuthoritativeRebuild(uint32_t partition_id) const;
 
  private:
   struct ALIGN_AS(CACHE_LINE_SIZE) PerCoreOperationStats {
@@ -146,13 +142,12 @@ class HashCuckooFilterManager {
   };
 
   uint32_t default_capacity_;
-  Statistics* statistics_;
+  size_t bucket_miss_bitset_capacity_;
   const bool generation_store_enabled_;
   HashFilterManagerRuntimeOptions runtime_options_;
   mutable CoreLocalArray<PerCoreOperationStats> per_core_stats_;
-    mutable std::mutex authoritative_rebuild_mutex_;
-    mutable std::unordered_set<uint32_t> authoritative_rebuild_inflight_;
-    mutable std::atomic<uint64_t> authoritative_rebuild_requests_{0};
+  mutable std::mutex authoritative_rebuild_mutex_;
+  mutable std::unordered_set<uint32_t> authoritative_rebuild_inflight_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

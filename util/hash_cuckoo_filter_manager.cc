@@ -1,20 +1,21 @@
 #include "util/hash_cuckoo_filter_manager.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <thread>
 
 #include "db/table_cache.h"
 #include "db/version_set.h"
-#include "rocksdb/statistics.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/hash.h"
@@ -53,6 +54,26 @@ uint64_t Hash64(const Slice& data) {
   const uint32_t low = Hash(data.data(), data.size(), 0x9e3779b9U);
   const uint32_t high = Hash(data.data(), data.size(), 0x85ebca6bU);
   return (static_cast<uint64_t>(high) << 32) | low;
+}
+
+size_t ResolveBucketMissBitsetCapacity(const uint32_t filter_capacity,
+                                       const uint32_t configured_capacity) {
+  if (configured_capacity != 0) {
+    return static_cast<size_t>(configured_capacity);
+  }
+  return std::max<size_t>(1, static_cast<size_t>(filter_capacity) * 4);
+}
+
+uint8_t ExactRouteHashBitsForPartition(const uint32_t fanout,
+                                       const uint32_t partition_id) {
+  if (!HashTreeRouting::IsValidFanout(fanout)) {
+    return 32;
+  }
+  const uint32_t prefix_bits =
+      FloorLog2(fanout) * (HashTreeRouting::PartitionLevel(partition_id) + 1);
+  // Hash compaction validates this prefix against the 28-bit partition-id
+  // range. Keep a defensive full-domain fallback for malformed metadata.
+  return prefix_bits < 32 ? static_cast<uint8_t>(32 - prefix_bits) : 32;
 }
 
 uint64_t CurrentMicros(const HashCuckooFilterManager& mgr) {
@@ -302,6 +323,17 @@ std::shared_ptr<HashFilterVersionState> CloneVersionStateForCow(
   return cloned;
 }
 
+bool IsOverflowBitsetPastRebuildThreshold(const uint32_t set_bits,
+                                          const size_t bucket_count) {
+  constexpr uint64_t kThresholdNumerator = 2;
+  constexpr uint64_t kThresholdDenominator = 5;
+  if (bucket_count == 0) {
+    return false;
+  }
+  return static_cast<uint64_t>(set_bits) * kThresholdDenominator >
+         static_cast<uint64_t>(bucket_count) * kThresholdNumerator;
+}
+
 bool ShouldTriggerAuthoritativeRebuild(
     const HashCuckooFilterManager& mgr,
     const std::shared_ptr<HashFilterVersionState>& state,
@@ -323,15 +355,8 @@ bool ShouldTriggerAuthoritativeRebuild(
   if (bucket_count == 0) {
     return false;
   }
-  // Require concrete overflow evidence on this partition before rebuilding.
   const uint32_t polluted_buckets = state->BucketMissSetCount(partition_id);
-  if (polluted_buckets == 0) {
-    return false;
-  }
-  const double pollution =
-      static_cast<double>(polluted_buckets) /
-      static_cast<double>(bucket_count);
-  if (pollution < options.bucket_miss_pollution_threshold) {
+  if (!IsOverflowBitsetPastRebuildThreshold(polluted_buckets, bucket_count)) {
     return false;
   }
   const auto* runtime_state = state->FindPartitionRuntimeState(partition_id);
@@ -349,30 +374,82 @@ bool ShouldTriggerAuthoritativeRebuild(
 struct AuthoritativeRebuildResult {
   Status status;
   std::unique_ptr<CuckooFilter> filter;
+  std::vector<uint64_t> bucket_miss_inexact_keys;
   uint32_t sst_count = 0;
   uint64_t sst_bytes = 0;
   uint64_t total_sst_entries = 0;
   uint64_t post_compaction_unique_entries = 0;
-  // True only if post-compaction route files can be used to build a filter that
-  // fits without overflow with conservative headroom.
-  bool can_guarantee_no_overflow = false;
+  bool rebuilt = false;
 };
 
+struct AuthoritativeRebuildInputSnapshot {
+  int num_levels = 0;
+  uint32_t hash_fanout = 0;
+  std::vector<FileMetaData> partition_files;
+};
+
+template <typename EntryVisitor>
 Status ReadHashRouteEntriesFromTableCache(
     TableCache* table_cache, const ReadOptions& options,
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta, uint32_t partition_id,
-    std::vector<HashRouteEntry>* entries,
+    EntryVisitor&& visitor,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    uint64_t max_file_size_for_l0_meta_pin);
+    uint64_t* table_entry_count = nullptr) {
+  if (table_cache == nullptr || !table_cache->IsBlockBasedTableFactory()) {
+    return Status::NotSupported("hash route shard requires block-based table");
+  }
+
+  Status s;
+  TableReader* reader = file_meta.fd.table_reader;
+  TableCache::TypedHandle* handle = nullptr;
+  if (reader == nullptr) {
+    s = table_cache->FindHashRouteDirectTable(
+        options, internal_comparator, file_meta, &handle, prefix_extractor,
+        options.read_tier == kBlockCacheTier /* no_io */,
+        true /* record_read_stats */, nullptr /* file_read_hist */,
+        /*level=*/-1, file_meta.temperature,
+        true /* allow_hash_route_handle_rebuild_from_index */);
+    if (s.IsNotSupported()) {
+      s = Status::NotFound("hash route shard unavailable");
+    }
+    if (s.ok()) {
+      reader = table_cache->get_cache().Value(handle);
+    }
+  }
+  if (s.ok()) {
+    auto* block_based_table = static_cast_with_check<BlockBasedTable>(reader);
+    s = block_based_table->EnsureHashRouteDataBlockHandlesForRebuild(options);
+    if (!s.ok()) {
+      if (s.IsNotFound()) {
+        s = Status::NotFound("hash route data block handles unavailable");
+      }
+      if (handle != nullptr) {
+        table_cache->get_cache().Release(handle);
+      }
+      return s;
+    }
+    if (table_entry_count != nullptr) {
+      *table_entry_count = 0;
+      if (auto props = reader->GetTableProperties(); props != nullptr) {
+        *table_entry_count = props->num_entries - props->num_range_deletions;
+      }
+    }
+    s = block_based_table->VisitHashRouteEntries(
+        options, partition_id, std::forward<EntryVisitor>(visitor));
+  }
+  if (handle != nullptr) {
+    table_cache->get_cache().Release(handle);
+  }
+  return s;
+}
 
 AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
     const HashCuckooFilterManager& mgr,
-    const VersionStorageInfo& storage_info,
+    const AuthoritativeRebuildInputSnapshot& input_snapshot,
     TableCache* table_cache,
     const InternalKeyComparator& internal_comparator,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    const uint64_t max_file_size_for_l0_meta_pin,
     const uint32_t partition_id) {
   AuthoritativeRebuildResult result;
   result.status = Status::OK();
@@ -380,49 +457,50 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
     result.status = Status::NotSupported("hash route shard requires block-based table");
     return result;
   }
-  if (storage_info.num_levels() <= 1) {
+  if (input_snapshot.num_levels <= 1) {
     result.status = Status::InvalidArgument("storage has insufficient levels");
     return result;
   }
   const uint32_t bottom_level =
-      static_cast<uint32_t>(storage_info.num_levels() - 1);
+      static_cast<uint32_t>(input_snapshot.num_levels - 1);
   if (HashTreeRouting::PartitionLevel(partition_id) >= bottom_level) {
     result.status = Status::InvalidArgument("partition belongs to bottom level");
     return result;
   }
 
-  std::vector<const FileMetaData*> partition_files;
-  for (const auto& [pid, files] : storage_info.FilesByPartition()) {
-    if (pid != partition_id) {
-      continue;
-    }
-    for (const FileMetaData* file : files) {
-      if (file != nullptr) {
-        partition_files.push_back(file);
-        result.sst_bytes += file->fd.GetFileSize();
-      }
-    }
-    break;
+  autovector<const FileMetaData*, 8> partition_files;
+  partition_files.reserve(input_snapshot.partition_files.size());
+  for (const auto& file_meta : input_snapshot.partition_files) {
+    partition_files.push_back(&file_meta);
+    result.sst_bytes += file_meta.fd.GetFileSize();
   }
   result.sst_count = static_cast<uint32_t>(partition_files.size());
-  std::sort(partition_files.begin(), partition_files.end(),
-            [](const FileMetaData* left, const FileMetaData* right) {
-              if (left->fd.largest_seqno != right->fd.largest_seqno) {
-                return left->fd.largest_seqno < right->fd.largest_seqno;
-              }
-              if (left->fd.smallest_seqno != right->fd.smallest_seqno) {
-                return left->fd.smallest_seqno < right->fd.smallest_seqno;
-              }
-              return left->fd.GetNumber() < right->fd.GetNumber();
-            });
 
-  std::unordered_map<uint32_t, KSE> latest_entries;
+  std::unordered_map<uint32_t, HashFilterEntry> latest_entries;
   for (const FileMetaData* file : partition_files) {
     ReadOptions read_options;
-    std::vector<HashRouteEntry> entries;
+    size_t entries_in_file = 0;
+    uint64_t table_entry_count = 0;
     Status s = ReadHashRouteEntriesFromTableCache(
         table_cache, read_options, internal_comparator, *file, partition_id,
-        &entries, prefix_extractor, max_file_size_for_l0_meta_pin);
+        [&](uint32_t hash_value, const HashFilterEntry& entry) {
+          const auto [it, inserted] = latest_entries.emplace(hash_value, entry);
+          if (!inserted) {
+            result.bucket_miss_inexact_keys.push_back(
+                HashKeyAdapter::MakeFilterKey(hash_value) |
+                HashFilterDelta::kHashCollisionMarker);
+            // New route shards publish only one entry per full user key.
+            // Therefore another raw-hash occurrence is a collision. Older
+            // route shards can contain duplicate internal versions; marking
+            // those conservatively is still safe and remains per-bitset slot.
+            if (it->second.kse != entry.kse) {
+              it->second = entry;
+            }
+          }
+          ++entries_in_file;
+          return Status::OK();
+        },
+        prefix_extractor, &table_entry_count);
     if (s.IsNotFound()) {
       // Route shard metadata is missing on at least one post-compaction file.
       // Rebuilding from incomplete routing data would risk incorrect
@@ -433,37 +511,57 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
       result.status = s;
       return result;
     }
-    result.total_sst_entries += static_cast<uint64_t>(entries.size());
-    for (const auto& [hash_value, kse] : entries) {
-      latest_entries[hash_value] = kse;
+    if (table_entry_count != 0 &&
+        static_cast<uint64_t>(entries_in_file) < table_entry_count) {
+      return result;
     }
+    result.total_sst_entries += static_cast<uint64_t>(entries_in_file);
   }
 
   result.post_compaction_unique_entries =
       static_cast<uint64_t>(latest_entries.size());
   if (result.post_compaction_unique_entries == 0) {
     // Empty partition is safe: publish an empty filter and clear miss bits.
-    result.filter = std::make_unique<CuckooFilter>(mgr.default_capacity());
-    result.can_guarantee_no_overflow = true;
+    result.filter = std::make_unique<CuckooFilter>(
+        mgr.default_capacity(),
+        ExactRouteHashBitsForPartition(input_snapshot.hash_fanout,
+                                       partition_id));
+    result.rebuilt = true;
     return result;
   }
-  // Conservative headroom: only rebuild when expected occupancy stays below
-  // a safe fraction of capacity so post-rebuild overflow is very unlikely.
   constexpr double kSafetyLoadFactor = 0.88;
   const uint64_t safe_entries_limit = static_cast<uint64_t>(
       static_cast<double>(mgr.default_capacity()) * kSafetyLoadFactor);
   if (result.post_compaction_unique_entries > safe_entries_limit) {
     return result;
   }
-  result.filter = std::make_unique<CuckooFilter>(mgr.default_capacity());
-  for (const auto& [hash_value, kse] : latest_entries) {
+  result.filter = std::make_unique<CuckooFilter>(
+      mgr.default_capacity(),
+      ExactRouteHashBitsForPartition(input_snapshot.hash_fanout,
+                                     partition_id));
+  for (const auto& [hash_value, entry] : latest_entries) {
     const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
-    if (result.filter->Add(filter_key, kse) != cuckoofilter::Ok) {
+    const auto add_status = result.filter->Add(filter_key, entry);
+    if (add_status == cuckoofilter::NotSupported) {
+      // This capacity cannot encode this raw hash exactly. Retain the rest of
+      // the rebuilt filter and carry the precise fallback bit for this key.
+      result.bucket_miss_inexact_keys.push_back(filter_key);
+      continue;
+    }
+    if (add_status != cuckoofilter::Ok) {
       result.filter.reset();
       return result;
     }
   }
-  result.can_guarantee_no_overflow = true;
+  if (result.filter->HasVictim()) {
+    for (const auto& [hash_value, entry] : latest_entries) {
+      const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+      if (result.filter->MatchesVictim(filter_key, &entry)) {
+        result.bucket_miss_inexact_keys.push_back(filter_key);
+      }
+    }
+  }
+  result.rebuilt = true;
   return result;
 }
 
@@ -471,15 +569,104 @@ struct AuthoritativeRebuildTaskContext {
   const HashCuckooFilterManager* mgr = nullptr;
   std::shared_ptr<HashFilterVersionState>* current_state = nullptr;
   uint32_t partition_id = 0;
-  const VersionStorageInfo* storage_info = nullptr;
+  AuthoritativeRebuildInputSnapshot input_snapshot;
   TableCache* table_cache = nullptr;
   const InternalKeyComparator* internal_comparator = nullptr;
   std::shared_ptr<const SliceTransform> prefix_extractor;
-  uint64_t max_file_size_for_l0_meta_pin = 0;
   HashFilterAuthoritativeRebuildOptions options;
   bool after_compaction = false;
   uint64_t expected_generation_key = 0;
+  std::shared_ptr<void> keep_alive_token;
 };
+
+void RecordBucketMissInexactMark(
+    const std::shared_ptr<HashFilterVersionState>& state,
+    const uint32_t partition_id, const uint64_t filter_key) {
+  if (state == nullptr) {
+    return;
+  }
+  state->RecordBucketMissInexact(partition_id, filter_key);
+}
+
+void RecordHashCollisionMark(
+    const std::shared_ptr<HashFilterVersionState>& state,
+    const uint32_t partition_id, const uint64_t filter_key) {
+  if (state == nullptr) {
+    return;
+  }
+  state->RecordHashCollision(partition_id, filter_key);
+}
+
+// HashFilterVersionState indexes overflow bits by filter_key modulo the
+// configured bitset size. The Cuckoo filter retains the victim fingerprint,
+// but old snapshots and cold filters do not retain the victim's original key.
+// Mark every bit that can contain a key with this fingerprint. For the normal
+// 4x-capacity bitset this is only a handful of bits, and it is still exact at
+// the overflow-bitset level rather than poisoning the whole partition.
+void RecordVictimTagBitsetMisses(
+    const std::shared_ptr<HashFilterVersionState>& state,
+    const uint32_t partition_id, const CuckooFilter& filter) {
+  if (state == nullptr || !filter.HasVictim()) {
+    return;
+  }
+
+  // Exact-route filters persist the precise overflow bitmap. The victim is
+  // searchable in the filter itself, while every later rejected Add is marked
+  // with its own key. Reconstructing bits from a fingerprint would be both
+  // unnecessary and wrong for the tag+edge encoding.
+  if (filter.UsesExactHash32RouteEncoding()) {
+    return;
+  }
+
+  const size_t bitset_size = state->BucketMissBucketCount();
+  constexpr size_t kTagModulus = 1u << 16;
+  size_t divisor = bitset_size;
+  size_t remainder = kTagModulus;
+  while (remainder != 0) {
+    const size_t next = divisor % remainder;
+    divisor = remainder;
+    remainder = next;
+  }
+
+  const uint32_t victim_tag = filter.VictimTag();
+  const auto can_have_tag = [&](const size_t bucket_index,
+                                const uint32_t low_tag) {
+    return bucket_index % divisor == low_tag % divisor;
+  };
+  for (size_t bucket_index = 0; bucket_index < bitset_size;
+       ++bucket_index) {
+    if (can_have_tag(bucket_index, victim_tag) ||
+        (victim_tag == 1 && can_have_tag(bucket_index, 0))) {
+      state->RecordBucketMissInexactBucketIndex(partition_id, bucket_index);
+    }
+  }
+}
+
+HashFilterLookupResult LookupExactRouteFilter(const CuckooFilter& filter,
+                                              const uint64_t hash_key,
+                                              KSE* kse,
+                                              uint16_t* block_ordinal) {
+  std::array<CuckooFilter::SlotMatch, CuckooFilter::kMaxSlotMatches> matches;
+  size_t match_count = 0;
+  const auto status =
+      filter.FindAll(hash_key, matches.data(), matches.size(), &match_count);
+  if (status == cuckoofilter::NotFound) {
+    return HashFilterLookupResult::kMiss;
+  }
+  // NotSupported means an old snapshot or a hash outside the exact encoding
+  // capacity. More than one matching physical slot is also unsafe: route via
+  // the ordinary path rather than selecting an arbitrary payload.
+  if (status != cuckoofilter::Ok || match_count != 1) {
+    return HashFilterLookupResult::kUnavailable;
+  }
+  if (kse != nullptr) {
+    *kse = matches[0].data.kse;
+  }
+  if (block_ordinal != nullptr) {
+    *block_ordinal = matches[0].data.block_ordinal;
+  }
+  return HashFilterLookupResult::kHit;
+}
 
 void RunAuthoritativeRebuildTask(void* arg) {
   std::unique_ptr<AuthoritativeRebuildTaskContext> context(
@@ -515,14 +702,14 @@ void RunAuthoritativeRebuildTask(void* arg) {
   }
 
   AuthoritativeRebuildResult rebuild_result = BuildAuthoritativeFilterFromSst(
-      *mgr, *context->storage_info, context->table_cache,
+      *mgr, context->input_snapshot, context->table_cache,
       *context->internal_comparator, context->prefix_extractor,
-      context->max_file_size_for_l0_meta_pin, partition_id);
+      partition_id);
   if (!rebuild_result.status.ok()) {
     finish_guard();
     return;
   }
-  if (!rebuild_result.can_guarantee_no_overflow) {
+  if (!rebuild_result.rebuilt) {
     finish_guard();
     return;
   }
@@ -557,6 +744,14 @@ void RunAuthoritativeRebuildTask(void* arg) {
   new_state->ClearPartitionUnavailable(partition_id);
   new_state->ClearPartitionInexactMiss(partition_id);
   new_state->ClearBucketMissBits(partition_id);
+  for (const uint64_t encoded_key : rebuild_result.bucket_miss_inexact_keys) {
+    const uint64_t filter_key = HashFilterDelta::DecodeFilterKey(encoded_key);
+    if (HashFilterDelta::IsHashCollisionMarker(encoded_key)) {
+      RecordHashCollisionMark(new_state, partition_id, filter_key);
+    } else {
+      RecordBucketMissInexactMark(new_state, partition_id, filter_key);
+    }
+  }
   auto& runtime_state = new_state->MutablePartitionRuntimeState(partition_id);
   runtime_state.base_loaded =
       new_state->FindPartitionBaseFilter(partition_id) != nullptr &&
@@ -573,9 +768,17 @@ void RunAuthoritativeRebuildTask(void* arg) {
   ApplyResidentBudgetUnified(*mgr, new_state,
                              /*reserve_bytes=*/0,
                              /*excluded_partition_id=*/partition_id);
+  if (context->expected_generation_key != 0) {
+    const Status publish_status =
+        mgr->PublishVersionState(*new_state, context->expected_generation_key);
+    if (!publish_status.ok()) {
+      finish_guard();
+      return;
+    }
+  }
   std::shared_ptr<HashFilterVersionState> expected = before_cas;
-  (void)std::atomic_compare_exchange_strong(context->current_state, &expected,
-                                            new_state);
+  std::atomic_compare_exchange_strong(context->current_state, &expected,
+                                      new_state);
   finish_guard();
 }
 
@@ -608,26 +811,15 @@ void RefreshPartitionBenefitScoresFromStorageInfo(
   }
 }
 
-Status ReadHashRouteEntriesFromTableCache(
-    TableCache* table_cache, const ReadOptions& options,
-    const InternalKeyComparator& internal_comparator,
-    const FileMetaData& file_meta, uint32_t partition_id,
-    std::vector<HashRouteEntry>* entries,
-    const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    uint64_t max_file_size_for_l0_meta_pin);
-
 std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     const HashCuckooFilterManager& mgr, const uint64_t generation,
     const VersionStorageInfo& storage_info, TableCache* table_cache,
     const InternalKeyComparator& internal_comparator,
-    const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    const uint64_t max_file_size_for_l0_meta_pin) {
+    const std::shared_ptr<const SliceTransform>& prefix_extractor) {
   const uint64_t generation_key =
       HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(storage_info);
   auto state = mgr.NewVersionState(generation, generation_key);
   HashFilterOperationStats op_stats;
-  HashFilterOperationStats* stats =
-      mgr.IsOperationStatsEnabled() ? &op_stats : nullptr;
   const auto num_levels = static_cast<uint32_t>(storage_info.num_levels());
   const uint64_t now_micros = CurrentMicros(mgr);
 
@@ -640,66 +832,95 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
       continue;
     }
 
-    auto filter = std::make_shared<CuckooFilter>(mgr.default_capacity());
-    std::unordered_map<uint32_t, KSE> latest_entries;
+    auto filter = std::make_shared<CuckooFilter>(
+        mgr.default_capacity(),
+        ExactRouteHashBitsForPartition(storage_info.hash_fanout(),
+                                       partition_id));
+    std::unordered_map<uint32_t, HashFilterEntry> latest_entries;
     bool unavailable = false;
     bool missing_route_shard = false;
     bool partition_materialized = true;
 
-    std::vector<const FileMetaData*> ordered_files;
-    ordered_files.reserve(files.size());
-    for (const FileMetaData* file : files) {
+    autovector<FileMetaData*, 8> fallback_ordered_files;
+    const auto read_ordered_files = [&](const auto& ordered_files) {
+      for (FileMetaData* file : ordered_files) {
+        ReadOptions read_options;
+        size_t entries_in_file = 0;
+        uint64_t table_entry_count = 0;
+        Status s = ReadHashRouteEntriesFromTableCache(
+            table_cache, read_options, internal_comparator, *file, partition_id,
+            [&](uint32_t hash_value, const HashFilterEntry& entry) {
+              const auto [it, inserted] =
+                  latest_entries.emplace(hash_value, entry);
+              if (!inserted) {
+                RecordHashCollisionMark(
+                    state, partition_id,
+                    HashKeyAdapter::MakeFilterKey(hash_value));
+                // A repeated raw hash is unsafe for direct routing. Route
+                // shards generated by current code deduplicate full user
+                // keys, while old shards may only add conservative fallback.
+                if (it->second.kse != entry.kse) {
+                  it->second = entry;
+                }
+              }
+              ++entries_in_file;
+              return Status::OK();
+            },
+            prefix_extractor, &table_entry_count);
+        if (s.IsNotFound()) {
+          // This SST has no route shard materialized (e.g. written when hash
+          // filters were disabled). Keep whatever entries we have, but treat
+          // misses as inexact for safety.
+          missing_route_shard = true;
+          continue;
+        }
+        if (!s.ok()) {
+          unavailable = true;
+          partition_materialized = false;
+          break;
+        }
+        if (table_entry_count != 0 &&
+            static_cast<uint64_t>(entries_in_file) < table_entry_count) {
+          missing_route_shard = true;
+        }
+      }
+    };
+    fallback_ordered_files.reserve(files.size());
+    for (FileMetaData* file : files) {
       if (file != nullptr) {
-        ordered_files.push_back(file);
+        fallback_ordered_files.push_back(file);
       }
     }
-    std::sort(ordered_files.begin(), ordered_files.end(),
-              [](const FileMetaData* left, const FileMetaData* right) {
-                if (left->fd.largest_seqno != right->fd.largest_seqno) {
-                  return left->fd.largest_seqno < right->fd.largest_seqno;
-                }
-                if (left->fd.smallest_seqno != right->fd.smallest_seqno) {
-                  return left->fd.smallest_seqno < right->fd.smallest_seqno;
-                }
-                return left->fd.GetNumber() < right->fd.GetNumber();
-              });
-
-    for (const FileMetaData* file : ordered_files) {
-      ReadOptions read_options;
-      std::vector<HashRouteEntry> entries;
-      Status s = ReadHashRouteEntriesFromTableCache(
-          table_cache, read_options, internal_comparator, *file, partition_id,
-          &entries, prefix_extractor, max_file_size_for_l0_meta_pin);
-      if (s.IsNotFound()) {
-        // This SST has no route shard materialized (e.g. written when hash
-        // filters were disabled). Keep whatever entries we have, but treat
-        // misses as inexact for safety.
-        missing_route_shard = true;
-        continue;
-      }
-      if (!s.ok()) {
-        unavailable = true;
-        partition_materialized = false;
-        break;
-      }
-      for (const auto& [hash_value, kse] : entries) {
-        latest_entries[hash_value] = kse;
-      }
-    }
+    std::reverse(fallback_ordered_files.begin(), fallback_ordered_files.end());
+    read_ordered_files(fallback_ordered_files);
 
     if (missing_route_shard) {
       state->MarkPartitionInexactMiss(partition_id);
     }
 
-    for (const auto& [hash_value, kse] : latest_entries) {
+    for (const auto& [hash_value, entry] : latest_entries) {
       const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
-      const auto add_status = filter->Add(filter_key, kse);
+      const auto add_status = filter->Add(filter_key, entry);
       const bool overflow = add_status == cuckoofilter::NotEnoughSpace;
-      if (stats != nullptr) {
-        stats->RecordFilterAddAttempt(overflow);
+      op_stats.RecordFilterAddAttempt(overflow);
+      if (overflow || add_status == cuckoofilter::NotSupported) {
+        // This key was rejected because the victim slot was already full.
+        // A non-encodable key is likewise known exactly. Both must make only
+        // their overflow-bitset position non-authoritative.
+        RecordBucketMissInexactMark(state, partition_id, filter_key);
       }
-      if (overflow) {
-        state->RecordBucketMissInexact(partition_id, filter_key);
+    }
+    bool marked_victim_key = false;
+    if (filter->HasVictim()) {
+      for (const auto& [hash_value, entry] : latest_entries) {
+        const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+        if (filter->MatchesVictim(filter_key, &entry)) {
+          RecordBucketMissInexactMark(state, partition_id, filter_key);
+          marked_victim_key = true;
+        }
+      }
+      if (!marked_victim_key) {
+        RecordVictimTagBitsetMisses(state, partition_id, *filter);
       }
     }
 
@@ -722,10 +943,6 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     runtime_state.SetLastPromoteMicros(now_micros);
   }
 
-  if (stats != nullptr) {
-    mgr.RecordOperationStats(op_stats);
-  }
-
   const auto& runtime_options = mgr.runtime_options();
   if (runtime_options.env != nullptr &&
       !runtime_options.generation_store_dir.empty()) {
@@ -738,92 +955,35 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     }
   }
 
+  mgr.RecordOperationStats(op_stats);
   return state;
-}
-
-Status ReadHashRouteEntriesFromTableCache(
-    TableCache* table_cache, const ReadOptions& options,
-    const InternalKeyComparator& internal_comparator,
-    const FileMetaData& file_meta, uint32_t partition_id,
-    std::vector<HashRouteEntry>* entries,
-    const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    uint64_t max_file_size_for_l0_meta_pin) {
-  if (entries == nullptr) {
-    return Status::InvalidArgument("entries is null");
-  }
-  entries->clear();
-  if (table_cache == nullptr || !table_cache->IsBlockBasedTableFactory()) {
-    return Status::NotSupported("hash route shard requires block-based table");
-  }
-
-  Status s;
-  TableReader* reader = file_meta.fd.table_reader;
-  TableCache::TypedHandle* handle = nullptr;
-  if (reader == nullptr) {
-    s = table_cache->FindTable(
-        options, internal_comparator, file_meta, &handle, prefix_extractor,
-        options.read_tier == kBlockCacheTier /* no_io */,
-        true /* record_read_stats */, nullptr /* file_read_hist */,
-        false /* skip_filters */, /*level=*/-1,
-        true /* prefetch_index_and_filter_in_cache */,
-        max_file_size_for_l0_meta_pin, file_meta.temperature);
-    if (s.ok()) {
-      reader = table_cache->get_cache().Value(handle);
-    }
-  }
-  if (s.ok()) {
-    auto* block_based_table = static_cast_with_check<BlockBasedTable>(reader);
-    s = block_based_table->GetHashRouteEntries(partition_id, entries);
-  }
-  if (handle != nullptr) {
-    table_cache->get_cache().Release(handle);
-  }
-  return s;
 }
 
 }  // namespace
 
-inline void RecordFilterAddAttempt(HashFilterOperationStats* stats,
-                                   const bool overflow) {
-  if (stats != nullptr) {
-    stats->RecordFilterAddAttempt(overflow);
-  }
-}
-
 void HashCuckooFilterManager::PerCoreOperationStats::ApplyDelta(
     const HashFilterOperationStats& stats) {
-  if (stats.filter_add_attempts != 0) {
-    filter_add_attempts.fetch_add(stats.filter_add_attempts,
-                                  std::memory_order_relaxed);
-  }
-  if (stats.filter_overflow_drops != 0) {
-    filter_overflow_drops.fetch_add(stats.filter_overflow_drops,
-                                    std::memory_order_relaxed);
-  }
-  if (stats.filter_probe_queries != 0) {
-    filter_probe_queries.fetch_add(stats.filter_probe_queries,
-                                   std::memory_order_relaxed);
-  }
-  if (stats.filter_probe_hits != 0) {
-    filter_probe_hits.fetch_add(stats.filter_probe_hits,
+  filter_add_attempts.fetch_add(stats.filter_add_attempts,
                                 std::memory_order_relaxed);
-  }
-  if (stats.filter_probe_misses != 0) {
-    filter_probe_misses.fetch_add(stats.filter_probe_misses,
+  filter_overflow_drops.fetch_add(stats.filter_overflow_drops,
                                   std::memory_order_relaxed);
-  }
-  if (stats.filter_probe_overflow_misses != 0) {
-    filter_probe_overflow_misses.fetch_add(stats.filter_probe_overflow_misses,
-                                           std::memory_order_relaxed);
-  }
-  if (stats.filter_probe_unavailable != 0) {
-    filter_probe_unavailable.fetch_add(stats.filter_probe_unavailable,
-                                       std::memory_order_relaxed);
-  }
+  filter_probe_queries.fetch_add(stats.filter_probe_queries,
+                                 std::memory_order_relaxed);
+  filter_probe_hits.fetch_add(stats.filter_probe_hits,
+                              std::memory_order_relaxed);
+  filter_probe_misses.fetch_add(stats.filter_probe_misses,
+                                std::memory_order_relaxed);
+  filter_probe_overflow_misses.fetch_add(
+      stats.filter_probe_overflow_misses, std::memory_order_relaxed);
+  filter_probe_unavailable.fetch_add(stats.filter_probe_unavailable,
+                                     std::memory_order_relaxed);
 }
 
 void HashCuckooFilterManager::PerCoreOperationStats::MergeInto(
     HashFilterOperationStats* stats) const {
+  if (stats == nullptr) {
+    return;
+  }
   stats->filter_add_attempts +=
       filter_add_attempts.load(std::memory_order_relaxed);
   stats->filter_overflow_drops +=
@@ -840,30 +1000,36 @@ void HashCuckooFilterManager::PerCoreOperationStats::MergeInto(
 }
 
 HashCuckooFilterManager::HashCuckooFilterManager(
-    const uint32_t default_capacity, Statistics* statistics)
-    : HashCuckooFilterManager(default_capacity, statistics,
+    const uint32_t default_capacity)
+    : HashCuckooFilterManager(default_capacity,
                               HashFilterManagerRuntimeOptions()) {}
 
 HashCuckooFilterManager::HashCuckooFilterManager(
-    const uint32_t default_capacity, Statistics* statistics,
+    const uint32_t default_capacity,
     const HashFilterManagerRuntimeOptions& runtime_options)
     : default_capacity_(default_capacity),
-      statistics_(statistics),
+      bucket_miss_bitset_capacity_(ResolveBucketMissBitsetCapacity(
+          default_capacity, runtime_options.bucket_miss_bitset_capacity)),
       generation_store_enabled_(runtime_options.env != nullptr &&
                                 !runtime_options.generation_store_dir.empty()),
       runtime_options_(runtime_options) {}
 
 HashCuckooFilterManager::~HashCuckooFilterManager() = default;
 
+void HashCuckooFilterManager::RecordOperationStats(
+    const HashFilterOperationStats& stats) const {
+  per_core_stats_.Access()->ApplyDelta(stats);
+}
+
 bool HashCuckooFilterManager::IsOperationStatsEnabled() const {
-  return statistics_ != nullptr &&
-         statistics_->get_stats_level() > StatsLevel::kExceptTickers;
+  return true;
 }
 
 std::shared_ptr<HashFilterVersionState>
 HashCuckooFilterManager::NewVersionState(const uint64_t generation,
                                          const uint64_t generation_store_key) const {
-  auto state = std::make_shared<HashFilterVersionState>(generation, default_capacity_);
+  auto state = std::make_shared<HashFilterVersionState>(
+      generation, bucket_miss_bitset_capacity_);
   state->generation_store_key = generation_store_key;
   return state;
 }
@@ -872,8 +1038,7 @@ std::shared_ptr<HashFilterVersionState>
 HashCuckooFilterManager::BuildVersionStateFromRouteShards(
     const uint64_t generation, const VersionStorageInfo& storage_info,
     TableCache* table_cache, const InternalKeyComparator& internal_comparator,
-    const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    const uint64_t max_file_size_for_l0_meta_pin) const {
+    const std::shared_ptr<const SliceTransform>& prefix_extractor) const {
   if (table_cache == nullptr ||
       !HashTreeRouting::IsValidFanout(storage_info.hash_fanout()) ||
       storage_info.num_levels() <= 1) {
@@ -882,7 +1047,7 @@ HashCuckooFilterManager::BuildVersionStateFromRouteShards(
 
   return BuildVersionStateFromRouteShardsImpl(
       *this, generation, storage_info, table_cache, internal_comparator,
-      prefix_extractor, max_file_size_for_l0_meta_pin);
+      prefix_extractor);
 }
 
 uint64_t HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
@@ -986,6 +1151,25 @@ Status HashCuckooFilterManager::BuildVersionStateFromSnapshots(
     runtime_state.SetLastPromoteMicros(now_micros);
   }
 
+  // A separately persisted bitmap is more precise than the fingerprint-only
+  // reconstruction. Only synthesize possible victim bits when no bitmap was
+  // supplied for that partition.
+  for (const auto& [partition_id, filter] : new_state->partitions) {
+    if (filter != nullptr && filter->HasVictim() &&
+        seen_bucket_miss_bit_partitions.find(partition_id) ==
+            seen_bucket_miss_bit_partitions.end()) {
+      if (filter->UsesExactHash32RouteEncoding() &&
+          filter->HasRejectedInserts()) {
+        // A standalone filter snapshot can omit the separate precise bitmap.
+        // Once it has rejected an insert, the missing hashes are unknowable
+        // from the filter alone, so only misses (not hits) must fall back.
+        new_state->MarkPartitionInexactMiss(partition_id);
+      } else {
+        RecordVictimTagBitsetMisses(new_state, partition_id, *filter);
+      }
+    }
+  }
+
   *state = std::move(new_state);
   return Status::OK();
 }
@@ -993,7 +1177,12 @@ Status HashCuckooFilterManager::BuildVersionStateFromSnapshots(
 std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     const std::shared_ptr<HashFilterVersionState>& base_state,
     const HashFilterDelta& delta, const uint64_t generation,
-    const VersionStorageInfo* storage_info) const {
+    const VersionStorageInfo* storage_info,
+    uint32_t hash_fanout) const {
+  if (storage_info != nullptr &&
+      HashTreeRouting::IsValidFanout(storage_info->hash_fanout())) {
+    hash_fanout = storage_info->hash_fanout();
+  }
   uint64_t generation_store_key =
       base_state != nullptr ? base_state->generation_store_key : 0;
   if (storage_info != nullptr && IsGenerationStoreEnabled()) {
@@ -1002,8 +1191,6 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
   }
   auto new_state = NewVersionState(generation, generation_store_key);
   HashFilterOperationStats op_stats;
-  HashFilterOperationStats* stats =
-      IsOperationStatsEnabled() ? &op_stats : nullptr;
   const uint64_t now_micros = CurrentMicros(*this);
   if (base_state) {
     new_state->partitions = base_state->partitions;
@@ -1012,7 +1199,31 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     new_state->CopyBucketMissBitsFrom(*base_state);
   }
 
+  for (const uint32_t partition_id : delta.inexact_miss_partitions()) {
+    new_state->MarkPartitionInexactMiss(partition_id);
+  }
+
+  if (delta.empty()) {
+    if (storage_info != nullptr) {
+      RefreshPartitionBenefitScoresFromStorageInfo(new_state.get(), *storage_info);
+    }
+    ApplyResidentBudgetUnified(*this, new_state,
+                               /*reserve_bytes=*/0,
+                               /*excluded_partition_id=*/
+                                   std::numeric_limits<uint32_t>::max());
+    RecordOperationStats(op_stats);
+    return new_state;
+  }
+
   for (const auto& [partition_id, partition_delta] : delta.partitions()) {
+    for (const uint64_t encoded_key : partition_delta.bucket_miss_inexact_keys) {
+      const uint64_t filter_key = HashFilterDelta::DecodeFilterKey(encoded_key);
+      if (HashFilterDelta::IsHashCollisionMarker(encoded_key)) {
+        RecordHashCollisionMark(new_state, partition_id, filter_key);
+      } else {
+        RecordBucketMissInexactMark(new_state, partition_id, filter_key);
+      }
+    }
     if (partition_delta.upserts.empty() && partition_delta.deletes.empty()) {
       continue;
     }
@@ -1033,53 +1244,114 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       continue;
     }
 
-    if (needs_materialization && generation_store_key != 0) {
-      bool loaded = false;
-      const Status load_status = LoadPartitionFromGenerationStore(
-          new_state, generation_store_key, partition_id, &loaded);
-      if (!load_status.ok() || !loaded) {
-        new_state->MarkPartitionInexactMiss(partition_id);
-        new_state->MarkPartitionUnavailable(partition_id);
-        continue;
+    if (needs_materialization) {
+      if (generation_store_key != 0) {
+        bool loaded = false;
+        const Status load_status = LoadPartitionFromGenerationStore(
+            new_state, generation_store_key, partition_id, &loaded);
+        if (!load_status.ok() || !loaded) {
+          new_state->MarkPartitionInexactMiss(partition_id);
+          new_state->MarkPartitionUnavailable(partition_id);
+          continue;
+        }
+        base_filter = new_state->FindPartitionBaseFilter(partition_id);
       }
-      base_filter = new_state->FindPartitionBaseFilter(partition_id);
+    }
+
+    const bool has_base_filter = base_filter != nullptr &&
+                                 *base_filter != nullptr &&
+                                 (*base_filter)->Size() > 0;
+    if (partition_delta.upserts.empty() &&
+        (!has_base_filter || partition_delta.deletes.empty())) {
+      continue;
     }
 
     std::unique_ptr<CuckooFilter> next_filter;
-    if (base_filter != nullptr && *base_filter != nullptr) {
+    if (has_base_filter) {
       next_filter = (*base_filter)->Clone();
     } else {
-      next_filter = std::make_unique<CuckooFilter>(default_capacity_);
+      const uint8_t route_hash_bits =
+          ExactRouteHashBitsForPartition(hash_fanout, partition_id);
+      next_filter =
+          std::make_unique<CuckooFilter>(default_capacity_, route_hash_bits);
     }
+    const auto find_unique_slot = [&](const uint64_t hash_key,
+                                      CuckooFilter::SlotMatch* match) {
+      std::array<CuckooFilter::SlotMatch, CuckooFilter::kMaxSlotMatches>
+          matches;
+      size_t match_count = 0;
+      const auto status = next_filter->FindAll(hash_key, matches.data(),
+                                               matches.size(), &match_count);
+      if (status == cuckoofilter::Ok && match_count == 1 && match != nullptr) {
+        *match = matches[0];
+      }
+      // More than one physical match is deliberately treated as unsupported.
+      // An ambiguous hash must fall back, never cause a best-effort delete.
+      return status == cuckoofilter::Ok && match_count != 1
+                 ? cuckoofilter::NotSupported
+                 : status;
+    };
 
     for (const auto& delete_op : partition_delta.deletes) {
-      if (delete_op.require_existing_kse) {
-        KSE current_kse{};
-        if (LookupInFilter(base_state, partition_id, delete_op.hash_key,
-                           &current_kse) != HashFilterLookupResult::kHit ||
-            current_kse != delete_op.expected_kse) {
-          continue;
-        }
+      CuckooFilter::SlotMatch current_slot;
+      const auto lookup_status =
+          find_unique_slot(delete_op.hash_key, &current_slot);
+      if (lookup_status != cuckoofilter::Ok) {
+        continue;
       }
-      next_filter->Delete(delete_op.hash_key);
+      const HashFilterEntry& current_entry = current_slot.data;
+      if (delete_op.require_existing_entry &&
+          (current_entry.kse != delete_op.expected_entry.kse ||
+           (delete_op.expected_entry.HasValidBlockOrdinal() &&
+            current_entry.block_ordinal !=
+                delete_op.expected_entry.block_ordinal))) {
+        continue;
+      }
+      next_filter->DeleteAt(current_slot);
     }
 
     for (const auto& upsert_op : partition_delta.upserts) {
-      if (upsert_op.require_source_match) {
-        KSE current_source_kse{};
-        if (LookupInFilter(base_state, upsert_op.required_source_partition_id,
-                           upsert_op.hash_key,
-                           &current_source_kse) != HashFilterLookupResult::kHit ||
-            current_source_kse != upsert_op.required_source_kse) {
+      CuckooFilter::SlotMatch current_slot;
+      const auto lookup_status =
+          find_unique_slot(upsert_op.hash_key, &current_slot);
+      if (lookup_status == cuckoofilter::Ok) {
+        if (next_filter->DeleteAt(current_slot) != cuckoofilter::Ok) {
           continue;
         }
+      } else if (lookup_status != cuckoofilter::NotFound) {
+        // This raw hash is not representable by this capacity, belongs to a
+        // legacy snapshot, or has an unexpected duplicate. Lookup will take
+        // the safe ordinary path, so do not mutate any approximate slot.
+        RecordBucketMissInexactMark(new_state, partition_id,
+                                    upsert_op.hash_key);
+        continue;
       }
-      next_filter->Delete(upsert_op.hash_key);
-      const auto add_status = next_filter->Add(upsert_op.hash_key, upsert_op.kse);
+
+      const auto add_status =
+          next_filter->Add(upsert_op.hash_key, upsert_op.entry);
       const bool overflow = add_status == cuckoofilter::NotEnoughSpace;
-      RecordFilterAddAttempt(stats, overflow);
-      if (overflow) {
-        new_state->RecordBucketMissInexact(partition_id, upsert_op.hash_key);
+      op_stats.RecordFilterAddAttempt(overflow);
+      if (overflow || add_status == cuckoofilter::NotSupported) {
+        // The Add call rejected this exact key after the victim was occupied.
+        // A key outside the exact encoding capacity is also tracked at the
+        // same bitset granularity, so an empty filter cannot claim its miss.
+        RecordBucketMissInexactMark(new_state, partition_id,
+                                    upsert_op.hash_key);
+      }
+    }
+
+    if (next_filter->HasVictim()) {
+      bool marked_victim_key = false;
+      for (const auto& upsert_op : partition_delta.upserts) {
+        if (next_filter->MatchesVictim(upsert_op.hash_key,
+                                       &upsert_op.entry)) {
+          RecordBucketMissInexactMark(new_state, partition_id,
+                                      upsert_op.hash_key);
+          marked_victim_key = true;
+        }
+      }
+      if (!marked_victim_key) {
+        RecordVictimTagBitsetMisses(new_state, partition_id, *next_filter);
       }
     }
 
@@ -1119,30 +1391,31 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
   if (storage_info != nullptr) {
     RefreshPartitionBenefitScoresFromStorageInfo(new_state.get(), *storage_info);
   }
-
-  if (stats != nullptr) {
-    RecordOperationStats(op_stats);
-  }
-
   ApplyResidentBudgetUnified(*this, new_state,
                              /*reserve_bytes=*/0,
                              /*excluded_partition_id=*/
                                  std::numeric_limits<uint32_t>::max());
+  RecordOperationStats(op_stats);
   return new_state;
-}
-
-void HashCuckooFilterManager::RecordOperationStats(
-    const HashFilterOperationStats& stats) const {
-  if (!IsOperationStatsEnabled()) {
-    return;
-  }
-  per_core_stats_.Access()->ApplyDelta(stats);
 }
 
 HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
     const std::shared_ptr<HashFilterVersionState>& state,
-    const uint32_t partition_id, const uint64_t hash_key, KSE* kse) const {
+    const uint32_t partition_id, const uint64_t hash_key, KSE* kse,
+    uint16_t* block_ordinal) const {
+  if (block_ordinal != nullptr) {
+    *block_ordinal = kHashInvalidBlockOrdinal;
+  }
   if (!state) {
+    return HashFilterLookupResult::kUnavailable;
+  }
+
+  // Collision markers occupy their own logical half of the existing overflow
+  // bitmap. Such a position cannot trust either a miss or a hit: a hit may
+  // belong to the other full user key with the same 32-bit hash. Ordinary
+  // overflow bits remain miss-only guards, so unmarked direct hits keep their
+  // original no-extra-IO path.
+  if (state->HasHashCollision(partition_id, hash_key)) {
     return HashFilterLookupResult::kUnavailable;
   }
 
@@ -1158,9 +1431,8 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
       return HashFilterLookupResult::kMiss;
     }
 
-    const auto s = (*base_filter)->Contain(hash_key, kse);
-    return s == cuckoofilter::Ok ? HashFilterLookupResult::kHit
-                                 : HashFilterLookupResult::kMiss;
+    return LookupExactRouteFilter(**base_filter, hash_key, kse,
+                                  block_ordinal);
   }
 
   if (state->HasUnavailablePartitions() &&
@@ -1187,11 +1459,11 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
     }
     return HashFilterLookupResult::kMiss;
   }
-  const auto s = (*base_filter)->Contain(hash_key, kse);
+  const auto lookup_result =
+      LookupExactRouteFilter(**base_filter, hash_key, kse, block_ordinal);
   state->MutablePartitionRuntimeState(partition_id).SetLastAccessMicros(
       CurrentMicros(*this));
-  return s == cuckoofilter::Ok ? HashFilterLookupResult::kHit
-                               : HashFilterLookupResult::kMiss;
+  return lookup_result;
 }
 
 bool HashCuckooFilterManager::TryStartPartitionLoad(
@@ -1429,6 +1701,17 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
       state->SetPartitionBaseFilter(partition_id, nullptr);
       return FailWithCleanup(s, /*mark_unavailable=*/true);
     }
+  } else {
+    const auto* restored_filter = state->FindPartitionBaseFilter(partition_id);
+    if (restored_filter != nullptr && *restored_filter != nullptr &&
+        (*restored_filter)->HasVictim()) {
+      if ((*restored_filter)->UsesExactHash32RouteEncoding() &&
+          (*restored_filter)->HasRejectedInserts()) {
+        state->MarkPartitionInexactMiss(partition_id);
+      } else {
+        RecordVictimTagBitsetMisses(state, partition_id, **restored_filter);
+      }
+    }
   }
 
   load_succeeded = true;
@@ -1451,19 +1734,15 @@ void HashCuckooFilterManager::FinishAuthoritativeRebuild(
   authoritative_rebuild_inflight_.erase(partition_id);
 }
 
-uint64_t HashCuckooFilterManager::GetAuthoritativeRebuildRequestCount() const {
-  return authoritative_rebuild_requests_.load(std::memory_order_relaxed);
-}
-
 Status HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync(
     std::shared_ptr<HashFilterVersionState>* current_state,
     const uint32_t partition_id, const VersionStorageInfo& storage_info,
     TableCache* table_cache,
     const InternalKeyComparator& internal_comparator,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
-    const uint64_t max_file_size_for_l0_meta_pin,
     const HashFilterAuthoritativeRebuildOptions& options,
-    const bool after_compaction, bool* submitted) const {
+    const bool after_compaction, bool* submitted,
+    std::shared_ptr<void> keep_alive_token) const {
   if (submitted != nullptr) {
     *submitted = false;
   }
@@ -1495,20 +1774,33 @@ Status HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync(
   if (!TryBeginAuthoritativeRebuild(partition_id)) {
     return Status::TryAgain("authoritative rebuild already in progress");
   }
-  authoritative_rebuild_requests_.fetch_add(1, std::memory_order_relaxed);
 
   auto* context = new AuthoritativeRebuildTaskContext();
   context->mgr = this;
   context->current_state = current_state;
   context->partition_id = partition_id;
-  context->storage_info = &storage_info;
+  context->input_snapshot.num_levels = storage_info.num_levels();
+  context->input_snapshot.hash_fanout = storage_info.hash_fanout();
+  const auto& files_by_partition = storage_info.FilesByPartition();
+  const auto files_it = files_by_partition.find(partition_id);
+  if (files_it != files_by_partition.end()) {
+    context->input_snapshot.partition_files.reserve(files_it->second.size());
+    for (const auto* file : files_it->second) {
+      if (file != nullptr) {
+        FileMetaData copied = *file;
+        copied.fd.table_reader = nullptr;
+        copied.table_reader_handle = nullptr;
+        context->input_snapshot.partition_files.push_back(std::move(copied));
+      }
+    }
+  }
   context->table_cache = table_cache;
   context->internal_comparator = &internal_comparator;
   context->prefix_extractor = prefix_extractor;
-  context->max_file_size_for_l0_meta_pin = max_file_size_for_l0_meta_pin;
   context->options = options;
   context->after_compaction = after_compaction;
   context->expected_generation_key = expected_generation_key;
+  context->keep_alive_token = std::move(keep_alive_token);
   // Ensure the LOW-priority thread pool has at least one worker so the
   // scheduled rebuild task can make progress in unit-test-only setups.
   runtime_options_.env->IncBackgroundThreadsIfNeeded(

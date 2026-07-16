@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cassert>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "rocksdb/rocksdb_namespace.h"
@@ -9,6 +11,9 @@
 namespace ROCKSDB_NAMESPACE {
 
 class VersionStorageInfo;
+
+inline constexpr uint16_t kHashInvalidBlockOrdinal =
+    std::numeric_limits<uint16_t>::max();
 
 // KSE (Key Sequence Encoding): encodes the flush epoch of a key.
 // In the hash LSM tree with FIFO scatter compaction, a key's future SST
@@ -47,6 +52,51 @@ struct KSE {
 // f * f^i = f^{i+1}.
 class KSEHelper {
  public:
+  struct RoutePathLocationContext {
+    static constexpr size_t kMaxRouteLevels = 16;
+
+    std::vector<uint32_t> sst_counts;
+    std::array<uint32_t, kMaxRouteLevels> partition_ids{};
+    uint8_t partition_id_count = 0;
+    uint32_t total_sst_count = 0;
+    uint16_t current_epoch = 0;
+
+    bool HasPartitionLevel(const uint32_t level) const {
+      return level < partition_id_count;
+    }
+
+    uint32_t PartitionId(const uint32_t level) const {
+      assert(HasPartitionLevel(level));
+      return partition_ids[level];
+    }
+
+    uint32_t BottomPartitionId() const {
+      assert(partition_id_count > 0);
+      return partition_ids[partition_id_count - 1];
+    }
+  };
+
+  class RoutePathLocationCache {
+   public:
+    explicit RoutePathLocationCache(const VersionStorageInfo& vstorage);
+
+    const RoutePathLocationContext& Get(uint32_t hash_value) const;
+
+   private:
+    const RoutePathLocationContext& ComputeOnTheFly(uint32_t hash_value) const;
+
+    const VersionStorageInfo& vstorage_;
+    const uint32_t fanout_;
+    const int num_hash_levels_;
+    const int deepest_hash_level_;
+    const uint32_t bits_per_level_;
+    const uint32_t path_bits_;
+    const uint64_t path_count_;
+    const bool eager_enabled_;
+    std::vector<std::vector<uint32_t>> counts_by_level_;
+    std::vector<RoutePathLocationContext> eager_contexts_;
+  };
+
   // --- Configuration helpers ---
 
   // One round = f^num_hash_levels. It must fit in the 16-bit KSE modulus.

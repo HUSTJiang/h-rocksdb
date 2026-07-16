@@ -11,9 +11,11 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "db/log_writer.h"
 #include "db/merge_helper.h"
 #include "db/range_del_aggregator.h"
+#include "db/table_cache.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
 #include "file/filename.h"
@@ -55,7 +58,8 @@
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/options_type.h"
-#include "table/merging_iterator.h"
+#include "table/block_based/block.h"
+#include "table/block_based/block_based_table_reader.h"
 #include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
@@ -64,6 +68,7 @@
 #include "util/hash_tree_routing.h"
 #include "util/stop_watch.h"
 #include "util/thread_guard.h"
+#include "util/vector_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -138,26 +143,590 @@ const char* GetCompactionPenultimateOutputRangeTypeString(
 
 namespace {
 
+struct HashPathLocationContext {
+  std::vector<uint32_t> sst_counts;
+  uint16_t current_epoch = 0;
+};
+
+// Cache per-hash-path KSE location context for the lifetime of one compaction
+// job. The context only depends on input VersionStorageInfo and hash path.
+class HashPathLocationCache {
+ public:
+  explicit HashPathLocationCache(const VersionStorageInfo& storage_info)
+      : storage_info_(storage_info),
+        fanout_(storage_info.hash_fanout()),
+        num_hash_levels_(storage_info.num_levels() - 1),
+        deepest_hash_level_(num_hash_levels_ > 0 ? num_hash_levels_ - 1 : 0) {}
+
+  const HashPathLocationContext& Get(const uint32_t hash_value) {
+    const uint32_t path_key = HashTreeRouting::GlobalPartitionIndex(
+        fanout_, static_cast<uint32_t>(deepest_hash_level_), hash_value);
+    const auto it = contexts_.find(path_key);
+    if (it != contexts_.end()) {
+      return it->second;
+    }
+
+    HashPathLocationContext context;
+    context.sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
+        fanout_, num_hash_levels_, storage_info_, hash_value);
+    context.current_epoch =
+        KSEHelper::ComputeEpoch(fanout_, num_hash_levels_, context.sst_counts);
+    return contexts_.emplace(path_key, std::move(context)).first->second;
+  }
+
+ private:
+  const VersionStorageInfo& storage_info_;
+  const uint32_t fanout_;
+  const int num_hash_levels_;
+  const int deepest_hash_level_;
+  std::unordered_map<uint32_t, HashPathLocationContext> contexts_;
+};
+
 bool HashFilterEntryBelongsToCompactedInputs(
     const VersionStorageInfo& storage_info, const uint32_t hash_value,
     const uint32_t input_logical_level, const uint32_t compacted_file_count,
-    const KSE& kse) {
+    const KSE& kse, HashPathLocationCache* path_cache) {
   const int num_hash_levels = storage_info.num_levels() - 1;
   if (num_hash_levels <= 0 ||
       input_logical_level >= static_cast<uint32_t>(num_hash_levels)) {
     return false;
   }
 
-  const auto sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
-      storage_info.hash_fanout(), num_hash_levels, storage_info, hash_value);
-  const uint16_t current_epoch = KSEHelper::ComputeEpoch(
-      storage_info.hash_fanout(), num_hash_levels, sst_counts);
-  const auto location =
-      KSEHelper::Locate(storage_info.hash_fanout(), num_hash_levels, kse,
-                        current_epoch, sst_counts);
+  std::vector<uint32_t> sst_counts;
+  uint16_t current_epoch = 0;
+  if (path_cache != nullptr) {
+    const auto& context = path_cache->Get(hash_value);
+    sst_counts = context.sst_counts;
+    current_epoch = context.current_epoch;
+  } else {
+    sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
+        storage_info.hash_fanout(), num_hash_levels, storage_info, hash_value);
+    current_epoch = KSEHelper::ComputeEpoch(storage_info.hash_fanout(),
+                                            num_hash_levels, sst_counts);
+  }
+
+  const auto location = KSEHelper::Locate(storage_info.hash_fanout(),
+                                          num_hash_levels, kse, current_epoch,
+                                          sst_counts);
   return !location.is_bottom &&
          static_cast<uint32_t>(location.level) == input_logical_level &&
          location.sst_index < compacted_file_count;
+}
+
+bool TryComputeHashCompactionOutputKSE(
+    const VersionStorageInfo& storage_info, const uint32_t hash_value,
+    const uint32_t output_logical_level, HashPathLocationCache* path_cache,
+    KSE* kse_out, const uint32_t output_sst_ordinal = 0) {
+  assert(kse_out != nullptr);
+  const int num_hash_levels = storage_info.num_levels() - 1;
+  if (num_hash_levels <= 0 ||
+      output_logical_level >= static_cast<uint32_t>(num_hash_levels)) {
+    return false;
+  }
+
+  std::vector<uint32_t> sst_counts;
+  uint16_t current_epoch = 0;
+  if (path_cache != nullptr) {
+    const auto& context = path_cache->Get(hash_value);
+    sst_counts = context.sst_counts;
+    current_epoch = context.current_epoch;
+  } else {
+    sst_counts = KSEHelper::ComputeSSTCountsFromVersionStorage(
+        storage_info.hash_fanout(), num_hash_levels, storage_info, hash_value);
+    current_epoch = KSEHelper::ComputeEpoch(storage_info.hash_fanout(),
+                                            num_hash_levels, sst_counts);
+  }
+
+  if (output_logical_level >= sst_counts.size()) {
+    return false;
+  }
+
+  uint64_t cumulative = 0;
+  uint64_t power = 1;
+  uint64_t output_level_power = 1;
+  for (uint32_t level = 0; level <= output_logical_level; ++level) {
+    if (level == output_logical_level) {
+      output_level_power = power;
+    }
+    cumulative += static_cast<uint64_t>(sst_counts[level]) * power;
+    if (level != output_logical_level) {
+      power *= storage_info.hash_fanout();
+    }
+  }
+
+  const uint64_t effective_output_sst_index =
+      static_cast<uint64_t>(sst_counts[output_logical_level]) +
+      output_sst_ordinal;
+  const uint64_t output_offset =
+      effective_output_sst_index * output_level_power;
+
+  const uint32_t one_round =
+      KSEHelper::OneRound(storage_info.hash_fanout(), num_hash_levels);
+  const uint32_t delta =
+      static_cast<uint32_t>(cumulative - output_offset) & (one_round - 1);
+  *kse_out =
+      KSE(static_cast<uint16_t>(static_cast<uint32_t>(current_epoch) - delta));
+  return true;
+}
+
+struct HashBlockRoutingSegment {
+  enum class Kind {
+    kDataBlock,
+    kVector,
+  };
+
+  Kind kind = Kind::kDataBlock;
+  size_t input_index = 0;
+  BlockHandle handle;
+  InternalKey smallest;
+  InternalKey largest;
+  bool bounds_are_exact = false;
+  bool is_source_file = false;
+  uint64_t estimated_keys = 0;
+  std::vector<std::string> keys;
+  std::vector<std::string> values;
+
+  Slice SmallestKey() const { return smallest.Encode(); }
+  Slice LargestKey() const { return largest.Encode(); }
+};
+
+struct HashBlockRoutingInputFile {
+  FileMetaData* file = nullptr;
+  CacheHandleGuard<TableReader> table_handle;
+  BlockBasedTable* table = nullptr;
+  bool is_source_file = false;
+  uint64_t data_block_count = 0;
+};
+
+struct HashBlockRoutingChildPlan {
+  uint32_t partition_id = 0;
+  std::vector<HashBlockRoutingSegment> segments;
+};
+
+struct HashBlockRoutingMergeChild {
+  std::unique_ptr<InternalIterator> iter;
+  std::vector<const HashBlockRoutingSegment*> segments;
+  size_t segment_pos = 0;
+  size_t input_index = 0;
+  bool is_source_file = false;
+};
+
+bool IsHashBlockRoutingValueTypeSupported(const ValueType type) {
+  return type == kTypeValue || type == kTypeDeletion ||
+         type == kTypeSingleDeletion || type == kTypeWideColumnEntity;
+}
+
+uint32_t HashBlockRoute(const uint32_t fanout, const uint32_t logical_level,
+                        const InternalKey& key) {
+  const Slice user_key = key.user_key();
+  if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+    return 0;
+  }
+  return HashTreeRouting::GlobalPartitionIndex(
+      fanout, logical_level, HashKeyAdapter::ExtractHashValue(user_key));
+}
+
+Status OpenHashBlockRoutingTable(
+    ColumnFamilyData* cfd, const FileOptions& file_options,
+    const ReadOptions& read_options, FileMetaData* file,
+    const std::shared_ptr<const SliceTransform>& prefix_extractor,
+    HashBlockRoutingInputFile* input) {
+  assert(cfd != nullptr);
+  assert(file != nullptr);
+  assert(input != nullptr);
+  TableCache* table_cache = cfd->table_cache();
+  if (table_cache == nullptr) {
+    return Status::NotSupported("hash block routing requires table cache");
+  }
+
+  TableCache::TypedHandle* handle = nullptr;
+  Status s = table_cache->FindTable(
+      read_options, file_options, cfd->internal_comparator(), *file, &handle,
+      prefix_extractor, false /* no_io */, false /* record_read_stats */,
+      nullptr /* file_read_hist */, true /* skip_filters */,
+      static_cast<int>(file->logical_level),
+      true /* prefetch_index_and_filter_in_cache */,
+      0 /* max_file_size_for_l0_meta_pin */, file->temperature);
+  if (!s.ok()) {
+    if (handle != nullptr) {
+      table_cache->get_cache().Release(handle);
+    }
+    return s;
+  }
+  if (handle == nullptr) {
+    return Status::Corruption("hash block routing table handle missing");
+  }
+
+  input->table_handle = table_cache->get_cache().Guard(handle);
+  input->file = file;
+  input->table = static_cast<BlockBasedTable*>(input->table_handle.GetValue());
+  if (input->table == nullptr) {
+    return Status::NotSupported("hash block routing requires block-based table");
+  }
+  return Status::OK();
+}
+
+Status AddHashFallbackSegment(HashBlockRoutingChildPlan* child,
+                              const size_t input_index,
+                              std::vector<std::string>* keys,
+                              std::vector<std::string>* values,
+                              bool is_source_file) {
+  assert(child != nullptr);
+  assert(keys != nullptr);
+  assert(values != nullptr);
+  if (keys->empty()) {
+    return Status::OK();
+  }
+  if (keys->size() != values->size()) {
+    return Status::Corruption("hash block routing fallback segment mismatch");
+  }
+
+  HashBlockRoutingSegment segment;
+  segment.kind = HashBlockRoutingSegment::Kind::kVector;
+  segment.input_index = input_index;
+  segment.is_source_file = is_source_file;
+  segment.keys = std::move(*keys);
+  segment.values = std::move(*values);
+  segment.estimated_keys = segment.keys.size();
+  segment.bounds_are_exact = true;
+  segment.smallest.DecodeFrom(Slice(segment.keys.front()));
+  segment.largest.DecodeFrom(Slice(segment.keys.back()));
+  if (!segment.smallest.Valid() || !segment.largest.Valid()) {
+    return Status::Corruption("hash block routing fallback key is invalid");
+  }
+  child->segments.emplace_back(std::move(segment));
+  keys->clear();
+  values->clear();
+  return Status::OK();
+}
+
+uint64_t HashBlockRoutingCeilDiv(uint64_t numerator, uint64_t denominator) {
+  if (denominator == 0) {
+    return 0;
+  }
+  return (numerator + denominator - 1) / denominator;
+}
+
+Status PopulateHashBlockRoutingPlan(
+    const ReadOptions& read_options, const uint32_t fanout,
+    const uint32_t output_logical_level, const InternalKeyComparator& icmp,
+    std::vector<HashBlockRoutingInputFile>* inputs,
+    std::unordered_map<uint32_t, size_t>* child_index,
+    std::vector<HashBlockRoutingChildPlan>* children) {
+  assert(inputs != nullptr);
+  assert(child_index != nullptr);
+  assert(children != nullptr);
+
+  struct LocalInputPlan {
+    std::vector<HashBlockRoutingChildPlan> children;
+    Status status;
+  };
+
+  std::vector<LocalInputPlan> local_plans(inputs->size());
+  for (auto& local_plan : local_plans) {
+    local_plan.children.reserve(children->size());
+    for (const auto& child : *children) {
+      HashBlockRoutingChildPlan local_child;
+      local_child.partition_id = child.partition_id;
+      local_plan.children.emplace_back(std::move(local_child));
+    }
+  }
+
+  auto scan_input = [&](const size_t input_index) {
+    auto cleanup_guard = MakeThreadCleanupScopeGuard();
+    auto& input = (*inputs)[input_index];
+    auto& local_plan = local_plans[input_index];
+    Status s = input.table->VisitDataBlocks(
+        read_options, TableReaderCaller::kCompaction,
+        input.file != nullptr ? &input.file->smallest : nullptr,
+        input.file != nullptr ? &input.file->largest : nullptr,
+        [&](const BlockBasedTable::DataBlockInfo& raw_info) {
+          BlockBasedTable::DataBlockInfo info = raw_info;
+          auto ensure_exact_bounds = [&]() {
+            if (info.bounds_are_exact) {
+              return Status::OK();
+            }
+            Status bounds_status = input.table->ReadDataBlockBoundsForCompaction(
+                read_options, info.handle, &info.smallest, &info.largest);
+            if (!bounds_status.ok()) {
+              return bounds_status;
+            }
+            info.bounds_are_exact = true;
+            return Status::OK();
+          };
+
+          if (!info.smallest.Valid() || !info.largest.Valid() ||
+              info.smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+              info.largest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+              icmp.Compare(info.smallest, info.largest) > 0) {
+            Status bounds_status = ensure_exact_bounds();
+            if (!bounds_status.ok()) {
+              return bounds_status;
+            }
+          }
+          if (!info.smallest.Valid() || !info.largest.Valid()) {
+            return Status::Corruption("hash block routing block key invalid");
+          }
+          InternalKey smallest = info.smallest;
+          InternalKey largest = info.largest;
+          if (input.file != nullptr) {
+            if (icmp.Compare(smallest, input.file->smallest) < 0) {
+              smallest = input.file->smallest;
+            }
+            if (icmp.Compare(largest, input.file->largest) > 0) {
+              largest = input.file->largest;
+            }
+          }
+          if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+              largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+            Status bounds_status = ensure_exact_bounds();
+            if (!bounds_status.ok()) {
+              return bounds_status;
+            }
+            smallest = info.smallest;
+            largest = info.largest;
+            if (input.file != nullptr) {
+              if (icmp.Compare(smallest, input.file->smallest) < 0) {
+                smallest = input.file->smallest;
+              }
+              if (icmp.Compare(largest, input.file->largest) > 0) {
+                largest = input.file->largest;
+              }
+            }
+            if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+                largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+              return Status::NotSupported("hash block routing key too short");
+            }
+          }
+          if (icmp.Compare(smallest, largest) > 0) {
+            return Status::Corruption("hash block routing block range inverted");
+          }
+
+          // Routing candidates must use exact block bounds so a cross-child
+          // block is not assigned to the wrong child before fallback splitting.
+          if (!info.bounds_are_exact) {
+            Status bounds_status = ensure_exact_bounds();
+            if (!bounds_status.ok()) {
+              return bounds_status;
+            }
+            smallest = info.smallest;
+            largest = info.largest;
+            if (input.file != nullptr) {
+              if (icmp.Compare(smallest, input.file->smallest) < 0) {
+                smallest = input.file->smallest;
+              }
+              if (icmp.Compare(largest, input.file->largest) > 0) {
+                largest = input.file->largest;
+              }
+            }
+            if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+                largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+              return Status::NotSupported("hash block routing key too short");
+            }
+            if (icmp.Compare(smallest, largest) > 0) {
+              return Status::Corruption(
+                  "hash block routing block range inverted");
+            }
+          }
+          ++input.data_block_count;
+
+          const uint32_t route_min =
+              HashBlockRoute(fanout, output_logical_level, smallest);
+          const uint32_t route_max =
+              HashBlockRoute(fanout, output_logical_level, largest);
+          auto min_child = child_index->find(route_min);
+          auto max_child = child_index->find(route_max);
+          if (!info.bounds_are_exact &&
+              (route_min != route_max || min_child == child_index->end() ||
+               max_child == child_index->end())) {
+            Status bounds_status = ensure_exact_bounds();
+            if (!bounds_status.ok()) {
+              return bounds_status;
+            }
+            smallest = info.smallest;
+            largest = info.largest;
+            if (input.file != nullptr) {
+              if (icmp.Compare(smallest, input.file->smallest) < 0) {
+                smallest = input.file->smallest;
+              }
+              if (icmp.Compare(largest, input.file->largest) > 0) {
+                largest = input.file->largest;
+              }
+            }
+            if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+                largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+              return Status::NotSupported("hash block routing key too short");
+            }
+          }
+          const uint32_t refined_route_min =
+              HashBlockRoute(fanout, output_logical_level, smallest);
+          const uint32_t refined_route_max =
+              HashBlockRoute(fanout, output_logical_level, largest);
+          min_child = child_index->find(refined_route_min);
+          max_child = child_index->find(refined_route_max);
+          if (refined_route_min == refined_route_max &&
+              min_child != child_index->end() &&
+              max_child != child_index->end()) {
+            HashBlockRoutingSegment segment;
+            segment.kind = HashBlockRoutingSegment::Kind::kDataBlock;
+            segment.input_index = input_index;
+            segment.handle = info.handle;
+            segment.smallest = smallest;
+            segment.largest = largest;
+            segment.bounds_are_exact = info.bounds_are_exact;
+            segment.is_source_file = input.is_source_file;
+            local_plan.children[min_child->second].segments.emplace_back(
+                std::move(segment));
+            return Status::OK();
+          }
+
+          Status block_status;
+          std::unique_ptr<InternalIterator> block_iter(
+              input.table->NewDataBlockIteratorForCompaction(
+                  read_options, info.handle, &block_status));
+          if (!block_status.ok()) {
+            return block_status;
+          }
+          if (block_iter == nullptr) {
+            return Status::Corruption("hash block routing block iterator null");
+          }
+
+          uint32_t current_child = 0;
+          bool has_current_child = false;
+          std::vector<std::string> keys;
+          std::vector<std::string> values;
+          for (block_iter->SeekToFirst(); block_iter->Valid();
+               block_iter->Next()) {
+            ParsedInternalKey ikey;
+            Status parse_status =
+                ParseInternalKey(block_iter->key(), &ikey,
+                                 false /* log_err_key */);
+            if (!parse_status.ok()) {
+              return parse_status;
+            }
+            if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen) {
+              return Status::NotSupported("hash block routing key too short");
+            }
+            const uint32_t route = HashTreeRouting::GlobalPartitionIndex(
+                fanout, output_logical_level,
+                HashKeyAdapter::ExtractHashValue(ikey.user_key));
+            auto child_it = child_index->find(route);
+            if (child_it == child_index->end()) {
+              return Status::Corruption("hash block routing route missing");
+            }
+            if (has_current_child && route != current_child) {
+              Status add_status = AddHashFallbackSegment(
+                  &local_plan.children[child_index->at(current_child)],
+                  input_index,
+                  &keys, &values, input.is_source_file);
+              if (!add_status.ok()) {
+                return add_status;
+              }
+            }
+            current_child = route;
+            has_current_child = true;
+            keys.emplace_back(block_iter->key().data(), block_iter->key().size());
+            values.emplace_back(block_iter->value().data(),
+                                block_iter->value().size());
+          }
+          if (!block_iter->status().ok()) {
+            return block_iter->status();
+          }
+          if (has_current_child) {
+            return AddHashFallbackSegment(
+                &local_plan.children[child_index->at(current_child)],
+                input_index,
+                &keys, &values, input.is_source_file);
+          }
+          return Status::OK();
+        });
+    local_plan.status = s;
+  };
+
+  std::vector<port::Thread> scan_threads;
+  scan_threads.reserve(inputs->size() > 0 ? inputs->size() - 1 : 0);
+  for (size_t input_index = 1; input_index < inputs->size(); ++input_index) {
+    scan_threads.emplace_back(scan_input, input_index);
+  }
+  if (!inputs->empty()) {
+    scan_input(0);
+  }
+  for (auto& thread : scan_threads) {
+    thread.join();
+  }
+
+  for (auto& local_plan : local_plans) {
+    if (!local_plan.status.ok()) {
+      return local_plan.status;
+    }
+    for (size_t child_pos = 0; child_pos < children->size(); ++child_pos) {
+      auto& dst = (*children)[child_pos].segments;
+      auto& src = local_plan.children[child_pos].segments;
+      for (auto& segment : src) {
+        dst.emplace_back(std::move(segment));
+      }
+    }
+  }
+
+  for (auto& child : *children) {
+    for (auto& segment : child.segments) {
+      if (segment.kind == HashBlockRoutingSegment::Kind::kDataBlock &&
+          segment.input_index < inputs->size()) {
+        const auto& input = (*inputs)[segment.input_index];
+        if (input.file != nullptr && input.data_block_count > 0) {
+          segment.estimated_keys = std::max<uint64_t>(
+              1, HashBlockRoutingCeilDiv(input.file->num_entries,
+                                         input.data_block_count));
+        }
+      }
+    }
+  }
+
+  return Status::OK();
+}
+
+size_t EstimateHashBlockRoutingChildKeys(
+    const HashBlockRoutingChildPlan& child) {
+  uint64_t estimate = 0;
+  for (const auto& segment : child.segments) {
+    estimate += segment.estimated_keys;
+    if (estimate > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+      return std::numeric_limits<size_t>::max();
+    }
+  }
+  return static_cast<size_t>(estimate);
+}
+
+std::unique_ptr<InternalIterator> NewHashBlockRoutingSegmentIterator(
+    const HashBlockRoutingSegment& segment,
+    const std::vector<HashBlockRoutingInputFile>& inputs,
+    const ReadOptions& read_options, const CompareInterface* icmp,
+    Status* status) {
+  assert(status != nullptr);
+  *status = Status::OK();
+  if (segment.kind == HashBlockRoutingSegment::Kind::kVector) {
+    return std::unique_ptr<InternalIterator>(
+        new VectorIterator(segment.keys, segment.values, icmp));
+  }
+
+  if (segment.input_index >= inputs.size() ||
+      inputs[segment.input_index].table == nullptr) {
+    *status = Status::Corruption("hash block routing input missing");
+    return nullptr;
+  }
+  Status block_status;
+  std::unique_ptr<InternalIterator> iter(
+      inputs[segment.input_index].table->NewDataBlockIteratorForCompaction(
+          read_options, segment.handle, &block_status));
+  if (!block_status.ok()) {
+    *status = block_status;
+    return nullptr;
+  }
+  if (iter == nullptr) {
+    *status = Status::Corruption("hash block routing block iterator missing");
+    return nullptr;
+  }
+  return iter;
 }
 
 }  // namespace
@@ -1092,6 +1661,843 @@ void CompactionJob::NotifyOnSubcompactionCompleted(
   }
 }
 
+bool CompactionJob::TryProcessHashBlockRoutingCompaction(
+    SubcompactionState* sub_compact, uint64_t prev_cpu_micros) {
+  assert(sub_compact != nullptr);
+  const Compaction* compaction = sub_compact->compaction;
+  assert(compaction != nullptr);
+  ColumnFamilyData* cfd = compaction->column_family_data();
+  assert(cfd != nullptr);
+
+  auto reject = [&](const char* reason) {
+    (void)reason;
+    return false;
+  };
+
+  if (compaction->compaction_reason() != CompactionReason::kHashCompaction ||
+      !UsesHashCompaction(cfd)) {
+    return false;
+  }
+  if (sub_compact->start.has_value() || sub_compact->end.has_value()) {
+    return reject("subcompaction-boundary");
+  }
+  if (cfd->ioptions()->compaction_filter != nullptr ||
+      cfd->ioptions()->compaction_filter_factory != nullptr ||
+      cfd->ioptions()->merge_operator != nullptr ||
+      cfd->user_comparator()->timestamp_size() != 0 || !trim_ts_.empty() ||
+      compaction->DoesInputReferenceBlobFiles()) {
+    return reject("unsupported-cf-feature");
+  }
+  if (snapshot_checker_ != nullptr) {
+    return reject("snapshot-checker");
+  }
+  if (cfd->table_cache() == nullptr ||
+      !cfd->table_cache()->IsBlockBasedTableFactory()) {
+    return reject("non-block-based-table");
+  }
+
+  const uint32_t fanout = cfd->ioptions()->hash_fanout;
+  if (!HashTreeRouting::IsValidFanout(fanout)) {
+    return reject("invalid-fanout");
+  }
+  const uint32_t input_logical_level = compaction->hash_input_logical_level();
+  const uint32_t bottom_logical_level =
+      static_cast<uint32_t>(std::max(0, cfd->ioptions()->num_levels - 1));
+  if (input_logical_level + 1 > bottom_logical_level) {
+    return reject("bottom-self-compaction");
+  }
+  const uint32_t output_logical_level = input_logical_level + 1;
+  const bool is_scatter = compaction->is_hash_scatter_compaction();
+  const bool is_penultimate =
+      !is_scatter && compaction->is_hash_level_compaction() &&
+      input_logical_level + 1 == bottom_logical_level;
+  if (!is_scatter && !is_penultimate) {
+    return reject("not-scatter-or-penultimate");
+  }
+  if (is_scatter && input_logical_level + 1 >= bottom_logical_level) {
+    return reject("scatter-targets-bottom");
+  }
+  if (compaction->hash_target_partition_ids().size() != fanout ||
+      compaction->num_input_levels() != 1) {
+    return reject("shape-targets-or-input-levels");
+  }
+  if (is_scatter && compaction->num_input_files(0) != fanout) {
+    return reject("scatter-input-count");
+  }
+
+  const auto* input_files = compaction->inputs(0);
+  if (input_files == nullptr) {
+    return reject("missing-input-files");
+  }
+  bool have_source_partition = false;
+  uint32_t source_partition_id = 0;
+  uint32_t source_file_count = 0;
+  for (FileMetaData* file : *input_files) {
+    if (file == nullptr || file->num_range_deletions != 0 ||
+        file->compensated_range_deletion_size != 0 ||
+        file->smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+        file->largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+      return reject("unsupported-file-metadata");
+    }
+
+    if (file->logical_level == input_logical_level) {
+      const uint32_t smallest_partition = HashTreeRouting::GlobalPartitionIndex(
+          fanout, input_logical_level,
+          HashKeyAdapter::ExtractHashValue(file->smallest.user_key()));
+      const uint32_t largest_partition = HashTreeRouting::GlobalPartitionIndex(
+          fanout, input_logical_level,
+          HashKeyAdapter::ExtractHashValue(file->largest.user_key()));
+      if (smallest_partition != largest_partition) {
+        return reject("input-file-crosses-source-partition");
+      }
+      if (!have_source_partition) {
+        source_partition_id = smallest_partition;
+        have_source_partition = true;
+      } else if (source_partition_id != smallest_partition) {
+        return reject("mixed-source-partitions");
+      }
+      ++source_file_count;
+      continue;
+    }
+
+    if (!is_penultimate || file->logical_level != bottom_logical_level) {
+      return reject("unexpected-input-logical-level");
+    }
+    const uint32_t smallest_partition = HashTreeRouting::GlobalPartitionIndex(
+        fanout, bottom_logical_level,
+        HashKeyAdapter::ExtractHashValue(file->smallest.user_key()));
+    const uint32_t largest_partition = HashTreeRouting::GlobalPartitionIndex(
+        fanout, bottom_logical_level,
+        HashKeyAdapter::ExtractHashValue(file->largest.user_key()));
+    if (smallest_partition != largest_partition) {
+      return reject("bottom-file-crosses-partition");
+    }
+  }
+  if (!have_source_partition || source_file_count != fanout) {
+    return reject("source-shape");
+  }
+
+  ReadOptions read_options;
+  read_options.verify_checksums = true;
+  read_options.fill_cache = false;
+  read_options.rate_limiter_priority = GetRateLimiterPriority();
+  read_options.total_order_seek = true;
+  read_options.ioType = static_cast<uint8_t>(rocksdb::IOType::kDelta);
+
+  std::vector<HashBlockRoutingInputFile> inputs;
+  inputs.reserve(input_files->size());
+  const auto& prefix_extractor =
+      compaction->mutable_cf_options()->prefix_extractor;
+  for (FileMetaData* file : *input_files) {
+    inputs.emplace_back();
+    Status s = OpenHashBlockRoutingTable(cfd, file_options_for_read_,
+                                         read_options, file, prefix_extractor,
+                                         &inputs.back());
+    if (!s.ok()) {
+      return reject("open-table-failed");
+    }
+    inputs.back().is_source_file = file->logical_level == input_logical_level;
+  }
+
+  std::vector<HashBlockRoutingChildPlan> children;
+  children.reserve(compaction->hash_target_partition_ids().size());
+  std::unordered_map<uint32_t, size_t> child_index;
+  for (uint32_t partition_id : compaction->hash_target_partition_ids()) {
+    if (HashTreeRouting::PartitionLevel(partition_id) !=
+        output_logical_level) {
+      return reject("target-level-mismatch");
+    }
+    child_index.emplace(partition_id, children.size());
+    HashBlockRoutingChildPlan child;
+    child.partition_id = partition_id;
+    children.emplace_back(std::move(child));
+  }
+  if (child_index.size() != children.size()) {
+    return reject("duplicate-target-partitions");
+  }
+
+  Status plan_status = PopulateHashBlockRoutingPlan(
+      read_options, fanout, output_logical_level, cfd->internal_comparator(),
+      &inputs, &child_index, &children);
+  if (!plan_status.ok()) {
+    return reject("plan-failed");
+  }
+
+  NotifyOnSubcompactionBegin(sub_compact);
+  sub_compact->hash_filter_delta = std::make_shared<HashFilterDelta>();
+  const VersionStorageInfo* input_storage_info =
+      compaction->input_version()->storage_info();
+  if (input_storage_info == nullptr) {
+    sub_compact->status = Status::Corruption(
+        "hash block routing missing input version storage info");
+    NotifyOnSubcompactionCompleted(sub_compact);
+    return true;
+  }
+  const uint32_t compacted_file_count = source_file_count;
+  const Slice empty_next_key;
+  const bool can_elide_bottom_deletions =
+      is_penultimate && !compaction->immutable_options()->allow_ingest_behind;
+  const bool visible_at_tip = existing_snapshots_.empty();
+  const SequenceNumber earliest_snapshot =
+      visible_at_tip ? kMaxSequenceNumber : existing_snapshots_.front();
+
+  struct HashBlockRoutingChildResult {
+    std::unique_ptr<SubcompactionState> state;
+    CompactionIterationStats cleanup_stats;
+    Status status;
+  };
+
+  std::vector<HashBlockRoutingChildResult> child_results(children.size());
+  for (auto& result : child_results) {
+    result.state = std::make_unique<SubcompactionState>(
+        compact_->compaction, std::nullopt, std::nullopt,
+        sub_compact->sub_job_id);
+    result.state->hash_filter_delta = std::make_shared<HashFilterDelta>();
+  }
+
+  auto process_child = [&](const size_t child_pos) {
+    auto cleanup_guard = MakeThreadCleanupScopeGuard();
+    HashBlockRoutingChildResult& result = child_results[child_pos];
+    SubcompactionState* child_state = result.state.get();
+    CompactionOutputs& outputs = child_state->Current();
+    const HashBlockRoutingChildPlan& child = children[child_pos];
+    HashPathLocationCache hash_path_location_cache(*input_storage_info);
+    const size_t metadata_reserve = EstimateHashBlockRoutingChildKeys(child);
+    if (child_state->hash_filter_delta != nullptr) {
+      child_state->hash_filter_delta->ReserveDeletes(source_partition_id,
+                                                     metadata_reserve);
+      if (output_logical_level < bottom_logical_level &&
+          cfd->ioptions()->hash_cuckoo_filter_enabled) {
+        child_state->hash_filter_delta->ReserveUpserts(child.partition_id,
+                                                       metadata_reserve);
+      }
+    }
+
+    Status status;
+    if (child.segments.empty()) {
+      result.status = Status::OK();
+      child_state->status = Status::OK();
+      return;
+    }
+
+    auto consume_key_metadata = [&](const ParsedInternalKey& ikey,
+                                    const Slice& value,
+                                    const uint32_t hash_value,
+                                    const size_t input_index,
+                                    const bool is_source_file, KSE* kse_out,
+                                    bool* has_kse_out) {
+      (void)input_index;
+      assert(kse_out != nullptr);
+      assert(has_kse_out != nullptr);
+      *has_kse_out = false;
+      if (is_source_file) {
+        const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+        if (auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
+            filter_mgr != nullptr) {
+          KSE kse;
+          uint16_t source_block_ordinal = kHashInvalidBlockOrdinal;
+          if (filter_mgr->LookupInFilter(
+                  compaction->input_version()->hash_filter_state(),
+                  source_partition_id, filter_key, &kse,
+                  &source_block_ordinal) ==
+                  HashFilterLookupResult::kHit &&
+              HashFilterEntryBelongsToCompactedInputs(
+                  *input_storage_info, hash_value, input_logical_level,
+                  compacted_file_count, kse, &hash_path_location_cache)) {
+            child_state->hash_filter_delta->AddDeleteIfMatch(
+                source_partition_id, filter_key,
+                HashFilterEntry(kse, source_block_ordinal));
+            *kse_out = kse;
+            *has_kse_out = true;
+          }
+        }
+      }
+      child_state->compaction_job_stats.num_input_records++;
+      if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion) {
+        child_state->compaction_job_stats.num_input_deletion_records++;
+      }
+      child_state->compaction_job_stats.total_input_raw_key_bytes +=
+          ikey.user_key.size() + kNumInternalBytes;
+      child_state->compaction_job_stats.total_input_raw_value_bytes +=
+          value.size();
+      return Status::OK();
+    };
+
+    auto write_key = [&](const Slice& key, const Slice& value,
+                         const ParsedInternalKey& ikey,
+                         const uint32_t hash_value, const KSE& kse,
+                         const bool has_kse,
+                         const uint32_t child_partition_id) {
+      if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen ||
+          !IsHashBlockRoutingValueTypeSupported(ikey.type)) {
+        return Status::NotSupported("hash block routing unsupported key type");
+      }
+      const uint32_t routed_partition = HashTreeRouting::GlobalPartitionIndex(
+          fanout, output_logical_level, hash_value);
+      if (routed_partition != child_partition_id) {
+        return Status::Corruption("hash block routing key escaped child");
+      }
+
+      Status s = outputs.AddHashRoutingKeyValue(key, value, ikey);
+      if (!s.ok()) {
+        return s;
+      }
+
+      if (output_logical_level < bottom_logical_level &&
+          cfd->ioptions()->hash_cuckoo_filter_enabled) {
+        KSE route_kse = kse;
+        const bool has_route_kse =
+            has_kse || TryComputeHashCompactionOutputKSE(
+                           *input_storage_info, hash_value,
+                           output_logical_level, &hash_path_location_cache,
+                           &route_kse);
+        const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
+        uint16_t block_ordinal = kHashInvalidBlockOrdinal;
+        bool route_entry_added = true;
+        bool hash_collision = false;
+        if (has_route_kse) {
+          block_ordinal = outputs.AddHashRouteEntryForKey(
+              key, child_partition_id, hash_value, route_kse.value,
+              &route_entry_added, &hash_collision);
+        } else {
+          return Status::Corruption(
+              "hash block routing output key missing route-shard KSE");
+        }
+        if (route_entry_added) {
+          child_state->hash_filter_delta->AddUpsert(
+              child_partition_id, filter_key,
+              HashFilterEntry(route_kse, block_ordinal));
+        }
+        if (hash_collision) {
+          child_state->hash_filter_delta->RecordHashCollision(
+              child_partition_id, filter_key);
+        }
+      }
+
+      return Status::OK();
+    };
+
+    struct PendingKey {
+      std::string key;
+      std::string value;
+      std::string user_key;
+      SequenceNumber sequence = 0;
+      ValueType type = kTypeValue;
+      uint32_t hash_value = 0;
+      KSE kse;
+      bool has_kse = false;
+      uint32_t child_partition_id = 0;
+    };
+
+    std::vector<PendingKey> cleanup_group;
+    std::string cleanup_user_key;
+    bool cleanup_group_has_single_delete = false;
+
+    auto find_earliest_visible_snapshot =
+        [&](const SequenceNumber sequence, SequenceNumber* prev_snapshot) {
+          assert(prev_snapshot != nullptr);
+          auto snapshots_iter = std::lower_bound(existing_snapshots_.begin(),
+                                                 existing_snapshots_.end(),
+                                                 sequence);
+          if (snapshots_iter == existing_snapshots_.begin()) {
+            *prev_snapshot = 0;
+          } else {
+            *prev_snapshot = *std::prev(snapshots_iter);
+          }
+          return snapshots_iter != existing_snapshots_.end()
+                     ? *snapshots_iter
+                     : kMaxSequenceNumber;
+        };
+
+    auto emit_pending_key = [&](const PendingKey& pending) {
+      ParsedInternalKey pending_ikey(Slice(pending.user_key),
+                                     pending.sequence, pending.type);
+      return write_key(Slice(pending.key), Slice(pending.value), pending_ikey,
+                       pending.hash_value, pending.kse, pending.has_kse,
+                       pending.child_partition_id);
+    };
+
+    auto flush_cleanup_group = [&]() {
+      if (cleanup_group.empty()) {
+        return Status::OK();
+      }
+
+      if (cleanup_group_has_single_delete) {
+        for (const auto& pending : cleanup_group) {
+          Status s = emit_pending_key(pending);
+          if (!s.ok()) {
+            return s;
+          }
+        }
+        cleanup_group.clear();
+        cleanup_user_key.clear();
+        cleanup_group_has_single_delete = false;
+        return Status::OK();
+      }
+
+      std::vector<size_t> retained;
+      retained.reserve(cleanup_group.size());
+      SequenceNumber last_snapshot = 0;
+      bool have_last_snapshot = false;
+      for (size_t i = 0; i < cleanup_group.size(); ++i) {
+        const PendingKey& pending = cleanup_group[i];
+        SequenceNumber prev_snapshot = 0;
+        const SequenceNumber current_snapshot =
+            visible_at_tip ? earliest_snapshot
+                           : find_earliest_visible_snapshot(pending.sequence,
+                                                            &prev_snapshot);
+        if (have_last_snapshot &&
+            (last_snapshot == current_snapshot ||
+             (last_snapshot > 0 && last_snapshot < current_snapshot))) {
+          ++result.cleanup_stats.num_record_drop_hidden;
+          ++child_state->compaction_job_stats.num_records_replaced;
+          last_snapshot = current_snapshot;
+          continue;
+        }
+        retained.push_back(i);
+        last_snapshot = current_snapshot;
+        have_last_snapshot = true;
+      }
+
+      for (size_t retained_pos = 0; retained_pos < retained.size();
+           ++retained_pos) {
+        const PendingKey& pending = cleanup_group[retained[retained_pos]];
+        if (can_elide_bottom_deletions && pending.type == kTypeDeletion &&
+            pending.sequence <= earliest_snapshot &&
+            retained_pos + 1 == retained.size()) {
+          ++result.cleanup_stats.num_record_drop_obsolete;
+          ++child_state->compaction_job_stats.num_expired_deletion_records;
+          continue;
+        }
+        Status s = emit_pending_key(pending);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+
+      cleanup_group.clear();
+      cleanup_user_key.clear();
+      cleanup_group_has_single_delete = false;
+      return Status::OK();
+    };
+
+    auto emit_key = [&](const Slice& key, const Slice& value,
+                        const uint32_t child_partition_id,
+                        const size_t input_index,
+                        const bool is_source_file) {
+      ParsedInternalKey ikey;
+      Status s = ParseInternalKey(key, &ikey, false /* log_err_key */);
+      if (!s.ok()) {
+        return s;
+      }
+      if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen ||
+          !IsHashBlockRoutingValueTypeSupported(ikey.type)) {
+        return Status::NotSupported("hash block routing unsupported key type");
+      }
+      const uint32_t hash_value =
+          HashKeyAdapter::ExtractHashValue(ikey.user_key);
+      const uint32_t routed_partition = HashTreeRouting::GlobalPartitionIndex(
+          fanout, output_logical_level, hash_value);
+      if (routed_partition != child_partition_id) {
+        return Status::Corruption("hash block routing key escaped child");
+      }
+
+      KSE kse;
+      bool has_kse = false;
+      s = consume_key_metadata(ikey, value, hash_value, input_index,
+                               is_source_file, &kse, &has_kse);
+      if (!s.ok()) {
+        return s;
+      }
+
+      if (!cleanup_group.empty() &&
+          !cfd->user_comparator()->EqualWithoutTimestamp(
+              Slice(cleanup_user_key), ikey.user_key)) {
+        s = flush_cleanup_group();
+        if (!s.ok()) {
+          return s;
+        }
+      }
+      if (cleanup_group.empty()) {
+        cleanup_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
+      }
+
+      PendingKey pending;
+      pending.key.assign(key.data(), key.size());
+      pending.value.assign(value.data(), value.size());
+      pending.user_key.assign(ikey.user_key.data(), ikey.user_key.size());
+      pending.sequence = ikey.sequence;
+      pending.type = ikey.type;
+      pending.hash_value = hash_value;
+      pending.kse = kse;
+      pending.has_kse = has_kse;
+      pending.child_partition_id = child_partition_id;
+      cleanup_group_has_single_delete =
+          cleanup_group_has_single_delete || ikey.type == kTypeSingleDeletion;
+      cleanup_group.emplace_back(std::move(pending));
+      return Status::OK();
+    };
+
+    auto emit_iterator = [&](InternalIterator* iter,
+                             const uint32_t child_partition_id,
+                             const size_t input_index,
+                             const bool is_source_file) {
+      assert(iter != nullptr);
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        Status s = emit_key(iter->key(), iter->value(), child_partition_id,
+                            input_index, is_source_file);
+        if (!s.ok()) {
+          return s;
+        }
+        if (manual_compaction_canceled_.load(std::memory_order_relaxed)) {
+          return Status::Incomplete(Status::SubCode::kManualCompactionPaused);
+        }
+        if (shutting_down_->load(std::memory_order_relaxed)) {
+          return Status::ShutdownInProgress("Database shutdown");
+        }
+      }
+      return iter->status();
+    };
+
+    auto emit_segment = [&](const HashBlockRoutingSegment& segment,
+                            const uint32_t child_partition_id) {
+      Status iter_status;
+      std::unique_ptr<InternalIterator> iter =
+          NewHashBlockRoutingSegmentIterator(segment, inputs, read_options,
+                                             &cfd->internal_comparator(),
+                                             &iter_status);
+      if (!iter_status.ok()) {
+        return iter_status;
+      }
+      if (iter == nullptr) {
+        return Status::Corruption(
+            "hash block routing segment iterator missing");
+      }
+      return emit_iterator(iter.get(), child_partition_id, segment.input_index,
+                           segment.is_source_file);
+    };
+
+    auto emit_non_overlapping_segment =
+        [&](const HashBlockRoutingSegment& segment,
+            const uint32_t child_partition_id) {
+          return emit_segment(segment, child_partition_id);
+        };
+
+    auto require_segment_bounds_exact =
+        [&](const HashBlockRoutingSegment& segment) {
+      if (segment.kind != HashBlockRoutingSegment::Kind::kDataBlock ||
+          segment.bounds_are_exact) {
+        return Status::OK();
+      }
+      return Status::Corruption(
+          "hash block routing segment bounds are not exact");
+    };
+
+    struct HashBlockRoutingWindowSegment {
+      const HashBlockRoutingSegment* segment = nullptr;
+      size_t stream_index = 0;
+    };
+
+    auto emit_key_level_merge_segments = [&](
+                                             const std::vector<
+                                                 HashBlockRoutingWindowSegment>&
+                                                 window,
+                                             const uint32_t child_partition_id) {
+      std::vector<HashBlockRoutingMergeChild> merge_children;
+      merge_children.reserve(std::min<size_t>(window.size(), inputs.size()));
+      for (const auto& window_segment : window) {
+        if (window_segment.segment == nullptr) {
+          return Status::Corruption("hash block routing window segment missing");
+        }
+        const HashBlockRoutingSegment& segment = *window_segment.segment;
+        HashBlockRoutingMergeChild* merge_child = nullptr;
+        for (auto& candidate : merge_children) {
+          if (candidate.input_index == segment.input_index) {
+            merge_child = &candidate;
+            break;
+          }
+        }
+        if (merge_child == nullptr) {
+          HashBlockRoutingMergeChild merge_child_tmp;
+          merge_child_tmp.input_index = segment.input_index;
+          merge_child_tmp.is_source_file = segment.is_source_file;
+          merge_children.emplace_back(std::move(merge_child_tmp));
+          merge_child = &merge_children.back();
+        }
+        merge_child->segments.push_back(&segment);
+      }
+
+      auto open_current_segment = [&](HashBlockRoutingMergeChild* merge_child) {
+        assert(merge_child != nullptr);
+        merge_child->iter.reset();
+        while (merge_child->segment_pos < merge_child->segments.size()) {
+          const HashBlockRoutingSegment& segment =
+              *merge_child->segments[merge_child->segment_pos];
+          Status iter_status;
+          std::unique_ptr<InternalIterator> iter =
+              NewHashBlockRoutingSegmentIterator(segment, inputs, read_options,
+                                                 &cfd->internal_comparator(),
+                                                 &iter_status);
+          if (!iter_status.ok()) {
+            return iter_status;
+          }
+          if (iter == nullptr) {
+            return Status::Corruption(
+                "hash block routing segment iterator missing");
+          }
+          iter->SeekToFirst();
+          if (!iter->Valid()) {
+            Status empty_iter_status = iter->status();
+            if (!empty_iter_status.ok()) {
+              return empty_iter_status;
+            }
+            ++merge_child->segment_pos;
+            continue;
+          }
+          merge_child->iter = std::move(iter);
+          return Status::OK();
+        }
+        return Status::OK();
+      };
+
+      for (auto& merge_child : merge_children) {
+        Status s = open_current_segment(&merge_child);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+
+      const auto& icmp = cfd->internal_comparator();
+      for (;;) {
+        size_t merge_child_index = merge_children.size();
+        for (size_t i = 0; i < merge_children.size(); ++i) {
+          const auto& candidate = merge_children[i];
+          if (candidate.iter == nullptr || !candidate.iter->Valid()) {
+            continue;
+          }
+          if (merge_child_index == merge_children.size() ||
+              icmp.Compare(candidate.iter->key(),
+                           merge_children[merge_child_index].iter->key()) < 0) {
+            merge_child_index = i;
+          }
+        }
+        if (merge_child_index == merge_children.size()) {
+          break;
+        }
+
+        HashBlockRoutingMergeChild& merge_child =
+            merge_children[merge_child_index];
+        Status s = emit_key(merge_child.iter->key(),
+                            merge_child.iter->value(), child_partition_id,
+                            merge_child.input_index,
+                            merge_child.is_source_file);
+        if (!s.ok()) {
+          return s;
+        }
+        if (manual_compaction_canceled_.load(std::memory_order_relaxed)) {
+          return Status::Incomplete(Status::SubCode::kManualCompactionPaused);
+        }
+        if (shutting_down_->load(std::memory_order_relaxed)) {
+          return Status::ShutdownInProgress("Database shutdown");
+        }
+        merge_child.iter->Next();
+        if (merge_child.iter->Valid()) {
+          continue;
+        }
+        s = merge_child.iter->status();
+        if (!s.ok()) {
+          return s;
+        }
+        ++merge_child.segment_pos;
+        s = open_current_segment(&merge_child);
+        if (!s.ok()) {
+          return s;
+        }
+      }
+      return Status::OK();
+    };
+
+    struct HashBlockRoutingChildStream {
+      std::vector<const HashBlockRoutingSegment*> segments;
+      size_t pos = 0;
+      size_t input_index = 0;
+
+      const HashBlockRoutingSegment* Current() const {
+        return pos < segments.size() ? segments[pos] : nullptr;
+      }
+    };
+
+    std::vector<HashBlockRoutingChildStream> streams;
+    streams.reserve(std::min(child.segments.size(), inputs.size()));
+    std::vector<size_t> input_to_stream(inputs.size(),
+                                        std::numeric_limits<size_t>::max());
+    for (const auto& segment : child.segments) {
+      status = require_segment_bounds_exact(segment);
+      if (!status.ok()) {
+        break;
+      }
+      if (segment.input_index >= inputs.size()) {
+        status = Status::Corruption("hash block routing input missing");
+        break;
+      }
+      size_t stream_index = input_to_stream[segment.input_index];
+      if (stream_index == std::numeric_limits<size_t>::max()) {
+        stream_index = streams.size();
+        input_to_stream[segment.input_index] = stream_index;
+        HashBlockRoutingChildStream stream;
+        stream.input_index = segment.input_index;
+        streams.emplace_back(std::move(stream));
+      }
+      streams[stream_index].segments.push_back(&segment);
+    }
+
+    auto pick_min_stream = [&]() {
+      const auto& icmp = cfd->internal_comparator();
+      size_t min_stream = streams.size();
+      for (size_t stream_index = 0; stream_index < streams.size();
+           ++stream_index) {
+        const HashBlockRoutingSegment* candidate =
+            streams[stream_index].Current();
+        if (candidate == nullptr) {
+          continue;
+        }
+        if (min_stream == streams.size()) {
+          min_stream = stream_index;
+          continue;
+        }
+        const HashBlockRoutingSegment* current =
+            streams[min_stream].Current();
+        assert(current != nullptr);
+        int cmp = icmp.Compare(candidate->SmallestKey(),
+                               current->SmallestKey());
+        if (cmp == 0) {
+          cmp = icmp.Compare(candidate->LargestKey(), current->LargestKey());
+        }
+        if (cmp < 0) {
+          min_stream = stream_index;
+        }
+      }
+      return min_stream;
+    };
+
+    if (status.ok()) {
+      status = OpenCompactionOutputFile(child_state, outputs);
+    }
+    if (status.ok()) {
+      if (output_logical_level < bottom_logical_level) {
+        outputs.ReserveHashRouteEntries(child.partition_id, metadata_reserve);
+      }
+
+      const auto& icmp = cfd->internal_comparator();
+      while (status.ok()) {
+        const size_t first_stream = pick_min_stream();
+        if (first_stream == streams.size()) {
+          break;
+        }
+
+        std::vector<HashBlockRoutingWindowSegment> window;
+        window.reserve(streams.size());
+        const HashBlockRoutingSegment* first =
+            streams[first_stream].Current();
+        assert(first != nullptr);
+        std::string window_max = first->LargestKey().ToString();
+        window.push_back({first, first_stream});
+        ++streams[first_stream].pos;
+
+        for (;;) {
+          const size_t next_stream = pick_min_stream();
+          if (next_stream == streams.size()) {
+            break;
+          }
+          const HashBlockRoutingSegment* next =
+              streams[next_stream].Current();
+          assert(next != nullptr);
+          if (icmp.Compare(next->SmallestKey(), Slice(window_max)) > 0) {
+            break;
+          }
+          window.push_back({next, next_stream});
+          if (icmp.Compare(next->LargestKey(), Slice(window_max)) > 0) {
+            window_max = next->LargestKey().ToString();
+          }
+          ++streams[next_stream].pos;
+        }
+
+        if (window.size() == 1) {
+          status = emit_non_overlapping_segment(*window[0].segment,
+                                                child.partition_id);
+        } else {
+          status = emit_key_level_merge_segments(window, child.partition_id);
+        }
+      }
+    }
+
+    if (status.ok()) {
+      status = flush_cleanup_group();
+    }
+    if (outputs.HasBuilder()) {
+      status = FinishCompactionOutputFile(status, child_state, outputs,
+                                          empty_next_key, nullptr, nullptr);
+    }
+    child_state->status = status;
+    result.status = status;
+  };
+
+  std::vector<port::Thread> child_threads;
+  child_threads.reserve(children.size() > 0 ? children.size() - 1 : 0);
+  for (size_t i = 1; i < children.size(); ++i) {
+    child_threads.emplace_back(process_child, i);
+  }
+  if (!children.empty()) {
+    process_child(0);
+  }
+  for (auto& thread : child_threads) {
+    thread.join();
+  }
+
+  Status status;
+  for (const auto& result : child_results) {
+    if (!result.status.ok()) {
+      status = result.status;
+      break;
+    }
+  }
+
+  if (status.ok()) {
+    for (auto& result : child_results) {
+      SubcompactionState* child_state = result.state.get();
+      RecordDroppedKeys(result.cleanup_stats, nullptr);
+      sub_compact->compaction_job_stats.Add(child_state->compaction_job_stats);
+      if (sub_compact->io_status.ok()) {
+        sub_compact->io_status = child_state->io_status;
+      }
+      if (sub_compact->hash_filter_delta && child_state->hash_filter_delta &&
+          !child_state->hash_filter_delta->empty()) {
+        sub_compact->hash_filter_delta->MergeFrom(
+            *child_state->hash_filter_delta);
+      }
+      sub_compact->MergeFinishedOutputsFrom(std::move(*child_state));
+    }
+  } else {
+    for (auto& result : child_results) {
+      if (result.state != nullptr) {
+        result.state->status = status;
+        result.state->Cleanup(table_cache_.get());
+      }
+    }
+  }
+
+  if (status.ok() && cfd->IsDropped()) {
+    status = Status::ColumnFamilyDropped(
+        "Column family dropped during compaction");
+  }
+  sub_compact->compaction_job_stats.cpu_micros =
+      db_options_.clock->CPUMicros() - prev_cpu_micros;
+  sub_compact->status = status;
+
+  NotifyOnSubcompactionCompleted(sub_compact);
+  return true;
+}
+
 void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   assert(sub_compact);
   assert(sub_compact->compaction);
@@ -1109,26 +2515,38 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
 
   uint64_t prev_cpu_micros = db_options_.clock->CPUMicros();
 
+  if (TryProcessHashBlockRoutingCompaction(sub_compact, prev_cpu_micros)) {
+    return;
+  }
+
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
 
   // Hash compaction state
   const bool is_hash_compaction =
       sub_compact->compaction->compaction_reason() ==
-      CompactionReason::kHashCompaction;
+          CompactionReason::kHashCompaction &&
+      UsesHashCompaction(cfd);
   int output_logical_level = 0;
   uint32_t input_logical_level = 0;
+  uint32_t bottom_logical_level = 0;
   uint32_t compacted_hash_input_file_count = 0;
   uint32_t hash_fanout = 0;
   const VersionStorageInfo* input_storage_info = nullptr;
+  std::unique_ptr<HashPathLocationCache> hash_path_location_cache;
   if (is_hash_compaction) {
     input_logical_level = sub_compact->compaction->hash_input_logical_level();
-    const uint32_t max_logical_level =
+    bottom_logical_level =
         static_cast<uint32_t>(std::max(0, cfd->ioptions()->num_levels - 1));
     output_logical_level =
-        static_cast<int>(std::min(input_logical_level + 1, max_logical_level));
+        static_cast<int>(std::min(input_logical_level + 1,
+                                  bottom_logical_level));
     hash_fanout = cfd->ioptions()->hash_fanout;
     input_storage_info =
         sub_compact->compaction->input_version()->storage_info();
+    if (input_storage_info != nullptr) {
+      hash_path_location_cache =
+          std::make_unique<HashPathLocationCache>(*input_storage_info);
+    }
     for (const auto* f : *sub_compact->compaction->inputs(0)) {
       if (f->logical_level == input_logical_level) {
         ++compacted_hash_input_file_count;
@@ -1382,6 +2800,21 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       };
 
   Status status;
+  std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint32_t>>
+      hash_output_file_ordinals;
+  const auto hash_output_file_ordinal =
+      [&hash_output_file_ordinals](const uint32_t partition_id,
+                                   const uint64_t file_number) {
+        auto& file_ordinals = hash_output_file_ordinals[partition_id];
+        const auto it = file_ordinals.find(file_number);
+        if (it != file_ordinals.end()) {
+          return it->second;
+        }
+        const uint32_t ordinal =
+            static_cast<uint32_t>(file_ordinals.size());
+        file_ordinals.emplace(file_number, ordinal);
+        return ordinal;
+      };
   TEST_SYNC_POINT_CALLBACK(
       "CompactionJob::ProcessKeyValueCompaction()::Processing",
       reinterpret_cast<void*>(
@@ -1409,39 +2842,77 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       break;
     }
 
-    // Populate cuckoo filters during hash compaction
-    if (sub_compact->hash_filter_delta && !c_iter->IsDeleteRangeSentinelKey()) {
+    if (is_hash_compaction && cfd->ioptions()->hash_cuckoo_filter_enabled &&
+        !c_iter->IsDeleteRangeSentinelKey()) {
       if (const Slice user_key = c_iter->user_key();
           user_key.size() >= HashKeyAdapter::kPrefixLen) {
         const auto hash_value = HashKeyAdapter::ExtractHashValue(user_key);
         const auto filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
         const auto source_partition_id = HashTreeRouting::GlobalPartitionIndex(
             hash_fanout, input_logical_level, hash_value);
-        if (auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
-            filter_mgr != nullptr) {
+        uint32_t destination_partition_id = 0;
+        KSE route_kse;
+        bool has_route_kse = false;
+        uint16_t block_ordinal = kHashInvalidBlockOrdinal;
+        bool route_entry_added = true;
+        bool hash_collision = false;
+        if (static_cast<uint32_t>(output_logical_level) <
+            bottom_logical_level) {
+          destination_partition_id = HashTreeRouting::GlobalPartitionIndex(
+              hash_fanout, static_cast<uint32_t>(output_logical_level),
+              hash_value);
+          FileMetaData* output_meta = sub_compact->Current().GetMetaData();
+          if (input_storage_info != nullptr && output_meta != nullptr &&
+              TryComputeHashCompactionOutputKSE(
+                  *input_storage_info, hash_value,
+                  static_cast<uint32_t>(output_logical_level),
+                  hash_path_location_cache.get(), &route_kse,
+                  hash_output_file_ordinal(destination_partition_id,
+                                           output_meta->fd.GetNumber()))) {
+            has_route_kse = true;
+            block_ordinal =
+                sub_compact->Current().AddHashRouteEntryForKey(
+                    c_iter->key(), destination_partition_id, hash_value,
+                    route_kse.value, &route_entry_added, &hash_collision);
+          }
+          if (!has_route_kse) {
+            status = Status::Corruption(
+                "hash compaction output key missing route-shard KSE");
+            break;
+          }
+        }
+
+        if (sub_compact->hash_filter_delta != nullptr) {
+          auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
           KSE kse;
-          if (filter_mgr->LookupInFilter(
-                  sub_compact->compaction->input_version()->hash_filter_state(),
+          uint16_t source_block_ordinal = kHashInvalidBlockOrdinal;
+          const bool source_matches = filter_mgr != nullptr &&
+              filter_mgr->LookupInFilter(
+                  sub_compact->compaction->input_version()
+                      ->hash_filter_state(),
                   source_partition_id, filter_key,
-                  &kse) == HashFilterLookupResult::kHit &&
+                  &kse, &source_block_ordinal) ==
+                      HashFilterLookupResult::kHit &&
               input_storage_info != nullptr &&
               HashFilterEntryBelongsToCompactedInputs(
                   *input_storage_info, hash_value, input_logical_level,
-                  compacted_hash_input_file_count,
-                  kse)) {
+                  compacted_hash_input_file_count, kse,
+                  hash_path_location_cache.get());
+          if (source_matches) {
             sub_compact->hash_filter_delta->AddDeleteIfMatch(
-                source_partition_id, filter_key, kse);
-            if (output_logical_level < cfd->ioptions()->num_levels - 1) {
-              const auto destination_partition_id =
-                  HashTreeRouting::GlobalPartitionIndex(
-                      hash_fanout, static_cast<uint32_t>(output_logical_level),
-                      hash_value);
-              sub_compact->hash_filter_delta->AddUpsertIfSourceMatches(
-                  destination_partition_id, filter_key, kse,
-                  source_partition_id, kse);
-              sub_compact->Current().AddHashRouteEntry(destination_partition_id,
-                                                       hash_value, kse.value);
-            }
+                source_partition_id, filter_key,
+                HashFilterEntry(kse, source_block_ordinal));
+          }
+          if (has_route_kse && route_entry_added &&
+              static_cast<uint32_t>(output_logical_level) <
+                  bottom_logical_level) {
+            sub_compact->hash_filter_delta->AddUpsert(
+                destination_partition_id, filter_key,
+                HashFilterEntry(route_kse, block_ordinal));
+          }
+          if (hash_collision) {
+            sub_compact->hash_filter_delta->RecordHashCollision(
+                destination_partition_id, filter_key);
           }
         }
       }
@@ -1833,7 +3304,7 @@ Status CompactionJob::InstallCompactionResults(
   assert(edit);
 
   std::shared_ptr<HashFilterDelta> hash_filter_delta;
-  if (IsIndexColumnFamilyName(compaction->column_family_data()->GetName()) &&
+  if (UsesHashCompaction(compaction->column_family_data()) &&
       compaction->column_family_data()->hash_cuckoo_filter_mgr()) {
     hash_filter_delta = std::make_shared<HashFilterDelta>();
   }
@@ -2042,6 +3513,13 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
 
   // Initialize a SubcompactionState::Output and add it to sub_compact->outputs
   uint64_t epoch_number = sub_compact->compaction->MinInputFileEpochNumber();
+  const uint32_t bottom_logical_level =
+      static_cast<uint32_t>(std::max(0, cfd->ioptions()->num_levels - 1));
+  const bool hash_compaction_output =
+      sub_compact->compaction->compaction_reason() ==
+          CompactionReason::kHashCompaction &&
+      UsesHashCompaction(cfd);
+  uint32_t output_logical_level = 0;
   {
     FileMetaData meta;
     meta.fd = FileDescriptor(file_number,
@@ -2051,13 +3529,11 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
     meta.epoch_number = epoch_number;
     meta.temperature = temperature;
     // Set logical_level for hash compaction output files
-    if (sub_compact->compaction->compaction_reason() ==
-        CompactionReason::kHashCompaction) {
-      const uint32_t max_logical_level = static_cast<uint32_t>(
-          std::max(0, cfd->ioptions()->num_levels - 1));
-      meta.logical_level = std::min(
+    if (hash_compaction_output) {
+      output_logical_level = std::min(
           sub_compact->compaction->hash_input_logical_level() + 1,
-          max_logical_level);
+          bottom_logical_level);
+      meta.logical_level = output_logical_level;
     }
     assert(!db_id_.empty());
     assert(!db_session_id_.empty());
@@ -2098,9 +3574,16 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
       cfd->GetName(), sub_compact->compaction->output_level(),
       bottommost_level_, TableFileCreationReason::kCompaction,
       0 /* oldest_key_time */, current_time, db_id_, db_session_id_,
-      sub_compact->compaction->max_output_file_size(), file_number);
+      sub_compact->compaction->max_output_file_size(), file_number,
+      hash_compaction_output && cfd->ioptions()->hash_cuckoo_filter_enabled &&
+          output_logical_level < bottom_logical_level);
 
   outputs.NewBuilder(tboptions);
+  if (hash_compaction_output &&
+      cfd->ioptions()->hash_cuckoo_filter_enabled &&
+      output_logical_level < bottom_logical_level) {
+    outputs.RequireHashRouteShardForPointKeys();
+  }
 
   LogFlush(db_options_.info_log);
   return s;
