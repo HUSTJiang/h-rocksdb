@@ -1307,6 +1307,9 @@ librocksdb_env_basic_test.a: $(OBJ_DIR)/env/env_basic_test.o $(LIB_OBJECTS) $(TE
 db_bench: $(OBJ_DIR)/tools/db_bench.o $(BENCH_OBJECTS) $(TESTUTIL) $(LIBRARY)
 	$(AM_LINK)
 
+gdct_simulation_bench: $(OBJ_DIR)/tools/gdct_simulation_bench.o $(LIBRARY)
+	$(AM_LINK)
+
 trace_analyzer: $(OBJ_DIR)/tools/trace_analyzer.o $(ANALYZE_OBJECTS) $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
@@ -1829,6 +1832,15 @@ point_lock_manager_test: utilities/transactions/lock/point/point_lock_manager_te
 	$(AM_LINK)
 
 transaction_test: $(OBJ_DIR)/utilities/transactions/transaction_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+delta_cuid_collector_test: $(OBJ_DIR)/delta/delta_cuid_collector_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+global_delete_count_table_test: $(OBJ_DIR)/delta/global_delete_count_table_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+gdct_txn_test: $(OBJ_DIR)/delta/gdct_txn_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 write_committed_transaction_ts_test: $(OBJ_DIR)/utilities/transactions/write_committed_transaction_ts_test.o $(TEST_LIBRARY) $(LIBRARY)

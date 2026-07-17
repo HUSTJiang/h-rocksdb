@@ -8,7 +8,9 @@
 #include <iterator>
 #include <limits>
 
+#include "delta/hotspot_manager.h"
 #include "db/blob/blob_fetcher.h"
+#include "db/column_family.h"
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/prefetch_buffer_collection.h"
@@ -36,7 +38,8 @@ CompactionIterator::CompactionIterator(
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
     const SequenceNumber preserve_time_min_seqno,
-    const SequenceNumber preclude_last_level_min_seqno)
+    const SequenceNumber preclude_last_level_min_seqno,
+    HotspotManager* hotspot_manager, bool enable_gdct_compaction_drop)
     : CompactionIterator(
           input, cmp, merge_helper, last_sequence, snapshots,
           earliest_write_conflict_snapshot, job_snapshot, snapshot_checker, env,
@@ -46,7 +49,8 @@ CompactionIterator::CompactionIterator(
           std::unique_ptr<CompactionProxy>(
               compaction ? new RealCompaction(compaction) : nullptr),
           compaction_filter, shutting_down, info_log, full_history_ts_low,
-          preserve_time_min_seqno, preclude_last_level_min_seqno) {}
+          preserve_time_min_seqno, preclude_last_level_min_seqno,
+          hotspot_manager, enable_gdct_compaction_drop) {}
 
 CompactionIterator::CompactionIterator(
     InternalIterator* input, const Comparator* cmp, MergeHelper* merge_helper,
@@ -64,7 +68,8 @@ CompactionIterator::CompactionIterator(
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
     const SequenceNumber preserve_time_min_seqno,
-    const SequenceNumber preclude_last_level_min_seqno)
+    const SequenceNumber preclude_last_level_min_seqno,
+    HotspotManager* hotspot_manager, bool enable_gdct_compaction_drop)
     : input_(input, cmp,
              !compaction || compaction->DoesInputReferenceBlobFiles()),
       cmp_(cmp),
@@ -81,6 +86,8 @@ CompactionIterator::CompactionIterator(
       blob_file_builder_(blob_file_builder),
       compaction_(std::move(compaction)),
       compaction_filter_(compaction_filter),
+      hotspot_manager_(hotspot_manager),
+      enable_gdct_compaction_drop_(enable_gdct_compaction_drop),
       shutting_down_(shutting_down),
       manual_compaction_canceled_(manual_compaction_canceled),
       bottommost_level_(!compaction_ ? false
@@ -462,6 +469,28 @@ void CompactionIterator::ProcessAbortedKey() {
   ++iter_stats_.num_record_drop_aborted;
 }
 
+bool CompactionIterator::IsGDCTCompactionDropEnabledForCF() const {
+  if (!enable_gdct_compaction_drop_ || hotspot_manager_ == nullptr) {
+    return false;
+  }
+  const Compaction* compaction =
+      compaction_ == nullptr ? nullptr : compaction_->real_compaction();
+  return compaction != nullptr && compaction->column_family_data() != nullptr &&
+         compaction->column_family_data()->IsGDCTEnabled();
+}
+
+bool CompactionIterator::ShouldDropForGDCTCompaction() const {
+  if (!IsGDCTCompactionDropEnabledForCF()) {
+    return false;
+  }
+  if (ikey_.type != kTypeValue && ikey_.type != kTypeBlobIndex &&
+      ikey_.type != kTypeWideColumnEntity) {
+    return false;
+  }
+  return hotspot_manager_->ShouldDropDuringCompaction(ikey_.user_key,
+                                                      ikey_.sequence);
+}
+
 void CompactionIterator::NextFromInput() {
   at_next_ = false;
   validity_info_.Invalidate();
@@ -628,6 +657,11 @@ void CompactionIterator::NextFromInput() {
 
     if (need_skip) {
       // This case is handled below.
+    } else if (ShouldDropForGDCTCompaction()) {
+      ++iter_stats_.num_record_drop_hidden;
+      ++iter_stats_.num_record_drop_obsolete;
+      AdvanceInputIter();
+      continue;
     } else if (clear_and_output_next_key_) {
       // In the previous iteration we encountered a single delete that we could
       // not compact out.  We will keep this Put, but can drop it's data.

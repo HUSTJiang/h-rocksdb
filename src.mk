@@ -321,6 +321,10 @@ LIB_SOURCES =                                                   \
   utilities/wal_filter.cc                                       \
   utilities/write_batch_with_index/write_batch_with_index.cc    \
   utilities/write_batch_with_index/write_batch_with_index_internal.cc    \
+  delta/diag_log.cc                                                       \
+  delta/hotspot_manager.cc                                                \
+  delta/delta_cuid_collector.cc                                          \
+  delta/global_delete_count_table.cc                             \
   utilities/transactions/gaussdb/gaussdb_txn_db.cc              \
   utilities/transactions/gaussdb/gaussdb_txn.cc                 \
   utilities/transactions/gaussdb/gaussdb_utils.cc               \
@@ -438,6 +442,7 @@ BENCH_MAIN_SOURCES =                                                    \
   db/range_del_aggregator_bench.cc                                      \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
+  tools/gdct_simulation_bench.cc                                        \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \
   utilities/persistent_cache/persistent_cache_bench.cc                  \
@@ -632,6 +637,9 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/transactions/optimistic_transaction_test.cc                 \
   utilities/transactions/lock/range/range_locking_test.cc               \
   utilities/transactions/transaction_test.cc                            \
+  delta/delta_cuid_collector_test.cc                                    \
+  delta/global_delete_count_table_test.cc                               \
+  delta/gdct_txn_test.cc                                                 \
   utilities/transactions/lock/point/point_lock_manager_test.cc          \
   utilities/transactions/write_prepared_transaction_test.cc             \
   utilities/transactions/write_unprepared_transaction_test.cc           \
