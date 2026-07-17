@@ -958,6 +958,10 @@ class DB {
     //      level, as well as the histogram of latency of single requests.
     static const std::string kCFFileHistogram;
 
+    // "rocksdb.delta-l0-stats" - returns Delta column-family specific L0
+    // partition observability as a multi-line string or a map property.
+    static const std::string kDeltaL0Stats;
+
     // "rocksdb.cf-write-stall-stats" - returns a multi-line string or
     //      map with statistics on CF-scope write stalls for a given CF
     // See`WriteStallStatsMapKeys` for structured representation of keys

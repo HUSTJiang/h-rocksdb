@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 #include "db/arena_wrapped_db_iter.h"
+#include "delta/hotspot_manager.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
@@ -263,6 +264,9 @@ Status GaussdbTxnDB::Initialize(
   assert(dbimpl != nullptr);
 
   db_impl_->SetSnapshotChecker(new GaussdbTxnSnapshotChecker(this));
+  if (auto* hotspot_manager = dbimpl->GetHotspotManager()) {
+    hotspot_manager->SetGaussdbTxnDB(this);
+  }
   // A callback to commit a single sub-batch
   class CommitSubBatchPreReleaseCallback : public PreReleaseCallback {
    public:
@@ -564,13 +568,14 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
     return nullptr;
   }
   snapshot_csn = options_cpy.snapshot_csn;
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   snapshot_seq = db_->GetLatestSequenceNumber();
-  if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+  if (!cfd->IsDeltaColumnFamily() && txn->GetSnapshot() != NULL &&
+      options.snapshot_csn != COMMITSEQNO_INVALID) {
     snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
   }
 
-  auto* cfd =
-      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   auto* state =
       new IteratorState(this, snapshot_seq, snapshot_csn, oldest_lsn, txn);
   auto* db_iter = db_impl_->NewIteratorImpl(
@@ -679,9 +684,30 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
       std::make_pair(kDisableGlobalSequenceNumber, batch_cnt));
   assert(ret.second);
   (void)ret;
+  std::vector<PendingMergeRecord> gdct_barrier_records;
+  bool gdct_barrier_wal_persist = false;
+  auto* hotspot_mgr = db_impl_->GetHotspotManager();
+  if (txn != nullptr && txn->validation_csn_ != kInvalidCsn &&
+      hotspot_mgr != nullptr && hotspot_mgr->IsGDCTBarrierWALPersistEnabled() &&
+      !txn->pending_gdct_fast_path_deletes_.empty()) {
+    gdct_barrier_wal_persist = true;
+    gdct_barrier_records.reserve(txn->pending_gdct_fast_path_deletes_.size());
+    for (const auto& pending : txn->pending_gdct_fast_path_deletes_) {
+      gdct_barrier_records.push_back({pending.gdct_key,
+                                      txn->merge_scan_min_csn_,
+                                      kDisableGlobalSequenceNumber});
+    }
+  }
   auto s = WriteBatchInternal::MarkCommitXIDAndCSNAndLSN(batch, txn_name, csn,
                                                          unprep_seqs);
   assert(s.ok());
+  if (gdct_barrier_wal_persist && !gdct_barrier_records.empty()) {
+    s = hotspot_mgr->AppendBarrierCommitLogData(
+        batch, txn->xid_, static_cast<uint64_t>(csn), gdct_barrier_records);
+    if (!s.ok()) {
+      return s;
+    }
+  }
   unprep_seqs.erase(kDisableGlobalSequenceNumber);
 
   const bool DISABLE_MEMTABLE = true;
@@ -703,9 +729,23 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   } else {
     pre_release_callback = &push_lsn_log;
   }
+  const bool set_gdct_tls =
+      txn != nullptr && txn->validation_csn_ != kInvalidCsn;
+  if (set_gdct_tls) {
+    auto& ctx = GetGDCTInterceptContext();
+    ctx.xid = txn->xid_;
+    ctx.scan_min_csn = txn->merge_scan_min_csn_;
+    ctx.intercepted_delete = false;
+    ctx.valid = true;
+  }
   s = db_impl_->WriteImpl(write_options, batch, nullptr, nullptr, no_log_ref,
                           !DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           pre_release_callback);
+  const bool intercepted_delete =
+      set_gdct_tls && GetGDCTInterceptContext().intercepted_delete;
+  if (set_gdct_tls) {
+    GetGDCTInterceptContext().valid = false;
+  }
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
   uint64_t prepare_seq = seq_used;
   if (txn != nullptr) {
@@ -713,6 +753,13 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   }
   if (!s.ok()) {
     return s;
+  }
+  if (txn != nullptr) {
+    MapXidToLsn(txn->xid_, seq_used);
+  }
+  if (intercepted_delete && hotspot_mgr != nullptr) {
+    hotspot_mgr->UpdatePendingMergePublishLSN(
+        txn->xid_, seq_used + static_cast<SequenceNumber>(batch_cnt) - 1);
   }
   if (do_one_write) {
     return s;

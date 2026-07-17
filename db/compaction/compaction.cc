@@ -459,6 +459,12 @@ bool Compaction::IsTrivialMove() const {
     return false;
   }
 
+  // GDCT reclamation is performed by CompactionIterator. A metadata-only
+  // move would bypass that visibility check and retain reclaimable versions.
+  if (cfd_ != nullptr && cfd_->IsGDCTEnabled()) {
+    return false;
+  }
+
   if (start_level_ == output_level_) {
     // It doesn't make sense if compaction picker picks files just to trivial
     // move to the same level.
