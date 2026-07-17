@@ -592,6 +592,12 @@ Status DBImpl::Recover(
     }
   }
 
+  if (s.ok() && !read_only) {
+    // Install the Delta runtime before WAL/XLOG replay so GDCT recovery log
+    // records are handled by the same component used at runtime.
+    InitializeHotspotManager();
+  }
+
   if (IsWalWriteToXlog() && recovery_ctx->stream_ != nullptr) {
     return RecoverFromXLOG(recovery_ctx);
   }
