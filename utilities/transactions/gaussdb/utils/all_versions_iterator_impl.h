@@ -76,6 +76,11 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
 
   ~AllVersionsIteratorForDelta() override;
 
+  // Delta merge uses these scan results to build a barrier that protects the
+  // rows observed by this iterator invocation.
+  SequenceNumber GetMaxVisibleLsn() const { return max_visible_lsn_; }
+  uint64_t GetMaxVisibleCsn() const { return max_visible_csn_; }
+
  private:
   void FindValid() override;
   void ClearBeforeSeek() override;
@@ -87,6 +92,8 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
   ParsedInternalKey last_valid_key_;
   CommitSequenceNumber last_delete_csn_;
   std::string last_valid_user_key_;
+  SequenceNumber max_visible_lsn_ = 0;
+  uint64_t max_visible_csn_ = 0;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

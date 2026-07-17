@@ -11,9 +11,45 @@
 #include "db/compaction/compaction_outputs.h"
 
 #include "db/builder.h"
+#include "db/delta_l0.h"
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+bool CompactionOutputs::IsDeltaIntraL0Compaction() const {
+  const auto* cfd = compaction_->column_family_data();
+  return !is_penultimate_level_ && compaction_->start_level() == 0 &&
+         compaction_->output_level() == 0 &&
+         cfd->IsDeltaL0PartitionEnabled() &&
+         cfd->delta_l0_partition_directory() != nullptr;
+}
+
+bool CompactionOutputs::LookupDeltaL0PartitionForKey(
+    const Slice& user_key, DeltaL0Partition* partition) {
+  if (!IsDeltaIntraL0Compaction()) {
+    return false;
+  }
+
+  uint64_t tableid = 0;
+  if (!TryParseDeltaTableIdFromUserKey(user_key, &tableid)) {
+    return false;
+  }
+  *partition = compaction_->column_family_data()
+                   ->delta_l0_partition_directory()
+                   ->LookupAndRegister(tableid);
+  return true;
+}
+
+bool CompactionOutputs::ShouldStopBeforeForDeltaL0Partition(
+    const Slice& user_key) {
+  DeltaL0Partition key_partition;
+  if (!LookupDeltaL0PartitionForKey(user_key, &key_partition) ||
+      !delta_l0_partition_valid_) {
+    return false;
+  }
+  return key_partition.partition_id != delta_l0_partition_.partition_id ||
+         key_partition.generation != delta_l0_partition_.generation;
+}
 
 void CompactionOutputs::NewBuilder(const TableBuilderOptions& tboptions) {
   builder_.reset(NewTableBuilder(tboptions, file_writer_.get()));
@@ -45,6 +81,17 @@ Status CompactionOutputs::Finish(const Status& intput_status,
   if (s.ok()) {
     meta->fd.file_size = current_bytes;
     meta->marked_for_compaction = builder_->NeedCompact();
+    MaybePopulateDeltaL0FileMeta(
+        compaction_->column_family_data()->GetName(),
+        is_penultimate_level_ ? compaction_->GetPenultimateLevel()
+                              : compaction_->output_level(),
+        compaction_->column_family_data()->IsDeltaL0PartitionEnabled(), meta);
+    if (IsDeltaIntraL0Compaction() && meta->delta_l0_meta.valid &&
+        delta_l0_partition_valid_) {
+      meta->delta_l0_meta.partition_id = delta_l0_partition_.partition_id;
+      meta->delta_l0_meta.partition_generation =
+          delta_l0_partition_.generation;
+    }
   }
   current_output().finished = true;
   stats_.bytes_written += current_bytes;
@@ -266,6 +313,10 @@ bool CompactionOutputs::ShouldStopBefore(const CompactionIterator& c_iter) {
     return true;
   }
 
+  if (ShouldStopBeforeForDeltaL0Partition(c_iter.user_key())) {
+    return true;
+  }
+
   // files output to Level 0 won't be split
   if (compaction_->output_level() == 0) {
     return false;
@@ -385,6 +436,13 @@ Status CompactionOutputs::AddToOutput(
 
   // Open output file if necessary
   if (!HasBuilder()) {
+    DeltaL0Partition partition;
+    if (LookupDeltaL0PartitionForKey(c_iter.user_key(), &partition)) {
+      delta_l0_partition_ = partition;
+      delta_l0_partition_valid_ = true;
+    } else {
+      delta_l0_partition_valid_ = false;
+    }
     s = open_file_func(*this);
     if (!s.ok()) {
       return s;

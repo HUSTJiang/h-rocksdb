@@ -171,6 +171,77 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionTypeFlags::kMutable}},
 };
 
+static std::unordered_map<std::string, OptionTypeInfo> delta_options_type_info =
+    {
+        {"enable_l0_partition",
+         {offsetof(struct DeltaOptions, enable_l0_partition),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_gdct",
+         {offsetof(struct DeltaOptions, enable_gdct), OptionType::kBoolean,
+          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+        {"enable_gdct_delete_fast_path",
+         {offsetof(struct DeltaOptions, enable_gdct_delete_fast_path),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_gdct_delete_fast_path_skip_duplicate_locks",
+         {offsetof(struct DeltaOptions,
+                   enable_gdct_delete_fast_path_skip_duplicate_locks),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_gdct_barrier_wal_persist",
+         {offsetof(struct DeltaOptions, enable_gdct_barrier_wal_persist),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"gdct_log_compact_size",
+         {offsetof(struct DeltaOptions, gdct_log_compact_size),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"gdct_flush_threshold_records",
+         {offsetof(struct DeltaOptions, gdct_flush_threshold_records),
+          OptionType::kUInt32T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"gdct_flush_interval_us",
+         {offsetof(struct DeltaOptions, gdct_flush_interval_us),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"gdct_compact_interval_us",
+         {offsetof(struct DeltaOptions, gdct_compact_interval_us),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"gdct_manifest_group_commit_records",
+         {offsetof(struct DeltaOptions, gdct_manifest_group_commit_records),
+          OptionType::kUInt32T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"gdct_manifest_group_commit_wait_us",
+         {offsetof(struct DeltaOptions, gdct_manifest_group_commit_wait_us),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"sharding_count",
+         {offsetof(struct DeltaOptions, sharding_count), OptionType::kUInt32T,
+          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+        {"l0_target_tables_per_partition",
+         {offsetof(struct DeltaOptions, l0_target_tables_per_partition),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_split_factor",
+         {offsetof(struct DeltaOptions, l0_split_factor), OptionType::kUInt64T,
+          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+        {"l0_min_tables_to_split",
+         {offsetof(struct DeltaOptions, l0_min_tables_to_split),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_max_partition_count",
+         {offsetof(struct DeltaOptions, l0_max_partition_count),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"l0_observed_table_ids_per_partition_snapshot",
+         {offsetof(struct DeltaOptions,
+                   l0_observed_table_ids_per_partition_snapshot),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+};
+
 static std::unordered_map<std::string, OptionTypeInfo>
     fifo_compaction_options_type_info = {
         {"max_table_files_size",
@@ -268,6 +339,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionTypeFlags::kMutable}},
         {"max_compaction_bytes",
          {offsetof(struct MutableCFOptions, max_compaction_bytes),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"delta_l0_partition_max_bytes",
+         {offsetof(struct MutableCFOptions, delta_l0_partition_max_bytes),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
         {"ignore_max_compaction_bytes_for_input",
@@ -775,6 +850,11 @@ static std::unordered_map<std::string, OptionTypeInfo>
             auto* cache = static_cast<std::shared_ptr<Cache>*>(addr);
             return Cache::CreateFromString(opts, value, cache);
           }}},
+        {"delta_options",
+         OptionTypeInfo::Struct(
+             "delta_options", &delta_options_type_info,
+             offsetof(struct ImmutableCFOptions, delta_options),
+             OptionVerificationType::kNormal, OptionTypeFlags::kNone)},
         {"user_key_has_db_rel_meta",
          {offsetof(struct ImmutableCFOptions, user_key_has_db_rel_meta),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -923,6 +1003,7 @@ ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
       compaction_thread_limiter(cf_options.compaction_thread_limiter),
       sst_partitioner_factory(cf_options.sst_partitioner_factory),
       blob_cache(cf_options.blob_cache),
+      delta_options(cf_options.delta_options),
       user_key_has_db_rel_meta(cf_options.user_key_has_db_rel_meta) {}
 
 ImmutableOptions::ImmutableOptions() : ImmutableOptions(Options()) {}
@@ -960,9 +1041,9 @@ uint64_t MultiplyCheckOverflow(uint64_t op1, double op2) {
 // when level_compaction_dynamic_level_bytes is true and leveled compaction
 // is used, the base level is not always L1, so precomupted max_file_size can
 // no longer be used. Recompute file_size_for_level from base level.
-uint64_t MaxFileSizeForLevel(const MutableCFOptions& cf_options,
-    int level, CompactionStyle compaction_style, int base_level,
-    bool level_compaction_dynamic_level_bytes) {
+uint64_t MaxFileSizeForLevel(const MutableCFOptions& cf_options, int level,
+                             CompactionStyle compaction_style, int base_level,
+                             bool level_compaction_dynamic_level_bytes) {
   if (!level_compaction_dynamic_level_bytes || level < base_level ||
       compaction_style != kCompactionStyleLevel) {
     assert(level >= 0);
@@ -1043,6 +1124,8 @@ void MutableCFOptions::Dump(Logger* log) const {
                  level0_stop_writes_trigger);
   ROCKS_LOG_INFO(log, "                     max_compaction_bytes: %" PRIu64,
                  max_compaction_bytes);
+  ROCKS_LOG_INFO(log, "          delta_l0_partition_max_bytes: %" PRIu64,
+                 delta_l0_partition_max_bytes);
   ROCKS_LOG_INFO(log, "    ignore_max_compaction_bytes_for_input: %s",
                  ignore_max_compaction_bytes_for_input ? "true" : "false");
   ROCKS_LOG_INFO(log, "                    target_file_size_base: %" PRIu64,
