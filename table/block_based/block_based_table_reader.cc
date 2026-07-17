@@ -2468,6 +2468,11 @@ Status BlockBasedTable::GetFromHashRouteDataBlock(
   if (!may_exist && ts_sz == 0) {
     return Status::NotSupported("hash route block ordinal did not match key");
   }
+  if (!biter.Valid() ||
+      rep_->internal_comparator.user_comparator()->CompareWithoutTimestamp(
+          ExtractUserKey(biter.key()), ExtractUserKey(key)) != 0) {
+    return Status::NotSupported("hash route block ordinal did not match key");
+  }
 
   for (; biter.Valid(); biter.Next()) {
     ParsedInternalKey parsed_key;

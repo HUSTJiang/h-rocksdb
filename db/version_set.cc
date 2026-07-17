@@ -5156,19 +5156,56 @@ void VersionStorageInfo::GenerateFilesByPartition(
     return;
   }
 
-  for (FileMetaData* f : files_[0]) {
-    Slice user_key = f->smallest.user_key();
-    if (user_key.size() < HashKeyAdapter::kPrefixLen) {
-      continue;
-    }
-    uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
-    uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
-        hash_fanout_, f->logical_level, hash_value);
-    files_by_partition_[partition_id].push_back(f);
-  }
-
   const uint32_t bottom_level =
       static_cast<uint32_t>(std::max(0, num_levels_ - 1));
+  for (int physical_level = 0; physical_level < num_levels_; ++physical_level) {
+    for (FileMetaData* f : files_[physical_level]) {
+      const Slice smallest_user_key = f->smallest.user_key();
+      if (smallest_user_key.size() < HashKeyAdapter::kPrefixLen) {
+        continue;
+      }
+      const uint32_t smallest_hash =
+          HashKeyAdapter::ExtractHashValue(smallest_user_key);
+      // Hash-compaction files normally live in physical L0 and carry their
+      // logical level in metadata. A manual compaction can move one to a
+      // physical level while retaining the old logical level, so the
+      // physical level is authoritative once it is nonzero.
+      const uint32_t logical_level =
+          physical_level == 0 ? f->logical_level
+                              : static_cast<uint32_t>(physical_level);
+      if (physical_level != 0 && f->logical_level != logical_level) {
+        f->logical_level = logical_level;
+      }
+      if (logical_level != bottom_level ||
+          f->largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+        const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
+            hash_fanout_, logical_level, smallest_hash);
+        files_by_partition_[partition_id].push_back(f);
+        continue;
+      }
+
+      // Bottom SSTs can span adjacent hash child partitions. Registering one
+      // only under its smallest-key partition makes a lookup on another
+      // covered child conclude that no bottom candidate exists. Non-bottom
+      // SSTs remain partition-local by construction, so only bottom files
+      // need this range expansion.
+      const uint32_t largest_hash =
+          HashKeyAdapter::ExtractHashValue(f->largest.user_key());
+      const uint32_t partition_bits =
+          FloorLog2(hash_fanout_) * (bottom_level + 1);
+      const uint32_t first_bucket = smallest_hash >> (32 - partition_bits);
+      const uint32_t last_bucket = largest_hash >> (32 - partition_bits);
+      if (last_bucket < first_bucket) {
+        continue;
+      }
+      for (uint32_t bucket = first_bucket; bucket <= last_bucket; ++bucket) {
+        files_by_partition_[HashTreeRouting::EncodePartitionId(bottom_level,
+                                                                bucket)]
+            .push_back(f);
+      }
+    }
+  }
+
   for (auto& [partition_id, files] : files_by_partition_) {
     const uint32_t logical_level =
         HashTreeRouting::PartitionLevel(partition_id);

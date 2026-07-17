@@ -1865,11 +1865,14 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
                                     const uint32_t hash_value,
                                     const size_t input_index,
                                     const bool is_source_file, KSE* kse_out,
-                                    bool* has_kse_out) {
+                                    bool* has_kse_out,
+                                    bool* source_entry_stale_out) {
       (void)input_index;
       assert(kse_out != nullptr);
       assert(has_kse_out != nullptr);
+      assert(source_entry_stale_out != nullptr);
       *has_kse_out = false;
+      *source_entry_stale_out = false;
       if (is_source_file) {
         const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
         if (auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
@@ -1879,16 +1882,18 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
           if (filter_mgr->LookupInFilter(
                   compaction->input_version()->hash_filter_state(),
                   source_partition_id, filter_key, &kse,
-                  &source_block_ordinal) ==
-                  HashFilterLookupResult::kHit &&
-              HashFilterEntryBelongsToCompactedInputs(
-                  *input_storage_info, hash_value, input_logical_level,
-                  compacted_file_count, kse, &hash_path_location_cache)) {
-            child_state->hash_filter_delta->AddDeleteIfMatch(
-                source_partition_id, filter_key,
-                HashFilterEntry(kse, source_block_ordinal));
-            *kse_out = kse;
-            *has_kse_out = true;
+                  &source_block_ordinal) == HashFilterLookupResult::kHit) {
+            if (HashFilterEntryBelongsToCompactedInputs(
+                    *input_storage_info, hash_value, input_logical_level,
+                    compacted_file_count, kse, &hash_path_location_cache)) {
+              child_state->hash_filter_delta->AddDeleteIfMatch(
+                  source_partition_id, filter_key,
+                  HashFilterEntry(kse, source_block_ordinal));
+              *kse_out = kse;
+              *has_kse_out = true;
+            } else {
+              *source_entry_stale_out = true;
+            }
           }
         }
       }
@@ -1907,6 +1912,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
                          const ParsedInternalKey& ikey,
                          const uint32_t hash_value, const KSE& kse,
                          const bool has_kse,
+                         const bool source_entry_stale,
                          const uint32_t child_partition_id) {
       if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen ||
           !IsHashBlockRoutingValueTypeSupported(ikey.type)) {
@@ -1943,7 +1949,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
           return Status::Corruption(
               "hash block routing output key missing route-shard KSE");
         }
-        if (route_entry_added) {
+        if (!source_entry_stale && route_entry_added) {
           child_state->hash_filter_delta->AddUpsert(
               child_partition_id, filter_key,
               HashFilterEntry(route_kse, block_ordinal));
@@ -1966,6 +1972,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       uint32_t hash_value = 0;
       KSE kse;
       bool has_kse = false;
+      bool source_entry_stale = false;
       uint32_t child_partition_id = 0;
     };
 
@@ -1994,7 +2001,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
                                      pending.sequence, pending.type);
       return write_key(Slice(pending.key), Slice(pending.value), pending_ikey,
                        pending.hash_value, pending.kse, pending.has_kse,
-                       pending.child_partition_id);
+                       pending.source_entry_stale, pending.child_partition_id);
     };
 
     auto flush_cleanup_group = [&]() {
@@ -2084,8 +2091,10 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
 
       KSE kse;
       bool has_kse = false;
+      bool source_entry_stale = false;
       s = consume_key_metadata(ikey, value, hash_value, input_index,
-                               is_source_file, &kse, &has_kse);
+                               is_source_file, &kse, &has_kse,
+                               &source_entry_stale);
       if (!s.ok()) {
         return s;
       }
@@ -2111,6 +2120,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       pending.hash_value = hash_value;
       pending.kse = kse;
       pending.has_kse = has_kse;
+      pending.source_entry_stale = source_entry_stale;
       pending.child_partition_id = child_partition_id;
       cleanup_group_has_single_delete =
           cleanup_group_has_single_delete || ikey.type == kTypeSingleDeletion;

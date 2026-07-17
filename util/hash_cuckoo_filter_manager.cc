@@ -76,6 +76,40 @@ uint8_t ExactRouteHashBitsForPartition(const uint32_t fanout,
   return prefix_bits < 32 ? static_cast<uint8_t>(32 - prefix_bits) : 32;
 }
 
+size_t ExactRouteFilterCapacityForPartition(const uint32_t default_capacity,
+                                            const uint32_t fanout,
+                                            const uint32_t partition_id) {
+  if (!HashTreeRouting::IsValidFanout(fanout)) {
+    return default_capacity;
+  }
+
+  // Keep explicitly small filters bounded: callers use them to trade filter
+  // residency for overflow fallback. The default 100,000-entry route filter
+  // is the compatibility case that needs the exact-domain floor below.
+  constexpr uint32_t kDefaultRouteFilterCapacity = 100000;
+  if (default_capacity < kDefaultRouteFilterCapacity) {
+    return default_capacity;
+  }
+
+  const uint8_t hash_bits =
+      ExactRouteHashBitsForPartition(fanout, partition_id);
+  // A route filter represents a hash by a 16-bit tag and one endpoint of a
+  // cuckoo edge.  Four slots per bucket mean this capacity yields enough
+  // buckets to cover the partition-local hash domain, except for the tiny
+  // unavoidable tag-zero gap.  Without this floor, F=2 level-0 filters with
+  // a nominal capacity of 100,000 receive only 32,768 buckets, although they
+  // need 65,536 to encode a 31-bit suffix.
+  constexpr uint8_t kTagBits = 16;
+  constexpr uint8_t kSlotsPerBucketBits = 2;
+  if (hash_bits <= kTagBits - kSlotsPerBucketBits) {
+    return default_capacity;
+  }
+  const uint8_t capacity_bits =
+      static_cast<uint8_t>(hash_bits - kTagBits + kSlotsPerBucketBits);
+  const size_t minimum_capacity = size_t{1} << capacity_bits;
+  return std::max(static_cast<size_t>(default_capacity), minimum_capacity);
+}
+
 uint64_t CurrentMicros(const HashCuckooFilterManager& mgr) {
   if (mgr.runtime_options().env != nullptr) {
     return mgr.runtime_options().env->NowMicros();
@@ -486,16 +520,12 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
         [&](uint32_t hash_value, const HashFilterEntry& entry) {
           const auto [it, inserted] = latest_entries.emplace(hash_value, entry);
           if (!inserted) {
-            result.bucket_miss_inexact_keys.push_back(
-                HashKeyAdapter::MakeFilterKey(hash_value) |
-                HashFilterDelta::kHashCollisionMarker);
-            // New route shards publish only one entry per full user key.
-            // Therefore another raw-hash occurrence is a collision. Older
-            // route shards can contain duplicate internal versions; marking
-            // those conservatively is still safe and remains per-bitset slot.
-            if (it->second.kse != entry.kse) {
-              it->second = entry;
-            }
+            // Separate SSTs commonly contain successive versions of the same
+            // user key. Route shards do not retain the full user key, so a
+            // repeated raw hash here cannot be distinguished from that normal
+            // case. Same-SST collisions are marked by the route-shard writer;
+            // across SSTs retain the newest route entry, matching ApplyDelta.
+            it->second = entry;
           }
           ++entries_in_file;
           return Status::OK();
@@ -523,7 +553,9 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
   if (result.post_compaction_unique_entries == 0) {
     // Empty partition is safe: publish an empty filter and clear miss bits.
     result.filter = std::make_unique<CuckooFilter>(
-        mgr.default_capacity(),
+        ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
+                                             input_snapshot.hash_fanout,
+                                             partition_id),
         ExactRouteHashBitsForPartition(input_snapshot.hash_fanout,
                                        partition_id));
     result.rebuilt = true;
@@ -536,7 +568,9 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
     return result;
   }
   result.filter = std::make_unique<CuckooFilter>(
-      mgr.default_capacity(),
+      ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
+                                           input_snapshot.hash_fanout,
+                                           partition_id),
       ExactRouteHashBitsForPartition(input_snapshot.hash_fanout,
                                      partition_id));
   for (const auto& [hash_value, entry] : latest_entries) {
@@ -833,7 +867,9 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     }
 
     auto filter = std::make_shared<CuckooFilter>(
-        mgr.default_capacity(),
+        ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
+                                             storage_info.hash_fanout(),
+                                             partition_id),
         ExactRouteHashBitsForPartition(storage_info.hash_fanout(),
                                        partition_id));
     std::unordered_map<uint32_t, HashFilterEntry> latest_entries;
@@ -853,15 +889,11 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
               const auto [it, inserted] =
                   latest_entries.emplace(hash_value, entry);
               if (!inserted) {
-                RecordHashCollisionMark(
-                    state, partition_id,
-                    HashKeyAdapter::MakeFilterKey(hash_value));
-                // A repeated raw hash is unsafe for direct routing. Route
-                // shards generated by current code deduplicate full user
-                // keys, while old shards may only add conservative fallback.
-                if (it->second.kse != entry.kse) {
-                  it->second = entry;
-                }
+                // Across SSTs, the normal case is a newer version of the same
+                // user key. The route shard carries no user-key identity, so
+                // preserve the latest entry just as incremental deltas do.
+                // Same-SST raw-hash collisions are recorded by the writer.
+                it->second = entry;
               }
               ++entries_in_file;
               return Status::OK();
@@ -1272,8 +1304,10 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     } else {
       const uint8_t route_hash_bits =
           ExactRouteHashBitsForPartition(hash_fanout, partition_id);
-      next_filter =
-          std::make_unique<CuckooFilter>(default_capacity_, route_hash_bits);
+      next_filter = std::make_unique<CuckooFilter>(
+          ExactRouteFilterCapacityForPartition(default_capacity_, hash_fanout,
+                                               partition_id),
+          route_hash_bits);
     }
     const auto find_unique_slot = [&](const uint64_t hash_key,
                                       CuckooFilter::SlotMatch* match) {

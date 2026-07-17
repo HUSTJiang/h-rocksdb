@@ -948,6 +948,56 @@ TEST_F(HashCompactionIntegrationTest,
 }
 
 TEST_F(HashCompactionIntegrationTest,
+       HashRouteReadsCurrentInputWhileItIsBeingCompacted) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  const std::string key = "compacting_input_route_key";
+  const std::string expected_value = "compacting_input_route_value";
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, expected_value));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  auto* cfd = GetDefaultCfd(db.get());
+  ASSERT_NE(cfd, nullptr);
+  auto* storage_info = cfd->current()->storage_info();
+  ASSERT_NE(storage_info, nullptr);
+  const auto& level_zero_files = storage_info->LevelFiles(0);
+  ASSERT_EQ(level_zero_files.size(), 1U);
+  FileMetaData* input_file = level_zero_files.front();
+  ASSERT_NE(input_file, nullptr);
+
+  std::atomic<uint32_t> direct_route_reads{0};
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::GetFromHashRouteDataBlock:Begin",
+      [&](void*) {
+        direct_route_reads.fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Compaction does not mutate its inputs. Until a new Version is installed,
+  // the input file and its route entry remain the current read view.
+  input_file->being_compacted = true;
+  std::string value;
+  const Status s = db->Get(ReadOptions(), index_cf.get(), key, &value);
+  input_file->being_compacted = false;
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(s);
+  ASSERT_EQ(value, expected_value);
+  ASSERT_GT(direct_route_reads.load(std::memory_order_relaxed), 0U);
+}
+
+TEST_F(HashCompactionIntegrationTest,
        OverflowBucketMissesKeepOrdinaryMissesAuthoritative) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);

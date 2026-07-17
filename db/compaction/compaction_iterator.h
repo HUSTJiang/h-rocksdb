@@ -309,7 +309,10 @@ class CompactionIterator {
       SequenceNumber in, SequenceNumber* prev_snapshot);
 
   inline bool KeyCommitted(SequenceNumber sequence) {
-    return GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
+    return current_key_state_ == KeyState::kCommittedAndInJobSnapshot ||
+           snapshot_checker_ == nullptr ||
+           snapshot_checker_->CheckInSnapshot(sequence, job_snapshot_) ==
+               SnapshotCheckerResult::kInSnapshot;
   }
 
   inline KeyState GetKeyState(SequenceNumber sequence) {

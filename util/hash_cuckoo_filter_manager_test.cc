@@ -293,6 +293,28 @@ TEST_F(HashCuckooFilterManagerTest,
 }
 
 TEST_F(HashCuckooFilterManagerTest,
+       ApplyDeltaExpandsF2FilterForFullRouteSuffix) {
+  // F=2 level-0 routing leaves 31 hash bits. A nominal capacity of 100,000
+  // otherwise allocates only 32,768 buckets, which cannot encode this valid
+  // high suffix and would silently turn its route entry into a miss.
+  HashCuckooFilterManager mgr(/*default_capacity=*/100000);
+  constexpr uint32_t kPartition = 1;
+  constexpr uint64_t kRawHash = 0xfbf7b239U;
+  HashFilterDelta delta;
+  delta.AddUpsert(kPartition, kRawHash, KSE{7});
+
+  const auto state = mgr.ApplyDelta(mgr.NewVersionState(/*generation=*/0),
+                                    delta, /*generation=*/1,
+                                    /*storage_info=*/nullptr,
+                                    /*hash_fanout=*/2);
+  const auto* filter = state->FindPartitionBaseFilter(kPartition);
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(*filter, nullptr);
+  ASSERT_EQ((*filter)->ExactRouteHashBits(), 31U);
+  AssertLookupHit(&mgr, state, kPartition, kRawHash, /*kse=*/7);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
        CompactionStyleMoveKeepsNewSourceWhenSourceChanged) {
   HashCuckooFilterManager mgr(/*default_capacity=*/10000);
 
