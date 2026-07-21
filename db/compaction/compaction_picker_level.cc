@@ -13,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -91,6 +92,9 @@ bool HasBlockingDeltaL0FilesForParallelRegion(
     const VersionStorageInfo& storage_info,
     const DeltaL0PartitionDirectory& directory,
     const DeltaL0CurrentPartitionRegion& region);
+
+bool ExpandDeltaL0IntraL0InputsToEpochRangeClosure(
+    const VersionStorageInfo& vstorage, CompactionInputFiles* inputs);
 
 bool RestoreDeltaL0DirectoryFromStorage(const VersionStorageInfo& storage_info,
                                         DeltaL0PartitionDirectory* directory) {
@@ -395,6 +399,10 @@ bool TryPickDeltaParallelIntraL0Compaction(
                                &candidate_inputs)) {
       continue;
     }
+    if (!ExpandDeltaL0IntraL0InputsToEpochRangeClosure(*vstorage,
+                                                       &candidate_inputs)) {
+      continue;
+    }
     if (!CanRunParallelL0Compaction(
             picker, cf_name, vstorage, candidate_inputs.files,
             /*use_delta_l0_partition_priority=*/true, mutable_db_options)) {
@@ -578,6 +586,87 @@ std::vector<FileMetaData*> BuildDeltaL0IntraL0CompactionCandidates(
         });
   }
   return prioritized_files;
+}
+
+// Intra-L0 outputs inherit the minimum input epoch. Every live L0 file with
+// that epoch that overlaps the resulting key range must therefore be removed
+// by the same compaction. Partition priority only selects the initial work;
+// it cannot bypass this epoch-range closure.
+bool ExpandDeltaL0IntraL0InputsToEpochRangeClosure(
+    const VersionStorageInfo& vstorage, CompactionInputFiles* inputs) {
+  assert(inputs != nullptr);
+  assert(inputs->level == 0);
+  if (inputs->empty()) {
+    return false;
+  }
+
+  const InternalKeyComparator* const icmp = vstorage.InternalComparator();
+  assert(icmp != nullptr);
+
+  uint64_t output_epoch = std::numeric_limits<uint64_t>::max();
+  std::unordered_set<FileMetaData*> selected;
+  selected.reserve(inputs->files.size());
+  for (FileMetaData* file_meta : inputs->files) {
+    if (file_meta == nullptr || file_meta->being_compacted) {
+      return false;
+    }
+    output_epoch = std::min(output_epoch, file_meta->epoch_number);
+    selected.insert(file_meta);
+  }
+
+  const std::vector<FileMetaData*>& level_files = vstorage.LevelFiles(0);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    InternalKey smallest;
+    InternalKey largest;
+    bool has_range = false;
+    for (FileMetaData* file_meta : inputs->files) {
+      if (!has_range) {
+        smallest = file_meta->smallest;
+        largest = file_meta->largest;
+        has_range = true;
+        continue;
+      }
+      if (icmp->Compare(file_meta->smallest, smallest) < 0) {
+        smallest = file_meta->smallest;
+      }
+      if (icmp->Compare(file_meta->largest, largest) > 0) {
+        largest = file_meta->largest;
+      }
+    }
+    assert(has_range);
+
+    for (FileMetaData* file_meta : level_files) {
+      if (file_meta == nullptr || selected.count(file_meta) != 0 ||
+          file_meta->epoch_number != output_epoch) {
+        continue;
+      }
+      const bool overlaps = icmp->Compare(file_meta->smallest, largest) <= 0 &&
+                            icmp->Compare(file_meta->largest, smallest) >= 0;
+      if (!overlaps) {
+        continue;
+      }
+      // A concurrent compaction owns this sibling, so this candidate cannot
+      // safely create an output with the same epoch and overlapping range.
+      if (file_meta->being_compacted) {
+        return false;
+      }
+      selected.insert(file_meta);
+      inputs->files.push_back(file_meta);
+      changed = true;
+    }
+  }
+
+  // Restore the Version's canonical L0 order for downstream iterators.
+  inputs->files.clear();
+  inputs->files.reserve(selected.size());
+  for (FileMetaData* file_meta : level_files) {
+    if (selected.count(file_meta) != 0) {
+      inputs->files.push_back(file_meta);
+    }
+  }
+  return true;
 }
 
 // A class to build a leveled compaction step-by-step.
@@ -1442,9 +1531,8 @@ bool LevelCompactionBuilder::PickIntraL0Compaction(
       old_parent_directory_ptr = &old_parent_directory;
     }
     const std::vector<FileMetaData*> prioritized_level_files =
-        BuildDeltaL0IntraL0CompactionCandidates(level_files,
-                                                mutable_cf_options_,
-                                                old_parent_directory_ptr);
+        BuildDeltaL0IntraL0CompactionCandidates(
+            level_files, mutable_cf_options_, old_parent_directory_ptr);
     if (has_running_l0_compactions) {
       return TryPickDeltaParallelIntraL0Compaction(
           compaction_picker_, cf_name_, vstorage_, prioritized_level_files,
@@ -1455,14 +1543,26 @@ bool LevelCompactionBuilder::PickIntraL0Compaction(
             prioritized_level_files, kMinFilesForIntraL0Compaction,
             std::numeric_limits<uint64_t>::max(),
             mutable_cf_options_.max_compaction_bytes, &start_level_inputs_)) {
-      return true;
+      if (ExpandDeltaL0IntraL0InputsToEpochRangeClosure(*vstorage_,
+                                                        &start_level_inputs_)) {
+        return true;
+      }
+      start_level_inputs_.clear();
     }
-    start_level_inputs_.clear();
   }
-  return FindIntraL0Compaction(level_files, kMinFilesForIntraL0Compaction,
-                               std::numeric_limits<uint64_t>::max(),
-                               mutable_cf_options_.max_compaction_bytes,
-                               &start_level_inputs_);
+  if (FindIntraL0Compaction(level_files, kMinFilesForIntraL0Compaction,
+                            std::numeric_limits<uint64_t>::max(),
+                            mutable_cf_options_.max_compaction_bytes,
+                            &start_level_inputs_)) {
+    if (use_delta_l0_partition_priority &&
+        !ExpandDeltaL0IntraL0InputsToEpochRangeClosure(*vstorage_,
+                                                       &start_level_inputs_)) {
+      start_level_inputs_.clear();
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 }  // namespace
 

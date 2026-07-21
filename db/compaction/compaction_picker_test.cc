@@ -428,6 +428,79 @@ TEST_F(CompactionPickerTest, DeltaL0AllowsParallelIntraL0AcrossPartitions) {
   CleanupTestCompaction(&level_compaction_picker, second.get());
 }
 
+TEST_F(CompactionPickerTest,
+       DeltaL0IntraCompactionClosesSameEpochOverlappingSibling) {
+  NewVersionStorage(6, kCompactionStyleLevel);
+  cf_name_ = "delta";
+  mutable_cf_options_.level0_file_num_compaction_trigger = 3;
+  mutable_cf_options_.max_compaction_bytes = 1000;
+  mutable_cf_options_.delta_l0_partition_max_bytes = 100;
+
+  // This partition is selected first and establishes a running L0->L1
+  // compaction. Its table range does not overlap the target partition.
+  for (uint32_t file_number = 1; file_number <= 4; ++file_number) {
+    const std::string smallest = std::to_string(900 + (file_number - 1) * 10);
+    const std::string largest = std::to_string(909 + (file_number - 1) * 10);
+    Add(0, file_number, smallest.c_str(), largest.c_str(), 100U, 0, file_number,
+        file_number, 0, false, Temperature::kUnknown,
+        kUnknownOldestAncesterTime, Slice(), Slice(), 40U);
+    file_map_[file_number].first->delta_l0_meta = {true, 11, 1, 1, 32};
+  }
+
+  // Files 5-8 form the initial intra-L0 candidate. File 9 is intentionally
+  // large, so the generic picker stops before it even though its same-epoch
+  // range lies within the candidate envelope.
+  const std::vector<std::pair<std::string, std::string>> target_ranges = {
+      {"100", "109"},
+      {"300", "399"},
+      {"400", "499"},
+      {"500", "599"},
+      {"110", "199"}};
+  for (uint32_t index = 0; index < target_ranges.size(); ++index) {
+    const uint32_t file_number = 5 + index;
+    const SequenceNumber sequence = 200 - index;
+    Add(0, file_number, target_ranges[index].first.c_str(),
+        target_ranges[index].second.c_str(), index == 4 ? 100U : 10U, 0,
+        sequence, sequence, 0, false, Temperature::kUnknown,
+        kUnknownOldestAncesterTime, Slice(), Slice(), 31U);
+    file_map_[file_number].first->delta_l0_meta = {true, 22, 1, 1000, 1032};
+  }
+
+  // Keep the target partition on the intra-L0 path while the other partition
+  // has the cross-level compaction in progress.
+  Add(1, 10U, "100", "599", 10U, 0, 10U, 10U, 0, false, Temperature::kUnknown,
+      kUnknownOldestAncesterTime, Slice(), Slice(), 10U);
+  vstorage_->LevelFiles(1)[0]->being_compacted = true;
+
+  UpdateVersionStorageInfo();
+  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(1, first->output_level());
+  ASSERT_EQ(11U, first->input(0, 0)->delta_l0_meta.partition_id);
+
+  std::unique_ptr<Compaction> second(level_compaction_picker.PickCompaction(
+      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
+      &log_buffer_));
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(0, second->start_level());
+  ASSERT_EQ(0, second->output_level());
+  ASSERT_EQ(5U, second->num_input_files(0));
+  bool includes_same_epoch_sibling = false;
+  for (size_t i = 0; i < second->num_input_files(0); ++i) {
+    const FileMetaData* const input = second->input(0, i);
+    ASSERT_EQ(22U, input->delta_l0_meta.partition_id);
+    if (input->fd.GetNumber() == 9U) {
+      includes_same_epoch_sibling = true;
+    }
+  }
+  ASSERT_TRUE(includes_same_epoch_sibling);
+
+  CleanupTestCompaction(&level_compaction_picker, first.get());
+  CleanupTestCompaction(&level_compaction_picker, second.get());
+}
+
 TEST_F(CompactionPickerTest, DeltaL0RespectsConfiguredParallelismLimit) {
   NewVersionStorage(6, kCompactionStyleLevel);
   cf_name_ = "delta";
