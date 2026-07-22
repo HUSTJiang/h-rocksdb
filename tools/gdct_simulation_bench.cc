@@ -53,6 +53,9 @@ struct SimConfig {
   std::string db_root = "/home/wam/h-rocksdb/a_test_tmp/simulation";
   std::string archive_log_dir;
   std::string mode = "all";
+  // "delta" keeps vanilla on the Delta transaction path. "default" is
+  // retained for an apples-to-apples comparison with historical baselines.
+  std::string vanilla_workload_cf = "delta";
   std::string workload_model = "table_active";
   std::string table_assignment = "contiguous";
   uint32_t table_id_base = 1;
@@ -751,10 +754,9 @@ ModeFeatures FeaturesForMode(const SimConfig& config,
   return features;
 }
 
-bool UseDefaultColumnFamilyForWorkload(const std::string&) {
-  // Keep every comparison on the Delta CF. "vanilla" disables the Delta
-  // optimizations but must retain the same transaction and visibility path.
-  return false;
+bool UseDefaultColumnFamilyForWorkload(const SimConfig& config,
+                                       const std::string& mode) {
+  return mode == "vanilla" && config.vanilla_workload_cf == "default";
 }
 
 // for delta HUST
@@ -1685,7 +1687,7 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
 void OpenDB(const SimConfig& config, const std::string& mode,
             const std::string& db_path, SimContext* ctx) {
   const std::string cf_name = "delta";
-  const bool use_default_cf = UseDefaultColumnFamilyForWorkload(mode);
+  const bool use_default_cf = UseDefaultColumnFamilyForWorkload(config, mode);
   Env* base_env = ctx->options.env != nullptr ? ctx->options.env : Env::Default();
 
   ctx->options.create_if_missing = true;
@@ -2292,6 +2294,7 @@ SimConfig ParseArgs(int argc, char** argv) {
     std::string val = arg.substr(pos + 1);
     if (key == "db_root") c.db_root = val;
     else if (key == "mode") c.mode = val;
+    else if (key == "vanilla_workload_cf") c.vanilla_workload_cf = val;
     else if (key == "archive_log_dir") c.archive_log_dir = val;
     else if (key == "workload_model") c.workload_model = val;
     else if (key == "table_assignment") c.table_assignment = val;
@@ -2375,6 +2378,11 @@ SimConfig ParseArgs(int argc, char** argv) {
     std::cerr << "--workload_model must be table_active or legacy\n";
     std::exit(1);
   }
+  if (c.vanilla_workload_cf != "default" &&
+      c.vanilla_workload_cf != "delta") {
+    std::cerr << "--vanilla_workload_cf must be default or delta\n";
+    std::exit(1);
+  }
   if (c.update_percent > 100 || c.lifecycle_active_cuid_percent > 100 ||
       c.lifecycle_concurrent_writer_percent > 100) {
     std::cerr << "--update_percent, --lifecycle_active_cuid_percent and "
@@ -2438,6 +2446,7 @@ int main(int argc, char** argv) {
 
   std::cerr << "Config: cuid_count=" << config.cuid_count
             << " rows_per_cuid=" << config.rows_per_cuid
+            << " vanilla_workload_cf=" << config.vanilla_workload_cf
             << " workload_model=" << config.workload_model
             << " table_assignment=" << config.table_assignment
             << " table_count=" << config.table_count
