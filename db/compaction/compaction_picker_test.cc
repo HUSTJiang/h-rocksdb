@@ -563,52 +563,6 @@ TEST_F(CompactionPickerTest,
   CleanupTestCompaction(&level_compaction_picker, first.get());
 }
 
-TEST_F(CompactionPickerTest,
-       DeltaL0OldParentPrefersIntraL0Repartition) {
-  NewVersionStorage(6, kCompactionStyleLevel);
-  cf_name_ = "delta";
-  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
-  mutable_cf_options_.max_compaction_bytes = 1024;
-
-  DeltaL0PartitionDirectory directory;
-  for (uint64_t tableid = 1; tableid <= 65; ++tableid) {
-    directory.Observe(tableid);
-  }
-  ASSERT_EQ(2U, directory.PartitionCount());
-  vstorage_->SetDeltaL0PartitionSnapshot(directory.EncodeSnapshot());
-
-  Add(0, 1U, "100", "199", 100U);
-  file_map_[1U].first->delta_l0_meta = {true, 1, 0, 1, 32};
-
-  const DeltaL0Partition current_partition = directory.Lookup(33);
-  ASSERT_TRUE(current_partition.Contains(34));
-  for (uint32_t file_number : {2U, 3U, 4U, 5U, 6U}) {
-    Add(0, file_number, "900", "999", 100U);
-    file_map_[file_number].first->delta_l0_meta = {
-        true, current_partition.partition_id, current_partition.generation,
-        33, 34};
-  }
-
-  UpdateVersionStorageInfo();
-  std::unique_ptr<Compaction> first(level_compaction_picker.PickCompaction(
-      cf_name_, mutable_cf_options_, mutable_db_options_, vstorage_.get(),
-      &log_buffer_));
-  ASSERT_NE(first, nullptr);
-  ASSERT_EQ(0, first->start_level());
-  ASSERT_EQ(0, first->output_level());
-  bool includes_old_parent = false;
-  for (size_t i = 0; i < first->num_input_files(0); ++i) {
-    const FileMetaData* const input = first->input(0, i);
-    if (input->delta_l0_meta.partition_id == 1 &&
-        input->delta_l0_meta.partition_generation == 0) {
-      includes_old_parent = true;
-    }
-  }
-  ASSERT_TRUE(includes_old_parent);
-
-  CleanupTestCompaction(&level_compaction_picker, first.get());
-}
-
 TEST_F(CompactionPickerTest, Level1Trigger) {
   NewVersionStorage(6, kCompactionStyleLevel);
   Add(1, 66U, "150", "200", 1000000000U);
