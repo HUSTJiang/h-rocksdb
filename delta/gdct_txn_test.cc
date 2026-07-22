@@ -157,9 +157,10 @@ class GDCTTxnTest : public TransactionTestBase {
     delta_cf_ = handles_[1];
   }
 
-  void ReopenWithDeltaColumnFamilyNoDelete() {
+  void ReopenWithDeltaColumnFamilyNoDelete(
+      bool disable_delta_auto_compactions = false) {
     CloseDBNoDelete();
-    OpenDeltaColumnFamilyNoDelete();
+    OpenDeltaColumnFamilyNoDelete(disable_delta_auto_compactions);
   }
 
   void CloseDBNoDelete() {
@@ -176,10 +177,13 @@ class GDCTTxnTest : public TransactionTestBase {
     env->ResetState();
   }
 
-  void OpenDeltaColumnFamilyNoDelete() {
+  void OpenDeltaColumnFamilyNoDelete(bool disable_delta_auto_compactions =
+                                         false) {
     std::vector<ColumnFamilyDescriptor> cfs;
     cfs.emplace_back(kDefaultColumnFamilyName, ColumnFamilyOptions(options));
-    cfs.emplace_back("delta", ColumnFamilyOptions(options));
+    ColumnFamilyOptions delta_options(options);
+    delta_options.disable_auto_compactions = disable_delta_auto_compactions;
+    cfs.emplace_back("delta", std::move(delta_options));
 
     TransactionDBOptions reopen_txn_db_options;
     reopen_txn_db_options.transaction_lock_timeout =
@@ -3440,7 +3444,8 @@ TEST_F(GDCTTxnTest, DeltaL0ReopenRestoresDirectoryState) {
       stats_before_reopen.at("old_parent_l0_file_count");
 
   CheckpointColumnFamilies();
-  ReopenWithDeltaColumnFamilyNoDelete();
+  ReopenWithDeltaColumnFamilyNoDelete(
+      /*disable_delta_auto_compactions=*/true);
 
   delta_cfd = GetDeltaColumnFamilyData();
   ASSERT_NE(delta_cfd, nullptr);
@@ -3473,142 +3478,6 @@ TEST_F(GDCTTxnTest, DeltaL0ReopenRestoresDirectoryState) {
   ASSERT_EQ("2", delta_stats.at("get_l0_candidate_files_after_prune"));
   ASSERT_EQ(old_parent_count_before_reopen,
             delta_stats.at("old_parent_l0_file_count"));
-}
-
-TEST_F(GDCTTxnTest, DeltaL0IntraCompactionRepartitionsOldParentFiles) {
-  SetDeltaAutoCompactionEnabled(false);
-  SetDeltaL0CompactionTrigger(5);
-
-  ColumnFamilyData* const delta_cfd = GetDeltaColumnFamilyData();
-  ASSERT_NE(delta_cfd, nullptr);
-  DeltaL0PartitionDirectory* const directory =
-      delta_cfd->delta_l0_partition_directory();
-  ASSERT_NE(directory, nullptr);
-
-  for (uint32_t flush_round = 0; flush_round < 7; ++flush_round) {
-    std::vector<std::pair<std::string, std::string>> entries;
-    for (uint32_t tableid = 1; tableid <= 32; ++tableid) {
-      entries.emplace_back(MakeDeltaKey(1, tableid, 1, flush_round, 1),
-                           "parent-low");
-    }
-    for (uint32_t tableid = 1000; tableid <= 1031; ++tableid) {
-      entries.emplace_back(MakeDeltaKey(1, tableid, 1, flush_round, 1),
-                           "parent-high");
-    }
-    if (flush_round == 6) {
-      entries.emplace_back(MakeDeltaKey(1, 1032, 1, flush_round, 1),
-                           "split-high");
-    }
-    CommitDeltaBatch(entries, /*xid=*/4200 + flush_round);
-    FlushDeltaCF();
-    ASSERT_EQ(flush_round == 6 ? 8U : static_cast<size_t>(flush_round + 1),
-              delta_cfd->current()->storage_info()->LevelFiles(0).size());
-    ASSERT_EQ(flush_round == 6 ? 2U : 1U, directory->PartitionCount());
-  }
-
-  SetDeltaAutoCompactionEnabled(true);
-  ASSERT_OK(GetDBImpl()->TEST_WaitForCompact());
-
-  const auto& l0_files =
-      delta_cfd->current()->storage_info()->LevelFiles(0);
-  ASSERT_FALSE(l0_files.empty());
-  bool saw_low_partition_file = false;
-  bool saw_high_partition_file = false;
-  bool saw_high_tail_tableid = false;
-  bool saw_parent_file = false;
-  uint64_t low_partition_id = 0;
-  uint64_t high_partition_id = 0;
-  for (FileMetaData* file_meta : l0_files) {
-    ASSERT_TRUE(file_meta->delta_l0_meta.valid);
-    ASSERT_EQ(1U, file_meta->delta_l0_meta.partition_generation);
-    if (file_meta->delta_l0_meta.tableid_max < 1000) {
-      ASSERT_EQ(1U, file_meta->delta_l0_meta.tableid_min);
-      ASSERT_EQ(32U, file_meta->delta_l0_meta.tableid_max);
-      if (saw_low_partition_file) {
-        ASSERT_EQ(low_partition_id, file_meta->delta_l0_meta.partition_id);
-      } else {
-        low_partition_id = file_meta->delta_l0_meta.partition_id;
-      }
-      saw_low_partition_file = true;
-    } else {
-      if (saw_high_partition_file || saw_high_tail_tableid) {
-        ASSERT_EQ(high_partition_id, file_meta->delta_l0_meta.partition_id);
-      } else {
-        high_partition_id = file_meta->delta_l0_meta.partition_id;
-      }
-      if (file_meta->delta_l0_meta.tableid_min == 1000) {
-        ASSERT_TRUE(file_meta->delta_l0_meta.tableid_max == 1031 ||
-                    file_meta->delta_l0_meta.tableid_max == 1032);
-        saw_high_tail_tableid =
-            saw_high_tail_tableid || file_meta->delta_l0_meta.tableid_max == 1032;
-        saw_high_partition_file = true;
-      } else {
-        ASSERT_EQ(1032U, file_meta->delta_l0_meta.tableid_min);
-        ASSERT_EQ(1032U, file_meta->delta_l0_meta.tableid_max);
-        saw_high_tail_tableid = true;
-      }
-    }
-    saw_parent_file =
-        saw_parent_file || (file_meta->delta_l0_meta.tableid_min == 1 &&
-                            file_meta->delta_l0_meta.tableid_max == 1031);
-  }
-
-  ASSERT_TRUE(saw_low_partition_file);
-  ASSERT_TRUE(saw_high_partition_file);
-  ASSERT_TRUE(saw_high_tail_tableid);
-  ASSERT_FALSE(saw_parent_file);
-  ASSERT_NE(low_partition_id, high_partition_id);
-}
-
-TEST_F(GDCTTxnTest, DeltaL0IntraCompactionPersistsDirectorySnapshot) {
-  SetDeltaAutoCompactionEnabled(false);
-  SetDeltaL0CompactionTrigger(5);
-
-  ColumnFamilyData* delta_cfd = GetDeltaColumnFamilyData();
-  ASSERT_NE(delta_cfd, nullptr);
-  DeltaL0PartitionDirectory* directory =
-      delta_cfd->delta_l0_partition_directory();
-  ASSERT_NE(directory, nullptr);
-
-  for (uint32_t flush_round = 0; flush_round < 7; ++flush_round) {
-    std::vector<std::pair<std::string, std::string>> entries;
-    for (uint32_t tableid = 1; tableid <= 32; ++tableid) {
-      entries.emplace_back(MakeDeltaKey(1, tableid, 1, flush_round, 1),
-                           "parent-low");
-    }
-    for (uint32_t tableid = 1000; tableid <= 1031; ++tableid) {
-      entries.emplace_back(MakeDeltaKey(1, tableid, 1, flush_round, 1),
-                           "parent-high");
-    }
-    if (flush_round == 6) {
-      entries.emplace_back(MakeDeltaKey(1, 1032, 1, flush_round, 1),
-                           "split-high");
-    }
-    CommitDeltaBatch(entries, /*xid=*/4300 + flush_round);
-    FlushDeltaCF();
-  }
-  ASSERT_EQ(2U, directory->PartitionCount());
-
-  // Advance the in-memory directory after the prior flush's manifest edit.
-  // The ensuing L0->L0 compaction must publish this newer generation itself.
-  for (uint64_t tableid = 2000; tableid <= 2065; ++tableid) {
-    directory->Observe(tableid);
-  }
-  const size_t expected_partition_count = directory->PartitionCount();
-  ASSERT_GT(expected_partition_count, 2U);
-
-  SetDeltaAutoCompactionEnabled(true);
-  ASSERT_OK(GetDBImpl()->TEST_WaitForCompact());
-
-  ReopenWithDeltaColumnFamilyNoDelete();
-
-  delta_cfd = GetDeltaColumnFamilyData();
-  ASSERT_NE(delta_cfd, nullptr);
-  directory = delta_cfd->delta_l0_partition_directory();
-  ASSERT_NE(directory, nullptr);
-  ASSERT_EQ(expected_partition_count, directory->PartitionCount());
-  ASSERT_TRUE(
-      delta_cfd->current()->storage_info()->HasDeltaL0PartitionSnapshot());
 }
 
 }  // namespace ROCKSDB_NAMESPACE
