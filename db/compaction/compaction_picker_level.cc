@@ -122,18 +122,6 @@ bool HasLegacyDeltaL0FilesForParallelCompaction(
   return false;
 }
 
-bool HasOldParentDeltaL0Files(const VersionStorageInfo& storage_info) {
-  DeltaL0PartitionDirectory directory;
-  RestoreDeltaL0DirectoryFromStorage(storage_info, &directory);
-  for (const auto* file_meta : storage_info.LevelFiles(0)) {
-    if (file_meta != nullptr && !file_meta->being_compacted &&
-        DeltaL0FileIsOldParent(*file_meta, directory)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 bool TryGetDeltaL0CurrentPartitionRegion(
     const DeltaL0PartitionDirectory& directory, const FileMetaData& file_meta,
     DeltaL0CurrentPartitionRegion* region) {
@@ -558,8 +546,7 @@ std::vector<int> BuildDeltaL0CompactionPriorityOrder(
 
 std::vector<FileMetaData*> BuildDeltaL0IntraL0CompactionCandidates(
     const std::vector<FileMetaData*>& level_files,
-    const MutableCFOptions& mutable_cf_options,
-    const DeltaL0PartitionDirectory* old_parent_directory) {
+    const MutableCFOptions& mutable_cf_options) {
   std::vector<int> natural_order;
   natural_order.reserve(level_files.size());
   for (size_t index = 0; index < level_files.size(); ++index) {
@@ -572,18 +559,6 @@ std::vector<FileMetaData*> BuildDeltaL0IntraL0CompactionCandidates(
   prioritized_files.reserve(prioritized_order.size());
   for (int index : prioritized_order) {
     prioritized_files.push_back(level_files[index]);
-  }
-  if (old_parent_directory != nullptr) {
-    std::stable_sort(
-        prioritized_files.begin(), prioritized_files.end(),
-        [old_parent_directory](const FileMetaData* lhs,
-                               const FileMetaData* rhs) {
-          const bool lhs_is_old_parent =
-              DeltaL0FileIsOldParent(*lhs, *old_parent_directory);
-          const bool rhs_is_old_parent =
-              DeltaL0FileIsOldParent(*rhs, *old_parent_directory);
-          return lhs_is_old_parent && !rhs_is_old_parent;
-        });
   }
   return prioritized_files;
 }
@@ -728,7 +703,7 @@ class LevelCompactionBuilder {
   //
   // Returns true if `inputs` is populated with a span of files to be compacted;
   // otherwise, returns false.
-  bool PickIntraL0Compaction(bool prioritize_old_parent_inputs = false);
+  bool PickIntraL0Compaction();
 
   // Return true if TrivialMove is extended. `start_index` is the index of
   // the intiial file picked, which should already be in `start_level_inputs_`.
@@ -824,21 +799,6 @@ void LevelCompactionBuilder::SetupInitialFiles() {
         // may starve.
         continue;
       }
-
-      const bool prefer_delta_l0_repartition =
-          start_level_ == 0 &&
-          UseDeltaL0PartitionPriority(cf_name_, start_level_, ioptions_) &&
-          HasOldParentDeltaL0Files(*vstorage_);
-      // Old parent files span obsolete partition generations and must be
-      // rewritten in L0 before a normal cross-level compaction can scatter
-      // their contents beyond the partitioned read path.
-      if (prefer_delta_l0_repartition &&
-          PickIntraL0Compaction(/*prioritize_old_parent_inputs=*/true)) {
-        output_level_ = 0;
-        compaction_reason_ = CompactionReason::kLevelL0FilesNum;
-        break;
-      }
-      start_level_inputs_.clear();
 
       output_level_ =
           (start_level_ == 0) ? vstorage_->base_level() : start_level_ + 1;
@@ -1506,8 +1466,7 @@ bool LevelCompactionBuilder::PickFileToCompact() {
   return start_level_inputs_.size() > 0;
 }
 
-bool LevelCompactionBuilder::PickIntraL0Compaction(
-    bool prioritize_old_parent_inputs) {
+bool LevelCompactionBuilder::PickIntraL0Compaction() {
   start_level_inputs_.clear();
   const std::vector<FileMetaData*>& level_files =
       vstorage_->LevelFiles(0 /* level */);
@@ -1524,15 +1483,9 @@ bool LevelCompactionBuilder::PickIntraL0Compaction(
     return false;
   }
   if (use_delta_l0_partition_priority) {
-    DeltaL0PartitionDirectory old_parent_directory;
-    const DeltaL0PartitionDirectory* old_parent_directory_ptr = nullptr;
-    if (prioritize_old_parent_inputs) {
-      RestoreDeltaL0DirectoryFromStorage(*vstorage_, &old_parent_directory);
-      old_parent_directory_ptr = &old_parent_directory;
-    }
     const std::vector<FileMetaData*> prioritized_level_files =
-        BuildDeltaL0IntraL0CompactionCandidates(
-            level_files, mutable_cf_options_, old_parent_directory_ptr);
+        BuildDeltaL0IntraL0CompactionCandidates(level_files,
+                                                mutable_cf_options_);
     if (has_running_l0_compactions) {
       return TryPickDeltaParallelIntraL0Compaction(
           compaction_picker_, cf_name_, vstorage_, prioritized_level_files,
