@@ -227,10 +227,7 @@ std::vector<ColumnFamilyDescriptor> SanitizeColumnFamilyDescriptors(
   sanitized.reserve(column_families.size());
   for (const auto& cf : column_families) {
     sanitized.emplace_back(
-        cf.name,
-        IsIndexColumnFamilyName(cf.name)
-            ? SanitizeOptionsForCFName(db_options, cf.options, cf.name)
-            : cf.options);
+        cf.name, SanitizeOptionsForCFName(db_options, cf.options, cf.name));
   }
   return sanitized;
 }

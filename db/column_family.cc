@@ -1298,6 +1298,14 @@ ColumnFamilyOptions SanitizeOptionsForCFName(
       result.sst_partitioner_factory = nullptr;
     }
   }
+  if (!IsDeltaColumnFamilyName(cf_name)) {
+    result.delta_options.enable_l0_partition = false;
+    result.delta_options.enable_gdct = false;
+    result.delta_options.enable_gdct_delete_fast_path = false;
+    result.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks =
+        false;
+    result.delta_options.enable_gdct_barrier_wal_persist = false;
+  }
   return result;
 }
 

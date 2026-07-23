@@ -257,7 +257,8 @@ class ColumnFamilyTestBase : public testing::Test {
       // them.
       ASSERT_OK(RocksDBOptionsParser::VerifyCFOptions(
           ConfigOptions(), desc.options,
-          SanitizeOptions(dbfull()->immutable_db_options(), current_cf_opt)));
+          SanitizeOptionsForCFName(dbfull()->immutable_db_options(),
+                                   current_cf_opt, cfs[i])));
       cfi++;
     }
   }
@@ -3430,6 +3431,49 @@ TEST(ColumnFamilyTest, DefaultHashFanoutIsEnabledOnlyForIndexCF) {
       db_options, cf_options, kDefaultColumnFamilyName);
   ASSERT_EQ(default_opts.hash_fanout, 0u);
   ASSERT_EQ(default_opts.sst_partitioner_factory, nullptr);
+}
+
+TEST(ColumnFamilyTest, DeltaOptionsAreEnabledOnlyForDeltaCF) {
+  ImmutableDBOptions db_options{DBOptions()};
+  ColumnFamilyOptions cf_options;
+
+  ASSERT_TRUE(cf_options.delta_options.enable_l0_partition);
+  ASSERT_TRUE(cf_options.delta_options.enable_gdct);
+  ASSERT_TRUE(cf_options.delta_options.enable_gdct_delete_fast_path);
+  ASSERT_TRUE(
+      cf_options.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks);
+  ASSERT_TRUE(cf_options.delta_options.enable_gdct_barrier_wal_persist);
+
+  const auto delta_opts =
+      SanitizeOptionsForCFName(db_options, cf_options, "delta");
+  ASSERT_TRUE(delta_opts.delta_options.enable_l0_partition);
+  ASSERT_TRUE(delta_opts.delta_options.enable_gdct);
+  ASSERT_TRUE(delta_opts.delta_options.enable_gdct_delete_fast_path);
+  ASSERT_TRUE(
+      delta_opts.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks);
+  ASSERT_TRUE(delta_opts.delta_options.enable_gdct_barrier_wal_persist);
+  ASSERT_EQ(delta_opts.hash_fanout, 0u);
+  ASSERT_EQ(delta_opts.sst_partitioner_factory, nullptr);
+
+  const auto index_opts =
+      SanitizeOptionsForCFName(db_options, cf_options, "index");
+  ASSERT_FALSE(index_opts.delta_options.enable_l0_partition);
+  ASSERT_FALSE(index_opts.delta_options.enable_gdct);
+  ASSERT_FALSE(index_opts.delta_options.enable_gdct_delete_fast_path);
+  ASSERT_FALSE(
+      index_opts.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks);
+  ASSERT_FALSE(index_opts.delta_options.enable_gdct_barrier_wal_persist);
+  ASSERT_EQ(index_opts.hash_fanout, 4u);
+
+  const auto default_opts = SanitizeOptionsForCFName(
+      db_options, cf_options, kDefaultColumnFamilyName);
+  ASSERT_FALSE(default_opts.delta_options.enable_l0_partition);
+  ASSERT_FALSE(default_opts.delta_options.enable_gdct);
+  ASSERT_FALSE(default_opts.delta_options.enable_gdct_delete_fast_path);
+  ASSERT_FALSE(default_opts.delta_options
+                   .enable_gdct_delete_fast_path_skip_duplicate_locks);
+  ASSERT_FALSE(default_opts.delta_options.enable_gdct_barrier_wal_persist);
+  ASSERT_EQ(default_opts.hash_fanout, 0u);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

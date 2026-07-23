@@ -222,8 +222,8 @@ class HashCompactionIntegrationTest : public testing::Test {
     options.create_if_missing = true;
     options.hash_fanout = hash_fanout;
     options.disable_auto_compactions = true;
+    options.hash_cuckoo_filter_enabled = enable_filters;
     if (enable_filters) {
-      options.hash_cuckoo_filter_enabled = true;
       options.hash_cuckoo_filter_capacity = 100000;
     }
 
