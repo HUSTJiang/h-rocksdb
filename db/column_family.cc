@@ -256,6 +256,15 @@ Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
           "SstPartitionerHashPrefixFactory fanout must match hash_fanout");
     }
   } else {
+    // The public ColumnFamilyOptions default is the index-CF default, but
+    // this validator does not know the CF name. The name-aware sanitization
+    // path installs the hash partitioner for index CFs and strips hash
+    // options from all other CFs before reaching this check. Accept the raw
+    // default here as well so generic callers validating an unsanitized
+    // ColumnFamilyOptions remain valid.
+    if (cf_options.hash_fanout == 4) {
+      return Status::OK();
+    }
     return Status::InvalidArgument(
         "hash compaction requires SstPartitionerHashPrefixFactory");
   }

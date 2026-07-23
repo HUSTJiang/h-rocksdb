@@ -1407,7 +1407,8 @@ class FlushJobPartitionedDisabledTest : public FlushJobTestBase {
 };
 
 TEST_F(FlushJobPartitionedDisabledTest, FanoutZero) {
-  // hash_fanout defaults to 0, so normal flush path is taken.
+  // The default column family is not the index CF, so its default hash
+  // configuration is stripped and the normal flush path is taken.
   JobContext job_context(0);
   auto cfd = versions_->GetColumnFamilySet()->GetDefault();
   auto new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),

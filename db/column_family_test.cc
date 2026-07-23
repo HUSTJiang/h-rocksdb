@@ -3412,6 +3412,26 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   ASSERT_EQ(default_iopts.sst_partitioner_factory, nullptr);
 }
 
+TEST(ColumnFamilyTest, DefaultHashFanoutIsEnabledOnlyForIndexCF) {
+  ImmutableDBOptions db_options{DBOptions()};
+  ColumnFamilyOptions cf_options;
+
+  ASSERT_EQ(cf_options.hash_fanout, 4u);
+
+  auto index_opts =
+      SanitizeOptionsForCFName(db_options, cf_options, "index");
+  ASSERT_EQ(index_opts.hash_fanout, 4u);
+  ASSERT_NE(index_opts.sst_partitioner_factory, nullptr);
+  ASSERT_NE(index_opts.sst_partitioner_factory
+                ->CheckedCast<SstPartitionerHashPrefixFactory>(),
+            nullptr);
+
+  auto default_opts = SanitizeOptionsForCFName(
+      db_options, cf_options, kDefaultColumnFamilyName);
+  ASSERT_EQ(default_opts.hash_fanout, 0u);
+  ASSERT_EQ(default_opts.sst_partitioner_factory, nullptr);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

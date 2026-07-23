@@ -1100,8 +1100,10 @@ struct AdvancedColumnFamilyOptions {
   // compaction where keys are hashed and partitioned into buckets for more
   // efficient compaction.
   //
-  // Default: 0 (disabled)
-  uint32_t hash_fanout = 0;
+  // Default: 4. Hash compaction is only enabled for the "index" column
+  // family; other column families strip this option during sanitization and
+  // continue to use the normal RocksDB path.
+  uint32_t hash_fanout = 4;
 
   // Enable cuckoo filter tracking for hash compaction.
   // When enabled, maintains per-partition Filter (with KSE) to route point
@@ -1110,7 +1112,7 @@ struct AdvancedColumnFamilyOptions {
   // Requires hash_fanout to be a power of 2 greater than 1.
   //
   // Default: false
-  bool hash_cuckoo_filter_enabled = false;
+  bool hash_cuckoo_filter_enabled = true;
 
   // Per-partition cuckoo filter capacity (max keys per partition filter).
   // Only used when hash_cuckoo_filter_enabled is true.
