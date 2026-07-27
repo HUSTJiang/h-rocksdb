@@ -530,3 +530,114 @@
   read_amp_bytes_per_bit=0
   enable_index_compression=true
   
+namespace KVPack {
+    class IndexBinpackingView;
+}
+
+namespace KVPack {
+    class KeyComparator : public rocksdb::Comparator {
+    public:
+        static const rocksdb::Comparator* GetInstance();
+        static const char *kClassName() { return "KVPack Comparator"; }
+
+    private:
+        static int32_t MemCmp(const uint8_t* a, uint32_t alen, const uint8_t* b, uint32_t blen)
+        {
+            auto result = memcmp(a, b, std::min(alen, blen));
+            if (likely(result != 0)) {
+                return result;
+            } else {
+                return (int32_t)alen - (int32_t)blen;
+            }
+        }
+
+        static pg_enc GetDatabaseEncoding(Oid dbid);
+        static int32_t CompareNull(uint32_t aflag, uint32_t bflag);
+        static void UpdateResultForCompareSuccessor(uint32_t aflag, uint32_t bflag, __inout int32_t& result);
+
+    public:
+        KeyComparator() = default;
+        virtual ~KeyComparator() override = default;
+
+        int Compare(const rocksdb::Slice& a, const rocksdb::Slice& b) const override;
+        int32_t Compare(const uint8_t* dbid_buf, const KVPack::IndexBinpackingView& a, const KVPack::IndexBinpackingView& b) const;
+
+        const char* Name() const override
+        {
+            return kClassName();
+        }
+
+        /*
+         * Compares two slices for equality. The following invariant should always
+         * hold (and is the default implementation):
+         *   Equal(a, b) iff Compare(a, b) == 0
+         * Overwrite only if equality comparisons can be done more efficiently than
+         * three-way comparisons.
+         */
+        bool Equal(const rocksdb::Slice& a, const rocksdb::Slice& b) const override
+        {
+            return ((a.size() == b.size()) &&
+                    (memcmp(a.data(), b.data(), a.size()) == 0));
+        }
+
+        /*
+         * Advanced functions: these are used to reduce the space requirements
+         * for internal data structures like index blocks.
+         *
+         * If *start < limit, changes *start to a short string in [start,limit).
+         * Simple comparator implementations may return with *start unchanged,
+         * i.e., an implementation of this method that does nothing is correct.
+         */
+        void FindShortestSeparator(std::string* start, const rocksdb::Slice& limit) const override
+        {
+            /* do nothing */
+        }
+
+        /*
+         * Changes *key to a short string >= *key
+         * Simple comparator implementations may return with *key unchanged,
+         * i.e., an implementation of this method that does nothing is correct.
+         */
+        void FindShortSuccessor(std::string* key) const override
+        {
+            /* do nothing */
+        }
+
+        // given two keys, determine if t is the successor of s
+        // BUG: only return true if no other keys starting with `t` are ordered
+        // before `t`. Otherwise, the auto_prefix_mode can omit entries within
+        // iterator bounds that have same prefix as upper bound but different
+        // prefix from seek key.
+        bool IsSameLengthImmediateSuccessor(const rocksdb::Slice& s, const rocksdb::Slice& t) const override
+        {
+             return false;
+        }
+
+        // return true if two keys with different byte sequences can be regarded
+        // as equal by this comparator.
+        // The major use case is to determine if DataBlockHashIndex is compatible
+        // with the customized comparator.
+        bool CanKeysWithDifferentByteContentsBeEqual() const override
+        {
+            return false;
+        }
+
+    private:
+        int32_t CompareVarStr(Oid dbid, bool isTdRtrim, __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const;
+        int32_t ICaseVarStrCmp(Oid dbid, const char *str1, int len1, const char *str2, int len2) const;
+        int32_t CompareRawVarStr(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
+                                 __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const;
+        int32_t CompareBpChar(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
+                              __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const;
+    };
+
+    class KeyComparatorRegister {
+    public:
+        static void Register();
+
+        ~KeyComparatorRegister() = default;
+
+    private:
+        KeyComparatorRegister();
+    };
+}
