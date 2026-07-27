@@ -316,219 +316,6 @@
   enable_index_compression=true
   
 
-[CFOptions "delta"]
-  compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  memtable_protection_bytes_per_key=0
-  target_file_size_multiplier=1
-  report_bg_io_stats=false
-  write_buffer_size=268435456
-  memtable_huge_page_size=0
-  max_successive_merges=0
-  max_write_buffer_number=2
-  prefix_extractor=rocksdb.CappedPrefix.16
-  bottommost_compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  paranoid_file_checks=false
-  blob_garbage_collection_force_threshold=1.000000
-  enable_blob_files=false
-  blob_file_starting_level=0
-  memtable_prefix_bloom_size_ratio=0.020000
-  inplace_update_num_locks=10000
-  blob_compaction_readahead_size=0
-  ignore_max_compaction_bytes_for_input=true
-  arena_block_size=1048576
-  level0_stop_writes_trigger=100
-  blob_compression_type=kNoCompression
-  level0_slowdown_writes_trigger=50
-  hard_pending_compaction_bytes_limit=536870912000
-  soft_pending_compaction_bytes_limit=536870912000
-  target_file_size_base=67108864
-  level0_file_num_compaction_trigger=4
-  max_compaction_bytes=1677721600
-  disable_auto_compactions=false
-  check_flush_compaction_key_order=true
-  min_blob_size=0
-  memtable_whole_key_filtering=false
-  max_bytes_for_level_base=536870912
-  last_level_temperature=kUnknown
-  compaction_options_fifo={allow_compaction=false;age_for_warm=0;max_table_files_size=1073741824;}
-  max_bytes_for_level_multiplier=2.000000
-  compression_per_level=kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression
-  max_bytes_for_level_multiplier_additional=1:1:1:1:1:1:1
-  max_sequential_skip_in_iterations=8
-  prepopulate_blob_cache=kDisable
-  compression=kLZ4HCCompression
-  compaction_options_universal={incremental=false;compression_size_percent=-1;allow_trivial_move=false;max_size_amplification_percent=200;max_merge_width=4294967295;stop_style=kCompactionStopStyleTotalSize;min_merge_width=2;size_ratio=1;}
-  blob_garbage_collection_age_cutoff=0.250000
-  ttl=2592000
-  periodic_compaction_seconds=0
-  sample_for_compression=0
-  blob_file_size=268435456
-  enable_blob_garbage_collection=false
-  experimental_mempurge_threshold=0.000000
-  bottommost_compression=kLZ4HCCompression
-  min_write_buffer_number_to_merge=1
-  preserve_internal_time_seconds=0
-  preclude_last_level_data_seconds=0
-  sst_partitioner_factory=nullptr
-  num_levels=5
-  force_consistency_checks=true
-  memtable_insert_with_hint_prefix_extractor=nullptr
-  memtable_factory=SkipListFactory
-  level_compaction_dynamic_file_size=true
-  max_write_buffer_number_to_maintain=0
-  optimize_filters_for_hits=false
-  table_properties_collectors={{id=CompactOnDeletionCollector;deletion_ratio=0.500000;deletion_trigger=50000;window_size=100000;}:{id=CompactOnDeletionCollector;deletion_ratio=0.500000;deletion_trigger=50000;window_size=100000;}:{id=CompactOnDeletionCollector;deletion_ratio=0.500000;deletion_trigger=50000;window_size=100000;}:{id=CompactOnDeletionCollector;deletion_ratio=0.500000;deletion_trigger=50000;window_size=100000;}:{id=CompactOnDeletionCollector;deletion_ratio=0.500000;deletion_trigger=50000;window_size=100000;}:{id=CompactOnDeletionCollector;deletion_ratio=0.500000;deletion_trigger=50000;window_size=100000;}}
-  level_compaction_dynamic_level_bytes=true
-  compaction_style=kCompactionStyleLevel
-  compaction_filter=nullptr
-  inplace_update_support=false
-  merge_operator=nullptr
-  table_factory=BlockBasedTable
-  bloom_locality=0
-  comparator=leveldb.BytewiseComparator
-  compaction_filter_factory=nullptr
-  max_write_buffer_size_to_maintain=536870912
-  compaction_pri=kMinOverlappingRatio
-  
-[TableOptions/BlockBasedTable "delta"]
-  initial_auto_readahead_size=8192
-  pin_top_level_index_and_filter=true
-  block_align=false
-  block_size_deviation=10
-  checksum=kXXH3
-  index_shortening=kShortenSeparators
-  num_file_reads_for_auto_readahead=2
-  whole_key_filtering=false
-  data_block_index_type=kDataBlockBinarySearch
-  index_type=kBinarySearch
-  no_block_cache=false
-  index_block_restart_interval=1
-  data_block_hash_table_util_ratio=0.750000
-  prepopulate_block_cache=kDisable
-  pin_l0_filter_and_index_blocks_in_cache=true
-  filter_policy=bloomfilter:10:false
-  cache_index_and_filter_blocks_with_high_priority=true
-  verify_compression=false
-  block_restart_interval=16
-  max_auto_readahead_size=262144
-  flush_block_policy_factory=FlushBlockBySizePolicyFactory
-  partition_filters=false
-  cache_index_and_filter_blocks=true
-  block_size=4096
-  metadata_block_size=16384
-  optimize_filters_for_memory=false
-  detect_filter_construct_corruption=false
-  format_version=5
-  metadata_cache_options={unpartitioned_pinning=kFallback;partition_pinning=kFallback;top_level_index_pinning=kFallback;}
-  read_amp_bytes_per_bit=0
-  enable_index_compression=true
-  
-
-[CFOptions "cudesc"]
-  compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  memtable_protection_bytes_per_key=0
-  target_file_size_multiplier=1
-  report_bg_io_stats=false
-  write_buffer_size=67108864
-  memtable_huge_page_size=0
-  max_successive_merges=0
-  max_write_buffer_number=2
-  prefix_extractor=nullptr
-  bottommost_compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  paranoid_file_checks=false
-  blob_garbage_collection_force_threshold=1.000000
-  enable_blob_files=false
-  blob_file_starting_level=0
-  memtable_prefix_bloom_size_ratio=0.000000
-  inplace_update_num_locks=10000
-  blob_compaction_readahead_size=0
-  ignore_max_compaction_bytes_for_input=true
-  arena_block_size=1048576
-  level0_stop_writes_trigger=36
-  blob_compression_type=kNoCompression
-  level0_slowdown_writes_trigger=20
-  hard_pending_compaction_bytes_limit=536870912000
-  soft_pending_compaction_bytes_limit=536870912000
-  target_file_size_base=67108864
-  level0_file_num_compaction_trigger=4
-  max_compaction_bytes=1677721600
-  disable_auto_compactions=true
-  check_flush_compaction_key_order=true
-  min_blob_size=0
-  memtable_whole_key_filtering=false
-  max_bytes_for_level_base=536870912
-  last_level_temperature=kUnknown
-  compaction_options_fifo={allow_compaction=false;age_for_warm=0;max_table_files_size=1073741824;}
-  max_bytes_for_level_multiplier=10.000000
-  compression_per_level=kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression
-  max_bytes_for_level_multiplier_additional=1:1:1:1:1:1:1
-  max_sequential_skip_in_iterations=8
-  prepopulate_blob_cache=kDisable
-  compression=kLZ4HCCompression
-  compaction_options_universal={incremental=false;compression_size_percent=-1;allow_trivial_move=false;max_size_amplification_percent=200;max_merge_width=4294967295;stop_style=kCompactionStopStyleTotalSize;min_merge_width=2;size_ratio=1;}
-  blob_garbage_collection_age_cutoff=0.250000
-  ttl=2592000
-  periodic_compaction_seconds=0
-  sample_for_compression=0
-  blob_file_size=268435456
-  enable_blob_garbage_collection=false
-  experimental_mempurge_threshold=0.000000
-  bottommost_compression=kLZ4HCCompression
-  min_write_buffer_number_to_merge=1
-  preserve_internal_time_seconds=0
-  preclude_last_level_data_seconds=0
-  sst_partitioner_factory=nullptr
-  num_levels=5
-  force_consistency_checks=true
-  memtable_insert_with_hint_prefix_extractor=nullptr
-  memtable_factory=SkipListFactory
-  level_compaction_dynamic_file_size=true
-  max_write_buffer_number_to_maintain=0
-  optimize_filters_for_hits=false
-  level_compaction_dynamic_level_bytes=true
-  compaction_style=kCompactionStyleLevel
-  compaction_filter=nullptr
-  inplace_update_support=false
-  merge_operator=nullptr
-  table_factory=BlockBasedTable
-  bloom_locality=0
-  comparator=leveldb.BytewiseComparator
-  compaction_filter_factory=nullptr
-  max_write_buffer_size_to_maintain=134217728
-  compaction_pri=kMinOverlappingRatio
-  
-[TableOptions/BlockBasedTable "cudesc"]
-  initial_auto_readahead_size=8192
-  pin_top_level_index_and_filter=true
-  block_align=false
-  block_size_deviation=10
-  checksum=kXXH3
-  index_shortening=kShortenSeparators
-  num_file_reads_for_auto_readahead=2
-  whole_key_filtering=false
-  data_block_index_type=kDataBlockBinarySearch
-  index_type=kBinarySearch
-  no_block_cache=false
-  index_block_restart_interval=1
-  data_block_hash_table_util_ratio=0.750000
-  prepopulate_block_cache=kDisable
-  pin_l0_filter_and_index_blocks_in_cache=true
-  filter_policy=bloomfilter:10:false
-  cache_index_and_filter_blocks_with_high_priority=true
-  verify_compression=false
-  block_restart_interval=16
-  max_auto_readahead_size=262144
-  flush_block_policy_factory=FlushBlockBySizePolicyFactory
-  partition_filters=false
-  cache_index_and_filter_blocks=true
-  block_size=4096
-  metadata_block_size=16384
-  optimize_filters_for_memory=false
-  detect_filter_construct_corruption=false
-  format_version=5
-  metadata_cache_options={unpartitioned_pinning=kFallback;partition_pinning=kFallback;top_level_index_pinning=kFallback;}
-  read_amp_bytes_per_bit=0
-  enable_index_compression=true
   
 #include "access/rocksdb/kvpack/kvcomparator.h"
 #include "access/rocksdb/kvpack/kvpack.h"
@@ -879,3 +666,25 @@ KeyComparatorRegister::KeyComparatorRegister()
            std::string* /* errmsg */) { return KeyComparator::GetInstance(); });
 }
 }
+
+Index Column Family 使用以下格式：                                                                                                                     
+                                                                                                                                                                       
+  Key 格式                                                                                                                                                             
+                                                                                                                                                                       
+  Index Key 结构（IndexBinpacking）：                                                                                                                                  
+  [Meta: dbNode(4字节) + relNode(4字节)] [Attribute1 Tag+Value] [Attribute2 Tag+Value] ...                                                                             
+                                                                                                                                                                       
+  每个属性值由 Binpacker 打包，支持：                                                                                                                                  
+  - 定长类型（int8/16/32/64, float4/8, Oid 等）：直接二进制编码                                                                                                        
+  - 变长类型（text, varchar, bpchar）：带长度前缀的二进制                                                                                                              
+  - 特殊类型（ItemPointer, Numeric 等）：专用编码                                                                                                                      
+                                                                                                                                                                       
+  Key 组成：                                                                                                                                                           
+  | Meta (8 bytes) | Attr1 (packed) | Attr2 (packed) | ... | AttrN (packed) |                                                                                          
+                                                                                                                                                                       
+  Value 格式                                                                                                                                                           
+                                                                                                                                                                       
+  Index CF 的 Value 是 PostgreSQL 的 IndexTuple，包含：                                                                                                                
+  - t_tid：指向 heap 表中对应元组的 ItemPointer（blocknumber + offset）                                                                                                
+  - t_info：索引元组头部信息                                                                                                                                           
+                                 
