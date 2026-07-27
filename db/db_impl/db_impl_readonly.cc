@@ -69,14 +69,14 @@ Status DBImplReadOnly::Get(const ReadOptions& read_options,
   assert(ucmp);
   std::string* ts = ucmp->timestamp_size() > 0 ? timestamp : nullptr;
 
+  auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
+  auto cfd = cfh->cfd();
   Status s;
   SequenceNumber snapshot = versions_->LastSequence();
   GetWithTimestampReadCallback read_cb(snapshot);
   std::string hash_prefixed_key;
   const Slice lookup_key =
-      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
-  auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
-  auto cfd = cfh->cfd();
+      MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
   if (tracer_) {
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
@@ -178,15 +178,6 @@ Status DBImplReadOnly::NewIterators(
     }
   }
 
-  for (auto* cf : column_families) {
-    assert(cf);
-    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
-    if (UsesHashCompaction(cfd)) {
-      return Status::NotSupported(
-          "Iterator API is not supported when hash compaction is enabled.");
-    }
-  }
-
   ReadCallback* read_callback = nullptr;  // No read callback provided.
   if (iterators == nullptr) {
     return Status::InvalidArgument("iterators not allowed to be nullptr");
@@ -202,6 +193,11 @@ Status DBImplReadOnly::NewIterators(
 
   for (auto cfh : column_families) {
     auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cfh)->cfd();
+    if (UsesHashCompaction(cfd)) {
+      iterators->push_back(NewErrorIterator(Status::NotSupported(
+          "Iterator API is not supported when hash compaction is enabled.")));
+      continue;
+    }
     auto* sv = cfd->GetSuperVersion()->Ref();
     auto* db_iter = NewArenaWrappedDbIterator(
         env_, read_options, *cfd->ioptions(), sv->mutable_cf_options,

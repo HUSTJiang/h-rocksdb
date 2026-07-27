@@ -1283,6 +1283,21 @@ ColumnFamilyOptions SanitizeOptionsForCFName(
         HashTreeRouting::IsValidFanout(result.hash_fanout)) {
       result.sst_partitioner_factory =
           NewSstPartitionerHashPrefixFactory(result.hash_fanout);
+    } else if (result.hash_fanout == 0) {
+      // hash_fanout=0 is the native RocksDB path. Do not let hash-only
+      // defaults such as the cuckoo filter affect validation or runtime.
+      result.hash_cuckoo_filter_enabled = false;
+      result.hash_cuckoo_filter_capacity = 0;
+      result.hash_overflow_bitset_capacity = 0;
+      result.hash_filter_mmap_enabled = false;
+      result.hash_filter_max_resident_filter_bytes = 0;
+      result.hash_filter_min_residency_time_micros = 0;
+      if (result.sst_partitioner_factory != nullptr &&
+          result.sst_partitioner_factory
+                  ->CheckedCast<SstPartitionerHashPrefixFactory>() !=
+              nullptr) {
+        result.sst_partitioner_factory = nullptr;
+      }
     }
   } else {
     result.hash_fanout = 0;
@@ -1625,6 +1640,9 @@ Status ColumnFamilyData::SetOptions(
   Status s = GetColumnFamilyOptionsFromMap(config_opts, cf_opts, options_map,
                                            &cf_opts);
   if (s.ok()) {
+    const ImmutableDBOptions immutable_db_options(db_opts);
+    cf_opts = SanitizeOptionsForCFName(immutable_db_options, cf_opts,
+                                       GetName());
     s = ValidateOptions(db_opts, cf_opts);
   }
   if (s.ok()) {

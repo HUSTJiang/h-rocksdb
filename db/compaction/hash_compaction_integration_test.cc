@@ -324,6 +324,18 @@ TEST_F(HashCompactionIntegrationTest, PointReadApisUseHashLookupKeys) {
                     "point_val_2"));
   ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
 
+  auto* db_impl = dynamic_cast<DBImpl*>(db.get());
+  ASSERT_NE(db_impl, nullptr);
+  auto* index_cfd =
+      static_cast<ColumnFamilyHandleImpl*>(index_cf.get())->cfd();
+  SequenceNumber latest_seq = kMaxSequenceNumber;
+  bool found_record_for_key = false;
+  ASSERT_OK(db_impl->GetLatestSequenceForKey(
+      index_cfd->GetSuperVersion(), "point_key_1", /*cache_only=*/false,
+      /*lower_bound_seq=*/0, &latest_seq, /*timestamp=*/nullptr,
+      &found_record_for_key, /*is_blob_index=*/nullptr));
+  ASSERT_TRUE(found_record_for_key);
+
   std::string value;
   ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), "point_key_1", &value));
   ASSERT_EQ(value, "point_val_1");
@@ -366,8 +378,10 @@ TEST_F(HashCompactionIntegrationTest, UnsupportedApisRejectedInHashMode) {
   ASSERT_TRUE(iter->status().IsNotSupported());
 
   std::vector<Iterator*> iterators;
-  ASSERT_TRUE(db->NewIterators(ReadOptions(), {index_cf.get()}, &iterators)
-                  .IsNotSupported());
+  ASSERT_OK(db->NewIterators(ReadOptions(), {index_cf.get()}, &iterators));
+  ASSERT_EQ(iterators.size(), 1U);
+  ASSERT_TRUE(iterators[0]->status().IsNotSupported());
+  delete iterators[0];
 
   ASSERT_TRUE(db->CompactRange(CompactRangeOptions(), index_cf.get(), nullptr,
                                nullptr)
@@ -382,6 +396,140 @@ TEST_F(HashCompactionIntegrationTest, UnsupportedApisRejectedInHashMode) {
   WriteBatch default_cf_batch;
   ASSERT_OK(default_cf_batch.DeleteRange("a", "z"));
   ASSERT_OK(db->Write(WriteOptions(), &default_cf_batch));
+}
+
+TEST_F(HashCompactionIntegrationTest, MixedColumnFamilyIteratorsAreIsolated) {
+  Options options = NewOptions(/*hash_fanout=*/2);
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  ColumnFamilyHandle* delta_cf = nullptr;
+  ColumnFamilyHandle* cudesc_cf = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "delta",
+                                    &delta_cf));
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "cudesc",
+                                    &cudesc_cf));
+
+  ColumnFamilyDescriptor delta_descriptor;
+  ASSERT_OK(delta_cf->GetDescriptor(&delta_descriptor));
+  ASSERT_EQ(delta_descriptor.options.hash_fanout, 0U);
+
+  ASSERT_OK(db->Put(WriteOptions(), db->DefaultColumnFamily(), "default_key",
+                    "default_value"));
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), "index_key",
+                    "index_value"));
+  ASSERT_OK(db->Put(WriteOptions(), delta_cf, "delta_key", "delta_value"));
+  ASSERT_OK(
+      db->Put(WriteOptions(), cudesc_cf, "cudesc_key", "cudesc_value"));
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), db->DefaultColumnFamily(), "default_key",
+                    &value));
+  ASSERT_EQ(value, "default_value");
+  ASSERT_OK(db->Get(ReadOptions(), delta_cf, "delta_key", &value));
+  ASSERT_EQ(value, "delta_value");
+  ASSERT_OK(db->Get(ReadOptions(), cudesc_cf, "cudesc_key", &value));
+  ASSERT_EQ(value, "cudesc_value");
+
+  std::vector<ColumnFamilyHandle*> multiget_column_families{
+      db->DefaultColumnFamily(), index_cf.get(), delta_cf, cudesc_cf};
+  std::vector<Slice> multiget_keys{"default_key", "index_key", "delta_key",
+                                   "cudesc_key"};
+  std::vector<std::string> multiget_values;
+  const std::vector<Status> multiget_statuses = db->MultiGet(
+      ReadOptions(), multiget_column_families, multiget_keys,
+      &multiget_values);
+  ASSERT_EQ(multiget_statuses.size(), multiget_keys.size());
+  ASSERT_EQ(multiget_values.size(), multiget_keys.size());
+  ASSERT_OK(multiget_statuses[0]);
+  ASSERT_OK(multiget_statuses[1]);
+  ASSERT_OK(multiget_statuses[2]);
+  ASSERT_OK(multiget_statuses[3]);
+  ASSERT_EQ(multiget_values[0], "default_value");
+  ASSERT_EQ(multiget_values[1], "index_value");
+  ASSERT_EQ(multiget_values[2], "delta_value");
+  ASSERT_EQ(multiget_values[3], "cudesc_value");
+
+  std::vector<ColumnFamilyHandle*> column_families{
+      db->DefaultColumnFamily(), index_cf.get(), delta_cf, cudesc_cf};
+  std::vector<Iterator*> iterators;
+  ASSERT_OK(db->NewIterators(ReadOptions(), column_families, &iterators));
+  ASSERT_EQ(iterators.size(), column_families.size());
+  ASSERT_OK(iterators[0]->status());
+  ASSERT_TRUE(iterators[1]->status().IsNotSupported());
+  ASSERT_OK(iterators[2]->status());
+  ASSERT_OK(iterators[3]->status());
+
+  for (size_t i = 0; i < iterators.size(); ++i) {
+    iterators[i]->SeekToFirst();
+    if (i == 1) {
+      ASSERT_TRUE(iterators[i]->status().IsNotSupported());
+    } else {
+      ASSERT_TRUE(iterators[i]->Valid());
+    }
+    delete iterators[i];
+  }
+
+  delete delta_cf;
+  delete cudesc_cf;
+}
+
+TEST_F(HashCompactionIntegrationTest, HashDisabledUsesNativePathForAllCFs) {
+  // NewOptions intentionally leaves the hash-only filter defaults enabled.
+  // Setting fanout to zero must still make the complete DB use native paths.
+  Options options = NewOptions(/*hash_fanout=*/0);
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  ColumnFamilyHandle* delta_cf = nullptr;
+  ColumnFamilyHandle* cudesc_cf = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "delta",
+                                    &delta_cf));
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "cudesc",
+                                    &cudesc_cf));
+
+  const std::vector<ColumnFamilyHandle*> column_families{
+      db->DefaultColumnFamily(), index_cf.get(), delta_cf, cudesc_cf};
+  for (auto* column_family : column_families) {
+    ColumnFamilyDescriptor descriptor;
+    ASSERT_OK(column_family->GetDescriptor(&descriptor));
+    ASSERT_EQ(descriptor.options.hash_fanout, 0U);
+    ASSERT_FALSE(descriptor.options.hash_cuckoo_filter_enabled);
+    ASSERT_EQ(descriptor.options.hash_cuckoo_filter_capacity, 0U);
+    ASSERT_EQ(descriptor.options.hash_overflow_bitset_capacity, 0U);
+    ASSERT_FALSE(descriptor.options.hash_filter_mmap_enabled);
+    ASSERT_EQ(descriptor.options.hash_filter_max_resident_filter_bytes, 0U);
+    ASSERT_EQ(descriptor.options.hash_filter_min_residency_time_micros, 0U);
+  }
+
+  for (size_t i = 0; i < column_families.size(); ++i) {
+    const std::string key = "native_key_" + std::to_string(i);
+    const std::string expected_value = "native_value_" + std::to_string(i);
+    ASSERT_OK(db->Put(WriteOptions(), column_families[i], key, expected_value));
+    ASSERT_OK(db->Flush(FlushOptions(), column_families[i]));
+
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), column_families[i], key, &value));
+    ASSERT_EQ(value, expected_value);
+
+    std::unique_ptr<Iterator> iterator(
+        db->NewIterator(ReadOptions(), column_families[i]));
+    ASSERT_OK(iterator->status());
+    iterator->SeekToFirst();
+    ASSERT_TRUE(iterator->Valid());
+  }
+
+  ASSERT_OK(db->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  delete delta_cf;
+  delete cudesc_cf;
 }
 
 TEST_F(HashCompactionIntegrationTest, InvalidHashGeometryRejectedAtOpen) {

@@ -372,10 +372,10 @@ Status DBImplSecondary::GetImpl(const ReadOptions& read_options,
   }
 
   std::string hash_prefixed_key;
-  const Slice lookup_key =
-      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
   auto cfh = static_cast<ColumnFamilyHandleImpl*>(column_family);
   ColumnFamilyData* cfd = cfh->cfd();
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
   if (tracer_) {
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
@@ -543,14 +543,6 @@ Status DBImplSecondary::NewIterators(
     }
   }
 
-  for (auto* cf : column_families) {
-    assert(cf);
-    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
-    if (UsesHashCompaction(cfd)) {
-      return Status::NotSupported(
-          "Iterator API is not supported when hash compaction is enabled.");
-    }
-  }
   iterators->clear();
   iterators->reserve(column_families.size());
   if (read_options.tailing) {
@@ -563,6 +555,11 @@ Status DBImplSecondary::NewIterators(
     SequenceNumber read_seq(kMaxSequenceNumber);
     for (auto cfh : column_families) {
       ColumnFamilyData* cfd = static_cast<ColumnFamilyHandleImpl*>(cfh)->cfd();
+      if (UsesHashCompaction(cfd)) {
+        iterators->push_back(NewErrorIterator(Status::NotSupported(
+            "Iterator API is not supported when hash compaction is enabled.")));
+        continue;
+      }
       iterators->push_back(
           NewIteratorImpl(read_options, cfd, read_seq, read_callback));
     }

@@ -14,6 +14,7 @@
 
 #include "db/arena_wrapped_db_iter.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "logging/logging.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
@@ -261,7 +262,12 @@ Status WritePreparedTxnDB::Get(const ReadOptions& options,
   get_impl_options.value = value;
   get_impl_options.value_found = dont_care;
   get_impl_options.callback = &callback;
-  auto res = db_impl_->GetImpl(options, key, get_impl_options);
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
+  auto res = db_impl_->GetImpl(options, lookup_key, get_impl_options);
   if (LIKELY(callback.valid() && ValidateSnapshot(callback.max_visible_seq(),
                                                   backed_by_snapshot))) {
     return res;
@@ -365,6 +371,10 @@ Iterator* WritePreparedTxnDB::NewIterator(const ReadOptions& options,
   assert(snapshot_seq != kMaxSequenceNumber);
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  if (UsesHashCompaction(cfd)) {
+    return NewErrorIterator(Status::NotSupported(
+        "Iterator API is not supported when hash compaction is enabled."));
+  }
   auto* state =
       new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted);
   auto* db_iter =
@@ -402,6 +412,11 @@ Status WritePreparedTxnDB::NewIterators(
   for (auto* column_family : column_families) {
     auto* cfd =
         static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+    if (UsesHashCompaction(cfd)) {
+      iterators->push_back(NewErrorIterator(Status::NotSupported(
+          "Iterator API is not supported when hash compaction is enabled.")));
+      continue;
+    }
     auto* state =
         new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted);
     auto* db_iter =

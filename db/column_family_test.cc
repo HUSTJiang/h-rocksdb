@@ -3476,6 +3476,49 @@ TEST(ColumnFamilyTest, DeltaOptionsAreEnabledOnlyForDeltaCF) {
   ASSERT_EQ(default_opts.hash_fanout, 0u);
 }
 
+TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
+  DBOptions raw_db_options;
+  ImmutableDBOptions db_options{raw_db_options};
+  ColumnFamilyOptions cf_options;
+  cf_options.hash_fanout = 0;
+  cf_options.hash_cuckoo_filter_enabled = true;
+  cf_options.hash_cuckoo_filter_capacity = 1024;
+  cf_options.hash_overflow_bitset_capacity = 2048;
+  cf_options.hash_filter_mmap_enabled = true;
+  cf_options.hash_filter_max_resident_filter_bytes = 4096;
+  cf_options.hash_filter_min_residency_time_micros = 8192;
+  cf_options.sst_partitioner_factory =
+      NewSstPartitionerHashPrefixFactory(/*fanout=*/2);
+
+  auto index_opts =
+      SanitizeOptionsForCFName(db_options, cf_options, "index");
+  ASSERT_EQ(index_opts.hash_fanout, 0u);
+  ASSERT_FALSE(index_opts.hash_cuckoo_filter_enabled);
+  ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity, 0u);
+  ASSERT_EQ(index_opts.hash_overflow_bitset_capacity, 0u);
+  ASSERT_FALSE(index_opts.hash_filter_mmap_enabled);
+  ASSERT_EQ(index_opts.hash_filter_max_resident_filter_bytes, 0u);
+  ASSERT_EQ(index_opts.hash_filter_min_residency_time_micros, 0u);
+  ASSERT_EQ(index_opts.sst_partitioner_factory, nullptr);
+  ASSERT_OK(ColumnFamilyData::ValidateOptions(raw_db_options, index_opts));
+}
+
+TEST(ColumnFamilyTest, InvalidHashOptionsAreIgnoredForNonIndexCF) {
+  DBOptions raw_db_options;
+  ImmutableDBOptions db_options{raw_db_options};
+  ColumnFamilyOptions cf_options;
+  cf_options.hash_fanout = 3;
+  cf_options.hash_cuckoo_filter_enabled = true;
+  cf_options.sst_partitioner_factory =
+      NewSstPartitionerHashPrefixFactory(/*fanout=*/2);
+
+  auto default_opts = SanitizeOptionsForCFName(
+      db_options, cf_options, kDefaultColumnFamilyName);
+  ASSERT_EQ(default_opts.hash_fanout, 0u);
+  ASSERT_EQ(default_opts.sst_partitioner_factory, nullptr);
+  ASSERT_OK(ColumnFamilyData::ValidateOptions(raw_db_options, default_opts));
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
