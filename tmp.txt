@@ -1,690 +1,886 @@
-# This is a RocksDB option file.
-#
-# For detailed file format spec, please refer to the example file
-# in examples/rocksdb_option_file_example.ini
-#
+---------------------
+-- TestCase Name  : clsm_redis_readonly
+-- TestCase No    : 1
+-- TestCase Level : L1
+-- Description    : logical cluster insert mode redistribute for clsm
+-- Modified By    : g00881635, 2024-12-26
+---------------------
+set enable_light_proxy = false;
+set enable_fast_query_shipping = off;
+set enable_roundrobin_random_start = false;
+set max_query_retry_times = 0;
+CREATE SCHEMA clsm_redis_readonly;
+SET current_schema = clsm_redis_readonly;
+-- prepare
+CREATE OR REPLACE FUNCTION batch_modify_pgxcclass(
+  old_group_name name,
+  new_group_name name
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  oids_var int[];
+BEGIN
+  SELECT pg_lsm_elastic_obtain_nodeids(new_group_name) INTO oids_var;
 
-[Version]
-  rocksdb_version=8.1.1
-  options_file_version=1.1
+  PERFORM * FROM pg_catalog.pgxc_parallel_query(
+    'all', format('SELECT pg_lsm_elastic_modify_pgxcclass(%L, %L, %L)', old_group_name, new_group_name, oids_var), true
+    ) AS (result boolean) where result = true;
+END $$;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
+-- START RESIZE: write group resieze from (dn1,dn2) to (dn1, dn2, dn4)
+-- STEP1: temporarily create an expanded node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
+set xc_maintenance_mode = off;
+-- create test TABLE
+--hstore + lsm + hash
+CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_pkey" for table "redis_opt_clsm_hash"
+--hstore + lsm + hash + part
+CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
+PARTITION BY RANGE(b) (
+    PARTITION P1 VALUES LESS THAN(20),
+    PARTITION P2 VALUES LESS THAN(40),
+    PARTITION P3 VALUES LESS THAN(MAXVALUE)
+);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_pkey" for table "redis_opt_clsm_hash_part"
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            3
+            3
+(2 rows)
 
-[DBOptions]
-  compaction_readahead_size=10485760
-  strict_bytes_per_sync=false
-  bytes_per_sync=1048576
-  max_background_jobs=4
-  avoid_flush_during_shutdown=false
-  max_background_flushes=-1
-  delayed_write_rate=1099511627776
-  max_open_files=-1
-  max_subcompactions=2
-  writable_file_max_buffer_size=10485760
-  wal_bytes_per_sync=0
-  max_background_compactions=-1
-  max_total_wal_size=0
-  delete_obsolete_files_period_micros=21600000000
-  stats_dump_period_sec=600
-  stats_history_buffer_size=1048576
-  stats_persist_period_sec=600
-  skip_delete_obsolete_files_on_db_open=true
-  avoid_manifest_update_during_recovery=true
-  write_manifest_to_xlog=true
-  write_wal_to_xlog=true
-  disable_persist_cf_options_to_file=true
-  init_manifest_writer_when_new_db=false
-  enforce_single_del_contracts=true
-  lowest_used_cache_tier=kNonVolatileBlockTier
-  bgerror_resume_retry_interval=1000000
-  best_efforts_recovery=false
-  log_readahead_size=0
-  write_dbid_to_manifest=false
-  wal_compression=kNoCompression
-  manual_wal_flush=false
-  db_host_id=__hostname__
-  two_write_queues=false
-  random_access_max_buffer_size=1048576
-  avoid_unnecessary_blocking_io=true
-  skip_checking_sst_file_sizes_on_db_open=true
-  flush_verify_memtable_count=true
-  fail_if_options_file_error=false
-  atomic_flush=false
-  verify_sst_unique_id_in_manifest=true
-  skip_stats_update_on_db_open=true
-  track_and_verify_wals_in_manifest=false
-  paranoid_checks=true
-  create_if_missing=true
-  max_write_batch_group_size_bytes=1048576
-  avoid_flush_during_recovery=false
-  file_checksum_gen_factory=nullptr
-  enable_thread_tracking=true
-  allow_fallocate=true
-  xlog_bucket_id=63
-  allow_data_in_errors=false
-  error_if_exists=false
-  use_direct_io_for_flush_and_compaction=false
-  create_missing_column_families=true
-  WAL_size_limit_MB=0
-  use_direct_reads=false
-  persist_stats_to_disk=false
-  allow_mmap_reads=false
-  allow_mmap_writes=false
-  use_adaptive_mutex=false
-  allow_2pc=true
-  is_fd_close_on_exec=true
-  max_log_file_size=20971520
-  access_hint_on_compaction_start=NORMAL
-  max_file_opening_threads=16
-  wal_filter=nullptr
-  use_fsync=false
-  xlog_db_id=10875761377343
-  db_log_dir=pg_log/kvstore/10875761377343
-  table_cache_numshardbits=6
-  dump_malloc_stats=false
-  db_write_buffer_size=0
-  allow_ingest_behind=false
-  keep_log_file_num=18446744073709551615
-  max_bgerror_resume_count=2147483647
-  allow_concurrent_memtable_write=true
-  recycle_log_file_num=0
-  log_file_time_to_roll=0
-  manifest_preallocation_size=4194304
-  txndb_keep_min_log_policy=kDoNotKeepLog
-  enable_write_thread_adaptive_yield=true
-  wal_dir=/ssd2/wx1485003/projects/gaussdb_install/mppdb_temp_install/datanode1/pg_tblspc/2147483648/PG_9.2_201611171_datanode1/kvstore/10875761377343/wal
-  WAL_ttl_seconds=0
-  max_manifest_file_size=1073741824
-  wal_recovery_mode=kPointInTimeRecovery
-  enable_pipelined_write=false
-  write_thread_slow_yield_usec=3
-  unordered_write=false
-  write_thread_max_yield_usec=100
-  advise_random_on_open=true
-  info_log_level=INFO_LEVEL
-  
+--TODO: AtExecSubCluster need to modify to satify moving data on OBS
+set enable_cluster_resize = on;
+ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
+set enable_cluster_resize = off;
+UPDATE pgxc_class SET redistributed='n';
+--insert data
+\parallel on
+insert into redis_opt_clsm_hash values (generate_series(1, 15), 1);
+insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
+insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
+\parallel off
+-- data in cu
+select hstore_full_merge('redis_opt_clsm_hash');
+ hstore_full_merge 
+-------------------
+                10
+(1 row)
 
-[CFOptions "default"]
-  compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  memtable_protection_bytes_per_key=0
-  target_file_size_multiplier=1
-  report_bg_io_stats=false
-  write_buffer_size=67108864
-  memtable_huge_page_size=0
-  max_successive_merges=0
-  max_write_buffer_number=2
-  prefix_extractor=rocksdb.Noop
-  bottommost_compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  paranoid_file_checks=false
-  blob_garbage_collection_force_threshold=1.000000
-  enable_blob_files=false
-  blob_file_starting_level=0
-  memtable_prefix_bloom_size_ratio=0.020000
-  inplace_update_num_locks=10000
-  blob_compaction_readahead_size=0
-  ignore_max_compaction_bytes_for_input=true
-  arena_block_size=1048576
-  level0_stop_writes_trigger=36
-  blob_compression_type=kNoCompression
-  level0_slowdown_writes_trigger=20
-  hard_pending_compaction_bytes_limit=536870912000
-  soft_pending_compaction_bytes_limit=536870912000
-  target_file_size_base=67108864
-  level0_file_num_compaction_trigger=4
-  max_compaction_bytes=1677721600
-  disable_auto_compactions=true
-  check_flush_compaction_key_order=true
-  min_blob_size=0
-  memtable_whole_key_filtering=true
-  max_bytes_for_level_base=536870912
-  last_level_temperature=kUnknown
-  compaction_options_fifo={allow_compaction=false;age_for_warm=0;max_table_files_size=1073741824;}
-  max_bytes_for_level_multiplier=10.000000
-  compression_per_level=kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression
-  max_bytes_for_level_multiplier_additional=1:1:1:1:1:1:1
-  max_sequential_skip_in_iterations=8
-  prepopulate_blob_cache=kDisable
-  compression=kLZ4HCCompression
-  compaction_options_universal={incremental=false;compression_size_percent=-1;allow_trivial_move=false;max_size_amplification_percent=200;max_merge_width=4294967295;stop_style=kCompactionStopStyleTotalSize;min_merge_width=2;size_ratio=1;}
-  blob_garbage_collection_age_cutoff=0.250000
-  ttl=2592000
-  periodic_compaction_seconds=0
-  sample_for_compression=0
-  blob_file_size=268435456
-  enable_blob_garbage_collection=false
-  experimental_mempurge_threshold=0.000000
-  bottommost_compression=kLZ4HCCompression
-  min_write_buffer_number_to_merge=1
-  preserve_internal_time_seconds=0
-  preclude_last_level_data_seconds=0
-  sst_partitioner_factory=nullptr
-  num_levels=5
-  force_consistency_checks=true
-  memtable_insert_with_hint_prefix_extractor=nullptr
-  memtable_factory=SkipListFactory
-  level_compaction_dynamic_file_size=true
-  max_write_buffer_number_to_maintain=0
-  optimize_filters_for_hits=false
-  level_compaction_dynamic_level_bytes=true
-  compaction_style=kCompactionStyleLevel
-  compaction_filter=nullptr
-  inplace_update_support=false
-  merge_operator=nullptr
-  table_factory=BlockBasedTable
-  bloom_locality=0
-  comparator=leveldb.BytewiseComparator
-  compaction_filter_factory=nullptr
-  max_write_buffer_size_to_maintain=134217728
-  compaction_pri=kMinOverlappingRatio
-  
-[TableOptions/BlockBasedTable "default"]
-  initial_auto_readahead_size=8192
-  pin_top_level_index_and_filter=true
-  block_align=false
-  block_size_deviation=10
-  checksum=kXXH3
-  index_shortening=kShortenSeparators
-  num_file_reads_for_auto_readahead=2
-  whole_key_filtering=false
-  data_block_index_type=kDataBlockBinaryAndHash
-  index_type=kBinarySearch
-  no_block_cache=false
-  index_block_restart_interval=1
-  data_block_hash_table_util_ratio=0.750000
-  prepopulate_block_cache=kDisable
-  pin_l0_filter_and_index_blocks_in_cache=true
-  filter_policy=bloomfilter:10:false
-  cache_index_and_filter_blocks_with_high_priority=true
-  verify_compression=false
-  block_restart_interval=16
-  max_auto_readahead_size=262144
-  flush_block_policy_factory=FlushBlockBySizePolicyFactory
-  partition_filters=false
-  cache_index_and_filter_blocks=true
-  block_size=4096
-  metadata_block_size=16384
-  optimize_filters_for_memory=false
-  detect_filter_construct_corruption=false
-  format_version=5
-  metadata_cache_options={unpartitioned_pinning=kFallback;partition_pinning=kFallback;top_level_index_pinning=kFallback;}
-  read_amp_bytes_per_bit=0
-  enable_index_compression=true
-  
+select hstore_full_merge('redis_opt_clsm_hash_part');
+ hstore_full_merge 
+-------------------
+                21
+(1 row)
 
-[CFOptions "index"]
-  compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  memtable_protection_bytes_per_key=0
-  target_file_size_multiplier=1
-  report_bg_io_stats=false
-  write_buffer_size=67108864
-  memtable_huge_page_size=0
-  max_successive_merges=0
-  max_write_buffer_number=2
-  prefix_extractor=rocksdb.Noop
-  bottommost_compression_opts={max_dict_buffer_bytes=0;enabled=false;max_dict_bytes=0;parallel_threads=1;zstd_max_train_bytes=0;level=32767;use_zstd_dict_trainer=true;strategy=0;window_bits=-14;}
-  paranoid_file_checks=false
-  blob_garbage_collection_force_threshold=1.000000
-  enable_blob_files=false
-  blob_file_starting_level=0
-  memtable_prefix_bloom_size_ratio=0.020000
-  inplace_update_num_locks=10000
-  blob_compaction_readahead_size=0
-  ignore_max_compaction_bytes_for_input=true
-  arena_block_size=1048576
-  level0_stop_writes_trigger=36
-  blob_compression_type=kNoCompression
-  level0_slowdown_writes_trigger=20
-  hard_pending_compaction_bytes_limit=536870912000
-  soft_pending_compaction_bytes_limit=536870912000
-  target_file_size_base=67108864
-  level0_file_num_compaction_trigger=4
-  max_compaction_bytes=1677721600
-  disable_auto_compactions=false
-  check_flush_compaction_key_order=true
-  min_blob_size=0
-  memtable_whole_key_filtering=true
-  max_bytes_for_level_base=536870912
-  last_level_temperature=kUnknown
-  compaction_options_fifo={allow_compaction=false;age_for_warm=0;max_table_files_size=1073741824;}
-  max_bytes_for_level_multiplier=10.000000
-  compression_per_level=kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression:kLZ4HCCompression
-  max_bytes_for_level_multiplier_additional=1:1:1:1:1:1:1
-  max_sequential_skip_in_iterations=8
-  prepopulate_blob_cache=kDisable
-  compression=kLZ4HCCompression
-  compaction_options_universal={incremental=false;compression_size_percent=-1;allow_trivial_move=false;max_size_amplification_percent=200;max_merge_width=4294967295;stop_style=kCompactionStopStyleTotalSize;min_merge_width=2;size_ratio=1;}
-  blob_garbage_collection_age_cutoff=0.250000
-  ttl=2592000
-  periodic_compaction_seconds=0
-  sample_for_compression=0
-  blob_file_size=268435456
-  enable_blob_garbage_collection=false
-  experimental_mempurge_threshold=0.000000
-  bottommost_compression=kLZ4HCCompression
-  min_write_buffer_number_to_merge=1
-  preserve_internal_time_seconds=0
-  preclude_last_level_data_seconds=0
-  sst_partitioner_factory=nullptr
-  num_levels=5
-  force_consistency_checks=true
-  memtable_insert_with_hint_prefix_extractor=nullptr
-  memtable_factory=SkipListFactory
-  level_compaction_dynamic_file_size=true
-  max_write_buffer_number_to_maintain=0
-  optimize_filters_for_hits=false
-  level_compaction_dynamic_level_bytes=true
-  compaction_style=kCompactionStyleLevel
-  compaction_filter=nullptr
-  inplace_update_support=false
-  merge_operator=nullptr
-  table_factory=BlockBasedTable
-  bloom_locality=0
-  comparator=KVPack Comparator
-  compaction_filter_factory=nullptr
-  max_write_buffer_size_to_maintain=134217728
-  compaction_pri=kMinOverlappingRatio
-  
-[TableOptions/BlockBasedTable "index"]
-  initial_auto_readahead_size=8192
-  pin_top_level_index_and_filter=true
-  block_align=false
-  block_size_deviation=10
-  checksum=kXXH3
-  index_shortening=kShortenSeparators
-  num_file_reads_for_auto_readahead=2
-  whole_key_filtering=false
-  data_block_index_type=kDataBlockBinaryAndHash
-  index_type=kBinarySearch
-  no_block_cache=false
-  index_block_restart_interval=1
-  data_block_hash_table_util_ratio=0.750000
-  prepopulate_block_cache=kDisable
-  pin_l0_filter_and_index_blocks_in_cache=true
-  filter_policy=bloomfilter:10:false
-  cache_index_and_filter_blocks_with_high_priority=true
-  verify_compression=false
-  block_restart_interval=16
-  max_auto_readahead_size=262144
-  flush_block_policy_factory=FlushBlockBySizePolicyFactory
-  partition_filters=false
-  cache_index_and_filter_blocks=true
-  block_size=4096
-  metadata_block_size=16384
-  optimize_filters_for_memory=false
-  detect_filter_construct_corruption=false
-  format_version=5
-  metadata_cache_options={unpartitioned_pinning=kFallback;partition_pinning=kFallback;top_level_index_pinning=kFallback;}
-  read_amp_bytes_per_bit=0
-  enable_index_compression=true
-  
+-- data in delta table
+insert into redis_opt_clsm_hash values (generate_series(16, 24), 1);
+-- delete for form deletebitmap
+delete from redis_opt_clsm_hash where a = 2;
+delete from redis_opt_clsm_hash_part where a = 2;
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+    23
+(1 row)
 
-  
-#include "access/rocksdb/kvpack/kvcomparator.h"
-#include "access/rocksdb/kvpack/kvpack.h"
-#include "access/rocksdb/kvstore/kv_thread.h"
-#include "rocksdb/utilities/object_registry.h"
-#include "utils/syscache.h"
-#include "catalog/pg_database.h"
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+    31
+(1 row)
 
-namespace KVPack {
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
 
-const rocksdb::Comparator* KeyComparator::GetInstance()
-{
-    static KeyComparator comparator;
-    KeyComparatorRegister::Register();
-    return &comparator;
-}
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
 
-int32_t KeyComparator::CompareNull(uint32_t aflag, uint32_t bflag)
-{
-    Assert((aflag | bflag) & KVPack::PackingTag::NULL_FLAG);
+set enable_seqscan=on;
+-- END RESIZE
+-- STEP2 : simulate lsm offline expand
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_resize_group');
+ gs_lsm_stop_autocompaction 
+----------------------------
+ t
+(1 row)
 
-    if ((aflag & bflag) & KVPack::PackingTag::NULL_FLAG) {
-        if ((aflag & bflag) & KVPack::PackingTag::DESC_FLAG) {
-            return 0;
-        } else {
-            /* e.g. compare with padding */
-            return (aflag & KVPack::PackingTag::DESC_FLAG) ? -1 : 1;
-        }
-    } else {
-        if (aflag & KVPack::PackingTag::NULL_FLAG) {
-            return (aflag & KVPack::PackingTag::DESC_FLAG) ? -1 : 1;
-        } else {
-            return (bflag & KVPack::PackingTag::DESC_FLAG) ? 1 : -1;
-        }
-    }
-}
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+ gs_kvstore_checkpoint 
+-----------------------
+ t
+(1 row)
 
-void KeyComparator::UpdateResultForCompareSuccessor(uint32_t aflag, uint32_t bflag, __inout int32_t& result)
-{
-    Assert((aflag | bflag) & KVPack::PackingTag::SUCCESSOR_FLAG);
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+INFO:  please do not close this session until you are done adding the new node
+CONTEXT:  SQL statement "call pg_lock_for_lsm_offline_dilatation()"
+ num 
+-----
+ t
+ t
+ t
+ t
+ t
+ t
+(6 rows)
 
-    if (unlikely((aflag & bflag) & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        PASS;
-    } else if (unlikely(bflag & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        if (result == 0) {
-            result = -1; // a == b, means a < b.next(). return -1: if b is upper-bound, a <= b is satisfied; if b is lower-bound, a > b is not satisfied
-        }
-        /* else if (result < 0) result = -1; // if b is upper-bound, a <= b is satisfied; if b is lower-bound, a > b is not satisfied */
-        /* else if (result > 0) result = 1; // if b is upper-bound, a <= b is not satisfied; if b is lower-bound, a > b is satisfied */
-    } else if (unlikely(aflag & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        if (result == 0) {
-            result = 1; // a == b, means a.next() > b. return 1: if a is upper-bound, b <= a is satisfied; if a is lower-bound, b > a is not satisfied
-        }
-        /* else if (result < 0) result = -1; // if a is upper-bound, b <= a is not satisfied; if a is lower-bound, b > a is satisfied */
-        /* else if (result > 0) result = 1; // if a is upper-bound, b <= a is satisfied; if a is lower-bound, b > a is not satisfied */
-    } else {
-        PASS;
-    }
-}
+-- 4 set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+ gs_kvstore_checkpoint 
+-----------------------
+ t
+(1 row)
 
-int KeyComparator::Compare(const rocksdb::Slice& a, const rocksdb::Slice& b) const
-{
-    InitKVStoreThreadContext();
+-- 6. shutdown dest kvstore
+select gs_shutdown_kvstore('dst_resize_group');
+ gs_shutdown_kvstore 
+---------------------
+ t
+(1 row)
 
-    Assert(a.size() >= IndexMetaBinpacker::META_SIZE);
-    Assert(b.size() >= IndexMetaBinpacker::META_SIZE);
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_resize_group');
+ gs_write_kvstore_meta_to_obs 
+------------------------------
+ t
+(1 row)
 
-    int result = memcmp(a.data(), b.data(), IndexMetaBinpacker::META_SIZE);
-    if (result != 0) {
-        return result;
-    }
+select gs_get_kvstore_meta_from_obs('write_group','dst_resize_group');
+ gs_get_kvstore_meta_from_obs 
+------------------------------
+ t
+(1 row)
 
-    if ((a.size() <= IndexMetaBinpacker::META_SIZE) or (b.size() <= IndexMetaBinpacker::META_SIZE)) {
-        return (int32_t)a.size() - (int32_t)b.size();
-    }
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ a  | b 
+----+---
+  1 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | 1
+  7 | 1
+  8 | 1
+  9 | 1
+ 10 | 1
+ 11 | 1
+ 12 | 1
+ 13 | 1
+ 14 | 1
+ 15 | 1
+ 16 | 1
+ 17 | 1
+ 18 | 1
+ 19 | 1
+ 20 | 1
+ 21 | 1
+ 22 | 1
+ 23 | 1
+ 24 | 1
+(23 rows)
 
-    return Compare((uint8_t *)a.data(), IndexBinpackingView{a.data() + IndexMetaBinpacker::META_SIZE, (uint32_t)(a.size() - IndexMetaBinpacker::META_SIZE)},
-                   IndexBinpackingView{b.data() + IndexMetaBinpacker::META_SIZE, (uint32_t)(b.size() - IndexMetaBinpacker::META_SIZE)});
-}
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147483656/PG_9.2_201611171_datanode1/kvstore/856152201798926342/index/64246332.sst
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_resize_group" COPY VGROUPID FROM write_group;
+SET xc_maintenance_mode=off;
+-- 9.start dest kvstore
+SELECT gs_startup_kvstore('dst_resize_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
 
-int32_t KeyComparator::Compare(const uint8_t* dbid_buf, const KVPack::IndexBinpackingView& a, const KVPack::IndexBinpackingView& b) const
-{
-    const uint8_t* end_a = (uint8_t *)a.data() + a.size();
-    const uint8_t* end_b = (uint8_t *)b.data() + b.size();
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_resize_group');
+ batch_modify_pgxcclass 
+------------------------
+ 
+(1 row)
 
-    auto [tagtype_a, taglen_a] = a.GetFirstTag();
-    auto [tagtype_b, taglen_b] = b.GetFirstTag();
-    const uint8_t* from_a = (uint8_t *)a.data();
-    const uint8_t* from_b = (uint8_t *)b.data();
+-- 11. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_resize_group');
+ pgxc_clean_lsm_invalid_info 
+-----------------------------
+ t
+(1 row)
 
-    do {
-        Assert(tagtype_a == tagtype_b);
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            3
+            3
+(2 rows)
 
-        int32_t result = 0;
-        switch (tagtype_a) {
-            case ALL_BYTEWISE :
-                return MemCmp(from_a, end_a - from_a, from_b, end_b - from_b);
-            case VARSIZE_BYTEWISE :
-                taglen_a += GetVarsizedBinpackingSizeAnyDir(from_a + taglen_a);
-                taglen_b += GetVarsizedBinpackingSizeAnyDir(from_b + taglen_b);
-                [[fallthrough]];
-            case FIXSIZE_BYTEWISE :
-                result = MemCmp(from_a, taglen_a, from_b, taglen_b);
-                from_a += taglen_a;
-                from_b += taglen_b;
-                break;
-            case RAW_VARSTR :
-                result = CompareRawVarStr(dbid_buf, taglen_a, taglen_b, from_a, from_b);
-                Assert(from_a <= end_a);
-                Assert(from_b <= end_b);
-                break;
-            case RAW_BPCHAR :
-                result = CompareBpChar((uint8_t *)a.data(), taglen_a, taglen_b, from_a, from_b);
-                Assert(from_a <= end_a);
-                Assert(from_b <= end_b);
-                break;
-            default:
-                Assert(false);
-                break;
-        }
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ a  | b 
+----+---
+  1 | 1
+  3 | 1
+  4 | 1
+  5 | 1
+  6 | 1
+  7 | 1
+  8 | 1
+  9 | 1
+ 10 | 1
+ 11 | 1
+ 12 | 1
+ 13 | 1
+ 14 | 1
+ 15 | 1
+ 16 | 1
+ 17 | 1
+ 18 | 1
+ 19 | 1
+ 20 | 1
+ 21 | 1
+ 22 | 1
+ 23 | 1
+ 24 | 1
+(23 rows)
 
-        if (likely(result != 0)) {
-            return result;
-        }
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926343/index/64133434.sst
+-- check end
+-- 12. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+ ?column? 
+----------
+        1
+        1
+        1
+        1
+        1
+        1
+(6 rows)
 
-        if ((from_a >= end_a) or (from_b >= end_b)) {
-            return (from_b >= end_b) - (from_a >= end_a);
-        }
+-- 13. set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+-- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+CHECKPOINT;
+SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
+ gs_clean_kvstore_meta 
+-----------------------
+ t
+(1 row)
 
-        std::tie(tagtype_a, taglen_a) = UnBinpackTag(from_a);
-        std::tie(tagtype_b, taglen_b) = UnBinpackTag(from_b);
-    } while (true);
+-- STEP 3: check data and index
+vacuum redis_opt_clsm_hash;
+vacuum redis_opt_clsm_hash_part;
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+    23
+(1 row)
 
-    return 0;
-}
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a  | b 
+----+---
+  3 | 1
+  6 | 1
+  8 | 1
+ 10 | 1
+ 11 | 1
+ 13 | 1
+ 14 | 1
+ 17 | 1
+ 19 | 1
+ 21 | 1
+(10 rows)
 
-pg_enc KeyComparator::GetDatabaseEncoding(Oid dbid)
-{
-    /* Fetch our pg_database row normally, via syscache */
-    HeapTuple tup = SearchSysCache1(DATABASEOID, dbid);
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a  | b 
+----+---
+  1 | 1
+  5 | 1
+  7 | 1
+ 12 | 1
+ 15 | 1
+ 16 | 1
+ 22 | 1
+ 24 | 1
+(8 rows)
 
-    if (!HeapTupleIsValid(tup))
-        ereport("GS_309170010", ERROR,(errcode(ERRCODE_UNDEFINED_OBJECT),
-            errmsg("cache lookup failed for database %u", dbid)));
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ a  | b 
+----+---
+  4 | 1
+  9 | 1
+ 18 | 1
+ 20 | 1
+ 23 | 1
+(5 rows)
 
-    Form_pg_database dbform = (Form_pg_database) GETSTRUCT(tup);
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+    31
+(1 row)
 
-    pg_enc encoding = (pg_enc)dbform->encoding;
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a  | b  
+----+----
+  3 |  3
+  6 |  6
+  8 |  8
+ 10 | 10
+ 11 | 11
+ 13 | 13
+ 14 | 14
+ 51 | 51
+ 53 | 53
+ 54 | 54
+ 56 | 56
+ 57 | 57
+ 60 | 60
+ 63 | 63
+ 64 | 64
+(15 rows)
 
-    ReleaseSysCache(tup);
-    return encoding;
-}
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a  | b  
+----+----
+  0 |  0
+  1 |  1
+  5 |  5
+  7 |  7
+ 12 | 12
+ 15 | 15
+ 52 | 52
+ 55 | 55
+ 59 | 59
+ 61 | 61
+ 65 | 65
+(11 rows)
 
-int32_t KeyComparator::CompareVarStr(Oid dbid, bool isTdRtrim, __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    Oid collid;
-    UnBinpackUint<sizeof(Oid), ASC, Oid>(from_a, collid);
-    Assert(OidIsValid(collid));
-    from_a += sizeof(Oid);
-    from_b += sizeof(Oid);
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ a  | b  
+----+----
+  4 |  4
+  9 |  9
+ 58 | 58
+ 62 | 62
+ 66 | 66
+(5 rows)
 
-    const char* astr = (const char *)from_a;
-    const char* bstr = (const char *)from_b;
-    uint32_t alen = strlen(astr);
-    uint32_t blen = strlen(bstr);
-    from_a += alen + sizeof('\0');
-    from_b += blen + sizeof('\0');
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926340/index/64242320.sst
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926349/index/64136331.sst
+set enable_seqscan=on;
+-- END RESIZE
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926346/index/64242568.sst
+drop table redis_opt_clsm_hash2;
+WARNING:  received unexpected EOF from datanode2[140168241500400]: Interrupted system call
+WARNING:  Failed during commit prepared transaction: Failed to receive message from DataNode datanode2[140168241500400], error:Delete range failed after retries 3 times, dbid=856152201798926340, bucketid=4, start=0x800000078000070D, startLen=8, end=0x800000078000070E, endLen=8, error msg=OK
+checkpoint;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+-- STEP 4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[260].
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
+, socket[261].
+WARNING:  Connection error: could not receive data from server, error: Connection reset by peer, remote datanode: datanode1
+.
+WARNING:  pooler: Failed to send set command: SET xc_maintenance_mode=on; to 3 nodes
+ERROR:  Postgres-XC: ERROR SET query
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+ERROR:  Alter node group can only be executed in maintenance mode.
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+ERROR:  DROP NODE GROUP ... DISTRIBUTE FROM can only be executed in maintenance mode.
+SET xc_maintenance_mode=off;
+-- start kvstore
+select gs_startup_kvstore('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_startup_kvstore
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+ERROR:  pgxc_group info has been updated in planning.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode4, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48686?, remote datanode datanode4
+could not connect to server: Operation now i
+select count(*) from redis_opt_clsm_hash_part;
+ERROR:  pgxc_group info has been updated in planning.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
+.
+ERROR:  pooler: failed to send set 3 handles.
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode4, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48686?, remote datanode datanode4
+could not connect to server: Operation now i
+-- check index explain ok
+set enable_seqscan=off;
+WARNING:  Set command(set enable_seqscan=off;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
+, socket[139].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 1 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+set enable_seqscan=on;
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+ERROR:  pgxc_group info has been updated in planning.
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+delete from redis_opt_clsm_hash where a = 2;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+ERROR:  pooler: failed to send set 1 handles.
+checkpoint;
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
+.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+ERROR:  pooler: failed to send set 3 handles.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+checkpoint;
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- Simulate LSM Offline Shrink 
+-- START RESIZE: write group resieze from (dn1, dn2, dn4) to (dn1, dn2)
+-- STEP1: temporarily create an shrink node group
+set xc_maintenance_mode = on;
+WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[159].
+WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[161].
+WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
+, socket[162].
+WARNING:  pooler: Failed to send set command: set xc_maintenance_mode = on; to 3 nodes
+ERROR:  Postgres-XC: ERROR SET query
+CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
+ERROR:  CREATE NODE GROUP ... DISTRIBUTE FROM can only be executed in maintenance mode.
+set xc_maintenance_mode = off;
+-- STEP2 : simulate lsm offline shrink
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_lsm_stop_autocompaction
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_kvstore_checkpoint
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode4, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48686?, remote datanode datanode4
+could not connect to server: Success
+	Is the
+-- 4 set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+WARNING:  Set command(SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[154].
+WARNING:  Set command(SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[155].
+WARNING:  Set command(SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
+, socket[159].
+WARNING:  pooler: Failed to send set command: SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR; to 3 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select gs_kvstore_checkpoint('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_kvstore_checkpoint
+-- 6. shutdown dest kvstore
+select gs_shutdown_kvstore('dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_shutdown_kvstore
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_write_kvstore_meta_to_obs
+select gs_get_kvstore_meta_from_obs('write_group','dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_get_kvstore_meta_from_obs
+-- check start
+RESET distribute_test_param;
+WARNING:  Set command(RESET distribute_test_param;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[154].
+WARNING:  Set command(RESET distribute_test_param;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[155].
+WARNING:  pooler: Failed to send set command: RESET distribute_test_param; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pgxc_group info has been updated in planning.
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_shrink_group" COPY VGROUPID FROM write_group;
+ERROR:  PGXC Group dst_shrink_group: group not defined
+SET xc_maintenance_mode=off;
+-- 9.start dest kvstore
+SELECT gs_startup_kvstore('dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_startup_kvstore
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_shrink_group');
+ERROR:  cache lookup failed for group dst_shrink_group
+CONTEXT:  referenced column: pg_lsm_elastic_obtain_nodeids
+SQL statement "SELECT pg_lsm_elastic_obtain_nodeids(new_group_name)"
+PL/pgSQL function batch_modify_pgxcclass(name,name) line 5 at SQL statement
+-- 11. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: pgxc_clean_lsm_invalid_info
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            3
+            3
+(2 rows)
 
-    if (collid == ICASE_COLLATION_OID) {
-        return ICaseVarStrCmp(dbid, astr, alen, bstr, blen);
-    }
-
-    if (isTdRtrim) {
-        alen = bpchartruelen(astr, alen);
-        blen = bpchartruelen(bstr, blen);
-    }
-
-    /*
-     * Unfortunately, there is no strncoll(), so in the non-C locale case we
-     * have to do some memory copying.	This turns out to be significantly
-     * slower, so we optimize the case where LC_COLLATE is C.  We also try to
-     * optimize relatively-short strings by avoiding palloc/pfree overhead.
-     */
-    int result = memcmp(astr, bstr, Min(alen, blen));
-    if (result == 0) {
-        return (alen == blen) ? 0 : ((alen < blen) ? -1 : 1);
-    } else if (lc_collate_is_c(collid)) {
-        return result;
-    }
-
-    /*
-     * memcmp() can't tell us which of two unequal strings sorts first, but
-     * it's a cheap way to tell if they're equal.  Testing shows that
-     * memcmp() followed by strcoll() is only trivially slower than
-     * strcoll() by itself, so we don't lose much if this doesn't work out
-     * very often, and if it does - for example, because there are many
-     * equal strings in the input - then we win big by avoiding expensive
-     * collation-aware comparisons.
-     */
-
-    pg_locale_t mylocale = 0;
-    if (collid != DEFAULT_COLLATION_OID) {
-        mylocale = pg_newlocale_from_collation(collid);
-        Assert(mylocale->provider != COLLPROVIDER_ICU);
-    }
-#ifdef HAVE_LOCALE_T
-    if (mylocale) {
-        result = strcoll_l(astr, bstr, mylocale->info.lt);
-    } else
-#endif
-        result = strcoll(astr, bstr);
-
-    /*
-     * In some locales strcoll() can claim that nonidentical strings are
-     * equal.  Believing that would be bad news for a number of reasons,
-     * so we follow Perl's lead and sort "equal" strings according to
-     * strcmp().
-     */
-    if (result == 0) {
-        result = strcmp(astr, bstr);
-    }
-    return result;
-}
-
-int32_t KeyComparator::ICaseVarStrCmp(Oid dbid, const char *str1, int len1, const char *str2, int len2) const
-{
-    int32_t result = 0;
-    pg_enc encoding = GetDatabaseEncoding(dbid);
-    if (encoding == PG_SQL_ASCII) {
-        result = pg_ascii_strncasecmp(str1, str2, Min(len1, len2));
-        if (result == 0) {
-            result = (len1 == len2) ? 0 : ((len1 < len2) ? -1 : 1);
-        }
-        return result;
-    }
-
-    /*
-     * Unfortunately, there is no strncoll(), so in the non-C locale case we
-     * have to do some memory copying.	This turns out to be significantly
-     * slower, so we optimize the case where LC_COLLATE is C.  We also try to
-     * optimize relatively-short strings by avoiding palloc/pfree overhead.
-     */
-    result = memcmp(str1, str2, Min(len1, len2));
-    if (result == 0) {
-        return (len1 == len2) ? 0 : ((len1 < len2) ? -1 : 1);
-    }
-
-    pg_locale_t mylocale = pg_newlocale_from_collation(ICASE_COLLATION_OID);
-    Assert(mylocale && mylocale->provider == COLLPROVIDER_ICU);
-
-    if (encoding == PG_UTF8) {
-        UErrorCode status = U_ZERO_ERROR;
-
-        result = ucol_strcollUTF8(mylocale->info.icu.ucol, str1, len1, str2, len2, &status);
-
-        if (U_FAILURE(status)) {
-            ereport("GS_216200027", ERROR, (errmsg("collation failed: %s", u_errorName(status))));
-        }
-    } else {
-        UChar *uchar1 = NULL, *uchar2 = NULL;
-        int32_t ulen1 = ICUToUChar(&uchar1, str1, len1);
-        int32_t ulen2 = ICUToUChar(&uchar2, str2, len2);
-
-        result = ucol_strcoll(mylocale->info.icu.ucol, uchar1, ulen1, uchar2, ulen2);
-
-        pfree(uchar1);
-        pfree(uchar2);
-    }
-
-    return result;
-}
-
-int32_t KeyComparator::CompareRawVarStr(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
-                                        __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    int32_t result = 0;
-    if (likely((taglen_a | taglen_b) & KVPack::PackingTag::NULL_FLAG) == 0) {
-        Oid dbid;
-        if (likely(dbid_buf != nullptr)) {
-            UnBinpackUint<sizeof(Oid), ASC, Oid>(dbid_buf, dbid);
-        } else {
-            dbid = MyDatabaseId;
-        }
-
-        result = CompareVarStr(dbid, taglen_a & KVPack::PackingTag::IS_TD_RTRIM_FLAG, from_a, from_b);
-        if (unlikely(taglen_a & KVPack::PackingTag::DESC_FLAG)) {
-            Assert(taglen_b & KVPack::PackingTag::DESC_FLAG);
-            result = -result;
-        }
-    } else {
-        /* compare with NULL */
-        result = CompareNull(taglen_a, taglen_b);
-    }
-
-    if (unlikely((taglen_a | taglen_b) & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        UpdateResultForCompareSuccessor(taglen_a, taglen_b, result);
-    }
-    return result;
-}
-
-int32_t KeyComparator::CompareBpChar(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
-                                     __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    int32_t result = 0;
-    // Notice: compare bpchar should exclude blank padding, so we do not need to compare maxlen
-    if (likely((taglen_a | taglen_b) & KVPack::PackingTag::NULL_FLAG) == 0) {
-        from_a += sizeof(uint32_t); // skip maxlen
-        from_b += sizeof(uint32_t);
-        if (taglen_a & KVPack::PackingTag::IS_C_COLLATION) {
-            Assert(taglen_b & KVPack::PackingTag::IS_C_COLLATION);
-            result = strcmp((char *)from_a, (char *)from_b);
-            from_a += strlen((char *)from_a);
-            from_b += strlen((char *)from_b);
-        } else {
-            Oid dbid;
-            UnBinpackUint<sizeof(Oid), ASC, Oid>(dbid_buf, dbid);
-
-            result = CompareVarStr(dbid, taglen_a & KVPack::PackingTag::IS_TD_RTRIM_FLAG, from_a, from_b);
-        }
-
-        if (unlikely(taglen_a & KVPack::PackingTag::DESC_FLAG)) {
-            Assert(taglen_b & KVPack::PackingTag::DESC_FLAG);
-            result = -result;
-        }
-    } else {
-        /* compare with NULL */
-        result = CompareNull(taglen_a, taglen_b);
-    }
-
-    if (unlikely((taglen_a | taglen_b) & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        UpdateResultForCompareSuccessor(taglen_a, taglen_b, result);
-    }
-    return result;
-}
-
-void KeyComparatorRegister::Register()
-{
-    static KeyComparatorRegister dummy;
-    return;
-}
-
-KeyComparatorRegister::KeyComparatorRegister()
-{
-    rocksdb::ObjectLibrary::Default()->AddFactory<const rocksdb::Comparator>(
-        KeyComparator::kClassName(),
-        [](const std::string& /*uri*/,
-           std::unique_ptr<const rocksdb::Comparator>* /*guard */,
-           std::string* /* errmsg */) { return KeyComparator::GetInstance(); });
-}
-}
-
-Index Column Family 使用以下格式：                                                                                                                     
-                                                                                                                                                                       
-  Key 格式                                                                                                                                                             
-                                                                                                                                                                       
-  Index Key 结构（IndexBinpacking）：                                                                                                                                  
-  [Meta: dbNode(4字节) + relNode(4字节)] [Attribute1 Tag+Value] [Attribute2 Tag+Value] ...                                                                             
-                                                                                                                                                                       
-  每个属性值由 Binpacker 打包，支持：                                                                                                                                  
-  - 定长类型（int8/16/32/64, float4/8, Oid 等）：直接二进制编码                                                                                                        
-  - 变长类型（text, varchar, bpchar）：带长度前缀的二进制                                                                                                              
-  - 特殊类型（ItemPointer, Numeric 等）：专用编码                                                                                                                      
-                                                                                                                                                                       
-  Key 组成：                                                                                                                                                           
-  | Meta (8 bytes) | Attr1 (packed) | Attr2 (packed) | ... | AttrN (packed) |                                                                                          
-                                                                                                                                                                       
-  Value 格式                                                                                                                                                           
-                                                                                                                                                                       
-  Index CF 的 Value 是 PostgreSQL 的 IndexTuple，包含：                                                                                                                
-  - t_tid：指向 heap 表中对应元组的 ItemPointer（blocknumber + offset）                                                                                                
-  - t_info：索引元组头部信息                                                                                                                                           
-                                 
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pgxc_group info has been updated in planning.
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+-- check end
+-- 12. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- 13. set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+-- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+CHECKPOINT;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
+.
+ERROR:  pooler: failed to send set 3 handles.
+SELECT gs_clean_kvstore_meta('write_group','dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_clean_kvstore_meta
+-- STEP 3: check data and index
+vacuum redis_opt_clsm_hash;
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+vacuum redis_opt_clsm_hash_part;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
+.
+ERROR:  pooler: failed to send set 3 handles.
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ERROR:  pgxc_group info has been updated in planning.
+select count(*) from redis_opt_clsm_hash_part;
+ERROR:  pgxc_group info has been updated in planning.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+-- check index explain ok
+set enable_seqscan=off;
+WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[154].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 1 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+set enable_seqscan=on;
+-- END RESIZE
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+checkpoint;
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- STEP 4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[164].
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[167].
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
+, socket[171].
+WARNING:  pooler: Failed to send set command: SET xc_maintenance_mode=on; to 3 nodes
+ERROR:  Postgres-XC: ERROR SET query
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_shrink_group;
+ERROR:  Alter node group can only be executed in maintenance mode.
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
+ERROR:  PGXC Group dst_shrink_group: group not defined
+SET xc_maintenance_mode=off;
+-- start kvstore
+select gs_startup_kvstore('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_startup_kvstore
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ERROR:  pgxc_group info has been updated in planning.
+select count(*) from redis_opt_clsm_hash_part;
+ERROR:  pgxc_group info has been updated in planning.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+set enable_seqscan=on;
+-- END RESIZE
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+ERROR:  pgxc_group info has been updated in planning.
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+delete from redis_opt_clsm_hash where a = 2;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+ERROR:  pooler: failed to send set 1 handles.
+checkpoint;
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ERROR:  pgxc_group info has been updated in planning.
+set enable_seqscan=off;
+WARNING:  Set command(set enable_seqscan=off;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[161].
+WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[162].
+WARNING:  Set command(set enable_seqscan=off;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
+, socket[163].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 3 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pgxc_group info has been updated in planning.
+set enable_seqscan=on;
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+-- drop and clean
+DROP FUNCTION batch_modify_pgxcclass;
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+DROP SCHEMA clsm_redis_readonly CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to function batch_modify_pgxcclass(name,name)
+drop cascades to table redis_opt_clsm_hash
+drop cascades to table redis_opt_clsm_hash_part
+ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+RESET CURRENT_SCHEMA;
