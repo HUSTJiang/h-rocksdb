@@ -1,886 +1,240 @@
 ---------------------
--- TestCase Name  : clsm_redis_readonly
--- TestCase No    : 1
+-- TestCase Name  : clsm_dtype
+-- TestCase No    :
 -- TestCase Level : L1
--- Description    : logical cluster insert mode redistribute for clsm
--- Modified By    : g00881635, 2024-12-26
----------------------
-set enable_light_proxy = false;
-set enable_fast_query_shipping = off;
-set enable_roundrobin_random_start = false;
-set max_query_retry_times = 0;
-CREATE SCHEMA clsm_redis_readonly;
-SET current_schema = clsm_redis_readonly;
--- prepare
-CREATE OR REPLACE FUNCTION batch_modify_pgxcclass(
-  old_group_name name,
-  new_group_name name
-)
-RETURNS void
-LANGUAGE plpgsql
-AS $$
-DECLARE
-  oids_var int[];
-BEGIN
-  SELECT pg_lsm_elastic_obtain_nodeids(new_group_name) INTO oids_var;
+-- TestCase Tag   : InDep
+-- Description    : data type test for clsm index
+-- Modified By    : z00644920, 2024/12/03
+----------------------
+CREATE SCHEMA clsm_index_dtype;
+SET CURRENT_SCHEMA = clsm_index_dtype;
+SET enable_seqscan = off;
+set enable_indexscan = on;
+-- 1. varchar with collation en_US.utf8
+DROP TABLE IF EXISTS test_utf8;
+NOTICE:  table "test_utf8" does not exist, skipping
+CREATE TABLE test_utf8(
+c1 int,
+c2 bigint,
+c3 varchar COLLATE "en_US.utf8",
+c4 timestamp,
+c5 decimal(20,6),
+c6 char(32),
+c7 float,
+PRIMARY KEY(c1,c3,c2))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0) distribute by hash(c1,c3) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_utf8_pkey" for table "test_utf8"
+INSERT INTO test_utf8 VALUES(1992,86242831871407,'pur1992','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_utf8 VALUES(1996,86242831871411,'c%qAfduA*1996','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_utf8 VALUES(1998,86242831871413,'zv1998','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_utf8 VALUES(2000,86242831871415,'%Jrydwu2000','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+SELECT /*+ indexscan(test_utf8 test_utf8_pkey)*/ * FROM test_utf8 WHERE c3 > 'c' ORDER BY c3;
+  c1  |       c2       |      c3       |            c4            |   c5    |                c6                |   c7    
+------+----------------+---------------+--------------------------+---------+----------------------------------+---------
+ 1996 | 86242831871411 | c%qAfduA*1996 | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 2000 | 86242831871415 | %Jrydwu2000   | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992       | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1998 | 86242831871413 | zv1998        | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(4 rows)
 
-  PERFORM * FROM pg_catalog.pgxc_parallel_query(
-    'all', format('SELECT pg_lsm_elastic_modify_pgxcclass(%L, %L, %L)', old_group_name, new_group_name, oids_var), true
-    ) AS (result boolean) where result = true;
-END $$;
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
--- START RESIZE: write group resieze from (dn1,dn2) to (dn1, dn2, dn4)
--- STEP1: temporarily create an expanded node group
-set xc_maintenance_mode = on;
-CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
-set xc_maintenance_mode = off;
--- create test TABLE
---hstore + lsm + hash
-CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
-    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_pkey" for table "redis_opt_clsm_hash"
---hstore + lsm + hash + part
-CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
-DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
-PARTITION BY RANGE(b) (
-    PARTITION P1 VALUES LESS THAN(20),
-    PARTITION P2 VALUES LESS THAN(40),
-    PARTITION P3 VALUES LESS THAN(MAXVALUE)
-);
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_pkey" for table "redis_opt_clsm_hash_part"
--- check node_ids
-select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
- node_ids_num 
---------------
-            3
-            3
+-- 2. varchar with collation C
+DROP TABLE IF EXISTS test_c;
+NOTICE:  table "test_c" does not exist, skipping
+CREATE TABLE test_c(
+c1 int,
+c2 bigint,
+c3 varchar COLLATE "C",
+c4 timestamp,
+c5 decimal(20,6),
+c6 char(32),
+c7 float,
+PRIMARY KEY(c1,c3,c2))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0) distribute by hash(c1,c3) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_c_pkey" for table "test_c"
+INSERT INTO test_c VALUES(1992,86242831871407,'pur1992','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_c VALUES(1996,86242831871411,'c%qAfduA*1996','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_c VALUES(1998,86242831871413,'zv1998','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_c VALUES(2000,86242831871415,'%Jrydwu2000','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+SELECT /*+ indexscan(test_c test_c_pkey)*/ * FROM test_c WHERE c3 > 'c' ORDER BY c3;
+  c1  |       c2       |      c3       |            c4            |   c5    |                c6                |   c7    
+------+----------------+---------------+--------------------------+---------+----------------------------------+---------
+ 1996 | 86242831871411 | c%qAfduA*1996 | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992       | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1998 | 86242831871413 | zv1998        | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(3 rows)
+
+-- 3. varchar with de_DE and range scan(compare with NULL)
+DROP TABLE IF EXISTS test_de;
+NOTICE:  table "test_de" does not exist, skipping
+create table test_de(a text primary key collate "de_DE", b int)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_de_pkey" for table "test_de"
+insert into test_de values('olympusis50', 1);
+insert into test_de values('olympus is50', 2);
+SELECT /*+ indexscan(test_de collatetest_pkey)*/ * FROM test_de where a > 'a' ORDER BY 1;
+      a       | b 
+--------------+---
+ olympusis50  | 1
+ olympus is50 | 2
 (2 rows)
 
---TODO: AtExecSubCluster need to modify to satify moving data on OBS
-set enable_cluster_resize = on;
-ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
-ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
-set enable_cluster_resize = off;
-UPDATE pgxc_class SET redistributed='n';
---insert data
-\parallel on
-insert into redis_opt_clsm_hash values (generate_series(1, 15), 1);
-insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
-insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
-\parallel off
--- data in cu
-select hstore_full_merge('redis_opt_clsm_hash');
- hstore_full_merge 
--------------------
-                10
-(1 row)
+SELECT /*+ indexscan(test_de collatetest_pkey)*/ * FROM test_de where a <= 'a' ORDER BY 1;
+ a | b 
+---+---
+(0 rows)
 
-select hstore_full_merge('redis_opt_clsm_hash_part');
- hstore_full_merge 
--------------------
-                21
-(1 row)
+SELECT /*+ indexscan(test_de collatetest_pkey)*/ * FROM test_de where a IS NULL;
+ a | b 
+---+---
+(0 rows)
 
--- data in delta table
-insert into redis_opt_clsm_hash values (generate_series(16, 24), 1);
--- delete for form deletebitmap
-delete from redis_opt_clsm_hash where a = 2;
-delete from redis_opt_clsm_hash_part where a = 2;
--- check data OK
-select count(*) from redis_opt_clsm_hash;
- count 
--------
-    23
-(1 row)
-
-select count(*) from redis_opt_clsm_hash_part;
- count 
--------
-    31
-(1 row)
-
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
- count 
--------
-    19
-(1 row)
-
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
- count 
--------
-    26
-(1 row)
-
-set enable_seqscan=on;
--- END RESIZE
--- STEP2 : simulate lsm offline expand
--- 1. Disable automatic compaction and perform compaction for residual buckets
-SELECT gs_lsm_stop_autocompaction('write_group', 'dst_resize_group');
- gs_lsm_stop_autocompaction 
-----------------------------
- t
-(1 row)
-
--- 2. kvstore checkpoint
-select gs_kvstore_checkpoint('write_group');
- gs_kvstore_checkpoint 
------------------------
- t
-(1 row)
-
--- 3. lock kvstore
-SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
-INFO:  please do not close this session until you are done adding the new node
-CONTEXT:  SQL statement "call pg_lock_for_lsm_offline_dilatation()"
- num 
------
- t
- t
- t
- t
- t
- t
-(6 rows)
-
--- 4 set guc
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
--- 5. kvstore checkpoint
-SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
-select gs_kvstore_checkpoint('write_group');
- gs_kvstore_checkpoint 
------------------------
- t
-(1 row)
-
--- 6. shutdown dest kvstore
-select gs_shutdown_kvstore('dst_resize_group');
- gs_shutdown_kvstore 
----------------------
- t
-(1 row)
-
--- 7. transfer meta info of kvstore
-select gs_write_kvstore_meta_to_obs('write_group','dst_resize_group');
- gs_write_kvstore_meta_to_obs 
-------------------------------
- t
-(1 row)
-
-select gs_get_kvstore_meta_from_obs('write_group','dst_resize_group');
- gs_get_kvstore_meta_from_obs 
-------------------------------
- t
-(1 row)
-
--- check start
-RESET distribute_test_param;
-select * from redis_opt_clsm_hash order by a;
- a  | b 
-----+---
-  1 | 1
-  3 | 1
-  4 | 1
-  5 | 1
-  6 | 1
-  7 | 1
-  8 | 1
-  9 | 1
- 10 | 1
- 11 | 1
- 12 | 1
- 13 | 1
- 14 | 1
- 15 | 1
- 16 | 1
- 17 | 1
- 18 | 1
- 19 | 1
- 20 | 1
- 21 | 1
- 22 | 1
- 23 | 1
- 24 | 1
-(23 rows)
-
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147483656/PG_9.2_201611171_datanode1/kvstore/856152201798926342/index/64246332.sst
-SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
--- check end
--- 8. update VGROUPID
-SET xc_maintenance_mode=on;
-ALTER NODE GROUP "dst_resize_group" COPY VGROUPID FROM write_group;
-SET xc_maintenance_mode=off;
--- 9.start dest kvstore
-SELECT gs_startup_kvstore('dst_resize_group');
- gs_startup_kvstore 
---------------------
- t
-(1 row)
-
--- 10. alter lsm table
-call batch_modify_pgxcclass('write_group', 'dst_resize_group');
- batch_modify_pgxcclass 
-------------------------
- 
-(1 row)
-
--- 11. clean lsn invalid info
-select pgxc_clean_lsm_invalid_info('dst_resize_group');
- pgxc_clean_lsm_invalid_info 
------------------------------
- t
-(1 row)
-
--- check node_ids
-select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
- node_ids_num 
---------------
-            3
-            3
+SELECT /*+ indexscan(test_de collatetest_pkey)*/ * FROM test_de where a IS NOT NULL ORDER BY 1;
+      a       | b 
+--------------+---
+ olympusis50  | 1
+ olympus is50 | 2
 (2 rows)
 
--- check start
-RESET distribute_test_param;
-select * from redis_opt_clsm_hash order by a;
- a  | b 
-----+---
-  1 | 1
-  3 | 1
-  4 | 1
-  5 | 1
-  6 | 1
-  7 | 1
-  8 | 1
-  9 | 1
- 10 | 1
- 11 | 1
- 12 | 1
- 13 | 1
- 14 | 1
- 15 | 1
- 16 | 1
- 17 | 1
- 18 | 1
- 19 | 1
- 20 | 1
- 21 | 1
- 22 | 1
- 23 | 1
- 24 | 1
-(23 rows)
+-- 4.1 bpchar with collation en_US.utf8, disable hstore_opt
+DROP TABLE IF EXISTS test_bpchar_utf8;
+NOTICE:  table "test_bpchar_utf8" does not exist, skipping
+CREATE TABLE test_bpchar_utf8(
+c1 int,
+c2 bigint,
+c3 char(50) COLLATE "en_US.utf8",
+c4 timestamp,
+c5 decimal(20,6),
+c6 char(32),
+c7 float,
+PRIMARY KEY(c1,c3,c2))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=true, COLVERSION=3.0) distribute by hash(c1,c3) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_bpchar_utf8_pkey" for table "test_bpchar_utf8"
+INSERT INTO test_bpchar_utf8 VALUES(1992,86242831871407,'pur1992','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_utf8 VALUES(1996,86242831871411,'c%qAfduA*1996','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_utf8 VALUES(1998,86242831871413,'zv1998','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_utf8 VALUES(2000,86242831871415,'%Jrydwu2000','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+SELECT * FROM test_bpchar_utf8 WHERE c3 > 'c' ORDER BY c3;
+  c1  |       c2       |                         c3                         |            c4            |   c5    |                c6                |   c7    
+------+----------------+----------------------------------------------------+--------------------------+---------+----------------------------------+---------
+ 1996 | 86242831871411 | c%qAfduA*1996                                      | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 2000 | 86242831871415 | %Jrydwu2000                                        | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992                                            | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1998 | 86242831871413 | zv1998                                             | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(4 rows)
 
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926343/index/64133434.sst
--- check end
--- 12. unlock kvstore
-SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
- ?column? 
-----------
-        1
-        1
-        1
-        1
-        1
-        1
-(6 rows)
+-- 4.2 bpchar with collation en_US.utf8, enable hstore_opt
+DROP TABLE IF EXISTS test_bpchar_utf8_hstore;
+NOTICE:  table "test_bpchar_utf8_hstore" does not exist, skipping
+CREATE TABLE test_bpchar_utf8_hstore(
+c1 int,
+c2 bigint,
+c3 char(50) COLLATE "en_US.utf8",
+c4 timestamp,
+c5 decimal(20,6),
+c6 char(32),
+c7 float,
+PRIMARY KEY(c1,c3,c2))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=true, COLVERSION=3.0) distribute by hash(c1,c3) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_bpchar_utf8_hstore_pkey" for table "test_bpchar_utf8_hstore"
+INSERT INTO test_bpchar_utf8_hstore VALUES(1992,86242831871407,'pur1992','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_utf8_hstore VALUES(1996,86242831871411,'c%qAfduA*1996','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_utf8_hstore VALUES(1998,86242831871413,'zv1998','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_utf8_hstore VALUES(2000,86242831871415,'%Jrydwu2000','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+SELECT * FROM test_bpchar_utf8_hstore WHERE c3 > 'c' ORDER BY c3;
+  c1  |       c2       |                         c3                         |            c4            |   c5    |                c6                |   c7    
+------+----------------+----------------------------------------------------+--------------------------+---------+----------------------------------+---------
+ 1996 | 86242831871411 | c%qAfduA*1996                                      | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 2000 | 86242831871415 | %Jrydwu2000                                        | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992                                            | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1998 | 86242831871413 | zv1998                                             | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(4 rows)
 
--- 13. set guc
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
--- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
-CHECKPOINT;
-SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
- gs_clean_kvstore_meta 
------------------------
- t
-(1 row)
+-- 5.1 test bpchar with collation C, disable hstore_opt
+DROP TABLE IF EXISTS test_bpchar_c;
+NOTICE:  table "test_bpchar_c" does not exist, skipping
+CREATE TABLE test_bpchar_c(
+c1 int,
+c2 bigint,
+c3 char(50) COLLATE "C",
+c4 timestamp,
+c5 decimal(20,6),
+c6 char(32),
+c7 float,
+PRIMARY KEY(c1,c3,c2))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=true, COLVERSION=3.0) distribute by hash(c1,c3) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_bpchar_c_pkey" for table "test_bpchar_c"
+INSERT INTO test_bpchar_c VALUES(1992,86242831871407,'pur1992','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_c VALUES(1996,86242831871411,'c%qAfduA*1996','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_c VALUES(1998,86242831871413,'zv1998','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_c VALUES(2000,86242831871415,'%Jrydwu2000','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+SELECT * FROM test_bpchar_c WHERE c3 > 'c' ORDER BY c3;
+  c1  |       c2       |                         c3                         |            c4            |   c5    |                c6                |   c7    
+------+----------------+----------------------------------------------------+--------------------------+---------+----------------------------------+---------
+ 1996 | 86242831871411 | c%qAfduA*1996                                      | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992                                            | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1998 | 86242831871413 | zv1998                                             | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(3 rows)
 
--- STEP 3: check data and index
-vacuum redis_opt_clsm_hash;
-vacuum redis_opt_clsm_hash_part;
--- check data 
-select count(*) from redis_opt_clsm_hash;
- count 
--------
-    23
-(1 row)
+-- 5.2 test bpchar with collation C, enable hstore_opt
+DROP TABLE IF EXISTS test_bpchar_c_hstore;
+NOTICE:  table "test_bpchar_c_hstore" does not exist, skipping
+CREATE TABLE test_bpchar_c_hstore(
+c1 int,
+c2 bigint,
+c3 char(50) COLLATE "C",
+c4 timestamp,
+c5 decimal(20,6),
+c6 char(32),
+c7 float,
+PRIMARY KEY(c1,c3,c2))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=true, COLVERSION=3.0) distribute by hash(c1,c3) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_bpchar_c_hstore_pkey" for table "test_bpchar_c_hstore"
+INSERT INTO test_bpchar_c_hstore VALUES(1992,86242831871407,'pur1992','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_c_hstore VALUES(1996,86242831871411,'c%qAfduA*1996','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_c_hstore VALUES(1998,86242831871413,'zv1998','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+INSERT INTO test_bpchar_c_hstore VALUES(2000,86242831871415,'%Jrydwu2000','2022-4-26 15:30:00',0.096801,'jks',0.156542);
+SELECT * FROM test_bpchar_c_hstore WHERE c3 > 'c' ORDER BY c3;
+  c1  |       c2       |                         c3                         |            c4            |   c5    |                c6                |   c7    
+------+----------------+----------------------------------------------------+--------------------------+---------+----------------------------------+---------
+ 1996 | 86242831871411 | c%qAfduA*1996                                      | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992                                            | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1998 | 86242831871413 | zv1998                                             | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(3 rows)
 
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
- a  | b 
-----+---
-  3 | 1
-  6 | 1
-  8 | 1
- 10 | 1
- 11 | 1
- 13 | 1
- 14 | 1
- 17 | 1
- 19 | 1
- 21 | 1
-(10 rows)
+-- compare bpchar with different length
+SELECT * FROM test_bpchar_c WHERE c3 > 'zv1998'::char(49) ORDER BY c3;
+ c1 | c2 | c3 | c4 | c5 | c6 | c7 
+----+----+----+----+----+----+----
+(0 rows)
 
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
- a  | b 
-----+---
-  1 | 1
-  5 | 1
-  7 | 1
- 12 | 1
- 15 | 1
- 16 | 1
- 22 | 1
- 24 | 1
-(8 rows)
+SELECT * FROM test_bpchar_c WHERE c3 < 'zv1998'::char(51) ORDER BY c3;
+  c1  |       c2       |                         c3                         |            c4            |   c5    |                c6                |   c7    
+------+----------------+----------------------------------------------------+--------------------------+---------+----------------------------------+---------
+ 2000 | 86242831871415 | %Jrydwu2000                                        | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1996 | 86242831871411 | c%qAfduA*1996                                      | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+ 1992 | 86242831871407 | pur1992                                            | Tue Apr 26 15:30:00 2022 | .096801 | jks                              | .156542
+(3 rows)
 
-execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
- a  | b 
-----+---
-  4 | 1
-  9 | 1
- 18 | 1
- 20 | 1
- 23 | 1
-(5 rows)
-
-select count(*) from redis_opt_clsm_hash_part;
- count 
--------
-    31
-(1 row)
-
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
- a  | b  
-----+----
-  3 |  3
-  6 |  6
-  8 |  8
- 10 | 10
- 11 | 11
- 13 | 13
- 14 | 14
- 51 | 51
- 53 | 53
- 54 | 54
- 56 | 56
- 57 | 57
- 60 | 60
- 63 | 63
- 64 | 64
-(15 rows)
-
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
- a  | b  
-----+----
-  0 |  0
-  1 |  1
-  5 |  5
-  7 |  7
- 12 | 12
- 15 | 15
- 52 | 52
- 55 | 55
- 59 | 59
- 61 | 61
- 65 | 65
-(11 rows)
-
-execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
- a  | b  
-----+----
-  4 |  4
-  9 |  9
- 58 | 58
- 62 | 62
- 66 | 66
-(5 rows)
-
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926340/index/64242320.sst
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926349/index/64136331.sst
-set enable_seqscan=on;
--- END RESIZE
--- check create/drop table and checkpoint ok
-CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
-insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
-ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2/pg_tblspc/2147483656/PG_9.2_201611171_datanode2/kvstore/856152201798926346/index/64242568.sst
-drop table redis_opt_clsm_hash2;
-WARNING:  received unexpected EOF from datanode2[140168241500400]: Interrupted system call
-WARNING:  Failed during commit prepared transaction: Failed to receive message from DataNode datanode2[140168241500400], error:Delete range failed after retries 3 times, dbid=856152201798926340, bucketid=4, start=0x800000078000070D, startLen=8, end=0x800000078000070E, endLen=8, error msg=OK
+-- clean
+DROP TABLE IF EXISTS test_utf8;
+DROP TABLE IF EXISTS test_c;
+DROP TABLE IF EXISTS test_de;
+DROP TABLE IF EXISTS test_bpchar_utf8;
+DROP TABLE IF EXISTS test_bpchar_utf8_hstore;
+DROP TABLE IF EXISTS test_bpchar_c;
+DROP TABLE IF EXISTS test_bpchar_c_hstore;
+SET enable_seqscan = on;
+set enable_indexscan = off;
+DROP SCHEMA clsm_index_dtype cascade;
+-- database with different collate
+CREATE DATABASE korean WITH ENCODING 'EUC_KR' LC_COLLATE='ko_KR.euckr' LC_CTYPE='ko_KR.euckr' TEMPLATE=template0;
+\c korean
+create table test(a int, b text, c int, PRIMARY KEY(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_pkey" for table "test"
+insert into test values(1, 'olympusis50', 1);
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147483656/PG_9.2_201611171_datanode1/kvstore/856152201798926346/index/63764603.sst
+insert into test values(1, 'olympus is50', 2);
+ERROR:  Cursor scan failed, error msg=Corruption: Bad table magic number: expected 9863518390377041911, found 0 in /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147483656/PG_9.2_201611171_datanode1/kvstore/856152201798926346/index/63764603.sst
 checkpoint;
-ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48678?, remote datanode datanode2
-could not connect to server: Operation now i
--- STEP 4: RESTORE 
--- lsm table do not join the redis phase , this step simulate the operation after redis phase
-SET xc_maintenance_mode=on;
-WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[260].
-WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
-, socket[261].
-WARNING:  Connection error: could not receive data from server, error: Connection reset by peer, remote datanode: datanode1
-.
-WARNING:  pooler: Failed to send set command: SET xc_maintenance_mode=on; to 3 nodes
-ERROR:  Postgres-XC: ERROR SET query
-ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
-ERROR:  Alter node group can only be executed in maintenance mode.
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
-SET
-ALTER NODE GROUP
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
-SET
-ALTER NODE GROUP
-DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
-ERROR:  DROP NODE GROUP ... DISTRIBUTE FROM can only be executed in maintenance mode.
-SET xc_maintenance_mode=off;
--- start kvstore
-select gs_startup_kvstore('write_group');
-ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CONTEXT:  referenced column: gs_startup_kvstore
--- check data 
-select count(*) from redis_opt_clsm_hash;
-ERROR:  pgxc_group info has been updated in planning.
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-ERROR:  pooler: failed to send set 2 handles.
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48678?, remote datanode datanode2
-could not connect to server: Operation now i
-execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode4, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48686?, remote datanode datanode4
-could not connect to server: Operation now i
-select count(*) from redis_opt_clsm_hash_part;
-ERROR:  pgxc_group info has been updated in planning.
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
-.
-ERROR:  pooler: failed to send set 3 handles.
-execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode4, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48686?, remote datanode datanode4
-could not connect to server: Operation now i
--- check index explain ok
-set enable_seqscan=off;
-WARNING:  Set command(set enable_seqscan=off;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
-, socket[139].
-WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 1 nodes
-ERROR:  Postgres-XC: ERROR SET query
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-set enable_seqscan=on;
--- check insert and checkpoint ok
-delete from redis_opt_clsm_hash;
-ERROR:  pgxc_group info has been updated in planning.
-insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-delete from redis_opt_clsm_hash where a = 2;
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-checkpoint;
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
--- check create/drop table and checkpoint ok
-CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
-WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
-.
-CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
-ERROR:  pooler: failed to send set 3 handles.
-CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
-insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
-ERROR:  relation "redis_opt_clsm_hash2" does not exist
-LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
-                    ^
-drop table redis_opt_clsm_hash2;
-ERROR:  table "redis_opt_clsm_hash2" does not exist
-checkpoint;
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
--- Simulate LSM Offline Shrink 
--- START RESIZE: write group resieze from (dn1, dn2, dn4) to (dn1, dn2)
--- STEP1: temporarily create an shrink node group
-set xc_maintenance_mode = on;
-WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
-, socket[159].
-WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[161].
-WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
-, socket[162].
-WARNING:  pooler: Failed to send set command: set xc_maintenance_mode = on; to 3 nodes
-ERROR:  Postgres-XC: ERROR SET query
-CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
-ERROR:  CREATE NODE GROUP ... DISTRIBUTE FROM can only be executed in maintenance mode.
-set xc_maintenance_mode = off;
--- STEP2 : simulate lsm offline shrink
--- 1. Disable automatic compaction and perform compaction for residual buckets
-SELECT gs_lsm_stop_autocompaction('write_group', 'dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: gs_lsm_stop_autocompaction
--- 2. kvstore checkpoint
-select gs_kvstore_checkpoint('write_group');
-ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CONTEXT:  referenced column: gs_kvstore_checkpoint
--- 3. lock kvstore
-SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode4, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48686?, remote datanode datanode4
-could not connect to server: Success
-	Is the
--- 4 set guc
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
--- 5. kvstore checkpoint
-SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
-WARNING:  Set command(SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
-, socket[154].
-WARNING:  Set command(SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[155].
-WARNING:  Set command(SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
-, socket[159].
-WARNING:  pooler: Failed to send set command: SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR; to 3 nodes
-ERROR:  Postgres-XC: ERROR SET query
-select gs_kvstore_checkpoint('write_group');
-ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CONTEXT:  referenced column: gs_kvstore_checkpoint
--- 6. shutdown dest kvstore
-select gs_shutdown_kvstore('dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: gs_shutdown_kvstore
--- 7. transfer meta info of kvstore
-select gs_write_kvstore_meta_to_obs('write_group','dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: gs_write_kvstore_meta_to_obs
-select gs_get_kvstore_meta_from_obs('write_group','dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: gs_get_kvstore_meta_from_obs
--- check start
-RESET distribute_test_param;
-WARNING:  Set command(RESET distribute_test_param;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
-, socket[154].
-WARNING:  Set command(RESET distribute_test_param;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[155].
-WARNING:  pooler: Failed to send set command: RESET distribute_test_param; to 2 nodes
-ERROR:  Postgres-XC: ERROR SET query
-select * from redis_opt_clsm_hash order by a;
-ERROR:  pgxc_group info has been updated in planning.
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
--- check end
--- 8. update VGROUPID
-SET xc_maintenance_mode=on;
-ALTER NODE GROUP "dst_shrink_group" COPY VGROUPID FROM write_group;
-ERROR:  PGXC Group dst_shrink_group: group not defined
-SET xc_maintenance_mode=off;
--- 9.start dest kvstore
-SELECT gs_startup_kvstore('dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: gs_startup_kvstore
--- 10. alter lsm table
-call batch_modify_pgxcclass('write_group', 'dst_shrink_group');
-ERROR:  cache lookup failed for group dst_shrink_group
-CONTEXT:  referenced column: pg_lsm_elastic_obtain_nodeids
-SQL statement "SELECT pg_lsm_elastic_obtain_nodeids(new_group_name)"
-PL/pgSQL function batch_modify_pgxcclass(name,name) line 5 at SQL statement
--- 11. clean lsn invalid info
-select pgxc_clean_lsm_invalid_info('dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: pgxc_clean_lsm_invalid_info
--- check node_ids
-select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
- node_ids_num 
---------------
-            3
-            3
-(2 rows)
-
--- check start
-RESET distribute_test_param;
-select * from redis_opt_clsm_hash order by a;
-ERROR:  pgxc_group info has been updated in planning.
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
--- check end
--- 12. unlock kvstore
-SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
--- 13. set guc
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
--- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
-CHECKPOINT;
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
-.
-ERROR:  pooler: failed to send set 3 handles.
-SELECT gs_clean_kvstore_meta('write_group','dst_shrink_group');
-ERROR:  Target node group "dst_shrink_group" does not exist
-CONTEXT:  referenced column: gs_clean_kvstore_meta
--- STEP 3: check data and index
-vacuum redis_opt_clsm_hash;
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-vacuum redis_opt_clsm_hash_part;
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
-.
-ERROR:  pooler: failed to send set 3 handles.
--- check data OK
-select count(*) from redis_opt_clsm_hash;
-ERROR:  pgxc_group info has been updated in planning.
-select count(*) from redis_opt_clsm_hash_part;
-ERROR:  pgxc_group info has been updated in planning.
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48678?, remote datanode datanode2
-could not connect to server: Operation now i
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-ERROR:  pooler: failed to send set 2 handles.
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48678?, remote datanode datanode2
-could not connect to server: Operation now i
--- check index explain ok
-set enable_seqscan=off;
-WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[154].
-WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 1 nodes
-ERROR:  Postgres-XC: ERROR SET query
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-set enable_seqscan=on;
--- END RESIZE
--- check create/drop table and checkpoint ok
-CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
-ERROR:  relation "redis_opt_clsm_hash2" does not exist
-LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
-                    ^
-drop table redis_opt_clsm_hash2;
-ERROR:  table "redis_opt_clsm_hash2" does not exist
-checkpoint;
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
--- STEP 4: RESTORE 
--- lsm table do not join the redis phase , this step simulate the operation after redis phase
-SET xc_maintenance_mode=on;
-WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
-, socket[164].
-WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[167].
-WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
-, socket[171].
-WARNING:  pooler: Failed to send set command: SET xc_maintenance_mode=on; to 3 nodes
-ERROR:  Postgres-XC: ERROR SET query
-ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_shrink_group;
-ERROR:  Alter node group can only be executed in maintenance mode.
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
-SET
-ALTER NODE GROUP
-\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
-SET
-ALTER NODE GROUP
-DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
-ERROR:  PGXC Group dst_shrink_group: group not defined
-SET xc_maintenance_mode=off;
--- start kvstore
-select gs_startup_kvstore('write_group');
-ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CONTEXT:  referenced column: gs_startup_kvstore
--- check data OK
-select count(*) from redis_opt_clsm_hash;
-ERROR:  pgxc_group info has been updated in planning.
-select count(*) from redis_opt_clsm_hash_part;
-ERROR:  pgxc_group info has been updated in planning.
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-ERROR:  pooler: failed to send set 2 handles.
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48678?, remote datanode datanode2
-could not connect to server: Operation now i
-execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
-.
-ERROR:  pooler: failed to send set 2 handles.
--- check index explain ok
-set enable_seqscan=off;
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-set enable_seqscan=on;
--- END RESIZE
--- check insert and checkpoint ok
-delete from redis_opt_clsm_hash;
-ERROR:  pgxc_group info has been updated in planning.
-insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-delete from redis_opt_clsm_hash where a = 2;
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-checkpoint;
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
--- check data OK
-select count(*) from redis_opt_clsm_hash;
-ERROR:  pgxc_group info has been updated in planning.
-set enable_seqscan=off;
-WARNING:  Set command(set enable_seqscan=off;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
-, socket[161].
-WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
-, socket[162].
-WARNING:  Set command(set enable_seqscan=off;) to node datanode4[2147483650] failed no connection to the server, remote datanode datanode4
-, socket[163].
-WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 3 nodes
-ERROR:  Postgres-XC: ERROR SET query
-select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
-ERROR:  pgxc_group info has been updated in planning.
-set enable_seqscan=on;
--- check create/drop table and checkpoint ok
-CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
-ERROR:  relation "redis_opt_clsm_hash2" does not exist
-LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
-                    ^
-drop table redis_opt_clsm_hash2;
-ERROR:  table "redis_opt_clsm_hash2" does not exist
--- drop and clean
-DROP FUNCTION batch_modify_pgxcclass;
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-DROP SCHEMA clsm_redis_readonly CASCADE;
-NOTICE:  drop cascades to 3 other objects
-DETAIL:  drop cascades to function batch_modify_pgxcclass(name,name)
-drop cascades to table redis_opt_clsm_hash
-drop cascades to table redis_opt_clsm_hash_part
-ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-RESET CURRENT_SCHEMA;
+\c regression
