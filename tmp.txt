@@ -127,31 +127,177 @@ HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution c
 create temp table full_join_3 (like full_join_3 including all);
 set enable_fast_query_shipping = on;
 
-Expected 环境下：DELETE 后，RocksDB Index CF 中的主键索引数据已被完全清理，可以重建主键。                                                                            
-                                                                                                                                                                     
-  Actual 环境下：DELETE 后，RocksDB Index CF 中的主键索引数据仍然存在，导致：                                                                                          
-  1. 再次 add primary key 时，CheckLSMTableIndex 检测到 Index CF 中已有主键数据                                                                                      
-  2. 报错 "LSM table only supports one index"                                                                                                                          
-                                                                                                                                                                     
-  问题根因                                                                                                                                                             
-                                                                                                                                                                       
-  DELETE 操作调用的是 SingleDelete（单点删除），但 SingleDelete 在 RocksDB 中是 提示性删除 (Hint Delete)：                                                             
-                                                                                                                                                                       
-  // kv_store.cpp:1030                                                                                                                                                 
-  rocksdb::Status s = txnInfo->dbTxn->SingleDelete(cfHandle, keySlice);                                                                                                
-                                                                                                                                                                       
-  SingleDelete 的特性：                                                                                                                                                
-  - 写入一个删除标记，但不会立即删除底层数据                                                                                                                           
-  - 数据只有在 compaction 时才会被真正清除                                                                                                                             
-  - 如果 DELETE 后没有触发 compaction，索引数据仍然存在于 RocksDB 中                                                                                                 
-                                                                                                                                                                       
-  真正的问题点                                                                                                                                                         
-                                                                                                                                                                       
-  CLSM 表的 DELETE 操作没有正确清理 Index CF 中的主键状态元数据。                                                                                                      
-                                                                                                                                                                       
-  当执行 alter table test4 add primary key(a) 时：                                                                                                                     
-  1. CheckLSMTableIndex 被调用                                                                                                                                       
-  2. 函数检查 RelationGetIndexList(rel) - 这是 pg_index 表                                                                                                             
-  3. 但 GaussDB 可能同时检查了 Index CF 中是否实际存在主键数据                                                                                                       
-                                                                                                                                                                       
-  Index CF 中残留的主键索引条目没有被正确清理，导致再次创建主键时发生冲突。    
+
+
+
+
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_basic.out.smartmatch	2026-07-29 17:25:28.736592259 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_basic.out	2026-07-29 17:25:28.649590622 +0800
+***************
+*** 1,9 ****
+  SELECT public.change_user('write_user');
+!  change_user 
+! -------------
+!  
+! (1 row)
+! 
+  CREATE TABLE test(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=PK, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+--- 1,9 ----
+  SELECT public.change_user('write_user');
+! ERROR:  function public.change_user(unknown) does not exist
+! LINE 1: SELECT public.change_user('write_user');
+!                ^
+! HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+! CONTEXT:  referenced column: change_user
+  CREATE TABLE test(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=PK, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+***************
+*** 63,69 ****
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+  INSERT INTO test4 VALUES(1, 1);
+  explain (verbose on) SELECT * FROM test4 where a = 1;
+! WARNING:  Statistics in some tables or columns(write_user.test4(a)) are not collected.
+  HINT:  Do analyze for them in order to generate optimized plan.
+                                   QUERY PLAN                                 
+  ----------------------------------------------------------------------------
+--- 63,69 ----
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+  INSERT INTO test4 VALUES(1, 1);
+  explain (verbose on) SELECT * FROM test4 where a = 1;
+! WARNING:  Statistics in some tables or columns(public.test4(a)) are not collected.
+  HINT:  Do analyze for them in order to generate optimized plan.
+                                   QUERY PLAN                                 
+  ----------------------------------------------------------------------------
+***************
+*** 73,79 ****
+     ->  Vector Streaming (type: GATHER)  (cost=0.06..38.11 rows=1 width=8)
+           Output: a, b
+           Node/s: datanode1, datanode2 (write_group, bucket:16)
+! --?.*         ->  CStore Scan on write_user.test4  .*
+                 Output: a, b
+                 Distribute Key: a
+                 Exec Nodes: datanode1, datanode2 (write_group, bucket:16)
+--- 73,79 ----
+     ->  Vector Streaming (type: GATHER)  (cost=0.06..38.11 rows=1 width=8)
+           Output: a, b
+           Node/s: datanode1, datanode2 (write_group, bucket:16)
+!          ->  CStore Scan on public.test4  (cost=0.00..32.11 rows=1 width=8)
+                 Output: a, b
+                 Distribute Key: a
+                 Exec Nodes: datanode1, datanode2 (write_group, bucket:16)
+***************
+*** 84,116 ****
+  INSERT INTO test4 VALUES(1, 1);
+  alter table test4 add primary key(a);
+  NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test4_pkey" for table "test4"
+- ERROR:  could not create unique index "test4_pkey"
+- DETAIL:  Key (a)=(1) is duplicated.
+  DELETE FROM test4;
+  alter table test4 add primary key(a);
+! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test4_pkey" for table "test4"
+  alter table test4 add primary key(a);
+  ERROR:  LSM table only supports one index and it must be primary index.
+  INSERT INTO test4 VALUES(1, 1);
+  INSERT INTO test4 VALUES(1, 1);
+- ERROR:  duplicate key value violates unique constraint "test4_pkey"
+- DETAIL:  Key (a)=(1) already exists.
+  INSERT INTO test4 VALUES(2, 2);
+  explain (verbose on) SELECT /*+ indexscan(test4 test4_pkey)*/ * FROM test4 where a = 1;
+! WARNING:  Statistics in some tables or columns(write_user.test4(a)) are not collected.
+  HINT:  Do analyze for them in order to generate optimized plan.
+!                                               QUERY PLAN                                               
+! -------------------------------------------------------------------------------------------------------
+   Row Adapter  (cost=75.97..75.97 rows=1 width=8)
+     Output: a, b
+!          ->  CStore Index Scan using test4_pkey on public.test4  (cost=0.00..71.97 rows=1 width=8)
+! --?   ->  Vector Streaming \(type: GATHER\) .*
+           Output: a, b
+!                Exec Nodes: datanode1 (write_group, bucket:16)
+! --?.*         ->  CStore Index Scan using test4_pkey on write_user.test4  .*
+                 Output: a, b
+                 Distribute Key: a
+! alter table test4 drop constraint test4_pkey;
+                 Index Cond: (test4.a = 1)
+  (11 rows)
+  
+--- 84,112 ----
+  INSERT INTO test4 VALUES(1, 1);
+  alter table test4 add primary key(a);
+  NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test4_pkey" for table "test4"
+  DELETE FROM test4;
+  alter table test4 add primary key(a);
+! ERROR:  LSM table only supports one index and it must be primary index.
+  alter table test4 add primary key(a);
+  ERROR:  LSM table only supports one index and it must be primary index.
+  INSERT INTO test4 VALUES(1, 1);
+  INSERT INTO test4 VALUES(1, 1);
+  INSERT INTO test4 VALUES(2, 2);
+  explain (verbose on) SELECT /*+ indexscan(test4 test4_pkey)*/ * FROM test4 where a = 1;
+! WARNING:  Statistics in some tables or columns(public.test4(a)) are not collected.
+  HINT:  Do analyze for them in order to generate optimized plan.
+!                                             QUERY PLAN                                             
+! ---------------------------------------------------------------------------------------------------
+   Row Adapter  (cost=75.97..75.97 rows=1 width=8)
+     Output: a, b
+!    Exec Nodes: datanode1 (GenGroup, bucket:16)
+!    ->  Vector Streaming (type: GATHER)  (cost=0.06..75.97 rows=1 width=8)
+           Output: a, b
+!          Node/s: datanode1 (GenGroup, bucket:16)
+!          ->  CStore Index Scan using test4_pkey on public.test4  (cost=0.00..71.97 rows=1 width=8)
+                 Output: a, b
+                 Distribute Key: a
+!                Exec Nodes: datanode1 (write_group, bucket:16)
+                 Index Cond: (test4.a = 1)
+  (11 rows)
+  
+***************
+*** 118,129 ****
+  INSERT INTO test4 VALUES(1, 1);
+  alter table test4 add constraint pkey_test4 primary key(a);
+  NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "pkey_test4" for table "test4"
+- ERROR:  could not create unique index "pkey_test4"
+- DETAIL:  Key (a)=(1) is duplicated.
+  DELETE FROM test4;
+  alter table test4 add constraint pkey_test4 primary key(a);
+! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "pkey_test4" for table "test4"
+  INSERT INTO test4 VALUES(3, 3);
+  alter table test4 drop constraint pkey_test4;
+  drop table test4;
+  -- BUG2025110717186
+--- 114,128 ----
+  INSERT INTO test4 VALUES(1, 1);
+  alter table test4 add constraint pkey_test4 primary key(a);
+  NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "pkey_test4" for table "test4"
+  DELETE FROM test4;
+  alter table test4 add constraint pkey_test4 primary key(a);
+! ERROR:  LSM table only supports one index and it must be primary index.
+  INSERT INTO test4 VALUES(3, 3);
+  alter table test4 drop constraint pkey_test4;
+  drop table test4;
+  -- BUG2025110717186
++ create table full_join_3 (a int, b float, c text, d date, e varchar)with(orientation=column, colversion=2.0);
++ NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'a' as the distribution column by default.
++ HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
++ create temp table full_join_3 (like full_join_3 including all);
++ set enable_fast_query_shipping = on;
+
+==================================================================================
+
+*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_clean.out	2026-07-10 16:24:42.966888317 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_clean.out	2026-07-29 17:25:28.923595778 +0800
+***************
+*** 1,4 ****
+--- 1,7 ----
+  CLEAN CONNECTION TO ALL FORCE FOR DATABASE regressdb_upsert;
++ WARNING:  database "regressdb_upsert" does not exist
+  DROP DATABASE regressdb_upsert;
++ ERROR:  database "regressdb_upsert" does not exist
+  DROP DATABASE korean;
++ ERROR:  database "korean" does not exist
+  drop TABLESPACE cu_obs_tbs;
+
+==================================================================================
+
