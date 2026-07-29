@@ -126,3 +126,32 @@ NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'a' as the distribut
 HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
 create temp table full_join_3 (like full_join_3 including all);
 set enable_fast_query_shipping = on;
+
+Expected 环境下：DELETE 后，RocksDB Index CF 中的主键索引数据已被完全清理，可以重建主键。                                                                            
+                                                                                                                                                                     
+  Actual 环境下：DELETE 后，RocksDB Index CF 中的主键索引数据仍然存在，导致：                                                                                          
+  1. 再次 add primary key 时，CheckLSMTableIndex 检测到 Index CF 中已有主键数据                                                                                      
+  2. 报错 "LSM table only supports one index"                                                                                                                          
+                                                                                                                                                                     
+  问题根因                                                                                                                                                             
+                                                                                                                                                                       
+  DELETE 操作调用的是 SingleDelete（单点删除），但 SingleDelete 在 RocksDB 中是 提示性删除 (Hint Delete)：                                                             
+                                                                                                                                                                       
+  // kv_store.cpp:1030                                                                                                                                                 
+  rocksdb::Status s = txnInfo->dbTxn->SingleDelete(cfHandle, keySlice);                                                                                                
+                                                                                                                                                                       
+  SingleDelete 的特性：                                                                                                                                                
+  - 写入一个删除标记，但不会立即删除底层数据                                                                                                                           
+  - 数据只有在 compaction 时才会被真正清除                                                                                                                             
+  - 如果 DELETE 后没有触发 compaction，索引数据仍然存在于 RocksDB 中                                                                                                 
+                                                                                                                                                                       
+  真正的问题点                                                                                                                                                         
+                                                                                                                                                                       
+  CLSM 表的 DELETE 操作没有正确清理 Index CF 中的主键状态元数据。                                                                                                      
+                                                                                                                                                                       
+  当执行 alter table test4 add primary key(a) 时：                                                                                                                     
+  1. CheckLSMTableIndex 被调用                                                                                                                                       
+  2. 函数检查 RelationGetIndexList(rel) - 这是 pg_index 表                                                                                                             
+  3. 但 GaussDB 可能同时检查了 Index CF 中是否实际存在主键数据                                                                                                       
+                                                                                                                                                                       
+  Index CF 中残留的主键索引条目没有被正确清理，导致再次创建主键时发生冲突。    
