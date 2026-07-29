@@ -301,3 +301,4 @@ set enable_fast_query_shipping = on;
 
 ==================================================================================
 
+GetPropertiesOfTablesInRange、GetApproximateSizes、DeleteFilesInRanges
