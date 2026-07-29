@@ -1,715 +1,762 @@
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_ddl_basic.out.smartmatch	2026-07-29 21:48:38.318700869 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_ddl_basic.out	2026-07-29 21:48:38.211698855 +0800
-***************
-*** 88,205 ****
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl21_pkey" for table "col_tbl21"
-  INSERT INTO col_tbl21 values(1,10);
-  ALTER TABLE col_tbl21 ALTER COLUMN c2 TYPE VARCHAR(20);
-  INSERT INTO col_tbl21 values(1,'text');
-  INSERT INTO col_tbl21 values(1,'text');
-! ERROR:  duplicate key value violates unique constraint "col_tbl21_pkey"
-! DETAIL:  Key (c1, c2)=(1, text) already exists.
-  select * from col_tbl21 where c1 = 1;
-!  c1 |  c2  
-! ----+------
-!   1 | 10
-!   1 | text
-! (2 rows)
-! 
-  CREATE TABLE col_tbl22(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, enable_hstore_opt=on, CLSM_MODE=all,COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl22_pkey" for table "col_tbl22"
-  INSERT INTO col_tbl22 values(1,10);
-  ALTER TABLE col_tbl22 ALTER COLUMN c2 TYPE VARCHAR(20);
-  INSERT INTO col_tbl22 values(1,'text');
-  INSERT INTO col_tbl22 values(1,'text');
-! ERROR:  duplicate key value violates unique constraint "col_tbl22_pkey"
-! DETAIL:  Key (c1, c2)=(1, text) already exists.
-  select * from col_tbl22 where c1 = 1;
-!  c1 |  c2  
-! ----+------
-!   1 | 10
-!   1 | text
-! (2 rows)
-! 
-  CREATE TABLE col_tbl30(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, clsm_mode=off) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl30_pkey" for table "col_tbl30"
-  CREATE TABLE col_tbl31(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, CLSM_MODE=all) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_pkey" for table "col_tbl31"
-  set default_distribution_mode = roundrobin;
-  CREATE TABLE col_tbl31_1(like col_tbl31 including all);
-! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_1_pkey" for table "col_tbl31_1"
-  CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-  drop table col_tbl31_2;
-  set default_distribution_mode = hash;
-  CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'c1' as the distribution column by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-  \d+ col_tbl31_2
--                  Table "clsm_index_ddl.col_tbl31_2"
--  Column |  Type   | Modifiers | Storage | Stats target | Description 
-- --------+---------+-----------+---------+--------------+-------------
--  c1     | integer | not null  | plain   |              | 
--  c2     | integer | not null  | plain   |              | 
-- Has OIDs: no
-- Tablespace: "cu_obs_tbs"
-- Distribute By: HASH(c1)
-- ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-- 	Is the server running on host "localhost" (::1) and accepting
-- 
-  set default_distribution_mode = roundrobin;
-  CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINTS INCLUDING INDEXES);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-! ERROR:  access method "clsm" does not support row store
-  CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-! \d+ col_tbl31_4
-!                  Table "clsm_index_ddl.col_tbl31_4"
-!  Column |  Type   | Modifiers | Storage | Stats target | Description 
-! --------+---------+-----------+---------+--------------+-------------
-!  c1     | integer | not null  | plain   |              | 
-!  c2     | integer | not null  | plain   |              | 
-! Has OIDs: no
-! Distribute By: ROUND ROBIN
-                                        ^
-! \d+ col_tbl31_2
-! 
-  CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-! ERROR:  access method "clsm" does not support row store
-  CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTION including reloptions);
-- \d+ col_tbl31_6
--                  Table "clsm_index_ddl.col_tbl31_6"
--  Column |  Type   | Modifiers | Storage | Stats target | Description 
-- --------+---------+-----------+---------+--------------+-------------
--  c1     | integer | not null  | plain   |              | 
--  c2     | integer | not null  | plain   |              | 
-- Has OIDs: no
-- Tablespace: "cu_obs_tbs"
-- Distribute By: HASH(c1)
-  ERROR:  relation "col_tbl31" does not exist
-  LINE 1: CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTI...
-! 
-  CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
-! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_7_pkey" for table "col_tbl31_7"
-  CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions) DISTRIBUTE BY roundrobin;
-  CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions INCLUDING CONSTRAINTS INCLUDING INDEXES) DISTRIBUTE BY roundrobin;
-! ERROR:  Round-Robin table does not support PrimaryKey/UniqueIndex
-  CREATE TABLE col_tbl32(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY REPLICATION TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl32_pkey" for table "col_tbl32"
-  CREATE TABLE col_tbl33(
-      c1  INT,
-      c2  INT,
---- 88,217 ----
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl21_pkey" for table "col_tbl21"
-  INSERT INTO col_tbl21 values(1,10);
-  ALTER TABLE col_tbl21 ALTER COLUMN c2 TYPE VARCHAR(20);
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  INSERT INTO col_tbl21 values(1,'text');
-+ ERROR:  invalid input syntax for integer: "text"
-+ LINE 1: INSERT INTO col_tbl21 values(1,'text');
-+                                        ^
-+ CONTEXT:  referenced column: c2
-  INSERT INTO col_tbl21 values(1,'text');
-! ERROR:  invalid input syntax for integer: "text"
-! LINE 1: INSERT INTO col_tbl21 values(1,'text');
-!                                        ^
-! CONTEXT:  referenced column: c2
-  select * from col_tbl21 where c1 = 1;
-! WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-! .
-! ERROR:  pooler: failed to send set 1 handles.
-  CREATE TABLE col_tbl22(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, enable_hstore_opt=on, CLSM_MODE=all,COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl22_pkey" for table "col_tbl22"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  INSERT INTO col_tbl22 values(1,10);
-+ ERROR:  relation "col_tbl22" does not exist
-+ LINE 1: INSERT INTO col_tbl22 values(1,10);
-+                     ^
-  ALTER TABLE col_tbl22 ALTER COLUMN c2 TYPE VARCHAR(20);
-+ ERROR:  relation "col_tbl22" does not exist
-  INSERT INTO col_tbl22 values(1,'text');
-+ ERROR:  relation "col_tbl22" does not exist
-+ LINE 1: INSERT INTO col_tbl22 values(1,'text');
-+                     ^
-  INSERT INTO col_tbl22 values(1,'text');
-! ERROR:  relation "col_tbl22" does not exist
-! LINE 1: INSERT INTO col_tbl22 values(1,'text');
-!                     ^
-  select * from col_tbl22 where c1 = 1;
-! ERROR:  relation "col_tbl22" does not exist
-! LINE 1: select * from col_tbl22 where c1 = 1;
-!                       ^
-  CREATE TABLE col_tbl30(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, clsm_mode=off) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl30_pkey" for table "col_tbl30"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  CREATE TABLE col_tbl31(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, CLSM_MODE=all) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_pkey" for table "col_tbl31"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  set default_distribution_mode = roundrobin;
-  CREATE TABLE col_tbl31_1(like col_tbl31 including all);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_1(like col_tbl31 including all);
-!                                       ^
-  CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions...
-!                                       ^
-  drop table col_tbl31_2;
-+ ERROR:  table "col_tbl31_2" does not exist
-  set default_distribution_mode = hash;
-  CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions...
-!                                       ^
-  \d+ col_tbl31_2
-  set default_distribution_mode = roundrobin;
-  CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINTS INCLUDING INDEXES);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINT...
-!                                       ^
-  CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS...
-                                        ^
-! \d+ col_tbl31_4
-  CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
-!                                       ^
-  CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTION including reloptions);
-  ERROR:  relation "col_tbl31" does not exist
-  LINE 1: CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTI...
-!                                       ^
-! \d+ col_tbl31_6
-  CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTI...
-!                                       ^
-  CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions) DISTRIBUTE BY roundrobin;
-+ ERROR:  relation "col_tbl31" does not exist
-+ LINE 1: CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions...
-+                                       ^
-  CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions INCLUDING CONSTRAINTS INCLUDING INDEXES) DISTRIBUTE BY roundrobin;
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions...
-!                                       ^
-  CREATE TABLE col_tbl32(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY REPLICATION TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl32_pkey" for table "col_tbl32"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  CREATE TABLE col_tbl33(
-      c1  INT,
-      c2  INT,
-***************
-*** 213,230 ****
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  WARNING:  temporary tables do not support cstore colversion 3.0.
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl34_pkey" for table "col_tbl34"
-  CREATE TABLE col_tbl35(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=2.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl35_pkey" for table "col_tbl35"
-  CREATE TABLE col_tbl36(
-      c1  INT,
-      c2  INT
-  ) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  ALTER TABLE col_tbl36 ADD CONSTRAINT col_tbl36_pk PRIMARY KEY(c1);
-! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl36_pk" for table "col_tbl36"
-  CREATE TABLE col_tbl37(
-      c1  INT,
-      c2  INT,
---- 225,253 ----
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  WARNING:  temporary tables do not support cstore colversion 3.0.
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl34_pkey" for table "col_tbl34"
-+ WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-+ .
-+ ERROR:  pooler: failed to send set 1 handles.
-  CREATE TABLE col_tbl35(
-      c1  INT,
-      c2  INT,
-      PRIMARY KEY(c1, c2)
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=2.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl35_pkey" for table "col_tbl35"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  CREATE TABLE col_tbl36(
-      c1  INT,
-      c2  INT
-  ) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  ALTER TABLE col_tbl36 ADD CONSTRAINT col_tbl36_pk PRIMARY KEY(c1);
-! ERROR:  relation "col_tbl36" does not exist
-  CREATE TABLE col_tbl37(
-      c1  INT,
-      c2  INT,
-***************
-*** 242,287 ****
-      c1  INT,
-      c2  INT
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
-  create index tbl40_index1 on col_tbl40 using btree(c1);
-  Alter table col_tbl40 DISTRIBUTE BY HASH(c1);
-  SELECT indexdef FROM pg_indexes WHERE tablename like 'col_tbl3%' order by 1;
-!                                            indexdef                                            
-! -----------------------------------------------------------------------------------------------
-!  CREATE UNIQUE INDEX col_tbl30_pkey ON col_tbl30 USING cbtree (c1, c2) TABLESPACE pg_default
-!  CREATE UNIQUE INDEX col_tbl31_1_pkey ON col_tbl31_1 USING clsm (c1, c2) TABLESPACE cu_obs_tbs
-!  CREATE UNIQUE INDEX col_tbl31_7_pkey ON col_tbl31_7 USING clsm (c1, c2) TABLESPACE cu_obs_tbs
-!  CREATE UNIQUE INDEX col_tbl31_pkey ON col_tbl31 USING clsm (c1, c2) TABLESPACE cu_obs_tbs
-!  CREATE UNIQUE INDEX col_tbl32_pkey ON col_tbl32 USING cbtree (c1, c2) TABLESPACE pg_default
-!  CREATE UNIQUE INDEX col_tbl34_pkey ON col_tbl34 USING cbtree (c1, c2) TABLESPACE pg_default
-!  CREATE UNIQUE INDEX col_tbl35_pkey ON col_tbl35 USING cbtree (c1, c2) TABLESPACE pg_default
-!  CREATE UNIQUE INDEX col_tbl36_pk ON col_tbl36 USING clsm (c1) TABLESPACE cu_obs_tbs
-   CREATE UNIQUE INDEX col_tbl3_pk ON col_tbl3 USING clsm (a, c) TABLESPACE cu_obs_tbs
-! (9 rows)
-  
-  -- clean
-  DROP SCHEMA clsm_index_ddl CASCADE;
-! NOTICE:  drop cascades to 24 other objects
-! --?DETAIL:  drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-  drop cascades to table col_tbl2
-! drop cascades to table col_tbl3
-\ No newline at end of file
---- 265,299 ----
-      c1  INT,
-      c2  INT
-  ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  create index tbl40_index1 on col_tbl40 using btree(c1);
-+ ERROR:  relation "col_tbl40" does not exist
-  Alter table col_tbl40 DISTRIBUTE BY HASH(c1);
-+ ERROR:  relation "col_tbl40" does not exist
-  SELECT indexdef FROM pg_indexes WHERE tablename like 'col_tbl3%' order by 1;
-!                                       indexdef                                       
-! -------------------------------------------------------------------------------------
-   CREATE UNIQUE INDEX col_tbl3_pk ON col_tbl3 USING clsm (a, c) TABLESPACE cu_obs_tbs
-! (1 row)
-  
-  -- clean
-  DROP SCHEMA clsm_index_ddl CASCADE;
-! NOTICE:  drop cascades to 11 other objects
-! DETAIL:  drop cascades to table col_tbl1
-  drop cascades to table col_tbl2
-! drop cascades to table col_tbl3
-! drop cascades to table col_tbl4
-! drop cascades to table col_tbl9
-! drop cascades to table col_tbl11
-! drop cascades to table col_tbl14
-! drop cascades to table col_tbl15
-! drop cascades to table col_tbl16
-! drop cascades to table col_tbl17
-! drop cascades to table col_tbl21
-! ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-! 	Is the server running on host "localhost" (::1) and accepting
-! 	TCP/IP connections on port 48674?, remote datanode datanode1
-! could not connect to server: Operation now i
-
-==================================================================================
-
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_clean.out	2026-07-29 21:31:29.562343024 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_clean.out	2026-07-29 21:48:49.163904940 +0800
-***************
-*** 1,4 ****
---- 1,11 ----
-  CLEAN CONNECTION TO ALL FORCE FOR DATABASE regressdb_upsert;
-+ WARNING:  database "regressdb_upsert" does not exist
-+ WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-+ .
-+ ERROR:  pooler: failed to send set 1 handles.
-  DROP DATABASE regressdb_upsert;
-+ ERROR:  database "regressdb_upsert" does not exist
-  DROP DATABASE korean;
-+ ERROR:  database "korean" does not exist
-  drop TABLESPACE cu_obs_tbs;
-+ ERROR:  tablespace "cu_obs_tbs" is not empty
-
-==================================================================================
-
-
-
-
-
-
-
 ---------------------
--- TestCase Name  : clsm_ddl_basic
--- TestCase No    : 
+-- TestCase Name  : clsm_redis_readonly
+-- TestCase No    : 1
 -- TestCase Level : L1
--- TestCase Tag   : InDep
--- Description    : DDL test for clsm index
--- Modified By    : r00564008, 2024/05/18
-----------------------
-CREATE SCHEMA clsm_index_ddl;
-SET CURRENT_SCHEMA = clsm_index_ddl;
-CREATE TABLE col_tbl1(a int, b int, c int, primary key(a, c))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
-CREATE TABLE col_tbl2(a int, b int, c int, primary key(a, c))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl2_pkey" for table "col_tbl2"
-CREATE TABLE col_tbl3(a int, b int, c int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-ALTER TABLE col_tbl3 ADD CONSTRAINT col_tbl3_pk PRIMARY KEY(a, c);
-NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl3_pk" for table "col_tbl3"
-CREATE TABLE col_tbl4(a int, b int, c int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-ALTER TABLE col_tbl4 ADD CONSTRAINT col_tbl4_pk PRIMARY KEY(a, c);
-NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl4_pk" for table "col_tbl4"
-CREATE TABLE col_tbl7(a int primary key, b int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=2.0)
-DISTRIBUTE BY HASH(a);
-ERROR:  LSM engine only support column v3 table.
-CREATE TABLE col_tbl8(a int, b int) WITH (ORIENTATION=ROW, CLSM_MODE=all) DISTRIBUTE BY HASH(a);
-ERROR:  LSM engine only support column v3 table.
-CREATE TABLE col_tbl9(a int primary key, b int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl9_pkey" for table "col_tbl9"
-CREATE TABLE col_tbl11(a int, b int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-CREATE INDEX ON col_tbl11 USING CLSM(a);
-ERROR:  only primary key supports clsm index.
-CREATE UNIQUE INDEX ON col_tbl11 USING CLSM(a);
-ERROR:  only primary key supports clsm index.
-CREATE TABLE col_tbl14(a int, b int, c int, unique(a, b))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / UNIQUE will create implicit index "col_tbl14_a_b_key" for table "col_tbl14"
-ALTER TABLE col_tbl14 ADD CONSTRAINT col_tbl14_pk PRIMARY KEY(a, c);
-NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl14_pk" for table "col_tbl14"
-CREATE TABLE col_tbl15(a int, b int, c int, primary key(a, c))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl15_pkey" for table "col_tbl15"
-CREATE TABLE col_tbl16(a int, b int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-ALTER TABLE col_tbl16 ADD CONSTRAINT col_tbl16_pk PRIMARY KEY(a);
-NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl16_pk" for table "col_tbl16"
-CREATE TABLE col_tbl17(a int, b int)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-ALTER TABLE col_tbl17 ADD CONSTRAINT col_tbl17_unique UNIQUE(a);
-NOTICE:  ALTER TABLE / ADD UNIQUE will create implicit index "col_tbl17_unique" for table "col_tbl17"
-SELECT indexdef FROM pg_indexes WHERE tablename like 'col_tbl%' order by 1;
-                                           indexdef                                           
-----------------------------------------------------------------------------------------------
- CREATE UNIQUE INDEX col_tbl14_a_b_key ON col_tbl14 USING cbtree (a, b) TABLESPACE pg_default
- CREATE UNIQUE INDEX col_tbl14_pk ON col_tbl14 USING cbtree (a, c) TABLESPACE pg_default
- CREATE UNIQUE INDEX col_tbl15_pkey ON col_tbl15 USING clsm (a, c) TABLESPACE cu_obs_tbs
- CREATE UNIQUE INDEX col_tbl16_pk ON col_tbl16 USING clsm (a) TABLESPACE cu_obs_tbs
- CREATE UNIQUE INDEX col_tbl17_unique ON col_tbl17 USING cbtree (a) TABLESPACE pg_default
- CREATE UNIQUE INDEX col_tbl1_pkey ON col_tbl1 USING clsm (a, c) TABLESPACE cu_obs_tbs
- CREATE UNIQUE INDEX col_tbl2_pkey ON col_tbl2 USING clsm (a, c) TABLESPACE cu_obs_tbs
- CREATE UNIQUE INDEX col_tbl3_pk ON col_tbl3 USING clsm (a, c) TABLESPACE cu_obs_tbs
- CREATE UNIQUE INDEX col_tbl4_pk ON col_tbl4 USING clsm (a, c) TABLESPACE cu_obs_tbs
- CREATE UNIQUE INDEX col_tbl9_pkey ON col_tbl9 USING clsm (a) TABLESPACE cu_obs_tbs
-(10 rows)
+-- Description    : logical cluster insert mode redistribute for clsm
+-- Modified By    : g00881635, 2024-12-26
+---------------------
+set enable_light_proxy = false;
+set enable_fast_query_shipping = off;
+set enable_roundrobin_random_start = false;
+set max_query_retry_times = 0;
+CREATE SCHEMA clsm_redis_readonly;
+SET current_schema = clsm_redis_readonly;
+-- prepare
+CREATE OR REPLACE FUNCTION batch_modify_pgxcclass(
+  old_group_name name,
+  new_group_name name
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  oids_var int[];
+BEGIN
+  SELECT pg_lsm_elastic_obtain_nodeids(new_group_name) INTO oids_var;
 
---ALTER TYPE
-SET enable_seqscan = off;
-CREATE TABLE col_tbl21(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl21_pkey" for table "col_tbl21"
-INSERT INTO col_tbl21 values(1,10);
-ALTER TABLE col_tbl21 ALTER COLUMN c2 TYPE VARCHAR(20);
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-INSERT INTO col_tbl21 values(1,'text');
-ERROR:  invalid input syntax for integer: "text"
-LINE 1: INSERT INTO col_tbl21 values(1,'text');
-                                       ^
-CONTEXT:  referenced column: c2
-INSERT INTO col_tbl21 values(1,'text');
-ERROR:  invalid input syntax for integer: "text"
-LINE 1: INSERT INTO col_tbl21 values(1,'text');
-                                       ^
-CONTEXT:  referenced column: c2
-select * from col_tbl21 where c1 = 1;
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-CREATE TABLE col_tbl22(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, enable_hstore_opt=on, CLSM_MODE=all,COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl22_pkey" for table "col_tbl22"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-INSERT INTO col_tbl22 values(1,10);
-ERROR:  relation "col_tbl22" does not exist
-LINE 1: INSERT INTO col_tbl22 values(1,10);
-                    ^
-ALTER TABLE col_tbl22 ALTER COLUMN c2 TYPE VARCHAR(20);
-ERROR:  relation "col_tbl22" does not exist
-INSERT INTO col_tbl22 values(1,'text');
-ERROR:  relation "col_tbl22" does not exist
-LINE 1: INSERT INTO col_tbl22 values(1,'text');
-                    ^
-INSERT INTO col_tbl22 values(1,'text');
-ERROR:  relation "col_tbl22" does not exist
-LINE 1: INSERT INTO col_tbl22 values(1,'text');
-                    ^
-select * from col_tbl22 where c1 = 1;
-ERROR:  relation "col_tbl22" does not exist
-LINE 1: select * from col_tbl22 where c1 = 1;
-                      ^
-CREATE TABLE col_tbl30(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, clsm_mode=off) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl30_pkey" for table "col_tbl30"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CREATE TABLE col_tbl31(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, CLSM_MODE=all) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_pkey" for table "col_tbl31"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-set default_distribution_mode = roundrobin;
-CREATE TABLE col_tbl31_1(like col_tbl31 including all);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_1(like col_tbl31 including all);
-                                      ^
-CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions...
-                                      ^
-drop table col_tbl31_2;
-ERROR:  table "col_tbl31_2" does not exist
-set default_distribution_mode = hash;
-CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions...
-                                      ^
-\d+ col_tbl31_2
-set default_distribution_mode = roundrobin;
-CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINTS INCLUDING INDEXES);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINT...
-                                      ^
-CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS...
-                                      ^
-\d+ col_tbl31_4
-CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
-                                      ^
-CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTION including reloptions);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTI...
-                                      ^
-\d+ col_tbl31_6
-CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTI...
-                                      ^
-CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions) DISTRIBUTE BY roundrobin;
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions...
-                                      ^
-CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions INCLUDING CONSTRAINTS INCLUDING INDEXES) DISTRIBUTE BY roundrobin;
-ERROR:  relation "col_tbl31" does not exist
-LINE 1: CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions...
-                                      ^
-CREATE TABLE col_tbl32(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY REPLICATION TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl32_pkey" for table "col_tbl32"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CREATE TABLE col_tbl33(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
-ERROR:  Round-Robin table does not support PrimaryKey/UniqueIndex
-CREATE temp TABLE col_tbl34(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-WARNING:  temporary tables do not support cstore colversion 3.0.
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl34_pkey" for table "col_tbl34"
-WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-.
-ERROR:  pooler: failed to send set 1 handles.
-CREATE TABLE col_tbl35(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=2.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl35_pkey" for table "col_tbl35"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-CREATE TABLE col_tbl36(
-    c1  INT,
-    c2  INT
-) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-ALTER TABLE col_tbl36 ADD CONSTRAINT col_tbl36_pk PRIMARY KEY(c1);
-ERROR:  relation "col_tbl36" does not exist
-CREATE TABLE col_tbl37(
-    c1  INT,
-    c2  INT,
-   unique(c1, c2)
-) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
-ERROR:  LSM table only supports one index and it must be primary index.
-CREATE TABLE col_tbl38(
-    c1  INT,
-    c2  INT,
-    PRIMARY KEY(c1, c2)
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, CLSM_MODE=all) DISTRIBUTE BY REPLICATION TO GROUP write_group;
-ERROR:  LSM engine only support hash or round-robin table.
---BUG2025031017277
-CREATE TABLE col_tbl40(
-    c1  INT,
-    c2  INT
-) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-create index tbl40_index1 on col_tbl40 using btree(c1);
-ERROR:  relation "col_tbl40" does not exist
-Alter table col_tbl40 DISTRIBUTE BY HASH(c1);
-ERROR:  relation "col_tbl40" does not exist
-SELECT indexdef FROM pg_indexes WHERE tablename like 'col_tbl3%' order by 1;
-                                      indexdef                                       
--------------------------------------------------------------------------------------
- CREATE UNIQUE INDEX col_tbl3_pk ON col_tbl3 USING clsm (a, c) TABLESPACE cu_obs_tbs
+  PERFORM * FROM pg_catalog.pgxc_parallel_query(
+    'all', format('SELECT pg_lsm_elastic_modify_pgxcclass(%L, %L, %L)', old_group_name, new_group_name, oids_var), true
+    ) AS (result boolean) where result = true;
+END $$;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
+-- START RESIZE: write group resieze from (dn1,dn2) to (dn1, dn2, dn4)
+-- STEP1: temporarily create an expanded node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
+set xc_maintenance_mode = off;
+-- create test TABLE
+--hstore + lsm + hash
+CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_pkey" for table "redis_opt_clsm_hash"
+--hstore + lsm + hash + part
+CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
+PARTITION BY RANGE(b) (
+    PARTITION P1 VALUES LESS THAN(20),
+    PARTITION P2 VALUES LESS THAN(40),
+    PARTITION P3 VALUES LESS THAN(MAXVALUE)
+);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_pkey" for table "redis_opt_clsm_hash_part"
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            3
+            3
+(2 rows)
+
+--TODO: AtExecSubCluster need to modify to satify moving data on OBS
+set enable_cluster_resize = on;
+ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
+set enable_cluster_resize = off;
+UPDATE pgxc_class SET redistributed='n';
+--insert data
+\parallel on
+insert into redis_opt_clsm_hash values (generate_series(1, 15), 1);
+insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
+insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
+\parallel off
+-- data in cu
+select hstore_full_merge('redis_opt_clsm_hash');
+ hstore_full_merge 
+-------------------
+                 0
 (1 row)
 
--- clean
-DROP SCHEMA clsm_index_ddl CASCADE;
-NOTICE:  drop cascades to 11 other objects
-DETAIL:  drop cascades to table col_tbl1
-drop cascades to table col_tbl2
-drop cascades to table col_tbl3
-drop cascades to table col_tbl4
-drop cascades to table col_tbl9
-drop cascades to table col_tbl11
-drop cascades to table col_tbl14
-drop cascades to table col_tbl15
-drop cascades to table col_tbl16
-drop cascades to table col_tbl17
-drop cascades to table col_tbl21
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
+select hstore_full_merge('redis_opt_clsm_hash_part');
+ hstore_full_merge 
+-------------------
+                 0
+(1 row)
+
+-- data in delta table
+insert into redis_opt_clsm_hash values (generate_series(16, 24), 1);
+-- delete for form deletebitmap
+delete from redis_opt_clsm_hash where a = 2;
+delete from redis_opt_clsm_hash_part where a = 2;
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     9
+(1 row)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+-- STEP2 : simulate lsm offline expand
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_resize_group');
+ gs_lsm_stop_autocompaction 
+----------------------------
+ t
+(1 row)
+
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+ gs_kvstore_checkpoint 
+-----------------------
+ t
+(1 row)
+
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+INFO:  please do not close this session until you are done adding the new node
+CONTEXT:  SQL statement "call pg_lock_for_lsm_offline_dilatation()"
+ num 
+-----
+ t
+ t
+ t
+ t
+ t
+ t
+(6 rows)
+
+-- 4 set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+ gs_kvstore_checkpoint 
+-----------------------
+ t
+(1 row)
+
+-- 6. shutdown dest kvstore
+select gs_shutdown_kvstore('dst_resize_group');
+ gs_shutdown_kvstore 
+---------------------
+ t
+(1 row)
+
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_resize_group');
+ gs_write_kvstore_meta_to_obs 
+------------------------------
+ t
+(1 row)
+
+select gs_get_kvstore_meta_from_obs('write_group','dst_resize_group');
+ gs_get_kvstore_meta_from_obs 
+------------------------------
+ t
+(1 row)
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ a  | b 
+----+---
+ 16 | 1
+ 17 | 1
+ 18 | 1
+ 19 | 1
+ 20 | 1
+ 21 | 1
+ 22 | 1
+ 23 | 1
+ 24 | 1
+(9 rows)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_resize_group" COPY VGROUPID FROM write_group;
+SET xc_maintenance_mode=off;
+-- 9.start dest kvstore
+SELECT gs_startup_kvstore('dst_resize_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_resize_group');
+ batch_modify_pgxcclass 
+------------------------
+ 
+(1 row)
+
+-- 11. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_resize_group');
+ pgxc_clean_lsm_invalid_info 
+-----------------------------
+ t
+(1 row)
+
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            3
+            3
+(2 rows)
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ a | b 
+---+---
+(0 rows)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+-- check end
+-- 12. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+ ?column? 
+----------
+        1
+        1
+        1
+        1
+        1
+        1
+(6 rows)
+
+-- 13. set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+-- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+CHECKPOINT;
+SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
+ gs_clean_kvstore_meta 
+-----------------------
+ t
+(1 row)
+
+-- STEP 3: check data and index
+vacuum redis_opt_clsm_hash;
+vacuum redis_opt_clsm_hash_part;
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+checkpoint;
+-- STEP 4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+SET xc_maintenance_mode=off;
+-- start kvstore
+select gs_startup_kvstore('write_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
+
+set enable_seqscan=on;
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+ERROR:  duplicate key value violates unique constraint "redis_opt_clsm_hash_pkey"
+DETAIL:  Key (a)=(1) already exists.
+delete from redis_opt_clsm_hash where a = 2;
+checkpoint;
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+checkpoint;
+-- Simulate LSM Offline Shrink 
+-- START RESIZE: write group resieze from (dn1, dn2, dn4) to (dn1, dn2)
+-- STEP1: temporarily create an shrink node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
+set xc_maintenance_mode = off;
+-- STEP2 : simulate lsm offline shrink
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_shrink_group');
+ gs_lsm_stop_autocompaction 
+----------------------------
+ t
+(1 row)
+
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+ gs_kvstore_checkpoint 
+-----------------------
+ t
+(1 row)
+
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+INFO:  please do not close this session until you are done adding the new node
+CONTEXT:  SQL statement "call pg_lock_for_lsm_offline_dilatation()"
+ num 
+-----
+ t
+ t
+ t
+ t
+ t
+ t
+(6 rows)
+
+-- 4 set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+ gs_kvstore_checkpoint 
+-----------------------
+ t
+(1 row)
+
+-- 6. shutdown dest kvstore
+select gs_shutdown_kvstore('dst_shrink_group');
+ gs_shutdown_kvstore 
+---------------------
+ t
+(1 row)
+
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_shrink_group');
+ gs_write_kvstore_meta_to_obs 
+------------------------------
+ t
+(1 row)
+
+select gs_get_kvstore_meta_from_obs('write_group','dst_shrink_group');
+ gs_get_kvstore_meta_from_obs 
+------------------------------
+ t
+(1 row)
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ a  | b 
+----+---
+  1 | 1
+ 15 | 1
+(2 rows)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_shrink_group" COPY VGROUPID FROM write_group;
+SET xc_maintenance_mode=off;
+-- 9.start dest kvstore
+SELECT gs_startup_kvstore('dst_shrink_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_shrink_group');
+ batch_modify_pgxcclass 
+------------------------
+ 
+(1 row)
+
+-- 11. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_shrink_group');
+ pgxc_clean_lsm_invalid_info 
+-----------------------------
+ t
+(1 row)
+
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            2
+            2
+(2 rows)
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ a | b 
+---+---
+(0 rows)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+-- check end
+-- 12. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+ ?column? 
+----------
+        1
+        1
+        1
+        1
+        1
+        1
+(6 rows)
+
+-- 13. set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+-- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+CHECKPOINT;
+SELECT gs_clean_kvstore_meta('write_group','dst_shrink_group');
+ gs_clean_kvstore_meta 
+-----------------------
+ t
+(1 row)
+
+-- STEP 3: check data and index
+vacuum redis_opt_clsm_hash;
+vacuum redis_opt_clsm_hash_part;
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+checkpoint;
+-- STEP 4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_shrink_group;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
+SET xc_maintenance_mode=off;
+-- start kvstore
+select gs_startup_kvstore('write_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+ERROR:  duplicate key value violates unique constraint "redis_opt_clsm_hash_pkey"
+DETAIL:  Key (a)=(1) already exists.
+delete from redis_opt_clsm_hash where a = 2;
+checkpoint;
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     2
+(1 row)
+
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+set enable_seqscan=on;
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+drop table redis_opt_clsm_hash2;
+-- drop and clean
+DROP FUNCTION batch_modify_pgxcclass;
+DROP SCHEMA clsm_redis_readonly CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table redis_opt_clsm_hash
+drop cascades to table redis_opt_clsm_hash_part
+RESET CURRENT_SCHEMA;
+
+
+
