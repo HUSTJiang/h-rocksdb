@@ -19,6 +19,7 @@
 #include "db/blob/blob_index.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_partitioned_flush_iterator.h"
 #include "db/version_set.h"
 #include "file/filename.h"
 #include "file/writable_file_writer.h"
@@ -36,6 +37,87 @@
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+class UnorderedInternalIterator final : public InternalIterator {
+ public:
+  UnorderedInternalIterator(std::vector<std::string> keys,
+                            std::vector<std::string> values)
+      : keys_(std::move(keys)), values_(std::move(values)) {
+    assert(keys_.size() == values_.size());
+  }
+
+  bool Valid() const override {
+    return status_.ok() && position_ < keys_.size();
+  }
+
+  void SeekToFirst() override {
+    status_ = Status::OK();
+    position_ = 0;
+  }
+
+  void SeekToLast() override {
+    status_ = Status::OK();
+    position_ = keys_.empty() ? 0 : keys_.size() - 1;
+  }
+
+  void Seek(const Slice&) override {
+    status_ = Status::NotSupported("UnorderedInternalIterator::Seek");
+    position_ = keys_.size();
+  }
+
+  void SeekForPrev(const Slice&) override {
+    status_ = Status::NotSupported(
+        "UnorderedInternalIterator::SeekForPrev");
+    position_ = keys_.size();
+  }
+
+  void Next() override {
+    assert(Valid());
+    ++position_;
+  }
+
+  void Prev() override {
+    assert(Valid());
+    if (position_ == 0) {
+      position_ = keys_.size();
+    } else {
+      --position_;
+    }
+  }
+
+  Slice key() const override {
+    assert(Valid());
+    return keys_[position_];
+  }
+
+  Slice value() const override {
+    assert(Valid());
+    return values_[position_];
+  }
+
+  Status status() const override { return status_; }
+
+ private:
+  std::vector<std::string> keys_;
+  std::vector<std::string> values_;
+  size_t position_ = 0;
+  Status status_;
+};
+
+std::string MakeHashInternalKeyForFlushTest(uint32_t hash_value,
+                                            char suffix, SequenceNumber seq) {
+  std::string user_key;
+  user_key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
+  user_key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
+  user_key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
+  user_key.push_back(static_cast<char>(hash_value & 0xff));
+  user_key.push_back(suffix);
+  return InternalKey(user_key, seq, kTypeValue).Encode().ToString();
+}
+
+}  // namespace
 
 // TODO(icanadi) Mock out everything else:
 // 1. VersionSet
@@ -748,7 +830,7 @@ TEST_F(FlushJobTimestampTest, NoKeyExpired) {
   ASSERT_TRUE(to_delete.empty());
 }
 
-// ---------- Partitioned Flush Tests ----------
+// ---------- Hash-Split Flush Tests ----------
 
 class FlushJobPartitionedTest : public FlushJobTestBase {
  public:
@@ -858,7 +940,7 @@ TEST_F(FlushJobPartitionedTest, Basic) {
   ASSERT_OK(flush_job.Run(nullptr, &file_meta));
   mutex_.Unlock();
 
-  // After partitioned flush, L0 should have multiple files.
+  // After hash-split flush, L0 should have multiple files.
   auto* vstorage = cfd->current()->storage_info();
   int num_l0_files = vstorage->NumLevelFiles(0);
   // We expect > 1 file (keys should spread across partitions).
@@ -872,6 +954,17 @@ TEST_F(FlushJobPartitionedTest, Basic) {
   const auto& l0_files = vstorage->LevelFiles(0);
   for (const auto* fmeta : l0_files) {
     ASSERT_GT(fmeta->fd.GetFileSize(), 0);
+    if (cfd->ioptions()->table_factory->IsInstanceOf(
+            TableFactory::kBlockBasedTableName()) ||
+        cfd->ioptions()->table_factory->IsInstanceOf(
+            TableFactory::kCuckooTableName())) {
+      uint64_t actual_file_size = 0;
+      ASSERT_OK(db_options_.fs->GetFileSize(
+          TableFileName(cfd->ioptions()->cf_paths, fmeta->fd.GetNumber(),
+                        fmeta->fd.GetPathId()),
+          IOOptions(), &actual_file_size, nullptr));
+      ASSERT_EQ(actual_file_size, fmeta->fd.GetFileSize());
+    }
     // smallest and largest user keys should have valid hash prefixes.
     Slice smallest_uk = fmeta->smallest.user_key();
     Slice largest_uk = fmeta->largest.user_key();
@@ -882,13 +975,79 @@ TEST_F(FlushJobPartitionedTest, Basic) {
   job_context.Clean();
 }
 
-TEST_F(FlushJobPartitionedTest, FinalizesPartitionsInParallel) {
+TEST_F(FlushJobPartitionedTest, RejectsMalformedHashPrefixBeforePublish) {
+  JobContext job_context(0);
+  auto* cfd = GetIndexColumnFamilyData();
+  auto new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),
+                                           kMaxSequenceNumber);
+  new_mem->Ref();
+  // This is a syntactically valid user key, but it is not the physical
+  // hash-prefix || logical-key representation required by the hash CF.
+  ASSERT_OK(new_mem->Add(1, kTypeValue, "not-a-stored-hash-key", "value",
+                         nullptr));
+
+  autovector<MemTable*> to_delete;
+  new_mem->ConstructFragmentedRangeTombstones();
+  cfd->imm()->Add(new_mem, &to_delete);
+  for (auto* mem : to_delete) {
+    delete mem;
+  }
+
+  EventLogger event_logger(db_options_.info_log.get());
+  FlushJob flush_job(
+      dbname_, cfd, db_options_, *cfd->GetLatestMutableCFOptions(),
+      std::numeric_limits<uint64_t>::max(), env_options_, versions_.get(),
+      &mutex_, &shutting_down_, {}, kMaxSequenceNumber,
+      /*snapshot_checker=*/nullptr, &job_context, FlushReason::kTest, nullptr,
+      nullptr, nullptr, kNoCompression, db_options_.statistics.get(),
+      &event_logger, true, true /* sync_output_directory */,
+      true /* write_manifest */, Env::Priority::USER, nullptr,
+      empty_seqno_to_time_mapping_);
+
+  mutex_.Lock();
+  flush_job.PickMemTable();
+  const Status status = flush_job.Run();
+  mutex_.Unlock();
+
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 0);
+  job_context.Clean();
+}
+
+TEST_F(FlushJobPartitionedTest, RejectsBucketRegressionAndKeepsError) {
+  std::vector<std::string> keys{
+      MakeHashInternalKeyForFlushTest(0x00000000, 'a', 3),
+      MakeHashInternalKeyForFlushTest(0x40000000, 'b', 2),
+      MakeHashInternalKeyForFlushTest(0x00000001, 'c', 1)};
+  std::vector<std::string> values{"va", "vb", "vc"};
+  UnorderedInternalIterator base(std::move(keys), std::move(values));
+  HashPartitionedFlushIterator partitioned(&base, 4);
+
+  partitioned.SeekToFirst();
+  ASSERT_TRUE(partitioned.Valid());
+  ASSERT_EQ(partitioned.current_bucket(), 0U);
+  partitioned.SeekToFirst();
+  ASSERT_TRUE(partitioned.Valid());
+
+  partitioned.Next();
+  ASSERT_FALSE(partitioned.Valid());
+  partitioned.SeekToFirst();
+  ASSERT_TRUE(partitioned.Valid());
+  ASSERT_EQ(partitioned.current_bucket(), 1U);
+
+  partitioned.Next();
+  ASSERT_FALSE(partitioned.Valid());
+  ASSERT_TRUE(partitioned.status().IsCorruption());
+  partitioned.SeekToFirst();
+  ASSERT_TRUE(partitioned.status().IsCorruption());
+}
+
+TEST_F(FlushJobPartitionedTest, FinalizesPartitionsSerially) {
   JobContext job_context(0);
   auto* cfd = GetIndexColumnFamilyData();
   InstallImmutableMemTable(cfd, KeysForAllPartitions(8));
 
   std::mutex callback_mutex;
-  std::condition_variable sync_barrier;
   size_t sync_arrivals = 0;
   std::set<std::thread::id> sync_threads;
   std::set<std::thread::id> close_threads;
@@ -899,8 +1058,6 @@ TEST_F(FlushJobPartitionedTest, FinalizesPartitionsInParallel) {
         std::unique_lock<std::mutex> lock(callback_mutex);
         sync_threads.insert(std::this_thread::get_id());
         ++sync_arrivals;
-        sync_barrier.notify_all();
-        sync_barrier.wait(lock, [&]() { return sync_arrivals >= 4; });
       });
   SyncPoint::GetInstance()->SetCallBack(
       "BuildTable:BeforeCloseTableFile", [&](void*) {
@@ -935,7 +1092,7 @@ TEST_F(FlushJobPartitionedTest, FinalizesPartitionsInParallel) {
 
   ASSERT_OK(flush_status);
   ASSERT_EQ(sync_arrivals, 4U);
-  ASSERT_EQ(sync_threads.size(), 4U);
+  ASSERT_EQ(sync_threads.size(), 1U);
   ASSERT_EQ(close_threads, sync_threads);
   ASSERT_EQ(validation_threads, sync_threads);
   ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 4);
@@ -978,7 +1135,7 @@ TEST_F(FlushJobPartitionedTest, FinalizationFailurePublishesNoPartitions) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 
   ASSERT_NOK(flush_status);
-  ASSERT_EQ(finalization_callbacks.load(std::memory_order_relaxed), 4U);
+  ASSERT_EQ(finalization_callbacks.load(std::memory_order_relaxed), 1U);
   ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 0);
   ASSERT_EQ(cfd->imm()->NumNotFlushed(), 1U);
   job_context.Clean();
@@ -1030,7 +1187,7 @@ TEST_F(FlushJobPartitionedBlobTest,
   SyncPoint::GetInstance()->ClearAllCallBacks();
 
   ASSERT_NOK(flush_status);
-  ASSERT_EQ(finalization_callbacks.load(std::memory_order_relaxed), 4U);
+  ASSERT_EQ(finalization_callbacks.load(std::memory_order_relaxed), 1U);
   ASSERT_EQ(cfd->current()->storage_info()->NumLevelFiles(0), 0);
   ASSERT_TRUE(cfd->current()->storage_info()->GetBlobFiles().empty());
 

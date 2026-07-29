@@ -183,27 +183,19 @@ size_t MemTable::ApproximateMemoryUsage() {
 
 bool MemTable::ShouldFlushNow() {
   size_t write_buffer_size = write_buffer_size_.load(std::memory_order_relaxed);
-  // Shared over-allocation guard used by both generic and hash-partitioned
-  // flush trigger paths.
-  const double kAllowOverAllocationRatio = 0.6;
-  if (hash_fanout_ > 1 && partition_data_size_bytes_ != nullptr) {
-    if (ShouldFlushNowByHashPartition(write_buffer_size)) {
-      return true;
+  // Hash-routed flush still uses the normal RocksDB memory-based trigger, but
+  // one flush produces hash_fanout output files. Give the memtable the same
+  // total budget that those files would have had as independent SSTs.
+  if (hash_fanout_ > 1) {
+    if (write_buffer_size > std::numeric_limits<size_t>::max() /
+                               static_cast<size_t>(hash_fanout_)) {
+      write_buffer_size = std::numeric_limits<size_t>::max();
+    } else {
+      write_buffer_size *= static_cast<size_t>(hash_fanout_);
     }
-    // Conservative fallback: if partition-balanced threshold is not met but the
-    // memtable is already over the safe memory budget, force flush immediately
-    // to avoid runaway growth under skewed partition traffic.
-    auto allocated_memory = table_->ApproximateMemoryUsage() +
-                            range_del_table_->ApproximateMemoryUsage() +
-                            arena_.MemoryAllocatedBytes();
-    approximate_memory_usage_.store(allocated_memory, std::memory_order_relaxed);
-    if (allocated_memory >
-        write_buffer_size + kArenaBlockSize * kAllowOverAllocationRatio) {
-      return true;
-    }
-    // Keep partitioned behavior strict when still within safe memory budget.
-    return false;
   }
+
+  const double kAllowOverAllocationRatio = 0.6;
   // In a lot of times, we cannot allocate arena blocks that exactly matches the
   // buffer size. Thus we have to decide if we should over-allocate or
   // under-allocate.
@@ -261,6 +253,7 @@ bool MemTable::ShouldFlushNow() {
 }
 
 bool MemTable::ShouldFlushNowByHashPartition(size_t write_buffer_size) const {
+  // Legacy helper for the retired partition-aware flush implementation.
   if (hash_fanout_ <= 1 || partition_data_size_bytes_ == nullptr) {
     return false;
   }
@@ -270,7 +263,7 @@ bool MemTable::ShouldFlushNowByHashPartition(size_t write_buffer_size) const {
   // Keep each hash partition's flush threshold identical to the leveling
   // write-buffer threshold: hash_write_buffer_size / fanout.
   const uint64_t partition_threshold = write_buffer_size / hash_fanout_;
-  // Important: partitioned flush writes all partitions of the current memtable
+  // The legacy implementation wrote all partitions of the current memtable
   // together. Triggering on "any partition >= threshold" would flush other
   // partitions early and systematically shrink their output SST sizes.
   // Therefore, require every partition to reach the leveling-equivalent

@@ -18,6 +18,9 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// Legacy iterator for the retired partition-aware flush implementation. The
+// active hash flush path uses ordinary merged iterators clipped by hash range.
+// This remains available for regression tests and comparison.
 class HashPartitionedFlushIterator : public InternalIterator {
  public:
   HashPartitionedFlushIterator(InternalIterator* base_iter,
@@ -32,7 +35,12 @@ class HashPartitionedFlushIterator : public InternalIterator {
   bool Valid() const override { return status_.ok() && valid_; }
 
   void SeekToFirst() override {
-    status_ = Status::OK();
+    // BuildTable() calls SeekToFirst() after its caller has already positioned
+    // this iterator at the next partition. A second call must keep that
+    // position instead of treating the current bucket as a duplicate.
+    if (!status_.ok() || valid_) {
+      return;
+    }
     valid_ = false;
     if (!initialized_) {
       base_iter_->SeekToFirst();
@@ -108,8 +116,8 @@ class HashPartitionedFlushIterator : public InternalIterator {
     }
     const Slice user_key = ExtractUserKey(base_iter_->key());
     if (user_key.size() < HashKeyAdapter::kPrefixLen) {
-      status_ =
-          Status::InvalidArgument("Invalid hash stored user key during flush");
+      status_ = Status::Corruption(
+          "Invalid hash stored user key during hash-partitioned flush");
       valid_ = false;
       return false;
     }
@@ -124,9 +132,19 @@ class HashPartitionedFlushIterator : public InternalIterator {
       valid_ = false;
       return;
     }
-    if (!BucketForCurrentKey(&current_bucket_)) {
+    uint32_t bucket = 0;
+    if (!BucketForCurrentKey(&bucket)) {
       return;
     }
+    if (has_seen_bucket_ && bucket <= last_bucket_seen_) {
+      status_ = Status::Corruption(
+          "hash-partitioned flush input is not strictly ordered by bucket");
+      valid_ = false;
+      return;
+    }
+    current_bucket_ = bucket;
+    last_bucket_seen_ = bucket;
+    has_seen_bucket_ = true;
     valid_ = true;
   }
 
@@ -144,6 +162,12 @@ class HashPartitionedFlushIterator : public InternalIterator {
     if (!BucketForCurrentKey(&bucket)) {
       return;
     }
+    if (bucket < current_bucket_) {
+      status_ = Status::Corruption(
+          "hash-partitioned flush input moved to a previous bucket");
+      valid_ = false;
+      return;
+    }
     valid_ = bucket == current_bucket_;
   }
 
@@ -152,8 +176,10 @@ class HashPartitionedFlushIterator : public InternalIterator {
   const uint32_t bucket_shift_;
   Status status_;
   uint32_t current_bucket_ = 0;
+  uint32_t last_bucket_seen_ = 0;
   bool initialized_ = false;
   bool valid_ = false;
+  bool has_seen_bucket_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

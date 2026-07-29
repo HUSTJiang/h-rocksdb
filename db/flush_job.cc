@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <deque>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 #include "db/builder.h"
@@ -20,6 +22,7 @@
 #include "db/dbformat.h"
 #include "db/event_helpers.h"
 #include "db/hash_compaction_util.h"
+#include "db/hash_flush_utils.h"
 #include "db/hash_partitioned_flush_iterator.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -89,6 +92,10 @@ const char* GetFlushReasonString(FlushReason flush_reason) {
 
 namespace {
 
+// Keep the previous iterator-driven implementation available for comparison,
+// but use the standard BuildTable path for production hash flushes.
+constexpr bool kUseLegacyHashPartitionedFlush = false;
+
 struct FlushOutputs {
   std::vector<FileMetaData> metas;
   std::vector<BlobFileAddition> blob_file_additions;
@@ -109,6 +116,48 @@ TableBuilderOptions WithFileNumber(const TableBuilderOptions& tboptions,
       tboptions.enable_hash_route_metadata);
   updated.skip_filters = tboptions.skip_filters;
   return updated;
+}
+
+Status RejectHashFlushRangeTombstones(const autovector<MemTable*>& mems,
+                                      const ReadOptions& read_options,
+                                      bool immutable_memtable) {
+  // Hash-index DeleteRange is rewritten to point deletes before insertion.
+  // An unrewritten tombstone has logical (unprefixed) endpoints and cannot be
+  // placed in one physical hash-ordered SST without changing its semantics.
+  // Refuse it here rather than silently dropping it or comparing it with a
+  // four-byte physical partition boundary.
+  for (MemTable* mem : mems) {
+    Arena point_arena;
+    ScopedArenaIterator point_iter(
+        mem->NewIterator(read_options, &point_arena));
+    uint64_t point_entries = 0;
+    for (point_iter->SeekToFirst(); point_iter->Valid(); point_iter->Next()) {
+      ++point_entries;
+    }
+    if (!point_iter->status().ok()) {
+      return point_iter->status();
+    }
+    if (point_entries != mem->num_entries()) {
+      return Status::Corruption(
+          "hash flush memtable contains an unrewritten range tombstone");
+    }
+
+    std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+        mem->NewRangeTombstoneIterator(read_options, kMaxSequenceNumber,
+                                       immutable_memtable));
+    if (range_del_iter == nullptr) {
+      continue;
+    }
+    range_del_iter->SeekToFirst();
+    if (!range_del_iter->status().ok()) {
+      return range_del_iter->status();
+    }
+    if (range_del_iter->Valid()) {
+      return Status::Corruption(
+          "hash flush received an unrewritten range tombstone");
+    }
+  }
+  return Status::OK();
 }
 
 }  // namespace
@@ -461,8 +510,17 @@ Status FlushJob::MemPurge() {
   // or at least range tombstones, copy over the info
   // to the new memtable.
   if (iter->Valid() || !range_del_agg->IsEmpty()) {
-    // MaxSize is the size of a memtable.
+    // Hash-split flush uses one aggregate memtable budget for all output
+    // buckets. Keep the experimental mempurge fallback on the same budget.
     size_t maxSize = mutable_cf_options_.write_buffer_size;
+    const uint32_t hash_fanout = cfd_->ioptions()->hash_fanout;
+    if (UsesHashCompaction(cfd_) && hash_fanout > 1) {
+      if (maxSize > std::numeric_limits<size_t>::max() / hash_fanout) {
+        maxSize = std::numeric_limits<size_t>::max();
+      } else {
+        maxSize *= hash_fanout;
+      }
+    }
     std::unique_ptr<CompactionFilter> compaction_filter;
     if (ioptions->compaction_filter_factory != nullptr &&
         ioptions->compaction_filter_factory->ShouldFilterTableFileCreation(
@@ -858,7 +916,7 @@ Status FlushJob::WriteLevel0Table() {
 
   std::vector<BlobFileAddition> blob_file_additions;
   const uint32_t hash_fanout = cfd_->ioptions()->hash_fanout;
-  const bool partitioned = UsesHashCompaction(cfd_);
+  const bool hash_split = UsesHashCompaction(cfd_);
   FlushOutputs flush_outputs;
   uint64_t num_input_entries = 0;
   uint64_t memtable_payload_bytes = 0;
@@ -896,7 +954,7 @@ Status FlushJob::WriteLevel0Table() {
           db_options_.info_log,
           "[%s] [JOB %d] Flushing memtable with next log file: %" PRIu64 "\n",
           cfd_->GetName().c_str(), job_context_->job_id, m->GetNextLogNumber());
-      if (!partitioned) {
+      if (!hash_split) {
         memtables.push_back(m->NewIterator(ro, &arena));
         auto* range_del_iter = m->NewRangeTombstoneIterator(
             ro, kMaxSequenceNumber, true /* immutable_memtable */);
@@ -908,6 +966,10 @@ Status FlushJob::WriteLevel0Table() {
       total_num_deletes += m->num_deletes();
       total_data_size += m->get_data_size();
       total_memory_usage += m->ApproximateMemoryUsage();
+    }
+    if (hash_split && s.ok()) {
+      s = RejectHashFlushRangeTombstones(
+          mems_, ro, true /* immutable_memtable */);
     }
     event_logger_->Log() << "job" << job_context_->job_id << "event"
                          << "flush_started"
@@ -943,7 +1005,7 @@ Status FlushJob::WriteLevel0Table() {
     const SequenceNumber job_snapshot_seq =
         job_context_->GetJobSnapshotSequence();
 
-    if (!partitioned) {
+    if (!hash_split) {
       ScopedArenaIterator iter(
           NewMergingIterator(&cfd_->internal_comparator(), memtables.data(),
                              static_cast<int>(memtables.size()), &arena));
@@ -1003,6 +1065,10 @@ Status FlushJob::WriteLevel0Table() {
         flush_outputs.blob_file_additions = std::move(blob_file_additions);
       }
     } else {
+      // Legacy iterator-driven partitioned flush is retained below for
+      // debugging and comparison, but is intentionally not on the active
+      // path.
+      if (kUseLegacyHashPartitionedFlush) {
       ROCKS_LOG_INFO(db_options_.info_log,
                      "[%s] [JOB %d] Level-0 partitioned flush (%u partitions): "
                      "started",
@@ -1045,8 +1111,11 @@ Status FlushJob::WriteLevel0Table() {
         IOStatus io_status;
         TableFileFinalizer finalizer;
       };
-      std::vector<PendingPartitionOutput> pending_outputs;
-      pending_outputs.reserve(target_metas.size());
+      // TableFileFinalizer captures pointers to the corresponding metadata.
+      // A deque keeps PendingPartitionOutput addresses stable even if a
+      // malformed/non-monotonic input would produce more outputs than the
+      // expected fanout.
+      std::deque<PendingPartitionOutput> pending_outputs;
       Arena partition_arena;
       std::vector<InternalIterator*> memtable_iters;
       memtable_iters.reserve(mems_.size());
@@ -1168,6 +1237,17 @@ Status FlushJob::WriteLevel0Table() {
         }
       }
 
+      if (s.ok() && num_input_entries != total_num_entries) {
+        std::string msg = "Expected " + std::to_string(total_num_entries) +
+                          " entries in memtables, but read " +
+                          std::to_string(num_input_entries);
+        s = Status::Corruption(msg);
+        ROCKS_LOG_ERROR(db_options_.info_log,
+                        "[%s] [JOB %d] Level-0 partitioned flush %s",
+                        cfd_->GetName().c_str(), job_context_->job_id,
+                        msg.c_str());
+      }
+
       if (!s.ok()) {
         for (const auto& pending : pending_outputs) {
           if (pending.meta.fd.GetFileSize() > 0) {
@@ -1186,19 +1266,18 @@ Status FlushJob::WriteLevel0Table() {
                 .PermitUncheckedError();
           }
         }
+        for (const auto& blob_file : flush_outputs.blob_file_additions) {
+          DeleteDBFile(
+              &db_options_,
+              BlobFileName(cfd_->ioptions()->cf_paths.front().path,
+                           blob_file.GetBlobFileNumber()),
+              dbname_, /*force_bg=*/false, /*force_fg=*/false)
+              .PermitUncheckedError();
+        }
         flush_outputs = FlushOutputs();
         num_input_entries = 0;
         memtable_payload_bytes = 0;
         memtable_garbage_bytes = 0;
-      }
-
-      if (s.ok() && num_input_entries != total_num_entries) {
-        std::string msg = "Expected " + std::to_string(total_num_entries) +
-                          " entries in memtables, but read " +
-                          std::to_string(num_input_entries);
-        ROCKS_LOG_WARN(db_options_.info_log, "[%s] [JOB %d] Level-0 flush %s",
-                       cfd_->GetName().c_str(), job_context_->job_id,
-                       msg.c_str());
       }
 
       for (const auto& pm : flush_outputs.metas) {
@@ -1208,6 +1287,195 @@ Status FlushJob::WriteLevel0Table() {
                          cfd_->GetName().c_str(), job_context_->job_id,
                          pm.fd.GetNumber(), pm.fd.GetFileSize(),
                          s.ToString().c_str());
+      }
+      } else {
+        ROCKS_LOG_INFO(
+            db_options_.info_log,
+            "[%s] [JOB %d] Level-0 hash split flush (%u partitions): started",
+            cfd_->GetName().c_str(), job_context_->job_id, hash_fanout);
+
+        // This is the ordinary RocksDB flush flow repeated for each hash
+        // range. Files are not published until every range has been built, so
+        // L0 never contains a mixed-bucket SST.
+        TableBuilderOptions tboptions(
+            *cfd_->ioptions(), mutable_cf_options_,
+            cfd_->internal_comparator(),
+            cfd_->int_tbl_prop_collector_factories(), output_compression_,
+            mutable_cf_options_.compression_opts, cfd_->GetID(),
+            cfd_->GetName(), 0 /* level */, false /* is_bottommost */,
+            TableFileCreationReason::kFlush, oldest_key_time, current_time,
+            db_id_, db_session_id_, 0 /* target_file_size */,
+            meta_.fd.GetNumber(), true /* enable_hash_route_metadata */);
+
+        const auto partition_ranges =
+            HashKeyAdapter::ComputePartitionRanges(hash_fanout);
+        std::vector<FileMetaData> built_partition_metas;
+        built_partition_metas.reserve(hash_fanout);
+        std::vector<BlobFileAddition> built_blob_file_additions;
+        bool captured_first_properties = false;
+
+        for (uint32_t bucket = 0; bucket < hash_fanout && s.ok(); ++bucket) {
+          FileMetaData partition_meta;
+          const uint64_t file_number =
+              bucket == 0 ? meta_.fd.GetNumber() : versions_->NewFileNumber();
+          const uint64_t epoch_number =
+              bucket == 0 ? meta_.epoch_number : cfd_->NewEpochNumber();
+          partition_meta.fd = FileDescriptor(file_number, 0, 0);
+          partition_meta.epoch_number = epoch_number;
+          partition_meta.file_creation_time = current_time;
+          TEST_SYNC_POINT_CALLBACK(
+              "FlushJob::WriteLevel0Table:FileCreationTime", &partition_meta);
+          partition_meta.oldest_ancester_time = oldest_ancester_time;
+
+          const HashFlushPartitionBounds bounds =
+              MakeHashFlushPartitionBounds(partition_ranges[bucket]);
+          // These Slices are deliberately local to the BuildTable call. The
+          // bounds object owns the bytes, while the Slices are only views.
+          const Slice start_bound(bounds.start_bound);
+          const Slice limit_bound(bounds.limit_bound);
+          const Slice* const start =
+              bounds.start_bound.empty() ? nullptr : &start_bound;
+          const Slice* const limit =
+              bounds.limit_bound.empty() ? nullptr : &limit_bound;
+          Arena partition_arena;
+          std::vector<InternalIterator*> memtable_iters;
+          memtable_iters.reserve(mems_.size());
+          for (MemTable* mem : mems_) {
+            memtable_iters.push_back(mem->NewIterator(ro, &partition_arena));
+          }
+          ScopedArenaIterator partition_iter(NewMergingIterator(
+              &cfd_->internal_comparator(), memtable_iters.data(),
+              static_cast<int>(memtable_iters.size()), &partition_arena));
+          ClippingIterator bounded(partition_iter.get(), start, limit,
+                                   &tboptions.internal_comparator);
+          HashFlushPartitionIterator validated(
+              &bounded, bucket, hash_fanout);
+          TableBuilderOptions partition_tboptions =
+              WithFileNumber(tboptions, partition_meta.fd.GetNumber());
+          std::shared_ptr<HashFilterDelta> partition_hash_filter_delta =
+              cfd_->hash_cuckoo_filter_mgr() != nullptr
+                  ? std::make_shared<HashFilterDelta>()
+                  : nullptr;
+          IOStatus io_s;
+          TableProperties partition_table_properties;
+          uint64_t partition_num_input_entries = 0;
+          uint64_t partition_payload_bytes = 0;
+          uint64_t partition_garbage_bytes = 0;
+          std::vector<BlobFileAddition> partition_blob_file_additions;
+          s = BuildTable(
+              dbname_, versions_, db_options_, partition_tboptions,
+              file_options_, cfd_->table_cache(), &validated, {},
+              &partition_meta,
+              &partition_blob_file_additions, existing_snapshots_,
+              earliest_write_conflict_snapshot_, job_snapshot_seq,
+              snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+              cfd_->internal_stats(), &io_s, io_tracer_,
+              BlobFileCreationReason::kFlush, seqno_to_time_mapping_,
+              event_logger_, job_context_->job_id, io_priority,
+              &partition_table_properties, write_hint, full_history_ts_low,
+              blob_callback_, base_, &partition_num_input_entries,
+              &partition_payload_bytes, &partition_garbage_bytes,
+              partition_hash_filter_delta.get());
+          assert(!s.ok() || io_s.ok());
+          io_s.PermitUncheckedError();
+          if (!s.ok()) {
+            break;
+          }
+
+          built_partition_metas.emplace_back(partition_meta);
+          built_blob_file_additions.insert(
+              built_blob_file_additions.end(),
+              std::make_move_iterator(partition_blob_file_additions.begin()),
+              std::make_move_iterator(partition_blob_file_additions.end()));
+          num_input_entries += partition_num_input_entries;
+          memtable_payload_bytes += partition_payload_bytes;
+          memtable_garbage_bytes += partition_garbage_bytes;
+          if (partition_meta.fd.GetFileSize() > 0) {
+            flush_outputs.metas.emplace_back(partition_meta);
+            if (!captured_first_properties) {
+              flush_outputs.flush_job_info_table_properties =
+                  partition_table_properties;
+              captured_first_properties = true;
+            }
+          }
+          if (partition_hash_filter_delta != nullptr &&
+              !partition_hash_filter_delta->empty()) {
+            if (flush_outputs.hash_filter_delta == nullptr) {
+              flush_outputs.hash_filter_delta =
+                  std::make_shared<HashFilterDelta>();
+            }
+            flush_outputs.hash_filter_delta->MergeFrom(
+                *partition_hash_filter_delta);
+          }
+        }
+
+        if (s.ok()) {
+          flush_outputs.blob_file_additions =
+              std::move(built_blob_file_additions);
+        } else {
+          for (const auto& partition_meta : built_partition_metas) {
+            if (partition_meta.fd.GetFileSize() > 0) {
+              db_options_.env
+                  ->DeleteFile(TableFileName(tboptions.ioptions.cf_paths,
+                                             partition_meta.fd.GetNumber(),
+                                             partition_meta.fd.GetPathId()))
+                  .PermitUncheckedError();
+            }
+          }
+          for (const auto& blob_file : built_blob_file_additions) {
+            DeleteDBFile(
+                &db_options_,
+                BlobFileName(cfd_->ioptions()->cf_paths.front().path,
+                             blob_file.GetBlobFileNumber()),
+                dbname_, /*force_bg=*/false, /*force_fg=*/false)
+                .PermitUncheckedError();
+          }
+          flush_outputs = FlushOutputs();
+          num_input_entries = 0;
+          memtable_payload_bytes = 0;
+          memtable_garbage_bytes = 0;
+        }
+
+        if (s.ok() && num_input_entries != total_num_entries) {
+          std::string msg = "Expected " + std::to_string(total_num_entries) +
+                            " entries in memtables, but read " +
+                            std::to_string(num_input_entries);
+          s = Status::Corruption(msg);
+          ROCKS_LOG_ERROR(db_options_.info_log,
+                          "[%s] [JOB %d] Level-0 hash split flush %s",
+                          cfd_->GetName().c_str(), job_context_->job_id,
+                          msg.c_str());
+          for (const auto& partition_meta : built_partition_metas) {
+            if (partition_meta.fd.GetFileSize() > 0) {
+              db_options_.env
+                  ->DeleteFile(TableFileName(tboptions.ioptions.cf_paths,
+                                             partition_meta.fd.GetNumber(),
+                                             partition_meta.fd.GetPathId()))
+                  .PermitUncheckedError();
+            }
+          }
+          for (const auto& blob_file : built_blob_file_additions) {
+            DeleteDBFile(
+                &db_options_,
+                BlobFileName(cfd_->ioptions()->cf_paths.front().path,
+                             blob_file.GetBlobFileNumber()),
+                dbname_, /*force_bg=*/false, /*force_fg=*/false)
+                .PermitUncheckedError();
+          }
+          flush_outputs = FlushOutputs();
+          num_input_entries = 0;
+          memtable_payload_bytes = 0;
+          memtable_garbage_bytes = 0;
+        }
+
+        for (const auto& pm : flush_outputs.metas) {
+          ROCKS_LOG_BUFFER(log_buffer_,
+                           "[%s] [JOB %d] Level-0 flush table #%" PRIu64
+                           ": %" PRIu64 " bytes %s",
+                           cfd_->GetName().c_str(), job_context_->job_id,
+                           pm.fd.GetNumber(), pm.fd.GetFileSize(),
+                           s.ToString().c_str());
+        }
       }
     }
 
@@ -1237,7 +1505,7 @@ Status FlushJob::WriteLevel0Table() {
     }
     edit_->SetBlobFileAdditions(std::move(flush_outputs.blob_file_additions));
 
-    if (partitioned) {
+    if (hash_split) {
       edit_->SetHashFilterDelta(flush_outputs.hash_filter_delta);
     }
     // Keep returning the first file's metadata for existing callers.
@@ -1258,7 +1526,7 @@ Status FlushJob::WriteLevel0Table() {
                  "[%s] [JOB %d] %sFlush lasted %" PRIu64
                  " microseconds, and %" PRIu64 " cpu microseconds.\n",
                  cfd_->GetName().c_str(), job_context_->job_id,
-                 partitioned ? "Partitioned " : "", micros, cpu_micros);
+                 hash_split ? "Hash-split " : "", micros, cpu_micros);
 
   for (const auto& output_meta : flush_outputs.metas) {
     stats.bytes_written += output_meta.fd.GetFileSize();

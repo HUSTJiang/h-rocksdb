@@ -603,8 +603,8 @@ class MemTable {
   // Timestamp of oldest key
   std::atomic<uint64_t> oldest_key_time_;
 
-  // Hash-compaction-only per-partition payload accounting used by
-  // partition-aware flush triggering.
+  // Legacy hash-partitioned-flush accounting retained for comparison. The
+  // active hash flush path uses the normal aggregate memtable threshold.
   const uint32_t hash_fanout_;
   const uint32_t hash_partition_shift_;
   std::unique_ptr<std::atomic<uint64_t>[]> partition_data_size_bytes_;

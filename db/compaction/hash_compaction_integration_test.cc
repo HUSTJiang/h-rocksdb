@@ -21,6 +21,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/wide_columns.h"
 #include "test_util/testharness.h"
@@ -1042,6 +1043,17 @@ TEST_F(HashCompactionIntegrationTest,
                     "other-relation"));
   ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
 
+  std::vector<LiveFileMetaData> live_files;
+  db->GetLiveFilesMetaData(&live_files);
+  for (const auto& file : live_files) {
+    if (file.column_family_name != "index") {
+      continue;
+    }
+    uint64_t actual_file_size = 0;
+    ASSERT_OK(options.env->GetFileSize(dbname_ + file.name, &actual_file_size));
+    ASSERT_EQ(actual_file_size, file.size);
+  }
+
   std::sort(physical_order.begin(), physical_order.end());
   std::vector<uint32_t> hash_sorted_attributes;
   for (const auto& entry : physical_order) {
@@ -1123,6 +1135,91 @@ TEST_F(HashCompactionIntegrationTest,
                     MakeKVPackLikeKey(7, 11, 257), &value));
   ASSERT_OK(
       db->Get(ReadOptions(), index_cf.get(), other_relation_key, &value));
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       KVPackRangeScanSurvivesCheckpointAndReopen) {
+  Options options = NewOptions(/*hash_fanout=*/4);
+  options.comparator = KVPackLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  const std::string checkpoint_path = dbname_ + "-checkpoint";
+  ASSERT_OK(DestroyDB(checkpoint_path, options));
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  const std::string other_relation_key = MakeKVPackLikeKey(7, 12, 1);
+  for (uint32_t attribute : {1U, 2U, 5U, 6U, 7U, 24U}) {
+    const std::string key = MakeKVPackLikeKey(7, 11, attribute);
+    const std::string index_tuple("\0tuple-", 8);
+    ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key,
+                      index_tuple + std::to_string(attribute)));
+  }
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), other_relation_key,
+                    "other-relation"));
+
+  const std::string lower = MakeKVPackLikeKey(7, 11, 5);
+  const std::string upper = MakeKVPackLikeKey(7, 11, 24);
+  ASSERT_OK(db->DeleteRange(WriteOptions(), index_cf.get(), lower, upper));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  auto collect_attributes = [](DB* database, ColumnFamilyHandle* handle) {
+    std::vector<uint32_t> attributes;
+    std::unique_ptr<Iterator> iterator(
+        database->NewIterator(ReadOptions(), handle));
+    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+      if (iterator->key().size() == 12 &&
+          DecodeFixed32(iterator->key().data()) == 7 &&
+          DecodeFixed32(iterator->key().data() + 4) == 11) {
+        attributes.push_back(DecodeFixed32(iterator->key().data() + 8));
+        EXPECT_EQ(iterator->value().size(),
+                  8U + std::to_string(attributes.back()).size());
+        EXPECT_EQ(iterator->value()[0], '\0');
+      }
+    }
+    EXPECT_OK(iterator->status());
+    return attributes;
+  };
+  ASSERT_EQ(collect_attributes(db.get(), index_cf.get()),
+            std::vector<uint32_t>({1U, 2U, 24U}));
+
+  Checkpoint* checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db.get(), &checkpoint));
+  ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_path));
+  delete checkpoint;
+
+  index_cf.reset();
+  db.reset();
+
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* checkpoint_raw = nullptr;
+  ASSERT_OK(DB::Open(DBOptions(options), checkpoint_path, descriptors, &handles,
+                     &checkpoint_raw));
+  std::unique_ptr<DB> checkpoint_db(checkpoint_raw);
+  ASSERT_EQ(handles.size(), 2U);
+  ASSERT_EQ(collect_attributes(checkpoint_db.get(), handles[1]),
+            std::vector<uint32_t>({1U, 2U, 24U}));
+
+  std::unique_ptr<Iterator> iterator(
+      checkpoint_db->NewIterator(ReadOptions(), handles[1]));
+  iterator->Seek(lower);
+  ASSERT_TRUE(iterator->Valid());
+  ASSERT_EQ(DecodeFixed32(iterator->key().data() + 8), 24U);
+  ASSERT_OK(iterator->status());
+  iterator.reset();
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  checkpoint_db.reset();
+  ASSERT_OK(DestroyDB(checkpoint_path, options));
 }
 
 TEST_F(HashCompactionIntegrationTest,

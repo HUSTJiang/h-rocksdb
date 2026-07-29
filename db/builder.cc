@@ -334,6 +334,25 @@ class TableFileFinalizationState {
       blob_file_builder_.reset();
     }
 
+    const auto* table_factory = tboptions_.ioptions.table_factory.get();
+    const bool verify_file_size =
+        table_factory != nullptr &&
+        (table_factory->IsInstanceOf(TableFactory::kBlockBasedTableName()) ||
+         table_factory->IsInstanceOf(TableFactory::kCuckooTableName()));
+    if (s.ok() && verify_file_size) {
+      uint64_t actual_file_size = 0;
+      const IOStatus size_status = db_options_.fs->GetFileSize(
+          fname_, IOOptions(), &actual_file_size, nullptr);
+      if (!size_status.ok()) {
+        s = size_status;
+      } else if (actual_file_size != meta_->fd.GetFileSize()) {
+        s = Status::Corruption(
+            "SST file size mismatch after finalization: " + fname_ +
+            ". Metadata size " + std::to_string(meta_->fd.GetFileSize()) +
+            ", actual size " + std::to_string(actual_file_size));
+      }
+    }
+
     TEST_SYNC_POINT("BuildTable:BeforeOutputValidation");
     if (s.ok()) {
       ReadOptions read_options;

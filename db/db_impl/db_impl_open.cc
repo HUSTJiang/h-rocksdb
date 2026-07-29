@@ -14,7 +14,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/hash_compaction_util.h"
-#include "db/hash_partitioned_flush_iterator.h"
+#include "db/hash_flush_utils.h"
 #include "db/periodic_task_scheduler.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
@@ -1746,6 +1746,41 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
         TableFileCreationReason::kRecovery, 0 /* oldest_key_time */,
         current_time, db_id_, db_session_id_, 0 /* target_file_size */,
         0 /* cur_file_num */, true /* enable_hash_route_metadata */);
+    {
+      // A hash-index DeleteRange is expanded to point deletes before it reaches
+      // a normal write. WAL recovery must preserve that invariant as well: an
+      // unprefixed range tombstone cannot be placed in one physical hash
+      // bucket without changing its meaning.
+      Arena range_check_arena;
+      ScopedArenaIterator point_iter(
+          mem->NewIterator(ro, &range_check_arena));
+      uint64_t point_entries = 0;
+      for (point_iter->SeekToFirst(); point_iter->Valid();
+           point_iter->Next()) {
+        ++point_entries;
+      }
+      if (!point_iter->status().ok()) {
+        s = point_iter->status();
+      } else if (point_entries != mem->num_entries()) {
+        s = Status::Corruption(
+            "hash recovery flush received an unrewritten range tombstone");
+      }
+
+      if (s.ok()) {
+        std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+            mem->NewRangeTombstoneIterator(ro, kMaxSequenceNumber,
+                                           false /* immutable_memtable */));
+        if (range_del_iter != nullptr) {
+          range_del_iter->SeekToFirst();
+          if (!range_del_iter->status().ok()) {
+            s = range_del_iter->status();
+          } else if (range_del_iter->Valid()) {
+            s = Status::Corruption(
+                "hash recovery flush received an unrewritten range tombstone");
+          }
+        }
+      }
+    }
     mutex_.Unlock();
     std::vector<FileMetaData> target_metas(hash_fanout);
     for (uint32_t i = 0; i < hash_fanout; ++i) {
@@ -1759,23 +1794,26 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
     std::shared_ptr<HashFilterDelta> hash_filter_delta;
     std::vector<FileMetaData> built_partition_metas;
     built_partition_metas.reserve(target_metas.size());
+    const auto partition_ranges =
+        HashKeyAdapter::ComputePartitionRanges(hash_fanout);
     Arena partition_arena;
-    ScopedArenaIterator base_iter(mem->NewIterator(ro, &partition_arena));
-    HashPartitionedFlushIterator partitioned_iter(base_iter.get(),
-                                                  hash_fanout);
-    while (s.ok()) {
-      partitioned_iter.SeekToFirst();
-      if (!partitioned_iter.status().ok()) {
-        s = partitioned_iter.status();
-        break;
-      }
-      if (!partitioned_iter.Valid()) {
-        break;
-      }
-
-      const uint32_t bucket = partitioned_iter.current_bucket();
-      assert(bucket < target_metas.size());
+    uint64_t num_input_entries = 0;
+    const uint64_t total_num_entries = mem->num_entries();
+    for (uint32_t bucket = 0; bucket < hash_fanout && s.ok(); ++bucket) {
       FileMetaData partition_meta = target_metas[bucket];
+      const HashFlushPartitionBounds bounds =
+          MakeHashFlushPartitionBounds(partition_ranges[bucket]);
+      const Slice start_bound(bounds.start_bound);
+      const Slice limit_bound(bounds.limit_bound);
+      const Slice* const start =
+          bounds.start_bound.empty() ? nullptr : &start_bound;
+      const Slice* const limit =
+          bounds.limit_bound.empty() ? nullptr : &limit_bound;
+
+      ScopedArenaIterator base_iter(mem->NewIterator(ro, &partition_arena));
+      ClippingIterator bounded(base_iter.get(), start, limit,
+                               &tboptions.internal_comparator);
+      HashFlushPartitionIterator validated(&bounded, bucket, hash_fanout);
       TableBuilderOptions partition_tboptions =
           WithFileNumber(tboptions, partition_meta.fd.GetNumber());
       IOStatus partition_io_status;
@@ -1784,10 +1822,10 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
               ? std::make_shared<HashFilterDelta>()
               : nullptr;
       std::vector<BlobFileAddition> partition_blob_file_additions;
+      uint64_t partition_num_input_entries = 0;
       s = BuildTable(
           dbname_, versions_.get(), immutable_db_options_, partition_tboptions,
-          file_options_for_compaction_, cfd->table_cache(), &partitioned_iter,
-          {},
+          file_options_for_compaction_, cfd->table_cache(), &validated, {},
           &partition_meta, &partition_blob_file_additions, snapshot_seqs,
           earliest_write_conflict_snapshot, kMaxSequenceNumber,
           snapshot_checker, paranoid_file_checks, cfd->internal_stats(),
@@ -1795,17 +1833,14 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           empty_seqno_time_mapping, &event_logger_, job_id, Env::IO_HIGH,
           nullptr /* table_properties */, write_hint,
           nullptr /* full_history_ts_low */, &blob_callback_, version,
-          nullptr /* num_input_entries */, nullptr /* memtable_payload_bytes */,
+          &partition_num_input_entries, nullptr /* memtable_payload_bytes */,
           nullptr /* memtable_garbage_bytes */,
           partition_hash_filter_delta.get());
       partition_io_status.PermitUncheckedError();
       if (!s.ok()) {
         break;
       }
-      if (!partitioned_iter.status().ok()) {
-        s = partitioned_iter.status();
-        break;
-      }
+      num_input_entries += partition_num_input_entries;
 
       built_partition_metas.emplace_back(partition_meta);
       if (partition_meta.fd.GetFileSize() > 0) {
@@ -1822,9 +1857,13 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
         }
         hash_filter_delta->MergeFrom(*partition_hash_filter_delta);
       }
-      if (!partitioned_iter.HasPendingData()) {
-        break;
-      }
+    }
+
+    if (s.ok() && num_input_entries != total_num_entries) {
+      s = Status::Corruption(
+          "Expected " + std::to_string(total_num_entries) +
+          " entries in recovery memtable, but read " +
+          std::to_string(num_input_entries));
     }
 
     if (!s.ok()) {
@@ -1836,6 +1875,14 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
                                          partition_meta.fd.GetPathId()))
               .PermitUncheckedError();
         }
+      }
+      for (const auto& blob_file : blob_file_additions) {
+        DeleteDBFile(
+            &immutable_db_options_,
+            BlobFileName(cfd->ioptions()->cf_paths.front().path,
+                         blob_file.GetBlobFileNumber()),
+            dbname_, /*force_bg=*/false, /*force_fg=*/false)
+            .PermitUncheckedError();
       }
       metas.clear();
       blob_file_additions.clear();

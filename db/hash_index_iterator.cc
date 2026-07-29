@@ -214,8 +214,17 @@ class HashIndexIterator final : public Iterator {
   };
 
   int Compare(const Slice& a, const Slice& b) const {
-    return comparator_->CompareWithoutTimestamp(a, /*a_has_ts=*/false, b,
-                                                /*b_has_ts=*/false);
+    const int result = comparator_->CompareWithoutTimestamp(
+        a, /*a_has_ts=*/false, b, /*b_has_ts=*/false);
+    if (result != 0) {
+      return result;
+    }
+
+    // The physical comparator also uses the original key bytes as a
+    // tie-breaker. Keep the materialized order and every positioning/bound
+    // operation on the same strict order when a logical comparator considers
+    // distinct encodings equivalent.
+    return a.compare(b);
   }
 
   size_t LowerBound(const Slice& target, bool first_entry) const {
@@ -319,8 +328,7 @@ class HashIndexIterator final : public Iterator {
 
     std::sort(entries_.begin(), entries_.end(), [this](const Entry& a,
                                                        const Entry& b) {
-      const int result = Compare(a.key, b.key);
-      return result != 0 ? result < 0 : Slice(a.key).compare(b.key) < 0;
+      return Compare(a.key, b.key) < 0;
     });
     for (auto& entry : entries_) {
       entry.columns.reserve(entry.owned_columns.size());

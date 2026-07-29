@@ -12,6 +12,7 @@
 
 #include "db/builder.h"
 #include "db/hash_compaction_util.h"
+#include "file/filename.h"
 #include "rocksdb/table.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "util/cast_util.h"
@@ -152,6 +153,26 @@ IOStatus CompactionOutputs::WriterSyncClose(const Status& input_status,
     FileMetaData* meta = GetMetaData();
     meta->file_checksum = file_writer_->GetFileChecksum();
     meta->file_checksum_func_name = file_writer_->GetFileChecksumFuncName();
+
+    const auto* cfd = compaction_->column_family_data();
+    const auto* table_factory = cfd->ioptions()->table_factory.get();
+    const bool verify_file_size =
+        table_factory != nullptr &&
+        (table_factory->IsInstanceOf(TableFactory::kBlockBasedTableName()) ||
+         table_factory->IsInstanceOf(TableFactory::kCuckooTableName()));
+    if (verify_file_size) {
+      uint64_t actual_file_size = 0;
+      const std::string fname = TableFileName(
+          cfd->ioptions()->cf_paths, meta->fd.GetNumber(), meta->fd.GetPathId());
+      io_s = cfd->ioptions()->fs->GetFileSize(fname, IOOptions(),
+                                               &actual_file_size, nullptr);
+      if (io_s.ok() && actual_file_size != meta->fd.GetFileSize()) {
+        io_s = IOStatus::Corruption(
+            "SST file size mismatch after compaction finalization: " + fname +
+            ". Metadata size " + std::to_string(meta->fd.GetFileSize()) +
+            ", actual size " + std::to_string(actual_file_size));
+      }
+    }
   }
 
   file_writer_.reset();
