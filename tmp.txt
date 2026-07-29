@@ -2057,3 +2057,385 @@ RESET CURRENT_SCHEMA;
 
 ==================================================================================
 
+
+
+
+
+---------------------
+-- TestCase Name  : clsm_redis_insert
+-- TestCase No    : 1
+-- TestCase Level : L1
+-- Description    : logical cluster insert mode redistribute for clsm
+-- Modified By    : g00881635, 2024-12-26
+---------------------
+set enable_light_proxy = false;
+set enable_fast_query_shipping = off;
+set enable_roundrobin_random_start = false;
+CREATE SCHEMA clsm_redis_insert;
+SET current_schema = clsm_redis_insert;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_insert.log
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_insert.log
+-- START RESIZE: write group resieze from (dn1,dn2) to (dn1, dn2, dn4)
+-- STEP1: temporarily create an expanded node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
+set xc_maintenance_mode = off;
+-- create test TABLE
+--row table with data
+CREATE TABLE data_row (a int, b int) WITH (ORIENTATION = row) DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+--hstore + lsm + hash
+CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
+    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_pkey" for table "redis_opt_clsm_hash"
+--hstore + lsm + hash + part
+CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
+PARTITION BY RANGE(b) (
+    PARTITION P1 VALUES LESS THAN(20),
+    PARTITION P2 VALUES LESS THAN(40),
+    PARTITION P3 VALUES LESS THAN(MAXVALUE)
+);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_pkey" for table "redis_opt_clsm_hash_part"
+CREATE TABLE redis_opt_clsm_hash_2 (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_2_pkey" for table "redis_opt_clsm_hash_2"
+CREATE TABLE redis_opt_clsm_hash_part_2 (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=all, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
+PARTITION BY RANGE(b) (
+    PARTITION P1 VALUES LESS THAN(20),
+    PARTITION P2 VALUES LESS THAN(40),
+    PARTITION P3 VALUES LESS THAN(MAXVALUE)
+);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_2_pkey" for table "redis_opt_clsm_hash_part_2"
+--TODO: AtExecSubCluster need to modify to satify moving data on OBS
+set enable_cluster_resize = on;
+ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_2 TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_part_2 TO GROUP write_group;
+set enable_cluster_resize = off;
+--recovery nodenums = 2
+set xc_maintenance_mode = on;
+ALTER TABLE redis_opt_clsm_hash set (nodenums=2);
+ALTER TABLE redis_opt_clsm_hash_2 set (nodenums=2);
+ALTER TABLE redis_opt_clsm_hash_part set (nodenums=2);
+ALTER TABLE redis_opt_clsm_hash_part_2 set (nodenums=2);
+set xc_maintenance_mode = off;
+UPDATE pgxc_class SET redistributed='n';
+--insert data
+insert into data_row values (generate_series(1, 24), 1);
+\parallel on
+insert into redis_opt_clsm_hash select * from data_row order by a;
+insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
+insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
+\parallel off
+select hstore_full_merge('redis_opt_clsm_hash');
+ hstore_full_merge 
+-------------------
+                 0
+(1 row)
+
+select hstore_full_merge('redis_opt_clsm_hash_part');
+ hstore_full_merge 
+-------------------
+                 0
+(1 row)
+
+-- delete for form deletebitmap
+delete from redis_opt_clsm_hash where a = 2;
+delete from redis_opt_clsm_hash_part where a = 2;
+-- check data OK
+select count(*) from data_row;
+ count 
+-------
+    24
+(1 row)
+
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+ count 
+-------
+    26
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+UPDATE pgxc_group SET in_redistribution='t' WHERE group_name='dst_resize_group';
+UPDATE pgxc_group SET in_redistribution='y' WHERE group_name='write_group';
+-- check nodenums before redis
+SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
+   option   
+------------
+ nodenums=2
+(1 row)
+
+select gs_startup_kvstore('dst_resize_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+vacuum full redis_opt_clsm_hash;
+alter table redis_opt_clsm_hash_part_2 exchange partition (P1) with table redis_opt_clsm_hash_2;
+drop table redis_opt_clsm_hash_part_2;
+drop table redis_opt_clsm_hash_2;
+-- STEP2: execute gs_redis
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_redis -p 48666 -r -d postgres -m insert -j 3 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_insert.log ; echo $?
+0
+-- STEP3: drop temp expanded node group
+SET xc_maintenance_mode=on;
+select gs_shutdown_kvstore('write_group');
+ gs_shutdown_kvstore 
+---------------------
+ t
+(1 row)
+
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+ALTER NODE GROUP "write_group" COPY VGROUPID FROM dst_resize_group;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+SET xc_maintenance_mode=off;
+select gs_startup_kvstore('write_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- check nodenums after redis
+SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
+   option   
+------------
+ nodenums=3
+(1 row)
+
+-- check data OK
+select count(*) from data_row;
+ count 
+-------
+    24
+(1 row)
+
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+ count 
+-------
+     0
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+-- START SHRINK: write group shrink from (dn1, dn2, dn4) to (dn1, dn2)
+-- STEP1: temporarily create an shrink node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
+select gs_startup_kvstore('dst_shrink_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- STEP2: execute gs_redis
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_redis -p 48666 -r -d postgres -m read-only -j 3 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_insert_shrink.log ; echo $?
+0
+-- check nodenums after redis
+SELECT option FROM (SELECT unnest(reloptions) AS option FROM pg_class WHERE relname = 'redis_opt_clsm_hash') AS options WHERE option LIKE 'nodenums%';
+   option   
+------------
+ nodenums=2
+(1 row)
+
+-- STEP3: drop temp shrink node group
+SET xc_maintenance_mode=on;
+select gs_shutdown_kvstore('write_group');
+ gs_shutdown_kvstore 
+---------------------
+ t
+(1 row)
+
+ALTER NODE GROUP write_group COPY BUCKETS FROM dst_shrink_group;
+ALTER NODE GROUP "write_group" COPY VGROUPID FROM dst_shrink_group;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
+SET xc_maintenance_mode=off;
+select gs_startup_kvstore('write_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
+
+-- check data OK
+select count(*) from data_row;
+ count 
+-------
+    24
+(1 row)
+
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ a | b 
+---+---
+(0 rows)
+
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+     0
+(1 row)
+
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ a | b 
+---+---
+(0 rows)
+
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+     0
+(1 row)
+
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+ count 
+-------
+     0
+(1 row)
+
+set enable_seqscan=on;
+-- END RESIZE
+-- drop and clean
+DROP SCHEMA clsm_redis_insert CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to table data_row
+drop cascades to table redis_opt_clsm_hash
+drop cascades to table redis_opt_clsm_hash_part
+RESET CURRENT_SCHEMA;
