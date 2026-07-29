@@ -760,3 +760,1300 @@ RESET CURRENT_SCHEMA;
 
 
 
+
+
+
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_redis_readonly.out.smartmatch	2026-07-29 21:54:51.977731915 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_redis_readonly.out	2026-07-29 21:54:51.832729187 +0800
+***************
+*** 73,85 ****
+  select hstore_full_merge('redis_opt_clsm_hash');
+   hstore_full_merge 
+  -------------------
+!                 10
+  (1 row)
+  
+  select hstore_full_merge('redis_opt_clsm_hash_part');
+   hstore_full_merge 
+  -------------------
+!                 21
+  (1 row)
+  
+  -- data in delta table
+--- 73,85 ----
+  select hstore_full_merge('redis_opt_clsm_hash');
+   hstore_full_merge 
+  -------------------
+!                  0
+  (1 row)
+  
+  select hstore_full_merge('redis_opt_clsm_hash_part');
+   hstore_full_merge 
+  -------------------
+!                  0
+  (1 row)
+  
+  -- data in delta table
+***************
+*** 91,103 ****
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!     23
+  (1 row)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!     31
+  (1 row)
+  
+  -- check index explain ok
+--- 91,103 ----
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!      9
+  (1 row)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  -- check index explain ok
+***************
+*** 185,204 ****
+  select * from redis_opt_clsm_hash order by a;
+   a  | b 
+  ----+---
+-   1 | 1
+-   3 | 1
+-   4 | 1
+-   5 | 1
+-   6 | 1
+-   7 | 1
+-   8 | 1
+-   9 | 1
+-  10 | 1
+-  11 | 1
+-  12 | 1
+-  13 | 1
+-  14 | 1
+-  15 | 1
+   16 | 1
+   17 | 1
+   18 | 1
+--- 185,190 ----
+***************
+*** 208,214 ****
+   22 | 1
+   23 | 1
+   24 | 1
+! (23 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+--- 194,200 ----
+   22 | 1
+   23 | 1
+   24 | 1
+! (9 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+***************
+*** 254,285 ****
+  -- check start
+  RESET distribute_test_param;
+  select * from redis_opt_clsm_hash order by a;
+!  a  | b 
+! ----+---
+!   1 | 1
+!   3 | 1
+!   4 | 1
+!   5 | 1
+!   6 | 1
+!   7 | 1
+!   8 | 1
+!   9 | 1
+!  10 | 1
+!  11 | 1
+!  12 | 1
+!  13 | 1
+!  14 | 1
+!  15 | 1
+!  16 | 1
+!  17 | 1
+!  18 | 1
+!  19 | 1
+!  20 | 1
+!  21 | 1
+!  22 | 1
+!  23 | 1
+!  24 | 1
+! (23 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+--- 240,248 ----
+  -- check start
+  RESET distribute_test_param;
+  select * from redis_opt_clsm_hash order by a;
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+***************
+*** 301,312 ****
+  (6 rows)
+  
+  -- 13. set guc
+! (0 rows)
+! 
+! select count(*) from redis_opt_clsm_hash_part;
+!  count 
+! -------
+!      0
+  -- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+  CHECKPOINT;
+  SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
+--- 264,275 ----
+  (6 rows)
+  
+  -- 13. set guc
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+  -- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+  CHECKPOINT;
+  SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
+***************
+*** 322,419 ****
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!     23
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   3 | 1
+!   6 | 1
+!   8 | 1
+!  10 | 1
+!  11 | 1
+!  13 | 1
+!  14 | 1
+!  17 | 1
+!  19 | 1
+!  21 | 1
+! (10 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   1 | 1
+!   5 | 1
+!   7 | 1
+!  12 | 1
+!  15 | 1
+!  16 | 1
+!  22 | 1
+!  24 | 1
+! (8 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   4 | 1
+!   9 | 1
+!  18 | 1
+!  20 | 1
+!  23 | 1
+! (5 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!     31
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   3 |  3
+!   6 |  6
+!   8 |  8
+!  10 | 10
+!  11 | 11
+!  13 | 13
+!  14 | 14
+!  51 | 51
+!  53 | 53
+!  54 | 54
+!  56 | 56
+!  57 | 57
+!  60 | 60
+!  63 | 63
+!  64 | 64
+! (15 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   0 |  0
+!   1 |  1
+!   5 |  5
+!   7 |  7
+!  12 | 12
+!  15 | 15
+!  52 | 52
+!  55 | 55
+!  59 | 59
+!  61 | 61
+!  65 | 65
+! (11 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   4 |  4
+!   9 |  9
+!  58 | 58
+!  62 | 62
+!  66 | 66
+! (5 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+--- 285,328 ----
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+***************
+*** 441,450 ****
+  -- lsm table do not join the redis phase , this step simulate the operation after redis phase
+  SET xc_maintenance_mode=on;
+  ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+! set xc_maintenance_mode = off;
+  SET
+  ALTER NODE GROUP
+! SELECT gs_lsm_stop_autocompaction('write_group', 'dst_shrink_group');
+  SET
+  ALTER NODE GROUP
+  DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+--- 350,359 ----
+  -- lsm table do not join the redis phase , this step simulate the operation after redis phase
+  SET xc_maintenance_mode=on;
+  ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+  SET
+  ALTER NODE GROUP
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+  SET
+  ALTER NODE GROUP
+  DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+***************
+*** 460,557 ****
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!     23
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   3 | 1
+!   6 | 1
+!   8 | 1
+!  10 | 1
+!  11 | 1
+!  13 | 1
+!  14 | 1
+!  17 | 1
+!  19 | 1
+!  21 | 1
+! (10 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   1 | 1
+!   5 | 1
+!   7 | 1
+!  12 | 1
+!  15 | 1
+!  16 | 1
+!  22 | 1
+!  24 | 1
+! (8 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   4 | 1
+!   9 | 1
+!  18 | 1
+!  20 | 1
+!  23 | 1
+! (5 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!     31
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   3 |  3
+!   6 |  6
+!   8 |  8
+!  10 | 10
+!  11 | 11
+!  13 | 13
+!  14 | 14
+!  51 | 51
+!  53 | 53
+!  54 | 54
+!  56 | 56
+!  57 | 57
+!  60 | 60
+!  63 | 63
+!  64 | 64
+! (15 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   0 |  0
+!   1 |  1
+!   5 |  5
+!   7 |  7
+!  12 | 12
+!  15 | 15
+!  52 | 52
+!  55 | 55
+!  59 | 59
+!  61 | 61
+!  65 | 65
+! (11 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   4 |  4
+!   9 |  9
+!  58 | 58
+!  62 | 62
+!  66 | 66
+! (5 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+--- 369,412 ----
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+***************
+*** 571,576 ****
+--- 426,433 ----
+  -- check insert and checkpoint ok
+  delete from redis_opt_clsm_hash;
+  insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
++ ERROR:  duplicate key value violates unique constraint "redis_opt_clsm_hash_pkey"
++ DETAIL:  Key (a)=(1) already exists.
+  delete from redis_opt_clsm_hash where a = 2;
+  checkpoint;
+  -- check create/drop table and checkpoint ok
+***************
+*** 615,626 ****
+  (6 rows)
+  
+  -- 4 set guc
+! ---+---
+! (0 rows)
+! 
+! execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+  -- 5. kvstore checkpoint
+  SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+  select gs_kvstore_checkpoint('write_group');
+--- 472,483 ----
+  (6 rows)
+  
+  -- 4 set guc
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+! \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+  -- 5. kvstore checkpoint
+  SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+  select gs_kvstore_checkpoint('write_group');
+***************
+*** 655,683 ****
+   a  | b 
+  ----+---
+    1 | 1
+-   3 | 1
+-   4 | 1
+-   5 | 1
+-   6 | 1
+-   7 | 1
+-   8 | 1
+-   9 | 1
+-  10 | 1
+-  11 | 1
+-  12 | 1
+-  13 | 1
+-  14 | 1
+   15 | 1
+!  16 | 1
+!  17 | 1
+!  18 | 1
+!  19 | 1
+!  20 | 1
+!  21 | 1
+!  22 | 1
+!  23 | 1
+!  24 | 1
+! (23 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+--- 512,519 ----
+   a  | b 
+  ----+---
+    1 | 1
+   15 | 1
+! (2 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+***************
+*** 723,754 ****
+  -- check start
+  RESET distribute_test_param;
+  select * from redis_opt_clsm_hash order by a;
+!  a  | b 
+! ----+---
+!   1 | 1
+!   3 | 1
+!   4 | 1
+!   5 | 1
+!   6 | 1
+!   7 | 1
+!   8 | 1
+!   9 | 1
+!  10 | 1
+!  11 | 1
+!  12 | 1
+!  13 | 1
+!  14 | 1
+!  15 | 1
+!  16 | 1
+!  17 | 1
+!  18 | 1
+!  19 | 1
+!  20 | 1
+!  21 | 1
+!  22 | 1
+!  23 | 1
+!  24 | 1
+! (23 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+--- 559,567 ----
+  -- check start
+  RESET distribute_test_param;
+  select * from redis_opt_clsm_hash order by a;
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+***************
+*** 758,760 ****
+--- 571,759 ----
+  
+  -- check end
+  -- 12. unlock kvstore
++ SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
++  ?column? 
++ ----------
++         1
++         1
++         1
++         1
++         1
++         1
++ (6 rows)
++ 
++ -- 13. set guc
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
++ -- 14. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
++ CHECKPOINT;
++ SELECT gs_clean_kvstore_meta('write_group','dst_shrink_group');
++  gs_clean_kvstore_meta 
++ -----------------------
++  t
++ (1 row)
++ 
++ -- STEP 3: check data and index
++ vacuum redis_opt_clsm_hash;
++ vacuum redis_opt_clsm_hash_part;
++ -- check data OK
++ select count(*) from redis_opt_clsm_hash;
++  count 
++ -------
++      0
++ (1 row)
++ 
++ select count(*) from redis_opt_clsm_hash_part;
++  count 
++ -------
++      0
++ (1 row)
++ 
++ execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ -- check index explain ok
++ set enable_seqscan=off;
++ select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
++  count 
++ -------
++     19
++ (1 row)
++ 
++ select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
++  count 
++ -------
++     26
++ (1 row)
++ 
++ set enable_seqscan=on;
++ -- END RESIZE
++ -- check create/drop table and checkpoint ok
++ CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
++ NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
++ insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
++ drop table redis_opt_clsm_hash2;
++ checkpoint;
++ -- STEP 4: RESTORE 
++ -- lsm table do not join the redis phase , this step simulate the operation after redis phase
++ SET xc_maintenance_mode=on;
++ ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_shrink_group;
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
++ SET
++ ALTER NODE GROUP
++ \! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
++ SET
++ ALTER NODE GROUP
++ DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
++ SET xc_maintenance_mode=off;
++ -- start kvstore
++ select gs_startup_kvstore('write_group');
++  gs_startup_kvstore 
++ --------------------
++  t
++ (1 row)
++ 
++ -- check data OK
++ select count(*) from redis_opt_clsm_hash;
++  count 
++ -------
++      0
++ (1 row)
++ 
++ select count(*) from redis_opt_clsm_hash_part;
++  count 
++ -------
++      0
++ (1 row)
++ 
++ execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
++  a | b 
++ ---+---
++ (0 rows)
++ 
++ -- check index explain ok
++ set enable_seqscan=off;
++ select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
++  count 
++ -------
++     19
++ (1 row)
++ 
++ select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
++  count 
++ -------
++     26
++ (1 row)
++ 
++ set enable_seqscan=on;
++ -- END RESIZE
++ -- check insert and checkpoint ok
++ delete from redis_opt_clsm_hash;
++ insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
++ ERROR:  duplicate key value violates unique constraint "redis_opt_clsm_hash_pkey"
++ DETAIL:  Key (a)=(1) already exists.
++ delete from redis_opt_clsm_hash where a = 2;
++ checkpoint;
++ -- check data OK
++ select count(*) from redis_opt_clsm_hash;
++  count 
++ -------
++      2
++ (1 row)
++ 
++ set enable_seqscan=off;
++ select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
++  count 
++ -------
++     19
++ (1 row)
++ 
++ set enable_seqscan=on;
++ -- check create/drop table and checkpoint ok
++ CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
++ NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
++ insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
++ drop table redis_opt_clsm_hash2;
++ -- drop and clean
++ DROP FUNCTION batch_modify_pgxcclass;
++ DROP SCHEMA clsm_redis_readonly CASCADE;
++ NOTICE:  drop cascades to 2 other objects
++ DETAIL:  drop cascades to table redis_opt_clsm_hash
++ drop cascades to table redis_opt_clsm_hash_part
++ RESET CURRENT_SCHEMA;
+
+==================================================================================
+
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_redis_insert.out	2026-07-29 21:51:20.961761282 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_redis_insert.out	2026-07-29 21:56:55.538056918 +0800
+***************
+*** 69,81 ****
+  select hstore_full_merge('redis_opt_clsm_hash');
+   hstore_full_merge 
+  -------------------
+!                 13
+  (1 row)
+  
+  select hstore_full_merge('redis_opt_clsm_hash_part');
+   hstore_full_merge 
+  -------------------
+!                 21
+  (1 row)
+  
+  -- delete for form deletebitmap
+--- 69,81 ----
+  select hstore_full_merge('redis_opt_clsm_hash');
+   hstore_full_merge 
+  -------------------
+!                  0
+  (1 row)
+  
+  select hstore_full_merge('redis_opt_clsm_hash_part');
+   hstore_full_merge 
+  -------------------
+!                  0
+  (1 row)
+  
+  -- delete for form deletebitmap
+***************
+*** 91,103 ****
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!     23
+  (1 row)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!     31
+  (1 row)
+  
+  -- check index explain ok
+--- 91,103 ----
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  -- check index explain ok
+***************
+*** 191,295 ****
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!     23
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   3 | 1
+!   6 | 1
+!   8 | 1
+!  10 | 1
+!  11 | 1
+!  13 | 1
+!  14 | 1
+!  17 | 1
+!  19 | 1
+!  21 | 1
+! (10 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   1 | 1
+!   5 | 1
+!   7 | 1
+!  12 | 1
+!  15 | 1
+!  16 | 1
+!  22 | 1
+!  24 | 1
+! (8 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   4 | 1
+!   9 | 1
+!  18 | 1
+!  20 | 1
+!  23 | 1
+! (5 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!     31
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   3 |  3
+!   6 |  6
+!   8 |  8
+!  10 | 10
+!  11 | 11
+!  13 | 13
+!  14 | 14
+!  51 | 51
+!  53 | 53
+!  54 | 54
+!  56 | 56
+!  57 | 57
+!  60 | 60
+!  63 | 63
+!  64 | 64
+! (15 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   0 |  0
+!   1 |  1
+!   5 |  5
+!   7 |  7
+!  12 | 12
+!  15 | 15
+!  52 | 52
+!  55 | 55
+!  59 | 59
+!  61 | 61
+!  65 | 65
+! (11 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   4 |  4
+!   9 |  9
+!  58 | 58
+!  62 | 62
+!  66 | 66
+! (5 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+  -------
+!     19
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+--- 191,241 ----
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+***************
+*** 301,313 ****
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+   count 
+  -------
+!     26
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+   count 
+  -------
+!     26
+  (1 row)
+  
+  set enable_seqscan=on;
+--- 247,259 ----
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  set enable_seqscan=on;
+***************
+*** 366,460 ****
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!     23
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   1 | 1
+!   5 | 1
+!   6 | 1
+!   8 | 1
+!   9 | 1
+!  12 | 1
+!  13 | 1
+!  15 | 1
+!  17 | 1
+!  19 | 1
+!  21 | 1
+!  23 | 1
+! (12 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a  | b 
+! ----+---
+!   3 | 1
+!   4 | 1
+!   7 | 1
+!  10 | 1
+!  11 | 1
+!  14 | 1
+!  16 | 1
+!  18 | 1
+!  20 | 1
+!  22 | 1
+!  24 | 1
+! (11 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!     31
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   1 |  1
+!   5 |  5
+!   6 |  6
+!   8 |  8
+!   9 |  9
+!  12 | 12
+!  13 | 13
+!  15 | 15
+!  52 | 52
+!  56 | 56
+!  57 | 57
+!  62 | 62
+!  64 | 64
+!  66 | 66
+! (14 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a  | b  
+! ----+----
+!   0 |  0
+!   3 |  3
+!   4 |  4
+!   7 |  7
+!  10 | 10
+!  11 | 11
+!  14 | 14
+!  51 | 51
+!  53 | 53
+!  54 | 54
+!  55 | 55
+!  58 | 58
+!  59 | 59
+!  60 | 60
+!  61 | 61
+!  63 | 63
+!  65 | 65
+! (17 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+  -------
+!     19
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+--- 312,352 ----
+  select count(*) from redis_opt_clsm_hash;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  select count(*) from redis_opt_clsm_hash_part;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+!  a | b 
+! ---+---
+! (0 rows)
+  
+  -- check index explain ok
+  set enable_seqscan=off;
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where b > 5;
+***************
+*** 466,478 ****
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+   count 
+  -------
+!     26
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+   count 
+  -------
+!     26
+  (1 row)
+  
+  set enable_seqscan=on;
+--- 358,370 ----
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where b > 5;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  set enable_seqscan=on;
+***************
+*** 480,486 ****
+  -- drop and clean
+  DROP SCHEMA clsm_redis_insert CASCADE;
+  NOTICE:  drop cascades to 3 other objects
+! --?DETAIL:  drop cascades to .*
+! --?drop cascades to .*
+! --?drop cascades to .*
+  RESET CURRENT_SCHEMA;
+--- 372,378 ----
+  -- drop and clean
+  DROP SCHEMA clsm_redis_insert CASCADE;
+  NOTICE:  drop cascades to 3 other objects
+! DETAIL:  drop cascades to table data_row
+! drop cascades to table redis_opt_clsm_hash
+! drop cascades to table redis_opt_clsm_hash_part
+  RESET CURRENT_SCHEMA;
+
+==================================================================================
+
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_basic_rr.out	2026-07-29 21:24:55.516928373 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_basic_rr.out	2026-07-29 21:57:09.480319266 +0800
+***************
+*** 109,133 ****
+  select hstore_full_merge('clsm_rr.test');
+   hstore_full_merge 
+  -------------------
+!                  2
+  (1 row)
+  
+  select count(*) from test;
+   count 
+  -------
+!     20
+  (1 row)
+  
+  select * from test where a = 1;
+   a | b 
+  ---+---
+!  1 | 1
+! (1 row)
+  
+  execute direct on(datanode1) 'select count(*) from test;';
+   count 
+  -------
+!     10
+  (1 row)
+  
+  truncate table test;
+--- 109,132 ----
+  select hstore_full_merge('clsm_rr.test');
+   hstore_full_merge 
+  -------------------
+!                  0
+  (1 row)
+  
+  select count(*) from test;
+   count 
+  -------
+!      0
+  (1 row)
+  
+  select * from test where a = 1;
+   a | b 
+  ---+---
+! (0 rows)
+  
+  execute direct on(datanode1) 'select count(*) from test;';
+   count 
+  -------
+!      0
+  (1 row)
+  
+  truncate table test;
+
+==================================================================================
+
