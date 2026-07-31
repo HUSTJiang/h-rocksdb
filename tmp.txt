@@ -1,5 +1,5 @@
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_basic_rr.out	2026-07-31 15:53:08.593633423 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_basic_rr.out	2026-07-31 16:02:36.514319841 +0800
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_basic_rr.out	2026-07-31 16:58:12.161085896 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_basic_rr.out	2026-07-31 17:13:50.341739401 +0800
 ***************
 *** 109,133 ****
   select hstore_full_merge('clsm_rr.test');
@@ -55,8 +55,8 @@
 
 ==================================================================================
 
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_ddl.out	2026-07-31 15:57:57.736074142 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_ddl.out	2026-07-31 16:02:45.981497982 +0800
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_ddl.out	2026-07-31 16:58:22.604282403 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_ddl.out	2026-07-31 17:13:59.293907852 +0800
 ***************
 *** 183,189 ****
   select pg_catalog.hstore_full_merge(E'lsm_col2');
@@ -94,8 +94,8 @@
 
 ==================================================================================
 
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_partition.out	2026-07-31 15:58:29.694675499 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_partition.out	2026-07-31 16:03:44.095591500 +0800
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_partition.out	2026-07-31 16:59:08.022137019 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_partition.out	2026-07-31 17:14:39.249659689 +0800
 ***************
 *** 289,295 ****
   select count(*) from col_tbl12;
@@ -401,20 +401,6 @@
 
 ==================================================================================
 
-*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_clean.out	2026-07-10 16:24:42.966888317 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_clean.out	2026-07-31 16:03:45.000608530 +0800
-***************
-*** 1,4 ****
---- 1,7 ----
-  CLEAN CONNECTION TO ALL FORCE FOR DATABASE regressdb_upsert;
-+ WARNING:  database "regressdb_upsert" does not exist
-  DROP DATABASE regressdb_upsert;
-+ ERROR:  database "regressdb_upsert" does not exist
-  DROP DATABASE korean;
-+ ERROR:  database "korean" does not exist
-  drop TABLESPACE cu_obs_tbs;
-
-==================================================================================
 
 
 
