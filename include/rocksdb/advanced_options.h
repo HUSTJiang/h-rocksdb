@@ -1132,17 +1132,6 @@ struct AdvancedColumnFamilyOptions {
   // Default: 0
   uint32_t hash_overflow_bitset_capacity = 0;
 
-  // Enable the mmap-backed secondary storage for hash filters.
-  // When disabled, hash filters remain memory-only and no generation store is
-  // created for the column family.
-  //
-  // Default: false
-  bool hash_filter_mmap_enabled = false;
-
-  // Hash-filter residency tuning.
-  uint64_t hash_filter_max_resident_filter_bytes = 0;
-  uint64_t hash_filter_min_residency_time_micros = 30ULL * 1000ULL * 1000ULL;
-
   // Create ColumnFamilyOptions with default values for all fields
   AdvancedColumnFamilyOptions();
   // Create ColumnFamilyOptions from Options

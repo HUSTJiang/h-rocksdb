@@ -761,10 +761,6 @@ ColumnFamilyData::ColumnFamilyData(
     if (hash_compaction_enabled &&
         ioptions_.hash_cuckoo_filter_enabled) {
       HashFilterManagerRuntimeOptions runtime_options;
-      runtime_options.max_resident_filter_bytes =
-        ioptions_.hash_filter_max_resident_filter_bytes;
-      runtime_options.min_residency_time_micros =
-        ioptions_.hash_filter_min_residency_time_micros;
       runtime_options.bucket_miss_bitset_capacity =
           ioptions_.hash_overflow_bitset_capacity;
       runtime_options.env = ioptions_.env;

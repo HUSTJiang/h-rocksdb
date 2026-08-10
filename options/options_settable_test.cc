@@ -412,14 +412,8 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       {offsetof(struct ColumnFamilyOptions, blob_cache),
        sizeof(std::shared_ptr<Cache>)},
       {offsetof(struct ColumnFamilyOptions, hash_fanout),
-       offsetof(struct ColumnFamilyOptions,
-                hash_filter_max_resident_filter_bytes) -
+       offsetof(struct ColumnFamilyOptions, comparator) -
            offsetof(struct ColumnFamilyOptions, hash_fanout)},
-      {offsetof(struct ColumnFamilyOptions,
-                hash_filter_max_resident_filter_bytes),
-         offsetof(struct ColumnFamilyOptions, comparator) -
-           offsetof(struct ColumnFamilyOptions,
-              hash_filter_max_resident_filter_bytes)},
       {offsetof(struct ColumnFamilyOptions, comparator), sizeof(Comparator*)},
       {offsetof(struct ColumnFamilyOptions, merge_operator),
        sizeof(std::shared_ptr<MergeOperator>)},
@@ -552,7 +546,6 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "last_level_temperature=kWarm;"
       "preclude_last_level_data_seconds=86400;"
       "preserve_internal_time_seconds=86400;"
-      "hash_filter_mmap_enabled=false;"
       "compaction_options_fifo={max_table_files_size=3;allow_"
       "compaction=false;age_for_warm=1;};"
       "blob_cache=1M;"

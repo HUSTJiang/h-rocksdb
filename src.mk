@@ -247,8 +247,6 @@ LIB_SOURCES =                                                   \
   util/dynamic_bloom.cc                                         \
   util/hash.cc                                                  \
   util/hash_cuckoo_filter_manager.cc                            \
-  util/hash_filter_file_format.cc                               \
-  util/hash_filter_mmap_store.cc                                \
   util/kse_helper.cc                                            \
   util/murmurhash.cc                                            \
   util/random.cc                                                \

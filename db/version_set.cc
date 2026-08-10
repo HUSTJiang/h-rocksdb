@@ -113,9 +113,9 @@ std::shared_ptr<HashFilterVersionState> CloneHashFilterVersionStateForPrune(
   auto cloned = std::make_shared<HashFilterVersionState>(
       generation == 0 ? source->generation : generation,
       source->BucketMissBucketCount());
-  cloned->generation_store_key = source->generation_store_key;
+  cloned->last_authoritative_rebuild_generations =
+      source->last_authoritative_rebuild_generations;
   cloned->partitions = source->partitions;
-  cloned->partition_runtime_states = source->partition_runtime_states;
   cloned->CopyPartitionMissStateFrom(*source);
   cloned->CopyBucketMissBitsFrom(*source);
   return cloned;
@@ -907,7 +907,6 @@ bool TryHashFastPath(
   // its positive routes nor its negative answers are safe for a different
   // Version: a compaction can move an older value while a newer file is added
   // on the same hash path. Fall back to the complete hash picker in that case.
-  // This version identity is independent of the optional generation store.
   if (!filter_state_matches_version) {
     return false;
   }
@@ -4142,10 +4141,10 @@ Status Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
       break;
     }
   }
-  // A filter state is an immutable view of the route metadata, not a
-  // generation-store object. A Version that carries no hash delta may share
-  // its predecessor's state directly; rebuilding every such Version rereads
-  // all route shards and reinserts every key for no semantic change.
+  // A filter state is an immutable view of the route metadata. A Version
+  // that carries no hash delta may share its predecessor's state directly;
+  // rebuilding every such Version rereads all route shards and reinserts
+  // every key for no semantic change.
   const bool needs_hash_filter_rebuild =
       hash_filter_state_ == nullptr ||
       (hash_filter_state_->partitions.empty() && has_non_bottom_hash_files);
@@ -6520,15 +6519,7 @@ Status VersionSet::ProcessManifestWrites(
               }
             }
             if (!base_state) {
-              uint64_t base_generation_key = 0;
-              if (last_writer->cfd->current() != nullptr &&
-                  last_writer->cfd->current()->storage_info() != nullptr) {
-                base_generation_key =
-                    HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
-                        *last_writer->cfd->current()->storage_info());
-              }
-              base_state = filter_mgr->NewVersionState(
-                  /*generation=*/0, base_generation_key);
+              base_state = filter_mgr->NewVersionState(/*generation=*/0);
             }
             auto new_state =
                 filter_mgr->ApplyDelta(base_state, *hash_filter_delta,

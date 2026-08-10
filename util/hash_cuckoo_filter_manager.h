@@ -22,11 +22,8 @@ class VersionStorageInfo;
 class Env;
 
 struct HashFilterManagerRuntimeOptions {
-    uint64_t max_resident_filter_bytes = 0;
-    uint64_t min_residency_time_micros = 30ULL * 1000 * 1000;
     uint32_t bucket_miss_bitset_capacity = 0;
     Env* env = nullptr;
-    std::string generation_store_dir;
 };
 
 struct HashFilterAuthoritativeRebuildOptions {
@@ -59,25 +56,11 @@ class HashCuckooFilterManager {
   HashCuckooFilterManager& operator=(const HashCuckooFilterManager&) = delete;
 
   std::shared_ptr<HashFilterVersionState> NewVersionState(
-      uint64_t generation,
-      uint64_t generation_store_key = 0) const;
+      uint64_t generation) const;
   std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShards(
       uint64_t generation, const VersionStorageInfo& storage_info,
       TableCache* table_cache, const InternalKeyComparator& internal_comparator,
       const std::shared_ptr<const SliceTransform>& prefix_extractor) const;
-  static uint64_t ComputeGenerationKeyFromStorageInfo(
-      const VersionStorageInfo& storage_info);
-  Status PublishVersionState(const HashFilterVersionState& state,
-                             uint64_t generation_key) const;
-  Status BuildVersionStateFromSnapshot(
-      uint64_t generation, uint32_t partition_id, const Slice& snapshot,
-      std::shared_ptr<HashFilterVersionState>* state,
-      uint64_t generation_store_key = 0) const;
-  Status BuildVersionStateFromSnapshots(
-      uint64_t generation,
-      const std::vector<HashFilterPartitionSnapshot>& partition_snapshots,
-      std::shared_ptr<HashFilterVersionState>* state,
-      uint64_t generation_store_key = 0) const;
   std::shared_ptr<HashFilterVersionState> ApplyDelta(
       const std::shared_ptr<HashFilterVersionState>& base_state,
       const HashFilterDelta& delta, uint64_t generation,
@@ -92,15 +75,6 @@ class HashCuckooFilterManager {
       const HashFilterVersionState::ImmutablePartitionLookupView& view,
       uint64_t hash_key, KSE* kse,
       uint16_t* block_ordinal = nullptr) const;
-  bool TryStartPartitionLoad(
-      const std::shared_ptr<HashFilterVersionState>& state,
-      uint32_t partition_id) const;
-  void FinishPartitionLoad(
-      const std::shared_ptr<HashFilterVersionState>& state,
-      uint32_t partition_id, bool load_succeeded) const;
-  Status LoadPartitionFromGenerationStore(
-      const std::shared_ptr<HashFilterVersionState>& state,
-      uint64_t generation_key, uint32_t partition_id, bool* loaded) const;
   Status SubmitAuthoritativeRebuildAsync(
       std::shared_ptr<HashFilterVersionState>* current_state,
       uint32_t partition_id, const VersionStorageInfo& storage_info,
@@ -119,9 +93,6 @@ class HashCuckooFilterManager {
       const std::shared_ptr<HashFilterVersionState>& state);
   HashFilterOperationStats GetOperationStats() const;
   bool IsOperationStatsEnabled() const;
-  bool IsGenerationStoreEnabled() const {
-    return generation_store_enabled_;
-  }
   const HashFilterManagerRuntimeOptions& runtime_options() const {
     return runtime_options_;
   }
@@ -153,7 +124,6 @@ class HashCuckooFilterManager {
 
   uint32_t default_capacity_;
   size_t bucket_miss_bitset_capacity_;
-  const bool generation_store_enabled_;
   HashFilterManagerRuntimeOptions runtime_options_;
   mutable CoreLocalArray<PerCoreOperationStats> per_core_stats_;
   mutable std::mutex authoritative_rebuild_mutex_;

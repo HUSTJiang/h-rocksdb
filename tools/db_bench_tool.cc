@@ -362,14 +362,6 @@ DEFINE_uint32(hash_overflow_bitset_capacity, 0,
               "bucket-miss bitsets. 0 means 4 * "
               "hash_cuckoo_filter_capacity. Default: 0");
 
-DEFINE_bool(hash_filter_mmap_enabled, false,
-            "Enable the mmap-backed secondary storage for hash filters. "
-            "When false, hash filters remain memory-only.");
-
-DEFINE_uint64(hash_filter_max_resident_filter_bytes, 0,
-              "Max in-memory bytes for resident hash partition filters. "
-              "0 means unlimited. Default: 0");
-
 DEFINE_int64(batch_size, 1, "Batch size");
 
 static bool ValidateKeySize(const char* /*flagname*/, int32_t /*value*/) {
@@ -4247,9 +4239,6 @@ class Benchmark {
       options.hash_cuckoo_filter_capacity = FLAGS_hash_cuckoo_filter_capacity;
       options.hash_overflow_bitset_capacity =
           FLAGS_hash_overflow_bitset_capacity;
-      options.hash_filter_mmap_enabled = FLAGS_hash_filter_mmap_enabled;
-      options.hash_filter_max_resident_filter_bytes =
-        FLAGS_hash_filter_max_resident_filter_bytes;
       fprintf(stdout, "Enabled hash-based compaction with hash_fanout=%u\n",
               FLAGS_hash_fanout);
     } else if (FLAGS_use_uint64_comparator) {

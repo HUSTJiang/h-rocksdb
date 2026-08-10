@@ -3382,9 +3382,6 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   cf_options.hash_cuckoo_filter_enabled = true;
   cf_options.hash_cuckoo_filter_capacity = 1024;
   cf_options.hash_overflow_bitset_capacity = 2048;
-  cf_options.hash_filter_mmap_enabled = true;
-  cf_options.hash_filter_max_resident_filter_bytes = 4096;
-  cf_options.hash_filter_min_residency_time_micros = 8192;
 
   auto index_opts =
       SanitizeOptionsForCFName(db_options, cf_options, "index");
@@ -3392,9 +3389,6 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   ASSERT_TRUE(index_opts.hash_cuckoo_filter_enabled);
   ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity, 1024u);
   ASSERT_EQ(index_opts.hash_overflow_bitset_capacity, 2048u);
-  ASSERT_TRUE(index_opts.hash_filter_mmap_enabled);
-  ASSERT_EQ(index_opts.hash_filter_max_resident_filter_bytes, 4096u);
-  ASSERT_EQ(index_opts.hash_filter_min_residency_time_micros, 8192u);
   ImmutableCFOptions index_iopts(index_opts);
   ASSERT_NE(index_iopts.sst_partitioner_factory, nullptr);
   ASSERT_NE(index_iopts.sst_partitioner_factory
@@ -3407,9 +3401,6 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   ASSERT_FALSE(default_opts.hash_cuckoo_filter_enabled);
   ASSERT_EQ(default_opts.hash_cuckoo_filter_capacity, 0u);
   ASSERT_EQ(default_opts.hash_overflow_bitset_capacity, 0u);
-  ASSERT_FALSE(default_opts.hash_filter_mmap_enabled);
-  ASSERT_EQ(default_opts.hash_filter_max_resident_filter_bytes, 0u);
-  ASSERT_EQ(default_opts.hash_filter_min_residency_time_micros, 0u);
   ImmutableCFOptions default_iopts(default_opts);
   ASSERT_EQ(default_iopts.sst_partitioner_factory, nullptr);
 }
@@ -3442,9 +3433,6 @@ TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
   cf_options.hash_cuckoo_filter_enabled = true;
   cf_options.hash_cuckoo_filter_capacity = 1024;
   cf_options.hash_overflow_bitset_capacity = 2048;
-  cf_options.hash_filter_mmap_enabled = true;
-  cf_options.hash_filter_max_resident_filter_bytes = 4096;
-  cf_options.hash_filter_min_residency_time_micros = 8192;
   cf_options.sst_partitioner_factory =
       NewSstPartitionerHashPrefixFactory(/*fanout=*/2);
 
@@ -3454,9 +3442,6 @@ TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
   ASSERT_FALSE(index_opts.hash_cuckoo_filter_enabled);
   ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity, 0u);
   ASSERT_EQ(index_opts.hash_overflow_bitset_capacity, 0u);
-  ASSERT_FALSE(index_opts.hash_filter_mmap_enabled);
-  ASSERT_EQ(index_opts.hash_filter_max_resident_filter_bytes, 0u);
-  ASSERT_EQ(index_opts.hash_filter_min_residency_time_micros, 0u);
   ASSERT_EQ(index_opts.sst_partitioner_factory, nullptr);
   ASSERT_OK(ColumnFamilyData::ValidateOptions(raw_db_options, index_opts));
 }

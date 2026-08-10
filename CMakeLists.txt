@@ -901,8 +901,6 @@ set(SOURCES
         util/dynamic_bloom.cc
         util/hash.cc
         util/hash_cuckoo_filter_manager.cc
-        util/hash_filter_file_format.cc
-        util/hash_filter_mmap_store.cc
         util/kse_helper.cc
         util/murmurhash.cc
         util/random.cc
@@ -1495,7 +1493,6 @@ if(WITH_TESTS)
         util/hash_key_adapter_test.cc
         util/kse_helper_test.cc
         util/hash_cuckoo_filter_manager_test.cc
-        util/hash_filter_mmap_store_test.cc
         util/hash_tree_routing_test.cc
         util/cuckoofilter_test.cc
         util/hash_test.cc
@@ -1610,11 +1607,6 @@ if(WITH_BENCHMARK_TOOLS)
     tools/db_bench_tool.cc)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
-
-  # add_executable(hash_filter_mmap_example${ARTIFACT_SUFFIX}
-  #   tools/hash_filter_mmap_example.cc)
-  # target_link_libraries(hash_filter_mmap_example${ARTIFACT_SUFFIX}
-  #   ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}
     cache/cache_bench.cc

@@ -94,11 +94,6 @@ struct ImmutableCFOptions {
   uint32_t hash_cuckoo_filter_capacity;
 
   uint32_t hash_overflow_bitset_capacity;
-
-  bool hash_filter_mmap_enabled;
-
-  uint64_t hash_filter_max_resident_filter_bytes;
-  uint64_t hash_filter_min_residency_time_micros;
 };
 
 struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {

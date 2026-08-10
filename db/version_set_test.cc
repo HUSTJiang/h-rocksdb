@@ -1895,50 +1895,6 @@ TEST_F(VersionSetTest, PersistBlobFileStateInNewManifest) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
-TEST_F(VersionSetTest, GenerationStorePublishesHashFilterStateInNewManifest) {
-  NewDB();
-
-  assert(versions_);
-  assert(versions_->GetColumnFamilySet());
-
-  ColumnFamilyOptions index_cf_options = cf_options_;
-  index_cf_options.hash_fanout = 2;
-  index_cf_options.hash_cuckoo_filter_enabled = true;
-  index_cf_options.hash_cuckoo_filter_capacity = 1024;
-  ColumnFamilyData* const cfd =
-      CreateColumnFamily(kIndexColumnFamilyName, index_cf_options);
-  ASSERT_NE(cfd, nullptr);
-
-  Version* const version = cfd->current();
-  ASSERT_NE(version, nullptr);
-
-  version->set_hash_filter_state(std::make_shared<HashFilterVersionState>(
-      /*generation=*/77, /*bucket_miss_bucket_count=*/8));
-
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
-  int publish_count = 0;
-  uint64_t observed_generation_key = 0;
-  SyncPoint::GetInstance()->SetCallBack(
-      "VersionSet::ProcessManifestWrites:PublishHashFilterState",
-      [&](void* arg) {
-        observed_generation_key = *reinterpret_cast<uint64_t*>(arg);
-        ++publish_count;
-      });
-  SyncPoint::GetInstance()->EnableProcessing();
-
-  CreateNewManifest(cfd);
-
-  const uint64_t expected_generation_key =
-      HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
-          *version->storage_info());
-  EXPECT_EQ(1, publish_count);
-  EXPECT_EQ(expected_generation_key, observed_generation_key);
-
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
-}
-
 TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
   NewDB();
 
@@ -2076,7 +2032,6 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
                                             kStaleBucketMissKey);
         seed_state->MarkPartitionInexactMiss(/*partition_id=*/1);
         seed_state->MarkPartitionUnavailable(/*partition_id=*/1);
-        ASSERT_TRUE(seed_state->TryBeginPartitionLoad(/*partition_id=*/1));
         version->set_hash_filter_state(std::move(seed_state));
         ++seed_state_injections;
       });
@@ -2131,8 +2086,6 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
   ASSERT_EQ(KSE{11}, entry.kse);
   ASSERT_TRUE(final_version->hash_filter_state()->IsBucketMissAuthoritative(
       /*partition_id=*/1, kStaleBucketMissKey));
-  ASSERT_FALSE(final_version->hash_filter_state()->IsPartitionLoading(
-      /*partition_id=*/1));
   ASSERT_EQ(0U, final_version->hash_filter_state()->BucketMissSetCount(
                     /*partition_id=*/1));
 }

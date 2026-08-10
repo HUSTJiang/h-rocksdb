@@ -776,10 +776,6 @@ static std::unordered_map<std::string, OptionTypeInfo>
             auto* cache = static_cast<std::shared_ptr<Cache>*>(addr);
             return Cache::CreateFromString(opts, value, cache);
           }}},
-        {"hash_filter_mmap_enabled",
-         {offsetof(struct ImmutableCFOptions, hash_filter_mmap_enabled),
-          OptionType::kBoolean, OptionVerificationType::kNormal,
-          OptionTypeFlags::kNone}},
         {"hash_overflow_bitset_capacity",
          {offsetof(struct ImmutableCFOptions, hash_overflow_bitset_capacity),
           OptionType::kUInt32T, OptionVerificationType::kNormal,
@@ -932,12 +928,7 @@ ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
       hash_cuckoo_filter_enabled(cf_options.hash_cuckoo_filter_enabled),
       hash_cuckoo_filter_capacity(cf_options.hash_cuckoo_filter_capacity),
       hash_overflow_bitset_capacity(
-          cf_options.hash_overflow_bitset_capacity),
-      hash_filter_mmap_enabled(cf_options.hash_filter_mmap_enabled),
-      hash_filter_max_resident_filter_bytes(
-          cf_options.hash_filter_max_resident_filter_bytes),
-      hash_filter_min_residency_time_micros(
-          cf_options.hash_filter_min_residency_time_micros) {}
+          cf_options.hash_overflow_bitset_capacity) {}
 
 ImmutableOptions::ImmutableOptions() : ImmutableOptions(Options()) {}
 

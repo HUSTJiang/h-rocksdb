@@ -2130,9 +2130,6 @@ TEST_F(HashCompactionIntegrationTest, HashDisabledUsesNativePathForAllCFs) {
     ASSERT_FALSE(descriptor.options.hash_cuckoo_filter_enabled);
     ASSERT_EQ(descriptor.options.hash_cuckoo_filter_capacity, 0U);
     ASSERT_EQ(descriptor.options.hash_overflow_bitset_capacity, 0U);
-    ASSERT_FALSE(descriptor.options.hash_filter_mmap_enabled);
-    ASSERT_EQ(descriptor.options.hash_filter_max_resident_filter_bytes, 0U);
-    ASSERT_EQ(descriptor.options.hash_filter_min_residency_time_micros, 0U);
   }
 
   for (size_t i = 0; i < column_families.size(); ++i) {
@@ -3452,76 +3449,6 @@ TEST_F(HashCompactionIntegrationTest,
     ASSERT_EQ(value, "value");
   }
 
-}
-
-TEST_F(HashCompactionIntegrationTest,
-       GetLoadsColdHashPartitionFromGenerationStore) {
-    const std::string key = "cold_partition_load_key";
-    const uint32_t hash_value = HashKeyAdapter::GetHashValue(key);
-    const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
-        /*fanout=*/2, /*level=*/0, hash_value);
-    const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
-
-  Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
-                                 /*enable_filters=*/true);
-  options.hash_filter_mmap_enabled = true;
-
-  DB* db_raw = nullptr;
-  ASSERT_OK(OpenIndexDB(options, &db_raw));
-  std::unique_ptr<DB> db(db_raw);
-  auto index_cf = GetIndexColumnFamily(db.get());
-  ASSERT_NE(index_cf, nullptr);
-
-  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, "value"));
-  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
-
-    auto* cfd = GetDefaultCfd(db.get());
-    ASSERT_NE(cfd, nullptr);
-    ASSERT_NE(cfd->hash_cuckoo_filter_mgr(), nullptr);
-
-    auto hash_filter_state = cfd->current()->hash_filter_state();
-    ASSERT_NE(hash_filter_state, nullptr);
-    const auto& runtime_options =
-        cfd->hash_cuckoo_filter_mgr()->runtime_options();
-    Env* env = Env::Default();
-    const uint64_t generation_key =
-        HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
-            *cfd->current()->storage_info());
-    const std::string generation_path =
-        runtime_options.generation_store_dir + "/gen-" +
-        std::to_string(generation_key) + ".evs";
-    ASSERT_OK(env->FileExists(generation_path));
-
-    HashFilterPartitionState cold_partition =
-        hash_filter_state->GetPartitionState(partition_id);
-    ASSERT_TRUE(cold_partition.HasReadableView());
-    KSE initial_kse{};
-    ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
-                  hash_filter_state, partition_id, filter_key, &initial_kse),
-        HashFilterLookupResult::kHit);
-    cold_partition.DetachBaseView();
-    cold_partition.runtime.residency_state =
-        HashFilterPartitionResidencyState::kCold;
-    cold_partition.runtime.base_loaded = false;
-    hash_filter_state->ApplyPartitionState(cold_partition);
-
-    KSE kse{};
-    ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
-                  hash_filter_state, partition_id, filter_key, &kse),
-        HashFilterLookupResult::kUnavailable);
-
-    std::string value;
-    ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), key, &value));
-    ASSERT_EQ(value, "value");
-
-    ASSERT_TRUE(hash_filter_state->GetPartitionState(partition_id)
-                    .HasReadableView());
-    KSE loaded_kse{};
-    ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
-                  hash_filter_state, partition_id, filter_key, &loaded_kse),
-        HashFilterLookupResult::kHit);
-    ASSERT_TRUE(hash_filter_state->GetPartitionState(partition_id)
-                    .HasReadableView());
 }
 
 TEST_F(HashCompactionIntegrationTest,
