@@ -102,16 +102,23 @@ class HashTableBuildMetadataContext {
       return Status::Corruption(
           "hash index table builder encountered an invalid hash prefix");
     }
-    if (has_last_route_user_key_ &&
+    if (route_shard_builder_ != nullptr &&
+        route_shard_builder_->HasHashRouteEntryForUserKey(user_key)) {
+      return Status::OK();
+    }
+    if (route_shard_builder_ == nullptr && has_last_route_user_key_ &&
         Slice(last_route_user_key_) == user_key) {
       return Status::OK();
     }
     const uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
     const bool hash_collision =
-        has_last_route_user_key_ && last_route_hash_value_ == hash_value;
-    last_route_user_key_.assign(user_key.data(), user_key.size());
-    has_last_route_user_key_ = true;
-    last_route_hash_value_ = hash_value;
+        route_shard_builder_ == nullptr && has_last_route_user_key_ &&
+        last_route_hash_value_ == hash_value;
+    if (route_shard_builder_ == nullptr) {
+      last_route_user_key_.assign(user_key.data(), user_key.size());
+      has_last_route_user_key_ = true;
+      last_route_hash_value_ = hash_value;
+    }
     KSE key_kse{};
     uint32_t partition_id = 0;
     uint32_t expected_partition_id = 0;
@@ -143,12 +150,13 @@ class HashTableBuildMetadataContext {
 
     uint16_t block_ordinal = kHashInvalidBlockOrdinal;
     bool route_shard_hash_collision = false;
+    bool route_entry_added = true;
     if (route_shard_builder_ != nullptr) {
       block_ordinal = route_shard_builder_->AddHashRouteEntryForKey(
           internal_key, partition_id, hash_value, key_kse.value,
-          /*route_entry_added=*/nullptr, &route_shard_hash_collision);
+          &route_entry_added, &route_shard_hash_collision);
     }
-    if (hash_filter_delta_ != nullptr) {
+    if (hash_filter_delta_ != nullptr && route_entry_added) {
       const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
       if (hash_collision || route_shard_hash_collision) {
         hash_filter_delta_->RecordHashCollision(partition_id, filter_key);

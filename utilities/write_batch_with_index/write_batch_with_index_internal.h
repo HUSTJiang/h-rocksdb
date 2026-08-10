@@ -16,6 +16,7 @@
 #include "rocksdb/comparator.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
 #include "rocksdb/status.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
 
@@ -38,6 +39,7 @@ class BaseDeltaIterator : public Iterator {
                     WBWIIteratorImpl* delta_iterator,
                     const Comparator* comparator,
                     const Comparator* logical_comparator,
+                    std::shared_ptr<const SliceTransform> prefix_extractor,
                     const ReadOptions* read_options = nullptr);
 
   ~BaseDeltaIterator() override {}
@@ -64,6 +66,9 @@ class BaseDeltaIterator : public Iterator {
   void PositionDeltaBeforeFirst();
   void PositionDeltaAfterLast();
   bool DeltaSatisfiesBounds(const Slice& key) const;
+  bool SatisfiesActivePrefix(const Slice& key) const;
+  void ClearActivePrefix();
+  void SetActivePrefix(const Slice& target);
   int CompareLogical(const Slice& lhs, const Slice& rhs) const;
   bool BaseValid() const;
   bool DeltaValid() const;
@@ -81,8 +86,12 @@ class BaseDeltaIterator : public Iterator {
   // identity order used for merge/deletion; this comparator retains SQL range
   // semantics for the transaction-local delta iterator.
   const Comparator* logical_comparator_;
+  std::shared_ptr<const SliceTransform> prefix_extractor_;
   const Slice* iterate_lower_bound_;
   const Slice* iterate_upper_bound_;
+  std::string active_prefix_;
+  bool prefix_same_as_start_;
+  bool prefix_active_ = false;
   mutable PinnableSlice merge_result_;
 };
 

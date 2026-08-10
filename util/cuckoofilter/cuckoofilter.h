@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -102,7 +103,7 @@ template <typename ItemType, size_t bits_per_item,
 class CuckooFilter {
   static constexpr uint32_t kSnapshotMagic = 0x43463153;  // "CF1S"
   static constexpr uint16_t kSnapshotMajorVersion = 1;
-  static constexpr uint16_t kSnapshotMinorVersion = 3;
+  static constexpr uint16_t kSnapshotMinorVersion = 4;
 
   static constexpr bool kHasUserData =
       !std::is_same<UserData, NoUserData>::value;
@@ -135,6 +136,11 @@ class CuckooFilter {
   // only the remaining suffix in the exact tag+edge encoding so the filter
   // can use its full identity domain without adding per-key state.
   uint8_t exact_route_hash_bits_ = 32;
+
+  // Version 4 spreads a partition-local suffix over the complete exact
+  // (tag, unordered-edge) identity domain. Older snapshots retain their
+  // original mapping so they remain readable.
+  bool spread_exact_route_domain_ = true;
 
   // A single filter-level bit records whether an Add was rejected after the
   // victim cache became occupied. It lets persisted route state distinguish a
@@ -171,7 +177,7 @@ class CuckooFilter {
     constexpr uint32_t kTagCount = (uint32_t{1} << bits_per_item) - 1;
     static_assert(bits_per_item == 16,
                   "exact route encoding requires a 16-bit cuckoo tag");
-    uint32_t mixed = static_cast<uint32_t>(raw_hash);
+    uint64_t mixed = static_cast<uint32_t>(raw_hash);
     if (exact_route_hash_bits_ == 32) {
       // Preserve the old full-domain mapping for existing snapshots.
       const auto permute32 = [](uint32_t value) {
@@ -193,11 +199,28 @@ class CuckooFilter {
     } else {
       // HashKeyAdapter supplies a well-distributed raw hash. Within one route
       // partition its suffix is therefore already uniformly distributed.
-      mixed &= (uint32_t{1} << exact_route_hash_bits_) - 1;
+      const uint64_t suffix_domain = uint64_t{1} << exact_route_hash_bits_;
+      mixed &= suffix_domain - 1;
+
+      if (spread_exact_route_domain_) {
+        // Each non-zero tag has NumBuckets()/2 unordered XOR edges. Map the
+        // suffix injectively across that whole identity domain instead of
+        // placing it in the low contiguous half. The old contiguous mapping
+        // made every F=4/L0 edge touch the first quarter of the buckets and
+        // could create a victim around half of the configured key capacity.
+        const uint64_t identity_count =
+            static_cast<uint64_t>(kTagCount) * (num_buckets / 2);
+        if (identity_count >= suffix_domain) {
+          const uint64_t scale = identity_count / suffix_domain;
+          const uint64_t remainder = identity_count % suffix_domain;
+          mixed = mixed * scale +
+                  ((mixed * remainder) >> exact_route_hash_bits_);
+        }
+      }
     }
 
-    *tag = mixed % kTagCount + 1;
-    const size_t edge_ordinal = mixed / kTagCount;
+    *tag = static_cast<uint32_t>(mixed % kTagCount) + 1;
+    const size_t edge_ordinal = static_cast<size_t>(mixed / kTagCount);
 
     // The edge is {i, i xor delta(tag)}.  Pick the endpoint whose highest
     // changed bit is zero as its canonical representative.  Removing that
@@ -316,9 +339,28 @@ class CuckooFilter {
   Status FindAll(const ItemType& item, SlotMatch* matches,
                  size_t matches_capacity, size_t* match_count) const;
 
+  Status FindUniqueExactSlot(const ItemType& item, SlotMatch* match) const;
+
+  // Return the payload only when an exact-route identity has one physical
+  // match. This preserves duplicate/collision detection without materializing
+  // the SlotMatch array needed by mutation paths.
+  Status FindUniqueExact(const ItemType& item, UserData* data) const;
+
   // Delete one specific physical slot returned by FindAll.  This avoids the
   // old fingerprint-only Delete/Contain ambiguity when a tag is shared.
   Status DeleteAt(const SlotMatch& match);
+
+  // Replace only the payload of one exact physical match. Route maintenance
+  // uses this when a hash keeps the same cuckoo identity but receives a newer
+  // KSE/block ordinal, avoiding a delete followed by a full cuckoo insertion.
+  Status UpdateAt(const SlotMatch& match, const UserData& data);
+
+  // Insert a new exact-route identity or replace the payload of its unique
+  // existing slot in one probe. `insert_attempted` is true only when no slot
+  // existed and the operation reached the cuckoo insertion path. This API is
+  // deliberately restricted to the injective exact-route encoding.
+  Status UpsertUniqueExact(const ItemType& item, const UserData& data,
+                           bool* insert_attempted);
 
   // Delete only the slot whose fingerprint and associated user data both match.
   Status DeleteWithData(const ItemType &item, const UserData &data);
@@ -384,6 +426,8 @@ class CuckooFilter {
   }
 
   uint8_t ExactRouteHashBits() const { return exact_route_hash_bits_; }
+
+  bool SpreadsExactRouteDomain() const { return spread_exact_route_domain_; }
 
   bool CanEncodeExactHash32RouteItem(const ItemType& item) const {
     if constexpr (!kUsesExactHash32RouteEncoding) {
@@ -557,11 +601,13 @@ Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
   };
 
   const auto append_bucket_matches = [&](const size_t bucket) {
-    for (size_t slot = 0; slot < TableType<bits_per_item, UserData>::kSlotsPerBucket;
-         ++slot) {
-      if (table_->ReadTag(bucket, slot) != tag) {
-        continue;
-      }
+    std::array<size_t, TableType<bits_per_item, UserData>::kSlotsPerBucket>
+        slots{};
+    const size_t bucket_match_count = table_->FindTagSlotsInBucket(
+        bucket, tag, slots.data(), slots.size());
+    for (size_t match_index = 0; match_index < bucket_match_count;
+         ++match_index) {
+      const size_t slot = slots[match_index];
       UserData data{};
       if constexpr (kHasUserData) {
         data = table_->ReadUserData(bucket, slot);
@@ -582,6 +628,78 @@ Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
     return NotEnoughSpace;
   }
   return *match_count == 0 ? NotFound : Ok;
+}
+
+template <typename ItemType, size_t bits_per_item, typename UserData,
+          template <size_t, typename> class TableType, typename HashFamily>
+Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
+                    HashFamily>::FindUniqueExactSlot(
+    const ItemType& item, SlotMatch* match) const {
+  if constexpr (!kUsesExactHash32RouteEncoding || !kHasUserData) {
+    (void)item;
+    (void)match;
+    return NotSupported;
+  }
+  if (legacy_route_encoding_) {
+    return NotSupported;
+  }
+
+  size_t i1 = 0;
+  uint32_t tag = 0;
+  if (!GenerateIndexTagHash(item, &i1, &tag)) {
+    return NotSupported;
+  }
+  const size_t i2 = AltIndex(i1, tag);
+  size_t match_count = 0;
+  size_t match_bucket = 0;
+  size_t match_slot = 0;
+  const auto scan_bucket = [&](const size_t bucket) {
+    std::array<size_t, TableType<bits_per_item, UserData>::kSlotsPerBucket>
+        slots{};
+    const size_t count = table_->FindTagSlotsInBucket(
+        bucket, tag, slots.data(), slots.size());
+    match_count += count;
+    if (count != 0) {
+      match_bucket = bucket;
+      match_slot = slots[count - 1];
+    }
+  };
+  scan_bucket(i1);
+  if (i2 != i1) {
+    scan_bucket(i2);
+  }
+  const bool victim_match =
+      victim_.used && victim_.tag == tag &&
+      (victim_.index == i1 || victim_.index == i2);
+  match_count += victim_match ? 1 : 0;
+  if (match_count == 0) {
+    return NotFound;
+  }
+  if (match_count != 1) {
+    return NotSupported;
+  }
+  if (match != nullptr) {
+    const UserData found_data =
+        victim_match ? victim_.data
+                     : table_->ReadUserData(match_bucket, match_slot);
+    *match = SlotMatch{victim_match ? victim_.index : match_bucket,
+                       victim_match ? 0 : match_slot, tag, found_data,
+                       victim_match};
+  }
+  return Ok;
+}
+
+template <typename ItemType, size_t bits_per_item, typename UserData,
+          template <size_t, typename> class TableType, typename HashFamily>
+Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
+                    HashFamily>::FindUniqueExact(const ItemType& item,
+                                                 UserData* data) const {
+  SlotMatch match;
+  const Status status = FindUniqueExactSlot(item, &match);
+  if (status == Ok && data != nullptr) {
+    *data = match.data;
+  }
+  return status;
 }
 
 template <typename ItemType, size_t bits_per_item, typename UserData,
@@ -703,6 +821,110 @@ Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
 
 template <typename ItemType, size_t bits_per_item, typename UserData,
           template <size_t, typename> class TableType, typename HashFamily>
+Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
+                    HashFamily>::UpdateAt(const SlotMatch& match,
+                                          const UserData& data) {
+  if constexpr (!kHasUserData) {
+    (void)match;
+    (void)data;
+    return NotSupported;
+  }
+
+  if (match.is_victim) {
+    if (!victim_.used || victim_.index != match.bucket ||
+        victim_.tag != match.tag || victim_.data != match.data) {
+      return NotFound;
+    }
+    victim_.data = data;
+    return Ok;
+  }
+
+  if (match.bucket >= table_->NumBuckets() ||
+      match.slot >= TableType<bits_per_item, UserData>::kSlotsPerBucket ||
+      table_->ReadTag(match.bucket, match.slot) != match.tag ||
+      table_->ReadUserData(match.bucket, match.slot) != match.data) {
+    return NotFound;
+  }
+  table_->WriteUserData(match.bucket, match.slot, data);
+  return Ok;
+}
+
+template <typename ItemType, size_t bits_per_item, typename UserData,
+          template <size_t, typename> class TableType, typename HashFamily>
+Status CuckooFilter<ItemType, bits_per_item, UserData, TableType,
+                    HashFamily>::UpsertUniqueExact(
+    const ItemType& item, const UserData& data, bool* insert_attempted) {
+  if (insert_attempted != nullptr) {
+    *insert_attempted = false;
+  }
+  if constexpr (!kUsesExactHash32RouteEncoding || !kHasUserData) {
+    (void)item;
+    (void)data;
+    return NotSupported;
+  }
+  if (legacy_route_encoding_) {
+    return NotSupported;
+  }
+
+  size_t i1 = 0;
+  uint32_t tag = 0;
+  if (!GenerateIndexTagHash(item, &i1, &tag)) {
+    return NotSupported;
+  }
+  const size_t i2 = AltIndex(i1, tag);
+
+  size_t match_count = 0;
+  size_t match_bucket = 0;
+  size_t match_slot = 0;
+  bool match_is_victim = false;
+  const auto scan_bucket = [&](const size_t bucket) {
+    std::array<size_t, TableType<bits_per_item, UserData>::kSlotsPerBucket>
+        slots{};
+    const size_t bucket_match_count = table_->FindTagSlotsInBucket(
+        bucket, tag, slots.data(), slots.size());
+    if (bucket_match_count != 0) {
+      match_count += bucket_match_count;
+      match_bucket = bucket;
+      match_slot = slots[bucket_match_count - 1];
+      match_is_victim = false;
+    }
+  };
+  scan_bucket(i1);
+  if (i2 != i1) {
+    scan_bucket(i2);
+  }
+  if (victim_.used && victim_.tag == tag &&
+      (victim_.index == i1 || victim_.index == i2)) {
+    ++match_count;
+    match_is_victim = true;
+  }
+
+  if (match_count > 1) {
+    return NotSupported;
+  }
+  if (match_count == 1) {
+    if (match_is_victim) {
+      if (victim_.data != data) {
+        victim_.data = data;
+      }
+    } else if (table_->ReadUserData(match_bucket, match_slot) != data) {
+      table_->WriteUserData(match_bucket, match_slot, data);
+    }
+    return Ok;
+  }
+
+  if (insert_attempted != nullptr) {
+    *insert_attempted = true;
+  }
+  if (victim_.used) {
+    rejected_inserts_ = true;
+    return NotEnoughSpace;
+  }
+  return AddImpl(i1, tag, data);
+}
+
+template <typename ItemType, size_t bits_per_item, typename UserData,
+          template <size_t, typename> class TableType, typename HashFamily>
 std::string CuckooFilter<ItemType, bits_per_item, UserData, TableType,
                          HashFamily>::Info() const {
   std::stringstream ss;
@@ -743,6 +965,7 @@ CuckooFilter<ItemType, bits_per_item, UserData, TableType, HashFamily>::Clone()
   clone->hasher_ = hasher_;
   clone->legacy_route_encoding_ = legacy_route_encoding_;
   clone->exact_route_hash_bits_ = exact_route_hash_bits_;
+  clone->spread_exact_route_domain_ = spread_exact_route_domain_;
   clone->rejected_inserts_ = rejected_inserts_;
   return clone;
 }
@@ -772,7 +995,7 @@ CuckooFilter<ItemType, bits_per_item, UserData, TableType,
   }
 
   dst->clear();
-  dst->reserve(4 + 2 + 2 + 3 + 8 + 8 + 8 + 4 + 1 + 8 + 8 + 8 +
+  dst->reserve(4 + 2 + 2 + 4 + 8 + 8 + 8 + 4 + 1 + 8 + 8 + 8 +
                payload.size());
   ROCKSDB_NAMESPACE::PutFixed32(dst, kSnapshotMagic);
   ROCKSDB_NAMESPACE::PutFixed16(dst, kSnapshotMajorVersion);
@@ -780,6 +1003,7 @@ CuckooFilter<ItemType, bits_per_item, UserData, TableType,
   dst->push_back(static_cast<char>(kUsesExactHash32RouteEncoding ? 1 : 0));
   dst->push_back(static_cast<char>(rejected_inserts_ ? 1 : 0));
   dst->push_back(static_cast<char>(exact_route_hash_bits_));
+  dst->push_back(static_cast<char>(spread_exact_route_domain_ ? 1 : 0));
   ROCKSDB_NAMESPACE::PutFixed64(dst, static_cast<uint64_t>(table_->NumBucketsValue()));
   ROCKSDB_NAMESPACE::PutFixed64(dst, static_cast<uint64_t>(num_items_));
   ROCKSDB_NAMESPACE::PutFixed64(dst, static_cast<uint64_t>(victim_.index));
@@ -834,6 +1058,7 @@ ROCKSDB_NAMESPACE::Status CuckooFilter<ItemType, bits_per_item, UserData,
   bool rejected_inserts = false;
   bool rejected_inserts_known = false;
   uint8_t exact_route_hash_bits = 32;
+  bool spread_exact_route_domain = false;
   if (minor_version == 0) {
     // Version 0 predates ExactHash32RouteHasher. Only that filter type must
     // be quarantined; generic cuckoo snapshots retain their old semantics.
@@ -867,6 +1092,13 @@ ROCKSDB_NAMESPACE::Status CuckooFilter<ItemType, bits_per_item, UserData,
         return ROCKSDB_NAMESPACE::Status::Corruption(
             "invalid exact route hash width");
       }
+    }
+    if (minor_version >= 4) {
+      if (cursor.empty()) {
+        return ROCKSDB_NAMESPACE::Status::Corruption("snapshot header truncated");
+      }
+      spread_exact_route_domain = cursor[0] != 0;
+      cursor.remove_prefix(1);
     }
   }
 
@@ -925,6 +1157,7 @@ ROCKSDB_NAMESPACE::Status CuckooFilter<ItemType, bits_per_item, UserData,
   restored->hasher_ = HashFamily();
   restored->legacy_route_encoding_ = legacy_route_encoding;
   restored->exact_route_hash_bits_ = exact_route_hash_bits;
+  restored->spread_exact_route_domain_ = spread_exact_route_domain;
   restored->rejected_inserts_ = rejected_inserts_known
                                     ? rejected_inserts
                                     : (kUsesExactHash32RouteEncoding &&

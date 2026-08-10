@@ -1136,6 +1136,12 @@ uint16_t BlockBasedTableBuilder::AddHashRouteEntryForKey(
   return block_ordinal;
 }
 
+bool BlockBasedTableBuilder::HasHashRouteEntryForUserKey(
+    const Slice& user_key) const {
+  return rep_->has_last_hash_route_user_key &&
+         Slice(rep_->last_hash_route_user_key) == user_key;
+}
+
 void BlockBasedTableBuilder::ReserveHashRouteEntries(uint32_t partition_id,
                                                      size_t count) {
   assert(rep_->state != Rep::State::kClosed);

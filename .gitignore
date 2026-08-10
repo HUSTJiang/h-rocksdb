@@ -95,10 +95,11 @@ fuzz/proto/gen/
 fuzz/crash-*
 
 cmake-build-*
+build*
 third-party/folly/
+diffs.txt
 
 !java/test-libs/*.jar
 a_test_tmp
-build-debug
 design.md
 INDEX_TABLE_OPTIMIZATION.md

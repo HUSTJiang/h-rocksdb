@@ -298,6 +298,35 @@ class SingleTable {
     }
   }
 
+  inline size_t FindTagSlotsInBucket(const size_t i, const uint32_t tag,
+                                     size_t* slots,
+                                     const size_t slots_capacity) const {
+    size_t match_count = 0;
+    if constexpr (bits_per_tag == 16 && kTagsPerBucket == 4) {
+      const uint64_t tags = LoadUnaligned<uint64_t>(buckets_[i].bits_);
+      for (size_t slot = 0; slot < kTagsPerBucket; ++slot) {
+        if (static_cast<uint16_t>(tags >> (slot * 16)) != tag) {
+          continue;
+        }
+        if (slots != nullptr && match_count < slots_capacity) {
+          slots[match_count] = slot;
+        }
+        ++match_count;
+      }
+      return match_count;
+    }
+    for (size_t slot = 0; slot < kTagsPerBucket; ++slot) {
+      if (ReadTag(i, slot) != tag) {
+        continue;
+      }
+      if (slots != nullptr && match_count < slots_capacity) {
+        slots[match_count] = slot;
+      }
+      ++match_count;
+    }
+    return match_count;
+  }
+
   inline bool FindTagInBucketWithData(const size_t i, const uint32_t tag,
                                       UserData *data) const {
     if (bits_per_tag == 12 && kTagsPerBucket == 4) {

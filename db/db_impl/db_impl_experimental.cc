@@ -77,6 +77,14 @@ Status DBImpl::PromoteL0(ColumnFamilyHandle* column_family, int target_level) {
   {
     InstrumentedMutexLock l(&mutex_);
     auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
+    // Hash compaction encodes every logical level in metadata while keeping
+    // all SSTs in physical L0. Moving those files to a physical level would
+    // make them invisible to hash routing and the hash compaction picker.
+    if (UsesHashCompaction(cfd)) {
+      job_context.Clean();
+      return Status::NotSupported(
+          "PromoteL0 is not supported for a hash index column family");
+    }
     const auto* vstorage = cfd->current()->storage_info();
 
     if (target_level >= vstorage->num_levels()) {

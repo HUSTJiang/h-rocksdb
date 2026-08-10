@@ -25,6 +25,8 @@ BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
                                      WBWIIteratorImpl* delta_iterator,
                                      const Comparator* comparator,
                                      const Comparator* logical_comparator,
+                                     std::shared_ptr<const SliceTransform>
+                                         prefix_extractor,
                                      const ReadOptions* read_options)
     : forward_(true),
       current_at_base_(true),
@@ -34,10 +36,14 @@ BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
       delta_iterator_(delta_iterator),
       comparator_(comparator),
       logical_comparator_(logical_comparator),
+      prefix_extractor_(std::move(prefix_extractor)),
       iterate_lower_bound_(read_options ? read_options->iterate_lower_bound
                                         : nullptr),
       iterate_upper_bound_(read_options ? read_options->iterate_upper_bound
-                                        : nullptr) {
+                                        : nullptr),
+      prefix_same_as_start_(read_options != nullptr &&
+                            read_options->prefix_same_as_start &&
+                            prefix_extractor_ != nullptr) {
   assert(comparator_);
   wbwii_.reset(new WriteBatchWithIndexInternal(column_family));
 }
@@ -48,6 +54,7 @@ bool BaseDeltaIterator::Valid() const {
 
 void BaseDeltaIterator::SeekToFirst() {
   forward_ = true;
+  ClearActivePrefix();
   base_iterator_->SeekToFirst();
   if (logical_comparator_ != nullptr && iterate_lower_bound_ != nullptr) {
     SeekDelta(*iterate_lower_bound_);
@@ -55,10 +62,20 @@ void BaseDeltaIterator::SeekToFirst() {
     delta_iterator_->SeekToFirst();
   }
   UpdateCurrent();
+  if (Valid() && prefix_same_as_start_) {
+    const std::string first_key = key().ToString();
+    SetActivePrefix(first_key);
+    // The base iterator chose its own first key's prefix. A transaction-local
+    // key can sort before it, so reactivate the base iterator with the prefix
+    // selected by the merged view.
+    base_iterator_->Seek(first_key);
+    UpdateCurrent();
+  }
 }
 
 void BaseDeltaIterator::SeekToLast() {
   forward_ = false;
+  ClearActivePrefix();
   base_iterator_->SeekToLast();
   if (logical_comparator_ != nullptr && iterate_upper_bound_ != nullptr) {
     SeekDelta(*iterate_upper_bound_);
@@ -71,10 +88,17 @@ void BaseDeltaIterator::SeekToLast() {
     delta_iterator_->SeekToLast();
   }
   UpdateCurrent();
+  if (Valid() && prefix_same_as_start_) {
+    const std::string last_key = key().ToString();
+    SetActivePrefix(last_key);
+    base_iterator_->SeekForPrev(last_key);
+    UpdateCurrent();
+  }
 }
 
 void BaseDeltaIterator::Seek(const Slice& k) {
   forward_ = true;
+  SetActivePrefix(k);
   base_iterator_->Seek(k);
   if (logical_comparator_ != nullptr && iterate_lower_bound_ != nullptr &&
       CompareLogical(k, *iterate_lower_bound_) < 0) {
@@ -87,6 +111,7 @@ void BaseDeltaIterator::Seek(const Slice& k) {
 
 void BaseDeltaIterator::SeekForPrev(const Slice& k) {
   forward_ = false;
+  SetActivePrefix(k);
   base_iterator_->SeekForPrev(k);
   if (logical_comparator_ != nullptr && iterate_upper_bound_ != nullptr &&
       CompareLogical(k, *iterate_upper_bound_) >= 0) {
@@ -109,6 +134,7 @@ void BaseDeltaIterator::Next() {
   }
 
   if (!forward_) {
+    const std::string current_key = key().ToString();
     // Need to change direction
     // if our direction was backward and we're not equal, we have two states:
     // * both iterators are valid: we're already in a good state (current
@@ -118,9 +144,20 @@ void BaseDeltaIterator::Next() {
     equal_keys_ = false;
     if (!BaseValid()) {
       assert(DeltaValid());
-      base_iterator_->SeekToFirst();
+      if (logical_comparator_ != nullptr) {
+        // A hash base iterator becomes invalid at either edge of the active
+        // logical prefix. Re-enter it around the current merged key so changing
+        // direction cannot accidentally activate the DB's first prefix.
+        base_iterator_->Seek(current_key);
+      } else {
+        base_iterator_->SeekToFirst();
+      }
     } else if (!DeltaValid()) {
-      delta_iterator_->SeekToFirst();
+      if (logical_comparator_ != nullptr) {
+        delta_iterator_->Seek(current_key);
+      } else {
+        delta_iterator_->SeekToFirst();
+      }
     } else if (current_at_base_) {
       // Change delta from larger than base to smaller
       AdvanceDelta();
@@ -146,6 +183,7 @@ void BaseDeltaIterator::Prev() {
   }
 
   if (forward_) {
+    const std::string current_key = key().ToString();
     // Need to change direction
     // if our direction was backward and we're not equal, we have two states:
     // * both iterators are valid: we're already in a good state (current
@@ -155,9 +193,17 @@ void BaseDeltaIterator::Prev() {
     equal_keys_ = false;
     if (!BaseValid()) {
       assert(DeltaValid());
-      base_iterator_->SeekToLast();
+      if (logical_comparator_ != nullptr) {
+        base_iterator_->SeekForPrev(current_key);
+      } else {
+        base_iterator_->SeekToLast();
+      }
     } else if (!DeltaValid()) {
-      delta_iterator_->SeekToLast();
+      if (logical_comparator_ != nullptr) {
+        delta_iterator_->SeekForPrev(current_key);
+      } else {
+        delta_iterator_->SeekToLast();
+      }
     } else if (current_at_base_) {
       // Change delta from less advanced than base to more advanced
       AdvanceDelta();
@@ -405,11 +451,33 @@ bool BaseDeltaIterator::DeltaSatisfiesBounds(const Slice& key) const {
       CompareLogical(key, *iterate_lower_bound_) < 0) {
     return false;
   }
-  return iterate_upper_bound_ == nullptr ||
-         CompareLogical(key, *iterate_upper_bound_) < 0;
+  return (iterate_upper_bound_ == nullptr ||
+          CompareLogical(key, *iterate_upper_bound_) < 0) &&
+         SatisfiesActivePrefix(key);
 }
 
-bool BaseDeltaIterator::BaseValid() const { return base_iterator_->Valid(); }
+bool BaseDeltaIterator::SatisfiesActivePrefix(const Slice& key) const {
+  return !prefix_active_ ||
+         (prefix_extractor_->InDomain(key) &&
+          prefix_extractor_->Transform(key).compare(active_prefix_) == 0);
+}
+
+void BaseDeltaIterator::ClearActivePrefix() {
+  active_prefix_.clear();
+  prefix_active_ = false;
+}
+
+void BaseDeltaIterator::SetActivePrefix(const Slice& target) {
+  ClearActivePrefix();
+  if (prefix_same_as_start_ && prefix_extractor_->InDomain(target)) {
+    active_prefix_ = prefix_extractor_->Transform(target).ToString();
+    prefix_active_ = true;
+  }
+}
+
+bool BaseDeltaIterator::BaseValid() const {
+  return base_iterator_->Valid() && SatisfiesActivePrefix(base_iterator_->key());
+}
 bool BaseDeltaIterator::DeltaValid() const { return delta_iterator_->Valid(); }
 void BaseDeltaIterator::UpdateCurrent() {
 // Suppress false positive clang analyzer warnings.

@@ -141,7 +141,9 @@ LEVELING_MAX_WRITE_BUFFER_NUMBER = int(
     )
 )
 HASH_WRITE_BUFFER_SIZE = int(
-    os.environ.get("HASH_WRITE_BUFFER_SIZE", str(TARGET_FILE_SIZE_BASE * FANOUT))
+    # Production hash memtables apply the fanout multiplier internally so one
+    # aggregate flush yields roughly TARGET_FILE_SIZE_BASE per partition.
+    os.environ.get("HASH_WRITE_BUFFER_SIZE", str(TARGET_FILE_SIZE_BASE))
 )
 
 LEVEL0_FILE_NUM_COMPACTION_TRIGGER = int(

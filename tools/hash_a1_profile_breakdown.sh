@@ -95,7 +95,8 @@ COMMON_DB_ARGS=(
   "--num_hot_column_families=2"
   "--column_family_distribution=0,100"
   "--hash_fanout=$HASH_FANOUT"
-  "--write_buffer_size=$((TARGET_FILE_SIZE_BASE * HASH_FANOUT))"
+  # The hash memtable applies HASH_FANOUT to this base budget internally.
+  "--write_buffer_size=$TARGET_FILE_SIZE_BASE"
   "--max_write_buffer_number=2"
   "--hash_cuckoo_filter_enabled"
   "--hash_cuckoo_filter_capacity=$FILTER_CAPACITY"

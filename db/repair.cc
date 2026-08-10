@@ -66,6 +66,7 @@
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
+#include "db/hash_compaction_util.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "db/memtable.h"
@@ -157,7 +158,8 @@ class Repairer {
     MutableCFOptions mut_cf_opts(opts);
 
     VersionEdit edit;
-    edit.SetComparatorName(opts.comparator->Name());
+    edit.SetComparatorName(
+        ManifestComparatorNameForOptions(cf_name, sanitized_cf_opts));
     edit.SetLogNumber(0);
     edit.SetColumnFamily(cf_id);
     ColumnFamilyData* cfd;
@@ -684,7 +686,7 @@ class Repairer {
         // Record changes from this repair in VersionEdit, including files with
         // recovered epoch numbers
         VersionEdit edit;
-        edit.SetComparatorName(cfd->logical_user_comparator()->Name());
+        edit.SetComparatorName(ManifestComparatorName(cfd));
         edit.SetLogNumber(0);
         edit.SetNextFile(next_file_number_);
         edit.SetColumnFamily(cfd->GetID());
@@ -770,6 +772,13 @@ Status RepairDB(const std::string& dbname, const DBOptions& db_options,
   if (!status.ok()) {
     return status;
   }
+  for (const auto& descriptor : column_families) {
+    if (IsIndexColumnFamilyName(descriptor.name) &&
+        IsValidHashCompactionOptions(descriptor.options)) {
+      return Status::NotSupported(
+          "RepairDB cannot reconstruct hash logical levels from SST files");
+    }
+  }
 
   Repairer repairer(dbname, db_options, column_families, default_cf_opts,
                     ColumnFamilyOptions() /* unknown_cf_opts */,
@@ -788,6 +797,13 @@ Status RepairDB(const std::string& dbname, const DBOptions& db_options,
   Status status = GetDefaultCFOptions(column_families, &default_cf_opts);
   if (!status.ok()) {
     return status;
+  }
+  for (const auto& descriptor : column_families) {
+    if (IsIndexColumnFamilyName(descriptor.name) &&
+        IsValidHashCompactionOptions(descriptor.options)) {
+      return Status::NotSupported(
+          "RepairDB cannot reconstruct hash logical levels from SST files");
+    }
   }
 
   Repairer repairer(dbname, db_options, column_families, default_cf_opts,

@@ -11,6 +11,7 @@
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "db/error_handler.h"
 #include "db/periodic_task_scheduler.h"
 #include "monitoring/thread_status_updater.h"
@@ -100,6 +101,10 @@ Status DBImpl::TEST_CompactRange(int level, const Slice* begin,
   } else {
     auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
     cfd = cfh->cfd();
+  }
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "TEST_CompactRange is not supported for a hash index column family");
   }
   int output_level =
       (cfd->ioptions()->compaction_style == kCompactionStyleUniversal ||

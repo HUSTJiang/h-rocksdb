@@ -18,9 +18,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-// Legacy iterator for the retired partition-aware flush implementation. The
-// active hash flush path uses ordinary merged iterators clipped by hash range.
-// This remains available for regression tests and comparison.
+// Presents one hash bucket at a time from a stream ordered by the physical
+// hash-prefixed user key. Successive BuildTable calls consume the stream once.
 class HashPartitionedFlushIterator : public InternalIterator {
  public:
   HashPartitionedFlushIterator(InternalIterator* base_iter,
@@ -97,7 +96,18 @@ class HashPartitionedFlushIterator : public InternalIterator {
     return base_iter_->status();
   }
 
-  bool PrepareValue() override { return base_iter_->PrepareValue(); }
+  bool PrepareValue() override {
+    if (base_iter_->PrepareValue()) {
+      return true;
+    }
+    status_ = base_iter_->status();
+    if (status_.ok()) {
+      status_ = Status::Corruption(
+          "hash-partitioned flush failed to prepare an input value");
+    }
+    valid_ = false;
+    return false;
+  }
 
   uint32_t current_bucket() const {
     assert(valid_);

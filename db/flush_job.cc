@@ -92,9 +92,9 @@ const char* GetFlushReasonString(FlushReason flush_reason) {
 
 namespace {
 
-// Keep the previous iterator-driven implementation available for comparison,
-// but use the standard BuildTable path for production hash flushes.
-constexpr bool kUseLegacyHashPartitionedFlush = false;
+// Partition the already hash-ordered merged memtable stream in one pass. Each
+// partition still uses the ordinary synchronous BuildTable finalization path.
+constexpr bool kUseSinglePassHashPartitionedFlush = true;
 
 struct FlushOutputs {
   std::vector<FileMetaData> metas;
@@ -127,21 +127,6 @@ Status RejectHashFlushRangeTombstones(const autovector<MemTable*>& mems,
   // Refuse it here rather than silently dropping it or comparing it with a
   // four-byte physical partition boundary.
   for (MemTable* mem : mems) {
-    Arena point_arena;
-    ScopedArenaIterator point_iter(
-        mem->NewIterator(read_options, &point_arena));
-    uint64_t point_entries = 0;
-    for (point_iter->SeekToFirst(); point_iter->Valid(); point_iter->Next()) {
-      ++point_entries;
-    }
-    if (!point_iter->status().ok()) {
-      return point_iter->status();
-    }
-    if (point_entries != mem->num_entries()) {
-      return Status::Corruption(
-          "hash flush memtable contains an unrewritten range tombstone");
-    }
-
     std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
         mem->NewRangeTombstoneIterator(read_options, kMaxSequenceNumber,
                                        immutable_memtable));
@@ -510,8 +495,6 @@ Status FlushJob::MemPurge() {
   // or at least range tombstones, copy over the info
   // to the new memtable.
   if (iter->Valid() || !range_del_agg->IsEmpty()) {
-    // Hash-split flush uses one aggregate memtable budget for all output
-    // buckets. Keep the experimental mempurge fallback on the same budget.
     size_t maxSize = mutable_cf_options_.write_buffer_size;
     const uint32_t hash_fanout = cfd_->ioptions()->hash_fanout;
     if (UsesHashCompaction(cfd_) && hash_fanout > 1) {
@@ -1065,10 +1048,7 @@ Status FlushJob::WriteLevel0Table() {
         flush_outputs.blob_file_additions = std::move(blob_file_additions);
       }
     } else {
-      // Legacy iterator-driven partitioned flush is retained below for
-      // debugging and comparison, but is intentionally not on the active
-      // path.
-      if (kUseLegacyHashPartitionedFlush) {
+      if (kUseSinglePassHashPartitionedFlush) {
       ROCKS_LOG_INFO(db_options_.info_log,
                      "[%s] [JOB %d] Level-0 partitioned flush (%u partitions): "
                      "started",
@@ -1109,12 +1089,7 @@ Status FlushJob::WriteLevel0Table() {
         std::shared_ptr<HashFilterDelta> hash_filter_delta;
         std::vector<BlobFileAddition> blob_file_additions;
         IOStatus io_status;
-        TableFileFinalizer finalizer;
       };
-      // TableFileFinalizer captures pointers to the corresponding metadata.
-      // A deque keeps PendingPartitionOutput addresses stable even if a
-      // malformed/non-monotonic input would produce more outputs than the
-      // expected fanout.
       std::deque<PendingPartitionOutput> pending_outputs;
       Arena partition_arena;
       std::vector<InternalIterator*> memtable_iters;
@@ -1161,7 +1136,7 @@ Status FlushJob::WriteLevel0Table() {
             &pending.table_properties, write_hint, full_history_ts_low,
             blob_callback_, base_, &pending.num_input_entries,
             &pending.payload_bytes, &pending.garbage_bytes,
-            pending.hash_filter_delta.get(), &pending.finalizer);
+            pending.hash_filter_delta.get());
         pending.io_status.PermitUncheckedError();
         if (!s.ok()) {
           pending_outputs.pop_back();
@@ -1174,36 +1149,6 @@ Status FlushJob::WriteLevel0Table() {
 
         if (!partitioned_iter.HasPendingData()) {
           break;
-        }
-      }
-
-      constexpr size_t kMaxParallelFinalizations = 4;
-      std::vector<Status> finalization_statuses(pending_outputs.size());
-      for (size_t begin = 0; begin < pending_outputs.size();
-           begin += kMaxParallelFinalizations) {
-        const size_t end = std::min(begin + kMaxParallelFinalizations,
-                                    pending_outputs.size());
-        std::vector<port::Thread> finalization_threads;
-        finalization_threads.reserve(end - begin);
-        for (size_t i = begin; i < end; ++i) {
-          if (!pending_outputs[i].finalizer.valid()) {
-            continue;
-          }
-          finalization_threads.emplace_back([&pending_outputs,
-                                             &finalization_statuses, i]() {
-            finalization_statuses[i] =
-                pending_outputs[i].finalizer.Finalize();
-          });
-        }
-        for (auto& thread : finalization_threads) {
-          thread.join();
-        }
-      }
-
-      for (size_t i = 0; i < pending_outputs.size(); ++i) {
-        pending_outputs[i].finalizer.AccumulateIOStats();
-        if (s.ok() && !finalization_statuses[i].ok()) {
-          s = finalization_statuses[i];
         }
       }
 
@@ -1232,7 +1177,7 @@ Status FlushJob::WriteLevel0Table() {
                   std::make_shared<HashFilterDelta>();
             }
             flush_outputs.hash_filter_delta->MergeFrom(
-                *pending.hash_filter_delta);
+                std::move(*pending.hash_filter_delta));
           }
         }
       }
@@ -1405,7 +1350,7 @@ Status FlushJob::WriteLevel0Table() {
                   std::make_shared<HashFilterDelta>();
             }
             flush_outputs.hash_filter_delta->MergeFrom(
-                *partition_hash_filter_delta);
+                std::move(*partition_hash_filter_delta));
           }
         }
 

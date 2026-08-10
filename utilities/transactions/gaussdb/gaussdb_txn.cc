@@ -5,6 +5,8 @@
 
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
+#include <limits>
+
 #include "db/db_impl/db_impl.h"
 #include "db/hash_compaction_util.h"
 #include "logging/logging.h"
@@ -171,11 +173,23 @@ Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
                           const bool assume_tracked) {
   return HandleWrite([&]() {
-    Status s = GetBatchForWrite()->Delete(column_family, key);
-    if (s.ok()) {
-      num_deletes_++;
+    if (!UsesHashCompaction(column_family)) {
+      // Keep the pre-existing GaussDB transaction behavior for every native
+      // CF, including index.hash_fanout=0. Hash-routed index deletes need the
+      // TransactionBaseImpl path because it performs the extra tracking
+      // required by the physical rewrite.
+      Status s = GetBatchForWrite()->Delete(column_family, key);
+      if (s.ok()) {
+        num_deletes_++;
+      }
+      return s;
     }
-    return s;
+    // Keep Delete on the same GaussDB transaction path as Put and Merge.
+    // In particular, TransactionBaseImpl performs TryLock(), snapshot
+    // validation, and logical-key tracking before appending to the batch.
+    // The hash index adapter adds its physical prefix only later, at the
+    // WriteBatch-to-memtable boundary.
+    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
 }
 
@@ -183,11 +197,14 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
                           const SliceParts& key,
                           const bool assume_tracked) {
   return HandleWrite([&]() {
-    Status s = GetBatchForWrite()->Delete(column_family, key);
-    if (s.ok()) {
-      num_deletes_++;
+    if (!UsesHashCompaction(column_family)) {
+      Status s = GetBatchForWrite()->Delete(column_family, key);
+      if (s.ok()) {
+        num_deletes_++;
+      }
+      return s;
     }
-    return s;
+    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
   });
 }
 
@@ -195,11 +212,15 @@ Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const Slice& key,
                                 const bool assume_tracked) {
   return HandleWrite([&]() {
-    Status s = TransactionBaseImpl::GetBatchForWrite()->SingleDelete(column_family, key);
-    if (s.ok()) {
-      TransactionBaseImpl::num_deletes_++;
+    if (!UsesHashCompaction(column_family)) {
+      Status s = GetBatchForWrite()->SingleDelete(column_family, key);
+      if (s.ok()) {
+        num_deletes_++;
+      }
+      return s;
     }
-    return s;
+    return TransactionBaseImpl::SingleDelete(column_family, key,
+                                              assume_tracked);
   });
 }
 
@@ -207,11 +228,15 @@ Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const SliceParts& key,
                                 const bool assume_tracked) {
   return HandleWrite([&]() {
-    Status s = TransactionBaseImpl::GetBatchForWrite()->SingleDelete(column_family, key);
-    if (s.ok()) {
-      TransactionBaseImpl::num_deletes_++;
+    if (!UsesHashCompaction(column_family)) {
+      Status s = GetBatchForWrite()->SingleDelete(column_family, key);
+      if (s.ok()) {
+        num_deletes_++;
+      }
+      return s;
     }
-    return s;
+    return TransactionBaseImpl::SingleDelete(column_family, key,
+                                              assume_tracked);
   });
 }
 
@@ -369,6 +394,13 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     if (!s.ok()) {
       return s;
     }
+    if (db_impl_->hash_index_cf_id_.load(std::memory_order_acquire) !=
+        std::numeric_limits<uint32_t>::max()) {
+      batch = GetWriteBatch()->GetWriteBatch();
+      if (batch->Count() == 0 && unprep_seqs_.empty()) {
+        return Status::OK();
+      }
+    }
   }
 
   Status s;
@@ -403,9 +435,50 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   }
 
   assert(s.ok());
-  const bool include_data = (batch->Count() != 0);
-  // For each duplicate key we account for a new sub-batch
-  size_t batch_cnt = include_data ? GetWriteBatch()->SubBatchCnt() : 1;
+  // For each duplicate key we account for a new sub-batch. A hash DeleteRange
+  // can be rewritten to no point deletes, so this preliminary value must be
+  // updated after preparing the physical batch below.
+  size_t batch_cnt = batch->Count() != 0 ? GetWriteBatch()->SubBatchCnt() : 1;
+
+  // Hash index DeleteRange is rewritten to point deletes before it reaches the
+  // memtable. The rewrite can change both the record count and duplicate-key
+  // sub-batch boundaries, so the original WriteBatchWithIndex count is no
+  // longer valid for GaussDB's sequence-to-CSN mapping. Prepare the batch
+  // here, rather than letting WriteImpl prepare it again, then pass the same
+  // context through the write.
+  std::unique_ptr<HashIndexWriteContext> hash_index_write_context;
+  WriteBatch* prepared_batch = batch;
+  if (db_impl_->hash_index_cf_id_.load(std::memory_order_acquire) !=
+      std::numeric_limits<uint32_t>::max()) {
+    s = db_impl_->PrepareHashIndexWrite(batch, &hash_index_write_context,
+                                        &prepared_batch);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  batch = prepared_batch;
+  const bool include_data = batch->Count() != 0;
+  if (hash_index_write_context != nullptr && !include_data && !prepared) {
+    // A hash DeleteRange that matches neither persisted nor transaction-local
+    // keys is a no-op. Do not allocate a GaussDB unprepared sequence or add a
+    // phantom CSN-log entry merely because the original logical batch had a
+    // range-delete record.
+    const bool kClear = true;
+    TransactionBaseImpl::InitWriteBatch(kClear);
+    return Status::OK();
+  }
+  if (hash_index_write_context != nullptr &&
+      hash_index_write_context->delete_range_expanded()) {
+    auto comparators = gaussdb_->GetCFComparatorMap();
+    SubBatchCounter counter(*comparators);
+    s = batch->Iterate(&counter);
+    if (!s.ok()) {
+      return s;
+    }
+    batch_cnt = counter.BatchCount();
+  }
+  assert(batch_cnt > 0);
+
   // update_lsn_log better to be called in the pre-release callback otherwise
   // there is a non-zero chance of max advancing prepare_seq and readers assume
   // the data as committed. Also having it in the PreReleaseCallback allows
@@ -424,7 +497,9 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   s = db_impl_->WriteImpl(write_options_, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
-                          &update_lsn_log);
+                          &update_lsn_log,
+                          /*post_memtable_callback=*/nullptr,
+                          hash_index_write_context.get());
   if (!s.ok()) {
     if (prepared && need_two_phase_handle_) {
       assert(two_phase_handle_);
@@ -1057,10 +1132,10 @@ Iterator* GaussdbTxn::GetIterator(const ReadOptions& options,
   Iterator* db_iter = gaussdb_->NewIterator(options, column_family, this);
   assert(db_iter);
 
-  // Hash Index CF iterators translate physical hash-prefixed keys back to
-  // logical keys. Merge the transaction's logical-key batch only on that
-  // path: other column families, and index CFs with hash_fanout == 0, retain
-  // their existing GaussDB iterator semantics.
+  // The pre-existing GaussDB iterator contract returns the DB iterator itself
+  // for ordinary CFs. Hash Index CFs are the sole special case: their DB
+  // iterator exposes logical keys after translating physical hash-prefixed
+  // keys, so merge the transaction-local logical-key batch on that path.
   if (!UsesHashCompaction(column_family)) {
     active_iterators_.push_back(db_iter);
     db_iter->RegisterCleanup(CleanupGaussdbTxnWBWIIterator, this, db_iter);

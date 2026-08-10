@@ -337,16 +337,20 @@ Iterator* WriteBatchWithIndex::NewIteratorWithBase(
                            &rep->write_batch, &rep->comparator);
   const Comparator* comparator = GetWriteBatchUserComparator(column_family);
   const Comparator* logical_comparator = nullptr;
+  std::shared_ptr<const SliceTransform> prefix_extractor;
   if (UsesHashCompaction(column_family)) {
     const auto* cfh =
         static_cast_with_check<const ColumnFamilyHandleImpl>(column_family);
     logical_comparator = cfh->cfd()->logical_user_comparator();
+    prefix_extractor =
+        cfh->cfd()->GetLatestMutableCFOptions()->prefix_extractor;
   }
   if (comparator == nullptr) {
     comparator = GetColumnFamilyUserComparator(column_family);
   }
   return new BaseDeltaIterator(column_family, base_iterator, wbwiii,
-                               comparator, logical_comparator, read_options);
+                               comparator, logical_comparator,
+                               std::move(prefix_extractor), read_options);
 }
 
 Iterator* WriteBatchWithIndex::NewIteratorWithBase(Iterator* base_iterator) {
@@ -354,7 +358,8 @@ Iterator* WriteBatchWithIndex::NewIteratorWithBase(Iterator* base_iterator) {
   auto wbwiii = new WBWIIteratorImpl(0, &(rep->skip_list), &rep->write_batch,
                                      &rep->comparator);
   return new BaseDeltaIterator(nullptr, base_iterator, wbwiii,
-                               rep->comparator.default_comparator(), nullptr);
+                               rep->comparator.default_comparator(), nullptr,
+                               nullptr);
 }
 
 Status WriteBatchWithIndex::Put(ColumnFamilyHandle* column_family,

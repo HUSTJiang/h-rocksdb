@@ -5,6 +5,8 @@
 
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
+#include <limits>
+
 #include "db/arena_wrapped_db_iter.h"
 #include "db/hash_compaction_util.h"
 #include "db/hash_index_iterator.h"
@@ -662,10 +664,13 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
 
   std::unique_ptr<HashIndexWriteContext> hash_index_write_context;
   WriteBatch* prepared_batch = batch;
-  Status prepare_status = db_impl_->PrepareHashIndexWrite(
-      batch, &hash_index_write_context, &prepared_batch);
-  if (!prepare_status.ok()) {
-    return prepare_status;
+  if (db_impl_->hash_index_cf_id_.load(std::memory_order_acquire) !=
+      std::numeric_limits<uint32_t>::max()) {
+    Status prepare_status = db_impl_->PrepareHashIndexWrite(
+        batch, &hash_index_write_context, &prepared_batch);
+    if (!prepare_status.ok()) {
+      return prepare_status;
+    }
   }
   batch = prepared_batch;
   if (batch->Count() == 0) {

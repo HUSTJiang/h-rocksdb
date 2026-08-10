@@ -88,6 +88,10 @@ class HashCuckooFilterManager {
       const std::shared_ptr<HashFilterVersionState>& state,
       uint32_t partition_id, uint64_t hash_key, KSE* kse,
       uint16_t* block_ordinal = nullptr) const;
+  HashFilterLookupResult LookupInFilter(
+      const HashFilterVersionState::ImmutablePartitionLookupView& view,
+      uint64_t hash_key, KSE* kse,
+      uint16_t* block_ordinal = nullptr) const;
   bool TryStartPartitionLoad(
       const std::shared_ptr<HashFilterVersionState>& state,
       uint32_t partition_id) const;
@@ -140,6 +144,11 @@ class HashCuckooFilterManager {
     std::atomic<uint64_t> filter_probe_misses{0};
     std::atomic<uint64_t> filter_probe_overflow_misses{0};
     std::atomic<uint64_t> filter_probe_unavailable{0};
+    std::atomic<uint64_t> authoritative_notfound_shortcuts{0};
+    std::atomic<uint64_t> bottom_probe_misses{0};
+    std::atomic<uint64_t> bottom_probe_version_mismatches{0};
+    std::atomic<uint64_t> route_fallback_metadata_unavailable{0};
+    std::atomic<uint64_t> route_fallback_block_key_mismatch{0};
   };
 
   uint32_t default_capacity_;

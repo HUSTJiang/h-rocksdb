@@ -2262,6 +2262,22 @@ void InternalStats::DumpHashLevelStats(std::string* value) {
              op_stats.filter_probe_overflow_misses,
              op_stats.filter_probe_unavailable);
     value->append(buf);
+    snprintf(buf, sizeof(buf),
+             "Hash authoritative NotFound shortcuts: %" PRIu64 "\n\n",
+             op_stats.authoritative_notfound_shortcuts);
+    value->append(buf);
+    snprintf(buf, sizeof(buf),
+             "Hash Bottom probe misses: %" PRIu64
+             " (version mismatches %" PRIu64 ")\n\n",
+             op_stats.bottom_probe_misses,
+             op_stats.bottom_probe_version_mismatches);
+    value->append(buf);
+    snprintf(buf, sizeof(buf),
+             "Hash route ordinary fallbacks: metadata unavailable %" PRIu64
+             ", block/key mismatch %" PRIu64 "\n\n",
+             op_stats.route_fallback_metadata_unavailable,
+             op_stats.route_fallback_block_key_mismatch);
+    value->append(buf);
   }
 }
 

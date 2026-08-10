@@ -1855,7 +1855,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
         if (hash_filter_delta == nullptr) {
           hash_filter_delta = std::make_shared<HashFilterDelta>();
         }
-        hash_filter_delta->MergeFrom(*partition_hash_filter_delta);
+        hash_filter_delta->MergeFrom(std::move(*partition_hash_filter_delta));
       }
     }
 
@@ -1907,7 +1907,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
           // WAL recovery can flush the same CF more than once before its
           // VersionEdit is installed. Keep every batch in lockstep with the
           // SST additions instead of replacing the previous filter delta.
-          accumulated_delta->MergeFrom(*hash_filter_delta);
+          accumulated_delta->MergeFrom(std::move(*hash_filter_delta));
         } else {
           edit->SetHashFilterDelta(std::move(hash_filter_delta));
         }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -471,6 +472,7 @@ HashCompactionBuilder::FindOverlappingLastLevelFiles(
     const std::vector<uint32_t>& child_partition_ids,
     const InternalKey& smallest, const InternalKey& largest) const {
   LastLevelOverlap overlap;
+  std::unordered_set<uint64_t> selected_file_numbers;
   const auto& files_by_partition = vstorage_->FilesByPartition();
   const Comparator* ucmp = picker_->icmp()->user_comparator();
 
@@ -494,7 +496,12 @@ HashCompactionBuilder::FindOverlappingLastLevelFiles(
         overlap.has_being_compacted = true;
         return overlap;
       }
-      overlap.files.push_back(f);
+      // Bottom SSTs can span adjacent child partitions and are consequently
+      // indexed under every covered partition. Include each physical file only
+      // once in a penultimate-to-bottom compaction.
+      if (selected_file_numbers.insert(f->fd.GetNumber()).second) {
+        overlap.files.push_back(f);
+      }
     }
   }
   return overlap;

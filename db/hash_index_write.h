@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <atomic>
 
 #include "rocksdb/status.h"
 
@@ -30,9 +31,9 @@ class HashIndexWriteGate {
  private:
   std::mutex mutex_;
   std::condition_variable cv_;
-  uint64_t active_readers_ = 0;
-  uint64_t waiting_writers_ = 0;
-  bool writer_active_ = false;
+  std::atomic<uint64_t> active_readers_{0};
+  std::atomic<uint64_t> waiting_writers_{0};
+  std::atomic<bool> writer_active_{false};
 };
 
 // Kept alive through transaction bookkeeping and the final WriteThread call.
@@ -43,7 +44,12 @@ class HashIndexWriteContext {
   HashIndexWriteContext(const HashIndexWriteContext&) = delete;
   HashIndexWriteContext& operator=(const HashIndexWriteContext&) = delete;
 
-  WriteBatch* batch() const { return batch_; }
+  // The context is created with the caller's logical batch, but a hash
+  // DeleteRange may replace it with rewritten_batch_.  WriteImpl validates
+  // that the context belongs to the exact batch being written.
+  WriteBatch* batch() const {
+    return rewritten_batch_ != nullptr ? rewritten_batch_.get() : batch_;
+  }
   bool delete_range_expanded() const { return delete_range_expanded_; }
   bool requires_isolation() const {
     return gate_mode_ == HashIndexWriteGate::Mode::kExclusive;

@@ -26,6 +26,7 @@
 #include "table/table_reader.h"
 #include "trace_replay/block_cache_tracer.h"
 #include "util/coro_utils.h"
+#include "util/hash_filter_types.h"
 #include "util/kse_helper.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -125,7 +126,9 @@ class TableCache {
       const std::shared_ptr<const SliceTransform>& prefix_extractor,
       HistogramImpl* file_read_hist, bool skip_filters, int level,
       size_t max_file_size_for_l0_meta_pin,
-      uint16_t hash_route_block_ordinal);
+      uint16_t hash_route_block_ordinal,
+      bool* hash_route_ordinary_fallback = nullptr,
+      HashRouteFallbackReason* hash_route_fallback_reason = nullptr);
 
   // Return the range delete tombstone iterator of the file specified by
   // `file_meta`.

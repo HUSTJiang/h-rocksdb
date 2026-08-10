@@ -264,12 +264,14 @@ class HashIndexIterator final : public Iterator {
 
   bool SatisfiesActivePrefix(const std::string& key) const {
     return !prefix_active_ ||
-           prefix_extractor_->Transform(key).compare(active_prefix_) == 0;
+           (prefix_extractor_->InDomain(key) &&
+            prefix_extractor_->Transform(key).compare(active_prefix_) == 0);
   }
 
   void SetActivePrefix(const Slice& target) {
     prefix_active_ = read_options_.prefix_same_as_start &&
-                     prefix_extractor_ != nullptr;
+                     prefix_extractor_ != nullptr &&
+                     prefix_extractor_->InDomain(target);
     active_prefix_.clear();
     if (prefix_active_) {
       active_prefix_ = prefix_extractor_->Transform(target).ToString();

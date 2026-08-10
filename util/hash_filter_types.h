@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,6 +22,12 @@
 #include "kse_helper.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+enum class HashRouteFallbackReason : uint8_t {
+  kNone = 0,
+  kMetadataUnavailable,
+  kBlockKeyMismatch,
+};
 
 enum class HashFilterLookupResult : uint8_t {
   kHit,
@@ -195,6 +202,11 @@ struct HashFilterOperationStats {
   uint64_t filter_probe_misses = 0;
   uint64_t filter_probe_overflow_misses = 0;
   uint64_t filter_probe_unavailable = 0;
+  uint64_t authoritative_notfound_shortcuts = 0;
+  uint64_t bottom_probe_misses = 0;
+  uint64_t bottom_probe_version_mismatches = 0;
+  uint64_t route_fallback_metadata_unavailable = 0;
+  uint64_t route_fallback_block_key_mismatch = 0;
 
   void RecordFilterAddAttempt(const bool overflow) {
     ++filter_add_attempts;
@@ -362,6 +374,33 @@ class HashFilterDelta {
           delta.bucket_miss_inexact_keys.begin(),
           delta.bucket_miss_inexact_keys.end());
     }
+  }
+
+  void MergeFrom(HashFilterDelta&& other) {
+    from_compaction_ = from_compaction_ || other.from_compaction_;
+    inexact_miss_partitions_.insert(
+        std::make_move_iterator(other.inexact_miss_partitions_.begin()),
+        std::make_move_iterator(other.inexact_miss_partitions_.end()));
+    for (auto& [partition_id, delta] : other.partitions_) {
+      auto [it, inserted] =
+          partitions_.try_emplace(partition_id, std::move(delta));
+      if (inserted) {
+        continue;
+      }
+      auto& target = it->second;
+      target.upserts.insert(target.upserts.end(),
+                            std::make_move_iterator(delta.upserts.begin()),
+                            std::make_move_iterator(delta.upserts.end()));
+      target.deletes.insert(target.deletes.end(),
+                            std::make_move_iterator(delta.deletes.begin()),
+                            std::make_move_iterator(delta.deletes.end()));
+      target.bucket_miss_inexact_keys.insert(
+          target.bucket_miss_inexact_keys.end(),
+          std::make_move_iterator(delta.bucket_miss_inexact_keys.begin()),
+          std::make_move_iterator(delta.bucket_miss_inexact_keys.end()));
+    }
+    other.partitions_.clear();
+    other.inexact_miss_partitions_.clear();
   }
 
   void MarkFromCompaction() { from_compaction_ = true; }
@@ -741,7 +780,6 @@ struct HashFilterVersionState {
   }
 
   bool IsPartitionMissAuthoritative(const uint32_t partition_id) const {
-    StateLock state_lock(*this);
     return IsPartitionMissAuthoritative(partition_id,
                                         HasUnavailablePartitions(),
                                         HasInexactMissPartitions());
@@ -750,11 +788,12 @@ struct HashFilterVersionState {
   bool IsPartitionMissAuthoritative(const uint32_t partition_id,
                                     const bool has_unavailable_partitions,
                                     const bool has_inexact_miss_partitions) const {
-    StateLock state_lock(*this);
     if (!has_unavailable_partitions && !has_inexact_miss_partitions) {
       return true;
     }
-    if (has_unavailable_partitions && IsPartitionUnavailable(partition_id)) {
+    if (has_unavailable_partitions &&
+        unavailable_partitions.find(partition_id) !=
+            unavailable_partitions.end()) {
       return false;
     }
     if (!has_inexact_miss_partitions) {
@@ -766,7 +805,6 @@ struct HashFilterVersionState {
 
   bool IsBucketMissAuthoritative(const uint32_t partition_id,
                                  const uint64_t filter_key) const {
-    StateLock state_lock(*this);
     return IsBucketMissAuthoritative(partition_id, filter_key,
                                      HasBucketMissEntries());
   }
@@ -774,7 +812,6 @@ struct HashFilterVersionState {
   bool IsBucketMissAuthoritative(const uint32_t partition_id,
                                  const uint64_t filter_key,
                                  const bool has_bucket_miss_entries) const {
-    StateLock state_lock(*this);
     if (!has_bucket_miss_entries) {
       return true;
     }
@@ -790,7 +827,6 @@ struct HashFilterVersionState {
 
   bool HasHashCollision(const uint32_t partition_id,
                         const uint64_t filter_key) const {
-    StateLock state_lock(*this);
     if (!HasBucketMissEntries()) {
       return false;
     }
@@ -802,6 +838,80 @@ struct HashFilterVersionState {
 
   bool IsBucketMissAuthoritative(const uint64_t filter_key) const {
     return IsBucketMissAuthoritative(/*partition_id=*/0, filter_key);
+  }
+
+  struct ImmutableLookupView {
+    const CuckooFilter* base_filter = nullptr;
+    bool hash_collision = false;
+    bool unavailable = false;
+  };
+
+  struct ImmutablePartitionLookupView {
+    const CuckooFilter* base_filter = nullptr;
+    const BucketMissBitSet* bucket_miss_bits = nullptr;
+    size_t bucket_miss_bucket_count = 0;
+    bool unavailable = false;
+
+    bool HasHashCollision(const uint64_t filter_key) const {
+      if (bucket_miss_bits == nullptr) {
+        return false;
+      }
+      const size_t collision_bit =
+          bucket_miss_bucket_count == 1
+              ? 0
+              : 2 * static_cast<size_t>(
+                        filter_key %
+                        std::max<size_t>(1, bucket_miss_bucket_count / 2)) +
+                    1;
+      return bucket_miss_bits->test(collision_bit,
+                                    std::memory_order_relaxed);
+    }
+  };
+
+  ImmutablePartitionLookupView GetImmutablePartitionLookupView(
+      const uint32_t partition_id) const {
+    ImmutablePartitionLookupView view;
+    view.bucket_miss_bucket_count = bucket_miss_bucket_count_;
+    if (HasBucketMissEntries()) {
+      const auto miss_it = bucket_miss_buckets_.find(partition_id);
+      if (miss_it != bucket_miss_buckets_.end()) {
+        view.bucket_miss_bits = &miss_it->second;
+      }
+    }
+    if (HasUnavailablePartitions()) {
+      view.unavailable = unavailable_partitions.find(partition_id) !=
+                         unavailable_partitions.end();
+    }
+    const auto filter_it = partitions.find(partition_id);
+    if (filter_it != partitions.end()) {
+      view.base_filter = filter_it->second.get();
+    }
+    return view;
+  }
+
+  // No-generation-store states are published by copy-on-write. Keep this
+  // read-only path lock-free; the owning shared_ptr held by the caller keeps
+  // the state and its filters alive for the duration of the lookup.
+  ImmutableLookupView GetImmutableLookupView(
+      const uint32_t partition_id, const uint64_t filter_key) const {
+    ImmutableLookupView view;
+    if (HasBucketMissEntries()) {
+      const auto miss_it = bucket_miss_buckets_.find(partition_id);
+      if (miss_it != bucket_miss_buckets_.end()) {
+        view.hash_collision = miss_it->second.test(
+            BucketMissCollisionBitIndex(filter_key),
+            std::memory_order_relaxed);
+      }
+    }
+    if (HasUnavailablePartitions()) {
+      view.unavailable = unavailable_partitions.find(partition_id) !=
+                         unavailable_partitions.end();
+    }
+    const auto filter_it = partitions.find(partition_id);
+    if (filter_it != partitions.end()) {
+      view.base_filter = filter_it->second.get();
+    }
+    return view;
   }
 
   // Return a shared_ptr copy so the filter object remains alive after the

@@ -253,11 +253,13 @@ class ColumnFamilyTestBase : public testing::Test {
       // Verify the CF options of the returned CF handle.
       ColumnFamilyDescriptor desc;
       ASSERT_OK(handles_[cfi]->GetDescriptor(&desc));
-      // Need to sanitize the default column family options before comparing
-      // them.
+      // Sanitize according to the actual CF name. Hash options are meaningful
+      // only for the index CF, and fanout=0 is the native path whose hash-only
+      // fields are stripped before persistence.
       ASSERT_OK(RocksDBOptionsParser::VerifyCFOptions(
           ConfigOptions(), desc.options,
-          SanitizeOptions(dbfull()->immutable_db_options(), current_cf_opt)));
+          SanitizeOptionsForCFName(dbfull()->immutable_db_options(),
+                                   current_cf_opt, cfs[i])));
       cfi++;
     }
   }
@@ -3457,6 +3459,16 @@ TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
   ASSERT_EQ(index_opts.hash_filter_min_residency_time_micros, 0u);
   ASSERT_EQ(index_opts.sst_partitioner_factory, nullptr);
   ASSERT_OK(ColumnFamilyData::ValidateOptions(raw_db_options, index_opts));
+}
+
+TEST(ColumnFamilyTest, DisabledHashFanoutIgnoresRawHashOnlyOptions) {
+  DBOptions db_options;
+  ColumnFamilyOptions cf_options;
+  cf_options.hash_fanout = 0;
+  // Leave all hash-only fields at their public defaults. fanout=0 must still
+  // validate because these options are inactive in native mode.
+  ASSERT_TRUE(cf_options.hash_cuckoo_filter_enabled);
+  ASSERT_OK(ColumnFamilyData::ValidateOptions(db_options, cf_options));
 }
 
 TEST(ColumnFamilyTest, InvalidHashOptionsAreIgnoredForNonIndexCF) {

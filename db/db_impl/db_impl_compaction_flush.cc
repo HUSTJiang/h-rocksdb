@@ -1339,6 +1339,14 @@ Status DBImpl::CompactFilesImpl(
     CompactionJobInfo* compaction_job_info) {
   mutex_.AssertHeld();
 
+  // CompactFiles selects physical levels and an arbitrary caller-provided file
+  // set. Hash compaction instead requires a complete logical partition group
+  // and computes its destination partitions through HashCompactionPicker.
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "CompactFiles is not supported for a hash index column family");
+  }
+
   if (shutting_down_.load(std::memory_order_acquire)) {
     return Status::ShutdownInProgress();
   }

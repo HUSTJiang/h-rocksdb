@@ -16,6 +16,7 @@
 #include "options/options_helper.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
+#include "util/scope_guard.h"
 
 namespace ROCKSDB_NAMESPACE {
 // Convenience methods
@@ -180,16 +181,42 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
     return Status::InvalidArgument("Batch is nullptr!");
   }
 
+  bool lightweight_hash_point_gate_locked = false;
+  auto lightweight_hash_point_gate_guard = MakeScopeGuard([&]() {
+    if (lightweight_hash_point_gate_locked) {
+      hash_index_write_gate_.Unlock(this, HashIndexWriteGate::Mode::kShared);
+    }
+  });
+
   std::unique_ptr<HashIndexWriteContext> owned_hash_index_write_context;
   if (hash_index_write_context == nullptr) {
-    WriteBatch* prepared_batch = my_batch;
-    Status prepare_status = PrepareHashIndexWrite(
-        my_batch, &owned_hash_index_write_context, &prepared_batch);
-    if (!prepare_status.ok()) {
-      return prepare_status;
+    // Keep the native WriteImpl path exact when no hash Index CF is active.
+    // Besides avoiding overhead, this prevents hash-specific content-flag
+    // discovery from changing validation behavior for malformed/native
+    // batches when hash_fanout=0.
+    if (hash_index_cf_id_.load(std::memory_order_acquire) !=
+        std::numeric_limits<uint32_t>::max()) {
+      const bool common_point_batch =
+          !my_batch->HasDeleteRange() && !my_batch->HasSingleDelete() &&
+          !my_batch->HasBeginPrepare() && !my_batch->HasEndPrepare() &&
+          !my_batch->HasCommit() && !my_batch->HasRollback();
+      if (common_point_batch) {
+        Status gate_status = LockHashIndexPointWriteIfNeeded(
+            my_batch, &lightweight_hash_point_gate_locked);
+        if (!gate_status.ok()) {
+          return gate_status;
+        }
+      } else {
+        WriteBatch* prepared_batch = my_batch;
+        Status prepare_status = PrepareHashIndexWrite(
+            my_batch, &owned_hash_index_write_context, &prepared_batch);
+        if (!prepare_status.ok()) {
+          return prepare_status;
+        }
+        my_batch = prepared_batch;
+        hash_index_write_context = owned_hash_index_write_context.get();
+      }
     }
-    my_batch = prepared_batch;
-    hash_index_write_context = owned_hash_index_write_context.get();
   } else if (hash_index_write_context->db_ != this ||
              hash_index_write_context->batch() != my_batch) {
     return Status::InvalidArgument("invalid hash index write context");

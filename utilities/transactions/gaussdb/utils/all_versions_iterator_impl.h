@@ -83,7 +83,9 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
  private:
   void FindValid() override;
   void ClearBeforeSeek() override;
-  void KeepLastValidKey(const ParsedInternalKey& key, const Xid& xid);
+  void KeepLastValidKey(const ParsedInternalKey& key,
+                        const Slice& logical_user_key,
+                        const CommitSequenceNumber& csn);
 
  private:
   // last_valid_key_.user_key is only valid before next Next()

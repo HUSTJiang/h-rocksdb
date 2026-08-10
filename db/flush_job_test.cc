@@ -19,6 +19,7 @@
 #include "db/blob/blob_index.h"
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "db/hash_partitioned_flush_iterator.h"
 #include "db/version_set.h"
 #include "file/filename.h"
@@ -108,13 +109,18 @@ class UnorderedInternalIterator final : public InternalIterator {
 
 std::string MakeHashInternalKeyForFlushTest(uint32_t hash_value,
                                             char suffix, SequenceNumber seq) {
-  std::string user_key;
-  user_key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
-  user_key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
-  user_key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
-  user_key.push_back(static_cast<char>(hash_value & 0xff));
-  user_key.push_back(suffix);
-  return InternalKey(user_key, seq, kTypeValue).Encode().ToString();
+  const uint32_t target_bucket = hash_value >> 30;
+  std::string logical_key;
+  for (uint32_t nonce = 0;; ++nonce) {
+    logical_key.assign(1, suffix);
+    logical_key.append(std::to_string(nonce));
+    if ((HashKeyAdapter::GetHashValue(logical_key) >> 30) == target_bucket) {
+      break;
+    }
+  }
+  std::string stored_key;
+  HashKeyAdapter::MakeStoredUserKey(&stored_key, logical_key);
+  return InternalKey(stored_key, seq, kTypeValue).Encode().ToString();
 }
 
 }  // namespace
@@ -165,7 +171,8 @@ class FlushJobTestBase : public testing::Test {
       VersionEdit new_cf;
       new_cf.AddColumnFamily(column_family_names_[i]);
       new_cf.SetColumnFamily(cf_id++);
-      new_cf.SetComparatorName(ucmp_->Name());
+      new_cf.SetComparatorName(ManifestComparatorNameForOptions(
+          column_family_names_[i], cf_options_));
       new_cf.SetLogNumber(0);
       new_cf.SetNextFile(2);
       new_cf.SetLastSequence(last_seq++);

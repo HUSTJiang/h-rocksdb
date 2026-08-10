@@ -1643,6 +1643,10 @@ class DBImpl : public DB {
       WriteBatch* batch, std::unique_ptr<HashIndexWriteContext>* context,
       WriteBatch** prepared_batch);
 
+  // Validates a point-only batch and acquires the shared DeleteRange gate only
+  // when the batch actually writes the hash-routed index column family.
+  Status LockHashIndexPointWriteIfNeeded(WriteBatch* batch, bool* locked);
+
   Status WriteImpl(const WriteOptions& options, WriteBatch* updates,
                    WriteCallback* callback = nullptr,
                    uint64_t* log_used = nullptr, uint64_t log_ref = 0,

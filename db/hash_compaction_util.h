@@ -47,6 +47,31 @@ inline bool UsesHashCompaction(ColumnFamilyHandle* column_family) {
   return UsesHashCompaction(cfh->cfd());
 }
 
+inline std::string HashManifestComparatorName(
+    const std::string& logical_comparator_name, const uint32_t hash_fanout) {
+  return "rocksdb.HashPrefixLayoutV1(fanout=" +
+         std::to_string(hash_fanout) + ",logical=" +
+         logical_comparator_name + ")";
+}
+
+inline std::string ManifestComparatorName(const ColumnFamilyData* cfd) {
+  assert(cfd != nullptr);
+  const std::string logical_name = cfd->logical_user_comparator()->Name();
+  return UsesHashCompaction(cfd)
+             ? HashManifestComparatorName(logical_name,
+                                          cfd->ioptions()->hash_fanout)
+             : logical_name;
+}
+
+inline std::string ManifestComparatorNameForOptions(
+    const std::string& cf_name, const ColumnFamilyOptions& options) {
+  const std::string logical_name = options.comparator->Name();
+  return IsIndexColumnFamilyName(cf_name) &&
+                 IsValidHashCompactionOptions(options)
+             ? HashManifestComparatorName(logical_name, options.hash_fanout)
+             : logical_name;
+}
+
 // Hash compaction options are only meaningful for the index column family.
 // For any other CF name, strip the hash-specific fields before validation so
 // they behave like unsupported no-ops instead of changing validation results.

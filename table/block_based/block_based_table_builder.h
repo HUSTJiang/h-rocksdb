@@ -63,6 +63,7 @@ class BlockBasedTableBuilder : public TableBuilder {
                                    uint32_t hash_value, uint16_t kse_value,
                                    bool* route_entry_added = nullptr,
                                    bool* hash_collision = nullptr);
+  bool HasHashRouteEntryForUserKey(const Slice& user_key) const;
   void ReserveHashRouteEntries(uint32_t partition_id, size_t count);
   void RequireHashRouteShardForPointKeys();
 

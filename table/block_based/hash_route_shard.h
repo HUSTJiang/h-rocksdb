@@ -33,8 +33,6 @@ class HashRouteShardBuilder {
       Section& section = sections_.back();
       const size_t max_size = std::numeric_limits<size_t>::max();
       if (count > (max_size - section.payload.size()) / kEncodedEntrySize) {
-        // Reserving metadata is only an optimization. A corrupt or overflowed
-        // estimate must never turn into an oversized allocation request.
         return;
       }
       section.payload.reserve(section.payload.size() +

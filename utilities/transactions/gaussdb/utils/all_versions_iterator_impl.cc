@@ -1,6 +1,11 @@
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "db/column_family.h"
 #include "db/dbformat.h"
@@ -8,6 +13,158 @@
 #include "db/hash_index_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+bool MatchesRawPrefix(const Slice& key, const Slice& prefix) {
+  return key.size() >= prefix.size() &&
+         std::memcmp(key.data(), prefix.data(), prefix.size()) == 0;
+}
+
+class LogicalHashAllVersionsIterator final : public InternalIterator {
+ public:
+  LogicalHashAllVersionsIterator(InternalIterator* physical_iter,
+                                 const Comparator* logical_comparator)
+      : logical_comparator_(logical_comparator) {
+    assert(physical_iter != nullptr);
+    assert(logical_comparator_ != nullptr);
+
+    for (physical_iter->SeekToFirst(); physical_iter->Valid();
+         physical_iter->Next()) {
+      if (!physical_iter->PrepareValue()) {
+        break;
+      }
+      ParsedInternalKey parsed;
+      status_ = ParseInternalKey(physical_iter->key(), &parsed, true);
+      if (!status_.ok()) {
+        break;
+      }
+      if (!HashKeyAdapter::IsValidStoredUserKey(parsed.user_key)) {
+        status_ = Status::Corruption(
+            "hash index all-version iterator encountered an invalid hash "
+            "prefix");
+        break;
+      }
+      records_.push_back(
+          {physical_iter->key().ToString(), physical_iter->value().ToString()});
+    }
+    if (status_.ok()) {
+      status_ = physical_iter->status();
+    }
+    physical_iter->~InternalIterator();
+
+    if (!status_.ok()) {
+      records_.clear();
+      return;
+    }
+    std::sort(records_.begin(), records_.end(),
+              [this](const Record& lhs, const Record& rhs) {
+                return CompareKeys(lhs.key, rhs.key) < 0;
+              });
+  }
+
+  bool Valid() const override {
+    return status_.ok() && index_ < records_.size();
+  }
+
+  void SeekToFirst() override { index_ = 0; }
+
+  void SeekToLast() override {
+    index_ = records_.empty() ? records_.size() : records_.size() - 1;
+  }
+
+  void Seek(const Slice& target) override {
+    index_ = LowerBound(target);
+  }
+
+  void SeekForPrev(const Slice& target) override {
+    index_ = LowerBound(target);
+    if (index_ == records_.size()) {
+      SeekToLast();
+    } else if (CompareKeys(records_[index_].key, target) != 0) {
+      if (index_ == 0) {
+        index_ = records_.size();
+      } else {
+        --index_;
+      }
+    }
+  }
+
+  void Next() override {
+    assert(Valid());
+    ++index_;
+  }
+
+  void Prev() override {
+    assert(Valid());
+    index_ = index_ == 0 ? records_.size() : index_ - 1;
+  }
+
+  Slice key() const override {
+    assert(Valid());
+    return records_[index_].key;
+  }
+
+  Slice value() const override {
+    assert(Valid());
+    return records_[index_].value;
+  }
+
+  Status status() const override { return status_; }
+
+ private:
+  struct Record {
+    std::string key;
+    std::string value;
+  };
+
+  int CompareKeys(const Slice& lhs, const Slice& rhs) const {
+    ParsedInternalKey lhs_key;
+    ParsedInternalKey rhs_key;
+    const Status lhs_status = ParseInternalKey(lhs, &lhs_key, false);
+    const Status rhs_status = ParseInternalKey(rhs, &rhs_key, false);
+    assert(lhs_status.ok());
+    assert(rhs_status.ok());
+    assert(HashKeyAdapter::IsValidStoredUserKey(lhs_key.user_key));
+    assert(HashKeyAdapter::IsValidStoredUserKey(rhs_key.user_key));
+
+    const Slice lhs_logical =
+        HashKeyAdapter::StripStoredUserKey(lhs_key.user_key);
+    const Slice rhs_logical =
+        HashKeyAdapter::StripStoredUserKey(rhs_key.user_key);
+    int cmp = logical_comparator_->Compare(lhs_logical, rhs_logical);
+    if (cmp != 0) {
+      return cmp;
+    }
+    cmp = BytewiseComparator()->Compare(lhs_logical, rhs_logical);
+    if (cmp != 0) {
+      return cmp;
+    }
+    if (lhs_key.sequence != rhs_key.sequence) {
+      return lhs_key.sequence > rhs_key.sequence ? -1 : 1;
+    }
+    if (lhs_key.type != rhs_key.type) {
+      return lhs_key.type > rhs_key.type ? -1 : 1;
+    }
+    return 0;
+  }
+
+  size_t LowerBound(const Slice& target) const {
+    const auto it = std::lower_bound(
+        records_.begin(), records_.end(), target,
+        [this](const Record& record, const Slice& key) {
+          return CompareKeys(record.key, key) < 0;
+        });
+    return static_cast<size_t>(it - records_.begin());
+  }
+
+  const Comparator* logical_comparator_;
+  std::vector<Record> records_;
+  size_t index_ = std::numeric_limits<size_t>::max();
+  Status status_;
+};
+
+}  // namespace
 
 AllVersionsIterator* NewErrorAllVersionsIterator(const Status& status) {
   return new EmptyAllVersionsIterator(status);
@@ -27,9 +184,10 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   auto* cfh_impl = static_cast_with_check<ColumnFamilyHandleImpl>(cfh);
   auto* cfd = cfh_impl->cfd();
   hash_index_ = UsesHashCompaction(cfd);
-  // The all-version iterator consumes internal physical keys, so its key
-  // grouping must use the physical comparator. Logical keys are restored only
-  // when the result is exposed to GaussDB.
+  // The underlying iterator consumes internal physical keys. Hash mode wraps
+  // it below with a logical-order materializing iterator so GaussDB sees the
+  // same key ordering as the native path; the physical key is retained for
+  // version parsing and hash-prefix validation.
   ucmp_ = cfd->user_comparator();
   // Range bounds are expressed in logical user-key space. In hash mode the
   // physical comparator expects a four-byte hash prefix, so using it for an
@@ -43,6 +201,12 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
 
   iter_ = db_impl_->NewInternalIterator(physical_read_options_, &arena_,
                                         kMaxSequenceNumber, cfh);
+  if (hash_index_) {
+    void* memory =
+        arena_.AllocateAligned(sizeof(LogicalHashAllVersionsIterator));
+    iter_ = new (memory)
+        LogicalHashAllVersionsIterator(iter_, logical_ucmp_);
+  }
 }
 
 AllVersionsIteratorImplBase::~AllVersionsIteratorImplBase() {
@@ -147,9 +311,8 @@ void AllVersionsIteratorForDelta::FindValid() {
     if (iterate_lower_bound_) {
       if (!hash_index_) {
         // Preserve the native AllVersionsForDelta behavior for every ordinary
-        // CF. Its lower bound is an exact logical key, and the physical seek
-        // above already positioned the iterator at that key.
-        if (logical_user_key != *iterate_lower_bound_) {
+        // CF. OBS uses iterate_lower_bound as a raw key prefix for this API.
+        if (!MatchesRawPrefix(logical_user_key, *iterate_lower_bound_)) {
           is_out_of_bound_ = true;
           return;
         }
@@ -160,12 +323,7 @@ void AllVersionsIteratorForDelta::FindValid() {
         // partitions and apply the logical prefix filter here. This branch is
         // deliberately hash-only; ordinary CFs retain the native exact-key
         // behavior above.
-        const Slice lower_bound = *iterate_lower_bound_;
-        const bool matches_prefix =
-            logical_user_key.size() >= lower_bound.size() &&
-            std::memcmp(logical_user_key.data(), lower_bound.data(),
-                        lower_bound.size()) == 0;
-        if (!matches_prefix) {
+        if (!MatchesRawPrefix(logical_user_key, *iterate_lower_bound_)) {
           continue;
         }
       }
@@ -196,15 +354,19 @@ void AllVersionsIteratorForDelta::FindValid() {
     CommitSequenceNumber lastDeleteCsn = COMMITSEQNO_INVALID;
     CommitSequenceNumber currentCsn = COMMITSEQNO_INVALID;
     if (!last_valid_user_key_.empty()) {
-      int cmp = ucmp_->Compare(
+      int cmp = logical_ucmp_->Compare(
           Slice(last_valid_user_key_.data(), last_valid_user_key_.length()),
-          ikey.user_key);
+          logical_user_key);
+      if (cmp == 0) {
+        cmp = BytewiseComparator()->Compare(
+            Slice(last_valid_user_key_), logical_user_key);
+      }
       if (cmp == 0) {
         lastDeleteCsn = last_delete_csn_;
       } else {
-        if (hash_index_ && cmp > 0) {
+        if (cmp > 0) {
           status_ = Status::Corruption(
-              "hash index all-version iterator order is not monotonic");
+              "all-version iterator order is not monotonic");
           return;
         }
         assert(cmp < 0);
@@ -218,7 +380,7 @@ void AllVersionsIteratorForDelta::FindValid() {
       } else {
         currentCsn = csn;
       }
-      KeepLastValidKey(ikey, currentCsn);
+      KeepLastValidKey(ikey, logical_user_key, currentCsn);
       // ignore delete
       continue;
     }
@@ -269,9 +431,11 @@ void AllVersionsIteratorForDelta::ClearBeforeSeek() {
   last_delete_csn_ = COMMITSEQNO_INVALID;
 }
 
-void AllVersionsIteratorForDelta::KeepLastValidKey(const ParsedInternalKey& key, const CommitSequenceNumber& csn) {
+void AllVersionsIteratorForDelta::KeepLastValidKey(
+    const ParsedInternalKey& key, const Slice& logical_user_key,
+    const CommitSequenceNumber& csn) {
   last_valid_key_ = key;
-  last_valid_user_key_ = key.user_key.ToString();
+  last_valid_user_key_ = logical_user_key.ToString();
   last_delete_csn_ = csn;
 }
 }// namespace ROCKSDB_NAMESPACE

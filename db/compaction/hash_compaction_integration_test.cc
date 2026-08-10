@@ -20,6 +20,7 @@
 #include "db/write_callback.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/db.h"
+#include "rocksdb/experimental.h"
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
@@ -474,6 +475,44 @@ TEST_F(HashCompactionIntegrationTest, PointReadApisUseHashLookupKeys) {
   ASSERT_EQ(columns.columns().size(), 1u);
   ASSERT_EQ(columns.columns()[0].name(), kDefaultWideColumnName);
   ASSERT_EQ(columns.columns()[0].value(), Slice("point_val_1"));
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       ReopenRejectsNativeAndHashIndexLayoutMismatch) {
+  auto create_and_close = [&](const uint32_t fanout) {
+    Options options = NewOptions(fanout);
+    DB* db_raw = nullptr;
+    ASSERT_OK(OpenIndexDB(options, &db_raw));
+    std::unique_ptr<DB> db(db_raw);
+    auto index_cf = GetIndexColumnFamily(db.get());
+    ASSERT_NE(index_cf, nullptr);
+    ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), "layout-key", "value"));
+    ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+  };
+
+  auto reopen = [&](const uint32_t fanout) {
+    Options options = NewOptions(fanout);
+    options.create_if_missing = false;
+    const std::vector<ColumnFamilyDescriptor> descriptors{
+        {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+        {"index", ColumnFamilyOptions(options)}};
+    std::vector<ColumnFamilyHandle*> handles;
+    DB* db_raw = nullptr;
+    Status s = DB::Open(DBOptions(options), dbname_, descriptors, &handles,
+                        &db_raw);
+    for (auto* handle : handles) {
+      delete handle;
+    }
+    delete db_raw;
+    return s;
+  };
+
+  create_and_close(/*fanout=*/4);
+  ASSERT_TRUE(reopen(/*fanout=*/0).IsInvalidArgument());
+  ASSERT_OK(DestroyDB(dbname_, Options()));
+
+  create_and_close(/*fanout=*/0);
+  ASSERT_TRUE(reopen(/*fanout=*/4).IsInvalidArgument());
 }
 
 TEST_F(HashCompactionIntegrationTest,
@@ -2177,6 +2216,21 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_TRUE(db->SuggestCompactRange(index_cf.get(), &begin_slice, &end_slice)
                   .IsNotSupported());
 
+  ASSERT_TRUE(experimental::PromoteL0(db.get(), index_cf.get(), 1)
+                  .IsNotSupported());
+
+  ASSERT_TRUE(db->CompactFiles(CompactionOptions(), index_cf.get(), {}, 1)
+                  .IsNotSupported());
+
+  std::vector<LiveFileMetaData> live_files;
+  db->GetLiveFilesMetaData(&live_files);
+  auto index_file = std::find_if(
+      live_files.begin(), live_files.end(), [](const LiveFileMetaData& file) {
+        return file.column_family_name == "index";
+      });
+  ASSERT_NE(index_file, live_files.end());
+  ASSERT_TRUE(db->DeleteFile(index_file->name).IsNotSupported());
+
   IngestExternalFileOptions ingest_options;
   ASSERT_TRUE(db->IngestExternalFile(index_cf.get(), {"unused.sst"},
                                      ingest_options)
@@ -2191,6 +2245,14 @@ TEST_F(HashCompactionIntegrationTest,
                      &imported_handle)
                   .IsNotSupported());
   ASSERT_EQ(imported_handle, nullptr);
+
+  DBOptions db_options(options);
+  std::vector<ColumnFamilyDescriptor> repair_descriptors;
+  repair_descriptors.emplace_back(kDefaultColumnFamilyName,
+                                  ColumnFamilyOptions(options));
+  repair_descriptors.emplace_back("index", ColumnFamilyOptions(options));
+  ASSERT_TRUE(RepairDB(dbname_, db_options, repair_descriptors)
+                  .IsNotSupported());
 
   std::string value;
   ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), "range-key", &value));
@@ -2595,7 +2657,11 @@ TEST_F(HashCompactionIntegrationTest,
     keys.push_back(all_versions->Entry().key.ToString());
   }
   ASSERT_OK(all_versions->status());
-  std::sort(keys.begin(), keys.end());
+  const Comparator* comparator = handles[1]->GetComparator();
+  ASSERT_NE(comparator, nullptr);
+  if (comparator->Compare(first, second) > 0) {
+    std::swap(first, second);
+  }
   EXPECT_EQ(keys, std::vector<std::string>({first, second}));
 
   for (auto* handle : handles) {
@@ -2604,7 +2670,7 @@ TEST_F(HashCompactionIntegrationTest,
 }
 
 TEST_F(HashCompactionIntegrationTest,
-       GaussdbTxnNonHashAllVersionsKeepsExactLowerBoundSemantics) {
+       GaussdbTxnNonHashAllVersionsKeepsNativePrefixSemantics) {
   Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
   options.avoid_flush_during_shutdown = true;
@@ -2640,9 +2706,8 @@ TEST_F(HashCompactionIntegrationTest,
   commit_default(2, COMMITSEQNO_FIRST_NORMAL + 1, "all_versions_prefix/b");
   ASSERT_OK(txn_db->Flush(FlushOptions(), handles[0]));
 
-  // The non-hash implementation seeks to the exact lower-bound key and
-  // stops when the first different key is reached. The hash-only prefix scan
-  // must not change this behavior for an ordinary CF.
+  // GetAllVersionsForDelta uses iterate_lower_bound as a raw key prefix.
+  // Hash support must not change that existing contract for an ordinary CF.
   const Slice lower_bound("all_versions_prefix/");
   ReadOptions read_options;
   read_options.xmin = 1;
@@ -2651,9 +2716,14 @@ TEST_F(HashCompactionIntegrationTest,
       txn_db->GetAllVersionsForDelta(read_options, handles[0]));
   ASSERT_NE(all_versions, nullptr);
 
-  all_versions->SeekToFirst();
-  ASSERT_FALSE(all_versions->Valid());
+  std::vector<std::string> keys;
+  for (all_versions->SeekToFirst(); all_versions->Valid();
+       all_versions->Next()) {
+    keys.push_back(all_versions->Entry().key.ToString());
+  }
   ASSERT_OK(all_versions->status());
+  EXPECT_EQ(keys, std::vector<std::string>({"all_versions_prefix/a",
+                                            "all_versions_prefix/b"}));
 
   for (auto* handle : handles) {
     delete handle;
@@ -2712,6 +2782,92 @@ TEST_F(HashCompactionIntegrationTest,
     EXPECT_FALSE(iterator->Valid());
   }
   EXPECT_OK(iterator->status());
+
+  iterator.reset();
+  ASSERT_OK(txn->Rollback());
+  txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexPrefixScanFiltersTransactionLocalWrites) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.comparator = KVPackLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  const std::string persisted = MakeKVPackLikeKey(7, 11, 1);
+  {
+    std::unique_ptr<Transaction> writer(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(writer, nullptr);
+    ASSERT_OK(writer->SetName("1"));
+    ASSERT_OK(writer->Put(handles[1], persisted, "persisted"));
+    ASSERT_OK(writer->CommitWithCsn(COMMITSEQNO_FIRST_NORMAL));
+  }
+
+  TransactionOptions transaction_options;
+  transaction_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(
+      WriteOptions(), transaction_options));
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->SetName("2"));
+  const std::string local_same_prefix = MakeKVPackLikeKey(7, 11, 2);
+  const std::string local_other_prefix = MakeKVPackLikeKey(7, 12, 1);
+  ASSERT_OK(txn->Put(handles[1], local_same_prefix, "local-same"));
+  ASSERT_OK(txn->Put(handles[1], local_other_prefix, "local-other"));
+
+  ReadOptions read_options;
+  read_options.snapshot_csn = COMMITSEQNO_FIRST_NORMAL + 1;
+  read_options.xmin = 1;
+  read_options.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> iterator(
+      txn->GetIterator(read_options, handles[1]));
+  ASSERT_NE(iterator, nullptr);
+
+  const std::string prefix_start = MakeKVPackLikeKey(7, 11, 0);
+  std::vector<std::string> keys;
+  for (iterator->Seek(prefix_start); iterator->Valid(); iterator->Next()) {
+    keys.push_back(iterator->key().ToString());
+  }
+  ASSERT_OK(iterator->status());
+  EXPECT_EQ(keys, std::vector<std::string>({persisted, local_same_prefix}));
+
+  iterator->SeekForPrev(MakeKVPackLikeKey(
+      7, 11, std::numeric_limits<uint32_t>::max()));
+  ASSERT_TRUE(iterator->Valid());
+  EXPECT_EQ(iterator->key(), local_same_prefix);
+  iterator->Prev();
+  ASSERT_TRUE(iterator->Valid());
+  EXPECT_EQ(iterator->key(), persisted);
+  iterator->Next();
+  ASSERT_TRUE(iterator->Valid());
+  EXPECT_EQ(iterator->key(), local_same_prefix);
+  iterator->Prev();
+  ASSERT_TRUE(iterator->Valid());
+  EXPECT_EQ(iterator->key(), persisted);
+  iterator->Prev();
+  EXPECT_FALSE(iterator->Valid());
 
   iterator.reset();
   ASSERT_OK(txn->Rollback());
@@ -3163,10 +3319,14 @@ TEST_F(HashCompactionIntegrationTest,
     ASSERT_NE(hash_filter_state, nullptr);
 
     KSE rebuilt_kse{};
+    // Route shards intentionally do not persist the full logical key. When
+    // the same 32-bit hash appears in multiple SSTs, reopen cannot prove that
+    // they are versions of one key rather than a hash collision. The rebuilt
+    // state must force an ordinary lookup instead of publishing a potentially
+    // unsafe direct route.
     ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
                   hash_filter_state, partition_id, filter_key, &rebuilt_kse),
-              HashFilterLookupResult::kHit);
-    ASSERT_EQ(rebuilt_kse.value, latest_kse.value);
+              HashFilterLookupResult::kUnavailable);
 
     std::string value;
     ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), key, &value));
@@ -3688,20 +3848,10 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_OK(db_impl->TEST_WaitForCompact());
   ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
 
-  // Partitioned flush can leave the final single-key flush in L0. Compact the
-  // stored-key range to bottom so this test exercises bottom-only probing
-  // semantics instead of depending on automatic compaction timing.
-  std::string stored_present_key;
-  HashKeyAdapter::MakeStoredUserKey(&stored_present_key, present_key);
-  Slice stored_present_key_slice(stored_present_key);
-  ASSERT_OK(db_impl->TEST_CompactRange(
-      /*level=*/0, &stored_present_key_slice, &stored_present_key_slice,
-      index_cf.get()));
-  ASSERT_OK(db_impl->TEST_CompactRange(
-      /*level=*/1, &stored_present_key_slice, &stored_present_key_slice,
-      index_cf.get()));
-  ASSERT_OK(db_impl->TEST_WaitForCompact());
-  ASSERT_OK(db_impl->TEST_WaitForBackgroundWork());
+  // Hash compaction keeps every SST in physical L0 and advances files through
+  // logical levels. The automatic hash picker above has produced Bottom data;
+  // a native TEST_CompactRange would instead create an invalid physical-L1
+  // layout and must not be used as test setup here.
 
   auto* cfd = GetDefaultCfd(db.get());
   ASSERT_NE(cfd, nullptr);
@@ -4156,10 +4306,14 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_NE(hash_filter_state, nullptr);
 
   KSE compacted_only_after{};
+  // Removing a source route cannot prove that no older SST contains a
+  // distinct key with the same 32-bit hash. Keep this hash non-authoritative
+  // at the source partition; reads fall back while the destination route is
+  // still available.
   ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
                 hash_filter_state, compacted_only_l0_partition_id,
                 compacted_only_filter_key, &compacted_only_after),
-            HashFilterLookupResult::kMiss);
+            HashFilterLookupResult::kUnavailable);
   ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
                 hash_filter_state, compacted_only_l1_partition_id,
                 compacted_only_filter_key, &compacted_only_after),
@@ -4181,6 +4335,22 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_EQ(value, "older_only");
   ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), latest_l0_key, &value));
   ASSERT_EQ(value, "v3");
+
+  // Hash compaction outputs are assigned a newer physical-L0 epoch even
+  // though they contain the oldest selected logical-L0 files. MultiGet must
+  // follow logical hash levels, rather than returning v1/v2 from that newer
+  // physical file before consulting the unselected logical-L0 v3 file.
+  const std::array<Slice, 2> multiget_keys{
+      Slice(compacted_only_key), Slice(latest_l0_key)};
+  std::array<PinnableSlice, 2> multiget_values;
+  std::array<Status, 2> multiget_statuses;
+  db->MultiGet(ReadOptions(), index_cf.get(), multiget_keys.size(),
+               multiget_keys.data(), multiget_values.data(),
+               multiget_statuses.data());
+  ASSERT_OK(multiget_statuses[0]);
+  ASSERT_OK(multiget_statuses[1]);
+  ASSERT_EQ(multiget_values[0], "older_only");
+  ASSERT_EQ(multiget_values[1], "v3");
 }
 
 TEST_F(HashCompactionIntegrationTest,

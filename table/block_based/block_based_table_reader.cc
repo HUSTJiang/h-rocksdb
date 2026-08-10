@@ -1337,8 +1337,12 @@ Status BlockBasedTable::ReadHashRouteDataBlockHandles(
     return s;
   }
   {
+    auto published_handles =
+        std::make_shared<const std::vector<BlockHandle>>(std::move(handles));
     std::lock_guard<std::mutex> lock(hash_route_state->data_block_handles_mutex);
-    hash_route_state->data_block_handles = std::move(handles);
+    std::atomic_store_explicit(&hash_route_state->data_block_handles,
+                               std::move(published_handles),
+                               std::memory_order_release);
   }
   return Status::OK();
 }
@@ -1394,9 +1398,13 @@ Status BlockBasedTable::BuildHashRouteDataBlockHandlesFromIndex(
   }
 
   {
+    auto published_handles =
+        std::make_shared<const std::vector<BlockHandle>>(std::move(handles));
     std::lock_guard<std::mutex> lock(
         rep_->hash_route_state->data_block_handles_mutex);
-    rep_->hash_route_state->data_block_handles = std::move(handles);
+    std::atomic_store_explicit(&rep_->hash_route_state->data_block_handles,
+                               std::move(published_handles),
+                               std::memory_order_release);
   }
   return Status::OK();
 }
@@ -1408,9 +1416,9 @@ Status BlockBasedTable::EnsureHashRouteDataBlockHandlesForRebuild(
     return Status::NotFound("hash route shard missing");
   }
   {
-    std::lock_guard<std::mutex> lock(
-        hash_route_state->data_block_handles_mutex);
-    if (!hash_route_state->data_block_handles.empty()) {
+    const auto existing_handles = std::atomic_load_explicit(
+        &hash_route_state->data_block_handles, std::memory_order_acquire);
+    if (existing_handles != nullptr && !existing_handles->empty()) {
       return Status::OK();
     }
   }
@@ -1420,9 +1428,9 @@ Status BlockBasedTable::EnsureHashRouteDataBlockHandlesForRebuild(
     return s;
   }
   {
-    std::lock_guard<std::mutex> lock(
-        hash_route_state->data_block_handles_mutex);
-    if (!hash_route_state->data_block_handles.empty()) {
+    const auto existing_handles = std::atomic_load_explicit(
+        &hash_route_state->data_block_handles, std::memory_order_acquire);
+    if (existing_handles != nullptr && !existing_handles->empty()) {
       return Status::OK();
     }
   }
@@ -1439,9 +1447,13 @@ Status BlockBasedTable::EnsureHashRouteDataBlockHandlesForRebuild(
     return s;
   }
   {
+    auto published_handles =
+        std::make_shared<const std::vector<BlockHandle>>(std::move(handles));
     std::lock_guard<std::mutex> lock(
         hash_route_state->data_block_handles_mutex);
-    hash_route_state->data_block_handles = std::move(handles);
+    std::atomic_store_explicit(&hash_route_state->data_block_handles,
+                               std::move(published_handles),
+                               std::memory_order_release);
   }
   return Status::OK();
 }
@@ -1466,11 +1478,12 @@ size_t BlockBasedTable::ApproximateMemoryUsage() const {
     usage += rep_->table_properties->ApproximateMemoryUsage();
   }
   if (rep_->hash_route_state != nullptr) {
-    std::lock_guard<std::mutex> lock(
-        rep_->hash_route_state->data_block_handles_mutex);
     usage += sizeof(*rep_->hash_route_state);
-    usage += rep_->hash_route_state->data_block_handles.capacity() *
-             sizeof(BlockHandle);
+    const auto handles = std::atomic_load_explicit(
+        &rep_->hash_route_state->data_block_handles, std::memory_order_acquire);
+    if (handles != nullptr) {
+      usage += handles->capacity() * sizeof(BlockHandle);
+    }
   }
   return usage;
 }
@@ -2413,25 +2426,46 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
 
 Status BlockBasedTable::GetFromHashRouteDataBlock(
     const ReadOptions& read_options, const Slice& key, GetContext* get_context,
-    uint16_t block_ordinal) const {
+    uint16_t block_ordinal, HashRouteFallbackReason* fallback_reason) const {
+  if (fallback_reason != nullptr) {
+    *fallback_reason = HashRouteFallbackReason::kNone;
+  }
   TEST_SYNC_POINT("BlockBasedTable::GetFromHashRouteDataBlock:Begin");
   assert(key.size() >= 8);
   assert(get_context != nullptr);
+  // A single user key's internal versions can span data-block boundaries.
+  // Direct routing starts at the newest block recorded for the key but does
+  // not traverse subsequent blocks.  In particular, returning with a partial
+  // merge chain would make Version::Get continue at the next SST and skip
+  // older operands or the base value in this SST.  Fall back before mutating
+  // GetContext whenever this table can contain merge operands.
+  if (rep_->table_properties != nullptr &&
+      rep_->table_properties->num_merge_operands != 0) {
+    if (fallback_reason != nullptr) {
+      *fallback_reason = HashRouteFallbackReason::kMetadataUnavailable;
+    }
+    return Status::NotSupported(
+        "hash route data-block lookup does not support merge operands");
+  }
   const auto* hash_route_state = rep_->hash_route_state.get();
   if (hash_route_state == nullptr) {
+    if (fallback_reason != nullptr) {
+      *fallback_reason = HashRouteFallbackReason::kMetadataUnavailable;
+    }
     return Status::NotSupported("hash route block ordinal unavailable");
   }
   BlockHandle block_handle;
-  {
-    std::lock_guard<std::mutex> lock(
-        hash_route_state->data_block_handles_mutex);
-    if (block_ordinal == kHashInvalidBlockOrdinal ||
-        block_ordinal >= hash_route_state->data_block_handles.size()) {
-      return Status::NotSupported("hash route block ordinal unavailable");
+  const auto data_block_handles = std::atomic_load_explicit(
+      &hash_route_state->data_block_handles, std::memory_order_acquire);
+  if (data_block_handles == nullptr ||
+      block_ordinal == kHashInvalidBlockOrdinal ||
+      block_ordinal >= data_block_handles->size()) {
+    if (fallback_reason != nullptr) {
+      *fallback_reason = HashRouteFallbackReason::kMetadataUnavailable;
     }
-    block_handle =
-        hash_route_state->data_block_handles[static_cast<size_t>(block_ordinal)];
+    return Status::NotSupported("hash route block ordinal unavailable");
   }
+  block_handle = (*data_block_handles)[static_cast<size_t>(block_ordinal)];
 
   Status s;
   const bool no_io = read_options.read_tier == kBlockCacheTier;
@@ -2466,11 +2500,17 @@ Status BlockBasedTable::GetFromHashRouteDataBlock(
   bool matched = false;
   const bool may_exist = biter.SeekForGet(key);
   if (!may_exist && ts_sz == 0) {
+    if (fallback_reason != nullptr) {
+      *fallback_reason = HashRouteFallbackReason::kBlockKeyMismatch;
+    }
     return Status::NotSupported("hash route block ordinal did not match key");
   }
   if (!biter.Valid() ||
       rep_->internal_comparator.user_comparator()->CompareWithoutTimestamp(
           ExtractUserKey(biter.key()), ExtractUserKey(key)) != 0) {
+    if (fallback_reason != nullptr) {
+      *fallback_reason = HashRouteFallbackReason::kBlockKeyMismatch;
+    }
     return Status::NotSupported("hash route block ordinal did not match key");
   }
 
@@ -2491,6 +2531,9 @@ Status BlockBasedTable::GetFromHashRouteDataBlock(
     s = biter.status();
   }
   if (s.ok() && get_context->State() == GetContext::kNotFound) {
+    if (fallback_reason != nullptr) {
+      *fallback_reason = HashRouteFallbackReason::kBlockKeyMismatch;
+    }
     return Status::NotSupported("hash route block ordinal did not match key");
   }
   return s;

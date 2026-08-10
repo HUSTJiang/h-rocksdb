@@ -86,8 +86,8 @@ class CompactionPickerTestBase : public testing::Test {
     vstorage_.reset(new VersionStorageInfo(
         &icmp_, ucmp_, options_.num_levels, style, nullptr, false,
         EpochNumberRequirement::kMustPresent));
-    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_,
-                                       enable_hash_partitioning_);
+    ASSERT_OK(vstorage_->PrepareForVersionAppend(
+        ioptions_, mutable_cf_options_, enable_hash_partitioning_));
   }
 
   // Create a new VersionStorageInfo object so we can add mode files and then
@@ -191,8 +191,8 @@ class CompactionPickerTestBase : public testing::Test {
       ASSERT_OK(builder.SaveTo(temp_vstorage_.get()));
       vstorage_ = std::move(temp_vstorage_);
     }
-    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_,
-                                       enable_hash_partitioning_);
+    ASSERT_OK(vstorage_->PrepareForVersionAppend(
+        ioptions_, mutable_cf_options_, enable_hash_partitioning_));
     vstorage_->ComputeCompactionScore(ioptions_, mutable_cf_options_);
     vstorage_->SetFinalized();
   }
@@ -238,29 +238,18 @@ class HashCompactionPickerTest : public CompactionPickerTestBase {
     vstorage_.reset(new VersionStorageInfo(
         &icmp_, ucmp_, num_levels, kCompactionStyleLevel, nullptr, false,
         EpochNumberRequirement::kMustPresent));
-    vstorage_->PrepareForVersionAppend(ioptions_, mutable_cf_options_,
-                                       enable_hash_partitioning_);
+    ASSERT_OK(vstorage_->PrepareForVersionAppend(
+        ioptions_, mutable_cf_options_, enable_hash_partitioning_));
   }
 
   void AddFileWithHash(int level, uint32_t file_number, uint32_t hash_value,
                        uint32_t logical_level = 0, uint64_t file_size = 1000,
                        uint64_t epoch_number = kUnknownEpochNumber,
                        bool being_compacted = false) {
-    auto make_key = [hash_value](const Slice& suffix) {
-      std::string key;
-      key.reserve(HashKeyAdapter::kPrefixLen + suffix.size());
-      key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
-      key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
-      key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
-      key.push_back(static_cast<char>(hash_value & 0xff));
-      key.append(suffix.data(), suffix.size());
-      return key;
-    };
-    std::string smallest_key = make_key(Slice("a"));
-    std::string largest_key = make_key(Slice("z"));
+    const std::string stored_key = StoredKeyForRoutePrefix(hash_value);
 
-    InternalKey smallest_ikey(Slice(smallest_key), 100, kTypeValue);
-    InternalKey largest_ikey(Slice(largest_key), 100, kTypeValue);
+    InternalKey smallest_ikey(Slice(stored_key), 100, kTypeValue);
+    InternalKey largest_ikey(Slice(stored_key), 100, kTypeValue);
 
     auto* file = new FileMetaData(
         file_number, 0, file_size, smallest_ikey, largest_ikey, 100, 100, false,
@@ -275,6 +264,26 @@ class HashCompactionPickerTest : public CompactionPickerTestBase {
     vstorage_->AddFile(level, file);
     files_.emplace_back(file);
     file_map_.insert({file_number, {file, level}});
+  }
+
+  std::string StoredKeyForRoutePrefix(uint32_t desired_hash_prefix) const {
+    const uint32_t bits_per_level = FloorLog2(ioptions_.hash_fanout);
+    const uint32_t route_bits = std::min<uint32_t>(
+        32, bits_per_level * static_cast<uint32_t>(ioptions_.num_levels));
+    const uint32_t mask =
+        route_bits == 32 ? std::numeric_limits<uint32_t>::max()
+                         : (~uint32_t{0} << (32 - route_bits));
+    for (uint64_t nonce = 0;; ++nonce) {
+      const std::string logical_key =
+          "hash_picker_" + std::to_string(desired_hash_prefix) + "_" +
+          std::to_string(nonce);
+      if ((HashKeyAdapter::GetHashValue(logical_key) & mask) ==
+          (desired_hash_prefix & mask)) {
+        std::string stored_key;
+        HashKeyAdapter::MakeStoredUserKey(&stored_key, logical_key);
+        return stored_key;
+      }
+    }
   }
 
   std::unique_ptr<Compaction> PickHashCompaction() {
@@ -422,6 +431,28 @@ TEST_F(HashCompactionPickerTest,
   ASSERT_EQ(1u, compaction->num_input_levels());
   ASSERT_EQ(3u, compaction->num_input_files(0));
   ASSERT_NE(compaction->CreateSstPartitioner(), nullptr);
+  ASSERT_EQ((std::vector<uint64_t>{1, 2, 3}),
+            SortedInputFileNumbers(*compaction));
+}
+
+TEST_F(HashCompactionPickerTest,
+       HashPickerDeduplicatesBottomFileSpanningChildPartitions) {
+  NewHashVersionStorage(3, /*hash_fanout=*/2);
+  ioptions_.sst_partitioner_factory = NewSstPartitionerHashPrefixFactory(2);
+
+  AddFileWithHash(0, 1, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/1);
+  AddFileWithHash(0, 2, 0x00000000, /*logical_level=*/1, 1000, /*epoch=*/2);
+  AddFileWithHash(0, 3, 0x00000000, /*logical_level=*/2, 1000, /*epoch=*/10);
+
+  const std::string largest_key = StoredKeyForRoutePrefix(0x40000000);
+  files_.back()->largest =
+      InternalKey(Slice(largest_key), 100, kTypeValue);
+  UpdateVersionStorageInfo();
+
+  auto compaction = PickHashCompaction();
+  ASSERT_NE(compaction, nullptr);
+  ASSERT_TRUE(compaction->is_hash_level_compaction());
+  ASSERT_EQ(3u, compaction->num_input_files(0));
   ASSERT_EQ((std::vector<uint64_t>{1, 2, 3}),
             SortedInputFileNumbers(*compaction));
 }

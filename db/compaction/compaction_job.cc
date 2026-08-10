@@ -1848,6 +1848,13 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
     CompactionOutputs& outputs = child_state->Current();
     const HashBlockRoutingChildPlan& child = children[child_pos];
     HashPathLocationCache hash_path_location_cache(*input_storage_info);
+    const auto input_filter_state =
+        compaction->input_version()->hash_filter_state();
+    const auto source_filter_view =
+        input_filter_state == nullptr
+            ? HashFilterVersionState::ImmutablePartitionLookupView{}
+            : input_filter_state->GetImmutablePartitionLookupView(
+                  source_partition_id);
     const size_t metadata_reserve = EstimateHashBlockRoutingChildKeys(child);
     if (child_state->hash_filter_delta != nullptr) {
       child_state->hash_filter_delta->ReserveDeletes(source_partition_id,
@@ -1886,8 +1893,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
           KSE kse;
           uint16_t source_block_ordinal = kHashInvalidBlockOrdinal;
           if (filter_mgr->LookupInFilter(
-                  compaction->input_version()->hash_filter_state(),
-                  source_partition_id, filter_key, &kse,
+                  source_filter_view, filter_key, &kse,
                   &source_block_ordinal) == HashFilterLookupResult::kHit) {
             if (HashFilterEntryBelongsToCompactedInputs(
                     *input_storage_info, hash_value, input_logical_level,
@@ -1973,7 +1979,6 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
     struct PendingKey {
       std::string key;
       std::string value;
-      std::string user_key;
       SequenceNumber sequence = 0;
       ValueType type = kTypeValue;
       uint32_t hash_value = 0;
@@ -1984,7 +1989,8 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
     };
 
     std::vector<PendingKey> cleanup_group;
-    std::string cleanup_user_key;
+    std::vector<size_t> retained_cleanup_entries;
+    size_t cleanup_group_size = 0;
     bool cleanup_group_has_single_delete = false;
 
     auto find_earliest_visible_snapshot =
@@ -2004,36 +2010,36 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
         };
 
     auto emit_pending_key = [&](const PendingKey& pending) {
-      ParsedInternalKey pending_ikey(Slice(pending.user_key),
+      ParsedInternalKey pending_ikey(ExtractUserKey(Slice(pending.key)),
                                      pending.sequence, pending.type);
       return write_key(Slice(pending.key), Slice(pending.value), pending_ikey,
                        pending.hash_value, pending.kse, pending.has_kse,
-                       pending.source_entry_stale, pending.child_partition_id);
+                       pending.source_entry_stale,
+                       pending.child_partition_id);
     };
 
     auto flush_cleanup_group = [&]() {
-      if (cleanup_group.empty()) {
+      if (cleanup_group_size == 0) {
         return Status::OK();
       }
 
       if (cleanup_group_has_single_delete) {
-        for (const auto& pending : cleanup_group) {
-          Status s = emit_pending_key(pending);
+        for (size_t i = 0; i < cleanup_group_size; ++i) {
+          Status s = emit_pending_key(cleanup_group[i]);
           if (!s.ok()) {
             return s;
           }
         }
-        cleanup_group.clear();
-        cleanup_user_key.clear();
+        cleanup_group_size = 0;
         cleanup_group_has_single_delete = false;
         return Status::OK();
       }
 
-      std::vector<size_t> retained;
-      retained.reserve(cleanup_group.size());
+      retained_cleanup_entries.clear();
+      retained_cleanup_entries.reserve(cleanup_group_size);
       SequenceNumber last_snapshot = 0;
       bool have_last_snapshot = false;
-      for (size_t i = 0; i < cleanup_group.size(); ++i) {
+      for (size_t i = 0; i < cleanup_group_size; ++i) {
         const PendingKey& pending = cleanup_group[i];
         SequenceNumber prev_snapshot = 0;
         const SequenceNumber current_snapshot =
@@ -2048,17 +2054,19 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
           last_snapshot = current_snapshot;
           continue;
         }
-        retained.push_back(i);
+        retained_cleanup_entries.push_back(i);
         last_snapshot = current_snapshot;
         have_last_snapshot = true;
       }
 
-      for (size_t retained_pos = 0; retained_pos < retained.size();
+      for (size_t retained_pos = 0;
+           retained_pos < retained_cleanup_entries.size();
            ++retained_pos) {
-        const PendingKey& pending = cleanup_group[retained[retained_pos]];
+        const PendingKey& pending =
+            cleanup_group[retained_cleanup_entries[retained_pos]];
         if (can_elide_bottom_deletions && pending.type == kTypeDeletion &&
             pending.sequence <= earliest_snapshot &&
-            retained_pos + 1 == retained.size()) {
+            retained_pos + 1 == retained_cleanup_entries.size()) {
           ++result.cleanup_stats.num_record_drop_obsolete;
           ++child_state->compaction_job_stats.num_expired_deletion_records;
           continue;
@@ -2069,8 +2077,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
         }
       }
 
-      cleanup_group.clear();
-      cleanup_user_key.clear();
+      cleanup_group_size = 0;
       cleanup_group_has_single_delete = false;
       return Status::OK();
     };
@@ -2107,22 +2114,21 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
         return s;
       }
 
-      if (!cleanup_group.empty() &&
+      if (cleanup_group_size != 0 &&
           !cfd->user_comparator()->EqualWithoutTimestamp(
-              Slice(cleanup_user_key), ikey.user_key)) {
+              ExtractUserKey(Slice(cleanup_group[0].key)), ikey.user_key)) {
         s = flush_cleanup_group();
         if (!s.ok()) {
           return s;
         }
       }
-      if (cleanup_group.empty()) {
-        cleanup_user_key.assign(ikey.user_key.data(), ikey.user_key.size());
+      if (cleanup_group_size == cleanup_group.size()) {
+        cleanup_group.emplace_back();
       }
 
-      PendingKey pending;
+      PendingKey& pending = cleanup_group[cleanup_group_size++];
       pending.key.assign(key.data(), key.size());
       pending.value.assign(value.data(), value.size());
-      pending.user_key.assign(ikey.user_key.data(), ikey.user_key.size());
       pending.sequence = ikey.sequence;
       pending.type = ikey.type;
       pending.hash_value = hash_value;
@@ -2132,7 +2138,6 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       pending.child_partition_id = child_partition_id;
       cleanup_group_has_single_delete =
           cleanup_group_has_single_delete || ikey.type == kTypeSingleDeletion;
-      cleanup_group.emplace_back(std::move(pending));
       return Status::OK();
     };
 
@@ -2195,13 +2200,14 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       const HashBlockRoutingSegment* segment = nullptr;
       size_t stream_index = 0;
     };
+    std::vector<HashBlockRoutingMergeChild> merge_children;
 
     auto emit_key_level_merge_segments = [&](
                                              const std::vector<
                                                  HashBlockRoutingWindowSegment>&
                                                  window,
                                              const uint32_t child_partition_id) {
-      std::vector<HashBlockRoutingMergeChild> merge_children;
+      merge_children.clear();
       merge_children.reserve(std::min<size_t>(window.size(), inputs.size()));
       for (const auto& window_segment : window) {
         if (window_segment.segment == nullptr) {
@@ -2387,18 +2393,21 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       }
 
       const auto& icmp = cfd->internal_comparator();
+      std::vector<HashBlockRoutingWindowSegment> window;
+      window.reserve(streams.size());
+      std::string window_max;
       while (status.ok()) {
         const size_t first_stream = pick_min_stream();
         if (first_stream == streams.size()) {
           break;
         }
 
-        std::vector<HashBlockRoutingWindowSegment> window;
-        window.reserve(streams.size());
+        window.clear();
         const HashBlockRoutingSegment* first =
             streams[first_stream].Current();
         assert(first != nullptr);
-        std::string window_max = first->LargestKey().ToString();
+        window_max.assign(first->LargestKey().data(),
+                          first->LargestKey().size());
         window.push_back({first, first_stream});
         ++streams[first_stream].pos;
 
@@ -2415,7 +2424,8 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
           }
           window.push_back({next, next_stream});
           if (icmp.Compare(next->LargestKey(), Slice(window_max)) > 0) {
-            window_max = next->LargestKey().ToString();
+            window_max.assign(next->LargestKey().data(),
+                              next->LargestKey().size());
           }
           ++streams[next_stream].pos;
         }
@@ -2471,7 +2481,7 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       if (sub_compact->hash_filter_delta && child_state->hash_filter_delta &&
           !child_state->hash_filter_delta->empty()) {
         sub_compact->hash_filter_delta->MergeFrom(
-            *child_state->hash_filter_delta);
+            std::move(*child_state->hash_filter_delta));
       }
       sub_compact->MergeFinishedOutputsFrom(std::move(*child_state));
     }
@@ -3308,11 +3318,11 @@ Status CompactionJob::InstallCompactionResults(
 
   std::unordered_map<uint64_t, BlobGarbageMeter::BlobStats> blob_total_garbage;
 
-  for (const auto& sub_compact : compact_->sub_compact_states) {
+  for (auto& sub_compact : compact_->sub_compact_states) {
     sub_compact.AddOutputsEdit(edit);
     if (hash_filter_delta && sub_compact.hash_filter_delta &&
         !sub_compact.hash_filter_delta->empty()) {
-      hash_filter_delta->MergeFrom(*sub_compact.hash_filter_delta);
+      hash_filter_delta->MergeFrom(std::move(*sub_compact.hash_filter_delta));
     }
 
     for (const auto& blob : sub_compact.Current().GetBlobFileAdditions()) {

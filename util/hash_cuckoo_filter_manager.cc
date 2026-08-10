@@ -399,12 +399,15 @@ bool ShouldTriggerAuthoritativeRebuild(
       state->generation != options.expected_generation) {
     return false;
   }
+  const auto filter = state->FindPartitionBaseFilter(partition_id);
+  const bool insertion_saturated =
+      filter != nullptr &&
+      (filter->HasVictim() || filter->HasRejectedInserts());
   const size_t bucket_count = state->BucketMissBucketCount();
-  if (bucket_count == 0) {
-    return false;
-  }
-  const uint32_t polluted_buckets = state->BucketMissSetCount(partition_id);
-  if (!IsOverflowBitsetPastRebuildThreshold(polluted_buckets, bucket_count)) {
+  const uint32_t polluted_buckets =
+      bucket_count == 0 ? 0 : state->BucketMissSetCount(partition_id);
+  if (!insertion_saturated &&
+      !IsOverflowBitsetPastRebuildThreshold(polluted_buckets, bucket_count)) {
     return false;
   }
   const auto runtime_state = state->FindPartitionRuntimeState(partition_id);
@@ -576,9 +579,12 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
           }
           const auto [it, inserted] = latest_entries.emplace(hash_value, entry);
           if (!inserted) {
-            // Across SSTs, repeated hashes are normally successive versions
-            // of the same logical key. The reverse traversal makes the later
-            // assignment the newest route entry.
+            // Route shards do not retain the logical key, so a repeated hash
+            // across SSTs cannot be distinguished from a real 32-bit hash
+            // collision. Keep the newest route for positive probes, but make
+            // misses for this hash non-authoritative. Otherwise deleting the
+            // newest route could hide an older, distinct logical key.
+            collision_hashes.insert(hash_value);
             it->second = entry;
           }
           ++entries_in_file;
@@ -620,12 +626,6 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
     result.rebuilt = true;
     return result;
   }
-  constexpr double kSafetyLoadFactor = 0.88;
-  const uint64_t safe_entries_limit = static_cast<uint64_t>(
-      static_cast<double>(mgr.default_capacity()) * kSafetyLoadFactor);
-  if (result.post_compaction_unique_entries > safe_entries_limit) {
-    return result;
-  }
   result.filter = std::make_unique<CuckooFilter>(
       ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
                                            input_snapshot.hash_fanout,
@@ -635,9 +635,10 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
   for (const auto& [hash_value, entry] : latest_entries) {
     const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
     const auto add_status = result.filter->Add(filter_key, entry);
-    if (add_status == cuckoofilter::NotSupported) {
-      // This capacity cannot encode this raw hash exactly. Retain the rest of
-      // the rebuilt filter and carry the precise fallback bit for this key.
+    if (add_status == cuckoofilter::NotSupported ||
+        add_status == cuckoofilter::NotEnoughSpace) {
+      // Retain the representable part of the rebuilt filter and carry a
+      // precise fallback bit for every non-representable or rejected key.
       result.bucket_miss_inexact_keys.push_back(filter_key);
       continue;
     }
@@ -762,24 +763,22 @@ HashFilterLookupResult LookupExactRouteFilter(const CuckooFilter& filter,
                                               const uint64_t hash_key,
                                               KSE* kse,
                                               uint16_t* block_ordinal) {
-  std::array<CuckooFilter::SlotMatch, CuckooFilter::kMaxSlotMatches> matches;
-  size_t match_count = 0;
-  const auto status =
-      filter.FindAll(hash_key, matches.data(), matches.size(), &match_count);
+  HashFilterEntry entry;
+  const auto status = filter.FindUniqueExact(hash_key, &entry);
   if (status == cuckoofilter::NotFound) {
     return HashFilterLookupResult::kMiss;
   }
   // NotSupported means an old snapshot or a hash outside the exact encoding
   // capacity. More than one matching physical slot is also unsafe: route via
   // the ordinary path rather than selecting an arbitrary payload.
-  if (status != cuckoofilter::Ok || match_count != 1) {
+  if (status != cuckoofilter::Ok) {
     return HashFilterLookupResult::kUnavailable;
   }
   if (kse != nullptr) {
-    *kse = matches[0].data.kse;
+    *kse = entry.kse;
   }
   if (block_ordinal != nullptr) {
-    *block_ordinal = matches[0].data.block_ordinal;
+    *block_ordinal = entry.block_ordinal;
   }
   return HashFilterLookupResult::kHit;
 }
@@ -886,16 +885,6 @@ void RunAuthoritativeRebuildTask(void* arg) {
                                 rebuild_result.sst_count,
                                 rebuild_result.sst_bytes);
   new_state->SyncPartitionResidencyProfile(partition_id);
-  ApplyResidentBudgetUnified(*mgr, new_state,
-                             /*reserve_bytes=*/0,
-                             /*excluded_partition_id=*/partition_id);
-  if (context->expected_generation_key != 0) {
-    const Status publish_status =
-        mgr->PublishVersionState(*new_state, context->expected_generation_key);
-    if (!publish_status.ok()) {
-      return;
-    }
-  }
   std::shared_ptr<HashFilterVersionState> expected = before_cas;
   std::atomic_compare_exchange_strong(context->current_state, &expected,
                                       new_state);
@@ -934,9 +923,7 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     const VersionStorageInfo& storage_info, TableCache* table_cache,
     const InternalKeyComparator& internal_comparator,
     const std::shared_ptr<const SliceTransform>& prefix_extractor) {
-  const uint64_t generation_key =
-      HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(storage_info);
-  auto state = mgr.NewVersionState(generation, generation_key);
+  auto state = mgr.NewVersionState(generation);
   HashFilterOperationStats op_stats;
   const auto num_levels = static_cast<uint32_t>(storage_info.num_levels());
   const uint64_t now_micros = CurrentMicros(mgr);
@@ -981,9 +968,10 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
               const auto [it, inserted] =
                   latest_entries.emplace(hash_value, entry);
               if (!inserted) {
-                // Across SSTs, repeated hashes are normally successive
-                // versions of the same logical key. Files are visited
-                // oldest-to-newest, so retain the newest route entry.
+                // Without a logical-key identity in the route shard, repeated
+                // hashes across SSTs might be distinct keys. Retain the newest
+                // positive route but prohibit authoritative misses.
+                collision_hashes.insert(hash_value);
                 it->second = entry;
               }
               ++entries_in_file;
@@ -1075,18 +1063,6 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
         });
   }
 
-  const auto& runtime_options = mgr.runtime_options();
-  if (runtime_options.env != nullptr &&
-      !runtime_options.generation_store_dir.empty()) {
-    const Status publish_status = mgr.PublishVersionState(*state, generation_key);
-    if (publish_status.ok()) {
-      ApplyResidentBudgetUnified(
-          mgr, state,
-          /*reserve_bytes=*/0,
-          /*excluded_partition_id=*/std::numeric_limits<uint32_t>::max());
-    }
-  }
-
   mgr.RecordOperationStats(op_stats);
   return state;
 }
@@ -1095,20 +1071,50 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
 
 void HashCuckooFilterManager::PerCoreOperationStats::ApplyDelta(
     const HashFilterOperationStats& stats) {
-  filter_add_attempts.fetch_add(stats.filter_add_attempts,
-                                std::memory_order_relaxed);
-  filter_overflow_drops.fetch_add(stats.filter_overflow_drops,
+  if (stats.filter_add_attempts != 0) {
+    filter_add_attempts.fetch_add(stats.filter_add_attempts,
                                   std::memory_order_relaxed);
-  filter_probe_queries.fetch_add(stats.filter_probe_queries,
-                                 std::memory_order_relaxed);
-  filter_probe_hits.fetch_add(stats.filter_probe_hits,
-                              std::memory_order_relaxed);
-  filter_probe_misses.fetch_add(stats.filter_probe_misses,
+  }
+  if (stats.filter_overflow_drops != 0) {
+    filter_overflow_drops.fetch_add(stats.filter_overflow_drops,
+                                    std::memory_order_relaxed);
+  }
+  if (stats.filter_probe_hits != 0) {
+    filter_probe_hits.fetch_add(stats.filter_probe_hits,
                                 std::memory_order_relaxed);
-  filter_probe_overflow_misses.fetch_add(
-      stats.filter_probe_overflow_misses, std::memory_order_relaxed);
-  filter_probe_unavailable.fetch_add(stats.filter_probe_unavailable,
-                                     std::memory_order_relaxed);
+  }
+  if (stats.filter_probe_misses != 0) {
+    filter_probe_misses.fetch_add(stats.filter_probe_misses,
+                                  std::memory_order_relaxed);
+  }
+  if (stats.filter_probe_overflow_misses != 0) {
+    filter_probe_overflow_misses.fetch_add(
+        stats.filter_probe_overflow_misses, std::memory_order_relaxed);
+  }
+  if (stats.filter_probe_unavailable != 0) {
+    filter_probe_unavailable.fetch_add(stats.filter_probe_unavailable,
+                                       std::memory_order_relaxed);
+  }
+  if (stats.authoritative_notfound_shortcuts != 0) {
+    authoritative_notfound_shortcuts.fetch_add(
+        stats.authoritative_notfound_shortcuts, std::memory_order_relaxed);
+  }
+  if (stats.bottom_probe_misses != 0) {
+    bottom_probe_misses.fetch_add(stats.bottom_probe_misses,
+                                  std::memory_order_relaxed);
+  }
+  if (stats.bottom_probe_version_mismatches != 0) {
+    bottom_probe_version_mismatches.fetch_add(
+        stats.bottom_probe_version_mismatches, std::memory_order_relaxed);
+  }
+  if (stats.route_fallback_metadata_unavailable != 0) {
+    route_fallback_metadata_unavailable.fetch_add(
+        stats.route_fallback_metadata_unavailable, std::memory_order_relaxed);
+  }
+  if (stats.route_fallback_block_key_mismatch != 0) {
+    route_fallback_block_key_mismatch.fetch_add(
+        stats.route_fallback_block_key_mismatch, std::memory_order_relaxed);
+  }
 }
 
 void HashCuckooFilterManager::PerCoreOperationStats::MergeInto(
@@ -1120,8 +1126,6 @@ void HashCuckooFilterManager::PerCoreOperationStats::MergeInto(
       filter_add_attempts.load(std::memory_order_relaxed);
   stats->filter_overflow_drops +=
       filter_overflow_drops.load(std::memory_order_relaxed);
-  stats->filter_probe_queries +=
-      filter_probe_queries.load(std::memory_order_relaxed);
   stats->filter_probe_hits += filter_probe_hits.load(std::memory_order_relaxed);
   stats->filter_probe_misses +=
       filter_probe_misses.load(std::memory_order_relaxed);
@@ -1129,6 +1133,16 @@ void HashCuckooFilterManager::PerCoreOperationStats::MergeInto(
       filter_probe_overflow_misses.load(std::memory_order_relaxed);
   stats->filter_probe_unavailable +=
       filter_probe_unavailable.load(std::memory_order_relaxed);
+  stats->authoritative_notfound_shortcuts +=
+      authoritative_notfound_shortcuts.load(std::memory_order_relaxed);
+  stats->bottom_probe_misses +=
+      bottom_probe_misses.load(std::memory_order_relaxed);
+  stats->bottom_probe_version_mismatches +=
+      bottom_probe_version_mismatches.load(std::memory_order_relaxed);
+  stats->route_fallback_metadata_unavailable +=
+      route_fallback_metadata_unavailable.load(std::memory_order_relaxed);
+  stats->route_fallback_block_key_mismatch +=
+      route_fallback_block_key_mismatch.load(std::memory_order_relaxed);
 }
 
 HashCuckooFilterManager::HashCuckooFilterManager(
@@ -1339,19 +1353,17 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       HashTreeRouting::IsValidFanout(storage_info->hash_fanout())) {
     hash_fanout = storage_info->hash_fanout();
   }
-  uint64_t generation_store_key =
-      base_state != nullptr ? base_state->generation_store_key : 0;
-  if (storage_info != nullptr && IsGenerationStoreEnabled()) {
-    generation_store_key =
-        ComputeGenerationKeyFromStorageInfo(*storage_info);
-  }
-  auto new_state = NewVersionState(generation, generation_store_key);
+  auto new_state = NewVersionState(generation);
   HashFilterOperationStats op_stats;
-  const uint64_t now_micros = CurrentMicros(*this);
+  const uint64_t now_micros =
+      generation_store_enabled_ ? CurrentMicros(*this) : 0;
   if (base_state) {
     HashFilterVersionState::StateLock base_lock(*base_state);
     new_state->partitions = base_state->partitions;
-    new_state->partition_runtime_states = base_state->partition_runtime_states;
+    if (generation_store_enabled_) {
+      new_state->partition_runtime_states =
+          base_state->partition_runtime_states;
+    }
     new_state->CopyPartitionMissStateFrom(*base_state);
     new_state->CopyBucketMissBitsFrom(*base_state);
   }
@@ -1361,13 +1373,9 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
   }
 
   if (delta.empty()) {
-    if (storage_info != nullptr) {
+    if (generation_store_enabled_ && storage_info != nullptr) {
       RefreshPartitionBenefitScoresFromStorageInfo(new_state.get(), *storage_info);
     }
-    ApplyResidentBudgetUnified(*this, new_state,
-                               /*reserve_bytes=*/0,
-                               /*excluded_partition_id=*/
-                                   std::numeric_limits<uint32_t>::max());
     RecordOperationStats(op_stats);
     return new_state;
   }
@@ -1386,39 +1394,33 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     }
 
     auto base_filter = new_state->FindPartitionBaseFilter(partition_id);
-    const auto runtime_state =
-        new_state->FindPartitionRuntimeState(partition_id);
-    const bool needs_materialization =
-        runtime_state.has_value() &&
-        runtime_state->residency_state ==
-            HashFilterPartitionResidencyState::kCold &&
-        !new_state->IsPartitionUnavailable(partition_id) &&
-        base_filter == nullptr;
-
-    if (needs_materialization && generation_store_key == 0) {
-      new_state->MarkPartitionInexactMiss(partition_id);
-      new_state->MarkPartitionUnavailable(partition_id);
-      continue;
-    }
-
-    if (needs_materialization) {
-      if (generation_store_key != 0) {
-        bool loaded = false;
-        const Status load_status = LoadPartitionFromGenerationStore(
-            new_state, generation_store_key, partition_id, &loaded);
-        if (!load_status.ok() || !loaded) {
-          new_state->MarkPartitionInexactMiss(partition_id);
-          new_state->MarkPartitionUnavailable(partition_id);
-          continue;
-        }
-        base_filter = new_state->FindPartitionBaseFilter(partition_id);
-      }
-    }
+    const auto runtime_state = generation_store_enabled_
+                                   ? new_state->FindPartitionRuntimeState(
+                                         partition_id)
+                                   : std::nullopt;
 
     const bool has_base_filter = base_filter != nullptr &&
                                  base_filter->Size() > 0;
+    std::unordered_set<uint64_t> replacement_hashes;
+    if (!partition_delta.deletes.empty() &&
+        !partition_delta.upserts.empty()) {
+      replacement_hashes.reserve(partition_delta.upserts.size());
+      for (const auto& upsert_op : partition_delta.upserts) {
+        replacement_hashes.insert(upsert_op.hash_key);
+      }
+    }
+    const auto mark_deleted_route_inexact = [&](const uint64_t hash_key) {
+      if (replacement_hashes.find(hash_key) == replacement_hashes.end()) {
+        RecordHashCollisionMark(new_state, partition_id, hash_key);
+      }
+    };
     if (partition_delta.upserts.empty() &&
         (!has_base_filter || partition_delta.deletes.empty())) {
+      if (!has_base_filter) {
+        for (const auto& delete_op : partition_delta.deletes) {
+          mark_deleted_route_inexact(delete_op.hash_key);
+        }
+      }
       continue;
     }
 
@@ -1435,19 +1437,7 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     }
     const auto find_unique_slot = [&](const uint64_t hash_key,
                                       CuckooFilter::SlotMatch* match) {
-      std::array<CuckooFilter::SlotMatch, CuckooFilter::kMaxSlotMatches>
-          matches;
-      size_t match_count = 0;
-      const auto status = next_filter->FindAll(hash_key, matches.data(),
-                                               matches.size(), &match_count);
-      if (status == cuckoofilter::Ok && match_count == 1 && match != nullptr) {
-        *match = matches[0];
-      }
-      // More than one physical match is deliberately treated as unsupported.
-      // An ambiguous hash must fall back, never cause a best-effort delete.
-      return status == cuckoofilter::Ok && match_count != 1
-                 ? cuckoofilter::NotSupported
-                 : status;
+      return next_filter->FindUniqueExactSlot(hash_key, match);
     };
     const auto record_lookup_uncertainty = [&](const uint64_t hash_key) {
       // Exact-route filters return NotSupported for raw hashes that cannot be
@@ -1466,7 +1456,9 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       const auto lookup_status =
           find_unique_slot(delete_op.hash_key, &current_slot);
       if (lookup_status != cuckoofilter::Ok) {
-        if (lookup_status != cuckoofilter::NotFound) {
+        if (lookup_status == cuckoofilter::NotFound) {
+          mark_deleted_route_inexact(delete_op.hash_key);
+        } else {
           // An ambiguous or non-representable slot cannot be safely removed.
           record_lookup_uncertainty(delete_op.hash_key);
         }
@@ -1484,34 +1476,37 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       }
       if (next_filter->DeleteAt(current_slot) != cuckoofilter::Ok) {
         RecordHashCollisionMark(new_state, partition_id, delete_op.hash_key);
+      } else {
+        // Removing the newest route can expose an older SST entry with the
+        // same 32-bit hash. The route payload has no logical-key identity with
+        // which to prove that entry is another version of the same key, so the
+        // hash must remain on ordinary fallback until a rebuild proves that
+        // only one route remains. A same-delta replacement keeps a positive
+        // route and will be guarded when that replacement is later removed.
+        mark_deleted_route_inexact(delete_op.hash_key);
       }
     }
 
     for (const auto& upsert_op : partition_delta.upserts) {
-      CuckooFilter::SlotMatch current_slot;
-      const auto lookup_status =
-          find_unique_slot(upsert_op.hash_key, &current_slot);
-      if (lookup_status == cuckoofilter::Ok) {
-        if (next_filter->DeleteAt(current_slot) != cuckoofilter::Ok) {
-          RecordHashCollisionMark(new_state, partition_id, upsert_op.hash_key);
-          continue;
-        }
-      } else if (lookup_status != cuckoofilter::NotFound) {
+      bool insert_attempted = false;
+      const auto upsert_status = next_filter->UpsertUniqueExact(
+          upsert_op.hash_key, upsert_op.entry, &insert_attempted);
+      if (insert_attempted) {
+        op_stats.RecordFilterAddAttempt(
+            upsert_status == cuckoofilter::NotEnoughSpace);
+      }
+      if (upsert_status == cuckoofilter::Ok) {
+        continue;
+      }
+      if (upsert_status == cuckoofilter::NotSupported) {
         // This raw hash is not representable by this capacity, belongs to a
         // legacy snapshot, or has an unexpected duplicate. Lookup will take
         // the safe ordinary path, so do not mutate any approximate slot.
         record_lookup_uncertainty(upsert_op.hash_key);
         continue;
       }
-
-      const auto add_status =
-          next_filter->Add(upsert_op.hash_key, upsert_op.entry);
-      const bool overflow = add_status == cuckoofilter::NotEnoughSpace;
-      op_stats.RecordFilterAddAttempt(overflow);
-      if (overflow || add_status == cuckoofilter::NotSupported) {
+      if (upsert_status == cuckoofilter::NotEnoughSpace) {
         // The Add call rejected this exact key after the victim was occupied.
-        // A key outside the exact encoding capacity is also tracked at the
-        // same bitset granularity, so an empty filter cannot claim its miss.
         RecordBucketMissInexactMark(new_state, partition_id,
                                     upsert_op.hash_key);
       }
@@ -1535,14 +1530,16 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     if (next_filter->Size() == 0) {
       new_state->SetPartitionBaseFilter(partition_id, nullptr);
       new_state->ClearPartitionUnavailable(partition_id);
-      new_state->UpdatePartitionRuntimeState(
-          partition_id, [](auto& updated_runtime_state) {
-            updated_runtime_state.base_loaded = false;
-            updated_runtime_state.residency_state =
-                HashFilterPartitionResidencyState::kHot;
-          });
-      UpdatePartitionBenefitProfile(new_state.get(), partition_id,
-                                    /*sst_count=*/0, /*sst_bytes=*/0);
+      if (generation_store_enabled_) {
+        new_state->UpdatePartitionRuntimeState(
+            partition_id, [](auto& updated_runtime_state) {
+              updated_runtime_state.base_loaded = false;
+              updated_runtime_state.residency_state =
+                  HashFilterPartitionResidencyState::kHot;
+            });
+        UpdatePartitionBenefitProfile(new_state.get(), partition_id,
+                                      /*sst_count=*/0, /*sst_bytes=*/0);
+      }
       continue;
     }
 
@@ -1551,33 +1548,31 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
         std::shared_ptr<const CuckooFilter>(next_filter.release()));
     new_state->ClearPartitionUnavailable(partition_id);
 
-    new_state->UpdatePartitionRuntimeState(
-        partition_id, [&](auto& updated_runtime_state) {
-          updated_runtime_state.base_loaded = true;
-          updated_runtime_state.SetLastAccessMicros(now_micros);
-          updated_runtime_state.SetLastPromoteMicros(now_micros);
-          if (updated_runtime_state.residency_state ==
-              HashFilterPartitionResidencyState::kUnavailable) {
-            updated_runtime_state.residency_state =
-                HashFilterPartitionResidencyState::kHot;
-          }
-        });
-    UpdatePartitionBenefitProfile(new_state.get(), partition_id,
-                                  runtime_state.has_value()
-                                      ? runtime_state->sst_count
-                                      : 0,
-                                  runtime_state.has_value()
-                                      ? runtime_state->sst_bytes
-                                      : 0);
+    if (generation_store_enabled_) {
+      new_state->UpdatePartitionRuntimeState(
+          partition_id, [&](auto& updated_runtime_state) {
+            updated_runtime_state.base_loaded = true;
+            updated_runtime_state.SetLastAccessMicros(now_micros);
+            updated_runtime_state.SetLastPromoteMicros(now_micros);
+            if (updated_runtime_state.residency_state ==
+                HashFilterPartitionResidencyState::kUnavailable) {
+              updated_runtime_state.residency_state =
+                  HashFilterPartitionResidencyState::kHot;
+            }
+          });
+      UpdatePartitionBenefitProfile(new_state.get(), partition_id,
+                                    runtime_state.has_value()
+                                        ? runtime_state->sst_count
+                                        : 0,
+                                    runtime_state.has_value()
+                                        ? runtime_state->sst_bytes
+                                        : 0);
+    }
   }
 
-  if (storage_info != nullptr) {
+  if (generation_store_enabled_ && storage_info != nullptr) {
     RefreshPartitionBenefitScoresFromStorageInfo(new_state.get(), *storage_info);
   }
-  ApplyResidentBudgetUnified(*this, new_state,
-                             /*reserve_bytes=*/0,
-                             /*excluded_partition_id=*/
-                                 std::numeric_limits<uint32_t>::max());
   RecordOperationStats(op_stats);
   return new_state;
 }
@@ -1592,64 +1587,32 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
   if (!state) {
     return HashFilterLookupResult::kUnavailable;
   }
-  HashFilterVersionState::StateLock state_lock(*state);
 
-  // Collision markers occupy their own logical half of the existing overflow
-  // bitmap. Such a position cannot trust either a miss or a hit: a hit may
-  // belong to the other full user key with the same 32-bit hash. Ordinary
-  // overflow bits remain miss-only guards, so unmarked direct hits keep their
-  // original no-extra-IO path.
-  if (state->HasHashCollision(partition_id, hash_key)) {
+  const auto view = state->GetImmutableLookupView(partition_id, hash_key);
+  if (view.hash_collision || view.unavailable) {
     return HashFilterLookupResult::kUnavailable;
   }
-
-  const bool generation_store_enabled = IsGenerationStoreEnabled();
-  if (!generation_store_enabled) {
-    if (state->HasUnavailablePartitions() &&
-        state->IsPartitionUnavailable(partition_id)) {
-      return HashFilterLookupResult::kUnavailable;
-    }
-
-    const auto base_filter = state->FindPartitionBaseFilter(partition_id);
-    if (base_filter == nullptr) {
-      return HashFilterLookupResult::kMiss;
-    }
-
-    return LookupExactRouteFilter(*base_filter, hash_key, kse,
-                                  block_ordinal);
-  }
-
-  if (state->HasUnavailablePartitions() &&
-      state->IsPartitionUnavailable(partition_id)) {
-    return HashFilterLookupResult::kUnavailable;
-  }
-  if (state->IsPartitionLoading(partition_id)) {
-    return HashFilterLookupResult::kUnavailable;
-  }
-
-  const auto base_filter = state->FindPartitionBaseFilter(partition_id);
-  if (base_filter == nullptr) {
-    const auto runtime_state = state->FindPartitionRuntimeState(partition_id);
-    if (runtime_state.has_value() &&
-        (runtime_state->residency_state ==
-             HashFilterPartitionResidencyState::kCold ||
-         runtime_state->residency_state ==
-             HashFilterPartitionResidencyState::kEvicting) &&
-        !state->IsPartitionUnavailable(partition_id)) {
-      // A cold or evicting partition means the in-memory filter is not
-      // readable yet. Report unavailable so the caller can take the fallback
-      // path or trigger a load.
-      return HashFilterLookupResult::kUnavailable;
-    }
+  if (view.base_filter == nullptr) {
     return HashFilterLookupResult::kMiss;
   }
-  const auto lookup_result =
-      LookupExactRouteFilter(*base_filter, hash_key, kse, block_ordinal);
-  // The runtime map itself stays immutable on the read path. Its recency
-  // counters are atomic and may be updated without inserting or rehashing a
-  // map entry.
-  state->TouchPartitionLastAccess(partition_id, CurrentMicros(*this));
-  return lookup_result;
+  return LookupExactRouteFilter(*view.base_filter, hash_key, kse,
+                                block_ordinal);
+}
+
+HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
+    const HashFilterVersionState::ImmutablePartitionLookupView& view,
+    const uint64_t hash_key, KSE* kse, uint16_t* block_ordinal) const {
+  if (block_ordinal != nullptr) {
+    *block_ordinal = kHashInvalidBlockOrdinal;
+  }
+  if (view.unavailable || view.HasHashCollision(hash_key)) {
+    return HashFilterLookupResult::kUnavailable;
+  }
+  if (view.base_filter == nullptr) {
+    return HashFilterLookupResult::kMiss;
+  }
+  return LookupExactRouteFilter(*view.base_filter, hash_key, kse,
+                                block_ordinal);
 }
 
 bool HashCuckooFilterManager::TryStartPartitionLoad(
@@ -2053,6 +2016,9 @@ HashFilterOperationStats HashCuckooFilterManager::GetOperationStats() const {
   for (size_t core_idx = 0; core_idx < per_core_stats_.Size(); ++core_idx) {
     per_core_stats_.AccessAtCore(core_idx)->MergeInto(&stats);
   }
+  stats.filter_probe_queries =
+      stats.filter_probe_hits + stats.filter_probe_misses +
+      stats.filter_probe_overflow_misses + stats.filter_probe_unavailable;
   return stats;
 }
 

@@ -133,6 +133,53 @@ Status ParseBatchRecords(const WriteBatch* batch,
   return Status::OK();
 }
 
+Status BatchContainsColumnFamilyRecords(const WriteBatch* batch,
+                                        uint32_t target_column_family,
+                                        bool* contains) {
+  if (batch == nullptr || contains == nullptr) {
+    return Status::InvalidArgument("null hash index point batch input");
+  }
+  *contains = false;
+  const Slice contents = WriteBatchInternal::Contents(batch);
+  if (contents.size() < WriteBatchInternal::kHeader) {
+    return Status::Corruption("malformed WriteBatch (too small)");
+  }
+
+  Slice input(contents.data() + WriteBatchInternal::kHeader,
+              contents.size() - WriteBatchInternal::kHeader);
+  uint64_t counted_records = 0;
+  while (!input.empty()) {
+    Slice key;
+    Slice value;
+    Slice blob;
+    Slice xid;
+    CommitSequenceNumber csn = 0;
+    std::map<SequenceNumber, size_t> unprepared_sequences;
+    char tag = 0;
+    uint32_t column_family = 0;
+    Status s = ReadRecordFromWriteBatch(
+        &input, &tag, &column_family, &key, &value, &blob, &xid, &csn,
+        &unprepared_sequences);
+    if (!s.ok()) {
+      return s;
+    }
+    if (IsCountedRecord(tag)) {
+      ++counted_records;
+      if (column_family == target_column_family) {
+        *contains = true;
+        // The caller only needs proof that the shared gate is required. The
+        // normal WriteBatch insertion path remains responsible for validating
+        // subsequent records, as it was before hash gate classification.
+        return Status::OK();
+      }
+    }
+  }
+  if (counted_records != WriteBatchInternal::Count(batch)) {
+    return Status::Corruption("WriteBatch has wrong count");
+  }
+  return Status::OK();
+}
+
 struct LogicalKeyLess {
   explicit LogicalKeyLess(const Comparator* comparator_arg)
       : comparator(comparator_arg) {}
@@ -159,18 +206,43 @@ Status HashIndexWriteGate::Lock(DBImpl* db, Mode mode) {
     return Status::Busy("reentrant hash index write is not allowed");
   }
 
+  if (mode == Mode::kShared) {
+    // Enter optimistically without taking the gate mutex. A DeleteRange
+    // writer publishes waiting_writers_ before waiting for readers, so a
+    // point writer that races with it either remains counted and is waited on,
+    // or observes the pending writer and takes the slow path below.
+    active_readers_.fetch_add(1, std::memory_order_seq_cst);
+    if (!writer_active_.load(std::memory_order_seq_cst) &&
+        waiting_writers_.load(std::memory_order_seq_cst) == 0) {
+      hash_index_write_owner = db;
+      return Status::OK();
+    }
+    active_readers_.fetch_sub(1, std::memory_order_seq_cst);
+    cv_.notify_all();
+  }
+
   std::unique_lock<std::mutex> lock(mutex_);
   if (mode == Mode::kExclusive) {
-    ++waiting_writers_;
-    cv_.wait(lock, [this] { return !writer_active_ && active_readers_ == 0; });
-    --waiting_writers_;
-    writer_active_ = true;
+    waiting_writers_.fetch_add(1, std::memory_order_seq_cst);
+    cv_.wait(lock, [this] {
+      return !writer_active_.load(std::memory_order_seq_cst) &&
+             active_readers_.load(std::memory_order_seq_cst) == 0;
+    });
+    // Publish the active writer before clearing the queued-writer flag. A
+    // lock-free shared entrant must observe at least one of these conditions;
+    // reversing the stores leaves a window where it can enter concurrently
+    // with the exclusive DeleteRange rewrite.
+    writer_active_.store(true, std::memory_order_seq_cst);
+    waiting_writers_.fetch_sub(1, std::memory_order_seq_cst);
   } else {
     // Prefer queued DeleteRange rewrites so no new point writes can overtake
     // the physical key scan that defines a rewritten batch's delete set.
     cv_.wait(lock,
-             [this] { return !writer_active_ && waiting_writers_ == 0; });
-    ++active_readers_;
+             [this] {
+               return !writer_active_.load(std::memory_order_seq_cst) &&
+                      waiting_writers_.load(std::memory_order_seq_cst) == 0;
+             });
+    active_readers_.fetch_add(1, std::memory_order_acquire);
   }
   hash_index_write_owner = db;
   return Status::OK();
@@ -179,15 +251,24 @@ Status HashIndexWriteGate::Lock(DBImpl* db, Mode mode) {
 void HashIndexWriteGate::Unlock(DBImpl* db, Mode mode) {
   assert(hash_index_write_owner == db);
   hash_index_write_owner = nullptr;
+  if (mode == Mode::kShared) {
+    const uint64_t previous =
+        active_readers_.fetch_sub(1, std::memory_order_seq_cst);
+    assert(previous > 0);
+    if (previous == 1 &&
+        waiting_writers_.load(std::memory_order_seq_cst) != 0) {
+      // Synchronize with the writer's predicate check so the transition to
+      // zero cannot be notified between that check and cv_.wait().
+      std::lock_guard<std::mutex> lock(mutex_);
+      cv_.notify_all();
+    }
+    return;
+  }
+
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (mode == Mode::kExclusive) {
-      assert(writer_active_);
-      writer_active_ = false;
-    } else {
-      assert(active_readers_ > 0);
-      --active_readers_;
-    }
+    assert(writer_active_.load(std::memory_order_relaxed));
+    writer_active_.store(false, std::memory_order_seq_cst);
   }
   cv_.notify_all();
 }
@@ -280,7 +361,13 @@ Status WriteBatchInternal::RewriteHashIndexDeletes(
         return Status::InvalidArgument(
             "DeleteRange begin key sorts after end key");
       }
-      if (range_order < 0) {
+      if (range_order == 0) {
+        // DeleteRange uses a half-open interval.  An empty interval is a
+        // no-op in native RocksDB.  Do not preserve the record here: a hash
+        // index cannot pass a range tombstone to WriteBatch::InsertInto(),
+        // and retaining it would turn a valid empty delete into
+        // NotSupported.
+      } else {
         auto begin = candidates.lower_bound(key.ToString());
         while (begin != candidates.begin()) {
           auto previous = std::prev(begin);
@@ -419,6 +506,26 @@ Status DBImpl::PrepareHashIndexWrite(
     return Status::OK();
   }
 
+  // Ordinary Put/Delete batches cannot need physical hash-key rewriting. They
+  // participate in the shared gate only when they actually contain an index
+  // CF record. Other CFs remain completely outside hash DeleteRange isolation.
+  if (!batch->HasDeleteRange() && !batch->HasSingleDelete() &&
+      !batch->HasBeginPrepare() && !batch->HasEndPrepare() &&
+      !batch->HasCommit() && !batch->HasRollback()) {
+    bool gate_locked = false;
+    Status s = LockHashIndexPointWriteIfNeeded(batch, &gate_locked);
+    if (!s.ok()) {
+      return s;
+    }
+    if (!gate_locked) {
+      return Status::OK();
+    }
+    const auto gate_mode = HashIndexWriteGate::Mode::kShared;
+    *context = std::unique_ptr<HashIndexWriteContext>(
+        new HashIndexWriteContext(this, nullptr, batch, gate_mode));
+    return Status::OK();
+  }
+
   std::vector<BatchRecord> records;
   Status s = ParseBatchRecords(batch, &records);
   if (!s.ok()) {
@@ -447,6 +554,12 @@ Status DBImpl::PrepareHashIndexWrite(
   s = hash_index_write_gate_.Lock(this, gate_mode);
   if (!s.ok()) {
     return s;
+  }
+
+  if (!has_hash_index_range && !has_hash_index_single_delete) {
+    *context = std::unique_ptr<HashIndexWriteContext>(
+        new HashIndexWriteContext(this, nullptr, batch, gate_mode));
+    return Status::OK();
   }
 
   ColumnFamilyData* hash_index_cfd = nullptr;
@@ -520,6 +633,31 @@ Status DBImpl::PrepareHashIndexWrite(
   return Status::OK();
 }
 
+Status DBImpl::LockHashIndexPointWriteIfNeeded(WriteBatch* batch,
+                                               bool* locked) {
+  if (batch == nullptr || locked == nullptr) {
+    return Status::InvalidArgument("null hash index point write input");
+  }
+  *locked = false;
+  const uint32_t known_hash_index_cf_id =
+      hash_index_cf_id_.load(std::memory_order_acquire);
+  if (known_hash_index_cf_id == std::numeric_limits<uint32_t>::max()) {
+    return Status::OK();
+  }
+
+  bool contains_hash_index_record = false;
+  Status s = BatchContainsColumnFamilyRecords(
+      batch, known_hash_index_cf_id, &contains_hash_index_record);
+  if (!s.ok() || !contains_hash_index_record) {
+    return s;
+  }
+  s = hash_index_write_gate_.Lock(this, HashIndexWriteGate::Mode::kShared);
+  if (s.ok()) {
+    *locked = true;
+  }
+  return s;
+}
+
 void DBImpl::ReleaseHashIndexWriteContext(HashIndexWriteContext* context) {
   assert(context != nullptr);
   assert(context->db_ == this);
@@ -528,8 +666,10 @@ void DBImpl::ReleaseHashIndexWriteContext(HashIndexWriteContext* context) {
   context->db_ = nullptr;
   context->cfd_ = nullptr;
   hash_index_write_gate_.Unlock(this, gate_mode);
-  InstrumentedMutexLock lock(&mutex_);
-  cfd->UnrefAndTryDelete();
+  if (cfd != nullptr) {
+    InstrumentedMutexLock lock(&mutex_);
+    cfd->UnrefAndTryDelete();
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

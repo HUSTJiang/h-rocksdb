@@ -3265,7 +3265,8 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
     uint32_t new_id = versions_->GetColumnFamilySet()->GetNextColumnFamilyID();
     edit.SetColumnFamily(new_id);
     edit.SetLogNumber(logfile_number_);
-    edit.SetComparatorName(sanitized_cf_options.comparator->Name());
+    edit.SetComparatorName(ManifestComparatorNameForOptions(
+        column_family_name, sanitized_cf_options));
 
     // LogAndApply will both write the creation in MANIFEST and create
     // ColumnFamilyData object
@@ -4536,6 +4537,14 @@ Status DBImpl::DeleteFile(std::string name) {
                      "DeleteFile %s failed. File not found\n", name.c_str());
       job_context.Clean();
       return Status::InvalidArgument("File not found");
+    }
+    // Hash files all reside in physical L0, but their ordering there does not
+    // express bottommostness in the logical hash tree. The native "oldest L0
+    // file" rule can therefore remove the only copy of a live hash partition.
+    if (UsesHashCompaction(cfd)) {
+      job_context.Clean();
+      return Status::NotSupported(
+          "DeleteFile is not supported for a hash index column family");
     }
     assert(level < cfd->NumberLevels());
 

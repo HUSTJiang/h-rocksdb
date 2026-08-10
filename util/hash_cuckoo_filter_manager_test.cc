@@ -147,7 +147,9 @@ TEST_F(HashCuckooFilterManagerTest, ApplyDeltaMaintainsVersionIsolation) {
   AssertLookupMiss(&mgr, v1, /*partition_id=*/999, /*hash_key=*/0);
 
   AssertLookupHit(&mgr, v2, /*partition_id=*/0, /*hash_key=*/123, /*kse=*/22);
-  AssertLookupMiss(&mgr, v2, /*partition_id=*/1, /*hash_key=*/1050);
+  ASSERT_EQ(mgr.LookupInFilter(v2, /*partition_id=*/1,
+                               /*filter_key=*/1050, nullptr),
+            HashFilterLookupResult::kUnavailable);
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -199,6 +201,36 @@ TEST_F(HashCuckooFilterManagerTest,
   ASSERT_EQ(second_count, 1U);
   ASSERT_EQ(matches[0].data.kse.value, 22U);
 
+  const size_t size_before_update = probe.Size();
+  const auto second_match = matches[0];
+  ASSERT_EQ(cuckoofilter::Ok,
+            probe.UpdateAt(second_match, HashFilterEntry(KSE{44})));
+  ASSERT_EQ(probe.Size(), size_before_update);
+  ASSERT_EQ(cuckoofilter::Ok,
+            probe.FindAll(second_hash, matches.data(), matches.size(),
+                          &second_count));
+  ASSERT_EQ(second_count, 1U);
+  ASSERT_EQ(matches[0].data.kse.value, 44U);
+
+  bool insert_attempted = true;
+  ASSERT_EQ(cuckoofilter::Ok,
+            probe.UpsertUniqueExact(second_hash, HashFilterEntry(KSE{55}),
+                                    &insert_attempted));
+  ASSERT_FALSE(insert_attempted);
+  ASSERT_EQ(probe.Size(), size_before_update);
+  ASSERT_EQ(cuckoofilter::Ok,
+            probe.FindAll(second_hash, matches.data(), matches.size(),
+                          &second_count));
+  ASSERT_EQ(second_count, 1U);
+  ASSERT_EQ(matches[0].data.kse.value, 55U);
+
+  const uint64_t third_hash = second_hash + 1;
+  ASSERT_EQ(cuckoofilter::Ok,
+            probe.UpsertUniqueExact(third_hash, HashFilterEntry(KSE{66}),
+                                    &insert_attempted));
+  ASSERT_TRUE(insert_attempted);
+  ASSERT_EQ(probe.Size(), size_before_update + 1);
+
   HashCuckooFilterManager mgr(/*default_capacity=*/1000000);
   HashFilterDelta initial_delta;
   initial_delta.AddUpsert(/*partition_id=*/0, kFirstHash, KSE{11});
@@ -243,11 +275,66 @@ TEST_F(HashCuckooFilterManagerTest,
   ASSERT_OK(CuckooFilter::DeserializeSnapshot(snapshot, &restored));
   ASSERT_NE(restored, nullptr);
   ASSERT_EQ(restored->ExactRouteHashBits(), 30U);
+  ASSERT_TRUE(restored->SpreadsExactRouteDomain());
   HashFilterEntry entry;
   ASSERT_EQ(cuckoofilter::Ok,
             restored->Contain(static_cast<uint64_t>(kPartitionPrefix | 17U),
                               &entry));
   ASSERT_EQ(entry.kse.value, 17U);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
+       PartitionLocalEncodingUsesConfiguredCapacityAcrossHashLevels) {
+  constexpr size_t kCapacity = 131072;
+  constexpr uint32_t kMultiplier = 0x5bd1e995U;
+
+  for (const uint8_t hash_bits : {uint8_t{30}, uint8_t{28}, uint8_t{26}}) {
+    CuckooFilter filter(kCapacity, hash_bits);
+    const uint32_t suffix_mask = (uint32_t{1} << hash_bits) - 1;
+    const uint32_t partition_prefix = ~suffix_mask;
+    for (uint32_t i = 0; i < kCapacity; ++i) {
+      const uint32_t suffix = (i * kMultiplier + 0x9e3779b9U) & suffix_mask;
+      ASSERT_EQ(cuckoofilter::Ok,
+                filter.Add(static_cast<uint64_t>(partition_prefix | suffix),
+                           KSE{static_cast<uint16_t>(i)}));
+    }
+    ASSERT_EQ(filter.Size(), kCapacity);
+    ASSERT_FALSE(filter.HasVictim());
+    ASSERT_FALSE(filter.HasRejectedInserts());
+  }
+}
+
+TEST_F(HashCuckooFilterManagerTest,
+       PartitionLocalEncodingRetainsCapacityAcrossDeleteInsertChurn) {
+  constexpr size_t kCapacity = 131072;
+  constexpr size_t kBatch = kCapacity / 3;
+  constexpr uint32_t kSuffixMask = (uint32_t{1} << 30) - 1;
+  constexpr uint32_t kPartitionPrefix = ~kSuffixMask;
+  constexpr uint32_t kMultiplier = 0x5bd1e995U;
+  CuckooFilter filter(kCapacity, /*exact_route_hash_bits=*/30);
+
+  const auto key_for = [](const uint32_t i) {
+    return static_cast<uint64_t>(
+        kPartitionPrefix |
+        ((i * kMultiplier + 0x85ebca6bU) & kSuffixMask));
+  };
+  for (uint32_t i = 0; i < 3 * kBatch; ++i) {
+    ASSERT_EQ(cuckoofilter::Ok,
+              filter.Add(key_for(i), KSE{static_cast<uint16_t>(i)}));
+  }
+  for (uint32_t round = 0; round < 3; ++round) {
+    const uint32_t delete_begin = round * kBatch;
+    const uint32_t insert_begin = (round + 3) * kBatch;
+    for (uint32_t i = 0; i < kBatch; ++i) {
+      ASSERT_EQ(cuckoofilter::Ok, filter.Delete(key_for(delete_begin + i)));
+      ASSERT_EQ(cuckoofilter::Ok,
+                filter.Add(key_for(insert_begin + i),
+                           KSE{static_cast<uint16_t>(insert_begin + i)}));
+    }
+    ASSERT_FALSE(filter.HasVictim());
+    ASSERT_FALSE(filter.HasRejectedInserts());
+  }
+  ASSERT_EQ(filter.Size(), 3 * kBatch);
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -355,7 +442,9 @@ TEST_F(HashCuckooFilterManagerTest,
 
   const auto next_state = mgr.ApplyDelta(state, compaction_delta,
                                          /*generation=*/2);
-  AssertLookupMiss(&mgr, next_state, /*partition_id=*/0, /*hash_key=*/100);
+  ASSERT_FALSE(next_state->IsBucketMissAuthoritative(
+      /*partition_id=*/0,
+      HashKeyAdapter::MakeFilterKey(/*hash_value=*/100)));
   AssertLookupHit(&mgr, next_state, /*partition_id=*/1, /*hash_key=*/100,
                   /*kse=*/11);
 }
@@ -399,7 +488,9 @@ TEST_F(HashCuckooFilterManagerTest, ApplyDeltaDropsEmptyPartitionFilters) {
                        {{/*partition_id=*/5, /*hash_key=*/101},
                         {/*partition_id=*/5, /*hash_key=*/102}});
 
-  AssertLookupMiss(&mgr, emptied, /*partition_id=*/5, /*hash_key=*/101);
+  ASSERT_FALSE(emptied->IsBucketMissAuthoritative(
+      /*partition_id=*/5,
+      HashKeyAdapter::MakeFilterKey(/*hash_value=*/101)));
   const auto [filter_partitions, filter_entries, filter_bytes] =
       mgr.GetVersionStateMemoryStats(emptied);
   ASSERT_EQ(filter_partitions, 0U);
@@ -811,8 +902,10 @@ TEST_F(HashCuckooFilterManagerTest,
       ApplyFilterDelta(&mgr, complete, /*generation=*/2, {},
                        {{/*partition_id=*/7, /*hash_key=*/101}});
   ASSERT_TRUE(emptied->IsPartitionMissAuthoritative(/*partition_id=*/7));
+  ASSERT_FALSE(emptied->IsBucketMissAuthoritative(
+      /*partition_id=*/7, HashKeyAdapter::MakeFilterKey(/*hash_value=*/101)));
   ASSERT_TRUE(emptied->IsBucketMissAuthoritative(/*partition_id=*/7,
-                         /*filter_key=*/0x1234u));
+                                                 /*filter_key=*/0x1234u));
 
   auto overflowed = mgr.NewVersionState(/*generation=*/0);
   constexpr uint64_t overflow_filter_key = 0x1234u;

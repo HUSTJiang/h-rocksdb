@@ -633,11 +633,11 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
         version_edit_params_.SetLogNumber(edit.log_number_);
       }
     }
-    if (edit.has_comparator_ &&
-        edit.comparator_ != cfd->logical_user_comparator()->Name()) {
+    const std::string expected_comparator = ManifestComparatorName(cfd);
+    if (edit.has_comparator_ && edit.comparator_ != expected_comparator) {
       if (!cf_to_cmp_names_) {
         s = Status::InvalidArgument(
-            cfd->logical_user_comparator()->Name(),
+            expected_comparator,
             "does not match existing comparator " + edit.comparator_);
       } else {
         cf_to_cmp_names_->emplace(cfd->GetID(), edit.comparator_);

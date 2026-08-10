@@ -603,11 +603,9 @@ class MemTable {
   // Timestamp of oldest key
   std::atomic<uint64_t> oldest_key_time_;
 
-  // Legacy hash-partitioned-flush accounting retained for comparison. The
-  // active hash flush path uses the normal aggregate memtable threshold.
+  // Used only to scale the aggregate memtable flush budget so each hash
+  // partition produces an SST near the ordinary write-buffer target.
   const uint32_t hash_fanout_;
-  const uint32_t hash_partition_shift_;
-  std::unique_ptr<std::atomic<uint64_t>[]> partition_data_size_bytes_;
 
   // Memtable id to track flush.
   uint64_t id_ = 0;
@@ -629,9 +627,6 @@ class MemTable {
   void UpdateFlushState();
 
   void UpdateOldestKeyTime();
-  bool ShouldFlushNowByHashPartition(size_t write_buffer_size) const;
-  void AccountPartitionDataSize(ValueType type, const Slice& key,
-                                uint32_t encoded_len);
 
   void GetFromTable(const LookupKey& key,
                     SequenceNumber max_covering_tombstone_seq, bool do_merge,

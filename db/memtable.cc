@@ -41,7 +41,6 @@
 #include "table/merging_iterator.h"
 #include "util/autovector.h"
 #include "util/coding.h"
-#include "util/hash_key_adapter.h"
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -116,17 +115,8 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
           ioptions.memtable_insert_with_hint_prefix_extractor.get()),
       oldest_key_time_(std::numeric_limits<uint64_t>::max()),
       hash_fanout_(enable_hash_partitioned_flush ? ioptions.hash_fanout : 0),
-      hash_partition_shift_(hash_fanout_ > 1 ? 32 - FloorLog2(hash_fanout_)
-                                             : 0),
-      partition_data_size_bytes_(
-          hash_fanout_ > 1 ? new std::atomic<uint64_t>[hash_fanout_] : nullptr),
       atomic_flush_seqno_(kMaxSequenceNumber),
       approximate_memory_usage_(0) {
-  if (partition_data_size_bytes_ != nullptr) {
-    for (uint32_t i = 0; i < hash_fanout_; ++i) {
-      partition_data_size_bytes_[i].store(0, std::memory_order_relaxed);
-    }
-  }
   UpdateFlushState();
   // something went wrong if we need to flush before inserting anything
   assert(!ShouldScheduleFlush());
@@ -183,9 +173,8 @@ size_t MemTable::ApproximateMemoryUsage() {
 
 bool MemTable::ShouldFlushNow() {
   size_t write_buffer_size = write_buffer_size_.load(std::memory_order_relaxed);
-  // Hash-routed flush still uses the normal RocksDB memory-based trigger, but
-  // one flush produces hash_fanout output files. Give the memtable the same
-  // total budget that those files would have had as independent SSTs.
+  // One hash flush emits one SST per bucket. Keep the per-bucket payload near
+  // the ordinary write-buffer target when hash partitioning is enabled.
   if (hash_fanout_ > 1) {
     if (write_buffer_size > std::numeric_limits<size_t>::max() /
                                static_cast<size_t>(hash_fanout_)) {
@@ -250,55 +239,6 @@ bool MemTable::ShouldFlushNow() {
   // as: "arena block size * 0.25 / write buffer size". User who specify a small
   // write buffer size and/or big arena block size may suffer.
   return arena_.AllocatedAndUnused() < kArenaBlockSize / 4;
-}
-
-bool MemTable::ShouldFlushNowByHashPartition(size_t write_buffer_size) const {
-  // Legacy helper for the retired partition-aware flush implementation.
-  if (hash_fanout_ <= 1 || partition_data_size_bytes_ == nullptr) {
-    return false;
-  }
-  if (write_buffer_size < hash_fanout_) {
-    return false;
-  }
-  // Keep each hash partition's flush threshold identical to the leveling
-  // write-buffer threshold: hash_write_buffer_size / fanout.
-  const uint64_t partition_threshold = write_buffer_size / hash_fanout_;
-  // The legacy implementation wrote all partitions of the current memtable
-  // together. Triggering on "any partition >= threshold" would flush other
-  // partitions early and systematically shrink their output SST sizes.
-  // Therefore, require every partition to reach the leveling-equivalent
-  // threshold before scheduling a flush.
-  for (uint32_t i = 0; i < hash_fanout_; ++i) {
-    if (partition_data_size_bytes_[i].load(std::memory_order_relaxed) <
-        partition_threshold) {
-      return false;
-    }
-  }
-  return true;
-}
-
-void MemTable::AccountPartitionDataSize(ValueType type, const Slice& key,
-                                        uint32_t encoded_len) {
-  if (hash_fanout_ <= 1 || partition_data_size_bytes_ == nullptr) {
-    return;
-  }
-  if (type == kTypeRangeDeletion) {
-    return;
-  }
-  uint32_t hash_value = 0;
-  if (!HashKeyAdapter::TryExtractHashValue(key, &hash_value) ||
-      !HashKeyAdapter::IsValidStoredUserKey(key)) {
-    // MemTable::Add() cannot return an independent status for this accounting
-    // side path. The write/flush validation will report the malformed key;
-    // never abort here while merely charging a partition counter.
-    return;
-  }
-  const uint32_t partition = hash_value >> hash_partition_shift_;
-  if (partition >= hash_fanout_) {
-    return;
-  }
-  partition_data_size_bytes_[partition].fetch_add(encoded_len,
-                                                  std::memory_order_relaxed);
 }
 
 void MemTable::UpdateFlushState() {
@@ -851,7 +791,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                        std::memory_order_relaxed);
     data_size_.store(data_size_.load(std::memory_order_relaxed) + encoded_len,
                      std::memory_order_relaxed);
-    AccountPartitionDataSize(type, key, encoded_len);
     if (type == kTypeDeletion || type == kTypeSingleDeletion ||
         type == kTypeDeletionWithTimestamp) {
       num_deletes_.store(num_deletes_.load(std::memory_order_relaxed) + 1,
@@ -890,7 +829,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     assert(post_process_info != nullptr);
     post_process_info->num_entries++;
     post_process_info->data_size += encoded_len;
-    AccountPartitionDataSize(type, key, encoded_len);
     if (type == kTypeDeletion) {
       post_process_info->num_deletes++;
     }

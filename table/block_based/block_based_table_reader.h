@@ -155,7 +155,9 @@ class BlockBasedTable : public TableReader {
 
   Status GetFromHashRouteDataBlock(const ReadOptions& read_options,
                                    const Slice& key, GetContext* get_context,
-                                   uint16_t block_ordinal) const;
+                                   uint16_t block_ordinal,
+                                   HashRouteFallbackReason* fallback_reason =
+                                       nullptr) const;
 
   Status MultiGetFilter(const ReadOptions& read_options,
                         const SliceTransform* prefix_extractor,
@@ -644,7 +646,9 @@ struct BlockBasedTable::Rep {
   struct HashRouteState {
     BlockHandle handle = BlockHandle::NullBlockHandle();
     mutable std::mutex data_block_handles_mutex;
-    std::vector<BlockHandle> data_block_handles;
+    // Published as one immutable vector. Readers only need an acquire load;
+    // the mutex remains for lazy construction and replacement.
+    std::shared_ptr<const std::vector<BlockHandle>> data_block_handles;
   };
   std::unique_ptr<HashRouteState> hash_route_state;
 

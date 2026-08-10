@@ -227,16 +227,23 @@ class HashVersionStorageInfoTest : public VersionStorageInfoTestBase {
     mutable_cf_options_ = MutableCFOptions(options_);
   }
 
-  InternalKey HashInternalKey(uint32_t hash_value, const std::string& suffix,
+  InternalKey HashInternalKey(uint32_t route_hash, const std::string& suffix,
+                              uint32_t logical_level,
                               SequenceNumber seq = 0) const {
-    std::string user_key;
-    user_key.reserve(HashKeyAdapter::kPrefixLen + suffix.size());
-    user_key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
-    user_key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
-    user_key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
-    user_key.push_back(static_cast<char>(hash_value & 0xff));
-    user_key.append(suffix);
-    return InternalKey(user_key, seq, kTypeValue);
+    const uint32_t target_partition = HashTreeRouting::GlobalPartitionIndex(
+        options_.hash_fanout, logical_level, route_hash);
+    for (uint32_t nonce = 0;; ++nonce) {
+      const std::string logical_key = suffix + std::to_string(nonce);
+      const uint32_t actual_hash = HashKeyAdapter::GetHashValue(logical_key);
+      if (HashTreeRouting::GlobalPartitionIndex(
+              options_.hash_fanout, logical_level, actual_hash) !=
+          target_partition) {
+        continue;
+      }
+      std::string stored_key;
+      HashKeyAdapter::MakeStoredUserKey(&stored_key, logical_key);
+      return InternalKey(stored_key, seq, kTypeValue);
+    }
   }
 
   void AddHashPartitionFile(int level, uint32_t file_number, uint32_t hash_value,
@@ -244,9 +251,15 @@ class HashVersionStorageInfoTest : public VersionStorageInfoTestBase {
                             const std::string& largest_suffix,
                             uint32_t logical_level,
                             uint64_t epoch_number) {
+    InternalKey smallest =
+        HashInternalKey(hash_value, smallest_suffix, logical_level);
+    InternalKey largest =
+        HashInternalKey(hash_value, largest_suffix, logical_level);
+    if (icmp_.Compare(smallest, largest) > 0) {
+      std::swap(smallest, largest);
+    }
     FileMetaData* f = new FileMetaData(
-        file_number, 0, 1024, HashInternalKey(hash_value, smallest_suffix),
-        HashInternalKey(hash_value, largest_suffix), /* smallest_seq */ 0,
+        file_number, 0, 1024, smallest, largest, /* smallest_seq */ 0,
         /* largest_seq */ 0, /* marked_for_compact */ false,
         Temperature::kUnknown, kInvalidBlobFileNumber,
         kUnknownOldestAncesterTime, kUnknownFileCreationTime, epoch_number,
@@ -338,15 +351,32 @@ TEST_F(HashVersionStorageInfoTest, FilesByPartitionSortsBottomLevelByKeyRange) {
                        /*largest_suffix=*/"b9", kBottomLevel,
                        /*epoch_number=*/200);
 
+  std::vector<FileMetaData*> expected = vstorage_.LevelFiles(0);
+  std::sort(expected.begin(), expected.end(), [this](const FileMetaData* lhs,
+                                                     const FileMetaData* rhs) {
+    return icmp_.Compare(lhs->smallest, rhs->smallest) < 0;
+  });
+
   UpdateVersionStorageInfo();
 
   const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
       options_.hash_fanout, kBottomLevel, /*hash=*/0x1);
   const auto& files = vstorage_.FilesByPartition().at(partition_id);
   ASSERT_EQ(files.size(), 3U);
-  EXPECT_EQ(files[0]->fd.GetNumber(), 12U);
-  EXPECT_EQ(files[1]->fd.GetNumber(), 13U);
-  EXPECT_EQ(files[2]->fd.GetNumber(), 11U);
+  EXPECT_EQ(files[0]->fd.GetNumber(), expected[0]->fd.GetNumber());
+  EXPECT_EQ(files[1]->fd.GetNumber(), expected[1]->fd.GetNumber());
+  EXPECT_EQ(files[2]->fd.GetNumber(), expected[2]->fd.GetNumber());
+}
+
+TEST_F(HashVersionStorageInfoTest, RejectsSstOutsidePhysicalLevelZero) {
+  AddHashPartitionFile(/*level=*/1, /*file_number=*/11,
+                       /*hash_value=*/0x54000000, "a0", "a9",
+                       /*logical_level=*/1, /*epoch_number=*/100);
+
+  Status s = vstorage_.PrepareForVersionAppend(
+      ioptions_, mutable_cf_options_, /*enable_hash_partitioning=*/true);
+  ASSERT_TRUE(s.IsCorruption());
+  ASSERT_NE(s.ToString().find("physical level 0"), std::string::npos);
 }
 
 TEST_F(HashVersionStorageInfoTest, KSECountsFollowOnlyMatchingHashPath) {
@@ -1603,25 +1633,39 @@ class VersionSetTestBase {
     return s;
   }
 
-  InternalKey HashTestInternalKey(uint32_t hash_value,
+  InternalKey HashTestInternalKey(uint32_t route_hash,
                                   const std::string& suffix,
+                                  uint32_t fanout, uint32_t logical_level,
                                   SequenceNumber seq = 0) {
-    std::string user_key;
-    user_key.reserve(HashKeyAdapter::kPrefixLen + suffix.size());
-    user_key.push_back(static_cast<char>((hash_value >> 24) & 0xff));
-    user_key.push_back(static_cast<char>((hash_value >> 16) & 0xff));
-    user_key.push_back(static_cast<char>((hash_value >> 8) & 0xff));
-    user_key.push_back(static_cast<char>(hash_value & 0xff));
-    user_key.append(suffix);
-    return InternalKey(user_key, seq, kTypeValue);
+    const uint32_t target_partition = HashTreeRouting::GlobalPartitionIndex(
+        fanout, logical_level, route_hash);
+    for (uint32_t nonce = 0;; ++nonce) {
+      const std::string logical_key = suffix + std::to_string(nonce);
+      const uint32_t actual_hash = HashKeyAdapter::GetHashValue(logical_key);
+      if (HashTreeRouting::GlobalPartitionIndex(fanout, logical_level,
+                                                actual_hash) !=
+          target_partition) {
+        continue;
+      }
+      std::string stored_key;
+      HashKeyAdapter::MakeStoredUserKey(&stored_key, logical_key);
+      return InternalKey(stored_key, seq, kTypeValue);
+    }
   }
 
   void AddHashTestFile(VersionEdit* edit, uint64_t file_number,
                        uint32_t hash_value, uint32_t logical_level) {
     assert(edit != nullptr);
     versions_->MarkFileNumberUsed(file_number);
-    const InternalKey smallest = HashTestInternalKey(hash_value, "a");
-    const InternalKey largest = HashTestInternalKey(hash_value, "z");
+    const uint32_t fanout = 2;
+    const InternalKeyComparator physical_comparator(BytewiseComparator());
+    InternalKey smallest =
+        HashTestInternalKey(hash_value, "a", fanout, logical_level);
+    InternalKey largest =
+        HashTestInternalKey(hash_value, "z", fanout, logical_level);
+    if (physical_comparator.Compare(smallest, largest) > 0) {
+      std::swap(smallest, largest);
+    }
     const std::string fname = MakeTableFileName(dbname_, file_number);
     ASSERT_OK(mock_table_factory_->CreateMockTable(
         env_, fname,
@@ -1851,7 +1895,7 @@ TEST_F(VersionSetTest, PersistBlobFileStateInNewManifest) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
-TEST_F(VersionSetTest, PublishHashFilterStateInNewManifest) {
+TEST_F(VersionSetTest, GenerationStorePublishesHashFilterStateInNewManifest) {
   NewDB();
 
   assert(versions_);
@@ -2053,6 +2097,12 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
 
   VersionEdit third_edit;
   third_edit.SetDBId("hash_stale_delta_old_compaction");
+  // A compaction route upsert is only meaningful when the destination
+  // partition also exists in the resulting Version. Model that file-layout
+  // change here so pruning inactive filter partitions does not discard the
+  // destination before the stale-delta assertions run.
+  AddHashTestFile(&third_edit, /*file_number=*/111,
+                  /*hash_value=*/0x80000000U, /*logical_level=*/0);
   auto stale_delta = std::make_shared<HashFilterDelta>();
   stale_delta->MarkFromCompaction();
   stale_delta->AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100, KSE{11});

@@ -55,6 +55,7 @@ namespace {
 std::unique_ptr<Comparator> MaybeCreateHashIndexComparator(
     const std::string& cf_name, const ColumnFamilyOptions& cf_options) {
   if (!IsIndexColumnFamilyName(cf_name) ||
+      !IsValidHashCompactionFanout(cf_options.hash_fanout) ||
       !IsValidHashCompactionOptions(cf_options)) {
     return nullptr;
   }
@@ -64,6 +65,7 @@ std::unique_ptr<Comparator> MaybeCreateHashIndexComparator(
 std::unique_ptr<Comparator> MaybeCreateHashIndexWriteBatchComparator(
     const std::string& cf_name, const ColumnFamilyOptions& cf_options) {
   if (!IsIndexColumnFamilyName(cf_name) ||
+      !IsValidHashCompactionFanout(cf_options.hash_fanout) ||
       !IsValidHashCompactionOptions(cf_options)) {
     return nullptr;
   }
@@ -244,15 +246,29 @@ const uint64_t kDefaultPeriodicCompSecs = 0xfffffffffffffffe;
 
 Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
   if (cf_options.hash_fanout == 0) {
-    if (cf_options.hash_cuckoo_filter_enabled) {
-      return Status::InvalidArgument("hash cuckoo filter is not enabled");
-    }
+    // fanout=0 is the native RocksDB mode. Hash-only options are ignored in
+    // this mode, including the public default for the cuckoo filter. The
+    // name-aware sanitization path also clears these fields before runtime;
+    // keeping validation permissive here is required for callers that invoke
+    // this generic validator before they know the CF name.
     return Status::OK();
   }
 
   if (!HashTreeRouting::IsValidFanout(cf_options.hash_fanout)) {
     return Status::InvalidArgument(
         "hash_fanout must be 0 or a power of 2 greater than 1");
+  }
+
+  // HashKeyAdapter hashes the complete logical user-key bytes. With a
+  // user-defined timestamp, writes hash the timestamp-bearing memtable key,
+  // while point reads receive the timestamp separately through LookupKey after
+  // MaybeHashPrefixLookupKey has already built the prefix. There is no single
+  // consistent physical key in that combination yet. Reject it instead of
+  // allowing a silently unreachable hash Index CF.
+  if (cf_options.comparator != nullptr &&
+      cf_options.comparator->timestamp_size() != 0) {
+    return Status::NotSupported(
+        "hash compaction is not supported with user-defined timestamps");
   }
 
   if (cf_options.num_levels < 2) {
@@ -752,14 +768,6 @@ ColumnFamilyData::ColumnFamilyData(
       runtime_options.bucket_miss_bitset_capacity =
           ioptions_.hash_overflow_bitset_capacity;
       runtime_options.env = ioptions_.env;
-      if (ioptions_.hash_filter_mmap_enabled && !ioptions_.db_paths.empty()) {
-        const std::string& store_identity =
-            db_id.empty() ? db_session_id : db_id;
-        runtime_options.generation_store_dir =
-            ioptions_.db_paths.front().path +
-            "/hash_filter_generation_store_" + store_identity + "_cf-" +
-            std::to_string(id_);
-      }
       hash_cuckoo_filter_mgr_ = std::make_unique<HashCuckooFilterManager>(
           ioptions_.hash_cuckoo_filter_capacity, runtime_options);
     }
@@ -1292,32 +1300,13 @@ ColumnFamilyOptions SanitizeOptionsForCFName(
     } else if (result.hash_fanout == 0) {
       // hash_fanout=0 is the native RocksDB path. Do not let hash-only
       // defaults such as the cuckoo filter affect validation or runtime.
-      result.hash_cuckoo_filter_enabled = false;
-      result.hash_cuckoo_filter_capacity = 0;
-      result.hash_overflow_bitset_capacity = 0;
-      result.hash_filter_mmap_enabled = false;
-      result.hash_filter_max_resident_filter_bytes = 0;
-      result.hash_filter_min_residency_time_micros = 0;
-      if (result.sst_partitioner_factory != nullptr &&
-          result.sst_partitioner_factory
-                  ->CheckedCast<SstPartitionerHashPrefixFactory>() !=
-              nullptr) {
-        result.sst_partitioner_factory = nullptr;
-      }
+      result = StripHashCompactionOptions(result);
     }
   } else {
-    result.hash_fanout = 0;
-    result.hash_cuckoo_filter_enabled = false;
-    result.hash_cuckoo_filter_capacity = 0;
-    result.hash_overflow_bitset_capacity = 0;
-    result.hash_filter_mmap_enabled = false;
-    result.hash_filter_max_resident_filter_bytes = 0;
-    result.hash_filter_min_residency_time_micros = 0;
-    if (result.sst_partitioner_factory != nullptr &&
-        result.sst_partitioner_factory
-                ->CheckedCast<SstPartitionerHashPrefixFactory>() != nullptr) {
-      result.sst_partitioner_factory = nullptr;
-    }
+    // Hash options are meaningful only for the index CF. Keeping this in the
+    // same helper as the fanout=0 path prevents a newly added hash-only option
+    // from leaking into ordinary CFs.
+    result = StripHashCompactionOptions(result);
   }
   return result;
 }

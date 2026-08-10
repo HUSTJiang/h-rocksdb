@@ -609,10 +609,18 @@ Status TableCache::GetWithHashRouteDataBlock(
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     HistogramImpl* file_read_hist, bool skip_filters, int level,
     size_t max_file_size_for_l0_meta_pin,
-    uint16_t hash_route_block_ordinal) {
+    uint16_t hash_route_block_ordinal,
+    bool* hash_route_ordinary_fallback,
+    HashRouteFallbackReason* hash_route_fallback_reason) {
   if (!enable_hash_route_metadata_) {
     return Status::NotSupported(
         "hash route data-block lookup requires hash route metadata");
+  }
+  if (hash_route_ordinary_fallback != nullptr) {
+    *hash_route_ordinary_fallback = false;
+  }
+  if (hash_route_fallback_reason != nullptr) {
+    *hash_route_fallback_reason = HashRouteFallbackReason::kNone;
   }
   auto& fd = file_meta.fd;
   std::string* row_cache_entry = nullptr;
@@ -655,7 +663,8 @@ Status TableCache::GetWithHashRouteDataBlock(
             static_cast_with_check<BlockBasedTable>(cache_.Value(direct_handle));
         get_context->SetReplayLog(row_cache_entry);
         s = block_based_table->GetFromHashRouteDataBlock(
-            options, k, get_context, hash_route_block_ordinal);
+            options, k, get_context, hash_route_block_ordinal,
+            hash_route_fallback_reason);
         get_context->SetReplayLog(nullptr);
         if (s.ok()) {
           lookup_done = true;
@@ -664,6 +673,11 @@ Status TableCache::GetWithHashRouteDataBlock(
           s = Status::OK();
         }
       } else if (s.IsNotSupported()) {
+        if (hash_route_fallback_reason != nullptr) {
+          *hash_route_fallback_reason =
+              HashRouteFallbackReason::kMetadataUnavailable;
+        }
+        hash_route_direct_failed = true;
         s = Status::OK();
       } else if (options.read_tier == kBlockCacheTier && s.IsIncomplete()) {
         get_context->MarkKeyMayExist();
@@ -707,12 +721,20 @@ Status TableCache::GetWithHashRouteDataBlock(
       }
     }
     if (!lookup_done && s.ok()) {
+      if (hash_route_direct_failed &&
+          hash_route_ordinary_fallback != nullptr) {
+        *hash_route_ordinary_fallback = true;
+      }
       get_context->SetReplayLog(row_cache_entry);  // nullptr if no cache.
       if (use_hash_route_direct && !hash_route_direct_failed) {
         auto* block_based_table = static_cast_with_check<BlockBasedTable>(t);
         s = block_based_table->GetFromHashRouteDataBlock(
-            options, k, get_context, hash_route_block_ordinal);
+            options, k, get_context, hash_route_block_ordinal,
+            hash_route_fallback_reason);
         if (s.IsNotSupported()) {
+          if (hash_route_ordinary_fallback != nullptr) {
+            *hash_route_ordinary_fallback = true;
+          }
           s = t->Get(options, k, get_context, prefix_extractor.get(),
                      skip_filters);
         }
