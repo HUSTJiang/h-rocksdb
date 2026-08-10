@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "port/port.h"
 #include "rocksdb/slice.h"
@@ -22,8 +23,8 @@ class VersionStorageInfo;
 class Env;
 
 struct HashFilterManagerRuntimeOptions {
-    uint32_t bucket_miss_bitset_capacity = 0;
-    Env* env = nullptr;
+  std::vector<uint32_t> bucket_miss_bitset_capacity_by_level;
+  Env* env = nullptr;
 };
 
 struct HashFilterAuthoritativeRebuildOptions {
@@ -45,10 +46,16 @@ struct HashFilterAuthoritativeRebuildOptions {
 // block RocksDB main operations (flush, compaction).
 class HashCuckooFilterManager {
  public:
-  explicit HashCuckooFilterManager(uint32_t default_capacity);
+  explicit HashCuckooFilterManager(
+      std::vector<uint32_t> capacity_by_level);
   HashCuckooFilterManager(
-      uint32_t default_capacity,
+      std::vector<uint32_t> capacity_by_level,
       const HashFilterManagerRuntimeOptions& runtime_options);
+
+  // Compatibility constructor for unit tests and callers that operate on a
+  // single logical level. Production hash-CF construction supplies the full
+  // num_levels - 1 profile.
+  explicit HashCuckooFilterManager(uint32_t single_level_capacity);
   ~HashCuckooFilterManager();
 
   // Disallow copy
@@ -96,7 +103,7 @@ class HashCuckooFilterManager {
   const HashFilterManagerRuntimeOptions& runtime_options() const {
     return runtime_options_;
   }
-  uint32_t default_capacity() const { return default_capacity_; }
+  uint32_t CapacityForPartition(uint32_t partition_id) const;
   // Flush a request-local stats batch into the manager's per-core counters.
   void RecordOperationStats(const HashFilterOperationStats& stats) const;
 
@@ -122,8 +129,7 @@ class HashCuckooFilterManager {
     std::atomic<uint64_t> route_fallback_block_key_mismatch{0};
   };
 
-  uint32_t default_capacity_;
-  size_t bucket_miss_bitset_capacity_;
+  std::vector<uint32_t> capacity_by_level_;
   HashFilterManagerRuntimeOptions runtime_options_;
   mutable CoreLocalArray<PerCoreOperationStats> per_core_stats_;
   mutable std::mutex authoritative_rebuild_mutex_;

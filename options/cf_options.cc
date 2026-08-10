@@ -776,10 +776,25 @@ static std::unordered_map<std::string, OptionTypeInfo>
             auto* cache = static_cast<std::shared_ptr<Cache>*>(addr);
             return Cache::CreateFromString(opts, value, cache);
           }}},
-        {"hash_overflow_bitset_capacity",
-         {offsetof(struct ImmutableCFOptions, hash_overflow_bitset_capacity),
-          OptionType::kUInt32T, OptionVerificationType::kNormal,
+        {"hash_cuckoo_filter_capacity_by_level",
+         OptionTypeInfo::Vector<uint32_t>(
+             offsetof(struct ImmutableCFOptions,
+                      hash_cuckoo_filter_capacity_by_level),
+             OptionVerificationType::kNormal, OptionTypeFlags::kNone,
+             {0, OptionType::kUInt32T})},
+        {"hash_fanout",
+         {offsetof(struct ImmutableCFOptions, hash_fanout), OptionType::kUInt32T,
+          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+        {"hash_cuckoo_filter_enabled",
+         {offsetof(struct ImmutableCFOptions, hash_cuckoo_filter_enabled),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"hash_overflow_bitset_capacity_by_level",
+         OptionTypeInfo::Vector<uint32_t>(
+             offsetof(struct ImmutableCFOptions,
+                      hash_overflow_bitset_capacity_by_level),
+             OptionVerificationType::kNormal, OptionTypeFlags::kNone,
+             {0, OptionType::kUInt32T})},
 };
 
 const std::string OptionsHelper::kCFOptionsName = "ColumnFamilyOptions";
@@ -926,9 +941,10 @@ ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
       blob_cache(cf_options.blob_cache),
       hash_fanout(cf_options.hash_fanout),
       hash_cuckoo_filter_enabled(cf_options.hash_cuckoo_filter_enabled),
-      hash_cuckoo_filter_capacity(cf_options.hash_cuckoo_filter_capacity),
-      hash_overflow_bitset_capacity(
-          cf_options.hash_overflow_bitset_capacity) {}
+      hash_cuckoo_filter_capacity_by_level(
+          cf_options.hash_cuckoo_filter_capacity_by_level),
+      hash_overflow_bitset_capacity_by_level(
+          cf_options.hash_overflow_bitset_capacity_by_level) {}
 
 ImmutableOptions::ImmutableOptions() : ImmutableOptions(Options()) {}
 

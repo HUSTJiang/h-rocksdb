@@ -497,10 +497,14 @@ def case_args(angle: AngleConfig, case: CaseConfig) -> List[str]:
     if "index_column_family_name" in DB_BENCH_HELP:
         args.append("--index_column_family_name=index")
     if case.group == "hash_filter":
+        capacity_by_level = ":".join(
+            [str(case.filter_capacity)] * (topology.num_levels - 1)
+        )
         args.extend(
             [
                 "--hash_cuckoo_filter_enabled",
-                f"--hash_cuckoo_filter_capacity={case.filter_capacity}",
+                "--hash_cuckoo_filter_capacity_by_level="
+                f"{capacity_by_level}",
             ]
         )
     return args

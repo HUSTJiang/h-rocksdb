@@ -336,7 +336,8 @@ class HashCompactionIntegrationTest : public testing::Test {
     options.disable_auto_compactions = true;
     if (enable_filters) {
       options.hash_cuckoo_filter_enabled = true;
-      options.hash_cuckoo_filter_capacity = 100000;
+      options.hash_cuckoo_filter_capacity_by_level.assign(
+          static_cast<size_t>(options.num_levels - 1), 100000);
     }
 
     BlockBasedTableOptions bbto;
@@ -2128,8 +2129,8 @@ TEST_F(HashCompactionIntegrationTest, HashDisabledUsesNativePathForAllCFs) {
     ASSERT_OK(column_family->GetDescriptor(&descriptor));
     ASSERT_EQ(descriptor.options.hash_fanout, 0U);
     ASSERT_FALSE(descriptor.options.hash_cuckoo_filter_enabled);
-    ASSERT_EQ(descriptor.options.hash_cuckoo_filter_capacity, 0U);
-    ASSERT_EQ(descriptor.options.hash_overflow_bitset_capacity, 0U);
+    ASSERT_TRUE(descriptor.options.hash_cuckoo_filter_capacity_by_level.empty());
+    ASSERT_TRUE(descriptor.options.hash_overflow_bitset_capacity_by_level.empty());
   }
 
   for (size_t i = 0; i < column_families.size(); ++i) {
@@ -2430,6 +2431,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.avoid_flush_during_shutdown = true;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 4;
+  options.hash_cuckoo_filter_capacity_by_level.assign(3, 100000);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -2489,6 +2491,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.avoid_flush_during_shutdown = true;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 4;
+  options.hash_cuckoo_filter_capacity_by_level.assign(3, 100000);
 
   DB* bootstrap_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
@@ -3338,6 +3341,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 4;
+  options.hash_cuckoo_filter_capacity_by_level.assign(3, 100000);
   options.max_manifest_file_size = 1;
   options.write_buffer_size = 32 << 10;
   options.target_file_size_base = 32 << 10;
@@ -3407,7 +3411,7 @@ TEST_F(HashCompactionIntegrationTest,
     Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                  /*enable_filters=*/false);
     options.hash_cuckoo_filter_enabled = false;
-    options.hash_cuckoo_filter_capacity = 0;
+    options.hash_cuckoo_filter_capacity_by_level.clear();
     DB* db_raw = nullptr;
     ASSERT_OK(OpenIndexDB(options, &db_raw));
     std::unique_ptr<DB> db(db_raw);
@@ -3456,6 +3460,7 @@ TEST_F(HashCompactionIntegrationTest,
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
   options.num_levels = 3;
+  options.hash_cuckoo_filter_capacity_by_level.assign(2, 100000);
 
   const std::string key = "direct_only_cold_open_key";
   const std::string expected_value = "direct_only_cold_open_value";
@@ -3601,11 +3606,11 @@ TEST_F(HashCompactionIntegrationTest,
        OverflowBucketMissesKeepOrdinaryMissesAuthoritative) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
-  options.hash_cuckoo_filter_capacity = 4096;
   // Keep one non-bottom route level here so the test exercises bucket
   // fallback without making exact-route probe generation depend on multiple
   // independent small encoding domains.
   options.num_levels = 2;
+  options.hash_cuckoo_filter_capacity_by_level.assign(1, 4096);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -3633,8 +3638,10 @@ TEST_F(HashCompactionIntegrationTest,
 
   auto hash_filter_state = cfd->current()->hash_filter_state();
   ASSERT_NE(hash_filter_state, nullptr);
+  const uint32_t level0_partition_id = HashTreeRouting::EncodePartitionId(
+      /*level=*/0, /*bucket_index=*/0);
   const size_t bucket_miss_bucket_count =
-      hash_filter_state->BucketMissBucketCount();
+      hash_filter_state->BucketMissBucketCount(level0_partition_id);
   ASSERT_GT(bucket_miss_bucket_count, 0U);
 
   const auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
@@ -3738,8 +3745,8 @@ TEST_F(HashCompactionIntegrationTest,
        HashFastPathBottomOnlyProbeAndFallbackSemantics) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
-  options.hash_cuckoo_filter_capacity = 256;
   options.num_levels = 3;
+  options.hash_cuckoo_filter_capacity_by_level.assign(2, 256);
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
 
@@ -4156,6 +4163,7 @@ TEST_F(HashCompactionIntegrationTest,
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
   options.num_levels = 4;
+  options.hash_cuckoo_filter_capacity_by_level.assign(3, 100000);
   options.level0_file_num_compaction_trigger = 2;
 
   DB* db_raw = nullptr;
@@ -4233,14 +4241,14 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_NE(hash_filter_state, nullptr);
 
   KSE compacted_only_after{};
-  // Removing a source route cannot prove that no older SST contains a
-  // distinct key with the same 32-bit hash. Keep this hash non-authoritative
-  // at the source partition; reads fall back while the destination route is
-  // still available.
+  // Hash compaction consumes the oldest FIFO prefix through this route, so
+  // removing it cannot expose an older route with the same 32-bit hash. The
+  // source partition can retain an authoritative miss while the destination
+  // route remains available.
   ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
                 hash_filter_state, compacted_only_l0_partition_id,
                 compacted_only_filter_key, &compacted_only_after),
-            HashFilterLookupResult::kUnavailable);
+            HashFilterLookupResult::kMiss);
   ASSERT_EQ(cfd->hash_cuckoo_filter_mgr()->LookupInFilter(
                 hash_filter_state, compacted_only_l1_partition_id,
                 compacted_only_filter_key, &compacted_only_after),
@@ -4287,6 +4295,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 4;
+  options.hash_cuckoo_filter_capacity_by_level.assign(3, 100000);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -4358,6 +4367,7 @@ TEST_F(HashCompactionIntegrationTest,
                                /*enable_filters=*/true);
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 4;
+  options.hash_cuckoo_filter_capacity_by_level.assign(3, 100000);
 
   std::vector<std::string> keys;
   for (uint32_t i = 0; keys.size() < 2 && i < 100000; ++i) {
@@ -4449,6 +4459,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 3;
+  options.hash_cuckoo_filter_capacity_by_level.assign(2, 100000);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -4497,6 +4508,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 3;
+  options.hash_cuckoo_filter_capacity_by_level.assign(2, 100000);
 
   std::string left_key;
   std::string right_key;
@@ -4551,6 +4563,7 @@ TEST_F(HashCompactionIntegrationTest,
   options.disable_auto_compactions = false;
   options.level0_file_num_compaction_trigger = 2;
   options.num_levels = 3;
+  options.hash_cuckoo_filter_capacity_by_level.assign(2, 100000);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -4613,7 +4626,8 @@ TEST_F(HashCompactionIntegrationTest,
   options.target_file_size_base = 64 << 10;
   options.max_background_jobs = 4;
   options.hash_cuckoo_filter_enabled = true;
-  options.hash_cuckoo_filter_capacity = 100000;
+  options.hash_cuckoo_filter_capacity_by_level.assign(
+      static_cast<size_t>(options.num_levels - 1), 100000);
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));

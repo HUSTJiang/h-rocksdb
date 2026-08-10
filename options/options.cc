@@ -113,9 +113,10 @@ AdvancedColumnFamilyOptions::AdvancedColumnFamilyOptions(const Options& options)
       compact_delete_range_firstly(options.compact_delete_range_firstly),
       hash_fanout(options.hash_fanout),
       hash_cuckoo_filter_enabled(options.hash_cuckoo_filter_enabled),
-      hash_cuckoo_filter_capacity(options.hash_cuckoo_filter_capacity),
-      hash_overflow_bitset_capacity(
-          options.hash_overflow_bitset_capacity) {
+      hash_cuckoo_filter_capacity_by_level(
+          options.hash_cuckoo_filter_capacity_by_level),
+      hash_overflow_bitset_capacity_by_level(
+          options.hash_overflow_bitset_capacity_by_level) {
   assert(memtable_factory.get() != nullptr);
   if (max_bytes_for_level_multiplier_additional.size() <
       static_cast<unsigned int>(num_levels)) {
@@ -453,11 +454,11 @@ void ColumnFamilyOptions::Dump(Logger* log) const {
         log, "         Options.hash_cuckoo_filter_enabled: %s",
         hash_cuckoo_filter_enabled ? "true" : "false");
     ROCKS_LOG_HEADER(
-        log, "        Options.hash_cuckoo_filter_capacity: %u",
-        hash_cuckoo_filter_capacity);
+        log, "Options.hash_cuckoo_filter_capacity_by_level size: %zu",
+        hash_cuckoo_filter_capacity_by_level.size());
     ROCKS_LOG_HEADER(
-        log, "Options.hash_overflow_bitset_capacity: %u",
-        hash_overflow_bitset_capacity);
+        log, "Options.hash_overflow_bitset_capacity_by_level size: %zu",
+        hash_overflow_bitset_capacity_by_level.size());
     ROCKS_LOG_HEADER(log, "Options.experimental_mempurge_threshold: %f",
                      experimental_mempurge_threshold);
 }  // ColumnFamilyOptions::Dump

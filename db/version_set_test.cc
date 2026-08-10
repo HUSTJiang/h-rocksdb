@@ -1904,7 +1904,8 @@ TEST_F(VersionSetTest, ProcessManifestWritesAppliesHashFilterDelta) {
   ColumnFamilyOptions index_cf_options = cf_options_;
   index_cf_options.hash_fanout = 2;
   index_cf_options.hash_cuckoo_filter_enabled = true;
-  index_cf_options.hash_cuckoo_filter_capacity = 1024;
+  index_cf_options.hash_cuckoo_filter_capacity_by_level.assign(
+      static_cast<size_t>(index_cf_options.num_levels - 1), 1024);
   ColumnFamilyData* const cfd =
       CreateColumnFamily(kIndexColumnFamilyName, index_cf_options);
   ASSERT_NE(cfd, nullptr);
@@ -1996,7 +1997,8 @@ TEST_F(VersionSetTest, ProcessManifestWritesSkipsStaleCompactionHashDelta) {
   ColumnFamilyOptions index_cf_options = cf_options_;
   index_cf_options.hash_fanout = 2;
   index_cf_options.hash_cuckoo_filter_enabled = true;
-  index_cf_options.hash_cuckoo_filter_capacity = 1024;
+  index_cf_options.hash_cuckoo_filter_capacity_by_level.assign(
+      static_cast<size_t>(index_cf_options.num_levels - 1), 1024);
   ColumnFamilyData* const cfd =
       CreateColumnFamily(kIndexColumnFamilyName, index_cf_options);
   ASSERT_NE(cfd, nullptr);

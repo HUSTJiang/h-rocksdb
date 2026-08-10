@@ -112,7 +112,7 @@ std::shared_ptr<HashFilterVersionState> CloneHashFilterVersionStateForPrune(
 
   auto cloned = std::make_shared<HashFilterVersionState>(
       generation == 0 ? source->generation : generation,
-      source->BucketMissBucketCount());
+      source->BucketMissBucketCounts());
   cloned->last_authoritative_rebuild_generations =
       source->last_authoritative_rebuild_generations;
   cloned->partitions = source->partitions;

@@ -1900,7 +1900,8 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
                     compacted_file_count, kse, &hash_path_location_cache)) {
               child_state->hash_filter_delta->AddDeleteIfMatch(
                   source_partition_id, filter_key,
-                  HashFilterEntry(kse, source_block_ordinal));
+                  HashFilterEntry(kse, source_block_ordinal),
+                  /*no_older_same_hash_route=*/true);
               *kse_out = kse;
               *has_kse_out = true;
             } else {
@@ -2917,7 +2918,8 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
           if (source_matches) {
             sub_compact->hash_filter_delta->AddDeleteIfMatch(
                 source_partition_id, filter_key,
-                HashFilterEntry(kse, source_block_ordinal));
+                HashFilterEntry(kse, source_block_ordinal),
+                /*no_older_same_hash_route=*/true);
           }
           if (has_route_kse && route_entry_added &&
               static_cast<uint32_t>(output_logical_level) <

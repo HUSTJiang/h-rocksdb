@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "rocksdb/cache.h"
 #include "rocksdb/compression_type.h"
@@ -1114,23 +1115,20 @@ struct AdvancedColumnFamilyOptions {
   // Default: false
   bool hash_cuckoo_filter_enabled = true;
 
-  // Per-partition cuckoo filter capacity (max keys per partition filter).
-  // Only used when hash_cuckoo_filter_enabled is true.
-  //
-  // Default: 1000000
-  // TODO check this capacity
-  uint32_t hash_cuckoo_filter_capacity = 1000000;
+  // Per-logical-level cuckoo filter capacities. The vector indexes logical
+  // levels 0 through num_levels - 2; the bottom level has no routing filter.
+  // An empty vector preserves the historical default by resolving to
+  // num_levels - 1 entries of 1,000,000. When non-empty, its size must be
+  // exactly num_levels - 1 and every entry must be non-zero.
+  std::vector<uint32_t> hash_cuckoo_filter_capacity_by_level;
 
-  // Per-partition bucket count for the overflow bucket-miss bitset used by
-  // hash cuckoo filters. This is an internal miss-authoritative hint used to
-  // keep filter overflow from making unrelated misses non-authoritative.
-  // It does not change cuckoo filter capacity or SST/KSE semantics.
+  // Per-logical-level bucket count for the overflow bucket-miss bitset. A
+  // non-empty vector must contain exactly num_levels - 1 entries. A zero
+  // entry keeps the historical behavior for that level: 4 * that level's
+  // filter capacity. Bitsets are allocated lazily per partition.
   //
-  // When set to 0, the bucket-miss bitset uses
-  // 4 * hash_cuckoo_filter_capacity buckets.
-  //
-  // Default: 0
-  uint32_t hash_overflow_bitset_capacity = 0;
+  // An empty vector preserves the historical default (zero for every level).
+  std::vector<uint32_t> hash_overflow_bitset_capacity_by_level;
 
   // Create ColumnFamilyOptions with default values for all fields
   AdvancedColumnFamilyOptions();

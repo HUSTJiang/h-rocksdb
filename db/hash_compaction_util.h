@@ -80,8 +80,8 @@ inline ColumnFamilyOptions StripHashCompactionOptions(
   ColumnFamilyOptions result = cf_options;
   result.hash_fanout = 0;
   result.hash_cuckoo_filter_enabled = false;
-  result.hash_cuckoo_filter_capacity = 0;
-  result.hash_overflow_bitset_capacity = 0;
+  result.hash_cuckoo_filter_capacity_by_level.clear();
+  result.hash_overflow_bitset_capacity_by_level.clear();
   if (result.sst_partitioner_factory != nullptr &&
       result.sst_partitioner_factory
               ->CheckedCast<SstPartitionerHashPrefixFactory>() != nullptr) {

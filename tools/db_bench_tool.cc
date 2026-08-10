@@ -31,7 +31,9 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -357,10 +359,20 @@ DEFINE_uint32(hash_cuckoo_filter_capacity, 1000000,
               "Only used when hash_cuckoo_filter_enabled is true. "
               "Default: 1000000");
 
+DEFINE_string(hash_cuckoo_filter_capacity_by_level, "",
+              "Colon-separated per-level Cuckoo Filter capacities. The "
+              "number of entries must equal num_levels - 1. When empty, "
+              "hash_cuckoo_filter_capacity is repeated for every level.");
+
 DEFINE_uint32(hash_overflow_bitset_capacity, 0,
               "Per-partition bucket count for hash filter overflow "
               "bucket-miss bitsets. 0 means 4 * "
               "hash_cuckoo_filter_capacity. Default: 0");
+
+DEFINE_string(hash_overflow_bitset_capacity_by_level, "",
+              "Colon-separated per-level overflow bitset capacities. The "
+              "number of entries must equal num_levels - 1. When empty, "
+              "hash_overflow_bitset_capacity is repeated for every level.");
 
 DEFINE_int64(batch_size, 1, "Batch size");
 
@@ -4236,9 +4248,55 @@ class Benchmark {
     if (HashTreeRouting::IsValidFanout(FLAGS_hash_fanout)) {
       options.hash_fanout = FLAGS_hash_fanout;
       options.hash_cuckoo_filter_enabled = FLAGS_hash_cuckoo_filter_enabled;
-      options.hash_cuckoo_filter_capacity = FLAGS_hash_cuckoo_filter_capacity;
-      options.hash_overflow_bitset_capacity =
-          FLAGS_hash_overflow_bitset_capacity;
+      if (FLAGS_num_levels < 2) {
+        fprintf(stderr, "hash compaction requires --num_levels >= 2\n");
+        exit(1);
+      }
+      const size_t num_hash_levels =
+          static_cast<size_t>(FLAGS_num_levels - 1);
+      const auto parse_capacity_profile =
+          [num_hash_levels](const std::string& configured,
+                            const uint32_t fallback, const bool allow_zero,
+                            const char* flag_name) {
+            std::vector<uint32_t> profile;
+            if (configured.empty()) {
+              profile.assign(num_hash_levels, fallback);
+              return profile;
+            }
+            try {
+              const std::vector<std::string> parsed =
+                  StringSplit(configured, ':');
+              if (parsed.size() != num_hash_levels) {
+                fprintf(stderr,
+                        "--%s must contain exactly num_levels - 1 entries\n",
+                        flag_name);
+                exit(1);
+              }
+              profile.reserve(parsed.size());
+              for (const std::string& value_text : parsed) {
+                const uint64_t value = ParseUint64(value_text);
+                if (value > std::numeric_limits<uint32_t>::max() ||
+                    (!allow_zero && value == 0)) {
+                  fprintf(stderr, "--%s contains an invalid capacity\n",
+                          flag_name);
+                  exit(1);
+                }
+                profile.push_back(static_cast<uint32_t>(value));
+              }
+            } catch (const std::exception&) {
+              fprintf(stderr, "Unable to parse --%s\n", flag_name);
+              exit(1);
+            }
+            return profile;
+          };
+      options.hash_cuckoo_filter_capacity_by_level = parse_capacity_profile(
+          FLAGS_hash_cuckoo_filter_capacity_by_level,
+          FLAGS_hash_cuckoo_filter_capacity, /*allow_zero=*/false,
+          "hash_cuckoo_filter_capacity_by_level");
+      options.hash_overflow_bitset_capacity_by_level = parse_capacity_profile(
+          FLAGS_hash_overflow_bitset_capacity_by_level,
+          FLAGS_hash_overflow_bitset_capacity, /*allow_zero=*/true,
+          "hash_overflow_bitset_capacity_by_level");
       fprintf(stdout, "Enabled hash-based compaction with hash_fanout=%u\n",
               FLAGS_hash_fanout);
     } else if (FLAGS_use_uint64_comparator) {

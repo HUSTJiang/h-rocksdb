@@ -3380,15 +3380,19 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
   ColumnFamilyOptions cf_options;
   cf_options.hash_fanout = 4;
   cf_options.hash_cuckoo_filter_enabled = true;
-  cf_options.hash_cuckoo_filter_capacity = 1024;
-  cf_options.hash_overflow_bitset_capacity = 2048;
+  cf_options.hash_cuckoo_filter_capacity_by_level.assign(
+      static_cast<size_t>(cf_options.num_levels - 1), 1024);
+  cf_options.hash_overflow_bitset_capacity_by_level.assign(
+      static_cast<size_t>(cf_options.num_levels - 1), 2048);
 
   auto index_opts =
       SanitizeOptionsForCFName(db_options, cf_options, "index");
   ASSERT_EQ(index_opts.hash_fanout, 4u);
   ASSERT_TRUE(index_opts.hash_cuckoo_filter_enabled);
-  ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity, 1024u);
-  ASSERT_EQ(index_opts.hash_overflow_bitset_capacity, 2048u);
+  ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity_by_level.size(),
+            static_cast<size_t>(cf_options.num_levels - 1));
+  ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity_by_level.front(), 1024u);
+  ASSERT_EQ(index_opts.hash_overflow_bitset_capacity_by_level.front(), 2048u);
   ImmutableCFOptions index_iopts(index_opts);
   ASSERT_NE(index_iopts.sst_partitioner_factory, nullptr);
   ASSERT_NE(index_iopts.sst_partitioner_factory
@@ -3399,8 +3403,8 @@ TEST(ColumnFamilyTest, SanitizeOptionsForCFNameIsIndexOnly) {
       db_options, cf_options, kDefaultColumnFamilyName);
   ASSERT_EQ(default_opts.hash_fanout, 0u);
   ASSERT_FALSE(default_opts.hash_cuckoo_filter_enabled);
-  ASSERT_EQ(default_opts.hash_cuckoo_filter_capacity, 0u);
-  ASSERT_EQ(default_opts.hash_overflow_bitset_capacity, 0u);
+  ASSERT_TRUE(default_opts.hash_cuckoo_filter_capacity_by_level.empty());
+  ASSERT_TRUE(default_opts.hash_overflow_bitset_capacity_by_level.empty());
   ImmutableCFOptions default_iopts(default_opts);
   ASSERT_EQ(default_iopts.sst_partitioner_factory, nullptr);
 }
@@ -3431,8 +3435,10 @@ TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
   ColumnFamilyOptions cf_options;
   cf_options.hash_fanout = 0;
   cf_options.hash_cuckoo_filter_enabled = true;
-  cf_options.hash_cuckoo_filter_capacity = 1024;
-  cf_options.hash_overflow_bitset_capacity = 2048;
+  cf_options.hash_cuckoo_filter_capacity_by_level.assign(
+      static_cast<size_t>(cf_options.num_levels - 1), 1024);
+  cf_options.hash_overflow_bitset_capacity_by_level.assign(
+      static_cast<size_t>(cf_options.num_levels - 1), 2048);
   cf_options.sst_partitioner_factory =
       NewSstPartitionerHashPrefixFactory(/*fanout=*/2);
 
@@ -3440,8 +3446,8 @@ TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
       SanitizeOptionsForCFName(db_options, cf_options, "index");
   ASSERT_EQ(index_opts.hash_fanout, 0u);
   ASSERT_FALSE(index_opts.hash_cuckoo_filter_enabled);
-  ASSERT_EQ(index_opts.hash_cuckoo_filter_capacity, 0u);
-  ASSERT_EQ(index_opts.hash_overflow_bitset_capacity, 0u);
+  ASSERT_TRUE(index_opts.hash_cuckoo_filter_capacity_by_level.empty());
+  ASSERT_TRUE(index_opts.hash_overflow_bitset_capacity_by_level.empty());
   ASSERT_EQ(index_opts.sst_partitioner_factory, nullptr);
   ASSERT_OK(ColumnFamilyData::ValidateOptions(raw_db_options, index_opts));
 }
@@ -3454,6 +3460,32 @@ TEST(ColumnFamilyTest, DisabledHashFanoutIgnoresRawHashOnlyOptions) {
   // validate because these options are inactive in native mode.
   ASSERT_TRUE(cf_options.hash_cuckoo_filter_enabled);
   ASSERT_OK(ColumnFamilyData::ValidateOptions(db_options, cf_options));
+}
+
+TEST(ColumnFamilyTest, HashFilterCapacityProfilesRequireNumLevelsMinusOne) {
+  DBOptions db_options;
+  ColumnFamilyOptions cf_options;
+  cf_options.num_levels = 4;
+
+  ASSERT_OK(ColumnFamilyData::ValidateOptions(db_options, cf_options));
+
+  cf_options.hash_cuckoo_filter_capacity_by_level = {100, 200, 300};
+  cf_options.hash_overflow_bitset_capacity_by_level = {400, 500, 600};
+  ASSERT_OK(ColumnFamilyData::ValidateOptions(db_options, cf_options));
+
+  cf_options.hash_cuckoo_filter_capacity_by_level.push_back(400);
+  ASSERT_TRUE(ColumnFamilyData::ValidateOptions(db_options, cf_options)
+                  .IsInvalidArgument());
+  cf_options.hash_cuckoo_filter_capacity_by_level = {100, 200, 300};
+
+  cf_options.hash_overflow_bitset_capacity_by_level.pop_back();
+  ASSERT_TRUE(ColumnFamilyData::ValidateOptions(db_options, cf_options)
+                  .IsInvalidArgument());
+  cf_options.hash_overflow_bitset_capacity_by_level = {400, 500, 600};
+
+  cf_options.hash_cuckoo_filter_capacity_by_level = {100, 0, 300};
+  ASSERT_TRUE(ColumnFamilyData::ValidateOptions(db_options, cf_options)
+                  .IsInvalidArgument());
 }
 
 TEST(ColumnFamilyTest, InvalidHashOptionsAreIgnoredForNonIndexCF) {

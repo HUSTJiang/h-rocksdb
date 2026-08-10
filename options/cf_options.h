@@ -91,9 +91,9 @@ struct ImmutableCFOptions {
 
   bool hash_cuckoo_filter_enabled;
 
-  uint32_t hash_cuckoo_filter_capacity;
+  std::vector<uint32_t> hash_cuckoo_filter_capacity_by_level;
 
-  uint32_t hash_overflow_bitset_capacity;
+  std::vector<uint32_t> hash_overflow_bitset_capacity_by_level;
 };
 
 struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {

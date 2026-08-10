@@ -47,6 +47,25 @@ size_t ResolveBucketMissBitsetCapacity(const uint32_t filter_capacity,
   return std::max<size_t>(1, static_cast<size_t>(filter_capacity) * 4);
 }
 
+std::vector<size_t> ResolveBucketMissBitsetCapacities(
+    const std::vector<uint32_t>& filter_capacities,
+    const std::vector<uint32_t>& configured_capacities) {
+  assert(!filter_capacities.empty());
+  if (!configured_capacities.empty()) {
+    assert(configured_capacities.size() == filter_capacities.size());
+  }
+  std::vector<size_t> result;
+  result.reserve(filter_capacities.size());
+  for (size_t level = 0; level < filter_capacities.size(); ++level) {
+    const uint32_t configured = configured_capacities.empty()
+                                    ? 0
+                                    : configured_capacities[level];
+    result.push_back(ResolveBucketMissBitsetCapacity(
+        filter_capacities[level], configured));
+  }
+  return result;
+}
+
 uint8_t ExactRouteHashBitsForPartition(const uint32_t fanout,
                                        const uint32_t partition_id) {
   if (!HashTreeRouting::IsValidFanout(fanout)) {
@@ -59,11 +78,11 @@ uint8_t ExactRouteHashBitsForPartition(const uint32_t fanout,
   return prefix_bits < 32 ? static_cast<uint8_t>(32 - prefix_bits) : 32;
 }
 
-size_t ExactRouteFilterCapacityForPartition(const uint32_t default_capacity,
+size_t ExactRouteFilterCapacityForPartition(const uint32_t level_capacity,
                                             const uint32_t fanout,
                                             const uint32_t partition_id) {
   if (!HashTreeRouting::IsValidFanout(fanout)) {
-    return default_capacity;
+    return level_capacity;
   }
 
   // Keep explicitly small filters bounded: callers use them to keep the
@@ -71,8 +90,8 @@ size_t ExactRouteFilterCapacityForPartition(const uint32_t default_capacity,
   // route filter is the compatibility case that needs the exact-domain floor
   // below.
   constexpr uint32_t kDefaultRouteFilterCapacity = 100000;
-  if (default_capacity < kDefaultRouteFilterCapacity) {
-    return default_capacity;
+  if (level_capacity < kDefaultRouteFilterCapacity) {
+    return level_capacity;
   }
 
   const uint8_t hash_bits =
@@ -86,12 +105,12 @@ size_t ExactRouteFilterCapacityForPartition(const uint32_t default_capacity,
   constexpr uint8_t kTagBits = 16;
   constexpr uint8_t kSlotsPerBucketBits = 2;
   if (hash_bits <= kTagBits - kSlotsPerBucketBits) {
-    return default_capacity;
+    return level_capacity;
   }
   const uint8_t capacity_bits =
       static_cast<uint8_t>(hash_bits - kTagBits + kSlotsPerBucketBits);
   const size_t minimum_capacity = size_t{1} << capacity_bits;
-  return std::max(static_cast<size_t>(default_capacity), minimum_capacity);
+  return std::max(static_cast<size_t>(level_capacity), minimum_capacity);
 }
 
 std::shared_ptr<HashFilterVersionState> MakeUnavailableFallbackState(
@@ -165,7 +184,7 @@ bool ShouldTriggerAuthoritativeRebuild(
   const bool insertion_saturated =
       filter != nullptr &&
       (filter->HasVictim() || filter->HasRejectedInserts());
-  const size_t bucket_count = state->BucketMissBucketCount();
+  const size_t bucket_count = state->BucketMissBucketCount(partition_id);
   const uint32_t polluted_buckets =
       bucket_count == 0 ? 0 : state->BucketMissSetCount(partition_id);
   if (!insertion_saturated &&
@@ -378,18 +397,18 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
   if (result.post_compaction_unique_entries == 0) {
     // Empty partition is safe: publish an empty filter and clear miss bits.
     result.filter = std::make_unique<CuckooFilter>(
-        ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
-                                             input_snapshot.hash_fanout,
-                                             partition_id),
+        ExactRouteFilterCapacityForPartition(
+            mgr.CapacityForPartition(partition_id),
+            input_snapshot.hash_fanout, partition_id),
         ExactRouteHashBitsForPartition(input_snapshot.hash_fanout,
                                        partition_id));
     result.rebuilt = true;
     return result;
   }
   result.filter = std::make_unique<CuckooFilter>(
-      ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
-                                           input_snapshot.hash_fanout,
-                                           partition_id),
+      ExactRouteFilterCapacityForPartition(
+          mgr.CapacityForPartition(partition_id),
+          input_snapshot.hash_fanout, partition_id),
       ExactRouteHashBitsForPartition(input_snapshot.hash_fanout,
                                      partition_id));
   for (const auto& [hash_value, entry] : latest_entries) {
@@ -494,7 +513,7 @@ void RecordVictimTagBitsetMisses(
     return;
   }
 
-  const size_t bitset_size = state->BucketMissBucketCount();
+  const size_t bitset_size = state->BucketMissBucketCount(partition_id);
   constexpr size_t kTagModulus = 1u << 16;
   size_t divisor = bitset_size;
   size_t remainder = kTagModulus;
@@ -639,9 +658,9 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     }
 
     auto filter = std::make_shared<CuckooFilter>(
-        ExactRouteFilterCapacityForPartition(mgr.default_capacity(),
-                                             storage_info.hash_fanout(),
-                                             partition_id),
+        ExactRouteFilterCapacityForPartition(
+            mgr.CapacityForPartition(partition_id),
+            storage_info.hash_fanout(), partition_id),
         ExactRouteHashBitsForPartition(storage_info.hash_fanout(),
                                        partition_id));
     std::unordered_map<uint32_t, HashFilterEntry> latest_entries;
@@ -835,17 +854,33 @@ void HashCuckooFilterManager::PerCoreOperationStats::MergeInto(
 }
 
 HashCuckooFilterManager::HashCuckooFilterManager(
-    const uint32_t default_capacity)
-    : HashCuckooFilterManager(default_capacity,
+    const uint32_t single_level_capacity)
+    : HashCuckooFilterManager(std::vector<uint32_t>{single_level_capacity},
                               HashFilterManagerRuntimeOptions()) {}
 
 HashCuckooFilterManager::HashCuckooFilterManager(
-    const uint32_t default_capacity,
+    std::vector<uint32_t> capacity_by_level)
+    : HashCuckooFilterManager(std::move(capacity_by_level),
+                              HashFilterManagerRuntimeOptions()) {}
+
+HashCuckooFilterManager::HashCuckooFilterManager(
+    std::vector<uint32_t> capacity_by_level,
     const HashFilterManagerRuntimeOptions& runtime_options)
-    : default_capacity_(default_capacity),
-      bucket_miss_bitset_capacity_(ResolveBucketMissBitsetCapacity(
-          default_capacity, runtime_options.bucket_miss_bitset_capacity)),
-      runtime_options_(runtime_options) {}
+    : capacity_by_level_(std::move(capacity_by_level)),
+      runtime_options_(runtime_options) {
+  assert(!capacity_by_level_.empty());
+  if (!runtime_options_.bucket_miss_bitset_capacity_by_level.empty()) {
+    assert(runtime_options_.bucket_miss_bitset_capacity_by_level.size() ==
+           capacity_by_level_.size());
+  }
+}
+
+uint32_t HashCuckooFilterManager::CapacityForPartition(
+    const uint32_t partition_id) const {
+  const size_t level = HashTreeRouting::PartitionLevel(partition_id);
+  assert(level < capacity_by_level_.size());
+  return capacity_by_level_[level];
+}
 
 HashCuckooFilterManager::~HashCuckooFilterManager() {
   // Authoritative rebuild tasks retain raw pointers into the owning column
@@ -873,8 +908,11 @@ bool HashCuckooFilterManager::IsOperationStatsEnabled() const {
 
 std::shared_ptr<HashFilterVersionState>
 HashCuckooFilterManager::NewVersionState(const uint64_t generation) const {
+  const auto bitset_capacities = ResolveBucketMissBitsetCapacities(
+      capacity_by_level_,
+      runtime_options_.bucket_miss_bitset_capacity_by_level);
   return std::make_shared<HashFilterVersionState>(
-      generation, bucket_miss_bitset_capacity_);
+      generation, bitset_capacities);
 }
 
 std::shared_ptr<HashFilterVersionState>
@@ -967,8 +1005,8 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       const uint8_t route_hash_bits =
           ExactRouteHashBitsForPartition(hash_fanout, partition_id);
       next_filter = std::make_unique<CuckooFilter>(
-          ExactRouteFilterCapacityForPartition(default_capacity_, hash_fanout,
-                                               partition_id),
+          ExactRouteFilterCapacityForPartition(
+              CapacityForPartition(partition_id), hash_fanout, partition_id),
           route_hash_bits);
     }
     const auto find_unique_slot = [&](const uint64_t hash_key,
@@ -1012,7 +1050,7 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       }
       if (next_filter->DeleteAt(current_slot) != cuckoofilter::Ok) {
         RecordHashCollisionMark(new_state, partition_id, delete_op.hash_key);
-      } else {
+      } else if (!delete_op.no_older_same_hash_route) {
         // Removing the newest route can expose an older SST entry with the
         // same 32-bit hash. The route payload has no logical-key identity with
         // which to prove that entry is another version of the same key, so the

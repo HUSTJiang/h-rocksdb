@@ -373,7 +373,8 @@ TEST_F(HashCuckooFilterManagerTest,
 
   HashFilterDelta stale_compaction_delta;
   stale_compaction_delta.AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100,
-                                          KSE{11});
+                                          HashFilterEntry(KSE{11}),
+                                          /*no_older_same_hash_route=*/true);
   stale_compaction_delta.AddUpsert(/*partition_id=*/1, /*hash_key=*/100,
                                    KSE{11});
 
@@ -396,16 +397,35 @@ TEST_F(HashCuckooFilterManagerTest,
 
   HashFilterDelta compaction_delta;
   compaction_delta.AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100,
-                                    KSE{11});
+                                    HashFilterEntry(KSE{11}),
+                                    /*no_older_same_hash_route=*/true);
   compaction_delta.AddUpsert(/*partition_id=*/1, /*hash_key=*/100, KSE{11});
 
   const auto next_state = mgr.ApplyDelta(state, compaction_delta,
                                          /*generation=*/2);
-  ASSERT_FALSE(next_state->IsBucketMissAuthoritative(
+  ASSERT_TRUE(next_state->IsBucketMissAuthoritative(
       /*partition_id=*/0,
       HashKeyAdapter::MakeFilterKey(/*hash_value=*/100)));
   AssertLookupHit(&mgr, next_state, /*partition_id=*/1, /*hash_key=*/100,
                   /*kse=*/11);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
+       DeleteWithoutOldestInputProofMarksHashCollision) {
+  HashCuckooFilterManager mgr(/*default_capacity=*/10000);
+
+  const auto state = ApplyFilterDelta(
+      &mgr, mgr.NewVersionState(/*generation=*/0),
+      /*generation=*/1,
+      {{/*partition_id=*/0, /*hash_key=*/100, /*kse=*/11}});
+
+  HashFilterDelta delta;
+  delta.AddDeleteIfMatch(/*partition_id=*/0, /*hash_key=*/100, KSE{11});
+
+  const auto next_state = mgr.ApplyDelta(state, delta, /*generation=*/2);
+  ASSERT_FALSE(next_state->IsBucketMissAuthoritative(
+      /*partition_id=*/0,
+      HashKeyAdapter::MakeFilterKey(/*hash_value=*/100)));
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -466,7 +486,8 @@ TEST_F(HashCuckooFilterManagerTest, PruneToActivePartitionsDropsStaleState) {
   constexpr uint64_t kStaleOverflowKey = 222;
 
   auto state = std::make_shared<HashFilterVersionState>(
-      /*generation=*/1, /*bucket_miss_bucket_count=*/64);
+      /*generation=*/1,
+      /*bucket_miss_bucket_counts=*/std::vector<size_t>{64});
 
   auto active_filter = std::make_shared<CuckooFilter>(32);
   ASSERT_EQ(cuckoofilter::Ok, active_filter->Add(/*item=*/101, KSE{7}));
@@ -563,7 +584,7 @@ TEST_F(HashCuckooFilterManagerTest, CapacityOverflowTracksDrops) {
     KSE kse{};
     if (mgr.LookupInFilter(state, /*partition_id=*/0, i, &kse) ==
         HashFilterLookupResult::kMiss) {
-      ASSERT_FALSE(state->IsBucketMissAuthoritative(i));
+      ASSERT_FALSE(state->IsBucketMissAuthoritative(/*partition_id=*/0, i));
       found_overflowed_key = true;
       break;
     }
@@ -596,18 +617,20 @@ TEST_F(HashCuckooFilterManagerTest,
   HashCuckooFilterManager non_power_two_mgr(/*default_capacity=*/1000000);
   HashCuckooFilterManager power_two_mgr(/*default_capacity=*/1048576);
   HashFilterManagerRuntimeOptions runtime_options;
-  runtime_options.bucket_miss_bitset_capacity = 123;
-  HashCuckooFilterManager configured_mgr(/*default_capacity=*/1000000, runtime_options);
+  runtime_options.bucket_miss_bitset_capacity_by_level = {123};
+  HashCuckooFilterManager configured_mgr(
+      /*capacity_by_level=*/{1000000}, runtime_options);
 
   const auto tiny = tiny_mgr.NewVersionState(/*generation=*/0);
   const auto non_power_two = non_power_two_mgr.NewVersionState(/*generation=*/0);
   const auto power_two = power_two_mgr.NewVersionState(/*generation=*/0);
   const auto configured = configured_mgr.NewVersionState(/*generation=*/0);
 
-  ASSERT_EQ(tiny->BucketMissBucketCount(), 4U);
-  ASSERT_EQ(non_power_two->BucketMissBucketCount(), 4000000U);
-  ASSERT_EQ(power_two->BucketMissBucketCount(), 4194304U);
-  ASSERT_EQ(configured->BucketMissBucketCount(), 123U);
+  ASSERT_EQ(tiny->BucketMissBucketCount(/*partition_id=*/0), 4U);
+  ASSERT_EQ(non_power_two->BucketMissBucketCount(/*partition_id=*/0),
+            4000000U);
+  ASSERT_EQ(power_two->BucketMissBucketCount(/*partition_id=*/0), 4194304U);
+  ASSERT_EQ(configured->BucketMissBucketCount(/*partition_id=*/0), 123U);
 
   ASSERT_EQ(tiny->BucketMissCacheBytes(), 0U);
   ASSERT_EQ(non_power_two->BucketMissCacheBytes(), 0U);
@@ -628,6 +651,52 @@ TEST_F(HashCuckooFilterManagerTest,
   non_power_two->RecordBucketMissInexact(/*partition_id=*/0,
                                          /*filter_key=*/456);
   ASSERT_EQ(non_power_two->BucketMissCacheBytes(), before);
+}
+
+TEST_F(HashCuckooFilterManagerTest, CapacityAndBitsetProfilesFollowLevel) {
+  HashFilterManagerRuntimeOptions runtime_options;
+  runtime_options.bucket_miss_bitset_capacity_by_level = {8, 16, 24};
+  HashCuckooFilterManager mgr(/*capacity_by_level=*/{100, 200, 300},
+                              runtime_options);
+
+  const uint32_t level0 = HashTreeRouting::EncodePartitionId(0, 0);
+  const uint32_t level1 = HashTreeRouting::EncodePartitionId(1, 0);
+  const uint32_t level2 = HashTreeRouting::EncodePartitionId(2, 0);
+  ASSERT_EQ(mgr.CapacityForPartition(level0), 100U);
+  ASSERT_EQ(mgr.CapacityForPartition(level1), 200U);
+  ASSERT_EQ(mgr.CapacityForPartition(level2), 300U);
+
+  const auto state = mgr.NewVersionState(/*generation=*/0);
+  ASSERT_EQ(state->BucketMissBucketCount(level0), 8U);
+  ASSERT_EQ(state->BucketMissBucketCount(level1), 16U);
+  ASSERT_EQ(state->BucketMissBucketCount(level2), 24U);
+  ASSERT_EQ(state->SerializeBucketMissBits(level0).size(), 2U);
+  ASSERT_EQ(state->SerializeBucketMissBits(level1).size(), 3U);
+  ASSERT_EQ(state->SerializeBucketMissBits(level2).size(), 4U);
+}
+
+TEST_F(HashCuckooFilterManagerTest,
+       FilterConstructionAndDefaultBitsetsFollowLevel) {
+  HashCuckooFilterManager mgr(/*capacity_by_level=*/{16, 64, 256});
+  const uint32_t level0 = HashTreeRouting::EncodePartitionId(0, 0);
+  const uint32_t level1 = HashTreeRouting::EncodePartitionId(1, 0);
+  const uint32_t level2 = HashTreeRouting::EncodePartitionId(2, 0);
+
+  HashFilterDelta delta;
+  delta.AddUpsert(level0, /*hash_key=*/1, KSE{1});
+  delta.AddUpsert(level1, /*hash_key=*/2, KSE{2});
+  delta.AddUpsert(level2, /*hash_key=*/3, KSE{3});
+  const auto state = mgr.ApplyDelta(mgr.NewVersionState(/*generation=*/0),
+                                    delta, /*generation=*/1,
+                                    /*storage_info=*/nullptr,
+                                    /*hash_fanout=*/0);
+
+  ASSERT_EQ(state->FindPartitionBaseFilter(level0)->NumBuckets(), 8U);
+  ASSERT_EQ(state->FindPartitionBaseFilter(level1)->NumBuckets(), 32U);
+  ASSERT_EQ(state->FindPartitionBaseFilter(level2)->NumBuckets(), 128U);
+  ASSERT_EQ(state->BucketMissBucketCount(level0), 64U);
+  ASSERT_EQ(state->BucketMissBucketCount(level1), 256U);
+  ASSERT_EQ(state->BucketMissBucketCount(level2), 1024U);
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -696,7 +765,7 @@ TEST_F(HashCuckooFilterManagerTest,
       state->IsBucketMissAuthoritative(kPartitionId + 1, kOverflowFilterKey));
 
   const uint64_t bucket_count =
-      static_cast<uint64_t>(state->BucketMissBucketCount());
+      static_cast<uint64_t>(state->BucketMissBucketCount(kPartitionId));
   const uint64_t overflow_bucket = kOverflowFilterKey % bucket_count;
   std::vector<uint64_t> clean_bucket_keys;
   clean_bucket_keys.reserve(32);
@@ -743,20 +812,21 @@ TEST_F(HashCuckooFilterManagerTest,
 
   const uint64_t key_a = 0x1234ULL;
   const uint64_t key_b =
-      key_a + static_cast<uint64_t>(state->BucketMissBucketCount());
+      key_a + static_cast<uint64_t>(
+                  state->BucketMissBucketCount(/*partition_id=*/0));
   const uint64_t key_c = key_a + 1ULL;
 
-  ASSERT_TRUE(state->IsBucketMissAuthoritative(key_a));
-  ASSERT_TRUE(state->IsBucketMissAuthoritative(key_b));
-  ASSERT_TRUE(state->IsBucketMissAuthoritative(key_c));
+  ASSERT_TRUE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_a));
+  ASSERT_TRUE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_b));
+  ASSERT_TRUE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_c));
 
-  state->RecordBucketMissInexact(key_a);
-  ASSERT_FALSE(state->IsBucketMissAuthoritative(key_a));
-  ASSERT_FALSE(state->IsBucketMissAuthoritative(key_b));
-  ASSERT_TRUE(state->IsBucketMissAuthoritative(key_c));
+  state->RecordBucketMissInexact(/*partition_id=*/0, key_a);
+  ASSERT_FALSE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_a));
+  ASSERT_FALSE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_b));
+  ASSERT_TRUE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_c));
 
-  state->RecordBucketMissInexact(key_c);
-  ASSERT_FALSE(state->IsBucketMissAuthoritative(key_c));
+  state->RecordBucketMissInexact(/*partition_id=*/0, key_c);
+  ASSERT_FALSE(state->IsBucketMissAuthoritative(/*partition_id=*/0, key_c));
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -777,7 +847,8 @@ TEST_F(HashCuckooFilterManagerTest,
       const uint32_t base =
           static_cast<uint32_t>(thread_idx * records_per_thread);
       for (size_t i = 0; i < records_per_thread; ++i) {
-        state->RecordBucketMissInexact(base + static_cast<uint32_t>(i));
+        state->RecordBucketMissInexact(
+            /*partition_id=*/0, base + static_cast<uint32_t>(i));
       }
     });
   }
@@ -791,11 +862,12 @@ TEST_F(HashCuckooFilterManagerTest,
     const uint32_t base = static_cast<uint32_t>(thread_idx * records_per_thread);
     for (size_t i = 0; i < records_per_thread; ++i) {
       ASSERT_FALSE(state->IsBucketMissAuthoritative(
-          base + static_cast<uint32_t>(i)));
+          /*partition_id=*/0, base + static_cast<uint32_t>(i)));
     }
   }
 
-  ASSERT_TRUE(state->IsBucketMissAuthoritative(/*filter_key=*/20000));
+  ASSERT_TRUE(state->IsBucketMissAuthoritative(/*partition_id=*/0,
+                                                /*filter_key=*/20000));
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -948,8 +1020,7 @@ TEST_F(HashCuckooFilterManagerTest,
        SubmitAuthoritativeRebuildAsyncSkipsWhenNotAfterCompaction) {
   HashFilterManagerRuntimeOptions runtime_options;
   runtime_options.env = env_;
-  HashCuckooFilterManager mgr(/*default_capacity=*/32,
-                              runtime_options);
+  HashCuckooFilterManager mgr(/*capacity_by_level=*/{32}, runtime_options);
   auto state = mgr.NewVersionState(/*generation=*/100);
   state->SetPartitionBaseFilter(/*partition_id=*/3,
                                 MakeSharedFilter({{333, 19}}));
@@ -975,11 +1046,53 @@ TEST_F(HashCuckooFilterManagerTest,
 }
 
 TEST_F(HashCuckooFilterManagerTest,
+       SubmitAuthoritativeRebuildUsesPartitionLevelBitsetCapacity) {
+  HashFilterManagerRuntimeOptions runtime_options;
+  runtime_options.env = env_;
+  runtime_options.bucket_miss_bitset_capacity_by_level = {128, 8};
+  HashCuckooFilterManager mgr(/*capacity_by_level=*/{32, 32},
+                              runtime_options);
+  const uint32_t partition_id = HashTreeRouting::EncodePartitionId(
+      /*level=*/1, /*bucket_index=*/0);
+  auto state = mgr.NewVersionState(/*generation=*/100);
+  state->SetPartitionBaseFilter(partition_id,
+                                MakeSharedFilter({{333, 19}}));
+  for (uint64_t filter_key = 0; filter_key < 4; ++filter_key) {
+    state->RecordBucketMissInexact(partition_id, filter_key);
+  }
+
+  std::shared_ptr<HashFilterVersionState> current_state = state;
+  InternalKeyComparator internal_comparator(BytewiseComparator());
+  VersionStorageInfo storage_info(&internal_comparator, BytewiseComparator(),
+                                  /*num_levels=*/3,
+                                  kCompactionStyleLevel,
+                                  /*src_vstorage=*/nullptr,
+                                  /*force_consistency_checks=*/false);
+  HashFilterAuthoritativeRebuildOptions rebuild_options;
+  rebuild_options.expected_generation = 100;
+  std::promise<void> task_done;
+  auto done_future = task_done.get_future();
+  SyncPoint::GetInstance()->SetCallBack(
+      "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskDone",
+      [&](void*) { task_done.set_value(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  bool submitted = false;
+  ASSERT_OK(mgr.SubmitAuthoritativeRebuildAsync(
+      &current_state, partition_id, storage_info,
+      /*table_cache=*/nullptr, internal_comparator,
+      /*prefix_extractor=*/std::shared_ptr<const SliceTransform>(),
+      rebuild_options, /*after_compaction=*/true, &submitted));
+  ASSERT_TRUE(submitted);
+  done_future.wait();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(HashCuckooFilterManagerTest,
        SubmitAuthoritativeRebuildAsyncUsesSingleFlightAndDoubleCheck) {
   HashFilterManagerRuntimeOptions runtime_options;
   runtime_options.env = env_;
-  HashCuckooFilterManager mgr(/*default_capacity=*/32,
-                              runtime_options);
+  HashCuckooFilterManager mgr(/*capacity_by_level=*/{32}, runtime_options);
   auto state = mgr.NewVersionState(/*generation=*/100);
   state->SetPartitionBaseFilter(/*partition_id=*/3,
                                 MakeSharedFilter({{333, 19}}));

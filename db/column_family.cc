@@ -292,6 +292,30 @@ Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
         "hash compaction exceeds 16-bit KSE/epoch range");
   }
 
+  const size_t num_hash_levels =
+      static_cast<size_t>(cf_options.num_levels - 1);
+  if (!cf_options.hash_cuckoo_filter_capacity_by_level.empty() &&
+      cf_options.hash_cuckoo_filter_capacity_by_level.size() !=
+          num_hash_levels) {
+    return Status::InvalidArgument(
+        "hash_cuckoo_filter_capacity_by_level must have exactly num_levels - 1 "
+        "entries");
+  }
+  if (!cf_options.hash_overflow_bitset_capacity_by_level.empty() &&
+      cf_options.hash_overflow_bitset_capacity_by_level.size() !=
+          num_hash_levels) {
+    return Status::InvalidArgument(
+        "hash_overflow_bitset_capacity_by_level must have exactly num_levels - 1 "
+        "entries");
+  }
+  for (const uint32_t capacity :
+       cf_options.hash_cuckoo_filter_capacity_by_level) {
+    if (capacity == 0) {
+      return Status::InvalidArgument(
+          "hash_cuckoo_filter_capacity_by_level entries must be non-zero");
+    }
+  }
+
   // Hash-routed index CFs install a physical comparator in
   // ColumnFamilyData. The comparator supplied here is the logical comparator
   // used by the caller (for example, KVPack's comparator), so it must not be
@@ -760,12 +784,24 @@ ColumnFamilyData::ColumnFamilyData(
     // Initialize cuckoo filter manager for hash compaction
     if (hash_compaction_enabled &&
         ioptions_.hash_cuckoo_filter_enabled) {
+      const size_t num_hash_levels =
+          static_cast<size_t>(ioptions_.num_levels - 1);
+      std::vector<uint32_t> filter_capacities =
+          ioptions_.hash_cuckoo_filter_capacity_by_level;
+      if (filter_capacities.empty()) {
+        filter_capacities.assign(num_hash_levels, 1000000);
+      }
+      std::vector<uint32_t> bitset_capacities =
+          ioptions_.hash_overflow_bitset_capacity_by_level;
+      if (bitset_capacities.empty()) {
+        bitset_capacities.assign(num_hash_levels, 0);
+      }
       HashFilterManagerRuntimeOptions runtime_options;
-      runtime_options.bucket_miss_bitset_capacity =
-          ioptions_.hash_overflow_bitset_capacity;
+      runtime_options.bucket_miss_bitset_capacity_by_level =
+          std::move(bitset_capacities);
       runtime_options.env = ioptions_.env;
       hash_cuckoo_filter_mgr_ = std::make_unique<HashCuckooFilterManager>(
-          ioptions_.hash_cuckoo_filter_capacity, runtime_options);
+          std::move(filter_capacities), runtime_options);
     }
 
     if (column_family_set_->NumberOfColumnFamilies() < 10) {
