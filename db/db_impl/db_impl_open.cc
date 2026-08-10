@@ -227,10 +227,7 @@ std::vector<ColumnFamilyDescriptor> SanitizeColumnFamilyDescriptors(
   sanitized.reserve(column_families.size());
   for (const auto& cf : column_families) {
     sanitized.emplace_back(
-        cf.name,
-        IsIndexColumnFamilyName(cf.name)
-            ? SanitizeOptionsForCFName(db_options, cf.options, cf.name)
-            : cf.options);
+        cf.name, SanitizeOptionsForCFName(db_options, cf.options, cf.name));
   }
   return sanitized;
 }
@@ -611,6 +608,12 @@ Status DBImpl::Recover(
   }
   if (!s.ok()) {
     return s;
+  }
+  for (auto* cfd : *versions_->GetColumnFamilySet()) {
+    if (UsesHashCompaction(cfd)) {
+      hash_index_cf_id_.store(cfd->GetID(), std::memory_order_release);
+      break;
+    }
   }
   s = SetupDBId(read_only, recovery_ctx);
   ROCKS_LOG_INFO(immutable_db_options_.info_log, "DB ID: %s\n", db_id_.c_str());

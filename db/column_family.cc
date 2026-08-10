@@ -18,6 +18,7 @@
 
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_source.h"
+#include "db/hash_compaction_comparator.h"
 #include "db/hash_compaction_util.h"
 #include "db/compaction/compaction_picker.h"
 #include "db/compaction/compaction_picker_fifo.h"
@@ -48,6 +49,30 @@
 #include "util/hash_tree_routing.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+std::unique_ptr<Comparator> MaybeCreateHashIndexComparator(
+    const std::string& cf_name, const ColumnFamilyOptions& cf_options) {
+  if (!IsIndexColumnFamilyName(cf_name) ||
+      !UsesHashCompaction(cf_options.hash_fanout)) {
+    return nullptr;
+  }
+  return NewHashPrefixComparator(cf_options.comparator);
+}
+
+ColumnFamilyOptions BuildInternalColumnFamilyOptions(
+    const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
+    const std::string& cf_name, const Comparator* physical_comparator) {
+  ColumnFamilyOptions result =
+      SanitizeOptionsForCFName(db_options, src, cf_name);
+  if (physical_comparator != nullptr) {
+    result.comparator = physical_comparator;
+  }
+  return result;
+}
+
+}  // namespace
 
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
@@ -99,7 +124,7 @@ Status ColumnFamilyHandleImpl::GetDescriptor(ColumnFamilyDescriptor* desc) {
 }
 
 const Comparator* ColumnFamilyHandleImpl::GetComparator() const {
-  return cfd()->user_comparator();
+  return cfd()->logical_user_comparator();
 }
 
 uint64_t ColumnFamilyHandleImpl::GetLogNumber() const {
@@ -237,11 +262,11 @@ Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
         "hash compaction exceeds 16-bit KSE/epoch range");
   }
 
-  if (const Comparator* raw_comparator = cf_options.comparator;
-      raw_comparator != nullptr && raw_comparator != BytewiseComparator()) {
-    return Status::NotSupported(
-        "hash-based compaction only supports the default comparator");
-  }
+  // Hash-routed index CFs install a physical comparator in
+  // ColumnFamilyData. The comparator supplied here is the logical comparator
+  // used by the caller (for example, KVPack's comparator), so it must not be
+  // rejected at this generic, name-less validation layer. Non-index CFs have
+  // their hash options stripped by the name-aware sanitization path.
 
   if (cf_options.sst_partitioner_factory != nullptr) {
     const auto* hash_factory =
@@ -606,9 +631,13 @@ ColumnFamilyData::ColumnFamilyData(
       refs_(0),
       initialized_(false),
       dropped_(false),
-      internal_comparator_(cf_options.comparator),
-      initial_cf_options_(
-          SanitizeOptionsForCFName(db_options, cf_options, name)),
+      logical_user_comparator_(cf_options.comparator),
+      hash_index_comparator_(MaybeCreateHashIndexComparator(name, cf_options)),
+      internal_comparator_(hash_index_comparator_ != nullptr
+                               ? hash_index_comparator_.get()
+                               : cf_options.comparator),
+      initial_cf_options_(BuildInternalColumnFamilyOptions(
+          db_options, cf_options, name, hash_index_comparator_.get())),
       ioptions_(db_options, initial_cf_options_),
       mutable_cf_options_(initial_cf_options_),
       is_delete_range_supported_(
@@ -848,7 +877,10 @@ void ColumnFamilyData::SetDropped() {
 }
 
 ColumnFamilyOptions ColumnFamilyData::GetLatestCFOptions() const {
-  return BuildColumnFamilyOptions(initial_cf_options_, mutable_cf_options_);
+  ColumnFamilyOptions result =
+      BuildColumnFamilyOptions(initial_cf_options_, mutable_cf_options_);
+  result.comparator = logical_user_comparator_;
+  return result;
 }
 
 uint64_t ColumnFamilyData::OldestLogToKeep() {
@@ -1241,6 +1273,21 @@ ColumnFamilyOptions SanitizeOptionsForCFName(
         HashTreeRouting::IsValidFanout(result.hash_fanout)) {
       result.sst_partitioner_factory =
           NewSstPartitionerHashPrefixFactory(result.hash_fanout);
+    } else if (result.hash_fanout == 0) {
+      // hash_fanout=0 is the native RocksDB path. Do not let hash-only
+      // defaults such as the cuckoo filter affect validation or runtime.
+      result.hash_cuckoo_filter_enabled = false;
+      result.hash_cuckoo_filter_capacity = 0;
+      result.hash_overflow_bitset_capacity = 0;
+      result.hash_filter_mmap_enabled = false;
+      result.hash_filter_max_resident_filter_bytes = 0;
+      result.hash_filter_min_residency_time_micros = 0;
+      if (result.sst_partitioner_factory != nullptr &&
+          result.sst_partitioner_factory
+                  ->CheckedCast<SstPartitionerHashPrefixFactory>() !=
+              nullptr) {
+        result.sst_partitioner_factory = nullptr;
+      }
     }
   } else {
     result.hash_fanout = 0;
@@ -1570,11 +1617,15 @@ Status ColumnFamilyData::SetOptions(
     const std::unordered_map<std::string, std::string>& options_map) {
   ColumnFamilyOptions cf_opts =
       BuildColumnFamilyOptions(initial_cf_options_, mutable_cf_options_);
+  cf_opts.comparator = logical_user_comparator_;
   ConfigOptions config_opts;
   config_opts.mutable_options_only = true;
   Status s = GetColumnFamilyOptionsFromMap(config_opts, cf_opts, options_map,
                                            &cf_opts);
   if (s.ok()) {
+    const ImmutableDBOptions immutable_db_options(db_opts);
+    cf_opts = SanitizeOptionsForCFName(immutable_db_options, cf_opts,
+                                       GetName());
     s = ValidateOptions(db_opts, cf_opts);
   }
   if (s.ok()) {

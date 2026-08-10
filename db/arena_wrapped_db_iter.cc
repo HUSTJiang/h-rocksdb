@@ -45,6 +45,7 @@ void ArenaWrappedDBIter::Init(
                        read_callback, db_impl, cfd, expose_blob_index);
   sv_number_ = version_number;
   read_options_ = read_options;
+  prefix_extractor_ = mutable_cf_options.prefix_extractor;
   allow_refresh_ = allow_refresh;
   memtable_range_tombstone_iter_ = nullptr;
   if (!env->GetFileSystem()->use_async_io()) {

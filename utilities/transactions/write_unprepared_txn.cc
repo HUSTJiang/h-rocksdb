@@ -7,6 +7,7 @@
 #include "utilities/transactions/write_unprepared_txn.h"
 
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "util/cast_util.h"
 #include "utilities/transactions/write_unprepared_txn_db.h"
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
@@ -668,7 +669,12 @@ Status WriteUnpreparedTxn::WriteRollbackKeys(
     get_impl_options.value = &pinnable_val;
     get_impl_options.value_found = &not_used;
     get_impl_options.callback = callback;
-    auto s = db_impl_->GetImpl(roptions, key, get_impl_options);
+    auto* cfd =
+        static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+    std::string hash_prefixed_key;
+    const Slice lookup_key =
+        MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
+    auto s = db_impl_->GetImpl(roptions, lookup_key, get_impl_options);
 
     if (s.ok()) {
       s = rollback_batch->Put(cf_handle, key, pinnable_val);

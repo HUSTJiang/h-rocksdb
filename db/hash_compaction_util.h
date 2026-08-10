@@ -67,10 +67,10 @@ inline ColumnFamilyOptions ValidationOptionsForCFName(
   return StripHashCompactionOptions(cf_options);
 }
 
-inline Slice MaybeHashPrefixLookupKey(ColumnFamilyHandle* column_family,
+inline Slice MaybeHashPrefixLookupKey(const ColumnFamilyData* cfd,
                                       const Slice& key,
                                       std::string* hash_prefixed_key) {
-  if (!UsesHashCompaction(column_family)) {
+  if (!UsesHashCompaction(cfd)) {
     return key;
   }
   assert(hash_prefixed_key != nullptr);

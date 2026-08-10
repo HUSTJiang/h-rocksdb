@@ -1610,6 +1610,10 @@ void rocksdb_create_iterators(rocksdb_t* db, rocksdb_readoptions_t* opts,
                               rocksdb_column_family_handle_t** column_families,
                               rocksdb_iterator_t** iterators, size_t size,
                               char** errptr) {
+  for (size_t i = 0; i < size; i++) {
+    iterators[i] = nullptr;
+  }
+
   std::vector<ColumnFamilyHandle*> column_families_vec;
   for (size_t i = 0; i < size; i++) {
     column_families_vec.push_back(column_families[i]->rep);
@@ -1617,8 +1621,19 @@ void rocksdb_create_iterators(rocksdb_t* db, rocksdb_readoptions_t* opts,
 
   std::vector<Iterator*> res;
   Status status = db->rep->NewIterators(opts->rep, column_families_vec, &res);
-  assert(res.size() == size);
   if (SaveError(errptr, status)) {
+    for (auto* iter : res) {
+      delete iter;
+    }
+    return;
+  }
+  if (res.size() != size) {
+    for (auto* iter : res) {
+      delete iter;
+    }
+    SaveError(errptr, Status::Corruption(
+                         "NewIterators returned an unexpected number of "
+                         "iterators"));
     return;
   }
 

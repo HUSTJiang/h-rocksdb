@@ -27,6 +27,9 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+bool IsWriteCallbackExecutingOn(const DB* db);
+Status ExecuteWriteCallback(WriteCallback* callback, DB* db);
+
 class WriteThread {
  public:
   enum State : uint8_t {
@@ -127,6 +130,7 @@ class WriteThread {
     uint64_t log_used;  // log number that this batch was inserted into
     uint64_t log_ref;   // log number that memtable insert should reference
     WriteCallback* callback;
+    bool isolated;
     bool made_waitable;          // records lazy construction of mutex and cv
     std::atomic<uint8_t> state;  // write under StateMutex() or pre-link
     WriteGroup* write_group;
@@ -153,6 +157,7 @@ class WriteThread {
           log_used(0),
           log_ref(0),
           callback(nullptr),
+          isolated(false),
           made_waitable(false),
           state(STATE_INIT),
           write_group(nullptr),
@@ -164,7 +169,8 @@ class WriteThread {
            WriteCallback* _callback, uint64_t _log_ref, bool _disable_memtable,
            size_t _batch_cnt = 0,
            PreReleaseCallback* _pre_release_callback = nullptr,
-           PostMemTableCallback* _post_memtable_callback = nullptr)
+           PostMemTableCallback* _post_memtable_callback = nullptr,
+           bool _isolated = false)
         : batch(_batch),
           sync(write_options.sync),
           no_slowdown(write_options.no_slowdown),
@@ -178,6 +184,7 @@ class WriteThread {
           log_used(0),
           log_ref(_log_ref),
           callback(_callback),
+          isolated(_isolated),
           made_waitable(false),
           state(STATE_INIT),
           write_group(nullptr),
@@ -196,7 +203,7 @@ class WriteThread {
 
     bool CheckCallback(DB* db) {
       if (callback != nullptr) {
-        callback_status = callback->Callback(db);
+        callback_status = ExecuteWriteCallback(callback, db);
       }
       return callback_status.ok();
     }

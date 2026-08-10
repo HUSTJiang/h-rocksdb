@@ -30,6 +30,9 @@ LIB_SOURCES =                                                   \
   db/builder.cc                                                 \
   db/c.cc                                                       \
   db/column_family.cc                                           \
+  db/hash_compaction_comparator.cc                              \
+  db/hash_index_iterator.cc                                    \
+  db/hash_index_write.cc                                       \
   db/compaction/compaction.cc                                   \
   db/compaction/compaction_iterator.cc                          \
   db/compaction/compaction_job.cc                               \

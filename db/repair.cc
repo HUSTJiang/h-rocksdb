@@ -684,7 +684,7 @@ class Repairer {
         // Record changes from this repair in VersionEdit, including files with
         // recovered epoch numbers
         VersionEdit edit;
-        edit.SetComparatorName(cfd->user_comparator()->Name());
+        edit.SetComparatorName(cfd->logical_user_comparator()->Name());
         edit.SetLogNumber(0);
         edit.SetNextFile(next_file_number_);
         edit.SetColumnFamily(cfd->GetID());

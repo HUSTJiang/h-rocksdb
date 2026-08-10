@@ -28,6 +28,7 @@
 #include "db/external_sst_file_ingestion_job.h"
 #include "db/flush_job.h"
 #include "db/flush_scheduler.h"
+#include "db/hash_index_write.h"
 #include "db/import_column_family_job.h"
 #include "db/internal_stats.h"
 #include "db/log_writer.h"
@@ -252,15 +253,7 @@ class DBImpl : public DB {
                           ColumnFamilyHandle* column_family, const Slice& key,
                           PinnableSlice* merge_operands,
                           GetMergeOperandsOptions* get_merge_operands_options,
-                          int* number_of_operands) override {
-    GetImplOptions get_impl_options;
-    get_impl_options.column_family = column_family;
-    get_impl_options.merge_operands = merge_operands;
-    get_impl_options.get_merge_operands_options = get_merge_operands_options;
-    get_impl_options.number_of_operands = number_of_operands;
-    get_impl_options.get_value = false;
-    return GetImpl(options, key, get_impl_options);
-  }
+                          int* number_of_operands) override;
 
   using DB::MultiGet;
   virtual std::vector<Status> MultiGet(
@@ -1646,19 +1639,27 @@ class DBImpl : public DB {
   // batch_cnt is expected to be non-zero in seq_per_batch mode and
   // indicates the number of sub-patches. A sub-patch is a subset of the write
   // batch that does not have duplicate keys.
+  Status PrepareHashIndexWrite(
+      WriteBatch* batch, std::unique_ptr<HashIndexWriteContext>* context,
+      WriteBatch** prepared_batch);
+
   Status WriteImpl(const WriteOptions& options, WriteBatch* updates,
                    WriteCallback* callback = nullptr,
                    uint64_t* log_used = nullptr, uint64_t log_ref = 0,
                    bool disable_memtable = false, uint64_t* seq_used = nullptr,
                    size_t batch_cnt = 0,
                    PreReleaseCallback* pre_release_callback = nullptr,
-                   PostMemTableCallback* post_memtable_callback = nullptr);
+                   PostMemTableCallback* post_memtable_callback = nullptr,
+                   HashIndexWriteContext* hash_index_write_context = nullptr);
+
+  void ReleaseHashIndexWriteContext(HashIndexWriteContext* context);
 
   Status PipelinedWriteImpl(const WriteOptions& options, WriteBatch* updates,
                             WriteCallback* callback = nullptr,
                             uint64_t* log_used = nullptr, uint64_t log_ref = 0,
                             bool disable_memtable = false,
-                            uint64_t* seq_used = nullptr);
+                            uint64_t* seq_used = nullptr,
+                            bool isolated = false);
 
   // Write only to memtables without joining any write queue
   Status UnorderedWriteMemtable(const WriteOptions& write_options,
@@ -1685,7 +1686,8 @@ class DBImpl : public DB {
       WriteBatch* updates, WriteCallback* callback, uint64_t* log_used,
       const uint64_t log_ref, uint64_t* seq_used, const size_t sub_batch_cnt,
       PreReleaseCallback* pre_release_callback, const AssignOrder assign_order,
-      const PublishLastSeq publish_last_seq, const bool disable_memtable);
+      const PublishLastSeq publish_last_seq, const bool disable_memtable,
+      bool isolated = false);
 
   // write cached_recoverable_state_ to memtable if it is not empty
   // The writer must be the leader in write_thread_ and holding mutex_
@@ -1760,6 +1762,7 @@ class DBImpl : public DB {
 
  private:
   friend class DB;
+  friend class HashIndexWriteContext;
   friend class ErrorHandler;
   friend class InternalStats;
   friend class PessimisticTransaction;
@@ -2711,6 +2714,9 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   WriteBufferManager* write_buffer_manager_;
 
   WriteThread write_thread_;
+  HashIndexWriteGate hash_index_write_gate_;
+  std::atomic<uint32_t> hash_index_cf_id_{
+      std::numeric_limits<uint32_t>::max()};
   WriteBatch tmp_batch_;
   // The write thread when the writers have no memtable write. This will be used
   // in 2PC to batch the prepares separately from the serial commit.

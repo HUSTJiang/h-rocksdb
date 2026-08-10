@@ -9,6 +9,7 @@
 
 #include "db/arena_wrapped_db_iter.h"
 #include "db/hash_compaction_util.h"
+#include "db/hash_index_iterator.h"
 #include "db/merge_context.h"
 #include "logging/auto_roll_logger.h"
 #include "logging/logging.h"
@@ -372,10 +373,10 @@ Status DBImplSecondary::GetImpl(const ReadOptions& read_options,
   }
 
   std::string hash_prefixed_key;
-  const Slice lookup_key =
-      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
   auto cfh = static_cast<ColumnFamilyHandleImpl*>(column_family);
   ColumnFamilyData* cfd = cfh->cfd();
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
   if (tracer_) {
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
@@ -467,10 +468,7 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& read_options,
   Iterator* result = nullptr;
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
-  if (UsesHashCompaction(cfd)) {
-    return NewErrorIterator(Status::NotSupported(
-        "Iterator API is not supported when hash compaction is enabled."));
-  }
+  const bool hash_index = UsesHashCompaction(cfd);
   ReadCallback* read_callback = nullptr;  // No read callback provided.
   if (read_options.tailing) {
     return NewErrorIterator(Status::NotSupported(
@@ -481,7 +479,15 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& read_options,
         Status::NotSupported("snapshot not supported in secondary mode"));
   } else {
     SequenceNumber snapshot(kMaxSequenceNumber);
-    result = NewIteratorImpl(read_options, cfd, snapshot, read_callback);
+    const ReadOptions physical_read_options =
+        hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+                   : read_options;
+    auto* db_iter =
+        NewIteratorImpl(physical_read_options, cfd, snapshot, read_callback);
+    result = hash_index
+                 ? NewHashIndexIterator(read_options, cfd,
+                                        db_iter->GetPrefixExtractor(), db_iter)
+                 : db_iter;
   }
   return result;
 }
@@ -492,8 +498,9 @@ ArenaWrappedDBIter* DBImplSecondary::NewIteratorImpl(
     bool expose_blob_index, bool allow_refresh) {
   assert(nullptr != cfd);
   SuperVersion* super_version = cfd->GetReferencedSuperVersion(this);
-  assert(snapshot == kMaxSequenceNumber);
-  snapshot = versions_->LastSequence();
+  if (snapshot == kMaxSequenceNumber) {
+    snapshot = versions_->LastSequence();
+  }
   assert(snapshot != kMaxSequenceNumber);
   auto db_iter = NewArenaWrappedDbIterator(
       env_, read_options, *cfd->ioptions(), super_version->mutable_cf_options,
@@ -543,14 +550,6 @@ Status DBImplSecondary::NewIterators(
     }
   }
 
-  for (auto* cf : column_families) {
-    assert(cf);
-    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
-    if (UsesHashCompaction(cfd)) {
-      return Status::NotSupported(
-          "Iterator API is not supported when hash compaction is enabled.");
-    }
-  }
   iterators->clear();
   iterators->reserve(column_families.size());
   if (read_options.tailing) {
@@ -560,11 +559,31 @@ Status DBImplSecondary::NewIterators(
     // TODO (yanqin) support snapshot.
     return Status::NotSupported("snapshot not supported in secondary mode");
   } else {
-    SequenceNumber read_seq(kMaxSequenceNumber);
+    bool has_hash_index = false;
+    for (auto* cfh : column_families) {
+      auto* cfd = static_cast<ColumnFamilyHandleImpl*>(cfh)->cfd();
+      if (UsesHashCompaction(cfd)) {
+        has_hash_index = true;
+        break;
+      }
+    }
+    // Hash iterators materialize eagerly. When one is requested, pin every
+    // iterator in this call to one sequence so mixed-CF visibility agrees.
+    const SequenceNumber read_seq =
+        has_hash_index ? versions_->LastSequence() : kMaxSequenceNumber;
     for (auto cfh : column_families) {
       ColumnFamilyData* cfd = static_cast<ColumnFamilyHandleImpl*>(cfh)->cfd();
-      iterators->push_back(
-          NewIteratorImpl(read_options, cfd, read_seq, read_callback));
+      if (UsesHashCompaction(cfd)) {
+        const ReadOptions physical_read_options =
+            MakeHashIndexPhysicalReadOptions(read_options);
+        auto* db_iter = NewIteratorImpl(physical_read_options, cfd, read_seq,
+                                        read_callback);
+        iterators->push_back(NewHashIndexIterator(
+            read_options, cfd, db_iter->GetPrefixExtractor(), db_iter));
+      } else {
+        iterators->push_back(
+            NewIteratorImpl(read_options, cfd, read_seq, read_callback));
+      }
     }
   }
   return Status::OK();

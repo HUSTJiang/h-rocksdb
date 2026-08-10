@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -427,6 +428,12 @@ class ColumnFamilyData {
   const Comparator* user_comparator() const {
     return internal_comparator_.user_comparator();
   }
+  // The comparator supplied by the client for logical user keys. Hash-routed
+  // index CFs use a separate physical comparator for LSM internals.
+  // thread-safe
+  const Comparator* logical_user_comparator() const {
+    return logical_user_comparator_;
+  }
   // thread-safe
   const InternalKeyComparator& internal_comparator() const {
     return internal_comparator_;
@@ -571,6 +578,8 @@ class ColumnFamilyData {
   std::atomic<bool> initialized_;
   std::atomic<bool> dropped_;  // true if client dropped it
 
+  const Comparator* const logical_user_comparator_;
+  std::unique_ptr<Comparator> hash_index_comparator_;
   const InternalKeyComparator internal_comparator_;
   IntTblPropCollectorFactories int_tbl_prop_collector_factories_;
 

@@ -7,6 +7,8 @@
 #include "utilities/transactions/write_unprepared_txn_db.h"
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/hash_compaction_util.h"
+#include "db/hash_index_iterator.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
 
@@ -107,7 +109,12 @@ Status WriteUnpreparedTxnDB::RollbackRecoveredTransaction(
         get_impl_options.value = &pinnable_val;
         get_impl_options.value_found = &not_used;
         get_impl_options.callback = &callback;
-        s = db_->GetImpl(roptions, key, get_impl_options);
+        auto* cfd =
+            static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+        std::string hash_prefixed_key;
+        const Slice lookup_key =
+            MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
+        s = db_->GetImpl(roptions, lookup_key, get_impl_options);
         assert(s.ok() || s.IsNotFound());
         if (s.ok()) {
           s = rollback_batch_->Put(cf_handle, key, pinnable_val);
@@ -459,13 +466,25 @@ Iterator* WriteUnpreparedTxnDB::NewIterator(const ReadOptions& options,
 
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  if (UsesHashCompaction(cfd) && options.tailing) {
+    return NewErrorIterator(Status::NotSupported(
+        "tailing iterator is not supported for a hash index column family"));
+  }
   auto* state =
       new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted, txn);
+  const bool hash_index = UsesHashCompaction(cfd);
+  const ReadOptions physical_options =
+      hash_index ? MakeHashIndexPhysicalReadOptions(options) : options;
   auto* db_iter = db_impl_->NewIteratorImpl(
-      options, cfd, state->MaxVisibleSeq(), &state->callback, expose_blob_index,
-      allow_refresh);
-  db_iter->RegisterCleanup(CleanupWriteUnpreparedTxnDBIterator, state, nullptr);
-  return db_iter;
+      physical_options, cfd, state->MaxVisibleSeq(), &state->callback,
+      expose_blob_index, allow_refresh);
+  Iterator* result = hash_index
+                         ? NewHashIndexIterator(options, cfd,
+                                                db_iter->GetPrefixExtractor(),
+                                                db_iter)
+                         : db_iter;
+  result->RegisterCleanup(CleanupWriteUnpreparedTxnDBIterator, state, nullptr);
+  return result;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -16,6 +16,21 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+namespace {
+thread_local const DB* callback_db = nullptr;
+}  // namespace
+
+bool IsWriteCallbackExecutingOn(const DB* db) { return callback_db == db; }
+
+Status ExecuteWriteCallback(WriteCallback* callback, DB* db) {
+  assert(callback != nullptr);
+  const DB* previous = callback_db;
+  callback_db = db;
+  Status status = callback->Callback(db);
+  callback_db = previous;
+  return status;
+}
+
 WriteThread::WriteThread(const ImmutableDBOptions& db_options)
     : max_yield_usec_(db_options.enable_write_thread_adaptive_yield
                           ? db_options.write_thread_max_yield_usec
@@ -471,6 +486,10 @@ size_t WriteThread::EnterAsBatchGroupLeader(Writer* leader,
     assert(w->link_newer);
     w = w->link_newer;
 
+    if (leader->isolated || w->isolated) {
+      break;
+    }
+
     if (w->sync && !leader->sync) {
       // Do not include a sync write into a batch handled by a non-sync write.
       break;
@@ -555,6 +574,10 @@ void WriteThread::EnterAsMemTableWriter(Writer* leader,
     while (w != newest_writer) {
       assert(w->link_newer);
       w = w->link_newer;
+
+      if (leader->isolated || w->isolated) {
+        break;
+      }
 
       if (w->batch == nullptr) {
         break;

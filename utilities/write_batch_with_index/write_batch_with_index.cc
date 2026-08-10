@@ -10,6 +10,7 @@
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
 #include "memory/arena.h"
@@ -544,8 +545,13 @@ Status WriteBatchWithIndex::GetFromBatchAndDB(
     get_impl_options.column_family = column_family;
     get_impl_options.value = pinnable_val;
     get_impl_options.callback = callback;
+    auto* cfd =
+        static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+    std::string hash_prefixed_key;
+    const Slice lookup_key =
+        MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
     s = static_cast_with_check<DBImpl>(db->GetRootDB())
-            ->GetImpl(read_options, key, get_impl_options);
+            ->GetImpl(read_options, lookup_key, get_impl_options);
   }
 
   if (s.ok() || s.IsNotFound()) {  // DB Get Succeeded

@@ -1485,11 +1485,6 @@ Status WriteBatchInternal::DeleteRange(WriteBatch* b, uint32_t column_family_id,
 
 Status WriteBatch::DeleteRange(ColumnFamilyHandle* column_family,
                                const Slice& begin_key, const Slice& end_key) {
-  if (UsesHashCompaction(column_family)) {
-    return Status::NotSupported(
-        "DeleteRange is not supported when hash compaction is enabled.");
-  }
-
   size_t ts_sz = 0;
   uint32_t cf_id = 0;
   Status s;
@@ -1519,11 +1514,6 @@ Status WriteBatch::DeleteRange(ColumnFamilyHandle* column_family,
 Status WriteBatch::DeleteRange(ColumnFamilyHandle* column_family,
                                const Slice& begin_key, const Slice& end_key,
                                const Slice& ts) {
-  if (UsesHashCompaction(column_family)) {
-    return Status::NotSupported(
-        "DeleteRange is not supported when hash compaction is enabled.");
-  }
-
   const Status s = CheckColumnFamilyTimestampSize(column_family, ts);
   if (!s.ok()) {
     return s;

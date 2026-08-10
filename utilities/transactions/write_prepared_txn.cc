@@ -12,6 +12,7 @@
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "rocksdb/db.h"
 #include "rocksdb/status.h"
 #include "rocksdb/utilities/transaction_db.h"
@@ -321,7 +322,12 @@ Status WritePreparedTxn::RollbackInternal() {
       get_impl_options.value = &pinnable_val;
       get_impl_options.value_found = &not_used;
       get_impl_options.callback = &callback_;
-      s = db_->GetImpl(roptions_, key, get_impl_options);
+      auto* cfd =
+          static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+      std::string hash_prefixed_key;
+      const Slice lookup_key =
+          MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
+      s = db_->GetImpl(roptions_, lookup_key, get_impl_options);
       assert(s.ok() || s.IsNotFound());
       if (s.ok()) {
         s = rollback_batch_->Put(cf_handle, key, pinnable_val);

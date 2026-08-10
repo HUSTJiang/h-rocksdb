@@ -616,10 +616,10 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
       }
     }
     if (edit.has_comparator_ &&
-        edit.comparator_ != cfd->user_comparator()->Name()) {
+        edit.comparator_ != cfd->logical_user_comparator()->Name()) {
       if (!cf_to_cmp_names_) {
         s = Status::InvalidArgument(
-            cfd->user_comparator()->Name(),
+            cfd->logical_user_comparator()->Name(),
             "does not match existing comparator " + edit.comparator_);
       } else {
         cf_to_cmp_names_->emplace(cfd->GetID(), edit.comparator_);
@@ -1014,7 +1014,8 @@ void DumpManifestHandler::CheckIterationResult(const log::Reader& reader,
               "comparator: <%s>, but the comparator object is not available.\n",
               it->second.c_str());
     } else {
-      fprintf(stdout, "comparator: %s\n", cfd->user_comparator()->Name());
+      fprintf(stdout, "comparator: %s\n",
+              cfd->logical_user_comparator()->Name());
     }
     assert(cfd->current());
 

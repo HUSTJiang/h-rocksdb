@@ -689,6 +689,9 @@ set(SOURCES
         db/builder.cc
         db/c.cc
         db/column_family.cc
+        db/hash_compaction_comparator.cc
+        db/hash_index_iterator.cc
+        db/hash_index_write.cc
         db/compaction/compaction.cc
         db/compaction/compaction_iterator.cc
         db/compaction/compaction_picker.cc
@@ -1608,10 +1611,10 @@ if(WITH_BENCHMARK_TOOLS)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
-  add_executable(hash_filter_mmap_example${ARTIFACT_SUFFIX}
-    tools/hash_filter_mmap_example.cc)
-  target_link_libraries(hash_filter_mmap_example${ARTIFACT_SUFFIX}
-    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+  # add_executable(hash_filter_mmap_example${ARTIFACT_SUFFIX}
+  #   tools/hash_filter_mmap_example.cc)
+  # target_link_libraries(hash_filter_mmap_example${ARTIFACT_SUFFIX}
+  #   ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}
     cache/cache_bench.cc

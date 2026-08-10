@@ -9,6 +9,8 @@
 
 #pragma once
 #include <array>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "db/flush_scheduler.h"
@@ -27,6 +29,7 @@ namespace ROCKSDB_NAMESPACE {
 class MemTable;
 class FlushScheduler;
 class ColumnFamilyData;
+class Comparator;
 
 class ColumnFamilyMemTables {
  public:
@@ -255,6 +258,12 @@ class WriteBatchInternal {
   // If checksum is provided, the batch content is verfied against the checksum.
   static Status UpdateProtectionInfo(WriteBatch* wb, size_t bytes_per_key,
                                      uint64_t* checksum = nullptr);
+
+  static Status RewriteHashIndexDeleteRanges(
+      const WriteBatch* source, uint32_t hash_index_cf_id,
+      const Comparator* logical_comparator,
+      const std::vector<std::string>& existing_keys,
+      std::unique_ptr<WriteBatch>* rewritten);
 };
 
 // LocalSavePoint is similar to a scope guard

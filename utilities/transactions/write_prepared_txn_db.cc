@@ -14,6 +14,8 @@
 
 #include "db/arena_wrapped_db_iter.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
+#include "db/hash_index_iterator.h"
 #include "logging/logging.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
@@ -174,6 +176,22 @@ Status WritePreparedTxnDB::WriteInternal(const WriteOptions& write_options_orig,
     }
   }
 
+  std::unique_ptr<HashIndexWriteContext> hash_index_write_context;
+  WriteBatch* prepared_batch = batch;
+  Status prepare_status = db_impl_->PrepareHashIndexWrite(
+      batch, &hash_index_write_context, &prepared_batch);
+  if (!prepare_status.ok()) {
+    return prepare_status;
+  }
+  batch = prepared_batch;
+  if (batch->Count() == 0) {
+    return Status::OK();
+  }
+  if (hash_index_write_context != nullptr &&
+      hash_index_write_context->delete_range_expanded()) {
+    batch_cnt = 0;
+  }
+
   if (batch_cnt == 0) {  // not provided, then compute it
     // TODO(myabandeh): add an option to allow user skipping this cost
     SubBatchCounter counter(*GetCFComparatorMap());
@@ -215,7 +233,9 @@ Status WritePreparedTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   }
   s = db_impl_->WriteImpl(write_options, batch, nullptr, nullptr, no_log_ref,
                           !DISABLE_MEMTABLE, &seq_used, batch_cnt,
-                          pre_release_callback);
+                          pre_release_callback,
+                          /*post_memtable_callback=*/nullptr,
+                          hash_index_write_context.get());
   assert(!s.ok() || seq_used != kMaxSequenceNumber);
   uint64_t prepare_seq = seq_used;
   if (txn != nullptr) {
@@ -261,7 +281,12 @@ Status WritePreparedTxnDB::Get(const ReadOptions& options,
   get_impl_options.value = value;
   get_impl_options.value_found = dont_care;
   get_impl_options.callback = &callback;
-  auto res = db_impl_->GetImpl(options, key, get_impl_options);
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  std::string hash_prefixed_key;
+  const Slice lookup_key =
+      MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
+  auto res = db_impl_->GetImpl(options, lookup_key, get_impl_options);
   if (LIKELY(callback.valid() && ValidateSnapshot(callback.max_visible_seq(),
                                                   backed_by_snapshot))) {
     return res;
@@ -365,13 +390,26 @@ Iterator* WritePreparedTxnDB::NewIterator(const ReadOptions& options,
   assert(snapshot_seq != kMaxSequenceNumber);
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  if (UsesHashCompaction(cfd) && options.tailing) {
+    return NewErrorIterator(Status::NotSupported(
+        "tailing iterator is not supported for a hash index column family"));
+  }
   auto* state =
       new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted);
+  const bool hash_index = UsesHashCompaction(cfd);
+  const ReadOptions physical_options =
+      hash_index ? MakeHashIndexPhysicalReadOptions(options) : options;
   auto* db_iter =
-      db_impl_->NewIteratorImpl(options, cfd, snapshot_seq, &state->callback,
-                                expose_blob_index, allow_refresh);
-  db_iter->RegisterCleanup(CleanupWritePreparedTxnDBIterator, state, nullptr);
-  return db_iter;
+      db_impl_->NewIteratorImpl(physical_options, cfd, snapshot_seq,
+                                &state->callback, expose_blob_index,
+                                allow_refresh);
+  Iterator* result = hash_index
+                         ? NewHashIndexIterator(options, cfd,
+                                                db_iter->GetPrefixExtractor(),
+                                                db_iter)
+                         : db_iter;
+  result->RegisterCleanup(CleanupWritePreparedTxnDBIterator, state, nullptr);
+  return result;
 }
 
 Status WritePreparedTxnDB::NewIterators(
@@ -402,13 +440,27 @@ Status WritePreparedTxnDB::NewIterators(
   for (auto* column_family : column_families) {
     auto* cfd =
         static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+    if (UsesHashCompaction(cfd) && options.tailing) {
+      iterators->push_back(NewErrorIterator(Status::NotSupported(
+          "tailing iterator is not supported for a hash index column family")));
+      continue;
+    }
     auto* state =
         new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted);
+    const bool hash_index = UsesHashCompaction(cfd);
+    const ReadOptions physical_options =
+        hash_index ? MakeHashIndexPhysicalReadOptions(options) : options;
     auto* db_iter =
-        db_impl_->NewIteratorImpl(options, cfd, snapshot_seq, &state->callback,
-                                  expose_blob_index, allow_refresh);
-    db_iter->RegisterCleanup(CleanupWritePreparedTxnDBIterator, state, nullptr);
-    iterators->push_back(db_iter);
+        db_impl_->NewIteratorImpl(physical_options, cfd, snapshot_seq,
+                                  &state->callback, expose_blob_index,
+                                  allow_refresh);
+    Iterator* result = hash_index
+                           ? NewHashIndexIterator(
+                                 options, cfd, db_iter->GetPrefixExtractor(),
+                                 db_iter)
+                           : db_iter;
+    result->RegisterCleanup(CleanupWritePreparedTxnDBIterator, state, nullptr);
+    iterators->push_back(result);
   }
   return Status::OK();
 }

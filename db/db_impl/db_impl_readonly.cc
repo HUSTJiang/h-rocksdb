@@ -10,6 +10,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/db_iter.h"
 #include "db/hash_compaction_util.h"
+#include "db/hash_index_iterator.h"
 #include "db/merge_context.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
@@ -69,14 +70,14 @@ Status DBImplReadOnly::Get(const ReadOptions& read_options,
   assert(ucmp);
   std::string* ts = ucmp->timestamp_size() > 0 ? timestamp : nullptr;
 
+  auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
+  auto cfd = cfh->cfd();
   Status s;
   SequenceNumber snapshot = versions_->LastSequence();
   GetWithTimestampReadCallback read_cb(snapshot);
   std::string hash_prefixed_key;
   const Slice lookup_key =
-      MaybeHashPrefixLookupKey(column_family, key, &hash_prefixed_key);
-  auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
-  auto cfd = cfh->cfd();
+      MaybeHashPrefixLookupKey(cfd, key, &hash_prefixed_key);
   if (tracer_) {
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
@@ -131,9 +132,10 @@ Iterator* DBImplReadOnly::NewIterator(const ReadOptions& read_options,
   }
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
-  if (UsesHashCompaction(cfd)) {
+  const bool hash_index = UsesHashCompaction(cfd);
+  if (hash_index && read_options.tailing) {
     return NewErrorIterator(Status::NotSupported(
-        "Iterator API is not supported when hash compaction is enabled."));
+        "tailing iterator is not supported for a hash index column family"));
   }
   SuperVersion* super_version = cfd->GetSuperVersion()->Ref();
   SequenceNumber latest_snapshot = versions_->LastSequence();
@@ -143,8 +145,12 @@ Iterator* DBImplReadOnly::NewIterator(const ReadOptions& read_options,
                 ->number_
           : latest_snapshot;
   ReadCallback* read_callback = nullptr;  // No read callback provided.
+  const ReadOptions physical_read_options =
+      hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+                 : read_options;
   auto db_iter = NewArenaWrappedDbIterator(
-      env_, read_options, *cfd->ioptions(), super_version->mutable_cf_options,
+      env_, physical_read_options, *cfd->ioptions(),
+      super_version->mutable_cf_options,
       super_version->current, read_seq,
       super_version->mutable_cf_options.max_sequential_skip_in_iterations,
       super_version->version_number, read_callback);
@@ -152,7 +158,10 @@ Iterator* DBImplReadOnly::NewIterator(const ReadOptions& read_options,
       db_iter->GetReadOptions(), cfd, super_version, db_iter->GetArena(),
       read_seq, /* allow_unprepared_value */ true, db_iter);
   db_iter->SetIterUnderDBIter(internal_iter);
-  return db_iter;
+  return hash_index
+             ? NewHashIndexIterator(read_options, cfd,
+                                    db_iter->GetPrefixExtractor(), db_iter)
+             : db_iter;
 }
 
 Status DBImplReadOnly::NewIterators(
@@ -178,15 +187,6 @@ Status DBImplReadOnly::NewIterators(
     }
   }
 
-  for (auto* cf : column_families) {
-    assert(cf);
-    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd();
-    if (UsesHashCompaction(cfd)) {
-      return Status::NotSupported(
-          "Iterator API is not supported when hash compaction is enabled.");
-    }
-  }
-
   ReadCallback* read_callback = nullptr;  // No read callback provided.
   if (iterators == nullptr) {
     return Status::InvalidArgument("iterators not allowed to be nullptr");
@@ -202,9 +202,18 @@ Status DBImplReadOnly::NewIterators(
 
   for (auto cfh : column_families) {
     auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cfh)->cfd();
+    const bool hash_index = UsesHashCompaction(cfd);
+    if (hash_index && read_options.tailing) {
+      iterators->push_back(NewErrorIterator(Status::NotSupported(
+          "tailing iterator is not supported for a hash index column family")));
+      continue;
+    }
     auto* sv = cfd->GetSuperVersion()->Ref();
+    const ReadOptions physical_read_options =
+        hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+                   : read_options;
     auto* db_iter = NewArenaWrappedDbIterator(
-        env_, read_options, *cfd->ioptions(), sv->mutable_cf_options,
+        env_, physical_read_options, *cfd->ioptions(), sv->mutable_cf_options,
         sv->current, read_seq,
         sv->mutable_cf_options.max_sequential_skip_in_iterations,
         sv->version_number, read_callback);
@@ -212,7 +221,10 @@ Status DBImplReadOnly::NewIterators(
         db_iter->GetReadOptions(), cfd, sv, db_iter->GetArena(), read_seq,
         /* allow_unprepared_value */ true, db_iter);
     db_iter->SetIterUnderDBIter(internal_iter);
-    iterators->push_back(db_iter);
+    iterators->push_back(
+        hash_index ? NewHashIndexIterator(read_options, cfd,
+                                         db_iter->GetPrefixExtractor(), db_iter)
+                   : db_iter);
   }
 
   return Status::OK();

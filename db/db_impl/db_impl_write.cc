@@ -172,16 +172,39 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
                          bool disable_memtable, uint64_t* seq_used,
                          size_t batch_cnt,
                          PreReleaseCallback* pre_release_callback,
-                         PostMemTableCallback* post_memtable_callback) {
+                         PostMemTableCallback* post_memtable_callback,
+                         HashIndexWriteContext* hash_index_write_context) {
+  // Keep the native validation order and status when no batch was supplied.
+  // In particular, the hash-disabled path must not be observable here.
+  if (my_batch == nullptr) {
+    return Status::InvalidArgument("Batch is nullptr!");
+  }
+
+  std::unique_ptr<HashIndexWriteContext> owned_hash_index_write_context;
+  if (hash_index_write_context == nullptr) {
+    WriteBatch* prepared_batch = my_batch;
+    Status prepare_status = PrepareHashIndexWrite(
+        my_batch, &owned_hash_index_write_context, &prepared_batch);
+    if (!prepare_status.ok()) {
+      return prepare_status;
+    }
+    my_batch = prepared_batch;
+    hash_index_write_context = owned_hash_index_write_context.get();
+  } else if (hash_index_write_context->db_ != this ||
+             hash_index_write_context->batch() != my_batch) {
+    return Status::InvalidArgument("invalid hash index write context");
+  }
+  const bool isolated_hash_index_write =
+      hash_index_write_context != nullptr &&
+      hash_index_write_context->requires_isolation();
+
   assert(!seq_per_batch_ || batch_cnt != 0);
   assert(my_batch == nullptr || my_batch->Count() == 0 ||
          write_options.protection_bytes_per_key == 0 ||
          write_options.protection_bytes_per_key ==
              my_batch->GetProtectionBytesPerKey());
-  if (my_batch == nullptr) {
-    return Status::InvalidArgument("Batch is nullptr!");
-  } else if (!disable_memtable &&
-             WriteBatchInternal::TimestampsUpdateNeeded(*my_batch)) {
+  if (!disable_memtable &&
+      WriteBatchInternal::TimestampsUpdateNeeded(*my_batch)) {
     // If writing to memtable, then we require the caller to set/update the
     // timestamps for the keys in the write batch.
     // Otherwise, it means we are just writing to the WAL, and we allow
@@ -267,7 +290,8 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
     return WriteImplWALOnly(&nonmem_write_thread_, write_options, my_batch,
                             callback, log_used, log_ref, seq_used, batch_cnt,
                             pre_release_callback, assign_order,
-                            kDontPublishLastSeq, disable_memtable);
+                            kDontPublishLastSeq, disable_memtable,
+                            isolated_hash_index_write);
   }
 
   if (immutable_db_options_.unordered_write) {
@@ -281,7 +305,7 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
     Status status = WriteImplWALOnly(
         &write_thread_, write_options, my_batch, callback, log_used, log_ref,
         &seq, sub_batch_cnt, pre_release_callback, kDoAssignOrder,
-        kDoPublishLastSeq, disable_memtable);
+        kDoPublishLastSeq, disable_memtable, isolated_hash_index_write);
     TEST_SYNC_POINT("DBImpl::WriteImpl:UnorderedWriteAfterWriteWAL");
     if (!status.ok()) {
       return status;
@@ -299,13 +323,14 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
 
   if (immutable_db_options_.enable_pipelined_write) {
     return PipelinedWriteImpl(write_options, my_batch, callback, log_used,
-                              log_ref, disable_memtable, seq_used);
+                              log_ref, disable_memtable, seq_used,
+                              isolated_hash_index_write);
   }
 
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
   WriteThread::Writer w(write_options, my_batch, callback, log_ref,
                         disable_memtable, batch_cnt, pre_release_callback,
-                        post_memtable_callback);
+                        post_memtable_callback, isolated_hash_index_write);
   StopWatch write_sw(immutable_db_options_.clock, stats_, DB_WRITE);
 
   write_thread_.JoinBatchGroup(&w);
@@ -655,7 +680,8 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
 Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
                                   WriteBatch* my_batch, WriteCallback* callback,
                                   uint64_t* log_used, uint64_t log_ref,
-                                  bool disable_memtable, uint64_t* seq_used) {
+                                  bool disable_memtable, uint64_t* seq_used,
+                                  bool isolated) {
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
   StopWatch write_sw(immutable_db_options_.clock, stats_, DB_WRITE);
 
@@ -663,7 +689,8 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
 
   WriteThread::Writer w(write_options, my_batch, callback, log_ref,
                         disable_memtable, /*_batch_cnt=*/0,
-                        /*_pre_release_callback=*/nullptr);
+                        /*_pre_release_callback=*/nullptr,
+                        /*_post_memtable_callback=*/nullptr, isolated);
   write_thread_.JoinBatchGroup(&w);
   TEST_SYNC_POINT("DBImplWrite::PipelinedWriteImpl:AfterJoinBatchGroup");
   if (w.state == WriteThread::STATE_GROUP_LEADER) {
@@ -880,10 +907,12 @@ Status DBImpl::WriteImplWALOnly(
     WriteBatch* my_batch, WriteCallback* callback, uint64_t* log_used,
     const uint64_t log_ref, uint64_t* seq_used, const size_t sub_batch_cnt,
     PreReleaseCallback* pre_release_callback, const AssignOrder assign_order,
-    const PublishLastSeq publish_last_seq, const bool disable_memtable) {
+    const PublishLastSeq publish_last_seq, const bool disable_memtable,
+    bool isolated) {
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
   WriteThread::Writer w(write_options, my_batch, callback, log_ref,
-                        disable_memtable, sub_batch_cnt, pre_release_callback);
+                        disable_memtable, sub_batch_cnt, pre_release_callback,
+                        /*post_memtable_callback=*/nullptr, isolated);
   StopWatch write_sw(immutable_db_options_.clock, stats_, DB_WRITE);
 
   write_thread->JoinBatchGroup(&w);

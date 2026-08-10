@@ -49,6 +49,10 @@ class ArenaWrappedDBIter : public Iterator {
 
   const ReadOptions& GetReadOptions() { return read_options_; }
 
+  std::shared_ptr<const SliceTransform> GetPrefixExtractor() const {
+    return prefix_extractor_;
+  }
+
   // Set the internal iterator wrapped inside the DB Iterator. Usually it is
   // a merging iterator.
   virtual void SetIterUnderDBIter(InternalIterator* iter) {
@@ -106,6 +110,7 @@ class ArenaWrappedDBIter : public Iterator {
   ColumnFamilyData* cfd_ = nullptr;
   DBImpl* db_impl_ = nullptr;
   ReadOptions read_options_;
+  std::shared_ptr<const SliceTransform> prefix_extractor_;
   ReadCallback* read_callback_;
   bool expose_blob_index_ = false;
   bool allow_refresh_ = true;

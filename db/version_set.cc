@@ -3262,7 +3262,8 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
         const bool all_active_non_bottom_authoritative_miss =
             (fastpath_authoritative_miss_logical_level_mask &
              active_non_bottom_mask) == active_non_bottom_mask;
-        if (all_active_non_bottom_authoritative_miss &&
+        if (get_context.State() != GetContext::kMerge &&
+            all_active_non_bottom_authoritative_miss &&
             (fastpath_definite_not_found ||
              (fastpath_probed_bottom_candidate_on_miss &&
               last_probe_bottom_not_found))) {
@@ -7765,7 +7766,7 @@ Status VersionSet::WriteCurrentStateToManifest(
         edit.SetColumnFamily(cfd->GetID());
       }
       edit.SetComparatorName(
-          cfd->internal_comparator().user_comparator()->Name());
+          cfd->logical_user_comparator()->Name());
 
       io_s = WriteVersionEditToManifest(edit, log);
       if (!io_s.ok()) {
