@@ -96,12 +96,15 @@ class HashTableBuildMetadataContext {
     }
   }
 
-  void Add(const Slice& internal_key, const ParsedInternalKey& ikey) {
+  Status Add(const Slice& internal_key, const ParsedInternalKey& ikey) {
     const Slice& user_key = ikey.user_key;
-    assert(user_key.size() >= HashKeyAdapter::kPrefixLen);
+    if (!HashKeyAdapter::IsValidStoredUserKey(user_key)) {
+      return Status::Corruption(
+          "hash index table builder encountered an invalid hash prefix");
+    }
     if (has_last_route_user_key_ &&
         Slice(last_route_user_key_) == user_key) {
-      return;
+      return Status::OK();
     }
     const uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
     const bool hash_collision =
@@ -111,6 +114,12 @@ class HashTableBuildMetadataContext {
     last_route_hash_value_ = hash_value;
     KSE key_kse{};
     uint32_t partition_id = 0;
+    uint32_t expected_partition_id = 0;
+    if (!HashTreeRouting::TryGlobalPartitionIndex(
+            fanout_, logical_level_, hash_value, &expected_partition_id)) {
+      return Status::Corruption(
+          "hash index table builder encountered an invalid logical level");
+    }
 
     if (route_path_cache_ != nullptr) {
       const auto& context = route_path_cache_->Get(hash_value);
@@ -118,20 +127,18 @@ class HashTableBuildMetadataContext {
       if (context.HasPartitionLevel(logical_level_)) {
         partition_id = context.PartitionId(logical_level_);
       } else {
-        partition_id =
-            HashTreeRouting::GlobalPartitionIndex(fanout_, logical_level_,
-                                                  hash_value);
+        partition_id = expected_partition_id;
       }
     } else if (version_storage_ != nullptr) {
       key_kse = KSEHelper::Encode(KSEHelper::ComputeEpochFromVersionStorage(
           fanout_, bottom_level_, *version_storage_, hash_value));
-      partition_id =
-          HashTreeRouting::GlobalPartitionIndex(fanout_, logical_level_,
-                                                hash_value);
+      partition_id = expected_partition_id;
     } else {
-      partition_id =
-          HashTreeRouting::GlobalPartitionIndex(fanout_, logical_level_,
-                                                hash_value);
+      partition_id = expected_partition_id;
+    }
+    if (partition_id != expected_partition_id) {
+      return Status::Corruption(
+          "hash index table builder route metadata disagrees with key hash");
     }
 
     uint16_t block_ordinal = kHashInvalidBlockOrdinal;
@@ -149,6 +156,7 @@ class HashTableBuildMetadataContext {
       hash_filter_delta_->AddUpsert(partition_id, filter_key, key_kse,
                                     block_ordinal);
     }
+    return Status::OK();
   }
 
  private:
@@ -666,7 +674,10 @@ Status BuildTable(
           break;
         }
 
-        hash_metadata_context->Add(key, ikey);
+        s = hash_metadata_context->Add(key, ikey);
+        if (!s.ok()) {
+          break;
+        }
         s = builder->status();
         if (!s.ok()) {
           break;

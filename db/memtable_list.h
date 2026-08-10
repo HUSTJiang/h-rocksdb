@@ -121,6 +121,8 @@ class MemTableListVersion {
 
   uint64_t GetTotalNumEntries() const;
 
+  uint64_t GetTotalDataSize() const;
+
   uint64_t GetTotalNumDeletes() const;
 
   MemTable::MemTableStats ApproximateStats(const Slice& start_ikey,

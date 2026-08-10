@@ -7,6 +7,7 @@
 #include "rocksdb/utilities/write_batch_with_index.h"
 
 #include <memory>
+#include <vector>
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
@@ -23,6 +24,24 @@
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+const Comparator* GetWriteBatchUserComparator(
+    const ColumnFamilyHandle* column_family) {
+  if (column_family == nullptr) {
+    return nullptr;
+  }
+  const auto* cfh =
+      static_cast_with_check<const ColumnFamilyHandleImpl>(column_family);
+  if (!UsesHashCompaction(cfh->cfd())) {
+    return nullptr;
+  }
+  return cfh->cfd()->write_batch_user_comparator();
+}
+
+}  // namespace
+
 struct WriteBatchWithIndex::Rep {
   explicit Rep(const Comparator* index_comparator, size_t reserved_bytes = 0,
                size_t max_bytes = 0, bool _overwrite_key = false,
@@ -123,9 +142,15 @@ bool WriteBatchWithIndex::Rep::UpdateExistingEntryWithCfId(
 
 void WriteBatchWithIndex::Rep::AddOrUpdateIndex(
     ColumnFamilyHandle* column_family, const Slice& key, WriteType type) {
+  const uint32_t cf_id = GetColumnFamilyID(column_family);
+  const auto* hash_index_cmp = GetWriteBatchUserComparator(column_family);
+  if (hash_index_cmp != nullptr) {
+    comparator.SetComparatorForCF(cf_id, hash_index_cmp);
+  }
   if (!UpdateExistingEntry(column_family, key, type)) {
-    uint32_t cf_id = GetColumnFamilyID(column_family);
-    const auto* cf_cmp = GetColumnFamilyUserComparator(column_family);
+    const auto* cf_cmp =
+        hash_index_cmp != nullptr ? hash_index_cmp
+                                  : GetColumnFamilyUserComparator(column_family);
     if (cf_cmp != nullptr) {
       comparator.SetComparatorForCF(cf_id, cf_cmp);
     }
@@ -310,9 +335,18 @@ Iterator* WriteBatchWithIndex::NewIteratorWithBase(
   auto wbwiii =
       new WBWIIteratorImpl(GetColumnFamilyID(column_family), &(rep->skip_list),
                            &rep->write_batch, &rep->comparator);
+  const Comparator* comparator = GetWriteBatchUserComparator(column_family);
+  const Comparator* logical_comparator = nullptr;
+  if (UsesHashCompaction(column_family)) {
+    const auto* cfh =
+        static_cast_with_check<const ColumnFamilyHandleImpl>(column_family);
+    logical_comparator = cfh->cfd()->logical_user_comparator();
+  }
+  if (comparator == nullptr) {
+    comparator = GetColumnFamilyUserComparator(column_family);
+  }
   return new BaseDeltaIterator(column_family, base_iterator, wbwiii,
-                               GetColumnFamilyUserComparator(column_family),
-                               read_options);
+                               comparator, logical_comparator, read_options);
 }
 
 Iterator* WriteBatchWithIndex::NewIteratorWithBase(Iterator* base_iterator) {
@@ -320,7 +354,7 @@ Iterator* WriteBatchWithIndex::NewIteratorWithBase(Iterator* base_iterator) {
   auto wbwiii = new WBWIIteratorImpl(0, &(rep->skip_list), &rep->write_batch,
                                      &rep->comparator);
   return new BaseDeltaIterator(nullptr, base_iterator, wbwiii,
-                               rep->comparator.default_comparator());
+                               rep->comparator.default_comparator(), nullptr);
 }
 
 Status WriteBatchWithIndex::Put(ColumnFamilyHandle* column_family,
@@ -511,7 +545,12 @@ Status WriteBatchWithIndex::GetFromBatchAndDB(DB* db,
 Status WriteBatchWithIndex::GetFromBatchAndDB(
     DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     const Slice& key, PinnableSlice* pinnable_val, ReadCallback* callback) {
-  const Comparator* const ucmp = rep->comparator.GetComparator(column_family);
+  const Comparator* const hash_index_cmp =
+      GetWriteBatchUserComparator(column_family);
+  const Comparator* const ucmp =
+      hash_index_cmp != nullptr
+          ? hash_index_cmp
+          : rep->comparator.GetComparator(column_family);
   size_t ts_sz = ucmp ? ucmp->timestamp_size() : 0;
   if (ts_sz > 0 && !read_options.timestamp) {
     return Status::InvalidArgument("Must specify timestamp");
@@ -586,7 +625,12 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
     DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     const size_t num_keys, const Slice* keys, PinnableSlice* values,
     Status* statuses, bool sorted_input, ReadCallback* callback) {
-  const Comparator* const ucmp = rep->comparator.GetComparator(column_family);
+  const Comparator* const hash_index_cmp =
+      GetWriteBatchUserComparator(column_family);
+  const Comparator* const ucmp =
+      hash_index_cmp != nullptr
+          ? hash_index_cmp
+          : rep->comparator.GetComparator(column_family);
   size_t ts_sz = ucmp ? ucmp->timestamp_size() : 0;
   if (ts_sz > 0 && !read_options.timestamp) {
     for (size_t i = 0; i < num_keys; ++i) {
@@ -599,6 +643,13 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
 
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_context;
   autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
+  std::vector<Slice> lookup_keys(num_keys);
+  std::vector<std::string> hash_prefixed_keys(num_keys);
+  std::vector<Slice> logical_keys;
+  logical_keys.reserve(num_keys);
+  const auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  const bool hash_index = UsesHashCompaction(cfd);
   // To hold merges from the write batch
   autovector<std::pair<WBWIIteratorImpl::Result, MergeContext>,
              MultiGetContext::MAX_BATCH_SIZE>
@@ -629,9 +680,12 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
     }
     assert(result == WBWIIteratorImpl::kMergeInProgress ||
            result == WBWIIteratorImpl::kNotFound);
-    key_context.emplace_back(column_family, keys[i], &values[i],
+    lookup_keys[i] = MaybeHashPrefixLookupKey(cfd, keys[i],
+                                              &hash_prefixed_keys[i]);
+    key_context.emplace_back(column_family, lookup_keys[i], &values[i],
                              /* columns */ nullptr, /* timestamp */ nullptr,
                              &statuses[i]);
+    logical_keys.emplace_back(keys[i]);
     merges.emplace_back(result, std::move(merge_context));
   }
 
@@ -641,7 +695,8 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
 
   // Did not find key in batch OR could not resolve Merges.  Try DB.
   static_cast_with_check<DBImpl>(db->GetRootDB())
-      ->PrepareMultiGetKeys(key_context.size(), sorted_input, &sorted_keys);
+      ->PrepareMultiGetKeys(key_context.size(),
+                            sorted_input && !hash_index, &sorted_keys);
   static_cast_with_check<DBImpl>(db->GetRootDB())
       ->MultiGetWithCallback(read_options, column_family, callback,
                              &sorted_keys);
@@ -656,11 +711,11 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
         std::string merged_value;
         // Merge result from DB with merges in Batch
         if (key.s->ok()) {
-          *key.s = wbwii.MergeKey(*key.key, iter->value, merge_result.second,
-                                  &merged_value);
+          *key.s = wbwii.MergeKey(logical_keys[index], iter->value,
+                                  merge_result.second, &merged_value);
         } else {  // Key not present in db (s.IsNotFound())
-          *key.s = wbwii.MergeKey(*key.key, nullptr, merge_result.second,
-                                  &merged_value);
+          *key.s = wbwii.MergeKey(logical_keys[index], nullptr,
+                                  merge_result.second, &merged_value);
         }
         if (key.s->ok()) {
           key.value->Reset();

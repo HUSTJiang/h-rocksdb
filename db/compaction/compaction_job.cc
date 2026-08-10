@@ -316,7 +316,7 @@ bool IsHashBlockRoutingValueTypeSupported(const ValueType type) {
 uint32_t HashBlockRoute(const uint32_t fanout, const uint32_t logical_level,
                         const InternalKey& key) {
   const Slice user_key = key.user_key();
-  if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+  if (!HashKeyAdapter::IsValidStoredUserKey(user_key)) {
     return 0;
   }
   return HashTreeRouting::GlobalPartitionIndex(
@@ -453,8 +453,10 @@ Status PopulateHashBlockRoutingPlan(
           };
 
           if (!info.smallest.Valid() || !info.largest.Valid() ||
-              info.smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
-              info.largest.user_key().size() < HashKeyAdapter::kPrefixLen ||
+              !HashKeyAdapter::IsValidStoredUserKey(
+                  info.smallest.user_key()) ||
+              !HashKeyAdapter::IsValidStoredUserKey(
+                  info.largest.user_key()) ||
               icmp.Compare(info.smallest, info.largest) > 0) {
             Status bounds_status = ensure_exact_bounds();
             if (!bounds_status.ok()) {
@@ -474,8 +476,8 @@ Status PopulateHashBlockRoutingPlan(
               largest = input.file->largest;
             }
           }
-          if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
-              largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+          if (!HashKeyAdapter::IsValidStoredUserKey(smallest.user_key()) ||
+              !HashKeyAdapter::IsValidStoredUserKey(largest.user_key())) {
             Status bounds_status = ensure_exact_bounds();
             if (!bounds_status.ok()) {
               return bounds_status;
@@ -490,9 +492,10 @@ Status PopulateHashBlockRoutingPlan(
                 largest = input.file->largest;
               }
             }
-            if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
-                largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
-              return Status::NotSupported("hash block routing key too short");
+            if (!HashKeyAdapter::IsValidStoredUserKey(smallest.user_key()) ||
+                !HashKeyAdapter::IsValidStoredUserKey(largest.user_key())) {
+              return Status::Corruption(
+                  "hash block routing encountered an invalid hash prefix");
             }
           }
           if (icmp.Compare(smallest, largest) > 0) {
@@ -516,9 +519,10 @@ Status PopulateHashBlockRoutingPlan(
                 largest = input.file->largest;
               }
             }
-            if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
-                largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
-              return Status::NotSupported("hash block routing key too short");
+            if (!HashKeyAdapter::IsValidStoredUserKey(smallest.user_key()) ||
+                !HashKeyAdapter::IsValidStoredUserKey(largest.user_key())) {
+              return Status::Corruption(
+                  "hash block routing encountered an invalid hash prefix");
             }
             if (icmp.Compare(smallest, largest) > 0) {
               return Status::Corruption(
@@ -550,9 +554,10 @@ Status PopulateHashBlockRoutingPlan(
                 largest = input.file->largest;
               }
             }
-            if (smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
-                largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
-              return Status::NotSupported("hash block routing key too short");
+            if (!HashKeyAdapter::IsValidStoredUserKey(smallest.user_key()) ||
+                !HashKeyAdapter::IsValidStoredUserKey(largest.user_key())) {
+              return Status::Corruption(
+                  "hash block routing encountered an invalid hash prefix");
             }
           }
           const uint32_t refined_route_min =
@@ -601,8 +606,9 @@ Status PopulateHashBlockRoutingPlan(
             if (!parse_status.ok()) {
               return parse_status;
             }
-            if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen) {
-              return Status::NotSupported("hash block routing key too short");
+            if (!HashKeyAdapter::IsValidStoredUserKey(ikey.user_key)) {
+              return Status::Corruption(
+                  "hash block routing encountered an invalid hash prefix");
             }
             const uint32_t route = HashTreeRouting::GlobalPartitionIndex(
                 fanout, output_logical_level,
@@ -1715,8 +1721,8 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
   for (FileMetaData* file : *input_files) {
     if (file == nullptr || file->num_range_deletions != 0 ||
         file->compensated_range_deletion_size != 0 ||
-        file->smallest.user_key().size() < HashKeyAdapter::kPrefixLen ||
-        file->largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
+        !HashKeyAdapter::IsValidStoredUserKey(file->smallest.user_key()) ||
+        !HashKeyAdapter::IsValidStoredUserKey(file->largest.user_key())) {
       return reject("unsupported-file-metadata");
     }
 
@@ -1914,9 +1920,10 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
                          const bool has_kse,
                          const bool source_entry_stale,
                          const uint32_t child_partition_id) {
-      if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen ||
+      if (!HashKeyAdapter::IsValidStoredUserKey(ikey.user_key) ||
           !IsHashBlockRoutingValueTypeSupported(ikey.type)) {
-        return Status::NotSupported("hash block routing unsupported key type");
+        return Status::Corruption(
+            "hash block routing encountered an invalid key");
       }
       const uint32_t routed_partition = HashTreeRouting::GlobalPartitionIndex(
           fanout, output_logical_level, hash_value);
@@ -2077,9 +2084,10 @@ bool CompactionJob::TryProcessHashBlockRoutingCompaction(
       if (!s.ok()) {
         return s;
       }
-      if (ikey.user_key.size() < HashKeyAdapter::kPrefixLen ||
+      if (!HashKeyAdapter::IsValidStoredUserKey(ikey.user_key) ||
           !IsHashBlockRoutingValueTypeSupported(ikey.type)) {
-        return Status::NotSupported("hash block routing unsupported key type");
+        return Status::Corruption(
+            "hash block routing encountered an invalid key");
       }
       const uint32_t hash_value =
           HashKeyAdapter::ExtractHashValue(ikey.user_key);
@@ -2546,6 +2554,14 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
         output_logical_level > static_cast<int>(input_logical_level)) {
       sub_compact->hash_filter_delta = std::make_shared<HashFilterDelta>();
     }
+    if (!HashTreeRouting::IsValidLevel(hash_fanout, input_logical_level) ||
+        !HashTreeRouting::IsValidLevel(
+            hash_fanout, static_cast<uint32_t>(output_logical_level)) ||
+        !HashTreeRouting::IsValidLevel(hash_fanout, bottom_logical_level)) {
+      sub_compact->status = Status::Corruption(
+          "hash compaction has invalid logical-level geometry");
+      return;
+    }
   }
 
   // Create compaction filter and fail the compaction if
@@ -2811,6 +2827,17 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       RecordCompactionIOStats();
     }
 
+    // A hash Index CF stores physical keys, and the output comparator assumes
+    // that those keys are already in physical order. Reject a bad physical
+    // key before it reaches AddToOutput; otherwise the table builder can hit
+    // its key-order assertion or publish an unusable SST.
+    if (is_hash_compaction && !c_iter->IsDeleteRangeSentinelKey() &&
+        !HashKeyAdapter::IsValidStoredUserKey(c_iter->user_key())) {
+      status = Status::Corruption(
+          "hash compaction encountered an invalid stored hash prefix");
+      break;
+    }
+
     // Add current compaction_iterator key to target compaction output, if the
     // output file needs to be close or open, it will call the `open_file_func`
     // and `close_file_func`.
@@ -2824,7 +2851,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
     if (is_hash_compaction && cfd->ioptions()->hash_cuckoo_filter_enabled &&
         !c_iter->IsDeleteRangeSentinelKey()) {
       if (const Slice user_key = c_iter->user_key();
-          user_key.size() >= HashKeyAdapter::kPrefixLen) {
+          HashKeyAdapter::IsValidStoredUserKey(user_key)) {
         const auto hash_value = HashKeyAdapter::ExtractHashValue(user_key);
         const auto filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
         const auto source_partition_id = HashTreeRouting::GlobalPartitionIndex(
@@ -2894,6 +2921,10 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
                 destination_partition_id, filter_key);
           }
         }
+      } else {
+        status = Status::Corruption(
+            "hash compaction encountered an invalid stored hash prefix");
+        break;
       }
     }
 

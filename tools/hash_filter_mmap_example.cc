@@ -230,12 +230,12 @@ Status GetValue(DB* db, const ReadOptions& read_options,
       return HashFilterLookupResult::kUnavailable;
     }
 
-    const auto* base_filter = state->FindPartitionBaseFilter(partition_id);
-    if (base_filter == nullptr || *base_filter == nullptr) {
+    const auto base_filter = state->FindPartitionBaseFilter(partition_id);
+    if (base_filter == nullptr) {
       return HashFilterLookupResult::kMiss;
     }
 
-    const auto s = (*base_filter)->Contain(filter_key, kse);
+    const auto s = base_filter->Contain(filter_key, kse);
     return s == cuckoofilter::Ok ? HashFilterLookupResult::kHit
                                  : HashFilterLookupResult::kMiss;
   }
@@ -248,10 +248,10 @@ Status GetValue(DB* db, const ReadOptions& read_options,
     return HashFilterLookupResult::kUnavailable;
   }
 
-  const auto* base_filter = state->FindPartitionBaseFilter(partition_id);
-  if (base_filter == nullptr || *base_filter == nullptr) {
-    const auto* runtime_state = state->FindPartitionRuntimeState(partition_id);
-    if (runtime_state != nullptr &&
+  const auto base_filter = state->FindPartitionBaseFilter(partition_id);
+  if (base_filter == nullptr) {
+    const auto runtime_state = state->FindPartitionRuntimeState(partition_id);
+    if (runtime_state.has_value() &&
         (runtime_state->residency_state ==
              HashFilterPartitionResidencyState::kCold ||
          runtime_state->residency_state ==
@@ -1309,8 +1309,8 @@ std::vector<CycleTarget> SelectCycleTargets(
   std::vector<Candidate> candidates;
   candidates.reserve(cycle_partition_ids.size());
   for (const uint32_t partition_id : cycle_partition_ids) {
-    const auto* runtime = state.FindPartitionRuntimeState(partition_id);
-    if (runtime == nullptr) {
+    const auto runtime = state.FindPartitionRuntimeState(partition_id);
+    if (!runtime.has_value()) {
       continue;
     }
     if (runtime->residency_state ==

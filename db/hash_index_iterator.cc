@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "db/column_family.h"
+#include "db/hash_compaction_util.h"
+#include "db/hash_compaction_comparator.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/slice_transform.h"
@@ -50,10 +52,11 @@ class HashIndexIterator final : public Iterator {
     if (!status_.ok()) {
       return;
     }
-    position_ = LowerBound(read_options_.iterate_lower_bound == nullptr
-                               ? Slice()
-                               : *read_options_.iterate_lower_bound,
-                           read_options_.iterate_lower_bound == nullptr);
+    position_ = LogicalLowerBound(
+        read_options_.iterate_lower_bound == nullptr
+            ? Slice()
+            : *read_options_.iterate_lower_bound,
+        read_options_.iterate_lower_bound == nullptr);
     InvalidateIfOutOfDomain();
     if (Valid()) {
       SetActivePrefix(entries_[position_].key);
@@ -74,8 +77,8 @@ class HashIndexIterator final : public Iterator {
     if (read_options_.iterate_upper_bound == nullptr) {
       position_ = entries_.size() - 1;
     } else {
-      position_ =
-          LowerBound(*read_options_.iterate_upper_bound, /*first_entry=*/false);
+      position_ = LogicalLowerBound(*read_options_.iterate_upper_bound,
+                                    /*first_entry=*/false);
       if (position_ == 0) {
         position_ = entries_.size();
         return;
@@ -96,10 +99,10 @@ class HashIndexIterator final : public Iterator {
     }
     Slice effective_target = target;
     if (read_options_.iterate_lower_bound != nullptr &&
-        Compare(target, *read_options_.iterate_lower_bound) < 0) {
+        CompareLogical(target, *read_options_.iterate_lower_bound) < 0) {
       effective_target = *read_options_.iterate_lower_bound;
     }
-    position_ = LowerBound(effective_target, /*first_entry=*/false);
+    position_ = LogicalLowerBound(effective_target, /*first_entry=*/false);
     InvalidateIfOutOfDomain();
   }
 
@@ -112,13 +115,14 @@ class HashIndexIterator final : public Iterator {
     Slice effective_target = target;
     bool upper_bound_is_target = false;
     if (read_options_.iterate_upper_bound != nullptr &&
-        Compare(target, *read_options_.iterate_upper_bound) >= 0) {
+        CompareLogical(target, *read_options_.iterate_upper_bound) >= 0) {
       effective_target = *read_options_.iterate_upper_bound;
       upper_bound_is_target = true;
     }
     position_ = upper_bound_is_target
-                    ? LowerBound(effective_target, /*first_entry=*/false)
-                    : UpperBound(effective_target);
+                    ? LogicalLowerBound(effective_target,
+                                        /*first_entry=*/false)
+                    : LogicalUpperBound(effective_target);
     if (position_ == 0) {
       position_ = entries_.size();
       return;
@@ -213,48 +217,49 @@ class HashIndexIterator final : public Iterator {
     WideColumns columns;
   };
 
-  int Compare(const Slice& a, const Slice& b) const {
-    const int result = comparator_->CompareWithoutTimestamp(
-        a, /*a_has_ts=*/false, b, /*b_has_ts=*/false);
-    if (result != 0) {
-      return result;
-    }
-
-    // The physical comparator also uses the original key bytes as a
-    // tie-breaker. Keep the materialized order and every positioning/bound
-    // operation on the same strict order when a logical comparator considers
-    // distinct encodings equivalent.
-    return a.compare(b);
+  // Materialization needs a strict order because raw-distinct IndexTuples can
+  // hash to independent physical records. User-facing range positioning must
+  // retain the logical comparator's equivalence classes, however: an index
+  // scan bounded by one IndexTuple must include every tuple with the same
+  // indexed attributes.
+  int CompareIdentity(const Slice& a, const Slice& b) const {
+    return CompareHashIndexKeyIdentityWithoutTimestamp(
+        comparator_, a, /*a_has_ts=*/false, b, /*b_has_ts=*/false);
   }
 
-  size_t LowerBound(const Slice& target, bool first_entry) const {
+  int CompareLogical(const Slice& a, const Slice& b) const {
+    return comparator_->CompareWithoutTimestamp(
+        a, /*a_has_ts=*/false, b, /*b_has_ts=*/false);
+  }
+
+  size_t LogicalLowerBound(const Slice& target, bool first_entry) const {
     if (first_entry) {
       return 0;
     }
     return static_cast<size_t>(
         std::lower_bound(entries_.begin(), entries_.end(), target,
                          [this](const Entry& entry, const Slice& value) {
-                           return Compare(entry.key, value) < 0;
+                           return CompareLogical(entry.key, value) < 0;
                          }) -
         entries_.begin());
   }
 
-  size_t UpperBound(const Slice& target) const {
+  size_t LogicalUpperBound(const Slice& target) const {
     return static_cast<size_t>(
         std::upper_bound(entries_.begin(), entries_.end(), target,
                          [this](const Slice& value, const Entry& entry) {
-                           return Compare(value, entry.key) < 0;
+                           return CompareLogical(value, entry.key) < 0;
                          }) -
         entries_.begin());
   }
 
   bool SatisfiesBounds(const std::string& key) const {
     if (read_options_.iterate_lower_bound != nullptr &&
-        Compare(key, *read_options_.iterate_lower_bound) < 0) {
+        CompareLogical(key, *read_options_.iterate_lower_bound) < 0) {
       return false;
     }
     return read_options_.iterate_upper_bound == nullptr ||
-           Compare(key, *read_options_.iterate_upper_bound) < 0;
+           CompareLogical(key, *read_options_.iterate_upper_bound) < 0;
   }
 
   bool SatisfiesActivePrefix(const std::string& key) const {
@@ -296,9 +301,9 @@ class HashIndexIterator final : public Iterator {
     for (physical_iterator_->SeekToFirst(); physical_iterator_->Valid();
          physical_iterator_->Next()) {
       const Slice physical_key = physical_iterator_->key();
-      if (physical_key.size() < HashKeyAdapter::kPrefixLen) {
+      if (!HashKeyAdapter::IsValidStoredUserKey(physical_key)) {
         status_ = Status::Corruption(
-            "hash index iterator encountered a key without hash prefix");
+            "hash index iterator encountered an invalid hash prefix");
         entries_.clear();
         position_ = 0;
         return status_;
@@ -328,7 +333,7 @@ class HashIndexIterator final : public Iterator {
 
     std::sort(entries_.begin(), entries_.end(), [this](const Entry& a,
                                                        const Entry& b) {
-      return Compare(a.key, b.key) < 0;
+      return CompareIdentity(a.key, b.key) < 0;
     });
     for (auto& entry : entries_) {
       entry.columns.reserve(entry.owned_columns.size());
@@ -354,7 +359,10 @@ class HashIndexIterator final : public Iterator {
 }  // namespace
 
 ReadOptions MakeHashIndexPhysicalReadOptions(
-    const ReadOptions& read_options) {
+    const ReadOptions& read_options, const ColumnFamilyData* cfd) {
+  if (!UsesHashCompaction(cfd)) {
+    return read_options;
+  }
   ReadOptions result = read_options;
   result.iterate_lower_bound = nullptr;
   result.iterate_upper_bound = nullptr;
@@ -374,6 +382,9 @@ Iterator* NewHashIndexIterator(
     Iterator* physical_iterator) {
   assert(cfd != nullptr);
   assert(physical_iterator != nullptr);
+  if (!UsesHashCompaction(cfd)) {
+    return physical_iterator;
+  }
   return new HashIndexIterator(logical_read_options, cfd,
                                std::move(prefix_extractor), physical_iterator);
 }

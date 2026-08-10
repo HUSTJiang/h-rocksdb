@@ -15,11 +15,45 @@ class HashTreeRouting {
     return fanout > 1 && (fanout & (fanout - 1)) == 0;
   }
 
+  // A partition id stores the logical level in four bits and the hash path
+  // in the remaining 28 bits.  Keep this check separate from
+  // IsValidFanout(): a valid fanout can still be incompatible with the
+  // configured number of levels.
+  static bool IsValidLevel(const uint32_t fanout, const uint32_t level) {
+    if (!IsValidFanout(fanout)) {
+      return false;
+    }
+    const uint32_t bits = FloorLog2(fanout);
+    return bits != 0 && level < (1u << kPartitionLevelBits) &&
+           level + 1 <= kPartitionBucketBits / bits;
+  }
+
+  static bool IsValidLayout(const uint32_t fanout, const int num_levels) {
+    return num_levels > 1 &&
+           IsValidLevel(fanout, static_cast<uint32_t>(num_levels - 1));
+  }
+
+  // Use this at boundaries that consume file metadata or on-disk keys.  The
+  // assert-based API below remains useful for already-validated hot paths,
+  // while this API prevents malformed metadata from aborting the process.
+  static bool TryGlobalPartitionIndex(const uint32_t fanout,
+                                      const uint32_t level,
+                                      const uint32_t hash_value,
+                                      uint32_t* partition_id) {
+    if (partition_id == nullptr || !IsValidLevel(fanout, level)) {
+      return false;
+    }
+    const uint32_t bits = FloorLog2(fanout) * (level + 1);
+    const uint32_t bucket_index = hash_value >> (32 - bits);
+    *partition_id = (level << kPartitionBucketBits) | bucket_index;
+    return true;
+  }
+
   static uint32_t GlobalPartitionIndex(const uint32_t fanout,
                                        const uint32_t level,
                                        const uint32_t hash_value) {
+    assert(IsValidLevel(fanout, level));
     const auto bits = BitsPerLevel(fanout) * (level + 1);
-    assert(bits <= kPartitionBucketBits);
     const uint32_t bucket_index = hash_value >> (32 - bits);
     return EncodePartitionId(level, bucket_index);
   }

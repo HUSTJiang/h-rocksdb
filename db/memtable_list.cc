@@ -256,6 +256,14 @@ uint64_t MemTableListVersion::GetTotalNumEntries() const {
   return total_num;
 }
 
+uint64_t MemTableListVersion::GetTotalDataSize() const {
+  uint64_t total_size = 0;
+  for (auto& m : memlist_) {
+    total_size += m->get_data_size();
+  }
+  return total_size;
+}
+
 MemTable::MemTableStats MemTableListVersion::ApproximateStats(
     const Slice& start_ikey, const Slice& end_ikey) {
   MemTable::MemTableStats total_stats = {0, 0};

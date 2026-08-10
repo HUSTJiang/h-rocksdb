@@ -1,6 +1,11 @@
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
 
+#include <cstring>
+
+#include "db/column_family.h"
 #include "db/dbformat.h"
+#include "db/hash_compaction_util.h"
+#include "db/hash_index_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -14,14 +19,29 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     : gaussdb_(gaussdb),
       oldest_lsn_(gaussdb->GetOldestSequenceNumber()),
       iterate_lower_bound_(read_options->iterate_lower_bound),
-      iterate_upper_bound_(read_options->iterate_upper_bound) {
+      iterate_upper_bound_(read_options->iterate_upper_bound),
+      physical_read_options_(*read_options) {
   assert(oldest_lsn_ != kMaxSequenceNumber);
 
   DBImpl* db_impl_ = static_cast_with_check<DBImpl>(gaussdb->GetRootDB());
-  ucmp_ = db_impl_->GetOptions(cfh).comparator;
+  auto* cfh_impl = static_cast_with_check<ColumnFamilyHandleImpl>(cfh);
+  auto* cfd = cfh_impl->cfd();
+  hash_index_ = UsesHashCompaction(cfd);
+  // The all-version iterator consumes internal physical keys, so its key
+  // grouping must use the physical comparator. Logical keys are restored only
+  // when the result is exposed to GaussDB.
+  ucmp_ = cfd->user_comparator();
+  // Range bounds are expressed in logical user-key space. In hash mode the
+  // physical comparator expects a four-byte hash prefix, so using it for an
+  // already stripped key compares unrelated bytes as the prefix.
+  logical_ucmp_ = cfd->logical_user_comparator();
   ts_size_ = ucmp_->timestamp_size();
+  if (hash_index_) {
+    physical_read_options_ =
+        MakeHashIndexPhysicalReadOptions(*read_options, cfd);
+  }
 
-  iter_ = db_impl_->NewInternalIterator(*read_options, &arena_,
+  iter_ = db_impl_->NewInternalIterator(physical_read_options_, &arena_,
                                         kMaxSequenceNumber, cfh);
 }
 
@@ -32,6 +52,7 @@ AllVersionsIteratorImplBase::~AllVersionsIteratorImplBase() {
   }
   gaussdb_ = nullptr;
   ucmp_ = nullptr;
+  logical_ucmp_ = nullptr;
   oldest_lsn_ = kMinUnCommittedSeq;
 }
 
@@ -46,11 +67,14 @@ void AllVersionsIteratorImplBase::SeekToFirst() {
   is_out_of_bound_ = false;
   ClearBeforeSeek();
 
-  if (iterate_lower_bound_) {
+  if (iterate_lower_bound_ && !hash_index_) {
     InternalKey ikey;
     ikey.SetMinPossibleForUserKey(*iterate_lower_bound_);
     iter_->Seek(ikey.Encode());
   } else {
+    // Hash Index CF keys are ordered by [hash prefix, logical key].  A
+    // logical prefix may occur in every physical partition, so no single
+    // physical seek can implement the native lower-bound semantics.
     iter_->SeekToFirst();
   }
 
@@ -103,10 +127,48 @@ void AllVersionsIteratorForDelta::FindValid() {
       return;
     }
 
-    if (iterate_lower_bound_ &&
-        memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), iterate_lower_bound_->size()) != 0) {
-      is_out_of_bound_ = true;
+    if (hash_index_ && !HashKeyAdapter::IsValidStoredUserKey(ikey.user_key)) {
+      status_ = Status::Corruption(
+          "hash index all-version iterator encountered an invalid hash prefix");
       return;
+    }
+    const Slice logical_user_key =
+        hash_index_ ? HashKeyAdapter::StripStoredUserKey(ikey.user_key)
+                    : ikey.user_key;
+    if (hash_index_ && iterate_upper_bound_ &&
+        logical_ucmp_->CompareWithoutTimestamp(
+            logical_user_key, /*a_has_ts=*/false, *iterate_upper_bound_,
+            /*b_has_ts=*/false) >= 0) {
+      // Physical hash order is unrelated to the logical key order, so the
+      // physical iterator cannot enforce this bound. Keep scanning for later
+      // hash partitions while filtering this entry here.
+      continue;
+    }
+    if (iterate_lower_bound_) {
+      if (!hash_index_) {
+        // Preserve the native AllVersionsForDelta behavior for every ordinary
+        // CF. Its lower bound is an exact logical key, and the physical seek
+        // above already positioned the iterator at that key.
+        if (logical_user_key != *iterate_lower_bound_) {
+          is_out_of_bound_ = true;
+          return;
+        }
+      } else {
+        // A hash Index CF is physically ordered by [hash prefix, logical
+        // key]. A logical prefix may occur in every physical partition, so no
+        // single physical seek can implement this bound. Scan all physical
+        // partitions and apply the logical prefix filter here. This branch is
+        // deliberately hash-only; ordinary CFs retain the native exact-key
+        // behavior above.
+        const Slice lower_bound = *iterate_lower_bound_;
+        const bool matches_prefix =
+            logical_user_key.size() >= lower_bound.size() &&
+            std::memcmp(logical_user_key.data(), lower_bound.data(),
+                        lower_bound.size()) == 0;
+        if (!matches_prefix) {
+          continue;
+        }
+      }
     }
 
     CommitSequenceNumber csn = kInvalidCsn;
@@ -116,6 +178,11 @@ void AllVersionsIteratorForDelta::FindValid() {
     }
 
     if (!CSNIsValid(csn)) {
+      if (hash_index_) {
+        status_ = Status::Corruption(
+            "hash index all-version iterator encountered an invalid CSN");
+        return;
+      }
       assert(false);
       status_ = Status::Aborted("get invalid csn");
       return;
@@ -135,6 +202,11 @@ void AllVersionsIteratorForDelta::FindValid() {
       if (cmp == 0) {
         lastDeleteCsn = last_delete_csn_;
       } else {
+        if (hash_index_ && cmp > 0) {
+          status_ = Status::Corruption(
+              "hash index all-version iterator order is not monotonic");
+          return;
+        }
         assert(cmp < 0);
         ClearBeforeSeek();
       }
@@ -151,7 +223,7 @@ void AllVersionsIteratorForDelta::FindValid() {
       continue;
     }
 
-    entry_.key = ikey.user_key;
+    entry_.key = logical_user_key;
     StripTimestampFromUserKey();
     entry_.value = iter_->value();
     if (ikey.sequence == 0) {

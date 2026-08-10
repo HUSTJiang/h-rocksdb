@@ -183,9 +183,9 @@ class VersionStorageInfo {
 
   void AddBlobFile(std::shared_ptr<BlobFileMetaData> blob_file_meta);
 
-  void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
-                               const MutableCFOptions& mutable_cf_options,
-                               bool enable_hash_partitioning = false);
+  Status PrepareForVersionAppend(const ImmutableOptions& immutable_options,
+                                 const MutableCFOptions& mutable_cf_options,
+                                 bool enable_hash_partitioning = false);
 
   // REQUIRES: PrepareForVersionAppend has been called
   void SetFinalized();
@@ -633,8 +633,8 @@ class VersionStorageInfo {
   void GenerateBottommostFiles();
   void GenerateFileLocationIndex();
   void UpdateHasRangeDeletions();
-  void GenerateFilesByPartition(const ImmutableOptions& immutable_options,
-                                bool enable_hash_partitioning);
+  Status GenerateFilesByPartition(const ImmutableOptions& immutable_options,
+                                  bool enable_hash_partitioning);
 
   const InternalKeyComparator* internal_comparator_;
   const Comparator* user_comparator_;
@@ -939,9 +939,9 @@ class Version {
   // Loads some stats information from files (if update_stats is set) and
   // populates derived data structures. Call without mutex held. It needs to be
   // called before appending the version to the version set.
-  void PrepareAppend(const MutableCFOptions& mutable_cf_options,
-                     bool update_stats,
-                     bool recovering_hash_filters = false);
+  Status PrepareAppend(const MutableCFOptions& mutable_cf_options,
+                       bool update_stats,
+                       bool recovering_hash_filters = false);
 
   // Reference count management (so Versions do not disappear out from
   // under live iterators)
@@ -1006,7 +1006,7 @@ class Version {
   // Return the next Version in the linked list.
   Version* Next() const { return next_; }
 
-  int TEST_refs() const { return refs_; }
+  int TEST_refs() const { return refs_.load(std::memory_order_relaxed); }
 
   VersionStorageInfo* storage_info() { return &storage_info_; }
   const VersionStorageInfo* storage_info() const { return &storage_info_; }
@@ -1111,7 +1111,9 @@ class Version {
   VersionSet* vset_;  // VersionSet to which this Version belongs
   Version* next_;     // Next version in linked list
   Version* prev_;     // Previous version in linked list
-  int refs_;          // Number of live refs to this version
+  // References can be released by the hash-filter authoritative rebuild
+  // worker after the version-set mutex has been released.
+  std::atomic<int> refs_;  // Number of live refs to this version
   const FileOptions file_options_;
   const MutableCFOptions mutable_cf_options_;
   // Cached value to avoid recomputing it on every read.
@@ -1540,7 +1542,12 @@ class VersionSet {
         new Version(cfd, this, file_options_, mutable_cf_options, io_tracer_);
 
     constexpr bool update_stats = false;
-    version->PrepareAppend(mutable_cf_options, update_stats);
+    const Status prepare_status =
+        version->PrepareAppend(mutable_cf_options, update_stats);
+    if (!prepare_status.ok()) {
+      delete version;
+      return;
+    }
     AppendVersion(cfd, version);
   }
 
@@ -1596,8 +1603,9 @@ class VersionSet {
 
   void AppendVersion(ColumnFamilyData* column_family_data, Version* v);
 
-  ColumnFamilyData* CreateColumnFamily(const ColumnFamilyOptions& cf_options,
-                                       const VersionEdit* edit);
+  Status CreateColumnFamily(const ColumnFamilyOptions& cf_options,
+                            const VersionEdit* edit,
+                            ColumnFamilyData** cfd);
 
   Status VerifyFileMetadata(ColumnFamilyData* cfd, const std::string& fpath,
                             int level, const FileMetaData& meta);

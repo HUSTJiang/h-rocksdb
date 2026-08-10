@@ -65,16 +65,27 @@ SstPartitionerHashPrefix::SstPartitionerHashPrefix(
 
 PartitionerResult SstPartitionerHashPrefix::ShouldPartition(
     const PartitionerRequest& request) {
-  // Keys must be hash-prefixed (4-byte big-endian hash prefix)
-  assert(request.prev_user_key->size() >= HashKeyAdapter::kPrefixLen &&
-         request.current_user_key->size() >= HashKeyAdapter::kPrefixLen);
+  // Manual compaction may ask this object about logical range endpoints,
+  // while normal output keys are physical [hash][logical] keys. There is no
+  // safe partition decision for a malformed/non-physical endpoint. Force a
+  // boundary so the caller cannot treat the range as a trivial move; most
+  // importantly, do not abort the database process on an input mismatch.
+  uint32_t prev_hash = 0;
+  uint32_t current_hash = 0;
+  if (!HashKeyAdapter::TryExtractHashValue(*request.prev_user_key, &prev_hash) ||
+      !HashKeyAdapter::TryExtractHashValue(*request.current_user_key,
+                                           &current_hash)) {
+    return kRequired;
+  }
+  if (!HashKeyAdapter::IsValidStoredUserKey(*request.prev_user_key) ||
+      !HashKeyAdapter::IsValidStoredUserKey(*request.current_user_key)) {
+    return kRequired;
+  }
 
-  const uint32_t prev_partition = HashTreeRouting::GlobalPartitionIndex(
-      fanout_, output_level_,
-      HashKeyAdapter::ExtractHashValue(*request.prev_user_key));
+  const uint32_t prev_partition =
+      HashTreeRouting::GlobalPartitionIndex(fanout_, output_level_, prev_hash);
   const uint32_t curr_partition = HashTreeRouting::GlobalPartitionIndex(
-      fanout_, output_level_,
-      HashKeyAdapter::ExtractHashValue(*request.current_user_key));
+      fanout_, output_level_, current_hash);
 
   // Partition boundary crossed if partition IDs differ
   return prev_partition == curr_partition ? kNotRequired : kRequired;
@@ -82,6 +93,10 @@ PartitionerResult SstPartitionerHashPrefix::ShouldPartition(
 
 bool SstPartitionerHashPrefix::CanDoTrivialMove(const Slice& smallest_user_key,
                                                 const Slice& largest_user_key) {
+  if (!HashKeyAdapter::IsValidStoredUserKey(smallest_user_key) ||
+      !HashKeyAdapter::IsValidStoredUserKey(largest_user_key)) {
+    return false;
+  }
   return ShouldPartition(PartitionerRequest(smallest_user_key, largest_user_key,
                                             0)) == kNotRequired;
 }

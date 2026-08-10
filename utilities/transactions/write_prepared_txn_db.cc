@@ -398,7 +398,7 @@ Iterator* WritePreparedTxnDB::NewIterator(const ReadOptions& options,
       new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted);
   const bool hash_index = UsesHashCompaction(cfd);
   const ReadOptions physical_options =
-      hash_index ? MakeHashIndexPhysicalReadOptions(options) : options;
+      hash_index ? MakeHashIndexPhysicalReadOptions(options, cfd) : options;
   auto* db_iter =
       db_impl_->NewIteratorImpl(physical_options, cfd, snapshot_seq,
                                 &state->callback, expose_blob_index,
@@ -449,7 +449,7 @@ Status WritePreparedTxnDB::NewIterators(
         new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted);
     const bool hash_index = UsesHashCompaction(cfd);
     const ReadOptions physical_options =
-        hash_index ? MakeHashIndexPhysicalReadOptions(options) : options;
+        hash_index ? MakeHashIndexPhysicalReadOptions(options, cfd) : options;
     auto* db_iter =
         db_impl_->NewIteratorImpl(physical_options, cfd, snapshot_seq,
                                   &state->callback, expose_blob_index,

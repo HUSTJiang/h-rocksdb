@@ -480,7 +480,7 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& read_options,
   } else {
     SequenceNumber snapshot(kMaxSequenceNumber);
     const ReadOptions physical_read_options =
-        hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+        hash_index ? MakeHashIndexPhysicalReadOptions(read_options, cfd)
                    : read_options;
     auto* db_iter =
         NewIteratorImpl(physical_read_options, cfd, snapshot, read_callback);
@@ -575,7 +575,7 @@ Status DBImplSecondary::NewIterators(
       ColumnFamilyData* cfd = static_cast<ColumnFamilyHandleImpl*>(cfh)->cfd();
       if (UsesHashCompaction(cfd)) {
         const ReadOptions physical_read_options =
-            MakeHashIndexPhysicalReadOptions(read_options);
+            MakeHashIndexPhysicalReadOptions(read_options, cfd);
         auto* db_iter = NewIteratorImpl(physical_read_options, cfd, read_seq,
                                         read_callback);
         iterators->push_back(NewHashIndexIterator(

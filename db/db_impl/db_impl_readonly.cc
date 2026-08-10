@@ -146,7 +146,7 @@ Iterator* DBImplReadOnly::NewIterator(const ReadOptions& read_options,
           : latest_snapshot;
   ReadCallback* read_callback = nullptr;  // No read callback provided.
   const ReadOptions physical_read_options =
-      hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+      hash_index ? MakeHashIndexPhysicalReadOptions(read_options, cfd)
                  : read_options;
   auto db_iter = NewArenaWrappedDbIterator(
       env_, physical_read_options, *cfd->ioptions(),
@@ -210,7 +210,7 @@ Status DBImplReadOnly::NewIterators(
     }
     auto* sv = cfd->GetSuperVersion()->Ref();
     const ReadOptions physical_read_options =
-        hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+        hash_index ? MakeHashIndexPhysicalReadOptions(read_options, cfd)
                    : read_options;
     auto* db_iter = NewArenaWrappedDbIterator(
         env_, physical_read_options, *cfd->ioptions(), sv->mutable_cf_options,

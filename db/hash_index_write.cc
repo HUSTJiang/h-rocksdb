@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_comparator.h"
 #include "db/dbformat.h"
 #include "db/hash_compaction_util.h"
 #include "db/write_batch_internal.h"
@@ -50,6 +51,10 @@ bool IsPointRecord(char tag) {
 
 bool IsRangeRecord(char tag) {
   return tag == kTypeColumnFamilyRangeDeletion || tag == kTypeRangeDeletion;
+}
+
+bool IsSingleDeleteRecord(char tag) {
+  return tag == kTypeColumnFamilySingleDeletion || tag == kTypeSingleDeletion;
 }
 
 bool IsCountedRecord(char tag) {
@@ -133,9 +138,9 @@ struct LogicalKeyLess {
       : comparator(comparator_arg) {}
 
   bool operator()(const std::string& lhs, const std::string& rhs) const {
-    const int result = comparator->CompareWithoutTimestamp(
-        lhs, /*a_has_ts=*/false, rhs, /*b_has_ts=*/false);
-    return result != 0 ? result < 0 : Slice(lhs).compare(rhs) < 0;
+    return CompareHashIndexKeyIdentityWithoutTimestamp(
+               comparator, lhs, /*a_has_ts=*/false, rhs,
+               /*b_has_ts=*/false) < 0;
   }
 
   const Comparator* comparator;
@@ -199,7 +204,7 @@ HashIndexWriteContext::~HashIndexWriteContext() {
   }
 }
 
-Status WriteBatchInternal::RewriteHashIndexDeleteRanges(
+Status WriteBatchInternal::RewriteHashIndexDeletes(
     const WriteBatch* source, uint32_t hash_index_cf_id,
     const Comparator* logical_comparator,
     const std::vector<std::string>& existing_keys,
@@ -268,7 +273,8 @@ Status WriteBatchInternal::RewriteHashIndexDeleteRanges(
       ++source_count;
     }
 
-    if (column_family == hash_index_cf_id && IsRangeRecord(tag)) {
+    const bool hash_index_record = column_family == hash_index_cf_id;
+    if (hash_index_record && IsRangeRecord(tag)) {
       const int range_order = CompareLogical(logical_comparator, key, value);
       if (range_order > 0) {
         return Status::InvalidArgument(
@@ -308,6 +314,19 @@ Status WriteBatchInternal::RewriteHashIndexDeleteRanges(
           candidates.erase(candidate);
         }
       }
+    } else if (hash_index_record && IsSingleDeleteRecord(tag)) {
+      // SingleDelete is an optimization with a caller-side correctness
+      // contract: it may only be used when it can cancel one matching Put.
+      // Index maintenance can observe retries, duplicate logical keys, and
+      // multi-version index records, so publish a normal tombstone instead.
+      // This must happen before WAL insertion so recovery uses the same
+      // deletion semantics as the original write.
+      s = Delete(output.get(), hash_index_cf_id, key);
+      if (!s.ok()) {
+        return s;
+      }
+      ++output_count;
+      candidates.erase(key.ToString());
     } else {
       if (record_size >
           std::numeric_limits<size_t>::max() - output->rep_.size()) {
@@ -408,11 +427,14 @@ Status DBImpl::PrepareHashIndexWrite(
 
   bool has_hash_index_record = false;
   bool has_hash_index_range = false;
+  bool has_hash_index_single_delete = false;
   for (const auto& record : records) {
     if (IsCountedRecord(record.tag) &&
         record.column_family == known_hash_index_cf_id) {
       has_hash_index_record = true;
       has_hash_index_range = has_hash_index_range || IsRangeRecord(record.tag);
+      has_hash_index_single_delete =
+          has_hash_index_single_delete || IsSingleDeleteRecord(record.tag);
     }
   }
   if (!has_hash_index_record) {
@@ -445,41 +467,43 @@ Status DBImpl::PrepareHashIndexWrite(
 
   auto prepared = std::unique_ptr<HashIndexWriteContext>(
       new HashIndexWriteContext(this, hash_index_cfd, batch, gate_mode));
-  if (has_hash_index_range) {
-    TEST_SYNC_POINT("DBImpl::PrepareHashIndexWrite:BeforeRangeScan");
-    ReadOptions read_options;
-    read_options.total_order_seek = true;
-    read_options.fill_cache = false;
-    read_options.ignore_range_deletions = true;
-
-    SuperVersion* super_version =
-        hash_index_cfd->GetReferencedSuperVersion(this);
-    Arena arena;
-    ScopedArenaIterator iterator(NewInternalIterator(
-        read_options, hash_index_cfd, super_version, &arena,
-        kMaxSequenceNumber, /*allow_unprepared_value=*/true));
+  if (has_hash_index_range || has_hash_index_single_delete) {
     std::vector<std::string> existing_keys;
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      ParsedInternalKey parsed;
-      s = ParseInternalKey(iterator->key(), &parsed,
-                           /*log_err_key=*/false);
-      if (!s.ok()) {
-        break;
+    if (has_hash_index_range) {
+      TEST_SYNC_POINT("DBImpl::PrepareHashIndexWrite:BeforeRangeScan");
+      ReadOptions read_options;
+      read_options.total_order_seek = true;
+      read_options.fill_cache = false;
+      read_options.ignore_range_deletions = true;
+
+      SuperVersion* super_version =
+          hash_index_cfd->GetReferencedSuperVersion(this);
+      Arena arena;
+      ScopedArenaIterator iterator(NewInternalIterator(
+          read_options, hash_index_cfd, super_version, &arena,
+          kMaxSequenceNumber, /*allow_unprepared_value=*/true));
+      for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+        ParsedInternalKey parsed;
+        s = ParseInternalKey(iterator->key(), &parsed,
+                             /*log_err_key=*/false);
+        if (!s.ok()) {
+          break;
+        }
+        if (!HashKeyAdapter::IsValidStoredUserKey(parsed.user_key)) {
+          s = Status::Corruption(
+              "hash index contains an internal key with an invalid hash prefix");
+          break;
+        }
+        existing_keys.push_back(
+            HashKeyAdapter::StripStoredUserKey(parsed.user_key).ToString());
       }
-      if (parsed.user_key.size() < HashKeyAdapter::kPrefixLen) {
-        s = Status::Corruption(
-            "hash index contains an internal key without hash prefix");
-        break;
+      if (s.ok()) {
+        s = iterator->status();
       }
-      existing_keys.push_back(
-          HashKeyAdapter::StripStoredUserKey(parsed.user_key).ToString());
+      TEST_SYNC_POINT("DBImpl::PrepareHashIndexWrite:AfterRangeScan");
     }
     if (s.ok()) {
-      s = iterator->status();
-    }
-    TEST_SYNC_POINT("DBImpl::PrepareHashIndexWrite:AfterRangeScan");
-    if (s.ok()) {
-      s = WriteBatchInternal::RewriteHashIndexDeleteRanges(
+      s = WriteBatchInternal::RewriteHashIndexDeletes(
           batch, hash_index_cfd->GetID(),
           hash_index_cfd->logical_user_comparator(), existing_keys,
           &prepared->rewritten_batch_);
@@ -488,7 +512,7 @@ Status DBImpl::PrepareHashIndexWrite(
       return s;
     }
     prepared->batch_ = prepared->rewritten_batch_.get();
-    prepared->delete_range_expanded_ = true;
+    prepared->delete_range_expanded_ = has_hash_index_range;
     *prepared_batch = prepared->batch_;
   }
 

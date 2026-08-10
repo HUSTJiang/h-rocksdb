@@ -35,6 +35,28 @@ class HashKeyAdapter {
     return DecodePrefix(stored_user_key.data());
   }
 
+  // Use this at boundaries that receive keys from a caller or from an
+  // on-disk iterator. Those paths must report malformed physical keys instead
+  // of turning a bad prefix into a process abort through ExtractHashValue().
+  static bool TryExtractHashValue(const Slice& stored_user_key,
+                                  uint32_t* hash_value) {
+    if (hash_value == nullptr || stored_user_key.size() < kPrefixLen) {
+      return false;
+    }
+    *hash_value = DecodePrefix(stored_user_key.data());
+    return true;
+  }
+
+  static bool IsValidStoredUserKey(const Slice& stored_user_key) {
+    uint32_t stored_hash = 0;
+    if (!TryExtractHashValue(stored_user_key, &stored_hash)) {
+      return false;
+    }
+    return stored_hash ==
+           GetHashValue(Slice(stored_user_key.data() + kPrefixLen,
+                              stored_user_key.size() - kPrefixLen));
+  }
+
   static Slice StripStoredUserKey(const Slice& stored_user_key) {
     assert(stored_user_key.size() >= kPrefixLen);
     return {stored_user_key.data() + kPrefixLen,

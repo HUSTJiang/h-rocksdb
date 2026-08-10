@@ -163,8 +163,8 @@ class VersionEditHandler : public VersionEditHandlerBase {
 
   void CheckIterationResult(const log::Reader& reader, Status* s) override;
 
-  ColumnFamilyData* CreateCfAndInit(const ColumnFamilyOptions& cf_options,
-                                    const VersionEdit& edit);
+  Status CreateCfAndInit(const ColumnFamilyOptions& cf_options,
+                         const VersionEdit& edit, ColumnFamilyData** cfd);
 
   virtual ColumnFamilyData* DestroyCfAndCleanup(const VersionEdit& edit);
 

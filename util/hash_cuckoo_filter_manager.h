@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -147,6 +148,7 @@ class HashCuckooFilterManager {
   HashFilterManagerRuntimeOptions runtime_options_;
   mutable CoreLocalArray<PerCoreOperationStats> per_core_stats_;
   mutable std::mutex authoritative_rebuild_mutex_;
+  mutable std::condition_variable authoritative_rebuild_cv_;
   mutable std::unordered_set<uint32_t> authoritative_rebuild_inflight_;
 };
 

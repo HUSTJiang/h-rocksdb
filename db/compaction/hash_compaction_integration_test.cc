@@ -15,9 +15,12 @@
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/hash_compaction_comparator.h"
+#include "db/hash_compaction_util.h"
+#include "db/hash_index_iterator.h"
 #include "db/write_callback.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/db.h"
+#include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
@@ -32,6 +35,7 @@
 #include "util/hash_key_adapter.h"
 #include "util/hash_tree_routing.h"
 #include "util/kse_helper.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -84,6 +88,39 @@ std::string MakeKVPackLikeKey(uint32_t db_node, uint32_t rel_node,
   PutFixed32(&result, db_node);
   PutFixed32(&result, rel_node);
   PutFixed32(&result, attribute);
+  return result;
+}
+
+class IndexTupleLikeComparator final : public Comparator {
+ public:
+  static const Comparator* Get() {
+    static const IndexTupleLikeComparator comparator;
+    return &comparator;
+  }
+
+  const char* Name() const override {
+    return "obs.test.IndexTupleLikeComparator.v1";
+  }
+
+  int Compare(const Slice& lhs, const Slice& rhs) const override {
+    constexpr size_t kIndexKeySize = 12;
+    if (lhs.size() < kIndexKeySize || rhs.size() < kIndexKeySize) {
+      return BytewiseComparator()->Compare(lhs, rhs);
+    }
+    // Model two raw KVPack encodings of the same indexed attributes. Hash
+    // routing must preserve both because their physical hash prefixes differ.
+    return Slice(lhs.data(), kIndexKeySize)
+        .compare(Slice(rhs.data(), kIndexKeySize));
+  }
+
+  void FindShortestSeparator(std::string*, const Slice&) const override {}
+  void FindShortSuccessor(std::string*) const override {}
+};
+
+std::string MakeIndexTupleLikeKey(uint32_t db_node, uint32_t rel_node,
+                                  uint32_t attribute, uint32_t raw_variant) {
+  std::string result = MakeKVPackLikeKey(db_node, rel_node, attribute);
+  PutFixed32(&result, raw_variant);
   return result;
 }
 
@@ -485,6 +522,139 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_EQ(index_cf->GetComparator(), ReverseBytewiseComparator());
   ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), "kvpack_key_a", &value));
   ASSERT_EQ(value, "value_a");
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       HashIndexComparatorsForwardTimestampPresence) {
+  const Comparator* logical_comparator =
+      test::BytewiseComparatorWithU64TsWrapper();
+  auto physical_comparator = NewHashPrefixComparator(logical_comparator);
+  auto write_batch_comparator =
+      NewHashIndexWriteBatchComparator(logical_comparator);
+
+  std::string key_with_timestamp = "b";
+  key_with_timestamp.append(8, static_cast<char>(0xff));
+  const std::string key_without_timestamp = "ba";
+
+  // Ignoring the timestamp compares "b" with "ba". If either wrapper drops
+  // the presence flag, it instead compares "b<timestamp>" with "ba".
+  ASSERT_LT(write_batch_comparator->CompareWithoutTimestamp(
+                key_with_timestamp, /*a_has_ts=*/true,
+                key_without_timestamp, /*b_has_ts=*/false),
+            0);
+
+  std::string stored_with_timestamp(4, '\0');
+  stored_with_timestamp.append(key_with_timestamp);
+  std::string stored_without_timestamp(4, '\0');
+  stored_without_timestamp.append(key_without_timestamp);
+  ASSERT_LT(physical_comparator->CompareWithoutTimestamp(
+                stored_with_timestamp, /*a_has_ts=*/true,
+                stored_without_timestamp, /*b_has_ts=*/false),
+            0);
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       HashIndexIdentityKeepsRawDistinctLogicalEqualsAcrossDeleteRange) {
+  Options options = NewOptions(/*hash_fanout=*/4);
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  const std::string first = MakeIndexTupleLikeKey(7, 11, 1, 101);
+  const std::string second = MakeIndexTupleLikeKey(7, 11, 1, 102);
+  const std::string range_limit = MakeIndexTupleLikeKey(7, 11, 2, 0);
+  ASSERT_EQ(IndexTupleLikeComparator::Get()->Compare(first, second), 0);
+  ASSERT_NE(first, second);
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), first, "first"));
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), second, "second"));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  auto expect_entries = [&](const std::vector<std::string>& expected) {
+    std::unique_ptr<Iterator> iterator(
+        db->NewIterator(ReadOptions(), index_cf.get()));
+    std::vector<std::string> keys;
+    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+      keys.push_back(iterator->key().ToString());
+    }
+    ASSERT_OK(iterator->status());
+    ASSERT_EQ(keys, expected);
+  };
+  expect_entries({first, second});
+
+  index_cf.reset();
+  ASSERT_OK(db->Close());
+  db.reset();
+  db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  db.reset(db_raw);
+  index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+  expect_entries({first, second});
+
+  // The logical range begins at attribute 1. Start from the larger raw
+  // encoding to ensure DeleteRange expands every logically matching record.
+  ASSERT_OK(
+      db->DeleteRange(WriteOptions(), index_cf.get(), second, range_limit));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+  std::string value;
+  ASSERT_TRUE(
+      db->Get(ReadOptions(), index_cf.get(), first, &value).IsNotFound());
+  ASSERT_TRUE(
+      db->Get(ReadOptions(), index_cf.get(), second, &value).IsNotFound());
+  expect_entries({});
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       HashIndexIteratorBoundsKeepLogicalEquivalentIndexTuples) {
+  Options options = NewOptions(/*hash_fanout=*/4);
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  const std::string first = MakeIndexTupleLikeKey(7, 11, 1, 101);
+  const std::string second = MakeIndexTupleLikeKey(7, 11, 1, 102);
+  const std::string range_limit = MakeIndexTupleLikeKey(7, 11, 2, 0);
+  ASSERT_LT(first, second);
+  ASSERT_EQ(IndexTupleLikeComparator::Get()->Compare(first, second), 0);
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), first, "first"));
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), second, "second"));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  std::unique_ptr<Iterator> iterator(
+      db->NewIterator(ReadOptions(), index_cf.get()));
+  // Public seek semantics follow the logical comparator, so the lower bound
+  // of either raw encoding begins at the first matching IndexTuple.
+  iterator->Seek(second);
+  ASSERT_TRUE(iterator->Valid());
+  EXPECT_EQ(iterator->key(), first);
+  iterator->SeekForPrev(first);
+  ASSERT_TRUE(iterator->Valid());
+  EXPECT_EQ(iterator->key(), second);
+
+  ReadOptions bounded;
+  const Slice lower_bound(second);
+  const Slice upper_bound(range_limit);
+  bounded.iterate_lower_bound = &lower_bound;
+  bounded.iterate_upper_bound = &upper_bound;
+  std::unique_ptr<Iterator> bounded_iterator(
+      db->NewIterator(bounded, index_cf.get()));
+  std::vector<std::string> keys;
+  for (bounded_iterator->SeekToFirst(); bounded_iterator->Valid();
+       bounded_iterator->Next()) {
+    keys.push_back(bounded_iterator->key().ToString());
+  }
+  EXPECT_OK(bounded_iterator->status());
+  EXPECT_EQ(keys, std::vector<std::string>({first, second}));
 }
 
 TEST_F(HashCompactionIntegrationTest, IteratorAndDeleteRangeWorkInHashMode) {
@@ -1970,6 +2140,90 @@ TEST_F(HashCompactionIntegrationTest, HashDisabledUsesNativePathForAllCFs) {
   delete cudesc_cf;
 }
 
+TEST_F(HashCompactionIntegrationTest,
+       HashIndexRangeManagementRejectsLogicalRanges) {
+  Options options = NewOptions(/*hash_fanout=*/4);
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), "range-key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  const std::string begin = "a";
+  const std::string end = "z";
+  const Range range(begin, end);
+  SizeApproximationOptions size_options;
+  uint64_t size = 0;
+  ASSERT_TRUE(db->GetApproximateSizes(size_options, index_cf.get(), &range, 1,
+                                      &size)
+                  .IsNotSupported());
+
+  TablePropertiesCollection table_properties;
+  ASSERT_TRUE(db->GetPropertiesOfTablesInRange(index_cf.get(), &range, 1,
+                                                &table_properties)
+                  .IsNotSupported());
+
+  const Slice begin_slice(begin);
+  const Slice end_slice(end);
+  const RangePtr range_ptr(&begin_slice, &end_slice);
+  auto* db_impl = static_cast_with_check<DBImpl>(db.get());
+  ASSERT_TRUE(db_impl->DeleteFilesInRanges(index_cf.get(), &range_ptr, 1)
+                  .IsNotSupported());
+
+  ASSERT_TRUE(db->SuggestCompactRange(index_cf.get(), &begin_slice, &end_slice)
+                  .IsNotSupported());
+
+  IngestExternalFileOptions ingest_options;
+  ASSERT_TRUE(db->IngestExternalFile(index_cf.get(), {"unused.sst"},
+                                     ingest_options)
+                  .IsNotSupported());
+
+  ExportImportFilesMetaData import_metadata;
+  import_metadata.db_comparator_name = options.comparator->Name();
+  ColumnFamilyHandle* imported_handle = nullptr;
+  ASSERT_TRUE(db->CreateColumnFamilyWithImport(
+                     ColumnFamilyOptions(options), "index",
+                     ImportColumnFamilyOptions(), import_metadata,
+                     &imported_handle)
+                  .IsNotSupported());
+  ASSERT_EQ(imported_handle, nullptr);
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), index_cf.get(), "range-key", &value));
+  ASSERT_EQ(value, "value");
+
+  // Non-hash column families keep their native range API behavior.
+  ASSERT_OK(db->GetApproximateSizes(size_options, db->DefaultColumnFamily(),
+                                    &range, 1, &size));
+  ASSERT_OK(db->GetPropertiesOfTablesInRange(
+      db->DefaultColumnFamily(), &range, 1, &table_properties));
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       HashIndexApproximateMemTableStatsUseLogicalRange) {
+  Options options = NewOptions(/*hash_fanout=*/4);
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), "range-a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), "range-z", "vz"));
+
+  uint64_t count = 0;
+  uint64_t size = 0;
+  db->GetApproximateMemTableStats(index_cf.get(), Range("range-a", "range-b"),
+                                  &count, &size);
+  EXPECT_EQ(count, 1U);
+  EXPECT_GT(size, 0U);
+}
+
 TEST_F(HashCompactionIntegrationTest, InvalidHashGeometryRejectedAtOpen) {
   auto expect_invalid = [&](uint32_t hash_fanout, int num_levels,
                             const std::string& message_fragment) {
@@ -2108,6 +2362,666 @@ TEST_F(HashCompactionIntegrationTest,
   ASSERT_EQ(entity_iterator->columns()[0].value(), Slice("value_a"));
   ASSERT_EQ(entity_iterator->columns()[1].name(), Slice("attr_b"));
   ASSERT_EQ(entity_iterator->columns()[1].value(), Slice("value_b"));
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       IndexSingleDeleteUsesStableDeleteSemanticsAcrossCompactionAndReopen) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.avoid_flush_during_shutdown = true;
+  options.level0_file_num_compaction_trigger = 2;
+  options.num_levels = 4;
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+  auto index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+  auto* db_impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(db_impl, nullptr);
+
+  const std::string key = "index_single_delete_duplicate_history";
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, "v1"));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), key, "v2"));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+  ASSERT_OK(db->SingleDelete(WriteOptions(), index_cf.get(), key));
+  ASSERT_OK(db->Flush(FlushOptions(), index_cf.get()));
+
+  auto expect_deleted = [&](DB* database, ColumnFamilyHandle* column_family,
+                            const std::string& expected_key) {
+    std::string value;
+    ASSERT_TRUE(database->Get(ReadOptions(), column_family, expected_key,
+                              &value)
+                    .IsNotFound());
+    std::unique_ptr<Iterator> iterator(
+        database->NewIterator(ReadOptions(), column_family));
+    iterator->Seek(expected_key);
+    ASSERT_FALSE(iterator->Valid() && iterator->key() == expected_key);
+    ASSERT_OK(iterator->status());
+  };
+  expect_deleted(db.get(), index_cf.get(), key);
+
+  ASSERT_OK(db->SetOptions(index_cf.get(),
+                           {{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(db_impl->TEST_WaitForCompact());
+  expect_deleted(db.get(), index_cf.get(), key);
+
+  const std::string recovery_key = "index_single_delete_wal_recovery";
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), recovery_key, "v1"));
+  ASSERT_OK(db->Put(WriteOptions(), index_cf.get(), recovery_key, "v2"));
+  ASSERT_OK(db->SingleDelete(WriteOptions(), index_cf.get(), recovery_key));
+
+  index_cf.reset();
+  ASSERT_OK(db->Close());
+  db.reset();
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  db.reset(db_raw);
+  index_cf = GetIndexColumnFamily(db.get());
+  ASSERT_NE(index_cf, nullptr);
+  expect_deleted(db.get(), index_cf.get(), key);
+  expect_deleted(db.get(), index_cf.get(), recovery_key);
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnSingleDeleteUsesStableHashIndexDeleteSemantics) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.avoid_flush_during_shutdown = true;
+  options.level0_file_num_compaction_trigger = 2;
+  options.num_levels = 4;
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  auto commit = [&](uint32_t xid, CommitSequenceNumber csn,
+                    const std::function<Status(Transaction*)>& write) {
+    std::unique_ptr<Transaction> txn(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(txn, nullptr);
+    ASSERT_OK(txn->SetName(std::to_string(xid)));
+    ASSERT_OK(write(txn.get()));
+    ASSERT_OK(txn->CommitWithCsn(csn));
+  };
+
+  const std::string key = "gaussdb_index_single_delete_history";
+  commit(1, COMMITSEQNO_FIRST_NORMAL,
+         [&](Transaction* txn) { return txn->Put(handles[1], key, "v1"); });
+  ASSERT_OK(txn_db->Flush(FlushOptions(), handles[1]));
+  commit(2, COMMITSEQNO_FIRST_NORMAL + 1,
+         [&](Transaction* txn) { return txn->Put(handles[1], key, "v2"); });
+  ASSERT_OK(txn_db->Flush(FlushOptions(), handles[1]));
+
+  // GetAllVersionsForDelta consumes a physical internal iterator. In hash mode
+  // it scans all physical partitions, filters by the logical lower-bound
+  // prefix, and strips the hash prefix before returning an IndexTuple.
+  const Slice all_versions_lower_bound(key);
+  ReadOptions all_versions_options;
+  all_versions_options.xmin = 1;
+  all_versions_options.iterate_lower_bound = &all_versions_lower_bound;
+  std::unique_ptr<AllVersionsIterator> all_versions(
+      txn_db->GetAllVersionsForDelta(all_versions_options, handles[1]));
+  ASSERT_NE(all_versions, nullptr);
+  std::vector<std::string> all_versions_keys;
+  for (all_versions->SeekToFirst(); all_versions->Valid();
+       all_versions->Next()) {
+    all_versions_keys.push_back(all_versions->Entry().key.ToString());
+  }
+  ASSERT_OK(all_versions->status());
+  EXPECT_EQ(all_versions_keys, std::vector<std::string>({key, key}));
+
+  commit(3, COMMITSEQNO_FIRST_NORMAL + 2,
+         [&](Transaction* txn) { return txn->SingleDelete(handles[1], key); });
+  ASSERT_OK(txn_db->Flush(FlushOptions(), handles[1]));
+
+  auto expect_deleted = [&](TransactionDB* database,
+                            ColumnFamilyHandle* column_family,
+                            const std::string& expected_key) {
+    std::string value;
+    ASSERT_TRUE(database->Get(ReadOptions(), column_family, expected_key,
+                              &value)
+                    .IsNotFound());
+
+    std::unique_ptr<Transaction> read_txn(
+        database->BeginTransaction(WriteOptions()));
+    ASSERT_NE(read_txn, nullptr);
+    ReadOptions read_options;
+    // GAUSSDB visibility is strict: a transaction sees commits whose CSN is
+    // less than its snapshot CSN. Read from the transaction following delete.
+    read_options.snapshot_csn = COMMITSEQNO_FIRST_NORMAL + 3;
+    read_options.xmin = 1;
+    std::unique_ptr<Iterator> iterator(
+        read_txn->GetIterator(read_options, column_family));
+    ASSERT_NE(iterator, nullptr);
+    iterator->Seek(expected_key);
+    ASSERT_FALSE(iterator->Valid() && iterator->key() == expected_key);
+    ASSERT_OK(iterator->status());
+  };
+  expect_deleted(txn_db.get(), handles[1], key);
+
+  auto* db_impl = static_cast<DBImpl*>(txn_db->GetRootDB());
+  ASSERT_NE(db_impl, nullptr);
+  ASSERT_OK(db_impl->TEST_WaitForCompact());
+  expect_deleted(txn_db.get(), handles[1], key);
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexAllVersionsScansLogicalPrefixAcrossPartitions) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.avoid_flush_during_shutdown = true;
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  const std::string logical_prefix = "all_versions_prefix/";
+  std::string first;
+  std::string second;
+  for (uint32_t left = 0; left < 256 && first.empty(); ++left) {
+    const std::string candidate =
+        logical_prefix + "left-" + std::to_string(left);
+    for (uint32_t right = left + 1; right < 256; ++right) {
+      const std::string next =
+          logical_prefix + "right-" + std::to_string(right);
+      if ((HashKeyAdapter::GetHashValue(candidate) >> 30) !=
+          (HashKeyAdapter::GetHashValue(next) >> 30)) {
+        first = candidate;
+        second = next;
+        break;
+      }
+    }
+  }
+  ASSERT_FALSE(first.empty());
+  ASSERT_FALSE(second.empty());
+
+  auto commit = [&](uint32_t xid, CommitSequenceNumber csn,
+                    const std::string& key) {
+    std::unique_ptr<Transaction> txn(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(txn, nullptr);
+    ASSERT_OK(txn->SetName(std::to_string(xid)));
+    ASSERT_OK(txn->Put(handles[1], key, key));
+    ASSERT_OK(txn->CommitWithCsn(csn));
+  };
+  commit(1, COMMITSEQNO_FIRST_NORMAL, first);
+  commit(2, COMMITSEQNO_FIRST_NORMAL + 1, second);
+  ASSERT_OK(txn_db->Flush(FlushOptions(), handles[1]));
+
+  ReadOptions read_options;
+  read_options.xmin = 1;
+  const Slice lower_bound(logical_prefix);
+  read_options.iterate_lower_bound = &lower_bound;
+  std::unique_ptr<AllVersionsIterator> all_versions(
+      txn_db->GetAllVersionsForDelta(read_options, handles[1]));
+  ASSERT_NE(all_versions, nullptr);
+
+  std::vector<std::string> keys;
+  for (all_versions->SeekToFirst(); all_versions->Valid();
+       all_versions->Next()) {
+    keys.push_back(all_versions->Entry().key.ToString());
+  }
+  ASSERT_OK(all_versions->status());
+  std::sort(keys.begin(), keys.end());
+  EXPECT_EQ(keys, std::vector<std::string>({first, second}));
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnNonHashAllVersionsKeepsExactLowerBoundSemantics) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.avoid_flush_during_shutdown = true;
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  auto commit_default = [&](uint32_t xid, CommitSequenceNumber csn,
+                            const std::string& key) {
+    std::unique_ptr<Transaction> txn(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(txn, nullptr);
+    ASSERT_OK(txn->SetName(std::to_string(xid)));
+    ASSERT_OK(txn->Put(handles[0], key, key));
+    ASSERT_OK(txn->CommitWithCsn(csn));
+  };
+  commit_default(1, COMMITSEQNO_FIRST_NORMAL, "all_versions_prefix/a");
+  commit_default(2, COMMITSEQNO_FIRST_NORMAL + 1, "all_versions_prefix/b");
+  ASSERT_OK(txn_db->Flush(FlushOptions(), handles[0]));
+
+  // The non-hash implementation seeks to the exact lower-bound key and
+  // stops when the first different key is reached. The hash-only prefix scan
+  // must not change this behavior for an ordinary CF.
+  const Slice lower_bound("all_versions_prefix/");
+  ReadOptions read_options;
+  read_options.xmin = 1;
+  read_options.iterate_lower_bound = &lower_bound;
+  std::unique_ptr<AllVersionsIterator> all_versions(
+      txn_db->GetAllVersionsForDelta(read_options, handles[0]));
+  ASSERT_NE(all_versions, nullptr);
+
+  all_versions->SeekToFirst();
+  ASSERT_FALSE(all_versions->Valid());
+  ASSERT_OK(all_versions->status());
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexIteratorReadsUnflushedIndexWrites) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.comparator = KVPackLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  TransactionOptions transaction_options;
+  transaction_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(
+      txn_db->BeginTransaction(WriteOptions(), transaction_options));
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->SetName("1"));
+
+  const std::string key = MakeKVPackLikeKey(7, 11, 1);
+  const std::string value("\0index-tuple", 12);
+  ASSERT_OK(txn->Put(handles[1], key, value));
+
+  ReadOptions read_options;
+  read_options.snapshot_csn = COMMITSEQNO_FIRST_NORMAL;
+  read_options.xmin = 1;
+  std::unique_ptr<Iterator> iterator(
+      txn->GetIterator(read_options, handles[1]));
+  ASSERT_NE(iterator, nullptr);
+  iterator->Seek(key);
+  const bool found_unflushed_index_write = iterator->Valid();
+  EXPECT_TRUE(found_unflushed_index_write);
+  if (found_unflushed_index_write) {
+    EXPECT_EQ(iterator->key(), key);
+    EXPECT_EQ(iterator->value(), value);
+    iterator->Next();
+    EXPECT_FALSE(iterator->Valid());
+  }
+  EXPECT_OK(iterator->status());
+
+  iterator.reset();
+  ASSERT_OK(txn->Rollback());
+  txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexMultiGetUsesPhysicalLookupKeys) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.comparator = KVPackLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  std::string first;
+  std::string second;
+  for (uint32_t left = 1; left < 64 && first.empty(); ++left) {
+    const std::string candidate = MakeKVPackLikeKey(7, 11, left);
+    for (uint32_t right = left + 1; right < 64; ++right) {
+      const std::string next = MakeKVPackLikeKey(7, 11, right);
+      if (HashKeyAdapter::GetHashValue(candidate) >
+          HashKeyAdapter::GetHashValue(next)) {
+        first = candidate;
+        second = next;
+        break;
+      }
+    }
+  }
+  ASSERT_FALSE(first.empty());
+  ASSERT_LT(KVPackLikeComparator::Get()->Compare(first, second), 0);
+  ASSERT_GT(HashKeyAdapter::GetHashValue(first),
+            HashKeyAdapter::GetHashValue(second));
+
+  auto commit = [&](uint32_t xid, CommitSequenceNumber csn,
+                    const std::string& key, const std::string& value) {
+    std::unique_ptr<Transaction> txn(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(txn, nullptr);
+    ASSERT_OK(txn->SetName(std::to_string(xid)));
+    ASSERT_OK(txn->Put(handles[1], key, value));
+    ASSERT_OK(txn->CommitWithCsn(csn));
+  };
+  commit(1, COMMITSEQNO_FIRST_NORMAL, first, "first-index-tuple");
+  commit(2, COMMITSEQNO_FIRST_NORMAL + 1, second, "second-index-tuple");
+
+  std::unique_ptr<Transaction> read_txn(
+      txn_db->BeginTransaction(WriteOptions()));
+  ASSERT_NE(read_txn, nullptr);
+  ReadOptions read_options;
+  read_options.snapshot_csn = COMMITSEQNO_FIRST_NORMAL + 2;
+  read_options.xmin = 1;
+  std::string point_value;
+  ASSERT_OK(read_txn->Get(read_options, handles[1], first, &point_value));
+  EXPECT_EQ(point_value, "first-index-tuple");
+  const Slice keys[] = {first, second};
+  PinnableSlice values[2];
+  Status statuses[2];
+  // The caller's sorted-input promise is in KVPack's logical order. The
+  // physical hash order is deliberately the reverse for these two keys.
+  read_txn->MultiGet(read_options, handles[1], 2, keys, values, statuses,
+                     /*sorted_input=*/true);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  EXPECT_EQ(values[0].ToString(), "first-index-tuple");
+  EXPECT_EQ(values[1].ToString(), "second-index-tuple");
+
+  read_txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexIteratorRetainsDuplicateIndexTupleKeys) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(8));
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  TransactionOptions transaction_options;
+  transaction_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(
+      txn_db->BeginTransaction(WriteOptions(), transaction_options));
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->SetName("1"));
+
+  const std::string first = MakeIndexTupleLikeKey(7, 11, 1, 101);
+  const std::string second = MakeIndexTupleLikeKey(7, 11, 1, 102);
+  const std::string range_limit = MakeIndexTupleLikeKey(7, 11, 2, 0);
+  ASSERT_NE(first, second);
+  ASSERT_EQ(IndexTupleLikeComparator::Get()->Compare(first, second), 0);
+  ASSERT_OK(txn->Put(handles[1], first, "first-index-tuple"));
+  // RollbackToSavePoint() rebuilds WriteBatchWithIndex's skiplist. Keep this
+  // path covered because the hash Index CF must retain its raw-key tie-break
+  // after the rebuild as well as during ordinary Put() calls.
+  txn->SetSavePoint();
+  ASSERT_OK(txn->Put(handles[1], second, "second-index-tuple"));
+  ASSERT_OK(txn->RollbackToSavePoint());
+  ASSERT_OK(txn->Put(handles[1], second, "second-index-tuple"));
+
+  ReadOptions read_options;
+  read_options.snapshot_csn = COMMITSEQNO_FIRST_NORMAL;
+  read_options.xmin = 1;
+
+  std::string value;
+  ASSERT_OK(txn->Get(read_options, handles[1], first, &value));
+  EXPECT_EQ(value, "first-index-tuple");
+  ASSERT_OK(txn->Get(read_options, handles[1], second, &value));
+  EXPECT_EQ(value, "second-index-tuple");
+
+  std::array<Slice, 2> get_keys{Slice(first), Slice(second)};
+  std::array<PinnableSlice, 2> get_values;
+  std::array<Status, 2> get_statuses;
+  txn->MultiGet(read_options, handles[1], get_keys.size(), get_keys.data(),
+                get_values.data(), get_statuses.data(), false);
+  ASSERT_OK(get_statuses[0]);
+  ASSERT_OK(get_statuses[1]);
+  EXPECT_EQ(get_values[0].ToString(), "first-index-tuple");
+  EXPECT_EQ(get_values[1].ToString(), "second-index-tuple");
+
+  std::unique_ptr<Iterator> txn_iterator(
+      txn->GetIterator(read_options, handles[1]));
+  ASSERT_NE(txn_iterator, nullptr);
+  std::vector<std::string> txn_keys;
+  for (txn_iterator->SeekToFirst(); txn_iterator->Valid();
+       txn_iterator->Next()) {
+    txn_keys.push_back(txn_iterator->key().ToString());
+  }
+  EXPECT_OK(txn_iterator->status());
+  EXPECT_EQ(txn_keys, std::vector<std::string>({first, second}));
+  txn_iterator.reset();
+
+  // The transaction-local WriteBatchWithIndex is physically ordered by raw
+  // identity, but scan bounds must retain the IndexTuple comparator's logical
+  // equivalence class just like the persisted hash index iterator.
+  std::unique_ptr<Iterator> seek_iterator(
+      txn->GetIterator(read_options, handles[1]));
+  seek_iterator->Seek(second);
+  ASSERT_TRUE(seek_iterator->Valid());
+  EXPECT_EQ(seek_iterator->key(), first);
+  seek_iterator->SeekForPrev(first);
+  ASSERT_TRUE(seek_iterator->Valid());
+  EXPECT_EQ(seek_iterator->key(), second);
+  seek_iterator.reset();
+
+  ReadOptions bounded_read_options = read_options;
+  const Slice lower_bound(second);
+  const Slice upper_bound(range_limit);
+  bounded_read_options.iterate_lower_bound = &lower_bound;
+  bounded_read_options.iterate_upper_bound = &upper_bound;
+  std::unique_ptr<Iterator> bounded_iterator(
+      txn->GetIterator(bounded_read_options, handles[1]));
+  std::vector<std::string> bounded_keys;
+  for (bounded_iterator->SeekToFirst(); bounded_iterator->Valid();
+       bounded_iterator->Next()) {
+    bounded_keys.push_back(bounded_iterator->key().ToString());
+  }
+  EXPECT_OK(bounded_iterator->status());
+  EXPECT_EQ(bounded_keys, std::vector<std::string>({first, second}));
+  bounded_iterator.reset();
+
+  ASSERT_OK(txn->SingleDelete(handles[1], first));
+  EXPECT_TRUE(txn->Get(read_options, handles[1], first, &value).IsNotFound());
+  ASSERT_OK(txn->Get(read_options, handles[1], second, &value));
+  EXPECT_EQ(value, "second-index-tuple");
+
+  std::unique_ptr<Iterator> post_delete_iterator(
+      txn->GetIterator(read_options, handles[1]));
+  ASSERT_NE(post_delete_iterator, nullptr);
+  post_delete_iterator->SeekToFirst();
+  ASSERT_TRUE(post_delete_iterator->Valid());
+  EXPECT_EQ(post_delete_iterator->key(), second);
+  post_delete_iterator->Next();
+  EXPECT_FALSE(post_delete_iterator->Valid());
+  EXPECT_OK(post_delete_iterator->status());
+  post_delete_iterator.reset();
+
+  ASSERT_OK(txn->Rollback());
+  txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnIteratorOverlayIsLimitedToHashIndexCF) {
+  Options options = NewOptions(/*hash_fanout=*/0);
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  TransactionOptions transaction_options;
+  transaction_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(
+      txn_db->BeginTransaction(WriteOptions(), transaction_options));
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->SetName("1"));
+
+  ReadOptions read_options;
+  read_options.snapshot_csn = COMMITSEQNO_FIRST_NORMAL;
+  read_options.xmin = 1;
+  auto expect_no_batch_overlay = [&](ColumnFamilyHandle* column_family,
+                                     const std::string& key) {
+    ASSERT_OK(txn->Put(column_family, key, "value"));
+    std::unique_ptr<Iterator> iterator(
+        txn->GetIterator(read_options, column_family));
+    ASSERT_NE(iterator, nullptr);
+    iterator->Seek(key);
+    EXPECT_FALSE(iterator->Valid());
+    EXPECT_OK(iterator->status());
+  };
+
+  expect_no_batch_overlay(handles[0], "default-unflushed-write");
+  expect_no_batch_overlay(handles[1], "native-index-unflushed-write");
+
+  ASSERT_OK(txn->Rollback());
+  txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       HashIteratorLowLevelEntrypointsAreNoOpsForOrdinaryCF) {
+  Options options = NewOptions(/*hash_fanout=*/4);
+
+  DB* db_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &db_raw));
+  std::unique_ptr<DB> db(db_raw);
+
+  auto* db_impl = dynamic_cast<DBImpl*>(db.get());
+  ASSERT_NE(db_impl, nullptr);
+  auto default_cfh = db_impl->GetColumnFamilyHandleUnlocked(0);
+  ASSERT_NE(default_cfh, nullptr);
+  auto* default_cfd =
+      dynamic_cast<ColumnFamilyHandleImpl*>(default_cfh.get())->cfd();
+  ASSERT_NE(default_cfd, nullptr);
+  ASSERT_FALSE(UsesHashCompaction(default_cfd));
+
+  const Slice lower_bound("ordinary-lower-bound");
+  ReadOptions read_options;
+  read_options.iterate_lower_bound = &lower_bound;
+  read_options.tailing = true;
+  read_options.total_order_seek = false;
+  const ReadOptions physical_options =
+      MakeHashIndexPhysicalReadOptions(read_options, default_cfd);
+  ASSERT_EQ(physical_options.iterate_lower_bound,
+            read_options.iterate_lower_bound);
+  ASSERT_EQ(physical_options.tailing, read_options.tailing);
+  ASSERT_EQ(physical_options.total_order_seek, read_options.total_order_seek);
+
+  Iterator* physical = db->NewIterator(read_options, db->DefaultColumnFamily());
+  Iterator* result = NewHashIndexIterator(read_options, default_cfd, nullptr,
+                                          physical);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result, physical);
+  delete result;
 }
 
 TEST_F(HashCompactionIntegrationTest,
@@ -2600,8 +3514,11 @@ TEST_F(HashCompactionIntegrationTest,
        OverflowBucketMissesKeepOrdinaryMissesAuthoritative) {
   Options options = NewOptions(/*hash_fanout=*/2, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);
-  options.hash_cuckoo_filter_capacity = 256;
-  options.num_levels = 3;
+  options.hash_cuckoo_filter_capacity = 4096;
+  // Keep one non-bottom route level here so the test exercises bucket
+  // fallback without making exact-route probe generation depend on multiple
+  // independent small encoding domains.
+  options.num_levels = 2;
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
@@ -2611,7 +3528,7 @@ TEST_F(HashCompactionIntegrationTest,
   auto* db_impl = dynamic_cast<DBImpl*>(db.get());
   ASSERT_NE(db_impl, nullptr);
 
-  constexpr int kNumKeys = 1024;
+  constexpr int kNumKeys = 16384;
   std::vector<std::string> inserted_keys;
   inserted_keys.reserve(kNumKeys);
   for (int i = 0; i < kNumKeys; ++i) {
@@ -2635,12 +3552,10 @@ TEST_F(HashCompactionIntegrationTest,
 
   const auto* filter_mgr = cfd->hash_cuckoo_filter_mgr();
 
-  size_t overflow_bucket_index = 0;
   bool found_overflow_bucket = false;
   for (const auto& key : inserted_keys) {
     const uint32_t hash_value = HashKeyAdapter::GetHashValue(key);
     const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
-    bool key_has_overflow_bucket = false;
     for (uint32_t logical_level = 0;
          logical_level + 1 < static_cast<uint32_t>(options.num_levels);
          ++logical_level) {
@@ -2648,13 +3563,11 @@ TEST_F(HashCompactionIntegrationTest,
           options.hash_fanout, logical_level, hash_value);
       if (!hash_filter_state->IsBucketMissAuthoritative(partition_id,
                                                         filter_key)) {
-        key_has_overflow_bucket = true;
+        found_overflow_bucket = true;
         break;
       }
     }
-    if (key_has_overflow_bucket) {
-      overflow_bucket_index = filter_key % bucket_miss_bucket_count;
-      found_overflow_bucket = true;
+    if (found_overflow_bucket) {
       break;
     }
   }
@@ -2697,9 +3610,9 @@ TEST_F(HashCompactionIntegrationTest,
                 partition_id, candidate.filter_key)) {
           has_overflow_bucket = true;
         }
-        if (filter_mgr->LookupInFilter(hash_filter_state, partition_id,
-                                       candidate.filter_key, nullptr) !=
-            HashFilterLookupResult::kMiss) {
+        const auto lookup_result = filter_mgr->LookupInFilter(
+            hash_filter_state, partition_id, candidate.filter_key, nullptr);
+        if (lookup_result != HashFilterLookupResult::kMiss) {
           all_levels_miss = false;
           break;
         }
@@ -2715,7 +3628,7 @@ TEST_F(HashCompactionIntegrationTest,
   };
 
   const ProbeKey overflow_probe = find_probe_key(
-      "overflow_probe_", overflow_bucket_index,
+      "overflow_probe_", bucket_miss_bucket_count,
       /*bucket_authoritative=*/false);
   ASSERT_FALSE(overflow_probe.key.empty());
 

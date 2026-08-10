@@ -581,7 +581,8 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
       new IteratorState(this, snapshot_seq, snapshot_csn, oldest_lsn, txn);
   const bool hash_index = UsesHashCompaction(cfd);
   const ReadOptions physical_options =
-      hash_index ? MakeHashIndexPhysicalReadOptions(options_cpy) : options_cpy;
+      hash_index ? MakeHashIndexPhysicalReadOptions(options_cpy, cfd)
+                 : options_cpy;
   auto* db_iter = db_impl_->NewIteratorImpl(
       physical_options, cfd, state->MaxVisibleSeq(), &state->callback,
       expose_blob_index, allow_refresh);

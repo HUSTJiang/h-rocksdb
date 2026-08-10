@@ -285,7 +285,14 @@ void MemTable::AccountPartitionDataSize(ValueType type, const Slice& key,
   if (type == kTypeRangeDeletion) {
     return;
   }
-  const uint32_t hash_value = HashKeyAdapter::ExtractHashValue(key);
+  uint32_t hash_value = 0;
+  if (!HashKeyAdapter::TryExtractHashValue(key, &hash_value) ||
+      !HashKeyAdapter::IsValidStoredUserKey(key)) {
+    // MemTable::Add() cannot return an independent status for this accounting
+    // side path. The write/flush validation will report the malformed key;
+    // never abort here while merely charging a partition counter.
+    return;
+  }
   const uint32_t partition = hash_value >> hash_partition_shift_;
   if (partition >= hash_fanout_) {
     return;

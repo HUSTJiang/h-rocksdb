@@ -21,12 +21,22 @@ inline bool IsIndexCF(const ColumnFamilyData* cfd) {
   return cfd != nullptr && IsIndexColumnFamilyName(cfd->GetName());
 }
 
-inline bool UsesHashCompaction(const uint32_t hash_fanout) {
+// This predicate only validates an option value. It intentionally does not
+// mean that a CF uses hash compaction; that decision must go through the
+// ColumnFamilyData/Handle overload below, which includes the Index CF gate.
+inline bool IsValidHashCompactionFanout(const uint32_t hash_fanout) {
   return HashTreeRouting::IsValidFanout(hash_fanout);
 }
 
+inline bool IsValidHashCompactionOptions(const ColumnFamilyOptions& options) {
+  return HashTreeRouting::IsValidLayout(options.hash_fanout,
+                                        options.num_levels);
+}
+
 inline bool UsesHashCompaction(const ColumnFamilyData* cfd) {
-  return IsIndexCF(cfd) && UsesHashCompaction(cfd->ioptions()->hash_fanout);
+  return IsIndexCF(cfd) &&
+         HashTreeRouting::IsValidLayout(cfd->ioptions()->hash_fanout,
+                                        cfd->ioptions()->num_levels);
 }
 
 inline bool UsesHashCompaction(ColumnFamilyHandle* column_family) {

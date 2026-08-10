@@ -67,6 +67,18 @@ TEST(HashTreeRoutingTest, ProjectPartitionIdToLevelKeepsHierarchy) {
             HashTreeRouting::GlobalPartitionIndex(fanout, 2, hash_value));
 }
 
+TEST(HashTreeRoutingTest, CheckedRoutingRejectsInvalidGeometry) {
+  uint32_t partition_id = 0;
+  ASSERT_FALSE(HashTreeRouting::TryGlobalPartitionIndex(
+      /*fanout=*/4, /*level=*/15, /*hash=*/0, &partition_id));
+  ASSERT_FALSE(HashTreeRouting::TryGlobalPartitionIndex(
+      /*fanout=*/4, /*level=*/0, /*hash=*/0, nullptr));
+  ASSERT_FALSE(HashTreeRouting::IsValidLayout(/*fanout=*/4,
+                                              /*num_levels=*/1));
+  ASSERT_TRUE(HashTreeRouting::IsValidLayout(/*fanout=*/4,
+                                             /*num_levels=*/8));
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

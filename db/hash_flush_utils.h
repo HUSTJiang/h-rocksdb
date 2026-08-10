@@ -179,9 +179,9 @@ class HashFlushPartitionIterator final : public InternalIterator {
           parse_status.ToString());
       return;
     }
-    if (parsed.user_key.size() < HashKeyAdapter::kPrefixLen) {
+    if (!HashKeyAdapter::IsValidStoredUserKey(parsed.user_key)) {
       status_ = Status::Corruption(
-          "hash flush iterator encountered a key without hash prefix");
+          "hash flush iterator encountered an invalid hash prefix");
       return;
     }
 

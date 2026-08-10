@@ -90,6 +90,7 @@
 #include "table/block_based/block_based_table_factory.h"
 #include "table/get_context.h"
 #include "table/merging_iterator.h"
+#include "table/scoped_arena_iterator.h"
 #include "table/multiget_context.h"
 #include "table/sst_file_dumper.h"
 #include "table/table_builder.h"
@@ -1276,7 +1277,8 @@ Status DBImpl::SetDBOptions(
     if (s.ok()) {
       for (auto c : *versions_->GetColumnFamilySet()) {
         if (!c->IsDropped()) {
-          auto cf_options = c->GetLatestCFOptions();
+          auto cf_options = ValidationOptionsForCFName(
+              immutable_db_options_, c->GetLatestCFOptions(), c->GetName());
           s = ColumnFamilyData::ValidateOptions(new_db_options, cf_options);
           if (!s.ok()) {
             break;
@@ -2746,6 +2748,7 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
   std::vector<std::string> hash_prefixed_keys(num_keys);
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_context;
   autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
+  bool has_hash_index = false;
   sorted_keys.resize(num_keys);
   for (size_t i = 0; i < num_keys; ++i) {
     PinnableSlice* val = nullptr;
@@ -2764,6 +2767,7 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
     auto* cfd =
         static_cast_with_check<ColumnFamilyHandleImpl>(column_families[i])
             ->cfd();
+    has_hash_index = has_hash_index || UsesHashCompaction(cfd);
     lookup_keys[i] = MaybeHashPrefixLookupKey(cfd, keys[i],
                                               &hash_prefixed_keys[i]);
     key_context.emplace_back(column_families[i], lookup_keys[i], val, col,
@@ -2773,7 +2777,7 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
   for (size_t i = 0; i < num_keys; ++i) {
     sorted_keys[i] = &key_context[i];
   }
-  PrepareMultiGetKeys(num_keys, sorted_input, &sorted_keys);
+  PrepareMultiGetKeys(num_keys, sorted_input && !has_hash_index, &sorted_keys);
 
   autovector<MultiGetColumnFamilyData, MultiGetContext::MAX_BATCH_SIZE>
       multiget_cf_data;
@@ -2922,6 +2926,9 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
   std::vector<std::string> hash_prefixed_keys(num_keys);
   autovector<KeyContext, MultiGetContext::MAX_BATCH_SIZE> key_context;
   autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
+  const auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  const bool hash_index = UsesHashCompaction(cfd);
   sorted_keys.resize(num_keys);
   for (size_t i = 0; i < num_keys; ++i) {
     PinnableSlice* val = nullptr;
@@ -2937,8 +2944,6 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
       col->Reset();
     }
 
-    auto* cfd =
-        static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
     lookup_keys[i] = MaybeHashPrefixLookupKey(cfd, keys[i],
                                               &hash_prefixed_keys[i]);
     key_context.emplace_back(column_family, lookup_keys[i], val, col,
@@ -2948,7 +2953,7 @@ void DBImpl::MultiGetCommon(const ReadOptions& read_options,
   for (size_t i = 0; i < num_keys; ++i) {
     sorted_keys[i] = &key_context[i];
   }
-  PrepareMultiGetKeys(num_keys, sorted_input, &sorted_keys);
+  PrepareMultiGetKeys(num_keys, sorted_input && !hash_index, &sorted_keys);
   MultiGetWithCallback(read_options, column_family, nullptr, &sorted_keys);
 }
 
@@ -3508,7 +3513,7 @@ Iterator* DBImpl::NewIterator(const ReadOptions& read_options,
     // last_seq_same_as_publish_seq_==false since NewIterator is overridden in
     // WritePreparedTxnDB
     const ReadOptions physical_read_options =
-        hash_index ? MakeHashIndexPhysicalReadOptions(read_options)
+        hash_index ? MakeHashIndexPhysicalReadOptions(read_options, cfd)
                    : read_options;
     auto* db_iter = NewIteratorImpl(
         physical_read_options, cfd,
@@ -3670,7 +3675,7 @@ Status DBImpl::NewIterators(
               ->cfd();
       if (UsesHashCompaction(cfd)) {
         const ReadOptions physical_read_options =
-            MakeHashIndexPhysicalReadOptions(read_options);
+            MakeHashIndexPhysicalReadOptions(read_options, cfd);
         auto* db_iter = NewIteratorImpl(physical_read_options, cfd, snapshot,
                                         read_callback);
         iterators->push_back(NewHashIndexIterator(
@@ -3997,6 +4002,15 @@ Status DBImpl::GetPropertiesOfTablesInRange(ColumnFamilyHandle* column_family,
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
 
+  // A logical key interval is spread across all physical hash prefixes. It
+  // cannot be passed through as one contiguous physical range without
+  // silently omitting tables that contain matching logical keys.
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "GetPropertiesOfTablesInRange is not supported for a hash index "
+        "column family");
+  }
+
   // Increment the ref count
   mutex_.Lock();
   auto version = cfd->current();
@@ -4306,6 +4320,75 @@ void DBImpl::GetApproximateMemTableStats(ColumnFamilyHandle* column_family,
   ColumnFamilyData* cfd = cfh->cfd();
   SuperVersion* sv = GetAndRefSuperVersion(cfd);
 
+  if (UsesHashCompaction(cfd)) {
+    // A logical range spans every physical hash prefix. Count matching
+    // memtable records after removing the prefix rather than treating the
+    // logical range endpoints as one physical interval. DeleteRange records
+    // cannot occur here: hash-index DeleteRange is rewritten to point deletes
+    // before memtable insertion.
+    const Comparator* logical_comparator = cfd->logical_user_comparator();
+    ReadOptions physical_read_options;
+    physical_read_options.total_order_seek = true;
+    auto count_matching_entries = [&](InternalIterator* iter) {
+      uint64_t matching_entries = 0;
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        ParsedInternalKey parsed;
+        const Status parse_status =
+            ParseInternalKey(iter->key(), &parsed, /*log_err_key=*/false);
+        if (!parse_status.ok()) {
+          ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                          "invalid internal key while collecting hash index "
+                          "memtable stats");
+          continue;
+        }
+        if (!HashKeyAdapter::IsValidStoredUserKey(parsed.user_key)) {
+          ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                          "hash index memtable stats encountered a key "
+                          "with an invalid hash prefix");
+          continue;
+        }
+        const Slice logical_key =
+            HashKeyAdapter::StripStoredUserKey(parsed.user_key);
+        if (logical_comparator->Compare(logical_key, range.start) >= 0 &&
+            logical_comparator->Compare(logical_key, range.limit) < 0) {
+          ++matching_entries;
+        }
+      }
+      return matching_entries;
+    };
+    auto make_approximate_stats = [](uint64_t matching_entries,
+                                     uint64_t total_entries,
+                                     uint64_t total_size)
+        -> MemTable::MemTableStats {
+      const uint64_t average_entry_size =
+          total_entries == 0 ? 0 : total_size / total_entries;
+      return {matching_entries * average_entry_size, matching_entries};
+    };
+
+    Arena mem_arena;
+    ScopedArenaIterator mem_iter(
+        sv->mem->NewIterator(physical_read_options, &mem_arena));
+    const MemTable::MemTableStats mem_stats = make_approximate_stats(
+        count_matching_entries(mem_iter.get()), sv->mem->num_entries(),
+        sv->mem->get_data_size());
+
+    Arena imm_arena;
+    std::vector<InternalIterator*> imm_iters;
+    sv->imm->AddIterators(physical_read_options, &imm_iters, &imm_arena);
+    uint64_t matching_imm_entries = 0;
+    for (InternalIterator* imm_iter : imm_iters) {
+      ScopedArenaIterator scoped_iter(imm_iter);
+      matching_imm_entries += count_matching_entries(scoped_iter.get());
+    }
+    const MemTable::MemTableStats imm_stats = make_approximate_stats(
+        matching_imm_entries, sv->imm->GetTotalNumEntries(),
+        sv->imm->GetTotalDataSize());
+    *count = mem_stats.count + imm_stats.count;
+    *size = mem_stats.size + imm_stats.size;
+    ReturnAndCleanupSuperVersion(cfd, sv);
+    return;
+  }
+
   // Convert user_key into a corresponding internal key.
   InternalKey k1(range.start, kMaxSequenceNumber, kValueTypeForSeek);
   InternalKey k2(range.limit, kMaxSequenceNumber, kValueTypeForSeek);
@@ -4333,6 +4416,13 @@ Status DBImpl::GetApproximateSizes(const SizeApproximationOptions& options,
   Version* v;
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
+  // See GetPropertiesOfTablesInRange(): logical range endpoints do not form a
+  // physical interval in a hash-routed index CF.
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "GetApproximateSizes is not supported for a hash index column "
+        "family");
+  }
   SuperVersion* sv = GetAndRefSuperVersion(cfd);
   v = sv->current;
 
@@ -4509,6 +4599,14 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
   Status status = Status::OK();
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   ColumnFamilyData* cfd = cfh->cfd();
+  // This API removes whole SSTs selected by a contiguous physical interval.
+  // Hash index logical intervals are non-contiguous physically, so accepting
+  // one here can delete unrelated index keys.
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "DeleteFilesInRanges is not supported for a hash index column "
+        "family");
+  }
   VersionEdit edit;
   std::set<FileMetaData*> deleted_files;
   JobContext job_context(next_job_id_.fetch_add(1), true);
@@ -5434,6 +5532,18 @@ Status DBImpl::IngestExternalFiles(
         return Status::InvalidArgument(
             "ingestion args have duplicate column families");
       }
+      auto* cfd =
+          static_cast_with_check<ColumnFamilyHandleImpl>(arg.column_family)
+              ->cfd();
+      // Public external SSTs are written in logical key order. Hash index
+      // storage requires physical [hash|logical-key] ordering and validates
+      // that layout at flush time, so accepting a normal external SST here
+      // would install an unreadable/corrupt table.
+      if (UsesHashCompaction(cfd)) {
+        return Status::NotSupported(
+            "IngestExternalFile is not supported for a hash index column "
+            "family");
+      }
       unique_cfhs.insert(arg.column_family);
     }
   }
@@ -5742,6 +5852,15 @@ Status DBImpl::CreateColumnFamilyWithImport(
     const ExportImportFilesMetaData& metadata, ColumnFamilyHandle** handle) {
   assert(handle != nullptr);
   assert(*handle == nullptr);
+  // Imported SSTs have the same public, logical-key contract as external SST
+  // ingestion. They cannot be installed into a CF whose on-disk order is
+  // [hash|logical-key] without an explicit physical-SST import API.
+  if (IsIndexColumnFamilyName(column_family_name) &&
+      IsValidHashCompactionFanout(options.hash_fanout)) {
+    return Status::NotSupported(
+        "CreateColumnFamilyWithImport is not supported for a hash index "
+        "column family");
+  }
   std::string cf_comparator_name = options.comparator->Name();
   if (cf_comparator_name != metadata.db_comparator_name) {
     return Status::InvalidArgument("Comparator name mismatch");

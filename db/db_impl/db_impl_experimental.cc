@@ -12,6 +12,7 @@
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "db/job_context.h"
 #include "db/version_set.h"
 #include "logging/logging.h"
@@ -24,6 +25,14 @@ Status DBImpl::SuggestCompactRange(ColumnFamilyHandle* column_family,
                                    const Slice* begin, const Slice* end) {
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
+  // Logical key intervals are not contiguous after hash routing. Selecting
+  // physical files with the unmodified endpoints can mark unrelated files and
+  // omit files that contain keys in the requested logical interval.
+  if (UsesHashCompaction(cfd)) {
+    return Status::NotSupported(
+        "SuggestCompactRange is not supported for a hash index column "
+        "family");
+  }
   InternalKey start_key, end_key;
   if (begin != nullptr) {
     start_key.SetMinPossibleForUserKey(*begin);

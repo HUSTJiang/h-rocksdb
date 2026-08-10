@@ -15,11 +15,14 @@ class Iterator;
 class SliceTransform;
 
 // Returns read options suitable for traversing the physical hash-key order.
-// Logical bounds and prefix restrictions are applied by HashIndexIterator.
-ReadOptions MakeHashIndexPhysicalReadOptions(const ReadOptions& read_options);
+// For an ordinary CF this is an exact no-op. Logical bounds and prefix
+// restrictions are applied by HashIndexIterator.
+ReadOptions MakeHashIndexPhysicalReadOptions(
+    const ReadOptions& read_options, const ColumnFamilyData* cfd);
 
 // Takes ownership of physical_iterator and exposes logical index keys through
-// the standard rocksdb::Iterator interface.
+// the standard rocksdb::Iterator interface. For an ordinary CF it returns
+// the physical iterator unchanged.
 Iterator* NewHashIndexIterator(
     const ReadOptions& logical_read_options, ColumnFamilyData* cfd,
     std::shared_ptr<const SliceTransform> prefix_extractor,

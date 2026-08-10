@@ -121,9 +121,21 @@ class HashPartitionedFlushIterator : public InternalIterator {
       valid_ = false;
       return false;
     }
-    const uint32_t hash_value = HashKeyAdapter::ExtractHashValue(user_key);
+    uint32_t hash_value = 0;
+    if (!HashKeyAdapter::TryExtractHashValue(user_key, &hash_value) ||
+        !HashKeyAdapter::IsValidStoredUserKey(user_key)) {
+      status_ = Status::Corruption(
+          "Invalid hash stored user key during hash-partitioned flush");
+      valid_ = false;
+      return false;
+    }
     *bucket = hash_value >> bucket_shift_;
-    assert(*bucket < fanout_);
+    if (*bucket >= fanout_) {
+      status_ = Status::Corruption(
+          "Hash partition exceeds configured fanout during flush");
+      valid_ = false;
+      return false;
+    }
     return true;
   }
 

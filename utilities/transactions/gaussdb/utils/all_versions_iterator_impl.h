@@ -1,4 +1,5 @@
 #include "rocksdb/gaussdb/all_versions_iterator.h"
+#include "rocksdb/options.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -58,8 +59,11 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
   InternalIterator* iter_{nullptr};
   uint64_t ts_size_{0};
   const Comparator* ucmp_{nullptr};
+  const Comparator* logical_ucmp_{nullptr};
+  bool hash_index_{false};
   const Slice* iterate_lower_bound_{nullptr};
   const Slice* iterate_upper_bound_{nullptr};
+  ReadOptions physical_read_options_;
   Arena arena_;
   VersionEntry entry_;
   Status status_;

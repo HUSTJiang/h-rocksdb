@@ -24,6 +24,7 @@ BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
                                      Iterator* base_iterator,
                                      WBWIIteratorImpl* delta_iterator,
                                      const Comparator* comparator,
+                                     const Comparator* logical_comparator,
                                      const ReadOptions* read_options)
     : forward_(true),
       current_at_base_(true),
@@ -32,6 +33,9 @@ BaseDeltaIterator::BaseDeltaIterator(ColumnFamilyHandle* column_family,
       base_iterator_(base_iterator),
       delta_iterator_(delta_iterator),
       comparator_(comparator),
+      logical_comparator_(logical_comparator),
+      iterate_lower_bound_(read_options ? read_options->iterate_lower_bound
+                                        : nullptr),
       iterate_upper_bound_(read_options ? read_options->iterate_upper_bound
                                         : nullptr) {
   assert(comparator_);
@@ -45,28 +49,56 @@ bool BaseDeltaIterator::Valid() const {
 void BaseDeltaIterator::SeekToFirst() {
   forward_ = true;
   base_iterator_->SeekToFirst();
-  delta_iterator_->SeekToFirst();
+  if (logical_comparator_ != nullptr && iterate_lower_bound_ != nullptr) {
+    SeekDelta(*iterate_lower_bound_);
+  } else {
+    delta_iterator_->SeekToFirst();
+  }
   UpdateCurrent();
 }
 
 void BaseDeltaIterator::SeekToLast() {
   forward_ = false;
   base_iterator_->SeekToLast();
-  delta_iterator_->SeekToLast();
+  if (logical_comparator_ != nullptr && iterate_upper_bound_ != nullptr) {
+    SeekDelta(*iterate_upper_bound_);
+    if (DeltaValid()) {
+      delta_iterator_->PrevKey();
+    } else {
+      delta_iterator_->SeekToLast();
+    }
+  } else {
+    delta_iterator_->SeekToLast();
+  }
   UpdateCurrent();
 }
 
 void BaseDeltaIterator::Seek(const Slice& k) {
   forward_ = true;
   base_iterator_->Seek(k);
-  delta_iterator_->Seek(k);
+  if (logical_comparator_ != nullptr && iterate_lower_bound_ != nullptr &&
+      CompareLogical(k, *iterate_lower_bound_) < 0) {
+    SeekDelta(*iterate_lower_bound_);
+  } else {
+    SeekDelta(k);
+  }
   UpdateCurrent();
 }
 
 void BaseDeltaIterator::SeekForPrev(const Slice& k) {
   forward_ = false;
   base_iterator_->SeekForPrev(k);
-  delta_iterator_->SeekForPrev(k);
+  if (logical_comparator_ != nullptr && iterate_upper_bound_ != nullptr &&
+      CompareLogical(k, *iterate_upper_bound_) >= 0) {
+    SeekDelta(*iterate_upper_bound_);
+    if (DeltaValid()) {
+      delta_iterator_->PrevKey();
+    } else {
+      delta_iterator_->SeekToLast();
+    }
+  } else {
+    SeekDeltaForPrev(k);
+  }
   UpdateCurrent();
 }
 
@@ -273,6 +305,110 @@ void BaseDeltaIterator::AdvanceBase() {
   }
 }
 
+int BaseDeltaIterator::CompareLogical(const Slice& lhs, const Slice& rhs) const {
+  const Comparator* comparator =
+      logical_comparator_ != nullptr ? logical_comparator_ : comparator_;
+  return comparator->CompareWithoutTimestamp(
+      lhs, /*a_has_ts=*/false, rhs, /*b_has_ts=*/false);
+}
+
+void BaseDeltaIterator::PositionDeltaBeforeFirst() {
+  delta_iterator_->SeekToFirst();
+  if (DeltaValid()) {
+    delta_iterator_->Prev();
+  }
+}
+
+void BaseDeltaIterator::PositionDeltaAfterLast() {
+  delta_iterator_->SeekToLast();
+  if (DeltaValid()) {
+    delta_iterator_->Next();
+  }
+}
+
+void BaseDeltaIterator::SeekDelta(const Slice& key) {
+  if (logical_comparator_ == nullptr) {
+    delta_iterator_->Seek(key);
+    return;
+  }
+
+  delta_iterator_->Seek(key);
+  if (!DeltaValid()) {
+    delta_iterator_->SeekToLast();
+    if (!DeltaValid() || CompareLogical(delta_iterator_->Entry().key, key) < 0) {
+      PositionDeltaAfterLast();
+      return;
+    }
+  }
+
+  // The skiplist is ordered by identity. Rewind the current logical-equivalent
+  // group so Seek() has the public comparator's lower-bound semantics.
+  while (true) {
+    delta_iterator_->PrevKey();
+    if (!DeltaValid()) {
+      delta_iterator_->SeekToFirst();
+      return;
+    }
+    if (CompareLogical(delta_iterator_->Entry().key, key) < 0) {
+      delta_iterator_->NextKey();
+      return;
+    }
+  }
+}
+
+void BaseDeltaIterator::SeekDeltaForPrev(const Slice& key) {
+  if (logical_comparator_ == nullptr) {
+    delta_iterator_->SeekForPrev(key);
+    return;
+  }
+
+  delta_iterator_->SeekForPrev(key);
+  if (!DeltaValid()) {
+    // The raw identity key may be before a logically equal group. Start at
+    // that group rather than treating it as absent.
+    delta_iterator_->SeekToFirst();
+    if (!DeltaValid() || CompareLogical(delta_iterator_->Entry().key, key) > 0) {
+      PositionDeltaBeforeFirst();
+      return;
+    }
+  } else if (CompareLogical(delta_iterator_->Entry().key, key) < 0) {
+    // A raw search key can fall immediately before a logically equal group.
+    delta_iterator_->NextKey();
+    if (!DeltaValid()) {
+      delta_iterator_->SeekToLast();
+      return;
+    }
+    if (CompareLogical(delta_iterator_->Entry().key, key) > 0) {
+      delta_iterator_->PrevKey();
+      return;
+    }
+  }
+
+  // Advance to the first key after the logical-equivalent group, then step
+  // back to its final physical record.
+  while (DeltaValid() &&
+         CompareLogical(delta_iterator_->Entry().key, key) <= 0) {
+    delta_iterator_->NextKey();
+  }
+  if (DeltaValid()) {
+    delta_iterator_->PrevKey();
+  } else {
+    delta_iterator_->SeekToLast();
+  }
+}
+
+bool BaseDeltaIterator::DeltaSatisfiesBounds(const Slice& key) const {
+  if (logical_comparator_ == nullptr) {
+    return true;
+  }
+  if (iterate_lower_bound_ != nullptr &&
+      CompareLogical(key, *iterate_lower_bound_) < 0) {
+    return false;
+  }
+  return iterate_upper_bound_ == nullptr ||
+         CompareLogical(key, *iterate_upper_bound_) < 0;
+}
+
 bool BaseDeltaIterator::BaseValid() const { return base_iterator_->Valid(); }
 bool BaseDeltaIterator::DeltaValid() const { return delta_iterator_->Valid(); }
 void BaseDeltaIterator::UpdateCurrent() {
@@ -283,6 +419,24 @@ void BaseDeltaIterator::UpdateCurrent() {
     auto delta_result = WBWIIteratorImpl::kNotFound;
     WriteEntry delta_entry;
     if (DeltaValid()) {
+      if (!DeltaSatisfiesBounds(delta_iterator_->Entry().key)) {
+        if (forward_) {
+          if (iterate_lower_bound_ != nullptr &&
+              CompareLogical(delta_iterator_->Entry().key,
+                             *iterate_lower_bound_) < 0) {
+            AdvanceDelta();
+          } else {
+            PositionDeltaAfterLast();
+          }
+        } else if (iterate_upper_bound_ != nullptr &&
+                   CompareLogical(delta_iterator_->Entry().key,
+                                  *iterate_upper_bound_) >= 0) {
+          AdvanceDelta();
+        } else {
+          PositionDeltaBeforeFirst();
+        }
+        continue;
+      }
       assert(delta_iterator_->status().ok());
       delta_result =
           delta_iterator_->FindLatestUpdate(wbwii_->GetMergeContext());
@@ -306,9 +460,7 @@ void BaseDeltaIterator::UpdateCurrent() {
         return;
       }
       if (iterate_upper_bound_) {
-        if (comparator_->CompareWithoutTimestamp(
-                delta_entry.key, /*a_has_ts=*/false, *iterate_upper_bound_,
-                /*b_has_ts=*/false) >= 0) {
+        if (CompareLogical(delta_entry.key, *iterate_upper_bound_) >= 0) {
           // out of upper bound -> finished.
           return;
         }

@@ -1098,7 +1098,7 @@ uint16_t BlockBasedTableBuilder::AddHashRouteEntryForKey(
           "hash route-shard entry without matching point key"));
       return kHashInvalidBlockOrdinal;
     }
-    if (user_key.size() < HashKeyAdapter::kPrefixLen ||
+    if (!HashKeyAdapter::IsValidStoredUserKey(user_key) ||
         HashKeyAdapter::ExtractHashValue(user_key) != hash_value) {
       rep_->SetStatus(
           Status::Corruption("hash route-shard entry hash mismatch"));
@@ -1126,8 +1126,13 @@ uint16_t BlockBasedTableBuilder::AddHashRouteEntryForKey(
       rep_->logical_data_block_count >= kHashInvalidBlockOrdinal
           ? kHashInvalidBlockOrdinal
           : static_cast<uint16_t>(rep_->logical_data_block_count);
-  shard_builder->Add(partition_id, hash_value,
-                     HashFilterEntry(KSE(kse_value), block_ordinal));
+  const Status add_status = shard_builder->Add(
+      partition_id, hash_value,
+      HashFilterEntry(KSE(kse_value), block_ordinal));
+  if (!add_status.ok()) {
+    rep_->SetStatus(add_status);
+    return kHashInvalidBlockOrdinal;
+  }
   return block_ordinal;
 }
 

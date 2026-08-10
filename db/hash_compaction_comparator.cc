@@ -10,6 +10,22 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+int CompareHashIndexKeyIdentity(const Comparator* logical_comparator,
+                                const Slice& a, const Slice& b) {
+  assert(logical_comparator != nullptr);
+  const int result = logical_comparator->Compare(a, b);
+  return result != 0 ? result : a.compare(b);
+}
+
+int CompareHashIndexKeyIdentityWithoutTimestamp(
+    const Comparator* logical_comparator, const Slice& a, bool a_has_ts,
+    const Slice& b, bool b_has_ts) {
+  assert(logical_comparator != nullptr);
+  const int result = logical_comparator->CompareWithoutTimestamp(
+      a, a_has_ts, b, b_has_ts);
+  return result != 0 ? result : a.compare(b);
+}
+
 HashPrefixComparator::HashPrefixComparator(
     const Comparator* logical_comparator)
     : Comparator(logical_comparator == nullptr
@@ -22,7 +38,8 @@ HashPrefixComparator::HashPrefixComparator(
   assert(logical_comparator_ != nullptr);
 }
 
-int HashPrefixComparator::ComparePhysical(const Slice& a, const Slice& b,
+int HashPrefixComparator::ComparePhysical(const Slice& a, bool a_has_ts,
+                                           const Slice& b, bool b_has_ts,
                                            const bool include_timestamp) const {
   if (a.size() < HashKeyAdapter::kPrefixLen ||
       b.size() < HashKeyAdapter::kPrefixLen) {
@@ -41,30 +58,25 @@ int HashPrefixComparator::ComparePhysical(const Slice& a, const Slice& b,
 
   const Slice a_logical = HashKeyAdapter::StripStoredUserKey(a);
   const Slice b_logical = HashKeyAdapter::StripStoredUserKey(b);
-  result = include_timestamp
-               ? logical_comparator_->Compare(a_logical, b_logical)
-               : logical_comparator_->CompareWithoutTimestamp(a_logical,
-                                                               b_logical);
-  if (result != 0) {
-    return result;
-  }
-
-  // The delegated comparator can intentionally treat distinct encodings as
-  // equal (for example collation or padding rules). The physical hash is
-  // computed from the original bytes, so those encodings must remain
-  // distinct in the LSM ordering.
-  return BytewiseComparator()->Compare(a_logical, b_logical);
+  return include_timestamp
+             ? CompareHashIndexKeyIdentity(logical_comparator_, a_logical,
+                                           b_logical)
+             : CompareHashIndexKeyIdentityWithoutTimestamp(
+                   logical_comparator_, a_logical, a_has_ts, b_logical,
+                   b_has_ts);
 }
 
 int HashPrefixComparator::Compare(const Slice& a, const Slice& b) const {
-  return ComparePhysical(a, b, true);
+  return ComparePhysical(a, /*a_has_ts=*/false, b, /*b_has_ts=*/false,
+                         /*include_timestamp=*/true);
 }
 
 int HashPrefixComparator::CompareWithoutTimestamp(const Slice& a,
-                                                  bool /*a_has_ts*/,
+                                                  bool a_has_ts,
                                                   const Slice& b,
-                                                  bool /*b_has_ts*/) const {
-  return ComparePhysical(a, b, false);
+                                                  bool b_has_ts) const {
+  return ComparePhysical(a, a_has_ts, b, b_has_ts,
+                         /*include_timestamp=*/false);
 }
 
 std::unique_ptr<Comparator> NewHashPrefixComparator(
@@ -74,6 +86,38 @@ std::unique_ptr<Comparator> NewHashPrefixComparator(
   }
   return std::unique_ptr<Comparator>(
       new HashPrefixComparator(logical_comparator));
+}
+
+HashIndexWriteBatchComparator::HashIndexWriteBatchComparator(
+    const Comparator* logical_comparator)
+    : Comparator(logical_comparator == nullptr
+                     ? 0
+                     : logical_comparator->timestamp_size()),
+      logical_comparator_(logical_comparator),
+      name_(std::string("rocksdb.HashIndexWriteBatchComparator(") +
+            (logical_comparator == nullptr ? "null"
+                                           : logical_comparator->Name()) + ")") {
+  assert(logical_comparator_ != nullptr);
+}
+
+int HashIndexWriteBatchComparator::Compare(const Slice& a,
+                                           const Slice& b) const {
+  return CompareHashIndexKeyIdentity(logical_comparator_, a, b);
+}
+
+int HashIndexWriteBatchComparator::CompareWithoutTimestamp(
+    const Slice& a, bool a_has_ts, const Slice& b, bool b_has_ts) const {
+  return CompareHashIndexKeyIdentityWithoutTimestamp(
+      logical_comparator_, a, a_has_ts, b, b_has_ts);
+}
+
+std::unique_ptr<Comparator> NewHashIndexWriteBatchComparator(
+    const Comparator* logical_comparator) {
+  if (logical_comparator == nullptr) {
+    return nullptr;
+  }
+  return std::unique_ptr<Comparator>(
+      new HashIndexWriteBatchComparator(logical_comparator));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

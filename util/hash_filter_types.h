@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -616,6 +617,19 @@ class HashFilterResidencyManager {
 struct HashFilterVersionState {
   using BucketMissBitSet = folly::ConcurrentBitSet;
 
+  // A version state is shared by readers, lazy generation-store loads, and
+  // asynchronous authoritative rebuilds. Most of the state is copy-on-write,
+  // but residency materialization and miss metadata still update the current
+  // object. Keep those updates from racing with readers or snapshot writers.
+  class StateLock {
+   public:
+    explicit StateLock(const HashFilterVersionState& state)
+        : lock_(state.state_mutex_) {}
+
+   private:
+    std::lock_guard<std::recursive_mutex> lock_;
+  };
+
   explicit HashFilterVersionState(const uint64_t generation_in,
                                   const size_t bucket_miss_bucket_count)
       : generation(generation_in),
@@ -624,6 +638,7 @@ struct HashFilterVersionState {
   }
 
   std::string SerializeBucketMissBits(const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     constexpr char kSnapshotLayoutVersion = static_cast<char>(0xa1);
     std::string encoded(1 + (bucket_miss_bucket_count_ + 7) / 8, '\0');
     encoded[0] = kSnapshotLayoutVersion;
@@ -648,6 +663,7 @@ struct HashFilterVersionState {
 
   Status DeserializeBucketMissBits(const uint32_t partition_id,
                                    const Slice& encoded) {
+    StateLock state_lock(*this);
     const size_t expected_bytes = (bucket_miss_bucket_count_ + 7) / 8;
     constexpr char kSnapshotLayoutVersion = static_cast<char>(0xa1);
     if (encoded.size() == expected_bytes) {
@@ -685,10 +701,11 @@ struct HashFilterVersionState {
         bucket_miss_partition_count_.fetch_sub(1, std::memory_order_relaxed);
       }
       bucket_miss_counts_.erase(partition_id);
-      auto& runtime_state = MutablePartitionRuntimeState(partition_id);
-      runtime_state.bucket_miss_count = 0;
-      runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
-      runtime_state.RefreshBenefitScore();
+      UpdatePartitionRuntimeState(partition_id, [&](auto& runtime_state) {
+        runtime_state.bucket_miss_count = 0;
+        runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
+        runtime_state.RefreshBenefitScore();
+      });
       return Status::OK();
     }
 
@@ -699,10 +716,11 @@ struct HashFilterVersionState {
       bucket_miss_partition_count_.fetch_add(1, std::memory_order_relaxed);
     }
     bucket_miss_counts_.insert_or_assign(partition_id, set_count);
-    auto& runtime_state = MutablePartitionRuntimeState(partition_id);
-    runtime_state.bucket_miss_count = set_count;
-    runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
-    runtime_state.RefreshBenefitScore();
+    UpdatePartitionRuntimeState(partition_id, [&](auto& runtime_state) {
+      runtime_state.bucket_miss_count = set_count;
+      runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
+      runtime_state.RefreshBenefitScore();
+    });
     return Status::OK();
   }
 
@@ -723,6 +741,7 @@ struct HashFilterVersionState {
   }
 
   bool IsPartitionMissAuthoritative(const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     return IsPartitionMissAuthoritative(partition_id,
                                         HasUnavailablePartitions(),
                                         HasInexactMissPartitions());
@@ -731,6 +750,7 @@ struct HashFilterVersionState {
   bool IsPartitionMissAuthoritative(const uint32_t partition_id,
                                     const bool has_unavailable_partitions,
                                     const bool has_inexact_miss_partitions) const {
+    StateLock state_lock(*this);
     if (!has_unavailable_partitions && !has_inexact_miss_partitions) {
       return true;
     }
@@ -746,6 +766,7 @@ struct HashFilterVersionState {
 
   bool IsBucketMissAuthoritative(const uint32_t partition_id,
                                  const uint64_t filter_key) const {
+    StateLock state_lock(*this);
     return IsBucketMissAuthoritative(partition_id, filter_key,
                                      HasBucketMissEntries());
   }
@@ -753,6 +774,7 @@ struct HashFilterVersionState {
   bool IsBucketMissAuthoritative(const uint32_t partition_id,
                                  const uint64_t filter_key,
                                  const bool has_bucket_miss_entries) const {
+    StateLock state_lock(*this);
     if (!has_bucket_miss_entries) {
       return true;
     }
@@ -761,11 +783,14 @@ struct HashFilterVersionState {
       return true;
     }
     return !it->second.test(BucketMissOverflowBitIndex(filter_key),
+                            std::memory_order_relaxed) &&
+           !it->second.test(BucketMissCollisionBitIndex(filter_key),
                             std::memory_order_relaxed);
   }
 
   bool HasHashCollision(const uint32_t partition_id,
                         const uint64_t filter_key) const {
+    StateLock state_lock(*this);
     if (!HasBucketMissEntries()) {
       return false;
     }
@@ -779,14 +804,19 @@ struct HashFilterVersionState {
     return IsBucketMissAuthoritative(/*partition_id=*/0, filter_key);
   }
 
-  const std::shared_ptr<const CuckooFilter>* FindPartitionBaseFilter(
+  // Return a shared_ptr copy so the filter object remains alive after the
+  // state lock is released. A pointer into `partitions` can dangle when a
+  // concurrent load, eviction, or prune changes that map.
+  std::shared_ptr<const CuckooFilter> FindPartitionBaseFilter(
       const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     const auto it = partitions.find(partition_id);
-    return it == partitions.end() ? nullptr : &it->second;
+    return it == partitions.end() ? nullptr : it->second;
   }
 
   void SetPartitionBaseFilter(const uint32_t partition_id,
                               std::shared_ptr<const CuckooFilter> filter) {
+    StateLock state_lock(*this);
     if (filter == nullptr) {
       partitions.erase(partition_id);
     } else {
@@ -796,11 +826,13 @@ struct HashFilterVersionState {
   }
 
   bool IsPartitionUnavailable(const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     return unavailable_partitions.find(partition_id) !=
            unavailable_partitions.end();
   }
 
   void MarkPartitionUnavailable(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     {
       std::lock_guard<std::mutex> lock(partition_loading_mutex_);
       if (partition_loading_.erase(partition_id) > 0) {
@@ -816,6 +848,7 @@ struct HashFilterVersionState {
   }
 
   void ClearPartitionUnavailable(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     if (unavailable_partitions.erase(partition_id) > 0) {
       unavailable_partition_count_.fetch_sub(1, std::memory_order_relaxed);
     }
@@ -828,18 +861,24 @@ struct HashFilterVersionState {
   }
 
   void MarkPartitionInexactMiss(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     if (inexact_miss_partitions.insert(partition_id).second) {
       inexact_miss_partition_count_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
   void ClearPartitionInexactMiss(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     if (inexact_miss_partitions.erase(partition_id) > 0) {
       inexact_miss_partition_count_.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 
   void CopyPartitionMissStateFrom(const HashFilterVersionState& other) {
+    if (this == &other) {
+      return;
+    }
+    std::scoped_lock state_lock(state_mutex_, other.state_mutex_);
     unavailable_partitions = other.unavailable_partitions;
     inexact_miss_partitions = other.inexact_miss_partitions;
     unavailable_partition_count_.store(
@@ -851,6 +890,7 @@ struct HashFilterVersionState {
   }
 
   bool TryBeginPartitionLoad(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     std::lock_guard<std::mutex> lock(partition_loading_mutex_);
     if (partition_loading_.find(partition_id) != partition_loading_.end()) {
       return false;
@@ -866,6 +906,7 @@ struct HashFilterVersionState {
 
   void FinishPartitionLoad(const uint32_t partition_id,
                            const bool load_succeeded) {
+    StateLock state_lock(*this);
     {
       std::lock_guard<std::mutex> lock(partition_loading_mutex_);
       if (partition_loading_.erase(partition_id) > 0) {
@@ -881,8 +922,9 @@ struct HashFilterVersionState {
       return;
     }
 
-    const auto* base_filter = FindPartitionBaseFilter(partition_id);
-    if (load_succeeded && base_filter != nullptr && *base_filter != nullptr) {
+    const auto base_filter = partitions.find(partition_id);
+    if (load_succeeded && base_filter != partitions.end() &&
+        base_filter->second != nullptr) {
       runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
       runtime_state.base_loaded = true;
       runtime_state.RefreshBenefitScore();
@@ -901,33 +943,50 @@ struct HashFilterVersionState {
     return partition_loading_.find(partition_id) != partition_loading_.end();
   }
 
-  const HashFilterPartitionRuntimeState* FindPartitionRuntimeState(
+  std::optional<HashFilterPartitionRuntimeState> FindPartitionRuntimeState(
       const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     const auto it = partition_runtime_states.find(partition_id);
-    return it == partition_runtime_states.end() ? nullptr : &it->second;
+    if (it == partition_runtime_states.end()) {
+      return std::nullopt;
+    }
+    return it->second;
   }
 
-  HashFilterPartitionRuntimeState& MutablePartitionRuntimeState(
-      const uint32_t partition_id) {
-    return partition_runtime_states[partition_id];
+  void TouchPartitionLastAccess(const uint32_t partition_id,
+                                const uint64_t now_micros) {
+    StateLock state_lock(*this);
+    const auto it = partition_runtime_states.find(partition_id);
+    if (it != partition_runtime_states.end()) {
+      it->second.SetLastAccessMicros(now_micros);
+    }
+  }
+
+  template <typename Function>
+  void UpdatePartitionRuntimeState(const uint32_t partition_id,
+                                   Function&& function) {
+    StateLock state_lock(*this);
+    function(partition_runtime_states[partition_id]);
   }
 
   HashFilterPartitionState GetPartitionState(
       const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     HashFilterPartitionState partition_state;
     partition_state.partition_id = partition_id;
 
-    const auto* runtime_state = FindPartitionRuntimeState(partition_id);
-    if (runtime_state != nullptr) {
-      partition_state.runtime = *runtime_state;
+    const auto runtime_state = partition_runtime_states.find(partition_id);
+    if (runtime_state != partition_runtime_states.end()) {
+      partition_state.runtime = runtime_state->second;
     }
 
-    const auto* base_filter = FindPartitionBaseFilter(partition_id);
-    if (base_filter != nullptr && *base_filter != nullptr) {
-      partition_state.AttachBaseView(*base_filter);
+    const auto base_filter = partitions.find(partition_id);
+    if (base_filter != partitions.end() && base_filter->second != nullptr) {
+      partition_state.AttachBaseView(base_filter->second);
     }
 
-    partition_state.unavailable = IsPartitionUnavailable(partition_id);
+    partition_state.unavailable =
+        unavailable_partitions.find(partition_id) != unavailable_partitions.end();
     if (partition_state.unavailable) {
       partition_state.runtime.residency_state =
           HashFilterPartitionResidencyState::kUnavailable;
@@ -938,6 +997,7 @@ struct HashFilterVersionState {
   }
 
   void ApplyPartitionState(const HashFilterPartitionState& partition_state) {
+    StateLock state_lock(*this);
     const uint32_t partition_id = partition_state.partition_id;
 
     if (partition_state.base_view == nullptr) {
@@ -991,6 +1051,7 @@ struct HashFilterVersionState {
 
   bool RecordBucketMissBitIndex(const uint32_t partition_id,
                                 const size_t bit_index) const {
+    StateLock state_lock(*this);
     assert(bit_index < bucket_miss_bucket_count_);
     std::lock_guard<std::mutex> lock(bucket_miss_mutex_);
     auto [it, inserted] = bucket_miss_buckets_.try_emplace(
@@ -1012,18 +1073,25 @@ struct HashFilterVersionState {
   }
 
   void ClearBucketMissBits(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     std::lock_guard<std::mutex> lock(bucket_miss_mutex_);
     if (bucket_miss_buckets_.erase(partition_id) > 0) {
       bucket_miss_partition_count_.fetch_sub(1, std::memory_order_relaxed);
     }
     bucket_miss_counts_.erase(partition_id);
-    auto& runtime_state = MutablePartitionRuntimeState(partition_id);
-    runtime_state.bucket_miss_count = 0;
-    runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
-    runtime_state.RefreshBenefitScore();
+    UpdatePartitionRuntimeState(partition_id, [&](auto& runtime_state) {
+      runtime_state.bucket_miss_count = 0;
+      runtime_state.bucket_miss_bucket_count = bucket_miss_bucket_count_;
+      runtime_state.RefreshBenefitScore();
+    });
   }
 
   void CopyBucketMissBitsFrom(const HashFilterVersionState& other) {
+    if (this == &other) {
+      return;
+    }
+    std::scoped_lock state_lock(state_mutex_, other.state_mutex_,
+                                bucket_miss_mutex_, other.bucket_miss_mutex_);
     assert(bucket_miss_bucket_count_ == other.bucket_miss_bucket_count_);
     bucket_miss_buckets_ = other.bucket_miss_buckets_;
     bucket_miss_counts_ = other.bucket_miss_counts_;
@@ -1035,6 +1103,7 @@ struct HashFilterVersionState {
   size_t BucketMissBucketCount() const { return bucket_miss_bucket_count_; }
 
   uint32_t BucketMissSetCount(const uint32_t partition_id) const {
+    StateLock state_lock(*this);
     if (!HasBucketMissEntries()) {
       return 0;
     }
@@ -1044,6 +1113,7 @@ struct HashFilterVersionState {
   }
 
   void SyncPartitionResidencyProfile(const uint32_t partition_id) {
+    StateLock state_lock(*this);
     auto& runtime_state = partition_runtime_states[partition_id];
     if (!HasBucketMissEntries()) {
       runtime_state.bucket_miss_count = 0;
@@ -1058,6 +1128,7 @@ struct HashFilterVersionState {
 
   bool HasInactivePartitionState(
       const std::unordered_set<uint32_t>& active_partitions) const {
+    StateLock state_lock(*this);
     const auto inactive = [&](const uint32_t partition_id) {
       return active_partitions.find(partition_id) == active_partitions.end();
     };
@@ -1111,6 +1182,7 @@ struct HashFilterVersionState {
 
   void PruneToActivePartitions(
       const std::unordered_set<uint32_t>& active_partitions) {
+    StateLock state_lock(*this);
     for (auto it = partitions.begin(); it != partitions.end();) {
       if (active_partitions.find(it->first) == active_partitions.end()) {
         it = partitions.erase(it);
@@ -1177,6 +1249,7 @@ struct HashFilterVersionState {
   }
 
   size_t BucketMissCacheBytes() const {
+    StateLock state_lock(*this);
     if (!HasBucketMissEntries()) {
       return 0;
     }
@@ -1187,9 +1260,15 @@ struct HashFilterVersionState {
     return bytes;
   }
 
-  const std::unordered_map<uint32_t, BucketMissBitSet>& BucketMissBitSets()
-      const {
-    return bucket_miss_buckets_;
+  std::vector<uint32_t> BucketMissPartitionIds() const {
+    StateLock state_lock(*this);
+    std::lock_guard<std::mutex> lock(bucket_miss_mutex_);
+    std::vector<uint32_t> partition_ids;
+    partition_ids.reserve(bucket_miss_buckets_.size());
+    for (const auto& [partition_id, _] : bucket_miss_buckets_) {
+      partition_ids.push_back(partition_id);
+    }
+    return partition_ids;
   }
 
   uint64_t generation = 0;
@@ -1207,6 +1286,8 @@ struct HashFilterVersionState {
   // Partitions unavailable for fast path due to load, validation, or mapping
   // failures. These partitions must immediately route to fallback lookup.
   std::unordered_set<uint32_t> unavailable_partitions;
+
+  mutable std::recursive_mutex state_mutex_;
 
   // Per-partition single-flight load gate. At most one in-flight loader is
   // allowed for each partition.

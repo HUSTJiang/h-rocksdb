@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,12 @@ class HashRouteShardBuilder {
     }
     if (!sections_.empty() && sections_.back().partition_id == partition_id) {
       Section& section = sections_.back();
+      const size_t max_size = std::numeric_limits<size_t>::max();
+      if (count > (max_size - section.payload.size()) / kEncodedEntrySize) {
+        // Reserving metadata is only an optimization. A corrupt or overflowed
+        // estimate must never turn into an oversized allocation request.
+        return;
+      }
       section.payload.reserve(section.payload.size() +
                               count * kEncodedEntrySize);
       return;
@@ -37,6 +44,9 @@ class HashRouteShardBuilder {
 
     for (auto& hint : reserve_hints_) {
       if (hint.partition_id == partition_id) {
+        if (count > std::numeric_limits<size_t>::max() - hint.count) {
+          return;
+        }
         hint.count += count;
         return;
       }
@@ -44,24 +54,37 @@ class HashRouteShardBuilder {
     reserve_hints_.push_back(ReserveHint{partition_id, count});
   }
 
-  void Add(const uint32_t partition_id, const uint32_t hash_value,
-           const HashFilterEntry& entry) {
+  Status Add(const uint32_t partition_id, const uint32_t hash_value,
+             const HashFilterEntry& entry) {
     if (!sections_.empty() && sections_.back().partition_id == partition_id) {
       Section& section = sections_.back();
       EncodeEntry(&section.payload, hash_value, entry);
       ++entry_count_;
-      return;
+      return Status::OK();
+    }
+    if (!sections_.empty() && partition_id < sections_.back().partition_id) {
+      return Status::Corruption(
+          "hash route sections are not ordered by partition");
+    }
+    for (const auto& section : sections_) {
+      if (section.partition_id == partition_id) {
+        return Status::Corruption(
+            "hash route partition appears in multiple sections");
+      }
     }
 
     sections_.push_back(Section{});
     Section& section = sections_.back();
     section.partition_id = partition_id;
     const size_t reserve_entries = ConsumeReserveHint(partition_id);
-    if (reserve_entries > 0) {
+    if (reserve_entries > 0 &&
+        reserve_entries <= std::numeric_limits<size_t>::max() /
+                               kEncodedEntrySize) {
       section.payload.reserve(reserve_entries * kEncodedEntrySize);
     }
     EncodeEntry(&section.payload, hash_value, entry);
     ++entry_count_;
+    return Status::OK();
   }
 
   bool empty() const { return sections_.empty(); }
@@ -159,6 +182,12 @@ class HashRouteShardBuilder {
     uint32_t handle_count = 0;
     if (!GetVarint32(&payload, &handle_count)) {
       return Status::Corruption("bad hash route data block handle count");
+    }
+    // Every encoded BlockHandle consumes at least one byte. Check this before
+    // reserve() so a corrupt SST cannot request an unbounded allocation.
+    if (handle_count > payload.size()) {
+      return Status::Corruption(
+          "hash route data block handle count exceeds payload");
     }
     handles->reserve(handle_count);
     for (uint32_t i = 0; i < handle_count; ++i) {

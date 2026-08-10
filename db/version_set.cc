@@ -424,7 +424,7 @@ class HashFilePicker {
         search_ended_(false),
         current_partition_files_(nullptr) {
     // Extract hash value from user key for partition lookup
-    if (user_key_.size() >= HashKeyAdapter::kPrefixLen) {
+    if (HashKeyAdapter::IsValidStoredUserKey(user_key_)) {
       hash_value_ = HashKeyAdapter::ExtractHashValue(user_key_);
     } else {
       search_ended_ = true;
@@ -438,6 +438,10 @@ class HashFilePicker {
       if (current_partition_files_ != nullptr &&
           curr_file_index_ < current_partition_files_->size()) {
         FileMetaData* file_meta = (*current_partition_files_)[curr_file_index_];
+        if (file_meta == nullptr) {
+          ++curr_file_index_;
+          continue;
+        }
 
         // Build cached FdWithKeyRange
         cached_fd_.fd = file_meta->fd;
@@ -502,8 +506,13 @@ class HashFilePicker {
         continue;
       }
 
-      uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
-          fanout_, curr_logical_level_, hash_value_);
+      uint32_t partition_id = 0;
+      if (!HashTreeRouting::TryGlobalPartitionIndex(
+              fanout_, static_cast<uint32_t>(curr_logical_level_), hash_value_,
+              &partition_id)) {
+        search_ended_ = true;
+        return;
+      }
 
       auto it = files_by_partition_->find(partition_id);
       if (it != files_by_partition_->end() && !it->second.empty()) {
@@ -584,9 +593,12 @@ const std::vector<FileMetaData*>* FindHashPartitionFiles(
     return nullptr;
   }
 
-  const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
-      storage_info.hash_fanout(), static_cast<uint32_t>(logical_level),
-      hash_value);
+  uint32_t partition_id = 0;
+  if (!HashTreeRouting::TryGlobalPartitionIndex(
+          storage_info.hash_fanout(), static_cast<uint32_t>(logical_level),
+          hash_value, &partition_id)) {
+    return nullptr;
+  }
   const auto& files_by_partition = storage_info.FilesByPartition();
   const auto it = files_by_partition.find(partition_id);
   return it == files_by_partition.end() ? nullptr : &it->second;
@@ -830,7 +842,7 @@ bool TryHashFastPath(
   if (authoritative_miss_logical_level_mask != nullptr) {
     *authoritative_miss_logical_level_mask = 0;
   }
-  if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+  if (!HashKeyAdapter::IsValidStoredUserKey(user_key)) {
     return false;
   }
 
@@ -916,12 +928,6 @@ bool TryHashFastPath(
       if (has_unavailable_partitions &&
           hash_filter_state->IsPartitionUnavailable(partition_id)) {
         return HashFilterLookupResult::kUnavailable;
-      }
-
-      const auto* base_filter =
-          hash_filter_state->FindPartitionBaseFilter(partition_id);
-      if (base_filter == nullptr || *base_filter == nullptr) {
-        return HashFilterLookupResult::kMiss;
       }
 
       return filter_mgr->LookupInFilter(hash_filter_state, partition_id,
@@ -1579,7 +1585,7 @@ Version::route_path_location_cache() const {
 }
 
 Version::~Version() {
-  assert(refs_ == 0);
+  assert(refs_.load(std::memory_order_relaxed) == 0);
 
   // Remove from linked list
   prev_->next_ = next_;
@@ -3072,6 +3078,12 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
   }
 
   const bool hash_compaction_enabled = UsesHashCompaction(cfd_);
+  if (hash_compaction_enabled &&
+      !HashKeyAdapter::IsValidStoredUserKey(user_key)) {
+    *status = Status::Corruption(
+        "hash index lookup received an invalid stored hash prefix");
+    return;
+  }
   const unsigned int hash_bottom_level =
       hash_compaction_enabled
           ? static_cast<unsigned int>(
@@ -3245,7 +3257,7 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
       early_return = RunPickerLoop(&fp, should_stop, probe_file);
     } else {
       const int num_hash_levels = storage_info_.num_levels() - 1;
-      if (user_key.size() < HashKeyAdapter::kPrefixLen) {
+      if (!HashKeyAdapter::IsValidStoredUserKey(user_key)) {
         HashFilePicker fp(user_key, &storage_info_.FilesByPartition(),
                           storage_info_.hash_fanout(), /*min_logical_level=*/0,
                           storage_info_.num_levels() - 1,
@@ -3957,7 +3969,7 @@ void VersionStorageInfo::GenerateLevelFilesBrief() {
   }
 }
 
-void VersionStorageInfo::PrepareForVersionAppend(
+Status VersionStorageInfo::PrepareForVersionAppend(
     const ImmutableOptions& immutable_options,
     const MutableCFOptions& mutable_cf_options,
     bool enable_hash_partitioning) {
@@ -3979,12 +3991,12 @@ void VersionStorageInfo::PrepareForVersionAppend(
   }
   GenerateFileLocationIndex();
   UpdateHasRangeDeletions();
-  GenerateFilesByPartition(immutable_options, enable_hash_partitioning);
+  return GenerateFilesByPartition(immutable_options, enable_hash_partitioning);
 }
 
-void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
-                            bool update_stats,
-                            bool recovering_hash_filters) {
+Status Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
+                              bool update_stats,
+                              bool recovering_hash_filters) {
   TEST_SYNC_POINT_CALLBACK(
       "Version::PrepareAppend:forced_check",
       reinterpret_cast<void*>(&storage_info_.force_consistency_checks_));
@@ -3994,14 +4006,17 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
     UpdateAccumulatedStats();
   }
 
-  storage_info_.PrepareForVersionAppend(*cfd_->ioptions(), mutable_cf_options,
-                                        hash_compaction_enabled);
+  Status status = storage_info_.PrepareForVersionAppend(
+      *cfd_->ioptions(), mutable_cf_options, hash_compaction_enabled);
+  if (!status.ok()) {
+    return status;
+  }
   (void)recovering_hash_filters;
 
   if (!hash_compaction_enabled) {
     route_path_location_cache_.reset();
     hash_filter_state_.reset();
-    return;
+    return Status::OK();
   }
 
   if (storage_info_.num_levels() > 1) {
@@ -4029,6 +4044,7 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
             cfd_->internal_comparator(), mutable_cf_options.prefix_extractor);
   }
   PruneHashFilterStateToStorage(&hash_filter_state_, storage_info_);
+  return Status::OK();
 }
 
 bool Version::MaybeInitializeFileMetaData(FileMetaData* file_meta) {
@@ -5143,27 +5159,38 @@ void VersionStorageInfo::UpdateHasRangeDeletions() {
   }
 }
 
-void VersionStorageInfo::GenerateFilesByPartition(
+Status VersionStorageInfo::GenerateFilesByPartition(
     const ImmutableOptions& immutable_options,
     bool enable_hash_partitioning) {
   files_by_partition_.clear();
   if (!enable_hash_partitioning) {
     hash_fanout_ = 0;
-    return;
+    return Status::OK();
   }
   hash_fanout_ = immutable_options.hash_fanout;
 
   if (!HashTreeRouting::IsValidFanout(hash_fanout_)) {
-    return;
+    return Status::InvalidArgument("invalid hash fanout for file partitioning");
   }
 
   const uint32_t bottom_level =
       static_cast<uint32_t>(std::max(0, num_levels_ - 1));
+  if (!HashTreeRouting::IsValidLevel(hash_fanout_, bottom_level)) {
+    return Status::Corruption(
+        "hash index version has an invalid logical-level geometry");
+  }
   for (int physical_level = 0; physical_level < num_levels_; ++physical_level) {
     for (FileMetaData* f : files_[physical_level]) {
+      if (f == nullptr) {
+        return Status::Corruption(
+            "hash index version contains null file metadata");
+      }
       const Slice smallest_user_key = f->smallest.user_key();
-      if (smallest_user_key.size() < HashKeyAdapter::kPrefixLen) {
-        continue;
+      const Slice largest_user_key = f->largest.user_key();
+      if (!HashKeyAdapter::IsValidStoredUserKey(smallest_user_key) ||
+          !HashKeyAdapter::IsValidStoredUserKey(largest_user_key)) {
+        return Status::Corruption(
+            "hash index version contains an invalid stored hash prefix");
       }
       const uint32_t smallest_hash =
           HashKeyAdapter::ExtractHashValue(smallest_user_key);
@@ -5177,11 +5204,24 @@ void VersionStorageInfo::GenerateFilesByPartition(
       if (physical_level != 0 && f->logical_level != logical_level) {
         f->logical_level = logical_level;
       }
-      if (logical_level != bottom_level ||
-          f->largest.user_key().size() < HashKeyAdapter::kPrefixLen) {
-        const uint32_t partition_id = HashTreeRouting::GlobalPartitionIndex(
-            hash_fanout_, logical_level, smallest_hash);
-        files_by_partition_[partition_id].push_back(f);
+      uint32_t smallest_partition = 0;
+      uint32_t largest_partition = 0;
+      if (!HashTreeRouting::TryGlobalPartitionIndex(
+              hash_fanout_, logical_level, smallest_hash,
+              &smallest_partition) ||
+          !HashTreeRouting::TryGlobalPartitionIndex(
+              hash_fanout_, logical_level,
+              HashKeyAdapter::ExtractHashValue(largest_user_key),
+              &largest_partition)) {
+        return Status::Corruption(
+            "hash index version contains an invalid logical level");
+      }
+      if (logical_level != bottom_level) {
+        if (smallest_partition != largest_partition) {
+          return Status::Corruption(
+              "hash index SST spans multiple logical partitions");
+        }
+        files_by_partition_[smallest_partition].push_back(f);
         continue;
       }
 
@@ -5190,14 +5230,13 @@ void VersionStorageInfo::GenerateFilesByPartition(
       // covered child conclude that no bottom candidate exists. Non-bottom
       // SSTs remain partition-local by construction, so only bottom files
       // need this range expansion.
-      const uint32_t largest_hash =
-          HashKeyAdapter::ExtractHashValue(f->largest.user_key());
-      const uint32_t partition_bits =
-          FloorLog2(hash_fanout_) * (bottom_level + 1);
-      const uint32_t first_bucket = smallest_hash >> (32 - partition_bits);
-      const uint32_t last_bucket = largest_hash >> (32 - partition_bits);
+      const uint32_t first_bucket =
+          HashTreeRouting::PartitionBucketIndex(smallest_partition);
+      const uint32_t last_bucket =
+          HashTreeRouting::PartitionBucketIndex(largest_partition);
       if (last_bucket < first_bucket) {
-        continue;
+        return Status::Corruption(
+            "hash index SST has inverted physical hash bounds");
       }
       for (uint32_t bucket = first_bucket; bucket <= last_bucket; ++bucket) {
         files_by_partition_[HashTreeRouting::EncodePartitionId(bottom_level,
@@ -5242,6 +5281,7 @@ void VersionStorageInfo::GenerateFilesByPartition(
                 return a->fd.GetNumber() > b->fd.GetNumber();
               });
   }
+  return Status::OK();
 }
 
 void VersionStorageInfo::UpdateOldestSnapshot(SequenceNumber seqnum) {
@@ -5275,12 +5315,14 @@ void VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction() {
   last_oldest_snapshot_seqnum_mark_bottommost_compaction_ = oldest_snapshot_seqnum_;
 }
 
-void Version::Ref() { ++refs_; }
+void Version::Ref() {
+  refs_.fetch_add(1, std::memory_order_relaxed);
+}
 
 bool Version::Unref() {
-  assert(refs_ >= 1);
-  --refs_;
-  if (refs_ == 0) {
+  const int old_refs = refs_.fetch_sub(1, std::memory_order_acq_rel);
+  assert(old_refs >= 1);
+  if (old_refs == 1) {
     delete this;
     return true;
   }
@@ -6169,11 +6211,11 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   v->storage_info_.SetFinalized();
 
   // Make "v" current
-  assert(v->refs_ == 0);
+  assert(v->refs_.load(std::memory_order_relaxed) == 0);
   Version* current = column_family_data->current();
   assert(v != current);
   if (current != nullptr) {
-    assert(current->refs_ > 0);
+    assert(current->refs_.load(std::memory_order_relaxed) > 0);
     current->Unref();
   }
   column_family_data->SetCurrent(v);
@@ -6555,8 +6597,11 @@ Status VersionSet::ProcessManifestWrites(
         constexpr bool update_stats = true;
 
         for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
-          versions[i]->PrepareAppend(*mutable_cf_options_ptrs[i], update_stats,
-                                     recovering_hash_filters);
+          s = versions[i]->PrepareAppend(*mutable_cf_options_ptrs[i],
+                                         update_stats, recovering_hash_filters);
+          if (!s.ok()) {
+            break;
+          }
         }
       }
 
@@ -6707,7 +6752,16 @@ Status VersionSet::ProcessManifestWrites(
       assert(batch_edits.size() == 1);
       assert(new_cf_options != nullptr);
       assert(max_last_sequence == descriptor_last_sequence_);
-      CreateColumnFamily(*new_cf_options, first_writer.edit_list.front());
+      ColumnFamilyData* new_cfd = nullptr;
+      s = CreateColumnFamily(*new_cf_options, first_writer.edit_list.front(),
+                             &new_cfd);
+      if (!s.ok()) {
+        ROCKS_LOG_ERROR(
+            db_options_->info_log,
+            "Failed to install newly created column family %s: %s",
+            first_writer.edit_list.front()->column_family_name_.c_str(),
+            s.ToString().c_str());
+      }
     } else if (first_writer.edit_list.front()->is_column_family_drop_) {
       assert(batch_edits.size() == 1);
       assert(max_last_sequence == descriptor_last_sequence_);
@@ -8343,9 +8397,12 @@ void VersionSet::GetObsoleteFiles(std::vector<ObsoleteFileInfo>* files,
   obsolete_manifests_.swap(*manifest_filenames);
 }
 
-ColumnFamilyData* VersionSet::CreateColumnFamily(
-    const ColumnFamilyOptions& cf_options, const VersionEdit* edit) {
+Status VersionSet::CreateColumnFamily(const ColumnFamilyOptions& cf_options,
+                                      const VersionEdit* edit,
+                                      ColumnFamilyData** cfd) {
   assert(edit->is_column_family_add_);
+  assert(cfd != nullptr);
+  *cfd = nullptr;
   const ColumnFamilyOptions sanitized_cf_options = SanitizeOptionsForCFName(
       *db_options_, cf_options, edit->column_family_name_);
 
@@ -8365,7 +8422,24 @@ ColumnFamilyData* VersionSet::CreateColumnFamily(
 
   constexpr bool update_stats = false;
 
-  v->PrepareAppend(*new_cfd->GetLatestMutableCFOptions(), update_stats);
+  const Status prepare_status =
+      v->PrepareAppend(*new_cfd->GetLatestMutableCFOptions(), update_stats);
+  if (!prepare_status.ok()) {
+    ROCKS_LOG_ERROR(
+        db_options_->info_log,
+        "Failed to prepare initial version for column family %s: %s",
+        edit->column_family_name_.c_str(), prepare_status.ToString().c_str());
+    delete v;
+    // The new CFD owns no published Version yet. Remove non-default CFs from
+    // the set before dropping the constructor reference. For the default CF,
+    // leave cleanup to ColumnFamilySet destruction because SetDropped() is
+    // intentionally not valid for CF id 0.
+    if (new_cfd->GetID() != 0) {
+      new_cfd->SetDropped();
+    }
+    new_cfd->UnrefAndTryDelete();
+    return prepare_status;
+  }
 
   AppendVersion(new_cfd, v);
   // GetLatestMutableCFOptions() is safe here without mutex since the
@@ -8373,7 +8447,8 @@ ColumnFamilyData* VersionSet::CreateColumnFamily(
   new_cfd->CreateNewMemtable(*new_cfd->GetLatestMutableCFOptions(),
                              LastSequence());
   new_cfd->SetLogNumber(edit->log_number_);
-  return new_cfd;
+  *cfd = new_cfd;
+  return Status::OK();
 }
 
 uint64_t VersionSet::GetNumLiveVersions(Version* dummy_versions) {

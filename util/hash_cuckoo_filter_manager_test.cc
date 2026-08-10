@@ -285,10 +285,9 @@ TEST_F(HashCuckooFilterManagerTest,
                                     delta, /*generation=*/1,
                                     /*storage_info=*/nullptr,
                                     /*hash_fanout=*/4);
-  const auto* filter = state->FindPartitionBaseFilter(kPartition);
+  const auto filter = state->FindPartitionBaseFilter(kPartition);
   ASSERT_NE(filter, nullptr);
-  ASSERT_NE(*filter, nullptr);
-  ASSERT_EQ((*filter)->ExactRouteHashBits(), 30U);
+  ASSERT_EQ(filter->ExactRouteHashBits(), 30U);
   AssertLookupHit(&mgr, state, kPartition, kRawHash, /*kse=*/7);
 }
 
@@ -307,10 +306,9 @@ TEST_F(HashCuckooFilterManagerTest,
                                     delta, /*generation=*/1,
                                     /*storage_info=*/nullptr,
                                     /*hash_fanout=*/2);
-  const auto* filter = state->FindPartitionBaseFilter(kPartition);
+  const auto filter = state->FindPartitionBaseFilter(kPartition);
   ASSERT_NE(filter, nullptr);
-  ASSERT_NE(*filter, nullptr);
-  ASSERT_EQ((*filter)->ExactRouteHashBits(), 31U);
+  ASSERT_EQ(filter->ExactRouteHashBits(), 31U);
   AssertLookupHit(&mgr, state, kPartition, kRawHash, /*kse=*/7);
 }
 
@@ -446,13 +444,13 @@ TEST_F(HashCuckooFilterManagerTest, PruneToActivePartitionsDropsStaleState) {
   HashFilterEntry entry;
   ASSERT_EQ(cuckoofilter::Ok, active_it->second->Contain(101, &entry));
   ASSERT_EQ(KSE{7}, entry.kse);
-  ASSERT_NE(nullptr, state->FindPartitionRuntimeState(kActivePartition));
+  ASSERT_TRUE(state->FindPartitionRuntimeState(kActivePartition).has_value());
   ASSERT_FALSE(state->IsBucketMissAuthoritative(kActivePartition,
                                                 kActiveOverflowKey));
   ASSERT_EQ(1U, state->BucketMissSetCount(kActivePartition));
 
   ASSERT_EQ(state->partitions.end(), state->partitions.find(kStalePartition));
-  ASSERT_EQ(nullptr, state->FindPartitionRuntimeState(kStalePartition));
+  ASSERT_FALSE(state->FindPartitionRuntimeState(kStalePartition).has_value());
   ASSERT_TRUE(state->IsPartitionMissAuthoritative(kStalePartition));
   ASSERT_TRUE(state->IsBucketMissAuthoritative(kStalePartition,
                                                kStaleOverflowKey));
@@ -751,6 +749,7 @@ TEST_F(HashCuckooFilterManagerTest,
   ASSERT_NE(state, nullptr);
   ASSERT_FALSE(state->IsBucketMissAuthoritative(/*partition_id=*/0,
                                                 unencodable_key));
+  ASSERT_FALSE(state->HasHashCollision(/*partition_id=*/0, unencodable_key));
 }
 
 TEST_F(HashCuckooFilterManagerTest,
@@ -1378,8 +1377,9 @@ TEST_F(HashCuckooFilterManagerTest,
     ASSERT_TRUE(loaded);
     ASSERT_FALSE(state->IsPartitionLoading(/*partition_id=*/4));
 
-    const auto* runtime_state = state->FindPartitionRuntimeState(/*partition_id=*/4);
-    ASSERT_NE(runtime_state, nullptr);
+    const auto runtime_state =
+        state->FindPartitionRuntimeState(/*partition_id=*/4);
+    ASSERT_TRUE(runtime_state.has_value());
     ASSERT_TRUE(runtime_state->base_loaded);
     ASSERT_EQ(runtime_state->residency_state,
         HashFilterPartitionResidencyState::kHot);

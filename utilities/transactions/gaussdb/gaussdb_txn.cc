@@ -6,6 +6,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "logging/logging.h"
 #include "rocksdb/status.h"
 #include "util/cast_util.h"
@@ -1056,9 +1057,21 @@ Iterator* GaussdbTxn::GetIterator(const ReadOptions& options,
   Iterator* db_iter = gaussdb_->NewIterator(options, column_family, this);
   assert(db_iter);
 
-  active_iterators_.push_back(db_iter);
-  db_iter->RegisterCleanup(CleanupGaussdbTxnWBWIIterator, this, db_iter);
-  return db_iter;
+  // Hash Index CF iterators translate physical hash-prefixed keys back to
+  // logical keys. Merge the transaction's logical-key batch only on that
+  // path: other column families, and index CFs with hash_fanout == 0, retain
+  // their existing GaussDB iterator semantics.
+  if (!UsesHashCompaction(column_family)) {
+    active_iterators_.push_back(db_iter);
+    db_iter->RegisterCleanup(CleanupGaussdbTxnWBWIIterator, this, db_iter);
+    return db_iter;
+  }
+
+  Iterator* iter =
+      write_batch_.NewIteratorWithBase(column_family, db_iter, &options);
+  active_iterators_.push_back(iter);
+  iter->RegisterCleanup(CleanupGaussdbTxnWBWIIterator, this, iter);
+  return iter;
 }
 
 void GaussdbTxn::RegisterAllversionIterator(AllVersionsIterator *iter)

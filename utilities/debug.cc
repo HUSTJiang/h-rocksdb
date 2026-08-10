@@ -6,7 +6,9 @@
 
 #include "rocksdb/utilities/debug.h"
 
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/hash_compaction_util.h"
 #include "rocksdb/utilities/options_type.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -79,15 +81,21 @@ Status GetAllKeyVersions(DB* db, ColumnFamilyHandle* cfh, Slice begin_key,
   key_versions->clear();
 
   DBImpl* idb = static_cast<DBImpl*>(db->GetRootDB());
-  auto icmp = InternalKeyComparator(idb->GetOptions(cfh).comparator);
+  auto* cfh_impl = static_cast<ColumnFamilyHandleImpl*>(cfh);
+  auto* cfd = cfh_impl->cfd();
+  const bool hash_index = UsesHashCompaction(cfd);
+  const Comparator* logical_comparator = cfd->logical_user_comparator();
   ReadOptions read_options;
   Arena arena;
   ScopedArenaIterator iter(
       idb->NewInternalIterator(read_options, &arena, kMaxSequenceNumber, cfh));
 
-  if (!begin_key.empty()) {
+  if (!begin_key.empty() && !hash_index) {
+    std::string physical_begin_key;
+    const Slice lookup_key =
+        MaybeHashPrefixLookupKey(cfd, begin_key, &physical_begin_key);
     InternalKey ikey;
-    ikey.SetMinPossibleForUserKey(begin_key);
+    ikey.SetMinPossibleForUserKey(lookup_key);
     iter->Seek(ikey.Encode());
   } else {
     iter->SeekToFirst();
@@ -102,12 +110,26 @@ Status GetAllKeyVersions(DB* db, ColumnFamilyHandle* cfh, Slice begin_key,
       return pik_status;
     }
 
-    if (!end_key.empty() &&
-        icmp.user_comparator()->Compare(ikey.user_key, end_key) > 0) {
+    if (hash_index && ikey.user_key.size() < HashKeyAdapter::kPrefixLen) {
+      return Status::Corruption(
+          "hash index debug iterator encountered a key without hash prefix");
+    }
+    const Slice logical_user_key =
+        hash_index ? HashKeyAdapter::StripStoredUserKey(ikey.user_key)
+                   : ikey.user_key;
+    if (hash_index) {
+      if ((!begin_key.empty() &&
+           logical_comparator->Compare(logical_user_key, begin_key) < 0) ||
+          (!end_key.empty() &&
+           logical_comparator->Compare(logical_user_key, end_key) > 0)) {
+        continue;
+      }
+    } else if (!end_key.empty() &&
+               logical_comparator->Compare(logical_user_key, end_key) > 0) {
       break;
     }
 
-    key_versions->emplace_back(ikey.user_key.ToString() /* _user_key */,
+    key_versions->emplace_back(logical_user_key.ToString() /* _user_key */,
                                iter->value().ToString() /* _value */,
                                ikey.sequence /* _sequence */,
                                static_cast<int>(ikey.type) /* _type */);

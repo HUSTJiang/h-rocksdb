@@ -434,6 +434,13 @@ class ColumnFamilyData {
   const Comparator* logical_user_comparator() const {
     return logical_user_comparator_;
   }
+  // Transaction-local hash Index CF keys do not have the physical hash prefix
+  // yet, but still need the same raw-byte tie-break as persisted keys.
+  const Comparator* write_batch_user_comparator() const {
+    return hash_index_write_batch_comparator_ != nullptr
+               ? hash_index_write_batch_comparator_.get()
+               : logical_user_comparator_;
+  }
   // thread-safe
   const InternalKeyComparator& internal_comparator() const {
     return internal_comparator_;
@@ -580,6 +587,7 @@ class ColumnFamilyData {
 
   const Comparator* const logical_user_comparator_;
   std::unique_ptr<Comparator> hash_index_comparator_;
+  std::unique_ptr<Comparator> hash_index_write_batch_comparator_;
   const InternalKeyComparator internal_comparator_;
   IntTblPropCollectorFactories int_tbl_prop_collector_factories_;
 

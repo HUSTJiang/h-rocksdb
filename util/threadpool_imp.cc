@@ -405,9 +405,16 @@ void ThreadPoolImpl::Impl::StartBGThreads() {
 void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
                                   std::function<void()>&& unschedule,
                                   void* tag) {
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
 
   if (exit_all_threads_) {
+    // A task submitted after shutdown has started will never enter queue_.
+    // Keep the scheduler contract by running its cancellation callback after
+    // releasing mu_; callers use this callback to release task-owned state.
+    lock.unlock();
+    if (unschedule) {
+      unschedule();
+    }
     return;
   }
 

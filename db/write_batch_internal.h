@@ -259,7 +259,10 @@ class WriteBatchInternal {
   static Status UpdateProtectionInfo(WriteBatch* wb, size_t bytes_per_key,
                                      uint64_t* checksum = nullptr);
 
-  static Status RewriteHashIndexDeleteRanges(
+  // Hash index CFs require DeleteRange expansion and normalize SingleDelete
+  // to Delete so index maintenance never depends on SingleDelete's pairing
+  // contract with a prior Put.
+  static Status RewriteHashIndexDeletes(
       const WriteBatch* source, uint32_t hash_index_cf_id,
       const Comparator* logical_comparator,
       const std::vector<std::string>& existing_keys,

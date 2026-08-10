@@ -135,8 +135,9 @@ void UpdatePartitionBenefitProfile(HashFilterVersionState* state,
   if (state == nullptr) {
     return;
   }
-  auto& runtime_state = state->MutablePartitionRuntimeState(partition_id);
-  runtime_state.SetBenefitProfile(sst_count, sst_bytes);
+  state->UpdatePartitionRuntimeState(partition_id, [&](auto& runtime_state) {
+    runtime_state.SetBenefitProfile(sst_count, sst_bytes);
+  });
   state->SyncPartitionResidencyProfile(partition_id);
 }
 
@@ -164,6 +165,9 @@ std::string EncodeStorageFingerprint(const VersionStorageInfo& storage_info) {
     std::vector<FileMetaData*> ordered_files = files;
     std::sort(ordered_files.begin(), ordered_files.end(),
               [](const FileMetaData* left, const FileMetaData* right) {
+                if (left == nullptr || right == nullptr) {
+                  return left == nullptr && right != nullptr;
+                }
                 if (left->fd.GetNumber() != right->fd.GetNumber()) {
                   return left->fd.GetNumber() < right->fd.GetNumber();
                 }
@@ -180,6 +184,13 @@ std::string EncodeStorageFingerprint(const VersionStorageInfo& storage_info) {
               });
 
     for (const auto* file : ordered_files) {
+      if (file == nullptr) {
+        // Keep malformed metadata fingerprints deterministic. The normal
+        // version-build path rejects null FileMetaData, but generation keys
+        // are also computed while handling recovery/error paths.
+        PutFixed32(&fingerprint, 0);
+        continue;
+      }
       PutFixed64(&fingerprint, file->fd.GetNumber());
       PutFixed32(&fingerprint, file->fd.GetPathId());
       PutFixed64(&fingerprint, file->fd.GetFileSize());
@@ -201,7 +212,7 @@ Status PublishStateSnapshots(
 
   std::vector<PartitionSnapshotRecord> records;
   records.reserve(state.partitions.size() + state.unavailable_partitions.size() +
-                  state.BucketMissBitSets().size());
+                  state.BucketMissPartitionIds().size());
 
   for (const auto& [partition_id, filter] : state.partitions) {
     if (filter == nullptr) {
@@ -228,7 +239,7 @@ Status PublishStateSnapshots(
     records.push_back(std::move(record));
   }
 
-  for (const auto& [partition_id, _] : state.BucketMissBitSets()) {
+  for (const uint32_t partition_id : state.BucketMissPartitionIds()) {
     PartitionSnapshotRecord bucket_miss_record;
     bucket_miss_record.partition_id = partition_id;
     bucket_miss_record.bucket_miss_bits = true;
@@ -274,10 +285,12 @@ std::shared_ptr<HashFilterVersionState> MakeUnavailableFallbackState(
     }
     fallback_state->MarkPartitionInexactMiss(partition_id);
     fallback_state->MarkPartitionUnavailable(partition_id);
-    auto& runtime_state =
-        fallback_state->MutablePartitionRuntimeState(partition_id);
-    runtime_state.base_loaded = false;
-    runtime_state.residency_state = HashFilterPartitionResidencyState::kUnavailable;
+    fallback_state->UpdatePartitionRuntimeState(
+        partition_id, [](auto& runtime_state) {
+          runtime_state.base_loaded = false;
+          runtime_state.residency_state =
+              HashFilterPartitionResidencyState::kUnavailable;
+        });
   }
   return fallback_state;
 }
@@ -350,6 +363,7 @@ std::shared_ptr<HashFilterVersionState> CloneVersionStateForCow(
   }
   auto cloned =
       mgr.NewVersionState(base_state->generation, base_state->generation_store_key);
+  HashFilterVersionState::StateLock base_lock(*base_state);
   cloned->partitions = base_state->partitions;
   cloned->partition_runtime_states = base_state->partition_runtime_states;
   cloned->CopyPartitionMissStateFrom(*base_state);
@@ -393,8 +407,8 @@ bool ShouldTriggerAuthoritativeRebuild(
   if (!IsOverflowBitsetPastRebuildThreshold(polluted_buckets, bucket_count)) {
     return false;
   }
-  const auto* runtime_state = state->FindPartitionRuntimeState(partition_id);
-  if (runtime_state != nullptr &&
+  const auto runtime_state = state->FindPartitionRuntimeState(partition_id);
+  if (runtime_state.has_value() &&
       runtime_state->last_authoritative_rebuild_generation != 0 &&
       options.min_generation_gap > 0 &&
       state->generation <=
@@ -448,10 +462,26 @@ Status ReadHashRouteEntriesFromTableCache(
       s = Status::NotFound("hash route shard unavailable");
     }
     if (s.ok()) {
+      if (handle == nullptr) {
+        return Status::Corruption(
+            "hash route table lookup returned a null cache handle");
+      }
       reader = table_cache->get_cache().Value(handle);
+      if (reader == nullptr) {
+        table_cache->get_cache().Release(handle);
+        handle = nullptr;
+        return Status::Corruption(
+            "hash route table lookup returned a null table reader");
+      }
     }
   }
   if (s.ok()) {
+    if (reader == nullptr) {
+      if (handle != nullptr) {
+        table_cache->get_cache().Release(handle);
+      }
+      return Status::Corruption("hash route table reader is null");
+    }
     auto* block_based_table = static_cast_with_check<BlockBasedTable>(reader);
     s = block_based_table->EnsureHashRouteDataBlockHandlesForRebuild(options);
     if (!s.ok()) {
@@ -466,6 +496,13 @@ Status ReadHashRouteEntriesFromTableCache(
     if (table_entry_count != nullptr) {
       *table_entry_count = 0;
       if (auto props = reader->GetTableProperties(); props != nullptr) {
+        if (props->num_range_deletions > props->num_entries) {
+          if (handle != nullptr) {
+            table_cache->get_cache().Release(handle);
+          }
+          return Status::Corruption(
+              "hash route table properties have invalid deletion counts");
+        }
         *table_entry_count = props->num_entries - props->num_range_deletions;
       }
     }
@@ -495,6 +532,12 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
     result.status = Status::InvalidArgument("storage has insufficient levels");
     return result;
   }
+  if (!HashTreeRouting::IsValidLayout(input_snapshot.hash_fanout,
+                                      input_snapshot.num_levels)) {
+    result.status = Status::Corruption(
+        "authoritative rebuild has invalid hash geometry");
+    return result;
+  }
   const uint32_t bottom_level =
       static_cast<uint32_t>(input_snapshot.num_levels - 1);
   if (HashTreeRouting::PartitionLevel(partition_id) >= bottom_level) {
@@ -511,20 +554,31 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
   result.sst_count = static_cast<uint32_t>(partition_files.size());
 
   std::unordered_map<uint32_t, HashFilterEntry> latest_entries;
-  for (const FileMetaData* file : partition_files) {
+  std::unordered_set<uint32_t> collision_hashes;
+  // FilesByPartition() orders non-bottom files newest-first. Merge in the
+  // opposite direction so a later assignment always represents the newest
+  // route entry, matching BuildVersionStateFromRouteShards().
+  for (auto file_it = partition_files.rbegin();
+       file_it != partition_files.rend(); ++file_it) {
+    const FileMetaData* file = *file_it;
+    std::unordered_set<uint32_t> file_hashes;
     ReadOptions read_options;
     size_t entries_in_file = 0;
     uint64_t table_entry_count = 0;
     Status s = ReadHashRouteEntriesFromTableCache(
         table_cache, read_options, internal_comparator, *file, partition_id,
         [&](uint32_t hash_value, const HashFilterEntry& entry) {
+          if (!file_hashes.insert(hash_value).second) {
+            // A table builder suppresses repeated versions of one user key
+            // within an SST. A repeated raw hash in this same SST therefore
+            // represents distinct logical keys and cannot use direct routing.
+            collision_hashes.insert(hash_value);
+          }
           const auto [it, inserted] = latest_entries.emplace(hash_value, entry);
           if (!inserted) {
-            // Separate SSTs commonly contain successive versions of the same
-            // user key. Route shards do not retain the full user key, so a
-            // repeated raw hash here cannot be distinguished from that normal
-            // case. Same-SST collisions are marked by the route-shard writer;
-            // across SSTs retain the newest route entry, matching ApplyDelta.
+            // Across SSTs, repeated hashes are normally successive versions
+            // of the same logical key. The reverse traversal makes the later
+            // assignment the newest route entry.
             it->second = entry;
           }
           ++entries_in_file;
@@ -550,6 +604,11 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
 
   result.post_compaction_unique_entries =
       static_cast<uint64_t>(latest_entries.size());
+  for (const uint32_t hash_value : collision_hashes) {
+    result.bucket_miss_inexact_keys.push_back(
+        HashFilterDelta::kHashCollisionMarker |
+        HashKeyAdapter::MakeFilterKey(hash_value));
+  }
   if (result.post_compaction_unique_entries == 0) {
     // Empty partition is safe: publish an empty filter and clear miss bits.
     result.filter = std::make_unique<CuckooFilter>(
@@ -600,6 +659,21 @@ AuthoritativeRebuildResult BuildAuthoritativeFilterFromSst(
 }
 
 struct AuthoritativeRebuildTaskContext {
+  ~AuthoritativeRebuildTaskContext() {
+    if (mgr != nullptr) {
+      // Release the Version/TableCache lifetime anchor before notifying the
+      // manager. The manager destructor uses that notification as the point
+      // at which it is safe for the owning ColumnFamilyData to destroy its
+      // remaining members.
+      keep_alive_token.reset();
+      uint32_t completed_partition = partition_id;
+      TEST_SYNC_POINT_CALLBACK(
+          "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskDone",
+          &completed_partition);
+      mgr->FinishAuthoritativeRebuild(partition_id);
+    }
+  }
+
   const HashCuckooFilterManager* mgr = nullptr;
   std::shared_ptr<HashFilterVersionState>* current_state = nullptr;
   uint32_t partition_id = 0;
@@ -612,6 +686,14 @@ struct AuthoritativeRebuildTaskContext {
   uint64_t expected_generation_key = 0;
   std::shared_ptr<void> keep_alive_token;
 };
+
+// Env::UnSchedule() invokes the registered callback only for work that was
+// still queued. The callback must own the same cleanup path as the worker:
+// deleting the context releases the Version keep-alive and clears the
+// manager's in-flight marker.
+void CancelAuthoritativeRebuildTask(void* arg) {
+  delete static_cast<AuthoritativeRebuildTaskContext*>(arg);
+}
 
 void RecordBucketMissInexactMark(
     const std::shared_ptr<HashFilterVersionState>& state,
@@ -708,31 +790,31 @@ void RunAuthoritativeRebuildTask(void* arg) {
   if (context == nullptr || context->mgr == nullptr) {
     return;
   }
+  if (context->current_state == nullptr ||
+      context->internal_comparator == nullptr) {
+    return;
+  }
   const HashCuckooFilterManager* mgr = context->mgr;
   const uint32_t partition_id = context->partition_id;
   TEST_SYNC_POINT_CALLBACK(
       "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskStart",
       const_cast<uint32_t*>(&partition_id));
-  const auto finish_guard = [&]() {
-    TEST_SYNC_POINT_CALLBACK(
-        "HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync:TaskDone",
-        const_cast<uint32_t*>(&partition_id));
-    mgr->FinishAuthoritativeRebuild(partition_id);
-  };
 
   const std::shared_ptr<HashFilterVersionState> current_snapshot =
       std::atomic_load(context->current_state);
-  if (!ShouldTriggerAuthoritativeRebuild(*mgr, current_snapshot, partition_id,
-                                         context->options,
-                                         context->after_compaction)) {
-    finish_guard();
-    return;
-  }
-  if (context->expected_generation_key != 0 && current_snapshot != nullptr &&
-      current_snapshot->generation_store_key != 0 &&
-      current_snapshot->generation_store_key != context->expected_generation_key) {
-    finish_guard();
-    return;
+  if (current_snapshot != nullptr) {
+    HashFilterVersionState::StateLock state_lock(*current_snapshot);
+    if (!ShouldTriggerAuthoritativeRebuild(*mgr, current_snapshot, partition_id,
+                                           context->options,
+                                           context->after_compaction)) {
+      return;
+    }
+    if (context->expected_generation_key != 0 &&
+        current_snapshot->generation_store_key != 0 &&
+        current_snapshot->generation_store_key !=
+            context->expected_generation_key) {
+      return;
+    }
   }
 
   AuthoritativeRebuildResult rebuild_result = BuildAuthoritativeFilterFromSst(
@@ -740,32 +822,30 @@ void RunAuthoritativeRebuildTask(void* arg) {
       *context->internal_comparator, context->prefix_extractor,
       partition_id);
   if (!rebuild_result.status.ok()) {
-    finish_guard();
     return;
   }
   if (!rebuild_result.rebuilt) {
-    finish_guard();
     return;
   }
 
   std::shared_ptr<HashFilterVersionState> before_cas =
       std::atomic_load(context->current_state);
-  if (!ShouldTriggerAuthoritativeRebuild(*mgr, before_cas, partition_id,
-                                         context->options,
-                                         context->after_compaction)) {
-    finish_guard();
-    return;
-  }
-  if (context->expected_generation_key != 0 && before_cas != nullptr &&
-      before_cas->generation_store_key != 0 &&
-      before_cas->generation_store_key != context->expected_generation_key) {
-    finish_guard();
-    return;
+  if (before_cas != nullptr) {
+    HashFilterVersionState::StateLock state_lock(*before_cas);
+    if (!ShouldTriggerAuthoritativeRebuild(*mgr, before_cas, partition_id,
+                                           context->options,
+                                           context->after_compaction)) {
+      return;
+    }
+    if (context->expected_generation_key != 0 &&
+        before_cas->generation_store_key != 0 &&
+        before_cas->generation_store_key != context->expected_generation_key) {
+      return;
+    }
   }
 
   auto new_state = CloneVersionStateForCow(*mgr, before_cas);
   if (new_state == nullptr) {
-    finish_guard();
     return;
   }
   if (rebuild_result.filter != nullptr && rebuild_result.filter->Size() > 0) {
@@ -786,15 +866,22 @@ void RunAuthoritativeRebuildTask(void* arg) {
       RecordBucketMissInexactMark(new_state, partition_id, filter_key);
     }
   }
-  auto& runtime_state = new_state->MutablePartitionRuntimeState(partition_id);
-  runtime_state.base_loaded =
-      new_state->FindPartitionBaseFilter(partition_id) != nullptr &&
-      *(new_state->FindPartitionBaseFilter(partition_id)) != nullptr;
-  runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
-  runtime_state.last_authoritative_rebuild_generation = new_state->generation;
+  const auto rebuilt_base_filter =
+      new_state->FindPartitionBaseFilter(partition_id);
+  new_state->UpdatePartitionRuntimeState(
+      partition_id, [&](auto& runtime_state) {
+        runtime_state.base_loaded = rebuilt_base_filter != nullptr;
+        runtime_state.residency_state =
+            HashFilterPartitionResidencyState::kHot;
+        runtime_state.last_authoritative_rebuild_generation =
+            new_state->generation;
+      });
   const uint64_t now_micros = CurrentMicros(*mgr);
-  runtime_state.SetLastAccessMicros(now_micros);
-  runtime_state.SetLastPromoteMicros(now_micros);
+  new_state->UpdatePartitionRuntimeState(
+      partition_id, [&](auto& runtime_state) {
+        runtime_state.SetLastAccessMicros(now_micros);
+        runtime_state.SetLastPromoteMicros(now_micros);
+      });
   UpdatePartitionBenefitProfile(new_state.get(), partition_id,
                                 rebuild_result.sst_count,
                                 rebuild_result.sst_bytes);
@@ -806,14 +893,12 @@ void RunAuthoritativeRebuildTask(void* arg) {
     const Status publish_status =
         mgr->PublishVersionState(*new_state, context->expected_generation_key);
     if (!publish_status.ok()) {
-      finish_guard();
       return;
     }
   }
   std::shared_ptr<HashFilterVersionState> expected = before_cas;
   std::atomic_compare_exchange_strong(context->current_state, &expected,
                                       new_state);
-  finish_guard();
 }
 
 void RefreshPartitionBenefitScoresFromStorageInfo(
@@ -832,10 +917,9 @@ void RefreshPartitionBenefitScoresFromStorageInfo(
       continue;
     }
 
-    const auto* base_filter = state->FindPartitionBaseFilter(partition_id);
-    const auto* runtime_state = state->FindPartitionRuntimeState(partition_id);
-    if ((base_filter == nullptr || *base_filter == nullptr) &&
-        runtime_state == nullptr) {
+    const auto base_filter = state->FindPartitionBaseFilter(partition_id);
+    const auto runtime_state = state->FindPartitionRuntimeState(partition_id);
+    if (base_filter == nullptr && !runtime_state.has_value()) {
       continue;
     }
 
@@ -873,6 +957,7 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
         ExactRouteHashBitsForPartition(storage_info.hash_fanout(),
                                        partition_id));
     std::unordered_map<uint32_t, HashFilterEntry> latest_entries;
+    std::unordered_set<uint32_t> collision_hashes;
     bool unavailable = false;
     bool missing_route_shard = false;
     bool partition_materialized = true;
@@ -880,19 +965,25 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     autovector<FileMetaData*, 8> fallback_ordered_files;
     const auto read_ordered_files = [&](const auto& ordered_files) {
       for (FileMetaData* file : ordered_files) {
+        std::unordered_set<uint32_t> file_hashes;
         ReadOptions read_options;
         size_t entries_in_file = 0;
         uint64_t table_entry_count = 0;
         Status s = ReadHashRouteEntriesFromTableCache(
             table_cache, read_options, internal_comparator, *file, partition_id,
             [&](uint32_t hash_value, const HashFilterEntry& entry) {
+              if (!file_hashes.insert(hash_value).second) {
+                // Repeated versions of one user key are suppressed by the
+                // table builder within an SST. A same-SST duplicate raw hash
+                // is consequently a distinct-key collision.
+                collision_hashes.insert(hash_value);
+              }
               const auto [it, inserted] =
                   latest_entries.emplace(hash_value, entry);
               if (!inserted) {
-                // Across SSTs, the normal case is a newer version of the same
-                // user key. The route shard carries no user-key identity, so
-                // preserve the latest entry just as incremental deltas do.
-                // Same-SST raw-hash collisions are recorded by the writer.
+                // Across SSTs, repeated hashes are normally successive
+                // versions of the same logical key. Files are visited
+                // oldest-to-newest, so retain the newest route entry.
                 it->second = entry;
               }
               ++entries_in_file;
@@ -930,6 +1021,11 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
       state->MarkPartitionInexactMiss(partition_id);
     }
 
+    for (const uint32_t hash_value : collision_hashes) {
+      RecordHashCollisionMark(
+          state, partition_id, HashKeyAdapter::MakeFilterKey(hash_value));
+    }
+
     for (const auto& [hash_value, entry] : latest_entries) {
       const uint64_t filter_key = HashKeyAdapter::MakeFilterKey(hash_value);
       const auto add_status = filter->Add(filter_key, entry);
@@ -965,14 +1061,18 @@ std::shared_ptr<HashFilterVersionState> BuildVersionStateFromRouteShardsImpl(
     }
     state->SetPartitionBaseFilter(partition_id, std::move(filter));
     state->ClearPartitionUnavailable(partition_id);
-    auto& runtime_state = state->MutablePartitionRuntimeState(partition_id);
-    runtime_state.base_loaded = true;
-    runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
+    state->UpdatePartitionRuntimeState(partition_id, [](auto& runtime_state) {
+      runtime_state.base_loaded = true;
+      runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
+    });
     UpdatePartitionBenefitProfile(state.get(), partition_id,
                                   static_cast<uint32_t>(files.size()),
                                   ComputePartitionBytes(files));
-    runtime_state.SetLastAccessMicros(now_micros);
-    runtime_state.SetLastPromoteMicros(now_micros);
+    state->UpdatePartitionRuntimeState(
+        partition_id, [&](auto& runtime_state) {
+          runtime_state.SetLastAccessMicros(now_micros);
+          runtime_state.SetLastPromoteMicros(now_micros);
+        });
   }
 
   const auto& runtime_options = mgr.runtime_options();
@@ -1046,7 +1146,20 @@ HashCuckooFilterManager::HashCuckooFilterManager(
                                 !runtime_options.generation_store_dir.empty()),
       runtime_options_(runtime_options) {}
 
-HashCuckooFilterManager::~HashCuckooFilterManager() = default;
+HashCuckooFilterManager::~HashCuckooFilterManager() {
+  // Authoritative rebuild tasks retain raw pointers into the owning column
+  // family (TableCache, comparator, and Version state). The manager is a CF
+  // member, so its destruction is the last point at which those tasks can be
+  // synchronized before the CF-owned objects are released.
+  if (runtime_options_.env != nullptr) {
+    // Queued tasks use the manager as their tag. Remove them before waiting;
+    // Env invokes CancelAuthoritativeRebuildTask for each removed context.
+    runtime_options_.env->UnSchedule(this, Env::Priority::LOW);
+  }
+  std::unique_lock<std::mutex> lock(authoritative_rebuild_mutex_);
+  authoritative_rebuild_cv_.wait(
+      lock, [this] { return authoritative_rebuild_inflight_.empty(); });
+}
 
 void HashCuckooFilterManager::RecordOperationStats(
     const HashFilterOperationStats& stats) const {
@@ -1089,6 +1202,7 @@ uint64_t HashCuckooFilterManager::ComputeGenerationKeyFromStorageInfo(
 
 Status HashCuckooFilterManager::PublishVersionState(
     const HashFilterVersionState& state, const uint64_t generation_key) const {
+  HashFilterVersionState::StateLock state_lock(state);
   if (runtime_options_.env == nullptr ||
       runtime_options_.generation_store_dir.empty()) {
     return Status::OK();
@@ -1147,14 +1261,19 @@ Status HashCuckooFilterManager::BuildVersionStateFromSnapshots(
 
     if (partition_snapshot.unavailable) {
       new_state->MarkPartitionUnavailable(partition_snapshot.partition_id);
-      auto& runtime_state =
-          new_state->MutablePartitionRuntimeState(partition_snapshot.partition_id);
-      runtime_state.base_loaded = false;
-      runtime_state.residency_state = HashFilterPartitionResidencyState::kUnavailable;
+      new_state->UpdatePartitionRuntimeState(
+          partition_snapshot.partition_id, [](auto& runtime_state) {
+            runtime_state.base_loaded = false;
+            runtime_state.residency_state =
+                HashFilterPartitionResidencyState::kUnavailable;
+          });
       UpdatePartitionBenefitProfile(new_state.get(), partition_snapshot.partition_id,
                                     /*sst_count=*/0, /*sst_bytes=*/0);
-      runtime_state.SetLastAccessMicros(now_micros);
-      runtime_state.SetLastPromoteMicros(now_micros);
+      new_state->UpdatePartitionRuntimeState(
+          partition_snapshot.partition_id, [&](auto& runtime_state) {
+            runtime_state.SetLastAccessMicros(now_micros);
+            runtime_state.SetLastPromoteMicros(now_micros);
+          });
       continue;
     }
 
@@ -1173,14 +1292,19 @@ Status HashCuckooFilterManager::BuildVersionStateFromSnapshots(
         partition_snapshot.partition_id,
         std::shared_ptr<const CuckooFilter>(filter.release()));
     new_state->ClearPartitionUnavailable(partition_snapshot.partition_id);
-    auto& runtime_state =
-        new_state->MutablePartitionRuntimeState(partition_snapshot.partition_id);
-    runtime_state.base_loaded = true;
-    runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
+    new_state->UpdatePartitionRuntimeState(
+        partition_snapshot.partition_id, [](auto& runtime_state) {
+          runtime_state.base_loaded = true;
+          runtime_state.residency_state =
+              HashFilterPartitionResidencyState::kHot;
+        });
     UpdatePartitionBenefitProfile(new_state.get(), partition_snapshot.partition_id,
                                   /*sst_count=*/1, /*sst_bytes=*/0);
-    runtime_state.SetLastAccessMicros(now_micros);
-    runtime_state.SetLastPromoteMicros(now_micros);
+    new_state->UpdatePartitionRuntimeState(
+        partition_snapshot.partition_id, [&](auto& runtime_state) {
+          runtime_state.SetLastAccessMicros(now_micros);
+          runtime_state.SetLastPromoteMicros(now_micros);
+        });
   }
 
   // A separately persisted bitmap is more precise than the fingerprint-only
@@ -1225,6 +1349,7 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
   HashFilterOperationStats op_stats;
   const uint64_t now_micros = CurrentMicros(*this);
   if (base_state) {
+    HashFilterVersionState::StateLock base_lock(*base_state);
     new_state->partitions = base_state->partitions;
     new_state->partition_runtime_states = base_state->partition_runtime_states;
     new_state->CopyPartitionMissStateFrom(*base_state);
@@ -1260,15 +1385,15 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
       continue;
     }
 
-    const auto* base_filter = new_state->FindPartitionBaseFilter(partition_id);
-    const auto* runtime_state_ptr =
+    auto base_filter = new_state->FindPartitionBaseFilter(partition_id);
+    const auto runtime_state =
         new_state->FindPartitionRuntimeState(partition_id);
     const bool needs_materialization =
-        runtime_state_ptr != nullptr &&
-        runtime_state_ptr->residency_state ==
+        runtime_state.has_value() &&
+        runtime_state->residency_state ==
             HashFilterPartitionResidencyState::kCold &&
         !new_state->IsPartitionUnavailable(partition_id) &&
-        (base_filter == nullptr || *base_filter == nullptr);
+        base_filter == nullptr;
 
     if (needs_materialization && generation_store_key == 0) {
       new_state->MarkPartitionInexactMiss(partition_id);
@@ -1291,8 +1416,7 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     }
 
     const bool has_base_filter = base_filter != nullptr &&
-                                 *base_filter != nullptr &&
-                                 (*base_filter)->Size() > 0;
+                                 base_filter->Size() > 0;
     if (partition_delta.upserts.empty() &&
         (!has_base_filter || partition_delta.deletes.empty())) {
       continue;
@@ -1300,7 +1424,7 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
 
     std::unique_ptr<CuckooFilter> next_filter;
     if (has_base_filter) {
-      next_filter = (*base_filter)->Clone();
+      next_filter = base_filter->Clone();
     } else {
       const uint8_t route_hash_bits =
           ExactRouteHashBitsForPartition(hash_fanout, partition_id);
@@ -1325,12 +1449,27 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
                  ? cuckoofilter::NotSupported
                  : status;
     };
+    const auto record_lookup_uncertainty = [&](const uint64_t hash_key) {
+      // Exact-route filters return NotSupported for raw hashes that cannot be
+      // represented by their current capacity. That is an overflow miss, not
+      // proof of a distinct-key collision. Only an otherwise encodable key
+      // with an ambiguous/invalid slot should poison the collision namespace.
+      if (next_filter->CanEncodeExactHash32RouteItem(hash_key)) {
+        RecordHashCollisionMark(new_state, partition_id, hash_key);
+      } else {
+        RecordBucketMissInexactMark(new_state, partition_id, hash_key);
+      }
+    };
 
     for (const auto& delete_op : partition_delta.deletes) {
       CuckooFilter::SlotMatch current_slot;
       const auto lookup_status =
           find_unique_slot(delete_op.hash_key, &current_slot);
       if (lookup_status != cuckoofilter::Ok) {
+        if (lookup_status != cuckoofilter::NotFound) {
+          // An ambiguous or non-representable slot cannot be safely removed.
+          record_lookup_uncertainty(delete_op.hash_key);
+        }
         continue;
       }
       const HashFilterEntry& current_entry = current_slot.data;
@@ -1339,9 +1478,13 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
            (delete_op.expected_entry.HasValidBlockOrdinal() &&
             current_entry.block_ordinal !=
                 delete_op.expected_entry.block_ordinal))) {
+        // A newer route entry has superseded the entry targeted by this stale
+        // compaction delete. Keep the newer source entry intact.
         continue;
       }
-      next_filter->DeleteAt(current_slot);
+      if (next_filter->DeleteAt(current_slot) != cuckoofilter::Ok) {
+        RecordHashCollisionMark(new_state, partition_id, delete_op.hash_key);
+      }
     }
 
     for (const auto& upsert_op : partition_delta.upserts) {
@@ -1350,14 +1493,14 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
           find_unique_slot(upsert_op.hash_key, &current_slot);
       if (lookup_status == cuckoofilter::Ok) {
         if (next_filter->DeleteAt(current_slot) != cuckoofilter::Ok) {
+          RecordHashCollisionMark(new_state, partition_id, upsert_op.hash_key);
           continue;
         }
       } else if (lookup_status != cuckoofilter::NotFound) {
         // This raw hash is not representable by this capacity, belongs to a
         // legacy snapshot, or has an unexpected duplicate. Lookup will take
         // the safe ordinary path, so do not mutate any approximate slot.
-        RecordBucketMissInexactMark(new_state, partition_id,
-                                    upsert_op.hash_key);
+        record_lookup_uncertainty(upsert_op.hash_key);
         continue;
       }
 
@@ -1392,11 +1535,12 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
     if (next_filter->Size() == 0) {
       new_state->SetPartitionBaseFilter(partition_id, nullptr);
       new_state->ClearPartitionUnavailable(partition_id);
-      auto& updated_runtime_state =
-          new_state->MutablePartitionRuntimeState(partition_id);
-      updated_runtime_state.base_loaded = false;
-      updated_runtime_state.residency_state =
-          HashFilterPartitionResidencyState::kHot;
+      new_state->UpdatePartitionRuntimeState(
+          partition_id, [](auto& updated_runtime_state) {
+            updated_runtime_state.base_loaded = false;
+            updated_runtime_state.residency_state =
+                HashFilterPartitionResidencyState::kHot;
+          });
       UpdatePartitionBenefitProfile(new_state.get(), partition_id,
                                     /*sst_count=*/0, /*sst_bytes=*/0);
       continue;
@@ -1407,19 +1551,24 @@ std::shared_ptr<HashFilterVersionState> HashCuckooFilterManager::ApplyDelta(
         std::shared_ptr<const CuckooFilter>(next_filter.release()));
     new_state->ClearPartitionUnavailable(partition_id);
 
-    auto& updated_runtime_state =
-        new_state->MutablePartitionRuntimeState(partition_id);
-    updated_runtime_state.base_loaded = true;
-    updated_runtime_state.SetLastAccessMicros(now_micros);
-    updated_runtime_state.SetLastPromoteMicros(now_micros);
-    if (updated_runtime_state.residency_state ==
-        HashFilterPartitionResidencyState::kUnavailable) {
-      updated_runtime_state.residency_state =
-          HashFilterPartitionResidencyState::kHot;
-    }
+    new_state->UpdatePartitionRuntimeState(
+        partition_id, [&](auto& updated_runtime_state) {
+          updated_runtime_state.base_loaded = true;
+          updated_runtime_state.SetLastAccessMicros(now_micros);
+          updated_runtime_state.SetLastPromoteMicros(now_micros);
+          if (updated_runtime_state.residency_state ==
+              HashFilterPartitionResidencyState::kUnavailable) {
+            updated_runtime_state.residency_state =
+                HashFilterPartitionResidencyState::kHot;
+          }
+        });
     UpdatePartitionBenefitProfile(new_state.get(), partition_id,
-                                  updated_runtime_state.sst_count,
-                                  updated_runtime_state.sst_bytes);
+                                  runtime_state.has_value()
+                                      ? runtime_state->sst_count
+                                      : 0,
+                                  runtime_state.has_value()
+                                      ? runtime_state->sst_bytes
+                                      : 0);
   }
 
   if (storage_info != nullptr) {
@@ -1443,6 +1592,7 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
   if (!state) {
     return HashFilterLookupResult::kUnavailable;
   }
+  HashFilterVersionState::StateLock state_lock(*state);
 
   // Collision markers occupy their own logical half of the existing overflow
   // bitmap. Such a position cannot trust either a miss or a hit: a hit may
@@ -1460,12 +1610,12 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
       return HashFilterLookupResult::kUnavailable;
     }
 
-    const auto* base_filter = state->FindPartitionBaseFilter(partition_id);
-    if (base_filter == nullptr || *base_filter == nullptr) {
+    const auto base_filter = state->FindPartitionBaseFilter(partition_id);
+    if (base_filter == nullptr) {
       return HashFilterLookupResult::kMiss;
     }
 
-    return LookupExactRouteFilter(**base_filter, hash_key, kse,
+    return LookupExactRouteFilter(*base_filter, hash_key, kse,
                                   block_ordinal);
   }
 
@@ -1477,10 +1627,10 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
     return HashFilterLookupResult::kUnavailable;
   }
 
-  const auto* base_filter = state->FindPartitionBaseFilter(partition_id);
-  if (base_filter == nullptr || *base_filter == nullptr) {
-    const auto* runtime_state = state->FindPartitionRuntimeState(partition_id);
-    if (runtime_state != nullptr &&
+  const auto base_filter = state->FindPartitionBaseFilter(partition_id);
+  if (base_filter == nullptr) {
+    const auto runtime_state = state->FindPartitionRuntimeState(partition_id);
+    if (runtime_state.has_value() &&
         (runtime_state->residency_state ==
              HashFilterPartitionResidencyState::kCold ||
          runtime_state->residency_state ==
@@ -1494,9 +1644,11 @@ HashFilterLookupResult HashCuckooFilterManager::LookupInFilter(
     return HashFilterLookupResult::kMiss;
   }
   const auto lookup_result =
-      LookupExactRouteFilter(**base_filter, hash_key, kse, block_ordinal);
-  state->MutablePartitionRuntimeState(partition_id).SetLastAccessMicros(
-      CurrentMicros(*this));
+      LookupExactRouteFilter(*base_filter, hash_key, kse, block_ordinal);
+  // The runtime map itself stays immutable on the read path. Its recency
+  // counters are atomic and may be updated without inserting or rehashing a
+  // map entry.
+  state->TouchPartitionLastAccess(partition_id, CurrentMicros(*this));
   return lookup_result;
 }
 
@@ -1506,6 +1658,7 @@ bool HashCuckooFilterManager::TryStartPartitionLoad(
   if (!state) {
     return false;
   }
+  HashFilterVersionState::StateLock state_lock(*state);
   return state->TryBeginPartitionLoad(partition_id);
 }
 
@@ -1515,6 +1668,7 @@ void HashCuckooFilterManager::FinishPartitionLoad(
   if (!state) {
     return;
   }
+  HashFilterVersionState::StateLock state_lock(*state);
   state->FinishPartitionLoad(partition_id, load_succeeded);
 }
 
@@ -1564,13 +1718,16 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
   }
   const uint64_t now_micros = CurrentMicros(*this);
 
-  const auto* base_filter = state->FindPartitionBaseFilter(partition_id);
-  if (base_filter != nullptr && *base_filter != nullptr) {
-    auto& runtime_state = state->MutablePartitionRuntimeState(partition_id);
-    runtime_state.base_loaded = true;
-    runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
-    runtime_state.SetLastAccessMicros(now_micros);
-    runtime_state.SetLastPromoteMicros(now_micros);
+  const auto base_filter = state->FindPartitionBaseFilter(partition_id);
+  if (base_filter != nullptr) {
+    state->UpdatePartitionRuntimeState(
+        partition_id, [&](auto& runtime_state) {
+          runtime_state.base_loaded = true;
+          runtime_state.residency_state =
+              HashFilterPartitionResidencyState::kHot;
+          runtime_state.SetLastAccessMicros(now_micros);
+          runtime_state.SetLastPromoteMicros(now_micros);
+        });
     if (loaded != nullptr) {
       *loaded = true;
     }
@@ -1647,7 +1804,10 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
                                  (bucket_miss_found ? bucket_miss_snapshot.size()
                                                     : 0);
   const uint64_t estimated_bytes64 = static_cast<uint64_t>(estimated_bytes);
-  ApplyResidentBudgetUnified(*this, state, estimated_bytes64, partition_id);
+  {
+    HashFilterVersionState::StateLock state_lock(*state);
+    ApplyResidentBudgetUnified(*this, state, estimated_bytes64, partition_id);
+  }
   const HashFilterMemoryStats current_memory_stats =
       GetVersionStateMemoryStats(state);
   std::unique_ptr<LoadPartitionEvictionContext> eviction_context;
@@ -1664,6 +1824,7 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
 
       eviction_context = std::make_unique<LoadPartitionEvictionContext>(
           residency_options);
+      HashFilterVersionState::StateLock state_lock(*state);
       eviction_context->partition_states.reserve(state->partitions.size());
       for (const auto& [resident_partition_id, resident_filter] :
            state->partitions) {
@@ -1693,6 +1854,7 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
       return;
     }
     eviction_context->Join();
+    HashFilterVersionState::StateLock state_lock(*state);
     for (const auto& [resident_partition_id, resident_state] :
          eviction_context->partition_states) {
       if (resident_state.base_view == nullptr) {
@@ -1723,11 +1885,12 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
   state->SetPartitionBaseFilter(
       partition_id, std::shared_ptr<const CuckooFilter>(filter.release()));
   state->ClearPartitionUnavailable(partition_id);
-  auto& runtime_state = state->MutablePartitionRuntimeState(partition_id);
-  runtime_state.base_loaded = true;
-  runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
-  runtime_state.SetLastAccessMicros(now_micros);
-  runtime_state.SetLastPromoteMicros(now_micros);
+  state->UpdatePartitionRuntimeState(partition_id, [&](auto& runtime_state) {
+    runtime_state.base_loaded = true;
+    runtime_state.residency_state = HashFilterPartitionResidencyState::kHot;
+    runtime_state.SetLastAccessMicros(now_micros);
+    runtime_state.SetLastPromoteMicros(now_micros);
+  });
 
   if (bucket_miss_found) {
     s = state->DeserializeBucketMissBits(partition_id, bucket_miss_snapshot);
@@ -1736,14 +1899,13 @@ Status HashCuckooFilterManager::LoadPartitionFromGenerationStore(
       return FailWithCleanup(s, /*mark_unavailable=*/true);
     }
   } else {
-    const auto* restored_filter = state->FindPartitionBaseFilter(partition_id);
-    if (restored_filter != nullptr && *restored_filter != nullptr &&
-        (*restored_filter)->HasVictim()) {
-      if ((*restored_filter)->UsesExactHash32RouteEncoding() &&
-          (*restored_filter)->HasRejectedInserts()) {
+    const auto restored_filter = state->FindPartitionBaseFilter(partition_id);
+    if (restored_filter != nullptr && restored_filter->HasVictim()) {
+      if (restored_filter->UsesExactHash32RouteEncoding() &&
+          restored_filter->HasRejectedInserts()) {
         state->MarkPartitionInexactMiss(partition_id);
       } else {
-        RecordVictimTagBitsetMisses(state, partition_id, **restored_filter);
+        RecordVictimTagBitsetMisses(state, partition_id, *restored_filter);
       }
     }
   }
@@ -1764,8 +1926,11 @@ bool HashCuckooFilterManager::TryBeginAuthoritativeRebuild(
 
 void HashCuckooFilterManager::FinishAuthoritativeRebuild(
     const uint32_t partition_id) const {
-  std::lock_guard<std::mutex> lock(authoritative_rebuild_mutex_);
-  authoritative_rebuild_inflight_.erase(partition_id);
+  {
+    std::lock_guard<std::mutex> lock(authoritative_rebuild_mutex_);
+    authoritative_rebuild_inflight_.erase(partition_id);
+  }
+  authoritative_rebuild_cv_.notify_all();
 }
 
 Status HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync(
@@ -1788,6 +1953,12 @@ Status HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync(
   }
   if (!after_compaction) {
     return Status::OK();
+  }
+  const uint32_t bottom_level =
+      static_cast<uint32_t>(storage_info.num_levels() - 1);
+  if (HashTreeRouting::PartitionLevel(partition_id) >= bottom_level) {
+    return Status::InvalidArgument(
+        "authoritative rebuild partition is at or below bottom level");
   }
 
   const std::shared_ptr<HashFilterVersionState> current_snapshot =
@@ -1839,8 +2010,10 @@ Status HashCuckooFilterManager::SubmitAuthoritativeRebuildAsync(
   // scheduled rebuild task can make progress in unit-test-only setups.
   runtime_options_.env->IncBackgroundThreadsIfNeeded(
       1, Env::Priority::LOW);
-  runtime_options_.env->Schedule(&RunAuthoritativeRebuildTask, context,
-                                 Env::Priority::LOW);
+  runtime_options_.env->Schedule(
+      &RunAuthoritativeRebuildTask, context, Env::Priority::LOW,
+      const_cast<HashCuckooFilterManager*>(this) /* tag */,
+      &CancelAuthoritativeRebuildTask);
   if (submitted != nullptr) {
     *submitted = true;
   }
@@ -1859,6 +2032,7 @@ HashFilterMemoryStats HashCuckooFilterManager::GetVersionStateMemoryStats(
   if (!state) {
     return stats;
   }
+  HashFilterVersionState::StateLock state_lock(*state);
 
   std::unordered_set<const CuckooFilter*> seen_filters;
 

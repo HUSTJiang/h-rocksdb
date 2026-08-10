@@ -55,10 +55,19 @@ namespace {
 std::unique_ptr<Comparator> MaybeCreateHashIndexComparator(
     const std::string& cf_name, const ColumnFamilyOptions& cf_options) {
   if (!IsIndexColumnFamilyName(cf_name) ||
-      !UsesHashCompaction(cf_options.hash_fanout)) {
+      !IsValidHashCompactionOptions(cf_options)) {
     return nullptr;
   }
   return NewHashPrefixComparator(cf_options.comparator);
+}
+
+std::unique_ptr<Comparator> MaybeCreateHashIndexWriteBatchComparator(
+    const std::string& cf_name, const ColumnFamilyOptions& cf_options) {
+  if (!IsIndexColumnFamilyName(cf_name) ||
+      !IsValidHashCompactionOptions(cf_options)) {
+    return nullptr;
+  }
+  return NewHashIndexWriteBatchComparator(cf_options.comparator);
 }
 
 ColumnFamilyOptions BuildInternalColumnFamilyOptions(
@@ -244,6 +253,11 @@ Status ValidateHashCompactionOptions(const ColumnFamilyOptions& cf_options) {
   if (!HashTreeRouting::IsValidFanout(cf_options.hash_fanout)) {
     return Status::InvalidArgument(
         "hash_fanout must be 0 or a power of 2 greater than 1");
+  }
+
+  if (cf_options.num_levels < 2) {
+    return Status::InvalidArgument(
+        "hash compaction requires num_levels >= 2");
   }
 
   if (cf_options.num_levels >
@@ -633,6 +647,8 @@ ColumnFamilyData::ColumnFamilyData(
       dropped_(false),
       logical_user_comparator_(cf_options.comparator),
       hash_index_comparator_(MaybeCreateHashIndexComparator(name, cf_options)),
+      hash_index_write_batch_comparator_(
+          MaybeCreateHashIndexWriteBatchComparator(name, cf_options)),
       internal_comparator_(hash_index_comparator_ != nullptr
                                ? hash_index_comparator_.get()
                                : cf_options.comparator),

@@ -189,13 +189,17 @@ Status VersionEditHandler::Initialize() {
       VersionEdit default_cf_edit;
       default_cf_edit.AddColumnFamily(kDefaultColumnFamilyName);
       default_cf_edit.SetColumnFamily(0);
-      ColumnFamilyData* cfd =
-          CreateCfAndInit(default_cf_iter->second, default_cf_edit);
-      assert(cfd != nullptr);
+      ColumnFamilyData* cfd = nullptr;
+      s = CreateCfAndInit(default_cf_iter->second, default_cf_edit, &cfd);
+      if (s.ok()) {
+        assert(cfd != nullptr);
+      }
 #ifdef NDEBUG
       (void)cfd;
 #endif
-      initialized_ = true;
+      if (s.ok()) {
+        initialized_ = true;
+      }
     }
   }
   return s;
@@ -250,11 +254,13 @@ Status VersionEditHandler::OnColumnFamilyAdd(VersionEdit& edit,
       if (is_persistent_stats_column_family) {
         ColumnFamilyOptions cfo;
         OptimizeForPersistentStats(&cfo);
-        tmp_cfd = CreateCfAndInit(cfo, edit);
+        s = CreateCfAndInit(cfo, edit, &tmp_cfd);
       } else {
-        tmp_cfd = CreateCfAndInit(cf_options->second, edit);
+        s = CreateCfAndInit(cf_options->second, edit, &tmp_cfd);
       }
-      *cfd = tmp_cfd;
+      if (s.ok()) {
+        *cfd = tmp_cfd;
+      }
     }
   }
   return s;
@@ -490,24 +496,32 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
   }
 }
 
-ColumnFamilyData* VersionEditHandler::CreateCfAndInit(
-    const ColumnFamilyOptions& cf_options, const VersionEdit& edit) {
+Status VersionEditHandler::CreateCfAndInit(const ColumnFamilyOptions& cf_options,
+                                           const VersionEdit& edit,
+                                           ColumnFamilyData** cfd) {
+  assert(cfd != nullptr);
+  *cfd = nullptr;
   const ColumnFamilyOptions sanitized_cf_options = SanitizeOptionsForCFName(
       *version_set_->db_options(), cf_options, edit.column_family_name_);
-  ColumnFamilyData* cfd =
-      version_set_->CreateColumnFamily(sanitized_cf_options, &edit);
-  assert(cfd != nullptr);
-  cfd->set_initialized();
+  ColumnFamilyData* new_cfd = nullptr;
+  Status s = version_set_->CreateColumnFamily(sanitized_cf_options, &edit,
+                                               &new_cfd);
+  if (!s.ok()) {
+    return s;
+  }
+  assert(new_cfd != nullptr);
+  new_cfd->set_initialized();
   assert(builders_.find(edit.column_family_) == builders_.end());
   builders_.emplace(edit.column_family_,
-                    VersionBuilderUPtr(new BaseReferencedVersionBuilder(cfd)));
+                    VersionBuilderUPtr(new BaseReferencedVersionBuilder(new_cfd)));
   if (track_missing_files_) {
     cf_to_missing_files_.emplace(edit.column_family_,
                                  std::unordered_set<uint64_t>());
     cf_to_missing_blob_files_high_.emplace(edit.column_family_,
                                            kInvalidBlobFileNumber);
   }
-  return cfd;
+  *cfd = new_cfd;
+  return Status::OK();
 }
 
 ColumnFamilyData* VersionEditHandler::DestroyCfAndCleanup(
@@ -551,11 +565,15 @@ Status VersionEditHandler::MaybeCreateVersion(const VersionEdit& /*edit*/,
     s = builder->SaveTo(v->storage_info());
     if (s.ok()) {
       // Install new version
-      v->PrepareAppend(
+      s = v->PrepareAppend(
           *cfd->GetLatestMutableCFOptions(),
           !(version_set_->db_options_->skip_stats_update_on_db_open),
           recovering_hash_filters_);
-      version_set_->AppendVersion(cfd, v);
+      if (s.ok()) {
+        version_set_->AppendVersion(cfd, v);
+      } else {
+        delete v;
+      }
     } else {
       delete v;
     }
@@ -851,16 +869,20 @@ Status VersionEditHandlerPointInTime::MaybeCreateVersion(
     }
     s = builder->SaveTo(version->storage_info());
     if (s.ok()) {
-      version->PrepareAppend(
+      s = version->PrepareAppend(
           *cfd->GetLatestMutableCFOptions(),
           !version_set_->db_options_->skip_stats_update_on_db_open,
           recovering_hash_filters_);
-      auto v_iter = versions_.find(cfd->GetID());
-      if (v_iter != versions_.end()) {
-        delete v_iter->second;
-        v_iter->second = version;
+      if (s.ok()) {
+        auto v_iter = versions_.find(cfd->GetID());
+        if (v_iter != versions_.end()) {
+          delete v_iter->second;
+          v_iter->second = version;
+        } else {
+          versions_.emplace(cfd->GetID(), version);
+        }
       } else {
-        versions_.emplace(cfd->GetID(), version);
+        delete version;
       }
     } else {
       delete version;

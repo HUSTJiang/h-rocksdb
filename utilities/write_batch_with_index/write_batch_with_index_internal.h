@@ -37,6 +37,7 @@ class BaseDeltaIterator : public Iterator {
   BaseDeltaIterator(ColumnFamilyHandle* column_family, Iterator* base_iterator,
                     WBWIIteratorImpl* delta_iterator,
                     const Comparator* comparator,
+                    const Comparator* logical_comparator,
                     const ReadOptions* read_options = nullptr);
 
   ~BaseDeltaIterator() override {}
@@ -58,6 +59,12 @@ class BaseDeltaIterator : public Iterator {
   void Advance();
   void AdvanceDelta();
   void AdvanceBase();
+  void SeekDelta(const Slice& key);
+  void SeekDeltaForPrev(const Slice& key);
+  void PositionDeltaBeforeFirst();
+  void PositionDeltaAfterLast();
+  bool DeltaSatisfiesBounds(const Slice& key) const;
+  int CompareLogical(const Slice& lhs, const Slice& rhs) const;
   bool BaseValid() const;
   bool DeltaValid() const;
   void UpdateCurrent();
@@ -70,6 +77,11 @@ class BaseDeltaIterator : public Iterator {
   std::unique_ptr<Iterator> base_iterator_;
   std::unique_ptr<WBWIIteratorImpl> delta_iterator_;
   const Comparator* comparator_;  // not owned
+  // Set only for a hash-routed index CF. comparator_ is the strict physical
+  // identity order used for merge/deletion; this comparator retains SQL range
+  // semantics for the transaction-local delta iterator.
+  const Comparator* logical_comparator_;
+  const Slice* iterate_lower_bound_;
   const Slice* iterate_upper_bound_;
   mutable PinnableSlice merge_result_;
 };
