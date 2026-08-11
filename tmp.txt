@@ -1,62 +1,5 @@
-*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_basic_rr.out	2026-07-10 16:24:42.966888317 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_basic_rr.out	2026-07-31 17:57:24.540930117 +0800
-***************
-*** 109,133 ****
-  select hstore_full_merge('clsm_rr.test');
-   hstore_full_merge 
-  -------------------
-!                  2
-  (1 row)
-  
-  select count(*) from test;
-   count 
-  -------
-!     20
-  (1 row)
-  
-  select * from test where a = 1;
-   a | b 
-  ---+---
-!  1 | 1
-! (1 row)
-  
-  execute direct on(datanode1) 'select count(*) from test;';
-   count 
-  -------
-!     10
-  (1 row)
-  
-  truncate table test;
---- 109,132 ----
-  select hstore_full_merge('clsm_rr.test');
-   hstore_full_merge 
-  -------------------
-!                  0
-  (1 row)
-  
-  select count(*) from test;
-   count 
-  -------
-!      0
-  (1 row)
-  
-  select * from test where a = 1;
-   a | b 
-  ---+---
-! (0 rows)
-  
-  execute direct on(datanode1) 'select count(*) from test;';
-   count 
-  -------
-!      0
-  (1 row)
-  
-  truncate table test;
-
-==================================================================================
-
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_ddl_basic.out.smartmatch	2026-07-31 17:59:29.199275781 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_ddl_basic.out	2026-07-31 17:59:28.936270833 +0800
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_ddl_basic.out.smartmatch	2026-08-11 15:54:26.186591883 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_ddl_basic.out	2026-08-11 15:54:26.017588703 +0800
 ***************
 *** 88,205 ****
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl21_pkey" for table "col_tbl21"
@@ -124,34 +67,34 @@
 - Has OIDs: no
 - Tablespace: "cu_obs_tbs"
 - Distribute By: HASH(c1)
-- ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-- 	Is the server running on host "localhost" (::1) and accepting
+- set default_distribution_mode = roundrobin;
+- CREATE TABLE col_tbl31_1(like col_tbl31 including all);
 - 
   set default_distribution_mode = roundrobin;
   CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINTS INCLUDING INDEXES);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-! ERROR:  access method "clsm" does not support row store
-  CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
-! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
-! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-! \d+ col_tbl31_4
-!                  Table "clsm_index_ddl.col_tbl31_4"
-!  Column |  Type   | Modifiers | Storage | Stats target | Description 
-! --------+---------+-----------+---------+--------------+-------------
-!  c1     | integer | not null  | plain   |              | 
-!  c2     | integer | not null  | plain   |              | 
-! Has OIDs: no
-! Distribute By: ROUND ROBIN
-                                        ^
-! \d+ col_tbl31_2
+- NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
+- HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
+- ERROR:  access method "clsm" does not support row store
+- CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
+- NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
+- HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
+- \d+ col_tbl31_4
+-                  Table "clsm_index_ddl.col_tbl31_4"
+-  Column |  Type   | Modifiers | Storage | Stats target | Description 
+- --------+---------+-----------+---------+--------------+-------------
+-  c1     | integer | not null  | plain   |              | 
+-  c2     | integer | not null  | plain   |              | 
+- Has OIDs: no
+- Distribute By: ROUND ROBIN
+  ERROR:  relation "col_tbl31" does not exist
+  LINE 1: CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINT...
 ! 
   CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
 ! NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using round-robin as the distribution mode by default.
 ! HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
 ! ERROR:  access method "clsm" does not support row store
   CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTION including reloptions);
-- \d+ col_tbl31_6
+  \d+ col_tbl31_6
 -                  Table "clsm_index_ddl.col_tbl31_6"
 -  Column |  Type   | Modifiers | Storage | Stats target | Description 
 - --------+---------+-----------+---------+--------------+-------------
@@ -160,10 +103,10 @@
 - Has OIDs: no
 - Tablespace: "cu_obs_tbs"
 - Distribute By: HASH(c1)
-  ERROR:  relation "col_tbl31" does not exist
-  LINE 1: CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTI...
-! 
   CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
+  ERROR:  relation "col_tbl31" does not exist
+! 
+! CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
 ! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_7_pkey" for table "col_tbl31_7"
   CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions) DISTRIBUTE BY roundrobin;
   CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions INCLUDING CONSTRAINTS INCLUDING INDEXES) DISTRIBUTE BY roundrobin;
@@ -177,24 +120,20 @@
   CREATE TABLE col_tbl33(
       c1  INT,
       c2  INT,
---- 88,217 ----
+--- 88,213 ----
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl21_pkey" for table "col_tbl21"
   INSERT INTO col_tbl21 values(1,10);
   ALTER TABLE col_tbl21 ALTER COLUMN c2 TYPE VARCHAR(20);
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
++ WARNING:  received unexpected EOF from datanode1[140252161825208]: Interrupted system call
++ WARNING:  Failed to COMMIT the transaction on nodes: ,2147483647.
   INSERT INTO col_tbl21 values(1,'text');
-+ ERROR:  invalid input syntax for integer: "text"
-+ LINE 1: INSERT INTO col_tbl21 values(1,'text');
-+                                        ^
-+ CONTEXT:  referenced column: c2
++ WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
++ .
++ ERROR:  pooler: failed to send set 1 handles.
   INSERT INTO col_tbl21 values(1,'text');
-! ERROR:  invalid input syntax for integer: "text"
-! LINE 1: INSERT INTO col_tbl21 values(1,'text');
-!                                        ^
-! CONTEXT:  referenced column: c2
+! WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+! .
+! ERROR:  pooler: failed to send set 1 handles.
   select * from col_tbl21 where c1 = 1;
 ! WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
 ! .
@@ -207,7 +146,7 @@
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl22_pkey" for table "col_tbl22"
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   INSERT INTO col_tbl22 values(1,10);
 + ERROR:  relation "col_tbl22" does not exist
@@ -235,7 +174,7 @@
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl30_pkey" for table "col_tbl30"
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   CREATE TABLE col_tbl31(
       c1  INT,
@@ -245,7 +184,7 @@
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_pkey" for table "col_tbl31"
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   set default_distribution_mode = roundrobin;
   CREATE TABLE col_tbl31_1(like col_tbl31 including all);
@@ -266,25 +205,25 @@
   \d+ col_tbl31_2
   set default_distribution_mode = roundrobin;
   CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINTS INCLUDING INDEXES);
-! ERROR:  relation "col_tbl31" does not exist
-! LINE 1: CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINT...
+  ERROR:  relation "col_tbl31" does not exist
+  LINE 1: CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINT...
 !                                       ^
-  CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
+! CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
 ! ERROR:  relation "col_tbl31" does not exist
 ! LINE 1: CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS...
-                                        ^
+!                                       ^
 ! \d+ col_tbl31_4
   CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
 ! ERROR:  relation "col_tbl31" does not exist
 ! LINE 1: CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
 !                                       ^
   CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTION including reloptions);
-  ERROR:  relation "col_tbl31" does not exist
-  LINE 1: CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTI...
-!                                       ^
-! \d+ col_tbl31_6
++ ERROR:  relation "col_tbl31" does not exist
++ LINE 1: CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTI...
++                                       ^
+  \d+ col_tbl31_6
   CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
-! ERROR:  relation "col_tbl31" does not exist
+  ERROR:  relation "col_tbl31" does not exist
 ! LINE 1: CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTI...
 !                                       ^
   CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions) DISTRIBUTE BY roundrobin;
@@ -303,7 +242,7 @@
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl32_pkey" for table "col_tbl32"
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   CREATE TABLE col_tbl33(
       c1  INT,
@@ -328,7 +267,7 @@
   CREATE TABLE col_tbl37(
       c1  INT,
       c2  INT,
---- 225,253 ----
+--- 221,249 ----
   ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
   WARNING:  temporary tables do not support cstore colversion 3.0.
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl34_pkey" for table "col_tbl34"
@@ -343,7 +282,7 @@
   NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl35_pkey" for table "col_tbl35"
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   CREATE TABLE col_tbl36(
       c1  INT,
@@ -351,7 +290,7 @@
   ) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   ALTER TABLE col_tbl36 ADD CONSTRAINT col_tbl36_pk PRIMARY KEY(c1);
 ! ERROR:  relation "col_tbl36" does not exist
@@ -400,20 +339,20 @@
 ! --?drop cascades to .*
 ! --?drop cascades to .*
 ! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
-! --?drop cascades to .*
   drop cascades to table col_tbl2
-! drop cascades to table col_tbl3
+  drop cascades to table col_tbl3
+  drop cascades to table col_tbl4
+  drop cascades to table col_tbl9
+  drop cascades to table col_tbl11
+! drop cascades to table col_tbl14
 \ No newline at end of file
---- 265,299 ----
+--- 261,295 ----
       c1  INT,
       c2  INT
   ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
 + ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 + 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
++ 	TCP/IP connections on port 48785?, remote datanode datanode1
 + could not connect to server: Operation now i
   create index tbl40_index1 on col_tbl40 using btree(c1);
 + ERROR:  relation "col_tbl40" does not exist
@@ -430,10 +369,10 @@
 ! NOTICE:  drop cascades to 11 other objects
 ! DETAIL:  drop cascades to table col_tbl1
   drop cascades to table col_tbl2
-! drop cascades to table col_tbl3
-! drop cascades to table col_tbl4
-! drop cascades to table col_tbl9
-! drop cascades to table col_tbl11
+  drop cascades to table col_tbl3
+  drop cascades to table col_tbl4
+  drop cascades to table col_tbl9
+  drop cascades to table col_tbl11
 ! drop cascades to table col_tbl14
 ! drop cascades to table col_tbl15
 ! drop cascades to table col_tbl16
@@ -441,403 +380,13 @@
 ! drop cascades to table col_tbl21
 ! ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 ! 	Is the server running on host "localhost" (::1) and accepting
-! 	TCP/IP connections on port 48674?, remote datanode datanode1
+! 	TCP/IP connections on port 48785?, remote datanode datanode1
 ! could not connect to server: Operation now i
 
 ==================================================================================
 
-*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_streaming.out	2026-07-10 16:24:42.969888374 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_streaming.out	2026-07-31 17:59:50.701680387 +0800
-***************
-*** 13,244 ****
-  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=false, CLSM_MODE=all, COLVERSION=3.0)
-  DISTRIBUTE BY HASH(a) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "t1_pkey" for table "t1"
-  BEGIN;
-  INSERT INTO t1 VALUES (0, 0, 0);
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a = 0 AND EXISTS (SELECT * FROM t1);
-!                                   QUERY PLAN                                   
-! -------------------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Node/s: datanode2, datanode1 (write_group, bucket:16)
-!          InitPlan 1 (returns $0)
-!            ->  Row Adapter
-!                  ->  Vector Streaming(type: SPLIT BROADCAST dop: 2/2)
-!                        Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                        ->  CStore Index Only Scan using t1_pkey on t1
-!          ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                Spawn on: datanode2 (write_group, bucket:16)
-!                ->  Vector Result
-!                      One-Time Filter: $0
-!                      ->  CStore Index Scan using t1_pkey on t1
-!                            Index Cond: (a = 0)
-! (14 rows)
-! 
-  SELECT * FROM t1
-  WHERE a = 0 AND EXISTS (SELECT * FROM t1);
-!  a | b | val 
-! ---+---+-----
-!  0 | 0 | 0
-! (1 row)
-! 
-  CHECKPOINT;
-  COMMIT;
-  CREATE TABLE t2 (a INT PRIMARY KEY, b INT, val TEXT)
-  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=false, CLSM_MODE=all, COLVERSION=3.0)
-  DISTRIBUTE BY HASH(a) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "t2_pkey" for table "t2"
-  INSERT INTO t1 VALUES (1, 1, 1);
-  INSERT INTO t1 VALUES (2, 2, 2);
-  INSERT INTO t2 VALUES (1, 1, 1);
-  INSERT INTO t2 VALUES (2, 2, 2);
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a = 1 AND EXISTS (SELECT * FROM t1);
-!                                   QUERY PLAN                                   
-! -------------------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Node/s: datanode1, datanode2 (write_group, bucket:16)
-!          InitPlan 1 (returns $0)
-!            ->  Row Adapter
-!                  ->  Vector Streaming(type: SPLIT BROADCAST dop: 2/2)
-!                        Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                        ->  CStore Index Only Scan using t1_pkey on t1
-!          ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                Spawn on: datanode1 (write_group, bucket:16)
-!                ->  Vector Result
-!                      One-Time Filter: $0
-!                      ->  CStore Index Scan using t1_pkey on t1
-!                            Index Cond: (a = 1)
-! (14 rows)
-! 
-  SELECT * FROM t1
-  WHERE a = 1 AND EXISTS (SELECT * FROM t1);
-!  a | b | val 
-! ---+---+-----
-!  1 | 1 | 1
-! (1 row)
-! 
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a > 2 AND EXISTS (SELECT * FROM t1);
-!                                   QUERY PLAN                                   
-! -------------------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Node/s: datanode1, datanode2 (write_group, bucket:16)
-!          InitPlan 1 (returns $0)
-!            ->  Row Adapter
-!                  ->  Vector Streaming(type: SPLIT BROADCAST dop: 2/2)
-!                        Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                        ->  CStore Index Only Scan using t1_pkey on t1
-!          ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                ->  Vector Result
-!                      One-Time Filter: $0
-!                      ->  CStore Index Scan using t1_pkey on t1
-!                            Index Cond: (a > 2)
-! (14 rows)
-! 
-  SELECT * FROM t1
-  WHERE a > 2 AND EXISTS (SELECT * FROM t1);
-!  a | b | val 
-! ---+---+-----
-! (0 rows)
-! 
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a = 1);
-!                               QUERY PLAN                               
-! -----------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Node/s: datanode1, datanode2 (write_group, bucket:16)
-!          InitPlan 1 (returns $0)
-!            ->  Row Adapter
-!                  ->  Vector Streaming(type: SPLIT BROADCAST dop: 2/2)
-!                        Spawn on: datanode1 (write_group, bucket:16)
-!                        ->  CStore Index Only Scan using t1_pkey on t1
-!                              Index Cond: (a = 1)
-!          ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                ->  Vector Result
-!                      One-Time Filter: $0
-!                      ->  CStore Index Scan using t1_pkey on t1
-!                            Index Cond: (a < 2)
-! (15 rows)
-! 
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a = 1) order by a;
-!  a | b | val 
-! ---+---+-----
-!  0 | 0 | 0
-!  1 | 1 | 1
-! (2 rows)
-! 
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a > 2);
-!                                   QUERY PLAN                                   
-! -------------------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Node/s: datanode1, datanode2 (write_group, bucket:16)
-!          InitPlan 1 (returns $0)
-!            ->  Row Adapter
-!                  ->  Vector Streaming(type: SPLIT BROADCAST dop: 2/2)
-!                        Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                        ->  CStore Index Only Scan using t1_pkey on t1
-!                              Index Cond: (a > 2)
-!          ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                ->  Vector Result
-!                      One-Time Filter: $0
-!                      ->  CStore Index Scan using t1_pkey on t1
-!                            Index Cond: (a < 2)
-! (15 rows)
-! 
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a > 2);
-!  a | b | val 
-! ---+---+-----
-! (0 rows)
-! 
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-!                                  QUERY PLAN                                  
-! -----------------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Merge Sort Key: t1.a
-!          Node/s: datanode1, datanode2 (write_group, bucket:16)
-!          ->  Vector Sort
-!                Sort Key: t1.a
-!                ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                      Spawn on: datanode1, datanode2 (write_group, bucket:16)
-!                      ->  Vector Nest Loop
-!                            ->  CStore Scan on t1
-!                            ->  CStore Index Scan using t2_pkey on t2
-!                                  Index Cond: (a = $0)
-! (12 rows)
-! 
-  SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-!  a | b | val | a | b | val 
-! ---+---+-----+---+---+-----
-!  1 | 1 | 1   | 1 | 1 | 1
-!  2 | 2 | 2   | 2 | 2 | 2
-! (2 rows)
-! 
-  BEGIN;
-  INSERT INTO t1 VALUES (3,3,3);
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-!                               QUERY PLAN                              
-! ----------------------------------------------------------------------
-!  Row Adapter
-!    ->  Vector Streaming (type: GATHER)
-!          Node/s: datanode2 (GenGroup, bucket:16)
-!          InitPlan 1 (returns $0)
-!            ->  Row Adapter
-!                  ->  Vector Streaming(type: SPLIT BROADCAST dop: 2/2)
-!                        Spawn on: datanode2 (write_group, bucket:16)
-!                        ->  CStore Index Only Scan using t1_pkey on t1
-!                              Index Cond: (a = 3)
-!          ->  Vector Streaming(type: LOCAL GATHER dop: 1/2)
-!                Spawn on: datanode2 (write_group, bucket:16)
-!                ->  Vector Result
-!                      One-Time Filter: $0
-!                      ->  CStore Index Scan using t1_pkey on t1
-!                            Index Cond: (a = 3)
-! (15 rows)
-! 
-  SELECT * FROM t1
-  WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-!  a | b | val 
-! ---+---+-----
-!  3 | 3 | 3
-! (1 row)
-! 
-  INSERT INTO t1 VALUES (4,4,4);
-  SELECT * FROM t1
-  WHERE a = 4 AND EXISTS (SELECT * FROM t1 WHERE a = 4);
-!  a | b | val 
-! ---+---+-----
-!  4 | 4 | 4
-! (1 row)
-! 
-  COMMIT;
-  SELECT * FROM t1
-  WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-!  a | b | val 
-! ---+---+-----
-!  3 | 3 | 3
-! (1 row)
-! 
-  DELETE FROM t1;
-  DELETE FROM t2;
-  DROP TABLE t1;
-  DROP TABLE t2;
---- 13,146 ----
-  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=false, CLSM_MODE=all, COLVERSION=3.0)
-  DISTRIBUTE BY HASH(a) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "t1_pkey" for table "t1"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  BEGIN;
-  INSERT INTO t1 VALUES (0, 0, 0);
-+ ERROR:  relation "t1" does not exist
-+ LINE 1: INSERT INTO t1 VALUES (0, 0, 0);
-+                     ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a = 0 AND EXISTS (SELECT * FROM t1);
-! ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  SELECT * FROM t1
-  WHERE a = 0 AND EXISTS (SELECT * FROM t1);
-! ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  CHECKPOINT;
-+ ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  COMMIT;
-  CREATE TABLE t2 (a INT PRIMARY KEY, b INT, val TEXT)
-  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=false, CLSM_MODE=all, COLVERSION=3.0)
-  DISTRIBUTE BY HASH(a) TO GROUP write_group;
-  NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "t2_pkey" for table "t2"
-+ ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-+ 	Is the server running on host "localhost" (::1) and accepting
-+ 	TCP/IP connections on port 48674?, remote datanode datanode1
-+ could not connect to server: Operation now i
-  INSERT INTO t1 VALUES (1, 1, 1);
-+ ERROR:  relation "t1" does not exist
-+ LINE 1: INSERT INTO t1 VALUES (1, 1, 1);
-+                     ^
-  INSERT INTO t1 VALUES (2, 2, 2);
-+ ERROR:  relation "t1" does not exist
-+ LINE 1: INSERT INTO t1 VALUES (2, 2, 2);
-+                     ^
-  INSERT INTO t2 VALUES (1, 1, 1);
-+ ERROR:  relation "t2" does not exist
-+ LINE 1: INSERT INTO t2 VALUES (1, 1, 1);
-+                     ^
-  INSERT INTO t2 VALUES (2, 2, 2);
-+ ERROR:  relation "t2" does not exist
-+ LINE 1: INSERT INTO t2 VALUES (2, 2, 2);
-+                     ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a = 1 AND EXISTS (SELECT * FROM t1);
-! ERROR:  relation "t1" does not exist
-! LINE 2: SELECT * FROM t1
-!                       ^
-  SELECT * FROM t1
-  WHERE a = 1 AND EXISTS (SELECT * FROM t1);
-! ERROR:  relation "t1" does not exist
-! LINE 1: SELECT * FROM t1
-!                       ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a > 2 AND EXISTS (SELECT * FROM t1);
-! ERROR:  relation "t1" does not exist
-! LINE 2: SELECT * FROM t1
-!                       ^
-  SELECT * FROM t1
-  WHERE a > 2 AND EXISTS (SELECT * FROM t1);
-! ERROR:  relation "t1" does not exist
-! LINE 1: SELECT * FROM t1
-!                       ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a = 1);
-! ERROR:  relation "t1" does not exist
-! LINE 2: SELECT * FROM t1
-!                       ^
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a = 1) order by a;
-! ERROR:  relation "t1" does not exist
-! LINE 1: SELECT * FROM t1
-!                       ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a > 2);
-! ERROR:  relation "t1" does not exist
-! LINE 2: SELECT * FROM t1
-!                       ^
-  SELECT * FROM t1
-  WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a > 2);
-! ERROR:  relation "t1" does not exist
-! LINE 1: SELECT * FROM t1
-!                       ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-! ERROR:  relation "t1" does not exist
-! LINE 2: SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-!                       ^
-  SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-! ERROR:  relation "t1" does not exist
-! LINE 1: SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-!                       ^
-  BEGIN;
-  INSERT INTO t1 VALUES (3,3,3);
-+ ERROR:  relation "t1" does not exist
-+ LINE 1: INSERT INTO t1 VALUES (3,3,3);
-+                     ^
-  EXPLAIN (COSTS OFF)
-  SELECT * FROM t1
-  WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-! ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  SELECT * FROM t1
-  WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-! ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  INSERT INTO t1 VALUES (4,4,4);
-+ ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  SELECT * FROM t1
-  WHERE a = 4 AND EXISTS (SELECT * FROM t1 WHERE a = 4);
-! ERROR:  current transaction is aborted, commands ignored until end of transaction block
-  COMMIT;
-  SELECT * FROM t1
-  WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-! ERROR:  relation "t1" does not exist
-! LINE 1: SELECT * FROM t1
-!                       ^
-  DELETE FROM t1;
-+ ERROR:  relation "t1" does not exist
-+ LINE 1: DELETE FROM t1;
-+                     ^
-  DELETE FROM t2;
-+ ERROR:  relation "t2" does not exist
-+ LINE 1: DELETE FROM t2;
-+                     ^
-  DROP TABLE t1;
-+ ERROR:  table "t1" does not exist
-  DROP TABLE t2;
-+ ERROR:  table "t2" does not exist
 
-==================================================================================
 
-*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_clean.out	2026-07-10 16:24:42.966888317 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_clean.out	2026-07-31 18:00:01.716887657 +0800
-***************
-*** 1,4 ****
---- 1,11 ----
-  CLEAN CONNECTION TO ALL FORCE FOR DATABASE regressdb_upsert;
-+ WARNING:  database "regressdb_upsert" does not exist
-+ WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
-+ .
-+ ERROR:  pooler: failed to send set 1 handles.
-  DROP DATABASE regressdb_upsert;
-+ ERROR:  database "regressdb_upsert" does not exist
-  DROP DATABASE korean;
-+ ERROR:  database "korean" does not exist
-  drop TABLESPACE cu_obs_tbs;
-+ ERROR:  tablespace "cu_obs_tbs" is not empty
-
-==================================================================================
 
 
 
@@ -938,20 +487,16 @@ CREATE TABLE col_tbl21(
 NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl21_pkey" for table "col_tbl21"
 INSERT INTO col_tbl21 values(1,10);
 ALTER TABLE col_tbl21 ALTER COLUMN c2 TYPE VARCHAR(20);
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
+WARNING:  received unexpected EOF from datanode1[140252161825208]: Interrupted system call
+WARNING:  Failed to COMMIT the transaction on nodes: ,2147483647.
 INSERT INTO col_tbl21 values(1,'text');
-ERROR:  invalid input syntax for integer: "text"
-LINE 1: INSERT INTO col_tbl21 values(1,'text');
-                                       ^
-CONTEXT:  referenced column: c2
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+ERROR:  pooler: failed to send set 1 handles.
 INSERT INTO col_tbl21 values(1,'text');
-ERROR:  invalid input syntax for integer: "text"
-LINE 1: INSERT INTO col_tbl21 values(1,'text');
-                                       ^
-CONTEXT:  referenced column: c2
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+ERROR:  pooler: failed to send set 1 handles.
 select * from col_tbl21 where c1 = 1;
 WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
 .
@@ -964,7 +509,7 @@ CREATE TABLE col_tbl22(
 NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl22_pkey" for table "col_tbl22"
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 INSERT INTO col_tbl22 values(1,10);
 ERROR:  relation "col_tbl22" does not exist
@@ -992,7 +537,7 @@ CREATE TABLE col_tbl30(
 NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl30_pkey" for table "col_tbl30"
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 CREATE TABLE col_tbl31(
     c1  INT,
@@ -1002,7 +547,7 @@ CREATE TABLE col_tbl31(
 NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl31_pkey" for table "col_tbl31"
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 set default_distribution_mode = roundrobin;
 CREATE TABLE col_tbl31_1(like col_tbl31 including all);
@@ -1060,7 +605,7 @@ CREATE TABLE col_tbl32(
 NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl32_pkey" for table "col_tbl32"
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 CREATE TABLE col_tbl33(
     c1  INT,
@@ -1086,7 +631,7 @@ CREATE TABLE col_tbl35(
 NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl35_pkey" for table "col_tbl35"
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 CREATE TABLE col_tbl36(
     c1  INT,
@@ -1094,7 +639,7 @@ CREATE TABLE col_tbl36(
 ) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 ALTER TABLE col_tbl36 ADD CONSTRAINT col_tbl36_pk PRIMARY KEY(c1);
 ERROR:  relation "col_tbl36" does not exist
@@ -1117,7 +662,7 @@ CREATE TABLE col_tbl40(
 ) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
 create index tbl40_index1 on col_tbl40 using btree(c1);
 ERROR:  relation "col_tbl40" does not exist
@@ -1145,160 +690,5 @@ drop cascades to table col_tbl17
 drop cascades to table col_tbl21
 ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
 	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
+	TCP/IP connections on port 48785?, remote datanode datanode1
 could not connect to server: Operation now i
-
-
-
-
-
-
-
-
-
----------------------
--- TestCase Name  : lsm_stream
--- TestCase No    : 
--- TestCase Level : L1
--- TestCase Tag   : InDep
--- Description    : stream test for clsm index
--- Modified By    : z00859459, 2024/06/19
-----------------------
-SET query_dop = 1002;
-SET enable_seqscan=off;
-SET enable_fast_query_shipping = off;
-CREATE TABLE t1 (a INT PRIMARY KEY, b INT, val TEXT)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=false, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "t1_pkey" for table "t1"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-BEGIN;
-INSERT INTO t1 VALUES (0, 0, 0);
-ERROR:  relation "t1" does not exist
-LINE 1: INSERT INTO t1 VALUES (0, 0, 0);
-                    ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1
-WHERE a = 0 AND EXISTS (SELECT * FROM t1);
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-SELECT * FROM t1
-WHERE a = 0 AND EXISTS (SELECT * FROM t1);
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-CHECKPOINT;
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-COMMIT;
-CREATE TABLE t2 (a INT PRIMARY KEY, b INT, val TEXT)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=false, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "t2_pkey" for table "t2"
-ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
-	Is the server running on host "localhost" (::1) and accepting
-	TCP/IP connections on port 48674?, remote datanode datanode1
-could not connect to server: Operation now i
-INSERT INTO t1 VALUES (1, 1, 1);
-ERROR:  relation "t1" does not exist
-LINE 1: INSERT INTO t1 VALUES (1, 1, 1);
-                    ^
-INSERT INTO t1 VALUES (2, 2, 2);
-ERROR:  relation "t1" does not exist
-LINE 1: INSERT INTO t1 VALUES (2, 2, 2);
-                    ^
-INSERT INTO t2 VALUES (1, 1, 1);
-ERROR:  relation "t2" does not exist
-LINE 1: INSERT INTO t2 VALUES (1, 1, 1);
-                    ^
-INSERT INTO t2 VALUES (2, 2, 2);
-ERROR:  relation "t2" does not exist
-LINE 1: INSERT INTO t2 VALUES (2, 2, 2);
-                    ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1
-WHERE a = 1 AND EXISTS (SELECT * FROM t1);
-ERROR:  relation "t1" does not exist
-LINE 2: SELECT * FROM t1
-                      ^
-SELECT * FROM t1
-WHERE a = 1 AND EXISTS (SELECT * FROM t1);
-ERROR:  relation "t1" does not exist
-LINE 1: SELECT * FROM t1
-                      ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1
-WHERE a > 2 AND EXISTS (SELECT * FROM t1);
-ERROR:  relation "t1" does not exist
-LINE 2: SELECT * FROM t1
-                      ^
-SELECT * FROM t1
-WHERE a > 2 AND EXISTS (SELECT * FROM t1);
-ERROR:  relation "t1" does not exist
-LINE 1: SELECT * FROM t1
-                      ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1
-WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a = 1);
-ERROR:  relation "t1" does not exist
-LINE 2: SELECT * FROM t1
-                      ^
-SELECT * FROM t1
-WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a = 1) order by a;
-ERROR:  relation "t1" does not exist
-LINE 1: SELECT * FROM t1
-                      ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1
-WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a > 2);
-ERROR:  relation "t1" does not exist
-LINE 2: SELECT * FROM t1
-                      ^
-SELECT * FROM t1
-WHERE a < 2 AND EXISTS (SELECT * FROM t1 WHERE a > 2);
-ERROR:  relation "t1" does not exist
-LINE 1: SELECT * FROM t1
-                      ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-ERROR:  relation "t1" does not exist
-LINE 2: SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-                      ^
-SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-ERROR:  relation "t1" does not exist
-LINE 1: SELECT * FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY t1.a;
-                      ^
-BEGIN;
-INSERT INTO t1 VALUES (3,3,3);
-ERROR:  relation "t1" does not exist
-LINE 1: INSERT INTO t1 VALUES (3,3,3);
-                    ^
-EXPLAIN (COSTS OFF)
-SELECT * FROM t1
-WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-SELECT * FROM t1
-WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-INSERT INTO t1 VALUES (4,4,4);
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-SELECT * FROM t1
-WHERE a = 4 AND EXISTS (SELECT * FROM t1 WHERE a = 4);
-ERROR:  current transaction is aborted, commands ignored until end of transaction block
-COMMIT;
-SELECT * FROM t1
-WHERE a = 3 AND EXISTS (SELECT * FROM t1 WHERE a = 3);
-ERROR:  relation "t1" does not exist
-LINE 1: SELECT * FROM t1
-                      ^
-DELETE FROM t1;
-ERROR:  relation "t1" does not exist
-LINE 1: DELETE FROM t1;
-                    ^
-DELETE FROM t2;
-ERROR:  relation "t2" does not exist
-LINE 1: DELETE FROM t2;
-                    ^
-DROP TABLE t1;
-ERROR:  table "t1" does not exist
-DROP TABLE t2;
-ERROR:  table "t2" does not exist
