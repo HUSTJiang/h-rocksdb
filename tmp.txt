@@ -1,275 +1,189 @@
-CREATE TABLE sv_test(a int PRIMARY KEY, b int)	WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, CLSM_MODE=all, colversion=3.0) DISTRIBUTE BY hash(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "sv_test_pkey" for table "sv_test"
-begin;
-savepoint s1;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-rollback;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
-(0 rows)
-
-begin;
-savepoint s1;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-release savepoint s1;
-rollback;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
-(0 rows)
-
--- single datanode
-begin;
-savepoint s1;
-insert into sv_test values(1,1);
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
-(1 row)
-
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
-(1 row)
-
-truncate sv_test;
-begin;
-savepoint s1;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-truncate sv_test;
-begin;
-savepoint s1;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-release savepoint s1;
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-truncate sv_test;
-begin;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-savepoint s1;
-insert into sv_test values(5,5),(6,6),(7,7),(8,8);
-rollback to savepoint s1;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-truncate sv_test;
-begin;
-savepoint s1;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-savepoint s2;
-insert into sv_test values(5,5),(6,6),(7,7),(8,8);
-rollback to savepoint s1;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
-(0 rows)
-
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
-(0 rows)
-
-begin;
-savepoint s1;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-savepoint s2;
-insert into sv_test values(5,5),(6,6),(7,7),(8,8);
-rollback to savepoint s1;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
-(0 rows)
-
-insert into sv_test values(generate_series(1,4),generate_series(1,4));
-rollback to savepoint s1;
-rollback to savepoint s1;
-insert into sv_test values(generate_series(5,8),generate_series(5,8));
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 5 | 5
- 6 | 6
- 7 | 7
- 8 | 8
-(4 rows)
-
-truncate sv_test;
-begin;
-insert into sv_test values(1,1),(2,2),(3,3),(4,4);
-savepoint s1;
-savepoint s2;
-savepoint s3;
-insert into sv_test values(generate_series(5,8),generate_series(5,8));
-rollback to savepoint s1;
-commit;
-select * from sv_test where a<100 order by a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-truncate sv_test;
-INSERT INTO sv_test VALUES(1,1),(2,2),(3,3),(4,4);
-BEGIN;
-SAVEPOINT s1;
-UPDATE sv_test SET b = b + 1;
-ROLLBACK TO s1;
-UPDATE sv_test SET b = b + 1;
-ERROR:  Delete failed, dbid=858104934449856522, bucketid=10, key=0x8000000680001004000080000001, keylen=14, error msg=Resource busy: 
-COMMIT;
-SELECT * FROM sv_test ORDER BY a;
- a | b 
----+---
- 1 | 1
- 2 | 2
- 3 | 3
- 4 | 4
-(4 rows)
-
-TRUNCATE sv_test;
-BEGIN;
-INSERT INTO sv_test VALUES(1,1),(2,2),(3,3),(4,4);
-UPDATE sv_test SET b = b + 1;
-SAVEPOINT s1;
-UPDATE sv_test SET b = b + 1;
-SAVEPOINT s2;
-UPDATE sv_test SET b = b + 1;
-ROLLBACK TO s2;
-UPDATE sv_test SET b = b + 1;
-ROLLBACK TO s1;
-UPDATE sv_test SET b = b + 1;
-COMMIT;
-SELECT * FROM sv_test ORDER BY a;
- a | b 
----+---
- 1 | 3
- 2 | 4
- 3 | 5
- 4 | 6
-(4 rows)
-
-TRUNCATE sv_test;
-DROP TABLE sv_test;
-
-
-
-
-
-
-
-
-*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_savepoint.out	2026-07-10 16:24:42.969888374 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_savepoint.out	2026-08-11 16:02:30.805710837 +0800
+*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_manual_compaction.out	2026-07-10 16:24:42.968888355 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_manual_compaction.out	2026-08-11 16:23:43.463658115 +0800
 ***************
-*** 194,207 ****
-  UPDATE sv_test SET b = b + 1;
-  ROLLBACK TO s1;
-  UPDATE sv_test SET b = b + 1;
-  COMMIT;
-  SELECT * FROM sv_test ORDER BY a;
-   a | b 
-  ---+---
-!  1 | 2
-!  2 | 3
-!  3 | 4
-!  4 | 5
-  (4 rows)
+*** 52,60 ****
+  -- L0 index files should be zero after compaction
+  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+!  case 
+! ------
+!  ZERO
+  (1 row)
   
-  TRUNCATE sv_test;
---- 194,208 ----
-  UPDATE sv_test SET b = b + 1;
-  ROLLBACK TO s1;
-  UPDATE sv_test SET b = b + 1;
-+ ERROR:  Delete failed, dbid=858104934449856522, bucketid=10, key=0x8000000680001004000080000001, keylen=14, error msg=Resource busy: 
-  COMMIT;
-  SELECT * FROM sv_test ORDER BY a;
-   a | b 
-  ---+---
-!  1 | 1
-!  2 | 2
-!  3 | 3
-!  4 | 4
-  (4 rows)
+  -- compact delta
+--- 52,60 ----
+  -- L0 index files should be zero after compaction
+  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+!    case   
+! ----------
+!  NON-ZERO
+  (1 row)
   
-  TRUNCATE sv_test;
+  -- compact delta
+***************
+*** 112,120 ****
+  
+  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+!  case 
+! ------
+!  ZERO
+  (1 row)
+  
+  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+--- 112,120 ----
+  
+  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+!    case   
+! ----------
+!  NON-ZERO
+  (1 row)
+  
+  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
 
 ==================================================================================
+
+
+
+
+
+
+
+
+CREATE SCHEMA clsm_manual_compaction;
+SET CURRENT_SCHEMA = clsm_manual_compaction;
+drop table if exists col_tbl1;
+NOTICE:  table "col_tbl1" does not exist, skipping
+create table col_tbl1(a int, b int, c int, d int, PRIMARY KEY(a))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, clsm_mode=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
+-- invalid operations
+select gs_lsm_compact_db('invalid');
+ERROR:  database "invalid" does not exist
+CONTEXT:  referenced column: gs_lsm_compact_db
+select gs_lsm_compact_db('regression', 'invalid');
+ERROR:  Invalid column family: 'invalid'. Valid column families are 'index', 'delta', 'cudesc' and 'all'
+CONTEXT:  referenced column: gs_lsm_compact_db
+select gs_lsm_compact_relation();
+ERROR:  function gs_lsm_compact_relation() does not exist
+LINE 1: select gs_lsm_compact_relation();
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+CONTEXT:  referenced column: gs_lsm_compact_relation
+select gs_lsm_compact_relation('invalid', 'index');
+ERROR:  relation "invalid" does not exist
+CONTEXT:  referenced column: gs_lsm_compact_relation
+select gs_lsm_compact_relation('clsm_manual_compaction.invalid', 'index');
+ERROR:  relation "clsm_manual_compaction.invalid" does not exist
+CONTEXT:  referenced column: gs_lsm_compact_relation
+select gs_lsm_compact_relation('invalid.col_tbl1', 'index');
+ERROR:  schema "invalid" does not exist
+CONTEXT:  referenced column: gs_lsm_compact_relation
+select gs_lsm_compact_relation('clsm_manual_compaction.col_tbl1', 'invalid');
+ERROR:  Invalid column family: 'invalid'. Valid column families are 'index', 'delta', 'cudesc' and 'all'
+CONTEXT:  referenced column: gs_lsm_compact_relation
+insert into col_tbl1 values (generate_series(0, 100),generate_series(0, 100),generate_series(0, 100),generate_series(0, 100));
+vacuum full col_tbl1;
+checkpoint;
+-- compact index
+-- L0 index files should be non-zero before compaction
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+-- do compaction
+select gs_lsm_compact_db(null, 'index');
+ gs_lsm_compact_db 
+-------------------
+ t
+(1 row)
+
+-- L0 index files should be zero after compaction
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+-- compact delta
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+select gs_lsm_compact_db(null, 'delta');
+ gs_lsm_compact_db 
+-------------------
+ t
+(1 row)
+
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
+ case 
+------
+ ZERO
+(1 row)
+
+-- compact full
+truncate table col_tbl1;
+insert into col_tbl1 values (generate_series(0, 100),generate_series(0, 100),generate_series(0, 100),generate_series(0, 100));
+vacuum full col_tbl1;
+checkpoint;
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='cudesc' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+select gs_lsm_compact_db(current_database());
+ gs_lsm_compact_db 
+-------------------
+ t
+(1 row)
+
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
+   case   
+----------
+ NON-ZERO
+(1 row)
+
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
+ case 
+------
+ ZERO
+(1 row)
+
+select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
+from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='cudesc' AND level='L0';
+ case 
+------
+ ZERO
+(1 row)
+
+drop SCHEMA clsm_manual_compaction cascade;
+NOTICE:  drop cascades to table col_tbl1
