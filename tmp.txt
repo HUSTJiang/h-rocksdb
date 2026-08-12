@@ -1,595 +1,70 @@
-(gdb) bt full
-#0  0x00007fc98a4de387 in raise () from /lib64/libc.so.6
-No symbol table info available.
-#1  0x00007fc98a4dfa78 in abort () from /lib64/libc.so.6
-No symbol table info available.
-#2  0x000000000166f2d0 in ExceptionalCondition (conditionName=0x73d7b23 "!(0)", errorType=0x73d7ab6 "FailedAssertion", fileName=0x73d7aa8 "lock_tool.cpp", 
-    lineNumber=545) at /ssd2/wx1485003/projects/gaussdb/Code/src/common/assert/assert.cpp:25
-No locals.
-#3  0x00000000033fc7b6 in LockCheckBeforeAcquire (locktag=0x7fc9124beba0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/storage/lmgr/lock/lock_tool.cpp:545
-No locals.
-#4  0x00000000033f3cad in LockAcquireExtendedXC (locktag=0x7fc9124beba0, lockmode=1, sessionLock=false, dontWait=false, reportMemoryError=true, only_increment=false, 
-    allow_con_update=false, cancelSelect=false, localLockPtr=0x7fc9124beb98) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/storage/lmgr/lock/lock.cpp:766
-        lockmethodid = 1
-        lockMethodTable = 0x73d25e0 <default_lockmethod>
-        localtag = {lock = {locktag_field1 = 2147483654, locktag_field2 = 3456, locktag_field3 = 0, locktag_field4 = 0, locktag_type = 0 '\000', 
-            locktag_lockmethodid = 1 '\001'}, mode = 1}
-        locallock = 0x7fc91ad07830
-        lock = 0x0
---Type <RET> for more, q to quit, c to continue without paging--c
-        proclock = 0x0
-        found = false
-        owner = 0x7fc83a113e70
-        hashcode = 1667153588
-        partitionLock = ShmemIndexLock
-        status = 32713
-        log_lock = false
-        blockingProcList = 0x0
-        __func__ = "LockAcquireExtendedXC"
-        begin = <optimized out>
-        end = <optimized out>
-#5  0x00000000033f34a7 in LockAcquireExtended (locktag=0x7fc9124beba0, lockmode=1, sessionLock=false, dontWait=false, reportMemoryError=true, allow_con_update=false, 
-    cancelSelect=false, localLockPtr=0x7fc9124beb98) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/storage/lmgr/lock/lock.cpp:607
-No locals.
-#6  0x00000000033f33d7 in LockAcquire (locktag=0x7fc9124beba0, lockmode=1, sessionLock=false, dontWait=false, allow_con_update=false, cancelSelect=false, 
-    localLockPtr=0x7fc9124beb98) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/storage/lmgr/lock/lock.cpp:574
-No locals.
-#7  0x00000000033efcdf in LockRelationOid (relid=3456, lockmode=1, cancelSelect=false) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/storage/lmgr/lmgr.cpp:95
-        tag = {locktag_field1 = 2147483654, locktag_field2 = 3456, locktag_field3 = 0, locktag_field4 = 0, locktag_type = 0 '\000', locktag_lockmethodid = 1 '\001'}
-        localLock = 0x7fc91ad07830
-        res = 2230270161
-#8  0x0000000001b59dc4 in relation_open (relationId=3456, lockmode=1, relationName=0x0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/heap/heapam_relation.cpp:84
-        r = 0x7fc990f8acf8
-        __func__ = "relation_open"
-#9  0x0000000001b3a19d in heap_open (relationId=3456, lockmode=1, relationName=0x0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/heap/heapam_mod.cpp:72
-        r = 0x84ef38d10eeed200
-        __func__ = "heap_open"
-#10 0x0000000003bcc08c in GlobalSysTupCache::SearchMissFromTblDisk (this=0x7fc91b39f8f0, tup_info=0x7fc9124bf090, searchLocal=false)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/knl_globalsystupcache.cpp:1215
-        relation = 0x675a0e2
-        cur_skey = {{sk_flags = 306965664, sk_attno = 34, sk_strategy = 0, sk_subtype = 8, sk_collation = 0, sk_func = {fn_addr = 0x7fc900000007, fn_oid = 1, 
-              fn_nargs = 0, fn_strict = false, fn_retset = false, fn_stats = 1 '\001', fn_extra = 0x7fc9124bec80, fn_mcxt = 0x7fc9124bec60, fn_expr = 0x7fc98d88e6bf, 
-              fn_rettype = 306990944, 
-              fnName = "\311\177\000\000\000\000\000\000\000\000\000\000\020\360K\022\311\177\000\000P\244u\006\000\000\000\000\020\360K\022\311\177\000\000VU\005\000\000\000\000\000 \360K\022\311\177\000\000@\020\240\033\311\177\000\000\320HL\022", fnLibPath = 0x7fc90000fd08 "", fn_fenced = true, fn_languageId = 1, 
-              fn_volatile = 0 '\000', vec_fn_addr = 0x7fc98d895da0, vec_fn_cache = 0x6758d88, genericRuntime = 0x4}, sk_argument = 10}, {sk_flags = 0, sk_attno = -1, 
-            sk_strategy = 65535, sk_subtype = 0, sk_collation = 0, sk_func = {fn_addr = 0xfffffffc, fn_oid = 0, fn_nargs = 0, fn_strict = false, fn_retset = false, 
-              fn_stats = 246 '\366', fn_extra = 0x7fc990f90000, fn_mcxt = 0x0, fn_expr = 0x7fc9124c48d0, fn_rettype = 196608, 
-              fnName = "\001\000\000\000\000\000\000\000\266\003\000\000j\264\277\001\000\000\000\000d\001\000\000\002\000\001\000\000\000\003\000\001\000\000\000\000\000\000\000\266\003\000\000j\264\277\001\000\000\000\000d\001\000\000\002\000\001\000\002\000\000", fnLibPath = 0x0, fn_fenced = 32, fn_languageId = 32712, 
-              fn_volatile = 0 '\000', vec_fn_addr = 0x17, vec_fn_cache = 0x0, genericRuntime = 0x0}, sk_argument = 0}, {sk_flags = 0, sk_attno = 0, sk_strategy = 0, 
-            sk_subtype = 0, sk_collation = 0, sk_func = {fn_addr = 0x0, fn_oid = 0, fn_nargs = 0, fn_strict = false, fn_retset = false, fn_stats = 0 '\000', 
-              fn_extra = 0x0, fn_mcxt = 0x0, fn_expr = 0x0, fn_rettype = 0, 
-              fnName = '\000' <repeats 20 times>, "\234\a\000\200\000\000\000\000\000\000\003\000\002\000\000\000\000\000\000\000\266\003\000\000嵿\001\000\000\000\000f\001\000\000\002\000\001\000\002\000\000", fnLibPath = 0x0, fn_fenced = 32, fn_languageId = 32712, fn_volatile = 0 '\000', vec_fn_addr = 0x17, vec_fn_cache = 0x0, 
-              genericRuntime = 0x2600000000}, sk_argument = 0}, {sk_flags = 0, sk_attno = 0, sk_strategy = 0, sk_subtype = 0, sk_collation = 0, sk_func = {
-              fn_addr = 0x0, fn_oid = 306991040, fn_nargs = 32713, fn_strict = false, fn_retset = false, fn_stats = 0 '\000', fn_extra = 0x0, fn_mcxt = 0x0, 
-              fn_expr = 0x0, fn_rettype = 0, 
-              fnName = '\000' <repeats 20 times>, "i\000\000\000\000\000\000\000`\357K\022\311\177\000\000\000\021\321\003\000\000\000\000\260B\036:\310\177\000\000\350\376\036:\310\177\000\000\000\000\003", fnLibPath = 0x6400000000 <error: Cannot access memory at address 0x6400000000>, fn_fenced = 106, fn_languageId = 942946100, 
-              fn_volatile = 53 '5', vec_fn_addr = 0x3834373431320002, vec_fn_cache = 0x1b534393535, genericRuntime = 0x675a0e2}, sk_argument = 9578937402990187008}}
-        stale = false
-        ct = 0x7fc912588700
-        ntp = 0x7fc91ab092f0
-        arguments = 0x0
-        __func__ = "SearchMissFromTblDisk"
-#11 0x0000000003bcc54a in GlobalSysTupCache::SearchMissFromTbl (this=0x7fc91b39f8f0, tup_info=0x7fc9124bf090)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/knl_globalsystupcache.cpp:1279
-        searchLocal = false
-        isVolatileTemp = false
-#12 0x0000000003bcc5cd in GlobalSysTupCache::SearchTupleMiss (this=0x7fc91b39f8f0, tup_info=0x7fc9124bf090)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/knl_globalsystupcache.cpp:1297
-        ct = 0x0
-#13 0x0000000003bcc9e0 in GlobalSysTupCache::SearchTupleInternal (this=0x7fc91b39f8f0, hash_value=3994106462, arguments=0x7fc9124bf1e0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/knl_globalsystupcache.cpp:1366
-        hash_index = 30
-        bucket_lock = 0x7fc91b4027d0
-        tup_info = {find_type = SCAN_TUPLE_SKIP, arguments = 0x7fc9124bf1e0, ntp = 0x0, hash_value = 3994106462, hash_index = 30, attnum = 0, catalogDesc = 0x0, 
-          has_concurrent_lock = true, canInsertGSC = false, is_exclusive = false, is_dummy = false, isDbMeta = false}
-        __func__ = "SearchTupleInternal"
-        location = -2
-        bucketLock = {m_rwlock = 0x7fc91b4027d0, m_locked = false}
-        ct = 0x0
-        canInsertGSC = true
-#14 0x0000000003bd6e88 in GlobalSysTupCache::SearchTuple (this=0x7fc91b39f8f0, hash_value=3994106462, arguments=0x7fc9124bf1e0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/include/utils/cache/knl_globalsystupcache.h:243
-No locals.
-#15 0x0000000003bd5391 in LocalSysTupCache::SearchTupleFromGlobal (this=0x7fc87aacbeb0, arguments=0x7fc9124bf1e0, hash_value=3994106462, hash_index=30, level=13)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/knl_localsystupcache.cpp:593
-        ct = 0x0
-        global_ct = 0x180000007
-        bypass_gsc = false
-#16 0x0000000003bd58a1 in LocalSysTupCache::SearchTupleInternal (this=0x7fc87aacbeb0, nkeys=1, v1=14342, v2=0, v3=0, v4=0, level=13)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/knl_localsystupcache.cpp:719
-        arguments = {14342, 0, 0, 0}
-        hash_value = 3994106462
-        hash_index = 30
-        found = false
-        ct = 0x0
-#17 0x0000000003c664d4 in LocalSysTupCache::SearchLocalCatCTuple (this=0x7fc87aacbeb0, nkeys=1, v1=14342, v2=0, v3=0, v4=0, level=13)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/include/utils/cache/knl_localsystupcache.h:118
-No locals.
-#18 0x0000000003c66778 in LocalSysTabCache::SearchTupleN (this=0x7fc91b7f59c8, cache_id=16, nkeys=1, v1=14342, v2=0, v3=0, v4=0, level=13)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/include/utils/cache/knl_localsystabcache.h:242
-        ct = 0x0
-#19 0x0000000003c66663 in LocalSysTabCache::SearchTuple (this=0x7fc91b7f59c8, cache_id=16, v1=14342, v2=0, v3=0, v4=0, level=13)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/include/utils/cache/knl_localsystabcache.h:202
-No locals.
-#20 0x0000000003c64826 in SearchSysCacheFromLSC (cacheId=16, key1=14342, key2=0, key3=0, key4=0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/syscache.cpp:1630
-        heapTuple = 0x0
-        __func__ = "SearchSysCacheFromLSC"
-#21 0x0000000003c6493f in SearchSysCache1 (cacheId=16, key1=14342) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/cache/syscache.cpp:1663
-No locals.
-#22 0x00000000039d7455 in lookup_collation_cache (collation=14342, set_flags=true) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/adt/pg_locale.cpp:831
-        tp = 0x7fc9124bf568
-        collform = 0x7fc9124bf528
-        collcollate = 0x0
-        collctype = 0x0
-        cache_entry = 0x7fc87abe3e50
-        found = false
-        __func__ = "lookup_collation_cache"
-#23 0x00000000039d76cb in lc_collate_is_c (collation=14342) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/utils/adt/pg_locale.cpp:907
-        __func__ = "lc_collate_is_c"
-#24 0x0000000001d46390 in KVPack::KeyComparator::CompareVarStr (this=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, dbid=2147485264, isTdRtrim=false, 
-    from_a=@0x7fc9124bf5b0: 0x7fc91b88a290 "", from_b=@0x7fc9124bf5a8: 0x7fc91b80717f "")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/rocksdb/kvpack/kvcomparator.cpp:186
-        collid = 14342
-        astr = 0x7fc91b88a283 "olympus is50"
-        bstr = 0x7fc91b807173 "olympusis50"
-        alen = 12
-        blen = 11
-        result = -18688
-        mylocale = 0x1d47c66 <KVPack::UnBinpackUint<4u, KVPack::ASC, unsigned int, rtl::little_endian>(unsigned char const*, unsigned int&)+48>
-#25 0x0000000001d46735 in KVPack::KeyComparator::CompareRawVarStr (this=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, dbid_buf=0x7fc91b88a270 "\200", 
-    taglen_a=0, taglen_b=0, from_a=@0x7fc9124bf5b0: 0x7fc91b88a290 "", from_b=@0x7fc9124bf5a8: 0x7fc91b80717f "")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/rocksdb/kvpack/kvcomparator.cpp:284
-        dbid = 2147485264
-        result = 0
-#26 0x0000000001d45f3c in KVPack::KeyComparator::Compare (this=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, dbid_buf=0x7fc91b88a270 "\200", a=..., 
-    b=...) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/rocksdb/kvpack/kvcomparator.cpp:107
-        result = 0
-        end_a = 0x7fc91b88a290 ""
-        end_b = 0x7fc91b80717f ""
-        tagtype_a = @0x7fc9124bf5c0: KVPack::RAW_VARSTR
-        taglen_a = @0x7fc9124bf5c4: 0
-        tagtype_b = @0x7fc9124bf5b8: KVPack::RAW_VARSTR
-        taglen_b = @0x7fc9124bf5bc: 0
-        from_a = 0x7fc91b88a290 ""
-        from_b = 0x7fc91b80717f ""
-#27 0x0000000001d45ca0 in KVPack::KeyComparator::Compare (this=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, a=..., b=...)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/rocksdb/kvpack/kvcomparator.cpp:76
-        result = 0
-#28 0x0000000001d47551 in rocksdb::Comparator::CompareWithoutTimestamp (this=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, a=..., b=...)
-    at /data3/w00870088/projects/3rd/gs_3rd/local/release/include/rocksdb/comparator.h:143
-No locals.
-#29 0x00007fc98bdf33e7 in rocksdb::CompareHashIndexKeyIdentityWithoutTimestamp (logical_comparator=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, 
-    a=..., a_has_ts=false, b=..., b_has_ts=false) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/hash_compaction_comparator.cc:24
-        __PRETTY_FUNCTION__ = "int rocksdb::CompareHashIndexKeyIdentityWithoutTimestamp(const Comparator*, const Slice&, bool, const Slice&, bool)"
-        result = 32713
-#30 0x00007fc98bdfbaa7 in rocksdb::(anonymous namespace)::LogicalKeyLess::operator() (this=0x7fc9124bfad0, lhs=..., rhs=...)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/hash_index_write.cc:188
-No locals.
-#31 0x00007fc98bdffed6 in std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::_Identity<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, rocksdb::(anonymous namespace)::LogicalKeyLess, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >::_M_get_insert_hint_unique_pos (this=0x7fc9124bfad0, 
-    __position=..., __k=...) at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/stl_tree.h:2221
-        __pos = {_M_node = 0x7fc9124bfad8}
-#32 0x00007fc98bdff589 in std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::_Identity<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, rocksdb::(anonymous namespace)::LogicalKeyLess, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >::_M_insert_unique_<std::__cxx11::basic_string<char> const&, std::_Rb_tree<std::__cxx11::basic_string<char>, std::__cxx11::basic_string<char>, std::_Identity<std::__cxx11::basic_string<char> >, rocksdb::(anonymous namespace)::LogicalKeyLess, std::allocator<std::__cxx11::basic_string<char> > >::_Alloc_node> (this=0x7fc9124bfad0, __position=..., __v=..., __node_gen=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/stl_tree.h:2281
-        __res = {<std::__pair_base<std::_Rb_tree_node_base*, std::_Rb_tree_node_base*>> = {<No data fields>}, first = 0x7fc9124bf928, second = 0x7fc9124bfad0}
-#33 0x00007fc98bdfeeda in std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::_Identity<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, rocksdb::(anonymous namespace)::LogicalKeyLess, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >::_M_insert_range_unique<__gnu_cxx::__normal_iterator<std::__cxx11::basic_string<char> const*, std::vector<std::__cxx11::basic_string<char> > > > (this=0x7fc9124bfad0, __first=..., __last=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/stl_tree.h:1104
-        __an = {_M_t = @0x7fc9124bfad0}
-#34 0x00007fc98bdfe9f7 in std::set<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, rocksdb::(anonymous namespace)::LogicalKeyLess, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >::insert<__gnu_cxx::__normal_iterator<std::__cxx11::basic_string<char> const*, std::vector<std::__cxx11::basic_string<char> > > > (this=0x7fc9124bfad0, __first=..., __last=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/stl_set.h:569
-No locals.
-#35 0x00007fc98bdfc50c in rocksdb::WriteBatchInternal::RewriteHashIndexDeletes (source=0x7fc9124c1070, hash_index_cf_id=1, 
-    logical_comparator=0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>, existing_keys=..., rewritten=0x7fc91b88a108)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/hash_index_write.cc:313
-        s = {code_ = rocksdb::Status::kOk, subcode_ = rocksdb::Status::kNone, sev_ = rocksdb::Status::kNoError, retryable_ = false, data_loss_ = false, 
-          scope_ = 0 '\000', state_ = {_M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        output = {_M_t = {<std::__uniq_ptr_impl<rocksdb::WriteBatch, std::default_delete<rocksdb::WriteBatch> >> = {
-              _M_t = {<std::_Tuple_impl<0, rocksdb::WriteBatch*, std::default_delete<rocksdb::WriteBatch> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::WriteBatch> >> = {<std::_Head_base<1, std::default_delete<rocksdb::WriteBatch>, true>> = {
-                      _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::WriteBatch*, false>> = {
-                    _M_head_impl = 0x7fc91b8cc240}, <No data fields>}, <No data fields>}}, <No data fields>}}
-        candidates = {_M_t = {
-            _M_impl = {<std::allocator<std::_Rb_tree_node<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >> = {<std::__new_allocator<std::_Rb_tree_node<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >> = {<No data fields>}, <No data fields>}, <std::_Rb_tree_key_compare<rocksdb::(anonymous namespace)::LogicalKeyLess>> = {_M_key_compare = {
-                  comparator = 0x9268740 <KVPack::KeyComparator::GetInstance()::comparator>}}, <std::_Rb_tree_header> = {_M_header = {_M_color = std::_S_red, 
-                  _M_parent = 0x7fc91b39c100, _M_left = 0x7fc91b39c100, _M_right = 0x7fc91b39c100}, _M_node_count = 1}, <No data fields>}}}
-        source_wal_end = <error reading variable: Cannot access memory at address 0x0>
-        has_wal_end = false
-        mapped_wal_end = false
-        output_wal_end = {size = 140500299883616, count = 456925824, content_flags = 32713}
-        input = {data_ = 0x7fc9124bfad0 "@\207&\t", size_ = 140501572125320}
-        source_count = 140501572124384
-        output_count = 140501572127032
-        sequence = 140501572124352
-        protection_bytes = 140501572127032
-#36 0x00007fc98bdfe28d in rocksdb::DBImpl::PrepareHashIndexWrite (this=0x7fc8b07d5880, batch=0x7fc9124c1070, context=0x7fc9124c0da8, prepared_batch=0x7fc9124c0da0)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/hash_index_write.cc:619
-        existing_keys = {<std::_Vector_base<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >> = {
-            _M_impl = {<std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >> = {<std::__new_allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >> = {<No data fields>}, <No data fields>}, <std::_Vector_base<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::allocator<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > >::_Vector_impl_data> = {
-                _M_start = 0x7fc87abde280, _M_finish = 0x7fc87abde300, _M_end_of_storage = 0x7fc87abde300}, <No data fields>}}, <No data fields>}
-        known_hash_index_cf_id = 1
-        records = {<std::_Vector_base<rocksdb::(anonymous namespace)::BatchRecord, std::allocator<rocksdb::(anonymous namespace)::BatchRecord> >> = {
-            _M_impl = {<std::allocator<rocksdb::(anonymous namespace)::BatchRecord>> = {<std::__new_allocator<rocksdb::(anonymous namespace)::BatchRecord>> = {<No data fields>}, <No data fields>}, <std::_Vector_base<rocksdb::(anonymous namespace)::BatchRecord, std::allocator<rocksdb::(anonymous namespace)::BatchRecord> >::_Vector_impl_data> = {_M_start = 0x7fc91b839060, _M_finish = 0x7fc91b839068, _M_end_of_storage = 0x7fc91b839068}, <No data fields>}}, <No data fields>}
-        s = {code_ = rocksdb::Status::kOk, subcode_ = rocksdb::Status::kNone, sev_ = rocksdb::Status::kNoError, retryable_ = false, data_loss_ = false, 
-          scope_ = 0 '\000', state_ = {_M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        has_hash_index_record = true
-        has_hash_index_range = true
-        has_hash_index_single_delete = false
-        gate_mode = rocksdb::HashIndexWriteGate::Mode::kExclusive
-        hash_index_cfd = 0x7fc8c6772400
-        prepared = {_M_t = {<std::__uniq_ptr_impl<rocksdb::HashIndexWriteContext, std::default_delete<rocksdb::HashIndexWriteContext> >> = {
-              _M_t = {<std::_Tuple_impl<0, rocksdb::HashIndexWriteContext*, std::default_delete<rocksdb::HashIndexWriteContext> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::HashIndexWriteContext> >> = {<std::_Head_base<1, std::default_delete<rocksdb::HashIndexWriteContext>, true>> = {
-                      _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::HashIndexWriteContext*, false>> = {
-                    _M_head_impl = 0x7fc91b88a0f0}, <No data fields>}, <No data fields>}}, <No data fields>}}
-#37 0x00007fc98c5bc19d in rocksdb::GaussdbTxnDB::WriteInternal (this=0x7fc8f2c36300, write_options_orig=..., batch=0x7fc9124c1070, batch_cnt=1, txn=0x0, csn=3)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/utilities/transactions/gaussdb/gaussdb_txn_db.cc:671
-        prepare_status = {code_ = rocksdb::Status::kOk, subcode_ = rocksdb::Status::kNone, sev_ = rocksdb::Status::kNoError, retryable_ = false, data_loss_ = false, 
-          scope_ = 0 '\000', state_ = {_M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        hash_index_write_context = {_M_t = {<std::__uniq_ptr_impl<rocksdb::HashIndexWriteContext, std::default_delete<rocksdb::HashIndexWriteContext> >> = {
-              _M_t = {<std::_Tuple_impl<0, rocksdb::HashIndexWriteContext*, std::default_delete<rocksdb::HashIndexWriteContext> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::HashIndexWriteContext> >> = {<std::_Head_base<1, std::default_delete<rocksdb::HashIndexWriteContext>, true>> = {
-                      _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::HashIndexWriteContext*, false>> = {
-                    _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}
-        prepared_batch = 0x7fc9124c1070
-        __PRETTY_FUNCTION__ = "rocksdb::Status rocksdb::GaussdbTxnDB::WriteInternal(const rocksdb::WriteOptions&, rocksdb::WriteBatch*, size_t, rocksdb::GaussdbTxn*, rocksdb::CommitSequenceNumber)"
-        do_one_write = false
-        write_options = {sync = 160, disableWAL = 13, ignore_missing_column_families = 76, no_slowdown = 18, low_pri = 201, memtable_insert_hint_per_batch = 127, 
-          rate_limiter_priority = 29023406, protection_bytes_per_key = 24}
-        unprep_seqs = {_M_t = {
-            _M_impl = {<std::allocator<std::_Rb_tree_node<std::pair<unsigned long const, unsigned long> > >> = {<std::__new_allocator<std::_Rb_tree_node<std::pair<unsigned long const, unsigned long> > >> = {<No data fields>}, <No data fields>}, <std::_Rb_tree_key_compare<std::less<unsigned long> >> = {
-                _M_key_compare = {<std::binary_function<unsigned long, unsigned long, bool>> = {<No data fields>}, <No data fields>}}, <std::_Rb_tree_header> = {
-                _M_header = {_M_color = (unknown: 0x124c1158), _M_parent = 0x7fc9124c0d80, 
-                  _M_left = 0x1badc92 <std::__uniq_ptr_impl<char const, std::default_delete<char const []> >::__uniq_ptr_impl()+24>, _M_right = 0x7fc9124c0d90}, 
-                _M_node_count = 140501572129112}, <No data fields>}}}
-        txn_name = {static npos = 18446744073709551615, 
-          _M_dataplus = {<std::allocator<char>> = {<std::__new_allocator<char>> = {<No data fields>}, <No data fields>}, _M_p = 0x7fc9124c0e9c "\311\177"}, 
-          _M_string_length = 140501572129112, {_M_local_buf = "`\rL\022\311\177\000\000Vݺ\001\000\000\000", _M_allocated_capacity = 140501572128096}}
-        xid_ = 148652792
-        ret = {<std::__pair_base<std::_Rb_tree_iterator<std::pair<unsigned long const, unsigned long> >, bool>> = {<No data fields>}, first = {
-            _M_node = 0x7fc9124c0d40}, second = 188}
-        s = {code_ = 80, subcode_ = rocksdb::Status::kTxnNotPrepared, sev_ = 76, retryable_ = 18, data_loss_ = 201, scope_ = 127 '\177', state_ = {
-            _M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x7fc9124c1158 ""}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        DISABLE_MEMTABLE = false
-        no_log_ref = 140501572128464
-        seq_used = 29023730
-        ZERO_PREPARES = 140501572128664
-        kSeperatePrepareCommitBatches = false
-        update_lsn_log = {<rocksdb::PreReleaseCallback> = {_vptr.PreReleaseCallback = 0x0}, db_ = 0x7fc9124c0cf8, db_impl_ = 0x7fc9124c0d00, 
-          unprep_seqs_ = @0x3d1e097, data_batch_cnt_ = 140501572128000, includes_data_ = 77, publish_seq_ = 44, csn_ = 140501572128032, for_rollback_ = 88, 
-          two_phase_handle_ = 0x7fc9124c0d20}
-        push_lsn_log = {<rocksdb::PreReleaseCallback> = {_vptr.PreReleaseCallback = 0x7fc9124c0ca0}, 
-          db_ = 0x3d1ec13 <std::__detail::_Node_iterator<std::pair<void* const, ProfInfo*>, false, false>::_Node_iterator(std::__detail::_Hash_node<std::pair<void* const, ProfInfo*>, false>*)+35>, db_impl_ = 0x0, sub_batch_cnt_ = 140501572127960, two_write_queues_ = false, first_prepare_batch_ = false, for_prepare_ = false, 
-          unprep_seqs_ = @0x7fc9124c0cf8, xid_ = 140501572127952, 
-          two_phase_handle_ = 0x3d1ec13 <std::__detail::_Node_iterator<std::pair<void* const, ProfInfo*>, false, false>::_Node_iterator(std::__detail::_Hash_node<std::pair<void* const, ProfInfo*>, false>*)+35>}
-        pre_release_callback = 0x7fc9124c0ed0
-        prepare_seq = 140501572127960
-        commit_batch_unprep_seq = {_M_t = {
-            _M_impl = {<std::allocator<std::_Rb_tree_node<std::pair<unsigned long const, unsigned long> > >> = {<std::__new_allocator<std::_Rb_tree_node<std::pair<unsigned long const, unsigned long> > >> = {<No data fields>}, <No data fields>}, <std::_Rb_tree_key_compare<std::less<unsigned long> >> = {
-                _M_key_compare = {<std::binary_function<unsigned long, unsigned long, bool>> = {<No data fields>}, <No data fields>}}, <std::_Rb_tree_header> = {
-                _M_header = {_M_color = (unknown: 0x8643bac0), _M_parent = 0x7fc9124c0c70, _M_left = 0x0, _M_right = 0x7fc9124c0ca0}, 
-                _M_node_count = 64089274}, <No data fields>}}}
-        publish_seq = {<rocksdb::PreReleaseCallback> = {_vptr.PreReleaseCallback = 0x7fc9124c0c10}, 
-          db_ = 0x17adeb0 <std::_Tuple_impl<0ul, char const*, std::default_delete<char const []> >::_M_head(std::_Tuple_impl<0ul, char const*, std::default_delete<char const []> >&)+24>, db_impl_ = 0x7fc9124c0c20, unprep_seqs_ = @0x7fc9124c0fc8, data_batch_cnt_ = 140501572127792, includes_data_ = 124, publish_seq_ = 222, 
-          csn_ = 140501572127808, for_rollback_ = 13, two_phase_handle_ = 0x7fc91b8cf720}
-        empty_batch = {<rocksdb::WriteBatchBase> = {_vptr.WriteBatchBase = 0x0}, save_points_ = {
-            _M_t = {<std::__uniq_ptr_impl<rocksdb::SavePoints, std::default_delete<rocksdb::SavePoints> >> = {
-                _M_t = {<std::_Tuple_impl<0, rocksdb::SavePoints*, std::default_delete<rocksdb::SavePoints> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::SavePoints> >> = {<std::_Head_base<1, std::default_delete<rocksdb::SavePoints>, true>> = {
-                        _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::SavePoints*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}, wal_term_point_ = {size = 0, count = 0, content_flags = 0}, 
-          is_latest_persistent_state_ = 176, needs_in_place_update_ts_ = 14, has_key_with_ts_ = 76, content_flags_ = {<std::__atomic_base<unsigned int>> = {
-              static _S_alignment = 4, _M_i = 32713}, static is_always_lock_free = true}, max_bytes_ = 140501572143312, prot_info_ = {
-            _M_t = {<std::__uniq_ptr_impl<rocksdb::WriteBatch::ProtectionInfo, std::default_delete<rocksdb::WriteBatch::ProtectionInfo> >> = {
-                _M_t = {<std::_Tuple_impl<0, rocksdb::WriteBatch::ProtectionInfo*, std::default_delete<rocksdb::WriteBatch::ProtectionInfo> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::WriteBatch::ProtectionInfo> >> = {<std::_Head_base<1, std::default_delete<rocksdb::WriteBatch::ProtectionInfo>, true>> = {
-                        _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::WriteBatch::ProtectionInfo*, false>> = {
-                      _M_head_impl = 0x7fc990fbf820}, <No data fields>}, <No data fields>}}, <No data fields>}}, default_cf_ts_sz_ = 140501572143744, rep_ = {
-            static npos = 18446744073709551615, _M_dataplus = {<std::allocator<char>> = {<std::__new_allocator<char>> = {<No data fields>}, <No data fields>}, 
-              _M_p = 0x7fc91ba2fb00 "\a0\212\036"}, _M_string_length = 140503697310042, {_M_local_buf = "\300\016L\022\311\177\000\000\310\017L\022\311\177\000", 
-              _M_allocated_capacity = 140501572128448}}}
-        ONE_BATCH = 24829396
-#38 0x00007fc98c5bbf9d in rocksdb::GaussdbTxnDB::Write (this=0x7fc8f2c36300, opts=..., optimizations=..., updates=0x7fc9124c1070)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/utilities/transactions/gaussdb/gaussdb_txn_db.cc:641
-        UNKNOWN_BATCH_CNT = 0
-        ONE_BATCH_CNT = 1
-        batch_cnt = 1
-        NO_TXN = 0x0
-#39 0x0000000001bb6231 in KVStore::DoWriteBatchWithRetry (this=0x7fc965f01070, dbInfo=0x7fc965f01920, writeBatch=0x7fc9124c1070, maxRetries=3, retryIntervalMs=100)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/kvstore/kv_store.cpp:1065
-        s = {code_ = 192, subcode_ = rocksdb::Status::kMergeOperatorFailed, sev_ = 76, retryable_ = 18, data_loss_ = 201, scope_ = 127 '\177', state_ = {
-            _M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x17ade48 <std::get<0ul, char const*, std::default_delete<char const []> >(std::tuple<char const*, std::default_delete<char const []> >&)+24> "\311\303UH\211\345H\203\354\020H\211}\370H\213E\370H\211\307\350\034"}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        retry = 0
-        writeOptions = {sync = false, disableWAL = true, ignore_missing_column_families = false, no_slowdown = false, low_pri = false, 
-          memtable_insert_hint_per_batch = false, rate_limiter_priority = rocksdb::Env::IO_TOTAL, protection_bytes_per_key = 0}
-        writeOptimize = {skip_concurrency_control = true, skip_duplicate_key_check = true}
-        __func__ = "DoWriteBatchWithRetry"
-#40 0x0000000001bc1746 in KVStore::TxnDeleteRange<(KVType)1> (this=0x7fc965f01070, start=0x7fc91ab09380 "\200", startLen=8, end=0x7fc91ab09440 "\200", endLen=8)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/kvstore/kv_store.cpp:1133
-        cfHandle = 0x7fc8c928d780
-        writeBatch = {<rocksdb::WriteBatchBase> = {_vptr.WriteBatchBase = 0x7fc98cacad58 <vtable for rocksdb::WriteBatch+16>}, save_points_ = {
-            _M_t = {<std::__uniq_ptr_impl<rocksdb::SavePoints, std::default_delete<rocksdb::SavePoints> >> = {
-                _M_t = {<std::_Tuple_impl<0, rocksdb::SavePoints*, std::default_delete<rocksdb::SavePoints> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::SavePoints> >> = {<std::_Head_base<1, std::default_delete<rocksdb::SavePoints>, true>> = {
-                        _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::SavePoints*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}, wal_term_point_ = {size = 0, count = 0, content_flags = 0}, 
-          is_latest_persistent_state_ = false, needs_in_place_update_ts_ = false, has_key_with_ts_ = false, content_flags_ = {<std::__atomic_base<unsigned int>> = {
-              static _S_alignment = 4, _M_i = 512}, static is_always_lock_free = true}, max_bytes_ = 0, prot_info_ = {
-            _M_t = {<std::__uniq_ptr_impl<rocksdb::WriteBatch::ProtectionInfo, std::default_delete<rocksdb::WriteBatch::ProtectionInfo> >> = {
-                _M_t = {<std::_Tuple_impl<0, rocksdb::WriteBatch::ProtectionInfo*, std::default_delete<rocksdb::WriteBatch::ProtectionInfo> >> = {<std::_Tuple_impl<1, std::default_delete<rocksdb::WriteBatch::ProtectionInfo> >> = {<std::_Head_base<1, std::default_delete<rocksdb::WriteBatch::ProtectionInfo>, true>> = {
-                        _M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, rocksdb::WriteBatch::ProtectionInfo*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}, default_cf_ts_sz_ = 0, rep_ = {
-            static npos = 18446744073709551615, _M_dataplus = {<std::allocator<char>> = {<std::__new_allocator<char>> = {<No data fields>}, <No data fields>}, 
-              _M_p = 0x7fc91b8b3040 ""}, _M_string_length = 32, {_M_local_buf = "<\000\000\000\000\000\000\000\001\000\000\000\016\001\b", 
-              _M_allocated_capacity = 60}}}
-        code = OK
-        dbInfo = @0x7fc965f084a0: 0x7fc965f01920
-        __for_range = @0x7fc9124c10e0: {<rtl::vector_base<rtl::vector<KVDBInfo*, AllocatorOnMemoryContext<KVDBInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVDBInfo*, false, (rtl::ExceptionPolicy)1>> = {
-            _vptr.vector_base = 0x65d9868 <vtable for rtl::vector<KVDBInfo*, AllocatorOnMemoryContext<KVDBInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = <optimized out>, buffer_ = 0x7fc965f08480, end_ = 0x7fc965f084c0, capacity_ = 8}, alloc_ = {
-            static ExceptionPolicyVal = <optimized out>, m_context = 0x7fc94832e3a0}}
-        __for_begin = {<std::iterator<std::random_access_iterator_tag, KVDBInfo*, long, KVDBInfo**, KVDBInfo*&>> = {<No data fields>}, ptr_ = 0x7fc965f084a0}
-        __for_end = {<std::iterator<std::random_access_iterator_tag, KVDBInfo*, long, KVDBInfo**, KVDBInfo*&>> = {<No data fields>}, ptr_ = 0x7fc965f084c0}
-        __func__ = "TxnDeleteRange"
-        maxRetries = 3
-        retryIntervalMs = 100
-        oldContext = 0x7fc83a1f4880
-        startSlice = {data_ = 0x7fc91ab09380 "\200", size_ = 8}
-        endSlice = {data_ = 0x7fc91ab09440 "\200", size_ = 8}
-        s = {code_ = rocksdb::Status::kOk, subcode_ = rocksdb::Status::kNone, sev_ = rocksdb::Status::kNoError, retryable_ = false, data_loss_ = false, 
-          scope_ = 0 '\000', state_ = {_M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        dbInfos = {<rtl::vector_base<rtl::vector<KVDBInfo*, AllocatorOnMemoryContext<KVDBInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVDBInfo*, false, (rtl::ExceptionPolicy)1>> = {
-            _vptr.vector_base = 0x65d9868 <vtable for rtl::vector<KVDBInfo*, AllocatorOnMemoryContext<KVDBInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = <optimized out>, buffer_ = 0x7fc965f08480, end_ = 0x7fc965f084c0, capacity_ = 8}, alloc_ = {
-            static ExceptionPolicyVal = <optimized out>, m_context = 0x7fc94832e3a0}}
-#41 0x0000000001bdc1ac in KVStoreManager::TxnDeleteRange<(KVType)1> (this=0x925e0a0 <KVStoreManager::GetInstance(bool)::kvStoreMgr>, start=0x7fc91ab09380 "\200", 
-    startLen=8, end=0x7fc91ab09440 "\200", endLen=8) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/kvstore/kv_store_mgr.cpp:813
-        kvStore = 0x7fc965f01070
-        ret = 32713
-        iter = {<std::iterator<std::forward_iterator_tag, std::pair<KVStoreID const, KVStore*>, long, std::pair<KVStoreID const, KVStore*>*, std::pair<KVStoreID const, KVStore*>&>> = {<No data fields>}, node_ = 0x7fc965f035a0}
-        __func__ = "TxnDeleteRange"
-        s = {code_ = rocksdb::Status::kOk, subcode_ = rocksdb::Status::kNone, sev_ = rocksdb::Status::kNoError, retryable_ = false, data_loss_ = false, 
-          scope_ = 0 '\000', state_ = {_M_t = {<std::__uniq_ptr_impl<char const, std::default_delete<char const []> >> = {
-                _M_t = {<std::_Tuple_impl<0, char const*, std::default_delete<char const []> >> = {<std::_Tuple_impl<1, std::default_delete<char const []> >> = {<std::_Head_base<1, std::default_delete<char const []>, true>> = {_M_head_impl = {<No data fields>}}, <No data fields>}, <std::_Head_base<0, char const*, false>> = {
-                      _M_head_impl = 0x0}, <No data fields>}, <No data fields>}}, <No data fields>}}}
-        lock = {_M_pm = 0x925e0a8 <KVStoreManager::GetInstance(bool)::kvStoreMgr+8>, _M_owns = true}
-#42 0x000000000167ea5b in LSMDeleteRangeByType<(KVType)1> (range=...) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsm.cpp:526
-        __func__ = "LSMDeleteRangeByType"
-        kvStoreManager = 0x925e0a0 <KVStoreManager::GetInstance(bool)::kvStoreMgr>
-        start = 0x7fc91ab09380 "\200"
-        startLen = 8
-        end = 0x7fc91ab09440 "\200"
-        endLen = 8
-        result = OK
-#43 0x00000000016765ed in DeleteFileByFork (fork=-5, range=...) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsm.cpp:557
-No locals.
-#44 0x00000000016767aa in LSMDeleteFile (rnode=..., fork=-5) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsm.cpp:598
-        range = {<std::__pair_base<KVPack::IndexBinpacking, KVPack::IndexBinpacking>> = {<No data fields>}, first = {
-            buf_ = {<rtl::vector_base<rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVPack::IndexBinpacking::NoInit, false, (rtl::ExceptionPolicy)1>> = {
-                _vptr.vector_base = 0x624b590 <vtable for rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x7fc91ab09380, end_ = 0x7fc91ab09388, 
-                capacity_ = 128}, alloc_ = {static ExceptionPolicyVal = <optimized out>, m_context = 0x7fc83a1f4880}}}, second = {
-            buf_ = {<rtl::vector_base<rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>, KVPack::IndexBinpacking::NoInit, false, (rtl::ExceptionPolicy)1>> = {
-                _vptr.vector_base = 0x624b590 <vtable for rtl::vector<KVPack::IndexBinpacking::NoInit, AllocatorOnMemoryContext<KVPack::IndexBinpacking::NoInit, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1>+16>, static ExceptionPolicyVal = rtl::EP_THROW, buffer_ = 0x7fc91ab09440, end_ = 0x7fc91ab09448, 
-                capacity_ = 128}, alloc_ = {static ExceptionPolicyVal = <optimized out>, m_context = 0x7fc83a1f4880}}}}
-#45 0x00000000016768a9 in LSMDeleteFilesIfNeeded (rowRels=0x7fc91acce1a0, nRowRels=7, isCommit=true)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsm.cpp:621
-        i = 0
-        pendings = 0x7fc91acce1a0
-#46 0x0000000001f397dd in RowRelationDoDeleteAllFiles (rowRels=0x7fc91acce1a0, nRowRels=7, isCommit=true)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/catalog/storage.cpp:2069
-        i = 7
-        pendings = 0x7fc91acce1a0
-        sRels = 0x7fc91ab09280
-        forks = 0x7fc91acce3c0
-        needSpaceControl = true
-#47 0x0000000001c55010 in DropRelationFiles (delRels=0x7fc87abe7968, ndelRels=7, isCommit=true)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/transam/twophase.cpp:1841
-        nRowRels = 7
-        nDfsRels = 0
-        sRels = 0x7fc91acce1a0
-        dfsRels = 0x7fc91ab09060
-        colFileNode = 0x0
-#48 0x0000000001c55975 in FinishPreparedTransaction (gid=0x7fc83a1cc1c0 "T10519_coordinator1", isCommit=true)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/transam/twophase.cpp:2069
-        xid = 10519
-        pgxact = 0x7d00223dbdf0
-        hdr = 0x7fc87abe7860
-        bufptr = 0x7fc87abe8b48 "\024"
-        buf = 0x7fc87abe7860 "3E\371Wt\027"
-        proc = 0x7d00223c0408
-        latestXid = 10519
-        ndelRels = 7
-        delRels = 0x7fc87abe7968
-        needRemove = false
-        aggregate = {children = 0x7fc87abe7968, commitRels = 0x7fc87abe7968, abortRels = 0x7fc87abe7a10, invalmsgs = 0x7fc87abe7ab8, commitLibrary = 0x0, 
-          abortLibrary = 0x0, commitLibraryLen = 0, abortLibraryLen = 0, commitExtensionInfo = 0x7fc87abe8af8 "", commitExtensionLen = 35, 
-          abortExtensionInfo = 0x7fc87abe8b20 "", abortExtensionLen = 35}
-        testStub = false
-        __func__ = "FinishPreparedTransaction"
-        gxact = 0x7d0024bd49b0
-        isMaintenanceMode = false
-        kvTxnInfoMap = 0x7fc965f044e0
-        commitCSN = 10512
-        isCommitAndCommitLibrary = false
-        isNotCommitAndCommitLibrary = false
-#49 0x0000000001c65553 in ProcessTransactionStmtCommitPrepared (stmt=0x7fc83a1cc210, queryString=0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", 
-    isTopLevel=true, completionTag=0x7fc9124c1ac0 "") at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/transam/xact.cpp:3780
-        __func__ = "ProcessTransactionStmtCommitPrepared"
-#50 0x0000000001c66055 in ProcessTransactionStmt (parsetree=0x7fc83a1cc210, queryString=0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", isTopLevel=true, 
-    completionTag=0x7fc9124c1ac0 "") at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/transam/xact.cpp:4000
-        stmt = 0x7fc83a1cc210
-#51 0x00000000022ffccd in ProcessTransaction (parsetree=0x7fc83a1cc210, queryString=0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", params=0x0, 
-    isTopLevel=true, dest=0x7fc83a1cc310, sentToRemote=false, completionTag=0x7fc9124c1ac0 "")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/utility.cpp:1418
-        stStartTime = {tv_sec = 140501572130672, tv_usec = 36717796}
-        dTotalElapsTime = 6.9416999976466758e-310
-        stmt = 0x7fc83a1cc210
-        __func__ = "ProcessTransaction"
-#52 0x000000000230271d in standard_ProcessUtility (parsetree=0x7fc83a1cc210, queryString=0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", params=0x0, 
-    isTopLevel=true, dest=0x7fc83a1cc310, sentToRemote=false, completionTag=0x7fc9124c1ac0 "")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/utility.cpp:2259
-        itr = {_M_node = 0x7fc9867c0390}
-        __func__ = "standard_ProcessUtility"
-#53 0x00000000022fc1f0 in ProcessUtility (parsetree=0x7fc83a1cc210, queryString=0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", params=0x0, isTopLevel=true, 
-    dest=0x7fc83a1cc310, sentToRemote=false, completionTag=0x7fc9124c1ac0 "") at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/utility.cpp:382
-        __func__ = "ProcessUtility"
-#54 0x00000000022f74fd in PortalRunUtility (portal=0x7fc83a1d1060, utilityStmt=0x7fc83a1cc210, isTopLevel=true, dest=0x7fc83a1cc310, completionTag=0x7fc9124c1ac0 "")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/pquery.cpp:1558
-        active_snapshot_set = false
-        __func__ = "PortalRunUtility"
-#55 0x00000000022f7a63 in PortalRunMulti (portal=0x7fc83a1d1060, isTopLevel=true, dest=0x7fc83a1cc310, altdest=0x7fc83a1cc310, completionTag=0x7fc9124c1ac0 "")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/pquery.cpp:1707
-        stmt = 0x7fc83a1cc210
-        lc = 0x7fc83a1d7500
-        active_snapshot_set = false
-        combine = {cmdType = CMD_UNKNOWN, data = '\000' <repeats 63 times>}
-        startTime = 0
-        instrumentOption = 0
-        __func__ = "PortalRunMulti"
-#56 0x00000000022f6279 in PortalRun (portal=0x7fc83a1d1060, count=9223372036854775807, isTopLevel=true, dest=0x7fc83a1cc310, altdest=0x7fc83a1cc310, 
-    completionTag=0x7fc9124c1ac0 "", trackUniqueSQL=true) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/pquery.cpp:1094
-        save_exception_stack = 0x0
-        save_context_stack = 0x0
-        save_exceptionLevel = 4
-        save_catchLevel = 0
-        catchedException = false
-        result = false
-        nprocessed = 140499023028424
-        saveTopTransactionResourceOwner = 0x7fc87a5c4780
-        saveTopTransactionContext = 0x7fc87a96b860
-        saveActivePortal = 0x0
-        saveResourceOwner = 0x7fc87a5c4780
-        savePortalContext = 0x0
-        saveMemoryContext = 0x7fc87a96b860
-        errorno = 0
-        cmdType = CMD_UNKNOWN
-        queryType = CMD_UNKNOWN
-        startTime = 0
-        __func__ = "PortalRun"
-        queryDesc = 0x0
-#57 0x00000000022df9f0 in exec_simple_query (query_string=0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", messageType=QUERY_MESSAGE, msg=0x7fc9124c1ec0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/postgres.cpp:2770
-        parsetree = 0x7fc83a1cc210
-        portal = 0x7fc83a1d1060
-        needResetErrMsg = true
-        isComplexSql = true
-        completionTag = "\000\000\000\0003\000\000\000\375J\210\212\311\177\000\000\000\033L\022\311\177\000\000`б\032\311\177\000\000\000 \000\000\000\000\000\000`\265\034:\310\177\000\000\001\000\000\0003\001\000\000\200\272\034:2\000\000"
-        plantree_list = 0x7fc83a1d7550
-        randomPlanInfo = 0x0
-        firstExecNode = 0x0
-        sqlText = 0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'"
-        snapshot_set = false
-        commandTag = 0x6bbf194 "COMMIT PREPARED"
-        querytree_list = 0x7fc83a1d74b0
-        receiver = 0x7fc83a1cc310
-        format = 0
-        saveUserid = 10
-        saveSecContext = 0
-        savedisAllowCommitRollback = false
-        boundParams = 0x0
-        isFirstNode = false
-        dest = DestRemote
-        oldcontext = 0x7fc87a96b860
-        OptimizerContext = 0x7fc83a1f4ee0
-        attachInfoCtx = {info_query_string = 0x0, statisticMessage = 0x0, info_node = 0x0, info_index = 0}
-        parsetree_item = 0x7fc83a1cc270
-        save_log_statement_stats = false
-        was_logged = true
-        isTopLevel = true
-        msec_str = "\300\033L\022\311\177\000\000.\025\321\003\000\000\000\000\205\260\034:\310\177\000\000\000\000\000\000\a\000\000"
-        query_string_locationlist = 0x0
-        stmt_num = 0
-        query_string_len = 37
-        query_string_single = 0x0
-        is_multistmt = false
-        sql_query_string = 0x0
-        info_query_string = 0x0
-        statisticMessage = 0x0
-        __func__ = "exec_simple_query"
-        parsetree_list = 0x7fc83a1cc2c0
-        lightProxyEnabled = false
-        multiStmt = true
-        queryStateStart = true
-#58 0x00000000022ed410 in PostgresMain (argc=1, argv=0x7fc91b7f5160, dbname=0x7fc91b8875f0 "regression", username=0x7fc91b887550 "wx1485003")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/postgres.cpp:8128
-        query_string = 0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'"
-        idleInTransactionTimeoutEnabled = false
-        rc = 0
-        firstchar = 81
-        testLevel = NORMAL_QUERY
-        input_message = {data = 0x7fc83a1cb060 "COMMIT PREPARED 'T10519_coordinator1'", len = 38, maxlen = 1024, cursor = 38}
-        local_sigjmp_buf = {{__jmpbuf = {14, 140501572143312, 140501572144176, 655266838374, 120660256, 1792, 1560, 140501727082416}, __mask_was_saved = 1, 
-            __saved_mask = {__val = {140501715024096, 140501572132496, 64033195, 653142019088, 120660256, 1792, 1560, 140501715022528, 140501727082416, 0, 
-                140501715024096, 140501572132576, 64145382, 656544408368, 120660256, 1560}}}}
-        send_ready_for_query = false
-        needResetQueryId = false
-        parseQueryCount = 0
-        xmin = 10515
-        xmax = 10519
-        csn = 10512
-        gtmstart_timestamp = 839843393398637
-        stmtsys_timestamp = 839843393399453
-        timeline = 10001
-        saved_whereToSendOutput = DestNone
-        __func__ = "PostgresMain"
-        StmtRetryController = 0x7fc91b887f50
-        old_mc = 0x7fc91b800700
-        releaseLLVMobj = {<No data fields>}
-        handleError = false
-#59 0x00000000036da06d in BackendRun (port=0x7fc9124c2210) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6468
-        av = 0x7fc91b7f5160
-        maxac = 2
-        ac = 1
-        secs = 839843391
-        usecs = 30001
-        i = 1
-        __func__ = "BackendRun"
-#60 0x00000000036dafac in SubPostmasterMain (args=0x7fc96f1e5518) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6831
-        ip = "::1", '\000' <repeats 60 times>
-        port = {sock = {fdh = 144680556095865139}, noblock = false, proto = 196659, laddr = {addr = {ss_family = 10, 
-              __ss_padding = "\276\"", '\000' <repeats 19 times>, "\001", '\000' <repeats 95 times>, __ss_align = 0}, salen = 28}, raddr = {addr = {ss_family = 10, 
-              __ss_padding = "\350\266", '\000' <repeats 19 times>, "\001", '\000' <repeats 95 times>, __ss_align = 0}, salen = 28}, 
-          remote_host = 0x7fc91acb1e00 "::1", remote_hostname = 0x0, remote_hostname_resolv = 0, remote_port = 0x7fc91acb1fd0 "59574", libcomm_addrinfo = 0x0, 
-          gs_sock = {nodeId = 0, streamId = 0, version = 0, type = 0}, canAcceptConnections = CAC_OK, database_name = 0x7fc91b8875f0 "regression", 
-          user_name = 0x7fc91b887550 "wx1485003", cmdline_options = 0x7fc91b7f5060 " -c", guc_options = 0x7fc91b8876e0, hba = 0x7fc87a55bda0, md5Salt = "&\246:\301", 
-          SessionStartTime = 839843391030001, SessionVersionNum = 96809, default_keepalives_idle = 7200, default_keepalives_interval = 75, 
-          default_keepalives_count = 9, keepalives_idle = 60, keepalives_interval = 30, keepalives_count = 20, nodeOpt = 0x0, gss = 0x7fc91acb4760, ssl = 0x0, 
-          peer = 0x0, peer_cn = 0x0, count = 0, token = "\000\000\000\000\000\000\000\000", is_logic_conn = false, msgLog = 0x0, krbsrvname = 0x0, gss_ctx = 0x0, 
-          gss_cred = 0x0, gss_name = 0x0, gss_outbuf = {length = 0, value = 0x0}}
-        ss_rc = 0
-        __func__ = "SubPostmasterMain"
-#61 0x00000000036da5d5 in MainStarterThreadFunc (args=0x7fc96f1e5518) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6565
-        tArgs = 0x7fc96f1e5518
-        code = 32713
-#62 0x0000000003e12264 in ThreadStarterFunc (arg=0x7fc96f1e52d8) at /ssd2/wx1485003/projects/gaussdb/Code/src/port/gs_thread.cpp:188
-        ret = 0x0
-#63 0x00007fc98a87dea5 in start_thread () from /lib64/libpthread.so.0
-No symbol table info available.
-#64 0x00007fc98a5a6b0d in clone () from /lib64/libc.so.6
-No symbol table info available.
-
-
-
-
-
-
-
-
-
-
-void LockCheckBeforeAcquire(const LOCKTAG *locktag)
+int32_t KeyComparator::CompareVarStr(Oid dbid, bool isTdRtrim, __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
 {
-    if (!g_needLockCheck) {
-        return;
+    Oid collid;
+    UnBinpackUint<sizeof(Oid), ASC, Oid>(from_a, collid);
+    Assert(OidIsValid(collid));
+    from_a += sizeof(Oid);
+    from_b += sizeof(Oid);
+
+    const char* astr = (const char *)from_a;
+    const char* bstr = (const char *)from_b;
+    uint32_t alen = strlen(astr);
+    uint32_t blen = strlen(bstr);
+    from_a += alen + sizeof('\0');
+    from_b += blen + sizeof('\0');
+
+    if (collid == ICASE_COLLATION_OID) {
+        return ICaseVarStrCmp(dbid, astr, alen, bstr, blen);
     }
 
-    if (IsTransactionCommitting() && locktag->locktag_type != LOCKTAG_RELATION_EXTEND &&
-        !g_isCatchupInterruptPending) {
-        /* Acquire lock is not allowed at prepare or commit. */
-        Assert(0);
+    if (isTdRtrim) {
+        alen = bpchartruelen(astr, alen);
+        blen = bpchartruelen(bstr, blen);
     }
+
+    /*
+     * Unfortunately, there is no strncoll(), so in the non-C locale case we
+     * have to do some memory copying.	This turns out to be significantly
+     * slower, so we optimize the case where LC_COLLATE is C.  We also try to
+     * optimize relatively-short strings by avoiding palloc/pfree overhead.
+     */
+    int result = memcmp(astr, bstr, Min(alen, blen));
+    if (result == 0) {
+        return (alen == blen) ? 0 : ((alen < blen) ? -1 : 1);
+    } else if (lc_collate_is_c(collid)) {
+        return result;
+    }
+
+    /*
+     * memcmp() can't tell us which of two unequal strings sorts first, but
+     * it's a cheap way to tell if they're equal.  Testing shows that
+     * memcmp() followed by strcoll() is only trivially slower than
+     * strcoll() by itself, so we don't lose much if this doesn't work out
+     * very often, and if it does - for example, because there are many
+     * equal strings in the input - then we win big by avoiding expensive
+     * collation-aware comparisons.
+     */
+
+    pg_locale_t mylocale = 0;
+    if (collid != DEFAULT_COLLATION_OID) {
+        mylocale = pg_newlocale_from_collation(collid);
+        Assert(mylocale->provider != COLLPROVIDER_ICU);
+    }
+#ifdef HAVE_LOCALE_T
+    if (mylocale) {
+        result = strcoll_l(astr, bstr, mylocale->info.lt);
+    } else
+#endif
+        result = strcoll(astr, bstr);
+
+    /*
+     * In some locales strcoll() can claim that nonidentical strings are
+     * equal.  Believing that would be bad news for a number of reasons,
+     * so we follow Perl's lead and sort "equal" strings according to
+     * strcmp().
+     */
+    if (result == 0) {
+        result = strcmp(astr, bstr);
+    }
+    return result;
 }
