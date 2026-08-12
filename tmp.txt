@@ -295,3 +295,58 @@ No locals.
 No symbol table info available.
 #32 0x00007f9712fb3b0d in clone () from /lib64/libc.so.6
 No symbol table info available.
+
+
+
+
+
+int HtapGetDeleteOffsetForMerge(uint32 cuid, Relation deltaRel, Relation mainRel, int *deleteOffset,
+        KVDelta *kvDelta, KVPack::DeltaBinpacker &deltaPack, DeltaScanDesc deltaScanDesc, Snapshot snapshotNow, bool isFullMerge)
+{
+    int deleteNum = 0;
+    char *cuDelMask = (char *)palloc0((bitmap_size(RelDefaultFullCuSize)) * sizeof(char));
+    DeltaScanResultTuple *tup = NULL;
+    bool multiDel = RelationIsStorageOpt(mainRel);
+    if (multiDel && !NoUpgradeInProgress() && !IsInplaceUpgrade && (MyProc)->workingVersionNum < HSTOREOPT_MULTI_DELETE_XLOG_VERSION) {
+        multiDel = false;
+    }
+
+    HtapLightUpdateMerge *lightUpdate = NULL;
+    if (RelationIsLightUpdate(mainRel)) {
+        lightUpdate = New(CurrentMemoryContext)HtapLightUpdateMerge();
+        lightUpdate->Init(mainRel, cuid, snapshotNow);
+    }
+
+    while ((tup = DeltaScanGetNext(deltaScanDesc)) != NULL) {
+        Datum *values = tup->deltaValues;
+        char type = DatumGetChar(values[CUUpdateOpTypeAttr - 1]);
+        uint32 offset = DatumGetUInt32(values[CUUpdateOffsetAttr - 1]);
+        uint64 seq = DatumGetUInt64(values[CUUpdateEventSeqAttr - 1]);
+        if (type >= UpdateDeleteType) {
+            if (offset == HSTOREOPT_COMPACT_RECORD_OFFSET) {
+                (void)GetCompactRecordByTuple(deltaRel, values, cuDelMask);
+            } else {
+                cuDelMask[offset >> 3] |= (1 << (offset % 8));
+            }
+        } else if (type == UpdateType) {
+            Assert(lightUpdate != NULL);
+            lightUpdate->GetUpdateValueFromTuple(tup, cuid);
+        } else {
+            Assert(0);
+        }
+        HtapMergeCleanRow(kvDelta, deltaPack, mainRel, deltaRel, &tup->tid, cuid, offset, seq, multiDel);
+    }
+    for (int i = 0; i < DefaultFullCUSize; ++i) {
+        if (bitmap_been_set(cuDelMask, i)) {
+            deleteOffset[deleteNum++] = i;
+        }
+    }
+
+    if (RelationIsLightUpdate(mainRel)) {
+        lightUpdate->DoLightUpdateMerge(cuid, false, isFullMerge);
+        DELETE_EX(lightUpdate);
+    }
+
+    pfree(cuDelMask);
+    return deleteNum;
+}
