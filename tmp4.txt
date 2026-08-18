@@ -1,0 +1,236 @@
+2026-08-18 15:39:47.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
+2026-08-18 15:39:47.132  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=1; successfully
+2026-08-18 15:39:47.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
+2026-08-18 15:39:47.149  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=2; successfully
+2026-08-18 15:39:47.165  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.165  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
+2026-08-18 15:39:47.167  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=3; successfully
+2026-08-18 15:39:47.182  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.182  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
+2026-08-18 15:39:47.183  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=4; successfully
+2026-08-18 15:39:47.198  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.198  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
+2026-08-18 15:39:47.200  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=5; successfully
+2026-08-18 15:39:47.216  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.216  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
+2026-08-18 15:39:47.217  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=6; successfully
+2026-08-18 15:39:47.234  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.234  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
+2026-08-18 15:39:47.235  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=7; successfully
+2026-08-18 15:39:47.251  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:47.251  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
+2026-08-18 15:39:47.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=-1; successfully
+2026-08-18 15:39:47.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute batch insert delta data: 0
+2026-08-18 15:39:47.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: insert_catchup, spendMs: 138, insert_rows: 0.
+2026-08-18 15:39:47.256  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 2, 0, 0, NULL, '2026-08-18 15:39:47', true) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:47.258  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SET enable_parallel_ddl=off successfully
+2026-08-18 15:39:47.269  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_2147485110 successfully
+2026-08-18 15:39:47.271  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SET enable_parallel_ddl=on successfully
+2026-08-18 15:40:03.143  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE data_redis.data_redis_tmp_2147485137 DROP COLUMN tupleoffset_1787038773, DROP COLUMN tupleblocknum_1787038773, DROP COLUMN partitionoid_1787038773, DROP COLUMN nodeid_1787038773 successfully
+2026-08-18 15:40:03.147  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT rolname FROM pg_authid WHERE oid IN (SELECT relowner FROM pg_class WHERE oid = 2147485137) successfully
+2026-08-18 15:40:03.153  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE data_redis.data_redis_tmp_2147485137 OWNER TO "wx1485003" successfully
+WARNING:  received unexpected EOF from datanode4[139791259552736]: Interrupted system call
+CONTEXT:  referenced column: hstore_full_merge
+2026-08-18 15:40:09.511  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: execute statement: select pg_catalog.hstore_full_merge(E'data_redis.data_redis_tmp_2147485137'), exitOnError: 1, failed: ERROR:  Failed to read response from connections while getting next data row from the combiner, Detail: 
+CONTEXT:  referenced column: hstore_full_merge
+
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: Close the connection and ready to try again.
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: clean up table for fail.
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check data consistence of table clsm_redis_insert.redis_opt_clsm_hash_part.
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: Get row number for table clsm_redis_insert.redis_opt_clsm_hash_part failed.
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[3]: End transaction failed, connection might be lost.
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[3]: reset hold oldestxmin failed.
+2026-08-18 15:40:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: Redistribute failed, sleep 60 s and retry 1. 
+WARNING:  received unexpected EOF from datanode2[139680352360992]: Interrupted system call
+2026-08-18 15:40:10.929  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE data_redis.data_redis_tmp_2147485110 DROP COLUMN tupleoffset_1787038773, DROP COLUMN tupleblocknum_1787038773, DROP COLUMN partitionoid_1787038773, DROP COLUMN nodeid_1787038773 successfully
+2026-08-18 15:40:10.933  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT rolname FROM pg_authid WHERE oid IN (SELECT relowner FROM pg_class WHERE oid = 2147485110) successfully
+2026-08-18 15:40:11.012  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: execute statement: ALTER TABLE data_redis.data_redis_tmp_2147485110 OWNER TO "wx1485003", exitOnError: 1, failed: ERROR:  Could not begin transaction on Datanodes
+
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: Close the connection and ready to try again.
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: clean up table for fail.
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check data consistence of table clsm_redis_insert.redis_opt_clsm_hash.
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: Get row number for table clsm_redis_insert.redis_opt_clsm_hash failed.
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[3]: End transaction failed, connection might be lost.
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[3]: reset hold oldestxmin failed.
+2026-08-18 15:40:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: Redistribute failed, sleep 60 s and retry 1. 
+2026-08-18 15:40:21.762  master 140426889592448 step[1]: execute statement: select * from redis_config where attributeName = 'maxWorkerNum' , exitOnError: 0, failed: ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48677?, remote datanode datanode1
+could not connect to server: Operation now i
+
+2026-08-18 15:40:21.762  master 140426889592448 step[1]: Query attributeName maxWorkerNum from table redis_config failed.
+2026-08-18 15:40:21.762  master 140426889592448 step[1]: Reload dynamic config failed. Try to reconnect to DB.
+2026-08-18 15:40:22.763  master 140426889592448 step[1]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:40:22.772  master 140426889592448 step[1]: connect to DB postgres successfully
+2026-08-18 15:40:22.774  master 140426889592448 step[1]: set session_timeout = 0 successfully
+2026-08-18 15:40:22.775  master 140426889592448 step[1]: set statement_timeout = 0 successfully
+2026-08-18 15:40:22.775  master 140426889592448 step[1]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:40:22.776  master 140426889592448 step[1]: set temp_file_limit = -1 successfully
+2026-08-18 15:40:22.777  master 140426889592448 step[1]: set enable_analyze_check = off successfully
+2026-08-18 15:40:22.777  master 140426889592448 step[1]: set enable_cluster_resize = on successfully
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+2026-08-18 15:40:32.775  master 140426889592448 step[1]: execute statement: select * from redis_config where attributeName = 'maxWorkerNum' , exitOnError: 0, failed: ERROR:  pooler: failed to send set 1 handles.
+
+2026-08-18 15:40:32.775  master 140426889592448 step[1]: Query attributeName maxWorkerNum from table redis_config failed.
+2026-08-18 15:40:32.775  master 140426889592448 step[1]: Reload dynamic config failed. Try to reconnect to DB.
+2026-08-18 15:40:33.775  master 140426889592448 step[1]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:40:33.784  master 140426889592448 step[1]: connect to DB postgres successfully
+2026-08-18 15:40:33.787  master 140426889592448 step[1]: set session_timeout = 0 successfully
+2026-08-18 15:40:33.788  master 140426889592448 step[1]: set statement_timeout = 0 successfully
+2026-08-18 15:40:33.788  master 140426889592448 step[1]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:40:33.789  master 140426889592448 step[1]: set temp_file_limit = -1 successfully
+2026-08-18 15:40:33.789  master 140426889592448 step[1]: set enable_analyze_check = off successfully
+2026-08-18 15:40:33.790  master 140426889592448 step[1]: set enable_cluster_resize = on successfully
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+2026-08-18 15:40:43.787  master 140426889592448 step[1]: execute statement: select * from redis_config where attributeName = 'maxWorkerNum' , exitOnError: 0, failed: ERROR:  pooler: failed to send set 1 handles.
+
+2026-08-18 15:40:43.787  master 140426889592448 step[1]: Query attributeName maxWorkerNum from table redis_config failed.
+2026-08-18 15:40:43.787  master 140426889592448 step[1]: Reload dynamic config failed. Try to reconnect to DB.
+2026-08-18 15:40:44.788  master 140426889592448 step[1]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:40:44.797  master 140426889592448 step[1]: connect to DB postgres successfully
+2026-08-18 15:40:44.800  master 140426889592448 step[1]: set session_timeout = 0 successfully
+2026-08-18 15:40:44.801  master 140426889592448 step[1]: set statement_timeout = 0 successfully
+2026-08-18 15:40:44.801  master 140426889592448 step[1]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:40:44.802  master 140426889592448 step[1]: set temp_file_limit = -1 successfully
+2026-08-18 15:40:44.802  master 140426889592448 step[1]: set enable_analyze_check = off successfully
+2026-08-18 15:40:44.803  master 140426889592448 step[1]: set enable_cluster_resize = on successfully
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+2026-08-18 15:40:54.800  master 140426889592448 step[1]: execute statement: select * from redis_config where attributeName = 'maxWorkerNum' , exitOnError: 0, failed: ERROR:  pooler: failed to send set 1 handles.
+
+2026-08-18 15:40:54.800  master 140426889592448 step[1]: Query attributeName maxWorkerNum from table redis_config failed.
+2026-08-18 15:40:54.800  master 140426889592448 step[1]: Reload dynamic config failed. Try to reconnect to DB.
+2026-08-18 15:40:55.801  master 140426889592448 step[1]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:40:55.810  master 140426889592448 step[1]: connect to DB postgres successfully
+2026-08-18 15:40:55.812  master 140426889592448 step[1]: set session_timeout = 0 successfully
+2026-08-18 15:40:55.813  master 140426889592448 step[1]: set statement_timeout = 0 successfully
+2026-08-18 15:40:55.813  master 140426889592448 step[1]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:40:55.814  master 140426889592448 step[1]: set temp_file_limit = -1 successfully
+2026-08-18 15:40:55.815  master 140426889592448 step[1]: set enable_analyze_check = off successfully
+2026-08-18 15:40:55.815  master 140426889592448 step[1]: set enable_cluster_resize = on successfully
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+2026-08-18 15:41:05.813  master 140426889592448 step[1]: execute statement: select * from redis_config where attributeName = 'maxWorkerNum' , exitOnError: 0, failed: ERROR:  pooler: failed to send set 1 handles.
+
+2026-08-18 15:41:05.813  master 140426889592448 step[1]: Query attributeName maxWorkerNum from table redis_config failed.
+2026-08-18 15:41:05.813  master 140426889592448 step[1]: Reload dynamic config failed. Try to reconnect to DB.
+2026-08-18 15:41:06.813  master 140426889592448 step[1]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:41:06.822  master 140426889592448 step[1]: connect to DB postgres successfully
+2026-08-18 15:41:06.825  master 140426889592448 step[1]: set session_timeout = 0 successfully
+2026-08-18 15:41:06.825  master 140426889592448 step[1]: set statement_timeout = 0 successfully
+2026-08-18 15:41:06.826  master 140426889592448 step[1]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:41:06.827  master 140426889592448 step[1]: set temp_file_limit = -1 successfully
+2026-08-18 15:41:06.827  master 140426889592448 step[1]: set enable_analyze_check = off successfully
+2026-08-18 15:41:06.828  master 140426889592448 step[1]: set enable_cluster_resize = on successfully
+2026-08-18 15:41:09.512  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: connect db:dbname=regression port=48669 application_name=gs_redis
+2026-08-18 15:41:09.520  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: connect to DB regression successfully
+2026-08-18 15:41:09.524  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set session_timeout = 0 successfully
+2026-08-18 15:41:09.525  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set statement_timeout = 0 successfully
+2026-08-18 15:41:09.525  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:41:09.526  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set temp_file_limit = -1 successfully
+2026-08-18 15:41:09.526  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set enable_analyze_check = off successfully
+2026-08-18 15:41:09.527  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set enable_cluster_resize = on successfully
+2026-08-18 15:41:09.528  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET enable_random_datanode=off successfully
+2026-08-18 15:41:09.528  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET max_query_retry_times=0 successfully
+2026-08-18 15:41:09.529  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET autoanalyze=off successfully
+2026-08-18 15:41:09.529  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET ddl_lock_timeout=0 successfully
+2026-08-18 15:41:09.530  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET behavior_compat_options = 'on(disable_including_all_mysql, enable_unknown_datatype)'; successfully
+2026-08-18 15:41:09.531  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET info_constraint_options = soft successfully
+2026-08-18 15:41:09.531  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET sql_test_options='' successfully
+2026-08-18 15:41:09.531  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:41:09.540  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: connect to DB postgres successfully
+2026-08-18 15:41:09.544  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set session_timeout = 0 successfully
+2026-08-18 15:41:09.545  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set statement_timeout = 0 successfully
+2026-08-18 15:41:09.545  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:41:09.546  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set temp_file_limit = -1 successfully
+2026-08-18 15:41:09.546  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: set enable_analyze_check = off successfully
+2026-08-18 15:41:09.547  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[4]: SET enable_random_datanode=on successfully
+2026-08-18 15:41:09.547  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: working on table: clsm_redis_insert.redis_opt_clsm_hash_part in insert mode......
+2026-08-18 15:41:09.547  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: Get table breakpoint phase.
+2026-08-18 15:41:09.550  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: execute statement: select gs_set_hold_table_level_oldestxmin(2, true), exitOnError: 1, failed: ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48677?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_set_hold_table_level_oldestxmin
+
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
+.
+2026-08-18 15:41:09.582  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: Close the connection and ready to try again.
+2026-08-18 15:41:09.582  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: clean up table for fail.
+2026-08-18 15:41:09.582  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: set hold oldestxmin failed.
+2026-08-18 15:41:09.582  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[0]: Start transaction failed, connection might be lost.
+2026-08-18 15:41:09.582  worker 140426875188992 [regression] step[0]: cleanup connection before worker thread(140426875188992) exit.
+2026-08-18 15:41:11.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: connect db:dbname=regression port=48669 application_name=gs_redis
+2026-08-18 15:41:11.023  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: connect to DB regression successfully
+2026-08-18 15:41:11.028  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set session_timeout = 0 successfully
+2026-08-18 15:41:11.029  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set statement_timeout = 0 successfully
+2026-08-18 15:41:11.029  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:41:11.030  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set temp_file_limit = -1 successfully
+2026-08-18 15:41:11.030  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set enable_analyze_check = off successfully
+2026-08-18 15:41:11.031  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set enable_cluster_resize = on successfully
+2026-08-18 15:41:11.032  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET enable_random_datanode=off successfully
+2026-08-18 15:41:11.032  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET max_query_retry_times=0 successfully
+2026-08-18 15:41:11.033  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET autoanalyze=off successfully
+2026-08-18 15:41:11.033  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET ddl_lock_timeout=0 successfully
+2026-08-18 15:41:11.034  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET behavior_compat_options = 'on(disable_including_all_mysql, enable_unknown_datatype)'; successfully
+2026-08-18 15:41:11.035  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET info_constraint_options = soft successfully
+2026-08-18 15:41:11.035  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET sql_test_options='' successfully
+2026-08-18 15:41:11.035  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:41:11.043  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: connect to DB postgres successfully
+2026-08-18 15:41:11.048  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set session_timeout = 0 successfully
+2026-08-18 15:41:11.048  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set statement_timeout = 0 successfully
+2026-08-18 15:41:11.049  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:41:11.049  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set temp_file_limit = -1 successfully
+2026-08-18 15:41:11.050  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: set enable_analyze_check = off successfully
+2026-08-18 15:41:11.051  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[4]: SET enable_random_datanode=on successfully
+2026-08-18 15:41:11.051  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: working on table: clsm_redis_insert.redis_opt_clsm_hash in insert mode......
+2026-08-18 15:41:11.051  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: Get table breakpoint phase.
+2026-08-18 15:41:11.053  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: execute statement: select gs_set_hold_table_level_oldestxmin(2, true), exitOnError: 1, failed: ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48677?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_set_hold_table_level_oldestxmin
+
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+WARNING:  send session params to datanode4[0] failed, no connection to the server, remote datanode datanode4
+.
+2026-08-18 15:41:11.083  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: Close the connection and ready to try again.
+2026-08-18 15:41:11.083  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: clean up table for fail.
+2026-08-18 15:41:11.083  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: set hold oldestxmin failed.
+2026-08-18 15:41:11.083  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: Start transaction failed, connection might be lost.
+2026-08-18 15:41:11.084  worker 140426866796288 [regression] step[0]: cleanup connection before worker thread(140426866796288) exit.
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+2026-08-18 15:41:16.825  master 140426889592448 step[1]: execute statement: select * from redis_config where attributeName = 'maxWorkerNum' , exitOnError: 0, failed: ERROR:  pooler: failed to send set 1 handles.
+
+2026-08-18 15:41:16.825  master 140426889592448 step[1]: Query attributeName maxWorkerNum from table redis_config failed.
+2026-08-18 15:41:16.825  master 140426889592448 step[1]: Reload dynamic config failed. Try to reconnect to DB.
+2026-08-18 15:41:17.826  master 140426889592448 step[1]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:41:17.835  master 140426889592448 step[1]: connect to DB postgres successfully
+2026-08-18 15:41:17.838  master 140426889592448 step[1]: set session_timeout = 0 successfully
+2026-08-18 15:41:17.839  master 140426889592448 step[1]: set statement_timeout = 0 successfully
+2026-08-18 15:41:17.839  master 140426889592448 step[1]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:41:17.840  master 140426889592448 step[1]: set temp_file_limit = -1 successfully
+2026-08-18 15:41:17.840  master 140426889592448 step[1]: set enable_analyze_check = off successfully
+2026-08-18 15:41:17.841  master 140426889592448 step[1]: set enable_cluster_resize = on successfully
+2026-08-18 15:41:17.841  master 140426889592448 step[1]: The active workers is : 0
+2026-08-18 15:41:22.845  master 140426889592448 step[1]: there is no active workers for database: regression
+2026-08-18 15:41:22.845  master 140426889592448 step[1]: RedisEnd the active workers is : 0
+2026-08-18 15:41:22.845  master 140426889592448 step[1]: Start redis cudesc_delta_table for regression.
+2026-08-18 15:41:22.850  master 140426889592448 step[1]: select oid from pg_class where relname = '_pg_cudesc_delta_info' and relnamespace = 100; successfully
+2026-08-18 15:41:22.853  master 140426889592448 step[1]: execute statement: select 1 from pgxc_redistb where redistributed != 'y', exitOnError: 1, failed: ERROR:  pooler: failed to create 3 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48677?, remote datanode datanode1
+could not connect to server: Operation now i
+
+2026-08-18 15:41:22.853  master 140426889592448 step[1]: exit when issue sql error.
