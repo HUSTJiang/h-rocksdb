@@ -498,3 +498,503 @@ RETURNS TABLE (
 ) AS $$
 DECLARE
     v_self_name name;
+BEGIN
+    SELECT n.node_name INTO v_self_name FROM pg_catalog.pg_node_env n LIMIT 1;
+    
+    RETURN QUERY EXECUTE format(
+        'EXECUTE DIRECT ON (%I) ''SELECT node_name, "time", redis_pid, user_pid, object_oid FROM data_redis.redis_wait_kill_log''',
+        v_self_name
+    );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+ successfully
+2026-08-18 15:39:32.440  master 140426889592448 step[0]: 
+CREATE OR REPLACE VIEW data_redis.v_redis_wait_kill_log AS
+    SELECT * FROM pgxc_parallel_query(
+        'cn', 
+        'SELECT * FROM data_redis.f_get_local_logs_internal()'
+    ) AS (
+        node_name name,
+        "time" timestamptz,
+        redis_pid bigint,
+        user_pid bigint,
+        object_oid oid
+    )
+    UNION ALL
+    SELECT node_name, "time", redis_pid, user_pid, object_oid 
+    FROM data_redis.redis_wait_kill_log;
+ successfully
+2026-08-18 15:39:32.459  master 140426889592448 step[0]: SELECT redis_mode, count(*), COALESCE(sum(table_size), 0) FROM pgxc_redistb WHERE redistributed != 'y' GROUP BY redis_mode successfully
+2026-08-18 15:39:32.472  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_start_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_start_ctid' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.485  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_end_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_end_ctid' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.496  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_disable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_disable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
+2026-08-18 15:39:32.507  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_enable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_enable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
+2026-08-18 15:39:32.518  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_blocknum(tid) RETURNS bigint AS '$libdir/gsredistribute.so', 'pg_tupleid_get_blocknum' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.528  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_offset(tid) RETURNS int AS '$libdir/gsredistribute.so', 'pg_tupleid_get_offset' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.540  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetTargetNodes(text,text,text,bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetTargetNodes' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.553  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisUpdatePgClass(text,int8,int8) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisUpdatePgClass' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.564  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetSessionArguments(text,text) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetSessionArguments' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.575  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION SetRedisConfigInKernel(int, int) RETURNS bool AS '$libdir/gsredistribute.so', 'SetRedisConfigInKernel' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.587  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetEnableCudescRedis(bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetEnableCudescRedis' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.599  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSaveCtidInSession(Oid, Oid, tid) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSaveCtidInSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.611  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisGetCtidFromSession(oid) RETURNS tid[] AS '$libdir/gsredistribute.so', 'RedisGetCtidFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.621  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisDeleteCtidCache() RETURNS bool AS '$libdir/gsredistribute.so', 'RedisDeleteCtidCache' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.633  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION HasRedisCtidSegmentFromSession() RETURNS bool AS '$libdir/gsredistribute.so', 'HasRedisCtidSegmentFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.645  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_reindex_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_reindex_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.655  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_switch_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_switch_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.667  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION delete_pg_db_file_record(oid, bool) RETURNS void AS '$libdir/gsredistribute.so', 'delete_pg_db_file_record' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.679  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_flush_redis_wait_log() RETURNS boolean AS '$libdir/gsredistribute.so', 'pg_flush_redis_wait_log' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+WARNING:  Function "refresh_ctid_range_for_bucket_table" is not declared as PG_FUNCTION_INFO_V1()
+HINT:  SQL-callable C-functions recommends accompanying PG_FUNCTION_INFO_V1(refresh_ctid_range_for_bucket_table).
+2026-08-18 15:39:32.690  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION refresh_ctid_range_for_bucket_table(oid) RETURNS void AS '$libdir/gsredistribute.so', 'refresh_ctid_range_for_bucket_table' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:32.733  master 140426889592448 step[0]: 
+CREATE OR REPLACE FUNCTION PUBLIC.redis_table_progress(IN tableName text)
+RETURNS TABLE(name text, value text) AS $$
+DECLARE
+    relOid Oid := NULL; tmpTableOid Oid; 
+    v_relkind "char"; v_reloptions text;
+    v_table_type text; v_redis_mode text; v_is_redistributed "char" := 'n';
+    v_nspname text; v_relname text; v_tmp_relname text; 
+    v_stage_val integer := 0; v_round_val integer := 0;
+    v_job_alive boolean := false; v_global_status text := 'Running'; 
+    S_NOT_STARTED constant text := 'Not Started'; S_RUNNING constant text := 'Running';
+    S_PENDING constant text := 'Pending'; S_COMPLETED constant text := 'Completed';
+    v_start_time timestamp; v_duration interval;
+    v_base_est_display text := 'N/A'; v_idx_est_display text := 'N/A';
+    v_idx_rate_display text := '0 MB/s';
+    v_base_progress integer := 0; v_idx_progress integer := 0;
+    v_idx_start_time timestamp; v_idx_rate_val numeric := 0;
+    tab_size bigint := 0; tmp_tab_size bigint := 0;
+    tab_idx_size bigint := 0; tmp_idx_size bigint := 0;
+    adj_tmp_tab_size bigint := 0; adj_tmp_idx_size bigint := 0;
+    v_remaining_bytes numeric := 0; total_parts integer := 0;
+    done_parts integer := 0; v_part_display text;
+    v_rate_val numeric := 0; v_progress_val integer := 0;
+    v_is_last_round boolean := false; v_last_round_start timestamp;
+    rec RECORD;
+    v_delta_rows bigint := 0;
+    v_lock_pid bigint; v_lock_query text; v_locked_rel text;
+BEGIN
+    -- 1. Safely resolve base table OID without acquiring relation locks
+    IF position('.' in tableName) > 0 THEN
+        v_nspname := split_part(tableName, '.', 1);
+        v_relname := split_part(tableName, '.', 2);
+    ELSE
+        v_relname := tableName;
+        v_nspname := NULL;
+    END IF;
+
+    FOR rec IN 
+        SELECT c.oid, c.relkind, array_to_string(c.reloptions, ',') AS opts, n.nspname
+        FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
+        WHERE c.relname = v_relname 
+          AND (v_nspname IS NULL OR n.nspname = v_nspname)
+        ORDER BY pg_table_is_visible(c.oid) DESC 
+        LIMIT 1
+    LOOP
+        relOid := rec.oid;
+        v_relkind := rec.relkind;
+        v_reloptions := rec.opts;
+        v_nspname := rec.nspname;
+    END LOOP;
+
+    IF relOid IS NULL THEN name := 'Error'; value := 'Table not found. Please confirm if the table exists in the current database.'; RETURN NEXT; RETURN; END IF;
+
+    -- 2. Safely resolve temporary table and delta table OIDs early
+    v_tmp_relname := 'data_redis_tmp_' || relOid;
+    tmpTableOid := (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+                    WHERE c.relname = v_tmp_relname AND n.nspname = 'data_redis' LIMIT 1);
+
+    -- 3. Check for Level 8 Lock comprehensively (Base, Partitions, Temp, Delta, Indexes)
+    v_lock_pid := (
+        WITH target_oids AS (
+            SELECT relOid AS oid
+            UNION ALL 
+            SELECT oid FROM pg_partition WHERE parentid = relOid
+            UNION ALL 
+            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+            WHERE n.nspname = 'data_redis' AND (
+                c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
+                OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+            )
+        )
+        SELECT pid FROM pg_locks 
+        WHERE mode = 'AccessExclusiveLock' AND granted = true 
+        AND relation IN (
+            SELECT oid FROM target_oids
+            UNION ALL 
+            SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
+        ) LIMIT 1
+    );
+
+    IF v_lock_pid IS NOT NULL THEN
+        v_lock_query := (SELECT query FROM pg_stat_activity WHERE pid = v_lock_pid LIMIT 1);
+
+        v_locked_rel := (
+            WITH target_oids AS (
+                SELECT relOid AS oid
+                UNION ALL 
+                SELECT oid FROM pg_partition WHERE parentid = relOid
+                UNION ALL 
+                SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+                WHERE n.nspname = 'data_redis' AND (
+                    c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
+                    OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                    OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                )
+            )
+            SELECT COALESCE(
+                (SELECT CASE WHEN relkind = 'i' THEN 'Index ' ELSE 'Relation ' END || relname FROM pg_class WHERE oid = l.relation LIMIT 1),
+                (SELECT 'Partition ' || relname FROM pg_partition WHERE oid = l.relation LIMIT 1),
+                'Unknown Object'
+            )
+            FROM pg_locks l 
+            WHERE l.pid = v_lock_pid AND l.mode = 'AccessExclusiveLock' AND l.granted = true 
+            AND l.relation IN (
+                SELECT oid FROM target_oids
+                UNION ALL 
+                SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
+            ) LIMIT 1
+        );
+
+        name := 'Error'; value := COALESCE(v_locked_rel, 'Unknown object') || ' holds AccessExclusiveLock (Level 8 Lock)'; RETURN NEXT;
+        name := 'Locking PID'; value := v_lock_pid::text; RETURN NEXT;
+        name := 'Locking Query'; value := COALESCE(substring(v_lock_query, 1, 150), 'Unknown or Implicitly Locked'); RETURN NEXT;
+        RETURN;
+    END IF;
+
+    BEGIN
+        EXECUTE 'SELECT redis_mode, redistributed FROM public.pgxc_redistb WHERE pcrelid = $1' 
+        INTO v_redis_mode, v_is_redistributed USING relOid;
+    EXCEPTION WHEN OTHERS THEN v_redis_mode := 'normal'; v_is_redistributed := 'n'; END;
+
+    v_table_type := CASE 
+        WHEN v_relkind = 'f' THEN 'Foreign Table'
+        WHEN v_reloptions LIKE '%colversion=3.0%' THEN 'Column-store V3'
+        WHEN v_reloptions LIKE '%colversion=2.0%' THEN 'Column-store V2'
+        ELSE 'Row-store' END;
+
+    IF v_is_redistributed = 'y' THEN
+        BEGIN
+            SELECT start_time, COALESCE(cost::interval, finish_time - start_time) 
+            INTO v_start_time, v_duration
+            FROM public.redis_progress_detail
+            WHERE table_name = v_relname OR table_name = v_nspname || '.' || v_relname
+            ORDER BY start_time DESC LIMIT 1;
+        EXCEPTION WHEN OTHERS THEN
+            v_start_time := NULL; v_duration := NULL;
+        END;
+        IF v_start_time IS NULL THEN
+            BEGIN
+                SELECT ctime, mtime - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = relOid;
+            EXCEPTION WHEN OTHERS THEN
+                v_start_time := NULL; v_duration := NULL;
+            END;
+        END IF;
+
+        name := '0.Total process'; value := ''; RETURN NEXT;
+        name := ' Table Name'; value := v_relname; RETURN NEXT;
+        name := ' Temp Table Name'; value := 'data_redis.data_redis_tmp_' || relOid; RETURN NEXT;
+        name := ' Table Type'; value := v_table_type; RETURN NEXT;
+        name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
+        name := ' Current Phase'; value := S_COMPLETED; RETURN NEXT;
+        name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
+        name := ' Duration'; value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
+        name := ' Total Progress Bar'; value := '100%'; RETURN NEXT; 
+        RETURN;
+    END IF;
+
+    BEGIN
+        EXECUTE 'SELECT stage FROM data_redis.redis_rel_stage_info WHERE relid = $1' 
+        INTO v_stage_val USING relOid;
+    EXCEPTION WHEN OTHERS THEN v_stage_val := 0; END;
+    IF (v_is_redistributed IS NULL OR v_is_redistributed = 'n') AND (v_stage_val IS NULL OR v_stage_val = 0) THEN
+        name := '0.Total process'; value := ''; RETURN NEXT;
+        name := ' Table Name'; value := v_relname; RETURN NEXT;
+        name := ' Current Phase'; value := S_NOT_STARTED; RETURN NEXT;
+        name := ' Total Progress Bar'; value := '0%'; RETURN NEXT; RETURN;
+    END IF;
+
+    SELECT (count(*) > 0) INTO v_job_alive FROM pg_stat_activity WHERE application_name LIKE 'gs_redis%';
+    v_global_status := CASE 
+        WHEN v_stage_val > 0 AND NOT v_job_alive THEN S_PENDING 
+        WHEN v_stage_val > 0 THEN S_RUNNING ELSE S_NOT_STARTED END;
+
+    BEGIN
+        EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
+        INTO tab_size USING v_nspname, v_relname;
+    EXCEPTION WHEN OTHERS THEN tab_size := 0; END;
+
+    v_tmp_relname := 'data_redis_tmp_' || relOid;
+    BEGIN
+        SELECT oid INTO tmpTableOid FROM pg_class WHERE relname = v_tmp_relname
+        AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'data_redis');
+    EXCEPTION WHEN OTHERS THEN tmpTableOid := NULL; END;
+
+    IF tmpTableOid IS NOT NULL THEN
+        BEGIN
+            EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
+            INTO tmp_tab_size USING 'data_redis', v_tmp_relname;
+        EXCEPTION WHEN OTHERS THEN tmp_tab_size := 0; END;
+        
+        BEGIN
+            SELECT ctime, now() - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = tmpTableOid;
+        EXCEPTION WHEN OTHERS THEN 
+            v_start_time := NULL; v_duration := NULL;
+        END;
+        
+        BEGIN tab_idx_size := pg_indexes_size(relOid); EXCEPTION WHEN OTHERS THEN tab_idx_size := 0; END;
+        BEGIN tmp_idx_size := pg_indexes_size(tmpTableOid); EXCEPTION WHEN OTHERS THEN tmp_idx_size := 0; END;
+
+        adj_tmp_tab_size := LEAST(tmp_tab_size, tab_size);
+        adj_tmp_idx_size := LEAST(tmp_idx_size, tab_idx_size);
+        v_base_progress := LEAST(100, (adj_tmp_tab_size * 100 / GREATEST(tab_size, 1))::int);
+        v_idx_progress := LEAST(100, (adj_tmp_idx_size * 100 / GREATEST(tab_idx_size, 1))::int);  
+        IF v_stage_val > 4 THEN v_base_progress := 100; END IF;
+        IF v_stage_val > 6 THEN v_idx_progress := 100; END IF;
+        v_progress_val := LEAST(100, ((adj_tmp_tab_size + adj_tmp_idx_size) * 100 / GREATEST(tab_size + tab_idx_size, 1))::int);
+        IF v_stage_val BETWEEN 2 AND 4 THEN
+            v_rate_val := tmp_tab_size / GREATEST(extract(epoch FROM v_duration), 1);
+            IF v_rate_val > 0 THEN
+                v_remaining_bytes := GREATEST(0, tab_size - adj_tmp_tab_size);
+                v_base_est_display := (regexp_split_to_array(((v_remaining_bytes / v_rate_val)::text || ' second')::interval::text, '\.'))[1];
+            END IF;
+        ELSIF v_stage_val BETWEEN 5 AND 6 THEN
+            SELECT min(ctime) INTO v_idx_start_time FROM pg_object 
+            WHERE object_oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = tmpTableOid) AND object_type = 'INDEX';
+            
+            IF v_idx_start_time IS NOT NULL THEN
+                v_idx_rate_val := tmp_idx_size / GREATEST(extract(epoch FROM (now() - v_idx_start_time)), 1);
+                
+                IF v_idx_rate_val > 0 THEN
+                    v_remaining_bytes := GREATEST(0, tab_idx_size - adj_tmp_idx_size);
+                    v_idx_est_display := (regexp_split_to_array(((v_remaining_bytes / v_idx_rate_val)::text || ' second')::interval::text, '\.'))[1];
+                    v_idx_rate_display := pg_size_pretty(v_idx_rate_val::bigint) || '/s';
+                END IF;
+            END IF;
+            v_base_est_display := 'Completed';
+        END IF;
+    END IF;
+
+    SELECT count(*) INTO total_parts FROM pg_partition WHERE parentid = relOid AND parttype = 'p';
+    IF total_parts > 0 THEN
+        BEGIN
+            EXECUTE 'SELECT count(*) FROM data_redis.redis_part_stage_info WHERE relid = $1' INTO done_parts USING relOid;
+            IF done_parts = 0 AND tmpTableOid IS NOT NULL THEN
+                SELECT count(*) INTO done_parts FROM pg_partition 
+                WHERE parentid = tmpTableOid AND parttype = 'p' AND (reltuples > 0 OR relpages > 0);
+            END IF;
+            IF done_parts = 0 AND v_base_progress > 0 THEN
+                 done_parts := GREATEST(1, (total_parts * v_base_progress / 100)::integer);
+            END IF;
+            IF v_stage_val > 4 THEN done_parts := total_parts; END IF;
+        EXCEPTION WHEN OTHERS THEN done_parts := 0; END;
+        v_part_display := done_parts || ' / ' || total_parts;
+    ELSE v_part_display := 'N/A (Non-partitioned)'; END IF;
+
+    name := ' 0.Total process'; value := ''; RETURN NEXT;
+    name := ' Table Name'; value := v_relname; RETURN NEXT;
+    name := ' Temp Table Name'; value := 'data_redis.' || v_tmp_relname; RETURN NEXT;
+    name := ' Table Type'; value := v_table_type; RETURN NEXT;
+    name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
+    name := ' Current Phase'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 THEN 'Baseline' 
+                                            WHEN v_stage_val BETWEEN 5 AND 6 THEN 'Indexing'
+                                            WHEN v_stage_val BETWEEN 7 AND 10 THEN 'Increment'
+                                            ELSE 'Preparation' END; RETURN NEXT;
+    name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
+    name := ' Duration';   value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
+    name := ' Total Progress Bar'; value := v_progress_val || '%'; RETURN NEXT;
+
+    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
+    name := ' 1.Baseline'; value := ''; RETURN NEXT;
+    name := ' Phase Status'; value := CASE WHEN v_stage_val > 4 THEN S_COMPLETED ELSE v_global_status END; RETURN NEXT;
+    name := ' Partitions Done/Total'; value := v_part_display; RETURN NEXT;
+    name := ' Data Size New/Old'; value := pg_size_pretty(adj_tmp_tab_size) || ' / ' || pg_size_pretty(tab_size); RETURN NEXT;
+    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 AND v_global_status = S_RUNNING THEN pg_size_pretty(v_rate_val::bigint) || '/s' ELSE 'N/A' END; RETURN NEXT;
+    name := ' Estimated Time'; value := v_base_est_display; RETURN NEXT;
+    name := ' Phase Progress Bar'; value := v_base_progress::text || '%'; RETURN NEXT;
+    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
+    name := ' 2.Index'; value := ''; RETURN NEXT;
+    name := ' Phase Status'; value := CASE WHEN v_stage_val > 6 THEN S_COMPLETED WHEN v_stage_val < 5 THEN S_NOT_STARTED ELSE v_global_status END; RETURN NEXT;
+    name := ' Index Size New/Old'; value := pg_size_pretty(tmp_idx_size) || ' / ' || pg_size_pretty(tab_idx_size); RETURN NEXT; 
+    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 5 AND 6 AND v_global_status = S_RUNNING THEN v_idx_rate_display ELSE 'N/A' END; RETURN NEXT;
+    name := ' Estimated Time'; value := v_idx_est_display; RETURN NEXT;
+    name := ' Phase Progress Bar'; value := v_idx_progress || '%'; RETURN NEXT;
+
+    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
+    name := ' 3.Increment'; value := ''; RETURN NEXT;
+    BEGIN
+        EXECUTE 'SELECT COALESCE(MAX(round), 0) FROM data_redis.redis_catchup_round_info WHERE relid = $1'
+        INTO v_round_val USING relOid;
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+    name := ' Phase Status'; 
+    value := CASE WHEN v_stage_val > 10 THEN S_COMPLETED WHEN v_stage_val < 7 THEN S_NOT_STARTED ELSE v_global_status END; 
+    RETURN NEXT;
+    name := ' Current Round'; 
+    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_round_val::text ELSE 'N/A' END; 
+    RETURN NEXT;
+    v_delta_rows := 0;
+    IF v_stage_val BETWEEN 7 AND 10 THEN
+        BEGIN
+            EXECUTE 'SELECT count(*) FROM data_redis.pg_delete_delta_' || relOid INTO v_delta_rows;
+        EXCEPTION WHEN OTHERS THEN v_delta_rows := 0; END;
+        v_remaining_bytes := v_delta_rows;
+    END IF;
+    name := ' Remain Rows';
+    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_remaining_bytes::text ELSE 'N/A' END;
+    RETURN NEXT;
+    IF v_stage_val < 7 THEN RETURN; END IF;
+
+    FOR rec IN SELECT round, delete_rows, insert_rows, start_time, end_time 
+               FROM data_redis.redis_catchup_round_info 
+               WHERE relid = relOid AND end_time IS NOT NULL ORDER BY round ASC 
+    LOOP
+        name := ' Round ' || rec.round || ' Catchup Insert/Delete Rows';
+        value := COALESCE(rec.insert_rows,0)::text || ' / ' || COALESCE(rec.delete_rows,0)::text;
+        RETURN NEXT;
+        name := '         Duration';
+        value := round(GREATEST(0, extract(epoch FROM (rec.end_time - rec.start_time)))::numeric, 2)::text || ' s';
+        RETURN NEXT;
+    END LOOP;
+
+    BEGIN
+        SELECT is_final, start_time INTO v_is_last_round, v_last_round_start
+        FROM data_redis.redis_catchup_round_info WHERE relid = relOid ORDER BY round DESC LIMIT 1;
+    EXCEPTION WHEN OTHERS THEN v_is_last_round := false; END;
+    name := ' Is Last Round'; value := CASE WHEN v_is_last_round IS TRUE THEN 'Yes' ELSE 'No' END; RETURN NEXT;
+    IF v_is_last_round IS TRUE THEN
+        name := ' Last Round Start'; value := COALESCE(to_char(v_last_round_start, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
+    END IF;
+
+    RETURN;
+END; $$ LANGUAGE 'plpgsql' SET IntervalStyle = 'sql_standard';
+ successfully
+2026-08-18 15:39:32.752  master 140426889592448 step[0]: 
+        CREATE OR REPLACE FUNCTION PUBLIC.delete_from_partitions_by_delta(redis_tmp_table TEXT, delete_delta_table TEXT, old_nodegroup TEXT, columnSuffix BIGINT)
+        RETURNS TABLE(partition_name TEXT, deleted_rows BIGINT)
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            partition_rec RECORD;
+            select_query TEXT;
+            delete_query TEXT;
+            rows_affected BIGINT;
+            start_time TIMESTAMP;
+            end_time TIMESTAMP;
+        BEGIN
+            select_query := format(
+                    'select partition_name, sum(count) as total_count, max(count) as max_count
+                        from pgxc_parallel_query(''%s'', ''select relname, dnrelid, count from pg_partition p,
+                        (select dnrelid, count(1) as count from %s group by dnrelid) t 
+                        WHERE dnrelid=p.oid'') as (partition_name name, dnrelid int, count bigint) 
+                        group by partition_name order by partition_name', 
+                    old_nodegroup, delete_delta_table
+                );
+            FOR partition_rec IN EXECUTE select_query
+            LOOP
+                RAISE NOTICE 'Executing delta delete on partition: %, total delete count for part : %, max delete count in dn for part : %',
+                    partition_rec.partition_name, partition_rec.total_count, partition_rec.max_count;
+                start_time := clock_timestamp();
+                
+                delete_query := format(
+                    'DELETE /*+ leading[t1 t2] hashjoin(t1 t2) */ FROM %s PARTITION (%I) AS t1 USING %s AS t2 WHERE t1.nodeid_%s = t2.nodeid AND t1.partitionoid_%s = t2.dnrelid AND t1.tupleblocknum_%s = t2.tupleblocknum AND t1.tupleoffset_%s = t2.tupleoffset',
+                    redis_tmp_table, partition_rec.partition_name, delete_delta_table,
+                    columnSuffix, columnSuffix, columnSuffix, columnSuffix
+                );
+                
+                RAISE NOTICE 'Excute Query: %', delete_query;
+                EXECUTE delete_query;
+                GET DIAGNOSTICS rows_affected = ROW_COUNT;
+                
+                partition_name := partition_rec.partition_name;
+                deleted_rows   := rows_affected;
+                RETURN NEXT;
+                
+                end_time := clock_timestamp();
+                RAISE NOTICE 'Deleted % rows from partition %  Execution time: %',
+                    rows_affected, partition_rec.partition_name, end_time - start_time;
+            END LOOP;
+            
+            RETURN;
+        EXCEPTION
+            WHEN OTHERS THEN RAISE EXCEPTION '%', SQLERRM;
+        END;
+        $$; successfully
+2026-08-18 15:39:32.769  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION create_redis_desc_part_table(src_table_oid oid, tartget_rel_name text, group_name text)
+                                    RETURNS boolean AS $$
+                                    DECLARE
+                                        ddl_cmd text;
+                                    BEGIN
+                                        SELECT format(
+                                            'CREATE TABLE %s (destpartoid oid, destctid tid, srcnodeid int, srcpartoid int, tupleblocknum bigint, tupleoffset int, srcpartname text)
+		                                    WITH (orientation=row) DISTRIBUTE BY ROUNDROBIN  TO GROUP %I PARTITION BY LIST (srcpartname) ( %s ) ',
+		                                    tartget_rel_name,
+		                                    group_name,
+                                            string_agg(
+                                                format('PARTITION %I VALUES (%L)', partname, partname),', '
+                                            )
+                                        )
+                                        INTO ddl_cmd
+                                        FROM (SELECT oid as partoid, relname as partname from pg_partition pp WHERE parentid = src_table_oid and parttype = 'p' order by oid);
+
+                                        EXECUTE ddl_cmd;
+                                        RETURN TRUE;
+                                    END;
+                                    $$ LANGUAGE plpgsql; successfully
+2026-08-18 15:39:32.788  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION save_redis_ctid_by_part(
+                                        delete_delta_table text,
+                                        insert_desc_table text,
+                                        old_nodegroup text
+                                    )
+                                    RETURNS boolean AS $$
+                                    DECLARE
+                                        partition_list text;
+                                        main_sql text;
+                                    BEGIN
+                                        EXECUTE format(
+                                            'SELECT string_agg(quote_literal(partition_name), '','') FROM ('
+                                            '  SELECT partition_name FROM pgxc_parallel_query(''%s'', '
+                                            '    ''SELECT relname FROM pg_partition p, '
+                                            '      (SELECT dnrelid FROM %s GROUP BY dnrelid) t '
+                                            '      WHERE dnrelid=p.oid'') '
+                                            '  AS (partition_name name) '
+                                            '  GROUP BY partition_name '
+                                            ') sub',
+                                            old_nodegroup, delete_delta_table
+                                        ) INTO partition_list;
+
+                                        IF partition_list IS NULL OR partition_list = '' THEN
+                                            RAISE NOTICE 'delete part is null, skip';
+                                            RETURN TRUE;
+                                        END IF;
+
+                                        main_sql := format(
+                                            'SELECT /*+ leading(t2 t1) broadcast(t1) */ '
+                                            'RedisSaveCtidInSession(t2.xc_node_id, t2.destpartoid, t2.destctid) '
+                                            'FROM %s AS t1, %s AS t2 '
+                                            'WHERE t1.nodeid = t2.srcnodeid '
+                                            '  AND t1.dnrelid = t2.srcpartoid '
+                                            '  AND t1.tupleblocknum = t2.tupleblocknum '
+                                            '  AND t1.tupleoffset = t2.tupleoffset '
+                                            '  AND t2.srcpartname IN (%s)',
+                                            delete_delta_table, insert_desc_table, partition_list
+                                        );
+
+                                        RAISE NOTICE 'SQL of save ctid: %', main_sql;
+                                        EXECUTE main_sql;
+                                        RETURN TRUE;
+                                    END;
+                                    $$ LANGUAGE plpgsql; successfully
+2026-08-18 15:39:32.788  master 140426889592448 step[0]: stat all database done: totalTableNum=2, totalTableSize=0, detailTableNum=0, detailTableSize=0.
+NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'dbname' as the distribution column by default.
+HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
+2026-08-18 15:39:32.819  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS redis_progress_detail (dbname text, table_name text, start_time timestamp, finish_time timestamp, cost text, size int8, redis_mode text DEFAULT 'normal_disk') with (orientation=row) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:32.823  master 140426889592448 step[0]: SELECT count(*) FROM pg_class a LEFT JOIN pg_namespace b ON a.relnamespace = b.oid WHERE a.relname = 'redis_progress' and b.nspname = 'data_redis' successfully
+2026-08-18 15:39:32.834  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisGetNodeDiskUsage(text default null) RETURNS TABLE (node_name text, disk_total_size bigint, disk_free_size bigint, disk_avail_size bigint)  AS '$libdir/gsredistribute.so', 'RedisGetNodeDiskUsage' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:32.845  master 140426889592448 step[0]: INSERT INTO redis_status SELECT 'Record disk size', now(), min(disk_total_size - disk_free_size), avg(disk_total_size - disk_free_size)::bigint FROM RedisGetNodeDiskUsage('dst_resize_group'); successfully
+2026-08-18 15:39:32.918  master 140426889592448 step[0]: 
+CREATE VIEW redis_progress AS 
+    WITH subquery AS (
+        SELECT * FROM redis_progress_detail 
+        WHERE table_name NOT LIKE ALL (
