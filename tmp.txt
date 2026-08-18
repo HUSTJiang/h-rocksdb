@@ -1,70 +1,1000 @@
-int32_t KeyComparator::CompareVarStr(Oid dbid, bool isTdRtrim, __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    Oid collid;
-    UnBinpackUint<sizeof(Oid), ASC, Oid>(from_a, collid);
-    Assert(OidIsValid(collid));
-    from_a += sizeof(Oid);
-    from_b += sizeof(Oid);
+2026-08-18 15:39:26.975  master 140426889592448 step[0]: *********************  Start Data Redistribution ******************************
+2026-08-18 15:39:26.975  master 140426889592448 step[0]: ELK_SYSTEM_TABLESPACE is empty
+2026-08-18 15:39:26.975  master 140426889592448 step[0]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:39:26.984  master 140426889592448 step[0]: connect to DB postgres successfully
+2026-08-18 15:39:26.987  master 140426889592448 step[0]: set session_timeout = 0 successfully
+2026-08-18 15:39:26.988  master 140426889592448 step[0]: set statement_timeout = 0 successfully
+2026-08-18 15:39:26.988  master 140426889592448 step[0]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:39:26.989  master 140426889592448 step[0]: set temp_file_limit = -1 successfully
+2026-08-18 15:39:26.990  master 140426889592448 step[0]: set enable_analyze_check = off successfully
+2026-08-18 15:39:26.990  master 140426889592448 step[0]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:39:26.998  master 140426889592448 step[0]: connect to DB postgres successfully
+2026-08-18 15:39:27.001  master 140426889592448 step[0]: set session_timeout = 0 successfully
+2026-08-18 15:39:27.002  master 140426889592448 step[0]: set statement_timeout = 0 successfully
+2026-08-18 15:39:27.002  master 140426889592448 step[0]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:39:27.003  master 140426889592448 step[0]: set temp_file_limit = -1 successfully
+2026-08-18 15:39:27.004  master 140426889592448 step[0]: set enable_analyze_check = off successfully
+2026-08-18 15:39:27.011  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:27.013  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:27.014  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:27.014  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:27.016  master 140426889592448 step[0]: select 1 from pg_class where relname = 'redis_mode' ; successfully
+2026-08-18 15:39:27.017  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:27.018  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:27.019  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:27.022  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:27.054  master 140426889592448 step[0]: select a.pid from pg_catalog.pg_stat_activity a,pg_stat_activity b where a.application_name='gs_redis' and a.state='active' and a.pid != pg_backend_pid() and b.pid = pg_backend_pid() and a.query_start < b.query_start; successfully
+2026-08-18 15:39:28.082  master 140426889592448 step[0]: select a.pid from pg_catalog.pg_stat_activity a,pg_stat_activity b where a.application_name='gs_redis' and a.state='active' and a.pid != pg_backend_pid() and b.pid = pg_backend_pid() and a.query_start < b.query_start; successfully
+2026-08-18 15:39:29.127  master 140426889592448 step[0]: select a.pid from pg_catalog.pg_stat_activity a,pg_stat_activity b where a.application_name='gs_redis' and a.state='active' and a.pid != pg_backend_pid() and b.pid = pg_backend_pid() and a.query_start < b.query_start; successfully
+2026-08-18 15:39:30.195  master 140426889592448 step[0]: SELECT query_id, pgxc_cancel_query(query_id) AS canceled FROM pgxc_stat_activity WHERE query ~* '^VACUUM[[:space:]]+FULL[[:space:]]+.*[[:<:]]ONLINE[[:>:]]' AND state = 'active'; successfully
+2026-08-18 15:39:30.195  master 140426889592448 step[0]: Successfully killed all online vacuum full processes.
+2026-08-18 15:39:30.199  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:30.201  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:30.203  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:30.204  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:30.230  master 140426889592448 step[0]: select count(*) from information_schema.columns where table_name ='pgxc_group' and column_name='group_kind' successfully
+2026-08-18 15:39:30.230  master 140426889592448 step[0]: group_kind count = 1
+2026-08-18 15:39:30.233  master 140426889592448 step[0]: SELECT COUNT(*) FROM pgxc_group WHERE group_kind='e' successfully
+2026-08-18 15:39:30.233  master 140426889592448 step[0]: isVCMode is 1.
+2026-08-18 15:39:30.237  master 140426889592448 step[0]: select g1.oid, g1.group_name, g1.group_kind, g1.group_members, g1.vgroup_bucket_count, (array_length(g3.group_members,1) > array_length(g2.group_members,1)) AS is_dilatation from pgxc_group g1,(select group_name, group_members from pgxc_group where in_redistribution='y') g2,(select group_name, group_members from pgxc_group where in_redistribution='t') g3 where g1.group_members @> g2.group_members AND (is_dilatation = false OR (is_dilatation = true AND not g1.group_members @> g3.group_members)) and g1.in_redistribution = 'n' and g1.is_installation = 'f'; successfully
+2026-08-18 15:39:30.237  master 140426889592448 step[0]: Find 1 NodeGroup need to be redistributed.
+2026-08-18 15:39:30.240  master 140426889592448 step[0]: SELECT (array_length(new_group.group_members,1) > array_length(old_group.group_members,1)) AS is_dilatation, new_group.group_name AS new_group_name, new_group.group_members AS new_group_members, new_group.vgroup_bucket_count AS new_group_vgroup_bucket_count, old_group.group_name AS old_group_name, old_group.group_members AS old_group_members, old_group.vgroup_bucket_count AS old_group_vgroup_bucket_count, 'TO GROUP ' || new_group.group_name AS alter_table_suffix FROM pg_catalog.pgxc_group new_group, pg_catalog.pgxc_group old_group WHERE new_group.in_redistribution = 't' AND old_group.in_redistribution = 'y' successfully
+2026-08-18 15:39:30.241  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:30.244  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:30.246  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:30.251  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:30.251  master 140426889592448 step[0]: new group name: dst_resize_group, member counts: 3, first member: 2147483647, last member: 2147483650.
+2026-08-18 15:39:30.251  master 140426889592448 step[0]: old group name: write_group, member counts: 2, first member: 2147483647, last member: 2147483648.
+2026-08-18 15:39:30.251  master 140426889592448 step[0]: alter_table_suffix: TO GROUP dst_resize_group
+2026-08-18 15:39:30.252  master 140426889592448 step[0]: SET xc_maintenance_mode=on successfully
+2026-08-18 15:39:30.254  master 140426889592448 step[0]: SELECT oid FROM pg_namespace WHERE nspname = 'public' successfully
+2026-08-18 15:39:30.257  master 140426889592448 step[0]: SELECT * FROM pg_class WHERE relname='redis_status'; successfully
+2026-08-18 15:39:30.258  master 140426889592448 step[0]: SET enable_parallel_ddl=off successfully
+NOTICE:  table "redis_progress_detail" does not exist, skipping
+2026-08-18 15:39:30.288  master 140426889592448 step[0]: DROP TABLE IF EXISTS redis_progress_detail CASCADE; successfully
+2026-08-18 15:39:30.289  master 140426889592448 step[0]: SET enable_parallel_ddl=on successfully
+2026-08-18 15:39:30.291  master 140426889592448 step[0]: SET enable_parallel_ddl=off successfully
+NOTICE:  table "redis_status" does not exist, skipping
+2026-08-18 15:39:30.298  master 140426889592448 step[0]: DROP TABLE IF EXISTS redis_status CASCADE; successfully
+2026-08-18 15:39:30.299  master 140426889592448 step[0]: SET enable_parallel_ddl=on successfully
+2026-08-18 15:39:30.301  master 140426889592448 step[0]: SET enable_parallel_ddl=on successfully
+NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'status' as the distribution column by default.
+HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
+2026-08-18 15:39:30.382  master 140426889592448 step[0]: CREATE TABLE redis_status ( status text,updated timestamp, base_disk_size bigint, target_disk_size bigint) with (orientation=row) TO GROUP "dst_resize_group"; successfully
+2026-08-18 15:39:30.384  master 140426889592448 step[0]: SET xc_maintenance_mode=off successfully
+2026-08-18 15:39:30.388  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:30.390  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:30.393  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:30.394  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:30.398  master 140426889592448 step[0]: LOCK TABLE redis_status IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:30.401  master 140426889592448 step[0]: insert into redis_status values('REDISTRIBUTION SETUP','2026-08-18 15:39:30.384'); successfully
+2026-08-18 15:39:30.404  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:30.407  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:30.409  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:30.413  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:30.416  master 140426889592448 step[0]: select datname from pg_database where datname != 'template0' successfully
+2026-08-18 15:39:30.419  master 140426889592448 step[0]: table redis_config does not exist.
+2026-08-18 15:39:30.419  master 140426889592448 step[0]: create recording finished table information thread.
+2026-08-18 15:39:30.419  master 140426889592448 step[0]: connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:39:30.419  record 140426883581696 : connect db:dbname=postgres port=48669 application_name=gs_redis
+2026-08-18 15:39:30.428  master 140426889592448 step[0]: connect to DB postgres successfully
+2026-08-18 15:39:30.428  record 140426883581696 : connect to DB postgres successfully
+2026-08-18 15:39:30.430  master 140426889592448 step[0]: set session_timeout = 0 successfully
+2026-08-18 15:39:30.431  master 140426889592448 step[0]: set statement_timeout = 0 successfully
+2026-08-18 15:39:30.431  master 140426889592448 step[0]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:39:30.432  record 140426883581696 : set session_timeout = 0 successfully
+2026-08-18 15:39:30.432  master 140426889592448 step[0]: set temp_file_limit = -1 successfully
+2026-08-18 15:39:30.433  master 140426889592448 step[0]: set enable_analyze_check = off successfully
+2026-08-18 15:39:30.433  master 140426889592448 step[0]: set enable_cluster_resize = on successfully
+2026-08-18 15:39:30.434  master 140426889592448 step[0]: SET enable_random_datanode=off successfully
+2026-08-18 15:39:30.434  master 140426889592448 step[0]: SET max_query_retry_times=0 successfully
+2026-08-18 15:39:30.435  master 140426889592448 step[0]: SET autoanalyze=off successfully
+2026-08-18 15:39:30.436  master 140426889592448 step[0]: SET ddl_lock_timeout=0 successfully
+2026-08-18 15:39:30.436  master 140426889592448 step[0]: SET behavior_compat_options = 'on(disable_including_all_mysql, enable_unknown_datatype)'; successfully
+2026-08-18 15:39:30.437  master 140426889592448 step[0]: SET info_constraint_options = soft successfully
+2026-08-18 15:39:30.438  master 140426889592448 step[0]: SET sql_test_options='' successfully
+2026-08-18 15:39:30.441  master 140426889592448 step[0]: SELECT B.relname, B.reloptions FROM PGXC_CLASS A, PG_CLASS B WHERE A.pcrelid = B.oid successfully
+2026-08-18 15:39:30.442  master 140426889592448 step[0]: SELECT 1 FROM PG_CLASS WHERE relname = 'pgxc_redistb' successfully
+2026-08-18 15:39:30.460  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION CopyQueryResultToRel(text,text) RETURNS bigint AS '$libdir/gsredistribute.so', 'CopyQueryResultToRel' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.463  master 140426889592448 step[0]: SELECT 1 FROM PG_CLASS WHERE relname = 'redis_progress_detail' successfully
+2026-08-18 15:39:30.467  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:30.469  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:30.470  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:30.471  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:30.473  master 140426889592448 step[0]: set enable_hadoop_env = off successfully
+2026-08-18 15:39:30.474  master 140426889592448 step[0]: SELECT oid FROM pg_namespace WHERE nspname = 'public' successfully
+2026-08-18 15:39:30.476  master 140426889592448 step[0]: SELECT max(array_length(pcattnum, 1)) FROM pgxc_class; successfully
+2026-08-18 15:39:30.508  master 140426889592448 step[0]: CREATE TABLE pgxc_redistb (relname name NOT NULL, nspname name NOT NULL, pcrelid oid, pclocatortype "char", pchashalgorithm int2, pchashbuckets int2, pgroup Name,redistributed "char", redis_order int4 check(redis_order > -1), pcattnum int2vector, nodeoids oidvector_extend, internal_mask int4, table_size int8, redis_mode text DEFAULT 'normal_disk') with (orientation=row) DISTRIBUTE BY hash(pcrelid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.525  master 140426889592448 step[0]: CREATE INDEX pgxc_redistb_idx1 ON pgxc_redistb (nspname, relname) successfully
+2026-08-18 15:39:30.535  master 140426889592448 step[0]: CREATE INDEX pgxc_redistb_idx2 ON pgxc_redistb (relname, nspname) successfully
+2026-08-18 15:39:30.535  master 140426889592448 step[0]: Insert pgxc_redistb for NodeGroup 'write_group'.
+2026-08-18 15:39:30.547  master 140426889592448 step[0]: 
+    SELECT CopyQueryResultToRel('pgxc_redistb',$$
+    WITH subquery AS (
+        SELECT tmp1.oid, tmp1.relname, tmp1.nspname, tmp1.relhasindex, tmp1.relkind, tmp1.relpages AS relpages,
+        tmp1.reloptions
+        FROM (
+            SELECT c.oid as oid, relname, nspname, relpages, relhasindex, c.relkind,
+            concat('internal_mask=0 ', nvl(array_to_string(reloptions, ' '),'')) AS reloptions
+            FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n 
+            where relpersistence <> 't' and c.relnamespace=n.oid
+            AND n.nspname NOT IN ('cstore','pg_toast','pg_catalog','sys','information_schema','data_redis','dbms_stat')
+        ) tmp1
+    )
+    SELECT sub.relname, sub.nspname, xc.pcrelid, xc.pclocatortype, xc.pchashalgorithm, xc.pchashbuckets,
+    xc.pgroup,
+    (CASE when xc.pgroup = 'write_group' then 'n' else 'y' end)::"char" AS redistributed,
+    xc.redis_order, xc.pcattnum, xc.nodeoids,
+    array_to_string(regexp_matches(sub.reloptions, '.*internal_mask=(\d*).*'), ' ')::integer AS internal_mask,
+    (sub.relpages::int8 * 8192) AS table_size,
+    CASE
+      WHEN sub.relkind = 'f' THEN 'skip'
+      WHEN sub.reloptions NOT LIKE '%colversion=3.0%' THEN 'normal_disk'
+      WHEN xc.pclocatortype = 'R' THEN 'v3_full'
+      WHEN sub.reloptions LIKE '%enable_lsm=pk%' OR sub.reloptions LIKE '%enable_lsm=all%' THEN 'v3_full'
+      WHEN 'true'='false' THEN 'v3_full' -- bucketNumMatch
+      WHEN 'false'='true' THEN 'cudesc'      -- isReadOnly
+      WHEN sub.relhasindex = 't' THEN 'v3_full'
+      ELSE 'cudesc'
+    END AS redis_mode
+    FROM pg_catalog.pgxc_class xc, subquery sub
+    WHERE xc.pgroup='write_group' AND xc.pcrelid = sub.oid $$)
+ successfully
+2026-08-18 15:39:30.557  master 140426889592448 step[0]: 
+    SELECT CopyQueryResultToRel('pgxc_redistb',$$
+    WITH subquery AS (
+        SELECT tmp1.oid, tmp1.relname, tmp1.nspname, tmp1.relhasindex, tmp1.relkind, tmp1.relpages AS relpages,
+        tmp1.reloptions
+        FROM (
+            SELECT c.oid as oid, relname, nspname, relpages, relhasindex, c.relkind,
+            concat('internal_mask=0 ', nvl(array_to_string(reloptions, ' '),'')) AS reloptions
+            FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n 
+            where relpersistence <> 't' and c.relnamespace=n.oid
+            AND n.nspname = 'dbms_stat'
+        ) tmp1
+    )
+    SELECT sub.relname, sub.nspname, xc.pcrelid, xc.pclocatortype, xc.pchashalgorithm, xc.pchashbuckets,
+    'write_group'::name AS pgroup,
+    'n'::"char" AS redistributed,
+    1 AS redis_order, xc.pcattnum, xc.nodeoids,
+    array_to_string(regexp_matches(sub.reloptions, '.*internal_mask=(\d*).*'), ' ')::integer AS internal_mask,
+    (sub.relpages::int8 * 8192) AS table_size,
+    CASE
+      WHEN sub.relkind = 'f' THEN 'skip'
+      WHEN sub.reloptions NOT LIKE '%colversion=3.0%' THEN 'normal_disk'
+      WHEN xc.pclocatortype = 'R' THEN 'v3_full'
+      WHEN sub.reloptions LIKE '%enable_lsm=pk%' OR sub.reloptions LIKE '%enable_lsm=all%' THEN 'v3_full'
+      WHEN 'true'='false' THEN 'v3_full' -- bucketNumMatch
+      WHEN 'false'='true' THEN 'cudesc'      -- isReadOnly
+      WHEN sub.relhasindex = 't' THEN 'v3_full'
+      ELSE 'cudesc'
+    END AS redis_mode
+    FROM pg_catalog.pgxc_class xc, subquery sub
+    WHERE xc.pcrelid = sub.oid $$)
+ successfully
+2026-08-18 15:39:30.557  master 140426889592448 step[0]: Insert into pgxc_redistb 0 tables for NodeGroup 'write_group', including 0 ordinary tables and 0 dbms_stat tables.
+2026-08-18 15:39:30.575  master 140426889592448 step[0]: ANALYZE pgxc_redistb successfully
+2026-08-18 15:39:30.580  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:30.582  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:30.584  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:30.588  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:30.588  master 140426889592448 step[0]: pgxc_redistb built successfully
+2026-08-18 15:39:30.598  master 140426889592448 step[0]: DROP FUNCTION IF EXISTS CopyQueryResultToRel(text,text); successfully
+2026-08-18 15:39:30.600  master 140426889592448 step[0]: SELECT * FROM PG_NAMESPACE where nspname = 'data_redis' successfully
+2026-08-18 15:39:30.610  master 140426889592448 step[0]: CREATE SCHEMA data_redis successfully
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_delta_info_pkey" for table "redis_delta_info"
+2026-08-18 15:39:30.635  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_delta_info (pcrelid oid NOT NULL PRIMARY KEY) with (orientation=row) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.638  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:30.640  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:30.641  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:30.642  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:30.644  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_rel_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:30.644  master 140426889592448 step[0]: redis stage table redis_rel_stage_info is exist false.
+2026-08-18 15:39:30.659  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_rel_stage_info (relid oid NOT NULL, stage int, updateTime timestamptz) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.670  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_rel_stage_info_idx ON data_redis.redis_rel_stage_info (relid) successfully
+2026-08-18 15:39:30.673  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_part_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:30.673  master 140426889592448 step[0]: redis stage table redis_part_stage_info is exist false.
+2026-08-18 15:39:30.686  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_part_stage_info (relid oid NOT NULL, partid oid NOT NULL, partname name NOT NULL, updateTime timestamptz) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.697  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_part_stage_info_idx ON data_redis.redis_part_stage_info (relid, partid) successfully
+2026-08-18 15:39:30.700  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_index_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:30.700  master 140426889592448 step[0]: redis stage table redis_index_stage_info is exist false.
+2026-08-18 15:39:30.711  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_index_stage_info (relid oid NOT NULL, indexid oid NOT NULL, indxmin xid, updateTime timestamptz, partid oid NOT NULL, status int) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.723  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_index_stage_info_idx ON data_redis.redis_index_stage_info (relid, indexid, partid) successfully
+2026-08-18 15:39:30.725  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_catchup_round_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:30.725  master 140426889592448 step[0]: redis stage table redis_catchup_round_info is exist false.
+2026-08-18 15:39:30.738  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_catchup_round_info (relid oid NOT NULL, round int, delete_rows bigint, insert_rows bigint, start_time timestamptz, end_time timestamptz, is_final boolean) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.749  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_catchup_round_info_idx ON data_redis.redis_catchup_round_info (relid, round) successfully
+2026-08-18 15:39:30.751  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_wait_kill_log' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:30.751  master 140426889592448 step[0]: redis stage table redis_wait_kill_log is exist false.
+2026-08-18 15:39:30.763  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_wait_kill_log (node_name name, time timestamptz, redis_pid bigint, user_pid bigint, object_oid oid) with (orientation=row) distribute by replication TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.766  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_scstat_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:30.766  master 140426889592448 step[0]: redis stage table redis_scstat_stage_info is exist false.
+2026-08-18 15:39:30.777  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_scstat_stage_info (db_oid oid NOT NULL, rel_oid oid NOT NULL, nspname name NOT NULL, relname name NOT NULL, old_group name NOT NULL, new_group name NOT NULL, redistributed char(1), update_time timestamptz) with (orientation=row) distribute by hash(db_oid, rel_oid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:30.790  master 140426889592448 step[0]: CREATE UNIQUE INDEX IF NOT EXISTS redis_scstat_stage_info_idx ON data_redis.redis_scstat_stage_info (db_oid, rel_oid, old_group, new_group) successfully
+2026-08-18 15:39:30.796  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:30.798  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:30.800  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:30.803  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:30.817  master 140426889592448 step[0]: 
+CREATE OR REPLACE FUNCTION data_redis.f_get_local_logs_internal() 
+RETURNS TABLE (
+    node_name name,
+    "time" timestamptz,
+    redis_pid bigint,
+    user_pid bigint,
+    object_oid oid
+) AS $$
+DECLARE
+    v_self_name name;
+BEGIN
+    SELECT n.node_name INTO v_self_name FROM pg_catalog.pg_node_env n LIMIT 1;
+    
+    RETURN QUERY EXECUTE format(
+        'EXECUTE DIRECT ON (%I) ''SELECT node_name, "time", redis_pid, user_pid, object_oid FROM data_redis.redis_wait_kill_log''',
+        v_self_name
+    );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+ successfully
+2026-08-18 15:39:30.835  master 140426889592448 step[0]: 
+CREATE OR REPLACE VIEW data_redis.v_redis_wait_kill_log AS
+    SELECT * FROM pgxc_parallel_query(
+        'cn', 
+        'SELECT * FROM data_redis.f_get_local_logs_internal()'
+    ) AS (
+        node_name name,
+        "time" timestamptz,
+        redis_pid bigint,
+        user_pid bigint,
+        object_oid oid
+    )
+    UNION ALL
+    SELECT node_name, "time", redis_pid, user_pid, object_oid 
+    FROM data_redis.redis_wait_kill_log;
+ successfully
+2026-08-18 15:39:30.857  master 140426889592448 step[0]: SELECT redis_mode, count(*), COALESCE(sum(table_size), 0) FROM pgxc_redistb WHERE redistributed != 'y' GROUP BY redis_mode successfully
+2026-08-18 15:39:30.869  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_start_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_start_ctid' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.880  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_end_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_end_ctid' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.891  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_disable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_disable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
+2026-08-18 15:39:30.902  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_enable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_enable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
+2026-08-18 15:39:30.913  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_blocknum(tid) RETURNS bigint AS '$libdir/gsredistribute.so', 'pg_tupleid_get_blocknum' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.924  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_offset(tid) RETURNS int AS '$libdir/gsredistribute.so', 'pg_tupleid_get_offset' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.935  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetTargetNodes(text,text,text,bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetTargetNodes' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.946  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisUpdatePgClass(text,int8,int8) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisUpdatePgClass' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.957  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetSessionArguments(text,text) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetSessionArguments' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.969  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION SetRedisConfigInKernel(int, int) RETURNS bool AS '$libdir/gsredistribute.so', 'SetRedisConfigInKernel' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.980  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetEnableCudescRedis(bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetEnableCudescRedis' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:30.992  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSaveCtidInSession(Oid, Oid, tid) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSaveCtidInSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.004  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisGetCtidFromSession(oid) RETURNS tid[] AS '$libdir/gsredistribute.so', 'RedisGetCtidFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.016  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisDeleteCtidCache() RETURNS bool AS '$libdir/gsredistribute.so', 'RedisDeleteCtidCache' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.027  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION HasRedisCtidSegmentFromSession() RETURNS bool AS '$libdir/gsredistribute.so', 'HasRedisCtidSegmentFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.038  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_reindex_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_reindex_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.048  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_switch_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_switch_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.059  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION delete_pg_db_file_record(oid, bool) RETURNS void AS '$libdir/gsredistribute.so', 'delete_pg_db_file_record' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.069  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_flush_redis_wait_log() RETURNS boolean AS '$libdir/gsredistribute.so', 'pg_flush_redis_wait_log' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+WARNING:  Function "refresh_ctid_range_for_bucket_table" is not declared as PG_FUNCTION_INFO_V1()
+HINT:  SQL-callable C-functions recommends accompanying PG_FUNCTION_INFO_V1(refresh_ctid_range_for_bucket_table).
+2026-08-18 15:39:31.080  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION refresh_ctid_range_for_bucket_table(oid) RETURNS void AS '$libdir/gsredistribute.so', 'refresh_ctid_range_for_bucket_table' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.121  master 140426889592448 step[0]: 
+CREATE OR REPLACE FUNCTION PUBLIC.redis_table_progress(IN tableName text)
+RETURNS TABLE(name text, value text) AS $$
+DECLARE
+    relOid Oid := NULL; tmpTableOid Oid; 
+    v_relkind "char"; v_reloptions text;
+    v_table_type text; v_redis_mode text; v_is_redistributed "char" := 'n';
+    v_nspname text; v_relname text; v_tmp_relname text; 
+    v_stage_val integer := 0; v_round_val integer := 0;
+    v_job_alive boolean := false; v_global_status text := 'Running'; 
+    S_NOT_STARTED constant text := 'Not Started'; S_RUNNING constant text := 'Running';
+    S_PENDING constant text := 'Pending'; S_COMPLETED constant text := 'Completed';
+    v_start_time timestamp; v_duration interval;
+    v_base_est_display text := 'N/A'; v_idx_est_display text := 'N/A';
+    v_idx_rate_display text := '0 MB/s';
+    v_base_progress integer := 0; v_idx_progress integer := 0;
+    v_idx_start_time timestamp; v_idx_rate_val numeric := 0;
+    tab_size bigint := 0; tmp_tab_size bigint := 0;
+    tab_idx_size bigint := 0; tmp_idx_size bigint := 0;
+    adj_tmp_tab_size bigint := 0; adj_tmp_idx_size bigint := 0;
+    v_remaining_bytes numeric := 0; total_parts integer := 0;
+    done_parts integer := 0; v_part_display text;
+    v_rate_val numeric := 0; v_progress_val integer := 0;
+    v_is_last_round boolean := false; v_last_round_start timestamp;
+    rec RECORD;
+    v_delta_rows bigint := 0;
+    v_lock_pid bigint; v_lock_query text; v_locked_rel text;
+BEGIN
+    -- 1. Safely resolve base table OID without acquiring relation locks
+    IF position('.' in tableName) > 0 THEN
+        v_nspname := split_part(tableName, '.', 1);
+        v_relname := split_part(tableName, '.', 2);
+    ELSE
+        v_relname := tableName;
+        v_nspname := NULL;
+    END IF;
 
-    const char* astr = (const char *)from_a;
-    const char* bstr = (const char *)from_b;
-    uint32_t alen = strlen(astr);
-    uint32_t blen = strlen(bstr);
-    from_a += alen + sizeof('\0');
-    from_b += blen + sizeof('\0');
+    FOR rec IN 
+        SELECT c.oid, c.relkind, array_to_string(c.reloptions, ',') AS opts, n.nspname
+        FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
+        WHERE c.relname = v_relname 
+          AND (v_nspname IS NULL OR n.nspname = v_nspname)
+        ORDER BY pg_table_is_visible(c.oid) DESC 
+        LIMIT 1
+    LOOP
+        relOid := rec.oid;
+        v_relkind := rec.relkind;
+        v_reloptions := rec.opts;
+        v_nspname := rec.nspname;
+    END LOOP;
 
-    if (collid == ICASE_COLLATION_OID) {
-        return ICaseVarStrCmp(dbid, astr, alen, bstr, blen);
-    }
+    IF relOid IS NULL THEN name := 'Error'; value := 'Table not found. Please confirm if the table exists in the current database.'; RETURN NEXT; RETURN; END IF;
 
-    if (isTdRtrim) {
-        alen = bpchartruelen(astr, alen);
-        blen = bpchartruelen(bstr, blen);
-    }
+    -- 2. Safely resolve temporary table and delta table OIDs early
+    v_tmp_relname := 'data_redis_tmp_' || relOid;
+    tmpTableOid := (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+                    WHERE c.relname = v_tmp_relname AND n.nspname = 'data_redis' LIMIT 1);
 
-    /*
-     * Unfortunately, there is no strncoll(), so in the non-C locale case we
-     * have to do some memory copying.	This turns out to be significantly
-     * slower, so we optimize the case where LC_COLLATE is C.  We also try to
-     * optimize relatively-short strings by avoiding palloc/pfree overhead.
-     */
-    int result = memcmp(astr, bstr, Min(alen, blen));
-    if (result == 0) {
-        return (alen == blen) ? 0 : ((alen < blen) ? -1 : 1);
-    } else if (lc_collate_is_c(collid)) {
-        return result;
-    }
+    -- 3. Check for Level 8 Lock comprehensively (Base, Partitions, Temp, Delta, Indexes)
+    v_lock_pid := (
+        WITH target_oids AS (
+            SELECT relOid AS oid
+            UNION ALL 
+            SELECT oid FROM pg_partition WHERE parentid = relOid
+            UNION ALL 
+            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+            WHERE n.nspname = 'data_redis' AND (
+                c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
+                OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+            )
+        )
+        SELECT pid FROM pg_locks 
+        WHERE mode = 'AccessExclusiveLock' AND granted = true 
+        AND relation IN (
+            SELECT oid FROM target_oids
+            UNION ALL 
+            SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
+        ) LIMIT 1
+    );
 
-    /*
-     * memcmp() can't tell us which of two unequal strings sorts first, but
-     * it's a cheap way to tell if they're equal.  Testing shows that
-     * memcmp() followed by strcoll() is only trivially slower than
-     * strcoll() by itself, so we don't lose much if this doesn't work out
-     * very often, and if it does - for example, because there are many
-     * equal strings in the input - then we win big by avoiding expensive
-     * collation-aware comparisons.
-     */
+    IF v_lock_pid IS NOT NULL THEN
+        v_lock_query := (SELECT query FROM pg_stat_activity WHERE pid = v_lock_pid LIMIT 1);
 
-    pg_locale_t mylocale = 0;
-    if (collid != DEFAULT_COLLATION_OID) {
-        mylocale = pg_newlocale_from_collation(collid);
-        Assert(mylocale->provider != COLLPROVIDER_ICU);
-    }
-#ifdef HAVE_LOCALE_T
-    if (mylocale) {
-        result = strcoll_l(astr, bstr, mylocale->info.lt);
-    } else
-#endif
-        result = strcoll(astr, bstr);
+        v_locked_rel := (
+            WITH target_oids AS (
+                SELECT relOid AS oid
+                UNION ALL 
+                SELECT oid FROM pg_partition WHERE parentid = relOid
+                UNION ALL 
+                SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+                WHERE n.nspname = 'data_redis' AND (
+                    c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
+                    OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                    OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                )
+            )
+            SELECT COALESCE(
+                (SELECT CASE WHEN relkind = 'i' THEN 'Index ' ELSE 'Relation ' END || relname FROM pg_class WHERE oid = l.relation LIMIT 1),
+                (SELECT 'Partition ' || relname FROM pg_partition WHERE oid = l.relation LIMIT 1),
+                'Unknown Object'
+            )
+            FROM pg_locks l 
+            WHERE l.pid = v_lock_pid AND l.mode = 'AccessExclusiveLock' AND l.granted = true 
+            AND l.relation IN (
+                SELECT oid FROM target_oids
+                UNION ALL 
+                SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
+            ) LIMIT 1
+        );
 
-    /*
-     * In some locales strcoll() can claim that nonidentical strings are
-     * equal.  Believing that would be bad news for a number of reasons,
-     * so we follow Perl's lead and sort "equal" strings according to
-     * strcmp().
-     */
-    if (result == 0) {
-        result = strcmp(astr, bstr);
-    }
-    return result;
-}
+        name := 'Error'; value := COALESCE(v_locked_rel, 'Unknown object') || ' holds AccessExclusiveLock (Level 8 Lock)'; RETURN NEXT;
+        name := 'Locking PID'; value := v_lock_pid::text; RETURN NEXT;
+        name := 'Locking Query'; value := COALESCE(substring(v_lock_query, 1, 150), 'Unknown or Implicitly Locked'); RETURN NEXT;
+        RETURN;
+    END IF;
+
+    BEGIN
+        EXECUTE 'SELECT redis_mode, redistributed FROM public.pgxc_redistb WHERE pcrelid = $1' 
+        INTO v_redis_mode, v_is_redistributed USING relOid;
+    EXCEPTION WHEN OTHERS THEN v_redis_mode := 'normal'; v_is_redistributed := 'n'; END;
+
+    v_table_type := CASE 
+        WHEN v_relkind = 'f' THEN 'Foreign Table'
+        WHEN v_reloptions LIKE '%colversion=3.0%' THEN 'Column-store V3'
+        WHEN v_reloptions LIKE '%colversion=2.0%' THEN 'Column-store V2'
+        ELSE 'Row-store' END;
+
+    IF v_is_redistributed = 'y' THEN
+        BEGIN
+            SELECT start_time, COALESCE(cost::interval, finish_time - start_time) 
+            INTO v_start_time, v_duration
+            FROM public.redis_progress_detail
+            WHERE table_name = v_relname OR table_name = v_nspname || '.' || v_relname
+            ORDER BY start_time DESC LIMIT 1;
+        EXCEPTION WHEN OTHERS THEN
+            v_start_time := NULL; v_duration := NULL;
+        END;
+        IF v_start_time IS NULL THEN
+            BEGIN
+                SELECT ctime, mtime - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = relOid;
+            EXCEPTION WHEN OTHERS THEN
+                v_start_time := NULL; v_duration := NULL;
+            END;
+        END IF;
+
+        name := '0.Total process'; value := ''; RETURN NEXT;
+        name := ' Table Name'; value := v_relname; RETURN NEXT;
+        name := ' Temp Table Name'; value := 'data_redis.data_redis_tmp_' || relOid; RETURN NEXT;
+        name := ' Table Type'; value := v_table_type; RETURN NEXT;
+        name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
+        name := ' Current Phase'; value := S_COMPLETED; RETURN NEXT;
+        name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
+        name := ' Duration'; value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
+        name := ' Total Progress Bar'; value := '100%'; RETURN NEXT; 
+        RETURN;
+    END IF;
+
+    BEGIN
+        EXECUTE 'SELECT stage FROM data_redis.redis_rel_stage_info WHERE relid = $1' 
+        INTO v_stage_val USING relOid;
+    EXCEPTION WHEN OTHERS THEN v_stage_val := 0; END;
+    IF (v_is_redistributed IS NULL OR v_is_redistributed = 'n') AND (v_stage_val IS NULL OR v_stage_val = 0) THEN
+        name := '0.Total process'; value := ''; RETURN NEXT;
+        name := ' Table Name'; value := v_relname; RETURN NEXT;
+        name := ' Current Phase'; value := S_NOT_STARTED; RETURN NEXT;
+        name := ' Total Progress Bar'; value := '0%'; RETURN NEXT; RETURN;
+    END IF;
+
+    SELECT (count(*) > 0) INTO v_job_alive FROM pg_stat_activity WHERE application_name LIKE 'gs_redis%';
+    v_global_status := CASE 
+        WHEN v_stage_val > 0 AND NOT v_job_alive THEN S_PENDING 
+        WHEN v_stage_val > 0 THEN S_RUNNING ELSE S_NOT_STARTED END;
+
+    BEGIN
+        EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
+        INTO tab_size USING v_nspname, v_relname;
+    EXCEPTION WHEN OTHERS THEN tab_size := 0; END;
+
+    v_tmp_relname := 'data_redis_tmp_' || relOid;
+    BEGIN
+        SELECT oid INTO tmpTableOid FROM pg_class WHERE relname = v_tmp_relname
+        AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'data_redis');
+    EXCEPTION WHEN OTHERS THEN tmpTableOid := NULL; END;
+
+    IF tmpTableOid IS NOT NULL THEN
+        BEGIN
+            EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
+            INTO tmp_tab_size USING 'data_redis', v_tmp_relname;
+        EXCEPTION WHEN OTHERS THEN tmp_tab_size := 0; END;
+        
+        BEGIN
+            SELECT ctime, now() - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = tmpTableOid;
+        EXCEPTION WHEN OTHERS THEN 
+            v_start_time := NULL; v_duration := NULL;
+        END;
+        
+        BEGIN tab_idx_size := pg_indexes_size(relOid); EXCEPTION WHEN OTHERS THEN tab_idx_size := 0; END;
+        BEGIN tmp_idx_size := pg_indexes_size(tmpTableOid); EXCEPTION WHEN OTHERS THEN tmp_idx_size := 0; END;
+
+        adj_tmp_tab_size := LEAST(tmp_tab_size, tab_size);
+        adj_tmp_idx_size := LEAST(tmp_idx_size, tab_idx_size);
+        v_base_progress := LEAST(100, (adj_tmp_tab_size * 100 / GREATEST(tab_size, 1))::int);
+        v_idx_progress := LEAST(100, (adj_tmp_idx_size * 100 / GREATEST(tab_idx_size, 1))::int);  
+        IF v_stage_val > 4 THEN v_base_progress := 100; END IF;
+        IF v_stage_val > 6 THEN v_idx_progress := 100; END IF;
+        v_progress_val := LEAST(100, ((adj_tmp_tab_size + adj_tmp_idx_size) * 100 / GREATEST(tab_size + tab_idx_size, 1))::int);
+        IF v_stage_val BETWEEN 2 AND 4 THEN
+            v_rate_val := tmp_tab_size / GREATEST(extract(epoch FROM v_duration), 1);
+            IF v_rate_val > 0 THEN
+                v_remaining_bytes := GREATEST(0, tab_size - adj_tmp_tab_size);
+                v_base_est_display := (regexp_split_to_array(((v_remaining_bytes / v_rate_val)::text || ' second')::interval::text, '\.'))[1];
+            END IF;
+        ELSIF v_stage_val BETWEEN 5 AND 6 THEN
+            SELECT min(ctime) INTO v_idx_start_time FROM pg_object 
+            WHERE object_oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = tmpTableOid) AND object_type = 'INDEX';
+            
+            IF v_idx_start_time IS NOT NULL THEN
+                v_idx_rate_val := tmp_idx_size / GREATEST(extract(epoch FROM (now() - v_idx_start_time)), 1);
+                
+                IF v_idx_rate_val > 0 THEN
+                    v_remaining_bytes := GREATEST(0, tab_idx_size - adj_tmp_idx_size);
+                    v_idx_est_display := (regexp_split_to_array(((v_remaining_bytes / v_idx_rate_val)::text || ' second')::interval::text, '\.'))[1];
+                    v_idx_rate_display := pg_size_pretty(v_idx_rate_val::bigint) || '/s';
+                END IF;
+            END IF;
+            v_base_est_display := 'Completed';
+        END IF;
+    END IF;
+
+    SELECT count(*) INTO total_parts FROM pg_partition WHERE parentid = relOid AND parttype = 'p';
+    IF total_parts > 0 THEN
+        BEGIN
+            EXECUTE 'SELECT count(*) FROM data_redis.redis_part_stage_info WHERE relid = $1' INTO done_parts USING relOid;
+            IF done_parts = 0 AND tmpTableOid IS NOT NULL THEN
+                SELECT count(*) INTO done_parts FROM pg_partition 
+                WHERE parentid = tmpTableOid AND parttype = 'p' AND (reltuples > 0 OR relpages > 0);
+            END IF;
+            IF done_parts = 0 AND v_base_progress > 0 THEN
+                 done_parts := GREATEST(1, (total_parts * v_base_progress / 100)::integer);
+            END IF;
+            IF v_stage_val > 4 THEN done_parts := total_parts; END IF;
+        EXCEPTION WHEN OTHERS THEN done_parts := 0; END;
+        v_part_display := done_parts || ' / ' || total_parts;
+    ELSE v_part_display := 'N/A (Non-partitioned)'; END IF;
+
+    name := ' 0.Total process'; value := ''; RETURN NEXT;
+    name := ' Table Name'; value := v_relname; RETURN NEXT;
+    name := ' Temp Table Name'; value := 'data_redis.' || v_tmp_relname; RETURN NEXT;
+    name := ' Table Type'; value := v_table_type; RETURN NEXT;
+    name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
+    name := ' Current Phase'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 THEN 'Baseline' 
+                                            WHEN v_stage_val BETWEEN 5 AND 6 THEN 'Indexing'
+                                            WHEN v_stage_val BETWEEN 7 AND 10 THEN 'Increment'
+                                            ELSE 'Preparation' END; RETURN NEXT;
+    name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
+    name := ' Duration';   value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
+    name := ' Total Progress Bar'; value := v_progress_val || '%'; RETURN NEXT;
+
+    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
+    name := ' 1.Baseline'; value := ''; RETURN NEXT;
+    name := ' Phase Status'; value := CASE WHEN v_stage_val > 4 THEN S_COMPLETED ELSE v_global_status END; RETURN NEXT;
+    name := ' Partitions Done/Total'; value := v_part_display; RETURN NEXT;
+    name := ' Data Size New/Old'; value := pg_size_pretty(adj_tmp_tab_size) || ' / ' || pg_size_pretty(tab_size); RETURN NEXT;
+    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 AND v_global_status = S_RUNNING THEN pg_size_pretty(v_rate_val::bigint) || '/s' ELSE 'N/A' END; RETURN NEXT;
+    name := ' Estimated Time'; value := v_base_est_display; RETURN NEXT;
+    name := ' Phase Progress Bar'; value := v_base_progress::text || '%'; RETURN NEXT;
+    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
+    name := ' 2.Index'; value := ''; RETURN NEXT;
+    name := ' Phase Status'; value := CASE WHEN v_stage_val > 6 THEN S_COMPLETED WHEN v_stage_val < 5 THEN S_NOT_STARTED ELSE v_global_status END; RETURN NEXT;
+    name := ' Index Size New/Old'; value := pg_size_pretty(tmp_idx_size) || ' / ' || pg_size_pretty(tab_idx_size); RETURN NEXT; 
+    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 5 AND 6 AND v_global_status = S_RUNNING THEN v_idx_rate_display ELSE 'N/A' END; RETURN NEXT;
+    name := ' Estimated Time'; value := v_idx_est_display; RETURN NEXT;
+    name := ' Phase Progress Bar'; value := v_idx_progress || '%'; RETURN NEXT;
+
+    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
+    name := ' 3.Increment'; value := ''; RETURN NEXT;
+    BEGIN
+        EXECUTE 'SELECT COALESCE(MAX(round), 0) FROM data_redis.redis_catchup_round_info WHERE relid = $1'
+        INTO v_round_val USING relOid;
+    EXCEPTION WHEN OTHERS THEN NULL; END;
+    name := ' Phase Status'; 
+    value := CASE WHEN v_stage_val > 10 THEN S_COMPLETED WHEN v_stage_val < 7 THEN S_NOT_STARTED ELSE v_global_status END; 
+    RETURN NEXT;
+    name := ' Current Round'; 
+    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_round_val::text ELSE 'N/A' END; 
+    RETURN NEXT;
+    v_delta_rows := 0;
+    IF v_stage_val BETWEEN 7 AND 10 THEN
+        BEGIN
+            EXECUTE 'SELECT count(*) FROM data_redis.pg_delete_delta_' || relOid INTO v_delta_rows;
+        EXCEPTION WHEN OTHERS THEN v_delta_rows := 0; END;
+        v_remaining_bytes := v_delta_rows;
+    END IF;
+    name := ' Remain Rows';
+    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_remaining_bytes::text ELSE 'N/A' END;
+    RETURN NEXT;
+    IF v_stage_val < 7 THEN RETURN; END IF;
+
+    FOR rec IN SELECT round, delete_rows, insert_rows, start_time, end_time 
+               FROM data_redis.redis_catchup_round_info 
+               WHERE relid = relOid AND end_time IS NOT NULL ORDER BY round ASC 
+    LOOP
+        name := ' Round ' || rec.round || ' Catchup Insert/Delete Rows';
+        value := COALESCE(rec.insert_rows,0)::text || ' / ' || COALESCE(rec.delete_rows,0)::text;
+        RETURN NEXT;
+        name := '         Duration';
+        value := round(GREATEST(0, extract(epoch FROM (rec.end_time - rec.start_time)))::numeric, 2)::text || ' s';
+        RETURN NEXT;
+    END LOOP;
+
+    BEGIN
+        SELECT is_final, start_time INTO v_is_last_round, v_last_round_start
+        FROM data_redis.redis_catchup_round_info WHERE relid = relOid ORDER BY round DESC LIMIT 1;
+    EXCEPTION WHEN OTHERS THEN v_is_last_round := false; END;
+    name := ' Is Last Round'; value := CASE WHEN v_is_last_round IS TRUE THEN 'Yes' ELSE 'No' END; RETURN NEXT;
+    IF v_is_last_round IS TRUE THEN
+        name := ' Last Round Start'; value := COALESCE(to_char(v_last_round_start, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
+    END IF;
+
+    RETURN;
+END; $$ LANGUAGE 'plpgsql' SET IntervalStyle = 'sql_standard';
+ successfully
+2026-08-18 15:39:31.140  master 140426889592448 step[0]: 
+        CREATE OR REPLACE FUNCTION PUBLIC.delete_from_partitions_by_delta(redis_tmp_table TEXT, delete_delta_table TEXT, old_nodegroup TEXT, columnSuffix BIGINT)
+        RETURNS TABLE(partition_name TEXT, deleted_rows BIGINT)
+        LANGUAGE plpgsql
+        AS $$
+        DECLARE
+            partition_rec RECORD;
+            select_query TEXT;
+            delete_query TEXT;
+            rows_affected BIGINT;
+            start_time TIMESTAMP;
+            end_time TIMESTAMP;
+        BEGIN
+            select_query := format(
+                    'select partition_name, sum(count) as total_count, max(count) as max_count
+                        from pgxc_parallel_query(''%s'', ''select relname, dnrelid, count from pg_partition p,
+                        (select dnrelid, count(1) as count from %s group by dnrelid) t 
+                        WHERE dnrelid=p.oid'') as (partition_name name, dnrelid int, count bigint) 
+                        group by partition_name order by partition_name', 
+                    old_nodegroup, delete_delta_table
+                );
+            FOR partition_rec IN EXECUTE select_query
+            LOOP
+                RAISE NOTICE 'Executing delta delete on partition: %, total delete count for part : %, max delete count in dn for part : %',
+                    partition_rec.partition_name, partition_rec.total_count, partition_rec.max_count;
+                start_time := clock_timestamp();
+                
+                delete_query := format(
+                    'DELETE /*+ leading[t1 t2] hashjoin(t1 t2) */ FROM %s PARTITION (%I) AS t1 USING %s AS t2 WHERE t1.nodeid_%s = t2.nodeid AND t1.partitionoid_%s = t2.dnrelid AND t1.tupleblocknum_%s = t2.tupleblocknum AND t1.tupleoffset_%s = t2.tupleoffset',
+                    redis_tmp_table, partition_rec.partition_name, delete_delta_table,
+                    columnSuffix, columnSuffix, columnSuffix, columnSuffix
+                );
+                
+                RAISE NOTICE 'Excute Query: %', delete_query;
+                EXECUTE delete_query;
+                GET DIAGNOSTICS rows_affected = ROW_COUNT;
+                
+                partition_name := partition_rec.partition_name;
+                deleted_rows   := rows_affected;
+                RETURN NEXT;
+                
+                end_time := clock_timestamp();
+                RAISE NOTICE 'Deleted % rows from partition %  Execution time: %',
+                    rows_affected, partition_rec.partition_name, end_time - start_time;
+            END LOOP;
+            
+            RETURN;
+        EXCEPTION
+            WHEN OTHERS THEN RAISE EXCEPTION '%', SQLERRM;
+        END;
+        $$; successfully
+2026-08-18 15:39:31.157  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION create_redis_desc_part_table(src_table_oid oid, tartget_rel_name text, group_name text)
+                                    RETURNS boolean AS $$
+                                    DECLARE
+                                        ddl_cmd text;
+                                    BEGIN
+                                        SELECT format(
+                                            'CREATE TABLE %s (destpartoid oid, destctid tid, srcnodeid int, srcpartoid int, tupleblocknum bigint, tupleoffset int, srcpartname text)
+		                                    WITH (orientation=row) DISTRIBUTE BY ROUNDROBIN  TO GROUP %I PARTITION BY LIST (srcpartname) ( %s ) ',
+		                                    tartget_rel_name,
+		                                    group_name,
+                                            string_agg(
+                                                format('PARTITION %I VALUES (%L)', partname, partname),', '
+                                            )
+                                        )
+                                        INTO ddl_cmd
+                                        FROM (SELECT oid as partoid, relname as partname from pg_partition pp WHERE parentid = src_table_oid and parttype = 'p' order by oid);
+
+                                        EXECUTE ddl_cmd;
+                                        RETURN TRUE;
+                                    END;
+                                    $$ LANGUAGE plpgsql; successfully
+2026-08-18 15:39:31.175  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION save_redis_ctid_by_part(
+                                        delete_delta_table text,
+                                        insert_desc_table text,
+                                        old_nodegroup text
+                                    )
+                                    RETURNS boolean AS $$
+                                    DECLARE
+                                        partition_list text;
+                                        main_sql text;
+                                    BEGIN
+                                        EXECUTE format(
+                                            'SELECT string_agg(quote_literal(partition_name), '','') FROM ('
+                                            '  SELECT partition_name FROM pgxc_parallel_query(''%s'', '
+                                            '    ''SELECT relname FROM pg_partition p, '
+                                            '      (SELECT dnrelid FROM %s GROUP BY dnrelid) t '
+                                            '      WHERE dnrelid=p.oid'') '
+                                            '  AS (partition_name name) '
+                                            '  GROUP BY partition_name '
+                                            ') sub',
+                                            old_nodegroup, delete_delta_table
+                                        ) INTO partition_list;
+
+                                        IF partition_list IS NULL OR partition_list = '' THEN
+                                            RAISE NOTICE 'delete part is null, skip';
+                                            RETURN TRUE;
+                                        END IF;
+
+                                        main_sql := format(
+                                            'SELECT /*+ leading(t2 t1) broadcast(t1) */ '
+                                            'RedisSaveCtidInSession(t2.xc_node_id, t2.destpartoid, t2.destctid) '
+                                            'FROM %s AS t1, %s AS t2 '
+                                            'WHERE t1.nodeid = t2.srcnodeid '
+                                            '  AND t1.dnrelid = t2.srcpartoid '
+                                            '  AND t1.tupleblocknum = t2.tupleblocknum '
+                                            '  AND t1.tupleoffset = t2.tupleoffset '
+                                            '  AND t2.srcpartname IN (%s)',
+                                            delete_delta_table, insert_desc_table, partition_list
+                                        );
+
+                                        RAISE NOTICE 'SQL of save ctid: %', main_sql;
+                                        EXECUTE main_sql;
+                                        RETURN TRUE;
+                                    END;
+                                    $$ LANGUAGE plpgsql; successfully
+2026-08-18 15:39:31.175  master 140426889592448 step[0]: connect db:dbname=regression port=48669 application_name=gs_redis
+2026-08-18 15:39:31.184  master 140426889592448 step[0]: connect to DB regression successfully
+2026-08-18 15:39:31.187  master 140426889592448 step[0]: set session_timeout = 0 successfully
+2026-08-18 15:39:31.187  master 140426889592448 step[0]: set statement_timeout = 0 successfully
+2026-08-18 15:39:31.188  master 140426889592448 step[0]: set sql_use_spacelimit = -1 successfully
+2026-08-18 15:39:31.189  master 140426889592448 step[0]: set temp_file_limit = -1 successfully
+2026-08-18 15:39:31.189  master 140426889592448 step[0]: set enable_analyze_check = off successfully
+2026-08-18 15:39:31.190  master 140426889592448 step[0]: set enable_cluster_resize = on successfully
+2026-08-18 15:39:31.190  master 140426889592448 step[0]: SET enable_random_datanode=off successfully
+2026-08-18 15:39:31.191  master 140426889592448 step[0]: SET max_query_retry_times=0 successfully
+2026-08-18 15:39:31.192  master 140426889592448 step[0]: SET autoanalyze=off successfully
+2026-08-18 15:39:31.192  master 140426889592448 step[0]: SET ddl_lock_timeout=0 successfully
+2026-08-18 15:39:31.193  master 140426889592448 step[0]: SET behavior_compat_options = 'on(disable_including_all_mysql, enable_unknown_datatype)'; successfully
+2026-08-18 15:39:31.193  master 140426889592448 step[0]: SET info_constraint_options = soft successfully
+2026-08-18 15:39:31.194  master 140426889592448 step[0]: SET sql_test_options='' successfully
+2026-08-18 15:39:31.199  master 140426889592448 step[0]: SELECT B.relname, B.reloptions FROM PGXC_CLASS A, PG_CLASS B WHERE A.pcrelid = B.oid successfully
+2026-08-18 15:39:31.201  master 140426889592448 step[0]: SELECT 1 FROM PG_CLASS WHERE relname = 'pgxc_redistb' successfully
+2026-08-18 15:39:31.222  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION CopyQueryResultToRel(text,text) RETURNS bigint AS '$libdir/gsredistribute.so', 'CopyQueryResultToRel' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.225  master 140426889592448 step[0]: SELECT 1 FROM PG_CLASS WHERE relname = 'redis_progress_detail' successfully
+2026-08-18 15:39:31.229  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:31.231  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:31.232  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:31.233  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:31.235  master 140426889592448 step[0]: set enable_hadoop_env = off successfully
+2026-08-18 15:39:31.237  master 140426889592448 step[0]: SELECT oid FROM pg_namespace WHERE nspname = 'public' successfully
+2026-08-18 15:39:31.239  master 140426889592448 step[0]: SELECT max(array_length(pcattnum, 1)) FROM pgxc_class; successfully
+2026-08-18 15:39:31.270  master 140426889592448 step[0]: CREATE TABLE pgxc_redistb (relname name NOT NULL, nspname name NOT NULL, pcrelid oid, pclocatortype "char", pchashalgorithm int2, pchashbuckets int2, pgroup Name,redistributed "char", redis_order int4 check(redis_order > -1), pcattnum int2vector, nodeoids oidvector_extend, internal_mask int4, table_size int8, redis_mode text DEFAULT 'normal_disk') with (orientation=row) DISTRIBUTE BY hash(pcrelid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.288  master 140426889592448 step[0]: CREATE INDEX pgxc_redistb_idx1 ON pgxc_redistb (nspname, relname) successfully
+2026-08-18 15:39:31.298  master 140426889592448 step[0]: CREATE INDEX pgxc_redistb_idx2 ON pgxc_redistb (relname, nspname) successfully
+2026-08-18 15:39:31.298  master 140426889592448 step[0]: Insert pgxc_redistb for NodeGroup 'write_group'.
+2026-08-18 15:39:31.313  master 140426889592448 step[0]: 
+    SELECT CopyQueryResultToRel('pgxc_redistb',$$
+    WITH subquery AS (
+        SELECT tmp1.oid, tmp1.relname, tmp1.nspname, tmp1.relhasindex, tmp1.relkind, tmp1.relpages AS relpages,
+        tmp1.reloptions
+        FROM (
+            SELECT c.oid as oid, relname, nspname, relpages, relhasindex, c.relkind,
+            concat('internal_mask=0 ', nvl(array_to_string(reloptions, ' '),'')) AS reloptions
+            FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n 
+            where relpersistence <> 't' and c.relnamespace=n.oid
+            AND n.nspname NOT IN ('cstore','pg_toast','pg_catalog','sys','information_schema','data_redis','dbms_stat')
+        ) tmp1
+    )
+    SELECT sub.relname, sub.nspname, xc.pcrelid, xc.pclocatortype, xc.pchashalgorithm, xc.pchashbuckets,
+    xc.pgroup,
+    (CASE when xc.pgroup = 'write_group' then 'n' else 'y' end)::"char" AS redistributed,
+    xc.redis_order, xc.pcattnum, xc.nodeoids,
+    array_to_string(regexp_matches(sub.reloptions, '.*internal_mask=(\d*).*'), ' ')::integer AS internal_mask,
+    (sub.relpages::int8 * 8192) AS table_size,
+    CASE
+      WHEN sub.relkind = 'f' THEN 'skip'
+      WHEN sub.reloptions NOT LIKE '%colversion=3.0%' THEN 'normal_disk'
+      WHEN xc.pclocatortype = 'R' THEN 'v3_full'
+      WHEN sub.reloptions LIKE '%enable_lsm=pk%' OR sub.reloptions LIKE '%enable_lsm=all%' THEN 'v3_full'
+      WHEN 'true'='false' THEN 'v3_full' -- bucketNumMatch
+      WHEN 'false'='true' THEN 'cudesc'      -- isReadOnly
+      WHEN sub.relhasindex = 't' THEN 'v3_full'
+      ELSE 'cudesc'
+    END AS redis_mode
+    FROM pg_catalog.pgxc_class xc, subquery sub
+    WHERE xc.pgroup='write_group' AND xc.pcrelid = sub.oid $$)
+ successfully
+2026-08-18 15:39:31.323  master 140426889592448 step[0]: 
+    SELECT CopyQueryResultToRel('pgxc_redistb',$$
+    WITH subquery AS (
+        SELECT tmp1.oid, tmp1.relname, tmp1.nspname, tmp1.relhasindex, tmp1.relkind, tmp1.relpages AS relpages,
+        tmp1.reloptions
+        FROM (
+            SELECT c.oid as oid, relname, nspname, relpages, relhasindex, c.relkind,
+            concat('internal_mask=0 ', nvl(array_to_string(reloptions, ' '),'')) AS reloptions
+            FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n 
+            where relpersistence <> 't' and c.relnamespace=n.oid
+            AND n.nspname = 'dbms_stat'
+        ) tmp1
+    )
+    SELECT sub.relname, sub.nspname, xc.pcrelid, xc.pclocatortype, xc.pchashalgorithm, xc.pchashbuckets,
+    'write_group'::name AS pgroup,
+    'n'::"char" AS redistributed,
+    1 AS redis_order, xc.pcattnum, xc.nodeoids,
+    array_to_string(regexp_matches(sub.reloptions, '.*internal_mask=(\d*).*'), ' ')::integer AS internal_mask,
+    (sub.relpages::int8 * 8192) AS table_size,
+    CASE
+      WHEN sub.relkind = 'f' THEN 'skip'
+      WHEN sub.reloptions NOT LIKE '%colversion=3.0%' THEN 'normal_disk'
+      WHEN xc.pclocatortype = 'R' THEN 'v3_full'
+      WHEN sub.reloptions LIKE '%enable_lsm=pk%' OR sub.reloptions LIKE '%enable_lsm=all%' THEN 'v3_full'
+      WHEN 'true'='false' THEN 'v3_full' -- bucketNumMatch
+      WHEN 'false'='true' THEN 'cudesc'      -- isReadOnly
+      WHEN sub.relhasindex = 't' THEN 'v3_full'
+      ELSE 'cudesc'
+    END AS redis_mode
+    FROM pg_catalog.pgxc_class xc, subquery sub
+    WHERE xc.pcrelid = sub.oid $$)
+ successfully
+2026-08-18 15:39:31.323  master 140426889592448 step[0]: Insert into pgxc_redistb 2 tables for NodeGroup 'write_group', including 2 ordinary tables and 0 dbms_stat tables.
+2026-08-18 15:39:31.345  master 140426889592448 step[0]: ANALYZE pgxc_redistb successfully
+2026-08-18 15:39:31.351  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:31.353  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:31.354  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:31.358  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:31.358  master 140426889592448 step[0]: pgxc_redistb built successfully
+2026-08-18 15:39:31.369  master 140426889592448 step[0]: DROP FUNCTION IF EXISTS CopyQueryResultToRel(text,text); successfully
+2026-08-18 15:39:31.371  master 140426889592448 step[0]: SELECT * FROM PG_NAMESPACE where nspname = 'data_redis' successfully
+2026-08-18 15:39:31.383  master 140426889592448 step[0]: CREATE SCHEMA data_redis successfully
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_delta_info_pkey" for table "redis_delta_info"
+2026-08-18 15:39:31.408  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_delta_info (pcrelid oid NOT NULL PRIMARY KEY) with (orientation=row) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.412  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:31.414  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:31.415  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:31.416  master 140426889592448 step[0]: START TRANSACTION successfully
+2026-08-18 15:39:31.419  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_rel_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:31.419  master 140426889592448 step[0]: redis stage table redis_rel_stage_info is exist false.
+2026-08-18 15:39:31.434  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_rel_stage_info (relid oid NOT NULL, stage int, updateTime timestamptz) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.446  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_rel_stage_info_idx ON data_redis.redis_rel_stage_info (relid) successfully
+2026-08-18 15:39:31.449  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_part_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:31.449  master 140426889592448 step[0]: redis stage table redis_part_stage_info is exist false.
+2026-08-18 15:39:31.460  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_part_stage_info (relid oid NOT NULL, partid oid NOT NULL, partname name NOT NULL, updateTime timestamptz) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.472  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_part_stage_info_idx ON data_redis.redis_part_stage_info (relid, partid) successfully
+2026-08-18 15:39:31.475  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_index_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:31.475  master 140426889592448 step[0]: redis stage table redis_index_stage_info is exist false.
+2026-08-18 15:39:31.487  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_index_stage_info (relid oid NOT NULL, indexid oid NOT NULL, indxmin xid, updateTime timestamptz, partid oid NOT NULL, status int) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.500  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_index_stage_info_idx ON data_redis.redis_index_stage_info (relid, indexid, partid) successfully
+2026-08-18 15:39:31.503  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_catchup_round_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:31.503  master 140426889592448 step[0]: redis stage table redis_catchup_round_info is exist false.
+2026-08-18 15:39:31.516  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_catchup_round_info (relid oid NOT NULL, round int, delete_rows bigint, insert_rows bigint, start_time timestamptz, end_time timestamptz, is_final boolean) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.529  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_catchup_round_info_idx ON data_redis.redis_catchup_round_info (relid, round) successfully
+2026-08-18 15:39:31.532  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_wait_kill_log' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:31.532  master 140426889592448 step[0]: redis stage table redis_wait_kill_log is exist false.
+2026-08-18 15:39:31.545  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_wait_kill_log (node_name name, time timestamptz, redis_pid bigint, user_pid bigint, object_oid oid) with (orientation=row) distribute by replication TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.548  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_scstat_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
+2026-08-18 15:39:31.548  master 140426889592448 step[0]: redis stage table redis_scstat_stage_info is exist false.
+2026-08-18 15:39:31.561  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_scstat_stage_info (db_oid oid NOT NULL, rel_oid oid NOT NULL, nspname name NOT NULL, relname name NOT NULL, old_group name NOT NULL, new_group name NOT NULL, redistributed char(1), update_time timestamptz) with (orientation=row) distribute by hash(db_oid, rel_oid) TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:31.574  master 140426889592448 step[0]: CREATE UNIQUE INDEX IF NOT EXISTS redis_scstat_stage_info_idx ON data_redis.redis_scstat_stage_info (db_oid, rel_oid, old_group, new_group) successfully
+2026-08-18 15:39:31.579  master 140426889592448 step[0]: END successfully
+2026-08-18 15:39:31.581  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:31.583  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:31.587  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:31.602  master 140426889592448 step[0]: 
+CREATE OR REPLACE FUNCTION data_redis.f_get_local_logs_internal() 
+RETURNS TABLE (
+    node_name name,
+    "time" timestamptz,
+    redis_pid bigint,
+    user_pid bigint,
+    object_oid oid
+) AS $$
+DECLARE
+    v_self_name name;
+BEGIN
+    SELECT n.node_name INTO v_self_name FROM pg_catalog.pg_node_env n LIMIT 1;
+    
+    RETURN QUERY EXECUTE format(
+        'EXECUTE DIRECT ON (%I) ''SELECT node_name, "time", redis_pid, user_pid, object_oid FROM data_redis.redis_wait_kill_log''',
+        v_self_name
+    );
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+ successfully
+2026-08-18 15:39:31.619  master 140426889592448 step[0]: 
+CREATE OR REPLACE VIEW data_redis.v_redis_wait_kill_log AS
+    SELECT * FROM pgxc_parallel_query(
+        'cn', 
+        'SELECT * FROM data_redis.f_get_local_logs_internal()'
+    ) AS (
+        node_name name,
+        "time" timestamptz,
+        redis_pid bigint,
+        user_pid bigint,
+        object_oid oid
+    )
+    UNION ALL
+    SELECT node_name, "time", redis_pid, user_pid, object_oid 
+    FROM data_redis.redis_wait_kill_log;
+ successfully
+2026-08-18 15:39:31.626  master 140426889592448 step[0]: SELECT redis_mode, count(*), COALESCE(sum(table_size), 0) FROM pgxc_redistb WHERE redistributed != 'y' GROUP BY redis_mode successfully
+2026-08-18 15:39:31.638  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_start_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_start_ctid' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.649  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_end_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_end_ctid' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.660  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_disable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_disable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
+2026-08-18 15:39:31.671  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_enable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_enable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
+2026-08-18 15:39:31.682  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_blocknum(tid) RETURNS bigint AS '$libdir/gsredistribute.so', 'pg_tupleid_get_blocknum' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.694  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_offset(tid) RETURNS int AS '$libdir/gsredistribute.so', 'pg_tupleid_get_offset' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.706  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetTargetNodes(text,text,text,bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetTargetNodes' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.720  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisUpdatePgClass(text,int8,int8) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisUpdatePgClass' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.735  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetSessionArguments(text,text) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetSessionArguments' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.749  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION SetRedisConfigInKernel(int, int) RETURNS bool AS '$libdir/gsredistribute.so', 'SetRedisConfigInKernel' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.762  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetEnableCudescRedis(bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetEnableCudescRedis' LANGUAGE C STABLE NOT FENCED; successfully
+2026-08-18 15:39:31.774  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSaveCtidInSession(Oid, Oid, tid) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSaveCtidInSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.785  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisGetCtidFromSession(oid) RETURNS tid[] AS '$libdir/gsredistribute.so', 'RedisGetCtidFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.796  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisDeleteCtidCache() RETURNS bool AS '$libdir/gsredistribute.so', 'RedisDeleteCtidCache' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.808  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION HasRedisCtidSegmentFromSession() RETURNS bool AS '$libdir/gsredistribute.so', 'HasRedisCtidSegmentFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.820  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_reindex_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_reindex_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.831  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_switch_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_switch_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.843  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION delete_pg_db_file_record(oid, bool) RETURNS void AS '$libdir/gsredistribute.so', 'delete_pg_db_file_record' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.855  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_flush_redis_wait_log() RETURNS boolean AS '$libdir/gsredistribute.so', 'pg_flush_redis_wait_log' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+WARNING:  Function "refresh_ctid_range_for_bucket_table" is not declared as PG_FUNCTION_INFO_V1()
+HINT:  SQL-callable C-functions recommends accompanying PG_FUNCTION_INFO_V1(refresh_ctid_range_for_bucket_table).
+2026-08-18 15:39:31.867  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION refresh_ctid_range_for_bucket_table(oid) RETURNS void AS '$libdir/gsredistribute.so', 'refresh_ctid_range_for_bucket_table' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
+2026-08-18 15:39:31.911  master 140426889592448 step[0]: 
+CREATE OR REPLACE FUNCTION PUBLIC.redis_table_progress(IN tableName text)
+RETURNS TABLE(name text, value text) AS $$
+DECLARE
+    relOid Oid := NULL; tmpTableOid Oid; 
+    v_relkind "char"; v_reloptions text;
+    v_table_type text; v_redis_mode text; v_is_redistributed "char" := 'n';
+    v_nspname text; v_relname text; v_tmp_relname text; 
+    v_stage_val integer := 0; v_round_val integer := 0;
+    v_job_alive boolean := false; v_global_status text := 'Running'; 
+    S_NOT_STARTED constant text := 'Not Started'; S_RUNNING constant text := 'Running';
+    S_PENDING constant text := 'Pending'; S_COMPLETED constant text := 'Completed';
+    v_start_time timestamp; v_duration interval;
+    v_base_est_display text := 'N/A'; v_idx_est_display text := 'N/A';
+    v_idx_rate_display text := '0 MB/s';
+    v_base_progress integer := 0; v_idx_progress integer := 0;
+    v_idx_start_time timestamp; v_idx_rate_val numeric := 0;
+    tab_size bigint := 0; tmp_tab_size bigint := 0;
+    tab_idx_size bigint := 0; tmp_idx_size bigint := 0;
+    adj_tmp_tab_size bigint := 0; adj_tmp_idx_size bigint := 0;
+    v_remaining_bytes numeric := 0; total_parts integer := 0;
+    done_parts integer := 0; v_part_display text;
+    v_rate_val numeric := 0; v_progress_val integer := 0;
+    v_is_last_round boolean := false; v_last_round_start timestamp;
+    rec RECORD;
+    v_delta_rows bigint := 0;
+    v_lock_pid bigint; v_lock_query text; v_locked_rel text;
+BEGIN
+    -- 1. Safely resolve base table OID without acquiring relation locks
+    IF position('.' in tableName) > 0 THEN
+        v_nspname := split_part(tableName, '.', 1);
+        v_relname := split_part(tableName, '.', 2);
+    ELSE
+        v_relname := tableName;
+        v_nspname := NULL;
+    END IF;
+
+    FOR rec IN 
+        SELECT c.oid, c.relkind, array_to_string(c.reloptions, ',') AS opts, n.nspname
+        FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
+        WHERE c.relname = v_relname 
+          AND (v_nspname IS NULL OR n.nspname = v_nspname)
+        ORDER BY pg_table_is_visible(c.oid) DESC 
+        LIMIT 1
+    LOOP
+        relOid := rec.oid;
+        v_relkind := rec.relkind;
+        v_reloptions := rec.opts;
+        v_nspname := rec.nspname;
+    END LOOP;
+
+    IF relOid IS NULL THEN name := 'Error'; value := 'Table not found. Please confirm if the table exists in the current database.'; RETURN NEXT; RETURN; END IF;
+
+    -- 2. Safely resolve temporary table and delta table OIDs early
+    v_tmp_relname := 'data_redis_tmp_' || relOid;
+    tmpTableOid := (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+                    WHERE c.relname = v_tmp_relname AND n.nspname = 'data_redis' LIMIT 1);
+
+    -- 3. Check for Level 8 Lock comprehensively (Base, Partitions, Temp, Delta, Indexes)
+    v_lock_pid := (
+        WITH target_oids AS (
+            SELECT relOid AS oid
+            UNION ALL 
+            SELECT oid FROM pg_partition WHERE parentid = relOid
+            UNION ALL 
+            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
+            WHERE n.nspname = 'data_redis' AND (
+                c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
+                OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+                OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
+            )
+        )
+        SELECT pid FROM pg_locks 
+        WHERE mode = 'AccessExclusiveLock' AND granted = true 
+        AND relation IN (
+            SELECT oid FROM target_oids
+            UNION ALL 
+            SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
+        ) LIMIT 1
+    );
+
+    IF v_lock_pid IS NOT NULL THEN
+        v_lock_query := (SELECT query FROM pg_stat_activity WHERE pid = v_lock_pid LIMIT 1);
+
+        v_locked_rel := (
+            WITH target_oids AS (
+                SELECT relOid AS oid
