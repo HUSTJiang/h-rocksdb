@@ -1,0 +1,400 @@
+2026-08-18 15:39:35.401  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: reset index_builder_dop; successfully
+2026-08-18 15:39:35.401  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: record index 2147485198 of table 2147485137 is complete.
+2026-08-18 15:39:35.408  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: INSERT INTO data_redis.redis_index_stage_info SELECT 2147485137, 2147485198, xmin, now(), 2147485137, 0 FROM pg_class where oid=2147485198 successfully
+2026-08-18 15:39:35.414  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: END successfully
+2026-08-18 15:39:35.415  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:35.417  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:35.421  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:35.421  index_worker 140426631702272 [regression]: cleanup connection before worker thread(140426631702272) exit.
+2026-08-18 15:39:35.515  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[1]: begin to record table 2147485137 stage 7.
+2026-08-18 15:39:35.523  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=7, updateTime=now() WHERE relid=2147485137 successfully
+2026-08-18 15:39:35.523  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:35.523  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: initial multi catchup info
+2026-08-18 15:39:35.529  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DELETE FROM data_redis.redis_catchup_round_info WHERE relid = 2147485137 successfully
+2026-08-18 15:39:35.530  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, catchupTimes : 1 
+2026-08-18 15:39:35.537  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 1, 0, 0, '2026-08-18 15:39:35', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:35.537  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: first multi-catchup.
+2026-08-18 15:39:35.537  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: refresh append mode
+2026-08-18 15:39:35.543  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:35.545  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:35.547  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:35.548  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: START TRANSACTION successfully
+2026-08-18 15:39:35.555  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash_part IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:35.555  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash_part' is renamed or dropped.
+2026-08-18 15:39:35.558  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485137 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:35.559  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485137 successfully
+2026-08-18 15:39:35.567  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485137 IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:35.571  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:35.576  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:35.604  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash_part SET (append_mode=on,rel_cn_oid=2147485137) successfully
+2026-08-18 15:39:35.608  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:35.612  master 140426889592448 step[1]: The active workers is : 2
+2026-08-18 15:39:35.617  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE data_redis.pg_delete_delta_2147485137 RENAME TO pg_delete_delta_x_2147485137 successfully
+2026-08-18 15:39:35.632  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: CREATE TABLE data_redis.pg_delete_delta_2147485137 (like data_redis.pg_delete_delta_x_2147485137) with (orientation=row, bucketnums=16) DISTRIBUTE BY ROUNDROBIN to group "write_group" successfully
+2026-08-18 15:39:35.632  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: begin to record table 2147485137 stage 8.
+2026-08-18 15:39:35.637  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=8, updateTime=now() WHERE relid=2147485137 successfully
+2026-08-18 15:39:35.637  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:35.644  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: END successfully
+2026-08-18 15:39:35.646  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:35.648  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:35.652  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:35.652  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do multiply delta catchup
+2026-08-18 15:39:35.657  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:35.659  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:35.661  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:35.662  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: START TRANSACTION successfully
+2026-08-18 15:39:35.668  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash_part IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:35.668  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash_part' is renamed or dropped.
+2026-08-18 15:39:35.671  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485137 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:35.673  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485137 successfully
+2026-08-18 15:39:35.679  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485137 IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:35.683  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
+2026-08-18 15:39:35.686  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_nodegroup_debug = on successfully
+2026-08-18 15:39:35.689  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_force_vector_engine = on; successfully
+2026-08-18 15:39:35.689  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup
+2026-08-18 15:39:35.689  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup normal
+2026-08-18 15:39:35.740  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DELETE /*+ leading[t1 t3 t2] broadcast(t3) hashjoin(t1 t3) no merge(t3) hashjoin(t1 t3 t2)*/ FROM data_redis.data_redis_tmp_2147485137 AS t1 USING data_redis.pg_delete_delta_x_2147485137 AS t2, (select /*+ set (best_agg_plan 3)*/ distinct dnrelid from data_redis.pg_delete_delta_x_2147485137) AS t3 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.partitionoid_1787038773 = t2.dnrelid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset AND t1.partitionoid_1787038773 = t3.dnrelid; successfully
+2026-08-18 15:39:35.740  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute delete delta data: DELETE 0
+2026-08-18 15:39:35.740  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: delete_catchup, spendMs: 51, delete_rows: 0.
+2026-08-18 15:39:35.743  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset expected_computing_nodegroup successfully
+2026-08-18 15:39:35.746  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_nodegroup_debug successfully
+2026-08-18 15:39:35.749  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_force_vector_engine successfully
+2026-08-18 15:39:35.750  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=0; successfully
+2026-08-18 15:39:35.777  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.777  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
+2026-08-18 15:39:35.778  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=1; successfully
+2026-08-18 15:39:35.803  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.803  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
+2026-08-18 15:39:35.804  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=2; successfully
+2026-08-18 15:39:35.830  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.830  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
+2026-08-18 15:39:35.832  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=3; successfully
+2026-08-18 15:39:35.857  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.857  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
+2026-08-18 15:39:35.858  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=4; successfully
+2026-08-18 15:39:35.884  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.884  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
+2026-08-18 15:39:35.885  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=5; successfully
+2026-08-18 15:39:35.913  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.913  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
+2026-08-18 15:39:35.914  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=6; successfully
+2026-08-18 15:39:35.939  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.939  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
+2026-08-18 15:39:35.940  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=7; successfully
+2026-08-18 15:39:35.966  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:35.966  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
+2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=-1; successfully
+2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute batch insert delta data: 0
+2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert_catchup, spendMs: 218, insert_rows: 0.
+2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: begin to record table 2147485137 stage 9.
+2026-08-18 15:39:35.972  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=9, updateTime=now() WHERE relid=2147485137 successfully
+2026-08-18 15:39:35.972  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:35.976  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: END successfully
+2026-08-18 15:39:35.979  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:35.981  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:35.987  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:36.008  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_x_2147485137 CASCADE successfully
+2026-08-18 15:39:36.008  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, catchupTimes:1, totalDeleteRows:0, totalDeleteCost:0, totalInsertRows:0, totalInsertCost:0
+2026-08-18 15:39:36.016  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 1, 0, 0, NULL, '2026-08-18 15:39:36', false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:36.016  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, catchupTimes : 2 
+2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 2, 0, 0, '2026-08-18 15:39:36', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: the current catch-up information : insert : 0, delete : 0, catchup cost is : 269 ms. 
+2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: the recent time of data catch up less than threshold, execute the final catchup.
+2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: refresh append mode
+2026-08-18 15:39:36.029  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:36.031  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:36.033  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:36.034  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: START TRANSACTION successfully
+2026-08-18 15:39:36.041  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash_part IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:36.041  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash_part' is renamed or dropped.
+2026-08-18 15:39:36.044  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485137 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:36.045  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485137 successfully
+2026-08-18 15:39:36.052  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485137 IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:36.056  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:36.060  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 1); successfully
+2026-08-18 15:39:36.086  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash_part SET (append_mode=on,rel_cn_oid=2147485137) successfully
+2026-08-18 15:39:36.091  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:36.091  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, this is final transaction now, deleteDeltaCnt:0, insertDeltaCnt:0, catchupTimes:2
+2026-08-18 15:39:36.091  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do data final catchup
+2026-08-18 15:39:36.095  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
+2026-08-18 15:39:36.098  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_nodegroup_debug = on successfully
+2026-08-18 15:39:36.101  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_force_vector_engine = on; successfully
+2026-08-18 15:39:36.101  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup
+2026-08-18 15:39:36.101  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup normal
+2026-08-18 15:39:36.140  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DELETE /*+ leading[t1 t3 t2] broadcast(t3) hashjoin(t1 t3) no merge(t3) hashjoin(t1 t3 t2)*/ FROM data_redis.data_redis_tmp_2147485137 AS t1 USING data_redis.pg_delete_delta_2147485137 AS t2, (select /*+ set (best_agg_plan 3)*/ distinct dnrelid from data_redis.pg_delete_delta_2147485137) AS t3 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.partitionoid_1787038773 = t2.dnrelid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset AND t1.partitionoid_1787038773 = t3.dnrelid; successfully
+2026-08-18 15:39:36.140  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute delete delta data: DELETE 0
+2026-08-18 15:39:36.140  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: delete_catchup, spendMs: 39, delete_rows: 0.
+2026-08-18 15:39:36.145  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset expected_computing_nodegroup successfully
+2026-08-18 15:39:36.148  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_nodegroup_debug successfully
+2026-08-18 15:39:36.151  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_force_vector_engine successfully
+2026-08-18 15:39:36.152  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=0; successfully
+2026-08-18 15:39:36.178  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.178  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
+2026-08-18 15:39:36.180  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=1; successfully
+2026-08-18 15:39:36.205  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.205  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
+2026-08-18 15:39:36.207  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=2; successfully
+2026-08-18 15:39:36.232  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.232  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
+2026-08-18 15:39:36.234  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=3; successfully
+2026-08-18 15:39:36.261  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.261  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
+2026-08-18 15:39:36.263  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=4; successfully
+2026-08-18 15:39:36.289  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.289  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
+2026-08-18 15:39:36.290  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=5; successfully
+2026-08-18 15:39:36.316  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.316  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
+2026-08-18 15:39:36.317  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=6; successfully
+2026-08-18 15:39:36.347  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.347  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
+2026-08-18 15:39:36.348  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=7; successfully
+2026-08-18 15:39:36.375  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
+2026-08-18 15:39:36.375  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
+2026-08-18 15:39:36.376  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=-1; successfully
+2026-08-18 15:39:36.376  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute batch insert delta data: 0
+2026-08-18 15:39:36.376  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert_catchup, spendMs: 225, insert_rows: 0.
+2026-08-18 15:39:36.382  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 2, 0, 0, NULL, '2026-08-18 15:39:36', true) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:36.385  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SET enable_parallel_ddl=off successfully
+2026-08-18 15:39:36.397  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_2147485137 successfully
+2026-08-18 15:39:36.401  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SET enable_parallel_ddl=on successfully
+2026-08-18 15:39:39.222  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: CREATE  TABLE data_redis.data_redis_tmp_2147485110 (LIKE clsm_redis_insert.redis_opt_clsm_hash INCLUDING STORAGE INCLUDING RELOPTIONS INCLUDING DISTRIBUTION INCLUDING CONSTRAINTS, nodeid_1787038773 int, partitionoid_1787038773 int, tupleblocknum_1787038773 bigint, tupleoffset_1787038773 int)  TABLESPACE "cu_obs_tbs" TO GROUP "dst_resize_group" successfully
+2026-08-18 15:39:39.249  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: CREATE TABLE data_redis.pg_cuid_range_2147485110 (partOid oid, bucketid int, startcuid oid, endcuid oid) with (orientation=row) DISTRIBUTE BY ROUNDROBIN to group "write_group";CREATE INDEX data_redis.pg_cuid_range_2147485110_idx ON data_redis.pg_cuid_range_2147485110 (partOid, bucketid); successfully
+2026-08-18 15:39:39.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:39.263  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash SET (append_mode=on,rel_cn_oid=2147485110) successfully
+2026-08-18 15:39:39.267  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:39.279  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: CREATE TABLE data_redis.pg_delete_delta_2147485110 (nodeid int, dnrelid int, tupleblocknum bigint, tupleoffset int) with (orientation=row, bucketnums=16) DISTRIBUTE BY ROUNDROBIN to group "write_group" successfully
+2026-08-18 15:39:39.279  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: begin to record table 2147485110 stage 2.
+2026-08-18 15:39:39.283  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: INSERT INTO data_redis.redis_rel_stage_info VALUES(2147485110, 2, now()) ON DUPLICATE KEY UPDATE stage = 2, updateTime = now(); successfully
+2026-08-18 15:39:39.283  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:39.290  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: END successfully
+2026-08-18 15:39:39.292  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:39.294  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:39.298  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:39.301  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT indexrelid FROM PG_CLASS a LEFT JOIN PG_INDEX b ON a.oid = b.indrelid where a.oid = 2147485110 AND indexrelid != 0  successfully
+2026-08-18 15:39:39.301  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: Table clsm_redis_insert.redis_opt_clsm_hash size is 0. Fetching real size via gs_table_distribution...
+2026-08-18 15:39:39.307  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: Stats updated for clsm_redis_insert.redis_opt_clsm_hash. Real size: 65536 bytes.
+2026-08-18 15:39:39.307  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: start insert all data for table: clsm_redis_insert.redis_opt_clsm_hash. 
+2026-08-18 15:39:39.311  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:39.314  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:39.316  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:39.316  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
+2026-08-18 15:39:39.321  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:39.321  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
+2026-08-18 15:39:39.324  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:39.325  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
+2026-08-18 15:39:39.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set query_dop = 8; successfully
+2026-08-18 15:39:39.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: sql clause: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name)
+2026-08-18 15:39:39.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=0; successfully
+2026-08-18 15:39:41.707  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.707  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 4 in bucket 0
+2026-08-18 15:39:41.709  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=1; successfully
+2026-08-18 15:39:41.727  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.727  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 0 in bucket 1
+2026-08-18 15:39:41.728  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=2; successfully
+2026-08-18 15:39:41.748  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.748  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 4 in bucket 2
+2026-08-18 15:39:41.749  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=3; successfully
+2026-08-18 15:39:41.767  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.767  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 1 in bucket 3
+2026-08-18 15:39:41.768  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=4; successfully
+2026-08-18 15:39:41.785  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.785  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 4 in bucket 4
+2026-08-18 15:39:41.786  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=5; successfully
+2026-08-18 15:39:41.804  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.804  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 3 in bucket 5
+2026-08-18 15:39:41.805  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=6; successfully
+2026-08-18 15:39:41.821  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.821  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 5 in bucket 6
+2026-08-18 15:39:41.823  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=7; successfully
+2026-08-18 15:39:41.839  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:41.839  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 2 in bucket 7
+2026-08-18 15:39:41.840  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=-1; successfully
+2026-08-18 15:39:41.840  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute batch insert delta data: 23
+2026-08-18 15:39:41.842  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset query_dop successfully
+2026-08-18 15:39:41.842  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to record table 2147485110 stage 4.
+2026-08-18 15:39:41.845  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=4, updateTime=now() WHERE relid=2147485110 successfully
+2026-08-18 15:39:41.845  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:41.851  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
+2026-08-18 15:39:41.853  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:41.854  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:41.857  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:41.861  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:41.863  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:41.864  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:41.865  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
+2026-08-18 15:39:41.869  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pg_relation_size('data_redis.data_redis_tmp_2147485110') / 8192 AS pages successfully
+2026-08-18 15:39:41.870  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT RedisUpdatePgClass('data_redis.data_redis_tmp_2147485110', 0, 23); successfully
+2026-08-18 15:39:41.870  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: Using estimate value to update table data_redis.data_redis_tmp_2147485110 done, relpages:0 reltuples:23.
+2026-08-18 15:39:41.870  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to record table 2147485110 stage 5.
+2026-08-18 15:39:41.874  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=5, updateTime=now() WHERE relid=2147485110 successfully
+2026-08-18 15:39:41.874  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:41.875  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
+2026-08-18 15:39:41.877  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:41.879  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:41.882  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:41.882  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to rebuild index on table data_redis_tmp_2147485110
+2026-08-18 15:39:41.890  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT indexid FROM data_redis.redis_index_stage_info WHERE relid=2147485110 AND indexid = 2147485133 AND indxmin=(SELECT xmin FROM pg_class where oid=2147485133) AND status = 0 successfully
+2026-08-18 15:39:41.895  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: DELETE FROM data_redis.redis_index_stage_info WHERE relid=2147485110 and indexid = 2147485133 successfully
+2026-08-18 15:39:41.898  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:41.900  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:41.902  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:41.902  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
+2026-08-18 15:39:41.907  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:41.907  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
+2026-08-18 15:39:41.909  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:41.911  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
+2026-08-18 15:39:41.912  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pg_get_indexdef(2147485133) FROM pg_index WHERE indexrelid=2147485133 AND indrelid=2147485110 successfully
+2026-08-18 15:39:41.915  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
+2026-08-18 15:39:41.917  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:41.919  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:41.922  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:41.922  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: index def: ALTER TABLE data_redis.data_redis_tmp_2147485110 ADD CONSTRAINT data_redis_tmp_2147485110_pkey PRIMARY KEY(a)
+2026-08-18 15:39:41.925  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:41.927  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:41.929  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:41.930  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
+2026-08-18 15:39:41.958  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: DO $__$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.table_constraints
+            WHERE constraint_name = 'data_redis_tmp_2147485110_pkey') 
+    THEN
+        EXECUTE 'ALTER TABLE data_redis.data_redis_tmp_2147485110 DROP CONSTRAINT data_redis_tmp_2147485110_pkey;';
+    END IF;
+END $__$; successfully
+2026-08-18 15:39:41.958  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: clean table 2147485110 index record.
+2026-08-18 15:39:41.963  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: DELETE FROM data_redis.redis_index_stage_info WHERE relid=2147485110 AND indexid = 2147485133 successfully
+2026-08-18 15:39:41.967  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set index_builder_dop = 1; successfully
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "data_redis_tmp_2147485110_pkey" for table "data_redis_tmp_2147485110"
+2026-08-18 15:39:41.990  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: ALTER TABLE data_redis.data_redis_tmp_2147485110 ADD CONSTRAINT data_redis_tmp_2147485110_pkey PRIMARY KEY(a) successfully
+2026-08-18 15:39:41.993  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset index_builder_dop; successfully
+2026-08-18 15:39:41.993  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: record index 2147485133 of table 2147485110 is complete.
+2026-08-18 15:39:41.998  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.redis_index_stage_info SELECT 2147485110, 2147485133, xmin, now(), 2147485110, 0 FROM pg_class where oid=2147485133 successfully
+2026-08-18 15:39:42.004  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
+2026-08-18 15:39:42.007  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:42.009  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:42.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:42.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to record table 2147485110 stage 7.
+2026-08-18 15:39:42.018  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=7, updateTime=now() WHERE relid=2147485110 successfully
+2026-08-18 15:39:42.018  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:42.018  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: initial multi catchup info
+2026-08-18 15:39:42.022  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DELETE FROM data_redis.redis_catchup_round_info WHERE relid = 2147485110 successfully
+2026-08-18 15:39:42.022  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, catchupTimes : 1 
+2026-08-18 15:39:42.027  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 1, 0, 0, '2026-08-18 15:39:42', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:42.027  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: first multi-catchup.
+2026-08-18 15:39:42.027  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: refresh append mode
+2026-08-18 15:39:42.031  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:42.033  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:42.035  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:42.036  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: START TRANSACTION successfully
+2026-08-18 15:39:42.042  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:42.043  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
+2026-08-18 15:39:42.045  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:42.047  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
+2026-08-18 15:39:42.053  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485110 IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:42.056  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:42.060  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:42.074  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash SET (append_mode=on,rel_cn_oid=2147485110) successfully
+2026-08-18 15:39:42.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:42.087  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE data_redis.pg_delete_delta_2147485110 RENAME TO pg_delete_delta_x_2147485110 successfully
+2026-08-18 15:39:42.101  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: CREATE TABLE data_redis.pg_delete_delta_2147485110 (like data_redis.pg_delete_delta_x_2147485110) with (orientation=row, bucketnums=16) DISTRIBUTE BY ROUNDROBIN to group "write_group" successfully
+2026-08-18 15:39:42.101  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: begin to record table 2147485110 stage 8.
+2026-08-18 15:39:42.104  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=8, updateTime=now() WHERE relid=2147485110 successfully
+2026-08-18 15:39:42.105  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:42.110  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: END successfully
+2026-08-18 15:39:42.112  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:42.114  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:42.118  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:42.118  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do multiply delta catchup
+2026-08-18 15:39:42.121  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:42.123  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:42.125  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:42.125  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: START TRANSACTION successfully
+2026-08-18 15:39:42.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:42.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
+2026-08-18 15:39:42.133  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:42.135  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
+2026-08-18 15:39:42.140  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485110 IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:42.143  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
+2026-08-18 15:39:42.146  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_nodegroup_debug = on successfully
+2026-08-18 15:39:42.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_force_vector_engine = on; successfully
+2026-08-18 15:39:42.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup
+2026-08-18 15:39:42.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup normal
+2026-08-18 15:39:42.177  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DELETE FROM data_redis.data_redis_tmp_2147485110 AS t1 USING data_redis.pg_delete_delta_x_2147485110 AS t2 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset successfully
+2026-08-18 15:39:42.177  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute delete delta data: DELETE 0
+2026-08-18 15:39:42.177  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: delete_catchup, spendMs: 28, delete_rows: 0.
+2026-08-18 15:39:42.179  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset expected_computing_nodegroup successfully
+2026-08-18 15:39:42.182  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_nodegroup_debug successfully
+2026-08-18 15:39:42.184  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_force_vector_engine successfully
+2026-08-18 15:39:42.185  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=0; successfully
+2026-08-18 15:39:42.201  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.201  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
+2026-08-18 15:39:42.203  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=1; successfully
+2026-08-18 15:39:42.218  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.218  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
+2026-08-18 15:39:42.219  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=2; successfully
+2026-08-18 15:39:42.234  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.234  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
+2026-08-18 15:39:42.235  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=3; successfully
+2026-08-18 15:39:42.250  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.250  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
+2026-08-18 15:39:42.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=4; successfully
+2026-08-18 15:39:42.267  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.267  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
+2026-08-18 15:39:42.268  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=5; successfully
+2026-08-18 15:39:42.284  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.284  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
+2026-08-18 15:39:42.285  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=6; successfully
+2026-08-18 15:39:42.302  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.302  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
+2026-08-18 15:39:42.303  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=7; successfully
+2026-08-18 15:39:42.319  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-08-18 15:39:42.319  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
+2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=-1; successfully
+2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute batch insert delta data: 0
+2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: insert_catchup, spendMs: 136, insert_rows: 0.
+2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: begin to record table 2147485110 stage 9.
+2026-08-18 15:39:42.323  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=9, updateTime=now() WHERE relid=2147485110 successfully
+2026-08-18 15:39:42.323  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:42.327  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: END successfully
+2026-08-18 15:39:42.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_cstore_ring_buffer; successfully
+2026-08-18 15:39:42.331  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_disk_cache_bulkread; successfully
+2026-08-18 15:39:42.334  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
+2026-08-18 15:39:47.010  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_x_2147485110 CASCADE successfully
+2026-08-18 15:39:47.010  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, catchupTimes:1, totalDeleteRows:0, totalDeleteCost:0, totalInsertRows:0, totalInsertCost:0
+2026-08-18 15:39:47.016  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 1, 0, 0, NULL, '2026-08-18 15:39:47', false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:47.016  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, catchupTimes : 2 
+2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 2, 0, 0, '2026-08-18 15:39:47', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
+2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: the current catch-up information : insert : 0, delete : 0, catchup cost is : 164 ms. 
+2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: the recent time of data catch up less than threshold, execute the final catchup.
+2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
+2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: refresh append mode
+2026-08-18 15:39:47.024  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
+2026-08-18 15:39:47.026  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_cstore_ring_buffer=true; successfully
+2026-08-18 15:39:47.028  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_disk_cache_bulkread=true; successfully
+2026-08-18 15:39:47.029  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: START TRANSACTION successfully
+2026-08-18 15:39:47.036  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:47.036  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
+2026-08-18 15:39:47.039  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
+2026-08-18 15:39:47.041  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
+2026-08-18 15:39:47.046  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485110 IN EXCLUSIVE MODE successfully
+2026-08-18 15:39:47.049  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
+2026-08-18 15:39:47.053  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 1); successfully
+2026-08-18 15:39:47.067  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash SET (append_mode=on,rel_cn_oid=2147485110) successfully
+2026-08-18 15:39:47.071  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
+2026-08-18 15:39:47.071  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, this is final transaction now, deleteDeltaCnt:0, insertDeltaCnt:0, catchupTimes:2
+2026-08-18 15:39:47.071  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do data final catchup
+2026-08-18 15:39:47.073  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
+2026-08-18 15:39:47.076  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_nodegroup_debug = on successfully
+2026-08-18 15:39:47.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_force_vector_engine = on; successfully
+2026-08-18 15:39:47.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup
+2026-08-18 15:39:47.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup normal
+2026-08-18 15:39:47.106  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DELETE FROM data_redis.data_redis_tmp_2147485110 AS t1 USING data_redis.pg_delete_delta_2147485110 AS t2 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset successfully
+2026-08-18 15:39:47.106  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute delete delta data: DELETE 0
+2026-08-18 15:39:47.106  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: delete_catchup, spendMs: 28, delete_rows: 0.
+2026-08-18 15:39:47.109  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset expected_computing_nodegroup successfully
+2026-08-18 15:39:47.112  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_nodegroup_debug successfully
+2026-08-18 15:39:47.114  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_force_vector_engine successfully
+2026-08-18 15:39:47.115  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=0; successfully
+2026-08-18 15:39:47.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
