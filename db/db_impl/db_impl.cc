@@ -55,6 +55,7 @@
 #include "db/version_set.h"
 #include "db/write_batch_internal.h"
 #include "db/write_callback.h"
+#include "delta/hotspot_manager.h"
 #include "env/unique_id_gen.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -296,6 +297,121 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   }
 }
 
+void DBImpl::InitializeHotspotManager() {
+  mutex_.AssertHeld();
+  if (hotspot_manager_ != nullptr) {
+    return;
+  }
+
+  for (auto* cfd : *versions_->GetColumnFamilySet()) {
+    if (!cfd->IsGDCTEnabled()) {
+      continue;
+    }
+
+    const std::string data_dir = dbname_ + "/hotspot_data";
+    hotspot_manager_ = std::make_shared<HotspotManager>(
+        immutable_db_options_, cfd->ioptions()->delta_options, data_dir,
+        cfd->GetName(), &cfd->internal_comparator());
+    immutable_db_options_.hotspot_manager = hotspot_manager_;
+    hotspot_manager_->SetScheduleDeltaWorkCallback(
+        [this]() { RequestDeltaWork(); });
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Initialized GDCT HotspotManager for column family %s",
+                   cfd->GetName().c_str());
+    MaybeScheduleDeltaWork();
+    return;
+  }
+}
+
+Status DBImpl::ApplyGDCTManifestEdit(ColumnFamilyData* cfd, VersionEdit* edit) {
+  if (cfd == nullptr || edit == nullptr) {
+    return Status::InvalidArgument("invalid GDCT manifest edit");
+  }
+  if (!cfd->IsGDCTEnabled()) {
+    return Status::InvalidArgument(
+        "GDCT manifest edit requires an enabled delta column family");
+  }
+
+  edit->SetColumnFamily(cfd->GetID());
+  InstrumentedMutexLock lock(&mutex_);
+  Status status =
+      versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(), edit,
+                             &mutex_, directories_.GetDbDir());
+  if (!status.ok()) {
+    const IOStatus io_status = versions_->io_status();
+    if (io_status.IsIOError()) {
+      status = error_handler_.SetBGError(io_status,
+                                         BackgroundErrorReason::kManifestWrite);
+    } else {
+      status = error_handler_.SetBGError(status,
+                                         BackgroundErrorReason::kManifestWrite);
+    }
+  }
+  return status;
+}
+
+void DBImpl::BGWorkDelta(void* arg) {
+  reinterpret_cast<DBImpl*>(arg)->BackgroundDeltaWork();
+}
+
+void DBImpl::BGWorkDeltaRequest(void* arg) {
+  reinterpret_cast<DBImpl*>(arg)->BackgroundDeltaRequest();
+}
+
+void DBImpl::MaybeScheduleDeltaWork() {
+  mutex_.AssertHeld();
+  if (shutting_down_.load(std::memory_order_acquire) ||
+      bg_delta_scheduled_ > 0 || hotspot_manager_ == nullptr ||
+      !hotspot_manager_->HasPendingGDCTFlush()) {
+    return;
+  }
+
+  bg_delta_scheduled_ = 1;
+  env_->Schedule(&DBImpl::BGWorkDelta, this, Env::Priority::LOW, nullptr);
+}
+
+void DBImpl::RequestDeltaWork() {
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  bool expected = false;
+  if (!bg_delta_request_scheduled_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel,
+          std::memory_order_acquire)) {
+    return;
+  }
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    bg_delta_request_scheduled_.store(false, std::memory_order_release);
+    InstrumentedMutexLock lock(&mutex_);
+    bg_cv_.SignalAll();
+    return;
+  }
+
+  env_->Schedule(&DBImpl::BGWorkDeltaRequest, this, Env::Priority::LOW,
+                 nullptr);
+}
+
+void DBImpl::BackgroundDeltaRequest() {
+  InstrumentedMutexLock lock(&mutex_);
+  bg_delta_request_scheduled_.store(false, std::memory_order_release);
+  bg_cv_.SignalAll();
+  MaybeScheduleDeltaWork();
+}
+
+void DBImpl::BackgroundDeltaWork() {
+  TEST_SYNC_POINT("DBImpl::BackgroundDeltaWork:Start");
+  if (!shutting_down_.load(std::memory_order_acquire) &&
+      hotspot_manager_ != nullptr) {
+    hotspot_manager_->PruneObsoleteBarriersIfNeeded();
+  }
+
+  InstrumentedMutexLock lock(&mutex_);
+  bg_delta_scheduled_ = 0;
+  bg_cv_.SignalAll();
+  MaybeScheduleDeltaWork();
+}
+
 Status DBImpl::Resume() {
   ROCKS_LOG_INFO(immutable_db_options_.info_log, "Resuming DB");
 
@@ -483,7 +599,8 @@ Status DBImpl::ResumeImpl(DBRecoverContext context) {
 void DBImpl::WaitForBackgroundWork() {
   // Wait for background work to finish
   while (bg_bottom_compaction_scheduled_ || bg_compaction_scheduled_ ||
-         bg_flush_scheduled_) {
+         bg_flush_scheduled_ || bg_delta_scheduled_ ||
+         bg_delta_request_scheduled_.load(std::memory_order_acquire)) {
     bg_cv_.Wait();
   }
 }
@@ -582,8 +699,9 @@ Status DBImpl::CloseHelper() {
 
   // Wait for background work to finish
   while (bg_bottom_compaction_scheduled_ || bg_compaction_scheduled_ ||
-         bg_flush_scheduled_ || bg_purge_scheduled_ ||
-         pending_purge_obsolete_files_ ||
+         bg_flush_scheduled_ || bg_delta_scheduled_ ||
+         bg_delta_request_scheduled_.load(std::memory_order_acquire) ||
+         bg_purge_scheduled_ || pending_purge_obsolete_files_ ||
          error_handler_.IsRecoveryInProgress()) {
     TEST_SYNC_POINT("DBImpl::~DBImpl:WaitJob");
     bg_cv_.Wait();
@@ -604,6 +722,15 @@ Status DBImpl::CloseHelper() {
   while (!compaction_queue_.empty()) {
     auto cfd = PopFirstFromCompactionQueue();
     cfd->UnrefAndTryDelete();
+  }
+
+  if (hotspot_manager_ != nullptr) {
+    mutex_.Unlock();
+    Status status = hotspot_manager_->CheckpointBarrierStateToManifest(this);
+    mutex_.Lock();
+    if (!status.ok() && ret.ok()) {
+      ret = status;
+    }
   }
 
   if (default_cf_handle_ != nullptr || persist_stats_cf_handle_ != nullptr) {
@@ -786,7 +913,6 @@ void DBImpl::PrintStatistics() {
 }
 
 Status DBImpl::StartPeriodicTaskScheduler() {
-
 #ifndef NDEBUG
   // It only used by test to disable scheduler
   bool disable_scheduler = false;
@@ -1154,7 +1280,8 @@ FSDirectory* DBImpl::GetDataDir(ColumnFamilyData* cfd, size_t path_id) const {
 }
 
 Status DBImpl::CheckpointNewManifest() {
-  ROCKS_LOG_INFO(immutable_db_options_.info_log, "Checkpoint creates new manifest");
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "Checkpoint creates new manifest");
 
   Status s;
   SuperVersionContext sv_context(/* create_superversion */ true);
@@ -1164,14 +1291,17 @@ Status DBImpl::CheckpointNewManifest() {
     auto cf_options = cfd->GetLatestMutableCFOptions();
     VersionEdit dummy_edit;
     s = versions_->LogAndApply(cfd, *cf_options, &dummy_edit, &mutex_,
-                               directories_.GetDbDir(), true /* new_descriptor_log */);
+                               directories_.GetDbDir(),
+                               true /* new_descriptor_log */);
   }
   sv_context.Clean();
 
   if (s.ok()) {
-    ROCKS_LOG_INFO(immutable_db_options_.info_log, "Checkpoint creates new manifest succeeded");
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Checkpoint creates new manifest succeeded");
   } else {
-    ROCKS_LOG_INFO(immutable_db_options_.info_log, "Checkpoint creates new manifest failed");
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Checkpoint creates new manifest failed");
   }
   LogFlush(immutable_db_options_.info_log);
   return s;
@@ -1432,7 +1562,7 @@ Status DBImpl::FlushWAL(bool sync) {
   // We don't need to flush WAL if we are writing to XLOG.
   // The shared buffer flush should be handled in the upper layer.
   if (IsWalWriteToXlog()) {
-      return Status::OK();
+    return Status::OK();
   }
   if (manual_wal_flush_) {
     IOStatus io_s;
@@ -1466,7 +1596,7 @@ Status DBImpl::FlushWAL(bool sync) {
 
 bool DBImpl::WALBufferIsEmpty() {
   if (IsWalWriteToXlog()) {
-      return true;
+    return true;
   }
   InstrumentedMutexLock l(&log_write_mutex_);
   log::Writer* cur_log_writer = logs_.back().writer;
@@ -1658,7 +1788,7 @@ Status DBImpl::UnlockWAL() {
 void DBImpl::MarkLogsSynced(uint64_t up_to, bool synced_dir,
                             VersionEdit* synced_wals) {
   if (IsWalWriteToXlog()) {
-      return;
+    return;
   }
   log_write_mutex_.AssertHeld();
   if (synced_dir && logfile_number_ == up_to) {
@@ -1795,6 +1925,7 @@ void DBImpl::BackgroundCallPurge() {
 
     const std::string& fname = purge_file.fname;
     const std::string& dir_to_sync = purge_file.dir_to_sync;
+    const std::string& gdct_cuid_blob = purge_file.gdct_cuid_blob;
     FileType type = purge_file.type;
     uint64_t number = purge_file.number;
     int job_id = purge_file.job_id;
@@ -1802,7 +1933,15 @@ void DBImpl::BackgroundCallPurge() {
     purge_files_.erase(it);
 
     mutex_.Unlock();
-    DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    Status status =
+        DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
+    if (status.ok() && type == kTableFile && !gdct_cuid_blob.empty()) {
+      HotspotManager* hotspot_manager =
+          immutable_db_options_.hotspot_manager.get();
+      if (hotspot_manager != nullptr) {
+        hotspot_manager->RemoveSSTFromGDCT(number, gdct_cuid_blob);
+      }
+    }
     mutex_.Lock();
   }
 
@@ -2090,6 +2229,9 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
       get_impl_options.column_family);
   auto cfd = cfh->cfd();
+  const bool use_gdct_visibility =
+      get_impl_options.get_value && hotspot_manager_ != nullptr &&
+      hotspot_manager_->IsDeltaColumnFamily(cfd->GetName());
 
   if (tracer_) {
     // TODO: This mutex should be removed later, to improve performance when
@@ -2168,6 +2310,19 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   // Prepare to store a list of merge operations if merge occurs.
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
+  // MemTable::Get always writes the found sequence through its sequence
+  // pointer. Delta GDCT visibility additionally needs that sequence for the
+  // SST path, while ordinary point gets must keep the existing SST lookup
+  // behavior and avoid requesting it there.
+  SequenceNumber found_seq = kMaxSequenceNumber;
+  SequenceNumber* memtable_lookup_seq = nullptr;
+  SequenceNumber* lookup_seq = nullptr;
+  if (get_impl_options.get_value) {
+    memtable_lookup_seq = &found_seq;
+    if (use_gdct_visibility) {
+      lookup_seq = &found_seq;
+    }
+  }
 
   Status s;
   // First look in the memtable, then in the immutable memtable (if any).
@@ -2189,7 +2344,8 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
               get_impl_options.value ? get_impl_options.value->GetSelf()
                                      : nullptr,
               get_impl_options.columns, timestamp, &s, &merge_context,
-              &max_covering_tombstone_seq, read_options,
+              &max_covering_tombstone_seq,
+              memtable_lookup_seq, read_options,
               false /* immutable_memtable */, get_impl_options.callback,
               get_impl_options.is_blob_index)) {
         done = true;
@@ -2206,7 +2362,8 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
                                   : nullptr,
                               get_impl_options.columns, timestamp, &s,
                               &merge_context, &max_covering_tombstone_seq,
-                              read_options, get_impl_options.callback,
+                              memtable_lookup_seq, read_options,
+                              get_impl_options.callback,
                               get_impl_options.is_blob_index)) {
         done = true;
 
@@ -2249,7 +2406,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
         timestamp, &s, &merge_context, &max_covering_tombstone_seq,
         &pinned_iters_mgr,
         get_impl_options.get_value ? get_impl_options.value_found : nullptr,
-        nullptr, nullptr,
+        nullptr, lookup_seq,
         get_impl_options.get_value ? get_impl_options.callback : nullptr,
         get_impl_options.get_value ? get_impl_options.is_blob_index : nullptr,
         get_impl_options.get_value);
@@ -2335,6 +2492,23 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
       }
       RecordTick(stats_, BYTES_READ, size);
       PERF_COUNTER_ADD(get_read_bytes, size);
+    }
+
+    // A barrier is a logical delete. The underlying version remains in the
+    // LSM until compaction can reclaim it, so filter a successfully-read value
+    // with the barrier's CSN rules before exposing it to the caller.
+    if (s.ok() && use_gdct_visibility && lookup_seq != nullptr &&
+        *lookup_seq != kMaxSequenceNumber &&
+        hotspot_manager_->ShouldHideForRead(
+            key, *lookup_seq,
+            static_cast<uint64_t>(read_options.snapshot_csn))) {
+      if (get_impl_options.timestamp != nullptr) {
+        get_impl_options.timestamp->clear();
+      }
+      if (get_impl_options.value_found != nullptr) {
+        *get_impl_options.value_found = false;
+      }
+      s = Status::NotFound();
     }
 
     ReturnAndCleanupSuperVersion(cfd, sv);
@@ -3188,7 +3362,8 @@ Status DBImpl::CreateColumnFamilies(
     handles->push_back(handle);
     success_once = true;
   }
-  if (success_once && !immutable_db_options_.disable_persist_cf_options_to_file) {
+  if (success_once &&
+      !immutable_db_options_.disable_persist_cf_options_to_file) {
     Status persist_options_status = WriteOptionsFile(
         true /*need_mutex_lock*/, true /*need_enter_write_thread*/);
     if (s.ok() && !persist_options_status.ok()) {
@@ -3216,7 +3391,8 @@ Status DBImpl::CreateColumnFamilies(
     handles->push_back(handle);
     success_once = true;
   }
-  if (success_once && !immutable_db_options_.disable_persist_cf_options_to_file) {
+  if (success_once &&
+      !immutable_db_options_.disable_persist_cf_options_to_file) {
     Status persist_options_status = WriteOptionsFile(
         true /*need_mutex_lock*/, true /*need_enter_write_thread*/);
     if (s.ok() && !persist_options_status.ok()) {
@@ -3349,7 +3525,8 @@ Status DBImpl::DropColumnFamilies(
     }
     success_once = true;
   }
-  if (success_once && !immutable_db_options_.disable_persist_cf_options_to_file) {
+  if (success_once &&
+      !immutable_db_options_.disable_persist_cf_options_to_file) {
     Status persist_options_status = WriteOptionsFile(
         true /*need_mutex_lock*/, true /*need_enter_write_thread*/);
     if (s.ok() && !persist_options_status.ok()) {
@@ -4028,7 +4205,6 @@ Status DBImpl::GetPropertiesOfTablesInRange(ColumnFamilyHandle* column_family,
   return s;
 }
 
-
 const std::string& DBImpl::GetName() const { return dbname_; }
 
 Env* DBImpl::GetEnv() const { return env_; }
@@ -4046,7 +4222,6 @@ SystemClock* DBImpl::GetSystemClock() const {
   return immutable_db_options_.clock;
 }
 
-
 Status DBImpl::StartIOTrace(const TraceOptions& trace_options,
                             std::unique_ptr<TraceWriter>&& trace_writer) {
   assert(trace_writer != nullptr);
@@ -4058,7 +4233,6 @@ Status DBImpl::EndIOTrace() {
   io_tracer_->EndIOTrace();
   return Status::OK();
 }
-
 
 Options DBImpl::GetOptions(ColumnFamilyHandle* column_family) const {
   InstrumentedMutexLock l(&mutex_);
@@ -4669,7 +4843,8 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
           level_file->being_compacted = true;
         }
         vstorage->ComputeCompactionScore(*cfd->ioptions(),
-                                         *cfd->GetLatestMutableCFOptions());
+                                         *cfd->GetLatestMutableCFOptions(),
+                                         cfd->IsDeltaL0PartitionEnabled());
       }
     }
     if (edit.GetDeletedFiles().empty()) {
@@ -4743,7 +4918,6 @@ void DBImpl::GetAllColumnFamilyMetaData(
     }
   }
 }
-
 
 Status DBImpl::CheckConsistency() {
   mutex_.AssertHeld();

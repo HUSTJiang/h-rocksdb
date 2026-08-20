@@ -58,6 +58,58 @@ class InternalKeyComparator;
 class WalFilter;
 class FileSystem;
 
+// Options used exclusively by the delta column family. They are inert for
+// every other column family.
+struct DeltaOptions {
+  bool enable_l0_partition = true;
+  bool enable_gdct = true;
+  bool enable_gdct_delete_fast_path = true;
+  bool enable_gdct_delete_fast_path_skip_duplicate_locks = true;
+  bool enable_gdct_barrier_wal_persist = true;
+
+  uint64_t gdct_log_compact_size = 33554432;
+  uint32_t gdct_flush_threshold_records = 15;
+  uint64_t gdct_flush_interval_us = 30000000;
+  uint64_t gdct_compact_interval_us = 600000000;
+  uint32_t gdct_manifest_group_commit_records = 32;
+  uint64_t gdct_manifest_group_commit_wait_us = 100;
+
+  uint32_t sharding_count = 128;
+  uint64_t l0_target_tables_per_partition = 32;
+  uint64_t l0_split_factor = 2;
+  uint64_t l0_min_tables_to_split = 16;
+  uint64_t l0_max_partition_count = 256;
+  uint64_t l0_observed_table_ids_per_partition_snapshot = 128;
+
+  bool operator==(const DeltaOptions& other) const {
+    return enable_l0_partition == other.enable_l0_partition &&
+           enable_gdct == other.enable_gdct &&
+           enable_gdct_delete_fast_path == other.enable_gdct_delete_fast_path &&
+           enable_gdct_delete_fast_path_skip_duplicate_locks ==
+               other.enable_gdct_delete_fast_path_skip_duplicate_locks &&
+           enable_gdct_barrier_wal_persist ==
+               other.enable_gdct_barrier_wal_persist &&
+           gdct_log_compact_size == other.gdct_log_compact_size &&
+           gdct_flush_threshold_records == other.gdct_flush_threshold_records &&
+           gdct_flush_interval_us == other.gdct_flush_interval_us &&
+           gdct_compact_interval_us == other.gdct_compact_interval_us &&
+           gdct_manifest_group_commit_records ==
+               other.gdct_manifest_group_commit_records &&
+           gdct_manifest_group_commit_wait_us ==
+               other.gdct_manifest_group_commit_wait_us &&
+           sharding_count == other.sharding_count &&
+           l0_target_tables_per_partition ==
+               other.l0_target_tables_per_partition &&
+           l0_split_factor == other.l0_split_factor &&
+           l0_min_tables_to_split == other.l0_min_tables_to_split &&
+           l0_max_partition_count == other.l0_max_partition_count &&
+           l0_observed_table_ids_per_partition_snapshot ==
+               other.l0_observed_table_ids_per_partition_snapshot;
+  }
+
+  bool operator!=(const DeltaOptions& other) const { return !(*this == other); }
+};
+
 struct Options;
 struct DbPath;
 
@@ -332,6 +384,8 @@ struct ColumnFamilyOptions : public AdvancedColumnFamilyOptions {
   // Default: nullptr
   std::shared_ptr<SstPartitionerFactory> sst_partitioner_factory = nullptr;
 
+  DeltaOptions delta_options;
+
   // Create ColumnFamilyOptions with default values for all fields
   ColumnFamilyOptions();
   // Create ColumnFamilyOptions from Options
@@ -459,8 +513,9 @@ enum class TxnDBKeepMinLogPolicy : char {
 
 // For GaussdbTxnDB, if write meta or data to xlog, must define WriteToXlogFunc
 using WriteToXlogFunc = std::function<IOStatus(
-    XlogDBId xlog_db_id, uint16_t xlog_bucket_id, LogDataType log_data_type, const char* log_data,
-    size_t log_data_len, uint64_t* start_lsn, bool flush)>;
+    XlogDBId xlog_db_id, uint16_t xlog_bucket_id, LogDataType log_data_type,
+    const char* log_data, size_t log_data_len, uint64_t* start_lsn,
+    bool flush)>;
 
 struct DBOptions {
   // The function recovers options to the option as in version 4.6.
@@ -741,6 +796,13 @@ struct DBOptions {
   //
   // Dynamically changeable through SetDBOptions() API.
   uint32_t max_subcompactions = 1;
+
+  // Maximum number of Delta L0 compactions that may run concurrently for
+  // non-overlapping current partitions. Values <= 1 disable parallelism.
+  // Non-Delta column families retain the normal serialized L0 behavior.
+  //
+  // Dynamically changeable through SetDBOptions() API.
+  int delta_l0_max_concurrent_compactions = 2;
 
   // DEPRECATED: RocksDB automatically decides this based on the
   // value of max_background_jobs. For backwards compatibility we will set
@@ -1455,7 +1517,8 @@ struct DBOptions {
   // identifier of rocksdb instance for writting to xlog.
   // Caller must set it to different value for different rocksdb instance if
   // write wal/manifest to xlog, because multi rocksdb instances may share the
-  // same xlog. Use it and xlog_db_id to differentiate logs from different kvstore.
+  // same xlog. Use it and xlog_db_id to differentiate logs from different
+  // kvstore.
   uint16_t xlog_bucket_id = kInvalidBucketId;
 
   // If write_wal_to_xlog/write_manifest_to_xlog is true, do not update manifest
@@ -1488,7 +1551,7 @@ struct DBOptions {
   //
   // Default: false
   bool skip_delete_obsolete_files_on_db_open = false;
-  bool skip_delete_obsolete_files_on_db_close = false; // not used right now
+  bool skip_delete_obsolete_files_on_db_close = false;  // not used right now
 };
 
 // Options to control the behavior of a database (passed to DB::Open)
@@ -1907,10 +1970,10 @@ struct WriteOptions {
         rate_limiter_priority(Env::IO_TOTAL),
         protection_bytes_per_key(0) {}
 
-  private:
-    friend class GaussdbTxn;
-    friend class DBImpl;
-    friend class GaussdbTxnDB;
+ private:
+  friend class GaussdbTxn;
+  friend class DBImpl;
+  friend class GaussdbTxnDB;
 };
 
 // Options that control flush operations

@@ -323,6 +323,9 @@ Status VersionEditHandler::OnNonCfOperation(VersionEdit& edit,
       if (s.ok()) {
         s = builder_iter->second->version_builder()->Apply(&edit);
       }
+      if (s.ok()) {
+        s = tmp_cfd->ApplyGDCTManifestRecords(edit);
+      }
     }
     *cfd = tmp_cfd;
   }
@@ -513,7 +516,8 @@ Status VersionEditHandler::CreateCfAndInit(const ColumnFamilyOptions& cf_options
   new_cfd->set_initialized();
   assert(builders_.find(edit.column_family_) == builders_.end());
   builders_.emplace(edit.column_family_,
-                    VersionBuilderUPtr(new BaseReferencedVersionBuilder(new_cfd)));
+                    VersionBuilderUPtr(
+                        new BaseReferencedVersionBuilder(new_cfd)));
   if (track_missing_files_) {
     cf_to_missing_files_.emplace(edit.column_family_,
                                  std::unordered_set<uint64_t>());

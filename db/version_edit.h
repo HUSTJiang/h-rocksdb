@@ -74,6 +74,36 @@ enum Tag : uint32_t {
   kWalDeletion2,
 
   kXlogLsn,
+
+  // Persisted Delta L0 partition-directory snapshot. Keep the original
+  // on-disk value so existing Delta MANIFEST files remain readable.
+  kDeltaL0PartitionSnapshot = 8202,
+
+  // Keep the on-disk values used by the Delta branch. Values 8203-8209 are
+  // reserved by Delta records that are intentionally not part of this port.
+  kGDCTBarrierAdd = 8210,
+  kGDCTBarrierErase = 8211,
+  kGDCTFileRefDelta = 8212,
+  kGDCTBarrierAddBatch = 8213,
+  kGDCTBarrierEraseBatch = 8214,
+};
+
+enum class GDCTFileRefDeltaOp : uint8_t {
+  kAdd = 1,
+  kDel = 2,
+};
+
+struct GDCTBarrierManifestRecord {
+  uint64_t cuid = 0;
+  uint64_t scan_min_csn = 0;
+  uint64_t publish_csn = 0;
+  SequenceNumber publish_lsn = 0;
+};
+
+struct GDCTFileRefManifestRecord {
+  uint64_t file_id = 0;
+  GDCTFileRefDeltaOp op = GDCTFileRefDeltaOp::kAdd;
+  std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
 };
 
 enum NewFileCustomTag : uint32_t {
@@ -94,6 +124,10 @@ enum NewFileCustomTag : uint32_t {
   kUniqueId = 12,
   kEpochNumber = 13,
   kCompensatedRangeDeletionSize = 14,
+  kDeltaL0PartitionId = 16,
+  kDeltaL0PartitionGeneration = 17,
+  kDeltaL0TableIdMin = 18,
+  kDeltaL0TableIdMax = 19,
 
   // If this bit for the custom tag is set, opening DB should fail if
   // we don't know this field.
@@ -199,6 +233,16 @@ struct FileSampledStats {
   mutable std::atomic<uint64_t> num_reads_sampled;
 };
 
+// Persisted identity for an L0 SST belonging to a Delta table-id partition.
+// Invalid metadata is handled conservatively by all partition read paths.
+struct DeltaL0FileMeta {
+  bool valid = false;
+  uint64_t partition_id = 0;
+  uint64_t partition_generation = 0;
+  uint64_t tableid_min = 0;
+  uint64_t tableid_max = 0;
+};
+
 struct FileMetaData {
   FileDescriptor fd;
   InternalKey smallest;  // Smallest internal key served by table
@@ -267,8 +311,11 @@ struct FileMetaData {
   // SST unique id
   UniqueId64x2 unique_id{};
 
-  // origin file name before importing
+  // Original file name before importing. Used by hash-compaction routing.
   std::string origin_name;
+
+  // Meaningful only for L0 files in the Delta column family.
+  DeltaL0FileMeta delta_l0_meta;
 
   // Hash-compaction-only level metadata recorded in MANIFEST.
   uint32_t logical_level = 0;
@@ -519,7 +566,8 @@ class VersionEdit {
                const UniqueId64x2& unique_id,
                const uint64_t compensated_range_deletion_size,
                uint32_t logical_level = 0,
-               const std::string& origin_name = std::string()) {
+               const std::string& origin_name = std::string(),
+               const DeltaL0FileMeta& delta_l0_meta = DeltaL0FileMeta()) {
     assert(smallest_seqno <= largest_seqno);
     assert((non_zero_smallest_seqno == kMaxSequenceNumber &&
             smallest_seqno == 0 && largest_seqno == 0) ||
@@ -532,6 +580,8 @@ class VersionEdit {
                       file_checksum, file_checksum_func_name, unique_id,
                       compensated_range_deletion_size, origin_name);
     meta.logical_level = logical_level;
+    meta.delta_l0_meta = delta_l0_meta;
+    SanitizeDeltaL0MetaForLevel(level, &meta);
     new_files_.emplace_back(level, std::move(meta));
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
@@ -550,18 +600,20 @@ class VersionEdit {
                const UniqueId64x2& unique_id,
                const uint64_t compensated_range_deletion_size,
                uint32_t logical_level = 0,
-               const std::string& origin_name = std::string()) {
+               const std::string& origin_name = std::string(),
+               const DeltaL0FileMeta& delta_l0_meta = DeltaL0FileMeta()) {
     assert(smallest_seqno <= largest_seqno);
-    new_files_.emplace_back(
-        level, FileMetaData(
-                   file, file_path_id, file_size, smallest, largest,
-                   smallest_seqno, largest_seqno,
-                   marked_for_compaction, temperature, oldest_blob_file_number,
-                   oldest_ancester_time, file_creation_time, epoch_number,
-                   file_checksum, file_checksum_func_name, unique_id,
-                   compensated_range_deletion_size));
-    new_files_.back().second.origin_name = origin_name;
-    new_files_.back().second.logical_level = logical_level;
+    FileMetaData meta(
+        file, file_path_id, file_size, smallest, largest, smallest_seqno,
+        largest_seqno, marked_for_compaction, temperature,
+        oldest_blob_file_number, oldest_ancester_time, file_creation_time,
+        epoch_number, file_checksum, file_checksum_func_name, unique_id,
+        compensated_range_deletion_size);
+    meta.origin_name = origin_name;
+    meta.logical_level = logical_level;
+    meta.delta_l0_meta = delta_l0_meta;
+    SanitizeDeltaL0MetaForLevel(level, &meta);
+    new_files_.emplace_back(level, std::move(meta));
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
     }
@@ -581,11 +633,12 @@ class VersionEdit {
     // state from a live Version/FileMetaData object. In particular, table
     // readers and cache handles belong to TableCache and may be released as
     // soon as the source version is replaced.
-    FileMetaData copy(f);
-    copy.fd.table_reader = nullptr;
-    copy.table_reader_handle = nullptr;
-    copy.being_compacted = false;
-    new_files_.emplace_back(level, std::move(copy));
+    FileMetaData meta = f;
+    meta.fd.table_reader = nullptr;
+    meta.table_reader_handle = nullptr;
+    meta.being_compacted = false;
+    SanitizeDeltaL0MetaForLevel(level, &meta);
+    new_files_.emplace_back(level, std::move(meta));
     if (!HasLastSequence() || f.fd.largest_seqno > GetLastSequence()) {
       SetLastSequence(f.fd.largest_seqno);
     }
@@ -694,7 +747,9 @@ class VersionEdit {
   size_t NumEntries() const {
     return new_files_.size() + deleted_files_.size() +
            blob_file_additions_.size() + blob_file_garbages_.size() +
-           wal_additions_.size() + !wal_deletion_.IsEmpty();
+           wal_additions_.size() + !wal_deletion_.IsEmpty() +
+           gdct_barrier_adds_.size() + gdct_barrier_erases_.size() +
+           gdct_file_ref_deltas_.size();
   }
 
   void SetColumnFamily(uint32_t column_family_id) {
@@ -751,6 +806,45 @@ class VersionEdit {
   const std::shared_ptr<HashFilterDelta>& GetHashFilterDelta() const {
     return hash_filter_delta_;
   }
+  bool HasDeltaL0PartitionSnapshot() const {
+    return has_delta_l0_partition_snapshot_;
+  }
+  const std::string& GetDeltaL0PartitionSnapshot() const {
+    assert(has_delta_l0_partition_snapshot_);
+    return delta_l0_partition_snapshot_;
+  }
+  void SetDeltaL0PartitionSnapshot(std::string delta_l0_partition_snapshot) {
+    has_delta_l0_partition_snapshot_ = true;
+    delta_l0_partition_snapshot_ = std::move(delta_l0_partition_snapshot);
+  }
+
+  void AddGDCTBarrier(uint64_t cuid, uint64_t scan_min_csn,
+                      uint64_t publish_csn, SequenceNumber publish_lsn) {
+    gdct_barrier_adds_.push_back(
+        GDCTBarrierManifestRecord{cuid, scan_min_csn, publish_csn,
+                                  publish_lsn});
+  }
+  void EraseGDCTBarrier(uint64_t cuid, uint64_t scan_min_csn,
+                        uint64_t publish_csn, SequenceNumber publish_lsn) {
+    gdct_barrier_erases_.push_back(
+        GDCTBarrierManifestRecord{cuid, scan_min_csn, publish_csn,
+                                  publish_lsn});
+  }
+  void AddGDCTFileRefDelta(
+      uint64_t file_id, GDCTFileRefDeltaOp op,
+      std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs) {
+    gdct_file_ref_deltas_.push_back(
+        GDCTFileRefManifestRecord{file_id, op, std::move(cuid_min_seqs)});
+  }
+  const std::vector<GDCTBarrierManifestRecord>& GetGDCTBarrierAdds() const {
+    return gdct_barrier_adds_;
+  }
+  const std::vector<GDCTBarrierManifestRecord>& GetGDCTBarrierErases() const {
+    return gdct_barrier_erases_;
+  }
+  const std::vector<GDCTFileRefManifestRecord>& GetGDCTFileRefDeltas() const {
+    return gdct_file_ref_deltas_;
+  }
 
   // return true on success.
   bool EncodeTo(std::string* dst) const;
@@ -790,6 +884,12 @@ class VersionEdit {
   const char* DecodeNewFile4From(Slice* input);
 
   const char* DecodeNewFile5From(Slice* input);
+
+  static void SanitizeDeltaL0MetaForLevel(int level, FileMetaData* meta) {
+    if (level != 0) {
+      meta->delta_l0_meta = {};
+    }
+  }
 
   int max_level_ = 0;
   std::string db_id_;
@@ -837,6 +937,12 @@ class VersionEdit {
 
   std::string full_history_ts_low_;
 
+  bool has_delta_l0_partition_snapshot_ = false;
+  std::string delta_l0_partition_snapshot_;
+
+  std::vector<GDCTBarrierManifestRecord> gdct_barrier_adds_;
+  std::vector<GDCTBarrierManifestRecord> gdct_barrier_erases_;
+  std::vector<GDCTFileRefManifestRecord> gdct_file_ref_deltas_;
   bool has_xlog_lsn_ = false;
   uint64_t xlog_lsn_ = 0;
 

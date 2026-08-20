@@ -12,6 +12,7 @@
 
 namespace ROCKSDB_NAMESPACE {
 class SystemClock;
+class HotspotManager;
 
 struct ImmutableDBOptions {
   static const char* kName() { return "ImmutableDBOptions"; }
@@ -114,6 +115,8 @@ struct ImmutableDBOptions {
   bool avoid_manifest_update_during_recovery;
   bool init_manifest_writer_when_new_db;
   bool skip_delete_obsolete_files_on_db_open;
+  // Runtime-only Delta extension, installed by DBImpl after recovery.
+  mutable std::shared_ptr<HotspotManager> hotspot_manager;
 
   bool IsWalDirSameAsDBPath() const;
   bool IsWalDirSameAsDBPath(const std::string& path) const;
@@ -131,6 +134,7 @@ struct MutableDBOptions {
   int max_background_jobs;
   int max_background_compactions;
   uint32_t max_subcompactions;
+  int delta_l0_max_concurrent_compactions;
   bool avoid_flush_during_shutdown;
   size_t writable_file_max_buffer_size;
   uint64_t delayed_write_rate;

@@ -254,6 +254,9 @@ class VersionBuilder::Rep {
   NewestFirstBySeqNo level_zero_cmp_by_seqno_;
   BySmallestKey level_nonzero_cmp_;
 
+  bool has_delta_l0_partition_snapshot_ = false;
+  std::string delta_l0_partition_snapshot_;
+
   // Mutable metadata objects for all blob files affected by the series of
   // version edits.
   std::map<uint64_t, MutableBlobFileMetaData> mutable_blob_file_metas_;
@@ -277,6 +280,11 @@ class VersionBuilder::Rep {
     assert(ioptions_);
 
     levels_ = new LevelState[num_levels_];
+    if (base_vstorage_->HasDeltaL0PartitionSnapshot()) {
+      has_delta_l0_partition_snapshot_ = true;
+      delta_l0_partition_snapshot_ =
+          base_vstorage_->GetDeltaL0PartitionSnapshot();
+    }
   }
 
   ~Rep() {
@@ -905,6 +913,10 @@ class VersionBuilder::Rep {
         return s;
       }
     }
+    if (edit->HasDeltaL0PartitionSnapshot()) {
+      has_delta_l0_partition_snapshot_ = true;
+      delta_l0_partition_snapshot_ = edit->GetDeltaL0PartitionSnapshot();
+    }
     return Status::OK();
   }
 
@@ -1227,6 +1239,14 @@ class VersionBuilder::Rep {
     }
   }
 
+  void SaveDeltaL0PartitionSnapshotTo(VersionStorageInfo* vstorage) const {
+    if (has_delta_l0_partition_snapshot_) {
+      vstorage->SetDeltaL0PartitionSnapshot(delta_l0_partition_snapshot_);
+    } else {
+      vstorage->ClearDeltaL0PartitionSnapshot();
+    }
+  }
+
   // Save the current state in *vstorage.
   Status SaveTo(VersionStorageInfo* vstorage) const {
     Status s;
@@ -1249,6 +1269,8 @@ class VersionBuilder::Rep {
     SaveBlobFilesTo(vstorage);
 
     SaveCompactCursorsTo(vstorage);
+
+    SaveDeltaL0PartitionSnapshotTo(vstorage);
 
     s = CheckConsistency(vstorage);
     return s;

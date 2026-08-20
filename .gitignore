@@ -102,5 +102,6 @@ diffs.txt
 
 !java/test-libs/*.jar
 a_test_tmp
+build-debug
 design.md
 INDEX_TABLE_OPTIMIZATION.md

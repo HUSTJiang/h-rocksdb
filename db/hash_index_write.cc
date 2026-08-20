@@ -234,7 +234,7 @@ Status HashIndexWriteGate::Lock(DBImpl* db, Mode mode) {
   return Status::OK();
 }
 
-void HashIndexWriteGate::Unlock(DBImpl* db, Mode mode) {
+void HashIndexWriteGate::Unlock([[maybe_unused]] DBImpl* db, Mode mode) {
   assert(hash_index_write_owner == db);
   hash_index_write_owner = nullptr;
   if (mode == Mode::kShared) {

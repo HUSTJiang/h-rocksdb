@@ -433,7 +433,8 @@ class Transaction {
 
   virtual Iterator* GetIterator(const ReadOptions& read_options,
                                 ColumnFamilyHandle* column_family) = 0;
-  virtual void RegisterAllversionIterator(AllVersionsIterator *iter) {}
+  virtual void RegisterAllversionIterator(
+      [[maybe_unused]] AllVersionsIterator* iter) {}
 
   // Put, Merge, Delete, and SingleDelete behave similarly to the corresponding
   // functions in WriteBatch, but will also do conflict checking on the

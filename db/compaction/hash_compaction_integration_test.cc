@@ -2107,7 +2107,11 @@ TEST_F(HashCompactionIntegrationTest, ReentrantHashWriteCallbackReturnsBusy) {
 TEST_F(HashCompactionIntegrationTest, HashDisabledUsesNativePathForAllCFs) {
   // NewOptions intentionally leaves the hash-only filter defaults enabled.
   // Setting fanout to zero must still make the complete DB use native paths.
+  // Disable Delta features explicitly because they are independent of hash
+  // compaction and otherwise remain active for the Delta CF.
   Options options = NewOptions(/*hash_fanout=*/0);
+  options.delta_options.enable_l0_partition = false;
+  options.delta_options.enable_gdct = false;
 
   DB* db_raw = nullptr;
   ASSERT_OK(OpenIndexDB(options, &db_raw));
