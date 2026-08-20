@@ -502,7 +502,7 @@ TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,
   return tboptions.ioptions.table_factory->NewTableBuilder(tboptions, file);
 }
 
-Status BuildTable(
+Status BuildHashTable(
     const std::string& dbname, VersionSet* versions,
     const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
     const FileOptions& file_options, TableCache* table_cache,
@@ -901,6 +901,57 @@ Status BuildTable(
       file_checksum_func_name);
 
   return s;
+}
+
+Status BuildTable(
+    const std::string& dbname, VersionSet* versions,
+    const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
+    const FileOptions& file_options, TableCache* table_cache,
+    InternalIterator* iter,
+    std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>
+        range_del_iters,
+    FileMetaData* meta, std::vector<BlobFileAddition>* blob_file_additions,
+    std::vector<SequenceNumber> snapshots,
+    SequenceNumber earliest_write_conflict_snapshot,
+    SequenceNumber job_snapshot, SnapshotChecker* snapshot_checker,
+    bool paranoid_file_checks, InternalStats* internal_stats,
+    IOStatus* io_status, const std::shared_ptr<IOTracer>& io_tracer,
+    BlobFileCreationReason blob_creation_reason,
+    const SeqnoToTimeMapping& seqno_to_time_mapping, EventLogger* event_logger,
+    int job_id, const Env::IOPriority io_priority,
+    TableProperties* table_properties, Env::WriteLifeTimeHint write_hint,
+    const std::string* full_history_ts_low,
+    BlobFileCompletionCallback* blob_callback, Version* version,
+    uint64_t* num_input_entries, uint64_t* memtable_payload_bytes,
+    uint64_t* memtable_garbage_bytes, HashFilterDelta* hash_filter_delta,
+    TableFileFinalizer* table_file_finalizer) {
+  const bool hash_index_build =
+      IsIndexColumnFamilyName(tboptions.column_family_name) &&
+      HashTreeRouting::IsValidLayout(tboptions.ioptions.hash_fanout,
+                                     tboptions.ioptions.num_levels);
+  if (!hash_index_build) {
+    if (table_file_finalizer != nullptr) {
+      *table_file_finalizer = TableFileFinalizer();
+    }
+    return BuildNativeTable(
+        dbname, versions, db_options, tboptions, file_options, table_cache,
+        iter, std::move(range_del_iters), meta, blob_file_additions,
+        std::move(snapshots), earliest_write_conflict_snapshot, job_snapshot,
+        snapshot_checker, paranoid_file_checks, internal_stats, io_status,
+        io_tracer, blob_creation_reason, seqno_to_time_mapping, event_logger,
+        job_id, io_priority, table_properties, write_hint, full_history_ts_low,
+        blob_callback, version, num_input_entries, memtable_payload_bytes,
+        memtable_garbage_bytes);
+  }
+  return BuildHashTable(
+      dbname, versions, db_options, tboptions, file_options, table_cache, iter,
+      std::move(range_del_iters), meta, blob_file_additions,
+      std::move(snapshots), earliest_write_conflict_snapshot, job_snapshot,
+      snapshot_checker, paranoid_file_checks, internal_stats, io_status,
+      io_tracer, blob_creation_reason, seqno_to_time_mapping, event_logger,
+      job_id, io_priority, table_properties, write_hint, full_history_ts_low,
+      blob_callback, version, num_input_entries, memtable_payload_bytes,
+      memtable_garbage_bytes, hash_filter_delta, table_file_finalizer);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

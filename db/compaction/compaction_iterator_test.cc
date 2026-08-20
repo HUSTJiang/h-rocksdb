@@ -195,6 +195,7 @@ class FakeCompaction : public CompactionIterator::CompactionProxy {
   bool is_allow_ingest_behind = false;
 
   bool supports_per_key_placement = false;
+
 };
 
 // A simplified snapshot checker which assumes each snapshot has a global
@@ -219,6 +220,14 @@ class TestSnapshotChecker : public SnapshotChecker {
     return seq <= snapshots_.at(snapshot_seq)
                ? SnapshotCheckerResult::kInSnapshot
                : SnapshotCheckerResult::kNotInSnapshot;
+  }
+
+  KeyState GetKeyState(SequenceNumber seq,
+                       SequenceNumber snapshot_seq) const override {
+    return CheckInSnapshot(seq, snapshot_seq) ==
+                   SnapshotCheckerResult::kInSnapshot
+               ? KeyState::kCommittedAndInJobSnapshot
+               : KeyState::kUnknown;
   }
 
  private:
@@ -270,8 +279,7 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
     }
     bool use_snapshot_checker = UseSnapshotChecker() || GetParam();
     if (use_snapshot_checker || last_committed_sequence < kMaxSequenceNumber) {
-      snapshot_checker_.reset(
-          new TestSnapshotChecker(last_committed_sequence, snapshot_map_));
+      snapshot_checker_ = CreateSnapshotChecker(last_committed_sequence);
     }
     merge_helper_.reset(
         new MergeHelper(Env::Default(), cmp_, merge_op, filter, nullptr, false,
@@ -304,6 +312,12 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
   }
 
   virtual bool UseSnapshotChecker() const { return false; }
+
+  virtual std::unique_ptr<SnapshotChecker> CreateSnapshotChecker(
+      SequenceNumber last_committed_sequence) {
+    return std::unique_ptr<SnapshotChecker>(
+        new TestSnapshotChecker(last_committed_sequence, snapshot_map_));
+  }
 
   virtual bool AllowIngestBehind() const { return false; }
 
@@ -767,6 +781,18 @@ TEST_P(CompactionIteratorTest, ConvertToPutAtBottom) {
           true /*bottomost_level*/);
 }
 
+// Ordinary RocksDB compaction has no transaction-aware SnapshotChecker. Such
+// records are committed from the compaction iterator's perspective; treating
+// GetKeyState(kUnknown) as uncommitted leaves obsolete Delta insert versions
+// behind for OBS's subsequent full merge scan.
+TEST_P(CompactionIteratorTest, NoSnapshotCheckerCompactsDeltaHistory) {
+  RunTest({test::KeyStr("delta-key", 3, kTypeValue),
+           test::KeyStr("delta-key", 2, kTypeValue),
+           test::KeyStr("delta-key", 1, kTypeValue)},
+          {"delete-tuple", "update-tuple", "insert-tuple"},
+          {test::KeyStr("delta-key", 3, kTypeValue)}, {"delete-tuple"});
+}
+
 INSTANTIATE_TEST_CASE_P(CompactionIteratorTestInstance, CompactionIteratorTest,
                         testing::Values(true, false));
 
@@ -893,6 +919,39 @@ class CompactionIteratorWithSnapshotCheckerTest
  public:
   bool UseSnapshotChecker() const override { return true; }
 };
+
+class UnknownKeyStateSnapshotChecker : public TestSnapshotChecker {
+ public:
+  UnknownKeyStateSnapshotChecker()
+      : TestSnapshotChecker(kMaxSequenceNumber) {}
+
+  KeyState GetKeyState(SequenceNumber, SequenceNumber) const override {
+    return KeyState::kUnknown;
+  }
+};
+
+class CompactionIteratorWithUnknownKeyStateTest : public CompactionIteratorTest {
+ public:
+  bool UseSnapshotChecker() const override { return true; }
+
+  std::unique_ptr<SnapshotChecker> CreateSnapshotChecker(
+      SequenceNumber) override {
+    return std::unique_ptr<SnapshotChecker>(
+        new UnknownKeyStateSnapshotChecker());
+  }
+};
+
+TEST_F(CompactionIteratorWithUnknownKeyStateTest,
+       PreserveUnknownDeltaVersionsWhenLsnIsInSnapshot) {
+  RunTest({test::KeyStr("delta-key", 3, kTypeValue),
+           test::KeyStr("delta-key", 2, kTypeValue),
+           test::KeyStr("delta-key", 1, kTypeValue)},
+          {"delete-tuple", "update-tuple", "insert-tuple"},
+          {test::KeyStr("delta-key", 3, kTypeValue),
+           test::KeyStr("delta-key", 2, kTypeValue),
+           test::KeyStr("delta-key", 1, kTypeValue)},
+          {"delete-tuple", "update-tuple", "insert-tuple"});
+}
 
 // Uncommitted keys (keys with seq > last_committed_seq) should be output as-is
 // while committed version of these keys should get compacted as usual.

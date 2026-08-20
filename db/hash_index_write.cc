@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
-#include "db/hash_compaction_comparator.h"
 #include "db/dbformat.h"
 #include "db/hash_compaction_util.h"
 #include "db/write_batch_internal.h"
@@ -180,19 +179,6 @@ Status BatchContainsColumnFamilyRecords(const WriteBatch* batch,
   return Status::OK();
 }
 
-struct LogicalKeyLess {
-  explicit LogicalKeyLess(const Comparator* comparator_arg)
-      : comparator(comparator_arg) {}
-
-  bool operator()(const std::string& lhs, const std::string& rhs) const {
-    return CompareHashIndexKeyIdentityWithoutTimestamp(
-               comparator, lhs, /*a_has_ts=*/false, rhs,
-               /*b_has_ts=*/false) < 0;
-  }
-
-  const Comparator* comparator;
-};
-
 int CompareLogical(const Comparator* comparator, const Slice& lhs,
                    const Slice& rhs) {
   return comparator->CompareWithoutTimestamp(
@@ -308,8 +294,13 @@ Status WriteBatchInternal::RewriteHashIndexDeletes(
   output->needs_in_place_update_ts_ = source->needs_in_place_update_ts_;
   output->has_key_with_ts_ = source->has_key_with_ts_;
 
-  std::set<std::string, LogicalKeyLess> candidates{
-      LogicalKeyLess(logical_comparator)};
+  // The logical comparator is supplied by OBS and may consult catalog state
+  // (for example, while resolving a collation). Do not use it to order the
+  // complete CF contents here: a relation-prefix DeleteRange must not compare
+  // unrelated persisted keys with each other. Raw ordering is sufficient for
+  // candidate identity; range membership is still decided by the logical
+  // comparator below.
+  std::set<std::string> candidates;
   candidates.insert(existing_keys.begin(), existing_keys.end());
 
   const SavePoint& source_wal_end = source->wal_term_point_;
@@ -368,23 +359,11 @@ Status WriteBatchInternal::RewriteHashIndexDeletes(
         // and retaining it would turn a valid empty delete into
         // NotSupported.
       } else {
-        auto begin = candidates.lower_bound(key.ToString());
-        while (begin != candidates.begin()) {
-          auto previous = std::prev(begin);
-          if (CompareLogical(logical_comparator, *previous, key) != 0) {
-            break;
-          }
-          begin = previous;
-        }
-
         std::vector<std::string> keys_to_delete;
-        for (auto candidate = begin; candidate != candidates.end();
-             ++candidate) {
-          if (CompareLogical(logical_comparator, *candidate, value) >= 0) {
-            break;
-          }
-          if (CompareLogical(logical_comparator, *candidate, key) >= 0) {
-            keys_to_delete.push_back(*candidate);
+        for (const auto& candidate : candidates) {
+          if (CompareLogical(logical_comparator, candidate, key) >= 0 &&
+              CompareLogical(logical_comparator, candidate, value) < 0) {
+            keys_to_delete.push_back(candidate);
           }
         }
         if (keys_to_delete.size() >

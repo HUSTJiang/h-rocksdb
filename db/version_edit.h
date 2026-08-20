@@ -577,9 +577,10 @@ class VersionEdit {
             f.fd.smallest_seqno == 0 && f.fd.largest_seqno == 0) ||
            (f.fd.smallest_seqno <= f.fd.non_zero_smallest_seqno &&
             f.fd.non_zero_smallest_seqno <= f.fd.largest_seqno));
-    // VersionEdit is persisted in MANIFEST and must not carry runtime-only
-    // state such as cache handles, pinned table readers, or transient
-    // compaction markers.
+    // VersionEdit is persisted in MANIFEST and must not retain runtime-only
+    // state from a live Version/FileMetaData object. In particular, table
+    // readers and cache handles belong to TableCache and may be released as
+    // soon as the source version is replaced.
     FileMetaData copy(f);
     copy.fd.table_reader = nullptr;
     copy.table_reader_handle = nullptr;

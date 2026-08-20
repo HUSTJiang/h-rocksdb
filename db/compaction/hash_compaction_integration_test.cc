@@ -2731,6 +2731,107 @@ TEST_F(HashCompactionIntegrationTest,
 }
 
 TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexAllVersionsMaterializesOnlyMatchingPrefix) {
+  Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
+                               /*enable_filters=*/true);
+  options.avoid_flush_during_shutdown = true;
+
+  DB* bootstrap_raw = nullptr;
+  ASSERT_OK(OpenIndexDB(options, &bootstrap_raw));
+  delete bootstrap_raw;
+
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.skip_concurrency_control = true;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", ColumnFamilyOptions(options)}};
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 2U);
+
+  // Write 5 keys under "tableA/" and 5 under "tableB/", all committed.
+  uint32_t xid = 1;
+  CommitSequenceNumber csn = COMMITSEQNO_FIRST_NORMAL;
+  auto commit = [&](const std::string& key) {
+    std::unique_ptr<Transaction> txn(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(txn, nullptr);
+    ASSERT_OK(txn->SetName(std::to_string(xid++)));
+    ASSERT_OK(txn->Put(handles[1], key, key));
+    ASSERT_OK(txn->CommitWithCsn(csn++));
+  };
+
+  const int kKeysPerPrefix = 5;
+  std::vector<std::string> table_a_keys;
+  std::vector<std::string> table_b_keys;
+  for (int i = 0; i < kKeysPerPrefix; ++i) {
+    table_a_keys.push_back("tableA/" + std::to_string(i));
+    table_b_keys.push_back("tableB/" + std::to_string(i));
+  }
+  for (const auto& k : table_a_keys) commit(k);
+  for (const auto& k : table_b_keys) commit(k);
+  ASSERT_OK(txn_db->Flush(FlushOptions(), handles[1]));
+
+  // Query with iterate_lower_bound = "tableA/" — only tableA keys expected.
+  {
+    const Slice lower_a("tableA/");
+    ReadOptions ro;
+    ro.xmin = 1;
+    ro.iterate_lower_bound = &lower_a;
+    std::unique_ptr<AllVersionsIterator> it(
+        txn_db->GetAllVersionsForDelta(ro, handles[1]));
+    ASSERT_NE(it, nullptr);
+
+    std::vector<std::string> got;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      got.push_back(it->Entry().key.ToString());
+    }
+    ASSERT_OK(it->status());
+
+    // All returned keys must start with "tableA/".
+    for (const auto& k : got) {
+      EXPECT_TRUE(k.rfind("tableA/", 0) == 0)
+          << "unexpected key from tableA query: " << k;
+    }
+    EXPECT_EQ(static_cast<int>(got.size()), kKeysPerPrefix)
+        << "expected exactly " << kKeysPerPrefix << " tableA keys";
+  }
+
+  // Query with iterate_lower_bound = "tableB/" — only tableB keys expected.
+  {
+    const Slice lower_b("tableB/");
+    ReadOptions ro;
+    ro.xmin = 1;
+    ro.iterate_lower_bound = &lower_b;
+    std::unique_ptr<AllVersionsIterator> it(
+        txn_db->GetAllVersionsForDelta(ro, handles[1]));
+    ASSERT_NE(it, nullptr);
+
+    std::vector<std::string> got;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      got.push_back(it->Entry().key.ToString());
+    }
+    ASSERT_OK(it->status());
+
+    for (const auto& k : got) {
+      EXPECT_TRUE(k.rfind("tableB/", 0) == 0)
+          << "unexpected key from tableB query: " << k;
+    }
+    EXPECT_EQ(static_cast<int>(got.size()), kKeysPerPrefix)
+        << "expected exactly " << kKeysPerPrefix << " tableB keys";
+  }
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+}
+
+TEST_F(HashCompactionIntegrationTest,
        GaussdbTxnHashIndexIteratorReadsUnflushedIndexWrites) {
   Options options = NewOptions(/*hash_fanout=*/4, /*cache_bytes=*/32 << 20,
                                /*enable_filters=*/true);

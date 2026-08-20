@@ -79,6 +79,9 @@ class HashKeyAdapter {
 
   static std::vector<FlushPartitionRange> ComputePartitionRanges(
       const uint32_t fanout) {
+    if (fanout == 0) {
+      return {};
+    }
     assert(HashTreeRouting::IsValidFanout(fanout));
 
     std::vector<FlushPartitionRange> ranges;

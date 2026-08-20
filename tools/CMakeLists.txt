@@ -16,6 +16,9 @@ if(WITH_TOOLS)
     db_sanity_test.cc
     write_stress.cc
     db_repl_stress.cc
+    redis_insert_fanout0_repro.cc
+    redis_insert_semantic_repro.cc
+    redis_insert_hash_compaction_probe.cc
     dump/rocksdb_dump.cc
     dump/rocksdb_undump.cc)
   foreach(src ${TOOLS})

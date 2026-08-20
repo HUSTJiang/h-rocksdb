@@ -21,10 +21,36 @@ bool MatchesRawPrefix(const Slice& key, const Slice& prefix) {
          std::memcmp(key.data(), prefix.data(), prefix.size()) == 0;
 }
 
+// Materializes a hash-routed index CF in logical key order.
+//
+// Both the keys returned by key() and the targets accepted by Seek() are
+// *logical* internal keys: the four-byte hash prefix is dropped during
+// materialization. That is well defined because the prefix sits in front of the
+// user key and an internal key is [user key][8-byte footer], so removing the
+// prefix from a physical internal key yields a well-formed logical internal key
+// with the sequence number and value type preserved.
+//
+// Keeping one key space here is what makes Seek() safe. This iterator is
+// ordered logically rather than physically, so Seek() must compare logically.
+// Were callers required to supply *physical* targets instead, a caller building
+// an ordinary logical target -- the natural thing to do, and exactly what
+// AllVersionsIteratorImplBase::SeekToFirst() already builds for non-hash CFs --
+// would have the first four bytes of its user key silently reinterpreted as a
+// hash prefix and land at an arbitrary position.
+//
+// iterate_lower_bound and iterate_upper_bound are applied during
+// materialization so that records_ holds only matching entries. Peak memory is
+// therefore O(matching rows) rather than O(entire CF). The physical iterator
+// has its bounds cleared by MakeHashIndexPhysicalReadOptions, so filtering must
+// be done manually here: a non-matching key in hash order can be followed by a
+// matching one (physical order is hash order, not logical order), so we simply
+// skip non-matching records rather than stopping early.
 class LogicalHashAllVersionsIterator final : public InternalIterator {
  public:
   LogicalHashAllVersionsIterator(InternalIterator* physical_iter,
-                                 const Comparator* logical_comparator)
+                                 const Comparator* logical_comparator,
+                                 const Slice* iterate_lower_bound,
+                                 const Slice* iterate_upper_bound)
       : logical_comparator_(logical_comparator) {
     assert(physical_iter != nullptr);
     assert(logical_comparator_ != nullptr);
@@ -45,8 +71,34 @@ class LogicalHashAllVersionsIterator final : public InternalIterator {
             "prefix");
         break;
       }
+      // parsed.user_key is the physical user key ([hash prefix][logical user
+      // key]). Strip the prefix to get the logical user key for filtering.
+      const Slice logical_user_key =
+          HashKeyAdapter::StripStoredUserKey(parsed.user_key);
+
+      // Lower bound filter: iterate_lower_bound is a raw logical-key prefix
+      // (OBS semantics). Do NOT stop on mismatch — in hash order a
+      // non-matching key can be followed by a matching one. Just skip.
+      if (iterate_lower_bound != nullptr &&
+          !MatchesRawPrefix(logical_user_key, *iterate_lower_bound)) {
+        continue;
+      }
+
+      // Upper bound filter: skip keys >= iterate_upper_bound.
+      if (iterate_upper_bound != nullptr &&
+          logical_comparator_->Compare(logical_user_key,
+                                       *iterate_upper_bound) >= 0) {
+        continue;
+      }
+
+      // Drop the hash prefix once, here, so that every later comparison and
+      // every key() result lives in logical internal key space.
+      const Slice physical_key = physical_iter->key();
+      assert(physical_key.size() > HashKeyAdapter::kPrefixLen);
       records_.push_back(
-          {physical_iter->key().ToString(), physical_iter->value().ToString()});
+          {std::string(physical_key.data() + HashKeyAdapter::kPrefixLen,
+                       physical_key.size() - HashKeyAdapter::kPrefixLen),
+           physical_iter->value().ToString()});
     }
     if (status_.ok()) {
       status_ = physical_iter->status();
@@ -118,6 +170,9 @@ class LogicalHashAllVersionsIterator final : public InternalIterator {
     std::string value;
   };
 
+  // Both arguments are logical internal keys. Records are stripped during
+  // materialization and Seek() targets are logical by contract, so no key here
+  // ever carries a hash prefix.
   int CompareKeys(const Slice& lhs, const Slice& rhs) const {
     ParsedInternalKey lhs_key;
     ParsedInternalKey rhs_key;
@@ -125,18 +180,20 @@ class LogicalHashAllVersionsIterator final : public InternalIterator {
     const Status rhs_status = ParseInternalKey(rhs, &rhs_key, false);
     assert(lhs_status.ok());
     assert(rhs_status.ok());
-    assert(HashKeyAdapter::IsValidStoredUserKey(lhs_key.user_key));
-    assert(HashKeyAdapter::IsValidStoredUserKey(rhs_key.user_key));
+    // ParseInternalKey() is only checked by assert() above, so keep release
+    // builds deterministic rather than comparing a garbage ParsedInternalKey.
+    if (!lhs_status.ok() || !rhs_status.ok()) {
+      return lhs_status.ok() ? 1 : (rhs_status.ok() ? -1 : 0);
+    }
 
-    const Slice lhs_logical =
-        HashKeyAdapter::StripStoredUserKey(lhs_key.user_key);
-    const Slice rhs_logical =
-        HashKeyAdapter::StripStoredUserKey(rhs_key.user_key);
-    int cmp = logical_comparator_->Compare(lhs_logical, rhs_logical);
+    int cmp = logical_comparator_->Compare(lhs_key.user_key, rhs_key.user_key);
     if (cmp != 0) {
       return cmp;
     }
-    cmp = BytewiseComparator()->Compare(lhs_logical, rhs_logical);
+    // The logical comparator may treat distinct byte strings as equal. Break
+    // those ties bytewise so that the sort order is total and Seek() cannot
+    // land between two records the comparator considers equivalent.
+    cmp = BytewiseComparator()->Compare(lhs_key.user_key, rhs_key.user_key);
     if (cmp != 0) {
       return cmp;
     }
@@ -144,6 +201,19 @@ class LogicalHashAllVersionsIterator final : public InternalIterator {
       return lhs_key.sequence > rhs_key.sequence ? -1 : 1;
     }
     if (lhs_key.type != rhs_key.type) {
+      const bool lhs_is_delete = lhs_key.type == kTypeDeletion ||
+                                 lhs_key.type == kTypeSingleDeletion;
+      const bool rhs_is_delete = rhs_key.type == kTypeDeletion ||
+                                 rhs_key.type == kTypeSingleDeletion;
+      if (lhs_is_delete != rhs_is_delete) {
+        // GaussDB assigns one RocksDB sequence to all records in a committed
+        // redistribution batch. A hash Index can retain comparator-equivalent
+        // physical encodings from that batch, so trailer ordering alone would
+        // put kTypeValue before kTypeDeletion and expose the value before its
+        // xmax is known. The all-version state machine consumes termination
+        // markers first when their logical key and sequence are identical.
+        return lhs_is_delete ? -1 : 1;
+      }
       return lhs_key.type > rhs_key.type ? -1 : 1;
     }
     return 0;
@@ -184,15 +254,20 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   auto* cfh_impl = static_cast_with_check<ColumnFamilyHandleImpl>(cfh);
   auto* cfd = cfh_impl->cfd();
   hash_index_ = UsesHashCompaction(cfd);
-  // The underlying iterator consumes internal physical keys. Hash mode wraps
-  // it below with a logical-order materializing iterator so GaussDB sees the
-  // same key ordering as the native path; the physical key is retained for
-  // version parsing and hash-prefix validation.
-  ucmp_ = cfd->user_comparator();
-  // Range bounds are expressed in logical user-key space. In hash mode the
-  // physical comparator expects a four-byte hash prefix, so using it for an
-  // already stripped key compares unrelated bytes as the prefix.
-  logical_ucmp_ = cfd->logical_user_comparator();
+  if (hash_index_) {
+    // The underlying iterator consumes internal physical keys. Hash mode wraps
+    // it below with a logical-order materializing iterator so GaussDB sees the
+    // same key ordering as the native path.
+    ucmp_ = cfd->user_comparator();
+    // Range bounds and returned keys are expressed in logical user-key space.
+    logical_ucmp_ = cfd->logical_user_comparator();
+  } else {
+    // Keep Delta, CUDesc, and fanout=0 Index on the exact baseline comparator
+    // source. They must not depend on the physical/logical comparator split
+    // introduced solely for a hash-routed Index CF.
+    ucmp_ = db_impl_->GetOptions(cfh).comparator;
+    logical_ucmp_ = ucmp_;
+  }
   ts_size_ = ucmp_->timestamp_size();
   if (hash_index_) {
     physical_read_options_ =
@@ -205,7 +280,9 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     void* memory =
         arena_.AllocateAligned(sizeof(LogicalHashAllVersionsIterator));
     iter_ = new (memory)
-        LogicalHashAllVersionsIterator(iter_, logical_ucmp_);
+        LogicalHashAllVersionsIterator(iter_, logical_ucmp_,
+                                       iterate_lower_bound_,
+                                       iterate_upper_bound_);
   }
 }
 
@@ -231,14 +308,15 @@ void AllVersionsIteratorImplBase::SeekToFirst() {
   is_out_of_bound_ = false;
   ClearBeforeSeek();
 
-  if (iterate_lower_bound_ && !hash_index_) {
+  if (iterate_lower_bound_) {
+    // Both paths seek with a logical internal key. For an ordinary CF iter_ is
+    // the physical iterator, whose keys are already logical. In hash mode iter_
+    // is the logical-order wrapper, which accepts logical targets by contract
+    // and has itself absorbed the cost of visiting every physical partition.
     InternalKey ikey;
     ikey.SetMinPossibleForUserKey(*iterate_lower_bound_);
     iter_->Seek(ikey.Encode());
   } else {
-    // Hash Index CF keys are ordered by [hash prefix, logical key].  A
-    // logical prefix may occur in every physical partition, so no single
-    // physical seek can implement the native lower-bound semantics.
     iter_->SeekToFirst();
   }
 
@@ -291,14 +369,10 @@ void AllVersionsIteratorForDelta::FindValid() {
       return;
     }
 
-    if (hash_index_ && !HashKeyAdapter::IsValidStoredUserKey(ikey.user_key)) {
-      status_ = Status::Corruption(
-          "hash index all-version iterator encountered an invalid hash prefix");
-      return;
-    }
-    const Slice logical_user_key =
-        hash_index_ ? HashKeyAdapter::StripStoredUserKey(ikey.user_key)
-                    : ikey.user_key;
+    // In hash mode iter_ is the logical-order wrapper installed by the base
+    // constructor, which already validated and removed the hash prefix. Keys
+    // are therefore logical on both paths.
+    const Slice logical_user_key = ikey.user_key;
     if (hash_index_ && iterate_upper_bound_ &&
         logical_ucmp_->CompareWithoutTimestamp(
             logical_user_key, /*a_has_ts=*/false, *iterate_upper_bound_,
@@ -308,25 +382,15 @@ void AllVersionsIteratorForDelta::FindValid() {
       // hash partitions while filtering this entry here.
       continue;
     }
-    if (iterate_lower_bound_) {
-      if (!hash_index_) {
-        // Preserve the native AllVersionsForDelta behavior for every ordinary
-        // CF. OBS uses iterate_lower_bound as a raw key prefix for this API.
-        if (!MatchesRawPrefix(logical_user_key, *iterate_lower_bound_)) {
-          is_out_of_bound_ = true;
-          return;
-        }
-      } else {
-        // A hash Index CF is physically ordered by [hash prefix, logical
-        // key]. A logical prefix may occur in every physical partition, so no
-        // single physical seek can implement this bound. Scan all physical
-        // partitions and apply the logical prefix filter here. This branch is
-        // deliberately hash-only; ordinary CFs retain the native exact-key
-        // behavior above.
-        if (!MatchesRawPrefix(logical_user_key, *iterate_lower_bound_)) {
-          continue;
-        }
-      }
+    // OBS uses iterate_lower_bound as a raw key prefix for this API. Both paths
+    // are now positioned at the bound and ordered logically, so the first
+    // non-matching key ends the scan. Note this stays correct only because the
+    // hash wrapper restores logical order: in physical hash order a matching
+    // key can follow a non-matching one.
+    if (iterate_lower_bound_ &&
+        !MatchesRawPrefix(logical_user_key, *iterate_lower_bound_)) {
+      is_out_of_bound_ = true;
+      return;
     }
 
     CommitSequenceNumber csn = kInvalidCsn;

@@ -687,6 +687,7 @@ set(SOURCES
         db/blob/blob_source.cc
         db/blob/prefetch_buffer_collection.cc
         db/builder.cc
+        db/native_table_builder.cc
         db/c.cc
         db/column_family.cc
         db/hash_compaction_comparator.cc

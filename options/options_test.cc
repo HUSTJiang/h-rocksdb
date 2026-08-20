@@ -1540,10 +1540,15 @@ TEST_F(OptionsTest, CFOptionsComposeImmutable) {
   ColumnFamilyOptions base_opts, new_opts;
   DBOptions dummy;  // Needed to create ImmutableCFOptions
   test::RandomInitCFOptions(&base_opts, dummy, &rnd);
+  base_opts.hash_fanout = 8;
+  base_opts.hash_cuckoo_filter_enabled = false;
   MutableCFOptions m_opts(base_opts);
   ImmutableCFOptions i_opts(base_opts);
   UpdateColumnFamilyOptions(i_opts, &new_opts);
   UpdateColumnFamilyOptions(m_opts, &new_opts);
+  ASSERT_EQ(new_opts.hash_fanout, base_opts.hash_fanout);
+  ASSERT_EQ(new_opts.hash_cuckoo_filter_enabled,
+            base_opts.hash_cuckoo_filter_enabled);
   ASSERT_OK(RocksDBOptionsParser::VerifyCFOptions(config_options, base_opts,
                                                   new_opts));
   delete new_opts.compaction_filter;

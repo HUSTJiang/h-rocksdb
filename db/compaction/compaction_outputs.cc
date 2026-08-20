@@ -156,11 +156,11 @@ IOStatus CompactionOutputs::WriterSyncClose(const Status& input_status,
 
     const auto* cfd = compaction_->column_family_data();
     const auto* table_factory = cfd->ioptions()->table_factory.get();
-    const bool verify_file_size =
-        table_factory != nullptr &&
+    const bool verify_hash_file_size =
+        UsesHashCompaction(cfd) && table_factory != nullptr &&
         (table_factory->IsInstanceOf(TableFactory::kBlockBasedTableName()) ||
          table_factory->IsInstanceOf(TableFactory::kCuckooTableName()));
-    if (verify_file_size) {
+    if (verify_hash_file_size) {
       uint64_t actual_file_size = 0;
       const std::string fname = TableFileName(
           cfd->ioptions()->cf_paths, meta->fd.GetNumber(), meta->fd.GetPathId());

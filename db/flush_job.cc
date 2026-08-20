@@ -901,6 +901,7 @@ Status FlushJob::WriteLevel0Table() {
   const uint32_t hash_fanout = cfd_->ioptions()->hash_fanout;
   const bool hash_split = UsesHashCompaction(cfd_);
   FlushOutputs flush_outputs;
+  bool has_native_output = false;
   uint64_t num_input_entries = 0;
   uint64_t memtable_payload_bytes = 0;
   uint64_t memtable_garbage_bytes = 0;
@@ -1000,9 +1001,7 @@ Status FlushJob::WriteLevel0Table() {
       TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table:output_compression",
                                &output_compression_);
       meta_.oldest_ancester_time = oldest_ancester_time;
-      if (meta_.file_creation_time == kUnknownFileCreationTime) {
-        meta_.file_creation_time = current_time;
-      }
+      meta_.file_creation_time = current_time;
       TEST_SYNC_POINT_CALLBACK(
           "FlushJob::WriteLevel0Table:FileCreationTime", &meta_);
 
@@ -1040,13 +1039,7 @@ Status FlushJob::WriteLevel0Table() {
           s = Status::Corruption(msg);
         }
       }
-      if (s.ok() && meta_.fd.GetFileSize() > 0) {
-        flush_outputs.metas.emplace_back(meta_);
-        flush_outputs.flush_job_info_table_properties = table_properties_;
-      }
-      if (s.ok()) {
-        flush_outputs.blob_file_additions = std::move(blob_file_additions);
-      }
+      has_native_output = s.ok() && meta_.fd.GetFileSize() > 0;
     } else {
       if (kUseSinglePassHashPartitionedFlush) {
       ROCKS_LOG_INFO(db_options_.info_log,
@@ -1443,19 +1436,44 @@ Status FlushJob::WriteLevel0Table() {
   }
   base_->Unref();
 
-  if (s.ok() && !flush_outputs.metas.empty()) {
+  if (s.ok() && (has_native_output || !flush_outputs.metas.empty())) {
     TEST_SYNC_POINT("DBImpl::FlushJob:SSTFileCreated");
-    for (const auto& output_meta : flush_outputs.metas) {
-      edit_->AddFile(0, output_meta);
-    }
-    edit_->SetBlobFileAdditions(std::move(flush_outputs.blob_file_additions));
-
-    if (hash_split) {
+    if (!hash_split) {
+      // Keep the native flush publication path identical to the baseline.
+      edit_->AddFile(
+          0 /* level */, meta_.fd.GetNumber(), meta_.fd.GetPathId(),
+          meta_.fd.GetFileSize(), meta_.smallest, meta_.largest,
+          meta_.fd.smallest_seqno, meta_.fd.largest_seqno,
+          meta_.fd.non_zero_smallest_seqno, meta_.marked_for_compaction,
+          meta_.temperature, meta_.oldest_blob_file_number,
+          meta_.oldest_ancester_time, meta_.file_creation_time,
+          meta_.epoch_number, meta_.file_checksum,
+          meta_.file_checksum_func_name, meta_.unique_id,
+          meta_.compensated_range_deletion_size);
+      edit_->SetBlobFileAdditions(std::move(blob_file_additions));
+    } else {
+      for (const auto& output_meta : flush_outputs.metas) {
+        edit_->AddFile(
+            0 /* level */, output_meta.fd.GetNumber(),
+            output_meta.fd.GetPathId(), output_meta.fd.GetFileSize(),
+            output_meta.smallest, output_meta.largest,
+            output_meta.fd.smallest_seqno, output_meta.fd.largest_seqno,
+            output_meta.fd.non_zero_smallest_seqno,
+            output_meta.marked_for_compaction, output_meta.temperature,
+            output_meta.oldest_blob_file_number,
+            output_meta.oldest_ancester_time, output_meta.file_creation_time,
+            output_meta.epoch_number, output_meta.file_checksum,
+            output_meta.file_checksum_func_name, output_meta.unique_id,
+            output_meta.compensated_range_deletion_size,
+            output_meta.logical_level, output_meta.origin_name);
+      }
+      edit_->SetBlobFileAdditions(
+          std::move(flush_outputs.blob_file_additions));
       edit_->SetHashFilterDelta(flush_outputs.hash_filter_delta);
+      // Keep returning the first file's metadata for existing callers.
+      meta_ = flush_outputs.metas.front();
+      table_properties_ = flush_outputs.flush_job_info_table_properties;
     }
-    // Keep returning the first file's metadata for existing callers.
-    meta_ = flush_outputs.metas.front();
-    table_properties_ = flush_outputs.flush_job_info_table_properties;
   }
   // Piggyback FlushJobInfo on the first first flushed memtable.
   mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
@@ -1473,10 +1491,17 @@ Status FlushJob::WriteLevel0Table() {
                  cfd_->GetName().c_str(), job_context_->job_id,
                  hash_split ? "Hash-split " : "", micros, cpu_micros);
 
-  for (const auto& output_meta : flush_outputs.metas) {
-    stats.bytes_written += output_meta.fd.GetFileSize();
+  if (!hash_split) {
+    if (has_native_output) {
+      stats.bytes_written = meta_.fd.GetFileSize();
+      stats.num_output_files = 1;
+    }
+  } else {
+    for (const auto& output_meta : flush_outputs.metas) {
+      stats.bytes_written += output_meta.fd.GetFileSize();
+    }
+    stats.num_output_files = static_cast<int>(flush_outputs.metas.size());
   }
-  stats.num_output_files = static_cast<int>(flush_outputs.metas.size());
 
   const auto& blobs = edit_->GetBlobFileAdditions();
   for (const auto& blob : blobs) {

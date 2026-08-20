@@ -71,6 +71,19 @@ class TableFileFinalizer {
       TableProperties*, Env::WriteLifeTimeHint, const std::string*,
       BlobFileCompletionCallback*, Version*, uint64_t*, uint64_t*, uint64_t*,
       HashFilterDelta*, TableFileFinalizer*);
+  friend Status BuildHashTable(
+      const std::string&, VersionSet*, const ImmutableDBOptions&,
+      const TableBuilderOptions&, const FileOptions&, TableCache*,
+      InternalIterator*,
+      std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>,
+      FileMetaData*, std::vector<BlobFileAddition>*,
+      std::vector<SequenceNumber>, SequenceNumber, SequenceNumber,
+      SnapshotChecker*, bool, InternalStats*, IOStatus*,
+      const std::shared_ptr<IOTracer>&, BlobFileCreationReason,
+      const SeqnoToTimeMapping&, EventLogger*, int, Env::IOPriority,
+      TableProperties*, Env::WriteLifeTimeHint, const std::string*,
+      BlobFileCompletionCallback*, Version*, uint64_t*, uint64_t*, uint64_t*,
+      HashFilterDelta*, TableFileFinalizer*);
 
   TableFileFinalizer(std::function<Status()> finalize,
                      std::function<void()> accumulate_io_stats);
@@ -117,5 +130,32 @@ extern Status BuildTable(
     uint64_t* memtable_garbage_bytes = nullptr,
     HashFilterDelta* hash_filter_delta = nullptr,
     TableFileFinalizer* table_file_finalizer = nullptr);
+
+// Native RocksDB table-building path. Hash Index output is deliberately kept
+// out of this implementation so all other CFs retain the baseline behavior.
+extern Status BuildNativeTable(
+    const std::string& dbname, VersionSet* versions,
+    const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
+    const FileOptions& file_options, TableCache* table_cache,
+    InternalIterator* iter,
+    std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>
+        range_del_iters,
+    FileMetaData* meta, std::vector<BlobFileAddition>* blob_file_additions,
+    std::vector<SequenceNumber> snapshots,
+    SequenceNumber earliest_write_conflict_snapshot,
+    SequenceNumber job_snapshot, SnapshotChecker* snapshot_checker,
+    bool paranoid_file_checks, InternalStats* internal_stats,
+    IOStatus* io_status, const std::shared_ptr<IOTracer>& io_tracer,
+    BlobFileCreationReason blob_creation_reason,
+    const SeqnoToTimeMapping& seqno_to_time_mapping,
+    EventLogger* event_logger = nullptr, int job_id = 0,
+    const Env::IOPriority io_priority = Env::IO_HIGH,
+    TableProperties* table_properties = nullptr,
+    Env::WriteLifeTimeHint write_hint = Env::WLTH_NOT_SET,
+    const std::string* full_history_ts_low = nullptr,
+    BlobFileCompletionCallback* blob_callback = nullptr,
+    Version* version = nullptr, uint64_t* num_input_entries = nullptr,
+    uint64_t* memtable_payload_bytes = nullptr,
+    uint64_t* memtable_garbage_bytes = nullptr);
 
 }  // namespace ROCKSDB_NAMESPACE

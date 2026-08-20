@@ -1999,7 +1999,35 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
       if (meta.fd.GetFileSize() == 0) {
         continue;
       }
-      edit->AddFile(level, meta);
+      if (!UsesHashCompaction(cfd)) {
+        // Keep the native recovery publication path exact. In particular, the
+        // baseline uses the scalar overload here, so runtime reader handles in
+        // FileMetaData are not copied into the VersionEdit.
+        edit->AddFile(
+            level, meta.fd.GetNumber(), meta.fd.GetPathId(),
+            meta.fd.GetFileSize(), meta.smallest, meta.largest,
+            meta.fd.smallest_seqno, meta.fd.largest_seqno,
+            meta.fd.non_zero_smallest_seqno, meta.marked_for_compaction,
+            meta.temperature, meta.oldest_blob_file_number,
+            meta.oldest_ancester_time, meta.file_creation_time,
+            meta.epoch_number, meta.file_checksum,
+            meta.file_checksum_func_name, meta.unique_id,
+            meta.compensated_range_deletion_size);
+      } else {
+        // Hash layout fields are persistent MANIFEST metadata. Publish them
+        // explicitly without making the native overload hash-aware.
+        edit->AddFile(
+            level, meta.fd.GetNumber(), meta.fd.GetPathId(),
+            meta.fd.GetFileSize(), meta.smallest, meta.largest,
+            meta.fd.smallest_seqno, meta.fd.largest_seqno,
+            meta.fd.non_zero_smallest_seqno, meta.marked_for_compaction,
+            meta.temperature, meta.oldest_blob_file_number,
+            meta.oldest_ancester_time, meta.file_creation_time,
+            meta.epoch_number, meta.file_checksum,
+            meta.file_checksum_func_name, meta.unique_id,
+            meta.compensated_range_deletion_size, meta.logical_level,
+            meta.origin_name);
+      }
       bytes_written += meta.fd.GetFileSize();
       num_output_files++;
     }

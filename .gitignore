@@ -95,7 +95,8 @@ fuzz/proto/gen/
 fuzz/crash-*
 
 cmake-build-*
-build*
+build/
+build-*/
 third-party/folly/
 diffs.txt
 

@@ -1075,6 +1075,14 @@ struct SubBatchCounter : public WriteBatch::Handler {
     AddKey(cf, key);
     return Status::OK();
   }
+  Status DeleteRangeCF(uint32_t cf, const Slice& begin_key,
+                       const Slice& /*end_key*/) override {
+    // A range tombstone consumes one sequence slot. Hash index ranges are
+    // expanded before this handler is used; this covers ordinary CF ranges
+    // that remain in a mixed batch.
+    AddKey(cf, begin_key);
+    return Status::OK();
+  }
   Status MergeCF(uint32_t cf, const Slice& key, const Slice&) override {
     AddKey(cf, key);
     return Status::OK();

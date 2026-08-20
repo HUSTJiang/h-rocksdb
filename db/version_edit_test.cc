@@ -135,7 +135,30 @@ TEST_F(VersionEditTest, EncodeDecodeLogicalLevel) {
   VersionEdit parsed;
   ASSERT_OK(parsed.DecodeFrom(encoded));
   ASSERT_EQ(1u, parsed.GetNewFiles().size());
-  ASSERT_EQ(3u, parsed.GetNewFiles()[0].second.logical_level);
+  const FileMetaData& added = parsed.GetNewFiles()[0].second;
+  ASSERT_EQ(3u, added.logical_level);
+  ASSERT_EQ(nullptr, added.fd.table_reader);
+  ASSERT_EQ(nullptr, added.table_reader_handle);
+  ASSERT_FALSE(added.being_compacted);
+}
+
+TEST_F(VersionEditTest, MetadataAddFileClearsRuntimeState) {
+  FileMetaData f;
+  f.fd = FileDescriptor(300, 0, 100, 1, 2);
+  f.fd.table_reader = reinterpret_cast<TableReader*>(0x1234);
+  f.table_reader_handle = reinterpret_cast<Cache::Handle*>(0x5678);
+  f.being_compacted = true;
+
+  VersionEdit edit;
+  edit.AddFile(1, f);
+
+  ASSERT_EQ(1u, edit.GetNewFiles().size());
+  const FileMetaData& added = edit.GetNewFiles()[0].second;
+  ASSERT_EQ(nullptr, added.fd.table_reader);
+  ASSERT_EQ(nullptr, added.table_reader_handle);
+  ASSERT_FALSE(added.being_compacted);
+  ASSERT_EQ(f.logical_level, added.logical_level);
+  ASSERT_EQ(f.origin_name, added.origin_name);
 }
 
 TEST_F(VersionEditTest, ScalarAddFilePreservesLogicalLevel) {
@@ -149,6 +172,13 @@ TEST_F(VersionEditTest, ScalarAddFilePreservesLogicalLevel) {
                kUnknownFileCreationTime, 300 /* epoch_number */,
                kUnknownFileChecksum, kUnknownFileChecksumFuncName,
                kNullUniqueId64x2, 0, /*logical_level=*/3);
+
+  ASSERT_EQ(1u, edit.GetNewFiles().size());
+  const FileMetaData& added = edit.GetNewFiles()[0].second;
+  ASSERT_EQ(3u, added.logical_level);
+  ASSERT_EQ(nullptr, added.fd.table_reader);
+  ASSERT_EQ(nullptr, added.table_reader_handle);
+  ASSERT_FALSE(added.being_compacted);
 
   std::string encoded;
   edit.EncodeTo(&encoded);

@@ -309,10 +309,11 @@ class CompactionIterator {
       SequenceNumber in, SequenceNumber* prev_snapshot);
 
   inline bool KeyCommitted(SequenceNumber sequence) {
-    return current_key_state_ == KeyState::kCommittedAndInJobSnapshot ||
-           snapshot_checker_ == nullptr ||
-           snapshot_checker_->CheckInSnapshot(sequence, job_snapshot_) ==
-               SnapshotCheckerResult::kInSnapshot;
+    // A null checker is the ordinary RocksDB path: there is no transactional
+    // state outside the sequence-number snapshots, so the key is committed.
+    // Keep kUnknown conservative only when a transaction-aware checker exists.
+    return snapshot_checker_ == nullptr ||
+           GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
   }
 
   inline KeyState GetKeyState(SequenceNumber sequence) {

@@ -219,12 +219,13 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
   explicit BlockBasedTablePropertiesCollector(
       BlockBasedTableOptions::IndexType index_type,
       BlockBasedTableOptions::IndexShorteningMode index_shortening,
-      bool whole_key_filtering,
-      bool prefix_filtering)
+      bool whole_key_filtering, bool prefix_filtering,
+      bool _record_index_shortening)
       : index_type_(index_type),
         index_shortening_(index_shortening),
         whole_key_filtering_(whole_key_filtering),
-        prefix_filtering_(prefix_filtering) {}
+        prefix_filtering_(prefix_filtering),
+        record_index_shortening_(_record_index_shortening) {}
 
   Status InternalAdd(const Slice& /*key*/, const Slice& /*value*/,
                      uint64_t /*file_size*/) override {
@@ -245,10 +246,15 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
     std::string val;
     PutFixed32(&val, static_cast<uint32_t>(index_type_));
     properties->insert({BlockBasedTablePropertyNames::kIndexType, val});
-    val.clear();
-    PutFixed32(&val, static_cast<uint32_t>(index_shortening_));
-    properties->insert(
-        {BlockBasedTablePropertyNames::kIndexShorteningMode, val});
+    // Only hash-routed index tables need the shortening mode recorded. Native
+    // tables must keep byte-identical property blocks to the baseline format;
+    // the reader's default equals the value we would have written anyway.
+    if (record_index_shortening_) {
+      val.clear();
+      PutFixed32(&val, static_cast<uint32_t>(index_shortening_));
+      properties->insert(
+          {BlockBasedTablePropertyNames::kIndexShorteningMode, val});
+    }
     properties->insert({BlockBasedTablePropertyNames::kWholeKeyFiltering,
                         whole_key_filtering_ ? kPropTrue : kPropFalse});
     properties->insert({BlockBasedTablePropertyNames::kPrefixFiltering,
@@ -271,6 +277,7 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
   BlockBasedTableOptions::IndexShorteningMode index_shortening_;
   bool whole_key_filtering_;
   bool prefix_filtering_;
+  bool record_index_shortening_;
 };
 
 struct BlockBasedTableBuilder::Rep {
@@ -569,7 +576,9 @@ struct BlockBasedTableBuilder::Rep {
     table_properties_collectors.emplace_back(
         new BlockBasedTablePropertiesCollector(
             table_options.index_type, table_options.index_shortening,
-            table_options.whole_key_filtering, moptions.prefix_extractor != nullptr));
+            table_options.whole_key_filtering,
+            moptions.prefix_extractor != nullptr,
+            ShouldBuildHashRouteShard(tbo)));
     const Comparator* ucmp = tbo.internal_comparator.user_comparator();
     assert(ucmp);
     if (ucmp->timestamp_size() > 0) {
