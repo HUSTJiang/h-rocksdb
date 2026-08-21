@@ -1,1000 +1,229 @@
-                UNION ALL 
-                SELECT oid FROM pg_partition WHERE parentid = relOid
-                UNION ALL 
-                SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
-                WHERE n.nspname = 'data_redis' AND (
-                    c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
-                    OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
-                    OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
-                )
-            )
-            SELECT COALESCE(
-                (SELECT CASE WHEN relkind = 'i' THEN 'Index ' ELSE 'Relation ' END || relname FROM pg_class WHERE oid = l.relation LIMIT 1),
-                (SELECT 'Partition ' || relname FROM pg_partition WHERE oid = l.relation LIMIT 1),
-                'Unknown Object'
-            )
-            FROM pg_locks l 
-            WHERE l.pid = v_lock_pid AND l.mode = 'AccessExclusiveLock' AND l.granted = true 
-            AND l.relation IN (
-                SELECT oid FROM target_oids
-                UNION ALL 
-                SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
-            ) LIMIT 1
-        );
+2026/08/21-19:41:09.572116 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
+2026/08/21-19:41:09.572169 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
+2026/08/21-19:41:09.572177 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
+2026/08/21-19:41:17.616506 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:17.628569 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.730950 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.741877 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.754940 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.756072 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
+2026/08/21-19:41:23.775063 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.785002 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.800483 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.803143 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.817383 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.822639 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.824034 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s prepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.825337 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10413] has no write, no need to commit
+2026/08/21-19:41:29.914625 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:29.926356 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:29.932110 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:41.251775 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10443]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:41.269725 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10444]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:47.435234 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:47.445885 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:47.455489 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:47.464894 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:47.474875 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:47.484404 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:42:17.411599 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
+2026/08/21-19:42:17.413109 140259528537856 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63502920. Immutable memtables: 0.
+2026/08/21-19:42:17.413427 140258350876416 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:17.413606 140258350876416 (Original Log Time 2026/08/21-19:42:17.413380) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:17.413627 140258350876416 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63502920
+2026/08/21-19:42:17.413669 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312537413654, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 32, "num_deletes": 14, "total_data_size": 1112, "memory_usage": 1345928, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:17.413682 140258350876416 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
+2026/08/21-19:42:28.167724 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312548167656, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502921, "file_size": 1457, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 22, "largest_seqno": 87, "non_zero_smallest_seqno": 22, "table_properties": {"data_size": 161, "index_size": 36, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 312, "raw_average_key_size": 26, "raw_value_size": 72, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 12, "num_filter_entries": 6, "num_deletions": 6, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502921, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:33.796451 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312553796393, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502922, "file_size": 1327, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 48, "largest_seqno": 51, "non_zero_smallest_seqno": 48, "table_properties": {"data_size": 60, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502922, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:39.376212 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312559376143, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502923, "file_size": 1362, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 8, "largest_seqno": 18, "non_zero_smallest_seqno": 8, "table_properties": {"data_size": 87, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 104, "raw_average_key_size": 26, "raw_value_size": 24, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 4, "num_filter_entries": 4, "num_deletions": 2, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502923, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:44.938916 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312564938843, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502924, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 44, "largest_seqno": 44, "non_zero_smallest_seqno": 44, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502924, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:44.939299 140258350876416 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 27525706 microseconds, and 184675 cpu microseconds.
+2026/08/21-19:42:44.957418 140258350876416 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468928 succeed
+2026/08/21-19:42:44.957465 140258350876416 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64469440 succeed
+2026/08/21-19:42:45.001380 140258350876416 (Original Log Time 2026/08/21-19:42:44.939117) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502921: 1457 bytes OK
+2026/08/21-19:42:45.001400 140258350876416 (Original Log Time 2026/08/21-19:42:44.939120) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502922: 1327 bytes OK
+2026/08/21-19:42:45.001408 140258350876416 (Original Log Time 2026/08/21-19:42:44.939121) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502923: 1362 bytes OK
+2026/08/21-19:42:45.001415 140258350876416 (Original Log Time 2026/08/21-19:42:44.939129) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502924: 1312 bytes OK
+2026/08/21-19:42:45.001421 140258350876416 (Original Log Time 2026/08/21-19:42:44.939339) [db/memtable_list.cc:527] [index] Level-0 commit table #63502921 started
+2026/08/21-19:42:45.001428 140258350876416 (Original Log Time 2026/08/21-19:42:44.957797) [db/memtable_list.cc:727] [index] Level-0 commit table #63502921: memtable #1 done
+2026/08/21-19:42:45.001434 140258350876416 (Original Log Time 2026/08/21-19:42:44.957919) EVENT_LOG_v1 {"time_micros": 1787312564957904, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [4, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:45.001440 140258350876416 (Original Log Time 2026/08/21-19:42:44.958051) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[4 0 0 0 0] max score 0.25
+2026/08/21-19:42:45.001675 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
+2026/08/21-19:42:45.001703 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
+2026/08/21-19:42:45.004302 140259528537856 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63502920. Immutable memtables: 0.
+2026/08/21-19:42:45.004698 140258342483712 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:45.004798 140258342483712 (Original Log Time 2026/08/21-19:42:45.004684) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:45.004820 140258342483712 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63502920
+2026/08/21-19:42:45.004864 140258342483712 EVENT_LOG_v1 {"time_micros": 1787312565004856, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 33, "num_deletes": 0, "total_data_size": 3234, "memory_usage": 5374616, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:45.004877 140258342483712 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63502925: started
+2026/08/21-19:42:45.424723 140258342483712 EVENT_LOG_v1 {"time_micros": 1787312565424654, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63502925, "file_size": 1997, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 7, "largest_seqno": 91, "non_zero_smallest_seqno": 7, "table_properties": {"data_size": 315, "index_size": 46, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 540, "raw_average_key_size": 27, "raw_value_size": 1053, "raw_average_value_size": 52, "num_data_blocks": 1, "num_entries": 20, "num_filter_entries": 8, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312565, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502925, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:45.424955 140258342483712 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 420166 microseconds, and 3344 cpu microseconds.
+2026/08/21-19:42:45.425437 140258342483712 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64471064 succeed
+2026/08/21-19:42:45.425478 140258342483712 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64471240 succeed
+2026/08/21-19:42:45.470503 140258342483712 (Original Log Time 2026/08/21-19:42:45.424997) [db/memtable_list.cc:527] [delta] Level-0 commit table #63502925 started
+2026/08/21-19:42:45.470523 140258342483712 (Original Log Time 2026/08/21-19:42:45.425768) [db/memtable_list.cc:727] [delta] Level-0 commit table #63502925: memtable #1 done
+2026/08/21-19:42:45.470532 140258342483712 (Original Log Time 2026/08/21-19:42:45.425853) EVENT_LOG_v1 {"time_micros": 1787312565425838, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:45.470539 140258342483712 (Original Log Time 2026/08/21-19:42:45.425927) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
+2026/08/21-19:42:45.470610 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
+2026/08/21-19:42:45.470634 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
+2026/08/21-19:42:45.470779 140259528537856 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63502920. Immutable memtables: 0.
+2026/08/21-19:42:45.471097 140258308912896 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:45.471211 140258308912896 (Original Log Time 2026/08/21-19:42:45.471083) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:45.471231 140258308912896 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63502920
+2026/08/21-19:42:45.471278 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312565471267, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:45.471294 140258308912896 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63502926: started
+2026/08/21-19:42:45.845293 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312565845228, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63502926, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 13, "largest_seqno": 90, "non_zero_smallest_seqno": 13, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312565, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502926, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:45.845486 140258308912896 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 374286 microseconds, and 9716 cpu microseconds.
+2026/08/21-19:42:45.845972 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64473472 succeed
+2026/08/21-19:42:45.846017 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64473632 succeed
+2026/08/21-19:42:45.890110 140258308912896 (Original Log Time 2026/08/21-19:42:45.845525) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63502926 started
+2026/08/21-19:42:45.890145 140258308912896 (Original Log Time 2026/08/21-19:42:45.846258) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63502926: memtable #1 done
+2026/08/21-19:42:45.890153 140258308912896 (Original Log Time 2026/08/21-19:42:45.846354) EVENT_LOG_v1 {"time_micros": 1787312565846338, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:45.890160 140258308912896 (Original Log Time 2026/08/21-19:42:45.846429) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
+2026/08/21-19:42:45.890283 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
+2026/08/21-19:42:45.890330 140259528537856 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
+2026/08/21-19:42:45.890677 140259528537856 [db/version_set.cc:6903] Creating manifest 63502927 (previous manifest 4)
+2026/08/21-19:42:45.892744 140259528537856 [db/version_set.cc:6990] Write manifest 63502927 and update log lsn 64473632 succeed
+2026/08/21-19:42:45.893258 140259528537856 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059594/MANIFEST-63502927 write to xlog succeed, size = 1026
+2026/08/21-19:42:45.893340 140259528537856 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63502927 succeed
+2026/08/21-19:42:45.893548 140259528537856 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
+2026/08/21-19:42:51.966960 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
+2026/08/21-19:42:51.967042 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
+2026/08/21-19:42:51.967260 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
+2026/08/21-19:42:52.269970 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
 
-        name := 'Error'; value := COALESCE(v_locked_rel, 'Unknown object') || ' holds AccessExclusiveLock (Level 8 Lock)'; RETURN NEXT;
-        name := 'Locking PID'; value := v_lock_pid::text; RETURN NEXT;
-        name := 'Locking Query'; value := COALESCE(substring(v_lock_query, 1, 150), 'Unknown or Implicitly Locked'); RETURN NEXT;
-        RETURN;
-    END IF;
 
-    BEGIN
-        EXECUTE 'SELECT redis_mode, redistributed FROM public.pgxc_redistb WHERE pcrelid = $1' 
-        INTO v_redis_mode, v_is_redistributed USING relOid;
-    EXCEPTION WHEN OTHERS THEN v_redis_mode := 'normal'; v_is_redistributed := 'n'; END;
 
-    v_table_type := CASE 
-        WHEN v_relkind = 'f' THEN 'Foreign Table'
-        WHEN v_reloptions LIKE '%colversion=3.0%' THEN 'Column-store V3'
-        WHEN v_reloptions LIKE '%colversion=2.0%' THEN 'Column-store V2'
-        ELSE 'Row-store' END;
 
-    IF v_is_redistributed = 'y' THEN
-        BEGIN
-            SELECT start_time, COALESCE(cost::interval, finish_time - start_time) 
-            INTO v_start_time, v_duration
-            FROM public.redis_progress_detail
-            WHERE table_name = v_relname OR table_name = v_nspname || '.' || v_relname
-            ORDER BY start_time DESC LIMIT 1;
-        EXCEPTION WHEN OTHERS THEN
-            v_start_time := NULL; v_duration := NULL;
-        END;
-        IF v_start_time IS NULL THEN
-            BEGIN
-                SELECT ctime, mtime - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = relOid;
-            EXCEPTION WHEN OTHERS THEN
-                v_start_time := NULL; v_duration := NULL;
-            END;
-        END IF;
 
-        name := '0.Total process'; value := ''; RETURN NEXT;
-        name := ' Table Name'; value := v_relname; RETURN NEXT;
-        name := ' Temp Table Name'; value := 'data_redis.data_redis_tmp_' || relOid; RETURN NEXT;
-        name := ' Table Type'; value := v_table_type; RETURN NEXT;
-        name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
-        name := ' Current Phase'; value := S_COMPLETED; RETURN NEXT;
-        name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
-        name := ' Duration'; value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
-        name := ' Total Progress Bar'; value := '100%'; RETURN NEXT; 
-        RETURN;
-    END IF;
+2026/08/21-19:41:12.683673 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
+2026/08/21-19:41:12.683714 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
+2026/08/21-19:41:12.683724 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
+2026/08/21-19:41:17.628581 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:17.642391 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s prepared batch has no write, no need to flush to db
+2026/08/21-19:41:17.643883 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10398] has no write, no need to commit
+2026/08/21-19:41:23.741889 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.754948 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.756105 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
+2026/08/21-19:41:23.785015 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.803156 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.817395 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:23.822650 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:29.932122 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
+2026/08/21-19:41:29.935061 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s prepared batch has no write, no need to flush to db
+2026/08/21-19:41:29.936305 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10425] has no write, no need to commit
+2026/08/21-19:42:17.406077 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
+2026/08/21-19:42:17.407685 140259018962688 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63171256. Immutable memtables: 0.
+2026/08/21-19:42:17.409217 140258384447232 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:17.409791 140258384447232 (Original Log Time 2026/08/21-19:42:17.409180) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:17.409860 140258384447232 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63171256
+2026/08/21-19:42:17.410038 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312537409966, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 8, "num_deletes": 3, "total_data_size": 284, "memory_usage": 1344640, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:17.410098 140258384447232 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
+2026/08/21-19:42:28.171231 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312548171164, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171258, "file_size": 1326, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 20, "largest_seqno": 23, "non_zero_smallest_seqno": 20, "table_properties": {"data_size": 59, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171258, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:33.753027 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312553752975, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171259, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 10, "largest_seqno": 10, "non_zero_smallest_seqno": 10, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171259, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:34.241641 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312554241567, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171260, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 29, "largest_seqno": 29, "non_zero_smallest_seqno": 29, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171260, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:34.241985 140258384447232 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 16832317 microseconds, and 134170 cpu microseconds.
+2026/08/21-19:42:34.256422 140258384447232 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467320 succeed
+2026/08/21-19:42:34.256464 140258384447232 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467720 succeed
+2026/08/21-19:42:34.310863 140258384447232 (Original Log Time 2026/08/21-19:42:34.241829) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171258: 1326 bytes OK
+2026/08/21-19:42:34.310885 140258384447232 (Original Log Time 2026/08/21-19:42:34.241832) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171259: 1312 bytes OK
+2026/08/21-19:42:34.310893 140258384447232 (Original Log Time 2026/08/21-19:42:34.241833) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171260: 1312 bytes OK
+2026/08/21-19:42:34.310900 140258384447232 (Original Log Time 2026/08/21-19:42:34.242043) [db/memtable_list.cc:527] [index] Level-0 commit table #63171258 started
+2026/08/21-19:42:34.310906 140258384447232 (Original Log Time 2026/08/21-19:42:34.256721) [db/memtable_list.cc:727] [index] Level-0 commit table #63171258: memtable #1 done
+2026/08/21-19:42:34.310913 140258384447232 (Original Log Time 2026/08/21-19:42:34.256825) EVENT_LOG_v1 {"time_micros": 1787312554256811, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [3, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:34.310919 140258384447232 (Original Log Time 2026/08/21-19:42:34.256945) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[3 0 0 0 0] max score 0.25
+2026/08/21-19:42:34.311167 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
+2026/08/21-19:42:34.311203 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
+2026/08/21-19:42:34.313671 140259018962688 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63171256. Immutable memtables: 0.
+2026/08/21-19:42:34.314057 140258275342080 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:34.314201 140258275342080 (Original Log Time 2026/08/21-19:42:34.314043) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:34.314223 140258275342080 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63171256
+2026/08/21-19:42:34.314273 140258275342080 EVENT_LOG_v1 {"time_micros": 1787312554314262, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 14, "num_deletes": 0, "total_data_size": 899, "memory_usage": 5371816, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:34.314289 140258275342080 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63171261: started
+2026/08/21-19:42:39.834143 140258275342080 EVENT_LOG_v1 {"time_micros": 1787312559834049, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63171261, "file_size": 1791, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 37, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 112, "index_size": 45, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 180, "raw_average_key_size": 18, "raw_value_size": 167, "raw_average_value_size": 16, "num_data_blocks": 1, "num_entries": 10, "num_filter_entries": 1, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312554, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171261, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:39.834383 140258275342080 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 5520195 microseconds, and 42811 cpu microseconds.
+2026/08/21-19:42:39.834884 140258275342080 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468464 succeed
+2026/08/21-19:42:39.834924 140258275342080 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468640 succeed
+2026/08/21-19:42:39.880122 140258275342080 (Original Log Time 2026/08/21-19:42:39.834424) [db/memtable_list.cc:527] [delta] Level-0 commit table #63171261 started
+2026/08/21-19:42:39.880150 140258275342080 (Original Log Time 2026/08/21-19:42:39.835258) [db/memtable_list.cc:727] [delta] Level-0 commit table #63171261: memtable #1 done
+2026/08/21-19:42:39.880158 140258275342080 (Original Log Time 2026/08/21-19:42:39.835349) EVENT_LOG_v1 {"time_micros": 1787312559835329, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:39.880165 140258275342080 (Original Log Time 2026/08/21-19:42:39.835425) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
+2026/08/21-19:42:39.880244 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
+2026/08/21-19:42:39.880272 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
+2026/08/21-19:42:39.880418 140259018962688 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63171256. Immutable memtables: 0.
+2026/08/21-19:42:39.880717 140258334091008 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:39.880828 140258334091008 (Original Log Time 2026/08/21-19:42:39.880704) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:39.880845 140258334091008 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63171256
+2026/08/21-19:42:39.880887 140258334091008 EVENT_LOG_v1 {"time_micros": 1787312559880878, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:39.880901 140258334091008 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63171262: started
+2026/08/21-19:42:45.484802 140258334091008 EVENT_LOG_v1 {"time_micros": 1787312565484751, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63171262, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 36, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312559, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171262, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:45.484921 140258334091008 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 5604104 microseconds, and 36100 cpu microseconds.
+2026/08/21-19:42:45.485232 140258334091008 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64472272 succeed
+2026/08/21-19:42:45.485272 140258334091008 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64472432 succeed
+2026/08/21-19:42:45.536824 140258334091008 (Original Log Time 2026/08/21-19:42:45.484947) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63171262 started
+2026/08/21-19:42:45.536851 140258334091008 (Original Log Time 2026/08/21-19:42:45.485435) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63171262: memtable #1 done
+2026/08/21-19:42:45.536859 140258334091008 (Original Log Time 2026/08/21-19:42:45.485504) EVENT_LOG_v1 {"time_micros": 1787312565485486, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:45.536866 140258334091008 (Original Log Time 2026/08/21-19:42:45.485558) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
+2026/08/21-19:42:45.536958 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
+2026/08/21-19:42:45.536991 140259018962688 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
+2026/08/21-19:42:45.537262 140259018962688 [db/version_set.cc:6903] Creating manifest 63171263 (previous manifest 4)
+2026/08/21-19:42:45.539000 140259018962688 [db/version_set.cc:6990] Write manifest 63171263 and update log lsn 64472432 succeed
+2026/08/21-19:42:45.539458 140259018962688 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059596/MANIFEST-63171263 write to xlog succeed, size = 914
+2026/08/21-19:42:45.539533 140259018962688 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63171263 succeed
+2026/08/21-19:42:45.539727 140259018962688 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
+2026/08/21-19:42:51.347591 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
+2026/08/21-19:42:51.347688 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
+2026/08/21-19:42:51.347900 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
+2026/08/21-19:42:51.654470 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
 
-    BEGIN
-        EXECUTE 'SELECT stage FROM data_redis.redis_rel_stage_info WHERE relid = $1' 
-        INTO v_stage_val USING relOid;
-    EXCEPTION WHEN OTHERS THEN v_stage_val := 0; END;
-    IF (v_is_redistributed IS NULL OR v_is_redistributed = 'n') AND (v_stage_val IS NULL OR v_stage_val = 0) THEN
-        name := '0.Total process'; value := ''; RETURN NEXT;
-        name := ' Table Name'; value := v_relname; RETURN NEXT;
-        name := ' Current Phase'; value := S_NOT_STARTED; RETURN NEXT;
-        name := ' Total Progress Bar'; value := '0%'; RETURN NEXT; RETURN;
-    END IF;
 
-    SELECT (count(*) > 0) INTO v_job_alive FROM pg_stat_activity WHERE application_name LIKE 'gs_redis%';
-    v_global_status := CASE 
-        WHEN v_stage_val > 0 AND NOT v_job_alive THEN S_PENDING 
-        WHEN v_stage_val > 0 THEN S_RUNNING ELSE S_NOT_STARTED END;
 
-    BEGIN
-        EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
-        INTO tab_size USING v_nspname, v_relname;
-    EXCEPTION WHEN OTHERS THEN tab_size := 0; END;
 
-    v_tmp_relname := 'data_redis_tmp_' || relOid;
-    BEGIN
-        SELECT oid INTO tmpTableOid FROM pg_class WHERE relname = v_tmp_relname
-        AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'data_redis');
-    EXCEPTION WHEN OTHERS THEN tmpTableOid := NULL; END;
 
-    IF tmpTableOid IS NOT NULL THEN
-        BEGIN
-            EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
-            INTO tmp_tab_size USING 'data_redis', v_tmp_relname;
-        EXCEPTION WHEN OTHERS THEN tmp_tab_size := 0; END;
-        
-        BEGIN
-            SELECT ctime, now() - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = tmpTableOid;
-        EXCEPTION WHEN OTHERS THEN 
-            v_start_time := NULL; v_duration := NULL;
-        END;
-        
-        BEGIN tab_idx_size := pg_indexes_size(relOid); EXCEPTION WHEN OTHERS THEN tab_idx_size := 0; END;
-        BEGIN tmp_idx_size := pg_indexes_size(tmpTableOid); EXCEPTION WHEN OTHERS THEN tmp_idx_size := 0; END;
-
-        adj_tmp_tab_size := LEAST(tmp_tab_size, tab_size);
-        adj_tmp_idx_size := LEAST(tmp_idx_size, tab_idx_size);
-        v_base_progress := LEAST(100, (adj_tmp_tab_size * 100 / GREATEST(tab_size, 1))::int);
-        v_idx_progress := LEAST(100, (adj_tmp_idx_size * 100 / GREATEST(tab_idx_size, 1))::int);  
-        IF v_stage_val > 4 THEN v_base_progress := 100; END IF;
-        IF v_stage_val > 6 THEN v_idx_progress := 100; END IF;
-        v_progress_val := LEAST(100, ((adj_tmp_tab_size + adj_tmp_idx_size) * 100 / GREATEST(tab_size + tab_idx_size, 1))::int);
-        IF v_stage_val BETWEEN 2 AND 4 THEN
-            v_rate_val := tmp_tab_size / GREATEST(extract(epoch FROM v_duration), 1);
-            IF v_rate_val > 0 THEN
-                v_remaining_bytes := GREATEST(0, tab_size - adj_tmp_tab_size);
-                v_base_est_display := (regexp_split_to_array(((v_remaining_bytes / v_rate_val)::text || ' second')::interval::text, '\.'))[1];
-            END IF;
-        ELSIF v_stage_val BETWEEN 5 AND 6 THEN
-            SELECT min(ctime) INTO v_idx_start_time FROM pg_object 
-            WHERE object_oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = tmpTableOid) AND object_type = 'INDEX';
-            
-            IF v_idx_start_time IS NOT NULL THEN
-                v_idx_rate_val := tmp_idx_size / GREATEST(extract(epoch FROM (now() - v_idx_start_time)), 1);
-                
-                IF v_idx_rate_val > 0 THEN
-                    v_remaining_bytes := GREATEST(0, tab_idx_size - adj_tmp_idx_size);
-                    v_idx_est_display := (regexp_split_to_array(((v_remaining_bytes / v_idx_rate_val)::text || ' second')::interval::text, '\.'))[1];
-                    v_idx_rate_display := pg_size_pretty(v_idx_rate_val::bigint) || '/s';
-                END IF;
-            END IF;
-            v_base_est_display := 'Completed';
-        END IF;
-    END IF;
-
-    SELECT count(*) INTO total_parts FROM pg_partition WHERE parentid = relOid AND parttype = 'p';
-    IF total_parts > 0 THEN
-        BEGIN
-            EXECUTE 'SELECT count(*) FROM data_redis.redis_part_stage_info WHERE relid = $1' INTO done_parts USING relOid;
-            IF done_parts = 0 AND tmpTableOid IS NOT NULL THEN
-                SELECT count(*) INTO done_parts FROM pg_partition 
-                WHERE parentid = tmpTableOid AND parttype = 'p' AND (reltuples > 0 OR relpages > 0);
-            END IF;
-            IF done_parts = 0 AND v_base_progress > 0 THEN
-                 done_parts := GREATEST(1, (total_parts * v_base_progress / 100)::integer);
-            END IF;
-            IF v_stage_val > 4 THEN done_parts := total_parts; END IF;
-        EXCEPTION WHEN OTHERS THEN done_parts := 0; END;
-        v_part_display := done_parts || ' / ' || total_parts;
-    ELSE v_part_display := 'N/A (Non-partitioned)'; END IF;
-
-    name := ' 0.Total process'; value := ''; RETURN NEXT;
-    name := ' Table Name'; value := v_relname; RETURN NEXT;
-    name := ' Temp Table Name'; value := 'data_redis.' || v_tmp_relname; RETURN NEXT;
-    name := ' Table Type'; value := v_table_type; RETURN NEXT;
-    name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
-    name := ' Current Phase'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 THEN 'Baseline' 
-                                            WHEN v_stage_val BETWEEN 5 AND 6 THEN 'Indexing'
-                                            WHEN v_stage_val BETWEEN 7 AND 10 THEN 'Increment'
-                                            ELSE 'Preparation' END; RETURN NEXT;
-    name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
-    name := ' Duration';   value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
-    name := ' Total Progress Bar'; value := v_progress_val || '%'; RETURN NEXT;
-
-    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
-    name := ' 1.Baseline'; value := ''; RETURN NEXT;
-    name := ' Phase Status'; value := CASE WHEN v_stage_val > 4 THEN S_COMPLETED ELSE v_global_status END; RETURN NEXT;
-    name := ' Partitions Done/Total'; value := v_part_display; RETURN NEXT;
-    name := ' Data Size New/Old'; value := pg_size_pretty(adj_tmp_tab_size) || ' / ' || pg_size_pretty(tab_size); RETURN NEXT;
-    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 AND v_global_status = S_RUNNING THEN pg_size_pretty(v_rate_val::bigint) || '/s' ELSE 'N/A' END; RETURN NEXT;
-    name := ' Estimated Time'; value := v_base_est_display; RETURN NEXT;
-    name := ' Phase Progress Bar'; value := v_base_progress::text || '%'; RETURN NEXT;
-    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
-    name := ' 2.Index'; value := ''; RETURN NEXT;
-    name := ' Phase Status'; value := CASE WHEN v_stage_val > 6 THEN S_COMPLETED WHEN v_stage_val < 5 THEN S_NOT_STARTED ELSE v_global_status END; RETURN NEXT;
-    name := ' Index Size New/Old'; value := pg_size_pretty(tmp_idx_size) || ' / ' || pg_size_pretty(tab_idx_size); RETURN NEXT; 
-    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 5 AND 6 AND v_global_status = S_RUNNING THEN v_idx_rate_display ELSE 'N/A' END; RETURN NEXT;
-    name := ' Estimated Time'; value := v_idx_est_display; RETURN NEXT;
-    name := ' Phase Progress Bar'; value := v_idx_progress || '%'; RETURN NEXT;
-
-    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
-    name := ' 3.Increment'; value := ''; RETURN NEXT;
-    BEGIN
-        EXECUTE 'SELECT COALESCE(MAX(round), 0) FROM data_redis.redis_catchup_round_info WHERE relid = $1'
-        INTO v_round_val USING relOid;
-    EXCEPTION WHEN OTHERS THEN NULL; END;
-    name := ' Phase Status'; 
-    value := CASE WHEN v_stage_val > 10 THEN S_COMPLETED WHEN v_stage_val < 7 THEN S_NOT_STARTED ELSE v_global_status END; 
-    RETURN NEXT;
-    name := ' Current Round'; 
-    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_round_val::text ELSE 'N/A' END; 
-    RETURN NEXT;
-    v_delta_rows := 0;
-    IF v_stage_val BETWEEN 7 AND 10 THEN
-        BEGIN
-            EXECUTE 'SELECT count(*) FROM data_redis.pg_delete_delta_' || relOid INTO v_delta_rows;
-        EXCEPTION WHEN OTHERS THEN v_delta_rows := 0; END;
-        v_remaining_bytes := v_delta_rows;
-    END IF;
-    name := ' Remain Rows';
-    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_remaining_bytes::text ELSE 'N/A' END;
-    RETURN NEXT;
-    IF v_stage_val < 7 THEN RETURN; END IF;
-
-    FOR rec IN SELECT round, delete_rows, insert_rows, start_time, end_time 
-               FROM data_redis.redis_catchup_round_info 
-               WHERE relid = relOid AND end_time IS NOT NULL ORDER BY round ASC 
-    LOOP
-        name := ' Round ' || rec.round || ' Catchup Insert/Delete Rows';
-        value := COALESCE(rec.insert_rows,0)::text || ' / ' || COALESCE(rec.delete_rows,0)::text;
-        RETURN NEXT;
-        name := '         Duration';
-        value := round(GREATEST(0, extract(epoch FROM (rec.end_time - rec.start_time)))::numeric, 2)::text || ' s';
-        RETURN NEXT;
-    END LOOP;
-
-    BEGIN
-        SELECT is_final, start_time INTO v_is_last_round, v_last_round_start
-        FROM data_redis.redis_catchup_round_info WHERE relid = relOid ORDER BY round DESC LIMIT 1;
-    EXCEPTION WHEN OTHERS THEN v_is_last_round := false; END;
-    name := ' Is Last Round'; value := CASE WHEN v_is_last_round IS TRUE THEN 'Yes' ELSE 'No' END; RETURN NEXT;
-    IF v_is_last_round IS TRUE THEN
-        name := ' Last Round Start'; value := COALESCE(to_char(v_last_round_start, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
-    END IF;
-
-    RETURN;
-END; $$ LANGUAGE 'plpgsql' SET IntervalStyle = 'sql_standard';
- successfully
-2026-08-18 15:39:31.933  master 140426889592448 step[0]: 
-        CREATE OR REPLACE FUNCTION PUBLIC.delete_from_partitions_by_delta(redis_tmp_table TEXT, delete_delta_table TEXT, old_nodegroup TEXT, columnSuffix BIGINT)
-        RETURNS TABLE(partition_name TEXT, deleted_rows BIGINT)
-        LANGUAGE plpgsql
-        AS $$
-        DECLARE
-            partition_rec RECORD;
-            select_query TEXT;
-            delete_query TEXT;
-            rows_affected BIGINT;
-            start_time TIMESTAMP;
-            end_time TIMESTAMP;
-        BEGIN
-            select_query := format(
-                    'select partition_name, sum(count) as total_count, max(count) as max_count
-                        from pgxc_parallel_query(''%s'', ''select relname, dnrelid, count from pg_partition p,
-                        (select dnrelid, count(1) as count from %s group by dnrelid) t 
-                        WHERE dnrelid=p.oid'') as (partition_name name, dnrelid int, count bigint) 
-                        group by partition_name order by partition_name', 
-                    old_nodegroup, delete_delta_table
-                );
-            FOR partition_rec IN EXECUTE select_query
-            LOOP
-                RAISE NOTICE 'Executing delta delete on partition: %, total delete count for part : %, max delete count in dn for part : %',
-                    partition_rec.partition_name, partition_rec.total_count, partition_rec.max_count;
-                start_time := clock_timestamp();
-                
-                delete_query := format(
-                    'DELETE /*+ leading[t1 t2] hashjoin(t1 t2) */ FROM %s PARTITION (%I) AS t1 USING %s AS t2 WHERE t1.nodeid_%s = t2.nodeid AND t1.partitionoid_%s = t2.dnrelid AND t1.tupleblocknum_%s = t2.tupleblocknum AND t1.tupleoffset_%s = t2.tupleoffset',
-                    redis_tmp_table, partition_rec.partition_name, delete_delta_table,
-                    columnSuffix, columnSuffix, columnSuffix, columnSuffix
-                );
-                
-                RAISE NOTICE 'Excute Query: %', delete_query;
-                EXECUTE delete_query;
-                GET DIAGNOSTICS rows_affected = ROW_COUNT;
-                
-                partition_name := partition_rec.partition_name;
-                deleted_rows   := rows_affected;
-                RETURN NEXT;
-                
-                end_time := clock_timestamp();
-                RAISE NOTICE 'Deleted % rows from partition %  Execution time: %',
-                    rows_affected, partition_rec.partition_name, end_time - start_time;
-            END LOOP;
-            
-            RETURN;
-        EXCEPTION
-            WHEN OTHERS THEN RAISE EXCEPTION '%', SQLERRM;
-        END;
-        $$; successfully
-2026-08-18 15:39:31.951  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION create_redis_desc_part_table(src_table_oid oid, tartget_rel_name text, group_name text)
-                                    RETURNS boolean AS $$
-                                    DECLARE
-                                        ddl_cmd text;
-                                    BEGIN
-                                        SELECT format(
-                                            'CREATE TABLE %s (destpartoid oid, destctid tid, srcnodeid int, srcpartoid int, tupleblocknum bigint, tupleoffset int, srcpartname text)
-		                                    WITH (orientation=row) DISTRIBUTE BY ROUNDROBIN  TO GROUP %I PARTITION BY LIST (srcpartname) ( %s ) ',
-		                                    tartget_rel_name,
-		                                    group_name,
-                                            string_agg(
-                                                format('PARTITION %I VALUES (%L)', partname, partname),', '
-                                            )
-                                        )
-                                        INTO ddl_cmd
-                                        FROM (SELECT oid as partoid, relname as partname from pg_partition pp WHERE parentid = src_table_oid and parttype = 'p' order by oid);
-
-                                        EXECUTE ddl_cmd;
-                                        RETURN TRUE;
-                                    END;
-                                    $$ LANGUAGE plpgsql; successfully
-2026-08-18 15:39:31.969  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION save_redis_ctid_by_part(
-                                        delete_delta_table text,
-                                        insert_desc_table text,
-                                        old_nodegroup text
-                                    )
-                                    RETURNS boolean AS $$
-                                    DECLARE
-                                        partition_list text;
-                                        main_sql text;
-                                    BEGIN
-                                        EXECUTE format(
-                                            'SELECT string_agg(quote_literal(partition_name), '','') FROM ('
-                                            '  SELECT partition_name FROM pgxc_parallel_query(''%s'', '
-                                            '    ''SELECT relname FROM pg_partition p, '
-                                            '      (SELECT dnrelid FROM %s GROUP BY dnrelid) t '
-                                            '      WHERE dnrelid=p.oid'') '
-                                            '  AS (partition_name name) '
-                                            '  GROUP BY partition_name '
-                                            ') sub',
-                                            old_nodegroup, delete_delta_table
-                                        ) INTO partition_list;
-
-                                        IF partition_list IS NULL OR partition_list = '' THEN
-                                            RAISE NOTICE 'delete part is null, skip';
-                                            RETURN TRUE;
-                                        END IF;
-
-                                        main_sql := format(
-                                            'SELECT /*+ leading(t2 t1) broadcast(t1) */ '
-                                            'RedisSaveCtidInSession(t2.xc_node_id, t2.destpartoid, t2.destctid) '
-                                            'FROM %s AS t1, %s AS t2 '
-                                            'WHERE t1.nodeid = t2.srcnodeid '
-                                            '  AND t1.dnrelid = t2.srcpartoid '
-                                            '  AND t1.tupleblocknum = t2.tupleblocknum '
-                                            '  AND t1.tupleoffset = t2.tupleoffset '
-                                            '  AND t2.srcpartname IN (%s)',
-                                            delete_delta_table, insert_desc_table, partition_list
-                                        );
-
-                                        RAISE NOTICE 'SQL of save ctid: %', main_sql;
-                                        EXECUTE main_sql;
-                                        RETURN TRUE;
-                                    END;
-                                    $$ LANGUAGE plpgsql; successfully
-2026-08-18 15:39:31.969  master 140426889592448 step[0]: connect db:dbname=template1 port=48669 application_name=gs_redis
-2026-08-18 15:39:31.977  master 140426889592448 step[0]: connect to DB template1 successfully
-2026-08-18 15:39:31.979  master 140426889592448 step[0]: set session_timeout = 0 successfully
-2026-08-18 15:39:31.980  master 140426889592448 step[0]: set statement_timeout = 0 successfully
-2026-08-18 15:39:31.981  master 140426889592448 step[0]: set sql_use_spacelimit = -1 successfully
-2026-08-18 15:39:31.981  master 140426889592448 step[0]: set temp_file_limit = -1 successfully
-2026-08-18 15:39:31.982  master 140426889592448 step[0]: set enable_analyze_check = off successfully
-2026-08-18 15:39:31.982  master 140426889592448 step[0]: set enable_cluster_resize = on successfully
-2026-08-18 15:39:31.983  master 140426889592448 step[0]: SET enable_random_datanode=off successfully
-2026-08-18 15:39:31.984  master 140426889592448 step[0]: SET max_query_retry_times=0 successfully
-2026-08-18 15:39:31.984  master 140426889592448 step[0]: SET autoanalyze=off successfully
-2026-08-18 15:39:31.985  master 140426889592448 step[0]: SET ddl_lock_timeout=0 successfully
-2026-08-18 15:39:31.985  master 140426889592448 step[0]: SET behavior_compat_options = 'on(disable_including_all_mysql, enable_unknown_datatype)'; successfully
-2026-08-18 15:39:31.986  master 140426889592448 step[0]: SET info_constraint_options = soft successfully
-2026-08-18 15:39:31.987  master 140426889592448 step[0]: SET sql_test_options='' successfully
-2026-08-18 15:39:31.990  master 140426889592448 step[0]: SELECT B.relname, B.reloptions FROM PGXC_CLASS A, PG_CLASS B WHERE A.pcrelid = B.oid successfully
-2026-08-18 15:39:31.992  master 140426889592448 step[0]: SELECT 1 FROM PG_CLASS WHERE relname = 'pgxc_redistb' successfully
-2026-08-18 15:39:32.047  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION CopyQueryResultToRel(text,text) RETURNS bigint AS '$libdir/gsredistribute.so', 'CopyQueryResultToRel' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.049  master 140426889592448 step[0]: SELECT 1 FROM PG_CLASS WHERE relname = 'redis_progress_detail' successfully
-2026-08-18 15:39:32.056  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:32.058  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:32.060  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:32.060  master 140426889592448 step[0]: START TRANSACTION successfully
-2026-08-18 15:39:32.063  master 140426889592448 step[0]: set enable_hadoop_env = off successfully
-2026-08-18 15:39:32.064  master 140426889592448 step[0]: SELECT oid FROM pg_namespace WHERE nspname = 'public' successfully
-2026-08-18 15:39:32.066  master 140426889592448 step[0]: SELECT max(array_length(pcattnum, 1)) FROM pgxc_class; successfully
-2026-08-18 15:39:32.101  master 140426889592448 step[0]: CREATE TABLE pgxc_redistb (relname name NOT NULL, nspname name NOT NULL, pcrelid oid, pclocatortype "char", pchashalgorithm int2, pchashbuckets int2, pgroup Name,redistributed "char", redis_order int4 check(redis_order > -1), pcattnum int2vector, nodeoids oidvector_extend, internal_mask int4, table_size int8, redis_mode text DEFAULT 'normal_disk') with (orientation=row) DISTRIBUTE BY hash(pcrelid) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.119  master 140426889592448 step[0]: CREATE INDEX pgxc_redistb_idx1 ON pgxc_redistb (nspname, relname) successfully
-2026-08-18 15:39:32.129  master 140426889592448 step[0]: CREATE INDEX pgxc_redistb_idx2 ON pgxc_redistb (relname, nspname) successfully
-2026-08-18 15:39:32.129  master 140426889592448 step[0]: Insert pgxc_redistb for NodeGroup 'write_group'.
-2026-08-18 15:39:32.140  master 140426889592448 step[0]: 
-    SELECT CopyQueryResultToRel('pgxc_redistb',$$
-    WITH subquery AS (
-        SELECT tmp1.oid, tmp1.relname, tmp1.nspname, tmp1.relhasindex, tmp1.relkind, tmp1.relpages AS relpages,
-        tmp1.reloptions
-        FROM (
-            SELECT c.oid as oid, relname, nspname, relpages, relhasindex, c.relkind,
-            concat('internal_mask=0 ', nvl(array_to_string(reloptions, ' '),'')) AS reloptions
-            FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n 
-            where relpersistence <> 't' and c.relnamespace=n.oid
-            AND n.nspname NOT IN ('cstore','pg_toast','pg_catalog','sys','information_schema','data_redis','dbms_stat')
-        ) tmp1
-    )
-    SELECT sub.relname, sub.nspname, xc.pcrelid, xc.pclocatortype, xc.pchashalgorithm, xc.pchashbuckets,
-    xc.pgroup,
-    (CASE when xc.pgroup = 'write_group' then 'n' else 'y' end)::"char" AS redistributed,
-    xc.redis_order, xc.pcattnum, xc.nodeoids,
-    array_to_string(regexp_matches(sub.reloptions, '.*internal_mask=(\d*).*'), ' ')::integer AS internal_mask,
-    (sub.relpages::int8 * 8192) AS table_size,
-    CASE
-      WHEN sub.relkind = 'f' THEN 'skip'
-      WHEN sub.reloptions NOT LIKE '%colversion=3.0%' THEN 'normal_disk'
-      WHEN xc.pclocatortype = 'R' THEN 'v3_full'
-      WHEN sub.reloptions LIKE '%enable_lsm=pk%' OR sub.reloptions LIKE '%enable_lsm=all%' THEN 'v3_full'
-      WHEN 'true'='false' THEN 'v3_full' -- bucketNumMatch
-      WHEN 'false'='true' THEN 'cudesc'      -- isReadOnly
-      WHEN sub.relhasindex = 't' THEN 'v3_full'
-      ELSE 'cudesc'
-    END AS redis_mode
-    FROM pg_catalog.pgxc_class xc, subquery sub
-    WHERE xc.pgroup='write_group' AND xc.pcrelid = sub.oid $$)
- successfully
-2026-08-18 15:39:32.150  master 140426889592448 step[0]: 
-    SELECT CopyQueryResultToRel('pgxc_redistb',$$
-    WITH subquery AS (
-        SELECT tmp1.oid, tmp1.relname, tmp1.nspname, tmp1.relhasindex, tmp1.relkind, tmp1.relpages AS relpages,
-        tmp1.reloptions
-        FROM (
-            SELECT c.oid as oid, relname, nspname, relpages, relhasindex, c.relkind,
-            concat('internal_mask=0 ', nvl(array_to_string(reloptions, ' '),'')) AS reloptions
-            FROM pg_catalog.pg_class c, pg_catalog.pg_namespace n 
-            where relpersistence <> 't' and c.relnamespace=n.oid
-            AND n.nspname = 'dbms_stat'
-        ) tmp1
-    )
-    SELECT sub.relname, sub.nspname, xc.pcrelid, xc.pclocatortype, xc.pchashalgorithm, xc.pchashbuckets,
-    'write_group'::name AS pgroup,
-    'n'::"char" AS redistributed,
-    1 AS redis_order, xc.pcattnum, xc.nodeoids,
-    array_to_string(regexp_matches(sub.reloptions, '.*internal_mask=(\d*).*'), ' ')::integer AS internal_mask,
-    (sub.relpages::int8 * 8192) AS table_size,
-    CASE
-      WHEN sub.relkind = 'f' THEN 'skip'
-      WHEN sub.reloptions NOT LIKE '%colversion=3.0%' THEN 'normal_disk'
-      WHEN xc.pclocatortype = 'R' THEN 'v3_full'
-      WHEN sub.reloptions LIKE '%enable_lsm=pk%' OR sub.reloptions LIKE '%enable_lsm=all%' THEN 'v3_full'
-      WHEN 'true'='false' THEN 'v3_full' -- bucketNumMatch
-      WHEN 'false'='true' THEN 'cudesc'      -- isReadOnly
-      WHEN sub.relhasindex = 't' THEN 'v3_full'
-      ELSE 'cudesc'
-    END AS redis_mode
-    FROM pg_catalog.pgxc_class xc, subquery sub
-    WHERE xc.pcrelid = sub.oid $$)
- successfully
-2026-08-18 15:39:32.150  master 140426889592448 step[0]: Insert into pgxc_redistb 0 tables for NodeGroup 'write_group', including 0 ordinary tables and 0 dbms_stat tables.
-2026-08-18 15:39:32.172  master 140426889592448 step[0]: ANALYZE pgxc_redistb successfully
-2026-08-18 15:39:32.179  master 140426889592448 step[0]: END successfully
-2026-08-18 15:39:32.181  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:32.183  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:32.187  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:32.187  master 140426889592448 step[0]: pgxc_redistb built successfully
-2026-08-18 15:39:32.198  master 140426889592448 step[0]: DROP FUNCTION IF EXISTS CopyQueryResultToRel(text,text); successfully
-2026-08-18 15:39:32.200  master 140426889592448 step[0]: SELECT * FROM PG_NAMESPACE where nspname = 'data_redis' successfully
-2026-08-18 15:39:32.211  master 140426889592448 step[0]: CREATE SCHEMA data_redis successfully
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_delta_info_pkey" for table "redis_delta_info"
-2026-08-18 15:39:32.234  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_delta_info (pcrelid oid NOT NULL PRIMARY KEY) with (orientation=row) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.238  master 140426889592448 step[0]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:32.240  master 140426889592448 step[0]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:32.241  master 140426889592448 step[0]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:32.242  master 140426889592448 step[0]: START TRANSACTION successfully
-2026-08-18 15:39:32.244  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_rel_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
-2026-08-18 15:39:32.244  master 140426889592448 step[0]: redis stage table redis_rel_stage_info is exist false.
-2026-08-18 15:39:32.259  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_rel_stage_info (relid oid NOT NULL, stage int, updateTime timestamptz) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.269  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_rel_stage_info_idx ON data_redis.redis_rel_stage_info (relid) successfully
-2026-08-18 15:39:32.272  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_part_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
-2026-08-18 15:39:32.272  master 140426889592448 step[0]: redis stage table redis_part_stage_info is exist false.
-2026-08-18 15:39:32.283  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_part_stage_info (relid oid NOT NULL, partid oid NOT NULL, partname name NOT NULL, updateTime timestamptz) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.296  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_part_stage_info_idx ON data_redis.redis_part_stage_info (relid, partid) successfully
-2026-08-18 15:39:32.298  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_index_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
-2026-08-18 15:39:32.298  master 140426889592448 step[0]: redis stage table redis_index_stage_info is exist false.
-2026-08-18 15:39:32.310  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_index_stage_info (relid oid NOT NULL, indexid oid NOT NULL, indxmin xid, updateTime timestamptz, partid oid NOT NULL, status int) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.323  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_index_stage_info_idx ON data_redis.redis_index_stage_info (relid, indexid, partid) successfully
-2026-08-18 15:39:32.326  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_catchup_round_info' AND n.nspname = 'data_redis' limit 1 successfully
-2026-08-18 15:39:32.326  master 140426889592448 step[0]: redis stage table redis_catchup_round_info is exist false.
-2026-08-18 15:39:32.338  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_catchup_round_info (relid oid NOT NULL, round int, delete_rows bigint, insert_rows bigint, start_time timestamptz, end_time timestamptz, is_final boolean) with (orientation=row) distribute by hash(relid) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.349  master 140426889592448 step[0]: CREATE UNIQUE INDEX redis_catchup_round_info_idx ON data_redis.redis_catchup_round_info (relid, round) successfully
-2026-08-18 15:39:32.352  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_wait_kill_log' AND n.nspname = 'data_redis' limit 1 successfully
-2026-08-18 15:39:32.352  master 140426889592448 step[0]: redis stage table redis_wait_kill_log is exist false.
-2026-08-18 15:39:32.364  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_wait_kill_log (node_name name, time timestamptz, redis_pid bigint, user_pid bigint, object_oid oid) with (orientation=row) distribute by replication TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.367  master 140426889592448 step[0]: SELECT 1 FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relname = 'redis_scstat_stage_info' AND n.nspname = 'data_redis' limit 1 successfully
-2026-08-18 15:39:32.367  master 140426889592448 step[0]: redis stage table redis_scstat_stage_info is exist false.
-2026-08-18 15:39:32.380  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS data_redis.redis_scstat_stage_info (db_oid oid NOT NULL, rel_oid oid NOT NULL, nspname name NOT NULL, relname name NOT NULL, old_group name NOT NULL, new_group name NOT NULL, redistributed char(1), update_time timestamptz) with (orientation=row) distribute by hash(db_oid, rel_oid) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.392  master 140426889592448 step[0]: CREATE UNIQUE INDEX IF NOT EXISTS redis_scstat_stage_info_idx ON data_redis.redis_scstat_stage_info (db_oid, rel_oid, old_group, new_group) successfully
-2026-08-18 15:39:32.398  master 140426889592448 step[0]: END successfully
-2026-08-18 15:39:32.400  master 140426889592448 step[0]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:32.402  master 140426889592448 step[0]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:32.406  master 140426889592448 step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:32.422  master 140426889592448 step[0]: 
-CREATE OR REPLACE FUNCTION data_redis.f_get_local_logs_internal() 
-RETURNS TABLE (
-    node_name name,
-    "time" timestamptz,
-    redis_pid bigint,
-    user_pid bigint,
-    object_oid oid
-) AS $$
-DECLARE
-    v_self_name name;
-BEGIN
-    SELECT n.node_name INTO v_self_name FROM pg_catalog.pg_node_env n LIMIT 1;
-    
-    RETURN QUERY EXECUTE format(
-        'EXECUTE DIRECT ON (%I) ''SELECT node_name, "time", redis_pid, user_pid, object_oid FROM data_redis.redis_wait_kill_log''',
-        v_self_name
-    );
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
- successfully
-2026-08-18 15:39:32.440  master 140426889592448 step[0]: 
-CREATE OR REPLACE VIEW data_redis.v_redis_wait_kill_log AS
-    SELECT * FROM pgxc_parallel_query(
-        'cn', 
-        'SELECT * FROM data_redis.f_get_local_logs_internal()'
-    ) AS (
-        node_name name,
-        "time" timestamptz,
-        redis_pid bigint,
-        user_pid bigint,
-        object_oid oid
-    )
-    UNION ALL
-    SELECT node_name, "time", redis_pid, user_pid, object_oid 
-    FROM data_redis.redis_wait_kill_log;
- successfully
-2026-08-18 15:39:32.459  master 140426889592448 step[0]: SELECT redis_mode, count(*), COALESCE(sum(table_size), 0) FROM pgxc_redistb WHERE redistributed != 'y' GROUP BY redis_mode successfully
-2026-08-18 15:39:32.472  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_start_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_start_ctid' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.485  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_get_redis_rel_end_ctid(text,name) RETURNS tid AS '$libdir/gsredistribute.so', 'pg_get_redis_rel_end_ctid' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.496  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_disable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_disable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
-2026-08-18 15:39:32.507  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_enable_redis_proc_cancelable() RETURNS bool AS '$libdir/gsredistribute.so', 'pg_enable_redis_proc_cancelable' LANGUAGE C IMMUTABLE NOT FENCED; successfully
-2026-08-18 15:39:32.518  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_blocknum(tid) RETURNS bigint AS '$libdir/gsredistribute.so', 'pg_tupleid_get_blocknum' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.528  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_tupleid_get_offset(tid) RETURNS int AS '$libdir/gsredistribute.so', 'pg_tupleid_get_offset' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.540  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetTargetNodes(text,text,text,bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetTargetNodes' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.553  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisUpdatePgClass(text,int8,int8) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisUpdatePgClass' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.564  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetSessionArguments(text,text) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetSessionArguments' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.575  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION SetRedisConfigInKernel(int, int) RETURNS bool AS '$libdir/gsredistribute.so', 'SetRedisConfigInKernel' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.587  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSetEnableCudescRedis(bool) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSetEnableCudescRedis' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.599  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisSaveCtidInSession(Oid, Oid, tid) RETURNS bool AS '$libdir/gsredistribute.so', 'RedisSaveCtidInSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.611  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisGetCtidFromSession(oid) RETURNS tid[] AS '$libdir/gsredistribute.so', 'RedisGetCtidFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.621  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisDeleteCtidCache() RETURNS bool AS '$libdir/gsredistribute.so', 'RedisDeleteCtidCache' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.633  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION HasRedisCtidSegmentFromSession() RETURNS bool AS '$libdir/gsredistribute.so', 'HasRedisCtidSegmentFromSession' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.645  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_reindex_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_reindex_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.655  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION redis_switch_cudesc(oid) RETURNS void AS '$libdir/gsredistribute.so', 'redis_switch_cudesc' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.667  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION delete_pg_db_file_record(oid, bool) RETURNS void AS '$libdir/gsredistribute.so', 'delete_pg_db_file_record' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.679  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION pg_flush_redis_wait_log() RETURNS boolean AS '$libdir/gsredistribute.so', 'pg_flush_redis_wait_log' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-WARNING:  Function "refresh_ctid_range_for_bucket_table" is not declared as PG_FUNCTION_INFO_V1()
-HINT:  SQL-callable C-functions recommends accompanying PG_FUNCTION_INFO_V1(refresh_ctid_range_for_bucket_table).
-2026-08-18 15:39:32.690  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION refresh_ctid_range_for_bucket_table(oid) RETURNS void AS '$libdir/gsredistribute.so', 'refresh_ctid_range_for_bucket_table' LANGUAGE C STABLE SHIPPABLE NOT FENCED; successfully
-2026-08-18 15:39:32.733  master 140426889592448 step[0]: 
-CREATE OR REPLACE FUNCTION PUBLIC.redis_table_progress(IN tableName text)
-RETURNS TABLE(name text, value text) AS $$
-DECLARE
-    relOid Oid := NULL; tmpTableOid Oid; 
-    v_relkind "char"; v_reloptions text;
-    v_table_type text; v_redis_mode text; v_is_redistributed "char" := 'n';
-    v_nspname text; v_relname text; v_tmp_relname text; 
-    v_stage_val integer := 0; v_round_val integer := 0;
-    v_job_alive boolean := false; v_global_status text := 'Running'; 
-    S_NOT_STARTED constant text := 'Not Started'; S_RUNNING constant text := 'Running';
-    S_PENDING constant text := 'Pending'; S_COMPLETED constant text := 'Completed';
-    v_start_time timestamp; v_duration interval;
-    v_base_est_display text := 'N/A'; v_idx_est_display text := 'N/A';
-    v_idx_rate_display text := '0 MB/s';
-    v_base_progress integer := 0; v_idx_progress integer := 0;
-    v_idx_start_time timestamp; v_idx_rate_val numeric := 0;
-    tab_size bigint := 0; tmp_tab_size bigint := 0;
-    tab_idx_size bigint := 0; tmp_idx_size bigint := 0;
-    adj_tmp_tab_size bigint := 0; adj_tmp_idx_size bigint := 0;
-    v_remaining_bytes numeric := 0; total_parts integer := 0;
-    done_parts integer := 0; v_part_display text;
-    v_rate_val numeric := 0; v_progress_val integer := 0;
-    v_is_last_round boolean := false; v_last_round_start timestamp;
-    rec RECORD;
-    v_delta_rows bigint := 0;
-    v_lock_pid bigint; v_lock_query text; v_locked_rel text;
-BEGIN
-    -- 1. Safely resolve base table OID without acquiring relation locks
-    IF position('.' in tableName) > 0 THEN
-        v_nspname := split_part(tableName, '.', 1);
-        v_relname := split_part(tableName, '.', 2);
-    ELSE
-        v_relname := tableName;
-        v_nspname := NULL;
-    END IF;
-
-    FOR rec IN 
-        SELECT c.oid, c.relkind, array_to_string(c.reloptions, ',') AS opts, n.nspname
-        FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
-        WHERE c.relname = v_relname 
-          AND (v_nspname IS NULL OR n.nspname = v_nspname)
-        ORDER BY pg_table_is_visible(c.oid) DESC 
-        LIMIT 1
-    LOOP
-        relOid := rec.oid;
-        v_relkind := rec.relkind;
-        v_reloptions := rec.opts;
-        v_nspname := rec.nspname;
-    END LOOP;
-
-    IF relOid IS NULL THEN name := 'Error'; value := 'Table not found. Please confirm if the table exists in the current database.'; RETURN NEXT; RETURN; END IF;
-
-    -- 2. Safely resolve temporary table and delta table OIDs early
-    v_tmp_relname := 'data_redis_tmp_' || relOid;
-    tmpTableOid := (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
-                    WHERE c.relname = v_tmp_relname AND n.nspname = 'data_redis' LIMIT 1);
-
-    -- 3. Check for Level 8 Lock comprehensively (Base, Partitions, Temp, Delta, Indexes)
-    v_lock_pid := (
-        WITH target_oids AS (
-            SELECT relOid AS oid
-            UNION ALL 
-            SELECT oid FROM pg_partition WHERE parentid = relOid
-            UNION ALL 
-            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
-            WHERE n.nspname = 'data_redis' AND (
-                c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
-                OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
-                OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
-            )
-        )
-        SELECT pid FROM pg_locks 
-        WHERE mode = 'AccessExclusiveLock' AND granted = true 
-        AND relation IN (
-            SELECT oid FROM target_oids
-            UNION ALL 
-            SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
-        ) LIMIT 1
-    );
-
-    IF v_lock_pid IS NOT NULL THEN
-        v_lock_query := (SELECT query FROM pg_stat_activity WHERE pid = v_lock_pid LIMIT 1);
-
-        v_locked_rel := (
-            WITH target_oids AS (
-                SELECT relOid AS oid
-                UNION ALL 
-                SELECT oid FROM pg_partition WHERE parentid = relOid
-                UNION ALL 
-                SELECT c.oid FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid 
-                WHERE n.nspname = 'data_redis' AND (
-                    c.relname IN ('data_redis_tmp_' || relOid, 'pg_delete_delta_' || relOid)
-                    OR c.relname IN (SELECT 'data_redis_tmp_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
-                    OR c.relname IN (SELECT 'pg_delete_delta_' || p.oid FROM pg_partition p WHERE p.parentid = relOid)
-                )
-            )
-            SELECT COALESCE(
-                (SELECT CASE WHEN relkind = 'i' THEN 'Index ' ELSE 'Relation ' END || relname FROM pg_class WHERE oid = l.relation LIMIT 1),
-                (SELECT 'Partition ' || relname FROM pg_partition WHERE oid = l.relation LIMIT 1),
-                'Unknown Object'
-            )
-            FROM pg_locks l 
-            WHERE l.pid = v_lock_pid AND l.mode = 'AccessExclusiveLock' AND l.granted = true 
-            AND l.relation IN (
-                SELECT oid FROM target_oids
-                UNION ALL 
-                SELECT indexrelid FROM pg_index WHERE indrelid IN (SELECT oid FROM target_oids)
-            ) LIMIT 1
-        );
-
-        name := 'Error'; value := COALESCE(v_locked_rel, 'Unknown object') || ' holds AccessExclusiveLock (Level 8 Lock)'; RETURN NEXT;
-        name := 'Locking PID'; value := v_lock_pid::text; RETURN NEXT;
-        name := 'Locking Query'; value := COALESCE(substring(v_lock_query, 1, 150), 'Unknown or Implicitly Locked'); RETURN NEXT;
-        RETURN;
-    END IF;
-
-    BEGIN
-        EXECUTE 'SELECT redis_mode, redistributed FROM public.pgxc_redistb WHERE pcrelid = $1' 
-        INTO v_redis_mode, v_is_redistributed USING relOid;
-    EXCEPTION WHEN OTHERS THEN v_redis_mode := 'normal'; v_is_redistributed := 'n'; END;
-
-    v_table_type := CASE 
-        WHEN v_relkind = 'f' THEN 'Foreign Table'
-        WHEN v_reloptions LIKE '%colversion=3.0%' THEN 'Column-store V3'
-        WHEN v_reloptions LIKE '%colversion=2.0%' THEN 'Column-store V2'
-        ELSE 'Row-store' END;
-
-    IF v_is_redistributed = 'y' THEN
-        BEGIN
-            SELECT start_time, COALESCE(cost::interval, finish_time - start_time) 
-            INTO v_start_time, v_duration
-            FROM public.redis_progress_detail
-            WHERE table_name = v_relname OR table_name = v_nspname || '.' || v_relname
-            ORDER BY start_time DESC LIMIT 1;
-        EXCEPTION WHEN OTHERS THEN
-            v_start_time := NULL; v_duration := NULL;
-        END;
-        IF v_start_time IS NULL THEN
-            BEGIN
-                SELECT ctime, mtime - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = relOid;
-            EXCEPTION WHEN OTHERS THEN
-                v_start_time := NULL; v_duration := NULL;
-            END;
-        END IF;
-
-        name := '0.Total process'; value := ''; RETURN NEXT;
-        name := ' Table Name'; value := v_relname; RETURN NEXT;
-        name := ' Temp Table Name'; value := 'data_redis.data_redis_tmp_' || relOid; RETURN NEXT;
-        name := ' Table Type'; value := v_table_type; RETURN NEXT;
-        name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
-        name := ' Current Phase'; value := S_COMPLETED; RETURN NEXT;
-        name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
-        name := ' Duration'; value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
-        name := ' Total Progress Bar'; value := '100%'; RETURN NEXT; 
-        RETURN;
-    END IF;
-
-    BEGIN
-        EXECUTE 'SELECT stage FROM data_redis.redis_rel_stage_info WHERE relid = $1' 
-        INTO v_stage_val USING relOid;
-    EXCEPTION WHEN OTHERS THEN v_stage_val := 0; END;
-    IF (v_is_redistributed IS NULL OR v_is_redistributed = 'n') AND (v_stage_val IS NULL OR v_stage_val = 0) THEN
-        name := '0.Total process'; value := ''; RETURN NEXT;
-        name := ' Table Name'; value := v_relname; RETURN NEXT;
-        name := ' Current Phase'; value := S_NOT_STARTED; RETURN NEXT;
-        name := ' Total Progress Bar'; value := '0%'; RETURN NEXT; RETURN;
-    END IF;
-
-    SELECT (count(*) > 0) INTO v_job_alive FROM pg_stat_activity WHERE application_name LIKE 'gs_redis%';
-    v_global_status := CASE 
-        WHEN v_stage_val > 0 AND NOT v_job_alive THEN S_PENDING 
-        WHEN v_stage_val > 0 THEN S_RUNNING ELSE S_NOT_STARTED END;
-
-    BEGIN
-        EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
-        INTO tab_size USING v_nspname, v_relname;
-    EXCEPTION WHEN OTHERS THEN tab_size := 0; END;
-
-    v_tmp_relname := 'data_redis_tmp_' || relOid;
-    BEGIN
-        SELECT oid INTO tmpTableOid FROM pg_class WHERE relname = v_tmp_relname
-        AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'data_redis');
-    EXCEPTION WHEN OTHERS THEN tmpTableOid := NULL; END;
-
-    IF tmpTableOid IS NOT NULL THEN
-        BEGIN
-            EXECUTE 'SELECT COALESCE(SUM(dnsize), 0) FROM gs_table_distribution($1, $2)'
-            INTO tmp_tab_size USING 'data_redis', v_tmp_relname;
-        EXCEPTION WHEN OTHERS THEN tmp_tab_size := 0; END;
-        
-        BEGIN
-            SELECT ctime, now() - ctime INTO v_start_time, v_duration FROM pg_object WHERE object_oid = tmpTableOid;
-        EXCEPTION WHEN OTHERS THEN 
-            v_start_time := NULL; v_duration := NULL;
-        END;
-        
-        BEGIN tab_idx_size := pg_indexes_size(relOid); EXCEPTION WHEN OTHERS THEN tab_idx_size := 0; END;
-        BEGIN tmp_idx_size := pg_indexes_size(tmpTableOid); EXCEPTION WHEN OTHERS THEN tmp_idx_size := 0; END;
-
-        adj_tmp_tab_size := LEAST(tmp_tab_size, tab_size);
-        adj_tmp_idx_size := LEAST(tmp_idx_size, tab_idx_size);
-        v_base_progress := LEAST(100, (adj_tmp_tab_size * 100 / GREATEST(tab_size, 1))::int);
-        v_idx_progress := LEAST(100, (adj_tmp_idx_size * 100 / GREATEST(tab_idx_size, 1))::int);  
-        IF v_stage_val > 4 THEN v_base_progress := 100; END IF;
-        IF v_stage_val > 6 THEN v_idx_progress := 100; END IF;
-        v_progress_val := LEAST(100, ((adj_tmp_tab_size + adj_tmp_idx_size) * 100 / GREATEST(tab_size + tab_idx_size, 1))::int);
-        IF v_stage_val BETWEEN 2 AND 4 THEN
-            v_rate_val := tmp_tab_size / GREATEST(extract(epoch FROM v_duration), 1);
-            IF v_rate_val > 0 THEN
-                v_remaining_bytes := GREATEST(0, tab_size - adj_tmp_tab_size);
-                v_base_est_display := (regexp_split_to_array(((v_remaining_bytes / v_rate_val)::text || ' second')::interval::text, '\.'))[1];
-            END IF;
-        ELSIF v_stage_val BETWEEN 5 AND 6 THEN
-            SELECT min(ctime) INTO v_idx_start_time FROM pg_object 
-            WHERE object_oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = tmpTableOid) AND object_type = 'INDEX';
-            
-            IF v_idx_start_time IS NOT NULL THEN
-                v_idx_rate_val := tmp_idx_size / GREATEST(extract(epoch FROM (now() - v_idx_start_time)), 1);
-                
-                IF v_idx_rate_val > 0 THEN
-                    v_remaining_bytes := GREATEST(0, tab_idx_size - adj_tmp_idx_size);
-                    v_idx_est_display := (regexp_split_to_array(((v_remaining_bytes / v_idx_rate_val)::text || ' second')::interval::text, '\.'))[1];
-                    v_idx_rate_display := pg_size_pretty(v_idx_rate_val::bigint) || '/s';
-                END IF;
-            END IF;
-            v_base_est_display := 'Completed';
-        END IF;
-    END IF;
-
-    SELECT count(*) INTO total_parts FROM pg_partition WHERE parentid = relOid AND parttype = 'p';
-    IF total_parts > 0 THEN
-        BEGIN
-            EXECUTE 'SELECT count(*) FROM data_redis.redis_part_stage_info WHERE relid = $1' INTO done_parts USING relOid;
-            IF done_parts = 0 AND tmpTableOid IS NOT NULL THEN
-                SELECT count(*) INTO done_parts FROM pg_partition 
-                WHERE parentid = tmpTableOid AND parttype = 'p' AND (reltuples > 0 OR relpages > 0);
-            END IF;
-            IF done_parts = 0 AND v_base_progress > 0 THEN
-                 done_parts := GREATEST(1, (total_parts * v_base_progress / 100)::integer);
-            END IF;
-            IF v_stage_val > 4 THEN done_parts := total_parts; END IF;
-        EXCEPTION WHEN OTHERS THEN done_parts := 0; END;
-        v_part_display := done_parts || ' / ' || total_parts;
-    ELSE v_part_display := 'N/A (Non-partitioned)'; END IF;
-
-    name := ' 0.Total process'; value := ''; RETURN NEXT;
-    name := ' Table Name'; value := v_relname; RETURN NEXT;
-    name := ' Temp Table Name'; value := 'data_redis.' || v_tmp_relname; RETURN NEXT;
-    name := ' Table Type'; value := v_table_type; RETURN NEXT;
-    name := ' Redis Mode'; value := COALESCE(v_redis_mode, 'normal'); RETURN NEXT;
-    name := ' Current Phase'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 THEN 'Baseline' 
-                                            WHEN v_stage_val BETWEEN 5 AND 6 THEN 'Indexing'
-                                            WHEN v_stage_val BETWEEN 7 AND 10 THEN 'Increment'
-                                            ELSE 'Preparation' END; RETURN NEXT;
-    name := ' Start Time'; value := COALESCE(to_char(v_start_time, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
-    name := ' Duration';   value := COALESCE(regexp_replace(v_duration::text, '\..*', ''), '00:00:00'); RETURN NEXT;
-    name := ' Total Progress Bar'; value := v_progress_val || '%'; RETURN NEXT;
-
-    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
-    name := ' 1.Baseline'; value := ''; RETURN NEXT;
-    name := ' Phase Status'; value := CASE WHEN v_stage_val > 4 THEN S_COMPLETED ELSE v_global_status END; RETURN NEXT;
-    name := ' Partitions Done/Total'; value := v_part_display; RETURN NEXT;
-    name := ' Data Size New/Old'; value := pg_size_pretty(adj_tmp_tab_size) || ' / ' || pg_size_pretty(tab_size); RETURN NEXT;
-    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 2 AND 4 AND v_global_status = S_RUNNING THEN pg_size_pretty(v_rate_val::bigint) || '/s' ELSE 'N/A' END; RETURN NEXT;
-    name := ' Estimated Time'; value := v_base_est_display; RETURN NEXT;
-    name := ' Phase Progress Bar'; value := v_base_progress::text || '%'; RETURN NEXT;
-    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
-    name := ' 2.Index'; value := ''; RETURN NEXT;
-    name := ' Phase Status'; value := CASE WHEN v_stage_val > 6 THEN S_COMPLETED WHEN v_stage_val < 5 THEN S_NOT_STARTED ELSE v_global_status END; RETURN NEXT;
-    name := ' Index Size New/Old'; value := pg_size_pretty(tmp_idx_size) || ' / ' || pg_size_pretty(tab_idx_size); RETURN NEXT; 
-    name := ' Real-time Speed'; value := CASE WHEN v_stage_val BETWEEN 5 AND 6 AND v_global_status = S_RUNNING THEN v_idx_rate_display ELSE 'N/A' END; RETURN NEXT;
-    name := ' Estimated Time'; value := v_idx_est_display; RETURN NEXT;
-    name := ' Phase Progress Bar'; value := v_idx_progress || '%'; RETURN NEXT;
-
-    name := '-------------------------------------------'; value := '----------------------------'; RETURN NEXT;
-    name := ' 3.Increment'; value := ''; RETURN NEXT;
-    BEGIN
-        EXECUTE 'SELECT COALESCE(MAX(round), 0) FROM data_redis.redis_catchup_round_info WHERE relid = $1'
-        INTO v_round_val USING relOid;
-    EXCEPTION WHEN OTHERS THEN NULL; END;
-    name := ' Phase Status'; 
-    value := CASE WHEN v_stage_val > 10 THEN S_COMPLETED WHEN v_stage_val < 7 THEN S_NOT_STARTED ELSE v_global_status END; 
-    RETURN NEXT;
-    name := ' Current Round'; 
-    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_round_val::text ELSE 'N/A' END; 
-    RETURN NEXT;
-    v_delta_rows := 0;
-    IF v_stage_val BETWEEN 7 AND 10 THEN
-        BEGIN
-            EXECUTE 'SELECT count(*) FROM data_redis.pg_delete_delta_' || relOid INTO v_delta_rows;
-        EXCEPTION WHEN OTHERS THEN v_delta_rows := 0; END;
-        v_remaining_bytes := v_delta_rows;
-    END IF;
-    name := ' Remain Rows';
-    value := CASE WHEN v_stage_val BETWEEN 7 AND 10 THEN v_remaining_bytes::text ELSE 'N/A' END;
-    RETURN NEXT;
-    IF v_stage_val < 7 THEN RETURN; END IF;
-
-    FOR rec IN SELECT round, delete_rows, insert_rows, start_time, end_time 
-               FROM data_redis.redis_catchup_round_info 
-               WHERE relid = relOid AND end_time IS NOT NULL ORDER BY round ASC 
-    LOOP
-        name := ' Round ' || rec.round || ' Catchup Insert/Delete Rows';
-        value := COALESCE(rec.insert_rows,0)::text || ' / ' || COALESCE(rec.delete_rows,0)::text;
-        RETURN NEXT;
-        name := '         Duration';
-        value := round(GREATEST(0, extract(epoch FROM (rec.end_time - rec.start_time)))::numeric, 2)::text || ' s';
-        RETURN NEXT;
-    END LOOP;
-
-    BEGIN
-        SELECT is_final, start_time INTO v_is_last_round, v_last_round_start
-        FROM data_redis.redis_catchup_round_info WHERE relid = relOid ORDER BY round DESC LIMIT 1;
-    EXCEPTION WHEN OTHERS THEN v_is_last_round := false; END;
-    name := ' Is Last Round'; value := CASE WHEN v_is_last_round IS TRUE THEN 'Yes' ELSE 'No' END; RETURN NEXT;
-    IF v_is_last_round IS TRUE THEN
-        name := ' Last Round Start'; value := COALESCE(to_char(v_last_round_start, 'YYYY-MM-DD HH24:MI:SS'), 'N/A'); RETURN NEXT;
-    END IF;
-
-    RETURN;
-END; $$ LANGUAGE 'plpgsql' SET IntervalStyle = 'sql_standard';
- successfully
-2026-08-18 15:39:32.752  master 140426889592448 step[0]: 
-        CREATE OR REPLACE FUNCTION PUBLIC.delete_from_partitions_by_delta(redis_tmp_table TEXT, delete_delta_table TEXT, old_nodegroup TEXT, columnSuffix BIGINT)
-        RETURNS TABLE(partition_name TEXT, deleted_rows BIGINT)
-        LANGUAGE plpgsql
-        AS $$
-        DECLARE
-            partition_rec RECORD;
-            select_query TEXT;
-            delete_query TEXT;
-            rows_affected BIGINT;
-            start_time TIMESTAMP;
-            end_time TIMESTAMP;
-        BEGIN
-            select_query := format(
-                    'select partition_name, sum(count) as total_count, max(count) as max_count
-                        from pgxc_parallel_query(''%s'', ''select relname, dnrelid, count from pg_partition p,
-                        (select dnrelid, count(1) as count from %s group by dnrelid) t 
-                        WHERE dnrelid=p.oid'') as (partition_name name, dnrelid int, count bigint) 
-                        group by partition_name order by partition_name', 
-                    old_nodegroup, delete_delta_table
-                );
-            FOR partition_rec IN EXECUTE select_query
-            LOOP
-                RAISE NOTICE 'Executing delta delete on partition: %, total delete count for part : %, max delete count in dn for part : %',
-                    partition_rec.partition_name, partition_rec.total_count, partition_rec.max_count;
-                start_time := clock_timestamp();
-                
-                delete_query := format(
-                    'DELETE /*+ leading[t1 t2] hashjoin(t1 t2) */ FROM %s PARTITION (%I) AS t1 USING %s AS t2 WHERE t1.nodeid_%s = t2.nodeid AND t1.partitionoid_%s = t2.dnrelid AND t1.tupleblocknum_%s = t2.tupleblocknum AND t1.tupleoffset_%s = t2.tupleoffset',
-                    redis_tmp_table, partition_rec.partition_name, delete_delta_table,
-                    columnSuffix, columnSuffix, columnSuffix, columnSuffix
-                );
-                
-                RAISE NOTICE 'Excute Query: %', delete_query;
-                EXECUTE delete_query;
-                GET DIAGNOSTICS rows_affected = ROW_COUNT;
-                
-                partition_name := partition_rec.partition_name;
-                deleted_rows   := rows_affected;
-                RETURN NEXT;
-                
-                end_time := clock_timestamp();
-                RAISE NOTICE 'Deleted % rows from partition %  Execution time: %',
-                    rows_affected, partition_rec.partition_name, end_time - start_time;
-            END LOOP;
-            
-            RETURN;
-        EXCEPTION
-            WHEN OTHERS THEN RAISE EXCEPTION '%', SQLERRM;
-        END;
-        $$; successfully
-2026-08-18 15:39:32.769  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION create_redis_desc_part_table(src_table_oid oid, tartget_rel_name text, group_name text)
-                                    RETURNS boolean AS $$
-                                    DECLARE
-                                        ddl_cmd text;
-                                    BEGIN
-                                        SELECT format(
-                                            'CREATE TABLE %s (destpartoid oid, destctid tid, srcnodeid int, srcpartoid int, tupleblocknum bigint, tupleoffset int, srcpartname text)
-		                                    WITH (orientation=row) DISTRIBUTE BY ROUNDROBIN  TO GROUP %I PARTITION BY LIST (srcpartname) ( %s ) ',
-		                                    tartget_rel_name,
-		                                    group_name,
-                                            string_agg(
-                                                format('PARTITION %I VALUES (%L)', partname, partname),', '
-                                            )
-                                        )
-                                        INTO ddl_cmd
-                                        FROM (SELECT oid as partoid, relname as partname from pg_partition pp WHERE parentid = src_table_oid and parttype = 'p' order by oid);
-
-                                        EXECUTE ddl_cmd;
-                                        RETURN TRUE;
-                                    END;
-                                    $$ LANGUAGE plpgsql; successfully
-2026-08-18 15:39:32.788  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION save_redis_ctid_by_part(
-                                        delete_delta_table text,
-                                        insert_desc_table text,
-                                        old_nodegroup text
-                                    )
-                                    RETURNS boolean AS $$
-                                    DECLARE
-                                        partition_list text;
-                                        main_sql text;
-                                    BEGIN
-                                        EXECUTE format(
-                                            'SELECT string_agg(quote_literal(partition_name), '','') FROM ('
-                                            '  SELECT partition_name FROM pgxc_parallel_query(''%s'', '
-                                            '    ''SELECT relname FROM pg_partition p, '
-                                            '      (SELECT dnrelid FROM %s GROUP BY dnrelid) t '
-                                            '      WHERE dnrelid=p.oid'') '
-                                            '  AS (partition_name name) '
-                                            '  GROUP BY partition_name '
-                                            ') sub',
-                                            old_nodegroup, delete_delta_table
-                                        ) INTO partition_list;
-
-                                        IF partition_list IS NULL OR partition_list = '' THEN
-                                            RAISE NOTICE 'delete part is null, skip';
-                                            RETURN TRUE;
-                                        END IF;
-
-                                        main_sql := format(
-                                            'SELECT /*+ leading(t2 t1) broadcast(t1) */ '
-                                            'RedisSaveCtidInSession(t2.xc_node_id, t2.destpartoid, t2.destctid) '
-                                            'FROM %s AS t1, %s AS t2 '
-                                            'WHERE t1.nodeid = t2.srcnodeid '
-                                            '  AND t1.dnrelid = t2.srcpartoid '
-                                            '  AND t1.tupleblocknum = t2.tupleblocknum '
-                                            '  AND t1.tupleoffset = t2.tupleoffset '
-                                            '  AND t2.srcpartname IN (%s)',
-                                            delete_delta_table, insert_desc_table, partition_list
-                                        );
-
-                                        RAISE NOTICE 'SQL of save ctid: %', main_sql;
-                                        EXECUTE main_sql;
-                                        RETURN TRUE;
-                                    END;
-                                    $$ LANGUAGE plpgsql; successfully
-2026-08-18 15:39:32.788  master 140426889592448 step[0]: stat all database done: totalTableNum=2, totalTableSize=0, detailTableNum=0, detailTableSize=0.
-NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'dbname' as the distribution column by default.
-HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
-2026-08-18 15:39:32.819  master 140426889592448 step[0]: CREATE TABLE IF NOT EXISTS redis_progress_detail (dbname text, table_name text, start_time timestamp, finish_time timestamp, cost text, size int8, redis_mode text DEFAULT 'normal_disk') with (orientation=row) TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:32.823  master 140426889592448 step[0]: SELECT count(*) FROM pg_class a LEFT JOIN pg_namespace b ON a.relnamespace = b.oid WHERE a.relname = 'redis_progress' and b.nspname = 'data_redis' successfully
-2026-08-18 15:39:32.834  master 140426889592448 step[0]: CREATE OR REPLACE FUNCTION RedisGetNodeDiskUsage(text default null) RETURNS TABLE (node_name text, disk_total_size bigint, disk_free_size bigint, disk_avail_size bigint)  AS '$libdir/gsredistribute.so', 'RedisGetNodeDiskUsage' LANGUAGE C STABLE NOT FENCED; successfully
-2026-08-18 15:39:32.845  master 140426889592448 step[0]: INSERT INTO redis_status SELECT 'Record disk size', now(), min(disk_total_size - disk_free_size), avg(disk_total_size - disk_free_size)::bigint FROM RedisGetNodeDiskUsage('dst_resize_group'); successfully
-2026-08-18 15:39:32.918  master 140426889592448 step[0]: 
-CREATE VIEW redis_progress AS 
-    WITH subquery AS (
-        SELECT * FROM redis_progress_detail 
-        WHERE table_name NOT LIKE ALL (
+2026/08/21-19:41:15.793977 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
+2026/08/21-19:41:15.794052 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
+2026/08/21-19:41:15.794066 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
+2026/08/21-19:42:17.409610 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
+2026/08/21-19:42:17.409742 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
+2026/08/21-19:42:17.409757 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
+2026/08/21-19:42:17.414400 140259002177280 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #3. Immutable memtables: 0.
+2026/08/21-19:42:17.414813 140258325698304 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:17.414973 140258325698304 (Original Log Time 2026/08/21-19:42:17.414800) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:17.414998 140258325698304 [db/flush_job.cc:1090] [delta] [JOB 1] Flushing memtable with next log file: 3
+2026/08/21-19:42:17.415062 140258325698304 EVENT_LOG_v1 {"time_micros": 1787312537415052, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 5371056, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:17.415078 140258325698304 [db/flush_job.cc:1149] [delta] [JOB 1] Level-0 flush table #15: started
+2026/08/21-19:42:28.169565 140258325698304 EVENT_LOG_v1 {"time_micros": 1787312548169507, "cf_name": "delta", "job": 1, "event": "table_file_creation", "file_number": 15, "file_size": 1506, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 18, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "034a4f28-f94e-45e9-a9ee-70e5d3364515", "db_session_id": "2QC8GH39QJRLWKGOHWFZ", "orig_file_number": 15, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:28.169738 140258325698304 [db/flush_job.cc:1765] [delta] [JOB 1] Flush lasted 10754778 microseconds, and 69943 cpu microseconds.
+2026/08/21-19:42:28.170177 140258325698304 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463680 succeed
+2026/08/21-19:42:28.170219 140258325698304 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463832 succeed
+2026/08/21-19:42:28.221423 140258325698304 (Original Log Time 2026/08/21-19:42:28.169772) [db/memtable_list.cc:527] [delta] Level-0 commit table #15 started
+2026/08/21-19:42:28.221439 140258325698304 (Original Log Time 2026/08/21-19:42:28.170456) [db/memtable_list.cc:727] [delta] Level-0 commit table #15: memtable #1 done
+2026/08/21-19:42:28.221446 140258325698304 (Original Log Time 2026/08/21-19:42:28.170545) EVENT_LOG_v1 {"time_micros": 1787312548170526, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:28.221452 140258325698304 (Original Log Time 2026/08/21-19:42:28.170621) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
+2026/08/21-19:42:28.221680 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
+2026/08/21-19:42:28.221714 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
+2026/08/21-19:42:28.221898 140259002177280 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #3. Immutable memtables: 0.
+2026/08/21-19:42:28.222326 140258308912896 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
+2026/08/21-19:42:28.222441 140258308912896 (Original Log Time 2026/08/21-19:42:28.222314) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
+2026/08/21-19:42:28.222461 140258308912896 [db/flush_job.cc:1090] [cudesc] [JOB 2] Flushing memtable with next log file: 3
+2026/08/21-19:42:28.222503 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312548222495, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1168, "flush_reason": "Manual Flush"}
+2026/08/21-19:42:28.222515 140258308912896 [db/flush_job.cc:1149] [cudesc] [JOB 2] Level-0 flush table #16: started
+2026/08/21-19:42:33.736330 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312553736277, "cf_name": "cudesc", "job": 2, "event": "table_file_creation", "file_number": 16, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 17, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312548, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "034a4f28-f94e-45e9-a9ee-70e5d3364515", "db_session_id": "2QC8GH39QJRLWKGOHWFZ", "orig_file_number": 16, "seqno_to_time_mapping": "N/A"}}
+2026/08/21-19:42:33.736464 140258308912896 [db/flush_job.cc:1765] [cudesc] [JOB 2] Flush lasted 5514034 microseconds, and 34834 cpu microseconds.
+2026/08/21-19:42:33.736839 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64464904 succeed
+2026/08/21-19:42:33.736876 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64465048 succeed
+2026/08/21-19:42:33.780767 140258308912896 (Original Log Time 2026/08/21-19:42:33.736494) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #16 started
+2026/08/21-19:42:33.780790 140258308912896 (Original Log Time 2026/08/21-19:42:33.737056) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #16: memtable #1 done
+2026/08/21-19:42:33.780800 140258308912896 (Original Log Time 2026/08/21-19:42:33.737140) EVENT_LOG_v1 {"time_micros": 1787312553737120, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
+2026/08/21-19:42:33.780810 140258308912896 (Original Log Time 2026/08/21-19:42:33.737205) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
+2026/08/21-19:42:33.780897 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
+2026/08/21-19:42:33.780929 140259002177280 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
+2026/08/21-19:42:33.781207 140259002177280 [db/version_set.cc:6903] Creating manifest 17 (previous manifest 4)
+2026/08/21-19:42:33.783147 140259002177280 [db/version_set.cc:6990] Write manifest 17 and update log lsn 64465048 succeed
+2026/08/21-19:42:33.783600 140259002177280 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059598/MANIFEST-000017 write to xlog succeed, size = 551
+2026/08/21-19:42:33.783684 140259002177280 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-000017 succeed
+2026/08/21-19:42:33.783886 140259002177280 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
+2026/08/21-19:42:50.767463 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
+2026/08/21-19:42:50.767590 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
+2026/08/21-19:42:50.768277 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
+2026/08/21-19:42:51.022475 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
