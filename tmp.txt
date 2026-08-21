@@ -1,471 +1,599 @@
----------------------
--- TestCase Name  : clsm_upsert_basic
--- TestCase No    : 
--- TestCase Level : L1
--- TestCase Tag   : InDep
--- Description    : upsert test for clsm index
--- Modified By    : r00564008, 2024/06/06
-----------------------
-CREATE SCHEMA clsm_index_upsert;
-SET CURRENT_SCHEMA = clsm_index_upsert;
-SET enable_seqscan = off;
-SET enable_indexscan = on;
-CREATE TABLE col_tbl1(a INT PRIMARY KEY, b INT)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
-CREATE TABLE col_tbl2(a INT, b INT, c INT, d INT, e int, PRIMARY KEY(c, d))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(c) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl2_pkey" for table "col_tbl2"
-CREATE TABLE col_tbl3(a INT, b INT, c INT, PRIMARY KEY(a, b))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl3_pkey" for table "col_tbl3"
--- ignore
-INSERT IGNORE INTO col_tbl1 VALUES(4, 40);
-INSERT IGNORE INTO col_tbl1 VALUES(4, 400);
-INSERT INTO col_tbl1 VALUES(5, 50) ON CONFLICT(a) DO NOTHING;
-INSERT INTO col_tbl1 VALUES(5, 50);
-ERROR:  duplicate key value violates unique constraint "col_tbl1_pkey"
-DETAIL:  Key (a)=(5) already exists.
-INSERT INTO col_tbl1 VALUES(5, 500) ON CONFLICT(a) DO NOTHING;
-INSERT INTO col_tbl1 VALUES(6, 60) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO NOTHING;
-INSERT INTO col_tbl1 VALUES(6, 600) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO NOTHING;
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 4;
- a | b  
----+----
- 4 | 40
-(1 row)
-
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 5;
- a | b  
----+----
- 5 | 50
-(1 row)
-
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 6;
- a | b  
----+----
- 6 | 60
-(1 row)
-
--- update
-INSERT INTO col_tbl1 VALUES(7, 70) ON DUPLICATE KEY UPDATE b = b / 10;
-INSERT INTO col_tbl1 VALUES(7, 70);
-ERROR:  duplicate key value violates unique constraint "col_tbl1_pkey"
-DETAIL:  Key (a)=(7) already exists.
-INSERT INTO col_tbl1 VALUES(7, 700) ON DUPLICATE KEY UPDATE b = b / 10;
-INSERT INTO col_tbl1 VALUES(7, 7);
-ERROR:  duplicate key value violates unique constraint "col_tbl1_pkey"
-DETAIL:  Key (a)=(7) already exists.
-INSERT INTO col_tbl1 VALUES(8, 80) ON CONFLICT(a) DO UPDATE SET b = b / 10;
-INSERT INTO col_tbl1 VALUES(8, 800) ON CONFLICT(a) DO UPDATE SET b = b / 10;
-INSERT INTO col_tbl1 VALUES(9, 90) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
-INSERT INTO col_tbl1 VALUES(9, 900) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
-INSERT INTO col_tbl1 VALUES(10, 10) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = EXCLUDED.b + 1;
-INSERT INTO col_tbl1 VALUES(10, 100) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = EXCLUDED.b + 1;
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 7;
- a | b 
----+---
- 7 | 7
-(1 row)
-
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 8;
- a | b 
----+---
- 8 | 8
-(1 row)
-
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 9;
- a | b 
----+---
- 9 | 9
-(1 row)
-
-SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 10;
- a  |  b  
-----+-----
- 10 | 101
-(1 row)
-
-INSERT INTO col_tbl2 VALUES(11, 1, 10, 5, 10);
-INSERT INTO col_tbl2 VALUES(12, 2, 10, 10, 10);
-INSERT INTO col_tbl2 VALUES(13, 3, 10, 5, 20) ON DUPLICATE KEY UPDATE e = e / 10;
-INSERT INTO col_tbl2 VALUES(14, 4, 10, 5, 10);
-ERROR:  duplicate key value violates unique constraint "col_tbl2_pkey"
-DETAIL:  Key (c, d)=(10, 5) already exists.
-INSERT INTO col_tbl2 VALUES(15, 5, 10, 5, 20) ON DUPLICATE KEY UPDATE d = 1;
-INSERT INTO col_tbl2 VALUES(16, 6, 10, 5, 200);
-INSERT INTO col_tbl2 VALUES(17, 7, 10, 1, 200) ON DUPLICATE KEY UPDATE d = 10;
-ERROR:  Delete failed, dbid=856204978357059593, bucketid=9, key=0x8000000680000B7C7FFFFFFFFFFFFBF6800000067FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-SELECT /*+ indexscan(col_tbl2 col_tbl2_pkey)*/ * FROM col_tbl2 WHERE c = 10 ORDER BY 4;
- a  | b | c  | d  |  e  
-----+---+----+----+-----
- 11 | 1 | 10 |  1 |   1
- 16 | 6 | 10 |  5 | 200
- 12 | 2 | 10 | 10 |  10
-(3 rows)
-
-INSERT INTO col_tbl2 VALUES(11, 1, -1, -5, -10);
-INSERT INTO col_tbl2 VALUES(12, 2, -1, -10, -10);
-BEGIN;
-INSERT INTO col_tbl2 VALUES(13, 3, -1, -5, -20) ON DUPLICATE KEY UPDATE e = e / 10;
-INSERT INTO col_tbl2 VALUES(14, 4, -1, -10, -200) ON DUPLICATE KEY UPDATE d = -1;
-SELECT /*+ indexscan(col_tbl2 col_tbl2_pkey)*/ * FROM col_tbl2 WHERE c = -1 ORDER BY 4;
- a  | b | c  | d  |  e  
-----+---+----+----+-----
- 11 | 1 | -1 | -5 |  -1
- 12 | 2 | -1 | -1 | -10
-(2 rows)
-
-ROLLBACK;
-SELECT /*+ indexscan(col_tbl2 col_tbl2_pkey)*/ * FROM col_tbl2 WHERE c = -1 ORDER BY 4;
- a  | b | c  |  d  |  e  
-----+---+----+-----+-----
- 12 | 2 | -1 | -10 | -10
- 11 | 1 | -1 |  -5 | -10
-(2 rows)
-
--- parallel
-INSERT INTO col_tbl3 SELECT i, i, i FROM generate_series(1, 10) i;
-\parallel on 4
-INSERT INTO col_tbl3 VALUES(1, 1, 100),(2, 2, 200),(3, 3, 300) ON CONFLICT ON CONSTRAINT col_tbl3_pkey
- DO UPDATE SET b = EXCLUDED.b + 1, c = c + 1 WHERE a < 3;
-INSERT INTO col_tbl3 VALUES(4, 4, 400),(5, 5, 500),(6, 6, 600) ON CONFLICT ON CONSTRAINT col_tbl3_pkey
- DO UPDATE SET b = EXCLUDED.b + 1, c = c + 1 WHERE a = 4;
-INSERT INTO col_tbl3 VALUES(7, 7, 700),(8, 8, 800),(9, 9, 900) ON CONFLICT ON CONSTRAINT col_tbl3_pkey
- DO UPDATE SET b = EXCLUDED.b + 1, c = c + 1 WHERE a > 8;
-\parallel off
-SELECT /*+ indexscan(col_tbl3 col_tbl3_pkey)*/ * FROM col_tbl3 WHERE a = 1;
- a | b | c 
----+---+---
- 1 | 2 | 2
-(1 row)
-
-SELECT /*+ indexscan(col_tbl3 col_tbl3_pkey)*/ * FROM col_tbl3 WHERE a = 4;
- a | b | c 
----+---+---
- 4 | 5 | 5
-(1 row)
-
-SELECT /*+ indexscan(col_tbl3 col_tbl3_pkey)*/ * FROM col_tbl3 WHERE a = 10; 
- a  | b  | c  
-----+----+----
- 10 | 10 | 10
-(1 row)
-
--- multi unique index
-CREATE TABLE col_tbl4(a INT, b INT, c INT, PRIMARY KEY(a, b), UNIQUE(a, c))
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl4_pkey" for table "col_tbl4"
-ERROR:  LSM table only supports one index and it must be primary index.
-INSERT IGNORE INTO col_tbl4 VALUES(1, 1, 30), (1, 2, 30);
-ERROR:  relation "col_tbl4" does not exist
-LINE 1: INSERT IGNORE INTO col_tbl4 VALUES(1, 1, 30), (1, 2, 30);
-                           ^
-CREATE TABLE col_tbl4(a INT, b INT, c INT)
-WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
-DISTRIBUTE BY HASH(a) TO GROUP write_group;
-CREATE unique index col_tbl4_a_c_key on col_tbl4 using cbtree(a, c);
-ERROR:  LSM table only supports one index and it must be primary index.
-ALTER TABLE col_tbl4 ADD CONSTRAINT col_tbl4_pk PRIMARY KEY(a, b);
-NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl4_pk" for table "col_tbl4"
-INSERT IGNORE INTO col_tbl4 VALUES(1, 1, 30), (1, 2, 30);
-SELECT /*+ indexscan(col_tbl4 col_tbl4_pkey)*/ * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
- a | b | c  
----+---+----
- 1 | 1 | 30
- 1 | 2 | 30
-(2 rows)
-
-SELECT /*+ indexscan(col_tbl4 col_tbl4_a_c_key)*/ * FROM col_tbl4 WHERE c > 0  ORDER BY 2;
- a | b | c  
----+---+----
- 1 | 1 | 30
- 1 | 2 | 30
-(2 rows)
-
-INSERT INTO col_tbl4 VALUES(1, 2, 31);
-ERROR:  duplicate key value violates unique constraint "col_tbl4_pk"
-DETAIL:  Key (a, b)=(1, 2) already exists.
-INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 1;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000DE97FFFFFFFFFFFFBF5800000037FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 10;
-INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 31;
-INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 32;
-SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
- a | b  | c  
----+----+----
- 1 |  1 | 30
- 1 |  3 | 32
- 1 | 10 | 30
-(3 rows)
-
-SELECT * FROM col_tbl4 WHERE c > 0  ORDER BY 2;
- a | b  | c  
----+----+----
- 1 |  1 | 30
- 1 |  3 | 32
- 1 | 10 | 30
-(3 rows)
-
-INSERT INTO col_tbl4 VALUES(1, 3, 31) ON DUPLICATE KEY UPDATE b = 1;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000DE97FFFFFFFFFFFFBF5800000077FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-insert into col_tbl4 values(10,20,30);
-insert into col_tbl4 values(10,20,30) ON DUPLICATE KEY UPDATE c = 40;
-SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
- a  | b  | c  
-----+----+----
-  1 |  1 | 30
-  1 |  3 | 32
-  1 | 10 | 30
- 10 | 20 | 40
-(4 rows)
-
-SELECT * FROM col_tbl4 WHERE c > 0  ORDER BY 2;
- a  | b  | c  
-----+----+----
-  1 |  1 | 30
-  1 |  3 | 32
-  1 | 10 | 30
- 10 | 20 | 40
-(4 rows)
-
-SET enable_indexscan = on;
-select count(*) from col_tbl4;
- count 
--------
-     4
-(1 row)
-
-SET enable_indexscan = off;
-select count(*) from col_tbl4;
- count 
--------
-     4
-(1 row)
-
-TRUNCATE TABLE col_tbl4;
-INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
-INSERT INTO col_tbl4 VALUES(1, 2, 3);
-ERROR:  duplicate key value violates unique constraint "col_tbl4_pk"
-DETAIL:  Key (a, b)=(1, 2) already exists.
-INSERT INTO col_tbl4 VALUES(1, 10, 10);
-UPDATE col_tbl4 set b = 2, c = 3 where b = 3 and c = 4;
-ERROR:  duplicate key value violates unique constraint "col_tbl4_pk"
-DETAIL:  Key (a, b)=(1, 2) already exists.
-UPDATE col_tbl4 set b = 4, c = 5 where b = 3 and c = 4;
-INSERT INTO col_tbl4 VALUES(10,11,12),(12,14,15),(1, 2, 3);
-ERROR:  duplicate key value violates unique constraint "col_tbl4_pk"
-DETAIL:  Key (a, b)=(1, 2) already exists.
-TRUNCATE TABLE col_tbl4;
-INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
-INSERT INTO col_tbl4 VALUES(1, 5, 6) ON DUPLICATE KEY UPDATE b = 1;
-INSERT INTO col_tbl4 VALUES(1, 7, 8) ON DUPLICATE KEY UPDATE a = excluded.a, b = excluded.b, c = excluded.c;
-SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 1, 2, 3;
- a | b | c 
----+---+---
- 1 | 1 | 3
- 1 | 2 | 1
- 1 | 3 | 4
- 1 | 5 | 6
- 1 | 7 | 8
-(5 rows)
-
-INSERT INTO col_tbl4 VALUES(1, 1, 3) ON DUPLICATE KEY UPDATE b = 10;
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E1A7FFFFFFFFFFFFBF5800000067FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE c = 4;
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3, c = 4;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E1A7FFFFFFFFFFFFBF5800000087FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 4, c = 5;
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4;
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE c = 5;
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4, c = 5;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E1A7FFFFFFFFFFFFBF58000000C7FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 6, c = 7;
-SET enable_indexscan = on;
-select count(*) from col_tbl4;
- count 
--------
-     6
-(1 row)
-
-SET enable_indexscan = off;
-select count(*) from col_tbl4;
- count 
--------
-     6
-(1 row)
-
-TRUNCATE TABLE col_tbl4;
-INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E527FFFFFFFFFFFFBF5800000037FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set c = 4;
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3, c = 4;
-ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E527FFFFFFFFFFFFBF5800000057FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 4, c = 5;
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 4;
-ERROR:  There is no unique constraint matching the ON CONFLICT specification
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set c = 5;
-ERROR:  There is no unique constraint matching the ON CONFLICT specification
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 4, c = 5;
-ERROR:  There is no unique constraint matching the ON CONFLICT specification
-INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 6, c = 7;
-ERROR:  There is no unique constraint matching the ON CONFLICT specification
-INSERT INTO col_tbl4 VALUES(1, 5, 6) ON CONFLICT(a, b) DO UPDATE set b = 1;
-INSERT INTO col_tbl4 VALUES(1, 7, 8) ON CONFLICT(a, b) DO UPDATE set a = excluded.a, b = excluded.b, c = excluded.c;
-SET enable_indexscan = on;
-select count(*) from col_tbl4;
- count 
--------
-     5
-(1 row)
-
-SET enable_indexscan = off;
-select count(*) from col_tbl4;
- count 
--------
-     5
-(1 row)
-
-DROP SCHEMA clsm_index_upsert CASCADE;
-NOTICE:  drop cascades to 4 other objects
-DETAIL:  drop cascades to table col_tbl1
-drop cascades to table col_tbl2
-drop cascades to table col_tbl3
-drop cascades to table col_tbl4
-
-
-
-
-
-
-
-
-*** /ssd2/wx1485003/projects/build/regress/expected/clsm_upsert_basic.out.smartmatch	2026-08-21 16:56:55.694261285 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_upsert_basic.out	2026-08-21 16:53:08.547989968 +0800
-***************
-*** 98,104 ****
-  INSERT INTO col_tbl2 VALUES(15, 5, 10, 5, 20) ON DUPLICATE KEY UPDATE d = 1;
-  INSERT INTO col_tbl2 VALUES(16, 6, 10, 5, 200);
-  INSERT INTO col_tbl2 VALUES(17, 7, 10, 1, 200) ON DUPLICATE KEY UPDATE d = 10;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  SELECT /*+ indexscan(col_tbl2 col_tbl2_pkey)*/ * FROM col_tbl2 WHERE c = 10 ORDER BY 4;
-   a  | b | c  | d  |  e  
-  ----+---+----+----+-----
---- 98,104 ----
-  INSERT INTO col_tbl2 VALUES(15, 5, 10, 5, 20) ON DUPLICATE KEY UPDATE d = 1;
-  INSERT INTO col_tbl2 VALUES(16, 6, 10, 5, 200);
-  INSERT INTO col_tbl2 VALUES(17, 7, 10, 1, 200) ON DUPLICATE KEY UPDATE d = 10;
-! ERROR:  Delete failed, dbid=856204978357059593, bucketid=9, key=0x8000000680000B7C7FFFFFFFFFFFFBF6800000067FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  SELECT /*+ indexscan(col_tbl2 col_tbl2_pkey)*/ * FROM col_tbl2 WHERE c = 10 ORDER BY 4;
-   a  | b | c  | d  |  e  
-  ----+---+----+----+-----
-***************
-*** 191,197 ****
-  ERROR:  duplicate key value violates unique constraint "col_tbl4_pk"
-  DETAIL:  Key (a, b)=(1, 2) already exists.
-  INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 1;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 10;
-  INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 31;
-  INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 32;
---- 191,197 ----
-  ERROR:  duplicate key value violates unique constraint "col_tbl4_pk"
-  DETAIL:  Key (a, b)=(1, 2) already exists.
-  INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 1;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000DE97FFFFFFFFFFFFBF5800000037FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 10;
-  INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 31;
-  INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 32;
-***************
-*** 212,218 ****
-  (3 rows)
-  
-  INSERT INTO col_tbl4 VALUES(1, 3, 31) ON DUPLICATE KEY UPDATE b = 1;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  insert into col_tbl4 values(10,20,30);
-  insert into col_tbl4 values(10,20,30) ON DUPLICATE KEY UPDATE c = 40;
-  SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
---- 212,218 ----
-  (3 rows)
-  
-  INSERT INTO col_tbl4 VALUES(1, 3, 31) ON DUPLICATE KEY UPDATE b = 1;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000DE97FFFFFFFFFFFFBF5800000077FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  insert into col_tbl4 values(10,20,30);
-  insert into col_tbl4 values(10,20,30) ON DUPLICATE KEY UPDATE c = 40;
-  SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
-***************
-*** 276,290 ****
-  
-  INSERT INTO col_tbl4 VALUES(1, 1, 3) ON DUPLICATE KEY UPDATE b = 10;
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE c = 4;
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3, c = 4;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 4, c = 5;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE c = 5;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4, c = 5;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 6, c = 7;
-  SET enable_indexscan = on;
-  select count(*) from col_tbl4;
---- 276,290 ----
-  
-  INSERT INTO col_tbl4 VALUES(1, 1, 3) ON DUPLICATE KEY UPDATE b = 10;
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E1A7FFFFFFFFFFFFBF5800000067FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE c = 4;
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3, c = 4;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E1A7FFFFFFFFFFFFBF5800000087FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 4, c = 5;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE c = 5;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4, c = 5;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E1A7FFFFFFFFFFFFBF58000000C7FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 6, c = 7;
-  SET enable_indexscan = on;
-  select count(*) from col_tbl4;
-***************
-*** 303,312 ****
-  TRUNCATE TABLE col_tbl4;
-  INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set c = 4;
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3, c = 4;
-! ERROR:  concurrent upsert on the same row after 20 retry times.
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 4, c = 5;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 4;
-  ERROR:  There is no unique constraint matching the ON CONFLICT specification
---- 303,312 ----
-  TRUNCATE TABLE col_tbl4;
-  INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E527FFFFFFFFFFFFBF5800000037FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set c = 4;
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3, c = 4;
-! ERROR:  Delete failed, dbid=856204978357059594, bucketid=10, key=0x8000000680000E527FFFFFFFFFFFFBF5800000057FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
-  INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 4, c = 5;
-  INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 4;
-  ERROR:  There is no unique constraint matching the ON CONFLICT specification
-***************
-*** 337,340 ****
-  DETAIL:  drop cascades to table col_tbl1
-  drop cascades to table col_tbl2
-  drop cascades to table col_tbl3
-! drop cascades to table col_tbl4
-\ No newline at end of file
---- 337,340 ----
-  DETAIL:  drop cascades to table col_tbl1
-  drop cascades to table col_tbl2
-  drop cascades to table col_tbl3
-! drop cascades to table col_tbl4
-
-==================================================================================
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bc4e870019..58a14de2d3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -985,8 +985,7 @@ set(SOURCES
+         utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
+         utilities/transactions/gaussdb/backup/backup_manifest_applyer.cc
+         utilities/transactions/gaussdb/backup/backup_manifest_handler.cc
+-        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+-        utilities/transactions/gaussdb/gaussdb_ldb_helper.cc)
++        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc)
+ 
+ list(APPEND SOURCES
+   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc
+diff --git a/db/db_impl/db_impl_open.cc b/db/db_impl/db_impl_open.cc
+index 6b8b0827e4..18c572298f 100644
+--- a/db/db_impl/db_impl_open.cc
++++ b/db/db_impl/db_impl_open.cc
+@@ -12,7 +12,6 @@
+ #include "db/db_impl/db_impl.h"
+ #include "db/error_handler.h"
+ #include "db/periodic_task_scheduler.h"
+-#include "db/write_batch_internal.h"
+ #include "env/composite_env_wrapper.h"
+ #include "file/filename.h"
+ #include "file/read_write_util.h"
+@@ -1449,9 +1448,6 @@ Status DBImpl::ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *
+     return status;
+   }
+   if (status.ok()) {
+-    SequenceNumber batch_seq = WriteBatchInternal::Sequence(&batch);
+-    ROCKS_LOG_INFO(immutable_db_options_.info_log, "ReplayRecord: lsn=%" PRIu64 " batch_seq=%" PRIu64 "next_seqeunce=%" PRIu64,
+-      lsn, batch_seq, next_sequence);
+     bool has_valid_writes = false;
+     status =
+         WriteBatchInternal::InsertInto(
+@@ -1564,7 +1560,6 @@ Status DBImpl::RecoverFromStream(Stream* stream) {
+           versions_->SetLastPublishedSequence(last_sequence);
+           versions_->SetLastSequence(last_sequence);
+         }
+-        versions_->SetFileNumber(lastLsn);
+         ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                     "Recovering from XLOG, last_sequence: %lu, first lsn: %lu, last lsn: %lu.",
+                     versions_->LastSequence(), firstLsn, lastLsn);
+diff --git a/db/db_impl/db_impl_write.cc b/db/db_impl/db_impl_write.cc
+index 9c8d23afec..cddbc3f81f 100644
+--- a/db/db_impl/db_impl_write.cc
++++ b/db/db_impl/db_impl_write.cc
+@@ -2332,7 +2332,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
+       // doesn't need that particular log to stay alive, so we just
+       // advance the log number. no need to persist this in the manifest
+       if (cf->IsEmpty()) {
+-        if (creating_new_log || IsWalWriteToXlog()) {
++        if (creating_new_log) {
+           cf->SetLogNumber(logfile_number_);
+         }
+         cf->mem()->SetCreationSeq(versions_->LastSequence());
+diff --git a/db/memtable.cc b/db/memtable.cc
+index ffeafa1d3d..da5dccdf58 100644
+--- a/db/memtable.cc
++++ b/db/memtable.cc
+@@ -769,14 +769,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
+     } else {
+       bool res = table->InsertKey(handle);
+       if (UNLIKELY(!res)) {
+-        ParsedInternalKey parsed;
+-        InternalKey ikey(key, s, type);
+-        ParseInternalKey(ikey.Encode(), &parsed, false);
+-        std::string key_str = parsed.DebugString(false, true);
+-        ROCKS_LOG_FATAL(moptions_.info_log,
+-          "MemTable::Add DUPLICATE! mem_id=%" PRIu64 " seq=%" PRIu64
+-          " type=%d key=%s",
+-          GetID(), s, static_cast<int>(type), key_str.c_str());
+         return Status::TryAgain("key+seq exists");
+       }
+     }
+diff --git a/db/write_batch.cc b/db/write_batch.cc
+index 95670db411..090d986cb2 100644
+--- a/db/write_batch.cc
++++ b/db/write_batch.cc
+@@ -2118,11 +2118,11 @@ class MemTableInserter : public WriteBatch::Handler {
+       return false;
+     }
+     if (recovering_log_number_ != 0 &&
+-        recovering_log_number_ <= cf_mems_->GetLogNumber()) {
++        recovering_log_number_ < cf_mems_->GetLogNumber()) {
+       // This is true only in recovery environment (recovering_log_number_ is
+       // always 0 in
+       // non-recovery, regular write code-path)
+-      // * If recovering_log_number_ <= cf_mems_->GetLogNumber(), this means that
++      // * If recovering_log_number_ < cf_mems_->GetLogNumber(), this means that
+       // column family already contains updates from this log. We can't apply
+       // updates twice because of update-in-place or merge workloads -- ignore
+       // the update
+@@ -2167,24 +2167,12 @@ class MemTableInserter : public WriteBatch::Handler {
+       } else if (ret_status.ok()) {
+         MaybeAdvanceSeq(false /* batch_boundary */);
+       }
+-      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+-        "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
+-        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
+-        cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(), recovering_log_number_);
+       return ret_status;
+     }
+     assert(ret_status.ok());
+ 
+     MemTable* mem = cf_mems_->GetMemTable();
+     auto* moptions = mem->GetImmutableMemTableOptions();
+-
+-    if (recovering_log_number_ != 0) {
+-      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+-        "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
+-        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), mem->GetID(),
+-        cf_mems_->GetLogNumber(), mem->GetNextLogNumber(), recovering_log_number_);
+-    }
+-
+     // inplace_update_support is inconsistent with snapshots, and therefore with
+     // any kind of transactions including the ones that use seq_per_batch
+     assert(!seq_per_batch_ || !moptions->inplace_update_support);
+diff --git a/table/block_based/block_based_table_builder.cc b/table/block_based/block_based_table_builder.cc
+index 9977ca6783..2ef4235b15 100644
+--- a/table/block_based/block_based_table_builder.cc
++++ b/table/block_based/block_based_table_builder.cc
+@@ -926,13 +926,7 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
+   if (IsValueType(value_type)) {
+ #ifndef NDEBUG
+     if (r->props.num_entries > r->props.num_range_deletions) {
+-      int cmp_result = r->internal_comparator.Compare(key, Slice(r->last_key));
+-      if (cmp_result <= 0) {
+-        ParsedInternalKey parsed_cur, parsed_last;
+-        ParseInternalKey(key, &parsed_cur, false);
+-        ParseInternalKey(Slice(r->last_key), &parsed_last, false);
+-        abort();
+-      }
++      assert(r->internal_comparator.Compare(key, Slice(r->last_key)) > 0);
+     }
+ #endif  // !NDEBUG
+ 
+diff --git a/table/block_based/block_based_table_reader.cc b/table/block_based/block_based_table_reader.cc
+index 64f956602d..492aec0c9a 100644
+--- a/table/block_based/block_based_table_reader.cc
++++ b/table/block_based/block_based_table_reader.cc
+@@ -584,7 +584,6 @@ Status BlockBasedTable::Open(
+   ro.rate_limiter_priority = read_options.rate_limiter_priority;
+   ro.verify_checksums = read_options.verify_checksums;
+   ro.ioType = read_options.ioType;
+-  ro.disk_cache_priority = read_options.disk_cache_priority;
+ 
+   // prefetch both index and filters, down to all partitions
+   const bool prefetch_all = prefetch_index_and_filter_in_cache || level == 0;
+diff --git a/tools/ldb_cmd.cc b/tools/ldb_cmd.cc
+index d84cc67d1b..41c5eed05c 100644
+--- a/tools/ldb_cmd.cc
++++ b/tools/ldb_cmd.cc
+@@ -46,7 +46,6 @@
+ #include "util/string_util.h"
+ #include "utilities/blob_db/blob_dump_tool.h"
+ #include "utilities/merge_operators.h"
+-#include "utilities/transactions/gaussdb/gaussdb_ldb_helper.h"
+ #include "utilities/transactions/gaussdb/gaussdb_utils.h"
+ #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
+ #include "utilities/ttl/db_ttl_impl.h"
+@@ -4222,10 +4221,7 @@ UnsafeRemoveSstFileCommand::UnsafeRemoveSstFileCommand(
+ }
+ 
+ void UnsafeRemoveSstFileCommand::DoCommand() {
+-  RegisterKVPackComparator();
+-  try_load_options_ = true;
+   PrepareOptions();
+-  PrepareLDBOptionsForGaussdb(options_);
+ 
+   OfflineManifestWriter w(options_, db_path_);
+   if (column_families_.empty()) {
+diff --git a/utilities/transactions/gaussdb/callback.cc b/utilities/transactions/gaussdb/callback.cc
+index f1b960caa3..b5f77cd6da 100644
+--- a/utilities/transactions/gaussdb/callback.cc
++++ b/utilities/transactions/gaussdb/callback.cc
+@@ -5,7 +5,7 @@
+ namespace ROCKSDB_NAMESPACE {
+ 
+ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
+-    GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
++    GaussdbTxnDB* db, SequenceNumber snapshot, CommitSequenceNumber csn,
+     SequenceNumber oldest_lsn,
+     const std::map<SequenceNumber, size_t>& unprep_seqs)
+     // Pass our last uncommitted seq as the snapshot to the parent class to
+@@ -16,7 +16,6 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
+       gaussdb_(db),
+       unprep_seqs_(unprep_seqs),
+       snapshot_(snapshot),
+-      command_seq_(command_seq),
+       csn_(csn),
+       oldest_lsn_(oldest_lsn) {}
+ 
+@@ -26,9 +25,6 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
+   // the prepare_batch_cnt seq nums after it.
+   //
+   if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
+-    if (command_seq_ < seq) {
+-      return false;
+-    }
+     return true;
+   }
+ 
+diff --git a/utilities/transactions/gaussdb/callback.h b/utilities/transactions/gaussdb/callback.h
+index 8e7ad71f8c..f230cd4e70 100644
+--- a/utilities/transactions/gaussdb/callback.h
++++ b/utilities/transactions/gaussdb/callback.h
+@@ -73,7 +73,7 @@ inline bool IsInUnprepareSeqs(
+ 
+ class GaussdbTxnReadCallback : public ReadCallback {
+  public:
+-  GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
++  GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot,
+                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
+                          const std::map<SequenceNumber, size_t>& unprep_seqs);
+ 
+@@ -89,7 +89,6 @@ class GaussdbTxnReadCallback : public ReadCallback {
+   GaussdbTxnDB* gaussdb_;
+   const std::map<SequenceNumber, size_t>& unprep_seqs_;
+   SequenceNumber snapshot_;
+-  SequenceNumber command_seq_;
+   CommitSequenceNumber csn_;
+   SequenceNumber oldest_lsn_;
+   bool snap_released_ = false;
+diff --git a/utilities/transactions/gaussdb/db_impl_gaussdb.cc b/utilities/transactions/gaussdb/db_impl_gaussdb.cc
+index 7d4fd8277d..93f275977f 100644
+--- a/utilities/transactions/gaussdb/db_impl_gaussdb.cc
++++ b/utilities/transactions/gaussdb/db_impl_gaussdb.cc
+@@ -188,17 +188,15 @@ uint16_t VersionSet::GetXlogBucketId() const { return db_options_->xlog_bucket_i
+ 
+ IOStatus VersionSet::WriteVersionEditToManifest(VersionEdit& edit,
+                                                 log::Writer* log) {
+-  std::string record;
+-  if (!edit.EncodeTo(&record)) {
+-    return status_to_io_status(Status::Corruption(
+-        "Unable to Encode VersionEdit:" + edit.DebugString(true)));
+-  }
+-
+   // during manifest rewrite, write old manifest's last_xlog_lsn to new version
+   // edit of new manifest
+   if (db_options_->write_manifest_to_xlog) {
+     edit.SetXlogLsn(last_xlog_lsn_);
+-    edit.AppendXlogLsnEncodeTo(&record);
++  }
++  std::string record;
++  if (!edit.EncodeTo(&record)) {
++    return status_to_io_status(Status::Corruption(
++        "Unable to Encode VersionEdit:" + edit.DebugString(true)));
+   }
+ 
+   return log->AddRecord(record);
+diff --git a/utilities/transactions/gaussdb/gaussdb_ldb_helper.cc b/utilities/transactions/gaussdb/gaussdb_ldb_helper.cc
+deleted file mode 100644
+index d5f77ada2b..0000000000
+--- a/utilities/transactions/gaussdb/gaussdb_ldb_helper.cc
++++ /dev/null
+@@ -1,59 +0,0 @@
+-#include "utilities/transactions/gaussdb/gaussdb_ldb_helper.h"
+-
+-#include <mutex>
+-
+-#include "rocksdb/comparator.h"
+-#include "rocksdb/gaussdb/xlog.h"
+-#include "rocksdb/utilities/object_registry.h"
+-
+-namespace ROCKSDB_NAMESPACE {
+-
+-namespace {
+-
+-// used to bypass ldb operations that ONLY modifies MANIFEST metadata
+-// (file number, level), e.g. ldb unsafe_remove_sst
+-class DummyKVPackComparator : public Comparator {
+- public:
+-  const char* Name() const override { return "KVPack Comparator"; }
+-  int Compare(const Slice& /*a*/, const Slice& /*b*/) const override {
+-    return 0;
+-  }
+-  void FindShortestSeparator(std::string* /*start*/,
+-                             const Slice& /*limit*/) const override {}
+-  void FindShortSuccessor(std::string* /*key*/) const override {}
+-};
+-
+-const Comparator* GetDummyComparator() {
+-  static const DummyKVPackComparator instance;
+-  return &instance;
+-}
+-
+-IOStatus DummyWriteToXlogFunc(XlogDBId /*xlog_db_id*/,
+-                              uint16_t /*xlog_bucket_id*/,
+-                              LogDataType /*log_data_type*/,
+-                              const char* /*log_data*/,
+-                              size_t /*log_data_len*/,
+-                              uint64_t* /*start_lsn*/, bool /*flush*/) {
+-  return IOStatus::OK();
+-}
+-
+-}  // namespace
+-
+-void RegisterKVPackComparator() {
+-  static std::once_flag once;
+-  std::call_once(once, []() {
+-    ObjectLibrary::Default()->AddFactory<const Comparator>(
+-        GetDummyComparator()->Name(),
+-        [](const std::string& /*uri*/,
+-           std::unique_ptr<const Comparator>* /*guard*/,
+-           std::string* /*errmsg*/) { return GetDummyComparator(); });
+-  });
+-}
+-
+-void PrepareLDBOptionsForGaussdb(DBOptions& options) {
+-  options.write_manifest_to_xlog = true;
+-  options.write_wal_to_xlog = false;
+-  options.write_to_xlog_func = DummyWriteToXlogFunc;
+-}
+-
+-}  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/gaussdb/gaussdb_ldb_helper.h b/utilities/transactions/gaussdb/gaussdb_ldb_helper.h
+deleted file mode 100644
+index 9185990ee4..0000000000
+--- a/utilities/transactions/gaussdb/gaussdb_ldb_helper.h
++++ /dev/null
+@@ -1,17 +0,0 @@
+-#pragma once
+-
+-#include "rocksdb/options.h"
+-
+-namespace ROCKSDB_NAMESPACE {
+-
+-// Register a dummy KVPack comparator into ObjectLibrary.  Must be called
+-// BEFORE LDBCommand::PrepareOptions() so that LoadLatestOptions ->
+-// CreateFromString can find the comparator by name.
+-void RegisterKVPackComparator();
+-
+-// Set xlog-related options for offline MANIFEST operations.  Must be called
+-// AFTER LDBCommand::PrepareOptions() because LoadLatestOptions may overwrite
+-// options from the OPTIONS file.
+-void PrepareLDBOptionsForGaussdb(DBOptions& options);
+-
+-}  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn.cc b/utilities/transactions/gaussdb/gaussdb_txn.cc
+index 223076c9ce..797b8dad92 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn.cc
++++ b/utilities/transactions/gaussdb/gaussdb_txn.cc
+@@ -427,10 +427,6 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
+       assert(two_phase_handle_);
+       DeleteTwoPhaseTxn(false);
+     }
+-    if (!prepared) {
+-      const bool kClear = true;
+-      TransactionBaseImpl::InitWriteBatch(kClear);
+-    }
+     return s;
+   }
+   // if ok, no need to set handle committed, because already done in commit
+@@ -972,12 +968,11 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
+ 
+   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
+   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
+-  SequenceNumber command_seq = snap_seq;
+   if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+-    command_seq = snapshot_->GetSequenceNumber();
++    snap_seq = snapshot_->GetSequenceNumber();
+   }
+ 
+-  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
++  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
+                                   oldest_lsn, GetUnpreparedSequenceNumbers());
+   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
+                                       keys, values, statuses, sorted_input,
+@@ -1007,12 +1002,11 @@ Status GaussdbTxn::Get(const ReadOptions& options,
+ 
+   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
+   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
+-  SequenceNumber command_seq = snap_seq;
+   if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+-    command_seq = snapshot_->GetSequenceNumber();
++    snap_seq = snapshot_->GetSequenceNumber();
+   }
+-
+-  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
++  
++  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
+                                   oldest_lsn, GetUnpreparedSequenceNumbers());
+   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
+                                             value, &callback);
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.cc b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+index 5c2b1ede87..fc7c5cfbb3 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn_db.cc
++++ b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+@@ -445,10 +445,10 @@ bool GaussdbTxnDB::DestructTransactionInvariantCheck(bool derived_txn,
+ 
+ // Struct to hold ownership of snapshot and read callback for iterator cleanup.
+ struct GaussdbTxnDB::IteratorState {
+-  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence, SequenceNumber command_seq,
++  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
+                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
+                 GaussdbTxn* txn)
+-      : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
++      : callback(txn_db, sequence, csn, oldest_lsn,
+                  txn->GetUnpreparedSequenceNumbers()) {}
+   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
+ 
+@@ -565,15 +565,14 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
+   }
+   snapshot_csn = options_cpy.snapshot_csn;
+   snapshot_seq = db_->GetLatestSequenceNumber();
+-  SequenceNumber command_seq = snapshot_seq;
+   if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+-    command_seq = txn->GetSnapshot()->GetSequenceNumber();
++    snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
+   }
+ 
+   auto* cfd =
+       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+   auto* state =
+-      new IteratorState(this, snapshot_seq, command_seq, snapshot_csn, oldest_lsn, txn);
++      new IteratorState(this, snapshot_seq, snapshot_csn, oldest_lsn, txn);
+   auto* db_iter = db_impl_->NewIteratorImpl(
+       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
+       expose_blob_index, allow_refresh);
+@@ -887,10 +886,7 @@ Status GaussdbTxnDB::GetSortedCsnLogFiles(
+ }
+ 
+ SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber(bool calc) {
+-  SequenceNumber lastSeq = 0;
+-  if (db_impl_->versions_ != NULL) {
+-    lastSeq = db_impl_->versions_->LastSequence();
+-  }
++  SequenceNumber lastSeq = db_impl_->versions_->LastSequence();
+   if (lastSeq == 0) {
+     return kMinUnCommittedSeq;
+   } else {
+diff --git a/utilities/transactions/gaussdb/gaussdb_utils.cc b/utilities/transactions/gaussdb/gaussdb_utils.cc
+index 1933d9a42d..9ae1ce4a5d 100644
+--- a/utilities/transactions/gaussdb/gaussdb_utils.cc
++++ b/utilities/transactions/gaussdb/gaussdb_utils.cc
+@@ -68,7 +68,6 @@ Status ParseXid(const Slice& xid_str, Xid& xid) {
+   // the bytes right after xid_str.data() + size() belong to the next field (e.g. unprepare_seqs),
+   // not '\0'. Copy into a std::string which appends '\0' automatically.
+   std::string tmp_xid_str(xid_str.data(), xid_str.size());
+-  errno = 0;
+   Xid tmp_xid = std::strtoull(tmp_xid_str.c_str(), nullptr, 10);
+   if (errno == ERANGE || tmp_xid == 0) {
+     return Status::InvalidArgument(
+diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+index 1fd45ddba1..470be16f0c 100644
+--- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
++++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+@@ -1,10 +1,8 @@
+ #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
+ 
+-#include <cstdlib>
+ #include <sstream>
+ 
+ #include "db/dbformat.h"
+-#include "file/filename.h"
+ #include "logging/logging.h"
+ #include "test_util/sync_point.h"
+ #include "util/coding.h"
+@@ -263,7 +261,7 @@ Status TwoPhaseTxnManager::GetTwoPhaseTxnState(TwoPhaseTxnHandle *handle,
+     state = TwoPhaseTxnState::Committed;
+   } else if (CSNIsCommitting(csn)) {
+     state = TwoPhaseTxnState::Prepared;
+-  } else if (CSNIsAborted(csn) || csn == kInvalidCsn) {
++  } else if (CSNIsAborted(csn)) {
+     state = TwoPhaseTxnState::Rollbacked;
+   } else if (CSNIsInprogress(csn)) {
+     state = TwoPhaseTxnState::Preparing;
+@@ -318,18 +316,6 @@ Status TwoPhaseTxnManager::Recover() {
+   if (s.ok()) {
+     ROCKS_LOG_INFO(logger_.get(), "Two phase txn dir %s exists",
+                    two_phase_dir_.c_str());
+-    // Clean up leftover .dbtmp files from interrupted checkpoints.
+-    // A .tmp file means a previous CreateTwoPhaseTxnFile was interrupted.
+-    // Since the checkpoint did not complete, the xlog was
+-    // not truncated and the prepared txn can be recovered from xlog
+-    // replay, so the .tmp file can be safely deleted.
+-    Status cleanup_s = CleanupTmpFiles();
+-    if (!cleanup_s.ok()) {
+-      ROCKS_LOG_WARN(logger_.get(),
+-                     "Cleanup two phase tmp files failed, error = %s, "
+-                     "continuing recovery",
+-                     cleanup_s.ToString().c_str());
+-    }
+     return ForEachTwoPhaseFile(&TwoPhaseTxnManager::RecoverOneTwoPhaseFile);
+   } else if (s.IsNotFound()) {
+     s = fs_->CreateDir(two_phase_dir_, default_io_opts_, nullptr);
+@@ -347,19 +333,6 @@ std::string TwoPhaseTxnManager::TwoPhaseFileName(Xid xid) {
+   return std::to_string(xid);
+ }
+ 
+-std::string TwoPhaseTxnManager::TempTwoPhaseFileName(Xid xid) {
+-  return TwoPhaseFileName(xid) + "." + kTempFileNameSuffix;
+-}
+-
+-bool TwoPhaseTxnManager::IsTempTwoPhaseFileName(const std::string &filename) {
+-  const std::string suffix = "." + kTempFileNameSuffix;
+-  const size_t suffix_len = suffix.size();
+-  if (filename.size() <= suffix_len) {
+-    return false;
+-  }
+-  return filename.compare(filename.size() - suffix_len, suffix_len, suffix) == 0;
+-}
+-
+ std::string TwoPhaseTxnManager::TwoPhaseDir(const std::string &db_dir) {
+   return db_dir + "/" + kTwoPhaseDir;
+ }
+@@ -408,7 +381,6 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
+   PutFixed32(&buf, crc);
+ 
+   std::string two_phase_file_path = TwoPhaseFilePath(handle->xid);
+-  std::string tmp_file_path = TwoPhaseFilePath(TempTwoPhaseFileName(handle->xid));
+ #ifndef NDEBUG
+   IOStatus debug_io_s =
+       fs_->FileExists(two_phase_file_path, default_io_opts_, nullptr);
+@@ -416,22 +388,11 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
+ #endif
+ 
+   IOStatus io_s = WriteStringToFile(fs_.get(), Slice(buf.data(), buf.size()),
+-                                    tmp_file_path, true);
++                                    two_phase_file_path, true);
+   if (!io_s.ok()) {
+     ROCKS_LOG_ERROR(logger_.get(),
+-                    "Create tmp two phase file %s failed, error = %s",
++                    "Create two phase file %s failed, error = %s",
+                     two_phase_file_path.c_str(), io_s.ToString().c_str());
+-    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
+-    return io_s;
+-  }
+-
+-  io_s = fs_->RenameFile(tmp_file_path, two_phase_file_path,
+-                         default_io_opts_, nullptr);
+-  if (!io_s.ok()) {
+-    ROCKS_LOG_ERROR(logger_.get(),
+-                    "Create two phase file %s failed at rename, error = %s",
+-                    two_phase_file_path.c_str(), io_s.ToString().c_str());
+-    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
+     return io_s;
+   }
+ 
+@@ -645,34 +606,6 @@ Status TwoPhaseTxnManager::GetTwoPhaseTxnFiles(
+   return Status::OK();
+ }
+ 
+-Status TwoPhaseTxnManager::CleanupTmpFiles() {
+-  std::vector<std::string> files;
+-  IOStatus io_s =
+-      fs_->GetChildren(two_phase_dir_, default_io_opts_, &files, nullptr);
+-  if (!io_s.ok()) {
+-    return io_s;
+-  }
+-
+-  for (const auto &filename : files) {
+-    if (!IsTempTwoPhaseFileName(filename)) {
+-      continue;
+-    }
+-    std::string tmp_path = TwoPhaseFilePath(filename);
+-    IOStatus del_s = fs_->DeleteFile(tmp_path, default_io_opts_, nullptr);
+-    if (del_s.ok()) {
+-      ROCKS_LOG_INFO(logger_.get(),
+-                     "Cleanup leftover two phase tmp file %s",
+-                     tmp_path.c_str());
+-    } else {
+-      ROCKS_LOG_WARN(logger_.get(),
+-                     "Cleanup two phase tmp file %s failed, error = %s",
+-                     tmp_path.c_str(), del_s.ToString().c_str());
+-    }
+-  }
+-
+-  return Status::OK();
+-}
+-
+ const std::unordered_map<Xid, TwoPhaseTxnHandle *>
+     &TwoPhaseTxnManager::GetTwoPhaseTxns() const {
+   return two_phase_txns_;
+diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
+index fadbd8c94b..ccfc7e98aa 100644
+--- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
++++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
+@@ -93,8 +93,6 @@ class TwoPhaseTxnManager {
+   Status Recover();
+ 
+   static std::string TwoPhaseFileName(Xid xid);
+-  static std::string TempTwoPhaseFileName(Xid xid);
+-  static bool IsTempTwoPhaseFileName(const std::string &filename);
+   static std::string TwoPhaseDir(const std::string &db_dir);
+   static std::string TwoPhaseFilePath(const std::string &db_dir,
+                                       const std::string &filename);
+@@ -123,9 +121,6 @@ class TwoPhaseTxnManager {
+ 
+   bool HasDelayCkptTxn(XlogLsn checkpoint_redo);
+ 
+-  // Delete leftover .tmp files from interrupted checkpoints.
+-  Status CleanupTmpFiles();
+-
+   static Xid ParseTwoPhaseFileName(const std::string &filename);
+ 
+   using TwoPhaseFileHandleFunc = std::function<Status(
