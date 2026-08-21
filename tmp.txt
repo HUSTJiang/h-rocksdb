@@ -1,3 +1,41 @@
+==================================================================================
+
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_dml_basic.out.smartmatch	2026-08-21 16:16:56.099138680 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_dml_basic.out	2026-08-21 16:16:56.013137063 +0800
+***************
+*** 333,339 ****
+  INSERT INTO col_tbl1 VALUES(4, 40, 44);
+  INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+! ERROR:  concurrent upsert on the same row after 20 retry times.
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+  INSERT INTO col_tbl1 VALUES(4, 400, 440);
+  INSERT INTO col_tbl1 VALUES(7, 70, 77);
+--- 333,339 ----
+  INSERT INTO col_tbl1 VALUES(4, 40, 44);
+  INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+! ERROR:  Delete failed, dbid=856157992046776325, bucketid=5, key=0x8000000680000CCE7FFFFFFFFFFFFBFA800000027FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+  INSERT INTO col_tbl1 VALUES(4, 400, 440);
+  INSERT INTO col_tbl1 VALUES(7, 70, 77);
+***************
+*** 480,483 ****
+  drop cascades to table col_tbl1
+  drop cascades to table products
+  drop cascades to table newproducts
+! drop cascades to table collatetest
+\ No newline at end of file
+--- 480,483 ----
+  drop cascades to table col_tbl1
+  drop cascades to table products
+  drop cascades to table newproducts
+! drop cascades to table collatetest
+
+==================================================================================
+
+
+
 ---------------------
 -- TestCase Name  : clsm_dml_basic
 -- TestCase No    : 
