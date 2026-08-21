@@ -1,134 +1,206 @@
-CREATE SCHEMA clsm_manual_compaction;
-SET CURRENT_SCHEMA = clsm_manual_compaction;
-drop table if exists col_tbl1;
-NOTICE:  table "col_tbl1" does not exist, skipping
-create table col_tbl1(a int, b int, c int, d int, PRIMARY KEY(a))
-WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, clsm_mode=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
-NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
--- invalid operations
-select gs_lsm_compact_db('invalid');
-ERROR:  database "invalid" does not exist
-CONTEXT:  referenced column: gs_lsm_compact_db
-select gs_lsm_compact_db('regression', 'invalid');
-ERROR:  Invalid column family: 'invalid'. Valid column families are 'index', 'delta', 'cudesc' and 'all'
-CONTEXT:  referenced column: gs_lsm_compact_db
-select gs_lsm_compact_relation();
-ERROR:  function gs_lsm_compact_relation() does not exist
-LINE 1: select gs_lsm_compact_relation();
-               ^
-HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
-CONTEXT:  referenced column: gs_lsm_compact_relation
-select gs_lsm_compact_relation('invalid', 'index');
-ERROR:  relation "invalid" does not exist
-CONTEXT:  referenced column: gs_lsm_compact_relation
-select gs_lsm_compact_relation('clsm_manual_compaction.invalid', 'index');
-ERROR:  relation "clsm_manual_compaction.invalid" does not exist
-CONTEXT:  referenced column: gs_lsm_compact_relation
-select gs_lsm_compact_relation('invalid.col_tbl1', 'index');
-ERROR:  schema "invalid" does not exist
-CONTEXT:  referenced column: gs_lsm_compact_relation
-select gs_lsm_compact_relation('clsm_manual_compaction.col_tbl1', 'invalid');
-ERROR:  Invalid column family: 'invalid'. Valid column families are 'index', 'delta', 'cudesc' and 'all'
-CONTEXT:  referenced column: gs_lsm_compact_relation
-insert into col_tbl1 values (generate_series(0, 100),generate_series(0, 100),generate_series(0, 100),generate_series(0, 100));
-vacuum full col_tbl1;
+---------------------
+-- TestCase Name  : clsm_dml_basic
+-- TestCase No    : 
+-- TestCase Level : L1
+-- TestCase Tag   : InDep
+-- Description    : DML test for clsm index
+-- Modified By    : r00564008, 2024/05/18
+----------------------
+
+CREATE SCHEMA clsm_index_dml;
+SET CURRENT_SCHEMA = clsm_index_dml;
+
+-- 1. multi index
+DROP TABLE IF EXISTS col_tbl1;
+CREATE TABLE col_tbl1(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX on col_tbl1 using cbtree(a);
+CREATE INDEX on col_tbl1 using psort(b);
+
+DROP TABLE IF EXISTS col_tbl2;
+CREATE TABLE col_tbl2(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+DROP TABLE IF EXISTS col_tbl3;
+CREATE TABLE col_tbl3(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+-- 1.1.insert
+INSERT INTO col_tbl1 VALUES(1, 10), (2, 20), (3, 30);
+INSERT INTO col_tbl2 SELECT * FROM col_tbl1;
+
+-- 1.2.update
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+
+-- 1.3.select 
+SET enable_seqscan = on;
+set enable_indexscan = off;
+SELECT a FROM col_tbl1 ORDER BY a;
+
+SET enable_seqscan = off;
+set enable_indexscan = on;
+SELECT a FROM col_tbl1 WHERE a = 1;
+SELECT * FROM col_tbl1 WHERE a = 1;
+SELECT * FROM col_tbl2 WHERE a = 1;
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a FROM col_tbl1 WHERE a = 1;
+SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 1;
+
+-- 1.4.delete
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 1; 
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a FROM col_tbl1 WHERE a = 20; 
+
+-- 1.5.copy
+\COPY col_tbl1 TO 'clsm.data' WITH (format 'csv');
+\COPY col_tbl3 FROM 'clsm.data' WITH (format 'csv');
+SELECT /*+ indexonlyscan(col_tbl3 col_tbl3_pkey)*/ a FROM col_tbl3 WHERE a = 3;
+\! rm -f clsm.data
+
+-- 1.7 upsert
+INSERT INTO col_tbl1 VALUES(4, 40);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400);
+INSERT INTO col_tbl1 VALUES(4, 400) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+INSERT INTO col_tbl1 VALUES(7, 70);
+INSERT INTO col_tbl1 VALUES(7, 7000) ON DUPLICATE KEY UPDATE b = b / 10;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by a;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by a;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by b;
+select * from col_tbl1 order by 1,2;
+
+-- 3.filter
+DROP TABLE IF EXISTS col_tbl10;
+CREATE TABLE col_tbl10(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+\parallel on 6
+INSERT INTO col_tbl10 VALUES(1, 10),(2, 20);
+INSERT INTO col_tbl10 VALUES(3, 30),(4, 40);
+INSERT INTO col_tbl10 VALUES(5, 50),(6, 60);
+INSERT INTO col_tbl10 VALUES(7, 70),(8, 80);
+INSERT INTO col_tbl10 VALUES(9, 90),(10, 100);
+INSERT INTO col_tbl10 SELECT i, i * 10 FROM generate_series(11, 20) i;
+\parallel off
+
+SELECT a FROM col_tbl10 WHERE a = 10 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a > 18 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a >= 17 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a < 3 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a <= 3 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a <= 10 AND  a >= 8 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a <= 2 AND  a >= -2 ORDER BY a;
+SELECT a FROM col_tbl10 WHERE a <= 22 AND  a >= 19 ORDER BY a;
+
+SELECT * FROM col_tbl10 WHERE a = 10 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a > 18 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a >= 17 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a < 3 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a <= 3 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a <= 10 AND  a >= 8 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a <= 2 AND  a >= -2 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a <= 22 AND  a >= 19 ORDER BY a;
+
+SELECT * FROM col_tbl10 WHERE a <= 12 AND b > 100 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a > 15 AND b < 190 ORDER BY a;
+SELECT * FROM col_tbl10 WHERE a = 1 AND b = 20;
+
+-- add pk
+CREATE TABLE col_tbl11(a BIGINT, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl11 SELECT i, i * 10 FROM generate_series(1, 500) i;
+ALTER TABLE col_tbl11 ADD CONSTRAINT col_tbl11_pk PRIMARY KEY(a);
+update col_tbl11 set b = 110 where a = 1;
+delete from col_tbl11 where a = 500;
+SELECT * FROM col_tbl11 where a = 1 or a = 500;
+
+DROP TABLE IF EXISTS col_tbl1;
+CREATE TABLE col_tbl1(a BIGINT, b int, c int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX on col_tbl1 using cbtree(a);
+CREATE INDEX on col_tbl1 using psort(b);
+INSERT IGNORE INTO col_tbl1 VALUES(5, 500, 50);
+
+ALTER TABLE col_tbl1 ADD CONSTRAINT col_tbl1_pkey PRIMARY KEY(a, b);
+INSERT INTO col_tbl1 VALUES(5,500,500) ON CONFLICT(a, b) DO NOTHING;
+INSERT INTO col_tbl1 VALUES(1, 10, 11), (2, 20, 22), (3, 30, 33), (3, 300, 33);
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+UPDATE col_tbl1 SET c = 200 WHERE a = 2;
+UPDATE col_tbl1 SET b = 300 WHERE b = 30;
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+
+INSERT INTO col_tbl1 VALUES(4, 40, 44);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+INSERT INTO col_tbl1 VALUES(4, 400, 440);
+INSERT INTO col_tbl1 VALUES(7, 70, 77);
+INSERT INTO col_tbl1 VALUES(5, 500, 550) ON DUPLICATE KEY UPDATE c = c / 10;
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by 1;
+select * from col_tbl1 order by 1,2;
+SET enable_seqscan = on;
+select count(*) from col_tbl1;
+SET enable_seqscan = off;
+select count(*) from col_tbl1;
+
+-- merge
+CREATE TABLE products
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+INSERT INTO products VALUES (1501, 'vivitar 35mm', 'electrncs'), (1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys'), (1601, 'lamaze', 'toys'), (1666, 'harry potter', 'dvd');
+
+CREATE TABLE newproducts
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+INSERT INTO newproducts VALUES (1502, 'olympus camera', 'electrncs'), (1601, 'lamaze', 'toys');
+INSERT INTO newproducts VALUES (1666, 'harry potter', 'toys'), (1700, 'wait interface', 'books');
+
+MERGE INTO products p   
+USING newproducts np   
+ON (p.product_id = np.product_id)   
+WHEN MATCHED THEN  
+  UPDATE SET p.product_name = np.product_name, p.category = np.category WHERE p.product_name != 'play gym'  
+WHEN NOT MATCHED THEN  
+  INSERT VALUES (np.product_id, np.product_name, np.category) WHERE np.category = 'books';
+
+INSERT INTO products VALUES(1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys');
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+
+INSERT INTO products VALUES(1502,'olympusis50','electrncs');
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+
+create table collatetest(a int, b text collate "de_DE", c int, PRIMARY KEY(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+insert into collatetest values(1, 'olympusis50', 1);
+insert into collatetest values(1, 'olympus is50', 2);
 checkpoint;
--- compact index
--- L0 index files should be non-zero before compaction
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
 
--- do compaction
-select gs_lsm_compact_db(null, 'index');
-ERROR:  kvstore compaction job failed, thread count=8.
-CONTEXT:  referenced column: lsm_compact_db
-referenced column: gs_lsm_compact_db
--- L0 index files should be zero after compaction
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
--- compact delta
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-select gs_lsm_compact_db(null, 'delta');
- gs_lsm_compact_db 
--------------------
- t
-(1 row)
-
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
- case 
-------
- ZERO
-(1 row)
-
--- compact full
-truncate table col_tbl1;
-insert into col_tbl1 values (generate_series(0, 100),generate_series(0, 100),generate_series(0, 100),generate_series(0, 100));
-vacuum full col_tbl1;
-checkpoint;
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='cudesc' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-select gs_lsm_compact_db(current_database());
-ERROR:  kvstore compaction job failed, thread count=8.
-CONTEXT:  referenced column: lsm_compact_db
-referenced column: gs_lsm_compact_db
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='cudesc' AND level='L0';
-   case   
-----------
- NON-ZERO
-(1 row)
-
-drop SCHEMA clsm_manual_compaction cascade;
-NOTICE:  drop cascades to table col_tbl1
+-- clean
+DROP SCHEMA clsm_index_dml cascade;
 
 
 
@@ -139,104 +211,681 @@ NOTICE:  drop cascades to table col_tbl1
 
 
 
-*** /ssd2/wx1485003/projects/gaussdb/Code/src/test/regress/expected/clsm_manual_compaction.out	2026-08-19 10:28:33.803709962 +0800
---- /ssd2/wx1485003/projects/build/regress/results/clsm_manual_compaction.out	2026-08-19 17:56:04.995626782 +0800
-***************
-*** 44,60 ****
-  
-  -- do compaction
-  select gs_lsm_compact_db(null, 'index');
-!  gs_lsm_compact_db 
-! -------------------
-!  t
-! (1 row)
-! 
-  -- L0 index files should be zero after compaction
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-!  case 
-! ------
-!  ZERO
-  (1 row)
-  
-  -- compact delta
---- 44,58 ----
-  
-  -- do compaction
-  select gs_lsm_compact_db(null, 'index');
-! ERROR:  kvstore compaction job failed, thread count=8.
-! CONTEXT:  referenced column: lsm_compact_db
-! referenced column: gs_lsm_compact_db
-  -- L0 index files should be zero after compaction
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-!    case   
-! ----------
-!  NON-ZERO
-  (1 row)
-  
-  -- compact delta
-***************
-*** 105,134 ****
-  (1 row)
-  
-  select gs_lsm_compact_db(current_database());
-!  gs_lsm_compact_db 
-! -------------------
-!  t
-! (1 row)
-! 
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-!  case 
-! ------
-!  ZERO
-  (1 row)
-  
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
-!  case 
-! ------
-!  ZERO
-  (1 row)
-  
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='cudesc' AND level='L0';
-!  case 
-! ------
-!  ZERO
-  (1 row)
-  
-  drop SCHEMA clsm_manual_compaction cascade;
---- 103,130 ----
-  (1 row)
-  
-  select gs_lsm_compact_db(current_database());
-! ERROR:  kvstore compaction job failed, thread count=8.
-! CONTEXT:  referenced column: lsm_compact_db
-! referenced column: gs_lsm_compact_db
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='index' AND level='L0';
-!    case   
-! ----------
-!  NON-ZERO
-  (1 row)
-  
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='delta' AND level='L0';
-!    case   
-! ----------
-!  NON-ZERO
-  (1 row)
-  
-  select case when split_part(files,'/', 1)::int > 0 then 'NON-ZERO' else 'ZERO' end
-  from gs_get_kvstore_db_comp_stats('write_group') where bucket_id=0 AND cf_name='cudesc' AND level='L0';
-!    case   
-! ----------
-!  NON-ZERO
-  (1 row)
-  
-  drop SCHEMA clsm_manual_compaction cascade;
 
-==================================================================================
 
+
+---------------------
+-- TestCase Name  : clsm_ddl_basic
+-- TestCase No    : 
+-- TestCase Level : L1
+-- TestCase Tag   : InDep
+-- Description    : DDL test for clsm index
+-- Modified By    : r00564008, 2024/05/18
+----------------------
+
+CREATE SCHEMA clsm_index_ddl;
+SET CURRENT_SCHEMA = clsm_index_ddl;
+
+CREATE TABLE col_tbl1(a int, b int, c int, primary key(a, c))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+
+CREATE TABLE col_tbl2(a int, b int, c int, primary key(a, c))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+CREATE TABLE col_tbl3(a int, b int, c int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ALTER TABLE col_tbl3 ADD CONSTRAINT col_tbl3_pk PRIMARY KEY(a, c);
+
+CREATE TABLE col_tbl4(a int, b int, c int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ALTER TABLE col_tbl4 ADD CONSTRAINT col_tbl4_pk PRIMARY KEY(a, c);
+
+
+CREATE TABLE col_tbl7(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=2.0)
+DISTRIBUTE BY HASH(a);
+
+CREATE TABLE col_tbl8(a int, b int) WITH (ORIENTATION=ROW, CLSM_MODE=all) DISTRIBUTE BY HASH(a);
+
+CREATE TABLE col_tbl9(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+CREATE TABLE col_tbl11(a int, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX ON col_tbl11 USING CLSM(a);
+CREATE UNIQUE INDEX ON col_tbl11 USING CLSM(a);
+
+
+CREATE TABLE col_tbl14(a int, b int, c int, unique(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ALTER TABLE col_tbl14 ADD CONSTRAINT col_tbl14_pk PRIMARY KEY(a, c);
+
+CREATE TABLE col_tbl15(a int, b int, c int, primary key(a, c))
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+CREATE TABLE col_tbl16(a int, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ALTER TABLE col_tbl16 ADD CONSTRAINT col_tbl16_pk PRIMARY KEY(a);
+
+CREATE TABLE col_tbl17(a int, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, ENABLE_HSTORE_OPT=TRUE, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ALTER TABLE col_tbl17 ADD CONSTRAINT col_tbl17_unique UNIQUE(a);
+
+SELECT indexdef FROM pg_indexes WHERE tablename like 'col_tbl%' order by 1;
+
+--ALTER TYPE
+SET enable_seqscan = off;
+CREATE TABLE col_tbl21(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+INSERT INTO col_tbl21 values(1,10);
+ALTER TABLE col_tbl21 ALTER COLUMN c2 TYPE VARCHAR(20);
+INSERT INTO col_tbl21 values(1,'text');
+INSERT INTO col_tbl21 values(1,'text');
+select * from col_tbl21 where c1 = 1;
+
+CREATE TABLE col_tbl22(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, enable_hstore_opt=on, CLSM_MODE=all,COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+INSERT INTO col_tbl22 values(1,10);
+ALTER TABLE col_tbl22 ALTER COLUMN c2 TYPE VARCHAR(20);
+INSERT INTO col_tbl22 values(1,'text');
+INSERT INTO col_tbl22 values(1,'text');
+select * from col_tbl22 where c1 = 1;
+
+CREATE TABLE col_tbl30(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, clsm_mode=off) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+CREATE TABLE col_tbl31(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, CLSM_MODE=all) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+set default_distribution_mode = roundrobin;
+CREATE TABLE col_tbl31_1(like col_tbl31 including all);
+CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
+drop table col_tbl31_2;
+set default_distribution_mode = hash;
+CREATE TABLE col_tbl31_2(like col_tbl31 including reloptions);
+\d+ col_tbl31_2
+set default_distribution_mode = roundrobin;
+CREATE TABLE col_tbl31_3(like col_tbl31 INCLUDING CONSTRAINTS INCLUDING INDEXES);
+CREATE TABLE col_tbl31_4(like col_tbl31 EXCLUDING RELOPTIONS);
+\d+ col_tbl31_4
+CREATE TABLE col_tbl31_5(like col_tbl31 INCLUDING INDEXES);
+CREATE TABLE col_tbl31_6(like col_tbl31 INCLUDING DISTRIBUTION including reloptions);
+\d+ col_tbl31_6
+CREATE TABLE col_tbl31_7(like col_tbl31 INCLUDING DISTRIBUTION including reloptions INCLUDING INDEXES);
+CREATE TABLE col_tbl31_8(like col_tbl31 including reloptions) DISTRIBUTE BY roundrobin;
+CREATE TABLE col_tbl31_9(like col_tbl31 including reloptions INCLUDING CONSTRAINTS INCLUDING INDEXES) DISTRIBUTE BY roundrobin;
+
+CREATE TABLE col_tbl32(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY REPLICATION TO GROUP write_group;
+
+CREATE TABLE col_tbl33(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
+
+CREATE temp TABLE col_tbl34(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+CREATE TABLE col_tbl35(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=2.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+CREATE TABLE col_tbl36(
+    c1  INT,
+    c2  INT
+) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+ALTER TABLE col_tbl36 ADD CONSTRAINT col_tbl36_pk PRIMARY KEY(c1);
+
+CREATE TABLE col_tbl37(
+    c1  INT,
+    c2  INT,
+   unique(c1, c2)
+) WITH (ORIENTATION = COLUMN, CLSM_MODE=all, COLVERSION=3.0) DISTRIBUTE BY HASH(c1) TO GROUP write_group;
+
+CREATE TABLE col_tbl38(
+    c1  INT,
+    c2  INT,
+    PRIMARY KEY(c1, c2)
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0, CLSM_MODE=all) DISTRIBUTE BY REPLICATION TO GROUP write_group;
+
+--BUG2025031017277
+CREATE TABLE col_tbl40(
+    c1  INT,
+    c2  INT
+) WITH (ORIENTATION = COLUMN, COLVERSION=3.0) DISTRIBUTE BY ROUNDROBIN TO GROUP write_group;
+
+create index tbl40_index1 on col_tbl40 using btree(c1);
+
+Alter table col_tbl40 DISTRIBUTE BY HASH(c1);
+
+SELECT indexdef FROM pg_indexes WHERE tablename like 'col_tbl3%' order by 1;
+
+-- clean
+DROP SCHEMA clsm_index_ddl CASCADE;
+
+
+
+
+
+
+
+
+
+
+
+CREATE TABLE lsm_col(a int PRIMARY KEY, b int) WITH (ORIENTATION=COLUMN, enable_delta=false, clsm_mode=all, colversion=3.0) DISTRIBUTE BY hash(a) TO GROUP write_group;
+insert into lsm_col values(generate_series(1,100),generate_series(1,100));
+
+CREATE TABLE lsm_par_col(a INT, b INT, c INT, PRIMARY KEY(a, b)) WITH (ORIENTATION=COLUMN, enable_delta=false, clsm_mode=all, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group
+PARTITION BY RANGE(a)
+(
+   PARTITION p1 VALUES LESS THAN (100),
+   PARTITION p2 VALUES LESS THAN (200),
+   PARTITION p3 VALUES LESS THAN (MAXVALUE)
+);
+insert into lsm_par_col values(generate_series(1,300),generate_series(1,300),generate_series(1,300));
+
+set enable_seqscan=off;
+
+begin;
+truncate lsm_col;
+rollback;
+select * from lsm_col where a=1;
+truncate lsm_col;
+select * from lsm_col where a=1;
+
+insert into lsm_col values(generate_series(1,100),generate_series(1,100));
+begin;
+drop table lsm_col;
+rollback;
+select * from lsm_col where a=1;
+
+begin;
+reindex table lsm_col;
+rollback;
+select * from lsm_col where a=1;
+
+reindex table lsm_col;
+select * from lsm_col where a=1;
+
+reindex index lsm_col_pkey;
+select * from lsm_col where a=1;
+
+begin;
+alter table lsm_col drop constraint lsm_col_pkey;
+rollback;
+select * from lsm_col where a=1;
+
+begin;
+truncate lsm_par_col;
+rollback;
+select * from lsm_par_col where a=1;
+truncate lsm_par_col;
+select * from lsm_par_col where a=1;
+
+insert into lsm_par_col values(generate_series(1,300),generate_series(1,300),generate_series(1,300));
+begin;
+drop table lsm_par_col;
+rollback;
+select * from lsm_par_col where a=1;
+
+begin;
+reindex table lsm_par_col;
+rollback;
+select * from lsm_par_col where a=1;
+
+reindex table lsm_par_col;
+select * from lsm_par_col where a=1;
+
+reindex index lsm_par_col_pkey;
+select * from lsm_par_col where a=1;
+
+reindex table lsm_par_col partition p1;
+select * from lsm_par_col where a=1;
+
+begin;
+alter table lsm_par_col drop constraint lsm_par_col_pkey;
+rollback;
+select * from lsm_par_col where a=1;
+
+
+drop table if exists lsm_col2;
+CREATE TABLE if not exists lsm_col2(a int PRIMARY KEY, b int) WITH (ORIENTATION=COLUMN, clsm_mode=all, enable_hstore_opt=true, colversion=3.0) DISTRIBUTE BY hash(a);
+
+-- do twice to make sure that the transaction is fully aborted
+start transaction;
+insert into lsm_col2 select * from lsm_col where a = 1;
+select * from lsm_col2;
+alter table lsm_col2 drop column b;
+select * from lsm_col2;
+abort;
+
+start transaction;
+insert into lsm_col2 select * from lsm_col where a = 1;
+select * from lsm_col2;
+alter table lsm_col2 drop column b;
+select * from lsm_col2;
+abort;
+
+
+-- do twice to make sure that the transaction is fully aborted
+set enable_cluster_resize = on;
+start transaction;
+insert into lsm_col2 select * from lsm_col where a = 1;
+select * from lsm_col2;
+select pg_catalog.hstore_full_merge(E'lsm_col2');
+select * from lsm_col2;
+abort;
+set enable_cluster_resize = off;
+
+set enable_cluster_resize = on;
+start transaction;
+insert into lsm_col2 select * from lsm_col where a = 1;
+select * from lsm_col2;
+select pg_catalog.hstore_full_merge(E'lsm_col2');
+select * from lsm_col2;
+abort;
+set enable_cluster_resize = off;
+
+drop table lsm_col2;
+drop table lsm_col;
+drop table lsm_par_col;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+---------------------
+-- TestCase Name  : clsm_hstore_opt
+-- TestCase No    : 
+-- TestCase Level : L1
+-- TestCase Tag   : InDep
+-- Description    : hstore_opt test for clsm index
+-- Modified By    : r00564008, 2024/08/10
+----------------------
+
+CREATE SCHEMA clsm_hstore_opt;
+SET CURRENT_SCHEMA = clsm_hstore_opt;
+SET enable_seqscan = off;
+SET enable_indexscan = on;
+
+-- delete
+CREATE TABLE col_tbl1(a varchar PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, enable_turbo_store = true, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl1 VALUES('a', 1), ('bb', 2), ('ccc', 3);
+DELETE FROM col_tbl1 WHERE a = 'a';
+DELETE FROM col_tbl1;
+SELECT * FROM col_tbl1;
+SELECT * FROM col_tbl1 WHERE a = 'a';
+select * from pgxc_get_hstore_delta_info('col_tbl1') order by node_name, part_name;
+INSERT INTO col_tbl1 VALUES('a', 1), ('bb', 2), ('ccc', 3);
+BEGIN;
+DELETE FROM col_tbl1;
+SELECT * FROM col_tbl1 WHERE a = 'bb';
+ROLLBACK;
+SELECT * FROM col_tbl1 WHERE a = 'bb';
+select * from pgxc_get_hstore_delta_info('col_tbl1') order by node_name, part_name;
+select * from hstore_full_merge('col_tbl1');
+SELECT * FROM col_tbl1 WHERE a = 'bb';
+
+-- update
+CREATE TABLE col_tbl0(a INT, b TEXT PRIMARY KEY)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, enable_turbo_store = true, COLVERSION=3.0)
+DISTRIBUTE BY HASH(b) TO GROUP write_group;
+INSERT INTO col_tbl0 values(1, 'aaa'), (2, 'bbb'), (3,'ccc');
+SELECT * FROM col_tbl0 WHERE b = 'aaa';
+UPDATE col_tbl0 SET a = 10 WHERE b = 'aaa';
+SELECT * FROM col_tbl0 WHERE b = 'aaa';
+
+CREATE TABLE col_tbl2(a INT, b INT, c INT, d INT DEFAULT 10, PRIMARY KEY(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, enable_turbo_store = true, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl2 SELECT i, i * 10, i * 1000, i * 10000 FROM generate_series(1, 20) i;
+
+UPDATE col_tbl2 SET c = 0 WHERE a = 10;
+UPDATE col_tbl2 SET d = d * 10 WHERE a > 15;
+UPDATE col_tbl2 SET b = 0 WHERE a < 3;
+UPDATE col_tbl2 SET c = 10 WHERE a = 5;
+insert into col_tbl2 values(1,0,1,1);
+select * from pgxc_get_hstore_delta_info('col_tbl2') order by node_name, part_name;
+select * from hstore_full_merge('col_tbl2');
+insert into col_tbl2 values(1,0,1,1);
+INSERT INTO col_tbl2 SELECT i, i * 10, i * 1000, i * 10000 FROM generate_series(1, 2) i;
+select * from hstore_full_merge('col_tbl2');
+UPDATE col_tbl2 SET b = 0 WHERE a < 3;
+select * from pgxc_get_hstore_delta_info('col_tbl2') order by node_name, part_name;
+update col_tbl2 set b = 10 where b = 0;
+select * from col_tbl2 where a <= 10 order by 1,2;
+
+--upsert
+CREATE TABLE col_tbl3(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, enable_turbo_store = true, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+
+INSERT IGNORE INTO col_tbl3 VALUES(4, 40);
+INSERT IGNORE INTO col_tbl3 VALUES(4, 400);
+INSERT INTO col_tbl3 VALUES(5, 50);
+INSERT INTO col_tbl3 VALUES(5, 500) ON CONFLICT(a) DO NOTHING;
+INSERT INTO col_tbl3 VALUES(5, 50);
+INSERT INTO col_tbl3 VALUES(5, 50),(6,60),(7,70);
+INSERT IGNORE INTO col_tbl3 VALUES(5, 50),(6,60),(7,70);
+select * from hstore_full_merge('col_tbl3');
+SELECT /*+ indexscan(col_tbl3 col_tbl3_pkey)*/ * FROM col_tbl3 WHERE a > 1 order by 1, 2;
+
+INSERT INTO col_tbl3 VALUES(4,40), (5,50),(6,60) ON DUPLICATE KEY UPDATE b = b / 10;
+INSERT INTO col_tbl3 VALUES (7, 700) ON DUPLICATE KEY UPDATE b = b / 10;
+SELECT /*+ indexscan(col_tbl3 col_tbl3_pkey)*/ * FROM col_tbl3 WHERE a > 1 order by 1, 2;
+
+CREATE TABLE col_tbl4(a INT, b INT, c INT, d TEXT, e int, PRIMARY KEY(c, d))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, enable_turbo_store = true, COLVERSION=3.0)
+DISTRIBUTE BY HASH(c) TO GROUP write_group;
+
+INSERT INTO col_tbl4 VALUES(1, 11, 10, 'aaa', 110) ON DUPLICATE KEY UPDATE d = 'zzz';
+INSERT INTO col_tbl4 VALUES(2, 22, 20, 'bbb', 220), (3, 33, 30, 'ccc', 330), (4, 44, 40, 'ccc', 440)
+ON DUPLICATE KEY UPDATE d = 'zzz';
+INSERT INTO col_tbl4 VALUES(1, 11, 10, 'aaa', 330);
+INSERT INTO col_tbl4 VALUES(2, 22, 20, 'bbb', 440);
+INSERT INTO col_tbl4 VALUES(-1, -11, 10, 'aaa', 110) ON DUPLICATE KEY UPDATE d = 'x';
+INSERT INTO col_tbl4 VALUES(-2, -22, 20, 'bbb', 220), (-3, -33, 30, 'ccc', 330), (-4, -44, 40, 'ccc', 440)
+ON DUPLICATE KEY UPDATE d = 'yyy';
+INSERT INTO col_tbl4 VALUES(1, 11, 10, 'aaa', 330);
+INSERT INTO col_tbl4 VALUES(2, 22, 20, 'bbb', 440);
+INSERT INTO col_tbl4 VALUES(-1, -11, 10, 'aaa', 110) ON DUPLICATE KEY UPDATE d = 'x';
+select * from col_tbl4 where c > 1 AND a < 0;
+
+CREATE TABLE col_tbl5(a INT, b INT, c INT, PRIMARY KEY(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl5 SELECT i, i, i FROM generate_series(1, 10) i;
+\parallel on 4
+INSERT INTO col_tbl5 VALUES(1, 1, 100),(2, 2, 200),(3, 3, 300) ON CONFLICT ON CONSTRAINT col_tbl5_pkey
+ DO UPDATE SET b = EXCLUDED.b + 1, c = c + 1 WHERE a < 3;
+INSERT INTO col_tbl5 VALUES(4, 4, 400),(5, 5, 500),(6, 6, 600) ON CONFLICT ON CONSTRAINT col_tbl5_pkey
+ DO UPDATE SET b = EXCLUDED.b + 1, c = c + 1 WHERE a = 4;
+INSERT INTO col_tbl5 VALUES(7, 7, 700),(8, 8, 800),(9, 9, 900) ON CONFLICT ON CONSTRAINT col_tbl5_pkey
+ DO UPDATE SET b = EXCLUDED.b + 1, c = c + 1 WHERE a > 8;
+\parallel off
+
+SELECT /*+ indexscan(col_tbl5 col_tbl5_pkey)*/ * FROM col_tbl5 WHERE a = 1;
+SELECT /*+ indexscan(col_tbl5 col_tbl5_pkey)*/ * FROM col_tbl5 WHERE a = 4;
+SELECT /*+ indexscan(col_tbl5 col_tbl5_pkey)*/ * FROM col_tbl5 WHERE a = 10; 
+
+--multi index
+DROP TABLE IF EXISTS col_tbl1;
+CREATE TABLE col_tbl1(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX on col_tbl1 using cbtree(a);
+CREATE INDEX on col_tbl1 using psort(b);
+
+INSERT INTO col_tbl1 VALUES(4, 40);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400);
+INSERT INTO col_tbl1 VALUES(4, 400) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+INSERT INTO col_tbl1 VALUES(7, 70);
+INSERT INTO col_tbl1 VALUES(7, 7000) ON DUPLICATE KEY UPDATE b = b / 10;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 ORDER BY b;
+select * from col_tbl1 order by 1,2;
+
+-- add pk
+CREATE TABLE col_tbl6(a int, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl6 SELECT i, i * 10 FROM generate_series(1, 500) i;
+ALTER TABLE col_tbl6 ADD CONSTRAINT col_tbl6_pk PRIMARY KEY(a);
+update col_tbl6 set b = 110 where a = 1;
+delete from col_tbl6 where a = 500;
+SELECT * FROM col_tbl6 where a = 1 or a = 500;
+
+DROP TABLE IF EXISTS col_tbl1;
+CREATE TABLE col_tbl1(a BIGINT, b int, c int)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX on col_tbl1 using cbtree(a);
+CREATE INDEX on col_tbl1 using psort(b);
+INSERT IGNORE INTO col_tbl1 VALUES(5, 500, 50);
+
+ALTER TABLE col_tbl1 ADD CONSTRAINT col_tbl1_pkey PRIMARY KEY(a, b);
+INSERT INTO col_tbl1 VALUES(5,500,500) ON CONFLICT(a, b) DO NOTHING;
+INSERT INTO col_tbl1 VALUES(1, 10, 11), (2, 20, 22), (3, 30, 33), (3, 300, 33);
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+UPDATE col_tbl1 SET c = 200 WHERE a = 2;
+UPDATE col_tbl1 SET b = 300 WHERE b = 30;
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+
+INSERT INTO col_tbl1 VALUES(4, 40, 44);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+INSERT INTO col_tbl1 VALUES(4, 400, 440);
+INSERT INTO col_tbl1 VALUES(7, 70, 77);
+INSERT INTO col_tbl1 VALUES(5, 500, 550) ON DUPLICATE KEY UPDATE c = c / 10;
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by 1;
+select * from col_tbl1 order by 1,2,3;
+SET enable_seqscan = on;
+select count(*) from col_tbl1;
+SET enable_seqscan = off;
+select count(*) from col_tbl1;
+
+set enable_hstore_nonconflict_upsert_optimization = on;
+
+INSERT INTO col_tbl1 VALUES(30, 300, 33);
+INSERT IGNORE INTO col_tbl1 VALUES(30, 300, 330),(30, 33, 330);
+INSERT INTO col_tbl1 VALUES(40, 400, 440),(50,500,550);
+INSERT INTO col_tbl1 VALUES(40, 400, 4),(50,500,5),(50,55,5),(60,66,6) ON CONFLICT(a, b) DO UPDATE SET a=excluded.a, b = excluded.b, c=excluded.c;
+SET enable_seqscan = off;
+select count(*) from col_tbl1;
+SET enable_seqscan = on;
+select count(*) from col_tbl1;
+select * from col_tbl1 where a > 10 order by 1, 2, 3;
+
+set enable_hstore_nonconflict_upsert_optimization = off;
+INSERT INTO col_tbl1 VALUES(20, 200, 22);
+INSERT IGNORE INTO col_tbl1 VALUES(20, 200, 220),(20, 22, 220);
+INSERT INTO col_tbl1 VALUES(40, 400, 44),(50,500,55),(50,5,5),(60,6,6) ON CONFLICT(a, b) DO UPDATE SET a=excluded.a, b = excluded.b, c=excluded.c;
+SET enable_seqscan = off;
+select count(*) from col_tbl1;
+SET enable_seqscan = on;
+select count(*) from col_tbl1;
+select * from col_tbl1 where a > 10 order by 1, 2, 3;
+
+SET enable_seqscan = off;
+--merge
+CREATE TABLE products
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+INSERT INTO products VALUES (1501, 'vivitar 35mm', 'electrncs'), (1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys'), (1601, 'lamaze', 'toys'), (1666, 'harry potter', 'dvd');
+
+CREATE TABLE newproducts
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+INSERT INTO newproducts VALUES (1502, 'olympus camera', 'electrncs'), (1601, 'lamaze', 'toys');
+INSERT INTO newproducts VALUES (1666, 'harry potter', 'toys'), (1700, 'wait interface', 'books');
+
+MERGE INTO products p   
+USING newproducts np   
+ON (p.product_id = np.product_id)   
+WHEN MATCHED THEN  
+  UPDATE SET p.product_name = np.product_name, p.category = np.category WHERE p.product_name != 'play gym'  
+WHEN NOT MATCHED THEN  
+  INSERT VALUES (np.product_id, np.product_name, np.category) WHERE np.category = 'books';
+
+INSERT INTO products VALUES(1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys');
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+
+SET enable_indexscan = on;
+DROP TABLE if exists col_tbl4;
+CREATE TABLE col_tbl4(a INT, b INT, c INT)
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=on, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE unique index col_tbl4_a_c_key on col_tbl4 using cbtree(a, c);
+ALTER TABLE col_tbl4 ADD CONSTRAINT col_tbl4_pk PRIMARY KEY(a, b);
+
+INSERT IGNORE INTO col_tbl4 VALUES(1, 1, 30), (1, 2, 30);
+SELECT /*+ indexscan(col_tbl4 col_tbl4_pkey)*/ * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
+SELECT /*+ indexscan(col_tbl4 col_tbl4_a_c_key)*/ * FROM col_tbl4 WHERE c > 0  ORDER BY 2;
+INSERT INTO col_tbl4 VALUES(1, 2, 31);
+
+INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 1;
+INSERT INTO col_tbl4 VALUES(1, 2, 32) ON DUPLICATE KEY UPDATE b = 10;
+INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 31;
+INSERT INTO col_tbl4 VALUES(1, 3, 30) ON DUPLICATE KEY UPDATE c = 32;
+SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
+SELECT * FROM col_tbl4 WHERE c > 0  ORDER BY 2;
+INSERT INTO col_tbl4 VALUES(1, 3, 31) ON DUPLICATE KEY UPDATE b = 1;
+insert into col_tbl4 values(10,20,30);
+insert into col_tbl4 values(10,20,30) ON DUPLICATE KEY UPDATE c = 40;
+SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 2;
+SELECT * FROM col_tbl4 WHERE c > 0  ORDER BY 2;
+
+SET enable_indexscan = on;
+select count(*) from col_tbl4;
+SET enable_indexscan = off;
+select count(*) from col_tbl4;
+
+TRUNCATE TABLE col_tbl4;
+INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
+INSERT INTO col_tbl4 VALUES(1, 2, 3);
+INSERT INTO col_tbl4 VALUES(1, 10, 10);
+UPDATE col_tbl4 set b = 2, c = 3 where b = 3 and c = 4;
+UPDATE col_tbl4 set b = 4, c = 5 where b = 3 and c = 4;
+INSERT INTO col_tbl4 VALUES(10,11,12),(12,14,15),(1, 2, 3);
+
+TRUNCATE TABLE col_tbl4;
+INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
+INSERT INTO col_tbl4 VALUES(1, 5, 6) ON DUPLICATE KEY UPDATE b = 1;
+INSERT INTO col_tbl4 VALUES(1, 7, 8) ON DUPLICATE KEY UPDATE a = excluded.a, b = excluded.b, c = excluded.c;
+SELECT * FROM col_tbl4 WHERE b > 0  ORDER BY 1, 2, 3;
+INSERT INTO col_tbl4 VALUES(1, 1, 3) ON DUPLICATE KEY UPDATE b = 10;
+
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3;
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE c = 4;
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 3, c = 4;
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON DUPLICATE KEY UPDATE b = 4, c = 5;
+
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4;
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE c = 5;
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 4, c = 5;
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON DUPLICATE KEY UPDATE b = 6, c = 7;
+SET enable_indexscan = on;
+select count(*) from col_tbl4;
+SET enable_indexscan = off;
+select count(*) from col_tbl4;
+
+TRUNCATE TABLE col_tbl4;
+INSERT INTO col_tbl4 VALUES(1, 2, 1),(1, 1, 3),(1,3,4);
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3;
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set c = 4;
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 3, c = 4;
+INSERT INTO col_tbl4 VALUES(1, 2, 5) ON CONFLICT(a, b) DO UPDATE set b = 4, c = 5;
+
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 4;
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set c = 5;
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 4, c = 5;
+INSERT INTO col_tbl4 VALUES(1, 6, 4) ON CONFLICT(a, c) DO UPDATE set b = 6, c = 7;
+
+INSERT INTO col_tbl4 VALUES(1, 5, 6) ON CONFLICT(a, b) DO UPDATE set b = 1;
+INSERT INTO col_tbl4 VALUES(1, 7, 8) ON CONFLICT(a, b) DO UPDATE set a = excluded.a, b = excluded.b, c = excluded.c;
+SET enable_indexscan = on;
+select count(*) from col_tbl4;
+SET enable_indexscan = off;
+select count(*) from col_tbl4;
+
+set default_distribution_mode='roundrobin';
+create table warehouse (w_warehouse_sk integer, w_warehouse_id varchar(16), primary key (w_warehouse_sk,w_warehouse_id)) with (orientation = column);
+INSERT overwrite INTO warehouse values(1,1);
+reset default_distribution_mode;
+
+DROP SCHEMA clsm_hstore_opt CASCADE;
+
+-- REMOTE_TABLE_QUERY
+create database ms1 DBCOMPATIBILITY 'mysql';
+\c ms1
+create table test(id int primary key, name varchar(128), balance0 numeric(38,10))
+with(orientation = column, enable_hstore_opt=on, colversion=3.0)
+distribute by hash(id);
+insert into test values(1,1,1);
+select * from test where id = 1;
+explain (COSTS off, nodes off) UPDATE public.test SET balance0 = 2, name = sysdate WHERE id = '1';
+UPDATE public.test SET balance0 = 2, name = sysdate WHERE id = '1';
+SET enable_seqscan = off;
+set enable_indexscan = on;
+select id, balance0 from test where id = 1;
+SET enable_seqscan = on;
+set enable_indexscan = off;
+select id, balance0 from test where id = 1;
+
+explain (COSTS off, nodes off) delete from test where name < sysdate + 1;
+delete from test where name < sysdate + 1;
+SET enable_seqscan = off;
+set enable_indexscan = on;
+select id, balance0 from test where id = 1;
+SET enable_seqscan = on;
+set enable_indexscan = off;
+select id, balance0 from test where id = 1;
+
+\c regression
