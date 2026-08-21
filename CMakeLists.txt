@@ -199,6 +199,10 @@ else()
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -W -Wextra -Wall -pthread")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wsign-compare -Wshadow -Wno-unused-parameter -Wno-unused-variable -Woverloaded-virtual -Wnon-virtual-dtor -Wno-missing-field-initializers -Wno-strict-aliasing -Wno-invalid-offsetof")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-redundant-move -Wno-error=redundant-move -Wno-error=format -Wno-error=shadow -Wno-sign-compare -Wno-unused-but-set-variable -Wno-error=maybe-uninitialized -Wno-error=reorder -Wno-error=attributes")
+  # Keep both Release (-DNDEBUG) and Debug builds warning-clean with the
+  # project's optional -Werror policy. These warnings are emitted by existing
+  # third-party and platform-specific code paths and are not actionable here.
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format -Wno-reorder -Wno-maybe-uninitialized -Wno-attributes -Wno-deprecated-declarations -Wno-unused-function -Wno-stringop-overflow")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wstrict-prototypes")
   endif()
