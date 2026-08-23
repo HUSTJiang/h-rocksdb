@@ -295,7 +295,10 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
     const bool delta_cf =
         column_family != nullptr &&
         IsDeltaColumnFamilyName(column_family->GetName());
-    if (!UsesHashCompaction(column_family) && !delta_cf) {
+    if (!delta_cf) {
+      // Point deletes do not need hash-specific transaction validation. Hash
+      // key adaptation and SingleDelete rewriting happen at the DB write
+      // boundary, independently of GaussDB's legacy delete semantics.
       Status s = GetBatchForWrite()->Delete(column_family, key);
       if (s.ok()) {
         num_deletes_++;
@@ -354,7 +357,7 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
     const bool delta_cf =
         column_family != nullptr &&
         IsDeltaColumnFamilyName(column_family->GetName());
-    if (!UsesHashCompaction(column_family) && !delta_cf) {
+    if (!delta_cf) {
       Status s = GetBatchForWrite()->Delete(column_family, key);
       if (s.ok()) {
         num_deletes_++;
@@ -372,7 +375,7 @@ Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
     const bool delta_cf =
         column_family != nullptr &&
         IsDeltaColumnFamilyName(column_family->GetName());
-    if (!UsesHashCompaction(column_family) && !delta_cf) {
+    if (!delta_cf) {
       Status s = GetBatchForWrite()->SingleDelete(column_family, key);
       if (s.ok()) {
         num_deletes_++;
@@ -391,7 +394,7 @@ Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
     const bool delta_cf =
         column_family != nullptr &&
         IsDeltaColumnFamilyName(column_family->GetName());
-    if (!UsesHashCompaction(column_family) && !delta_cf) {
+    if (!delta_cf) {
       Status s = GetBatchForWrite()->SingleDelete(column_family, key);
       if (s.ok()) {
         num_deletes_++;
@@ -503,7 +506,80 @@ Status GaussdbTxn::MaybeFlushWriteBatchToDB() {
   return s;
 }
 
+Status GaussdbTxn::ShouldDeferMixedCFUnpreparedFlush(bool* defer) {
+  assert(defer != nullptr);
+  *defer = false;
+  if (db_impl_->GetHotspotManager() == nullptr ||
+      save_points_ == nullptr || save_points_->empty() ||
+      GetWriteBatch()->GetWriteBatch()->Count() == 0) {
+    return Status::OK();
+  }
+
+  struct CFClassifier : public WriteBatch::Handler {
+    explicit CFClassifier(
+        const std::map<uint32_t, ColumnFamilyHandle*>& handles)
+        : handles_(handles) {}
+
+    Status Record(uint32_t cf) {
+      const auto it = handles_.find(cf);
+      if (it == handles_.end() || it->second == nullptr) {
+        return Status::InvalidArgument("unknown column family in write batch");
+      }
+      if (IsDeltaColumnFamilyName(it->second->GetName())) {
+        has_delta = true;
+      } else {
+        has_non_delta = true;
+      }
+      return Status::OK();
+    }
+
+    Status PutCF(uint32_t cf, const Slice&, const Slice&) override {
+      return Record(cf);
+    }
+    Status PutEntityCF(uint32_t cf, const Slice&, const Slice&) override {
+      return Record(cf);
+    }
+    Status DeleteCF(uint32_t cf, const Slice&) override { return Record(cf); }
+    Status SingleDeleteCF(uint32_t cf, const Slice&) override {
+      return Record(cf);
+    }
+    Status DeleteRangeCF(uint32_t cf, const Slice&, const Slice&) override {
+      return Record(cf);
+    }
+    Status MergeCF(uint32_t cf, const Slice&, const Slice&) override {
+      return Record(cf);
+    }
+    Status PutBlobIndexCF(uint32_t cf, const Slice&, const Slice&) override {
+      return Record(cf);
+    }
+    Status MarkNoop(bool) override { return Status::OK(); }
+
+    const std::map<uint32_t, ColumnFamilyHandle*>& handles_;
+    bool has_delta = false;
+    bool has_non_delta = false;
+  };
+
+  const auto handles = gaussdb_->GetCFHandleMap();
+  CFClassifier classifier(*handles);
+  Status s = GetWriteBatch()->GetWriteBatch()->Iterate(&classifier);
+  if (s.ok()) {
+    *defer = classifier.has_delta && classifier.has_non_delta;
+  }
+  return s;
+}
+
 Status GaussdbTxn::FlushWriteBatchToDB(bool prepared) {
+  if (!prepared) {
+    bool defer = false;
+    Status s = ShouldDeferMixedCFUnpreparedFlush(&defer);
+    if (!s.ok() || defer) {
+      // Keep non-Delta writes transaction-local while a Delta/GDCT statement
+      // is still rollbackable to a savepoint. Prepare will flush the complete
+      // batch through the normal path.
+      return s;
+    }
+  }
+
   // If the current write batch contains savepoints, then some special handling
   // is required so that RollbackToSavepoint can work.
   //

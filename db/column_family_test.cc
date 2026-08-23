@@ -3429,6 +3429,35 @@ TEST(ColumnFamilyTest, DefaultHashFanoutIsEnabledOnlyForIndexCF) {
   ASSERT_EQ(default_opts.sst_partitioner_factory, nullptr);
 }
 
+TEST(ColumnFamilyTest, DeltaOptionsAreEnabledOnlyForDeltaCF) {
+  ImmutableDBOptions db_options{DBOptions()};
+  ColumnFamilyOptions cf_options;
+
+  const auto delta_opts =
+      SanitizeOptionsForCFName(db_options, cf_options, "delta");
+  ASSERT_TRUE(delta_opts.delta_options.enable_l0_partition);
+  ASSERT_TRUE(delta_opts.delta_options.enable_gdct);
+  ASSERT_TRUE(delta_opts.delta_options.enable_gdct_delete_fast_path);
+  ASSERT_TRUE(delta_opts.delta_options
+                  .enable_gdct_delete_fast_path_skip_duplicate_locks);
+  ASSERT_TRUE(delta_opts.delta_options.enable_gdct_barrier_wal_persist);
+
+  for (const std::string& cf_name :
+       {std::string("index"), std::string(kDefaultColumnFamilyName),
+        std::string("cudesc")}) {
+    const auto opts =
+        SanitizeOptionsForCFName(db_options, cf_options, cf_name);
+    ASSERT_FALSE(opts.delta_options.enable_l0_partition) << cf_name;
+    ASSERT_FALSE(opts.delta_options.enable_gdct) << cf_name;
+    ASSERT_FALSE(opts.delta_options.enable_gdct_delete_fast_path) << cf_name;
+    ASSERT_FALSE(opts.delta_options
+                     .enable_gdct_delete_fast_path_skip_duplicate_locks)
+        << cf_name;
+    ASSERT_FALSE(opts.delta_options.enable_gdct_barrier_wal_persist)
+        << cf_name;
+  }
+}
+
 TEST(ColumnFamilyTest, DisabledHashFanoutRemovesHashOptions) {
   DBOptions raw_db_options;
   ImmutableDBOptions db_options{raw_db_options};

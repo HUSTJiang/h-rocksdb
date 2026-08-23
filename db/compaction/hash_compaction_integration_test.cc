@@ -43,6 +43,12 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
+#if __has_include("delta/hotspot_manager.h")
+constexpr bool kHasDeltaGDCTSupport = true;
+#else
+constexpr bool kHasDeltaGDCTSupport = false;
+#endif
+
 struct PressureModelEntry {
   bool present = false;
   std::string value;
@@ -4853,6 +4859,150 @@ TEST_F(HashCompactionIntegrationTest,
         0x2468ACE0ULL + static_cast<uint64_t>(reopen_round) * 17ULL,
         /*iterations=*/512));
   }
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnMixedCfSavePointRollbackAllowsRepeatedIndexDelete) {
+  Options options = NewOptions(/*hash_fanout=*/0);
+  options.avoid_flush_during_shutdown = true;
+
+  ColumnFamilyOptions index_options(options);
+  index_options.hash_fanout = 4;
+
+  DB* bootstrap = nullptr;
+  ASSERT_OK(DB::Open(options, dbname_, &bootstrap));
+  for (const auto& descriptor :
+       std::vector<ColumnFamilyDescriptor>{{"index", index_options},
+                                            {"delta", options},
+                                            {"cudesc", options}}) {
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(bootstrap->CreateColumnFamily(descriptor.options,
+                                             descriptor.name, &handle));
+    delete handle;
+  }
+  delete bootstrap;
+
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", index_options},
+      {"delta", ColumnFamilyOptions(options)},
+      {"cudesc", ColumnFamilyOptions(options)}};
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.default_lock_timeout = 1000;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 4U);
+
+  const std::string index_key = "savepoint-index-key";
+  const std::string delta_key(28, '\x01');
+  {
+    std::unique_ptr<Transaction> baseline(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(baseline, nullptr);
+    ASSERT_OK(baseline->SetName("1"));
+    ASSERT_OK(baseline->Put(handles[1], index_key, "index-value"));
+    ASSERT_OK(baseline->Put(handles[2], delta_key, "delta-value"));
+    ASSERT_OK(baseline->CommitWithCsn(COMMITSEQNO_FIRST_NORMAL));
+  }
+
+  TransactionOptions transaction_options;
+  transaction_options.write_batch_flush_threshold = 0;
+  std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(
+      WriteOptions(), transaction_options));
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->SetName("2"));
+  txn->SetSnapshot();
+  ASSERT_OK(
+      txn->SetCsnForValidation(COMMITSEQNO_FIRST_NORMAL + 1));
+  txn->SetSavePoint();
+  ASSERT_OK(txn->Delete(handles[1], index_key));
+  ASSERT_OK(txn->Delete(handles[2], delta_key));
+  if (kHasDeltaGDCTSupport) {
+    // OBS performs this flush only when the Delta/GDCT merge path is present.
+    ASSERT_OK(txn->FlushWriteBufferToDB());
+    auto* gaussdb_txn = static_cast<GaussdbTxn*>(txn.get());
+    ASSERT_TRUE(gaussdb_txn->TEST_GetUnpreparedSequenceNumbers().empty());
+    ASSERT_EQ(txn->GetWriteBatch()->GetWriteBatch()->Count(), 2U);
+  }
+  ASSERT_OK(txn->RollbackToSavePoint());
+
+  // Mirrors the second UPDATE after ROLLBACK TO SAVEPOINT. GDCT processing of
+  // the Delta delete must not change the Index CF transaction semantics.
+  const Status repeated_index_delete = txn->Delete(handles[1], index_key);
+  txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  ASSERT_OK(repeated_index_delete);
+}
+
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnHashIndexPointDeletesKeepNativeNoValidationSemantics) {
+  auto verify_index_layout = [&](uint32_t hash_fanout) {
+    Options options = NewOptions(hash_fanout);
+    options.avoid_flush_during_shutdown = true;
+
+    DB* bootstrap = nullptr;
+    ASSERT_OK(OpenIndexDB(options, &bootstrap));
+    delete bootstrap;
+
+    const std::vector<ColumnFamilyDescriptor> descriptors{
+        {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+        {"index", ColumnFamilyOptions(options)}};
+    TransactionDBOptions txn_options;
+    txn_options.write_policy = GAUSSDB;
+    txn_options.default_lock_timeout = 1000;
+    txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+
+    std::vector<ColumnFamilyHandle*> handles;
+    TransactionDB* txn_raw = nullptr;
+    ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                  descriptors, &handles, &txn_raw));
+    std::unique_ptr<TransactionDB> txn_db(txn_raw);
+    ASSERT_EQ(handles.size(), 2U);
+
+    std::unique_ptr<Transaction> deleting_txn(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_NE(deleting_txn, nullptr);
+    ASSERT_OK(deleting_txn->SetName("1"));
+    deleting_txn->SetSnapshot();
+    ASSERT_OK(
+        deleting_txn->SetCsnForValidation(COMMITSEQNO_FIRST_NORMAL + 1));
+
+    const std::string delete_key = "index-validation-key";
+    const std::string single_delete_key = "index-single-validation-key";
+    {
+      std::unique_ptr<Transaction> writer(
+          txn_db->BeginTransaction(WriteOptions()));
+      ASSERT_NE(writer, nullptr);
+      ASSERT_OK(writer->SetName("2"));
+      ASSERT_OK(writer->Put(handles[1], delete_key, "value"));
+      ASSERT_OK(writer->Put(handles[1], single_delete_key, "single-value"));
+      ASSERT_OK(writer->CommitWithCsn(COMMITSEQNO_FIRST_NORMAL));
+    }
+
+    // GaussDB point Delete historically appends directly to the transaction
+    // batch. Enabling hash layout must not add a RocksDB sequence-number
+    // validation that the native Index path does not perform.
+    ASSERT_OK(deleting_txn->Delete(handles[1], delete_key));
+    ASSERT_OK(deleting_txn->SingleDelete(handles[1], single_delete_key));
+    ASSERT_OK(deleting_txn->Rollback());
+    deleting_txn.reset();
+
+    for (auto* handle : handles) {
+      delete handle;
+    }
+  };
+
+  verify_index_layout(/*hash_fanout=*/0);
+  ASSERT_OK(DestroyDB(dbname_, Options()));
+  verify_index_layout(/*hash_fanout=*/4);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

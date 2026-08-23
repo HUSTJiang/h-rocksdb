@@ -181,6 +181,7 @@ class GaussdbTxn : public PessimisticTransaction {
 
   Status MaybeFlushWriteBatchToDB();
   Status FlushWriteBatchToDB(bool prepared);
+  Status ShouldDeferMixedCFUnpreparedFlush(bool* defer);
   Status FlushWriteBatchToDBInternal(bool prepared);
   Status FlushWriteBatchWithSavePointToDB();
   Status RollbackToSavePointInternal();
