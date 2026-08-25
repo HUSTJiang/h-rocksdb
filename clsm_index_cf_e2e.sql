@@ -1,20 +1,14 @@
--- CLSM Index CF end-to-end SQL benchmark.
+-- CLSM Index CF SQL benchmark.
 --
--- Workload model: tools/patent_multiple_angles_bench.py A1
---   prepare: random unique prefill (not timed)
---   workload: 32% point Insert, 49% point Get, 19% point Delete (timed)
---
--- Run this file in an otherwise idle test database.  The CF statistics are
--- database/node-group scoped, so unrelated CLSM writes make them ambiguous.
+-- The mutation mix follows patent_multiple_angles_bench.py A1:
+--   32% point update, 49% point insert-if-unique, 19% point delete.
+-- A separate point-get phase is included because it is the read path that the
+-- hash index is meant to accelerate. Plan construction, ANALYZE, and checks
+-- are outside the timed phases.
 
--- SQL executor/transaction overhead is much higher than direct db_bench.
--- These defaults target an end-to-end runtime below five minutes.  A larger
--- on-disk prefill raises the chance of Index SST reads, while the smaller
--- measured operation count keeps SQL executor overhead bounded.
-\set INDEX_PREFILL_ROWS 100000
-\set INDEX_WORKLOAD_OPS 10000
-\set INDEX_MAX_SECONDS 180
-\set INDEX_RANDOM_SEED 0.20260820
+\set INDEX_PREFILL_ROWS 250000
+\set INDEX_WORKLOAD_OPS 100000
+\set INDEX_POINT_GET_OPS 100000
 
 \timing off
 
@@ -26,6 +20,9 @@ SET enable_fast_query_shipping = off;
 SET enable_indexscan = on;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
+SET enable_nestloop = on;
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
 
 CREATE TABLE index_point_bench
 (
@@ -43,203 +40,125 @@ WITH (
 )
 DISTRIBUTE BY HASH(k) TO GROUP write_group;
 
--- A1-style unique prefill is outside the measured interval.  Do not sort this
--- input randomly: Index CF hash routing already disperses the physical keys,
--- and a 100000-row SQL sort would only add preparation overhead.
+-- A large stable base makes point reads exercise flushed Index SSTs instead
+-- of only the memtable. Fixed keys keep generation cost out of the workload.
 INSERT INTO index_point_bench(k, v)
 SELECT lpad(i::text, 74, '0'), 'v'
-FROM generate_series(0, :INDEX_PREFILL_ROWS - 1) AS g(i);
-
--- Do not call hstore_full_merge() in this benchmark.  It may scan a key range
--- while finding Delta rows.  DELTAROW_THRESHOLD is deliberately above the
--- whole workload size; also stop the HStore auto-merge worker in the test
--- environment when a strict no-full-merge run is required.
---
--- CHECKPOINT is outside the measured interval and is intentional: the base
--- Index CF must be flushed to SST before point reads can perform real file I/O.
+FROM generate_series(0, :INDEX_PREFILL_ROWS - 1) AS rows(i);
 CHECKPOINT;
 ANALYZE index_point_bench;
 
--- Precompute every operation, key and value outside the measured interval.
--- The pools are disjoint:
---   Put    -> new unique keys above the prefill range
---   Get    -> immutable existing keys in the lower prefill range
---   Delete -> unique existing keys reserved at the end of the prefill range
--- This prevents Get from being satisfied by transaction-local Put/Delete
--- entries and removes random(), lpad() and md5() from the timed loop.
-CREATE TEMP TABLE index_point_plan
+-- Keep operation keys disjoint. Updates move the primary key, which forces
+-- the real index maintenance path (point delete + point put), instead of only
+-- changing a non-indexed payload column.
+CREATE TEMP TABLE index_update_plan
 (
-    seq bigint NOT NULL,
-    op_code char(1) NOT NULL,
-    k varchar(74) NOT NULL,
-    v char(1)
+    old_k varchar(74) PRIMARY KEY,
+    new_k varchar(74) UNIQUE,
+    new_v char(1) NOT NULL
 ) ON COMMIT PRESERVE ROWS;
 
-SELECT setseed(:INDEX_RANDOM_SEED);
-INSERT INTO index_point_plan(seq, op_code, k, v)
-WITH operations AS
+CREATE TEMP TABLE index_put_plan
 (
-    SELECT 'P'::char(1) AS op_code,
-           lpad((:INDEX_PREFILL_ROWS + i - 1)::text, 74, '0') AS k,
-           'v'::char(1) AS v
-    FROM generate_series(1, :INDEX_WORKLOAD_OPS * 32 / 100) AS puts(i)
+    k varchar(74) PRIMARY KEY,
+    v char(1) NOT NULL
+) ON COMMIT PRESERVE ROWS;
 
-    UNION ALL
-
-    SELECT 'G'::char(1),
-           lpad(mod(
-                    i::bigint * 2654435761 + 214013,
-                    :INDEX_PREFILL_ROWS -
-                    (:INDEX_WORKLOAD_OPS -
-                     :INDEX_WORKLOAD_OPS * 32 / 100 -
-                     :INDEX_WORKLOAD_OPS * 49 / 100)
-                )::text, 74, '0'),
-           NULL::char(1)
-    FROM generate_series(1, :INDEX_WORKLOAD_OPS * 49 / 100) AS gets(i)
-
-    UNION ALL
-
-    SELECT 'D'::char(1),
-           lpad((
-                    :INDEX_PREFILL_ROWS -
-                    (:INDEX_WORKLOAD_OPS -
-                     :INDEX_WORKLOAD_OPS * 32 / 100 -
-                     :INDEX_WORKLOAD_OPS * 49 / 100) + i - 1
-                )::text, 74, '0'),
-           NULL::char(1)
-    FROM generate_series(
-             1,
-             :INDEX_WORKLOAD_OPS -
-             :INDEX_WORKLOAD_OPS * 32 / 100 -
-             :INDEX_WORKLOAD_OPS * 49 / 100
-         ) AS deletes(i)
-)
-SELECT row_number() OVER (ORDER BY random()), op_code, k, v
-FROM operations;
-
--- Verify once, outside the timed interval, that the SQL uses the primary-key
--- index.  Do not use EXPLAIN ANALYZE in the measured workload.
-EXPLAIN (COSTS OFF)
-SELECT /*+ indexscan(index_point_bench index_point_bench_pkey) */ 1
-FROM index_point_bench
-WHERE k = lpad((:INDEX_PREFILL_ROWS / 2)::text, 74, '0');
-
-EXPLAIN (COSTS OFF)
-DELETE /*+ indexscan(index_point_bench index_point_bench_pkey) */
-FROM index_point_bench
-WHERE k = lpad((:INDEX_PREFILL_ROWS - 1)::text, 74, '0');
-
-CREATE OR REPLACE FUNCTION run_index_point_io(p_max_seconds integer)
-RETURNS TABLE
+CREATE TEMP TABLE index_delete_plan
 (
-    operations bigint,
-    put_operations bigint,
-    get_operations bigint,
-    get_found bigint,
-    delete_operations bigint,
-    delete_applied bigint,
-    elapsed_ms numeric,
-    operations_per_second numeric
-)
-AS $$
-DECLARE
-    i integer;
-    plan_operations text[];
-    plan_keys text[];
-    plan_values text[];
-    plan_size integer;
-    key_text varchar(74);
-    value_text char(1);
-    started_at timestamptz;
-    finished_at timestamptz;
-BEGIN
-    IF p_max_seconds <= 0 THEN
-        RAISE EXCEPTION 'p_max_seconds must be positive';
-    END IF;
+    k varchar(74) PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
 
-    -- Materialize the small, sequential plan before starting the server-side
-    -- timer.  The gsql statement timer still includes this one-time load.
-    SELECT array_agg(op_code ORDER BY seq),
-           array_agg(k ORDER BY seq),
-           array_agg(v ORDER BY seq)
-      INTO plan_operations, plan_keys, plan_values
-      FROM index_point_plan;
-    plan_size := coalesce(array_length(plan_operations, 1), 0);
-    IF plan_size = 0 THEN
-        RAISE EXCEPTION 'index_point_plan is empty';
-    END IF;
+CREATE TEMP TABLE index_get_plan
+(
+    k varchar(74) PRIMARY KEY
+) ON COMMIT PRESERVE ROWS;
 
-    operations := 0;
-    put_operations := 0;
-    get_operations := 0;
-    get_found := 0;
-    delete_operations := 0;
-    delete_applied := 0;
+INSERT INTO index_update_plan(old_k, new_k, new_v)
+SELECT lpad((:INDEX_POINT_GET_OPS + i - 1)::text, 74, '0'),
+       lpad((:INDEX_PREFILL_ROWS + i - 1)::text, 74, '0'),
+       'u'
+FROM generate_series(1, :INDEX_WORKLOAD_OPS * 32 / 100) AS rows(i);
 
-    started_at := clock_timestamp();
+INSERT INTO index_put_plan(k, v)
+SELECT lpad((:INDEX_PREFILL_ROWS + :INDEX_WORKLOAD_OPS * 32 / 100 + i - 1)::text,
+            74, '0'),
+       'p'
+FROM generate_series(1, :INDEX_WORKLOAD_OPS * 49 / 100) AS rows(i);
 
-    FOR i IN 1..plan_size LOOP
-        -- Check in batches so clock reads do not dominate point operations.
-        -- At most 99 additional operations execute after the time budget.
-        IF mod(i, 100) = 0 AND
-           extract(epoch FROM (clock_timestamp() - started_at)) >=
-               p_max_seconds THEN
-            EXIT;
-        END IF;
+INSERT INTO index_delete_plan(k)
+SELECT lpad((:INDEX_POINT_GET_OPS +
+             :INDEX_WORKLOAD_OPS * 32 / 100 + i - 1)::text, 74, '0')
+FROM generate_series(1, :INDEX_WORKLOAD_OPS * 19 / 100) AS rows(i);
 
-        key_text := plan_keys[i];
+INSERT INTO index_get_plan(k)
+SELECT lpad((i - 1)::text, 74, '0')
+FROM generate_series(1, :INDEX_POINT_GET_OPS) AS rows(i);
 
-        IF plan_operations[i] = 'P' THEN
-            -- The key is pre-generated and absent, so this is one point
-            -- uniqueness probe followed by one Index CF point write.
-            value_text := plan_values[i];
-            INSERT INTO index_point_bench(k, v) VALUES (key_text, value_text);
-            put_operations := put_operations + 1;
+ANALYZE index_update_plan;
+ANALYZE index_put_plan;
+ANALYZE index_delete_plan;
+ANALYZE index_get_plan;
 
-        ELSIF plan_operations[i] = 'G' THEN
-            -- Immutable random hit: it cannot be served by a write made in
-            -- this timed transaction.
-            PERFORM 1 FROM index_point_bench WHERE k = key_text;
-            get_operations := get_operations + 1;
-            IF FOUND THEN
-                get_found := get_found + 1;
-            END IF;
+-- Confirm that a representative lookup and mutation use the primary index.
+EXPLAIN (COSTS OFF)
+SELECT /*+ indexscan(index_point_bench index_point_bench_pkey) */ b.v
+FROM index_point_bench b
+JOIN index_get_plan p ON p.k = b.k
+WHERE p.k = lpad('123', 74, '0');
 
-        ELSE
-            -- Every Delete key is a distinct existing primary key.  A separate
-            -- existence query would only duplicate SQL executor/index work.
-            DELETE FROM index_point_bench WHERE k = key_text;
-            delete_operations := delete_operations + 1;
-            IF FOUND THEN
-                delete_applied := delete_applied + 1;
-            END IF;
-        END IF;
-        operations := operations + 1;
-    END LOOP;
+EXPLAIN (COSTS OFF)
+UPDATE /*+ indexscan(index_point_bench index_point_bench_pkey) */
+       index_point_bench b
+SET k = p.new_k, v = p.new_v
+FROM index_update_plan p
+WHERE b.k = p.old_k;
 
-    finished_at := clock_timestamp();
-    elapsed_ms := extract(epoch FROM (finished_at - started_at)) * 1000;
-    operations_per_second :=
-        CASE WHEN elapsed_ms > 0
-             THEN operations * 1000.0 / elapsed_ms
-             ELSE NULL
-        END;
-    RETURN NEXT;
-END;
-$$ LANGUAGE plpgsql;
-
--- Only this SELECT is the measured A1-ratio Index workload.  gsql reports
--- client-observed statement time; the returned elapsed_ms reports the server
--- point-operation interval without plan generation/materialization.
+-- Phase 0: direct point reads. The nested-loop join executes one primary-key
+-- lookup per generated key while avoiding a client-side query loop.
+\echo '=== PERF index.point_get: primary-key lookups ==='
 \timing on
-SELECT *
-FROM run_index_point_io(:INDEX_MAX_SECONDS);
+SELECT count(*) AS point_get_hits
+FROM index_point_bench b
+JOIN index_get_plan p ON p.k = b.k;
 \timing off
 
--- Post-workload validation and physical-state observations are not timed.
+-- Phase 1: A1 point updates. Updating the key exercises index delete/put.
+\echo '=== PERF index.point_update: 32% of workload (key delete + put) ==='
+\timing on
+UPDATE /*+ indexscan(index_point_bench index_point_bench_pkey) */
+       index_point_bench b
+SET k = p.new_k, v = p.new_v
+FROM index_update_plan p
+WHERE b.k = p.old_k;
+\timing off
+
+-- Phase 2: A1 point inserts. All keys are absent, so uniqueness checks are
+-- real point probes followed by Index CF puts.
+\echo '=== PERF index.point_insert_unique: 49% of workload ==='
+\timing on
+INSERT INTO index_point_bench(k, v)
+SELECT k, v FROM index_put_plan;
+\timing off
+
+-- Phase 3: A1 point deletes. Every key is an existing, untouched base key.
+\echo '=== PERF index.point_delete: 19% of workload ==='
+\timing on
+DELETE /*+ indexscan(index_point_bench index_point_bench_pkey) */
+FROM index_point_bench b
+USING index_delete_plan p
+WHERE b.k = p.k;
+\timing off
+
+-- Correctness checks are outside the benchmark interval.
+\echo '=== RESULT index: row counts and Index CF physical stats ==='
 SELECT count(*) AS final_rows FROM index_point_bench;
+SELECT count(*) AS moved_updates
+FROM index_point_bench
+WHERE k >= lpad(:INDEX_PREFILL_ROWS::text, 74, '0');
 
 SELECT bucket_id, cf_name, level, files
 FROM gs_get_kvstore_db_comp_stats('write_group')
 WHERE cf_name = 'index'
 ORDER BY bucket_id, level;
+\echo '=== END index performance report ==='
