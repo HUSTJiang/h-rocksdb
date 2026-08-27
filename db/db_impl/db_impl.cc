@@ -5523,6 +5523,23 @@ Status DBImpl::IngestExternalFiles(
   }
   for (const auto& arg : args) {
     const IngestExternalFileOptions& ingest_opts = arg.options;
+    const bool has_expected_integrity =
+        !arg.expected_file_sizes.empty() || !arg.expected_file_crc32c.empty();
+    if (has_expected_integrity &&
+        (arg.expected_file_sizes.size() != arg.external_files.size() ||
+         arg.expected_file_crc32c.size() != arg.external_files.size())) {
+      return Status::InvalidArgument(
+          "expected external file integrity vectors are incomplete");
+    }
+    if (has_expected_integrity && ingest_opts.move_files) {
+      return Status::InvalidArgument(
+          "expected external file integrity requires move_files=false");
+    }
+    if (ingest_opts.require_plain_sequence_zero_entries &&
+        ingest_opts.move_files) {
+      return Status::InvalidArgument(
+          "plain sequence-zero validation requires move_files=false");
+    }
     if (ingest_opts.ingest_behind &&
         !immutable_db_options_.allow_ingest_behind) {
       return Status::InvalidArgument(
@@ -5565,7 +5582,8 @@ Status DBImpl::IngestExternalFiles(
     SuperVersion* super_version = cfd->GetReferencedSuperVersion(this);
     Status es = ingestion_jobs[i].Prepare(
         args[i].external_files, args[i].files_checksums,
-        args[i].files_checksum_func_names, args[i].file_temperature,
+        args[i].files_checksum_func_names, args[i].expected_file_sizes,
+        args[i].expected_file_crc32c, args[i].file_temperature,
         start_file_number, super_version);
     // capture first error only
     if (!es.ok() && status.ok()) {
@@ -5581,7 +5599,8 @@ Status DBImpl::IngestExternalFiles(
     SuperVersion* super_version = cfd->GetReferencedSuperVersion(this);
     Status es = ingestion_jobs[0].Prepare(
         args[0].external_files, args[0].files_checksums,
-        args[0].files_checksum_func_names, args[0].file_temperature,
+        args[0].files_checksum_func_names, args[0].expected_file_sizes,
+        args[0].expected_file_crc32c, args[0].file_temperature,
         next_file_number, super_version);
     if (!es.ok()) {
       status = es;
@@ -5601,6 +5620,7 @@ Status DBImpl::IngestExternalFiles(
   for (size_t i = 0; i != num_cfs; ++i) {
     sv_ctxs.emplace_back(true /* create_superversion */);
   }
+  bool preserve_ingested_files_for_recovery = false;
   TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeJobsRun:0");
   TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeJobsRun:1");
   TEST_SYNC_POINT("DBImpl::AddFile:Start");
@@ -5717,6 +5737,13 @@ Status DBImpl::IngestExternalFiles(
       status =
           versions_->LogAndApply(cfds_to_commit, mutable_cf_options_list,
                                  edit_lists, &mutex_, directories_.GetDbDir());
+      // A MANIFEST I/O error can be reported after the edit reached durable
+      // storage (for example, while syncing or updating CURRENT). Deleting the
+      // DB-local SSTs in that state would make a later reopen replay file
+      // references whose data files are missing. Keep both the files and the
+      // pending-output guard until DB close/reopen resolves the outcome.
+      preserve_ingested_files_for_recovery =
+          !status.ok() && versions_->io_status().IsIOError();
       // It is safe to update VersionSet last seqno here after LogAndApply since
       // LogAndApply persists last sequence number from VersionEdits,
       // which are from file's largest seqno and not from VersionSet.
@@ -5737,6 +5764,26 @@ Status DBImpl::IngestExternalFiles(
         versions_->SetLastAllocatedSequence(last_seqno + consumed_seqno_count);
         versions_->SetLastPublishedSequence(last_seqno + consumed_seqno_count);
         versions_->SetLastSequence(last_seqno + consumed_seqno_count);
+      }
+
+      if (status.ok() && immutable_db_options_.hotspot_manager != nullptr) {
+        for (size_t i = 0; i != num_cfs; ++i) {
+          if (!args[i].options.require_gdct_file_refs) {
+            continue;
+          }
+          auto* cfd =
+              static_cast<ColumnFamilyHandleImpl*>(args[i].column_family)
+                  ->cfd();
+          if (!immutable_db_options_.hotspot_manager->IsDeltaColumnFamily(
+                  cfd->GetName())) {
+            continue;
+          }
+          for (const auto& [file_id, cuid_blob] :
+               ingestion_jobs[i].gdct_file_ref_properties()) {
+            immutable_db_options_.hotspot_manager->ApplyNewSSTToGDCT(file_id,
+                                                                     cuid_blob);
+          }
+        }
       }
     }
 
@@ -5783,7 +5830,9 @@ Status DBImpl::IngestExternalFiles(
         job.UpdateStats();
       }
     }
-    ReleaseFileNumberFromPendingOutputs(pending_output_elem);
+    if (!preserve_ingested_files_for_recovery) {
+      ReleaseFileNumberFromPendingOutputs(pending_output_elem);
+    }
     num_running_ingest_file_ -= static_cast<int>(num_cfs);
     if (0 == num_running_ingest_file_) {
       bg_cv_.SignalAll();
@@ -5797,7 +5846,8 @@ Status DBImpl::IngestExternalFiles(
     sv_ctxs[i].Clean();
     // This may rollback jobs that have completed successfully. This is
     // intended for atomicity.
-    ingestion_jobs[i].Cleanup(status);
+    ingestion_jobs[i].Cleanup(status,
+                              preserve_ingested_files_for_recovery);
   }
   if (status.ok()) {
     for (size_t i = 0; i != num_cfs; ++i) {

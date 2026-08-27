@@ -34,10 +34,9 @@ Status DeltaCUIDCollector::Finish(UserCollectedProperties* properties) {
   for (const auto& entry : min_seq_by_key_) {
     entries.emplace_back(entry.first.cuid, entry.second);
   }
-  std::sort(entries.begin(), entries.end(),
-            [](const auto& lhs, const auto& rhs) {
-              return lhs.first < rhs.first;
-            });
+  std::sort(
+      entries.begin(), entries.end(),
+      [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
 
   char* ptr = &buffer[0];
   memcpy(ptr, &count, sizeof(count));
@@ -76,6 +75,38 @@ std::vector<GDCTSSTFileRef> DeserializeGDCTSSTFileRefs(
     result.push_back(ref);
   }
   return result;
+}
+
+Status DeserializeGDCTSSTFileRefsStrict(const std::string& blob,
+                                        std::vector<GDCTSSTFileRef>* refs) {
+  if (refs == nullptr) {
+    return Status::InvalidArgument("GDCT SST refs output is null");
+  }
+  refs->clear();
+  if (blob.size() < sizeof(uint32_t)) {
+    return Status::Corruption("gdct_cuids property is truncated");
+  }
+
+  uint32_t count = 0;
+  memcpy(&count, blob.data(), sizeof(count));
+  constexpr size_t kEntrySize = sizeof(uint64_t) + sizeof(uint64_t);
+  const size_t payload_size = blob.size() - sizeof(count);
+  if (payload_size % kEntrySize != 0 || payload_size / kEntrySize != count) {
+    return Status::Corruption("gdct_cuids property has an invalid length");
+  }
+
+  *refs = DeserializeGDCTSSTFileRefs(blob);
+  if (refs->size() != count) {
+    refs->clear();
+    return Status::Corruption("gdct_cuids property cannot be decoded");
+  }
+  for (size_t i = 1; i < refs->size(); ++i) {
+    if ((*refs)[i - 1].key.cuid >= (*refs)[i].key.cuid) {
+      refs->clear();
+      return Status::Corruption("gdct_cuids property is not strictly ordered");
+    }
+  }
+  return Status::OK();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

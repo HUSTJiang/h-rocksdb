@@ -665,6 +665,30 @@ class Transaction {
         "Set snapshot with commit sequence csn only supported on gaussdb txn");
   }
 
+  // Internal capability used by the table-backup utility. The default
+  // implementation makes the public factory fail closed for transaction
+  // implementations that do not provide GaussDB's physical/logical snapshot
+  // semantics. `transaction_db` is also used to reject cross-DB pairing.
+  virtual Status ValidateTableBackupReadView(
+      [[maybe_unused]] TransactionDB* transaction_db,
+      [[maybe_unused]] const ReadOptions& read_options,
+      [[maybe_unused]] SequenceNumber expected_snapshot,
+      [[maybe_unused]] SequenceNumber* snapshot_sequence) const {
+    return Status::NotSupported(
+        "table backup read view is not supported by this transaction");
+  }
+
+  // On success, ownership of `*iterator` is transferred to the caller.
+  virtual Status NewTableBackupIterator(
+      [[maybe_unused]] TransactionDB* transaction_db,
+      [[maybe_unused]] const ReadOptions& read_options,
+      [[maybe_unused]] ColumnFamilyHandle* column_family,
+      [[maybe_unused]] SequenceNumber expected_snapshot,
+      [[maybe_unused]] Iterator** iterator) {
+    return Status::NotSupported(
+        "table backup iterator is not supported by this transaction");
+  }
+
   virtual Status FlushWriteBufferToDB() {
     return Status::NotSupported(
         "FlushWriteBufferToDB only supported on gaussdb txn");

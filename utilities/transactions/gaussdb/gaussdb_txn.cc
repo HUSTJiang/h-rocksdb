@@ -1474,6 +1474,49 @@ Status GaussdbTxn::SetCsnForValidation(CommitSequenceNumber csn) {
   return Status::OK();
 }
 
+Status GaussdbTxn::ValidateTableBackupReadView(
+    TransactionDB* transaction_db, const ReadOptions& read_options,
+    SequenceNumber expected_snapshot,
+    SequenceNumber* snapshot_sequence) const {
+  if (transaction_db != gaussdb_) {
+    return Status::InvalidArgument(
+        "table backup transaction belongs to a different DB");
+  }
+  Status s = gaussdb_->ValidateBackupReadView(read_options, this,
+                                               expected_snapshot);
+  if (!s.ok()) {
+    return s;
+  }
+  if (snapshot_sequence == nullptr) {
+    return Status::InvalidArgument("backup snapshot output is null");
+  }
+  *snapshot_sequence = GetSnapshot()->GetSequenceNumber();
+  return Status::OK();
+}
+
+Status GaussdbTxn::NewTableBackupIterator(
+    TransactionDB* transaction_db, const ReadOptions& read_options,
+    ColumnFamilyHandle* column_family, SequenceNumber expected_snapshot,
+    Iterator** iterator) {
+  if (iterator == nullptr) {
+    return Status::InvalidArgument("backup iterator output is null");
+  }
+  *iterator = nullptr;
+  SequenceNumber snapshot_sequence = 0;
+  Status s = ValidateTableBackupReadView(transaction_db, read_options,
+                                         expected_snapshot,
+                                         &snapshot_sequence);
+  if (!s.ok()) {
+    return s;
+  }
+  *iterator = gaussdb_->NewBackupIterator(read_options, column_family, this,
+                                           expected_snapshot);
+  if (*iterator == nullptr) {
+    return Status::NotSupported("GaussDB returned a null backup iterator");
+  }
+  return Status::OK();
+}
+
 void GaussdbTxn::ClearSnapshot() {
   validation_csn_ = kInvalidCsn;
   merge_scan_min_csn_ = 0;

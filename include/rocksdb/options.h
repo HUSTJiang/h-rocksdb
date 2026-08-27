@@ -2171,6 +2171,21 @@ struct IngestExternalFileOptions {
   //
   // ingest_behind takes precedence over fail_if_not_bottommost_level.
   bool fail_if_not_bottommost_level = false;
+
+  // When true for a GDCT-enabled delta column family, every external SST must
+  // contain a valid `gdct_cuids` property. The decoded file references are
+  // persisted in the same VersionEdit as the ingested file and installed in
+  // the runtime HotspotManager after the MANIFEST commit. Table-range restore
+  // enables this option; generic ingestion keeps the historical permissive
+  // behavior by default.
+  bool require_gdct_file_refs = false;
+
+  // When true, RocksDB re-opens the DB-local copy and scans every raw point
+  // record before ingestion. Every record must be a kTypeValue entry with
+  // sequence number zero. Table-range restore enables this for both default
+  // and delta column families. Generic ingestion remains permissive by
+  // default. This option requires move_files=false.
+  bool require_plain_sequence_zero_entries = false;
 };
 
 enum TraceFilterType : uint64_t {
