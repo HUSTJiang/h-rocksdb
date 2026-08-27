@@ -198,6 +198,10 @@ uint64_t HotspotManager::ExtractCUID(const Slice& key) const {
 // --- CSNLog lookup ---
 
 uint64_t HotspotManager::LookupRowCsn(SequenceNumber put_seq) const {
+  // External SSTs created by SstFileWriter use sequence zero. Treat them as
+  // the frozen baseline without consulting CSNLog[0], whose initialization is
+  // not part of the external-file contract.
+  if (put_seq == 0) return 1;
   if (gaussdb_txn_db_ == nullptr) return 0;
 
   lookup_row_csn_calls_.fetch_add(1, std::memory_order_relaxed);

@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "delta/delta_cuid_collector.h"
 #include "delta/delta_key.h"
 #include "delta/hotspot_manager.h"
 #include "db/delta_l0.h"
@@ -22,6 +23,7 @@
 #include "rocksdb/env.h"
 #include "rocksdb/gaussdb/xlog_applyer.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/utilities/table_backup.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
@@ -56,6 +58,68 @@ std::string MakeDeltaKey(uint32_t dbid, uint32_t tableid, uint64_t cuid,
   AppendBigEndian64(&key, udseq);
   return key;
 }
+
+std::string EncodeGDCTRefsForTest(
+    std::vector<std::pair<uint64_t, SequenceNumber>> refs) {
+  std::sort(refs.begin(), refs.end(), [](const auto& lhs, const auto& rhs) {
+    return lhs.first < rhs.first;
+  });
+  const uint32_t count = static_cast<uint32_t>(refs.size());
+  constexpr size_t kEntrySize = sizeof(uint64_t) + sizeof(SequenceNumber);
+  std::string encoded(sizeof(count) + refs.size() * kEntrySize, '\0');
+  char* output = &encoded[0];
+  memcpy(output, &count, sizeof(count));
+  output += sizeof(count);
+  for (const auto& ref : refs) {
+    memcpy(output, &ref.first, sizeof(ref.first));
+    output += sizeof(ref.first);
+    memcpy(output, &ref.second, sizeof(ref.second));
+    output += sizeof(ref.second);
+  }
+  return encoded;
+}
+
+class FixedGDCTPropertyCollector : public TablePropertiesCollector {
+ public:
+  explicit FixedGDCTPropertyCollector(std::string encoded_refs)
+      : encoded_refs_(std::move(encoded_refs)) {}
+
+  Status AddUserKey(const Slice&, const Slice&, EntryType, SequenceNumber,
+                    uint64_t) override {
+    return Status::OK();
+  }
+
+  Status Finish(UserCollectedProperties* properties) override {
+    (*properties)[kGDCTCUIDsPropertyKey] = encoded_refs_;
+    return Status::OK();
+  }
+
+  const char* Name() const override { return "FixedGDCTPropertyCollector"; }
+
+  UserCollectedProperties GetReadableProperties() const override { return {}; }
+
+ private:
+  std::string encoded_refs_;
+};
+
+class FixedGDCTPropertyCollectorFactory
+    : public TablePropertiesCollectorFactory {
+ public:
+  explicit FixedGDCTPropertyCollectorFactory(std::string encoded_refs)
+      : encoded_refs_(std::move(encoded_refs)) {}
+
+  TablePropertiesCollector* CreateTablePropertiesCollector(
+      TablePropertiesCollectorFactory::Context) override {
+    return new FixedGDCTPropertyCollector(encoded_refs_);
+  }
+
+  const char* Name() const override {
+    return "FixedGDCTPropertyCollectorFactory";
+  }
+
+ private:
+  std::string encoded_refs_;
+};
 
 std::string MakeDeltaCuidPrefix(uint32_t dbid, uint32_t tableid,
                                 uint64_t cuid) {
@@ -104,7 +168,9 @@ class GDCTTxnTest : public TransactionTestBase {
     using namespace std::placeholders;
     WriteToXlogFunc write_to_xlog_func =
         std::bind(&MockXlog::WriteToXlog, &xlog_, _1, _2, _3, _4, _5, _6);
+    options.write_manifest_to_xlog = true;
     options.write_to_xlog_func = write_to_xlog_func;
+    options.xlog_db_id = 1;
 
     ReopenWithDeltaColumnFamily();
   }
@@ -539,9 +605,9 @@ class GDCTTxnTest : public TransactionTestBase {
         "VersionSet::ProcessManifestWrites:AfterSyncManifest",
         [](void* arg) {
           ASSERT_NE(arg, nullptr);
-          auto* status = reinterpret_cast<Status*>(arg);
+          auto* status = static_cast<IOStatus*>(arg);
           ASSERT_OK(*status);
-          *status = Status::IOError("Injected manifest sync failure");
+          *status = IOStatus::IOError("Injected manifest sync failure");
         });
     SyncPoint::GetInstance()->EnableProcessing();
   }
@@ -571,6 +637,41 @@ class GDCTTxnTest : public TransactionTestBase {
     const Status ingest_status = db->IngestExternalFiles({arg});
     db->ReleaseSnapshot(snapshot);
     ASSERT_OK(ingest_status);
+  }
+
+  Status IngestStrictExternalDeltaSstWithProperty(
+      const std::string& file_suffix,
+      const std::vector<std::pair<std::string, std::string>>& entries,
+      std::string encoded_refs) {
+    if (entries.empty()) {
+      return Status::InvalidArgument("test external SST entries are empty");
+    }
+    const std::string file_path =
+        dbname + "/strict-gdct-" + file_suffix + ".sst";
+    Options writer_options = options;
+    writer_options.table_properties_collector_factories.clear();
+    writer_options.table_properties_collector_factories.emplace_back(
+        std::make_shared<FixedGDCTPropertyCollectorFactory>(
+            std::move(encoded_refs)));
+    SstFileWriter writer(EnvOptions(), writer_options,
+                         static_cast<ColumnFamilyHandle*>(nullptr));
+    Status s = writer.Open(file_path);
+    if (!s.ok()) return s;
+    for (const auto& entry : entries) {
+      s = writer.Put(entry.first, entry.second);
+      if (!s.ok()) return s;
+    }
+    s = writer.Finish();
+    if (!s.ok()) return s;
+
+    IngestExternalFileArg arg;
+    arg.column_family = delta_cf_;
+    arg.external_files = {file_path};
+    arg.options.allow_global_seqno = false;
+    arg.options.allow_blocking_flush = false;
+    arg.options.write_global_seqno = false;
+    arg.options.require_gdct_file_refs = true;
+    return db->IngestExternalFiles({arg});
   }
 
   std::map<SequenceNumber, CommitSequenceNumber> ReadAllVersions(
@@ -1588,6 +1689,169 @@ TEST_F(GDCTTxnTest, FlushTracksMultipleCUIDsFromSameSst) {
   EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_b), 0);
 }
 
+TEST_F(GDCTTxnTest, StrictSequenceZeroIngestPersistsGDCTFileRefs) {
+  const std::string key_a = MakeDeltaKey(1, 1, 880, 1, 1);
+  const std::string key_b = MakeDeltaKey(1, 1, 881, 1, 1);
+  const GDCTKey gdct_key_a = ExtractGDCTKeyOrDie(key_a);
+  const GDCTKey gdct_key_b = ExtractGDCTKeyOrDie(key_b);
+  const std::string file_path = dbname + "/strict-sequence-zero.sst";
+
+  Options writer_options = options;
+  writer_options.table_properties_collector_factories.emplace_back(
+      std::make_shared<DeltaCUIDCollectorFactory>());
+  SstFileWriter writer(EnvOptions(), writer_options,
+                       static_cast<ColumnFamilyHandle*>(nullptr));
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put(key_a, "row-a"));
+  ASSERT_OK(writer.Put(key_b, "row-b"));
+  ASSERT_OK(writer.Finish());
+
+  IngestExternalFileArg arg;
+  arg.column_family = delta_cf_;
+  arg.external_files = {file_path};
+  arg.options.allow_global_seqno = false;
+  arg.options.allow_blocking_flush = false;
+  arg.options.write_global_seqno = false;
+  arg.options.require_gdct_file_refs = true;
+  const SequenceNumber sequence_before_ingest = db->GetLatestSequenceNumber();
+  ASSERT_OK(db->IngestExternalFiles({arg}));
+  EXPECT_EQ(db->GetLatestSequenceNumber(), sequence_before_ingest);
+
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_a), 1);
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_b), 1);
+  ASSERT_NE(GetDeltaColumnFamilyData(), nullptr);
+  ASSERT_NE(GetDeltaColumnFamilyData()->gdct_manifest_table(), nullptr);
+  EXPECT_EQ(GetDeltaColumnFamilyData()->gdct_manifest_table()->GetRefCount(
+                gdct_key_a),
+            1);
+  EXPECT_EQ(GetDeltaColumnFamilyData()->gdct_manifest_table()->GetRefCount(
+                gdct_key_b),
+            1);
+  ExpectReadValueAt(GetCurrentCsn(), key_a, "row-a");
+  ExpectReadValueAt(GetCurrentCsn(), key_b, "row-b");
+
+  Transaction* merge_txn = BeginNamedTxn(/*xid=*/882);
+  ASSERT_NE(merge_txn, nullptr);
+  ASSERT_OK(TxnSetSnapshot(merge_txn));
+  SimulateMergeScanBarrier(merge_txn);
+  ASSERT_OK(merge_txn->Delete(delta_cf_, key_a));
+  ASSERT_OK(merge_txn->FlushWriteBufferToDB());
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(merge_txn, /*xid=*/882),
+            kInvalidCsn);
+  delete merge_txn;
+  ExpectNotFoundAt(GetCurrentCsn(), key_a);
+  ExpectReadValueAt(GetCurrentCsn(), key_b, "row-b");
+
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_a), 1);
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_b), 1);
+  ExpectNotFoundAt(GetCurrentCsn(), key_a);
+  ExpectReadValueAt(GetCurrentCsn(), key_b, "row-b");
+}
+
+TEST_F(GDCTTxnTest, StrictIngestValidatesGDCTRefsAgainstPointKeys) {
+  const std::string valid_key = MakeDeltaKey(1, 1, 882, 1, 1);
+
+  auto expect_corruption = [&](const std::string& suffix,
+                               const std::string& key,
+                               std::string encoded_refs,
+                               const std::string& expected_message) {
+    Status s = IngestStrictExternalDeltaSstWithProperty(
+        suffix, {{key, "value"}}, std::move(encoded_refs));
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    EXPECT_NE(s.ToString().find(expected_message), std::string::npos)
+        << s.ToString();
+    EXPECT_TRUE(GetLiveDeltaFileNumbers().empty());
+  };
+
+  expect_corruption("empty-refs", valid_key, EncodeGDCTRefsForTest({}),
+                    "empty gdct_cuids references");
+  expect_corruption("mismatched-refs", valid_key,
+                    EncodeGDCTRefsForTest({{999, 0}}),
+                    "do not match its gdct_cuids references");
+  expect_corruption("nonzero-min-seq", valid_key,
+                    EncodeGDCTRefsForTest({{882, 7}}),
+                    "sequence-zero gdct_cuids references");
+  expect_corruption("invalid-key", "not-a-delta-key",
+                    EncodeGDCTRefsForTest({{882, 0}}), "invalid delta key");
+}
+
+TEST_F(GDCTTxnTest, BackupReadViewPinsOneSnapshotForDefaultAndDelta) {
+  const std::string baseline_delta = MakeDeltaKey(1, 1, 890, 1, 1);
+  const std::string late_delta = MakeDeltaKey(1, 1, 891, 1, 1);
+  ASSERT_NE(CommitBaselineValue(baseline_delta, "delta-baseline", /*xid=*/890),
+            kInvalidCsn);
+
+  Transaction* default_writer = BeginNamedTxn(/*xid=*/891);
+  ASSERT_NE(default_writer, nullptr);
+  ASSERT_OK(default_writer->Put(handles_[0], "default-baseline", "value"));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(default_writer, /*xid=*/891),
+            kInvalidCsn);
+  delete default_writer;
+
+  Transaction* backup_txn = BeginNamedTxn(/*xid=*/892);
+  ASSERT_NE(backup_txn, nullptr);
+  ASSERT_OK(TxnSetSnapshot(backup_txn));
+  const ReadOptions backup_options = GetReadOptions();
+  ReadOptions mismatched_options = backup_options;
+  ++mismatched_options.snapshot_csn;
+  std::unique_ptr<TableBackupReadView> rejected_view;
+  EXPECT_TRUE(NewGaussdbTableBackupReadView(
+                  db, backup_txn, mismatched_options, &rejected_view)
+                  .IsInvalidArgument());
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewGaussdbTableBackupReadView(db, backup_txn, backup_options,
+                                          &view));
+
+  Transaction* late_writer = BeginNamedTxn(/*xid=*/893);
+  ASSERT_NE(late_writer, nullptr);
+  ASSERT_OK(late_writer->Put(handles_[0], "default-late", "value"));
+  ASSERT_OK(late_writer->Put(delta_cf_, late_delta, "delta-late"));
+  CommitSequenceNumber late_csn = kInvalidCsn;
+  ASSERT_OK(TxnCommit(late_writer, &late_csn));
+  ASSERT_NE(late_csn, kInvalidCsn);
+  delete late_writer;
+
+  Transaction* latest_reader =
+      db->BeginTransaction(WriteOptions(), TransactionOptions());
+  ASSERT_NE(latest_reader, nullptr);
+  std::string latest_value;
+  ASSERT_OK(latest_reader->Get(GetReadOptions(), handles_[0], "default-late",
+                               &latest_value));
+  EXPECT_EQ(latest_value, "value");
+  ASSERT_OK(latest_reader->Get(GetReadOptions(), delta_cf_, late_delta,
+                               &latest_value));
+  EXPECT_EQ(latest_value, "delta-late");
+  delete latest_reader;
+
+  std::unique_ptr<Iterator> default_iter;
+  ASSERT_OK(view->NewIterator(handles_[0], backup_options, &default_iter));
+  default_iter->SeekToFirst();
+  ASSERT_TRUE(default_iter->Valid()) << default_iter->status().ToString();
+  EXPECT_EQ(default_iter->key().ToString(), "default-baseline");
+  default_iter->Next();
+  EXPECT_FALSE(default_iter->Valid());
+  ASSERT_OK(default_iter->status());
+
+  std::unique_ptr<Iterator> delta_iter;
+  ASSERT_OK(view->NewIterator(delta_cf_, backup_options, &delta_iter));
+  delta_iter->SeekToFirst();
+  ASSERT_TRUE(delta_iter->Valid()) << delta_iter->status().ToString();
+  EXPECT_EQ(delta_iter->key().ToString(), baseline_delta);
+  delta_iter->Next();
+  EXPECT_FALSE(delta_iter->Valid());
+  ASSERT_OK(delta_iter->status());
+  ASSERT_OK(view->Revalidate());
+
+  ASSERT_OK(
+      backup_txn->SetCsnForValidation(backup_options.snapshot_csn + 1));
+  EXPECT_TRUE(view->Revalidate().IsInvalidArgument());
+
+  view.reset();
+  delete backup_txn;
+}
+
 TEST_F(GDCTTxnTest, ReopenRebuildsFileRefsFromExistingSsts) {
   const std::string key = MakeDeltaKey(1, 1, 100, 1, 1);
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
@@ -2432,12 +2696,28 @@ TEST_F(GDCTTxnTest,
             kInvalidCsn);
   FlushDeltaCF();
   AdvanceOldestLsnPast(kSentinelXid2);
+  std::atomic<uint64_t> zeroed_sequences{0};
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionIterator::PrepareOutput:ZeroingSeq",
+      [&](void* arg) {
+        const auto* const ikey =
+            reinterpret_cast<const ParsedInternalKey*>(arg);
+        ASSERT_NE(ikey, nullptr);
+        if (ikey->user_key == key) {
+          zeroed_sequences.fetch_add(1);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
   CompactDeltaCF();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_EQ(zeroed_sequences.load(), 0U);
 
   const auto versions_after_fence = ReadAllVersions(key);
   ASSERT_EQ(versions_after_fence.size(), 1U);
-  EXPECT_TRUE(versions_after_fence.begin()->second == commit_csn ||
-              versions_after_fence.begin()->second == COMMITSEQNO_FROZEN);
+  EXPECT_EQ(versions_after_fence.begin()->second, commit_csn);
   ExpectReadValueAt(GetCurrentCsn(), key, "new-value");
 }
 

@@ -63,15 +63,29 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   Iterator* NewIterator(const ReadOptions& options,
                         ColumnFamilyHandle* column_family, GaussdbTxn* txn);
 
+  // Backup iterators deliberately use the transaction's RocksDB snapshot for
+  // every column family and never overlay the transaction write batch. This
+  // differs from the normal delta iterator, which scans to the latest physical
+  // sequence so a merge transaction can read its own flushed writes.
+  Iterator* NewBackupIterator(const ReadOptions& options,
+                              ColumnFamilyHandle* column_family,
+                              GaussdbTxn* txn,
+                              SequenceNumber expected_snapshot);
+
+  Status ValidateBackupReadView(const ReadOptions& options,
+                                const GaussdbTxn* txn,
+                                SequenceNumber expected_snapshot) const;
+
   // mapping transaction's unprepare_seq to its commit csn when commit
   void AddCommitted(const std::vector<SequenceNumber>& unprepare_seqs,
                     CommitSequenceNumber csn);
-  // mapping transaction's unprepare_seq to 
+  // mapping transaction's unprepare_seq to
   // (COMMITSEQNO_COMMIT_INPROGRESS & xid) when prepared
   void AddPrepared(const std::vector<SequenceNumber>& unprepare_seqs, Xid xid);
   // mapping transaction's unprepare_seq to COMMITSEQNO_INPROGRESS when write
   // to memtable
-  void AddWritten(SequenceNumber unprepare_seq_start, size_t batch_cnt, Xid xid);
+  void AddWritten(SequenceNumber unprepare_seq_start, size_t batch_cnt,
+                  Xid xid);
   void AddWritten(const std::vector<SequenceNumber>& unprepare_seqs, Xid xid);
   // mapping transaction's unprepare_seq to COMMITSEQNO_ABORTED when rollback
   void AddAborted(const std::vector<SequenceNumber>& unprepare_seqs);
@@ -112,7 +126,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
       bool looped = false;
       TransactionID xid = UnpackXidCommitInProgress(csn);
       while (true) {
-        CommitSequenceNumber dws_csn = txn_db_options_.get_dws_csn_callback(xid);
+        CommitSequenceNumber dws_csn =
+            txn_db_options_.get_dws_csn_callback(xid);
         if (CSNIsCommitted(dws_csn)) {
           csn = dws_csn;
           break;
@@ -131,8 +146,11 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
             if (txn_db_options_.dws_sync_xid_callback(waitXid)) {
               int trx_sync_timeout = txn_db_options_.transaction_sync_timeout;
               uint64_t db_id = db_impl_->immutable_db_options_.xlog_db_id;
-              txn_db_options_.transaction_sync_timeout_callback(db_id, unprepare_seq);
-              ROCKS_LOG_ERROR(info_log_, "db %lu sequence %lu sync time exceed %u s.", db_id, unprepare_seq, trx_sync_timeout);
+              txn_db_options_.transaction_sync_timeout_callback(db_id,
+                                                                unprepare_seq);
+              ROCKS_LOG_ERROR(info_log_,
+                              "db %lu sequence %lu sync time exceed %u s.",
+                              db_id, unprepare_seq, trx_sync_timeout);
               return true;
             }
             looped = true;
@@ -211,10 +229,9 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   //    2. flush csnlog to disk
   //    3. flush memtable to disk in which wal will be recycled if needed
   //    4. compute redo log number and return
-  virtual Status Checkpoint(
-      uint64_t* redo_log_number,
-      std::vector<ColumnFamilyHandle*> column_families,
-      bool recovery_in_progress = false) override;
+  virtual Status Checkpoint(uint64_t* redo_log_number,
+                            std::vector<ColumnFamilyHandle*> column_families,
+                            bool recovery_in_progress = false) override;
 
   SequenceNumber ComputeGlobalNonZeroSmallestSequenceNumber();
 
@@ -224,7 +241,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   SequenceNumber GetOldestSequenceNumber(bool calc = false);
 
-  void UnregisterRecoveredPreparedTxn(GaussdbTxn *txn);
+  void UnregisterRecoveredPreparedTxn(GaussdbTxn* txn);
 
   AllVersionsIterator* GetAllVersionsForDelta(
       const ReadOptions& read_options,
@@ -237,8 +254,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   XlogLsn GetLastXlogLsn() const override;
 
-  TwoPhaseTxnHandle *CreateTwoPhaseTxnHandle(Xid xid);
-  void DeleteTwoPhaseHandle(TwoPhaseTxnHandle *handle);
+  TwoPhaseTxnHandle* CreateTwoPhaseTxnHandle(Xid xid);
+  void DeleteTwoPhaseHandle(TwoPhaseTxnHandle* handle);
 
   // This callback is to get oldest xid from application, then query
   // xid_oldest_lsn_mapping_ to get oldset lsn for compact old data
@@ -273,7 +290,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   std::atomic<uint64_t> recovered_prepared_txns_cnt_{0};
 
   port::RWMutex recovered_prepared_txns_mutex_;
-  std::unordered_map<Xid, GaussdbTxn *> recovered_prepared_txns_;
+  std::unordered_map<Xid, GaussdbTxn*> recovered_prepared_txns_;
 
   // A cache of the cf comparators
   // Thread safety: since it is a const it is safe to read it concurrently

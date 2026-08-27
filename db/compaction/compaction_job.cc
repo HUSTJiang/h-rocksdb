@@ -1267,6 +1267,13 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       hotspot_manager != nullptr &&
       hotspot_manager->IsDeltaColumnFamily(cfd->GetName());
 
+  // GDCT visibility resolves an ordinary delta row's sequence through
+  // CSNLog. Bottommost compaction must therefore not apply RocksDB's seq-zero
+  // optimization to delta rows: sequence zero is reserved for explicitly
+  // ingested frozen/base SSTs and has no CSNLog identity.
+  const SequenceNumber gdct_preserve_time_min_seqno =
+      enable_gdct_compaction_drop ? 0 : preserve_time_min_seqno_;
+
   auto c_iter = std::make_unique<CompactionIterator>(
       input, cfd->user_comparator(), &merge, versions_->LastSequence(),
       &existing_snapshots_, earliest_write_conflict_snapshot_, job_snapshot_seq,
@@ -1275,7 +1282,8 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       blob_file_builder.get(), db_options_.allow_data_in_errors,
       db_options_.enforce_single_del_contracts, manual_compaction_canceled_,
       sub_compact->compaction, compaction_filter, shutting_down_,
-      db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
+      db_options_.info_log, full_history_ts_low,
+      gdct_preserve_time_min_seqno,
       preclude_last_level_min_seqno_,
       enable_gdct_compaction_drop ? hotspot_manager : nullptr,
       enable_gdct_compaction_drop);

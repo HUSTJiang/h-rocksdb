@@ -5533,7 +5533,10 @@ Status VersionSet::ProcessManifestWrites(
             manifest_io_status = io_s;
             break;
           }
-          manifest_write_to_xlog_success = true;
+          // The helper is intentionally a no-op for ordinary RocksDB. Only a
+          // real xlog write makes a later MANIFEST failure unrecoverable in
+          // this process and warrants the fail-stop path below.
+          manifest_write_to_xlog_success = IsManifestWriteToXlog();
         } else {
           io_s = AppendXlogLsnIfNeeded(*e, record);
         }

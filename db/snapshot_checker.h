@@ -34,9 +34,16 @@ class SnapshotChecker {
   virtual SequenceNumber GetCustomJobSnapshotSequenceNumber() const {
     return kMaxSequenceNumber;
   }
-  virtual KeyState GetKeyState([[maybe_unused]]SequenceNumber sequence,
-                               [[maybe_unused]]SequenceNumber snapshot_sequence) const {
-    return KeyState::kUnknown;
+  virtual KeyState GetKeyState(SequenceNumber sequence,
+                               SequenceNumber snapshot_sequence) const {
+    // Checkers that only implement the traditional visibility API still need
+    // compaction to recognize keys that are known to be in the job snapshot.
+    // Specialized transaction DBs can override this method to distinguish
+    // committed-after-snapshot, aborted, and genuinely unknown keys.
+    return CheckInSnapshot(sequence, snapshot_sequence) ==
+                   SnapshotCheckerResult::kInSnapshot
+               ? KeyState::kCommittedAndInJobSnapshot
+               : KeyState::kUnknown;
   }
 };
 

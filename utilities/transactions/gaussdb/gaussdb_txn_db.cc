@@ -94,13 +94,14 @@ Status GaussdbTxnDB::RecreatePreparedTxn(
   w_options.sync = true;
   TransactionOptions t_options;
 
-  [[maybe_unused]]auto last_prepare_batch_cnt =
+  [[maybe_unused]] auto last_prepare_batch_cnt =
       recovered_trx->batches_.begin()->second.batch_cnt_;
 
   if (GetTransactionByName(recovered_trx->name_) != nullptr) {
-      ROCKS_LOG_WARN(db_impl_->immutable_db_options().info_log,
-                     "Transaction name [%s] is not unique.", recovered_trx->name_.c_str());
-      return Status::OK();
+    ROCKS_LOG_WARN(db_impl_->immutable_db_options().info_log,
+                   "Transaction name [%s] is not unique.",
+                   recovered_trx->name_.c_str());
+    return Status::OK();
   }
 
   Transaction* real_trx = BeginTransactionImpl(w_options, t_options, nullptr);
@@ -154,7 +155,7 @@ Status GaussdbTxnDB::RecreatePreparedTxn(
 Status GaussdbTxnDB::RecoverTxnsFromWal(SequenceNumber& min_prepared_seq) {
   // create 'real' transactions from recovered shell transactions
   auto rtxns = db_impl_->recovered_transactions();
-  
+
   Status s;
   for (auto rtxn : rtxns) {
     auto recovered_trx = rtxn.second;
@@ -166,7 +167,8 @@ Status GaussdbTxnDB::RecoverTxnsFromWal(SequenceNumber& min_prepared_seq) {
     }
     s = RecreatePreparedTxn(recovered_trx, min_prepared_seq);
     if (!s.ok()) {
-      ROCKS_LOG_ERROR(info_log_, "Recover prepared txn[%s] failed from wal, error = %s",
+      ROCKS_LOG_ERROR(info_log_,
+                      "Recover prepared txn[%s] failed from wal, error = %s",
                       rtxn.first.c_str(), s.ToString().c_str());
       return s;
     }
@@ -179,9 +181,9 @@ Status GaussdbTxnDB::RecoverTxnsFromWal(SequenceNumber& min_prepared_seq) {
     if (recovered_trx->unprepared_) {
       s = RollbackRecoveredTransaction(recovered_trx);
       if (!s.ok()) {
-        ROCKS_LOG_ERROR(info_log_,
-                        "Rollback recovered txn[%s] failed from wal, error = %s",
-                        rtxn.first.c_str(), s.ToString().c_str());
+        ROCKS_LOG_ERROR(
+            info_log_, "Rollback recovered txn[%s] failed from wal, error = %s",
+            rtxn.first.c_str(), s.ToString().c_str());
         return s;
       }
     }
@@ -189,8 +191,9 @@ Status GaussdbTxnDB::RecoverTxnsFromWal(SequenceNumber& min_prepared_seq) {
 
   return s;
 }
-  
-Status GaussdbTxnDB::RecreatePreparedTxn(const TwoPhaseTxnHandle *handle, SequenceNumber& min_prepared_seq) {
+
+Status GaussdbTxnDB::RecreatePreparedTxn(const TwoPhaseTxnHandle* handle,
+                                         SequenceNumber& min_prepared_seq) {
   WriteOptions w_options;
   w_options.sync = true;
   TransactionOptions t_options;
@@ -212,7 +215,7 @@ Status GaussdbTxnDB::RecreatePreparedTxn(const TwoPhaseTxnHandle *handle, Sequen
   gaussdb_txn->prepare_log_number_ = handle->prepare_log_lsn;
   gaussdb_txn->unprep_seqs_ = handle->unprepare_seqs;
 
-  gaussdb_txn->two_phase_handle_ = const_cast<TwoPhaseTxnHandle *>(handle);
+  gaussdb_txn->two_phase_handle_ = const_cast<TwoPhaseTxnHandle*>(handle);
 
   const bool kClear = true;
   gaussdb_txn->InitWriteBatch(kClear);
@@ -271,7 +274,7 @@ Status GaussdbTxnDB::Initialize(
   class CommitSubBatchPreReleaseCallback : public PreReleaseCallback {
    public:
     explicit CommitSubBatchPreReleaseCallback(GaussdbTxnDB* db) : db_(db) {}
-    Status Callback([[maybe_unused]]SequenceNumber commit_seq,
+    Status Callback([[maybe_unused]] SequenceNumber commit_seq,
                     bool is_mem_disabled __attribute__((__unused__)), uint64_t,
                     size_t /*index*/, size_t /*total*/) override {
       assert(!is_mem_disabled);
@@ -454,9 +457,19 @@ struct GaussdbTxnDB::IteratorState {
                 GaussdbTxn* txn)
       : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
                  txn->GetUnpreparedSequenceNumbers()) {}
+  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
+                CommitSequenceNumber csn, SequenceNumber oldest_lsn)
+      : callback(txn_db, sequence, csn, oldest_lsn,
+                 EmptyUnpreparedSeqs()) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;
+
+ private:
+  static const std::map<SequenceNumber, size_t>& EmptyUnpreparedSeqs() {
+    static const std::map<SequenceNumber, size_t> empty;
+    return empty;
+  }
 };
 
 namespace {
@@ -477,9 +490,9 @@ void GaussdbTxnDB::AddPrepared(
     const std::vector<SequenceNumber>& unprepare_seqs, Xid xid) {
   assert(!unprepare_seqs.empty());
   db_impl_->lsn_csn_log_.ExtendCSNLOG(unprepare_seqs.back());
-  db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(
-      unprepare_seqs.data(), unprepare_seqs.size(),
-      PackXidAndCommitInProgress(xid));
+  db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(unprepare_seqs.data(),
+                                              unprepare_seqs.size(),
+                                              PackXidAndCommitInProgress(xid));
 }
 
 void GaussdbTxnDB::AddWritten(SequenceNumber unprepare_seq_start,
@@ -488,12 +501,12 @@ void GaussdbTxnDB::AddWritten(SequenceNumber unprepare_seq_start,
   std::vector<SequenceNumber> seqs(batch_cnt);
   std::iota(seqs.begin(), seqs.end(), unprepare_seq_start);
   db_impl_->lsn_csn_log_.ExtendCSNLOG(unprepare_seq_start + batch_cnt);
-  db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(
-      seqs.data(), seqs.size(), PackXidInProgress(xid));
+  db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(seqs.data(), seqs.size(),
+                                              PackXidInProgress(xid));
 }
 
-void GaussdbTxnDB::AddWritten(
-    const std::vector<SequenceNumber>& unprepare_seqs, Xid xid) {
+void GaussdbTxnDB::AddWritten(const std::vector<SequenceNumber>& unprepare_seqs,
+                              Xid xid) {
   assert(!unprepare_seqs.empty());
   db_impl_->lsn_csn_log_.ExtendCSNLOG(unprepare_seqs.back());
   db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(
@@ -508,13 +521,15 @@ void GaussdbTxnDB::AddAborted(
       unprepare_seqs.data(), unprepare_seqs.size(), COMMITSEQNO_ABORTED);
 }
 
-Iterator* GaussdbTxnDB::NewIterator([[maybe_unused]]const ReadOptions& options) {
+Iterator* GaussdbTxnDB::NewIterator(
+    [[maybe_unused]] const ReadOptions& options) {
   ROCKS_LOG_ERROR(info_log_, "DB::NewIterator not supported in gaussdb txn db");
   return nullptr;
 }
 
-Iterator* GaussdbTxnDB::NewIterator([[maybe_unused]]const ReadOptions& options,
-                                    [[maybe_unused]]ColumnFamilyHandle* column_family) {
+Iterator* GaussdbTxnDB::NewIterator(
+    [[maybe_unused]] const ReadOptions& options,
+    [[maybe_unused]] ColumnFamilyHandle* column_family) {
   ROCKS_LOG_ERROR(info_log_, "DB::NewIterator not supported in gaussdb txn db");
   return nullptr;
 }
@@ -588,30 +603,109 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   return db_iter;
 }
 
-Status GaussdbTxnDB::Put([[maybe_unused]]const WriteOptions& options,
-                         [[maybe_unused]]ColumnFamilyHandle* column_family,
-                         [[maybe_unused]]const Slice& key,
-                         [[maybe_unused]]const Slice& val) {
+Status GaussdbTxnDB::ValidateBackupReadView(
+    const ReadOptions& options, const GaussdbTxn* txn,
+    SequenceNumber expected_snapshot) const {
+  if (txn == nullptr) {
+    return Status::InvalidArgument("backup transaction is null");
+  }
+  if (txn->gaussdb_ != this) {
+    return Status::InvalidArgument(
+        "backup transaction belongs to a different DB");
+  }
+  if (txn->GetState() != Transaction::STARTED) {
+    return Status::InvalidArgument(
+        "GaussDB backup transaction is not active");
+  }
+  if (options.snapshot_csn == kInvalidCsn || options.xmin == kInvalidXid) {
+    return Status::TxnSnapshotNotSet(
+        "GaussDB backup read view requires snapshot_csn and xmin");
+  }
+  if (txn->validation_csn_ == kInvalidCsn ||
+      options.snapshot_csn != txn->validation_csn_) {
+    return Status::InvalidArgument(
+        "GaussDB backup snapshot_csn does not match its transaction");
+  }
+  const Snapshot* snapshot = txn->GetSnapshot();
+  if (snapshot == nullptr) {
+    return Status::TxnSnapshotNotSet(
+        "GaussDB backup transaction does not own a RocksDB snapshot");
+  }
+  if (expected_snapshot != kMaxSequenceNumber &&
+      snapshot->GetSequenceNumber() != expected_snapshot) {
+    return Status::Aborted("GaussDB backup snapshot changed");
+  }
+  if (txn->GetNumKeys() != 0 || !txn->GetUnpreparedSequenceNumbers().empty()) {
+    return Status::InvalidArgument(
+        "GaussDB backup transaction must not contain pending or flushed "
+        "writes");
+  }
+  Xid oldest_xid = get_oldest_xid_callback_ ? get_oldest_xid_callback_()
+                                            : kInvalidXid;
+  if (oldest_xid != kInvalidXid && options.xmin < oldest_xid) {
+    return Status::TxnSnapshotTooOld(
+        "backup xmin[" + std::to_string(options.xmin) + "] < oldestxid[" +
+        std::to_string(oldest_xid) + "]");
+  }
+  return Status::OK();
+}
+
+Iterator* GaussdbTxnDB::NewBackupIterator(const ReadOptions& options,
+                                          ColumnFamilyHandle* column_family,
+                                          GaussdbTxn* txn,
+                                          SequenceNumber expected_snapshot) {
+  Status s = ValidateBackupReadView(options, txn, expected_snapshot);
+  if (!s.ok()) {
+    return NewErrorIterator(s);
+  }
+  if (column_family == nullptr) {
+    return NewErrorIterator(
+        Status::InvalidArgument("backup column family is null"));
+  }
+
+  ReadOptions options_cpy = options;
+  options_cpy.iterate_prev_using_seek = true;
+  constexpr bool expose_blob_index = false;
+  constexpr bool allow_refresh = false;
+  const SequenceNumber snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
+  const SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+
+  auto* state = new IteratorState(this, snapshot_seq, options_cpy.snapshot_csn,
+                                  oldest_lsn);
+  auto* db_iter = db_impl_->NewIteratorImpl(
+      options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
+      expose_blob_index, allow_refresh);
+  db_iter->RegisterCleanup(CleanupGaussdbTxnDBIterator, state, nullptr);
+  return db_iter;
+}
+
+Status GaussdbTxnDB::Put([[maybe_unused]] const WriteOptions& options,
+                         [[maybe_unused]] ColumnFamilyHandle* column_family,
+                         [[maybe_unused]] const Slice& key,
+                         [[maybe_unused]] const Slice& val) {
   return Status::NotSupported("DB::Put not supported in gaussdb txn db");
 }
 
-Status GaussdbTxnDB::Delete([[maybe_unused]]const WriteOptions& wopts,
-                            [[maybe_unused]]ColumnFamilyHandle* column_family,
-                            [[maybe_unused]]const Slice& key) {
+Status GaussdbTxnDB::Delete([[maybe_unused]] const WriteOptions& wopts,
+                            [[maybe_unused]] ColumnFamilyHandle* column_family,
+                            [[maybe_unused]] const Slice& key) {
   return Status::NotSupported("DB::Delete not supported in gaussdb txn db");
 }
 
-Status GaussdbTxnDB::SingleDelete([[maybe_unused]]const WriteOptions& wopts,
-                                  [[maybe_unused]]ColumnFamilyHandle* column_family,
-                                  [[maybe_unused]]const Slice& key) {
+Status GaussdbTxnDB::SingleDelete(
+    [[maybe_unused]] const WriteOptions& wopts,
+    [[maybe_unused]] ColumnFamilyHandle* column_family,
+    [[maybe_unused]] const Slice& key) {
   return Status::NotSupported(
       "DB::SingleDelete not supported in gaussdb txn db");
 }
 
-Status GaussdbTxnDB::Merge([[maybe_unused]]const WriteOptions& options,
-                           [[maybe_unused]]ColumnFamilyHandle* column_family,
-                           [[maybe_unused]]const Slice& key,
-                           [[maybe_unused]]const Slice& value) {
+Status GaussdbTxnDB::Merge([[maybe_unused]] const WriteOptions& options,
+                           [[maybe_unused]] ColumnFamilyHandle* column_family,
+                           [[maybe_unused]] const Slice& key,
+                           [[maybe_unused]] const Slice& value) {
   return Status::NotSupported("DB::Merge not supported in gaussdb txn db");
 }
 
@@ -716,7 +810,7 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
   const bool DISABLE_MEMTABLE = true;
   const uint64_t no_log_ref = 0;
   uint64_t seq_used = kMaxSequenceNumber;
-  [[maybe_unused]]const size_t ZERO_PREPARES = 0;
+  [[maybe_unused]] const size_t ZERO_PREPARES = 0;
   const bool kSeperatePrepareCommitBatches = true;
   // Since this is not 2pc, there is no need for AddPrepared but having it in
   // the PreReleaseCallback enables an optimization.
@@ -852,8 +946,7 @@ void GaussdbTxnDB::MapXidToLsn(Xid xid, SequenceNumber lsn) {
 }
 
 Status GaussdbTxnDB::Checkpoint(
-    uint64_t* redo_log_number,
-    std::vector<ColumnFamilyHandle*> column_families,
+    uint64_t* redo_log_number, std::vector<ColumnFamilyHandle*> column_families,
     bool recovery_in_progress) {
   if (!db_impl_->opened_successfully_) {
     return Status::TryAgain("GaussdbTxnDB not open");
@@ -991,7 +1084,8 @@ void GaussdbTxnDB::CleanRecoveredPreparedTxns() {
 AllVersionsIterator* GaussdbTxnDB::GetAllVersionsForDelta(
     const ReadOptions& read_options, ColumnFamilyHandle* column_family) {
   if (read_options.xmin == kInvalidXid) {
-    ROCKS_LOG_ERROR(info_log_, "GaussdbTxnDB GetAllVersionsForDelta must set xmin");
+    ROCKS_LOG_ERROR(info_log_,
+                    "GaussdbTxnDB GetAllVersionsForDelta must set xmin");
     return nullptr;
   }
 
@@ -1004,7 +1098,7 @@ Status GaussdbTxnDB::EnableAutoCompactionBatched(
 }
 
 XlogLsn GaussdbTxnDB::GetLastXlogLsn() const {
-  auto *vset = db_impl_->GetVersionSet();
+  auto* vset = db_impl_->GetVersionSet();
   if (!vset) {
     return kInvalidXlogLsn;
   }

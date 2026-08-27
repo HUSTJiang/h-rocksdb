@@ -3,7 +3,6 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
-
 #include "db/external_sst_file_ingestion_job.h"
 
 #include <algorithm>
@@ -13,16 +12,22 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/delta_l0.h"
 #include "db/version_edit.h"
+#include "delta/delta_cuid_collector.h"
+#include "delta/delta_key.h"
 #include "file/file_util.h"
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
+#include "rocksdb/file_checksum.h"
 #include "table/merging_iterator.h"
 #include "table/scoped_arena_iterator.h"
 #include "table/sst_file_writer_collectors.h"
 #include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
+#include "util/math.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -31,9 +36,34 @@ Status ExternalSstFileIngestionJob::Prepare(
     const std::vector<std::string>& external_files_paths,
     const std::vector<std::string>& files_checksums,
     const std::vector<std::string>& files_checksum_func_names,
+    const std::vector<uint64_t>& expected_file_sizes,
+    const std::vector<uint32_t>& expected_file_crc32c,
     const Temperature& file_temperature, uint64_t next_file_number,
     SuperVersion* sv) {
   Status status;
+  const bool verify_expected_integrity = !expected_file_sizes.empty();
+  if (expected_file_sizes.size() != expected_file_crc32c.size() ||
+      (verify_expected_integrity &&
+       expected_file_sizes.size() != external_files_paths.size())) {
+    return Status::InvalidArgument(
+        "expected external file integrity vectors are incomplete");
+  }
+  const auto validate_file_info = [this](const IngestedFileInfo& info) {
+    if (info.cf_id !=
+            TablePropertiesCollectorFactory::Context::kUnknownColumnFamily &&
+        info.cf_id != cfd_->GetID()) {
+      return Status::InvalidArgument(
+          "External file column family id don't match");
+    }
+    if (info.num_entries == 0 && info.num_range_deletions == 0) {
+      return Status::InvalidArgument("File contain no entries");
+    }
+    if (!info.smallest_internal_key.Valid() ||
+        !info.largest_internal_key.Valid()) {
+      return Status::Corruption("Generated table have corrupted keys");
+    }
+    return Status::OK();
+  };
 
   // Read the information of files we are ingesting
   for (const std::string& file_path : external_files_paths) {
@@ -43,52 +73,15 @@ Status ExternalSstFileIngestionJob::Prepare(
     if (!status.ok()) {
       return status;
     }
-
-    if (file_to_ingest.cf_id !=
-            TablePropertiesCollectorFactory::Context::kUnknownColumnFamily &&
-        file_to_ingest.cf_id != cfd_->GetID()) {
-      return Status::InvalidArgument(
-          "External file column family id don't match");
-    }
-
-    if (file_to_ingest.num_entries == 0 &&
-        file_to_ingest.num_range_deletions == 0) {
-      return Status::InvalidArgument("File contain no entries");
-    }
-
-    if (!file_to_ingest.smallest_internal_key.Valid() ||
-        !file_to_ingest.largest_internal_key.Valid()) {
-      return Status::Corruption("Generated table have corrupted keys");
-    }
+    status = validate_file_info(file_to_ingest);
+    if (!status.ok()) return status;
 
     files_to_ingest_.emplace_back(std::move(file_to_ingest));
   }
 
-  const Comparator* ucmp = cfd_->internal_comparator().user_comparator();
   auto num_files = files_to_ingest_.size();
   if (num_files == 0) {
     return Status::InvalidArgument("The list of files is empty");
-  } else if (num_files > 1) {
-    // Verify that passed files don't have overlapping ranges
-    autovector<const IngestedFileInfo*> sorted_files;
-    for (size_t i = 0; i < num_files; i++) {
-      sorted_files.push_back(&files_to_ingest_[i]);
-    }
-
-    std::sort(
-        sorted_files.begin(), sorted_files.end(),
-        [&ucmp](const IngestedFileInfo* info1, const IngestedFileInfo* info2) {
-          return sstableKeyCompare(ucmp, info1->smallest_internal_key,
-                                   info2->smallest_internal_key) < 0;
-        });
-
-    for (size_t i = 0; i + 1 < num_files; i++) {
-      if (sstableKeyCompare(ucmp, sorted_files[i]->largest_internal_key,
-                            sorted_files[i + 1]->smallest_internal_key) >= 0) {
-        files_overlap_ = true;
-        break;
-      }
-    }
   }
 
   // Hanlde the file temperature
@@ -96,17 +89,19 @@ Status ExternalSstFileIngestionJob::Prepare(
     files_to_ingest_[i].file_temperature = file_temperature;
   }
 
-  if (ingestion_options_.ingest_behind && files_overlap_) {
-    return Status::NotSupported("Files have overlapping ranges");
-  }
-
   // Copy/Move external files into DB
   std::unordered_set<size_t> ingestion_path_ids;
-  for (IngestedFileInfo& f : files_to_ingest_) {
+  for (size_t file_index = 0; file_index < files_to_ingest_.size();
+       ++file_index) {
+    IngestedFileInfo& f = files_to_ingest_[file_index];
     f.copy_file = false;
     const std::string path_outside_db = f.external_file_path;
     const std::string path_inside_db = TableFileName(
         cfd_->ioptions()->cf_paths, f.fd.GetNumber(), f.fd.GetPathId());
+    // Record the destination before link/copy. Those operations can leave a
+    // partial file on failure, and error cleanup relies on this field to find
+    // every private path that may have been created.
+    f.internal_file_path = path_inside_db;
     if (ingestion_options_.move_files) {
       status =
           fs_->LinkFile(path_outside_db, path_inside_db, IOOptions(), nullptr);
@@ -161,11 +156,112 @@ Status ExternalSstFileIngestionJob::Prepare(
     if (!status.ok()) {
       break;
     }
-    f.internal_file_path = path_inside_db;
+
+    // Strict GDCT and plain sequence-zero validation must inspect the final
+    // records, and callers providing an integrity binding need all ingestion
+    // metadata to describe those same bytes. Re-open the private DB copy so a
+    // source-path replacement between the first read and CopyFile cannot make
+    // us install stale bounds or properties.
+    if (ingestion_options_.require_gdct_file_refs ||
+        ingestion_options_.require_plain_sequence_zero_entries ||
+        verify_expected_integrity) {
+      const std::string original_external_path = f.external_file_path;
+      const bool copied_file = f.copy_file;
+      const Temperature original_temperature = f.file_temperature;
+
+      if (verify_expected_integrity) {
+        uint64_t internal_file_size = 0;
+        status = fs_->GetFileSize(path_inside_db, IOOptions(),
+                                  &internal_file_size, nullptr);
+        if (!status.ok()) {
+          break;
+        }
+        if (internal_file_size != expected_file_sizes[file_index]) {
+          status = Status::Corruption(
+              "ingested file size does not match caller expectation");
+          break;
+        }
+        std::string generated_checksum;
+        std::string generated_checksum_name;
+        std::shared_ptr<FileChecksumGenFactory> crc32c_factory =
+            GetFileChecksumGenCrc32cFactory();
+        status = GenerateOneFileChecksum(
+            fs_.get(), path_inside_db, crc32c_factory.get(),
+            kStandardDbFileChecksumFuncName, &generated_checksum,
+            &generated_checksum_name,
+            ingestion_options_.verify_checksums_readahead_size,
+            db_options_.allow_mmap_reads, io_tracer_,
+            db_options_.rate_limiter.get(), Env::IO_TOTAL);
+        if (!status.ok()) {
+          break;
+        }
+        if (generated_checksum.size() != sizeof(uint32_t) ||
+            EndianSwapValue(DecodeFixed32(generated_checksum.data())) !=
+                expected_file_crc32c[file_index]) {
+          status = Status::Corruption(
+              "ingested file CRC32C does not match caller expectation");
+          break;
+        }
+      }
+
+      IngestedFileInfo internal_info;
+      status = GetIngestedFileInfo(
+          path_inside_db, f.fd.GetNumber(), &internal_info, sv,
+          /*verify_plain_sequence_zero_entries=*/
+              ingestion_options_.require_plain_sequence_zero_entries);
+      if (!status.ok()) {
+        break;
+      }
+      status = validate_file_info(internal_info);
+      if (!status.ok()) {
+        break;
+      }
+      if (verify_expected_integrity &&
+          internal_info.file_size != expected_file_sizes[file_index]) {
+        status = Status::Corruption(
+            "ingested file size changed after integrity verification");
+        break;
+      }
+
+      f = std::move(internal_info);
+      f.external_file_path = original_external_path;
+      f.internal_file_path = path_inside_db;
+      f.copy_file = copied_file;
+      f.file_temperature = original_temperature;
+    }
+
     // Initialize the checksum information of ingested files.
     f.file_checksum = kUnknownFileChecksum;
     f.file_checksum_func_name = kUnknownFileChecksumFuncName;
     ingestion_path_ids.insert(f.fd.GetPathId());
+  }
+
+  // Recompute overlap from the private copies whenever they were re-opened;
+  // this keeps level/sequence decisions bound to the same bytes that will be
+  // installed.
+  const Comparator* ucmp = cfd_->internal_comparator().user_comparator();
+  if (status.ok() && num_files > 1) {
+    files_overlap_ = false;
+    autovector<const IngestedFileInfo*> sorted_files;
+    for (size_t i = 0; i < num_files; ++i) {
+      sorted_files.push_back(&files_to_ingest_[i]);
+    }
+    std::sort(
+        sorted_files.begin(), sorted_files.end(),
+        [&ucmp](const IngestedFileInfo* info1, const IngestedFileInfo* info2) {
+          return sstableKeyCompare(ucmp, info1->smallest_internal_key,
+                                   info2->smallest_internal_key) < 0;
+        });
+    for (size_t i = 0; i + 1 < num_files; ++i) {
+      if (sstableKeyCompare(ucmp, sorted_files[i]->largest_internal_key,
+                            sorted_files[i + 1]->smallest_internal_key) >= 0) {
+        files_overlap_ = true;
+        break;
+      }
+    }
+  }
+  if (status.ok() && ingestion_options_.ingest_behind && files_overlap_) {
+    status = Status::NotSupported("Files have overlapping ranges");
   }
 
   TEST_SYNC_POINT("ExternalSstFileIngestionJob::BeforeSyncDir");
@@ -323,7 +419,7 @@ Status ExternalSstFileIngestionJob::Prepare(
         continue;
       }
       Status s = fs_->DeleteFile(f.internal_file_path, io_opts, nullptr);
-      if (!s.ok()) {
+      if (!s.ok() && !s.IsNotFound()) {
         ROCKS_LOG_WARN(db_options_.info_log,
                        "AddFile() clean up for file %s failed : %s",
                        f.internal_file_path.c_str(), s.ToString().c_str());
@@ -465,17 +561,96 @@ Status ExternalSstFileIngestionJob::Run() {
       current_time = oldest_ancester_time =
           static_cast<uint64_t>(temp_current_time);
     }
+    const SequenceNumber non_zero_smallest_seqno =
+        assigned_seqno == 0 ? kMaxSequenceNumber : assigned_seqno;
     FileMetaData f_metadata(
         f.fd.GetNumber(), f.fd.GetPathId(), f.fd.GetFileSize(),
         f.smallest_internal_key, f.largest_internal_key, f.assigned_seqno,
-        f.assigned_seqno, f.assigned_seqno, false, f.file_temperature,
+        f.assigned_seqno, non_zero_smallest_seqno, false, f.file_temperature,
         kInvalidBlobFileNumber, oldest_ancester_time, current_time,
         ingestion_options_.ingest_behind
             ? kReservedEpochNumberForFileIngestedBehind
             : cfd_->NewEpochNumber(),
         f.file_checksum, f.file_checksum_func_name, f.unique_id, 0);
     f_metadata.temperature = f.file_temperature;
+
+    if (ingestion_options_.require_gdct_file_refs) {
+      if (!cfd_->IsGDCTEnabled()) {
+        return Status::InvalidArgument(
+            "require_gdct_file_refs is only valid for a GDCT-enabled "
+            "column family");
+      }
+      const auto property = f.table_properties.user_collected_properties.find(
+          kGDCTCUIDsPropertyKey);
+      if (property == f.table_properties.user_collected_properties.end()) {
+        return Status::Corruption("delta external SST is missing gdct_cuids");
+      }
+      std::vector<GDCTSSTFileRef> refs;
+      status = DeserializeGDCTSSTFileRefsStrict(property->second, &refs);
+      if (!status.ok()) {
+        return status;
+      }
+      if (assigned_seqno != 0) {
+        return Status::InvalidArgument(
+            "strict GDCT ingestion requires sequence-zero external files");
+      }
+      std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+      cuid_min_seqs.reserve(refs.size());
+      for (const auto& ref : refs) {
+        if (ref.min_seq != 0) {
+          return Status::Corruption(
+              "strict GDCT ingestion requires sequence-zero gdct_cuids "
+              "references");
+        }
+        cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
+      }
+      edit_.AddGDCTFileRefDelta(f.fd.GetNumber(), GDCTFileRefDeltaOp::kAdd,
+                                std::move(cuid_min_seqs));
+      gdct_file_ref_properties_.emplace_back(f.fd.GetNumber(),
+                                             property->second);
+    }
+    MaybePopulateDeltaL0FileMeta(cfd_->GetName(), f.picked_level,
+                                 cfd_->IsDeltaL0PartitionEnabled(),
+                                 &f_metadata);
+    if (f_metadata.delta_l0_meta.valid) {
+      DeltaL0PartitionDirectory* const directory =
+          cfd_->delta_l0_partition_directory();
+      if (directory != nullptr) {
+        directory->Observe(f_metadata.delta_l0_meta.tableid_min);
+        directory->Observe(f_metadata.delta_l0_meta.tableid_max);
+        const DeltaL0Partition min_partition =
+            directory->Lookup(f_metadata.delta_l0_meta.tableid_min);
+        const DeltaL0Partition max_partition =
+            directory->Lookup(f_metadata.delta_l0_meta.tableid_max);
+        if (min_partition.partition_id == max_partition.partition_id &&
+            min_partition.generation == max_partition.generation) {
+          f_metadata.delta_l0_meta.partition_id =
+              min_partition.partition_id;
+          f_metadata.delta_l0_meta.partition_generation =
+              min_partition.generation;
+        } else {
+          // A file spanning partitions has no single safe identity. Treat it
+          // as a legacy file so parallel L0 compaction stays conservative.
+          f_metadata.delta_l0_meta = {};
+        }
+      } else {
+        f_metadata.delta_l0_meta = {};
+      }
+    }
     edit_.AddFile(f.picked_level, f_metadata);
+  }
+
+  DeltaL0PartitionDirectory* const directory =
+      cfd_->delta_l0_partition_directory();
+  const VersionStorageInfo* const vstorage =
+      cfd_->current() == nullptr ? nullptr : cfd_->current()->storage_info();
+  Slice persisted_snapshot;
+  if (vstorage != nullptr && vstorage->HasDeltaL0PartitionSnapshot()) {
+    persisted_snapshot = Slice(vstorage->GetDeltaL0PartitionSnapshot());
+  }
+  if (directory != nullptr &&
+      directory->NeedsSnapshotPersist(persisted_snapshot)) {
+    edit_.SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
   }
 
   CreateEquivalentFileIngestingCompactions();
@@ -613,9 +788,15 @@ void ExternalSstFileIngestionJob::UpdateStats() {
       InternalStats::INGESTED_LEVEL0_NUM_FILES_TOTAL, total_l0_files);
 }
 
-void ExternalSstFileIngestionJob::Cleanup(const Status& status) {
+void ExternalSstFileIngestionJob::Cleanup(
+    const Status& status, bool preserve_internal_files_for_recovery) {
   IOOptions io_opts;
-  if (!status.ok()) {
+  if (!status.ok() && preserve_internal_files_for_recovery) {
+    ROCKS_LOG_WARN(
+        db_options_.info_log,
+        "Preserving DB-local external SST files because the MANIFEST commit "
+        "outcome is uncertain; reopen the DB before retrying ingestion");
+  } else if (!status.ok()) {
     // We failed to add the files to the database
     // remove all the files we copied
     for (IngestedFileInfo& f : files_to_ingest_) {
@@ -623,7 +804,7 @@ void ExternalSstFileIngestionJob::Cleanup(const Status& status) {
         continue;
       }
       Status s = fs_->DeleteFile(f.internal_file_path, io_opts, nullptr);
-      if (!s.ok()) {
+      if (!s.ok() && !s.IsNotFound()) {
         ROCKS_LOG_WARN(db_options_.info_log,
                        "AddFile() clean up for file %s failed : %s",
                        f.internal_file_path.c_str(), s.ToString().c_str());
@@ -648,7 +829,8 @@ void ExternalSstFileIngestionJob::Cleanup(const Status& status) {
 
 Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
     const std::string& external_file, uint64_t new_file_number,
-    IngestedFileInfo* file_to_ingest, SuperVersion* sv) {
+    IngestedFileInfo* file_to_ingest, SuperVersion* sv,
+    bool verify_plain_sequence_zero_entries) {
   file_to_ingest->external_file_path = external_file;
 
   // Get external file size
@@ -711,6 +893,9 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
   if (version_iter == uprops.end()) {
     return Status::Corruption("External file version not found");
   }
+  if (version_iter->second.size() != sizeof(uint32_t)) {
+    return Status::Corruption("External file version has invalid length");
+  }
   file_to_ingest->version = DecodeFixed32(version_iter->second.c_str());
 
   auto seqno_iter = uprops.find(ExternalSstFilePropertyNames::kGlobalSeqno);
@@ -719,6 +904,10 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
     if (seqno_iter == uprops.end()) {
       return Status::Corruption(
           "External file global sequence number not found");
+    }
+    if (seqno_iter->second.size() != sizeof(uint64_t)) {
+      return Status::Corruption(
+          "External file global sequence number has invalid length");
     }
 
     // Set the global sequence number
@@ -731,7 +920,10 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
         static_cast<size_t>(props->external_sst_file_global_seqno_offset);
   } else if (file_to_ingest->version == 1) {
     // SST file V1 should not have global seqno field
-    assert(seqno_iter == uprops.end());
+    if (seqno_iter != uprops.end()) {
+      return Status::Corruption(
+          "External SST file V1 contains a global sequence number");
+    }
     file_to_ingest->original_seqno = 0;
     if (ingestion_options_.allow_blocking_flush ||
         ingestion_options_.allow_global_seqno) {
@@ -744,6 +936,34 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
   // Get number of entries in table
   file_to_ingest->num_entries = props->num_entries;
   file_to_ingest->num_range_deletions = props->num_range_deletions;
+
+  std::vector<GDCTSSTFileRef> strict_gdct_refs;
+  std::unordered_set<uint64_t> expected_gdct_cuids;
+  if (ingestion_options_.require_gdct_file_refs) {
+    if (!cfd_->IsGDCTEnabled()) {
+      return Status::InvalidArgument(
+          "require_gdct_file_refs is only valid for a GDCT-enabled "
+          "column family");
+    }
+    const auto property = uprops.find(kGDCTCUIDsPropertyKey);
+    if (property == uprops.end()) {
+      return Status::Corruption("delta external SST is missing gdct_cuids");
+    }
+    status =
+        DeserializeGDCTSSTFileRefsStrict(property->second, &strict_gdct_refs);
+    if (!status.ok()) {
+      return status;
+    }
+    expected_gdct_cuids.reserve(strict_gdct_refs.size());
+    for (const auto& ref : strict_gdct_refs) {
+      if (ref.min_seq != 0) {
+        return Status::Corruption(
+            "strict GDCT ingestion requires sequence-zero gdct_cuids "
+            "references");
+      }
+      expected_gdct_cuids.insert(ref.key.cuid);
+    }
+  }
 
   ParsedInternalKey key;
   ReadOptions ro;
@@ -785,6 +1005,62 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
     file_to_ingest->largest_internal_key.SetFrom(key);
 
     bounds_set = true;
+  }
+
+  if (verify_plain_sequence_zero_entries ||
+      ingestion_options_.require_gdct_file_refs) {
+    std::unordered_set<uint64_t> actual_gdct_cuids;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ParsedInternalKey parsed;
+      Status parsed_status = ParseInternalKey(iter->key(), &parsed,
+                                              db_options_.allow_data_in_errors);
+      if (!parsed_status.ok()) {
+        return Status::Corruption("Corrupted key in external file. ",
+                                  parsed_status.getState());
+      }
+      if (verify_plain_sequence_zero_entries && parsed.sequence != 0) {
+        return Status::Corruption(
+            "external SST has a non-zero raw point-key sequence number");
+      }
+      if (verify_plain_sequence_zero_entries && parsed.type != kTypeValue) {
+        return Status::Corruption(
+            "external SST has a non-value raw point record");
+      }
+      if (!ingestion_options_.require_gdct_file_refs) {
+        continue;
+      }
+      if (parsed.sequence != 0) {
+        return Status::Corruption(
+            "strict GDCT ingestion requires sequence-zero point keys");
+      }
+      if (parsed.type != kTypeValue) {
+        return Status::Corruption(
+            "strict GDCT ingestion requires value point records");
+      }
+      uint32_t db_id = 0;
+      uint32_t table_id = 0;
+      uint64_t cuid = 0;
+      if (!TryParseDeltaBinaryKeyPrefix(parsed.user_key, &db_id, &table_id,
+                                        &cuid)) {
+        return Status::Corruption(
+            "strict GDCT ingestion found an invalid delta key");
+      }
+      actual_gdct_cuids.insert(cuid);
+    }
+    status = iter->status();
+    if (!status.ok()) {
+      return status;
+    }
+    if (ingestion_options_.require_gdct_file_refs &&
+        !actual_gdct_cuids.empty() && strict_gdct_refs.empty()) {
+      return Status::Corruption(
+          "non-empty delta SST has empty gdct_cuids references");
+    }
+    if (ingestion_options_.require_gdct_file_refs &&
+        actual_gdct_cuids != expected_gdct_cuids) {
+      return Status::Corruption(
+          "delta SST keys do not match its gdct_cuids references");
+    }
   }
 
   // We may need to adjust these key bounds, depending on whether any range

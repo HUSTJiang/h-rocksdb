@@ -1,7 +1,8 @@
+#include "delta/delta_cuid_collector.h"
+
 #include <cstring>
 #include <string>
 
-#include "delta/delta_cuid_collector.h"
 #include "delta/delta_key.h"
 #include "port/stack_trace.h"
 #include "test_util/testharness.h"
@@ -37,12 +38,12 @@ TEST(DeltaCUIDCollectorTest, SameCuidKeepsMinimumSequenceNumber) {
   DeltaCUIDCollector collector;
   UserCollectedProperties properties;
 
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 9, 1, 1), "v",
-                                 kEntryPut, 200, 0));
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 9, 2, 1), "v",
-                                 kEntryPut, 80, 0));
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 9, 3, 1), "v",
-                                 kEntryDelete, 120, 0));
+  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 9, 1, 1), "v", kEntryPut,
+                                 200, 0));
+  ASSERT_OK(
+      collector.AddUserKey(MakeDeltaKey(1, 1, 9, 2, 1), "v", kEntryPut, 80, 0));
+  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 9, 3, 1), "v", kEntryDelete,
+                                 120, 0));
   ASSERT_OK(collector.Finish(&properties));
 
   const auto refs =
@@ -56,14 +57,14 @@ TEST(DeltaCUIDCollectorTest, MultipleCuidsRoundTripInSortedOrder) {
   DeltaCUIDCollector collector;
   UserCollectedProperties properties;
 
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 30, 1, 1), "v",
-                                 kEntryPut, 300, 0));
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 10, 1, 1), "v",
-                                 kEntryPut, 100, 0));
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 20, 1, 1), "v",
-                                 kEntryPut, 200, 0));
-  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 20, 2, 1), "v",
-                                 kEntryPut, 150, 0));
+  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 30, 1, 1), "v", kEntryPut,
+                                 300, 0));
+  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 10, 1, 1), "v", kEntryPut,
+                                 100, 0));
+  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 20, 1, 1), "v", kEntryPut,
+                                 200, 0));
+  ASSERT_OK(collector.AddUserKey(MakeDeltaKey(1, 1, 20, 2, 1), "v", kEntryPut,
+                                 150, 0));
   ASSERT_OK(collector.Finish(&properties));
 
   const auto refs =
@@ -101,6 +102,32 @@ TEST(DeltaCUIDCollectorTest, DeserializeRejectsMalformedBlobs) {
   EXPECT_TRUE(DeserializeGDCTSSTFileRefs(wrong_count).empty());
 }
 
+TEST(DeltaCUIDCollectorTest, StrictDecoderDistinguishesEmptyAndMalformed) {
+  DeltaCUIDCollector collector;
+  UserCollectedProperties properties;
+  ASSERT_OK(collector.Finish(&properties));
+
+  std::vector<GDCTSSTFileRef> refs;
+  ASSERT_OK(DeserializeGDCTSSTFileRefsStrict(
+      properties.at(kGDCTCUIDsPropertyKey), &refs));
+  EXPECT_TRUE(refs.empty());
+  EXPECT_TRUE(DeserializeGDCTSSTFileRefsStrict("", &refs).IsCorruption());
+
+  DeltaCUIDCollector ordered;
+  properties.clear();
+  ASSERT_OK(
+      ordered.AddUserKey(MakeDeltaKey(1, 1, 10, 1, 1), "v", kEntryPut, 0, 0));
+  ASSERT_OK(
+      ordered.AddUserKey(MakeDeltaKey(1, 1, 20, 1, 1), "v", kEntryPut, 0, 0));
+  ASSERT_OK(ordered.Finish(&properties));
+  std::string duplicate = properties.at(kGDCTCUIDsPropertyKey);
+  constexpr size_t kEntrySize = sizeof(uint64_t) + sizeof(uint64_t);
+  memcpy(&duplicate[sizeof(uint32_t) + kEntrySize],
+         &duplicate[sizeof(uint32_t)], sizeof(uint64_t));
+  EXPECT_TRUE(
+      DeserializeGDCTSSTFileRefsStrict(duplicate, &refs).IsCorruption());
+}
+
 TEST(DeltaCUIDCollectorTest, BinaryKeyPrefixUsesFixedFieldLayout) {
   const std::string key = MakeDeltaKey(7, 11, 13, 17, 19);
   uint32_t dbid = 0;
@@ -111,7 +138,7 @@ TEST(DeltaCUIDCollectorTest, BinaryKeyPrefixUsesFixedFieldLayout) {
   EXPECT_EQ(relid, 11U);
   EXPECT_EQ(cuid, 13U);
   EXPECT_FALSE(TryParseDeltaBinaryKeyPrefix(key.substr(0, key.size() - 1),
-                                             &dbid, &relid, &cuid));
+                                            &dbid, &relid, &cuid));
 }
 
 }  // namespace

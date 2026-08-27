@@ -94,6 +94,17 @@ class GaussdbTxn : public PessimisticTransaction {
 
   virtual Status SetCsnForValidation(CommitSequenceNumber csn) override;
 
+  Status ValidateTableBackupReadView(
+      TransactionDB* transaction_db, const ReadOptions& read_options,
+      SequenceNumber expected_snapshot,
+      SequenceNumber* snapshot_sequence) const override;
+
+  Status NewTableBackupIterator(TransactionDB* transaction_db,
+                                const ReadOptions& read_options,
+                                ColumnFamilyHandle* column_family,
+                                SequenceNumber expected_snapshot,
+                                Iterator** iterator) override;
+
   virtual void ClearSnapshot() override;
 
   // Records the committed-CSN boundary observed when the delta merge scan

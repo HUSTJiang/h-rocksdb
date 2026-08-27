@@ -45,4 +45,10 @@ class DeltaCUIDCollectorFactory : public TablePropertiesCollectorFactory {
 
 std::vector<GDCTSSTFileRef> DeserializeGDCTSSTFileRefs(const std::string& blob);
 
+// Strict decoder for restore/ingestion paths. In addition to validating the
+// encoded length, it requires the CUIDs to be strictly increasing, which is
+// the canonical representation emitted by DeltaCUIDCollector.
+Status DeserializeGDCTSSTFileRefsStrict(const std::string& blob,
+                                        std::vector<GDCTSSTFileRef>* refs);
+
 }  // namespace ROCKSDB_NAMESPACE

@@ -314,7 +314,11 @@ class CompactionIterator {
       SequenceNumber in, SequenceNumber* prev_snapshot);
 
   inline bool KeyCommitted(SequenceNumber sequence) {
-    return GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
+    // A plain RocksDB DB has no custom transaction snapshot checker, so every
+    // published internal key is committed for compaction purposes. Custom
+    // transaction DBs still need the stronger job-snapshot classification.
+    return snapshot_checker_ == nullptr ||
+           GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
   }
 
   inline KeyState GetKeyState(SequenceNumber sequence) {
