@@ -24,18 +24,18 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   explicit GaussdbTxnDB(DB* db, const TransactionDBOptions& txn_db_options)
       : PessimisticTransactionDB(db, txn_db_options),
+        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback),
         rollback_deletion_type_callback_(
             txn_db_options.rollback_deletion_type_callback),
-        xid_oldest_lsn_mapping_(txn_db_options, info_log_),
-        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback) {}
+        xid_oldest_lsn_mapping_(txn_db_options, info_log_) {}
 
   explicit GaussdbTxnDB(StackableDB* db,
                         const TransactionDBOptions& txn_db_options)
       : PessimisticTransactionDB(db, txn_db_options),
+        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback),
         rollback_deletion_type_callback_(
             txn_db_options.rollback_deletion_type_callback),
-        xid_oldest_lsn_mapping_(txn_db_options, info_log_),
-        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback) {}
+        xid_oldest_lsn_mapping_(txn_db_options, info_log_) {}
 
   virtual ~GaussdbTxnDB();
 

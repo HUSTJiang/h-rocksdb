@@ -78,6 +78,12 @@ class InMemoryStatsHistoryIterator;
 class MemTable;
 class PersistentStatsHistoryIterator;
 class TableCache;
+
+namespace epoch {
+class EpochEngine;
+class RouteStateManager;
+class EpochFlushContext;
+}  // namespace epoch
 class TaskLimiterToken;
 class Version;
 class VersionEdit;
@@ -431,6 +437,11 @@ class DBImpl : public DB {
   virtual FileSystem* GetFileSystem() const override;
   using DB::GetOptions;
   virtual Options GetOptions(ColumnFamilyHandle* column_family) const override;
+  // Internal observability for KSE-engine validation tools.
+  ROCKSDB_NAMESPACE::epoch::RouteStateManager* epoch_route_states() const;
+  ROCKSDB_NAMESPACE::epoch::EpochEngine* epoch_engine() const {
+    return epoch_engine_.get();
+  }
   using DB::GetDBOptions;
   virtual DBOptions GetDBOptions() const override;
   using DB::Flush;
@@ -2395,7 +2406,7 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   void WaitForBackgroundWork();
 
   // Background threads call this function, which is just a wrapper around
-  // the InstallSuperVersion() function. Background threads carry
+  // the InstallSuperVersion() function. Background threads compaction
   // sv_context which can have new_superversion already
   // allocated.
   // All ColumnFamily state changes go through this function. Here we analyze
@@ -2978,6 +2989,14 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // Only called during initialization
   Status EnableAutoCompactionBatched(
       const std::vector<ColumnFamilyHandle*>& column_family_handles);
+
+  // ---- Epoch-Slab LSM engine (docs/hash_slab.md) ----
+  // Non-null iff epoch_slab_options_.enable_epoch_system was set at open;
+  // manages the default column family.
+  EpochSlabOptions epoch_slab_options_;
+  std::unique_ptr<ROCKSDB_NAMESPACE::epoch::EpochEngine> epoch_engine_;
+  friend class ROCKSDB_NAMESPACE::epoch::EpochEngine;
+  friend class ROCKSDB_NAMESPACE::epoch::EpochFlushContext;
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

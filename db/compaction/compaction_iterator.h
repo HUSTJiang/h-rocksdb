@@ -205,7 +205,8 @@ class CompactionIterator {
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
       const SequenceNumber preserve_time_min_seqno = kMaxSequenceNumber,
-      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber);
+      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber,
+      std::vector<std::string>* processed_input_user_keys = nullptr);
 
   // Constructor with custom CompactionProxy, used for tests.
   CompactionIterator(
@@ -224,7 +225,8 @@ class CompactionIterator {
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
       const SequenceNumber preserve_time_min_seqno = kMaxSequenceNumber,
-      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber);
+      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber,
+      std::vector<std::string>* processed_input_user_keys = nullptr);
 
   ~CompactionIterator();
 
@@ -313,8 +315,11 @@ class CompactionIterator {
   }
 
   inline KeyState GetKeyState(SequenceNumber sequence) {
+    // No custom snapshot checker means every key is committed and in the
+    // job snapshot. Returning kUnknown here (a fork bug) made plain-DB
+    // flushes treat all keys as uncommitted and abort on the debug asserts.
     if (!snapshot_checker_) {
-      return KeyState::kUnknown;
+      return KeyState::kCommittedAndInJobSnapshot;
     }
     return snapshot_checker_->GetKeyState(sequence, job_snapshot_);
   }
@@ -503,6 +508,10 @@ class CompactionIterator {
   // min seqno to preclude the data from the last level, if the key seqno larger
   // than this, it will be output to penultimate level
   const SequenceNumber preclude_last_level_min_seqno_ = kMaxSequenceNumber;
+
+  // Optional Epoch sink hook. The input stream is already sorted, so distinct
+  // affected keys can be collected during the one native merge pass.
+  std::vector<std::string>* processed_input_user_keys_ = nullptr;
 
   void AdvanceInputIter() { input_.Next(); }
 

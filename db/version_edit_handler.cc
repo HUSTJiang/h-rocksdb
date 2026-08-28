@@ -198,6 +198,18 @@ Status VersionEditHandler::Initialize() {
 Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
                                             ColumnFamilyData** cfd) {
   Status s;
+  if (edit.HasEpochSlabRecords()) {
+    // Collect the framed epoch records for engine recovery; they ride the
+    // same manifest record as the file edits (docs/hash_slab.md 13.4).
+    Slice in(edit.GetEpochSlabRecords());
+    std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord> recs;
+    s = DecodeRecords(in, &recs);
+    if (!s.ok()) {
+      return s;
+    }
+    auto& list = epoch_replay_records_[edit.column_family_];
+    list.insert(list.end(), recs.begin(), recs.end());
+  }
   if (edit.is_column_family_add_) {
     s = OnColumnFamilyAdd(edit, cfd);
   } else if (edit.is_column_family_drop_) {
@@ -451,6 +463,7 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
     version_set_->manifest_file_size_ = reader.GetReadOffset();
     assert(version_set_->manifest_file_size_ > 0);
     uint64_t next_file_number = version_set_->next_file_number_.load();
+    (void)next_file_number;  // Used in assert below
     assert((!read_only_ && track_missing_files_) || next_file_number <= version_edit_params_.next_file_number_);
     version_set_->next_file_number_.store(
         version_edit_params_.next_file_number_ + 1);

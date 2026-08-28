@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <cstdio>
 #include "db/flush_job.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
+#include "db/epoch/epoch_engine.h"
 #include "db/event_helpers.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -199,6 +201,13 @@ void FlushJob::PickMemTable() {
   edit_->SetLogNumber(max_next_log_number);
   edit_->SetColumnFamily(cfd_->GetID());
 
+  // Freeze the flush input and pin the engine snapshot the KSEs are
+  // computed against (docs/physical_sst_compaction_design.md).
+  if (epoch_engine_ != nullptr) {
+    epoch_ctx_ = epoch_engine_->PrepareFlushLocked(
+        std::vector<MemTable*>(mems_.begin(), mems_.end()));
+  }
+
   // path 0 for level 0 file.
   meta_.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
   meta_.epoch_number = cfd_->NewEpochNumber();
@@ -295,7 +304,14 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     cfd_->imm()->RollbackMemtableFlush(mems_, meta_.fd.GetNumber());
   } else if (write_manifest_) {
     TEST_SYNC_POINT("FlushJob::InstallResults");
-    // Replace immutable memtable with the generated Table
+    // Epoch publication (docs/epoch_publication_consistency.md section 6.4):
+    // this flush's immutable delta rides on the memtable edit. The thread
+    // that actually commits the batch (TryInstallMemtableFlushResults
+    // supports commit_in_progress_ and multi-flush batches) finalizes all
+    // deltas inside the epoch writer gate, in memtable commit order, and
+    // publishes the batch snapshot exactly once after the LogAndApply
+    // commits. There is deliberately no per-FlushJob publish, no post-commit
+    // rebase and no rollback of the published snapshot.
     s = cfd_->imm()->TryInstallMemtableFlushResults(
         cfd_, mutable_cf_options_, mems_, prep_tracker, versions_, db_mutex_,
         meta_.fd.GetNumber(), &job_context_->memtables_to_free, db_directory_,
@@ -869,6 +885,42 @@ Status FlushJob::WriteLevel0Table() {
       total_memory_usage += m->ApproximateMemoryUsage();
     }
 
+    // KSE epoch flush (docs/physical_sst_compaction_design.md): the engine
+    // groups the memtable stream per L0 partition, assigns KSEs and builds
+    // one SST per touched partition plus one tombstone SST. The standard
+    // single-SST build is skipped entirely for the epoch path.
+    if (epoch_ctx_ != nullptr) {
+      Status es = epoch_ctx_->BuildAndStage(
+          cfd_, mutable_cf_options_, file_options_,
+          std::vector<MemTable*>(mems_.begin(), mems_.end()),
+          existing_snapshots_, job_context_->GetJobSnapshotSequence(),
+          snapshot_checker_);
+      if (!es.ok()) {
+        s = es;
+      } else {
+        const uint64_t first = epoch_ctx_->first_file_number();
+        auto delta = epoch_ctx_->TakeDelta();
+        if (delta != nullptr) {
+          // Attach the immutable delta to this flush's memtable edit; the
+          // committing thread finalizes it inside the epoch writer gate.
+          edit_->SetEpochFlushDelta(std::move(delta));
+          // Marked: this flush finished building (no mutex held). Hold:
+          // tests may park the flush here to force another publisher to
+          // commit first; without test dependencies both points are no-ops.
+          TEST_SYNC_POINT("EpochFlushContext::BuildAndStage:Marked");
+          TEST_SYNC_POINT("EpochFlushContext::BuildAndStage:Hold");
+        }
+        if (first != 0) {
+          meta_.fd = FileDescriptor(first, 0, 0);
+        }
+        ROCKS_LOG_BUFFER(
+            log_buffer_,
+            "[%s] [JOB %d] Level-0 epoch flush: first output #%" PRIu64
+            " status=%s",
+            cfd_->GetName().c_str(), job_context_->job_id, first,
+            s.ToString().c_str());
+      }
+    } else {
     event_logger_->Log() << "job" << job_context_->job_id << "event"
                          << "flush_started"
                          << "num_memtables" << mems_.size() << "num_entries"
@@ -878,6 +930,9 @@ Status FlushJob::WriteLevel0Table() {
                          << total_memory_usage << "flush_reason"
                          << GetFlushReasonString(flush_reason_);
 
+    // Hoisted so the epoch lane-SST build below can add its scanned-entry
+    // count before the memtable-count verification.
+    uint64_t num_input_entries = 0;
     {
       ScopedArenaIterator iter(
           NewMergingIterator(&cfd_->internal_comparator(), memtables.data(),
@@ -913,7 +968,6 @@ Status FlushJob::WriteLevel0Table() {
       meta_.oldest_ancester_time = oldest_ancester_time;
       meta_.file_creation_time = current_time;
 
-      uint64_t num_input_entries = 0;
       uint64_t memtable_payload_bytes = 0;
       uint64_t memtable_garbage_bytes = 0;
       IOStatus io_s;
@@ -940,11 +994,16 @@ Status FlushJob::WriteLevel0Table() {
           BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
           job_context_->job_id, io_priority, &table_properties_, write_hint,
           full_history_ts_low, blob_callback_, base_, &num_input_entries,
-          &memtable_payload_bytes, &memtable_garbage_bytes);
+          &memtable_payload_bytes, &memtable_garbage_bytes,
+          /*write_range_tombstones=*/epoch_ctx_ == nullptr);
       // TODO: Cleanup io_status in BuildTable and table builders
       assert(!s.ok() || io_s.ok());
       io_s.PermitUncheckedError();
-      if (num_input_entries != total_num_entries && s.ok()) {
+      // With the epoch system the memtable's range tombstones are flushed to
+      // a separate lane SST below; the entry-count verification moves after
+      // that build and adds the lane's entries.
+      if (epoch_ctx_ == nullptr &&
+          num_input_entries != total_num_entries && s.ok()) {
         std::string msg = "Expected " + std::to_string(total_num_entries) +
                           " entries in memtables, but read " +
                           std::to_string(num_input_entries);
@@ -964,6 +1023,8 @@ Status FlushJob::WriteLevel0Table() {
       }
       LogFlush(db_options_.info_log);
     }
+    }  // standard (non-epoch) build path
+
     ROCKS_LOG_BUFFER(log_buffer_,
                      "[%s] [JOB %d] Level-0 flush table #%" PRIu64 ": %" PRIu64
                      " bytes %s"
@@ -987,7 +1048,7 @@ Status FlushJob::WriteLevel0Table() {
   // should not be added to the manifest.
   const bool has_output = meta_.fd.GetFileSize() > 0;
 
-  if (s.ok() && has_output) {
+  if (s.ok() && has_output && epoch_ctx_ == nullptr) {
     TEST_SYNC_POINT("DBImpl::FlushJob:SSTFileCreated");
     // if we have more than 1 background thread, then we cannot
     // insert files directly into higher levels because some other

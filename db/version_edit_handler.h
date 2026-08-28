@@ -9,6 +9,10 @@
 
 #pragma once
 
+#include <map>
+#include <vector>
+
+#include "db/epoch/epoch_manifest_records.h"
 #include "db/version_builder.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
@@ -124,6 +128,14 @@ class VersionEditHandler : public VersionEditHandlerBase {
     return version_edit_params_;
   }
 
+  // Epoch-Slab manifest records collected during the scan, keyed by column
+  // family id, in manifest order (docs/hash_slab.md section 13.4).
+  const std::map<
+      uint32_t, std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>&
+  GetEpochReplayRecords() const {
+    return epoch_replay_records_;
+  }
+
   bool HasMissingFiles() const;
 
   void GetDbId(std::string* db_id) const {
@@ -195,6 +207,9 @@ class VersionEditHandler : public VersionEditHandlerBase {
   bool initialized_;
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   EpochNumberRequirement epoch_number_requirement_;
+  std::map<uint32_t,
+            std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>
+      epoch_replay_records_;
 
  private:
   Status ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,

@@ -49,6 +49,10 @@ struct SuperVersionContext;
 class BlobFileCache;
 class BlobSource;
 
+namespace epoch {
+class EpochSnapshot;
+}  // namespace epoch
+
 extern const double kIncSlowdownRatio;
 // This file contains a list of data structures for managing column family
 // level metadata.
@@ -208,6 +212,12 @@ struct SuperVersion {
   MemTable* mem;
   MemTableListVersion* imm;
   Version* current;
+  // The committed EpochSnapshot that was finalized in the same install
+  // transaction as `current` (docs/epoch_publication_consistency.md section
+  // 7.1). Pinning this SuperVersion pins the physical (Version) and logical
+  // (EpochSnapshot) views together; Get reads the snapshot from here and
+  // never loads the writer-visible latest pointer separately.
+  std::shared_ptr<const epoch::EpochSnapshot> epoch_snapshot;
   MutableCFOptions mutable_cf_options;
   // Version number of the current SuperVersion
   uint64_t version_number;
@@ -353,6 +363,19 @@ class ColumnFamilyData {
   Version* current() { return current_; }
   Version* dummy_versions() { return dummy_versions_; }
   void SetCurrent(Version* _current);
+  // Latest committed EpochSnapshot of the epoch-managed column family; null
+  // for non-epoch column families. The epoch engine updates it under the db
+  // mutex inside the writer gate, in the same install transaction as the
+  // matching Version install, so (current(), epoch_snapshot()) is always a
+  // mutually consistent pair (docs/epoch_publication_consistency.md
+  // section 7.1).
+  // REQUIRES: db mutex held.
+  const std::shared_ptr<const epoch::EpochSnapshot>& epoch_snapshot() const {
+    return epoch_snapshot_;
+  }
+  void SetEpochSnapshot(std::shared_ptr<const epoch::EpochSnapshot> snapshot) {
+    epoch_snapshot_ = std::move(snapshot);
+  }
   uint64_t GetNumLiveVersions() const;    // REQUIRE: DB mutex held
   uint64_t GetTotalSstFilesSize() const;  // REQUIRE: DB mutex held
   uint64_t GetLiveSstFilesSize() const;   // REQUIRE: DB mutex held
@@ -559,6 +582,7 @@ class ColumnFamilyData {
   const std::string name_;
   Version* dummy_versions_;  // Head of circular doubly-linked list of versions.
   Version* current_;         // == dummy_versions->prev_
+  std::shared_ptr<const epoch::EpochSnapshot> epoch_snapshot_;
 
   std::atomic<int> refs_;  // outstanding references to ColumnFamilyData
   std::atomic<bool> initialized_;

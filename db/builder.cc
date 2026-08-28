@@ -73,7 +73,8 @@ Status BuildTable(
     const std::string* full_history_ts_low,
     BlobFileCompletionCallback* blob_callback, Version* version,
     uint64_t* num_input_entries, uint64_t* memtable_payload_bytes,
-    uint64_t* memtable_garbage_bytes) {
+    uint64_t* memtable_garbage_bytes, bool write_range_tombstones,
+    bool preserve_range_tombstones) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -94,7 +95,25 @@ Status BuildTable(
                                        snapshots, full_history_ts_low));
   uint64_t num_unfragmented_tombstones = 0;
   uint64_t total_tombstone_payload_bytes = 0;
+  struct OwnedRangeTombstone {
+    std::string start;
+    std::string end;
+    SequenceNumber seq = 0;
+  };
+  std::vector<OwnedRangeTombstone> raw_tombstones;
   for (auto& range_del_iter : range_del_iters) {
+    if (preserve_range_tombstones) {
+      num_unfragmented_tombstones +=
+          range_del_iter->num_unfragmented_tombstones();
+      for (range_del_iter->SeekToFirst(); range_del_iter->Valid();
+           range_del_iter->Next()) {
+        const RangeTombstone t = range_del_iter->Tombstone();
+        raw_tombstones.push_back(
+            OwnedRangeTombstone{t.start_key_.ToString(),
+                                t.end_key_.ToString(), t.seq_});
+      }
+      continue;
+    }
     num_unfragmented_tombstones +=
         range_del_iter->num_unfragmented_tombstones();
     total_tombstone_payload_bytes +=
@@ -117,7 +136,7 @@ Status BuildTable(
 
   TableProperties tp;
   bool table_file_created = false;
-  if (iter->Valid() || !range_del_agg->IsEmpty()) {
+  if (iter->Valid() || !range_del_agg->IsEmpty() || !raw_tombstones.empty()) {
     std::unique_ptr<CompactionFilter> compaction_filter;
     if (ioptions.compaction_filter_factory != nullptr &&
         ioptions.compaction_filter_factory->ShouldFilterTableFileCreation(
@@ -237,21 +256,35 @@ Status BuildTable(
       s = c_iter.status();
     }
 
-    if (s.ok()) {
-      auto range_del_it = range_del_agg->NewIterator();
+    if (s.ok() && write_range_tombstones) {
+      if (!preserve_range_tombstones) {
+        auto range_del_it = range_del_agg->NewIterator();
+        for (range_del_it->SeekToFirst(); range_del_it->Valid();
+             range_del_it->Next()) {
+          const RangeTombstone t = range_del_it->Tombstone();
+          // FragmentedRangeTombstoneIterator reuses its backing storage on
+          // Next(); copy the slices before retaining them for serialization.
+          raw_tombstones.push_back(
+              OwnedRangeTombstone{t.start_key_.ToString(),
+                                  t.end_key_.ToString(), t.seq_});
+        }
+      }
       Slice last_tombstone_start_user_key{};
-      for (range_del_it->SeekToFirst(); range_del_it->Valid();
-           range_del_it->Next()) {
-        auto tombstone = range_del_it->Tombstone();
+      for (const auto& raw : raw_tombstones) {
+        RangeTombstone tombstone;
+        tombstone.start_key_ = Slice(raw.start);
+        tombstone.end_key_ = Slice(raw.end);
+        tombstone.seq_ = raw.seq;
         auto kv = tombstone.Serialize();
         builder->Add(kv.first.Encode(), kv.second);
         InternalKey tombstone_end = tombstone.SerializeEndKey();
         meta->UpdateBoundariesForRange(kv.first, tombstone_end, tombstone.seq_,
                                        tboptions.internal_comparator);
-        if (version) {
+        if (version && write_range_tombstones && !preserve_range_tombstones &&
+            false) {
           if (last_tombstone_start_user_key.empty() ||
               ucmp->CompareWithoutTimestamp(last_tombstone_start_user_key,
-                                            range_del_it->start_key()) < 0) {
+                                            tombstone.start_key_) < 0) {
             SizeApproximationOptions approx_opts;
             approx_opts.files_size_error_margin = 0.1;
             meta->compensated_range_deletion_size += versions->ApproximateSize(
@@ -259,7 +292,7 @@ Status BuildTable(
                 0 /* start_level */, -1 /* end_level */,
                 TableReaderCaller::kFlush);
           }
-          last_tombstone_start_user_key = range_del_it->start_key();
+          last_tombstone_start_user_key = tombstone.start_key_;
         }
       }
     }
@@ -267,8 +300,12 @@ Status BuildTable(
     TEST_SYNC_POINT("BuildTable:BeforeFinishBuildTable");
     const bool empty = builder->IsEmpty();
     if (num_input_entries != nullptr) {
+      // When the tombstones are not serialized here (epoch lane split) they
+      // are reported by the lane's own BuildTable call instead; adding
+      // num_unfragmented_tombstones here as well would double-count them.
       *num_input_entries =
-          c_iter.num_input_entry_scanned() + num_unfragmented_tombstones;
+          c_iter.num_input_entry_scanned() +
+          (write_range_tombstones ? num_unfragmented_tombstones : 0);
     }
     if (!s.ok() || empty) {
       builder->Abandon();

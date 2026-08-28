@@ -248,7 +248,8 @@ Status GaussdbTxnDB::RecoverTxnsFromTwoPhaseFiles(
       ROCKS_LOG_ERROR(
           info_log_,
           "Recover prepared txn[%llu] failed from two phase files, error = %s",
-          iter.first, s.ToString().c_str());
+          static_cast<unsigned long long>(iter.first),
+          s.ToString().c_str());
       return s;
     }
   }
@@ -371,7 +372,7 @@ Transaction* GaussdbTxnDB::BeginTransaction(
         info_log_,
         "Can not begin new gaussdb transaction because %llu recovered "
         "prepared txns has not been cleaned",
-        recovered_prepared_txns_cnt_.load());
+        static_cast<unsigned long long>(recovered_prepared_txns_cnt_.load()));
     return nullptr;
   }
 
@@ -913,7 +914,9 @@ void GaussdbTxnDB::UnregisterRecoveredPreparedTxn(GaussdbTxn* txn) {
   ROCKS_LOG_INFO(info_log_,
                  "One of recovered prepared txns [xid=%llu] has been cleaned, "
                  "%llu left to be clean",
-                 txn->xid_, recovered_prepared_txns_cnt_.load());
+                 static_cast<unsigned long long>(txn->xid_),
+                 static_cast<unsigned long long>(
+                     recovered_prepared_txns_cnt_.load()));
 }
 
 void GaussdbTxnDB::CleanRecoveredPreparedTxns() {
@@ -929,11 +932,12 @@ void GaussdbTxnDB::CleanRecoveredPreparedTxns() {
       ROCKS_LOG_INFO(
           info_log_,
           "recovered prepared txn [xid=%llu, state=%u] has been cleaned",
-          iter.first, txn->GetState());
+          static_cast<unsigned long long>(iter.first), txn->GetState());
       txn->recovered_txn_ = false;
     }
     ROCKS_LOG_INFO(info_log_, "%llu recovered prepared txn has been cleaned",
-                   recovered_prepared_txns_cnt_.load());
+                   static_cast<unsigned long long>(
+                       recovered_prepared_txns_cnt_.load()));
     recovered_prepared_txns_.clear();
     recovered_prepared_txns_cnt_.store(0);
   }

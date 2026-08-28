@@ -58,6 +58,11 @@ LIB_SOURCES =                                                   \
   db/db_iter.cc                                                 \
   db/dbformat.cc                                                \
   db/error_handler.cc                                           \
+  db/epoch/epoch_algebra.cc                                     \
+  db/epoch/epoch_engine.cc                                      \
+  db/epoch/epoch_manifest_records.cc                            \
+  db/epoch/epoch_partition_index.cc                             \
+  db/epoch/partition_map.cc                                     \
   db/event_helpers.cc                                           \
   db/experimental.cc                                            \
   db/external_sst_file_ingestion_job.cc                         \
@@ -200,6 +205,8 @@ LIB_SOURCES =                                                   \
   table/cuckoo/cuckoo_table_reader.cc                           \
   table/format.cc                                               \
   table/get_context.cc                                          \
+  table/epoch_slab/route_latest_index.cc                        \
+  table/epoch_slab/route_state_manager.cc                       \
   table/iterator.cc                                             \
   table/merging_iterator.cc                                     \
   table/compaction_merging_iterator.cc                          \
@@ -325,6 +332,10 @@ LIB_SOURCES =                                                   \
   utilities/transactions/gaussdb/gaussdb_txn.cc                 \
   utilities/transactions/gaussdb/gaussdb_utils.cc               \
   utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc\
+  tools/ldb_cmd.cc                                              \
+  tools/ldb_tool.cc                                             \
+  utilities/blob_db/blob_dump_tool.cc                           \
+  utilities/transactions/gaussdb/dump_write_batch.cc            \
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc      \
   utilities/transactions/gaussdb/callback.cc                    \
   utilities/transactions/gaussdb/db_impl_gaussdb.cc             \
@@ -365,6 +376,8 @@ RANGE_TREE_SOURCES =\
 TOOL_LIB_SOURCES =                                              \
   tools/io_tracer_parser_tool.cc                                \
   tools/ldb_cmd.cc                                              \
+  tools/ldb_tool.cc                                             \
+  utilities/blob_db/blob_dump_tool.cc                           \
   tools/ldb_tool.cc                                             \
   tools/sst_dump_tool.cc                                        \
   utilities/blob_db/blob_dump_tool.cc                           \
@@ -424,6 +437,9 @@ TOOLS_MAIN_SOURCES =                                                    \
   tools/block_cache_analyzer/block_cache_trace_analyzer_tool.cc         \
   tools/db_repl_stress.cc                                               \
   tools/db_sanity_test.cc                                               \
+  tools/epoch_diff_driver.cc                                            \
+  tools/epoch_insert_stress.cc                                          \
+  tools/epoch_unit_driver.cc                                            \
   tools/ldb.cc                                                          \
   tools/io_tracer_parser.cc                                             \
   tools/sst_dump.cc                                                     \
@@ -580,6 +596,8 @@ TEST_MAIN_SOURCES =                                                     \
   table/sst_file_reader_test.cc                                         \
   table/table_test.cc                                                   \
   table/block_fetcher_test.cc                                           \
+  db/epoch/epoch_kse_test.cc                                            \
+  table/epoch_slab/route_state_manager_test.cc                          \
   test_util/testutil_test.cc                                            \
   tools/block_cache_analyzer/block_cache_trace_analyzer_test.cc         \
   tools/io_tracer_parser_test.cc                                        \

@@ -1,0 +1,396 @@
+// Epoch-Slab insertion stress test.
+// Usage: epoch_insert_stress [key_count] [threads] [db_path]
+
+#include <cstdint>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rocksdb/db.h"
+#include "rocksdb/options.h"
+#include "db/column_family.h"
+#include "db/db_impl/db_impl.h"
+#include "db/dbformat.h"
+#include "db/epoch/epoch_engine.h"
+#include "table/scoped_arena_iterator.h"
+#include "table/epoch_slab/slab_types.h"
+#include "table/scoped_arena_iterator.h"
+#include "util/cast_util.h"
+
+using namespace ROCKSDB_NAMESPACE;  // NOLINT
+using namespace ROCKSDB_NAMESPACE::epoch;  // NOLINT
+
+namespace {
+
+constexpr uint64_t kDefaultKeyCount = 4000000;
+constexpr int kDefaultThreads = 4;
+constexpr size_t kFieldBytes = 64;
+constexpr uint64_t kFlushEvery = 100000;
+
+void DumpFailedKey(DB* db, const std::string& key) {
+  auto* impl = static_cast<DBImpl*>(db);
+  auto* engine = impl == nullptr ? nullptr : impl->epoch_engine();
+  if (engine == nullptr) return;
+  auto snapshot = engine->current_snapshot();
+  const uint64_t route = engine->partition_map().AssignStableRoute(key);
+  const RouteState* state = snapshot->route_state(route);
+  fprintf(stderr, "  route=%llu record_seq=%llu\n",
+          static_cast<unsigned long long>(route),
+          static_cast<unsigned long long>(snapshot->record_seq()));
+  for (uint32_t level = 0; level < snapshot->num_levels(); ++level) {
+    const uint64_t partition = snapshot->PathPartition(route, level);
+    fprintf(stderr, "  level=%u partition=%llu slots=", level,
+            static_cast<unsigned long long>(partition));
+    for (const auto& ref : snapshot->PartitionFiles(level, partition)) {
+      fprintf(stderr, "%llu,",
+              static_cast<unsigned long long>(ref.file_number));
+    }
+    fprintf(stderr, "\n");
+  }
+  fprintf(stderr, "  bottom=");
+  for (const auto& ref : snapshot->BottomFiles(route)) {
+    fprintf(stderr, "%llu,", static_cast<unsigned long long>(ref.file_number));
+  }
+  fprintf(stderr, "\n");
+  if (state == nullptr || state->cuckoo == nullptr) {
+    fprintf(stderr, "  route_state=null\n");
+    return;
+  }
+  const std::string lookup_key =
+      MakeSlabLookupKey(db->DefaultColumnFamily()->GetID(), key);
+  const SlabKeyHash hash = SlabHash(lookup_key, engine->route_states()->hash_seed());
+  const SlabLookupResult hit = state->cuckoo->Lookup(lookup_key, hash);
+  fprintf(stderr, "  cuckoo found=%d trusted=%d kse=%u shift=%llu\n",
+          hit.found, state->cuckoo_trusted, static_cast<unsigned>(hit.kse),
+          static_cast<unsigned long long>(state->sink_shift));
+  if (hit.found) {
+    const KeyLocation loc = snapshot->LocateKse(route, hit.kse);
+    const SstRef* ref =
+        loc.level < snapshot->num_levels()
+            ? snapshot->SstAt(loc.level, loc.partition, loc.position)
+            : nullptr;
+    fprintf(stderr,
+            "  location level=%u partition=%llu position=%llu file=%llu\n",
+            loc.level, static_cast<unsigned long long>(loc.partition),
+            static_cast<unsigned long long>(loc.position),
+            static_cast<unsigned long long>(ref == nullptr ? 0
+                                                           : ref->file_number));
+  }
+  // Where does the full-L0 oracle find the key (if anywhere)? Distinguishes
+  // a wrong KSE location from genuinely missing data.
+  {
+    ColumnFamilyData* cfd =
+        static_cast_with_check<ColumnFamilyHandleImpl>(
+            db->DefaultColumnFamily())
+            ->cfd();
+    SuperVersion* sv = impl->GetAndRefSuperVersion(cfd);
+    ReadOptions ro;
+    PinnableSlice oracle_value;
+    Status os = engine->FullL0OracleGet(ro, sv, kMaxSequenceNumber, key,
+                                        &oracle_value, nullptr);
+    fprintf(stderr, "  oracle status=%s value_len=%zu\n",
+            os.ToString().c_str(), oracle_value.size());
+    impl->ReturnAndCleanupSuperVersion(cfd, sv);
+    // Which L0 file (newest first) actually holds the key?
+    {
+      ro.total_order_seek = true;
+      Arena arena;
+      for (const auto* f : cfd->current()->storage_info()->LevelFiles(0)) {
+        FileOptions fopts;
+        InternalIterator* it = cfd->table_cache()->NewIterator(
+            ro, fopts, cfd->internal_comparator(),
+            *f, nullptr, nullptr, nullptr, nullptr,
+            TableReaderCaller::kUserIterator, &arena, false, 0, 0, nullptr,
+            nullptr, false);
+        ScopedArenaIterator holder(it);
+        LookupKey lkey(Slice(key), kMaxSequenceNumber);
+        it->Seek(lkey.internal_key());
+        bool found = false;
+        ParsedInternalKey pik;
+        pik.sequence = 0;
+        if (it->Valid()) {
+          if (ParseInternalKey(it->key(), &pik, false).ok() &&
+              cfd->user_comparator()->Compare(pik.user_key, key) == 0) {
+            found = true;
+          }
+        }
+        fprintf(stderr, "  file=%llu has_key=%d seq=%llu\n",
+                static_cast<unsigned long long>(f->fd.GetNumber()),
+                found ? 1 : 0,
+                (unsigned long long)pik.sequence);
+        if (found) break;
+      }
+    }
+  }
+}
+
+std::string FixedField(const char* prefix, uint64_t n) {
+  std::string out(kFieldBytes, 'x');
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%s%016llx", prefix,
+           static_cast<unsigned long long>(n));
+  const size_t len = std::min(out.size(), strlen(buf));
+  out.replace(0, len, buf, len);
+  return out;
+}
+
+Options MakeOptions(const std::string& /*path*/) {
+  Options o;
+  o.create_if_missing = true;
+  o.disable_auto_compactions = true;
+  o.write_buffer_size = 4 << 20;
+  o.max_write_buffer_number = 3;
+  o.level0_slowdown_writes_trigger = 1 << 20;
+  o.level0_stop_writes_trigger = 1 << 24;
+  o.level0_file_num_compaction_trigger = 1 << 24;
+  o.target_file_size_base = 4 << 20;
+  o.target_file_size_multiplier = 1;
+  o.epoch_slab_options.enable_epoch_system = true;
+  o.epoch_slab_options.enable_epoch_slab = true;
+  o.epoch_slab_options.fanout = 4;
+  o.epoch_slab_options.non_bottom_stages = 2;
+  o.epoch_slab_options.max_pending_groups = 128;
+  o.epoch_slab_options.target_file_size = 4 << 20;
+  // The full-L0 oracle re-reads every key through a merging iterator over all
+  // physical L0 files, which is O(L0) per Get. It is a correctness oracle for
+  // small runs (the diff driver keeps it always on); enable it here explicitly
+  // with EPOCH_STRESS_ORACLE=1 when debugging the engine itself.
+  if (const char* oracle = getenv("EPOCH_STRESS_ORACLE");
+      oracle != nullptr && std::string(oracle) == "1") {
+    o.epoch_slab_options.verify_against_full_l0_oracle = true;
+  }
+  return o;
+}
+
+bool CheckGet(DB* db, const std::string& key, const std::string& want,
+              uint64_t i, const char* phase) {
+  std::string got;
+  Status s = db->Get(ReadOptions(), key, &got);
+  if (!s.ok() || got != want) {
+    fprintf(stderr,
+            "FAIL %s op=%llu key=%s status=%s got_size=%zu want_size=%zu\n",
+            phase, static_cast<unsigned long long>(i), key.c_str(),
+            s.ToString().c_str(), got.size(), want.size());
+    DumpFailedKey(db, key);
+    return false;
+  }
+  return true;
+}
+
+bool VerifyAllFinal(DB* db, const std::vector<std::string>& expected) {
+  std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
+  uint64_t count = 0;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    if (count >= expected.size()) {
+      fprintf(stderr, "FAIL final iterator has extra key at %llu\n",
+              static_cast<unsigned long long>(count));
+      return false;
+    }
+    const std::string want_key = FixedField("key", count);
+    if (it->key().ToString() != want_key ||
+        it->value().ToString() != expected[count]) {
+      fprintf(stderr, "FAIL final iterator index=%llu key=%s\n",
+              static_cast<unsigned long long>(count),
+              it->key().ToString().c_str());
+      return false;
+    }
+    ++count;
+  }
+  if (!it->status().ok() || count != expected.size()) {
+    fprintf(stderr, "FAIL final iterator status=%s count=%llu want=%zu\n",
+            it->status().ToString().c_str(),
+            static_cast<unsigned long long>(count), expected.size());
+    return false;
+  }
+  return true;
+}
+
+void PrintSlabStats(DB* db, const char* phase) {
+  auto* impl = static_cast<DBImpl*>(db);
+  auto* states = impl ? impl->epoch_route_states() : nullptr;
+  if (!states) {
+    fprintf(stderr, "route stats phase=%s unavailable (engine disabled)\n",
+            phase);
+    return;
+  }
+  fprintf(stderr, "route stats phase=%s manifest_only=1\n", phase);
+}
+
+bool ProbeAll(DB* db, const std::vector<std::string>& expected,
+              const char* phase) {
+  constexpr int kReaders = 4;
+  std::atomic<uint64_t> completed{0};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  readers.reserve(kReaders);
+  for (int t = 0; t < kReaders; ++t) {
+    readers.emplace_back([&, t]() {
+      for (uint64_t key_id = t; key_id < expected.size() && !failed.load();
+           key_id += kReaders) {
+        if (!CheckGet(db, FixedField("key", key_id), expected[key_id], key_id,
+                      phase)) {
+          failed.store(true);
+          return;
+        }
+        const uint64_t done = completed.fetch_add(1) + 1;
+        if (done % 1000000 == 0) {
+          fprintf(stderr, "%s reads=%llu\n", phase,
+                  (unsigned long long)done);
+        }
+      }
+    });
+  }
+  for (auto& reader : readers) reader.join();
+  return !failed.load() && completed.load() == expected.size();
+}
+
+bool ProbeMissing(DB* db, uint64_t count, const char* phase) {
+  std::vector<std::string> missing(count);
+  for (uint64_t i = 0; i < count; ++i) missing[i] = FixedField("missing", i);
+  std::atomic<uint64_t> completed{0};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) readers.emplace_back([&, t]() {
+    for (uint64_t i = t; i < count && !failed.load(); i += 4) {
+      std::string got;
+      Status s = db->Get(ReadOptions(), missing[i], &got);
+      if (!s.IsNotFound()) { failed.store(true); return; }
+      completed.fetch_add(1);
+    }
+  });
+  for (auto& r : readers) r.join();
+  fprintf(stderr, "%s missing_reads=%llu\n", phase,
+          (unsigned long long)completed.load());
+  return !failed.load() && completed.load() == count;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const uint64_t key_count = argc > 1 ? strtoull(argv[1], nullptr, 10)
+                                      : kDefaultKeyCount;
+  const int thread_count = argc > 2 ? atoi(argv[2]) : kDefaultThreads;
+  const std::string path = argc > 3 ? argv[3] : "/tmp/epoch_insert_stress";
+  if (key_count == 0 || thread_count <= 0 ||
+      key_count % static_cast<uint64_t>(thread_count) != 0) {
+    fprintf(stderr, "key_count must be positive and divisible by threads\n");
+    return 1;
+  }
+  Options options = MakeOptions(path);
+  Status s = DestroyDB(path, options);
+  if (!s.ok() && !s.IsNotFound()) {
+    fprintf(stderr, "destroy failed: %s\n", s.ToString().c_str());
+    return 1;
+  }
+
+  std::vector<std::string> expected(key_count);
+  DB* raw = nullptr;
+  s = DB::Open(options, path, &raw);
+  if (!s.ok()) {
+    fprintf(stderr, "open failed: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  std::unique_ptr<DB> db(raw);
+  fprintf(stderr,
+          "epoch insert stress: keys=%llu threads=%d key/value=%zu target_sst=4MB\n",
+          static_cast<unsigned long long>(key_count), thread_count, kFieldBytes);
+
+  const auto start = std::chrono::steady_clock::now();
+  std::atomic<uint64_t> completed{0};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> workers;
+  workers.reserve(thread_count);
+  const uint64_t per_thread = key_count / thread_count;
+  for (int t = 0; t < thread_count; ++t) {
+    workers.emplace_back([&, t]() {
+      const uint64_t begin = per_thread * static_cast<uint64_t>(t);
+      const uint64_t end = begin + per_thread;
+      for (uint64_t key_id = begin; key_id < end && !failed.load(); ++key_id) {
+        const std::string key = FixedField("key", key_id);
+        const std::string value = FixedField("value", key_id);
+        Status ps = db->Put(WriteOptions(), key, value);
+        if (!ps.ok() || !CheckGet(db.get(), key, value, key_id, "immediate")) {
+          failed.store(true);
+          return;
+        }
+        expected[key_id] = value;
+        const uint64_t done = completed.fetch_add(1) + 1;
+        if (done % kFlushEvery == 0) {
+          const uint64_t elapsed = static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - start)
+                  .count());
+          fprintf(stderr, "progress inserts=%llu elapsed_ms=%llu\n",
+                  static_cast<unsigned long long>(done),
+                  static_cast<unsigned long long>(elapsed / 1000));
+        }
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  if (failed.load() || completed.load() != key_count) {
+    fprintf(stderr, "FAIL concurrent inserts completed=%llu want=%llu\n",
+            static_cast<unsigned long long>(completed.load()),
+            static_cast<unsigned long long>(key_count));
+    return 1;
+  }
+
+  FlushOptions fo;
+  fo.wait = true;
+  s = db->Flush(fo);
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL final flush: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  for (int i = 0; i < 60; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+  if (!VerifyAllFinal(db.get(), expected)) return 1;
+  if (!ProbeAll(db.get(), expected, "full_scan")) return 1;
+  if (!ProbeMissing(db.get(), 100000, "full_scan")) return 1;
+  // Drain epoch carries before closing so the reopened DB starts from a
+  // settled bottom state instead of a giant physical L0.
+  {
+    auto* impl = static_cast<DBImpl*>(db.get());
+    if (impl != nullptr && impl->epoch_engine() != nullptr) {
+      Status ds = impl->epoch_engine()->WaitForCompactionDrain(300000);
+      fprintf(stderr, "pre-close drain: %s\n", ds.ToString().c_str());
+    }
+  }
+  PrintSlabStats(db.get(), "before_close");
+  s = db->Close();
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL close: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  db.reset();
+
+  s = DB::Open(options, path, &raw);
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL reopen: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  db.reset(raw);
+  {
+    auto* impl = static_cast<DBImpl*>(db.get());
+    if (impl != nullptr && impl->epoch_engine() != nullptr) {
+      impl->epoch_engine()->WaitForCompactionDrain(300000).PermitUncheckedError();
+    }
+  }
+  if (!VerifyAllFinal(db.get(), expected)) return 1;
+  if (!ProbeAll(db.get(), expected, "reopened_full_scan")) return 1;
+  if (!ProbeMissing(db.get(), 100000, "reopened_full_scan")) return 1;
+  PrintSlabStats(db.get(), "after_reopen");
+  fprintf(stderr, "PASS: %llu inserts, %llu final keys, %d threads\n",
+          static_cast<unsigned long long>(key_count),
+          static_cast<unsigned long long>(key_count), thread_count);
+  db->Close();
+  return 0;
+}

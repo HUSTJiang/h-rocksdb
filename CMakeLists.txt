@@ -706,6 +706,11 @@ set(SOURCES
         db/db_impl/db_impl_experimental.cc
         db/db_impl/db_impl_readonly.cc
         db/db_impl/db_impl_secondary.cc
+        db/epoch/epoch_algebra.cc
+        db/epoch/epoch_engine.cc
+        db/epoch/epoch_manifest_records.cc
+        db/epoch/epoch_partition_index.cc
+        db/epoch/partition_map.cc
         db/db_info_dumper.cc
         db/db_iter.cc
         db/dbformat.cc
@@ -840,6 +845,8 @@ set(SOURCES
         table/cuckoo/cuckoo_table_builder.cc
         table/cuckoo/cuckoo_table_factory.cc
         table/cuckoo/cuckoo_table_reader.cc
+        table/epoch_slab/route_latest_index.cc
+        table/epoch_slab/route_state_manager.cc
         table/format.cc
         table/get_context.cc
         table/iterator.cc
@@ -1203,7 +1210,7 @@ else()
 endif()
 
 option(WITH_JNI "build with JNI" OFF)
-# Tests are excluded from Release builds
+# The general test suite still follows the historical Debug-only policy.
 CMAKE_DEPENDENT_OPTION(WITH_TESTS "build with tests" ON
   "CMAKE_BUILD_TYPE STREQUAL Debug" OFF)
 option(WITH_BENCHMARK_TOOLS "build with benchmarks" ON)
@@ -1560,7 +1567,7 @@ if(WITH_TESTS)
         gtest_discover_tests(${exename} DISCOVERY_TIMEOUT 120)
         add_dependencies(check ${exename}${ARTIFACT_SUFFIX})
       endif()
-  endforeach(sourcefile ${TESTS})
+endforeach(sourcefile ${TESTS})
 
   if(WIN32)
     # C executables must link to a shared object
@@ -1620,6 +1627,36 @@ if(WITH_BENCHMARK_TOOLS)
     utilities/persistent_cache/hash_table_bench.cc)
   target_link_libraries(hash_table_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
+endif()
+
+# The KSE route-state test has no dependency on Debug-only DBImpl TEST_*
+# hooks, so keep it available in optimized builds as well. It is intentionally
+# a standalone target rather than part of the general Release test suite.
+if(WITH_BENCHMARK_TOOLS)
+  add_executable(epoch_kse_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_kse_test.cc)
+  target_link_libraries(epoch_kse_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(epoch_kse_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME epoch_kse_test)
+
+  add_executable(route_state_manager_test${ARTIFACT_SUFFIX}
+    table/epoch_slab/route_state_manager_test.cc)
+  target_link_libraries(route_state_manager_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(route_state_manager_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME route_state_manager_test)
+
+  # The epoch publication tests rely on TEST_SYNC_POINT parking, which is a
+  # no-op in NDEBUG builds, so only build them for debug configurations.
+  if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT NDEBUG)
+    add_executable(epoch_publication_test${ARTIFACT_SUFFIX}
+      db/epoch/epoch_publication_test.cc)
+    target_link_libraries(epoch_publication_test${ARTIFACT_SUFFIX}
+      testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+    set_target_properties(epoch_publication_test${ARTIFACT_SUFFIX}
+      PROPERTIES OUTPUT_NAME epoch_publication_test)
+  endif()
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

@@ -23,6 +23,7 @@
 #include "rocksdb/customizable.h"
 #include "rocksdb/data_structure.h"
 #include "rocksdb/env.h"
+#include "rocksdb/epoch_slab_options.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/gaussdb/xlog.h"
 #include "rocksdb/listener.h"
@@ -1489,6 +1490,14 @@ struct DBOptions {
   // Default: false
   bool skip_delete_obsolete_files_on_db_open = false;
   bool skip_delete_obsolete_files_on_db_close = false; // not used right now
+
+  // Epoch-Slab LSM engine options (docs/hash_slab.md). When
+  // `enable_epoch_system` is set, the default column family is managed by
+  // the epoch engine: all point reads route through the engine, flushes
+  // compaction epoch state in the MANIFEST, and a background compaction thread moves
+  // data down the radix tree. The engine requires bytewise comparators,
+  // no merge operator, no user timestamps, and disable_auto_compactions.
+  EpochSlabOptions epoch_slab_options;
 };
 
 // Options to control the behavior of a database (passed to DB::Open)

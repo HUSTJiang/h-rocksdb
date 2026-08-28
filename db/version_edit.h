@@ -9,6 +9,7 @@
 
 #pragma once
 #include <algorithm>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -28,6 +29,10 @@
 #include "rocksdb/metadata.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace epoch {
+struct FlushEpochDelta;
+}  // namespace epoch
 
 // Tag numbers for serialized VersionEdit.  These numbers are written to
 // disk and should not be changed. The number should be forward compatible so
@@ -74,6 +79,11 @@ enum Tag : uint32_t {
   kWalDeletion2,
 
   kXlogLsn,
+
+  // Epoch-Slab LSM manifest records (docs/hash_slab.md sections 13.1/13.2):
+  // a framed stream of typed epoch records (bundle/lane/slab/committed
+  // state) carried atomically with the file edits of the same VersionEdit.
+  kEpochSlabRecords = 950,
 };
 
 enum NewFileCustomTag : uint32_t {
@@ -279,7 +289,7 @@ struct FileMetaData {
                const std::string& _file_checksum_func_name,
                UniqueId64x2 _unique_id,
                const uint64_t _compensated_range_deletion_size,
-               const std::string& _origin_name = std::string())
+               const std::string& = std::string())
       : fd(file, file_path_id, file_size, smallest_seq, largest_seq,
            non_zero_smallest_seq),
         smallest(smallest_key),
@@ -483,6 +493,32 @@ class VersionEdit {
   }
   bool HasLastSequence() const { return has_last_sequence_; }
   SequenceNumber GetLastSequence() const { return last_sequence_; }
+
+  // ---- Epoch-Slab LSM records (docs/hash_slab.md section 13) ----
+  void SetEpochSlabRecords(const std::string& records) {
+    has_epoch_slab_records_ = true;
+    epoch_slab_records_ = records;
+  }
+  bool HasEpochSlabRecords() const { return has_epoch_slab_records_; }
+  const std::string& GetEpochSlabRecords() const {
+    return epoch_slab_records_;
+  }
+
+  // ---- Epoch flush delta (process-internal attachment only) ----
+  // The immutable FlushEpochDelta produced by
+  // EpochFlushContext::BuildAndStage() rides on the flush's memtable edit
+  // until the committing thread finalizes it inside the epoch writer gate
+  // (docs/epoch_publication_consistency.md sections 6.4 and 6.5). It is
+  // deliberately NOT a Manifest-encoded field: the final
+  // EpochManifestRecords are what reach the Manifest, encoded into
+  // kEpochSlabRecords at finalize time.
+  void SetEpochFlushDelta(
+      std::shared_ptr<epoch::FlushEpochDelta> delta) {
+    epoch_flush_delta_ = std::move(delta);
+  }
+  const std::shared_ptr<epoch::FlushEpochDelta>& GetEpochFlushDelta() const {
+    return epoch_flush_delta_;
+  }
 
   // Delete the specified table file from the specified level.
   void DeleteFile(int level, uint64_t file) {
@@ -808,6 +844,10 @@ class VersionEdit {
 
   bool has_xlog_lsn_ = false;
   uint64_t xlog_lsn_ = 0;
+
+  bool has_epoch_slab_records_ = false;
+  std::string epoch_slab_records_;
+  std::shared_ptr<epoch::FlushEpochDelta> epoch_flush_delta_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

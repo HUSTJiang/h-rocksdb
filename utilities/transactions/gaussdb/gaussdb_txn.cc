@@ -168,7 +168,7 @@ Status GaussdbTxn::Merge(ColumnFamilyHandle* column_family, const Slice& key,
 }
 
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
-                          const bool assume_tracked) {
+                          const bool /*assume_tracked*/) {
   return HandleWrite([&]() {
     Status s = GetBatchForWrite()->Delete(column_family, key);
     if (s.ok()) {
@@ -180,7 +180,7 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
 
 Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
                           const SliceParts& key,
-                          const bool assume_tracked) {
+                          const bool /*assume_tracked*/) {
   return HandleWrite([&]() {
     Status s = GetBatchForWrite()->Delete(column_family, key);
     if (s.ok()) {
@@ -192,7 +192,7 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
 
 Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const Slice& key,
-                                const bool assume_tracked) {
+                                const bool /*assume_tracked*/) {
   return HandleWrite([&]() {
     Status s = TransactionBaseImpl::GetBatchForWrite()->SingleDelete(column_family, key);
     if (s.ok()) {
@@ -204,7 +204,7 @@ Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
 
 Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const SliceParts& key,
-                                const bool assume_tracked) {
+                                const bool /*assume_tracked*/) {
   return HandleWrite([&]() {
     Status s = TransactionBaseImpl::GetBatchForWrite()->SingleDelete(column_family, key);
     if (s.ok()) {

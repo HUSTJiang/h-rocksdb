@@ -16,6 +16,9 @@ if(WITH_TOOLS)
     db_sanity_test.cc
     write_stress.cc
     db_repl_stress.cc
+    epoch_insert_stress.cc
+    epoch_diff_driver.cc
+    epoch_unit_driver.cc
     dump/rocksdb_dump.cc
     dump/rocksdb_undump.cc)
   foreach(src ${TOOLS})

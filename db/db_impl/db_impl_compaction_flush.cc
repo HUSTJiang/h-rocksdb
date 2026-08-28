@@ -11,6 +11,7 @@
 
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
+#include "db/epoch/epoch_engine.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
 #include "file/sst_file_manager_impl.h"
@@ -250,6 +251,9 @@ Status DBImpl::FlushMemTableToOutputFile(
   // num_flush_not_started_ needs to be rollback.
   TEST_SYNC_POINT("DBImpl::FlushMemTableToOutputFile:BeforePickMemtables");
   if (s.ok()) {
+    if (epoch_engine_ != nullptr && epoch_engine_->column_family() == cfd) {
+      flush_job.SetEpochContext(epoch_engine_.get());
+    }
     flush_job.PickMemTable();
     need_cancel = true;
   }
@@ -278,6 +282,12 @@ Status DBImpl::FlushMemTableToOutputFile(
   }
 
   if (s.ok()) {
+    // The flush epoch is now installed: release the flush context and
+    // update compaction scheduling / backpressure (db mutex held).
+    if (epoch_engine_ != nullptr &&
+        epoch_engine_->column_family() == cfd) {
+      epoch_engine_->FlushInstallDoneLocked(flush_job.GetEpochContext());
+    }
     InstallSuperVersionAndScheduleWork(cfd, superversion_context,
                                        mutable_cf_options);
     if (made_progress) {

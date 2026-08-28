@@ -178,6 +178,21 @@ class CompactionJob {
   // REQUIRED: mutex held
   // Prepare for the compaction by setting up boundaries for each subcompaction
   void Prepare();
+  // Set deterministic user-key boundaries before Prepare(). Epoch
+  // compaction uses this to keep each route in its own subcompaction while
+  // retaining the standard merge and tombstone processing.
+  void SetSubcompactionBoundaries(std::vector<std::string> boundaries);
+  // Epoch compaction may retain consumed input files in the physical Version
+  // until Slab retirement. Give its replacement outputs a distinct epoch so
+  // VersionBuilder does not reject the intentionally overlapping graveyard.
+  void SetOutputEpochNumber(uint64_t epoch_number) {
+    output_epoch_number_ = epoch_number;
+  }
+  // Optional Epoch sink hook. Records the user keys that survive the native
+  // CompactionIterator so Cuckoo retirement can be limited to affected keys.
+  void SetProcessedUserKeys(std::vector<std::string>* keys) {
+    processed_user_keys_ = keys;
+  }
   // REQUIRED mutex not held
   // Launch threads for each subcompaction and wait for them to finish. After
   // that, verify table is usable and finally do bookkeeping to unify
@@ -187,6 +202,14 @@ class CompactionJob {
   // REQUIRED: mutex held
   // Add compaction input/output to the current version
   Status Install(const MutableCFOptions& mutable_cf_options);
+  // Same as Install(), but append the compaction edits to an externally
+  // prepared VersionEdit. This lets Epoch metadata and SST replacement share
+  // one manifest transaction.
+  Status InstallInto(const MutableCFOptions& mutable_cf_options,
+                     VersionEdit* edit);
+
+  // Output metadata produced by Run(), before Install/InstallInto().
+  std::vector<std::pair<int, FileMetaData>> GetOutputFiles() const;
 
   // Return the IO status
   IOStatus io_status() const { return io_status_; }
@@ -216,6 +239,9 @@ class CompactionJob {
   IOStatus io_status_;
 
   CompactionJobStats* compaction_job_stats_;
+  VersionEdit* install_edit_override_ = nullptr;
+  uint64_t output_epoch_number_ = 0;
+  std::vector<std::string>* processed_user_keys_ = nullptr;
 
  private:
   friend class CompactionJobTestBase;
@@ -317,6 +343,7 @@ class CompactionJob {
   bool measure_io_stats_;
   // Stores the Slices that designate the boundaries for each subcompaction
   std::vector<std::string> boundaries_;
+  bool custom_boundaries_ = false;
   Env::Priority thread_pri_;
   std::string full_history_ts_low_;
   std::string trim_ts_;

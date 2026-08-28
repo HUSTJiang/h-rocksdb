@@ -1334,6 +1334,24 @@ write_stress: $(OBJ_DIR)/tools/write_stress.o $(LIBRARY)
 db_sanity_test: $(OBJ_DIR)/tools/db_sanity_test.o $(LIBRARY)
 	$(AM_LINK)
 
+epoch_diff_driver: $(OBJ_DIR)/tools/epoch_diff_driver.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_insert_stress: $(OBJ_DIR)/tools/epoch_insert_stress.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_unit_driver: $(OBJ_DIR)/tools/epoch_unit_driver.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_kse_test: $(OBJ_DIR)/db/epoch/epoch_kse_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_get_repro: $(OBJ_DIR)/db/epoch/epoch_get_repro.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+route_state_manager_test: $(OBJ_DIR)/table/epoch_slab/route_state_manager_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
 db_repl_stress: $(OBJ_DIR)/tools/db_repl_stress.o $(LIBRARY)
 	$(AM_LINK)
 

@@ -23,6 +23,7 @@
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/db_impl/db_impl.h"
+#include "db/epoch/epoch_partition_index.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
@@ -1309,6 +1310,12 @@ void ColumnFamilyData::InstallSuperVersion(
   SuperVersion* new_superversion = sv_context->new_superversion.release();
   new_superversion->mutable_cf_options = mutable_cf_options;
   new_superversion->Init(this, mem_, imm_.current(), current_);
+  // Pair the SuperVersion with the committed EpochSnapshot. Under the db
+  // mutex, current_ and epoch_snapshot_ are updated by the epoch engine in
+  // the same install transaction, so this copies a consistent physical /
+  // logical view pair (docs/epoch_publication_consistency.md section 7.1).
+  // Non-epoch column families keep a null snapshot.
+  new_superversion->epoch_snapshot = epoch_snapshot_;
   SuperVersion* old_superversion = super_version_;
   super_version_ = new_superversion;
   ++super_version_number_;

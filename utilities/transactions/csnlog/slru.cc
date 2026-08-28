@@ -291,7 +291,7 @@ int SlruCtlData::SimpleLruZeroPage(int64_t pageno, bool *pbZeroPage)
             (shared->page_status[slotno] == SLRU_PAGE_VALID && !shared->page_dirty[slotno]))) {
             ROCKS_LOG_FATAL(log,
                 "slru zero page under %s, page(%lld) in slot(%d) status(%d) | number(%lld) | dirty(%d) is wrong.",
-                this->Dir, pageno, slotno, shared->page_status[slotno], shared->page_number[slotno],
+                this->Dir, (long long)pageno, slotno, shared->page_status[slotno], (long long)shared->page_number[slotno],
                 shared->page_dirty[slotno]);
             abort();
         }
@@ -406,7 +406,7 @@ Status SlruCtlData::SimpleLruReadPage(int64_t pageNo, bool writeOk, uint64_t lsn
         if (!(shared->page_status[slotNo] == SLRU_PAGE_EMPTY ||
             (shared->page_status[slotNo] == SLRU_PAGE_VALID && !shared->page_dirty[slotNo]))) {
             ROCKS_LOG_FATAL(log, "slru read page under %s, page(%lld) in slot(%d) status(%d) | dirty(%d) is wrong, lsn %lld",
-                this->Dir, pageNo, slotNo, shared->page_status[slotNo], shared->page_dirty[slotNo], lsn);
+                this->Dir, (long long)pageNo, slotNo, shared->page_status[slotNo], shared->page_dirty[slotNo], (unsigned long long)lsn);
             abort();
         }
 
@@ -431,8 +431,8 @@ Status SlruCtlData::SimpleLruReadPage(int64_t pageNo, bool writeOk, uint64_t lsn
             !shared->page_dirty[slotNo])) {
             ROCKS_LOG_FATAL(log,
                 "slru read page under %s, page(%lld) in slot(%d) status(%d) | number(%lld) | dirty(%d) is wrong, lsn %lld",
-                this->Dir, pageNo, slotNo, shared->page_status[slotNo], shared->page_number[slotNo],
-                shared->page_dirty[slotNo], lsn);
+                this->Dir, (long long)pageNo, slotNo, shared->page_status[slotNo], (long long)shared->page_number[slotNo],
+                shared->page_dirty[slotNo], (unsigned long long)lsn);
             abort();
         }
 
@@ -553,7 +553,7 @@ Status SlruCtlData::SlruInternalWritePage(int slotno, SlruFlush fdata)
 
     if (!(shared->page_number[slotno] == pageno && shared->page_status[slotno] == SLRU_PAGE_WRITE_IN_PROGRESS)) {
         ROCKS_LOG_FATAL(log, "slru write page under %s, page(%lld) in slot(%d) status(%d) | number(%lld) | dirty(%d) is wrong",
-            this->Dir, pageno, slotno, shared->page_status[slotno], shared->page_number[slotno],
+            this->Dir, (long long)pageno, slotno, shared->page_status[slotno], (long long)shared->page_number[slotno],
             shared->page_dirty[slotno]);
         abort();
     }
@@ -620,7 +620,7 @@ bool SlruCtlData::SlruPhysicalReadPage(int64_t pageNo, int slotNo)
         }
 
         ROCKS_LOG_INFO(log, "file \"%s\" doesn't exist, zero page %lld in buffer",
-                        path, pageNo);
+                        path, (long long)pageNo);
         memset(shared->page_buffer[slotNo], 0, BLCKSZ);
         return true;
     }
@@ -1158,7 +1158,7 @@ restart:
 
     shared->controlLock.UnLock();
 
-    ROCKS_LOG_INFO(log, "remove old segments(<%lld) under %s", cutoffPage, this->Dir);
+    ROCKS_LOG_INFO(log, "remove old segments(<%lld) under %s", (long long)cutoffPage, this->Dir);
 
     /* Now we can remove the old segment(s) */
     SlruScanDirectory(SlruScanDirCbDeleteCutoff, &cutoffPage);
