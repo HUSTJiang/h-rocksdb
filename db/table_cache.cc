@@ -9,6 +9,9 @@
 
 #include "db/table_cache.h"
 
+#include <atomic>
+#include <cstdlib>
+
 #include "db/dbformat.h"
 #include "db/range_tombstone_fragmenter.h"
 #include "db/snapshot_impl.h"
@@ -45,6 +48,29 @@
 // clang-format on
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+std::atomic<uint64_t> g_point_sst_get_count{0};
+std::atomic<uint64_t> g_range_sst_get_count{0};
+const bool kCollectSstGetStats =
+    std::getenv("EPOCH_SLAB_COLLECT_STATS") != nullptr;
+}
+
+uint64_t TableCache::GetPointSstGetCount() {
+  return g_point_sst_get_count.load(std::memory_order_relaxed);
+}
+
+uint64_t TableCache::GetRangeSstGetCount() {
+  return g_range_sst_get_count.load(std::memory_order_relaxed);
+}
+
+void TableCache::ResetRangeSstGetCount() {
+  g_range_sst_get_count.store(0, std::memory_order_relaxed);
+}
+
+void TableCache::ResetPointSstGetCount() {
+  g_point_sst_get_count.store(0, std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -309,6 +335,9 @@ Status TableCache::GetRangeTombstoneIterator(
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta,
     std::unique_ptr<FragmentedRangeTombstoneIterator>* out_iter) {
+  if (kCollectSstGetStats) {
+    g_range_sst_get_count.fetch_add(1, std::memory_order_relaxed);
+  }
   assert(out_iter);
   const FileDescriptor& fd = file_meta.fd;
   Status s;
@@ -405,6 +434,9 @@ Status TableCache::Get(
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     HistogramImpl* file_read_hist, bool skip_filters, int level,
     size_t max_file_size_for_l0_meta_pin) {
+  if (kCollectSstGetStats) {
+    g_point_sst_get_count.fetch_add(1, std::memory_order_relaxed);
+  }
   auto& fd = file_meta.fd;
   std::string* row_cache_entry = nullptr;
   bool done = false;

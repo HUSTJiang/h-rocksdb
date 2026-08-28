@@ -50,6 +50,13 @@ class HistogramImpl;
 // ioptions.row_cache
 class TableCache {
  public:
+  // Process-wide diagnostic count of point-SST Get calls. This is deliberately
+  // below EpochEngine so leveling and all fallback paths are comparable.
+  static uint64_t GetPointSstGetCount();
+  static void ResetPointSstGetCount();
+  static uint64_t GetRangeSstGetCount();
+  static void ResetRangeSstGetCount();
+
   TableCache(const ImmutableOptions& ioptions,
              const FileOptions* storage_options, Cache* cache,
              BlockCacheTracer* const block_cache_tracer,

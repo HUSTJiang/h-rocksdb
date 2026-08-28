@@ -577,11 +577,39 @@ Status MemTableList::TryInstallMemtableFlushResults(
                                       to_delete, mu);
       };
       if (write_edits) {
-        // this can release and reacquire the mutex.
-        s = vset->LogAndApply(cfd, mutable_cf_options, edit_list, mu,
-                              db_directory, /*new_descriptor_log=*/false,
-                              /*column_family_options=*/nullptr,
-                              manifest_write_cb);
+        bool epoch_finalized = false;
+        Status finalize_status;
+        if (epoch_finalize_hook_ != nullptr) {
+          // Final epoch install transaction for this batch: enter the writer
+          // gate, finalize every attached flush delta in memtable commit
+          // order against the latest committed snapshot and encode the
+          // Manifest records into the edits (docs/
+          // epoch_publication_consistency.md section 6.4).
+          finalize_status = epoch_finalize_hook_(edit_list);
+          epoch_finalized = true;
+        }
+        if (finalize_status.ok()) {
+          // this can release and reacquire the mutex.
+          s = vset->LogAndApply(cfd, mutable_cf_options, edit_list, mu,
+                                db_directory, /*new_descriptor_log=*/false,
+                                /*column_family_options=*/nullptr,
+                                manifest_write_cb);
+        } else {
+          // The batch could not be finalized; nothing is written to the
+          // Manifest. Roll this batch back the same way a failed LogAndApply
+          // would be handled so the flush can retry.
+          ROCKS_LOG_BUFFER(log_buffer,
+                           "[%s] Level-0 commit failed: epoch finalize: %s",
+                           cfd->GetName().c_str(),
+                           finalize_status.ToString().c_str());
+          RemoveMemTablesOrRestoreFlags(finalize_status, cfd, batch_count,
+                                        log_buffer, to_delete, mu);
+        }
+        if (epoch_finalized) {
+          // Publish once on success, drop the private candidate on failure,
+          // and always exit the writer gate.
+          epoch_after_commit_hook_(finalize_status.ok() ? s : finalize_status);
+        }
       } else {
         // If write_edit is false (e.g: successful mempurge),
         // then remove old memtables, wake up manifest write queue threads,
@@ -600,6 +628,7 @@ Status MemTableList::TryInstallMemtableFlushResults(
       }
     }
   }
+  TEST_SYNC_POINT("MemTableList::TryInstallMemtableFlushResults:Done");
   commit_in_progress_ = false;
   return s;
 }

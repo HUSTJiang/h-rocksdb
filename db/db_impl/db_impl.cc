@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "db/db_impl/db_impl.h"
+#include "db/epoch/epoch_engine.h"
 
 #include <stdint.h>
 #ifdef OS_SOLARIS
@@ -136,6 +137,135 @@ CompressionType GetCompressionFlush(
 }
 
 namespace {
+
+// Epoch registry files are not an LSM level.  Their range tombstones must be
+// evaluated against every retained point version by sequence number, rather
+// than by the child level rules used by MergingIterator.
+class EpochRangeFilteredIterator final : public InternalIterator {
+ public:
+  struct Tombstone {
+    std::string start;
+    std::string end;
+    SequenceNumber seq;
+  };
+
+  EpochRangeFilteredIterator(InternalIterator* iter,
+                             const InternalKeyComparator* icmp,
+                             std::vector<Tombstone> tombstones,
+                             SequenceNumber sequence)
+      : iter_(iter),
+        icmp_(icmp),
+        tombstones_(std::move(tombstones)),
+        sequence_(sequence) {}
+
+  ~EpochRangeFilteredIterator() override {
+    if (iter_ != nullptr) {
+      // The wrapped iterator is allocated in the same arena as this wrapper.
+      iter_->~InternalIteratorBase<Slice>();
+    }
+  }
+
+  bool Valid() const override { return valid_ && iter_->Valid(); }
+  void SeekToFirst() override {
+    iter_->SeekToFirst();
+    SkipForward();
+  }
+  void SeekToLast() override {
+    iter_->SeekToLast();
+    SkipBackward();
+  }
+  void Seek(const Slice& target) override {
+    iter_->Seek(target);
+    SkipForward();
+  }
+  void SeekForPrev(const Slice& target) override {
+    iter_->SeekForPrev(target);
+    SkipBackward();
+  }
+  void Next() override {
+    iter_->Next();
+    SkipForward();
+  }
+  void Prev() override {
+    iter_->Prev();
+    SkipBackward();
+  }
+
+  Slice key() const override { return iter_->key(); }
+  Slice user_key() const override { return iter_->user_key(); }
+  Slice value() const override { return iter_->value(); }
+  Status status() const override { return iter_->status(); }
+  bool PrepareValue() override { return iter_->PrepareValue(); }
+  bool MayBeOutOfLowerBound() override {
+    return iter_->MayBeOutOfLowerBound();
+  }
+  IterBoundCheck UpperBoundCheckResult() override {
+    return iter_->UpperBoundCheckResult();
+  }
+  void SetPinnedItersMgr(PinnedIteratorsManager* mgr) override {
+    iter_->SetPinnedItersMgr(mgr);
+  }
+  bool IsKeyPinned() const override { return iter_->IsKeyPinned(); }
+  bool IsValuePinned() const override { return iter_->IsValuePinned(); }
+  Status GetProperty(std::string prop_name, std::string* prop) override {
+    return iter_->GetProperty(std::move(prop_name), prop);
+  }
+  void GetReadaheadState(ReadaheadFileInfo* info) override {
+    iter_->GetReadaheadState(info);
+  }
+  void SetReadaheadState(ReadaheadFileInfo* info) override {
+    iter_->SetReadaheadState(info);
+  }
+  bool IsDeleteRangeSentinelKey() const override {
+    return iter_->IsDeleteRangeSentinelKey();
+  }
+
+ private:
+  bool Covered(const Slice& internal_key) const {
+    ParsedInternalKey parsed;
+    if (!ParseInternalKey(internal_key, &parsed, false).ok()) {
+      return false;
+    }
+    for (const auto& tombstone : tombstones_) {
+      if (tombstone.seq > sequence_) {
+        continue;
+      }
+      if (tombstone.seq < parsed.sequence) {
+        continue;
+      }
+      if (icmp_->user_comparator()->Compare(Slice(tombstone.start),
+                                            parsed.user_key) <= 0 &&
+          icmp_->user_comparator()->Compare(parsed.user_key,
+                                            Slice(tombstone.end)) < 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void SkipForward() {
+    valid_ = true;
+    while (iter_->Valid() && Covered(iter_->key())) {
+      iter_->Next();
+    }
+    valid_ = iter_->Valid();
+  }
+
+  void SkipBackward() {
+    valid_ = true;
+    while (iter_->Valid() && Covered(iter_->key())) {
+      iter_->Prev();
+    }
+    valid_ = iter_->Valid();
+  }
+
+  InternalIterator* iter_;
+  const InternalKeyComparator* icmp_;
+  std::vector<Tombstone> tombstones_;
+  SequenceNumber sequence_;
+  bool valid_ = false;
+};
+
 void DumpSupportInfo(Logger* logger) {
   ROCKS_LOG_HEADER(logger, "Compression algorithms supported:");
   for (auto& compression : OptionsHelper::compression_type_string_map) {
@@ -244,8 +374,9 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
       atomic_flush_install_cv_(&mutex_),
       blob_callback_(immutable_db_options_.sst_file_manager.get(), &mutex_,
                      &error_handler_, &event_logger_,
-                     immutable_db_options_.listeners, dbname_),
-      lock_wal_count_(0) {
+      immutable_db_options_.listeners, dbname_),
+      lock_wal_count_(0),
+      epoch_slab_options_(options.epoch_slab_options) {
   // !batch_per_trx_ implies seq_per_batch_ because it is only unset for
   // WriteUnprepared, which should use seq_per_batch_.
   assert(batch_per_txn_ || seq_per_batch_);
@@ -543,6 +674,15 @@ Status DBImpl::MaybeReleaseTimestampedSnapshotsAndCheck() {
 }
 
 Status DBImpl::CloseHelper() {
+  // Epoch compaction owns iterators and TableCache/TableReader handles.  Stop and
+  // join its worker before beginning the normal DB shutdown sequence, which
+  // tears down Versions and other resources used by compaction execution.  The
+  // EpochEngine destructor also stops the thread, but CloseHelper runs first
+  // from DBImpl::~DBImpl; waiting until destruction is too late.
+  if (epoch_engine_ != nullptr) {
+    epoch_engine_->StopCompactionThread();
+  }
+
   // Guarantee that there is no background error recovery in progress before
   // continuing with the shutdown
   mutex_.Lock();
@@ -1891,6 +2031,7 @@ InternalIterator* DBImpl::NewInternalIterator(
       !read_options.total_order_seek &&
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
+  std::vector<EpochRangeFilteredIterator::Tombstone> epoch_tombstones;
   // Collect iterator for mutable memtable
   auto mem_iter = super_version->mem->NewIterator(read_options, arena);
   Status s;
@@ -1921,12 +2062,102 @@ InternalIterator* DBImpl::NewInternalIterator(
   if (s.ok()) {
     // Collect iterators for files in L0 - Ln
     if (read_options.read_tier != kMemtableTier) {
-      super_version->current->AddIterators(read_options, file_options_,
-                                           &merge_iter_builder,
-                                           allow_unprepared_value);
+      if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
+        // The KSE engine keeps consumed SSTs in the Version until recovery.
+        // The full physical history is merged here; the seq-aware wrapper
+        // below applies Epoch tombstones, which preserves snapshot
+        // correctness across scatter/sink rewrites.
+        std::set<uint64_t> files;
+        std::set<uint64_t> tombstone_only_files;
+        {
+          auto snapshot = epoch_engine_->current_snapshot();
+          for (const auto& fn : snapshot->TombstoneSsts()) {
+            tombstone_only_files.insert(fn.file_number);
+          }
+        }
+        std::map<uint64_t, FileMetaData> physical_meta;
+        for (int level = 0;
+             level < super_version->current->storage_info()->num_levels();
+             ++level) {
+          for (const auto* f :
+               super_version->current->storage_info()->LevelFiles(level)) {
+            physical_meta.emplace(f->fd.GetNumber(), *f);
+            files.insert(f->fd.GetNumber());
+          }
+        }
+        if (!read_options.ignore_range_deletions) {
+          for (uint64_t fn : files) {
+            auto pm = physical_meta.find(fn);
+            if (pm == physical_meta.end()) {
+              continue;
+            }
+            std::unique_ptr<FragmentedRangeTombstoneIterator> rit;
+            Status rs = cfd->table_cache()->GetRangeTombstoneIterator(
+                read_options, cfd->internal_comparator(), pm->second, &rit);
+            if (!rs.ok()) {
+              s = rs;
+              break;
+            }
+            if (rit == nullptr) {
+              continue;
+            }
+            rit->SeekToFirst();
+            while (rit->Valid()) {
+              const RangeTombstone t = rit->Tombstone();
+              epoch_tombstones.push_back(
+                  {t.start_key_.ToString(), t.end_key_.ToString(), t.seq_});
+              rit->Next();
+            }
+          }
+        }
+        for (uint64_t fn : files) {
+          auto pm = physical_meta.find(fn);
+          if (pm == physical_meta.end()) continue;
+          auto* meta = new (merge_iter_builder.GetArena()->AllocateAligned(
+              sizeof(FileMetaData))) FileMetaData(pm->second);
+          InternalIterator* table_iter = cfd->table_cache()->NewIterator(
+              read_options, file_options_, cfd->internal_comparator(), *meta,
+              /*range_del_agg=*/nullptr,
+              cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
+              cfd->internal_stats()->GetFileReadHist(0),
+              TableReaderCaller::kUserIterator, merge_iter_builder.GetArena(),
+              /*skip_filters=*/false, /*level=*/0,
+              /*max_file_size_for_l0_meta_pin=*/0,
+              /*smallest_compaction_key=*/nullptr,
+              /*largest_compaction_key=*/nullptr, allow_unprepared_value,
+              nullptr);
+          InternalIterator* point_iter = table_iter;
+          if (tombstone_only_files.count(fn) != 0) {
+            point_iter = NewEmptyInternalIterator<Slice>(
+                merge_iter_builder.GetArena());
+          }
+          if (read_options.ignore_range_deletions) {
+            merge_iter_builder.AddIterator(point_iter);
+          } else {
+            merge_iter_builder.AddPointAndTombstoneIterator(point_iter,
+                                                             nullptr);
+          }
+        }
+        if (!s.ok()) {
+          CleanupSuperVersion(super_version);
+          return NewErrorInternalIterator<Slice>(s, arena);
+        }
+      } else {
+        super_version->current->AddIterators(read_options, file_options_,
+                                             &merge_iter_builder,
+                                             allow_unprepared_value);
+      }
     }
     internal_iter = merge_iter_builder.Finish(
         read_options.ignore_range_deletions ? nullptr : db_iter);
+    if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family() &&
+        !read_options.ignore_range_deletions && !epoch_tombstones.empty()) {
+      auto* mem = merge_iter_builder.GetArena()->AllocateAligned(
+          sizeof(EpochRangeFilteredIterator));
+      internal_iter = new (mem) EpochRangeFilteredIterator(
+          internal_iter, &cfd->internal_comparator(),
+          std::move(epoch_tombstones), sequence);
+    }
     SuperVersionHandle* cleanup = new SuperVersionHandle(
         this, &mutex_, super_version,
         read_options.background_purge_on_iterator_cleanup ||
@@ -2128,6 +2359,54 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   }
   TEST_SYNC_POINT("DBImpl::GetImpl:3");
   TEST_SYNC_POINT("DBImpl::GetImpl:4");
+
+  // Epoch-Slab engine route (docs/hash_slab.md section 9): all point reads
+  // of the managed column family go through the engine, never Version::Get
+  // (physical L0 epoch ordering is untrustworthy for carries that produce
+  // standard L0 files).
+  if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
+    if (!get_impl_options.get_value || get_impl_options.columns != nullptr) {
+      ReturnAndCleanupSuperVersion(cfd, sv);
+      return Status::NotSupported(
+          "epoch slab: merge operands / wide columns are not supported");
+    }
+    const bool is_latest = read_options.snapshot == nullptr;
+    Status s = epoch_engine_->Get(read_options, sv, snapshot, is_latest, key,
+                                  get_impl_options.value,
+                                  get_impl_options.callback);
+    if (s.ok() && epoch_slab_options_.verify_against_full_l0_oracle &&
+        is_latest) {
+      PinnableSlice oracle_value;
+      Status os = epoch_engine_->FullL0OracleGet(read_options, sv, snapshot,
+                                                 key, &oracle_value,
+                                                 get_impl_options.callback);
+      if (!os.ok()) {
+        ReturnAndCleanupSuperVersion(cfd, sv);
+        return os;
+      }
+      const bool mismatch =
+          s.ok() != os.ok() ||
+          (s.ok() &&
+           get_impl_options.value->compare(oracle_value) != 0);
+      if (mismatch) {
+        std::fprintf(stderr,
+                     "epoch slab oracle mismatch key=%s engine=%s oracle=%s\n",
+                     key.ToString(true).c_str(), s.ToString().c_str(),
+                     os.ToString().c_str());
+        if (s.ok() && os.ok()) {
+          std::fprintf(stderr, "epoch slab oracle values engine=%s oracle=%s\n",
+                       get_impl_options.value->ToString().c_str(),
+                       oracle_value.ToString().c_str());
+        }
+        ReturnAndCleanupSuperVersion(cfd, sv);
+        return Status::Corruption(
+            "epoch slab: engine Get disagrees with full-L0 oracle");
+      }
+      s = os;
+    }
+    ReturnAndCleanupSuperVersion(cfd, sv);
+    return s;
+  }
 
   // Prepare to store a list of merge operations if merge occurs.
   MergeContext merge_context;
@@ -2986,6 +3265,21 @@ Status DBImpl::MultiGetImpl(
     if (kctx->timestamp) {
       kctx->timestamp->clear();
     }
+  }
+
+  // The epoch engine routes point reads through its own Get; the batched
+  // MultiGet shortcuts bypass it, so fall back to per-key GetImpl. GetImpl
+  // routes each key to the epoch engine or the standard path per CF.
+  if (epoch_engine_ != nullptr) {
+    for (size_t i = start_key; i < start_key + num_keys; i++) {
+      KeyContext* kctx = (*sorted_keys)[i];
+      GetImplOptions get_impl_options;
+      get_impl_options.column_family = kctx->column_family;
+      get_impl_options.get_value = true;
+      get_impl_options.value = kctx->value;
+      *kctx->s = GetImpl(read_options, *(kctx->key), get_impl_options);
+    }
+    return Status::OK();
   }
 
   // For each of the given keys, apply the entire "get" process as follows:
@@ -3954,6 +4248,10 @@ Options DBImpl::GetOptions(ColumnFamilyHandle* column_family) const {
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   return Options(BuildDBOptions(immutable_db_options_, mutable_db_options_),
                  cfh->cfd()->GetLatestCFOptions());
+}
+
+ROCKSDB_NAMESPACE::epoch::RouteStateManager* DBImpl::epoch_route_states() const {
+  return epoch_engine_ ? epoch_engine_->route_states() : nullptr;
 }
 
 DBOptions DBImpl::GetDBOptions() const {

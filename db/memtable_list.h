@@ -6,6 +6,7 @@
 #pragma once
 
 #include <deque>
+#include <functional>
 #include <limits>
 #include <list>
 #include <set>
@@ -285,6 +286,28 @@ class MemTableList {
       std::list<std::unique_ptr<FlushJobInfo>>* committed_flush_jobs_info,
       bool write_edits = true);
 
+  // ---- Epoch final install hooks (docs/
+  // epoch_publication_consistency.md sections 6.1 and 6.4) ----
+  // Set only for the epoch-managed column family. The finalize hook runs
+  // under the db mutex immediately before each batch's LogAndApply: it
+  // enters the epoch writer gate, finalizes the flush deltas attached to
+  // `edit_list` in memtable commit order and encodes the Manifest records.
+  // The completion hook runs under the db mutex right after (with the
+  // batch's status): it publishes the batch snapshot once on success,
+  // drops the private candidate on failure, and always exits the gate.
+  //
+  // Contract: whenever the finalize hook returns (ok or not), the completion
+  // hook is invoked exactly once with the resulting status. When the
+  // finalize hook is absent, the completion hook is never invoked.
+  using EpochFinalizeHook =
+      std::function<Status(const autovector<VersionEdit*>& edit_list)>;
+  using EpochCommitHook = std::function<void(const Status& s)>;
+  void SetEpochCommitHooks(EpochFinalizeHook finalize,
+                           EpochCommitHook after_commit) {
+    epoch_finalize_hook_ = std::move(finalize);
+    epoch_after_commit_hook_ = std::move(after_commit);
+  }
+
   // New memtables are inserted at the front of the list.
   // Takes ownership of the referenced held on *m by the caller of Add().
   // By default, adding memtables will flag that the memtable list needs to be
@@ -449,6 +472,10 @@ class MemTableList {
 
   // Cached value of current_->HasHistory().
   std::atomic<bool> current_has_history_;
+
+  // Epoch final install hooks; empty by default (non-epoch column families).
+  EpochFinalizeHook epoch_finalize_hook_;
+  EpochCommitHook epoch_after_commit_hook_;
 };
 
 // Installs memtable atomic flush results.

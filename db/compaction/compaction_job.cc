@@ -263,11 +263,11 @@ void CompactionJob::Prepare() {
   write_hint_ = cfd->CalculateSSTWriteHint(c->output_level());
   bottommost_level_ = c->bottommost_level();
 
-  if (c->ShouldFormSubcompactions()) {
+  if (c->ShouldFormSubcompactions() && !custom_boundaries_) {
     StopWatch sw(db_options_.clock, stats_, SUBCOMPACTION_SETUP_TIME);
     GenSubcompactionBoundaries();
   }
-  if (boundaries_.size() > 1) {
+  if (!boundaries_.empty()) {
     for (size_t i = 0; i <= boundaries_.size(); i++) {
       compact_->sub_compact_states.emplace_back(
           c, (i != 0) ? std::optional<Slice>(boundaries_[i - 1]) : std::nullopt,
@@ -344,6 +344,13 @@ void CompactionJob::Prepare() {
       }
     }
   }
+}
+
+void CompactionJob::SetSubcompactionBoundaries(
+    std::vector<std::string> boundaries) {
+  assert(compact_->sub_compact_states.empty());
+  boundaries_ = std::move(boundaries);
+  custom_boundaries_ = true;
 }
 
 uint64_t CompactionJob::GetSubcompactionsLimit() {
@@ -811,6 +818,20 @@ Status CompactionJob::Run() {
   }
   compact_->compaction->SetOutputTableProperties(std::move(tp));
 
+  if (processed_user_keys_ != nullptr) {
+    size_t key_count = 0;
+    for (const auto& state : compact_->sub_compact_states) {
+      key_count += state.epoch_processed_user_keys.size();
+    }
+    processed_user_keys_->reserve(processed_user_keys_->size() + key_count);
+    for (auto& state : compact_->sub_compact_states) {
+      processed_user_keys_->insert(
+          processed_user_keys_->end(),
+          std::make_move_iterator(state.epoch_processed_user_keys.begin()),
+          std::make_move_iterator(state.epoch_processed_user_keys.end()));
+    }
+  }
+
   // Finish up all book-keeping to unify the subcompaction results
   compact_->AggregateCompactionStats(compaction_stats_, *compaction_job_stats_);
   UpdateCompactionStats();
@@ -989,6 +1010,27 @@ Status CompactionJob::Install(const MutableCFOptions& mutable_cf_options) {
   return status;
 }
 
+Status CompactionJob::InstallInto(const MutableCFOptions& mutable_cf_options,
+                                  VersionEdit* edit) {
+  assert(edit != nullptr);
+  install_edit_override_ = edit;
+  Status s = Install(mutable_cf_options);
+  install_edit_override_ = nullptr;
+  return s;
+}
+
+std::vector<std::pair<int, FileMetaData>> CompactionJob::GetOutputFiles()
+    const {
+  std::vector<std::pair<int, FileMetaData>> result;
+  if (compact_ == nullptr) return result;
+  for (const auto& state : compact_->sub_compact_states) {
+    for (const auto& output : state.GetOutputs()) {
+      result.emplace_back(compact_->compaction->output_level(), output.meta);
+    }
+  }
+  return result;
+}
+
 void CompactionJob::NotifyOnSubcompactionBegin(
     SubcompactionState* sub_compact) {
   Compaction* c = compact_->compaction;
@@ -1015,12 +1057,10 @@ void CompactionJob::NotifyOnSubcompactionBegin(
     listener->OnSubcompactionBegin(info);
   }
   info.status.PermitUncheckedError();
-
 }
 
 void CompactionJob::NotifyOnSubcompactionCompleted(
     SubcompactionState* sub_compact) {
-
   if (db_options_.listeners.empty()) {
     return;
   }
@@ -1265,7 +1305,10 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       db_options_.enforce_single_del_contracts, manual_compaction_canceled_,
       sub_compact->compaction, compaction_filter, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
-      preclude_last_level_min_seqno_);
+      preclude_last_level_min_seqno_,
+      processed_user_keys_ == nullptr
+          ? nullptr
+          : &sub_compact->epoch_processed_user_keys);
   c_iter->SeekToFirst();
 
   // Assign range delete aggregator to the target output level, which makes sure
@@ -1685,10 +1728,11 @@ Status CompactionJob::InstallCompactionResults(
     }
   }
 
-  VersionEdit* const edit = compaction->edit();
+  VersionEdit* const edit = install_edit_override_ != nullptr
+                                ? install_edit_override_
+                                : compaction->edit();
   assert(edit);
 
-  // Add compaction inputs
   compaction->AddInputDeletions(edit);
 
   std::unordered_map<uint64_t, BlobGarbageMeter::BlobStats> blob_total_garbage;
@@ -1737,6 +1781,10 @@ Status CompactionJob::InstallCompactionResults(
     }
   }
 
+  // Epoch compaction may append this edit to a larger atomic metadata
+  // transaction. In that mode the caller owns LogAndApply after all Bundle,
+  // Bitmap and Cuckoo deltas have been appended.
+  if (install_edit_override_ != nullptr) return Status::OK();
   return versions_->LogAndApply(compaction->column_family_data(),
                                 mutable_cf_options, edit, db_mutex_,
                                 db_directory_);
@@ -1849,7 +1897,10 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
   }
 
   // Initialize a SubcompactionState::Output and add it to sub_compact->outputs
-  uint64_t epoch_number = sub_compact->compaction->MinInputFileEpochNumber();
+  uint64_t epoch_number =
+      output_epoch_number_ != 0
+          ? output_epoch_number_
+          : sub_compact->compaction->MinInputFileEpochNumber();
   {
     FileMetaData meta;
     meta.fd = FileDescriptor(file_number,
@@ -1920,7 +1971,6 @@ void CopyPrefix(const Slice& src, size_t prefix_length, std::string* dst) {
   dst->assign(src.data(), length);
 }
 }  // namespace
-
 
 void CompactionJob::UpdateCompactionStats() {
   assert(compact_);

@@ -11,6 +11,7 @@
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
+#include "db/epoch/epoch_engine.h"
 #include "db/periodic_task_scheduler.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
@@ -589,6 +590,46 @@ Status DBImpl::Recover(
         return s;
       }
     }
+  }
+
+  // Epoch-Slab engine (docs/hash_slab.md): created before WAL recovery so
+  // replayed memtables flush under epoch control. The engine manages the
+  // default column family only.
+  if (s.ok() && !read_only &&
+      epoch_slab_options_.enable_epoch_system) {
+    // Phase 1 validation: reject secondary cache before it's implemented
+    if (epoch_slab_options_.enable_slab_secondary_cache) {
+      return Status::NotSupported(
+          "enable_slab_secondary_cache requires Phase 2 implementation; "
+          "only kFullyResident mode is available in Phase 1");
+    }
+    ColumnFamilyData* default_cfd =
+        versions_->GetColumnFamilySet()->GetDefault();
+    epoch_engine_ = std::make_unique<ROCKSDB_NAMESPACE::epoch::EpochEngine>(
+        this, default_cfd, epoch_slab_options_);
+    auto replay_it = versions_->GetEpochReplayRecords().find(
+        default_cfd->GetID());
+    std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord> replay;
+    if (replay_it != versions_->GetEpochReplayRecords().end()) {
+      replay = replay_it->second;
+    }
+    s = epoch_engine_->Recover(replay);
+    if (!s.ok()) {
+      return s;
+    }
+    // Wire the final-install hooks into the flush commit path: every flush
+    // batch of the managed column family finalizes its deltas and publishes
+    // its snapshot inside the epoch writer gate, in true commit order
+    // (docs/epoch_publication_consistency.md section 6.4).
+    default_cfd->imm()->SetEpochCommitHooks(
+        [engine_ptr = epoch_engine_.get()](
+            const autovector<VersionEdit*>& edit_list) {
+          return engine_ptr->FinalizeFlushBatchLocked(edit_list);
+        },
+        [engine_ptr = epoch_engine_.get()](const Status& batch_status) {
+          engine_ptr->CompleteFlushBatchLocked(batch_status);
+        });
+    epoch_engine_->StartCompactionThread();
   }
 
   if (IsWalWriteToXlog() && recovery_ctx->stream_ != nullptr) {

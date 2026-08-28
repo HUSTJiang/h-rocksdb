@@ -69,6 +69,10 @@ class SubcompactionState {
   // compaction job stats for this sub-compaction
   CompactionJobStats compaction_job_stats;
 
+  // Epoch sink retirement keys are collected by the owning subcompaction.
+  // No synchronization is needed because each subcompaction has one writer.
+  std::vector<std::string> epoch_processed_user_keys;
+
   // sub-compaction job id, which is used to identify different sub-compaction
   // within the same compaction job.
   const uint32_t sub_job_id;
@@ -148,6 +152,7 @@ class SubcompactionState {
         notify_on_subcompaction_completion(
             state.notify_on_subcompaction_completion),
         compaction_job_stats(std::move(state.compaction_job_stats)),
+        epoch_processed_user_keys(std::move(state.epoch_processed_user_keys)),
         sub_job_id(state.sub_job_id),
         compaction_outputs_(std::move(state.compaction_outputs_)),
         penultimate_level_outputs_(std::move(state.penultimate_level_outputs_)),

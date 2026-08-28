@@ -55,6 +55,11 @@ class VersionEdit;
 class VersionSet;
 class Arena;
 
+namespace epoch {
+class EpochEngine;
+class EpochFlushContext;
+}  // namespace epoch
+
 class FlushJob {
  public:
   // TODO(icanadi) make effort to reduce number of parameters here
@@ -88,6 +93,13 @@ class FlushJob {
              bool* switched_to_mempurge = nullptr);
   void Cancel();
   const autovector<MemTable*>& GetMemTables() const { return mems_; }
+
+  // Epoch-Slab LSM (docs/hash_slab.md): when set, the flush allocates its
+  // epoch context at PickMemTable, splits the tombstone lane SST at
+  // WriteLevel0Table, and attaches the epoch manifest records to the flush
+  // edit at Run. Must be called before PickMemTable (db mutex held).
+  void SetEpochContext(epoch::EpochEngine* engine) { epoch_engine_ = engine; }
+  epoch::EpochFlushContext* GetEpochContext() { return epoch_ctx_.get(); }
 
   std::list<std::unique_ptr<FlushJobInfo>>* GetCommittedFlushJobsInfo() {
     return &committed_flush_jobs_info_;
@@ -190,6 +202,10 @@ class FlushJob {
 
   const std::string full_history_ts_low_;
   BlobFileCompletionCallback* blob_callback_;
+
+  // ---- KSE epoch engine state (docs/physical_sst_compaction_design.md) ----
+  epoch::EpochEngine* epoch_engine_ = nullptr;
+  std::unique_ptr<epoch::EpochFlushContext> epoch_ctx_;
 
   // reference to the seqno_time_mapping_ in db_impl.h, not safe to read without
   // db mutex

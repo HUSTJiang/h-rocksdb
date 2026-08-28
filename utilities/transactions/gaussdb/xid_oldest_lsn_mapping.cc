@@ -22,7 +22,6 @@ SequenceNumber LsnXidRangeMapping::FindOldestLsnAndCleanSelf(Xid oldestxmin, Seq
   }
   std::lock_guard<std::mutex> lock(lock_);
   SequenceNumber candidate = kMinUnCommittedSeq;
-  bool notLastOne = false;
   for (auto& pair : data_) {
     SequenceNumber end_lsn = pair.first;
     Xid xmax = pair.second;

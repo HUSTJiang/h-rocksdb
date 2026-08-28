@@ -73,6 +73,15 @@ extern Status BuildTable(
     BlobFileCompletionCallback* blob_callback = nullptr,
     Version* version = nullptr, uint64_t* num_input_entries = nullptr,
     uint64_t* memtable_payload_bytes = nullptr,
-    uint64_t* memtable_garbage_bytes = nullptr);
+    uint64_t* memtable_garbage_bytes = nullptr,
+    // When false, range tombstones still feed the CompactionIterator (so
+    // covered point keys are dropped) but are not serialized into the SST.
+    // Used by the epoch slab system, which stores tombstones in a separate
+    // lane SST (docs/hash_slab.md section 6.4).
+    bool write_range_tombstones = true,
+    // Preserve source lane fragments verbatim instead of applying the
+    // compaction range-tombstone fragmenter. Used for Epoch compaction/flush lanes
+    // where sequence-aware fragments must not be widened across overlaps.
+    bool preserve_range_tombstones = false);
 
 }  // namespace ROCKSDB_NAMESPACE

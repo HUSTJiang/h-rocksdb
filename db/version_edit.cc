@@ -96,6 +96,9 @@ void VersionEdit::Clear() {
   full_history_ts_low_.clear();
   has_xlog_lsn_ = false;
   xlog_lsn_ = 0;
+  has_epoch_slab_records_ = false;
+  epoch_slab_records_.clear();
+  epoch_flush_delta_.reset();
 }
 
 bool VersionEdit::EncodeTo(std::string* dst) const {
@@ -272,6 +275,11 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     std::string encoded;
     wal_deletion_.EncodeTo(&encoded);
     PutLengthPrefixedSlice(dst, encoded);
+  }
+
+  if (has_epoch_slab_records_) {
+    PutVarint32(dst, kEpochSlabRecords);
+    PutLengthPrefixedSlice(dst, epoch_slab_records_);
   }
 
   // 0 is default and does not need to be explicitly written
@@ -882,6 +890,17 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
           msg = "xlog_lsn";
         }
         break;
+
+      case kEpochSlabRecords: {
+        Slice blob;
+        if (GetLengthPrefixedSlice(&input, &blob)) {
+          epoch_slab_records_.assign(blob.data(), blob.size());
+          has_epoch_slab_records_ = true;
+        } else {
+          msg = "epoch slab records";
+        }
+        break;
+      }
 
       default:
         if (tag & kTagSafeIgnoreMask) {

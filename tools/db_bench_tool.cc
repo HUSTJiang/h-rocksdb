@@ -27,6 +27,7 @@
 #include <sys/sysctl.h>
 #endif
 #include <atomic>
+#include <algorithm>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstddef>
@@ -36,10 +37,14 @@
 #include <queue>
 #include <thread>
 #include <unordered_map>
+#include <random>
+#include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/epoch/epoch_engine.h"
 #include "db/malloc_stats.h"
 #include "db/version_set.h"
+#include "db/table_cache.h"
 #include "monitoring/histogram.h"
 #include "monitoring/statistics.h"
 #include "options/cf_options.h"
@@ -103,15 +108,32 @@ using GFLAGS_NAMESPACE::RegisterFlagValidator;
 using GFLAGS_NAMESPACE::SetUsageMessage;
 using GFLAGS_NAMESPACE::SetVersionString;
 
+namespace {
+
+uint64_t EpochMvSplitMix64(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+void EpochMvPutBigEndian(uint64_t v, char* dst) {
+  for (int i = 7; i >= 0; --i) dst[7 - i] = static_cast<char>(v >> (i * 8));
+}
+
+}  // namespace
+
 DEFINE_string(
     benchmarks,
     "fillseq,"
     "fillseqdeterministic,"
     "fillsync,"
     "fillrandom,"
+    "epochfillrandomversions,"
     "filluniquerandomdeterministic,"
     "overwrite,"
     "readrandom,"
+    "epochreadrandom,"
     "newiterator,"
     "newiteratorwhilewriting,"
     "seekrandom,"
@@ -246,6 +268,11 @@ DEFINE_string(
     "\trestore -- Restore the DB from the latest backup available, rate limit can be specified through --restore_rate_limit\n");
 
 DEFINE_int64(num, 1000000, "Number of key/values to place in database");
+
+DEFINE_int32(epoch_mv_active_percent, 80,
+             "Active-key percentage for epochfillrandomversions.");
+DEFINE_int32(epoch_mv_versions, 5,
+             "Number of randomly ordered versions per active key.");
 
 DEFINE_int64(numdistinct, 1000,
              "Number of distinct keys to use. Used in RandomWithVerify to "
@@ -550,6 +577,9 @@ DEFINE_bool(universal_incremental, false,
 
 DEFINE_int64(cache_size, 8 << 20,  // 8MB
              "Number of bytes to use as a cache of uncompressed data");
+
+DEFINE_bool(epoch_slab, false,
+            "Enable Epoch Slab mode (mutually exclusive with leveling).");
 
 DEFINE_int32(cache_numshardbits, -1,
              "Number of shards for the block cache"
@@ -1149,7 +1179,7 @@ DEFINE_bool(io_uring_enabled, true,
 extern "C" bool RocksDbIOUringEnable() { return FLAGS_io_uring_enabled; }
 
 DEFINE_bool(adaptive_readahead, false,
-            "carry forward internal auto readahead size from one file to next "
+            "compaction forward internal auto readahead size from one file to next "
             "file at each level during iteration");
 
 DEFINE_bool(rate_limit_user_ops, false,
@@ -2677,6 +2707,15 @@ class Benchmark {
   bool read_operands_;  // read via GetMergeOperands()
   std::vector<std::string> keys_;
 
+  // State shared by the custom random multi-version workload. The universe
+  // is generated once so write and read benchmarks use exactly the same keys.
+  std::once_flag epoch_mv_once_;
+  std::vector<uint64_t> epoch_mv_tokens_;
+  std::vector<uint8_t> epoch_mv_active_;
+  std::vector<uint32_t> epoch_mv_ops_;
+  std::atomic<uint64_t> epoch_mv_next_{0};
+  std::atomic<uint64_t> epoch_mv_read_found_{0};
+
   class ErrorHandlerListener : public EventListener {
    public:
     ErrorHandlerListener()
@@ -3390,6 +3429,9 @@ class Benchmark {
       } else if (name == "fillrandom") {
         fresh_db = true;
         method = &Benchmark::WriteRandom;
+      } else if (name == "epochfillrandomversions") {
+        fresh_db = true;
+        method = &Benchmark::WriteEpochMultiVersionRandom;
       } else if (name == "filluniquerandom" ||
                  name == "fillanddeleteuniquerandom") {
         fresh_db = true;
@@ -3434,6 +3476,8 @@ class Benchmark {
                   entries_per_batch_);
         }
         method = &Benchmark::ReadRandom;
+      } else if (name == "epochreadrandom") {
+        method = &Benchmark::ReadEpochMultiVersionRandom;
       } else if (name == "readrandomfast") {
         method = &Benchmark::ReadRandomFast;
       } else if (name == "multireadrandom") {
@@ -3712,12 +3756,44 @@ class Benchmark {
 
         CombinedStats combined_stats;
         for (int i = 0; i < num_repeat; i++) {
+          if (name == "epochreadrandom" ||
+              (name == "readrandom" && FLAGS_epoch_slab)) {
+            // Exclude DB open/recovery and benchmark setup from SST probes.
+            epoch::ResetEpochLookupFileCalls();
+            TableCache::ResetPointSstGetCount();
+            TableCache::ResetRangeSstGetCount();
+          }
           Stats stats = RunBenchmark(num_threads, name, method);
           combined_stats.AddStats(stats);
           if (FLAGS_confidence_interval_only) {
             combined_stats.ReportWithConfidenceIntervals(name);
           } else {
             combined_stats.Report(name);
+          }
+        }
+        if (name == "epochfillrandomversions") {
+          FlushOptions fo;
+          fo.wait = true;
+          Status fs = db_.db->Flush(fo);
+          if (!fs.ok()) {
+            fprintf(stderr, "epoch multi-version final flush failed: %s\n",
+                    fs.ToString().c_str());
+            ErrorExit();
+          }
+          if (FLAGS_epoch_slab) {
+            // Slab direct lookup intentionally opens only the selected SST.
+            // Preload TableReaders/indexes once after the final compaction input is
+            // flushed so their footer/index/filter IO is not charged to the
+            // first user read after a cold open. Data blocks remain uncached.
+            TablePropertiesCollection props;
+            Status ps = db_.db->GetPropertiesOfAllTables(&props);
+            if (!ps.ok()) {
+              fprintf(stderr, "epoch slab table-reader preload failed: %s\n",
+                      ps.ToString().c_str());
+              ErrorExit();
+            }
+            fprintf(stdout, "epoch slab table-reader preload=%zu files\n",
+                    props.size());
           }
         }
         if (num_repeat > 1) {
@@ -3883,6 +3959,75 @@ class Benchmark {
       merge_stats.Merge(arg[i].thread->stats);
     }
     merge_stats.Report(name);
+    if (name == Slice("epochreadrandom") ||
+        (name == Slice("readrandom") && FLAGS_epoch_slab)) {
+      const bool epoch_workload = name == Slice("epochreadrandom");
+      if (!epoch_workload) {
+        fprintf(stdout, "readrandom KSE diagnostics (epoch workload counters not applicable)\n");
+      }
+      if (db_.db != nullptr) {
+        auto* epoch_impl = static_cast<DBImpl*>(db_.db);
+        auto* engine = epoch_impl->epoch_engine();
+        if (engine != nullptr && engine->options().enable_epoch_slab) {
+          auto snapshot = engine->current_snapshot();
+          uint64_t index_files = 0;
+          uint64_t bottom_files = 0;
+          uint64_t deepest = 0;
+          for (uint32_t level = 0; level < snapshot->num_levels(); level++) {
+            const uint64_t partitions = snapshot->PartitionCount(level);
+            for (uint64_t p = 0; p < partitions; p++) {
+              const uint64_t count = snapshot->PartitionFiles(level, p).size();
+              index_files += count;
+              if (count > deepest) deepest = count;
+            }
+          }
+          for (uint64_t route = 0; route < snapshot->route_count(); route++) {
+            bottom_files += snapshot->BottomCount(route);
+          }
+          fprintf(stdout,
+                  "kse engine=%p snapshots_files=%llu bottom_files=%llu "
+                  "max_partition_count=%llu compactions=%llu sinks=%llu "
+                  "background_sinks=%llu lookup_file_calls=%llu fallback=%llu\n",
+                  static_cast<void*>(engine),
+                  static_cast<unsigned long long>(index_files),
+                  static_cast<unsigned long long>(bottom_files),
+                  static_cast<unsigned long long>(deepest),
+                  static_cast<unsigned long long>(engine->compaction_count()),
+                  static_cast<unsigned long long>(engine->sink_count()),
+                  static_cast<unsigned long long>(
+                      engine->background_sink_count()),
+                  static_cast<unsigned long long>(epoch::EpochLookupFileCalls()),
+                  static_cast<unsigned long long>(epoch::EpochFallbackGets()));
+        }
+      }
+    }
+    if (name == Slice("epochreadrandom")) {
+      const uint64_t found = epoch_mv_read_found_.load(std::memory_order_relaxed);
+      fprintf(stdout, "epochreadrandom aggregate_found=%llu of %llu (%.2f%%)\n",
+              static_cast<unsigned long long>(found),
+              static_cast<unsigned long long>(reads_),
+              reads_ ? 100.0 * found / static_cast<double>(reads_) : 0.0);
+      fprintf(stdout, "epochreadrandom lookup_file_calls=%llu average=%.3f\n",
+              static_cast<unsigned long long>(epoch::EpochLookupFileCalls()),
+              reads_ ? static_cast<double>(epoch::EpochLookupFileCalls()) /
+                          static_cast<double>(reads_)
+                     : 0.0);
+      epoch::ResetEpochLookupFileCalls();
+      epoch::ResetEpochFallbackGets();
+      fprintf(stdout, "epochreadrandom tablecache_point_sst_gets=%llu average=%.3f\n",
+              static_cast<unsigned long long>(TableCache::GetPointSstGetCount()),
+              reads_ ? static_cast<double>(TableCache::GetPointSstGetCount()) /
+                          static_cast<double>(reads_)
+                    : 0.0);
+      TableCache::ResetPointSstGetCount();
+      fprintf(stdout, "epochreadrandom tablecache_range_sst_gets=%llu average=%.3f\n",
+              static_cast<unsigned long long>(TableCache::GetRangeSstGetCount()),
+              reads_ ? static_cast<double>(TableCache::GetRangeSstGetCount()) /
+                          static_cast<double>(reads_)
+                    : 0.0);
+      TableCache::ResetRangeSstGetCount();
+      epoch_mv_read_found_.store(0, std::memory_order_relaxed);
+    }
 
     for (int i = 0; i < n; i++) {
       delete arg[i].thread;
@@ -4700,6 +4845,42 @@ class Benchmark {
       InitializeOptionsFromFlags(opts);
     }
 
+    // Configure Epoch-Slab before InitializeOptionsGeneral().  That helper
+    // opens the database through OpenDb(), so setting this after it returns
+    // only affected the fresh-db reopen path and silently disabled Epoch on
+    // ordinary process restarts.
+    if (FLAGS_epoch_slab) {
+      opts->compaction_style = kCompactionStyleLevel;
+      // Epoch compaction owns L0 movement.  Do not let the ordinary L0 file-count
+      // backpressure throttle writers while compaction is draining its queue.
+      // The compaction worker is the only mechanism that reduces these files.
+      opts->level0_slowdown_writes_trigger = 400000000;
+      opts->level0_stop_writes_trigger = 400000000;
+      // InitializeOptionsGeneral copies the benchmark flags into Options;
+      // update those sources as well so the epoch setting is not overwritten.
+      FLAGS_level0_slowdown_writes_trigger = 400000000;
+      FLAGS_level0_stop_writes_trigger = 400000000;
+      opts->epoch_slab_options.enable_epoch_system = true;
+      opts->epoch_slab_options.enable_epoch_slab = true;
+      opts->epoch_slab_options.fanout = 4;
+      // Required benchmark topology: fanout=4 with three non-bottom stages.
+      opts->epoch_slab_options.non_bottom_stages = 3;
+      // Benchmark the compaction implementation without an artificial pending
+      // group throttle; L0 and epoch-window limits are handled by the compaction
+      // scheduler itself and must not turn into writer stalls here.
+      opts->epoch_slab_options.max_pending_groups = 400000000;
+      // Capacity is intentionally unlimited for the current performance
+      // evaluation; eviction/secondary-cache policy is a separate phase.
+      opts->epoch_slab_options.slab_memory_capacity_bytes = 0;
+      opts->epoch_slab_options.target_file_size = FLAGS_target_file_size_base;
+      // Use the full 16-bit tag within the fixed 4 B/key retrieval budget.
+      // The packed-12 layout creates avoidable false-positive direct hits,
+      // which then pay the correctness fallback path on multi-layer reads.
+      opts->epoch_slab_options.slab_align_tags = true;
+    } else {
+      opts->epoch_slab_options.enable_epoch_system = false;
+      opts->epoch_slab_options.enable_epoch_slab = false;
+    }
     InitializeOptionsGeneral(opts);
   }
 
@@ -4865,6 +5046,111 @@ class Benchmark {
   void WriteSeq(ThreadState* thread) { DoWrite(thread, SEQUENTIAL); }
 
   void WriteRandom(ThreadState* thread) { DoWrite(thread, RANDOM); }
+
+  void PrepareEpochMultiVersionWorkload() {
+    std::call_once(epoch_mv_once_, [&]() {
+      if (num_ <= 0 || FLAGS_epoch_mv_versions <= 0 ||
+          FLAGS_epoch_mv_active_percent <= 0 ||
+          FLAGS_epoch_mv_active_percent > 100) {
+        fprintf(stderr, "invalid epoch multi-version workload flags\n");
+        ErrorExit();
+      }
+      const size_t n = static_cast<size_t>(num_);
+      epoch_mv_tokens_.resize(n);
+      epoch_mv_active_.assign(n, 0);
+      std::vector<uint32_t> ids(n);
+      for (size_t i = 0; i < n; ++i) {
+        // Random high bytes are intentional: ordered-prefix routes see a
+        // uniform key-space distribution instead of a low integer prefix.
+        epoch_mv_tokens_[i] = EpochMvSplitMix64(i + 1);
+        ids[i] = static_cast<uint32_t>(i);
+      }
+      std::mt19937_64 rng(0x4f3a91d2ULL);
+      std::shuffle(ids.begin(), ids.end(), rng);
+      const size_t active =
+          n * static_cast<size_t>(FLAGS_epoch_mv_active_percent) / 100;
+      std::vector<uint32_t> active_ids(ids.begin(), ids.begin() + active);
+      for (uint32_t id : active_ids) epoch_mv_active_[id] = 1;
+      epoch_mv_ops_.reserve(active * static_cast<size_t>(FLAGS_epoch_mv_versions));
+      for (int version = 0; version < FLAGS_epoch_mv_versions; ++version) {
+        std::shuffle(active_ids.begin(), active_ids.end(), rng);
+        epoch_mv_ops_.insert(epoch_mv_ops_.end(), active_ids.begin(),
+                             active_ids.end());
+      }
+      epoch_mv_next_.store(0, std::memory_order_relaxed);
+      fprintf(stdout,
+              "epoch multi-version workload: universe=%zu active=%zu "
+              "versions=%d writes=%zu\n",
+              n, active, FLAGS_epoch_mv_versions, epoch_mv_ops_.size());
+    });
+  }
+
+  std::string EpochMultiVersionKey(uint32_t id) const {
+    std::string key(static_cast<size_t>(key_size_), '0');
+    EpochMvPutBigEndian(epoch_mv_tokens_[id], key.data());
+    for (size_t i = 8; i < key.size(); ++i) {
+      key[i] = static_cast<char>(EpochMvSplitMix64(epoch_mv_tokens_[id] + i) >> 56);
+    }
+    return key;
+  }
+
+  std::string EpochMultiVersionValue(uint32_t id, int version) const {
+    std::string value(static_cast<size_t>(value_size), 'v');
+    EpochMvPutBigEndian(epoch_mv_tokens_[id], value.data());
+    EpochMvPutBigEndian(static_cast<uint64_t>(version), value.data() + 8);
+    return value;
+  }
+
+  void WriteEpochMultiVersionRandom(ThreadState* thread) {
+    PrepareEpochMultiVersionWorkload();
+    const uint64_t total = epoch_mv_ops_.size();
+    while (true) {
+      const uint64_t pos = epoch_mv_next_.fetch_add(1, std::memory_order_relaxed);
+      if (pos >= total) break;
+      const uint32_t id = epoch_mv_ops_[pos];
+      const int version = static_cast<int>(pos / (total / FLAGS_epoch_mv_versions));
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      const std::string key = EpochMultiVersionKey(id);
+      const std::string value = EpochMultiVersionValue(id, version);
+      Status s = db_with_cfh->db->Put(write_options_, key, value);
+      if (!s.ok()) {
+        fprintf(stderr, "epoch multi-version put failed: %s\n",
+                s.ToString().c_str());
+        ErrorExit();
+      }
+      thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db, 1, kWrite);
+      thread->stats.AddBytes(static_cast<int64_t>(key.size() + value.size()));
+    }
+  }
+
+  void ReadEpochMultiVersionRandom(ThreadState* thread) {
+    PrepareEpochMultiVersionWorkload();
+    Random64 rng(static_cast<uint64_t>(thread->rand.Next()));
+    const uint64_t thread_count = static_cast<uint64_t>(thread->shared->total);
+    const uint64_t base = static_cast<uint64_t>(reads_) / thread_count;
+    const uint64_t extra = static_cast<uint64_t>(reads_) % thread_count;
+    const uint64_t reads = base + (static_cast<uint64_t>(thread->tid) < extra);
+    uint64_t found = 0;
+    for (uint64_t i = 0; i < reads; ++i) {
+      const uint32_t id = static_cast<uint32_t>(rng.Next() % epoch_mv_tokens_.size());
+      std::string value;
+      Status s = db_.db->Get(read_options_, EpochMultiVersionKey(id), &value);
+      if (s.ok()) {
+        ++found;
+      } else if (!s.IsNotFound()) {
+        fprintf(stderr, "epoch multi-version get failed: %s\n",
+                s.ToString().c_str());
+        ErrorExit();
+      }
+      thread->stats.FinishedOps(&db_, db_.db, 1, kRead);
+    }
+    epoch_mv_read_found_.fetch_add(found, std::memory_order_relaxed);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "found=%llu expected_active_pct=%d\n",
+             static_cast<unsigned long long>(found),
+             FLAGS_epoch_mv_active_percent);
+    thread->stats.AddMessage(msg);
+  }
 
   void WriteUniqueRandom(ThreadState* thread) {
     DoWrite(thread, UNIQUE_RANDOM);
@@ -5756,6 +6042,10 @@ class Benchmark {
       } else if (!s.IsNotFound()) {
         fprintf(stderr, "Get returned an error: %s\n", s.ToString().c_str());
         abort();
+      } else if (FLAGS_epoch_slab &&
+                 std::getenv("EPOCH_SLAB_LOG_NOTFOUND") != nullptr) {
+        fprintf(stderr, "epoch slab notfound key_rand=%lld key=%s\n",
+                static_cast<long long>(key_rand), key.ToString(true).c_str());
       }
 
       if (thread->shared->read_rate_limiter.get() != nullptr &&
@@ -8059,6 +8349,22 @@ class Benchmark {
   }
 
   void WaitForCompactionHelper(DBWithColumnFamilies& db) {
+    // Epoch's mandatory closure criterion is metadata-driven. Ensure every
+    // non-bottom partition is below fanout before joining the ordinary
+    // RocksDB pending/running-job wait below. Partial H-1 queues are left for
+    // the opportunistic low-load sink scheduler.
+    if (FLAGS_epoch_slab) {
+      auto* impl = static_cast<DBImpl*>(db.db);
+      if (impl->epoch_engine() != nullptr) {
+        Status es =
+            impl->epoch_engine()->WaitForCompactionDrain(10 * 60 * 1000);
+        if (!es.ok()) {
+          fprintf(stderr, "epoch mandatory compaction drain failed: %s\n",
+                  es.ToString().c_str());
+          exit(1);
+        }
+      }
+    }
     // This is an imperfect way of waiting for compaction. The loop and sleep
     // is done because a thread that finishes a compaction job should get a
     // chance to pickup a new compaction job.

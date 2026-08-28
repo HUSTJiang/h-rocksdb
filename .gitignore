@@ -102,3 +102,7 @@ a_test_tmp
 build-debug
 design.md
 INDEX_TABLE_OPTIMIZATION.md
+build-*
+build/
+clsm_*
+*.log
