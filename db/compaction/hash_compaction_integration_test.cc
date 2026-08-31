@@ -5005,6 +5005,89 @@ TEST_F(HashCompactionIntegrationTest,
   verify_index_layout(/*hash_fanout=*/4);
 }
 
+TEST_F(HashCompactionIntegrationTest,
+       GaussdbTxnMixedCfDeltaPointDeleteKeepsNativeSemantics) {
+  // This is the minimal mix-beta difference: index-beta treats the named
+  // "delta" CF as an ordinary RocksDB CF, while mix-beta adds the Delta/GDCT
+  // transaction path. A point delete that does not enter the explicit GDCT
+  // fast path must retain the original native batch semantics.
+  Options options = NewOptions(/*hash_fanout=*/0);
+  options.avoid_flush_during_shutdown = true;
+
+  ColumnFamilyOptions index_options(options);
+  index_options.hash_fanout = 4;
+  DB* bootstrap = nullptr;
+  ASSERT_OK(DB::Open(options, dbname_, &bootstrap));
+  for (const auto& descriptor :
+       std::vector<ColumnFamilyDescriptor>{{"index", index_options},
+                                            {"delta", options},
+                                            {"cudesc", options}}) {
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(bootstrap->CreateColumnFamily(descriptor.options,
+                                             descriptor.name, &handle));
+    delete handle;
+  }
+  delete bootstrap;
+  const std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"index", index_options},
+      {"delta", ColumnFamilyOptions(options)},
+      {"cudesc", ColumnFamilyOptions(options)}};
+  TransactionDBOptions txn_options;
+  txn_options.write_policy = GAUSSDB;
+  txn_options.default_lock_timeout = 1000;
+  txn_options.get_oldest_xid_callback = [] { return kInvalidXid; };
+
+  std::vector<ColumnFamilyHandle*> handles;
+  TransactionDB* txn_raw = nullptr;
+  ASSERT_OK(TransactionDB::Open(DBOptions(options), txn_options, dbname_,
+                                descriptors, &handles, &txn_raw));
+  std::unique_ptr<TransactionDB> txn_db(txn_raw);
+  ASSERT_EQ(handles.size(), 4U);
+
+  const std::string delta_key(28, '\x02');
+  const std::string index_key = "mixed-index-key";
+  {
+    std::unique_ptr<Transaction> writer(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(writer->SetName("1"));
+    ASSERT_OK(writer->Put(handles[1], index_key, "index-value"));
+    ASSERT_OK(writer->Put(handles[2], delta_key, "delta-value"));
+    ASSERT_OK(writer->CommitWithCsn(COMMITSEQNO_FIRST_NORMAL));
+  }
+
+  std::unique_ptr<Transaction> deleting_txn(
+      txn_db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(deleting_txn->SetName("2"));
+  deleting_txn->SetSnapshot();
+  ASSERT_OK(
+      deleting_txn->SetCsnForValidation(COMMITSEQNO_FIRST_NORMAL + 1));
+
+  // A post-snapshot Delta version makes TransactionBaseImpl::Delete return
+  // Busy. The original native CF path does not perform that check; this
+  // operation is ordinary Delta maintenance, not GDCT fast path.
+  {
+    std::unique_ptr<Transaction> writer(
+        txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(writer->SetName("3"));
+    ASSERT_OK(writer->Put(handles[2], delta_key, "delta-new-value"));
+    ASSERT_OK(writer->CommitWithCsn(COMMITSEQNO_FIRST_NORMAL + 1));
+  }
+
+  const Status index_delete = deleting_txn->Delete(handles[1], index_key);
+  const Status delta_delete = deleting_txn->Delete(handles[2], delta_key);
+  const Status rollback = deleting_txn->Rollback();
+  deleting_txn.reset();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  txn_db.reset();
+  ASSERT_OK(index_delete);
+  ASSERT_OK(delta_delete);
+  ASSERT_OK(rollback);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

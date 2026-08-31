@@ -292,20 +292,15 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
       return RecordGDCTDeleteFastPathMarker(column_family, key, gdct_key,
                                             marker_exists, skipped_lock);
     }
-    const bool delta_cf =
-        column_family != nullptr &&
-        IsDeltaColumnFamilyName(column_family->GetName());
-    if (!delta_cf) {
-      // Point deletes do not need hash-specific transaction validation. Hash
-      // key adaptation and SingleDelete rewriting happen at the DB write
-      // boundary, independently of GaussDB's legacy delete semantics.
-      Status s = GetBatchForWrite()->Delete(column_family, key);
-      if (s.ok()) {
-        num_deletes_++;
-      }
-      return s;
+    // Outside the explicit GDCT fast path, keep the same native batch
+    // semantics that the named Delta CF had in index-beta. Routing ordinary
+    // Delta deletes through TransactionBaseImpl adds a snapshot validation
+    // that does not exist for a normal RocksDB CF and breaks SQL upsert.
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
     }
-    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
+    return s;
   });
 }
 
@@ -354,55 +349,35 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
                                               skipped_lock);
       }
     }
-    const bool delta_cf =
-        column_family != nullptr &&
-        IsDeltaColumnFamilyName(column_family->GetName());
-    if (!delta_cf) {
-      Status s = GetBatchForWrite()->Delete(column_family, key);
-      if (s.ok()) {
-        num_deletes_++;
-      }
-      return s;
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
     }
-    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
+    return s;
   });
 }
 
 Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const Slice& key,
-                                const bool assume_tracked) {
+                                const bool /*assume_tracked*/) {
   return HandleWrite([&]() {
-    const bool delta_cf =
-        column_family != nullptr &&
-        IsDeltaColumnFamilyName(column_family->GetName());
-    if (!delta_cf) {
-      Status s = GetBatchForWrite()->SingleDelete(column_family, key);
-      if (s.ok()) {
-        num_deletes_++;
-      }
-      return s;
+    Status s = GetBatchForWrite()->SingleDelete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
     }
-    return TransactionBaseImpl::SingleDelete(column_family, key,
-                                              assume_tracked);
+    return s;
   });
 }
 
 Status GaussdbTxn::SingleDelete(ColumnFamilyHandle* column_family,
                                 const SliceParts& key,
-                                const bool assume_tracked) {
+                                const bool /*assume_tracked*/) {
   return HandleWrite([&]() {
-    const bool delta_cf =
-        column_family != nullptr &&
-        IsDeltaColumnFamilyName(column_family->GetName());
-    if (!delta_cf) {
-      Status s = GetBatchForWrite()->SingleDelete(column_family, key);
-      if (s.ok()) {
-        num_deletes_++;
-      }
-      return s;
+    Status s = GetBatchForWrite()->SingleDelete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
     }
-    return TransactionBaseImpl::SingleDelete(column_family, key,
-                                              assume_tracked);
+    return s;
   });
 }
 
