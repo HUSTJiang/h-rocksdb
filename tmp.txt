@@ -1,366 +1,521 @@
-2026/08/21-19:40:54.006480 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:40:54.006546 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:40:54.006554 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:17.628405 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.642170 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.643431 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10398] has no write, no need to commit
-2026/08/21-19:41:23.741719 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.754891 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.755827 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
-2026/08/21-19:41:23.784877 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.803062 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.817313 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.822572 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.926275 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.932038 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.934897 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.935918 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10425] has no write, no need to commit
-2026/08/21-19:42:17.409195 140259293132544 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.410499 140259293132544 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63171112. Immutable memtables: 0.
-2026/08/21-19:42:17.410862 140258367661824 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.411017 140258367661824 (Original Log Time 2026/08/21-19:42:17.410850) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.411037 140258367661824 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63171112
-2026/08/21-19:42:17.411080 140258367661824 EVENT_LOG_v1 {"time_micros": 1787312537411065, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 8, "num_deletes": 3, "total_data_size": 284, "memory_usage": 1344624, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.411092 140258367661824 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
-2026/08/21-19:42:28.287905 140258367661824 EVENT_LOG_v1 {"time_micros": 1787312548287835, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171113, "file_size": 1327, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 20, "largest_seqno": 23, "non_zero_smallest_seqno": 20, "table_properties": {"data_size": 60, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "2d17efce-bdec-4cb3-8a69-031184905d98", "db_session_id": "2QC8GH39QJRLWKGOHWFS", "orig_file_number": 63171113, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.876373 140258367661824 EVENT_LOG_v1 {"time_micros": 1787312553876310, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171114, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 10, "largest_seqno": 10, "non_zero_smallest_seqno": 10, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "2d17efce-bdec-4cb3-8a69-031184905d98", "db_session_id": "2QC8GH39QJRLWKGOHWFS", "orig_file_number": 63171114, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:39.498044 140258367661824 EVENT_LOG_v1 {"time_micros": 1787312559497981, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171115, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 29, "largest_seqno": 29, "non_zero_smallest_seqno": 29, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "2d17efce-bdec-4cb3-8a69-031184905d98", "db_session_id": "2QC8GH39QJRLWKGOHWFS", "orig_file_number": 63171115, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:39.498384 140258367661824 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 22087380 microseconds, and 148474 cpu microseconds.
-2026/08/21-19:42:39.512583 140258367661824 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468008 succeed
-2026/08/21-19:42:39.512629 140258367661824 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468408 succeed
-2026/08/21-19:42:39.558211 140258367661824 (Original Log Time 2026/08/21-19:42:39.498240) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171113: 1327 bytes OK
-2026/08/21-19:42:39.558236 140258367661824 (Original Log Time 2026/08/21-19:42:39.498243) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171114: 1312 bytes OK
-2026/08/21-19:42:39.558244 140258367661824 (Original Log Time 2026/08/21-19:42:39.498244) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171115: 1312 bytes OK
-2026/08/21-19:42:39.558251 140258367661824 (Original Log Time 2026/08/21-19:42:39.498430) [db/memtable_list.cc:527] [index] Level-0 commit table #63171113 started
-2026/08/21-19:42:39.558257 140258367661824 (Original Log Time 2026/08/21-19:42:39.512928) [db/memtable_list.cc:727] [index] Level-0 commit table #63171113: memtable #1 done
-2026/08/21-19:42:39.558264 140258367661824 (Original Log Time 2026/08/21-19:42:39.513052) EVENT_LOG_v1 {"time_micros": 1787312559513036, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [3, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:39.558270 140258367661824 (Original Log Time 2026/08/21-19:42:39.513193) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[3 0 0 0 0] max score 0.25
-2026/08/21-19:42:39.558512 140259293132544 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:39.558537 140259293132544 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:39.561071 140259293132544 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63171112. Immutable memtables: 0.
-2026/08/21-19:42:39.561501 140258258556672 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:39.561648 140258258556672 (Original Log Time 2026/08/21-19:42:39.561484) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:39.561670 140258258556672 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63171112
-2026/08/21-19:42:39.561720 140258258556672 EVENT_LOG_v1 {"time_micros": 1787312559561706, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 14, "num_deletes": 0, "total_data_size": 899, "memory_usage": 5371744, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:39.561734 140258258556672 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63171117: started
-2026/08/21-19:42:45.106931 140258258556672 EVENT_LOG_v1 {"time_micros": 1787312565106867, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63171117, "file_size": 1791, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 37, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 112, "index_size": 45, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 180, "raw_average_key_size": 18, "raw_value_size": 167, "raw_average_value_size": 16, "num_data_blocks": 1, "num_entries": 10, "num_filter_entries": 1, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312559, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "2d17efce-bdec-4cb3-8a69-031184905d98", "db_session_id": "2QC8GH39QJRLWKGOHWFS", "orig_file_number": 63171117, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:45.107173 140258258556672 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 5545538 microseconds, and 44488 cpu microseconds.
-2026/08/21-19:42:45.107707 140258258556672 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64470584 succeed
-2026/08/21-19:42:45.107746 140258258556672 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64470760 succeed
-2026/08/21-19:42:45.159072 140258258556672 (Original Log Time 2026/08/21-19:42:45.107211) [db/memtable_list.cc:527] [delta] Level-0 commit table #63171117 started
-2026/08/21-19:42:45.159092 140258258556672 (Original Log Time 2026/08/21-19:42:45.108036) [db/memtable_list.cc:727] [delta] Level-0 commit table #63171117: memtable #1 done
-2026/08/21-19:42:45.159100 140258258556672 (Original Log Time 2026/08/21-19:42:45.108128) EVENT_LOG_v1 {"time_micros": 1787312565108112, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.159106 140258258556672 (Original Log Time 2026/08/21-19:42:45.108210) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.159186 140259293132544 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:45.159201 140259293132544 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:45.159339 140259293132544 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63171112. Immutable memtables: 0.
-2026/08/21-19:42:45.159672 140258317305600 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:45.159810 140258317305600 (Original Log Time 2026/08/21-19:42:45.159652) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:45.159827 140258317305600 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63171112
-2026/08/21-19:42:45.159875 140258317305600 EVENT_LOG_v1 {"time_micros": 1787312565159864, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:45.159889 140258317305600 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63171118: started
-2026/08/21-19:42:50.704345 140258317305600 EVENT_LOG_v1 {"time_micros": 1787312570704272, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63171118, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 36, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312565, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "2d17efce-bdec-4cb3-8a69-031184905d98", "db_session_id": "2QC8GH39QJRLWKGOHWFS", "orig_file_number": 63171118, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:50.704548 140258317305600 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 5544749 microseconds, and 35713 cpu microseconds.
-2026/08/21-19:42:50.705034 140258317305600 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64474784 succeed
-2026/08/21-19:42:50.705072 140258317305600 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64474944 succeed
-2026/08/21-19:42:50.756440 140258317305600 (Original Log Time 2026/08/21-19:42:50.704585) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63171118 started
-2026/08/21-19:42:50.756466 140258317305600 (Original Log Time 2026/08/21-19:42:50.705353) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63171118: memtable #1 done
-2026/08/21-19:42:50.756473 140258317305600 (Original Log Time 2026/08/21-19:42:50.705448) EVENT_LOG_v1 {"time_micros": 1787312570705429, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:50.756480 140258317305600 (Original Log Time 2026/08/21-19:42:50.705522) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:50.756596 140259293132544 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:50.756642 140259293132544 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:50.756982 140259293132544 [db/version_set.cc:6903] Creating manifest 63171119 (previous manifest 4)
-2026/08/21-19:42:50.758954 140259293132544 [db/version_set.cc:6990] Write manifest 63171119 and update log lsn 64474944 succeed
-2026/08/21-19:42:50.759468 140259293132544 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059584/MANIFEST-63171119 write to xlog succeed, size = 914
-2026/08/21-19:42:50.759547 140259293132544 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63171119 succeed
-2026/08/21-19:42:50.759748 140259293132544 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:52.787457 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:52.787813 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:52.788030 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:53.092501 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+*** /ssd2/wx1485003/projects/build/regress/expected/clsm_dml_basic.out.smartmatch	2026-08-31 16:42:11.300513406 +0800
+--- /ssd2/wx1485003/projects/build/regress/results/clsm_dml_basic.out	2026-08-31 16:42:11.236512203 +0800
+***************
+*** 333,339 ****
+  INSERT INTO col_tbl1 VALUES(4, 40, 44);
+  INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+! ERROR:  concurrent upsert on the same row after 20 retry times.
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+  INSERT INTO col_tbl1 VALUES(4, 400, 440);
+  INSERT INTO col_tbl1 VALUES(7, 70, 77);
+--- 333,339 ----
+  INSERT INTO col_tbl1 VALUES(4, 40, 44);
+  INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+! ERROR:  Delete failed, dbid=856152201798926341, bucketid=5, key=0x80000007800007957FFFFFFFFFFFFBFA800000027FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
+  INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+  INSERT INTO col_tbl1 VALUES(4, 400, 440);
+  INSERT INTO col_tbl1 VALUES(7, 70, 77);
+***************
+*** 480,483 ****
+  drop cascades to table col_tbl1
+  drop cascades to table products
+  drop cascades to table newproducts
+! drop cascades to table collatetest
+\ No newline at end of file
+--- 480,483 ----
+  drop cascades to table col_tbl1
+  drop cascades to table products
+  drop cascades to table newproducts
+! drop cascades to table collatetest
+
+==================================================================================
 
 
 
 
 
-2026/08/21-19:40:57.122301 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:40:57.122347 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:40:57.122354 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:42:17.409368 140259566286592 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.409551 140259566286592 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:17.409570 140259566286592 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:17.413871 140259566286592 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #3. Immutable memtables: 0.
-2026/08/21-19:42:17.414258 140258334091008 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.414390 140258334091008 (Original Log Time 2026/08/21-19:42:17.414247) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.414413 140258334091008 [db/flush_job.cc:1090] [delta] [JOB 1] Flushing memtable with next log file: 3
-2026/08/21-19:42:17.414498 140258334091008 EVENT_LOG_v1 {"time_micros": 1787312537414486, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 5371040, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.414516 140258334091008 [db/flush_job.cc:1149] [delta] [JOB 1] Level-0 flush table #15: started
-2026/08/21-19:42:28.137392 140258334091008 EVENT_LOG_v1 {"time_micros": 1787312548137302, "cf_name": "delta", "job": 1, "event": "table_file_creation", "file_number": 15, "file_size": 1506, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 18, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "1ba7b5b5-c3cb-4148-8afa-f6eedb292264", "db_session_id": "2QC8GH39QJRLWKGOHWFT", "orig_file_number": 15, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:28.138126 140258334091008 [db/flush_job.cc:1765] [delta] [JOB 1] Flush lasted 10723744 microseconds, and 74966 cpu microseconds.
-2026/08/21-19:42:28.139701 140258334091008 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463472 succeed
-2026/08/21-19:42:28.139752 140258334091008 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463624 succeed
-2026/08/21-19:42:28.185054 140258334091008 (Original Log Time 2026/08/21-19:42:28.138221) [db/memtable_list.cc:527] [delta] Level-0 commit table #15 started
-2026/08/21-19:42:28.185071 140258334091008 (Original Log Time 2026/08/21-19:42:28.140172) [db/memtable_list.cc:727] [delta] Level-0 commit table #15: memtable #1 done
-2026/08/21-19:42:28.185079 140258334091008 (Original Log Time 2026/08/21-19:42:28.140342) EVENT_LOG_v1 {"time_micros": 1787312548140300, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:28.185086 140258334091008 (Original Log Time 2026/08/21-19:42:28.140425) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:28.185414 140259566286592 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:28.185436 140259566286592 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:28.185576 140259566286592 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #3. Immutable memtables: 0.
-2026/08/21-19:42:28.185878 140258317305600 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:28.185997 140258317305600 (Original Log Time 2026/08/21-19:42:28.185866) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:28.186015 140258317305600 [db/flush_job.cc:1090] [cudesc] [JOB 2] Flushing memtable with next log file: 3
-2026/08/21-19:42:28.186057 140258317305600 EVENT_LOG_v1 {"time_micros": 1787312548186048, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:28.186071 140258317305600 [db/flush_job.cc:1149] [cudesc] [JOB 2] Level-0 flush table #16: started
-2026/08/21-19:42:28.611191 140258317305600 EVENT_LOG_v1 {"time_micros": 1787312548611112, "cf_name": "cudesc", "job": 2, "event": "table_file_creation", "file_number": 16, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 17, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312548, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "1ba7b5b5-c3cb-4148-8afa-f6eedb292264", "db_session_id": "2QC8GH39QJRLWKGOHWFT", "orig_file_number": 16, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:28.611380 140258317305600 [db/flush_job.cc:1765] [cudesc] [JOB 2] Flush lasted 425395 microseconds, and 7294 cpu microseconds.
-2026/08/21-19:42:28.611867 140258317305600 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64464096 succeed
-2026/08/21-19:42:28.611907 140258317305600 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64464240 succeed
-2026/08/21-19:42:28.657372 140258317305600 (Original Log Time 2026/08/21-19:42:28.611415) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #16 started
-2026/08/21-19:42:28.657399 140258317305600 (Original Log Time 2026/08/21-19:42:28.612210) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #16: memtable #1 done
-2026/08/21-19:42:28.657406 140258317305600 (Original Log Time 2026/08/21-19:42:28.612307) EVENT_LOG_v1 {"time_micros": 1787312548612287, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:28.657413 140258317305600 (Original Log Time 2026/08/21-19:42:28.612384) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:28.657501 140259566286592 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:28.657538 140259566286592 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:28.657808 140259566286592 [db/version_set.cc:6903] Creating manifest 17 (previous manifest 4)
-2026/08/21-19:42:28.659724 140259566286592 [db/version_set.cc:6990] Write manifest 17 and update log lsn 64464240 succeed
-2026/08/21-19:42:28.660180 140259566286592 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059586/MANIFEST-000017 write to xlog succeed, size = 551
-2026/08/21-19:42:28.660255 140259566286592 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-000017 succeed
-2026/08/21-19:42:28.660453 140259566286592 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:52.272361 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:52.272449 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:52.272672 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:52.528101 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+---------------------
+-- TestCase Name  : clsm_dml_basic
+-- TestCase No    : 
+-- TestCase Level : L1
+-- TestCase Tag   : InDep
+-- Description    : DML test for clsm index
+-- Modified By    : r00564008, 2024/05/18
+----------------------
+CREATE SCHEMA clsm_index_dml;
+SET CURRENT_SCHEMA = clsm_index_dml;
+-- 1. multi index
+DROP TABLE IF EXISTS col_tbl1;
+NOTICE:  table "col_tbl1" does not exist, skipping
+CREATE TABLE col_tbl1(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
+CREATE INDEX on col_tbl1 using cbtree(a);
+ERROR:  LSM table only supports one index and it must be primary index.
+CREATE INDEX on col_tbl1 using psort(b);
+ERROR:  LSM table only supports one index and it must be primary index.
+DROP TABLE IF EXISTS col_tbl2;
+NOTICE:  table "col_tbl2" does not exist, skipping
+CREATE TABLE col_tbl2(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl2_pkey" for table "col_tbl2"
+DROP TABLE IF EXISTS col_tbl3;
+NOTICE:  table "col_tbl3" does not exist, skipping
+CREATE TABLE col_tbl3(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl3_pkey" for table "col_tbl3"
+-- 1.1.insert
+INSERT INTO col_tbl1 VALUES(1, 10), (2, 20), (3, 30);
+INSERT INTO col_tbl2 SELECT * FROM col_tbl1;
+-- 1.2.update
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+-- 1.3.select 
+SET enable_seqscan = on;
+set enable_indexscan = off;
+SELECT a FROM col_tbl1 ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
 
+SET enable_seqscan = off;
+set enable_indexscan = on;
+SELECT a FROM col_tbl1 WHERE a = 1;
+ a 
+---
+ 1
+(1 row)
 
+SELECT * FROM col_tbl1 WHERE a = 1;
+ a |  b  
+---+-----
+ 1 | 100
+(1 row)
 
+SELECT * FROM col_tbl2 WHERE a = 1;
+ a | b  
+---+----
+ 1 | 10
+(1 row)
 
-2026/08/21-19:41:00.233888 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:41:00.233933 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:00.233943 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:17.628493 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.642201 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.643595 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10398] has no write, no need to commit
-2026/08/21-19:41:23.741816 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.754920 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.755978 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
-2026/08/21-19:41:23.784946 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.803105 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.814688 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.817355 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.822612 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.923503 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.926327 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.932082 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.934918 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.936048 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10425] has no write, no need to commit
-2026/08/21-19:42:17.410304 140259366541056 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.411465 140259366541056 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63171184. Immutable memtables: 0.
-2026/08/21-19:42:17.411772 140258359269120 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.411943 140258359269120 (Original Log Time 2026/08/21-19:42:17.411758) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.411966 140258359269120 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63171184
-2026/08/21-19:42:17.412020 140258359269120 EVENT_LOG_v1 {"time_micros": 1787312537412002, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 8, "num_deletes": 3, "total_data_size": 284, "memory_usage": 1344640, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.412037 140258359269120 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
-2026/08/21-19:42:28.171880 140258359269120 EVENT_LOG_v1 {"time_micros": 1787312548171817, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171187, "file_size": 1326, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 20, "largest_seqno": 23, "non_zero_smallest_seqno": 20, "table_properties": {"data_size": 59, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "de02d26c-3848-4afd-aa29-c6e7c5ed212e", "db_session_id": "2QC8GH39QJRLWKGOHWFU", "orig_file_number": 63171187, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.759407 140258359269120 EVENT_LOG_v1 {"time_micros": 1787312553759343, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171188, "file_size": 1337, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 10, "largest_seqno": 29, "non_zero_smallest_seqno": 10, "table_properties": {"data_size": 62, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 2, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "de02d26c-3848-4afd-aa29-c6e7c5ed212e", "db_session_id": "2QC8GH39QJRLWKGOHWFU", "orig_file_number": 63171188, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.760056 140258359269120 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 16348130 microseconds, and 117116 cpu microseconds.
-2026/08/21-19:42:33.770323 140258359269120 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64465304 succeed
-2026/08/21-19:42:33.770365 140258359269120 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64465592 succeed
-2026/08/21-19:42:33.818233 140258359269120 (Original Log Time 2026/08/21-19:42:33.759888) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171187: 1326 bytes OK
-2026/08/21-19:42:33.818261 140258359269120 (Original Log Time 2026/08/21-19:42:33.759891) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171188: 1337 bytes OK
-2026/08/21-19:42:33.818270 140258359269120 (Original Log Time 2026/08/21-19:42:33.760107) [db/memtable_list.cc:527] [index] Level-0 commit table #63171187 started
-2026/08/21-19:42:33.818279 140258359269120 (Original Log Time 2026/08/21-19:42:33.770761) [db/memtable_list.cc:727] [index] Level-0 commit table #63171187: memtable #1 done
-2026/08/21-19:42:33.818285 140258359269120 (Original Log Time 2026/08/21-19:42:33.770852) EVENT_LOG_v1 {"time_micros": 1787312553770839, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [2, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:33.818292 140258359269120 (Original Log Time 2026/08/21-19:42:33.771020) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[2 0 0 0 0] max score 0.25
-2026/08/21-19:42:33.818530 140259366541056 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:33.818560 140259366541056 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:33.821332 140259366541056 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63171184. Immutable memtables: 0.
-2026/08/21-19:42:33.821792 140258292127488 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:33.821909 140258292127488 (Original Log Time 2026/08/21-19:42:33.821779) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:33.821928 140258292127488 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63171184
-2026/08/21-19:42:33.821977 140258292127488 EVENT_LOG_v1 {"time_micros": 1787312553821967, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 14, "num_deletes": 0, "total_data_size": 899, "memory_usage": 5371744, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:33.821990 140258292127488 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63171189: started
-2026/08/21-19:42:39.385584 140258292127488 EVENT_LOG_v1 {"time_micros": 1787312559385534, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63171189, "file_size": 1795, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 37, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 116, "index_size": 45, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 180, "raw_average_key_size": 18, "raw_value_size": 167, "raw_average_value_size": 16, "num_data_blocks": 1, "num_entries": 10, "num_filter_entries": 1, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312553, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "de02d26c-3848-4afd-aa29-c6e7c5ed212e", "db_session_id": "2QC8GH39QJRLWKGOHWFU", "orig_file_number": 63171189, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:39.385839 140258292127488 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 5563942 microseconds, and 33640 cpu microseconds.
-2026/08/21-19:42:39.386361 140258292127488 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467776 succeed
-2026/08/21-19:42:39.386404 140258292127488 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467952 succeed
-2026/08/21-19:42:39.431470 140258292127488 (Original Log Time 2026/08/21-19:42:39.385879) [db/memtable_list.cc:527] [delta] Level-0 commit table #63171189 started
-2026/08/21-19:42:39.431487 140258292127488 (Original Log Time 2026/08/21-19:42:39.386883) [db/memtable_list.cc:727] [delta] Level-0 commit table #63171189: memtable #1 done
-2026/08/21-19:42:39.431494 140258292127488 (Original Log Time 2026/08/21-19:42:39.386970) EVENT_LOG_v1 {"time_micros": 1787312559386954, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:39.431500 140258292127488 (Original Log Time 2026/08/21-19:42:39.387046) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:39.431573 140259366541056 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:39.431598 140259366541056 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:39.431755 140259366541056 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63171184. Immutable memtables: 0.
-2026/08/21-19:42:39.432083 140258266949376 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:39.432224 140258266949376 (Original Log Time 2026/08/21-19:42:39.432069) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:39.432247 140258266949376 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63171184
-2026/08/21-19:42:39.432297 140258266949376 EVENT_LOG_v1 {"time_micros": 1787312559432285, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:39.432313 140258266949376 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63171190: started
-2026/08/21-19:42:44.991899 140258266949376 EVENT_LOG_v1 {"time_micros": 1787312564991841, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63171190, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 36, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312559, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "de02d26c-3848-4afd-aa29-c6e7c5ed212e", "db_session_id": "2QC8GH39QJRLWKGOHWFU", "orig_file_number": 63171190, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:44.992057 140258266949376 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 5559845 microseconds, and 46209 cpu microseconds.
-2026/08/21-19:42:44.992499 140258266949376 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64469496 succeed
-2026/08/21-19:42:44.992539 140258266949376 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64469656 succeed
-2026/08/21-19:42:45.036889 140258266949376 (Original Log Time 2026/08/21-19:42:44.992093) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63171190 started
-2026/08/21-19:42:45.036904 140258266949376 (Original Log Time 2026/08/21-19:42:44.992747) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63171190: memtable #1 done
-2026/08/21-19:42:45.036912 140258266949376 (Original Log Time 2026/08/21-19:42:44.992830) EVENT_LOG_v1 {"time_micros": 1787312564992815, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.036918 140258266949376 (Original Log Time 2026/08/21-19:42:44.992898) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.036976 140259366541056 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:45.037000 140259366541056 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:45.037167 140259366541056 [db/version_set.cc:6903] Creating manifest 63171191 (previous manifest 4)
-2026/08/21-19:42:45.038876 140259366541056 [db/version_set.cc:6990] Write manifest 63171191 and update log lsn 64469656 succeed
-2026/08/21-19:42:45.039294 140259366541056 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059588/MANIFEST-63171191 write to xlog succeed, size = 802
-2026/08/21-19:42:45.039365 140259366541056 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63171191 succeed
-2026/08/21-19:42:45.039528 140259366541056 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:51.656714 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.656799 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:51.657010 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.964599 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a FROM col_tbl1 WHERE a = 1;
+ a 
+---
+ 1
+(1 row)
 
+SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 1;
+ a |  b  
+---+-----
+ 1 | 100
+(1 row)
 
+-- 1.4.delete
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 1; 
+ a | b 
+---+---
+(0 rows)
 
-2026/08/21-19:41:03.348719 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:41:03.348766 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:03.348774 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:06.367685 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10382]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.616469 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.628528 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.730870 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.741830 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.754931 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.756017 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
-2026/08/21-19:41:23.775013 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.784959 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.803118 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.817368 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.822625 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.824015 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.825279 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10413] has no write, no need to commit
-2026/08/21-19:41:29.914567 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.926340 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.932095 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:41.251713 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10443]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:41.269671 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10444]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.435201 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.445843 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.455439 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.464840 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.474827 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.484361 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:42:17.405713 140259102873344 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.407593 140259102873344 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63502832. Immutable memtables: 0.
-2026/08/21-19:42:17.409217 140258376054528 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.409781 140258376054528 (Original Log Time 2026/08/21-19:42:17.409178) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.409854 140258376054528 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63502832
-2026/08/21-19:42:17.410038 140258376054528 EVENT_LOG_v1 {"time_micros": 1787312537409965, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 31, "num_deletes": 14, "total_data_size": 1072, "memory_usage": 1345800, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.410098 140258376054528 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
-2026/08/21-19:42:28.199665 140258376054528 EVENT_LOG_v1 {"time_micros": 1787312548199595, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502833, "file_size": 1390, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 7, "largest_seqno": 47, "non_zero_smallest_seqno": 7, "table_properties": {"data_size": 106, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 130, "raw_average_key_size": 26, "raw_value_size": 24, "raw_average_value_size": 4, "num_data_blocks": 1, "num_entries": 5, "num_filter_entries": 5, "num_deletions": 3, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "878cde18-4b35-4072-a8d8-48c8ab60990e", "db_session_id": "2QC8GH39QJRLWKGOHWFV", "orig_file_number": 63502833, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.778486 140258376054528 EVENT_LOG_v1 {"time_micros": 1787312553778412, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502835, "file_size": 1355, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 18, "largest_seqno": 40, "non_zero_smallest_seqno": 18, "table_properties": {"data_size": 80, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 78, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 4, "num_data_blocks": 1, "num_entries": 3, "num_filter_entries": 3, "num_deletions": 2, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "878cde18-4b35-4072-a8d8-48c8ab60990e", "db_session_id": "2QC8GH39QJRLWKGOHWFV", "orig_file_number": 63502835, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:34.229107 140258376054528 EVENT_LOG_v1 {"time_micros": 1787312554229016, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502836, "file_size": 1426, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 25, "largest_seqno": 83, "non_zero_smallest_seqno": 25, "table_properties": {"data_size": 138, "index_size": 36, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 260, "raw_average_key_size": 26, "raw_value_size": 60, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 10, "num_filter_entries": 5, "num_deletions": 5, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "878cde18-4b35-4072-a8d8-48c8ab60990e", "db_session_id": "2QC8GH39QJRLWKGOHWFV", "orig_file_number": 63502836, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:34.229560 140258376054528 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 16819893 microseconds, and 120118 cpu microseconds.
-2026/08/21-19:42:34.244682 140258376054528 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64466864 succeed
-2026/08/21-19:42:34.244724 140258376054528 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467264 succeed
-2026/08/21-19:42:34.290804 140258376054528 (Original Log Time 2026/08/21-19:42:34.229353) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502833: 1390 bytes OK
-2026/08/21-19:42:34.290834 140258376054528 (Original Log Time 2026/08/21-19:42:34.229357) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502835: 1355 bytes OK
-2026/08/21-19:42:34.290845 140258376054528 (Original Log Time 2026/08/21-19:42:34.229360) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502836: 1426 bytes OK
-2026/08/21-19:42:34.290856 140258376054528 (Original Log Time 2026/08/21-19:42:34.229617) [db/memtable_list.cc:527] [index] Level-0 commit table #63502833 started
-2026/08/21-19:42:34.290866 140258376054528 (Original Log Time 2026/08/21-19:42:34.245044) [db/memtable_list.cc:727] [index] Level-0 commit table #63502833: memtable #1 done
-2026/08/21-19:42:34.290877 140258376054528 (Original Log Time 2026/08/21-19:42:34.245163) EVENT_LOG_v1 {"time_micros": 1787312554245147, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [3, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:34.290887 140258376054528 (Original Log Time 2026/08/21-19:42:34.245311) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[3 0 0 0 0] max score 0.25
-2026/08/21-19:42:34.291223 140259102873344 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:34.291266 140259102873344 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:34.294418 140259102873344 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63502832. Immutable memtables: 0.
-2026/08/21-19:42:34.294923 140258283734784 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:34.295083 140258283734784 (Original Log Time 2026/08/21-19:42:34.294906) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:34.295102 140258283734784 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63502832
-2026/08/21-19:42:34.295163 140258283734784 EVENT_LOG_v1 {"time_micros": 1787312554295151, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 32, "num_deletes": 0, "total_data_size": 3101, "memory_usage": 5374392, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:34.295179 140258283734784 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63502837: started
-2026/08/21-19:42:39.836475 140258283734784 EVENT_LOG_v1 {"time_micros": 1787312559836420, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63502837, "file_size": 1970, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 8, "largest_seqno": 87, "non_zero_smallest_seqno": 8, "table_properties": {"data_size": 288, "index_size": 46, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 504, "raw_average_key_size": 26, "raw_value_size": 958, "raw_average_value_size": 50, "num_data_blocks": 1, "num_entries": 19, "num_filter_entries": 7, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312554, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "878cde18-4b35-4072-a8d8-48c8ab60990e", "db_session_id": "2QC8GH39QJRLWKGOHWFV", "orig_file_number": 63502837, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:39.836617 140258283734784 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 5541549 microseconds, and 35576 cpu microseconds.
-2026/08/21-19:42:39.836924 140258283734784 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468696 succeed
-2026/08/21-19:42:39.836960 140258283734784 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468872 succeed
-2026/08/21-19:42:39.887864 140258283734784 (Original Log Time 2026/08/21-19:42:39.836645) [db/memtable_list.cc:527] [delta] Level-0 commit table #63502837 started
-2026/08/21-19:42:39.887880 140258283734784 (Original Log Time 2026/08/21-19:42:39.837167) [db/memtable_list.cc:727] [delta] Level-0 commit table #63502837: memtable #1 done
-2026/08/21-19:42:39.887887 140258283734784 (Original Log Time 2026/08/21-19:42:39.837232) EVENT_LOG_v1 {"time_micros": 1787312559837219, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:39.887893 140258283734784 (Original Log Time 2026/08/21-19:42:39.837280) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:39.887945 140259102873344 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:39.887966 140259102873344 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:39.888069 140259102873344 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63502832. Immutable memtables: 0.
-2026/08/21-19:42:39.888303 140258325698304 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:39.888395 140258325698304 (Original Log Time 2026/08/21-19:42:39.888291) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:39.888418 140258325698304 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63502832
-2026/08/21-19:42:39.888455 140258325698304 EVENT_LOG_v1 {"time_micros": 1787312559888447, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1184, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:39.888467 140258325698304 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63502838: started
-2026/08/21-19:42:45.397748 140258325698304 EVENT_LOG_v1 {"time_micros": 1787312565397681, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63502838, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 9, "largest_seqno": 86, "non_zero_smallest_seqno": 9, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312559, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "878cde18-4b35-4072-a8d8-48c8ab60990e", "db_session_id": "2QC8GH39QJRLWKGOHWFV", "orig_file_number": 63502838, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:45.397975 140258325698304 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 5509587 microseconds, and 36420 cpu microseconds.
-2026/08/21-19:42:45.398568 140258325698304 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64470816 succeed
-2026/08/21-19:42:45.398620 140258325698304 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64470976 succeed
-2026/08/21-19:42:45.442496 140258325698304 (Original Log Time 2026/08/21-19:42:45.398020) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63502838 started
-2026/08/21-19:42:45.442520 140258325698304 (Original Log Time 2026/08/21-19:42:45.398875) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63502838: memtable #1 done
-2026/08/21-19:42:45.442527 140258325698304 (Original Log Time 2026/08/21-19:42:45.398977) EVENT_LOG_v1 {"time_micros": 1787312565398959, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.442534 140258325698304 (Original Log Time 2026/08/21-19:42:45.399057) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.442610 140259102873344 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:45.442639 140259102873344 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:45.442800 140259102873344 [db/version_set.cc:6903] Creating manifest 63502839 (previous manifest 4)
-2026/08/21-19:42:45.444543 140259102873344 [db/version_set.cc:6990] Write manifest 63502839 and update log lsn 64470976 succeed
-2026/08/21-19:42:45.444952 140259102873344 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059590/MANIFEST-63502839 write to xlog succeed, size = 914
-2026/08/21-19:42:45.445025 140259102873344 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63502839 succeed
-2026/08/21-19:42:45.445198 140259102873344 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:51.025475 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.025568 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:51.025826 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.345271 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a FROM col_tbl1 WHERE a = 20; 
+ a 
+---
+(0 rows)
 
+-- 1.5.copy
+\COPY col_tbl1 TO 'clsm.data' WITH (format 'csv');
+\COPY col_tbl3 FROM 'clsm.data' WITH (format 'csv');
+SELECT /*+ indexonlyscan(col_tbl3 col_tbl3_pkey)*/ a FROM col_tbl3 WHERE a = 3;
+ a 
+---
+ 3
+(1 row)
 
+\! rm -f clsm.data
+-- 1.7 upsert
+INSERT INTO col_tbl1 VALUES(4, 40);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400);
+INSERT INTO col_tbl1 VALUES(4, 400) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+INSERT INTO col_tbl1 VALUES(7, 70);
+INSERT INTO col_tbl1 VALUES(7, 7000) ON DUPLICATE KEY UPDATE b = b / 10;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by a;
+ a 
+---
+ 3
+ 4
+ 7
+(3 rows)
 
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by a;
+ a 
+---
+ 3
+ 4
+ 7
+(3 rows)
 
-2026/08/21-19:41:06.461940 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:41:06.461981 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:06.461992 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:42:17.409421 140259274258176 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.409552 140259274258176 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:17.409574 140259274258176 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:17.413688 140259274258176 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #3. Immutable memtables: 0.
-2026/08/21-19:42:17.414195 140258342483712 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.414376 140258342483712 (Original Log Time 2026/08/21-19:42:17.414181) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.414398 140258342483712 [db/flush_job.cc:1090] [delta] [JOB 1] Flushing memtable with next log file: 3
-2026/08/21-19:42:17.414498 140258342483712 EVENT_LOG_v1 {"time_micros": 1787312537414486, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 5371040, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.414516 140258342483712 [db/flush_job.cc:1149] [delta] [JOB 1] Level-0 flush table #15: started
-2026/08/21-19:42:28.192682 140258342483712 EVENT_LOG_v1 {"time_micros": 1787312548192630, "cf_name": "delta", "job": 1, "event": "table_file_creation", "file_number": 15, "file_size": 1506, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 18, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "cc85f8c3-e832-47b6-8b2d-1c6a528b3e08", "db_session_id": "2QC8GH39QJRLWKGOHWFW", "orig_file_number": 15, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:28.192837 140258342483712 [db/flush_job.cc:1765] [delta] [JOB 1] Flush lasted 10778476 microseconds, and 67962 cpu microseconds.
-2026/08/21-19:42:28.193236 140258342483712 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463888 succeed
-2026/08/21-19:42:28.193274 140258342483712 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64464040 succeed
-2026/08/21-19:42:28.237834 140258342483712 (Original Log Time 2026/08/21-19:42:28.192866) [db/memtable_list.cc:527] [delta] Level-0 commit table #15 started
-2026/08/21-19:42:28.237858 140258342483712 (Original Log Time 2026/08/21-19:42:28.193498) [db/memtable_list.cc:727] [delta] Level-0 commit table #15: memtable #1 done
-2026/08/21-19:42:28.237865 140258342483712 (Original Log Time 2026/08/21-19:42:28.193575) EVENT_LOG_v1 {"time_micros": 1787312548193558, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:28.237872 140258342483712 (Original Log Time 2026/08/21-19:42:28.193635) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:28.238082 140259274258176 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:28.238108 140259274258176 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:28.238265 140259274258176 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #3. Immutable memtables: 0.
-2026/08/21-19:42:28.238636 140258300520192 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:28.238793 140258300520192 (Original Log Time 2026/08/21-19:42:28.238621) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:28.238816 140258300520192 [db/flush_job.cc:1090] [cudesc] [JOB 2] Flushing memtable with next log file: 3
-2026/08/21-19:42:28.238883 140258300520192 EVENT_LOG_v1 {"time_micros": 1787312548238869, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1200, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:28.238901 140258300520192 [db/flush_job.cc:1149] [cudesc] [JOB 2] Level-0 flush table #16: started
-2026/08/21-19:42:33.758386 140258300520192 EVENT_LOG_v1 {"time_micros": 1787312553758336, "cf_name": "cudesc", "job": 2, "event": "table_file_creation", "file_number": 16, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 17, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312548, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "cc85f8c3-e832-47b6-8b2d-1c6a528b3e08", "db_session_id": "2QC8GH39QJRLWKGOHWFW", "orig_file_number": 16, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.758504 140258300520192 [db/flush_job.cc:1765] [cudesc] [JOB 2] Flush lasted 5519726 microseconds, and 46419 cpu microseconds.
-2026/08/21-19:42:33.758819 140258300520192 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64465104 succeed
-2026/08/21-19:42:33.758858 140258300520192 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64465248 succeed
-2026/08/21-19:42:33.806993 140258300520192 (Original Log Time 2026/08/21-19:42:33.758533) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #16 started
-2026/08/21-19:42:33.807013 140258300520192 (Original Log Time 2026/08/21-19:42:33.759035) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #16: memtable #1 done
-2026/08/21-19:42:33.807021 140258300520192 (Original Log Time 2026/08/21-19:42:33.759106) EVENT_LOG_v1 {"time_micros": 1787312553759093, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:33.807028 140258300520192 (Original Log Time 2026/08/21-19:42:33.759167) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:33.807100 140259274258176 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:33.807126 140259274258176 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:33.807354 140259274258176 [db/version_set.cc:6903] Creating manifest 17 (previous manifest 4)
-2026/08/21-19:42:33.809922 140259274258176 [db/version_set.cc:6990] Write manifest 17 and update log lsn 64465248 succeed
-2026/08/21-19:42:33.810987 140259274258176 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059592/MANIFEST-000017 write to xlog succeed, size = 551
-2026/08/21-19:42:33.811067 140259274258176 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-000017 succeed
-2026/08/21-19:42:33.811236 140259274258176 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:52.530431 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:52.530531 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:52.530751 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:52.785184 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by b;
+ b  
+----
+  4
+  7
+ 30
+(3 rows)
 
+select * from col_tbl1 order by 1,2;
+ a | b  
+---+----
+ 3 | 30
+ 4 |  4
+ 7 |  7
+(3 rows)
 
+-- 3.filter
+DROP TABLE IF EXISTS col_tbl10;
+NOTICE:  table "col_tbl10" does not exist, skipping
+CREATE TABLE col_tbl10(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl10_pkey" for table "col_tbl10"
+\parallel on 6
+INSERT INTO col_tbl10 VALUES(1, 10),(2, 20);
+INSERT INTO col_tbl10 VALUES(3, 30),(4, 40);
+INSERT INTO col_tbl10 VALUES(5, 50),(6, 60);
+INSERT INTO col_tbl10 VALUES(7, 70),(8, 80);
+INSERT INTO col_tbl10 VALUES(9, 90),(10, 100);
+INSERT INTO col_tbl10 SELECT i, i * 10 FROM generate_series(11, 20) i;
+\parallel off
+SELECT a FROM col_tbl10 WHERE a = 10 ORDER BY a;
+ a  
+----
+ 10
+(1 row)
 
+SELECT a FROM col_tbl10 WHERE a > 18 ORDER BY a;
+ a  
+----
+ 19
+ 20
+(2 rows)
 
+SELECT a FROM col_tbl10 WHERE a >= 17 ORDER BY a;
+ a  
+----
+ 17
+ 18
+ 19
+ 20
+(4 rows)
 
+SELECT a FROM col_tbl10 WHERE a < 3 ORDER BY a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 3 ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 10 AND  a >= 8 ORDER BY a;
+ a  
+----
+  8
+  9
+ 10
+(3 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 2 AND  a >= -2 ORDER BY a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 22 AND  a >= 19 ORDER BY a;
+ a  
+----
+ 19
+ 20
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a = 10 ORDER BY a;
+ a  |  b  
+----+-----
+ 10 | 100
+(1 row)
+
+SELECT * FROM col_tbl10 WHERE a > 18 ORDER BY a;
+ a  |  b  
+----+-----
+ 19 | 190
+ 20 | 200
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a >= 17 ORDER BY a;
+ a  |  b  
+----+-----
+ 17 | 170
+ 18 | 180
+ 19 | 190
+ 20 | 200
+(4 rows)
+
+SELECT * FROM col_tbl10 WHERE a < 3 ORDER BY a;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 3 ORDER BY a;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+ 3 | 30
+(3 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 10 AND  a >= 8 ORDER BY a;
+ a  |  b  
+----+-----
+  8 |  80
+  9 |  90
+ 10 | 100
+(3 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 2 AND  a >= -2 ORDER BY a;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 22 AND  a >= 19 ORDER BY a;
+ a  |  b  
+----+-----
+ 19 | 190
+ 20 | 200
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 12 AND b > 100 ORDER BY a;
+ a  |  b  
+----+-----
+ 11 | 110
+ 12 | 120
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a > 15 AND b < 190 ORDER BY a;
+ a  |  b  
+----+-----
+ 16 | 160
+ 17 | 170
+ 18 | 180
+(3 rows)
+
+SELECT * FROM col_tbl10 WHERE a = 1 AND b = 20;
+ a | b 
+---+---
+(0 rows)
+
+-- add pk
+CREATE TABLE col_tbl11(a BIGINT, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl11 SELECT i, i * 10 FROM generate_series(1, 500) i;
+ALTER TABLE col_tbl11 ADD CONSTRAINT col_tbl11_pk PRIMARY KEY(a);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl11_pk" for table "col_tbl11"
+update col_tbl11 set b = 110 where a = 1;
+delete from col_tbl11 where a = 500;
+SELECT * FROM col_tbl11 where a = 1 or a = 500;
+ a |  b  
+---+-----
+ 1 | 110
+(1 row)
+
+DROP TABLE IF EXISTS col_tbl1;
+CREATE TABLE col_tbl1(a BIGINT, b int, c int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX on col_tbl1 using cbtree(a);
+ERROR:  LSM table only supports one index and it must be primary index.
+CREATE INDEX on col_tbl1 using psort(b);
+ERROR:  LSM table only supports one index and it must be primary index.
+INSERT IGNORE INTO col_tbl1 VALUES(5, 500, 50);
+ALTER TABLE col_tbl1 ADD CONSTRAINT col_tbl1_pkey PRIMARY KEY(a, b);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
+INSERT INTO col_tbl1 VALUES(5,500,500) ON CONFLICT(a, b) DO NOTHING;
+INSERT INTO col_tbl1 VALUES(1, 10, 11), (2, 20, 22), (3, 30, 33), (3, 300, 33);
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+UPDATE col_tbl1 SET c = 200 WHERE a = 2;
+UPDATE col_tbl1 SET b = 300 WHERE b = 30;
+ERROR:  duplicate key value violates unique constraint "col_tbl1_pkey"
+DETAIL:  Key (a, b)=(3, 300) already exists.
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+INSERT INTO col_tbl1 VALUES(4, 40, 44);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+ERROR:  Delete failed, dbid=856152201798926341, bucketid=5, key=0x80000007800007957FFFFFFFFFFFFBFA800000027FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+INSERT INTO col_tbl1 VALUES(4, 400, 440);
+INSERT INTO col_tbl1 VALUES(7, 70, 77);
+INSERT INTO col_tbl1 VALUES(5, 500, 550) ON DUPLICATE KEY UPDATE c = c / 10;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+ a 
+---
+ 1
+ 3
+ 3
+ 4
+ 4
+ 4
+ 5
+ 7
+(8 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+ a 
+---
+ 1
+ 3
+ 3
+ 4
+ 4
+ 4
+ 5
+ 7
+(8 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by 1;
+  b  
+-----
+   4
+  10
+  30
+  40
+  70
+ 300
+ 400
+ 500
+(8 rows)
+
+select * from col_tbl1 order by 1,2;
+ a |  b  |  c  
+---+-----+-----
+ 1 |  10 |  11
+ 3 |  30 |  33
+ 3 | 300 |  33
+ 4 |   4 |  44
+ 4 |  40 |  44
+ 4 | 400 | 440
+ 5 | 500 |   5
+ 7 |  70 |  77
+(8 rows)
+
+SET enable_seqscan = on;
+select count(*) from col_tbl1;
+ count 
+-------
+     8
+(1 row)
+
+SET enable_seqscan = off;
+select count(*) from col_tbl1;
+ count 
+-------
+     8
+(1 row)
+
+-- merge
+CREATE TABLE products
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "products_pkey" for table "products"
+INSERT INTO products VALUES (1501, 'vivitar 35mm', 'electrncs'), (1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys'), (1601, 'lamaze', 'toys'), (1666, 'harry potter', 'dvd');
+CREATE TABLE newproducts
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "newproducts_pkey" for table "newproducts"
+INSERT INTO newproducts VALUES (1502, 'olympus camera', 'electrncs'), (1601, 'lamaze', 'toys');
+INSERT INTO newproducts VALUES (1666, 'harry potter', 'toys'), (1700, 'wait interface', 'books');
+MERGE INTO products p   
+USING newproducts np   
+ON (p.product_id = np.product_id)   
+WHEN MATCHED THEN  
+  UPDATE SET p.product_name = np.product_name, p.category = np.category WHERE p.product_name != 'play gym'  
+WHEN NOT MATCHED THEN  
+  INSERT VALUES (np.product_id, np.product_name, np.category) WHERE np.category = 'books';
+INSERT INTO products VALUES(1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys');
+ERROR:  duplicate key value violates unique constraint "products_pkey"
+DETAIL:  Key (product_id, product_name)=(1600, play gym) already exists.
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+ product_id |  product_name  | category  
+------------+----------------+-----------
+       1501 | vivitar 35mm   | electrncs
+       1502 | olympus camera | electrncs
+       1502 | olympus is50   | electrncs
+       1600 | play gym       | toys
+       1601 | lamaze         | toys
+       1666 | harry potter   | toys
+       1700 | wait interface | books
+(7 rows)
+
+INSERT INTO products VALUES(1502,'olympusis50','electrncs');
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+ product_id |  product_name  | category  
+------------+----------------+-----------
+       1501 | vivitar 35mm   | electrncs
+       1502 | olympus camera | electrncs
+       1502 | olympusis50    | electrncs
+       1502 | olympus is50   | electrncs
+       1600 | play gym       | toys
+       1601 | lamaze         | toys
+       1666 | harry potter   | toys
+       1700 | wait interface | books
+(8 rows)
+
+create table collatetest(a int, b text collate "de_DE", c int, PRIMARY KEY(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "collatetest_pkey" for table "collatetest"
+insert into collatetest values(1, 'olympusis50', 1);
+insert into collatetest values(1, 'olympus is50', 2);
+checkpoint;
+-- clean
+DROP SCHEMA clsm_index_dml cascade;
+NOTICE:  drop cascades to 8 other objects
+DETAIL:  drop cascades to table col_tbl2
+drop cascades to table col_tbl3
+drop cascades to table col_tbl10
+drop cascades to table col_tbl11
+drop cascades to table col_tbl1
+drop cascades to table products
+drop cascades to table newproducts
+drop cascades to table collatetest
