@@ -711,6 +711,7 @@ set(SOURCES
         db/epoch/epoch_engine.cc
         db/epoch/epoch_manifest_records.cc
         db/epoch/epoch_partition_index.cc
+        db/epoch/prestage_buffer.cc
         db/epoch/partition_map.cc
         db/db_info_dumper.cc
         db/db_iter.cc
@@ -846,6 +847,7 @@ set(SOURCES
         table/cuckoo/cuckoo_table_builder.cc
         table/cuckoo/cuckoo_table_factory.cc
         table/cuckoo/cuckoo_table_reader.cc
+        table/epoch_slab/prestage_latest_index.cc
         table/epoch_slab/route_latest_index.cc
         table/epoch_slab/route_state_manager.cc
         table/format.cc
@@ -1670,6 +1672,20 @@ if(WITH_BENCHMARK_TOOLS)
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
   set_target_properties(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
     PROPERTIES OUTPUT_NAME epoch_compaction_optimization_test)
+
+  add_executable(epoch_prestage_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_prestage_test.cc)
+  target_link_libraries(epoch_prestage_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(epoch_prestage_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME epoch_prestage_test)
+
+  add_executable(prestage_latest_index_test${ARTIFACT_SUFFIX}
+    table/epoch_slab/prestage_latest_index_test.cc)
+  target_link_libraries(prestage_latest_index_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(prestage_latest_index_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME prestage_latest_index_test)
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

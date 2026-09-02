@@ -123,6 +123,21 @@ struct EpochSlabOptions {
   // (docs section 7.2). 0 = unlimited.
   uint64_t route_capacity_limit = 0;
 
+  // ---- PreStage buffer (docs/prestage_buffer_design.md) ----
+
+  // Optional buffer layer between the memtable and Epoch stage 0. When set,
+  // every flush produces one unpartitioned SST into the PreStage; after
+  // `fanout` such SSTs the window is sealed and scattered into stage 0 in
+  // one atomic publication. Requires enable_epoch_system and fanout <= 16.
+  bool enable_epoch_prestage_buffer = false;
+
+  // Initial PreStage Cuckoo capacity C0 in logical entries (the lowest
+  // capacity tier). The documented default 8388608 covers a fanout=8 window
+  // of 64 MiB memtables at ~100 B/KV without crossing the 80% predictive
+  // growth watermark. Capacity only grows (power-of-two tiers) and never
+  // shrinks.
+  uint64_t prestage_cuckoo_initial_capacity = 8388608;
+
   SlabAccessMode slab_access_mode() const {
     return enable_slab_secondary_cache ? SlabAccessMode::kTwoTier
                                        : SlabAccessMode::kFullyResident;

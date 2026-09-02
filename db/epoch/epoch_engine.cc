@@ -296,6 +296,9 @@ uint64_t EpochFlushContext::first_file_number() const {
   if (impl_->delta_->tombstone_ref.has_value()) {
     return impl_->delta_->tombstone_ref->file_number;
   }
+  if (impl_->delta_->prestage_ref.has_value()) {
+    return impl_->delta_->prestage_ref->file_number;
+  }
   return impl_->delta_->output_refs.empty()
              ? 0
              : impl_->delta_->output_refs.front().second.file_number;
@@ -310,6 +313,11 @@ Status EpochFlushContext::Impl::BuildAndStage(
   const uint32_t cfid = cfd->GetID();
   PartitionMap map_copy = engine->partition_map_;
   auto delta = std::make_shared<FlushEpochDelta>();
+  const bool prestage_mode = engine->options_.enable_epoch_prestage_buffer;
+  // PreStage mode: one unpartitioned SST carries every point entry.
+  std::vector<std::pair<std::string, std::string>> prestage_rows;
+  std::vector<std::string> prestage_keys;
+  std::unordered_set<std::string> prestage_key_seen;
 
   // ---- group memtable point entries per L0 partition ----
   ReadOptions ro;
@@ -331,6 +339,15 @@ Status EpochFlushContext::Impl::BuildAndStage(
     Status s = ParseInternalKey(merged->key(), &ikey, false);
     if (!s.ok()) return s;
     const std::string ukey(ikey.user_key.data(), ikey.user_key.size());
+    if (prestage_mode) {
+      prestage_rows.emplace_back(merged->key().ToString(),
+                                 merged->value().ToString());
+      const std::string slab_key = MakeSlabLookupKey(cfid, ikey.user_key);
+      if (prestage_key_seen.insert(slab_key).second) {
+        prestage_keys.push_back(slab_key);
+      }
+      continue;
+    }
     auto pit = route_of_key.find(ukey);
     if (pit == route_of_key.end()) {
       const uint64_t route = map_copy.AssignStableRoute(ikey.user_key);
@@ -365,7 +382,7 @@ Status EpochFlushContext::Impl::BuildAndStage(
     }
   }
 
-  if (partition_rows.empty() && raw_tombs.empty()) {
+  if (partition_rows.empty() && raw_tombs.empty() && prestage_rows.empty()) {
     return Status::OK();  // empty flush
   }
 
@@ -420,7 +437,58 @@ Status EpochFlushContext::Impl::BuildAndStage(
     delta->route_tombstones[item.first] = std::move(item.second);
   }
 
+  // ---- PreStage mode: one unpartitioned SST for the whole flush, then a
+  // prebuilt scatter when this install completes the fanout window
+  // (docs/prestage_buffer_design.md sections 9 and 11) ----
+  if (prestage_mode) {
+    if (!prestage_rows.empty()) {
+      FileMetaData meta;
+      meta.fd = FileDescriptor(engine->db_->versions_->NewFileNumber(), 0, 0);
+      auto point_iter = std::make_unique<VectorInternalIterator>(
+          prestage_rows, &cfd->internal_comparator());
+      Status bs = engine->BuildSstFromEntries(
+          moptions, fopts, point_iter.get(),
+          std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>{},
+          /*write_range_tombstones=*/false, meta.fd.GetNumber(), &meta,
+          existing_snapshots, job_snapshot, snapshot_checker);
+      if (!bs.ok()) return bs;
+      if (meta.fd.GetFileSize() > 0) {
+        SstRef ref;
+        ref.file_number = meta.fd.GetNumber();
+        ref.file_size = meta.fd.GetFileSize();
+        ref.path_id = meta.fd.GetPathId();
+        ref.smallest_seqno = meta.fd.smallest_seqno;
+        ref.largest_seqno = meta.fd.largest_seqno;
+        ref.smallest_internal_key = meta.smallest.Encode().ToString();
+        ref.largest_internal_key = meta.largest.Encode().ToString();
+        delta->prestage_ref = std::move(ref);
+      }
+      delta->prestage_keys = std::move(prestage_keys);
+    }
+    auto pb_view = engine->prestage_ != nullptr
+                       ? engine->prestage_->published()
+                       : nullptr;
+    const uint32_t fanout = engine->options_.fanout;
+    const size_t slot_count =
+        pb_view != nullptr ? pb_view->slots.size() : 0;
+    if (pb_view != nullptr &&
+        (slot_count >= fanout ||
+         (delta->prestage_ref.has_value() && slot_count + 1 >= fanout))) {
+      std::vector<SstRef> inputs = pb_view->slots;
+      if (slot_count < fanout && delta->prestage_ref.has_value()) {
+        inputs.push_back(*delta->prestage_ref);
+      }
+      auto sc = std::make_shared<FlushEpochDelta::PrestageScatter>();
+      Status ss = engine->BuildPrestageScatter(
+          inputs, pb_view->generation, &moptions, fopts, existing_snapshots,
+          job_snapshot, snapshot_checker, sc.get());
+      if (!ss.ok()) return ss;
+      delta->prestage_scatter = std::move(sc);
+    }
+  }
+
   // ---- build one SST per touched partition ----
+  if (!prestage_mode) {
   for (auto& item : partition_rows) {
     std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>> range_its;
     for (MemTable* m : mems) {
@@ -452,6 +520,8 @@ Status EpochFlushContext::Impl::BuildAndStage(
     ref.smallest_internal_key = meta.smallest.Encode().ToString();
     ref.largest_internal_key = meta.largest.Encode().ToString();
     delta->output_refs.emplace_back(item.first, std::move(ref));
+  }
+
   }
 
   // ---- tombstone-only SST (sorts as the oldest L0 child of this flush) ----
@@ -525,6 +595,14 @@ EpochEngine::EpochEngine(DBImpl* db, ColumnFamilyData* cfd,
   };
   route_states_ = std::make_unique<RouteStateManager>(options_.slab_hash_seed,
                                                      std::move(env));
+  if (options_.enable_epoch_prestage_buffer) {
+    PrestageBuffer::Config cfg;
+    cfg.hash_seed = options_.slab_hash_seed;
+    cfg.fanout = options_.fanout;
+    cfg.initial_capacity =
+        std::max<uint64_t>(64, options_.prestage_cuckoo_initial_capacity);
+    prestage_ = std::make_unique<PrestageBuffer>(cfg);
+  }
   // Provisional budget until Recover() computes the real Q from the route
   // count; no capacity token can exist before the first publication.
   const uint64_t provisional_q =
@@ -576,6 +654,180 @@ void EpochEngine::PublishSnapshotLocked(
   std::atomic_store(&published_, cfd_->epoch_snapshot());
 }
 
+// ---------------------------------------------------------------------
+// PreStage buffer (docs/prestage_buffer_design.md)
+// ---------------------------------------------------------------------
+
+Status EpochEngine::BuildPrestageScatter(
+    const std::vector<SstRef>& inputs, uint64_t source_generation,
+    const MutableCFOptions* moptions, const FileOptions& fopts,
+    const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
+    SnapshotChecker* snapshot_checker, FlushEpochDelta::PrestageScatter* out) {
+  out->source_generation = source_generation;
+  out->consumed.reserve(inputs.size());
+  for (const auto& ref : inputs) {
+    out->consumed.push_back(ref.file_number);
+  }
+
+  // One merge stream over the complete unpartitioned window, distributed by
+  // ordered-prefix boundary into stage-0 partitions (docs section 11). The
+  // inputs are already snapshot-filtered at flush time; this is a pure
+  // merge, so nothing is dropped and no partial window is consumed.
+  ReadOptions ro;
+  ro.total_order_seek = true;
+  Arena arena;
+  VersionStorageInfo* vstorage = cfd_->current()->storage_info();
+  std::vector<InternalIterator*> iters;
+  iters.reserve(inputs.size());
+  for (const auto& ref : inputs) {
+    FileMetaData f = MakeFileMeta(ref, vstorage);
+    iters.push_back(cfd_->table_cache()->NewIterator(
+        ro, db_->file_options_for_compaction_, cfd_->internal_comparator(), f,
+        /*table_reader_ptr=*/nullptr, /*file_read_hist=*/nullptr,
+        /*prefix_extractor=*/nullptr, /*read_callback=*/nullptr,
+        TableReaderCaller::kUserIterator, &arena,
+        /*allow_file_reads=*/false, 0, 0, /*range_del_agg=*/nullptr,
+        /*blob_fetcher=*/nullptr, /*largest_seqno=*/0));
+  }
+  ScopedArenaIterator merged(NewMergingIterator(
+      &cfd_->internal_comparator(), iters.data(),
+      static_cast<int>(iters.size()), &arena));
+
+  std::map<uint64_t, std::vector<std::pair<std::string, std::string>>>
+      partition_rows;
+  std::map<uint64_t, std::unordered_set<std::string>> route_key_seen;
+  for (merged->SeekToFirst(); merged->Valid(); merged->Next()) {
+    ParsedInternalKey ikey;
+    Status s = ParseInternalKey(merged->key(), &ikey, false);
+    if (!s.ok()) return s;
+    const uint64_t route = partition_map_.AssignStableRoute(ikey.user_key);
+    const uint64_t partition = partition_map_.PathForRoute(route, 0);
+    partition_rows[partition].emplace_back(merged->key().ToString(),
+                                           merged->value().ToString());
+    std::string slab = MakeSlabLookupKey(cfd_->GetID(), ikey.user_key);
+    if (route_key_seen[route].insert(slab).second) {
+      out->route_inserts[route].push_back(RouteKeyEntry{slab, /*kse=*/0});
+    }
+  }
+  Status s = merged->status();
+  if (!s.ok()) return s;
+
+  const MutableCFOptions& mo =
+      moptions != nullptr ? *moptions : *cfd_->GetLatestMutableCFOptions();
+  for (auto& item : partition_rows) {
+    FileMetaData meta;
+    meta.fd = FileDescriptor(db_->versions_->NewFileNumber(), 0, 0);
+    auto point_iter = std::make_unique<VectorInternalIterator>(
+        item.second, &cfd_->internal_comparator());
+    Status bs = BuildSstFromEntries(
+        mo, fopts, point_iter.get(),
+        std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>{},
+        /*write_range_tombstones=*/false, meta.fd.GetNumber(), &meta,
+        snapshots, job_snapshot, snapshot_checker);
+    if (!bs.ok()) return bs;
+    if (meta.fd.GetFileSize() == 0) continue;
+    SstRef ref;
+    ref.file_number = meta.fd.GetNumber();
+    ref.file_size = meta.fd.GetFileSize();
+    ref.path_id = meta.fd.GetPathId();
+    ref.smallest_seqno = meta.fd.smallest_seqno;
+    ref.largest_seqno = meta.fd.largest_seqno;
+    ref.smallest_internal_key = meta.smallest.Encode().ToString();
+    ref.largest_internal_key = meta.largest.Encode().ToString();
+    out->partition_refs.emplace_back(item.first, std::move(ref));
+  }
+  return Status::OK();
+}
+
+Status EpochEngine::InstallPrestageScatterLocked(
+    VersionEdit* edit, EpochSnapshot* next,
+    const FlushEpochDelta::PrestageScatter& sc,
+    const std::vector<uint64_t>& version_files_to_delete,
+    std::vector<EpochManifestRecord>* records) {
+  // KSE finalization rule identical to the flush path: against the state
+  // this edit commits on top of, before its own slot appends.
+  std::map<uint64_t, KSE> final_kse;
+  for (const auto& item : sc.route_inserts) {
+    final_kse[item.first] =
+        static_cast<KSE>(next->ComputeEAdjForRoute(item.first) &
+                         (kKseWindow - 1));
+  }
+
+  for (const auto& item : sc.partition_refs) {
+    SstRef ref = item.second;
+    ref.epoch_number = cfd_->NewEpochNumber();
+    next->AppendSst(0, item.first, ref);
+    EpochManifestRecord rec;
+    rec.kind = ManifestRecordKind::kPartitionFiles;
+    rec.partition_files.level = 0;
+    rec.partition_files.partition = item.first;
+    rec.partition_files.add = true;
+    rec.partition_files.files.push_back(ref);
+    records->push_back(std::move(rec));
+    FileMetaData f = MakeFileMeta(ref, nullptr);
+    edit->AddFile(0, f);
+  }
+
+  for (const auto& item : sc.route_inserts) {
+    RouteDeltaPayload payload;
+    payload.route = item.first;
+    payload.inserts = item.second;
+    const KSE kse = final_kse[item.first];
+    for (auto& entry : payload.inserts) entry.kse = kse;
+    const RouteState* old_route_state = next->route_state(item.first);
+    const std::shared_ptr<CapacityToken> old_token =
+        old_route_state != nullptr ? old_route_state->cuckoo_token : nullptr;
+    std::shared_ptr<const RouteState> next_state;
+    RouteApplyInfo apply_info;
+    Status st = route_states_->ApplyFlush(old_route_state, payload.inserts,
+                                          {}, item.first, &next_state,
+                                          &apply_info);
+    if (!st.ok()) return st;
+    next->SetRouteState(item.first, std::move(next_state));
+    RecordTrustLossMetrics(apply_info);
+    const std::shared_ptr<CapacityToken> new_token =
+        next->route_state(item.first)->cuckoo_token;
+    if (old_token != new_token) {
+      batch_transitions_.push_back(
+          RouteCapacityTransition{item.first, old_token, new_token});
+    }
+    EpochManifestRecord rec;
+    rec.kind = ManifestRecordKind::kRouteDelta;
+    rec.route_delta = std::move(payload);
+    records->push_back(std::move(rec));
+  }
+
+  // Step 1 of the atomic install order: the sealed PreStage SSTs leave the
+  // Version (they remain pinned by old SuperVersions until restart). Only
+  // the previous view's slots were ever added to the Version; the completing
+  // flush's own SST was consumed by the scatter before any publication and
+  // is reclaimed as an orphan output.
+  for (uint64_t file_number : version_files_to_delete) {
+    edit->DeleteFile(0, file_number);
+  }
+
+  // Steps 4-5: O(1) generation replacement; the fresh empty table uses the
+  // capacity high watermark and never shrinks.
+  PrestageBuffer::Undo undo;
+  const uint64_t watermark =
+      prestage_->published() != nullptr
+          ? prestage_->published()->capacity_high_watermark
+          : 0;
+  prestage_->ResetForScatter(watermark, &undo);
+  batch_prestage_undo_.push_back(std::move(undo));
+  EpochManifestRecord rec;
+  rec.kind = ManifestRecordKind::kPrestageDelta;
+  rec.prestage_delta.reset = true;
+  const PrestageView* v = prestage_->published().get();
+  rec.prestage_delta.generation = v->generation;
+  rec.prestage_delta.capacity_high_watermark = v->capacity_high_watermark;
+  records->push_back(std::move(rec));
+
+  metrics_.prestage_seal_count.fetch_add(1, std::memory_order_relaxed);
+  metrics_.prestage_scatter_count.fetch_add(1, std::memory_order_relaxed);
+  return Status::OK();
+}
+
 Status EpochEngine::FinalizeFlushBatchLocked(
     const autovector<VersionEdit*>& edit_list) {
   db_->mutex_.AssertHeld();
@@ -583,6 +835,7 @@ Status EpochEngine::FinalizeFlushBatchLocked(
   BeginEpochInstallLocked();
   assert(flush_batch_candidate_ == nullptr);
   batch_transitions_.clear();
+  batch_prestage_undo_.clear();
   flush_cow_staging_ = CowSnapshotStats();
   FlushCowCollectorScope flush_cow(&flush_cow_staging_);
 
@@ -723,6 +976,126 @@ Status EpochEngine::FinalizeFlushBatchLocked(
     }
     delta->route_tombstones.clear();
 
+    // ---- PreStage buffer install (docs/prestage_buffer_design.md
+    // sections 9, 10 and 12): normal slot install, or scatter-then-install
+    // in one atomic publication when the flush completes the fanout
+    // window. ----
+    if (options_.enable_epoch_prestage_buffer && prestage_ != nullptr &&
+        (delta->prestage_ref.has_value() ||
+         delta->prestage_scatter != nullptr)) {
+      std::shared_ptr<const PrestageView> pb_view = prestage_->published();
+      const uint32_t fanout = options_.fanout;
+      const size_t slot_count =
+          pb_view != nullptr ? pb_view->slots.size() : 0;
+      const bool sealed = slot_count >= fanout;
+      const bool completes_window =
+          !sealed && delta->prestage_ref.has_value() &&
+          slot_count + 1 >= fanout;
+      bool consumed_own = false;
+      if (sealed || completes_window) {
+        bool usable = false;
+        if (delta->prestage_scatter != nullptr && pb_view != nullptr &&
+            delta->prestage_scatter->source_generation ==
+                pb_view->generation) {
+          std::vector<uint64_t> expected;
+          expected.reserve(pb_view->slots.size() +
+                           (completes_window ? 1 : 0));
+          for (const auto& r : pb_view->slots) {
+            expected.push_back(r.file_number);
+          }
+          if (completes_window) {
+            expected.push_back(delta->prestage_ref->file_number);
+          }
+          usable = delta->prestage_scatter->consumed == expected;
+        }
+        FlushEpochDelta::PrestageScatter local;
+        const FlushEpochDelta::PrestageScatter* sc;
+        if (usable) {
+          sc = delta->prestage_scatter.get();
+        } else {
+          // Barrier path (rare): BuildAndStage ran against an older view, so
+          // the scatter is built here, inside the gate. The inputs are
+          // already snapshot-filtered; no further dropping, db-default file
+          // options.
+          std::vector<SstRef> inputs;
+          if (pb_view != nullptr) inputs = pb_view->slots;
+          if (completes_window) inputs.push_back(*delta->prestage_ref);
+          Status bs = BuildPrestageScatter(
+              inputs, pb_view != nullptr ? pb_view->generation : 0, nullptr,
+              db_->file_options_for_compaction_, {}, kMaxSequenceNumber,
+              nullptr, &local);
+          if (!bs.ok()) {
+            flush_batch_candidate_.reset();
+            return bs;  // gate stays held; CompleteFlushBatchLocked exits it
+          }
+          sc = &local;
+        }
+        std::vector<uint64_t> version_files_to_delete;
+        if (pb_view != nullptr) {
+          version_files_to_delete.reserve(pb_view->slots.size());
+          for (const auto& r : pb_view->slots) {
+            version_files_to_delete.push_back(r.file_number);
+          }
+        }
+        Status ss = InstallPrestageScatterLocked(edit, next.get(), *sc,
+                                                 version_files_to_delete,
+                                                 &records);
+        if (!ss.ok()) {
+          flush_batch_candidate_.reset();
+          return ss;
+        }
+        consumed_own = completes_window;
+        delta->prestage_scatter.reset();
+      }
+      if (delta->prestage_ref.has_value() && !consumed_own) {
+        // metric wiring happens after ApplyFlush (see below)
+        // Normal install: one unpartitioned SST becomes the next slot; the
+        // writer state applies the key delta with predictive growth and,
+        // on an attributable insert failure, the blocking rebuild - the
+        // returned view is always safe to publish (docs sections 6.1/6.2).
+        SstRef ref = *delta->prestage_ref;
+        ref.epoch_number = cfd_->NewEpochNumber();
+        PrestageBuffer::Undo undo;
+        Status st = prestage_->ApplyFlush(ref, delta->prestage_keys, &undo);
+        if (!st.ok()) {
+          flush_batch_candidate_.reset();
+          return st;  // gate stays held; CompleteFlushBatchLocked exits it
+        }
+        batch_prestage_undo_.push_back(std::move(undo));
+        const auto& pst = prestage_->last_stats();
+        if (pst.grew) {
+          metrics_.prestage_predictive_growth.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+        if (pst.rebuilt && pst.insert_failed) {
+          metrics_.prestage_blocking_growth.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+        if (pst.rebuild_failed) {
+          metrics_.prestage_growth_failed.fetch_add(
+              1, std::memory_order_relaxed);
+        }
+        EpochManifestRecord rec;
+        rec.kind = ManifestRecordKind::kPrestageDelta;
+        const PrestageView* v = prestage_->published().get();
+        rec.prestage_delta.generation = v->generation;
+        rec.prestage_delta.capacity_high_watermark =
+            v->capacity_high_watermark;
+        rec.prestage_delta.add_slots.push_back(ref);
+        const uint32_t slot_index =
+            static_cast<uint32_t>(v->slots.size()) - 1;
+        rec.prestage_delta.inserts.reserve(delta->prestage_keys.size());
+        for (const auto& k : delta->prestage_keys) {
+          rec.prestage_delta.inserts.emplace_back(k, slot_index);
+        }
+        records.push_back(std::move(rec));
+        edit->AddFile(0, MakeFileMeta(ref, nullptr));
+      }
+      // One publication: Version, EpochSnapshot and PreStageView switch
+      // together (the snapshot is published by CompleteFlushBatchLocked).
+      next->SetPrestage(prestage_->published());
+    }
+
     // record_seq is allocated inside the gate in true commit order: one per
     // committed edit, strictly increasing with the Manifest append order.
     const uint64_t record_seq = next_record_seq_.fetch_add(1);
@@ -846,11 +1219,20 @@ void EpochEngine::CompleteFlushBatchLocked(const Status& s) {
       // batch consumed never reached the Manifest: restore them.
       RestoreDeferredOnAbortLocked();
       TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Aborted");
+      for (auto it = batch_prestage_undo_.rbegin();
+           it != batch_prestage_undo_.rend(); ++it) {
+        prestage_->UndoLast(*it);
+      }
     }
     flush_batch_candidate_.reset();
   } else {
     TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Empty");
+    for (auto it = batch_prestage_undo_.rbegin();
+         it != batch_prestage_undo_.rend(); ++it) {
+      prestage_->UndoLast(*it);
+    }
   }
+  batch_prestage_undo_.clear();
   batch_transitions_.clear();
   EndEpochInstallLocked();
   NotifyCompaction();
@@ -1891,6 +2273,47 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
     std::lock_guard<std::mutex> cl(const_cast<std::mutex&>(capacity_mu_));
     out.rebuild_inflight = rebuild_jobs_.size();
   }
+  // ---- PreStage buffer metrics (docs/prestage_buffer_design.md sec. 15) ----
+  out.prestage_get_hit =
+      metrics_.prestage_get_hit.load(std::memory_order_relaxed);
+  out.prestage_get_miss =
+      metrics_.prestage_get_miss.load(std::memory_order_relaxed);
+  out.prestage_direct_sst_probe =
+      metrics_.prestage_direct_sst_probe.load(std::memory_order_relaxed);
+  out.prestage_false_candidate_fallback =
+      metrics_.prestage_false_candidate_fallback.load(
+          std::memory_order_relaxed);
+  out.prestage_partial_dirty_fallback =
+      metrics_.prestage_partial_dirty_fallback.load(
+          std::memory_order_relaxed);
+  out.prestage_untrusted_fallback =
+      metrics_.prestage_untrusted_fallback.load(std::memory_order_relaxed);
+  out.prestage_fallback_sst_probes =
+      metrics_.prestage_fallback_sst_probes.load(std::memory_order_relaxed);
+  out.prestage_predictive_growth =
+      metrics_.prestage_predictive_growth.load(std::memory_order_relaxed);
+  out.prestage_blocking_growth =
+      metrics_.prestage_blocking_growth.load(std::memory_order_relaxed);
+  out.prestage_growth_failed =
+      metrics_.prestage_growth_failed.load(std::memory_order_relaxed);
+  out.prestage_seal_count =
+      metrics_.prestage_seal_count.load(std::memory_order_relaxed);
+  out.prestage_scatter_count =
+      metrics_.prestage_scatter_count.load(std::memory_order_relaxed);
+  if (prestage_ != nullptr) {
+    const auto view = prestage_->published();
+    if (view != nullptr) {
+      out.prestage_visible_sst_count = view->slots.size();
+      out.prestage_capacity = view->cuckoo_capacity;
+      out.prestage_dirty_buckets =
+          view->dirty_buckets != nullptr ? view->dirty_buckets->PopCount() : 0;
+      if (view->cuckoo != nullptr) {
+        out.prestage_entries = view->cuckoo->NumEntries();
+        out.prestage_collision_groups = view->cuckoo->CollisionGroupCount();
+        out.prestage_collision_keys = view->cuckoo->CollisionKeyCount();
+      }
+    }
+  }
   // ---- compaction coordinator metrics (design section 12) ----
   out.plan_count = cmetrics_.plan_count.load(std::memory_order_relaxed);
   out.reservation_success =
@@ -2051,6 +2474,75 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           st.ucmp->Compare(key, Slice(tomb.end)) < 0 &&
           tomb.seqno > st.max_covering_tombstone_seq) {
         st.max_covering_tombstone_seq = tomb.seqno;
+      }
+    }
+  }
+
+  // 2.5. PreStage buffer (docs/prestage_buffer_design.md section 7): the
+  // newest layer below the immutable memtables, above stage 0. A Cuckoo
+  // miss on clean candidate buckets is authoritative for the PreStage point
+  // keys and skips every PreStage SST; dirty buckets, Untrusted state or a
+  // full-key miss fall back over the published PreStage SSTs, newest to
+  // oldest (at most fanout probes).
+  if (options_.enable_epoch_prestage_buffer && snap->prestage() != nullptr) {
+    const PrestageView& pv = *snap->prestage();
+    if (!pv.slots.empty()) {
+      bool prestage_concluded = false;  // authoritative miss over all slots
+      if (pv.trust_state != RouteTrustState::kUntrusted &&
+          pv.cuckoo != nullptr) {
+        const std::string slab_key = MakeSlabLookupKey(cfd_->GetID(), key);
+        const SlabKeyHash hash =
+            SlabHash(slab_key, prestage_->config().hash_seed);
+        uint64_t b1 = 0;
+        uint64_t b2 = 0;
+        pv.cuckoo->CandidateBuckets(hash, &b1, &b2);
+        const bool b1_dirty =
+            pv.dirty_buckets != nullptr && pv.dirty_buckets->Test(b1);
+        const bool b2_dirty =
+            pv.dirty_buckets != nullptr && pv.dirty_buckets->Test(b2);
+        if (RouteFastPathUsable(pv.trust_state, b1_dirty, b2_dirty)) {
+          const auto hit = pv.cuckoo->Lookup(slab_key, hash);
+          if (hit.found) {
+            SampledAdd(&metrics_.prestage_get_hit);
+            if (hit.slot < pv.slots.size() &&
+                pv.slots[hit.slot].file_number != 0) {
+              SampledAdd(&metrics_.prestage_direct_sst_probe);
+              s = probe_ref(pv.slots[hit.slot]);
+              if (!s.ok() && !s.IsNotFound()) return s;
+              if (st.Terminal()) {
+                return FinishGet(&st);
+              }
+              // 28-bit fingerprint candidate: a different full key may own
+              // the entry. Full-key miss must fall back, never terminate.
+              SampledAdd(&metrics_.prestage_false_candidate_fallback);
+            }
+          } else {
+            // Authoritative miss on clean buckets: the PreStage holds no
+            // record of this point key (range tombstones are carried by the
+            // route watermark above, so they are never skipped).
+            SampledAdd(&metrics_.prestage_get_miss);
+            prestage_concluded = true;
+          }
+        } else {
+          if (pv.trust_state == RouteTrustState::kPartiallyUntrusted) {
+            SampledAdd(&metrics_.prestage_partial_dirty_fallback);
+          } else {
+            SampledAdd(&metrics_.prestage_untrusted_fallback);
+          }
+        }
+      } else {
+        SampledAdd(&metrics_.prestage_untrusted_fallback);
+      }
+      if (!prestage_concluded) {
+        for (auto it = pv.slots.rbegin(); it != pv.slots.rend(); ++it) {
+          if (it->file_number == 0) continue;
+          SampledAdd(&metrics_.prestage_fallback_sst_probes);
+          s = probe_ref(*it);
+          if (!s.ok()) return s;
+          if (st.Terminal()) {
+            return FinishGet(&st);
+          }
+        }
       }
     }
   }
@@ -2882,7 +3374,7 @@ bool EpochEngine::TEST_CoordinatorIdle() {
 
 Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
   const auto& snapshot = task->source;
-  const auto& plan = task->plan;
+  [[maybe_unused]] const auto& plan = task->plan;
   const std::set<CompactionTask::Leaf>& leaves = task->leaves;
   std::vector<SstRef> merge_inputs = task->merge_inputs;
   if (merge_inputs.empty()) return Status::OK();
@@ -3524,6 +4016,10 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
   const FileOptions fopts = db_->file_options_;
   Status s = ValidateFanoutConfig(options_.fanout, options_.non_bottom_stages);
   if (!s.ok()) return s;
+  if (options_.enable_epoch_prestage_buffer && options_.fanout > 16) {
+    return Status::InvalidArgument(
+        "epoch prestage: fanout must be <= 16 (4-bit PreStage locator)");
+  }
   s = PathAllocator(&partition_map_)
           .ValidateComparator(*cfd_->user_comparator());
   if (!s.ok()) return s;
@@ -3611,6 +4107,9 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       route_events[r.route_delta.route].push_back(
           RouteDeltaEvent{r.record_seq, r.route_delta});
       continue;
+    }
+    if (r.kind == ManifestRecordKind::kPrestageDelta) {
+      continue;  // replayed below by the PreStage buffer
     }
     if (r.kind != ManifestRecordKind::kPartitionFiles) {
       return Status::Corruption("epoch manifest: unexpected record kind");
@@ -3702,6 +4201,82 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       recovered_states[route] = std::move(state);
     }
   }
+  // ---- pass 2.5: PreStage buffer replay (docs/prestage_buffer_design.md
+  // section 13): slot table + canonical key->slot image from the committed
+  // deltas, then a Cuckoo rebuild at a capacity that is never smaller than
+  // the historical high watermark. The Available view is published only
+  // after the complete construction succeeded. ----
+  {
+    struct PrestageEvent {
+      uint64_t seq;
+      const PrestageDeltaPayload* delta;
+    };
+    std::vector<PrestageEvent> prestage_events;
+    for (const auto& r : applied) {
+      if (r.kind == ManifestRecordKind::kPrestageDelta) {
+        prestage_events.push_back(PrestageEvent{r.record_seq, &r.prestage_delta});
+      }
+    }
+    if (!prestage_events.empty() && prestage_ == nullptr) {
+      return Status::InvalidArgument(
+          "epoch prestage: manifest contains PreStage records but "
+          "enable_epoch_prestage_buffer is disabled");
+    }
+    if (prestage_ != nullptr && !prestage_events.empty()) {
+      std::sort(prestage_events.begin(), prestage_events.end(),
+                [](const PrestageEvent& a, const PrestageEvent& b) {
+                  return a.seq < b.seq;
+                });
+      std::vector<SstRef> slots;
+      std::unordered_map<std::string, uint32_t> key_slots;
+      uint64_t generation = 0;
+      uint64_t high_watermark = 0;
+      bool have_generation = false;
+      for (const auto& event : prestage_events) {
+        const auto& d = *event.delta;
+        if (have_generation && d.generation <= generation) {
+          return Status::Corruption(
+              "epoch prestage: non-monotonic delta generation");
+        }
+        if (d.reset) {
+          slots.clear();
+          key_slots.clear();
+        }
+        if (d.add_slots.size() > options_.fanout ||
+            slots.size() + d.add_slots.size() > options_.fanout) {
+          return Status::Corruption(
+              "epoch prestage: replayed slot window exceeds fanout");
+        }
+        generation = d.generation;
+        have_generation = true;
+        high_watermark =
+            std::max(high_watermark, d.capacity_high_watermark);
+        for (const auto& ref : d.add_slots) {
+          if (ref.file_number == 0) {
+            return Status::Corruption(
+                "epoch prestage: physical slot has zero file number");
+          }
+          slots.push_back(ref);
+        }
+        for (const auto& entry : d.inserts) {
+          if (entry.second >= slots.size()) {
+            return Status::Corruption(
+                "epoch prestage: key locator refers to missing slot");
+          }
+          key_slots[entry.first] = entry.second;
+        }
+      }
+      std::vector<std::pair<std::string, uint32_t>> keys;
+      keys.reserve(key_slots.size());
+      for (const auto& item : key_slots) {
+        keys.emplace_back(item.first, item.second);
+      }
+      s = prestage_->RecoverFrom(slots, keys, generation, high_watermark);
+      if (!s.ok()) return s;
+      snapshot->SetPrestage(prestage_->published());
+    }
+  }
+
   snapshot->set_record_seq(max_seq);
   next_record_seq_.store(max_seq + 1, std::memory_order_relaxed);
 
@@ -3817,6 +4392,12 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       s = check_ref_exists(ref, "tombstone list");
       if (!s.ok()) return s;
     }
+    if (snapshot->prestage() != nullptr) {
+      for (const auto& ref : snapshot->prestage()->slots) {
+        s = check_ref_exists(ref, "PreStage slot table");
+        if (!s.ok()) return s;
+      }
+    }
     for (uint64_t route = 0; route < route_count; route++) {
       const auto& bottom = snapshot->BottomFiles(route);
       for (const auto& ref : bottom) {
@@ -3879,6 +4460,11 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
     }
     for (const auto& ref : snapshot->TombstoneSsts()) {
       referenced.insert(ref.file_number);
+    }
+    if (snapshot->prestage() != nullptr) {
+      for (const auto& ref : snapshot->prestage()->slots) {
+        referenced.insert(ref.file_number);
+      }
     }
     std::vector<uint64_t> reclaimed;
     for (const auto* f : cfd_->current()->storage_info()->LevelFiles(0)) {

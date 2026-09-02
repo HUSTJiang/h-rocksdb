@@ -218,6 +218,7 @@ std::shared_ptr<EpochSnapshot> EpochSnapshot::Clone() const {
   copy->tombstone_ssts_ = tombstone_ssts_;
   copy->routes_ = routes_;
   copy->record_seq_ = record_seq_;
+  copy->prestage_ = prestage_;
   return copy;
 }
 

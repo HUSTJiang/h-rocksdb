@@ -65,7 +65,7 @@ bool WaitFor(const std::function<bool()>& cond, int timeout_ms = 30000) {
   return cond();
 }
 
-Options MakeOptions(const std::string& path, uint64_t capacity_limit,
+Options MakeOptions(const std::string& /*path*/, uint64_t capacity_limit,
                     uint64_t initial_capacity) {
   Options o;
   o.create_if_missing = true;

@@ -34,6 +34,7 @@ enum class ManifestRecordKind : uint32_t {
   kConfig = 0,          // partition map + fanout/levels + seeds, at creation
   kPartitionFiles = 1,  // add/remove index entries for one (level, partition)
   kRouteDelta = 2,      // incremental Cuckoo/tombstone/sink-shift mutation
+  kPrestageDelta = 3,   // PreStage buffer slot add / reset + key->slot delta
 };
 
 struct ConfigPayload {
@@ -63,12 +64,27 @@ struct RouteDeltaPayload {
   std::vector<RouteTombstone> tombstones;
 };
 
+// PreStage buffer canonical delta (docs/prestage_buffer_design.md section
+// 13). One flush installs one slot: reset=false, one add_slots entry and the
+// key->slot inserts of that flush. One scatter clears the view: reset=true
+// with empty contents; capacity_high_watermark carries the non-shrinking
+// capacity tier across generations. Replaying the records rebuilds the slot
+// table, the canonical key->slot image and the Cuckoo.
+struct PrestageDeltaPayload {
+  bool reset = false;
+  uint64_t generation = 0;
+  uint64_t capacity_high_watermark = 0;
+  std::vector<SstRef> add_slots;
+  std::vector<std::pair<std::string, uint32_t>> inserts;
+};
+
 struct EpochManifestRecord {
   ManifestRecordKind kind = ManifestRecordKind::kConfig;
   uint64_t record_seq = 0;
   ConfigPayload config;
   PartitionFilesPayload partition_files;
   RouteDeltaPayload route_delta;
+  PrestageDeltaPayload prestage_delta;
 };
 
 void EncodeRecords(const std::vector<EpochManifestRecord>& records,
