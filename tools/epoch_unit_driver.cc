@@ -203,9 +203,7 @@ void TestSimulation(uint32_t f, uint32_t H, int ops, uint64_t seed) {
         for (uint32_t i = 1; i < H; i++) delta *= f;
         shifts[route] += delta;
         auto st = std::make_shared<RouteState>();
-        st->keys = std::make_shared<const std::vector<RouteKeyEntry>>();
         st->cuckoo = std::make_shared<RouteLatestIndex>(0, 0);
-        st->tombstones = std::make_shared<const std::vector<RouteTombstone>>();
         st->sink_shift = shifts[route];
         snap->SetRouteState(route, st);
         continue;
@@ -337,36 +335,32 @@ void TestRouteStateStore() {
         RouteKeyEntry{MakeSlabLookupKey(0, "key" + std::to_string(i)),
                       static_cast<KSE>((i * 31) & 0xffff)});
   }
-  CHECK(RouteStateManager::ApplyFlush(nullptr, inserts, {}, 0xabcdef, &state)
-            .ok());
+  RouteApplyInfo info;
+  CHECK(mgr.ApplyFlush(nullptr, inserts, {}, 0xabcdef, &state, &info).ok());
   CHECK(state->cuckoo->NumEntries() == 2000);
   std::vector<std::string> doomed;
   for (uint64_t i = 0; i < 2000; i += 3) {
     doomed.push_back(MakeSlabLookupKey(0, "key" + std::to_string(i)));
   }
-  CHECK(RouteStateManager::ApplySink(state.get(), doomed, 96, 0xabcdef, &state)
-            .ok());
+  CHECK(mgr.ApplySink(state.get(), doomed, 96, 0xabcdef, &state, &info).ok());
   CHECK(state->sink_shift == 96);
   const std::vector<RouteTombstone> tombstones = {
       RouteTombstone{"key10", "key20", 777}};
-  CHECK(RouteStateManager::ApplyFlush(state.get(), {}, tombstones, 0xabcdef,
-                                      &state)
+  CHECK(mgr.ApplyFlush(state.get(), {}, tombstones, 0xabcdef, &state, &info)
             .ok());
 
   // Manifest-only recovery deterministically reapplies the same route deltas.
   std::shared_ptr<const RouteState> recovered;
-  CHECK(RouteStateManager::ApplyFlush(nullptr, inserts, {}, 0xabcdef,
-                                      &recovered)
+  CHECK(mgr.ApplyFlush(nullptr, inserts, {}, 0xabcdef, &recovered, &info)
             .ok());
-  CHECK(RouteStateManager::ApplySink(recovered.get(), doomed, 96, 0xabcdef,
-                                     &recovered)
+  CHECK(mgr.ApplySink(recovered.get(), doomed, 96, 0xabcdef, &recovered, &info)
             .ok());
-  CHECK(RouteStateManager::ApplyFlush(recovered.get(), {}, tombstones,
-                                      0xabcdef, &recovered)
+  CHECK(mgr.ApplyFlush(recovered.get(), {}, tombstones, 0xabcdef, &recovered,
+                       &info)
             .ok());
   CHECK(recovered != nullptr);
   CHECK(recovered->sink_shift == 96);
-  CHECK(recovered->tombstones->size() == 1);
+  CHECK(recovered->tombstones->tombstones->size() == 1);
   CHECK(recovered->cuckoo->NumEntries() == state->cuckoo->NumEntries());
   for (uint64_t i = 0; i < 2000; i++) {
     const std::string key = MakeSlabLookupKey(0, "key" + std::to_string(i));

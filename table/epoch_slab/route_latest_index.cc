@@ -45,19 +45,21 @@ SlabKeyHash RouteLatestIndex::HashFromKey(const std::string& key) {
 
 RouteLatestIndex::RouteLatestIndex(uint64_t hash_seed,
                                    uint64_t reserve_entries)
-    : hash_seed_(hash_seed) {
+    : hash_seed_(hash_seed), capacity_(reserve_entries) {
   if (reserve_entries == 0) return;
-  // Keep insertion cheap under flush bursts. A 95% table causes relocation
-  // BFS to dominate write CPU; 80% leaves enough empty slots for the common
-  // path while retaining the fixed 4-byte payload per key.
+  // Target load factor 0.90 (docs/epoch_get_and_cuckoo_capacity_design.md
+  // section 7.1): 4 slots per bucket, so buckets = C / (4 * 0.90). Relocation
+  // failures at this fill are attributable and handled by the trust machine;
+  // the payload stays exactly 4 B/key.
   bucket_count_ =
-      std::max<uint64_t>(2, (reserve_entries * 100 + 319) / 320);
+      std::max<uint64_t>(2, (reserve_entries * 10 + 35) / 36);
   slot_count_ = bucket_count_ * kSlotsPerBucket;
 }
 
 std::shared_ptr<RouteLatestIndex> RouteLatestIndex::Clone() const {
   auto result = std::make_shared<RouteLatestIndex>();
   result->hash_seed_ = hash_seed_;
+  result->capacity_ = capacity_;
   result->bucket_count_ = bucket_count_;
   result->slot_count_ = slot_count_;
   result->slot_root_ = slot_root_;
@@ -66,6 +68,13 @@ std::shared_ptr<RouteLatestIndex> RouteLatestIndex::Clone() const {
   result->stash_entries_ = stash_entries_;
   result->collision_data_ = collision_data_;
   return result;
+}
+
+void RouteLatestIndex::CandidateBuckets(const SlabKeyHash& hash, uint64_t* b1,
+                                        uint64_t* b2) const {
+  const uint64_t first = FirstBucket(hash.low64);
+  *b1 = first;
+  *b2 = AlternateBucket(first, Tag(hash.high64));
 }
 
 uint32_t RouteLatestIndex::LoadSlot(uint64_t index) const {
@@ -368,10 +377,13 @@ bool RouteLatestIndex::InsertIntoBuckets(uint64_t first, uint64_t second,
   return false;
 }
 
-bool RouteLatestIndex::InsertPayload(const SlabKeyHash& hash,
-                                     uint32_t payload) {
+bool RouteLatestIndex::InsertPayload(const SlabKeyHash& hash, uint32_t payload,
+                                     uint64_t* out_first,
+                                     uint64_t* out_second) {
   const uint64_t first = FirstBucket(hash.low64);
   const uint64_t second = AlternateBucket(first, PayloadTag(payload));
+  *out_first = first;
+  *out_second = second;
   if (InsertIntoBuckets(first, second, payload)) return true;
 
   const uint32_t signature = Signature(hash);
@@ -398,6 +410,11 @@ bool RouteLatestIndex::InsertPayload(const SlabKeyHash& hash,
 }
 
 Status RouteLatestIndex::Apply(const std::vector<Change>& changes) {
+  return Apply(changes, nullptr);
+}
+
+Status RouteLatestIndex::Apply(const std::vector<Change>& changes,
+                               std::vector<InsertFailure>* failures) {
   if (changes.empty()) return Status::OK();
   if (bucket_count_ == 0) {
     return Status::InvalidArgument("route latest index: zero-capacity update");
@@ -609,20 +626,29 @@ Status RouteLatestIndex::Apply(const std::vector<Change>& changes) {
         StoreSlot(index, payload);
       }
     } else {
-      if (InsertPayload(hash, payload)) {
+      uint64_t fail_first = 0;
+      uint64_t fail_second = 0;
+      if (InsertPayload(hash, payload, &fail_first, &fail_second)) {
         ++entry_count_;
         auto* data = ensure_collision();
         if (data->tags.count(tag) == 0 &&
             data->representatives.count(tag) == 0) {
           data->representatives.emplace(tag, HashKey(hash));
         }
+      } else if (failures != nullptr) {
+        // Attributable failure (docs/
+        // epoch_get_and_cuckoo_capacity_design.md section 6.2): the whole
+        // candidate bucket pair of this key cannot represent it, so both
+        // buckets are reported for dirty marking. Later changes of the
+        // batch still apply, so the missing-key set is exactly the failure
+        // set.
+        failures->push_back(InsertFailure{hash, fail_first, fail_second});
       } else {
-        // Insert failed: Cuckoo is full, no capacity left.
-        // This causes false negatives (key exists but Cuckoo says miss).
         if (collision) {
           collision_data_ = std::shared_ptr<const CollisionData>(collision);
         }
-        return Status::Incomplete("route cuckoo: insert failed, capacity exhausted");
+        return Status::Incomplete(
+            "route cuckoo: insert failed, capacity exhausted");
       }
     }
   }

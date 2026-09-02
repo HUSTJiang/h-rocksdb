@@ -20,6 +20,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -31,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "db/epoch/capacity_coordinator.h"
 #include "db/epoch/epoch_manifest_records.h"
 #include "db/epoch/epoch_partition_index.h"
 #include "monitoring/instrumented_mutex.h"
@@ -66,6 +68,57 @@ uint64_t EpochLookupFileCalls();
 void ResetEpochLookupFileCalls();
 uint64_t EpochFallbackGets();
 void ResetEpochFallbackGets();
+
+// Observability (docs/epoch_get_and_cuckoo_capacity_design.md section 14).
+// Get-branch counters are sampled on the hot path; the sampling shift can be
+// forced to zero for exact test assertions.
+void SetEpochGetStatsSamplingShift(uint32_t shift);
+
+struct EpochEngineMetrics {
+  // ---- Get branches ----
+  uint64_t get_cuckoo_hit = 0;
+  uint64_t get_authoritative_miss = 0;
+  uint64_t get_partial_clean_lookup = 0;
+  uint64_t get_partial_dirty_fallback = 0;
+  uint64_t get_untrusted_fallback = 0;
+  uint64_t get_direct_probe_full_key_miss = 0;
+  uint64_t get_fallback_sst_probes = 0;
+  uint64_t get_bottom_sst_probes = 0;
+  uint64_t get_logical_slots_skipped = 0;
+  // ---- route state ----
+  uint64_t routes_available = 0;
+  uint64_t routes_partially_untrusted = 0;
+  uint64_t routes_untrusted = 0;
+  uint64_t dirty_bucket_count = 0;
+  uint64_t trust_loss_insert_failure = 0;
+  uint64_t trust_loss_dirty_threshold = 0;
+  uint64_t trust_loss_eviction = 0;
+  // ---- capacity ----
+  uint64_t capacity_limit_q = 0;
+  uint64_t resident_capacity = 0;
+  uint64_t build_reservation = 0;
+  uint64_t retired_capacity = 0;
+  uint64_t accounted_capacity = 0;
+  uint64_t eviction_count = 0;
+  uint64_t capacity_admission_failure = 0;
+  // ---- rebuild ----
+  uint64_t preflight_count = 0;
+  uint64_t rebuild_success = 0;
+  uint64_t rebuild_failure = 0;
+  uint64_t catchup_overflow = 0;
+  uint64_t grow_success = 0;
+  uint64_t rebuild_inflight = 0;
+};
+
+// One capacity transfer recorded inside a publication transaction. Applied
+// in order at publication: a fresh build's kBuild reservation is promoted to
+// resident and the replaced generation is moved to retired (docs section
+// 7.3: one generation belongs to exactly one account).
+struct RouteCapacityTransition {
+  uint64_t route = 0;
+  std::shared_ptr<CapacityToken> old_token;
+  std::shared_ptr<CapacityToken> new_token;
+};
 
 // Immutable flush delta produced by BuildAndStage() (docs/
 // epoch_publication_consistency.md section 6.4). It carries everything the
@@ -222,6 +275,28 @@ class EpochEngine {
   // false when nothing is ready.
   bool RunOneCompaction();
 
+  // ---- capacity / trust management (docs/
+  // epoch_get_and_cuckoo_capacity_design.md sections 7-10) ----
+
+  const CapacityCoordinator* capacity_coordinator() const {
+    return capacity_.get();
+  }
+  // Runs one monitor pass: eviction at the 90% watermark, then preflight +
+  // formal rebuild/grow admission + build + publish for the best candidate.
+  // Called by the capacity thread and by tests.
+  void RunCapacityMonitorOnce();
+  // Wakes the capacity monitor (watermark events, finalize completion).
+  void NotifyCapacityMonitor();
+  // Blocks until no rebuild job is in flight and the monitor is idle.
+  void WaitForCapacityMonitorIdle();
+
+  EpochEngineMetrics GetMetrics() const;
+
+  // Test hooks.
+  const RouteState* TEST_RouteState(uint64_t route) const {
+    return current_snapshot()->route_state(route);
+  }
+
   // Test hooks for the transient physical-SST reservation boundary.
   bool TEST_TryReserveCompactionFiles(const std::vector<SstRef>& files) {
     return TryReserveCompactionFiles(files);
@@ -232,14 +307,78 @@ class EpochEngine {
 
  private:
   friend class EpochFlushContext::Impl;
+
+  // Formal rebuild/grow job: at most one per route (rebuild_inflight dedup,
+  // docs section 10.3). Guarded by capacity_mu_.
+  struct RouteRebuildJob {
+    uint64_t route = 0;
+    uint64_t source_generation = 0;
+    uint64_t build_capacity = 0;
+    bool is_grow = false;
+    std::shared_ptr<CapacityToken> reservation;  // kBuild account
+    std::vector<RouteKeyEntry> captured_keys;    // preflight live-key set
+    uint64_t captured_generation = 0;
+  };
+
   Status ExecuteCompactionTree(const CompactionTreePlan& plan);
   bool TryReserveCompactionFiles(const std::vector<SstRef>& files);
   void ReleaseCompactionFiles(const std::vector<SstRef>& files);
   void CompactionLoop();
+  void CapacityLoop();
   void NotifyCompaction();
   void MaybeUpdateBackpressureLocked();
   void AttachPendingToEdit(VersionEdit* edit,
                            std::vector<EpochManifestRecord>* records);
+
+  // Applies the recorded capacity transitions of one publication (writer
+  // gate / DB mutex held): promote fresh reservations to resident and move
+  // replaced generations to retired (docs sections 6.5 and 7.3).
+  void ApplyCapacityTransitions(
+      const std::vector<RouteCapacityTransition>& transitions);
+  // Preflight of one candidate route: dedup replay of the canonical key log
+  // (the Manifest snapshot + delta equivalent), exact build capacity and
+  // generation capture. Read-only: no state change, no reservation, no task
+  // (docs section 10.2).
+  struct PreflightResult {
+    uint64_t route = 0;
+    uint64_t captured_generation = 0;
+    uint64_t unique_keys = 0;
+    uint64_t build_capacity = 0;
+    bool is_grow = false;
+    std::vector<RouteKeyEntry> live_keys;
+  };
+  bool PreflightCandidate(const std::shared_ptr<const EpochSnapshot>& snapshot,
+                          uint64_t route, bool is_grow,
+                          PreflightResult* out);
+  // Formal request transaction (docs section 10.3): verify watermarks,
+  // reserve the exact Cbuild, publish/enforce source Untrusted when needed,
+  // enqueue. All-or-nothing; dedup per (route, source generation).
+  bool AdmitRebuildJob(const PreflightResult& pre);
+  // Builds one table of exactly Cbuild and replays the catch-up deltas.
+  // Returns false when the candidate must be discarded (overflow, insert
+  // failure, generation gap) - the reservation is released and the route
+  // stays Untrusted (docs section 10.4).
+  bool BuildAndPublishRebuildJob(RouteRebuildJob* job);
+
+  // Whole-route eviction until the accounted capacity drops below the
+  // 75% target (docs sections 7.4 and 9.2).
+  void EvictToTarget(const std::shared_ptr<const EpochSnapshot>& snapshot);
+  // One eviction transaction: publish Untrusted/nullptr for the victim and
+  // retire its generation, all inside the writer gate (docs section 6.5).
+  Status EvictRouteOnce(uint64_t route);
+  // Bounded catch-up ring replay of one route (docs section 10.4). Returns
+  // false when the ring no longer covers (from_gen, current].
+  static bool CollectCatchUpChanges(const RouteState* state,
+                                    uint64_t from_generation,
+                                    std::vector<RouteCuckooChange>* out);
+
+  void RecordTrustLossMetrics(const RouteApplyInfo& info);
+
+  // Hotness sampling (docs sections 5.6 and 9.1): thread-local sampled,
+  // shard-free per-route counters drained by the monitor for scoring.
+  void RecordRouteFallbackCost(uint64_t route, uint64_t probes);
+  uint64_t DrainRouteHeat(uint64_t route);
+
   // Custom SST builder shared by flush/scatter/sink.
   Status BuildSstFromEntries(
       const MutableCFOptions& moptions, const FileOptions& fopts,
@@ -303,6 +442,46 @@ class EpochEngine {
   std::unique_ptr<WriteControllerToken> stop_token_;
   bool pressure_backpressure_active_ = false;
   std::atomic<uint64_t> backpressure_count_{0};
+
+  // ---- capacity / trust management state ----
+  // Shared with every capacity token: route states pinned by old
+  // snapshots can outlive the engine (see CapacityToken).
+  std::shared_ptr<CapacityCoordinator> capacity_;
+  std::thread capacity_thread_;
+  std::condition_variable capacity_cv_;
+  mutable std::mutex capacity_mu_;
+  std::mutex capacity_exec_mu_;
+  bool stop_capacity_ = false;
+  std::atomic<bool> capacity_notify_{false};
+  std::map<uint64_t, RouteRebuildJob> rebuild_jobs_;
+  std::map<uint64_t, std::chrono::steady_clock::time_point> candidate_since_;
+  // Transitions of the flush batch currently being finalized (writer gate).
+  std::vector<RouteCapacityTransition> batch_transitions_;
+  // Per-route sampled fallback heat (docs section 9.1).
+  std::vector<std::atomic<uint64_t>> route_heat_;
+  // Metrics (relaxed atomics; sampled on the Get hot path).
+  struct MetricsCounters {
+    std::atomic<uint64_t> get_cuckoo_hit{0};
+    std::atomic<uint64_t> get_authoritative_miss{0};
+    std::atomic<uint64_t> get_partial_clean_lookup{0};
+    std::atomic<uint64_t> get_partial_dirty_fallback{0};
+    std::atomic<uint64_t> get_untrusted_fallback{0};
+    std::atomic<uint64_t> get_direct_probe_full_key_miss{0};
+    std::atomic<uint64_t> get_fallback_sst_probes{0};
+    std::atomic<uint64_t> get_bottom_sst_probes{0};
+    std::atomic<uint64_t> get_logical_slots_skipped{0};
+    std::atomic<uint64_t> trust_loss_insert_failure{0};
+    std::atomic<uint64_t> trust_loss_dirty_threshold{0};
+    std::atomic<uint64_t> trust_loss_eviction{0};
+    std::atomic<uint64_t> eviction_count{0};
+    std::atomic<uint64_t> capacity_admission_failure{0};
+    std::atomic<uint64_t> preflight_count{0};
+    std::atomic<uint64_t> rebuild_success{0};
+    std::atomic<uint64_t> rebuild_failure{0};
+    std::atomic<uint64_t> catchup_overflow{0};
+    std::atomic<uint64_t> grow_success{0};
+  };
+  MetricsCounters metrics_;
 };
 
 // RAII guard for the writer-only epoch install gate (docs/

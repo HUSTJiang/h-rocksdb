@@ -706,6 +706,7 @@ set(SOURCES
         db/db_impl/db_impl_experimental.cc
         db/db_impl/db_impl_readonly.cc
         db/db_impl/db_impl_secondary.cc
+        db/epoch/capacity_coordinator.cc
         db/epoch/epoch_algebra.cc
         db/epoch/epoch_engine.cc
         db/epoch/epoch_manifest_records.cc
@@ -1645,6 +1646,13 @@ if(WITH_BENCHMARK_TOOLS)
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
   set_target_properties(route_state_manager_test${ARTIFACT_SUFFIX}
     PROPERTIES OUTPUT_NAME route_state_manager_test)
+
+  add_executable(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_capacity_trust_test.cc)
+  target_link_libraries(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME epoch_capacity_trust_test)
 
   # The epoch publication tests rely on TEST_SYNC_POINT parking, which is a
   # no-op in NDEBUG builds, so only build them for debug configurations.

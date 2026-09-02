@@ -267,10 +267,16 @@ void DumpKeyState(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf,
   if (st == nullptr) {
     fprintf(stderr, "  [dump] no route state\n");
   } else {
-    fprintf(stderr, "  [dump] tombstones=%zu\n", st->tombstones->size());
-    for (const auto& t : *st->tombstones) {
-      fprintf(stderr, "  [dump] tomb [%s,%s) seq=%llu\n", t.start.c_str(),
-              t.end.c_str(), (unsigned long long)t.seqno);
+    size_t tomb_count = 0;
+    for (auto node = st->tombstones; node != nullptr; node = node->prev) {
+      tomb_count += node->tombstones->size();
+    }
+    fprintf(stderr, "  [dump] tombstones=%zu\n", tomb_count);
+    for (auto node = st->tombstones; node != nullptr; node = node->prev) {
+      for (const auto& t : *node->tombstones) {
+        fprintf(stderr, "  [dump] tomb [%s,%s) seq=%llu\n", t.start.c_str(),
+                t.end.c_str(), (unsigned long long)t.seqno);
+      }
     }
     if (st->cuckoo != nullptr) {
       const std::string slab_key = MakeSlabLookupKey(cf->GetID(), key);

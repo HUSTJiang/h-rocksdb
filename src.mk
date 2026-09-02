@@ -58,6 +58,7 @@ LIB_SOURCES =                                                   \
   db/db_iter.cc                                                 \
   db/dbformat.cc                                                \
   db/error_handler.cc                                           \
+  db/epoch/capacity_coordinator.cc                              \
   db/epoch/epoch_algebra.cc                                     \
   db/epoch/epoch_engine.cc                                      \
   db/epoch/epoch_manifest_records.cc                            \

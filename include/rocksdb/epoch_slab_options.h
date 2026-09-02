@@ -91,6 +91,24 @@ struct EpochSlabOptions {
   // iterator oracle and assert agreement (docs section 9.5).
   bool verify_against_full_l0_oracle = false;
 
+  // ---- route Cuckoo capacity management
+  // (docs/epoch_get_and_cuckoo_capacity_design.md section 7) ----
+
+  // Initial capacity of every route Cuckoo in logical entries (C0). All
+  // routes share the same initial capacity; growth doubles it.
+  uint64_t route_initial_capacity = 65536;
+
+  // Capacity growth factor for predictable expansion (docs section 7.1).
+  uint32_t route_growth_factor = 2;
+
+  // Target load factor in percent used for capacity accounting and table
+  // construction (docs section 7.1: 90).
+  uint32_t route_target_load_factor_pct = 90;
+
+  // Shared capacity budget Q for ALL routes, in logical entries
+  // (docs section 7.2). 0 = unlimited.
+  uint64_t route_capacity_limit = 0;
+
   SlabAccessMode slab_access_mode() const {
     return enable_slab_secondary_cache ? SlabAccessMode::kTwoTier
                                        : SlabAccessMode::kFullyResident;

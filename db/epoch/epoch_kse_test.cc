@@ -519,9 +519,14 @@ class KseSim {
     shifts_[route] += delta;
     // Mirror the route-state shift so ComputeEAdjForRoute agrees.
     auto st = std::make_shared<RouteState>();
-    st->keys = std::make_shared<const std::vector<RouteKeyEntry>>();
+    auto keys = std::make_shared<RouteKeyLogNode>();
+    keys->appended = std::make_shared<const std::vector<RouteKeyEntry>>();
+    st->keys = std::move(keys);
     st->cuckoo = std::make_shared<RouteLatestIndex>(0, 0);
-    st->tombstones = std::make_shared<const std::vector<RouteTombstone>>();
+    auto tombstones = std::make_shared<RouteTombstoneLogNode>();
+    tombstones->tombstones =
+        std::make_shared<const std::vector<RouteTombstone>>();
+    st->tombstones = std::move(tombstones);
     st->sink_shift = shifts_[route];
     snap_->SetRouteState(route, st);
   }
