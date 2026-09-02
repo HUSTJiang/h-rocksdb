@@ -1346,6 +1346,21 @@ epoch_unit_driver: $(OBJ_DIR)/tools/epoch_unit_driver.o $(TOOLS_LIBRARY) $(LIBRA
 epoch_kse_test: $(OBJ_DIR)/db/epoch/epoch_kse_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
+epoch_publication_test: $(OBJ_DIR)/db/epoch/epoch_publication_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_capacity_trust_test: $(OBJ_DIR)/db/epoch/epoch_capacity_trust_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_compaction_optimization_test: $(OBJ_DIR)/db/epoch/epoch_compaction_optimization_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_prestage_test: $(OBJ_DIR)/db/epoch/epoch_prestage_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+prestage_latest_index_test: $(OBJ_DIR)/table/epoch_slab/prestage_latest_index_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
 epoch_get_repro: $(OBJ_DIR)/db/epoch/epoch_get_repro.o $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 

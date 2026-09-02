@@ -166,6 +166,14 @@ Options MakeOptions(const std::string& /*path*/) {
       oracle != nullptr && std::string(oracle) == "1") {
     o.epoch_slab_options.verify_against_full_l0_oracle = true;
   }
+  // EPOCH_PRESTAGE=1 routes every flush through the PreStage buffer instead
+  // of the direct stage-0 partition split (docs/prestage_buffer_design.md).
+  // A small C0 forces predictive/blocking growth under the concurrent load.
+  if (const char* prestage = getenv("EPOCH_PRESTAGE");
+      prestage != nullptr && std::string(prestage) == "1") {
+    o.epoch_slab_options.enable_epoch_prestage_buffer = true;
+    o.epoch_slab_options.prestage_cuckoo_initial_capacity = 1 << 16;
+  }
   return o;
 }
 
@@ -221,6 +229,22 @@ void PrintSlabStats(DB* db, const char* phase) {
     return;
   }
   fprintf(stderr, "route stats phase=%s manifest_only=1\n", phase);
+  auto* engine = impl->epoch_engine();
+  if (engine != nullptr) {
+    const auto m = engine->GetMetrics();
+    fprintf(stderr,
+            "prestage stats phase=%s visible_ssts=%llu scatters=%llu "
+            "seals=%llu predictive_growth=%llu blocking_growth=%llu "
+            "capacity=%llu entries=%llu\n",
+            phase,
+            static_cast<unsigned long long>(m.prestage_visible_sst_count),
+            static_cast<unsigned long long>(m.prestage_scatter_count),
+            static_cast<unsigned long long>(m.prestage_seal_count),
+            static_cast<unsigned long long>(m.prestage_predictive_growth),
+            static_cast<unsigned long long>(m.prestage_blocking_growth),
+            static_cast<unsigned long long>(m.prestage_capacity),
+            static_cast<unsigned long long>(m.prestage_entries));
+  }
 }
 
 bool ProbeAll(DB* db, const std::vector<std::string>& expected,

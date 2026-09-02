@@ -37,6 +37,7 @@
 #include "db/epoch/capacity_coordinator.h"
 #include "db/epoch/epoch_manifest_records.h"
 #include "db/epoch/epoch_partition_index.h"
+#include "db/epoch/prestage_buffer.h"
 #include "monitoring/instrumented_mutex.h"
 #include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/epoch_slab_options.h"
@@ -146,6 +147,25 @@ struct EpochEngineMetrics {
   uint64_t bottom_chunks_copied = 0;
   uint64_t route_chunks_copied = 0;
   uint64_t tombstone_list_copied = 0;
+  // ---- PreStage buffer (docs/prestage_buffer_design.md section 15) ----
+  uint64_t prestage_get_hit = 0;
+  uint64_t prestage_get_miss = 0;
+  uint64_t prestage_direct_sst_probe = 0;
+  uint64_t prestage_false_candidate_fallback = 0;
+  uint64_t prestage_partial_dirty_fallback = 0;
+  uint64_t prestage_untrusted_fallback = 0;
+  uint64_t prestage_fallback_sst_probes = 0;
+  uint64_t prestage_collision_groups = 0;
+  uint64_t prestage_collision_keys = 0;
+  uint64_t prestage_entries = 0;
+  uint64_t prestage_capacity = 0;
+  uint64_t prestage_dirty_buckets = 0;
+  uint64_t prestage_predictive_growth = 0;
+  uint64_t prestage_blocking_growth = 0;
+  uint64_t prestage_growth_failed = 0;
+  uint64_t prestage_visible_sst_count = 0;
+  uint64_t prestage_seal_count = 0;
+  uint64_t prestage_scatter_count = 0;
 };
 
 // One capacity transfer recorded inside a publication transaction. Applied
@@ -246,6 +266,26 @@ struct FlushEpochDelta {
   std::map<uint64_t, std::vector<RouteKeyEntry>> route_inserts;
   // Route tombstones clipped to each affected route's bottom range.
   std::map<uint64_t, std::vector<RouteTombstone>> route_tombstones;
+
+  // ---- PreStage buffer fields (docs/prestage_buffer_design.md) ----
+
+  // The flush's single unpartitioned PreStage SST (prestage mode only).
+  std::optional<SstRef> prestage_ref;
+  // Unique slab keys (MakeSlabLookupKey) of the flush, in build order; they
+  // become the key->slot delta of the new PreStage slot.
+  std::vector<std::string> prestage_keys;
+  // Prebuilt scatter of a window that this flush's install completes. Built
+  // outside the gate in BuildAndStage; validated against the writer state
+  // (source generation + consumed file list) inside the gate.
+  struct PrestageScatter {
+    uint64_t source_generation = 0;
+    // File numbers consumed by the scatter (the sealed PreStage slots, plus
+    // this flush's own SST when the window completes with it).
+    std::vector<uint64_t> consumed;
+    std::vector<std::pair<uint64_t, SstRef>> partition_refs;
+    std::map<uint64_t, std::vector<RouteKeyEntry>> route_inserts;
+  };
+  std::shared_ptr<PrestageScatter> prestage_scatter;
 };
 
 // Per-flush context handed to FlushJob. Life cycle (docs/
@@ -410,6 +450,16 @@ class EpochEngine {
   // Test hooks.
   const RouteState* TEST_RouteState(uint64_t route) const {
     return current_snapshot()->route_state(route);
+  }
+
+  // Test hook: the currently published immutable PreStage view (nullptr
+  // when the buffer is disabled or nothing has been published yet).
+  std::shared_ptr<const PrestageView> TEST_PrestageView() const {
+    return prestage_ != nullptr ? prestage_->published() : nullptr;
+  }
+  // Test hook: canonical live-key count of the PreStage writer state.
+  uint64_t TEST_PrestageLiveCount() const {
+    return prestage_ != nullptr ? prestage_->live_count() : 0;
   }
 
   // Test hooks for the transient physical-SST reservation boundary.
@@ -586,6 +636,27 @@ class EpochEngine {
   void RecordRouteFallbackCost(uint64_t route, uint64_t probes);
   uint64_t DrainRouteHeat(uint64_t route);
 
+  // ---- PreStage buffer (docs/prestage_buffer_design.md) ----
+  // Merges the given unpartitioned SSTs (a sealed PreStage window, optionally
+  // plus the completing flush SST) and builds one stage-0 partition SST per
+  // touched partition. Runs outside the writer gate from BuildAndStage; the
+  // in-gate retry path uses db-default file options.
+  Status BuildPrestageScatter(const std::vector<SstRef>& inputs,
+                              uint64_t source_generation,
+                              const MutableCFOptions* moptions,
+                              const FileOptions& fopts,
+                              const std::vector<SequenceNumber>& snapshots,
+                              SequenceNumber job_snapshot,
+                              SnapshotChecker* snapshot_checker,
+                              FlushEpochDelta::PrestageScatter* out);
+  // Installs a validated scatter inside the writer gate: stage-0 partition
+  // appends + route deltas + PreStage reset in one publication.
+  Status InstallPrestageScatterLocked(
+      VersionEdit* edit, EpochSnapshot* next,
+      const FlushEpochDelta::PrestageScatter& sc,
+      const std::vector<uint64_t>& version_files_to_delete,
+      std::vector<EpochManifestRecord>* records);
+
   // Custom SST builder shared by flush/scatter/sink.
   Status BuildSstFromEntries(
       const MutableCFOptions& moptions, const FileOptions& fopts,
@@ -602,6 +673,13 @@ class EpochEngine {
   EpochSlabOptions options_;
   PartitionMap partition_map_;
   std::unique_ptr<RouteStateManager> route_states_;
+  // PreStage buffer writer state (docs/prestage_buffer_design.md); null
+  // unless enable_epoch_prestage_buffer is set. All mutations happen inside
+  // the epoch writer gate; the read plane rides the EpochSnapshot.
+  std::unique_ptr<PrestageBuffer> prestage_;
+  // Per-batch undo records of the PreStage writer state, replayed in reverse
+  // when the batch aborts (writer gate).
+  std::vector<PrestageBuffer::Undo> batch_prestage_undo_;
 
   std::shared_ptr<const EpochSnapshot> published_;
   // Private candidate of the flush batch currently being finalized inside
@@ -702,6 +780,19 @@ class EpochEngine {
     std::atomic<uint64_t> rebuild_failure{0};
     std::atomic<uint64_t> catchup_overflow{0};
     std::atomic<uint64_t> grow_success{0};
+    // ---- PreStage buffer ----
+    std::atomic<uint64_t> prestage_get_hit{0};
+    std::atomic<uint64_t> prestage_get_miss{0};
+    std::atomic<uint64_t> prestage_direct_sst_probe{0};
+    std::atomic<uint64_t> prestage_false_candidate_fallback{0};
+    std::atomic<uint64_t> prestage_partial_dirty_fallback{0};
+    std::atomic<uint64_t> prestage_untrusted_fallback{0};
+    std::atomic<uint64_t> prestage_fallback_sst_probes{0};
+    std::atomic<uint64_t> prestage_predictive_growth{0};
+    std::atomic<uint64_t> prestage_blocking_growth{0};
+    std::atomic<uint64_t> prestage_growth_failed{0};
+    std::atomic<uint64_t> prestage_seal_count{0};
+    std::atomic<uint64_t> prestage_scatter_count{0};
   };
   MetricsCounters metrics_;
 

@@ -165,6 +165,52 @@ Status DecodeRouteDelta(Slice* in, RouteDeltaPayload* payload) {
 
 }  // namespace
 
+void EncodePrestageDelta(const PrestageDeltaPayload& payload,
+                         std::string* out) {
+  PutFixed32(out, payload.reset ? 1u : 0u);
+  PutFixed64(out, payload.generation);
+  PutFixed64(out, payload.capacity_high_watermark);
+  PutFixed64(out, payload.add_slots.size());
+  for (const auto& ref : payload.add_slots) {
+    EncodeSstRef(ref, out);
+  }
+  PutFixed64(out, payload.inserts.size());
+  for (const auto& entry : payload.inserts) {
+    PutLengthPrefixedSlice(out, entry.first);
+    PutFixed32(out, entry.second);
+  }
+}
+
+Status DecodePrestageDelta(Slice* in, PrestageDeltaPayload* payload) {
+  uint32_t reset = 0;
+  uint64_t count = 0;
+  if (!GetFixed32(in, &reset) || !GetFixed64(in, &payload->generation) ||
+      !GetFixed64(in, &payload->capacity_high_watermark) ||
+      !GetFixed64(in, &count)) {
+    return Status::Corruption("epoch manifest: truncated prestage delta");
+  }
+  payload->reset = reset != 0;
+  payload->add_slots.resize(count);
+  for (auto& ref : payload->add_slots) {
+    Status s = DecodeSstRef(in, &ref);
+    if (!s.ok()) return s;
+  }
+  if (!GetFixed64(in, &count)) {
+    return Status::Corruption("epoch manifest: truncated prestage inserts");
+  }
+  payload->inserts.resize(count);
+  for (auto& entry : payload->inserts) {
+    Slice key;
+    uint32_t slot = 0;
+    if (!GetLengthPrefixedSlice(in, &key) || !GetFixed32(in, &slot)) {
+      return Status::Corruption("epoch manifest: truncated prestage insert");
+    }
+    entry.first.assign(key.data(), key.size());
+    entry.second = slot;
+  }
+  return Status::OK();
+}
+
 void EncodeRecords(const std::vector<EpochManifestRecord>& records,
                    std::string* out) {
   for (const auto& record : records) {
@@ -178,6 +224,9 @@ void EncodeRecords(const std::vector<EpochManifestRecord>& records,
         break;
       case ManifestRecordKind::kRouteDelta:
         EncodeRouteDelta(record.route_delta, &payload);
+        break;
+      case ManifestRecordKind::kPrestageDelta:
+        EncodePrestageDelta(record.prestage_delta, &payload);
         break;
     }
     PutFixed32(out, static_cast<uint32_t>(record.kind));
@@ -215,6 +264,11 @@ Status DecodeRecords(const Slice& in, std::vector<EpochManifestRecord>* out) {
       }
       case ManifestRecordKind::kRouteDelta: {
         Status s = DecodeRouteDelta(&payload, &record.route_delta);
+        if (!s.ok()) return s;
+        break;
+      }
+      case ManifestRecordKind::kPrestageDelta: {
+        Status s = DecodePrestageDelta(&payload, &record.prestage_delta);
         if (!s.ok()) return s;
         break;
       }
@@ -261,6 +315,7 @@ Status BuildManifestSnapshot(const std::vector<EpochManifestRecord>& replay,
 
   for (const auto& record : replay) {
     if (record.kind == ManifestRecordKind::kConfig) continue;
+    if (record.kind == ManifestRecordKind::kPrestageDelta) continue;
     if (record.kind == ManifestRecordKind::kRouteDelta) {
       const auto& delta = record.route_delta;
       if (delta.route >= config.map.BottomRangeCount()) {
@@ -357,6 +412,54 @@ Status BuildManifestSnapshot(const std::vector<EpochManifestRecord>& replay,
           RouteKeyEntry{std::move(entry.first), entry.second});
     }
     snapshot->push_back(std::move(record));
+  }
+
+  // Fold the PreStage delta stream into one full-state record (reset=true
+  // followed by the current slot table and the whole canonical key->slot
+  // image). Absent records mean the PreStage buffer was never enabled.
+  {
+    bool touched = false;
+    uint64_t generation = 0;
+    uint64_t high_watermark = 0;
+    // Slot numbers are logical FIFO positions; preserve append order during
+    // rollover.  Ordering by file number is not a valid substitute because
+    // locator payloads refer to these positions, not to physical IDs.
+    std::vector<SstRef> slots;
+    std::map<std::string, uint32_t> keys;
+    for (const auto& record : replay) {
+      if (record.kind != ManifestRecordKind::kPrestageDelta) continue;
+      touched = true;
+      const auto& delta = record.prestage_delta;
+      if (delta.reset) {
+        slots.clear();
+        keys.clear();
+      }
+      generation = delta.generation;
+      high_watermark =
+          std::max(high_watermark, delta.capacity_high_watermark);
+      for (const auto& ref : delta.add_slots) {
+        slots.push_back(ref);
+      }
+      for (const auto& entry : delta.inserts) {
+        keys[entry.first] = entry.second;
+      }
+    }
+    if (touched) {
+      EpochManifestRecord record;
+      record.kind = ManifestRecordKind::kPrestageDelta;
+      record.record_seq = max_seq;
+      record.prestage_delta.reset = true;
+      record.prestage_delta.generation = generation;
+      record.prestage_delta.capacity_high_watermark = high_watermark;
+      record.prestage_delta.add_slots.reserve(slots.size());
+      record.prestage_delta.add_slots = std::move(slots);
+      record.prestage_delta.inserts.reserve(keys.size());
+      for (auto& item : keys) {
+        record.prestage_delta.inserts.emplace_back(std::move(item.first),
+                                                   item.second);
+      }
+      snapshot->push_back(std::move(record));
+    }
   }
   return Status::OK();
 }

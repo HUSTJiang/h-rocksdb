@@ -627,7 +627,7 @@ TEST_F(EpochCompactionOptTest, SinkBottomOverlapForcesMerge) {
   auto m1 = engine->GetMetrics();
   ASSERT_GE(m1.trivial_move_count, 1u);
   ASSERT_EQ(1u, engine->current_snapshot()->BottomFiles(12).size());
-  const uint64_t bottom_file =
+  [[maybe_unused]] const uint64_t bottom_file =
       engine->current_snapshot()->BottomFiles(12)[0].file_number;
 
   // Round 2 overwrites the same keys: the new queue overlaps the bottom,
@@ -676,14 +676,14 @@ TEST_F(EpochCompactionOptTest, SinkRangeTombstoneForcesMerge) {
   WriteRound(db.get(), cfg, {{12, 1}}, 0, 40, &expected);
   DrainSync(engine);
   ASSERT_GE(engine->GetMetrics().trivial_move_count, 1u);
-  const uint64_t bottom_file =
+  [[maybe_unused]] const uint64_t bottom_file =
       engine->current_snapshot()->BottomFiles(12)[0].file_number;
 
   // A range-tombstone-only flush produces no SST (the tombstone goes
   // straight into route state), so mix point data with the DeleteRange:
   // the flush's tombstone SST then lands in the scatter output carrying
   // range deletions that the trivial proof cannot rule out.
-  for (int i = 0; i < cfg.fanout; ++i) {
+  for (uint32_t i = 0; i < cfg.fanout; ++i) {
     WriteKeys(db.get(), cfg, 12, 100, 40, 2, &expected);
     WriteOptions wo;
     ASSERT_OK(db->DeleteRange(wo, db->DefaultColumnFamily(),

@@ -33,6 +33,7 @@
 
 #include "db/epoch/epoch_algebra.h"
 #include "db/epoch/epoch_types.h"
+#include "db/epoch/prestage_buffer.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/status.h"
 
@@ -105,6 +106,13 @@ class EpochSnapshot {
   const SstRef* FindBottomFile(uint64_t route, const Comparator& ucmp,
                                const Slice& user_key) const;
 
+  // Immutable PreStage view published in the same transaction as this
+  // snapshot (nullptr when the PreStage buffer is disabled or empty).
+  const PrestageView* prestage() const { return prestage_.get(); }
+  void SetPrestage(std::shared_ptr<const PrestageView> view) {
+    prestage_ = std::move(view);
+  }
+
   const RouteState* route_state(uint64_t route) const {
     return route < route_count_
                ? (*(*routes_)[ChunkIndex(route)])[ChunkOffset(route)].get()
@@ -164,6 +172,7 @@ class EpochSnapshot {
   std::shared_ptr<std::vector<std::shared_ptr<BottomChunk>>> bottom_;
   std::shared_ptr<const std::vector<SstRef>> tombstone_ssts_;
   std::shared_ptr<std::vector<std::shared_ptr<RouteChunk>>> routes_;
+  std::shared_ptr<const PrestageView> prestage_;
 };
 
 // Compaction plans over a snapshot.

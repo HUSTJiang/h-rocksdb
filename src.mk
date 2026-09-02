@@ -208,6 +208,8 @@ LIB_SOURCES =                                                   \
   table/get_context.cc                                          \
   table/epoch_slab/route_latest_index.cc                        \
   table/epoch_slab/route_state_manager.cc                       \
+  table/epoch_slab/prestage_latest_index.cc                     \
+  db/epoch/prestage_buffer.cc                                   \
   table/iterator.cc                                             \
   table/merging_iterator.cc                                     \
   table/compaction_merging_iterator.cc                          \
