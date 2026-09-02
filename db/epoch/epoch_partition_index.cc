@@ -17,6 +17,28 @@ namespace {
 using FileList = std::vector<SstRef>;
 // Shared empty list returned for partitions/bottoms that were never touched.
 const FileList kEmptyFileList;
+
+// Thread-local COW accounting (docs/compaction_optimization_design.md
+// section 12): the install transaction installs a collector around the
+// candidate build, so the copy cost of each publication is observed without
+// touching any hot read path.
+thread_local CowSnapshotStats* g_cow_stats = nullptr;
+}  // namespace
+
+void BeginCowCollection(CowSnapshotStats* stats) { g_cow_stats = stats; }
+
+CowSnapshotStats* EndCowCollection() {
+  CowSnapshotStats* stats = g_cow_stats;
+  g_cow_stats = nullptr;
+  return stats;
+}
+
+namespace {
+inline void RecordCowCopy(uint64_t CowSnapshotStats::*field) {
+  if (g_cow_stats != nullptr) {
+    ++(g_cow_stats->*field);
+  }
+}
 }  // namespace
 
 EpochSnapshot::EpochSnapshot(uint32_t fanout, uint32_t num_levels,
@@ -208,6 +230,7 @@ void EpochSnapshot::AppendSst(uint32_t level, uint64_t partition,
   auto& slot = (*(*levels)[level])[partition];
   auto mutable_copy = slot == nullptr ? std::make_shared<FileList>()
                                       : std::make_shared<FileList>(*slot);
+  RecordCowCopy(&CowSnapshotStats::partition_lists_copied);
   // Logical slots are immutable positions in the epoch FIFO.  An empty slot
   // records a scatter that produced no physical SST and must never be reused
   // by a later flush; doing so would shift the KSE mapping of older entries.
@@ -224,6 +247,7 @@ void EpochSnapshot::AppendEmptySlot(uint32_t level, uint64_t partition) {
   auto& slot = (*(*levels)[level])[partition];
   auto mutable_copy = slot == nullptr ? std::make_shared<FileList>()
                                       : std::make_shared<FileList>(*slot);
+  RecordCowCopy(&CowSnapshotStats::partition_lists_copied);
   mutable_copy->push_back(SstRef{});
   slot = std::move(mutable_copy);
   levels_ = std::move(levels);
@@ -253,6 +277,7 @@ bool EpochSnapshot::RemoveOldestSsts(
     }
     ++cursor;
   }
+  RecordCowCopy(&CowSnapshotStats::partition_lists_copied);
   auto remaining = std::make_shared<FileList>(
       files.begin() + static_cast<long>(cursor), files.end());
   // Keep slot as nullptr when empty to maintain state completeness.
@@ -267,6 +292,7 @@ void EpochSnapshot::SetBottom(uint64_t route, std::vector<SstRef> files) {
   auto bottom = bottom_;
   const size_t chunk = ChunkIndex(route);
   if (!(*bottom)[chunk].unique()) {
+    RecordCowCopy(&CowSnapshotStats::bottom_chunks_copied);
     (*bottom)[chunk] = std::make_shared<BottomChunk>(*(*bottom)[chunk]);
   }
   (*(*bottom)[chunk])[ChunkOffset(route)] =
@@ -275,6 +301,7 @@ void EpochSnapshot::SetBottom(uint64_t route, std::vector<SstRef> files) {
 }
 
 void EpochSnapshot::AppendTombstoneSst(const SstRef& ref) {
+  RecordCowCopy(&CowSnapshotStats::tombstone_lists_copied);
   auto mutable_copy = std::make_shared<FileList>(*tombstone_ssts_);
   mutable_copy->push_back(ref);
   tombstone_ssts_ = std::move(mutable_copy);
@@ -287,6 +314,7 @@ void EpochSnapshot::SetRouteState(uint64_t route,
   auto routes = routes_;
   const size_t chunk = ChunkIndex(route);
   if (!(*routes)[chunk].unique()) {
+    RecordCowCopy(&CowSnapshotStats::route_chunks_copied);
     (*routes)[chunk] = std::make_shared<RouteChunk>(*(*routes)[chunk]);
   }
   (*(*routes)[chunk])[ChunkOffset(route)] = std::move(state);
@@ -295,6 +323,7 @@ void EpochSnapshot::SetRouteState(uint64_t route,
 
 void EpochSnapshot::EnsureLevelsUnique() {
   if (!levels_.unique()) {
+    RecordCowCopy(&CowSnapshotStats::levels_copied);
     levels_ = std::make_shared<LevelsDirectory>(*levels_);
   }
 }
@@ -303,6 +332,7 @@ void EpochSnapshot::EnsureLevelUnique(uint32_t level) {
   EnsureLevelsUnique();
   auto levels = std::const_pointer_cast<LevelsDirectory>(levels_);
   if (!(*levels)[level].unique()) {
+    RecordCowCopy(&CowSnapshotStats::partition_directories_copied);
     (*levels)[level] = std::make_shared<PartitionDirectory>(
         *(*levels)[level]);
   }
@@ -324,10 +354,18 @@ void EpochSnapshot::EnsureRoutesUnique() {
 }
 
 ScatterPlan PickScatter(const EpochSnapshot& snapshot) {
+  const std::set<std::pair<uint32_t, uint64_t>> no_skip;
+  return PickScatter(snapshot, no_skip);
+}
+
+ScatterPlan PickScatter(
+    const EpochSnapshot& snapshot,
+    const std::set<std::pair<uint32_t, uint64_t>>& skip) {
   ScatterPlan plan;
   for (uint32_t level = 0; level + 1 < snapshot.num_levels(); level++) {
     const uint64_t partitions = snapshot.PartitionCount(level);
     for (uint64_t p = 0; p < partitions; p++) {
+      if (!skip.empty() && skip.count({level, p}) != 0) continue;
       const auto& files = snapshot.PartitionFiles(level, p);
       if (files.size() < snapshot.fanout()) continue;
       plan.level = level;
@@ -341,9 +379,10 @@ ScatterPlan PickScatter(const EpochSnapshot& snapshot) {
 }
 
 namespace {
-CompactionTreeNode BuildTreeNode(const EpochSnapshot& snapshot, uint32_t level,
-                                 uint64_t partition,
-                                 std::vector<SstRef> inputs) {
+CompactionTreeNode BuildTreeNode(
+    const EpochSnapshot& snapshot, uint32_t level, uint64_t partition,
+    std::vector<SstRef> inputs,
+    const std::set<std::pair<uint32_t, uint64_t>>& skip) {
   CompactionTreeNode node;
   node.level = level;
   node.partition = partition;
@@ -365,6 +404,9 @@ CompactionTreeNode BuildTreeNode(const EpochSnapshot& snapshot, uint32_t level,
     // the new parent slot belong to different epoch groups and must not be
     // merged into one tree node.
     if (existing.size() + 1 != snapshot.fanout()) continue;
+    // A child whose closure is already reserved by an in-flight task is not
+    // fused here; this node's contribution still lands as one appended slot.
+    if (!skip.empty() && skip.count({child_level, child}) != 0) continue;
     std::vector<SstRef> selected;
     selected.reserve(snapshot.fanout());
     // This node contributes one slot to the child. Consume exactly f-1
@@ -375,28 +417,43 @@ CompactionTreeNode BuildTreeNode(const EpochSnapshot& snapshot, uint32_t level,
     selected.insert(selected.end(), existing.begin(),
                     existing.begin() + static_cast<ptrdiff_t>(take));
     selected.emplace_back();  // parent contribution (logical marker)
-    node.children.push_back(
-        BuildTreeNode(snapshot, child_level, child, std::move(selected)));
+    node.children.push_back(BuildTreeNode(snapshot, child_level, child,
+                                          std::move(selected), skip));
   }
   return node;
 }
 }  // namespace
 
 CompactionTreePlan BuildCompactionTree(const EpochSnapshot& snapshot) {
+  const std::set<std::pair<uint32_t, uint64_t>> no_skip;
+  return BuildCompactionTree(snapshot, no_skip);
+}
+
+CompactionTreePlan BuildCompactionTree(
+    const EpochSnapshot& snapshot,
+    const std::set<std::pair<uint32_t, uint64_t>>& skip) {
   CompactionTreePlan plan;
-  const ScatterPlan root = PickScatter(snapshot);
+  const ScatterPlan root = PickScatter(snapshot, skip);
   if (root.inputs.empty()) return plan;
-  plan.root = BuildTreeNode(snapshot, root.level, root.partition, root.inputs);
+  plan.root = BuildTreeNode(snapshot, root.level, root.partition, root.inputs,
+                            skip);
   plan.valid = true;
   return plan;
 }
 
 SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background) {
+  const std::set<uint64_t> no_skip;
+  return PickSink(snapshot, allow_background, no_skip);
+}
+
+SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
+                  const std::set<uint64_t>& skip_routes) {
   const uint32_t level = snapshot.num_levels() - 1;
   SinkPlan mandatory;
   SinkPlan background;
   size_t background_queue_size = std::numeric_limits<size_t>::max();
   for (uint64_t route = 0; route < snapshot.route_count(); route++) {
+    if (!skip_routes.empty() && skip_routes.count(route) != 0) continue;
     const auto& files = snapshot.PartitionFiles(level, route);
     if (files.empty()) continue;
     if (files.size() >= snapshot.fanout()) {
@@ -423,6 +480,156 @@ SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background) {
   if (!mandatory.inputs.empty()) return mandatory;
   if (allow_background && !background.inputs.empty()) return background;
   return SinkPlan();
+}
+
+
+// ---------------------------------------------------------------------------
+// Trivial move planning (docs/compaction_optimization_design.md sections
+// 6.2 and 7.1).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool RefWithinRange(const SstRef& ref, const Comparator& ucmp,
+                    const KeyRange& range) {
+  if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty()) {
+    return false;
+  }
+  const Slice small_u = ExtractUserKey(Slice(ref.smallest_internal_key));
+  const Slice large_u = ExtractUserKey(Slice(ref.largest_internal_key));
+  if (range.has_smallest && ucmp.Compare(small_u, Slice(range.smallest)) < 0) {
+    return false;
+  }
+  if (range.has_largest &&
+      ucmp.Compare(large_u, Slice(range.largest_exclusive)) >= 0) {
+    return false;
+  }
+  return true;
+}
+
+bool RefsOverlap(const SstRef& a, const SstRef& b, const Comparator& ucmp) {
+  if (a.smallest_internal_key.empty() || a.largest_internal_key.empty() ||
+      b.smallest_internal_key.empty() || b.largest_internal_key.empty()) {
+    return true;  // unknown bounds: conservatively overlapping
+  }
+  const Slice a_small = ExtractUserKey(Slice(a.smallest_internal_key));
+  const Slice a_large = ExtractUserKey(Slice(a.largest_internal_key));
+  const Slice b_small = ExtractUserKey(Slice(b.smallest_internal_key));
+  const Slice b_large = ExtractUserKey(Slice(b.largest_internal_key));
+  return ucmp.Compare(b_large, a_small) >= 0 &&
+         ucmp.Compare(b_small, a_large) <= 0;
+}
+
+bool FindSinglePhysicalInput(const std::vector<SstRef>& inputs,
+                             SstRef* moved) {
+  bool have = false;
+  for (const SstRef& ref : inputs) {
+    if (ref.file_number == 0) continue;
+    if (have) return false;  // more than one physical input
+    *moved = ref;
+    have = true;
+  }
+  return have;
+}
+
+const CompactionTreeNode* FindChildForPartition(
+    const CompactionTreeNode& node, uint64_t partition) {
+  for (const auto& child : node.children) {
+    if (child.partition == partition) return &child;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+bool TryScatterTrivialMove(const EpochSnapshot& snapshot,
+                           const PartitionMap& map, const Comparator& ucmp,
+                           const CompactionTreePlan& plan,
+                           TrivialMoveCandidate* out) {
+  out->kind = TrivialMoveKind::kNone;
+  if (!plan.valid) return false;
+  // Leaf range nesting is only provable for ordered-prefix partitions.
+  if (map.mode() != PathAssignmentMode::kOrderedPrefix) return false;
+  const CompactionTreeNode& root = plan.root;
+  // Recursive child closures merge their own inputs; only a flat tree has a
+  // move result identical to the merge result (section 6.2 condition 6).
+  if (!root.children.empty()) return false;
+  const uint32_t child_level = root.level + 1;
+  if (child_level >= snapshot.num_levels()) return false;  // sink case
+  SstRef moved;
+  if (!FindSinglePhysicalInput(root.inputs, &moved)) return false;
+  // All keys of the input share one child iff the whole user-key range is
+  // contained in that child's stage range (ranges are contiguous and
+  // monotone in the user key).
+  const uint64_t small_route = map.AssignStableRoute(
+      Slice(ExtractUserKey(Slice(moved.smallest_internal_key))));
+  const uint64_t target = snapshot.PathPartition(small_route, child_level);
+  const uint64_t first = root.partition * snapshot.fanout();
+  if (target < first || target >= first + snapshot.fanout()) return false;
+  if (!RefWithinRange(moved, ucmp, map.StageRange(child_level, target))) {
+    return false;
+  }
+  out->kind = TrivialMoveKind::kScatterToPartition;
+  out->target_level = child_level;
+  out->target_partition = target;
+  out->ref = std::move(moved);
+  return true;
+}
+
+bool TrySinkTrivialMove(const EpochSnapshot& snapshot, const PartitionMap& map,
+                        const Comparator& ucmp, uint64_t route,
+                        const std::vector<SstRef>& inputs,
+                        TrivialMoveCandidate* out) {
+  out->kind = TrivialMoveKind::kNone;
+  if (map.mode() != PathAssignmentMode::kOrderedPrefix) return false;
+  if (route >= snapshot.route_count()) return false;
+  SstRef moved;
+  if (!FindSinglePhysicalInput(inputs, &moved)) return false;
+  // Section 7.1 condition 3: the SST belongs entirely to this bottom route.
+  if (!RefWithinRange(moved, ucmp, map.BottomRange(route))) return false;
+  // Section 7.1 condition 2 / 7.2: any bottom key-range overlap (including
+  // unknown bounds) forces the regular merge.
+  for (const SstRef& bottom_ref : snapshot.BottomFiles(route)) {
+    if (RefsOverlap(moved, bottom_ref, ucmp)) return false;
+  }
+  out->kind = TrivialMoveKind::kSinkToBottom;
+  out->target_level = snapshot.num_levels();
+  out->target_partition = route;
+  out->ref = std::move(moved);
+  return true;
+}
+
+void CollectTreeConsumedPartitions(
+    const CompactionTreeNode& node, bool root,
+    std::vector<std::pair<uint32_t, uint64_t>>* partitions) {
+  size_t consumed = node.inputs.size();
+  if (!root && consumed != 0) --consumed;  // trailing virtual parent slot
+  if (consumed != 0) {
+    partitions->emplace_back(node.level, node.partition);
+  }
+  for (const auto& child : node.children) {
+    CollectTreeConsumedPartitions(child, false, partitions);
+  }
+}
+
+void CollectTreeLeaves(
+    const EpochSnapshot& snapshot, const CompactionTreeNode& node,
+    std::set<std::pair<uint32_t, uint64_t>>* leaves) {
+  if (node.sink_leaf) {
+    leaves->insert({snapshot.num_levels(), node.partition});
+    return;
+  }
+  const uint32_t child_level = node.level + 1;
+  const uint64_t first = node.partition * snapshot.fanout();
+  for (uint64_t partition = first; partition < first + snapshot.fanout();
+       ++partition) {
+    const CompactionTreeNode* child = FindChildForPartition(node, partition);
+    if (child == nullptr) {
+      leaves->insert({child_level, partition});
+    } else {
+      CollectTreeLeaves(snapshot, *child, leaves);
+    }
+  }
 }
 
 }  // namespace epoch

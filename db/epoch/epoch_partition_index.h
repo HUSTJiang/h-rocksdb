@@ -22,10 +22,13 @@
 
 #pragma once
 
+#include "db/epoch/partition_map.h"
 #include "rocksdb/rocksdb_namespace.h"
 
 #include <cstdint>
 #include <memory>
+#include <set>
+#include <utility>
 #include <vector>
 
 #include "db/epoch/epoch_algebra.h"
@@ -34,7 +37,29 @@
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+class InternalKeyComparator;
+
 namespace epoch {
+
+// Copy-on-write work of one install transaction
+// (docs/compaction_optimization_design.md section 12). A snapshot candidate
+// is always built by exactly one thread, so collection is thread-local and
+// lock-free.
+struct CowSnapshotStats {
+  uint64_t levels_copied = 0;
+  uint64_t partition_directories_copied = 0;
+  uint64_t partition_lists_copied = 0;
+  uint64_t bottom_chunks_copied = 0;
+  uint64_t route_chunks_copied = 0;
+  uint64_t tombstone_lists_copied = 0;
+};
+
+// Install a thread-local COW collector around candidate construction. Only
+// one collector may be active per thread; Begin replaces any previous one.
+void BeginCowCollection(CowSnapshotStats* stats);
+// Removes and returns the active collector (nullptr when none).
+CowSnapshotStats* EndCowCollection();
 
 class EpochSnapshot {
  public:
@@ -175,17 +200,79 @@ struct SinkPlan {
 
 // First (level, partition) in scan order with count >= fanout, scanning
 // shallow levels first. Empty inputs vector when nothing is ready.
+// `skip` excludes (level, partition) roots already reserved by another
+// in-flight task so one coordinator round can plan several independent
+// trees (docs/compaction_optimization_design.md section 8.1).
 ScatterPlan PickScatter(const EpochSnapshot& snapshot);
+ScatterPlan PickScatter(
+    const EpochSnapshot& snapshot,
+    const std::set<std::pair<uint32_t, uint64_t>>& skip);
 
 // Build the recursive logical-slot plan rooted at the first eligible
 // scatter. This planner is metadata-only and never opens an SST.
 CompactionTreePlan BuildCompactionTree(const EpochSnapshot& snapshot);
+CompactionTreePlan BuildCompactionTree(
+    const EpochSnapshot& snapshot,
+    const std::set<std::pair<uint32_t, uint64_t>>& skip);
 
 // A route at level H-1 with count >= fanout is a mandatory closure sink. When
 // `allow_background` is set and no mandatory work exists, pick the route
 // with the fewest (>= 1) logical slots and consume one oldest slot for an
-// incremental background sink.
+// incremental background sink. Routes in `skip_routes` are reserved.
 SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background);
+SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
+                  const std::set<uint64_t>& skip_routes);
+
+// ---- trivial move planning (docs/compaction_optimization_design.md
+// sections 6.2 and 7.1) ----
+//
+// A task whose complete physical payload is a single SST that already lies
+// inside its final leaf range needs no merge: the move only rewrites logical
+// slots. The planner proves the metadata side of the conditions here; the
+// executor additionally proves the range-tombstone and reservation sides.
+enum class TrivialMoveKind : uint32_t {
+  kNone = 0,
+  // A flat scatter tree consuming exactly one physical SST whose full user
+  // key range is contained in exactly one target child partition.
+  kScatterToPartition = 1,
+  // An H-1 sink consuming exactly one physical SST whose full user key
+  // range is contained in the route's bottom range and that overlaps no
+  // existing bottom file.
+  kSinkToBottom = 2,
+};
+
+struct TrivialMoveCandidate {
+  TrivialMoveKind kind = TrivialMoveKind::kNone;
+  uint32_t target_level = 0;      // scatter: destination child level
+  uint64_t target_partition = 0;  // scatter child partition / sink route
+  SstRef ref;                     // the single physical input moved as-is
+};
+
+// Ordered-prefix mode only (hash mode has no provable range nesting).
+// `plan` must be a flat scatter tree; returns false unless every metadata
+// condition of section 6.2 holds.
+bool TryScatterTrivialMove(const EpochSnapshot& snapshot,
+                           const PartitionMap& map, const Comparator& ucmp,
+                           const CompactionTreePlan& plan,
+                           TrivialMoveCandidate* out);
+
+// Returns false unless every metadata condition of section 7.1 holds for
+// `route` consuming exactly `inputs` (the whole oldest prefix of the H-1
+// partition): exactly one physical SST, range inside the route's bottom
+// range, no bottom overlap.
+bool TrySinkTrivialMove(const EpochSnapshot& snapshot, const PartitionMap& map,
+                        const Comparator& ucmp, uint64_t route,
+                        const std::vector<SstRef>& inputs,
+                        TrivialMoveCandidate* out);
+
+// Physical and logical reservation surfaces of a tree (sections 4 and 8):
+// the consumed partition prefixes and the final leaf append sites.
+void CollectTreeConsumedPartitions(
+    const CompactionTreeNode& node, bool root,
+    std::vector<std::pair<uint32_t, uint64_t>>* partitions);
+void CollectTreeLeaves(
+    const EpochSnapshot& snapshot, const CompactionTreeNode& node,
+    std::set<std::pair<uint32_t, uint64_t>>* leaves);
 
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

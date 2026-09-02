@@ -1665,6 +1665,12 @@ if(WITH_BENCHMARK_TOOLS)
     set_target_properties(epoch_publication_test${ARTIFACT_SUFFIX}
       PROPERTIES OUTPUT_NAME epoch_publication_test)
   endif()
+  add_executable(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_compaction_optimization_test.cc)
+  target_link_libraries(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME epoch_compaction_optimization_test)
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

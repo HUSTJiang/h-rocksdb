@@ -87,6 +87,20 @@ struct EpochSlabOptions {
   // Mandatory sink/compaction work is unaffected. Production default: false.
   bool disable_background_sink_for_testing = false;
 
+  // ---- epoch compaction optimization (docs/compaction_optimization_design.md)
+  //
+  // Number of physical CompactionJob workers. 0 selects the documented
+  // default min(max_background_compactions, CPU cores / 2) with a small
+  // hard cap so background work cannot starve foreground Get/Put. A
+  // coordinator always stays single-threaded; this only sizes the worker
+  // pool that executes non-conflicting physical jobs in parallel.
+  uint32_t epoch_compaction_workers = 0;
+
+  // Testing only: disable scatter/sink trivial move so every task runs as a
+  // physical CompactionJob (A/B correctness and performance baselines for
+  // docs/compaction_optimization_design.md section 13).
+  bool disable_trivial_move_for_testing = false;
+
   // Debug/testing: double-read every Get through a full-L0 merging
   // iterator oracle and assert agreement (docs section 9.5).
   bool verify_against_full_l0_oracle = false;
