@@ -22,6 +22,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,6 +38,7 @@
 #include "db/epoch/epoch_manifest_records.h"
 #include "db/epoch/epoch_partition_index.h"
 #include "monitoring/instrumented_mutex.h"
+#include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/epoch_slab_options.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
@@ -47,7 +50,11 @@
 namespace ROCKSDB_NAMESPACE {
 
 class ColumnFamilyData;
+class Compaction;
+class CompactionJob;
 class DBImpl;
+class JobContext;
+class LogBuffer;
 class FragmentedRangeTombstoneIterator;
 class MemTable;
 class PinnableSlice;
@@ -108,6 +115,37 @@ struct EpochEngineMetrics {
   uint64_t catchup_overflow = 0;
   uint64_t grow_success = 0;
   uint64_t rebuild_inflight = 0;
+  // ---- compaction coordinator (docs/compaction_optimization_design.md
+  // section 12) ----
+  uint64_t plan_count = 0;
+  uint64_t reservation_success = 0;
+  uint64_t reservation_failure = 0;
+  uint64_t active_jobs = 0;
+  uint64_t install_queue_depth = 0;
+  uint64_t stale_plan_retry = 0;
+  uint64_t compaction_job_count = 0;
+  uint64_t job_input_sst_count = 0;
+  uint64_t job_input_sst_bytes = 0;
+  uint64_t job_output_sst_count = 0;
+  uint64_t job_output_sst_bytes = 0;
+  uint64_t job_run_time_ns = 0;
+  uint64_t trivial_move_count = 0;
+  uint64_t trivial_move_bytes = 0;
+  uint64_t metadata_only_count = 0;
+  uint64_t worker_count = 0;
+  uint64_t worker_utilization_ns = 0;
+  uint64_t jobs_in_flight = 0;
+  uint64_t overlap_rejection_count = 0;
+  uint64_t output_backpressure_ns = 0;
+  uint64_t install_count = 0;
+  uint64_t install_ns = 0;
+  uint64_t manifest_bytes = 0;
+  uint64_t cow_levels_copied = 0;
+  uint64_t cow_partition_directories_copied = 0;
+  uint64_t cow_partition_lists_copied = 0;
+  uint64_t bottom_chunks_copied = 0;
+  uint64_t route_chunks_copied = 0;
+  uint64_t tombstone_list_copied = 0;
 };
 
 // One capacity transfer recorded inside a publication transaction. Applied
@@ -118,6 +156,73 @@ struct RouteCapacityTransition {
   uint64_t route = 0;
   std::shared_ptr<CapacityToken> old_token;
   std::shared_ptr<CapacityToken> new_token;
+};
+
+// ---- compaction coordinator types (docs/compaction_optimization_design.md)
+//
+// The four reservation domains a task must hold exclusively for its whole
+// lifecycle (design section 4). Two tasks may run concurrently only when all
+// four domains are pairwise disjoint.
+struct CompactionReservation {
+  // Non-zero physical input file numbers.
+  std::vector<uint64_t> physical_files;
+  // (level, partition) prefixes the task consumes.
+  std::vector<std::pair<uint32_t, uint64_t>> logical_inputs;
+  // Routes whose bottom SST lists the task reads and rewrites.
+  std::vector<uint64_t> bottom_routes;
+  // Routes whose Cuckoo/sink-shift state the task mutates.
+  std::vector<uint64_t> route_mutations;
+};
+
+// Internal namespace-level task record. The coordinator owns the lifetime:
+// plan -> (optional physical job on a worker) -> install -> release.
+struct CompactionTask {
+  enum class Kind : uint32_t {
+    kPhysicalTree = 0,   // merge required: runs on a worker
+    kScatterTrivial = 1, // metadata-only scatter trivial move
+    kSinkTrivial = 2,    // metadata-only sink trivial move
+  };
+  using Leaf = std::pair<uint32_t, uint64_t>;
+
+  Kind kind = Kind::kPhysicalTree;
+  CompactionTreePlan plan;
+  // S0: the immutable plan snapshot. Install validation runs against the
+  // latest committed snapshot; a stale plan is discarded, never rebased.
+  std::shared_ptr<const EpochSnapshot> source;
+  uint64_t source_record_seq = 0;
+  CompactionReservation reservation;
+  bool has_sink = false;
+  // Standalone PickSink task (not a tree with sink leaves); background ==
+  // opportunistic low-load sink (metrics routing).
+  bool standalone_sink = false;
+  bool background_sink = false;
+  std::set<uint64_t> sink_routes;
+  std::set<Leaf> leaves;
+  std::vector<SstRef> merge_inputs;
+  std::map<uint64_t, std::vector<SstRef>> bottom_inputs;
+  std::map<uint64_t, std::vector<SstRef>> bottom_keeps;
+  std::map<Leaf, SstRef> outputs;
+  TrivialMoveCandidate trivial;
+
+  // Physical job state; only touched by the owning worker after Prepare
+  // handed them over, cleaned up by the coordinator.
+  std::unique_ptr<Compaction> compaction;
+  std::unique_ptr<CompactionJob> job;
+  std::unique_ptr<JobContext> job_context;
+  std::unique_ptr<LogBuffer> log_buffer;
+  std::unique_ptr<std::list<uint64_t>::iterator> pending_output;
+  CompactionJobStats job_stats;
+  std::vector<std::string> processed_user_keys;
+  bool native_registered = false;
+  bool native_scheduled = false;
+  Status run_status;  // CompactionJob::Run() outcome / extraction failure
+  uint64_t job_run_ns = 0;
+
+  // Section 11.2/11.3: order-preserving deduplicated processed keys and the
+  // precomputed final leaf ranges, both produced outside the writer gate.
+  std::vector<std::string> processed_dedup;
+  std::vector<std::pair<Leaf, KeyRange>> ordered_leaves;
+  std::vector<std::string> subcompaction_boundaries;
 };
 
 // Immutable flush delta produced by BuildAndStage() (docs/
@@ -271,9 +376,19 @@ class EpochEngine {
 
   // ---- background compaction ----
 
-  // Pick + execute one compaction (compaction thread and tests). Returns
-  // false when nothing is ready.
+  // Pick + execute one compaction task synchronously (compaction test
+  // driver, WaitForCompactionDrain and single-threaded executors). Returns
+  // false when nothing is ready or the coordinator is busy. Trivial moves
+  // and metadata-only tasks take the same pipeline as physical jobs.
   bool RunOneCompaction();
+
+  // Number of physical CompactionJob workers the coordinator may run
+  // concurrently (design section 3.2).
+  uint32_t compaction_worker_count() const { return num_workers_; }
+
+  // True when no task is planned, running, or waiting for install and no
+  // reservation is held (design section 5: the drain barrier).
+  bool TEST_CoordinatorIdle();
 
   // ---- capacity / trust management (docs/
   // epoch_get_and_cuckoo_capacity_design.md sections 7-10) ----
@@ -299,10 +414,44 @@ class EpochEngine {
 
   // Test hooks for the transient physical-SST reservation boundary.
   bool TEST_TryReserveCompactionFiles(const std::vector<SstRef>& files) {
-    return TryReserveCompactionFiles(files);
+    CompactionReservation r;
+    for (const auto& file : files) {
+      if (file.file_number != 0) r.physical_files.push_back(file.file_number);
+    }
+    return TryReserve(r);
   }
   void TEST_ReleaseCompactionFiles(const std::vector<SstRef>& files) {
-    ReleaseCompactionFiles(files);
+    CompactionReservation r;
+    for (const auto& file : files) {
+      if (file.file_number != 0) r.physical_files.push_back(file.file_number);
+    }
+    ReleaseReservation(r);
+  }
+
+  // Test hooks for the full four-domain reservation surface (design
+  // section 4).
+  bool TEST_TryReserve(const CompactionReservation& r) { return TryReserve(r); }
+  void TEST_Release(const CompactionReservation& r) { ReleaseReservation(r); }
+
+  // Test hook: planner-visible trivial move decision for the current first
+  // scatter/sink, including the physical range-tombstone proof.
+  bool TEST_TryScatterTrivialMove(TrivialMoveCandidate* out);
+  bool TEST_TrySinkTrivialMove(uint64_t route, TrivialMoveCandidate* out);
+
+  // Test hooks: plan one task (holding its reservation) and validate any
+  // plan against an arbitrary snapshot (design sections 5 and 13.1).
+  std::unique_ptr<CompactionTask> TEST_PlanNextTask(bool allow_background_sink);
+  // Stress hooks: plan a task over a caller-synthesized (still
+  // prefix-consistent) scatter tree and publish it through the normal
+  // install path (design section 13.1 scatter-trivial coverage: natural
+  // cascades fuse closing children, so a standalone flat [e,e,e,p] root
+  // is otherwise unreachable by external writes).
+  std::unique_ptr<CompactionTask> TEST_StressPlanScatter(
+      const CompactionTreePlan& plan);
+  Status TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task);
+  Status TEST_ValidateTask(const CompactionTask& task,
+                           const EpochSnapshot& current) const {
+    return ValidateTaskAgainst(task, current);
   }
 
  private:
@@ -320,10 +469,68 @@ class EpochEngine {
     uint64_t captured_generation = 0;
   };
 
-  Status ExecuteCompactionTree(const CompactionTreePlan& plan);
-  bool TryReserveCompactionFiles(const std::vector<SstRef>& files);
-  void ReleaseCompactionFiles(const std::vector<SstRef>& files);
+  // ---- compaction coordinator pipeline (design sections 3-8) ----
+  uint32_t ResolveWorkerCount() const;
+  // Engine/job metrics for one installed task (design section 12).
+  void RecordInstalledTaskMetrics(const CompactionTask& task);
+  // Plan one independent task from the latest snapshot, or nullptr when no
+  // unreserved work exists. Metadata-only: never opens an SST, never takes
+  // the DB mutex (section 11.7).
+  std::unique_ptr<CompactionTask> PlanNextTask(bool allow_background_sink);
+  // Plan one scatter task from a caller-supplied tree (shared by the
+  // planner loop and the stress hook; sections 6 and 4).
+  std::unique_ptr<CompactionTask> PlanScatterTask(
+      const std::shared_ptr<const EpochSnapshot>& snapshot,
+      CompactionTreePlan plan);
+  // Coordinator-side physical job construction under the DB mutex: native
+  // Compaction, registration, pending outputs and CompactionJob::Prepare.
+  Status PreparePhysicalTask(CompactionTask* task);
+  // Worker-side lock-free execution: CompactionJob::Run + output
+  // extraction + section 11.2 dedup.
+  void RunPhysicalTaskOnWorker(CompactionTask* task);
+  // One DB-mutex + writer-gate transaction. Trivial tasks are batched into
+  // a single publication (section 11.1); tasks that fail validation are
+  // discarded without affecting the others (section 10.1).
+  Status InstallTaskBatch(const std::vector<CompactionTask*>& tasks);
+  // Optimistic-concurrency check of one plan against the latest committed
+  // snapshot (design section 5 step 10): consumed prefixes, child removals
+  // and bottom lists must still match the planned positions.
+  Status ValidateTaskAgainst(const CompactionTask& task,
+                             const EpochSnapshot& current) const;
+  // Applies one validated task's minimal COW delta to `next` and appends
+  // the matching Manifest records (section 9).
+  Status ApplyTaskDelta(CompactionTask* task, const EpochSnapshot& current,
+                        EpochSnapshot* next,
+                        std::vector<EpochManifestRecord>* records,
+                        std::vector<RouteCapacityTransition>* transitions);
+  // Releases the four reservation domains of a finished task.
+  void FinishTask(std::unique_ptr<CompactionTask> task);
+  // One coordinator pass: install queued results (trivial batches first),
+  // then plan and launch as much independent work as the workers allow.
+  bool DriveCoordinator();
+  // Releases native job bookkeeping of a task whose result is discarded or
+  // has just been installed (unregister, pending outputs, scheduling).
+  void CleanupNativeTask(CompactionTask* task);
+  // Drops a task without installing: outputs are reclaimed through the
+  // pending-output mechanism and reservations are released (sections 10.1
+  // and 10.2).
+  void DiscardTask(std::unique_ptr<CompactionTask> task);
+  bool TryReserve(const CompactionReservation& r);
+  // Attaches the four-domain reservation of `task` and reserves it
+  // atomically (design section 4).
+  bool TryReserveTask(CompactionTask* task);
+  void ReleaseReservation(const CompactionReservation& r);
+  // Proof required by section 7.2: the moved SST must provably carry no
+  // range tombstone. Failure to prove rejects the trivial move.
+  bool SstProvablyTombstoneFree(const SstRef& ref);
+
+  // Per-publication COW counters of the flush finalize path (design
+  // section 12); staged here by FinalizeFlushBatchLocked and folded into
+  // cmetrics_ by CompleteFlushBatchLocked on commit.
+  CowSnapshotStats flush_cow_staging_;
+
   void CompactionLoop();
+  void WorkerLoop();
   void CapacityLoop();
   void NotifyCompaction();
   void MaybeUpdateBackpressureLocked();
@@ -411,9 +618,24 @@ class EpochEngine {
   std::condition_variable compaction_cv_;
   std::mutex compaction_mu_;
   bool stop_compaction_ = false;
+  // Scheduling lock: task queues, reservations and active-task bookkeeping
+  // only (design section 3.3). Physical jobs and installs never hold it.
   std::mutex compaction_exec_mu_;
-  std::mutex compacting_files_mu_;
-  std::set<uint64_t> compacting_files_;
+  std::condition_variable worker_cv_;
+  std::condition_variable coordinator_cv_;
+  std::vector<std::thread> workers_;
+  std::deque<std::unique_ptr<CompactionTask>> ready_jobs_;
+  std::deque<std::unique_ptr<CompactionTask>> trivial_tasks_;
+  std::deque<std::unique_ptr<CompactionTask>> done_jobs_;
+  uint64_t jobs_in_flight_ = 0;
+  bool stop_workers_ = false;
+  bool workers_started_ = false;
+  uint32_t num_workers_ = 0;
+  // Four reservation domains (section 4), guarded by compaction_exec_mu_.
+  std::set<uint64_t> reserved_physical_files_;
+  std::set<std::pair<uint32_t, uint64_t>> reserved_logical_inputs_;
+  std::set<uint64_t> reserved_bottom_routes_;
+  std::set<uint64_t> reserved_route_mutations_;
   std::atomic<bool> notify_compaction_requested_{false};
   std::atomic<uint64_t> compaction_count_{0};
   std::atomic<uint64_t> sink_count_{0};
@@ -482,6 +704,36 @@ class EpochEngine {
     std::atomic<uint64_t> grow_success{0};
   };
   MetricsCounters metrics_;
+
+  // Compaction coordinator counters (design section 12).
+  struct CompactionMetrics {
+    std::atomic<uint64_t> plan_count{0};
+    std::atomic<uint64_t> reservation_success{0};
+    std::atomic<uint64_t> reservation_failure{0};
+    std::atomic<uint64_t> stale_plan_retry{0};
+    std::atomic<uint64_t> compaction_job_count{0};
+    std::atomic<uint64_t> job_input_sst_count{0};
+    std::atomic<uint64_t> job_input_sst_bytes{0};
+    std::atomic<uint64_t> job_output_sst_count{0};
+    std::atomic<uint64_t> job_output_sst_bytes{0};
+    std::atomic<uint64_t> job_run_time_ns{0};
+    std::atomic<uint64_t> trivial_move_count{0};
+    std::atomic<uint64_t> trivial_move_bytes{0};
+    std::atomic<uint64_t> metadata_only_count{0};
+    std::atomic<uint64_t> worker_utilization_ns{0};
+    std::atomic<uint64_t> overlap_rejection_count{0};
+    std::atomic<uint64_t> output_backpressure_ns{0};
+    std::atomic<uint64_t> install_count{0};
+    std::atomic<uint64_t> install_ns{0};
+    std::atomic<uint64_t> manifest_bytes{0};
+    std::atomic<uint64_t> cow_levels_copied{0};
+    std::atomic<uint64_t> cow_partition_directories_copied{0};
+    std::atomic<uint64_t> cow_partition_lists_copied{0};
+    std::atomic<uint64_t> bottom_chunks_copied{0};
+    std::atomic<uint64_t> route_chunks_copied{0};
+    std::atomic<uint64_t> tombstone_list_copied{0};
+  };
+  CompactionMetrics cmetrics_;
 };
 
 // RAII guard for the writer-only epoch install gate (docs/

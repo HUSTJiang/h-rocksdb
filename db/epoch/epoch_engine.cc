@@ -62,6 +62,16 @@ std::atomic<uint32_t>& GetStatsSamplingShift() {
   static std::atomic<uint32_t> shift{4};
   return shift;
 }
+// Collects COW-copy counts of one flush publication into staging storage
+// (design section 12); the writer gate guarantees a single active flush.
+class FlushCowCollectorScope {
+ public:
+  explicit FlushCowCollectorScope(CowSnapshotStats* stats) {
+    BeginCowCollection(stats);
+  }
+  ~FlushCowCollectorScope() { EndCowCollection(); }
+};
+
 inline void SampledAdd(std::atomic<uint64_t>* counter) {
   thread_local uint64_t countdown = 0;
   const uint32_t shift = GetStatsSamplingShift().load(std::memory_order_relaxed);
@@ -573,6 +583,8 @@ Status EpochEngine::FinalizeFlushBatchLocked(
   BeginEpochInstallLocked();
   assert(flush_batch_candidate_ == nullptr);
   batch_transitions_.clear();
+  flush_cow_staging_ = CowSnapshotStats();
+  FlushCowCollectorScope flush_cow(&flush_cow_staging_);
 
   auto current = std::atomic_load(&published_);
   // Do not clone the metadata snapshot for batches that contain only WAL or
@@ -795,6 +807,22 @@ void EpochEngine::RestoreDeferredOnAbortLocked() {
 
 void EpochEngine::CompleteFlushBatchLocked(const Status& s) {
   db_->mutex_.AssertHeld();
+  if (s.ok() && flush_batch_candidate_ != nullptr) {
+    cmetrics_.cow_levels_copied.fetch_add(flush_cow_staging_.levels_copied,
+                                          std::memory_order_relaxed);
+    cmetrics_.cow_partition_directories_copied.fetch_add(
+        flush_cow_staging_.partition_directories_copied,
+        std::memory_order_relaxed);
+    cmetrics_.cow_partition_lists_copied.fetch_add(
+        flush_cow_staging_.partition_lists_copied, std::memory_order_relaxed);
+    cmetrics_.bottom_chunks_copied.fetch_add(
+        flush_cow_staging_.bottom_chunks_copied, std::memory_order_relaxed);
+    cmetrics_.route_chunks_copied.fetch_add(
+        flush_cow_staging_.route_chunks_copied, std::memory_order_relaxed);
+    cmetrics_.tombstone_list_copied.fetch_add(
+        flush_cow_staging_.tombstone_lists_copied, std::memory_order_relaxed);
+  }
+  flush_cow_staging_ = CowSnapshotStats();
   if (flush_batch_candidate_ != nullptr) {
     if (s.ok()) {
       // The batch's VersionEdits are durable: publish the merged snapshot
@@ -845,6 +873,35 @@ void EpochEngine::ApplyCapacityTransitions(
   }
 }
 
+// ---------------------------------------------------------------------
+// Compaction coordinator (docs/compaction_optimization_design.md)
+//
+// One coordinator thread owns pick/plan, reservation, launch and install
+// ordering. Fixed-size workers execute physical CompactionJobs outside all
+// engine locks; trivial-move and metadata-only tasks never occupy a worker.
+// Installs serialize through the writer gate exactly like the flush path,
+// so parallelism cannot change the publication consistency model.
+// ---------------------------------------------------------------------
+
+uint32_t EpochEngine::ResolveWorkerCount() const {
+  // Section 3.2: min(max_background_compactions, CPU cores / 2) with a hard
+  // cap so compaction cannot starve foreground Get/Put.
+  constexpr uint32_t kWorkerCap = 8;
+  if (options_.epoch_compaction_workers != 0) {
+    return std::min<uint32_t>(options_.epoch_compaction_workers, kWorkerCap);
+  }
+  if (db_ == nullptr) return 1;
+  int bg = db_->mutable_db_options_.max_background_compactions;
+  if (bg <= 0) {
+    bg = 1;
+  }
+  const unsigned cpus = std::thread::hardware_concurrency();
+  const uint32_t half_cores =
+      std::max<uint32_t>(1, std::max<unsigned>(2, cpus) / 2);
+  return std::min(std::min(static_cast<uint32_t>(bg), half_cores),
+                  kWorkerCap);
+}
+
 void EpochEngine::StartCompactionThread() {
   std::lock_guard<std::mutex> l(compaction_mu_);
   if (compaction_thread_.joinable() || stop_compaction_) return;
@@ -883,6 +940,16 @@ void EpochEngine::NotifyCompaction() {
 }
 
 void EpochEngine::CompactionLoop() {
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    if (!workers_started_) {
+      num_workers_ = ResolveWorkerCount();
+      workers_started_ = true;
+      for (uint32_t i = 0; i < num_workers_; i++) {
+        workers_.emplace_back([this] { WorkerLoop(); });
+      }
+    }
+  }
   while (true) {
     {
       std::unique_lock<std::mutex> l(compaction_mu_);
@@ -890,12 +957,210 @@ void EpochEngine::CompactionLoop() {
         return stop_compaction_ ||
                notify_compaction_requested_.load(std::memory_order_acquire);
       });
-      if (stop_compaction_) return;
+      if (stop_compaction_) break;
     }
     notify_compaction_requested_.exchange(false, std::memory_order_acq_rel);
-    const bool ran = RunOneCompaction();
+    const bool ran = DriveCoordinator();
     if (ran) NotifyCompaction();
   }
+  // Teardown: workers finish or drop their in-flight jobs, then every
+  // queued result and reservation is discarded without publishing (design
+  // section 10.1: failures never roll back committed work, they just never
+  // commit).
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    stop_workers_ = true;
+  }
+  worker_cv_.notify_all();
+  std::vector<std::thread> to_join;
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    to_join.swap(workers_);
+  }
+  for (auto& w : to_join) {
+    if (w.joinable()) w.join();
+  }
+  std::vector<std::unique_ptr<CompactionTask>> leftover;
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    workers_started_ = false;
+    stop_workers_ = false;
+    while (!trivial_tasks_.empty()) {
+      leftover.push_back(std::move(trivial_tasks_.front()));
+      trivial_tasks_.pop_front();
+    }
+    while (!done_jobs_.empty()) {
+      leftover.push_back(std::move(done_jobs_.front()));
+      done_jobs_.pop_front();
+    }
+    while (!ready_jobs_.empty()) {
+      leftover.push_back(std::move(ready_jobs_.front()));
+      ready_jobs_.pop_front();
+    }
+  }
+  for (auto& task : leftover) {
+    DiscardTask(std::move(task));
+  }
+}
+
+void EpochEngine::WorkerLoop() {
+  while (true) {
+    std::unique_ptr<CompactionTask> task;
+    {
+      std::unique_lock<std::mutex> sched(compaction_exec_mu_);
+      worker_cv_.wait(sched, [this] {
+        return stop_workers_ || !ready_jobs_.empty();
+      });
+      if (stop_workers_ && ready_jobs_.empty()) return;
+      task = std::move(ready_jobs_.front());
+      ready_jobs_.pop_front();
+      ++jobs_in_flight_;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    RunPhysicalTaskOnWorker(task.get());
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+    cmetrics_.worker_utilization_ns.fetch_add(
+        static_cast<uint64_t>(elapsed), std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+      --jobs_in_flight_;
+      done_jobs_.push_back(std::move(task));
+    }
+    // Merged wakeup (section 11.5): completions only set the single
+    // compaction-requested flag; the coordinator drains all queues per pass.
+    NotifyCompaction();
+  }
+}
+
+bool EpochEngine::DriveCoordinator() {
+  bool progressed = false;
+
+  // Priority 1 (section 8.2): batch all queued metadata-only deltas into
+  // one publication (section 11.1).
+  std::vector<std::unique_ptr<CompactionTask>> trivial_owned;
+  std::vector<CompactionTask*> trivial_ptrs;
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    while (!trivial_tasks_.empty()) {
+      trivial_owned.push_back(std::move(trivial_tasks_.front()));
+      trivial_tasks_.pop_front();
+    }
+  }
+  if (!trivial_owned.empty()) {
+    for (auto& t : trivial_owned) trivial_ptrs.push_back(t.get());
+    Status s = InstallTaskBatch(trivial_ptrs);
+    for (auto& t : trivial_owned) {
+      FinishTask(std::move(t));
+    }
+    if (s.ok()) {
+      progressed = true;
+    } else if (!s.IsIncomplete() && !s.IsBusy() && db_ != nullptr) {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
+    }
+  }
+
+  // Priority 2: install finished physical jobs one by one. Completion order
+  // does not decide commit order; every install re-validates against the
+  // latest snapshot and a stale plan is discarded, never rebased
+  // (sections 5 and 8.2).
+  for (;;) {
+    std::unique_ptr<CompactionTask> task;
+    {
+      std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+      if (done_jobs_.empty()) break;
+      task = std::move(done_jobs_.front());
+      done_jobs_.pop_front();
+    }
+    Status s;
+    if (task->run_status.ok()) {
+      s = InstallTaskBatch({task.get()});
+    } else {
+      s = task->run_status;
+    }
+    if (s.ok()) {
+      CleanupNativeTask(task.get());
+      FinishTask(std::move(task));
+      progressed = true;
+      continue;
+    }
+    // Job failed or the plan went stale: discard the physical outputs and
+    // release every reservation (sections 10.1 and 10.2). Already
+    // published work is untouched.
+    DiscardTask(std::move(task));
+    if (s.IsIncomplete() || s.IsBusy()) {
+      // Stale or contended: reservations were released above; the plan
+      // will be picked again fresh (stale_plan_retry is counted inside the
+      // install transaction per rejected task).
+      continue;
+    }
+    if (db_ != nullptr) {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
+    }
+    return progressed;
+  }
+
+  // Launch as much independent new work as the reservation and worker
+  // limits allow (section 8.1).
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+      if (!trivial_tasks_.empty() || !done_jobs_.empty()) break;
+      if (ready_jobs_.size() + jobs_in_flight_ >=
+          static_cast<uint64_t>(num_workers_)) {
+        // Task backpressure (section 8.3): only new launches are throttled,
+        // never already-published data.
+        cmetrics_.output_backpressure_ns.fetch_add(1000000,
+                                                   std::memory_order_relaxed);
+        break;
+      }
+    }
+    bool allow_background = true;
+    if (db_ != nullptr) {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      allow_background =
+          db_->bg_compaction_scheduled_ == 0 && db_->bg_flush_scheduled_ == 0;
+    }
+    if (options_.disable_background_sink_for_testing) {
+      allow_background = false;
+    }
+    auto task = PlanNextTask(allow_background);
+    if (task == nullptr) break;
+    const bool physical = task->kind == CompactionTask::Kind::kPhysicalTree;
+    if (!physical) {
+      {
+        std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+        trivial_tasks_.push_back(std::move(task));
+      }
+      progressed = true;
+      continue;
+    }
+    Status s = PreparePhysicalTask(task.get());
+    if (s.IsIncomplete() || s.IsBusy()) {
+      CleanupNativeTask(task.get());
+      FinishTask(std::move(task));
+      break;
+    }
+    if (!s.ok()) {
+      CleanupNativeTask(task.get());
+      FinishTask(std::move(task));
+      if (db_ != nullptr) {
+        InstrumentedMutexLock lock(&db_->mutex_);
+        db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
+      }
+      return progressed;
+    }
+    {
+      std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+      ready_jobs_.push_back(std::move(task));
+    }
+    worker_cv_.notify_one();
+    progressed = true;
+  }
+  return progressed;
 }
 
 Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
@@ -913,6 +1178,14 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
     }
     return true;
   };
+  const auto coordinator_idle = [this]() {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    return ready_jobs_.empty() && trivial_tasks_.empty() &&
+           done_jobs_.empty() && jobs_in_flight_ == 0 &&
+           reserved_physical_files_.empty() &&
+           reserved_logical_inputs_.empty() &&
+           reserved_bottom_routes_.empty() && reserved_route_mutations_.empty();
+  };
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   for (;;) {
@@ -928,16 +1201,13 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
       }
       continue;
     }
-    // No work was visible, but the background thread may already be between
-    // its pick and atomic install. Owning the executor and rechecking the
-    // published snapshot is the stable-drain barrier.
-    std::unique_lock<std::mutex> exec(compaction_exec_mu_, std::try_to_lock);
-    if (exec.owns_lock()) {
+    // No mandatory work is visible; the stable-drain barrier is now "no
+    // reserved or in-flight task" plus a recheck of the published snapshot
+    // (a task planned between the two checks still violates quiescence, so
+    // the loop re-runs).
+    if (coordinator_idle()) {
       snapshot = current_snapshot();
-      tree = BuildCompactionTree(*snapshot);
-      sink = PickSink(*snapshot, /*allow_background=*/false);
-      if (!tree.valid && sink.inputs.empty() &&
-          mandatory_drain_complete(*snapshot)) {
+      if (mandatory_drain_complete(*snapshot)) {
         return Status::OK();
       }
     }
@@ -947,6 +1217,7 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
     std::this_thread::yield();
   }
 }
+
 
 std::unique_ptr<EpochFlushContext> EpochEngine::PrepareFlushLocked(
     const std::vector<MemTable*>& mems) {
@@ -1620,6 +1891,61 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
     std::lock_guard<std::mutex> cl(const_cast<std::mutex&>(capacity_mu_));
     out.rebuild_inflight = rebuild_jobs_.size();
   }
+  // ---- compaction coordinator metrics (design section 12) ----
+  out.plan_count = cmetrics_.plan_count.load(std::memory_order_relaxed);
+  out.reservation_success =
+      cmetrics_.reservation_success.load(std::memory_order_relaxed);
+  out.reservation_failure =
+      cmetrics_.reservation_failure.load(std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> sched(
+        const_cast<std::mutex&>(compaction_exec_mu_));
+    out.active_jobs = jobs_in_flight_;
+    out.install_queue_depth =
+        trivial_tasks_.size() + done_jobs_.size() + ready_jobs_.size();
+  }
+  out.worker_count = num_workers_;
+  out.jobs_in_flight = out.active_jobs;
+  out.stale_plan_retry =
+      cmetrics_.stale_plan_retry.load(std::memory_order_relaxed);
+  out.compaction_job_count =
+      cmetrics_.compaction_job_count.load(std::memory_order_relaxed);
+  out.job_input_sst_count =
+      cmetrics_.job_input_sst_count.load(std::memory_order_relaxed);
+  out.job_input_sst_bytes =
+      cmetrics_.job_input_sst_bytes.load(std::memory_order_relaxed);
+  out.job_output_sst_count =
+      cmetrics_.job_output_sst_count.load(std::memory_order_relaxed);
+  out.job_output_sst_bytes =
+      cmetrics_.job_output_sst_bytes.load(std::memory_order_relaxed);
+  out.job_run_time_ns = cmetrics_.job_run_time_ns.load(std::memory_order_relaxed);
+  out.trivial_move_count =
+      cmetrics_.trivial_move_count.load(std::memory_order_relaxed);
+  out.trivial_move_bytes =
+      cmetrics_.trivial_move_bytes.load(std::memory_order_relaxed);
+  out.metadata_only_count =
+      cmetrics_.metadata_only_count.load(std::memory_order_relaxed);
+  out.worker_utilization_ns =
+      cmetrics_.worker_utilization_ns.load(std::memory_order_relaxed);
+  out.overlap_rejection_count =
+      cmetrics_.overlap_rejection_count.load(std::memory_order_relaxed);
+  out.output_backpressure_ns =
+      cmetrics_.output_backpressure_ns.load(std::memory_order_relaxed);
+  out.install_count = cmetrics_.install_count.load(std::memory_order_relaxed);
+  out.install_ns = cmetrics_.install_ns.load(std::memory_order_relaxed);
+  out.manifest_bytes = cmetrics_.manifest_bytes.load(std::memory_order_relaxed);
+  out.cow_levels_copied =
+      cmetrics_.cow_levels_copied.load(std::memory_order_relaxed);
+  out.cow_partition_directories_copied =
+      cmetrics_.cow_partition_directories_copied.load(std::memory_order_relaxed);
+  out.cow_partition_lists_copied =
+      cmetrics_.cow_partition_lists_copied.load(std::memory_order_relaxed);
+  out.bottom_chunks_copied =
+      cmetrics_.bottom_chunks_copied.load(std::memory_order_relaxed);
+  out.route_chunks_copied =
+      cmetrics_.route_chunks_copied.load(std::memory_order_relaxed);
+  out.tombstone_list_copied =
+      cmetrics_.tombstone_list_copied.load(std::memory_order_relaxed);
   auto snapshot = current_snapshot();
   if (snapshot != nullptr) {
     for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
@@ -2091,26 +2417,6 @@ std::pair<uint32_t, uint64_t> TreeLeafForRoute(const EpochSnapshot& snapshot,
                           : TreeLeafForRoute(snapshot, *child, route);
 }
 
-void CollectTreeLeaves(const EpochSnapshot& snapshot,
-                       const CompactionTreeNode& node,
-                       std::set<std::pair<uint32_t, uint64_t>>* leaves) {
-  if (node.sink_leaf) {
-    leaves->insert({snapshot.num_levels(), node.partition});
-    return;
-  }
-  const uint32_t child_level = node.level + 1;
-  const uint64_t first = node.partition * snapshot.fanout();
-  for (uint64_t partition = first; partition < first + snapshot.fanout();
-       ++partition) {
-    const CompactionTreeNode* child = FindTreeChild(node, partition);
-    if (child == nullptr) {
-      leaves->insert({child_level, partition});
-    } else {
-      CollectTreeLeaves(snapshot, *child, leaves);
-    }
-  }
-}
-
 void CollectTreeSinkRoutes(const CompactionTreeNode& node,
                            std::set<uint64_t>* routes) {
   if (node.sink_leaf) {
@@ -2213,559 +2519,1001 @@ bool RemoveTreeInputs(EpochSnapshot* snapshot, const CompactionTreeNode& node,
 }
 }  // namespace
 
-bool EpochEngine::TryReserveCompactionFiles(const std::vector<SstRef>& files) {
-  std::lock_guard<std::mutex> lock(compacting_files_mu_);
-  for (const auto& file : files) {
-    if (file.file_number != 0 &&
-        compacting_files_.count(file.file_number) != 0) {
-      return false;
-    }
+// ---------------------------------------------------------------------
+// Reservation (docs/compaction_optimization_design.md section 4)
+// ---------------------------------------------------------------------
+
+namespace {
+bool TreeRemovalsValid(const EpochSnapshot& snapshot,
+                       const CompactionTreeNode& node, bool root) {
+  size_t count = node.inputs.size();
+  if (!root && count != 0) --count;
+  const auto& files = snapshot.PartitionFiles(node.level, node.partition);
+  if (files.size() < count) return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (files[i].file_number != node.inputs[i].file_number) return false;
   }
-  for (const auto& file : files) {
-    if (file.file_number != 0) compacting_files_.insert(file.file_number);
+  for (const auto& child : node.children) {
+    if (!TreeRemovalsValid(snapshot, child, false)) return false;
   }
   return true;
 }
+}  // namespace
 
-void EpochEngine::ReleaseCompactionFiles(const std::vector<SstRef>& files) {
-  std::lock_guard<std::mutex> lock(compacting_files_mu_);
-  for (const auto& file : files) {
-    if (file.file_number != 0) compacting_files_.erase(file.file_number);
-  }
-}
-
-bool EpochEngine::RunOneCompaction() {
-  {
-    std::unique_lock<std::mutex> exec(compaction_exec_mu_, std::try_to_lock);
-    if (!exec.owns_lock()) return false;
-    bool ran_any = false;
-    // A scatter may make one or more child partitions immediately eligible,
-    // and an H-1 child may in turn become sinkable.  Drain that newly formed
-    // compaction tree before yielding the executor, so no intermediate
-    // scheduler wakeup is required between adjacent levels.
-    for (;;) {
-      auto snapshot = current_snapshot();
-      CompactionTreePlan tree = BuildCompactionTree(*snapshot);
-      if (tree.valid) {
-        const bool has_sink = TreeHasSinkLeaf(tree.root);
-        std::vector<SstRef> reservations;
-        CollectTreePhysicalInputs(tree.root, true, &reservations);
-        std::set<uint64_t> sink_routes;
-        if (has_sink) CollectTreeSinkRoutes(tree.root, &sink_routes);
-        for (uint64_t route : sink_routes) {
-          const auto& bottom = snapshot->BottomFiles(route);
-          reservations.insert(reservations.end(), bottom.begin(), bottom.end());
-        }
-        if (!TryReserveCompactionFiles(reservations)) return ran_any;
-        Status s = ExecuteCompactionTree(tree);
-        ReleaseCompactionFiles(reservations);
-        if (s.IsIncomplete() || s.IsBusy()) return ran_any;
-        if (!s.ok()) {
-          InstrumentedMutexLock lock(&db_->mutex_);
-          db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
-          return ran_any;
-        }
-        compaction_count_.fetch_add(1, std::memory_order_relaxed);
-        if (has_sink) {
-          sink_count_.fetch_add(sink_routes.size(), std::memory_order_relaxed);
-        }
-        ran_any = true;
-        continue;
-      }
-      // Background sink is opportunistic. Do not compete with RocksDB's
-      // own background work; mandatory closure work above remains eligible.
-      {
-        InstrumentedMutexLock load_lock(&db_->mutex_);
-        if (db_->bg_compaction_scheduled_ != 0 ||
-            db_->bg_flush_scheduled_ != 0) {
-          return ran_any;
-        }
-      }
-      SinkPlan sink = PickSink(*snapshot,
-                               /*allow_background=*/
-                               !options_.disable_background_sink_for_testing);
-      if (!sink.inputs.empty()) {
-        CompactionTreePlan sink_tree;
-        sink_tree.valid = true;
-        sink_tree.root.level = snapshot->num_levels() - 1;
-        sink_tree.root.partition = sink.route;
-        sink_tree.root.inputs = sink.inputs;
-        sink_tree.root.sink_leaf = true;
-
-        std::vector<SstRef> reservations;
-        CollectTreePhysicalInputs(sink_tree.root, true, &reservations);
-        const auto& bottom = snapshot->BottomFiles(sink.route);
-        reservations.insert(reservations.end(), bottom.begin(), bottom.end());
-        if (!TryReserveCompactionFiles(reservations)) return ran_any;
-        Status s = ExecuteCompactionTree(sink_tree);
-        ReleaseCompactionFiles(reservations);
-        if (s.IsIncomplete() || s.IsBusy()) return ran_any;
-        if (!s.ok()) {
-          InstrumentedMutexLock lock(&db_->mutex_);
-          db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
-          return ran_any;
-        }
-        sink_count_.fetch_add(1, std::memory_order_relaxed);
-        if (sink.background) {
-          background_sink_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        ran_any = true;
-        continue;
-      }
-      return ran_any;
+bool EpochEngine::TryReserve(const CompactionReservation& r) {
+  std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+  for (uint64_t file : r.physical_files) {
+    if (file != 0 && reserved_physical_files_.count(file) != 0) {
+      cmetrics_.reservation_failure.fetch_add(1, std::memory_order_relaxed);
+      cmetrics_.overlap_rejection_count.fetch_add(1, std::memory_order_relaxed);
+      return false;
     }
   }
+  for (const auto& slot : r.logical_inputs) {
+    if (reserved_logical_inputs_.count(slot) != 0) {
+      cmetrics_.reservation_failure.fetch_add(1, std::memory_order_relaxed);
+      cmetrics_.overlap_rejection_count.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+  }
+  for (uint64_t route : r.bottom_routes) {
+    if (reserved_bottom_routes_.count(route) != 0) {
+      cmetrics_.reservation_failure.fetch_add(1, std::memory_order_relaxed);
+      cmetrics_.overlap_rejection_count.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+  }
+  for (uint64_t route : r.route_mutations) {
+    if (reserved_route_mutations_.count(route) != 0) {
+      cmetrics_.reservation_failure.fetch_add(1, std::memory_order_relaxed);
+      cmetrics_.overlap_rejection_count.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+  }
+  for (uint64_t file : r.physical_files) {
+    if (file != 0) reserved_physical_files_.insert(file);
+  }
+  for (const auto& slot : r.logical_inputs) {
+    reserved_logical_inputs_.insert(slot);
+  }
+  for (uint64_t route : r.bottom_routes) reserved_bottom_routes_.insert(route);
+  for (uint64_t route : r.route_mutations) {
+    reserved_route_mutations_.insert(route);
+  }
+  cmetrics_.reservation_success.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
-Status EpochEngine::ExecuteCompactionTree(const CompactionTreePlan& plan) {
-  if (!plan.valid) {
-    return Status::InvalidArgument("epoch compaction tree: invalid plan");
+void EpochEngine::ReleaseReservation(const CompactionReservation& r) {
+  std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+  for (uint64_t file : r.physical_files) reserved_physical_files_.erase(file);
+  for (const auto& slot : r.logical_inputs) {
+    reserved_logical_inputs_.erase(slot);
   }
-  auto snapshot = current_snapshot();
-  const FileOptions& fopts = db_->file_options_for_compaction_;
+  for (uint64_t route : r.bottom_routes) reserved_bottom_routes_.erase(route);
+  for (uint64_t route : r.route_mutations) {
+    reserved_route_mutations_.erase(route);
+  }
+}
 
-  using Leaf = std::pair<uint32_t, uint64_t>;
-  std::set<Leaf> leaves;
-  CollectTreeLeaves(*snapshot, plan.root, &leaves);
-  std::set<uint64_t> sink_routes;
-  CollectTreeSinkRoutes(plan.root, &sink_routes);
-  std::map<uint64_t, uint64_t> sink_shift_deltas;
-  CollectTreeSinkShiftDeltas(*snapshot, plan.root, &sink_shift_deltas);
+bool EpochEngine::SstProvablyTombstoneFree(const SstRef& ref) {
+  if (db_ == nullptr || cfd_ == nullptr) {
+    // Bare planner-test engines have no Version: the metadata proof from
+    // the planner is all that is available (and all that is asserted).
+    return true;
+  }
+  FileMetaData copy;
+  {
+    InstrumentedMutexLock lock(&db_->mutex_);
+    FileMetaData* resident =
+        cfd_->current()->storage_info()->GetFileMetaDataByNumber(
+            ref.file_number);
+    if (resident == nullptr) return false;  // input already left the Version
+    copy = *resident;
+  }
+  std::shared_ptr<const TableProperties> props;
+  Status s = cfd_->table_cache()->GetTableProperties(
+      db_->file_options_for_compaction_, cfd_->internal_comparator(), copy,
+      &props);
+  // Section 7.2: an impact range that cannot be proven from the persisted
+  // metadata must go through the regular merge, never through a move.
+  return s.ok() && props != nullptr && props->num_range_deletions == 0;
+}
 
-  // Every physical tree input and every overlapping bottom file enters one
-  // native CompactionJob. Intermediate tree nodes are logical routing only:
-  // no temporary SST is materialized at any of them.
+// ---------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------
+
+std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
+    const std::shared_ptr<const EpochSnapshot>& snapshot,
+    CompactionTreePlan plan) {
+  const Comparator* ucmp =
+      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
+  auto task = std::make_unique<CompactionTask>();
+  task->kind = CompactionTask::Kind::kPhysicalTree;
+  task->plan = std::move(plan);
+  task->source = snapshot;
+  task->source_record_seq = snapshot->record_seq();
+  task->has_sink = TreeHasSinkLeaf(task->plan.root);
+  if (task->has_sink) {
+    CollectTreeSinkRoutes(task->plan.root, &task->sink_routes);
+  }
+  CollectTreeLeaves(*snapshot, task->plan.root, &task->leaves);
+
+  if (!options_.disable_trivial_move_for_testing && ucmp != nullptr) {
+    TrivialMoveCandidate cand;
+    if (TryScatterTrivialMove(*snapshot, partition_map_, *ucmp, task->plan,
+                              &cand) &&
+        SstProvablyTombstoneFree(cand.ref)) {
+      // Section 6.2: the whole payload already lies inside one target
+      // child; move it as-is, never opening or rewriting the SST. The
+      // target partition is reserved so no other task competes for it
+      // (condition 5).
+      task->kind = CompactionTask::Kind::kScatterTrivial;
+      task->trivial = cand;
+      task->outputs[{cand.target_level, cand.target_partition}] = cand.ref;
+      task->reservation.physical_files.push_back(cand.ref.file_number);
+      // Reserve both sides of the metadata move.  The target child is
+      // exclusive while the move is in flight, and the consumed root prefix
+      // must remain reserved as well; otherwise this path would rely on the
+      // coordinator's current "trivial queue first" ordering for safety.
+      task->reservation.logical_inputs.emplace_back(cand.target_level,
+                                                    cand.target_partition);
+      CollectTreeConsumedPartitions(task->plan.root, true,
+                                    &task->reservation.logical_inputs);
+      if (!TryReserveTask(task.get())) {
+        return std::unique_ptr<CompactionTask>();
+      }
+      return task;
+    }
+  }
+
   std::vector<SstRef> tree_inputs;
-  CollectTreePhysicalInputs(plan.root, true, &tree_inputs);
-  std::vector<SstRef> merge_inputs = tree_inputs;
-  std::map<uint64_t, std::vector<SstRef>> bottom_inputs;
-  std::map<uint64_t, std::vector<SstRef>> bottom_keeps;
+  CollectTreePhysicalInputs(task->plan.root, true, &tree_inputs);
+  task->merge_inputs = tree_inputs;
   const InternalKeyComparator& icmp = cfd_->internal_comparator();
-  for (uint64_t route : sink_routes) {
+  for (uint64_t route : task->sink_routes) {
     SplitBottomOverlaps(tree_inputs, snapshot->BottomFiles(route), icmp,
-                        &bottom_inputs[route], &bottom_keeps[route]);
-    merge_inputs.insert(merge_inputs.end(), bottom_inputs[route].begin(),
-                        bottom_inputs[route].end());
+                        &task->bottom_inputs[route],
+                        &task->bottom_keeps[route]);
+    task->merge_inputs.insert(task->merge_inputs.end(),
+                              task->bottom_inputs[route].begin(),
+                              task->bottom_inputs[route].end());
+  }
+  if (task->merge_inputs.empty() && task->sink_routes.empty()) {
+    // Section 11.6 fast no-op: an all-logical scatter has no physical
+    // work at all; the metadata-only install replaces the job.
+    task->kind = CompactionTask::Kind::kScatterTrivial;
+  }
+  if (!TryReserveTask(task.get())) {
+    return std::unique_ptr<CompactionTask>();
+  }
+  return task;
+}
+
+bool EpochEngine::TryReserveTask(CompactionTask* task) {
+  CompactionReservation& r = task->reservation;
+  // Section 4: physical inputs and consumed logical prefixes must be
+  // exclusive across concurrent tasks.
+  if (task->kind == CompactionTask::Kind::kPhysicalTree) {
+    for (const auto& ref : task->merge_inputs) {
+      if (ref.file_number != 0) {
+        r.physical_files.push_back(ref.file_number);
+      }
+    }
+  }
+  CollectTreeConsumedPartitions(task->plan.root, true, &r.logical_inputs);
+  for (uint64_t route : task->sink_routes) {
+    r.bottom_routes.push_back(route);
+    r.route_mutations.push_back(route);
+  }
+  return TryReserve(r);
+}
+
+std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
+    bool allow_background_sink) {
+  auto snapshot = current_snapshot();
+  if (snapshot == nullptr || cfd_ == nullptr) return nullptr;
+  cmetrics_.plan_count.fetch_add(1, std::memory_order_relaxed);
+
+  std::set<std::pair<uint32_t, uint64_t>> skip_partitions;
+  std::set<uint64_t> skip_routes;
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    skip_partitions = reserved_logical_inputs_;
+    skip_routes = reserved_bottom_routes_;
+    skip_routes.insert(reserved_route_mutations_.begin(),
+                       reserved_route_mutations_.end());
+    const uint32_t h1 = snapshot->num_levels() - 1;
+    for (const auto& slot : reserved_logical_inputs_) {
+      if (slot.first == h1) skip_routes.insert(slot.second);
+    }
   }
 
-  MutableCFOptions moptions;
-  std::unique_ptr<Compaction> native_compaction;
-  std::unique_ptr<CompactionJob> native_job;
-  std::unique_ptr<JobContext> job_context;
-  std::unique_ptr<LogBuffer> log_buffer;
-  std::unique_ptr<std::list<uint64_t>::iterator> pending_output;
-  CompactionJobStats compaction_job_stats;
-  std::vector<std::string> processed_user_keys;
-  std::map<Leaf, SstRef> outputs;
-  bool native_registered = false;
-  bool native_scheduled = false;
-  int native_cleanup_token = 0;
-  auto native_cleanup = std::unique_ptr<int, std::function<void(int*)>>(
-      &native_cleanup_token, [&](int*) {
-        if (!native_registered && !native_scheduled &&
-            pending_output == nullptr) {
-          return;
-        }
-        InstrumentedMutexLock lock(&db_->mutex_);
-        if (native_registered) {
-          native_compaction->ReleaseCompactionFiles(Status::OK());
-          native_registered = false;
-        }
-        if (native_scheduled) {
-          assert(db_->bg_compaction_scheduled_ > 0);
-          --db_->bg_compaction_scheduled_;
-          native_scheduled = false;
-        }
-        db_->ReleaseFileNumberFromPendingOutputs(pending_output);
-        if (native_job != nullptr) {
-          native_job->io_status().PermitUncheckedError();
-        }
-        db_->bg_cv_.SignalAll();
-      });
+  const uint32_t H = snapshot->num_levels();
+  const Comparator* ucmp =
+      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
 
-  // Sort final leaves by their exact user-key ranges. The separators between
-  // adjacent leaves are passed to CompactionJob before it opens any output,
-  // so the job itself writes each surviving key directly into its final leaf
-  // SST. A leaf with no surviving keys has no physical output and is installed
-  // below as one explicit logical slot.
-  std::vector<std::pair<Leaf, KeyRange>> ordered_leaves;
-  std::vector<std::string> boundaries;
+  CompactionTreePlan tree = BuildCompactionTree(*snapshot, skip_partitions);
+  if (tree.valid) {
+    return PlanScatterTask(snapshot, std::move(tree));
+  }
+
+  // No scatter closure: opportunistic or mandatory sink.
+  SinkPlan sink = PickSink(*snapshot, allow_background_sink, skip_routes);
+  if (sink.inputs.empty()) return nullptr;
+  auto task = std::make_unique<CompactionTask>();
+  task->plan.valid = true;
+  task->plan.root.level = H - 1;
+  task->plan.root.partition = sink.route;
+  task->plan.root.inputs = sink.inputs;
+  task->plan.root.sink_leaf = true;
+  task->standalone_sink = true;
+  task->background_sink = sink.background;
+  task->source = snapshot;
+  task->source_record_seq = snapshot->record_seq();
+  task->has_sink = true;
+  task->sink_routes.insert(sink.route);
+  task->leaves.insert({H, sink.route});
+
+  if (!options_.disable_trivial_move_for_testing && ucmp != nullptr) {
+    TrivialMoveCandidate cand;
+    if (TrySinkTrivialMove(*snapshot, partition_map_, *ucmp, sink.route,
+                           sink.inputs, &cand) &&
+        SstProvablyTombstoneFree(cand.ref)) {
+      // Section 7.1: single H-1 SST, no bottom overlap, range inside the
+      // route's bottom: sink by moving the SstRef as-is.
+      task->kind = CompactionTask::Kind::kSinkTrivial;
+      task->trivial = cand;
+      task->outputs[{H, sink.route}] = cand.ref;
+      task->reservation.physical_files.push_back(cand.ref.file_number);
+      // A trivial sink still consumes the H-1 oldest prefix and mutates the
+      // bottom/route state.  Register all corresponding reservation domains
+      // just like the regular sink task before returning early.
+      CollectTreeConsumedPartitions(task->plan.root, true,
+                                    &task->reservation.logical_inputs);
+      task->reservation.bottom_routes.push_back(sink.route);
+      task->reservation.route_mutations.push_back(sink.route);
+      if (!TryReserveTask(task.get())) {
+        return nullptr;
+      }
+      return task;
+    }
+  }
+
+  std::vector<SstRef> tree_inputs;
+  CollectTreePhysicalInputs(task->plan.root, true, &tree_inputs);
+  task->merge_inputs = tree_inputs;
+  const InternalKeyComparator& icmp = cfd_->internal_comparator();
+  SplitBottomOverlaps(tree_inputs, snapshot->BottomFiles(sink.route), icmp,
+                      &task->bottom_inputs[sink.route],
+                      &task->bottom_keeps[sink.route]);
+  task->merge_inputs.insert(task->merge_inputs.end(),
+                            task->bottom_inputs[sink.route].begin(),
+                            task->bottom_inputs[sink.route].end());
+  if (task->merge_inputs.empty()) {
+    // All-logical sink: metadata-only install (shift advance, no output).
+    task->kind = CompactionTask::Kind::kSinkTrivial;
+    task->trivial.kind = TrivialMoveKind::kNone;
+  }
+  if (!TryReserveTask(task.get())) return nullptr;
+  return task;
+}
+
+bool EpochEngine::TEST_TryScatterTrivialMove(TrivialMoveCandidate* out) {
+  auto snapshot = current_snapshot();
+  const std::set<std::pair<uint32_t, uint64_t>> no_skip;
+  CompactionTreePlan plan = BuildCompactionTree(*snapshot, no_skip);
+  const Comparator* ucmp =
+      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
+  if (ucmp == nullptr) return false;
+  if (!TryScatterTrivialMove(*snapshot, partition_map_, *ucmp, plan, out)) {
+    return false;
+  }
+  return SstProvablyTombstoneFree(out->ref);
+}
+
+bool EpochEngine::TEST_TrySinkTrivialMove(uint64_t route,
+                                          TrivialMoveCandidate* out) {
+  auto snapshot = current_snapshot();
+  const Comparator* ucmp =
+      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
+  if (ucmp == nullptr) return false;
+  const auto& files = snapshot->PartitionFiles(snapshot->num_levels() - 1,
+                                               route);
+  std::vector<SstRef> inputs(files.begin(), files.end());
+  if (!TrySinkTrivialMove(*snapshot, partition_map_, *ucmp, route, inputs,
+                          out)) {
+    return false;
+  }
+  return SstProvablyTombstoneFree(out->ref);
+}
+
+std::unique_ptr<CompactionTask> EpochEngine::TEST_PlanNextTask(
+    bool allow_background_sink) {
+  return PlanNextTask(allow_background_sink);
+}
+
+std::unique_ptr<CompactionTask> EpochEngine::TEST_StressPlanScatter(
+    const CompactionTreePlan& plan) {
+  auto snapshot = current_snapshot();
+  if (snapshot == nullptr) return nullptr;
+  return PlanScatterTask(snapshot, plan);
+}
+
+Status EpochEngine::TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task) {
+  if (task == nullptr) return Status::InvalidArgument("null stress task");
+  // The stress hook must exercise the same physical path as the coordinator;
+  // installing a task with a null CompactionJob would only test metadata.
+  if (task->kind == CompactionTask::Kind::kPhysicalTree) {
+    Status prepared = PreparePhysicalTask(task.get());
+    if (!prepared.ok()) {
+      DiscardTask(std::move(task));
+      return prepared;
+    }
+    RunPhysicalTaskOnWorker(task.get());
+    if (!task->run_status.ok()) {
+      Status failed = task->run_status;
+      DiscardTask(std::move(task));
+      return failed;
+    }
+  }
+  Status s = InstallTaskBatch({task.get()});
+  if (s.ok()) {
+    CleanupNativeTask(task.get());
+    FinishTask(std::move(task));
+  } else {
+    DiscardTask(std::move(task));
+  }
+  return s;
+}
+
+bool EpochEngine::TEST_CoordinatorIdle() {
+  std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+  return ready_jobs_.empty() && trivial_tasks_.empty() && done_jobs_.empty() &&
+         jobs_in_flight_ == 0 && reserved_physical_files_.empty() &&
+         reserved_logical_inputs_.empty() && reserved_bottom_routes_.empty() &&
+         reserved_route_mutations_.empty();
+}
+
+// ---------------------------------------------------------------------
+// Physical job construction (coordinator) and execution (workers)
+// ---------------------------------------------------------------------
+
+Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
+  const auto& snapshot = task->source;
+  const auto& plan = task->plan;
+  const std::set<CompactionTask::Leaf>& leaves = task->leaves;
+  std::vector<SstRef> merge_inputs = task->merge_inputs;
+  if (merge_inputs.empty()) return Status::OK();
+
+  // Sort final leaves by their exact user-key ranges and precompute the
+  // subcompaction boundaries (sections 6.3 and 11.3): the separators are
+  // handed to the CompactionJob before it opens any output, so each leaf
+  // receives exactly one output SST and workers never recompute the
+  // route/range mapping.
   if (partition_map_.mode() == PathAssignmentMode::kOrderedPrefix) {
-    for (const Leaf& leaf : leaves) {
+    for (const CompactionTask::Leaf& leaf : leaves) {
       const KeyRange& range =
           leaf.first == snapshot->num_levels()
               ? partition_map_.BottomRange(leaf.second)
               : partition_map_.StageRange(leaf.first, leaf.second);
-      ordered_leaves.emplace_back(leaf, range);
+      task->ordered_leaves.emplace_back(leaf, range);
     }
     const Comparator* ucmp = cfd_->user_comparator();
-    std::sort(ordered_leaves.begin(), ordered_leaves.end(),
+    std::sort(task->ordered_leaves.begin(), task->ordered_leaves.end(),
               [ucmp](const auto& a, const auto& b) {
                 if (!a.second.has_smallest) return b.second.has_smallest;
                 if (!b.second.has_smallest) return false;
                 return ucmp->CompareWithoutTimestamp(a.second.smallest,
                                                      b.second.smallest) < 0;
               });
-    for (size_t i = 1; i < ordered_leaves.size(); ++i) {
-      const KeyRange& previous = ordered_leaves[i - 1].second;
-      const KeyRange& current = ordered_leaves[i].second;
+    for (size_t i = 1; i < task->ordered_leaves.size(); ++i) {
+      const KeyRange& previous = task->ordered_leaves[i - 1].second;
+      const KeyRange& current = task->ordered_leaves[i].second;
       if (!previous.has_largest || !current.has_smallest ||
           ucmp->CompareWithoutTimestamp(previous.largest_exclusive,
                                         current.smallest) != 0) {
         return Status::Corruption(
             "epoch compaction tree: final leaf ranges are not contiguous");
       }
-      boundaries.push_back(current.smallest);
+      task->subcompaction_boundaries.push_back(current.smallest);
     }
-  } else if (!merge_inputs.empty()) {
-    return Status::NotSupported(
-        "epoch compaction tree: native leaf splitting requires ordered mode");
   }
+  // Hash mode leaves have no usable key ranges: the boundaries stay empty
+  // and the native job falls back to its own splitting (historical
+  // behavior).
 
-  if (!merge_inputs.empty()) {
-    {
-      InstrumentedMutexLock lock(&db_->mutex_);
-      moptions = *cfd_->GetLatestMutableCFOptions();
-      VersionStorageInfo* storage = cfd_->current()->storage_info();
-      std::set<uint64_t> wanted;
-      for (const auto& ref : merge_inputs) wanted.insert(ref.file_number);
-      CompactionInputFiles input;
-      input.level = 0;
-      for (FileMetaData* file : storage->LevelFiles(0)) {
-        if (wanted.erase(file->fd.GetNumber()) != 0) {
-          input.files.push_back(file);
-        }
-      }
-      if (!wanted.empty() || input.files.size() != merge_inputs.size()) {
-        return Status::Incomplete(
-            "epoch compaction tree: physical input left current Version");
-      }
-      if (cfd_->compaction_picker()->AreFilesInCompaction(input.files)) {
-        return Status::Busy(
-            "epoch compaction tree: physical input is being compacted");
-      }
-
-      std::vector<CompactionInputFiles> inputs;
-      inputs.push_back(std::move(input));
-      const CompressionType compression =
-          moptions.compression_per_level.empty()
-              ? kNoCompression
-              : moptions.compression_per_level[0];
-      native_compaction = std::make_unique<Compaction>(
-          storage, *cfd_->ioptions(), moptions, db_->mutable_db_options_,
-          std::move(inputs), /*output_level=*/0,
-          std::numeric_limits<uint64_t>::max(),
-          std::numeric_limits<uint64_t>::max(), /*output_path_id=*/0,
-          compression, moptions.compression_opts, Temperature::kUnknown,
-          static_cast<uint32_t>(std::max<size_t>(1, leaves.size())),
-          std::vector<FileMetaData*>(), /*manual_compaction=*/false,
-          /*trim_ts=*/"", /*score=*/-1, /*deletion_compaction=*/false,
-          /*l0_files_might_overlap=*/true, CompactionReason::kUnknown);
-      native_compaction->SetInputVersion(cfd_->current());
-      native_compaction->SetBottommostLevelForEpoch(false);
-      cfd_->compaction_picker()->RegisterCompaction(native_compaction.get());
-      native_registered = true;
-
-      ++db_->bg_compaction_scheduled_;
-      native_scheduled = true;
-      pending_output = std::make_unique<std::list<uint64_t>::iterator>(
-          db_->CaptureCurrentFileNumberInPendingOutputs());
-      job_context = std::make_unique<JobContext>(db_->next_job_id_.fetch_add(1),
-                                                 /*create_superversion=*/true);
-      std::vector<SequenceNumber> snapshot_seqs;
-      SequenceNumber earliest_write_conflict_snapshot = 0;
-      SnapshotChecker* snapshot_checker = nullptr;
-      db_->GetSnapshotContext(job_context.get(), &snapshot_seqs,
-                              &earliest_write_conflict_snapshot,
-                              &snapshot_checker);
-      log_buffer = std::make_unique<LogBuffer>(
-          InfoLogLevel::INFO_LEVEL, db_->immutable_db_options_.info_log.get());
-      native_job = std::make_unique<CompactionJob>(
-          job_context->job_id, native_compaction.get(),
-          db_->immutable_db_options_, db_->mutable_db_options_, fopts,
-          db_->versions_.get(), &db_->shutting_down_, log_buffer.get(),
-          db_->directories_.GetDbDir(), db_->GetDataDir(cfd_, 0),
-          db_->GetDataDir(cfd_, 0), db_->stats_, &db_->mutex_,
-          &db_->error_handler_, std::move(snapshot_seqs),
-          earliest_write_conflict_snapshot, snapshot_checker, job_context.get(),
-          db_->table_cache_, &db_->event_logger_, moptions.paranoid_file_checks,
-          moptions.report_bg_io_stats, db_->dbname_, &compaction_job_stats,
-          Env::Priority::LOW, db_->io_tracer_,
-          db_->kManualCompactionCanceledFalse_, db_->db_id_,
-          db_->db_session_id_, cfd_->GetFullHistoryTsLow(), /*trim_ts=*/"",
-          &db_->blob_callback_, &db_->bg_compaction_scheduled_,
-          &db_->bg_bottom_compaction_scheduled_);
-      if (!boundaries.empty()) {
-        native_job->SetSubcompactionBoundaries(boundaries);
-      }
-      native_job->SetOutputEpochNumber(cfd_->NewEpochNumber());
-      if (!sink_routes.empty()) {
-        native_job->SetProcessedUserKeys(&processed_user_keys);
-      }
-      native_job->Prepare();
-    }
-
-    Status run_status = native_job->Run();
-    if (!run_status.ok()) {
-      return run_status;
-    }
-
-    for (auto& result : native_job->GetOutputFiles()) {
-      FileMetaData& meta = result.second;
-      const uint64_t smallest_route =
-          partition_map_.AssignStableRoute(meta.smallest.user_key());
-      const uint64_t largest_route =
-          partition_map_.AssignStableRoute(meta.largest.user_key());
-      const Leaf leaf = TreeLeafForRoute(*snapshot, plan.root, smallest_route);
-      if (leaf != TreeLeafForRoute(*snapshot, plan.root, largest_route) ||
-          leaves.count(leaf) == 0 || outputs.count(leaf) != 0) {
-        return Status::Corruption(
-            "epoch compaction tree: native output crossed a final leaf "
-            "boundary or produced multiple files for one leaf");
-      }
-      SstRef ref;
-      ref.file_number = meta.fd.GetNumber();
-      ref.file_size = meta.fd.GetFileSize();
-      ref.path_id = meta.fd.GetPathId();
-      ref.smallest_seqno = meta.fd.smallest_seqno;
-      ref.largest_seqno = meta.fd.largest_seqno;
-      ref.smallest_internal_key = meta.smallest.Encode().ToString();
-      ref.largest_internal_key = meta.largest.Encode().ToString();
-      ref.epoch_number = meta.epoch_number;
-      outputs.emplace(leaf, std::move(ref));
-    }
-  } else {
+  const FileOptions& fopts = db_->file_options_for_compaction_;
+  MutableCFOptions moptions;
+  {
     InstrumentedMutexLock lock(&db_->mutex_);
     moptions = *cfd_->GetLatestMutableCFOptions();
+    VersionStorageInfo* storage = cfd_->current()->storage_info();
+    std::set<uint64_t> wanted;
+    for (const auto& ref : merge_inputs) wanted.insert(ref.file_number);
+    CompactionInputFiles input;
+    input.level = 0;
+    for (FileMetaData* file : storage->LevelFiles(0)) {
+      if (wanted.erase(file->fd.GetNumber()) != 0) {
+        input.files.push_back(file);
+      }
+    }
+    if (!wanted.empty() || input.files.size() != merge_inputs.size()) {
+      return Status::Incomplete(
+          "epoch compaction tree: physical input left current Version");
+    }
+    if (cfd_->compaction_picker()->AreFilesInCompaction(input.files)) {
+      return Status::Busy(
+          "epoch compaction tree: physical input is being compacted");
+    }
+
+    std::vector<CompactionInputFiles> inputs;
+    inputs.push_back(std::move(input));
+    const CompressionType compression =
+        moptions.compression_per_level.empty()
+            ? kNoCompression
+            : moptions.compression_per_level[0];
+    task->compaction = std::make_unique<Compaction>(
+        storage, *cfd_->ioptions(), moptions, db_->mutable_db_options_,
+        std::move(inputs), /*output_level=*/0,
+        std::numeric_limits<uint64_t>::max(),
+        std::numeric_limits<uint64_t>::max(), /*output_path_id=*/0,
+        compression, moptions.compression_opts, Temperature::kUnknown,
+        static_cast<uint32_t>(std::max<size_t>(1, leaves.size())),
+        std::vector<FileMetaData*>(), /*manual_compaction=*/false,
+        /*trim_ts=*/"", /*score=*/-1, /*deletion_compaction=*/false,
+        /*l0_files_might_overlap=*/true, CompactionReason::kUnknown);
+    task->compaction->SetInputVersion(cfd_->current());
+    task->compaction->SetBottommostLevelForEpoch(false);
+    cfd_->compaction_picker()->RegisterCompaction(task->compaction.get());
+    task->native_registered = true;
+
+    ++db_->bg_compaction_scheduled_;
+    task->native_scheduled = true;
+    task->pending_output = std::make_unique<std::list<uint64_t>::iterator>(
+        db_->CaptureCurrentFileNumberInPendingOutputs());
+    task->job_context = std::make_unique<JobContext>(
+        db_->next_job_id_.fetch_add(1), /*create_superversion=*/true);
+    std::vector<SequenceNumber> snapshot_seqs;
+    SequenceNumber earliest_write_conflict_snapshot = 0;
+    SnapshotChecker* snapshot_checker = nullptr;
+    db_->GetSnapshotContext(task->job_context.get(), &snapshot_seqs,
+                            &earliest_write_conflict_snapshot,
+                            &snapshot_checker);
+    task->log_buffer = std::make_unique<LogBuffer>(
+        InfoLogLevel::INFO_LEVEL,
+        db_->immutable_db_options_.info_log.get());
+    task->job = std::make_unique<CompactionJob>(
+        task->job_context->job_id, task->compaction.get(),
+        db_->immutable_db_options_, db_->mutable_db_options_, fopts,
+        db_->versions_.get(), &db_->shutting_down_, task->log_buffer.get(),
+        db_->directories_.GetDbDir(), db_->GetDataDir(cfd_, 0),
+        db_->GetDataDir(cfd_, 0), db_->stats_, &db_->mutex_,
+        &db_->error_handler_, std::move(snapshot_seqs),
+        earliest_write_conflict_snapshot, snapshot_checker,
+        task->job_context.get(), db_->table_cache_, &db_->event_logger_,
+        moptions.paranoid_file_checks, moptions.report_bg_io_stats,
+        db_->dbname_, &task->job_stats, Env::Priority::LOW, db_->io_tracer_,
+        db_->kManualCompactionCanceledFalse_, db_->db_id_,
+        db_->db_session_id_, cfd_->GetFullHistoryTsLow(), /*trim_ts=*/"",
+        &db_->blob_callback_, &db_->bg_compaction_scheduled_,
+        &db_->bg_bottom_compaction_scheduled_);
+    if (!task->subcompaction_boundaries.empty()) {
+      task->job->SetSubcompactionBoundaries(task->subcompaction_boundaries);
+    }
+    task->job->SetOutputEpochNumber(cfd_->NewEpochNumber());
+    if (!task->sink_routes.empty()) {
+      task->job->SetProcessedUserKeys(&task->processed_user_keys);
+    }
+    task->job->Prepare();
+  }
+  return Status::OK();
+}
+
+void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
+  if (task->job == nullptr) return;
+  const auto start = std::chrono::steady_clock::now();
+  TEST_SYNC_POINT("EpochEngine::CompactionJob:BeforeRun");
+  task->run_status = task->job->Run();
+  TEST_SYNC_POINT("EpochEngine::CompactionJob:AfterRun");
+  cmetrics_.job_run_time_ns.fetch_add(
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - start)
+              .count()),
+      std::memory_order_relaxed);
+  if (!task->run_status.ok()) return;
+
+  const auto& snapshot = task->source;
+  for (auto& result : task->job->GetOutputFiles()) {
+    FileMetaData& meta = result.second;
+    const uint64_t smallest_route =
+        partition_map_.AssignStableRoute(meta.smallest.user_key());
+    const uint64_t largest_route =
+        partition_map_.AssignStableRoute(meta.largest.user_key());
+    const CompactionTask::Leaf leaf =
+        TreeLeafForRoute(*snapshot, task->plan.root, smallest_route);
+    if (leaf != TreeLeafForRoute(*snapshot, task->plan.root, largest_route) ||
+        task->leaves.count(leaf) == 0 || task->outputs.count(leaf) != 0) {
+      task->run_status = Status::Corruption(
+          "epoch compaction tree: native output crossed a final leaf "
+          "boundary or produced multiple files for one leaf");
+      return;
+    }
+    SstRef ref;
+    ref.file_number = meta.fd.GetNumber();
+    ref.file_size = meta.fd.GetFileSize();
+    ref.path_id = meta.fd.GetPathId();
+    ref.smallest_seqno = meta.fd.smallest_seqno;
+    ref.largest_seqno = meta.fd.largest_seqno;
+    ref.smallest_internal_key = meta.smallest.Encode().ToString();
+    ref.largest_internal_key = meta.largest.Encode().ToString();
+    ref.epoch_number = meta.epoch_number;
+    task->outputs.emplace(leaf, std::move(ref));
   }
 
-  // A sink leaf retires only Cuckoo entries whose current KSE resolves to an
-  // actual logical slot consumed by this tree. An older version may appear in
-  // an input while a newer flush remains outside the tree; that entry must
-  // survive. A recursive sink leaf closes f slots (including its virtual
-  // parent contribution); an opportunistic H-1 sink advances by exactly the
-  // number of oldest slots it selected.
-  //
-  // The delete set is computed inside the writer gate below, against the
-  // latest committed route state: a key whose current KSE resolves to a slot
-  // consumed by this tree is deleted, while an entry written by a flush that
-  // raced the compaction points at a freshly appended slot and survives.
-  // Only the order-preserving deduplication runs outside the gate.
-  std::vector<std::string> processed_dedup;
-  processed_dedup.reserve(processed_user_keys.size());
+  // Section 11.2: order-preserving deduplication of the processed keys so
+  // the conditional delete inside the gate hashes and looks each user key
+  // up exactly once.
+  task->processed_dedup.reserve(task->processed_user_keys.size());
   {
     std::unordered_set<std::string> seen_user_keys;
-    for (const std::string& user_key : processed_user_keys) {
+    for (const std::string& user_key : task->processed_user_keys) {
       if (seen_user_keys.insert(user_key).second) {
-        processed_dedup.push_back(user_key);
+        task->processed_dedup.push_back(user_key);
       }
     }
   }
+  task->processed_user_keys.clear();
+  task->processed_user_keys.shrink_to_fit();
+}
 
-  TEST_SYNC_POINT("EpochEngine::CompactionInstall:BeforeGate");
-  Status status;
-  {
+void EpochEngine::CleanupNativeTask(CompactionTask* task) {
+  if (!task->native_registered && !task->native_scheduled &&
+      task->pending_output == nullptr) {
+    return;
+  }
+  InstrumentedMutexLock lock(&db_->mutex_);
+  if (task->native_registered) {
+    task->compaction->ReleaseCompactionFiles(Status::OK());
+    task->native_registered = false;
+  }
+  if (task->native_scheduled) {
+    assert(db_->bg_compaction_scheduled_ > 0);
+    --db_->bg_compaction_scheduled_;
+    task->native_scheduled = false;
+  }
+  db_->ReleaseFileNumberFromPendingOutputs(task->pending_output);
+  if (task->job != nullptr) {
+    task->job->io_status().PermitUncheckedError();
+  }
+  db_->bg_cv_.SignalAll();
+}
+
+void EpochEngine::FinishTask(std::unique_ptr<CompactionTask> task) {
+  ReleaseReservation(task->reservation);
+}
+
+void EpochEngine::DiscardTask(std::unique_ptr<CompactionTask> task) {
+  CleanupNativeTask(task.get());
+  task->run_status.PermitUncheckedError();
+  FinishTask(std::move(task));
+  if (db_ != nullptr) {
+    // Reclaim the uninstalled physical outputs through the standard
+    // pending-output/obsolete-file mechanism (sections 8.3 and 10.1).
     InstrumentedMutexLock lock(&db_->mutex_);
-    // Writer gate: the whole install - latest snapshot load, physical input
-    // validation, sink delete computation, Manifest delta encoding,
-    // LogAndApply, SuperVersion install and publication - is one serialized
-    // transaction (docs/epoch_publication_consistency.md section 6.5).
-    EpochInstallGuard gate(this);
-    TEST_SYNC_POINT("EpochEngine::CompactionInstall:Begin");
+    db_->DeleteObsoleteFiles();
+  }
+}
 
-    auto current = std::atomic_load(&published_);
-    // The root identity is the optimistic concurrency token for the whole
-    // metadata plan. Re-validation happens inside the gate against the
-    // latest committed snapshot; a stale tree is replanned, never rebased.
-    const auto& current_root =
-        current->PartitionFiles(plan.root.level, plan.root.partition);
-    if (current_root.size() < plan.root.inputs.size()) {
-      status = Status::Incomplete("epoch compaction tree: stale root");
-    } else {
-      for (size_t i = 0; i < plan.root.inputs.size(); ++i) {
-        if (current_root[i].file_number != plan.root.inputs[i].file_number) {
-          status = Status::Incomplete("epoch compaction tree: stale root");
-          break;
-        }
-      }
+// ---------------------------------------------------------------------
+// Install (design sections 5, 9 and 10)
+// ---------------------------------------------------------------------
+
+Status EpochEngine::ValidateTaskAgainst(const CompactionTask& task,
+                                        const EpochSnapshot& current) const {
+  const auto& plan = task.plan;
+  // The consumed oldest prefixes are the optimistic-concurrency token for
+  // the whole metadata plan (section 5 step 10). A stale plan is discarded
+  // and replanned, never rebased.
+  if (!TreeRemovalsValid(current, plan.root, true)) {
+    return Status::Incomplete("epoch compaction tree: stale plan");
+  }
+  for (uint64_t route : task.sink_routes) {
+    const auto& before = task.source->BottomFiles(route);
+    const auto& now = current.BottomFiles(route);
+    if (before.size() != now.size()) {
+      return Status::Incomplete(
+          "epoch compaction tree: bottom changed during merge");
     }
-    for (uint64_t route : sink_routes) {
-      if (!status.ok()) break;
-      const auto& before = snapshot->BottomFiles(route);
-      const auto& now = current->BottomFiles(route);
-      if (before.size() != now.size()) {
-        status = Status::Incomplete(
+    for (size_t i = 0; i < before.size(); ++i) {
+      if (before[i].file_number != now[i].file_number) {
+        return Status::Incomplete(
             "epoch compaction tree: bottom changed during merge");
-        break;
-      }
-      for (size_t i = 0; i < before.size(); ++i) {
-        if (before[i].file_number != now[i].file_number) {
-          status = Status::Incomplete(
-              "epoch compaction tree: bottom changed during merge");
-          break;
-        }
       }
     }
+  }
+  return Status::OK();
+}
 
-    std::map<uint64_t, std::shared_ptr<const RouteState>> next_states;
-    std::map<uint64_t, std::vector<std::string>> sink_delete_keys;
-    std::vector<RouteCapacityTransition> sink_transitions;
-    if (status.ok() && options_.enable_epoch_slab) {
-      // Conditional deletes against the latest committed state.
-      for (const std::string& user_key : processed_dedup) {
-        const uint64_t route = partition_map_.AssignStableRoute(Slice(user_key));
-        if (sink_routes.count(route) == 0) continue;
-        const RouteState* state = current->route_state(route);
+Status EpochEngine::ApplyTaskDelta(
+    CompactionTask* task, const EpochSnapshot& current, EpochSnapshot* next,
+    std::vector<EpochManifestRecord>* records,
+    std::vector<RouteCapacityTransition>* transitions) {
+  const auto& plan = task->plan;
+  const uint32_t H = task->source->num_levels();
+
+  // ---- sink route state: conditional Cuckoo deletes + shift advance ----
+  //
+  // A sink retires only entries whose current KSE resolves to a slot this
+  // task actually consumed. Physical tasks report the keys that crossed the
+  // merge; trivial moves derive the exact set from the canonical key log
+  // (section 7.1 condition 7): every live entry resolving into the consumed
+  // prefix physically lives in the moved SST. Versions written by a flush
+  // that raced the compaction resolve past the prefix and survive
+  // (section 7.3 / acceptance 13.1).
+  std::map<uint64_t, std::vector<std::string>> sink_delete_keys;
+  std::map<uint64_t, std::shared_ptr<const RouteState>> next_states;
+  std::map<uint64_t, uint64_t> shift_deltas;
+  CollectTreeSinkShiftDeltas(*task->source, plan.root, &shift_deltas);
+  if (!task->sink_routes.empty() && options_.enable_epoch_slab) {
+    if (task->trivial.kind == TrivialMoveKind::kSinkToBottom) {
+      const uint64_t route = task->trivial.target_partition;
+      const RouteState* state = current.route_state(route);
+      if (state != nullptr) {
+        for (const RouteKeyEntry& entry :
+             RouteStateManager::DedupLiveKeys(*state)) {
+          const KeyLocation loc = current.LocateKse(route, entry.kse);
+          if (TreeConsumesLocation(plan.root, true, loc)) {
+            sink_delete_keys[route].push_back(entry.key);
+          }
+        }
+      }
+    } else {
+      for (const std::string& user_key : task->processed_dedup) {
+        const uint64_t route =
+            partition_map_.AssignStableRoute(Slice(user_key));
+        if (task->sink_routes.count(route) == 0) continue;
+        const RouteState* state = current.route_state(route);
         if (state == nullptr || state->cuckoo == nullptr) continue;
         const std::string slab_key =
             MakeSlabLookupKey(cfd_->GetID(), Slice(user_key));
-        const SlabKeyHash hash = SlabHash(slab_key, route_states_->hash_seed());
+        const SlabKeyHash hash =
+            SlabHash(slab_key, route_states_->hash_seed());
         const SlabLookupResult hit = state->cuckoo->Lookup(slab_key, hash);
         if (!hit.found) continue;
-        const KeyLocation loc = current->LocateKse(route, hit.kse);
+        const KeyLocation loc = current.LocateKse(route, hit.kse);
         if (TreeConsumesLocation(plan.root, true, loc)) {
           sink_delete_keys[route].push_back(slab_key);
         }
       }
-      for (uint64_t route : sink_routes) {
-        const RouteState* old_state = current->route_state(route);
-        const std::shared_ptr<CapacityToken> old_token =
-            old_state != nullptr ? old_state->cuckoo_token : nullptr;
-        std::shared_ptr<const RouteState> next_state;
-        RouteApplyInfo apply_info;
-        status = route_states_->ApplySink(old_state, sink_delete_keys[route],
-                                          sink_shift_deltas[route], route,
-                                          &next_state, &apply_info);
-        if (!status.ok()) break;
-        RecordTrustLossMetrics(apply_info);
-        next_states.emplace(route, std::move(next_state));
-        const std::shared_ptr<CapacityToken> new_token =
-            next_states[route]->cuckoo_token;
-        if (old_token != new_token) {
-          sink_transitions.push_back(
-              RouteCapacityTransition{route, old_token, new_token});
-        }
+    }
+    for (uint64_t route : task->sink_routes) {
+      const RouteState* old_state = current.route_state(route);
+      const std::shared_ptr<CapacityToken> old_token =
+          old_state != nullptr ? old_state->cuckoo_token : nullptr;
+      std::shared_ptr<const RouteState> next_state;
+      RouteApplyInfo apply_info;
+      Status status = route_states_->ApplySink(
+          old_state, sink_delete_keys[route], shift_deltas[route], route,
+          &next_state, &apply_info);
+      if (!status.ok()) return status;
+      RecordTrustLossMetrics(apply_info);
+      next_states.emplace(route, std::move(next_state));
+      const std::shared_ptr<CapacityToken> new_token =
+          next_states[route]->cuckoo_token;
+      if (old_token != new_token) {
+        transitions->push_back(
+            RouteCapacityTransition{route, old_token, new_token});
       }
     }
+  }
 
+  // ---- partition / bottom deltas ----
+  if (!RemoveTreeInputs(next, plan.root, true, records)) {
+    return Status::Incomplete("epoch compaction tree: stale child");
+  }
+  const InternalKeyComparator& icmp = cfd_->internal_comparator();
+  for (const CompactionTask::Leaf& leaf : task->leaves) {
+    auto output = task->outputs.find(leaf);
+    if (leaf.first == H) {
+      const uint64_t route = leaf.second;
+      const auto& old_bottom = task->bottom_inputs[route];
+      if (!old_bottom.empty()) {
+        EpochManifestRecord remove;
+        remove.kind = ManifestRecordKind::kPartitionFiles;
+        remove.partition_files.level = H;
+        remove.partition_files.partition = route;
+        remove.partition_files.add = false;
+        remove.partition_files.files = old_bottom;
+        records->push_back(std::move(remove));
+      }
+      // A trivial sink move never merged bottom files: start from the
+      // latest committed bottom list (the reservation and validation make
+      // it identical to the planned one).
+      std::vector<SstRef> bottom =
+          task->trivial.kind == TrivialMoveKind::kSinkToBottom &&
+                  old_bottom.empty()
+              ? current.BottomFiles(route)
+              : task->bottom_keeps[route];
+      if (output != task->outputs.end()) {
+        bottom.push_back(output->second);
+        EpochManifestRecord add;
+        add.kind = ManifestRecordKind::kPartitionFiles;
+        add.partition_files.level = H;
+        add.partition_files.partition = route;
+        add.partition_files.add = true;
+        add.partition_files.files.push_back(output->second);
+        records->push_back(std::move(add));
+      }
+      std::sort(bottom.begin(), bottom.end(),
+                [&](const SstRef& a, const SstRef& b) {
+                  if (a.smallest_internal_key.empty() ||
+                      b.smallest_internal_key.empty()) {
+                    return a.file_number < b.file_number;
+                  }
+                  return icmp.Compare(Slice(a.smallest_internal_key),
+                                      Slice(b.smallest_internal_key)) < 0;
+                });
+      next->SetBottom(route, std::move(bottom));
+      auto state = next_states.find(route);
+      if (state != next_states.end() && state->second != nullptr) {
+        next->SetRouteState(route, state->second);
+      }
+      EpochManifestRecord delta;
+      delta.kind = ManifestRecordKind::kRouteDelta;
+      delta.route_delta.route = route;
+      delta.route_delta.sink_shift_delta = shift_deltas[route];
+      delta.route_delta.deletes = sink_delete_keys[route];
+      records->push_back(std::move(delta));
+      continue;
+    }
+    EpochManifestRecord record;
+    record.kind = ManifestRecordKind::kPartitionFiles;
+    record.partition_files.level = leaf.first;
+    record.partition_files.partition = leaf.second;
+    record.partition_files.add = true;
+    if (output == task->outputs.end()) {
+      // Section 6.3: an empty leaf only appends a logical slot; no empty
+      // SST is ever created.
+      next->AppendEmptySlot(leaf.first, leaf.second);
+      record.partition_files.files.push_back(SstRef{});
+    } else {
+      next->AppendSst(leaf.first, leaf.second, output->second);
+      record.partition_files.files.push_back(output->second);
+    }
+    records->push_back(std::move(record));
+  }
+  return Status::OK();
+}
+
+Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) {
+  if (tasks.empty()) return Status::OK();
+  TEST_SYNC_POINT("EpochEngine::CompactionInstall:BeforeGate");
+  const auto install_start = std::chrono::steady_clock::now();
+  MutableCFOptions moptions;
+  Status status;
+  {
+    InstrumentedMutexLock lock(&db_->mutex_);
+    moptions = *cfd_->GetLatestMutableCFOptions();
+    // Writer gate: the whole install - latest snapshot load, validation,
+    // minimal COW delta, Manifest append, LogAndApply, SuperVersion install
+    // and publication - is one serialized transaction (sections 3.3, 5 and
+    // 9.2).
+    EpochInstallGuard gate(this);
+    TEST_SYNC_POINT("EpochEngine::CompactionInstall:Begin");
+
+    auto current = std::atomic_load(&published_);
+    CowSnapshotStats cow;
+    BeginCowCollection(&cow);
     auto next = current->Clone();
     std::vector<EpochManifestRecord> records;
-    if (!RemoveTreeInputs(next.get(), plan.root, true, &records)) {
-      return Status::Incomplete("epoch compaction tree: stale child");
-    }
-    for (const Leaf& leaf : leaves) {
-      auto output = outputs.find(leaf);
-      if (leaf.first == snapshot->num_levels()) {
-        const uint64_t route = leaf.second;
-        const auto& old_bottom = bottom_inputs[route];
-        if (!old_bottom.empty()) {
-          EpochManifestRecord remove;
-          remove.kind = ManifestRecordKind::kPartitionFiles;
-          remove.partition_files.level = snapshot->num_levels();
-          remove.partition_files.partition = route;
-          remove.partition_files.add = false;
-          remove.partition_files.files = old_bottom;
-          records.push_back(std::move(remove));
-        }
-        std::vector<SstRef> bottom = bottom_keeps[route];
-        if (output != outputs.end()) {
-          bottom.push_back(output->second);
-          EpochManifestRecord add;
-          add.kind = ManifestRecordKind::kPartitionFiles;
-          add.partition_files.level = snapshot->num_levels();
-          add.partition_files.partition = route;
-          add.partition_files.add = true;
-          add.partition_files.files.push_back(output->second);
-          records.push_back(std::move(add));
-        }
-        std::sort(bottom.begin(), bottom.end(),
-                  [&](const SstRef& a, const SstRef& b) {
-                    if (a.smallest_internal_key.empty() ||
-                        b.smallest_internal_key.empty()) {
-                      return a.file_number < b.file_number;
-                    }
-                    return icmp.Compare(Slice(a.smallest_internal_key),
-                                        Slice(b.smallest_internal_key)) < 0;
-                  });
-        next->SetBottom(route, std::move(bottom));
-        auto state = next_states.find(route);
-        if (state != next_states.end() && state->second != nullptr) {
-          next->SetRouteState(route, state->second);
-        }
-        EpochManifestRecord delta;
-        delta.kind = ManifestRecordKind::kRouteDelta;
-        delta.route_delta.route = route;
-        delta.route_delta.sink_shift_delta = sink_shift_deltas[route];
-        delta.route_delta.deletes = sink_delete_keys[route];
-        records.push_back(std::move(delta));
+    std::vector<RouteCapacityTransition> transitions;
+    std::vector<CompactionTask*> accepted;
+    for (CompactionTask* task : tasks) {
+      Status v = ValidateTaskAgainst(*task, *current);
+      if (!v.ok()) {
+        cmetrics_.stale_plan_retry.fetch_add(1, std::memory_order_relaxed);
+        task->run_status = v;
         continue;
       }
-      EpochManifestRecord record;
-      record.kind = ManifestRecordKind::kPartitionFiles;
-      record.partition_files.level = leaf.first;
-      record.partition_files.partition = leaf.second;
-      record.partition_files.add = true;
-      if (output == outputs.end()) {
-        next->AppendEmptySlot(leaf.first, leaf.second);
-        record.partition_files.files.push_back(SstRef{});
-      } else {
-        next->AppendSst(leaf.first, leaf.second, output->second);
-        record.partition_files.files.push_back(output->second);
+      v = ApplyTaskDelta(task, *current, next.get(), &records, &transitions);
+      if (!v.ok()) {
+        cmetrics_.stale_plan_retry.fetch_add(1, std::memory_order_relaxed);
+        task->run_status = v;
+        continue;
       }
-      records.push_back(std::move(record));
+      accepted.push_back(task);
+    }
+    CowSnapshotStats* collected = EndCowCollection();
+    if (collected != nullptr) {
+      cmetrics_.cow_levels_copied.fetch_add(collected->levels_copied,
+                                            std::memory_order_relaxed);
+      cmetrics_.cow_partition_directories_copied.fetch_add(
+          collected->partition_directories_copied, std::memory_order_relaxed);
+      cmetrics_.cow_partition_lists_copied.fetch_add(
+          collected->partition_lists_copied, std::memory_order_relaxed);
+      cmetrics_.bottom_chunks_copied.fetch_add(collected->bottom_chunks_copied,
+                                               std::memory_order_relaxed);
+      cmetrics_.route_chunks_copied.fetch_add(collected->route_chunks_copied,
+                                              std::memory_order_relaxed);
+      cmetrics_.tombstone_list_copied.fetch_add(
+          collected->tombstone_lists_copied, std::memory_order_relaxed);
     }
 
-    const uint64_t record_seq = next_record_seq_.fetch_add(1);
-    next->set_record_seq(record_seq);
-    for (auto& record : records) record.record_seq = record_seq;
-    VersionEdit edit;
-    std::vector<EpochManifestRecord> all_records;
-    AttachPendingToEdit(&edit, &all_records);
-    all_records.insert(all_records.end(), records.begin(), records.end());
-    if (native_job != nullptr) {
-      status = native_job->InstallInto(moptions, &edit);
-    }
-    if (status.ok()) {
-      std::string blob;
-      EncodeRecords(all_records, &blob);
-      if (!blob.empty()) edit.SetEpochSlabRecords(blob);
-      {
-        // Fault injection (docs/epoch_publication_consistency.md section
-        // 12.5): the native job succeeded but the Manifest install fails.
-        // The candidate snapshot is never published and the physical outputs
-        // are rolled back with the native job; the plan is replanned.
-        Status injected = Status::OK();
-        TEST_SYNC_POINT_CALLBACK(
-            "EpochEngine::CompactionInstall:InjectLogAndApplyFailure",
-            &injected);
-        if (!injected.ok()) {
-          status = injected;
+    if (!accepted.empty()) {
+      const uint64_t record_seq = next_record_seq_.fetch_add(1);
+      next->set_record_seq(record_seq);
+      for (auto& record : records) record.record_seq = record_seq;
+      VersionEdit edit;
+      std::vector<EpochManifestRecord> all_records;
+      AttachPendingToEdit(&edit, &all_records);
+      all_records.insert(all_records.end(), records.begin(), records.end());
+      for (CompactionTask* task : accepted) {
+        if (task->kind == CompactionTask::Kind::kPhysicalTree &&
+            task->job != nullptr) {
+          status = task->job->InstallInto(moptions, &edit);
+          if (!status.ok()) break;
         }
       }
       if (status.ok()) {
-        status = db_->versions_->LogAndApply(cfd_, moptions, &edit,
-                                             &db_->mutex_,
-                                             db_->directories_.GetDbDir());
+        std::string blob;
+        EncodeRecords(all_records, &blob);
+        if (!blob.empty()) edit.SetEpochSlabRecords(blob);
+        cmetrics_.manifest_bytes.fetch_add(blob.size(),
+                                          std::memory_order_relaxed);
+        {
+          // Fault injection (docs/epoch_publication_consistency.md section
+          // 12.5): the physical job succeeded but the Manifest install
+          // fails. The candidate snapshot is never published and the
+          // outputs are rolled back with the job; the plan is replanned.
+          Status injected = Status::OK();
+          TEST_SYNC_POINT_CALLBACK(
+              "EpochEngine::CompactionInstall:InjectLogAndApplyFailure",
+              &injected);
+          if (!injected.ok()) {
+            status = injected;
+          }
+        }
+        if (status.ok()) {
+          status = db_->versions_->LogAndApply(cfd_, moptions, &edit,
+                                               &db_->mutex_,
+                                               db_->directories_.GetDbDir());
+        }
       }
-    }
-    if (!status.ok()) {
-      // The candidate snapshot was never published, so readers continue to
-      // use the old Version/index pair while the native job is rolled back.
+      if (status.ok()) {
+        // One transaction, one publication: Version, EpochSnapshot and
+        // SuperVersion are installed together (sections 9.2 and 13).
+        PublishSnapshotLocked(
+            std::const_pointer_cast<const EpochSnapshot>(next));
+        ApplyCapacityTransitions(transitions);
+        SuperVersionContext sv_context(/*create_superversion=*/true);
+        db_->InstallSuperVersionAndScheduleWork(cfd_, &sv_context, moptions);
+        sv_context.Clean();
+        MaybeUpdateBackpressureLocked();
+        for (CompactionTask* task : accepted) {
+          RecordInstalledTaskMetrics(*task);
+        }
+        TEST_SYNC_POINT("EpochEngine::CompactionInstall:Committed");
+      }
     } else {
-      // One transaction, one publication: the new SuperVersion pairs the
-      // just-installed Version with the just-finalized EpochSnapshot under
-      // the DB mutex and the writer gate (docs/
-      // epoch_publication_consistency.md sections 6.5 and 7.1).
-      PublishSnapshotLocked(std::const_pointer_cast<const EpochSnapshot>(next));
-      ApplyCapacityTransitions(sink_transitions);
-      SuperVersionContext sv_context(/*create_superversion=*/true);
-      db_->InstallSuperVersionAndScheduleWork(cfd_, &sv_context, moptions);
-      sv_context.Clean();
-      MaybeUpdateBackpressureLocked();
-      TEST_SYNC_POINT("EpochEngine::CompactionInstall:Committed");
+      status = Status::Incomplete("epoch compaction install: all plans stale");
     }
   }
+  cmetrics_.install_count.fetch_add(1, std::memory_order_relaxed);
+  cmetrics_.install_ns.fetch_add(
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - install_start)
+          .count()),
+      std::memory_order_relaxed);
   return status;
+}
+
+void EpochEngine::RecordInstalledTaskMetrics(const CompactionTask& task) {
+  switch (task.kind) {
+    case CompactionTask::Kind::kPhysicalTree:
+      cmetrics_.compaction_job_count.fetch_add(1, std::memory_order_relaxed);
+      break;
+    case CompactionTask::Kind::kScatterTrivial:
+    case CompactionTask::Kind::kSinkTrivial:
+      if (task.trivial.kind == TrivialMoveKind::kNone) {
+        cmetrics_.metadata_only_count.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        cmetrics_.trivial_move_count.fetch_add(1, std::memory_order_relaxed);
+        cmetrics_.trivial_move_bytes.fetch_add(task.trivial.ref.file_size,
+                                               std::memory_order_relaxed);
+      }
+      break;
+  }
+  if (task.kind == CompactionTask::Kind::kPhysicalTree) {
+    uint64_t in_count = 0, in_bytes = 0;
+    for (const auto& ref : task.merge_inputs) {
+      ++in_count;
+      in_bytes += ref.file_size;
+    }
+    uint64_t out_count = 0, out_bytes = 0;
+    for (const auto& item : task.outputs) {
+      if (item.second.file_number == 0) continue;
+      ++out_count;
+      out_bytes += item.second.file_size;
+    }
+    cmetrics_.job_input_sst_count.fetch_add(in_count,
+                                            std::memory_order_relaxed);
+    cmetrics_.job_input_sst_bytes.fetch_add(in_bytes,
+                                            std::memory_order_relaxed);
+    cmetrics_.job_output_sst_count.fetch_add(out_count,
+                                             std::memory_order_relaxed);
+    cmetrics_.job_output_sst_bytes.fetch_add(out_bytes,
+                                             std::memory_order_relaxed);
+  }
+  // Engine-level progress counters keep their historical semantics.
+  if (task.standalone_sink) {
+    sink_count_.fetch_add(1, std::memory_order_relaxed);
+    if (task.background_sink) {
+      background_sink_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
+    compaction_count_.fetch_add(1, std::memory_order_relaxed);
+    if (task.has_sink) {
+      sink_count_.fetch_add(task.sink_routes.size(),
+                            std::memory_order_relaxed);
+    }
+  }
+}
+
+bool EpochEngine::RunOneCompaction() {
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    if (workers_started_) {
+      // The background coordinator owns the pipeline.
+      return false;
+    }
+  }
+  bool ran_any = false;
+  // Drain newly formed closures in one call so no intermediate scheduler
+  // wakeup is required between adjacent levels (historical behavior).
+  for (;;) {
+    bool allow_background = !options_.disable_background_sink_for_testing;
+    if (allow_background && db_ != nullptr) {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      allow_background =
+          db_->bg_compaction_scheduled_ == 0 && db_->bg_flush_scheduled_ == 0;
+    }
+    auto task = PlanNextTask(allow_background);
+    if (task == nullptr) return ran_any;
+    Status s;
+    if (task->kind == CompactionTask::Kind::kPhysicalTree) {
+      s = PreparePhysicalTask(task.get());
+      if (s.ok()) {
+        RunPhysicalTaskOnWorker(task.get());
+        if (task->run_status.ok()) {
+          s = InstallTaskBatch({task.get()});
+        } else {
+          s = task->run_status;
+        }
+      }
+      if (s.ok()) {
+        CleanupNativeTask(task.get());
+        FinishTask(std::move(task));
+      } else {
+        DiscardTask(std::move(task));
+      }
+    } else {
+      s = InstallTaskBatch({task.get()});
+      FinishTask(std::move(task));
+    }
+    if (s.IsIncomplete() || s.IsBusy()) return ran_any;
+    if (!s.ok()) {
+      if (db_ != nullptr) {
+        InstrumentedMutexLock lock(&db_->mutex_);
+        db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
+      }
+      return ran_any;
+    }
+    ran_any = true;
+  }
 }
 
 // ---------------------------------------------------------------------
