@@ -53,6 +53,28 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
+// Get-branch metrics sampling (docs/epoch_get_and_cuckoo_capacity_design.md
+// sections 5.6 and 14): a thread-local countdown divides the shared atomic
+// traffic; each sample adds the stride so counters stay unbiased estimates.
+// Tests force shift 0 for exact assertions.
+namespace {
+std::atomic<uint32_t>& GetStatsSamplingShift() {
+  static std::atomic<uint32_t> shift{4};
+  return shift;
+}
+inline void SampledAdd(std::atomic<uint64_t>* counter) {
+  thread_local uint64_t countdown = 0;
+  const uint32_t shift = GetStatsSamplingShift().load(std::memory_order_relaxed);
+  if ((countdown++ & ((1ull << shift) - 1)) == 0) {
+    counter->fetch_add(1ull << shift, std::memory_order_relaxed);
+  }
+}
+}  // namespace
+
+void SetEpochGetStatsSamplingShift(uint32_t shift) {
+  GetStatsSamplingShift().store(shift & 31, std::memory_order_relaxed);
+}
+
 namespace {
 
 std::atomic<uint64_t> g_epoch_lookup_file_calls{0};
@@ -470,7 +492,37 @@ Status EpochFlushContext::Impl::BuildAndStage(
 
 EpochEngine::EpochEngine(DBImpl* db, ColumnFamilyData* cfd,
                          EpochSlabOptions options)
-    : db_(db), cfd_(cfd), options_(options) {}
+    : db_(db), cfd_(cfd), options_(options) {
+  // Keep the documented default semantics consistent across the route
+  // manager and recovery budget calculation when callers leave C0 unset.
+  if (options_.route_initial_capacity == 0) {
+    options_.route_initial_capacity = 65536;
+  }
+  RouteCapacityEnv env;
+  env.initial_capacity = options_.route_initial_capacity;
+  env.growth_factor = options_.route_growth_factor;
+  env.target_load_factor_pct = options_.route_target_load_factor_pct;
+  env.reserve = [this](uint64_t route, uint64_t capacity) {
+    if (capacity_ == nullptr) {
+      // Pre-recovery or bare-test engines have no budget coordinator yet.
+      return CapacityToken::MakeUnmanaged(route, capacity);
+    }
+    // Foreground first-touch reservation: bounded by the hard limit only
+    // (docs section 7.4; the 80% rebuild limit applies to proactive
+    // background builds).
+    return capacity_->TryReserveBuild(route, capacity,
+                                      /*proactive_build=*/false);
+  };
+  route_states_ = std::make_unique<RouteStateManager>(options_.slab_hash_seed,
+                                                     std::move(env));
+  // Provisional budget until Recover() computes the real Q from the route
+  // count; no capacity token can exist before the first publication.
+  const uint64_t provisional_q =
+      options_.route_capacity_limit != 0
+          ? options_.route_capacity_limit
+          : std::numeric_limits<uint64_t>::max();
+  capacity_ = CapacityCoordinator::Create(provisional_q);
+}
 
 EpochEngine::~EpochEngine() { StopCompactionThread(); }
 
@@ -520,6 +572,7 @@ Status EpochEngine::FinalizeFlushBatchLocked(
   TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Enter");
   BeginEpochInstallLocked();
   assert(flush_batch_candidate_ == nullptr);
+  batch_transitions_.clear();
 
   auto current = std::atomic_load(&published_);
   // Do not clone the metadata snapshot for batches that contain only WAL or
@@ -598,15 +651,27 @@ Status EpochEngine::FinalizeFlushBatchLocked(
       // captured before the slot appends above.
       const KSE final_kse = edit_final_kse[route];
       for (auto& entry : payload.inserts) entry.kse = final_kse;
+      const RouteState* old_route_state = next->route_state(route);
+      const std::shared_ptr<CapacityToken> old_token =
+          old_route_state != nullptr ? old_route_state->cuckoo_token
+                                     : nullptr;
       std::shared_ptr<const RouteState> next_state;
-      Status st = RouteStateManager::ApplyFlush(
-          next->route_state(route), payload.inserts, payload.tombstones,
-          route_states_->hash_seed(), &next_state);
+      RouteApplyInfo apply_info;
+      Status st = route_states_->ApplyFlush(
+          old_route_state, payload.inserts, payload.tombstones, route,
+          &next_state, &apply_info);
       if (!st.ok()) {
         flush_batch_candidate_.reset();
         return st;  // gate stays held; CompleteFlushBatchLocked exits it
       }
       next->SetRouteState(route, std::move(next_state));
+      RecordTrustLossMetrics(apply_info);
+      const std::shared_ptr<CapacityToken> new_token =
+          next->route_state(route)->cuckoo_token;
+      if (old_token != new_token) {
+        batch_transitions_.push_back(
+            RouteCapacityTransition{route, old_token, new_token});
+      }
 
       EpochManifestRecord rec;
       rec.kind = ManifestRecordKind::kRouteDelta;
@@ -618,15 +683,27 @@ Status EpochEngine::FinalizeFlushBatchLocked(
       RouteDeltaPayload payload;
       payload.route = item.first;
       payload.tombstones = std::move(item.second);
+      const RouteState* old_route_state = next->route_state(item.first);
+      const std::shared_ptr<CapacityToken> old_token =
+          old_route_state != nullptr ? old_route_state->cuckoo_token
+                                     : nullptr;
       std::shared_ptr<const RouteState> next_state;
-      Status st = RouteStateManager::ApplyFlush(
-          next->route_state(item.first), {}, payload.tombstones,
-          route_states_->hash_seed(), &next_state);
+      RouteApplyInfo apply_info;
+      Status st = route_states_->ApplyFlush(
+          old_route_state, {}, payload.tombstones, item.first, &next_state,
+          &apply_info);
       if (!st.ok()) {
         flush_batch_candidate_.reset();
         return st;
       }
       next->SetRouteState(item.first, std::move(next_state));
+      RecordTrustLossMetrics(apply_info);
+      const std::shared_ptr<CapacityToken> new_token =
+          next->route_state(item.first)->cuckoo_token;
+      if (old_token != new_token) {
+        batch_transitions_.push_back(
+            RouteCapacityTransition{item.first, old_token, new_token});
+      }
       EpochManifestRecord rec;
       rec.kind = ManifestRecordKind::kRouteDelta;
       rec.route_delta = std::move(payload);
@@ -724,6 +801,10 @@ void EpochEngine::CompleteFlushBatchLocked(const Status& s) {
       // exactly once (docs/epoch_publication_consistency.md section 6.4
       // step 8).
       PublishSnapshotLocked(flush_batch_candidate_);
+      // The publication transaction completes the capacity transfers of
+      // this batch: fresh table reservations become resident and replaced
+      // generations move to retired (docs section 7.3).
+      ApplyCapacityTransitions(batch_transitions_);
       TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Committed");
       // The deferred records rode a committed edit; drop the batch copies.
       std::lock_guard<std::mutex> g(pending_mu_);
@@ -742,8 +823,26 @@ void EpochEngine::CompleteFlushBatchLocked(const Status& s) {
   } else {
     TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Empty");
   }
+  batch_transitions_.clear();
   EndEpochInstallLocked();
   NotifyCompaction();
+  NotifyCapacityMonitor();
+}
+
+void EpochEngine::ApplyCapacityTransitions(
+    const std::vector<RouteCapacityTransition>& transitions) {
+  db_->mutex_.AssertHeld();
+  for (const auto& transition : transitions) {
+    if (transition.new_token != nullptr &&
+        transition.new_token->account() == CapacityAccount::kBuild) {
+      capacity_->PromoteBuildToResident(transition.new_token.get());
+    }
+    if (transition.old_token != nullptr &&
+        transition.old_token != transition.new_token &&
+        transition.old_token->account() == CapacityAccount::kResident) {
+      capacity_->Retire(transition.old_token.get());
+    }
+  }
 }
 
 void EpochEngine::StartCompactionThread() {
@@ -751,9 +850,23 @@ void EpochEngine::StartCompactionThread() {
   if (compaction_thread_.joinable() || stop_compaction_) return;
   stop_compaction_ = false;
   compaction_thread_ = std::thread([this] { CompactionLoop(); });
+  {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    if (capacity_thread_.joinable()) return;
+    stop_capacity_ = false;
+    capacity_thread_ = std::thread([this] { CapacityLoop(); });
+  }
 }
 
 void EpochEngine::StopCompactionThread() {
+  {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    stop_capacity_ = true;
+  }
+  capacity_cv_.notify_all();
+  if (capacity_thread_.joinable()) {
+    capacity_thread_.join();
+  }
   {
     std::lock_guard<std::mutex> l(compaction_mu_);
     stop_compaction_ = true;
@@ -907,6 +1020,631 @@ void EpochEngine::MaybeUpdateBackpressureLocked() {
 }
 
 // ---------------------------------------------------------------------
+// Capacity / trust management
+// (docs/epoch_get_and_cuckoo_capacity_design.md sections 7-10)
+// ---------------------------------------------------------------------
+
+void EpochEngine::NotifyCapacityMonitor() {
+  capacity_notify_.store(true, std::memory_order_release);
+  capacity_cv_.notify_all();
+}
+
+void EpochEngine::WaitForCapacityMonitorIdle() {
+  // Bounded wait until no rebuild/grow job is in flight. Tests drive
+  // RunCapacityMonitorOnce() directly for determinism.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> cl(capacity_mu_);
+      if (rebuild_jobs_.empty()) return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+void EpochEngine::CapacityLoop() {
+  std::unique_lock<std::mutex> exec(capacity_exec_mu_, std::defer_lock);
+  while (true) {
+    {
+      std::unique_lock<std::mutex> l(capacity_mu_);
+      capacity_cv_.wait_for(l, std::chrono::milliseconds(50), [this] {
+        return stop_capacity_ ||
+               capacity_notify_.load(std::memory_order_acquire);
+      });
+      if (stop_capacity_) return;
+    }
+    capacity_notify_.exchange(false, std::memory_order_acq_rel);
+    exec.lock();
+    RunCapacityMonitorOnce();
+    exec.unlock();
+  }
+}
+
+void EpochEngine::RecordRouteFallbackCost(uint64_t route, uint64_t probes) {
+  (void)probes;
+  if (route < route_heat_.size()) {
+    SampledAdd(&route_heat_[route]);
+  }
+}
+
+uint64_t EpochEngine::DrainRouteHeat(uint64_t route) {
+  if (route >= route_heat_.size()) return 0;
+  return route_heat_[route].exchange(0, std::memory_order_relaxed);
+}
+
+void EpochEngine::RecordTrustLossMetrics(const RouteApplyInfo& info) {
+  if (!info.became_untrusted) return;
+  if (info.insert_failed) {
+    // The 40% dirty threshold was crossed by attributable insertion
+    // failures (docs section 6.3).
+    metrics_.trust_loss_dirty_threshold.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    metrics_.trust_loss_insert_failure.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+bool EpochEngine::CollectCatchUpChanges(
+    const RouteState* state, uint64_t from_generation,
+    std::vector<RouteCuckooChange>* out) {
+  out->clear();
+  if (state == nullptr) return from_generation == 0;
+  // Collected newest-first; applied in reverse (oldest first). Route
+  // generations are strictly consecutive, so the ring covers the captured
+  // generation iff the chain reaches a node with to_generation <=
+  // from_generation, or the chain start lines up exactly with
+  // from_generation + 1.
+  std::vector<const std::vector<RouteCuckooChange>*> collected;
+  uint64_t depth = 0;
+  const RouteDeltaNode* node = state->delta_tail.get();
+  while (node != nullptr) {
+    if (node->to_generation <= from_generation) break;  // covered
+    if (++depth > kRouteDeltaRingMax) return false;     // ring rotated past
+    collected.push_back(&node->changes);
+    if (node->prev == nullptr) {
+      return node->to_generation - depth == from_generation;
+    }
+    node = node->prev.get();
+  }
+  for (auto it = collected.rbegin(); it != collected.rend(); ++it) {
+    out->insert(out->end(), (*it)->begin(), (*it)->end());
+  }
+  return true;
+}
+
+bool EpochEngine::PreflightCandidate(
+    const std::shared_ptr<const EpochSnapshot>& snapshot, uint64_t route,
+    bool is_grow, PreflightResult* out) {
+  const RouteState* st = snapshot->route_state(route);
+  if (st == nullptr) return false;
+  out->route = route;
+  out->is_grow = is_grow;
+  out->captured_generation = st->generation;
+  out->live_keys = RouteStateManager::DedupLiveKeys(*st);
+  out->unique_keys = out->live_keys.size();
+  out->build_capacity =
+      is_grow ? route_states_->NextGrowCapacity(st->cuckoo_capacity)
+              : route_states_->BuildCapacityFor(out->unique_keys);
+  if (is_grow && out->build_capacity <= st->cuckoo_capacity) return false;
+  return true;
+}
+
+bool EpochEngine::AdmitRebuildJob(const PreflightResult& pre) {
+  InstrumentedMutexLock lock(&db_->mutex_);
+  auto current = std::atomic_load(&published_);
+  if (current == nullptr) return false;
+  const RouteState* st = current->route_state(pre.route);
+  const uint64_t current_gen = st != nullptr ? st->generation : 0;
+  if (current_gen != pre.captured_generation) {
+    return false;  // the route moved on since the preflight
+  }
+  {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    if (rebuild_jobs_.count(pre.route) != 0) {
+      return false;  // at most one formal request per route
+    }
+  }
+  // One linearized admission transaction: verify watermarks and capacity,
+  // reserve the exact Cbuild, enforce source Untrusted when needed, enqueue
+  // (docs section 10.3). All-or-nothing: a failed publication below leaves
+  // the reservation token to be released by the caller's failure path.
+  auto reservation =
+      capacity_->TryReserveBuild(pre.route, pre.build_capacity,
+                                 /*proactive_build=*/true);
+  if (reservation == nullptr) {
+    metrics_.capacity_admission_failure.fetch_add(1,
+                                                  std::memory_order_relaxed);
+    return false;
+  }
+  std::vector<RouteCapacityTransition> transitions;
+  if (!pre.is_grow && st != nullptr &&
+      st->trust_state == RouteTrustState::kPartiallyUntrusted) {
+    // Admission of a PartiallyUntrusted candidate publishes Untrusted and
+    // retires the resident table inside the same transaction (docs section
+    // 10.3).
+    std::shared_ptr<const RouteState> untrusted;
+    RouteStateManager::ApplyTrustLoss(st, pre.route, &untrusted);
+    auto next = current->Clone();
+    transitions.push_back(
+        RouteCapacityTransition{pre.route, st->cuckoo_token, nullptr});
+    next->SetRouteState(pre.route, std::move(untrusted));
+    PublishSnapshotLocked(std::move(next));
+    ApplyCapacityTransitions(transitions);
+    SuperVersionContext sv_context(/*create_superversion=*/true);
+    db_->InstallSuperVersionAndScheduleWork(
+        cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
+    sv_context.Clean();
+  }
+  {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    RouteRebuildJob& job = rebuild_jobs_[pre.route];
+    job.route = pre.route;
+    job.source_generation = pre.captured_generation;
+    job.build_capacity = pre.build_capacity;
+    job.is_grow = pre.is_grow;
+    job.reservation = std::move(reservation);
+    job.captured_keys = pre.live_keys;
+    job.captured_generation = pre.captured_generation;
+  }
+  return true;
+}
+
+bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
+  // One table of exactly Cbuild; no resize during the build (docs section
+  // 10.4).
+  std::vector<RouteLatestIndex::InsertFailure> failures;
+  auto cuckoo = RouteStateManager::BuildCuckoo(
+      job->captured_keys, route_states_->hash_seed(), job->build_capacity,
+      &failures);
+  bool ok = cuckoo != nullptr && failures.empty();
+  uint64_t caught_up_generation = job->captured_generation;
+  // Live-key image for the compacted canonical log: the exact current key
+  // set is captured keys + catch-up changes (see the ring replay invariants
+  // in RouteStateManager::CollectLiveKeys).
+  std::unordered_map<std::string, KSE> live;
+  live.reserve(job->captured_keys.size() * 2 + 1);
+  for (const auto& entry : job->captured_keys) {
+    live.emplace(entry.key, entry.kse);
+  }
+  auto apply_changes = [&](const std::vector<RouteCuckooChange>& changes,
+                           std::vector<RouteLatestIndex::InsertFailure>* f,
+                           bool track_live) -> bool {
+    if (changes.empty()) return true;
+    std::vector<RouteLatestIndex::Change> cuckoo_changes;
+    cuckoo_changes.reserve(changes.size());
+    for (const auto& change : changes) {
+      cuckoo_changes.push_back(RouteLatestIndex::Change{
+          change.key, change.kse, change.remove, false, false});
+    }
+    Status s = cuckoo->Apply(cuckoo_changes, f);
+    if (!s.ok()) return false;
+    if (track_live) {
+      for (const auto& change : changes) {
+        if (change.remove) {
+          live.erase(change.key);
+        } else {
+          live[change.key] = change.kse;
+        }
+      }
+    }
+    return true;
+  };
+
+  // Catch-up outside the gate; only the final validation stays inside
+  // (docs section 10.4: replay the deltas after the preflight position).
+  std::vector<RouteCuckooChange> pending;
+  for (int attempt = 0; attempt < 8 && ok; attempt++) {
+    auto snapshot = current_snapshot();
+    const RouteState* st =
+        snapshot == nullptr ? nullptr : snapshot->route_state(job->route);
+    const uint64_t target_gen = st != nullptr ? st->generation : 0;
+    if (target_gen == caught_up_generation) break;
+    if (!CollectCatchUpChanges(st, caught_up_generation, &pending)) {
+      ok = false;
+      metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
+    std::vector<RouteLatestIndex::InsertFailure> catchup_failures;
+    if (!apply_changes(pending, &catchup_failures, /*track_live=*/true) ||
+        !catchup_failures.empty()) {
+      // Catch-up no longer fits Cbuild: discard the candidate.
+      ok = false;
+      metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
+    caught_up_generation = target_gen;
+  }
+
+  // Pre-build the compacted canonical log for the caught-up generation.
+  std::shared_ptr<const RouteKeyLogNode> compacted_log;
+  if (ok) {
+    std::vector<RouteKeyEntry> entries;
+    entries.reserve(live.size());
+    for (const auto& item : live) {
+      entries.push_back(RouteKeyEntry{item.first, item.second});
+    }
+    auto node = std::make_shared<RouteKeyLogNode>();
+    node->appended =
+        std::make_shared<const std::vector<RouteKeyEntry>>(
+            std::move(entries));
+    node->generation = caught_up_generation;
+    node->cumulative = node->appended->size();
+    compacted_log = std::move(node);
+  }
+
+  Status status;
+  if (!ok) {
+    status = Status::Busy("epoch engine: rebuild candidate discarded");
+  } else {
+    InstrumentedMutexLock lock(&db_->mutex_);
+    EpochInstallGuard gate(this);
+    auto current = std::atomic_load(&published_);
+    const RouteState* st =
+        current == nullptr ? nullptr : current->route_state(job->route);
+    const uint64_t target_gen = st != nullptr ? st->generation : 0;
+    if (target_gen != caught_up_generation) {
+      // Final in-gate catch-up, then validate.
+      std::vector<RouteCuckooChange> final_changes;
+      ok = CollectCatchUpChanges(st, caught_up_generation, &final_changes);
+      std::vector<RouteLatestIndex::InsertFailure> final_failures;
+      if (ok) {
+        ok = apply_changes(final_changes, &final_failures,
+                           /*track_live=*/false);
+        if (ok && !final_failures.empty()) ok = false;
+      }
+      if (ok) {
+        // Append the final deltas to the compacted log as one small node.
+        auto node = std::make_shared<RouteKeyLogNode>();
+        auto appended_entries =
+            std::make_shared<std::vector<RouteKeyEntry>>();
+        auto deleted_keys = std::make_shared<std::vector<std::string>>();
+        for (const auto& change : final_changes) {
+          if (change.remove) {
+            deleted_keys->push_back(change.key);
+          } else {
+            appended_entries->push_back(
+                RouteKeyEntry{change.key, change.kse});
+          }
+        }
+        node->appended = std::move(appended_entries);
+        node->deleted = std::move(deleted_keys);
+        node->generation = target_gen;
+        node->cumulative =
+            (compacted_log != nullptr ? compacted_log->cumulative : 0) +
+            node->appended->size();
+        node->prev = compacted_log;
+        compacted_log = std::move(node);
+        caught_up_generation = target_gen;
+      } else {
+        metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (ok && !job->is_grow && st != nullptr &&
+        st->trust_state == RouteTrustState::kAvailable) {
+      // The route became Available through some other publication; the
+      // candidate is dropped (should not happen with inflight dedup).
+      ok = false;
+    }
+    if (ok && st == nullptr) {
+      ok = false;
+    }
+    if (ok) {
+      // Success publication (docs section 10.4 step 3): Available + new
+      // Cuckoo generation + clean bitset, capacity promotion, one
+      // SuperVersion.
+      auto next = current->Clone();
+      auto new_state = std::make_shared<RouteState>(*st);
+      new_state->cuckoo = cuckoo;
+      new_state->cuckoo_token = job->reservation;
+      new_state->cuckoo_capacity = job->build_capacity;
+      new_state->trust_state = RouteTrustState::kAvailable;
+      new_state->dirty_buckets = nullptr;
+      new_state->keys = compacted_log;
+      next->SetRouteState(job->route,
+                          std::shared_ptr<const RouteState>(new_state));
+      PublishSnapshotLocked(std::move(next));
+      std::vector<RouteCapacityTransition> transitions;
+      transitions.push_back(RouteCapacityTransition{
+          job->route, st->cuckoo_token, job->reservation});
+      ApplyCapacityTransitions(transitions);
+      SuperVersionContext sv_context(/*create_superversion=*/true);
+      db_->InstallSuperVersionAndScheduleWork(
+          cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
+      sv_context.Clean();
+      MaybeUpdateBackpressureLocked();
+      status = Status::OK();
+    } else {
+      status = Status::Busy("epoch engine: rebuild publish aborted");
+    }
+  }
+
+  if (status.ok()) {
+    if (job->is_grow) {
+      metrics_.grow_success.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      metrics_.rebuild_success.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
+    if (job->reservation != nullptr && capacity_ != nullptr &&
+        job->reservation->account() == CapacityAccount::kBuild) {
+      capacity_->ReleaseBuild(job->reservation.get());
+    }
+    job->reservation.reset();
+    metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+  }
+  return status.ok();
+}
+
+Status EpochEngine::EvictRouteOnce(uint64_t route) {
+  InstrumentedMutexLock lock(&db_->mutex_);
+  EpochInstallGuard gate(this);
+  auto current = std::atomic_load(&published_);
+  if (current == nullptr) return Status::Busy("epoch engine: no snapshot");
+  const RouteState* st = current->route_state(route);
+  if (st == nullptr || st->cuckoo_token == nullptr ||
+      st->cuckoo_token->account() != CapacityAccount::kResident) {
+    return Status::Busy("epoch engine: eviction victim vanished");
+  }
+  // Untrusted publication order (docs section 6.5): the new state carries
+  // cuckoo == nullptr, readers switch to the route-local fallback, and the
+  // old generation's capacity moves to retired in the same linearized
+  // transaction. Memory is freed when the last old reader exits (token
+  // destructor).
+  std::shared_ptr<const RouteState> untrusted;
+  RouteStateManager::ApplyTrustLoss(st, route, &untrusted);
+  auto next = current->Clone();
+  const std::shared_ptr<CapacityToken> old_token = st->cuckoo_token;
+  next->SetRouteState(route, std::move(untrusted));
+  PublishSnapshotLocked(std::move(next));
+  ApplyCapacityTransitions(
+      {RouteCapacityTransition{route, old_token, nullptr}});
+  SuperVersionContext sv_context(/*create_superversion=*/true);
+  db_->InstallSuperVersionAndScheduleWork(
+      cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
+  sv_context.Clean();
+  MaybeUpdateBackpressureLocked();
+  return Status::OK();
+}
+
+void EpochEngine::EvictToTarget(
+    const std::shared_ptr<const EpochSnapshot>& /*snapshot*/) {
+  while (!capacity_->BelowEvictionTarget()) {
+    auto current = current_snapshot();
+    if (current == nullptr) return;
+    // Victim scoring (docs section 9.2): prefer low heat, low dirty ratio
+    // and large capacity; routes with an inflight rebuild are skipped.
+    uint64_t victim = std::numeric_limits<uint64_t>::max();
+    int64_t best_score = std::numeric_limits<int64_t>::max();
+    for (uint64_t route = 0; route < current->route_count(); ++route) {
+      const RouteState* st = current->route_state(route);
+      if (st == nullptr || st->cuckoo_token == nullptr ||
+          st->cuckoo_token->account() != CapacityAccount::kResident) {
+        continue;
+      }
+      {
+        std::lock_guard<std::mutex> cl(capacity_mu_);
+        if (rebuild_jobs_.count(route) != 0) continue;
+      }
+      const uint64_t heat = DrainRouteHeat(route);
+      const uint64_t dirty =
+          st->dirty_buckets == nullptr ? 0 : st->dirty_buckets->PopCount();
+      const int64_t score = static_cast<int64_t>(heat) * 4 +
+                            static_cast<int64_t>(dirty) -
+                            static_cast<int64_t>(
+                                std::min<uint64_t>(st->cuckoo_capacity,
+                                                   1ull << 40) /
+                                1024);
+      if (score < best_score) {
+        best_score = score;
+        victim = route;
+      }
+    }
+    if (victim == std::numeric_limits<uint64_t>::max()) return;
+    Status s = EvictRouteOnce(victim);
+    if (!s.ok()) return;
+    metrics_.eviction_count.fetch_add(1, std::memory_order_relaxed);
+    metrics_.trust_loss_eviction.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void EpochEngine::RunCapacityMonitorOnce() {
+  if (!options_.enable_epoch_slab) return;
+  auto snapshot = current_snapshot();
+  if (snapshot == nullptr || capacity_ == nullptr) return;
+
+  // 1. Eviction monitor (docs section 7.4): the 90% watermark wakes this
+  // loop; eviction runs until the accounted capacity drops below 75%.
+  if (capacity_->AtOrAboveEvictionTrigger()) {
+    EvictToTarget(snapshot);
+    snapshot = current_snapshot();
+    if (snapshot == nullptr) return;
+  }
+
+  // 2. Candidate scan: RebuildCandidates = all Untrusted +
+  // PartiallyUntrusted routes, plus Available routes that are approaching
+  // their capacity for a predictable grow (docs sections 8.2 and 9.1).
+  const RouteCapacityEnv& env = route_states_->env();
+  uint64_t best_route = std::numeric_limits<uint64_t>::max();
+  bool best_is_grow = false;
+  int64_t best_score = std::numeric_limits<int64_t>::min();
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<uint64_t> still_candidates;
+  for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
+    const RouteState* st = snapshot->route_state(route);
+    if (st == nullptr) continue;
+    bool is_candidate = false;
+    bool is_grow = false;
+    switch (st->trust_state) {
+      case RouteTrustState::kUntrusted:
+      case RouteTrustState::kPartiallyUntrusted:
+        is_candidate = true;
+        break;
+      case RouteTrustState::kAvailable:
+        is_grow = st->cuckoo != nullptr &&
+                  st->cuckoo->NumEntries() * 100 >=
+                      st->cuckoo_capacity * env.target_load_factor_pct;
+        is_candidate = is_grow;
+        break;
+    }
+    if (!is_candidate) {
+      continue;  // candidate bookkeeping only tracks real candidates
+    }
+    still_candidates.push_back(route);
+    {
+      std::lock_guard<std::mutex> cl(capacity_mu_);
+      if (rebuild_jobs_.count(route) != 0) {
+        continue;  // rebuild_inflight dedup; keep the wait-time bookkeeping
+      }
+    }
+    auto& since = candidate_since_[route];
+    if (since.time_since_epoch().count() == 0) since = now;
+    const uint64_t wait_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - since)
+            .count());
+    const uint64_t heat = DrainRouteHeat(route);
+    const uint64_t dirty =
+        st->dirty_buckets == nullptr ? 0 : st->dirty_buckets->PopCount();
+    const uint64_t required =
+        is_grow ? route_states_->NextGrowCapacity(st->cuckoo_capacity) : 0;
+    // Strict priority Untrusted > PartiallyUntrusted; within a state:
+    // weighted heat, fallback cost, wait time (anti-starvation), dirty
+    // ratio and required build capacity (docs section 9.1).
+    const int64_t trust_prio =
+        st->trust_state == RouteTrustState::kUntrusted
+            ? 2
+            : (st->trust_state == RouteTrustState::kPartiallyUntrusted ? 1
+                                                                       : 0);
+    const int64_t score = trust_prio * 1000000000ll +
+                          static_cast<int64_t>(std::min<uint64_t>(heat,
+                                                                  1000000)) *
+                              1000 +
+                          static_cast<int64_t>(std::min<uint64_t>(wait_ms,
+                                                                  1000000)) -
+                          static_cast<int64_t>(std::min<uint64_t>(
+                              required >> 10, 1000000)) +
+                          static_cast<int64_t>(std::min<uint64_t>(dirty,
+                                                                  1000000));
+    if (score > best_score) {
+      best_score = score;
+      best_route = route;
+      best_is_grow = is_grow;
+    }
+  }
+  // Forget wait-time bookkeeping for routes that are no longer candidates.
+  for (auto it = candidate_since_.begin(); it != candidate_since_.end();) {
+    const bool still = std::find(still_candidates.begin(),
+                                 still_candidates.end(), it->first) !=
+                       still_candidates.end();
+    if (!still) {
+      it = candidate_since_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (best_route == std::numeric_limits<uint64_t>::max()) return;
+
+  // 3. Read-only preflight (docs section 10.2): no state change, no
+  // reservation, no task.
+  PreflightResult pre;
+  if (!PreflightCandidate(snapshot, best_route, best_is_grow, &pre)) {
+    candidate_since_.erase(best_route);
+    return;
+  }
+  metrics_.preflight_count.fetch_add(1, std::memory_order_relaxed);
+
+  // 4. Formal request transaction (docs section 10.3).
+  if (!AdmitRebuildJob(pre)) {
+    return;
+  }
+
+  // 5. Build exactly one table of Cbuild, catch up, publish or discard
+  // (docs section 10.4). The job leaves the inflight map: the monitor
+  // executor mutex serializes passes, so no second pass can start the same
+  // route concurrently.
+  RouteRebuildJob job_copy;
+  {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    auto it = rebuild_jobs_.find(best_route);
+    if (it == rebuild_jobs_.end()) return;
+    job_copy = std::move(it->second);
+    rebuild_jobs_.erase(it);
+  }
+  BuildAndPublishRebuildJob(&job_copy);
+}
+
+EpochEngineMetrics EpochEngine::GetMetrics() const {
+  EpochEngineMetrics out;
+  out.get_cuckoo_hit = metrics_.get_cuckoo_hit.load(std::memory_order_relaxed);
+  out.get_authoritative_miss =
+      metrics_.get_authoritative_miss.load(std::memory_order_relaxed);
+  out.get_partial_clean_lookup =
+      metrics_.get_partial_clean_lookup.load(std::memory_order_relaxed);
+  out.get_partial_dirty_fallback =
+      metrics_.get_partial_dirty_fallback.load(std::memory_order_relaxed);
+  out.get_untrusted_fallback =
+      metrics_.get_untrusted_fallback.load(std::memory_order_relaxed);
+  out.get_direct_probe_full_key_miss =
+      metrics_.get_direct_probe_full_key_miss.load(std::memory_order_relaxed);
+  out.get_fallback_sst_probes =
+      metrics_.get_fallback_sst_probes.load(std::memory_order_relaxed);
+  out.get_bottom_sst_probes =
+      metrics_.get_bottom_sst_probes.load(std::memory_order_relaxed);
+  out.get_logical_slots_skipped =
+      metrics_.get_logical_slots_skipped.load(std::memory_order_relaxed);
+  out.trust_loss_insert_failure =
+      metrics_.trust_loss_insert_failure.load(std::memory_order_relaxed);
+  out.trust_loss_dirty_threshold =
+      metrics_.trust_loss_dirty_threshold.load(std::memory_order_relaxed);
+  out.trust_loss_eviction =
+      metrics_.trust_loss_eviction.load(std::memory_order_relaxed);
+  out.eviction_count = metrics_.eviction_count.load(std::memory_order_relaxed);
+  out.capacity_admission_failure =
+      metrics_.capacity_admission_failure.load(std::memory_order_relaxed);
+  out.preflight_count = metrics_.preflight_count.load(std::memory_order_relaxed);
+  out.rebuild_success =
+      metrics_.rebuild_success.load(std::memory_order_relaxed);
+  out.rebuild_failure =
+      metrics_.rebuild_failure.load(std::memory_order_relaxed);
+  out.catchup_overflow =
+      metrics_.catchup_overflow.load(std::memory_order_relaxed);
+  out.grow_success = metrics_.grow_success.load(std::memory_order_relaxed);
+  if (capacity_ != nullptr) {
+    out.capacity_limit_q = capacity_->limit_q();
+    out.resident_capacity = capacity_->resident_capacity();
+    out.build_reservation = capacity_->build_reservation();
+    out.retired_capacity = capacity_->retired_capacity();
+    out.accounted_capacity = capacity_->accounted_capacity();
+  }
+  {
+    std::lock_guard<std::mutex> cl(const_cast<std::mutex&>(capacity_mu_));
+    out.rebuild_inflight = rebuild_jobs_.size();
+  }
+  auto snapshot = current_snapshot();
+  if (snapshot != nullptr) {
+    for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
+      const RouteState* st = snapshot->route_state(route);
+      if (st == nullptr) continue;
+      switch (st->trust_state) {
+        case RouteTrustState::kAvailable:
+          out.routes_available++;
+          break;
+        case RouteTrustState::kPartiallyUntrusted:
+          out.routes_partially_untrusted++;
+          break;
+        case RouteTrustState::kUntrusted:
+          out.routes_untrusted++;
+          break;
+      }
+      if (st->dirty_buckets != nullptr) {
+        out.dirty_bucket_count += st->dirty_buckets->PopCount();
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------
 // Read path
 // ---------------------------------------------------------------------
 
@@ -956,12 +1694,6 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   }
   const uint64_t route = partition_map_.AssignStableRoute(key);
   const RouteState* rstate = snap->route_state(route);
-  // No route state means the slab has no complete coverage for this route;
-  // do not manufacture an authoritative miss without its tombstone/index
-  // state. The native oracle is the correctness path for this case.
-  if (rstate == nullptr) {
-    return FullL0OracleGet(read_options, sv, snapshot, key, value, callback);
-  }
 
   // Probe helper: resolves the SstRef through this SuperVersion's Version
   // and feeds it to GetState, which unifies value / point deletion / range
@@ -973,116 +1705,181 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
     s = st.LookupFile(f);
     return s;
   };
+  auto probe_bottom = [&]() -> Status {
+    const SstRef* ref = snap->FindBottomFile(route, *st.ucmp, key);
+    if (ref == nullptr) return Status::OK();
+    metrics_.get_bottom_sst_probes.fetch_add(1, std::memory_order_relaxed);
+    return probe_ref(*ref);
+  };
 
-  // 2. Route tombstones establish the covering tombstone watermark.
-  for (const auto& tomb : *rstate->tombstones) {
-    if (tomb.seqno > snapshot) continue;
-    if (st.ucmp->Compare(key, Slice(tomb.start)) >= 0 &&
-        st.ucmp->Compare(key, Slice(tomb.end)) < 0 &&
-        tomb.seqno > st.max_covering_tombstone_seq) {
-      st.max_covering_tombstone_seq = tomb.seqno;
+  // 2. Route tombstones establish the covering tombstone watermark
+  // (docs section 5.1: the route range-tombstone index of the same
+  // EpochSnapshot).
+  for (const RouteTombstoneLogNode* node = rstate == nullptr
+                                               ? nullptr
+                                               : rstate->tombstones.get();
+       node != nullptr; node = node->prev.get()) {
+    for (const auto& tomb : *node->tombstones) {
+      if (tomb.seqno > snapshot) continue;
+      if (st.ucmp->Compare(key, Slice(tomb.start)) >= 0 &&
+          st.ucmp->Compare(key, Slice(tomb.end)) < 0 &&
+          tomb.seqno > st.max_covering_tombstone_seq) {
+        st.max_covering_tombstone_seq = tomb.seqno;
+      }
     }
   }
 
-  // 3. Cuckoo hit -> KSE locate -> single SST probe (fast path).
   bool need_fallback = false;
   bool checked_bottom = false;
+  bool tombstones_untrusted = false;
 
-  if (rstate->cuckoo_trusted) {
-    const std::string slab_key = MakeSlabLookupKey(cfd_->GetID(), key);
-    const SlabKeyHash hash = SlabHash(slab_key, route_states_->hash_seed());
-    // A tag shared by multiple full keys is only a candidate. Never treat it
-    // as a direct hit: the exact side directory is intentionally outside the
-    // fast read plane, so use the ordered route fallback instead.
-    const bool collision_tag = rstate->cuckoo->HasCollisionTag(
-        TagFromHigh64(hash.high64, SlabTagMode::kAligned16));
-    const bool nonrepresentative_collision =
-        rstate->cuckoo->IsNonRepresentativeCollision(slab_key, hash);
-    const SlabLookupResult hit = nonrepresentative_collision
-                                     ? SlabLookupResult{}
-                                     : rstate->cuckoo->Lookup(slab_key, hash);
+  if (rstate == nullptr) {
+    // The route has no published state at all, so it has no non-bottom
+    // SSTs (every physical slot is created by a flush that also publishes
+    // the route state). The route-local fallback over the single bottom
+    // candidate is complete (docs section 5.5); no global L0 scan.
+    need_fallback = true;
+    tombstones_untrusted = true;
+  } else {
+    // 3. The unique trust-state matrix (docs section 5.2). The fast path
+    // is usable for Available routes and for PartiallyUntrusted routes
+    // whose two candidate buckets are both clean; it is never consulted
+    // for Untrusted routes (cuckoo == nullptr by construction).
+    bool fast_path = false;
+    const RouteLatestIndex* cuckoo = rstate->cuckoo.get();
+    if (cuckoo != nullptr) {
+      const std::string slab_key = MakeSlabLookupKey(cfd_->GetID(), key);
+      const SlabKeyHash hash = SlabHash(slab_key, route_states_->hash_seed());
+      uint64_t b1 = 0;
+      uint64_t b2 = 0;
+      cuckoo->CandidateBuckets(hash, &b1, &b2);
+      fast_path = RouteFastPathUsable(
+          rstate->trust_state,
+          rstate->dirty_buckets != nullptr && rstate->dirty_buckets->Test(b1),
+          rstate->dirty_buckets != nullptr && rstate->dirty_buckets->Test(b2));
+      if (rstate->trust_state == RouteTrustState::kPartiallyUntrusted) {
+        if (fast_path) {
+          SampledAdd(&metrics_.get_partial_clean_lookup);
+        } else {
+          SampledAdd(&metrics_.get_partial_dirty_fallback);
+        }
+      }
+      if (fast_path) {
+        // A tag shared by multiple full keys is only a candidate. Never
+        // treat it as a direct hit: the exact side directory is
+        // intentionally outside the fast read plane, so use the ordered
+        // route fallback instead.
+        const bool collision_tag =
+            cuckoo->HasCollisionTag(
+                TagFromHigh64(hash.high64, SlabTagMode::kAligned16));
+        const bool nonrepresentative_collision =
+            cuckoo->IsNonRepresentativeCollision(slab_key, hash);
+        const SlabLookupResult hit =
+            nonrepresentative_collision ? SlabLookupResult{}
+                                        : cuckoo->Lookup(slab_key, hash);
 
-    if (hit.found) {
-      // Cuckoo says key exists: locate via KSE and probe the SST.
-      const KeyLocation loc = snap->LocateKse(route, hit.kse);
-      if (loc.level < snap->num_levels()) {
-        // Non-bottom level: direct SST probe. SstAt() returns nullptr for
-        // logical empty slots; they are never probed physically.
-        const SstRef* ref = snap->SstAt(loc.level, loc.partition, loc.position);
-        if (ref != nullptr) {
-          s = probe_ref(*ref);
-          if (!s.ok() && !s.IsNotFound()) return s;
-          if (st.Terminal()) {
-            return FinishGet(&st);
+        if (hit.found) {
+          SampledAdd(&metrics_.get_cuckoo_hit);
+          // Cuckoo says key exists: locate via KSE and probe the SST.
+          const KeyLocation loc = snap->LocateKse(route, hit.kse);
+          if (loc.level < snap->num_levels()) {
+            // Non-bottom level: direct SST probe. SstAt() returns nullptr
+            // for logical empty slots; they are never probed physically
+            // (docs section 3.4).
+            const SstRef* ref =
+                snap->SstAt(loc.level, loc.partition, loc.position);
+            if (ref != nullptr) {
+              s = probe_ref(*ref);
+              if (!s.ok() && !s.IsNotFound()) return s;
+              if (st.Terminal()) {
+                return FinishGet(&st);
+              }
+              // Hit-miss: Cuckoo said key in this SST but SST doesn't have
+              // it. A 16-bit tag allows different full keys to become the
+              // same candidate: this is a normal full-key miss and must
+              // fall back, never count as authoritative (docs section
+              // 5.3).
+              SampledAdd(&metrics_.get_direct_probe_full_key_miss);
+              need_fallback = true;
+            } else {
+              SampledAdd(&metrics_.get_logical_slots_skipped);
+              // Locator points at a logical empty slot (partial scatter).
+              // It is not a terminal miss; search the route from newest to
+              // oldest.
+              need_fallback = true;
+            }
+          } else {
+            // Bottom level: locate the unique bottom candidate by key
+            // range.
+            s = probe_bottom();
+            if (!s.ok() && !s.IsNotFound()) return s;
+            if (st.Terminal()) {
+              return FinishGet(&st);
+            }
+            SampledAdd(&metrics_.get_direct_probe_full_key_miss);
+            // Hit-miss at bottom: fallback to scan non-bottom partitions.
+            // The fallback contract is newest-to-oldest route files, then
+            // the unique bottom range. Re-check bottom at the end.
+            need_fallback = true;
           }
-          // Hit-miss: Cuckoo said key in this SST but SST doesn't have it.
-          // This means Cuckoo is stale; fallback to full partition scan.
+        } else if (collision_tag || nonrepresentative_collision) {
+          // Hash-collision routes are never authoritative: the stored
+          // entry may belong to a different key (the side directory is
+          // outside the fast read plane). Probe the route newest to
+          // oldest instead of terminating
+          // (docs/epoch_publication_consistency.md section 12.6).
           need_fallback = true;
         } else {
-          // Locator points at a logical empty slot (partial scatter). It is
-          // not a terminal miss; search the route from newest to oldest.
-          need_fallback = true;
+          // Authoritative miss (docs section 5.4): both candidate buckets
+          // are trusted, so this proves the whole route's non-bottom SSTs
+          // do not hold a newer version of the key in this read view.
+          // Skip every non-bottom SST, probe at most the one bottom range
+          // candidate and terminate without fallback.
+          SampledAdd(&metrics_.get_authoritative_miss);
+          s = probe_bottom();
+          if (!s.ok() && !s.IsNotFound()) return s;
+          checked_bottom = true;
         }
       } else {
-        // Bottom level: locate the unique bottom candidate by key range.
-        const SstRef* ref = snap->FindBottomFile(route, *st.ucmp, key);
-        if (ref != nullptr) {
-          s = probe_ref(*ref);
-          if (!s.ok() && !s.IsNotFound()) return s;
+        // Dirty candidate bucket(s) or an Untrusted route: the Cuckoo
+        // conclusion is never consulted; the route-local fallback keeps
+        // the read correct (docs section 3.3).
+        if (rstate->trust_state == RouteTrustState::kUntrusted) {
+          SampledAdd(&metrics_.get_untrusted_fallback);
+        }
+        need_fallback = true;
+      }
+    } else {
+      // Untrusted route (cuckoo == nullptr): always fallback.
+      SampledAdd(&metrics_.get_untrusted_fallback);
+      need_fallback = true;
+    }
+  }
+
+  // 3.5. Route-local fallback (docs section 5.5): only the partitions on
+  // this key's unique route path, newest to oldest. Logical empty slots
+  // (file_number == 0) are skipped and can never terminate the walk.
+  if (need_fallback) {
+    g_epoch_fallback_gets.fetch_add(1, std::memory_order_relaxed);
+    RecordRouteFallbackCost(route, /*probes=*/1);
+    if (!tombstones_untrusted) {
+      for (uint32_t level = 0; level < snap->num_levels(); level++) {
+        const uint64_t partition = snap->PathPartition(route, level);
+        const auto& files = snap->PartitionFiles(level, partition);
+        // Partition files are stored oldest-first; reads must probe newest
+        // first so a stale value can never terminate before a newer
+        // version.
+        for (auto it = files.rbegin(); it != files.rend(); ++it) {
+          if (it->file_number == 0) {
+            SampledAdd(&metrics_.get_logical_slots_skipped);
+            continue;
+          }
+          SampledAdd(&metrics_.get_fallback_sst_probes);
+          s = probe_ref(*it);
+          if (!s.ok()) return s;
           if (st.Terminal()) {
             return FinishGet(&st);
           }
-          // Hit-miss at bottom: fallback to scan non-bottom partitions.
-          need_fallback = true;
-          // The fallback contract is newest-to-oldest route files, then the
-          // unique bottom range. Re-check bottom at the end after that walk.
-          checked_bottom = false;
-        } else {
-          // Cuckoo said the key exists but no bottom range covers it: the
-          // entry must live at a non-bottom level, walk the route.
-          need_fallback = true;
-        }
-        if (!need_fallback) checked_bottom = true;
-      }
-    } else if (collision_tag || nonrepresentative_collision) {
-      // Hash-collision routes are never authoritative: the stored entry may
-      // belong to a different key (the side directory is outside the fast
-      // read plane). Probe the route newest to oldest instead of terminating
-      // (docs/epoch_publication_consistency.md section 12.6).
-      need_fallback = true;
-    } else {
-      // A trusted, non-collision Cuckoo miss is authoritative for the
-      // non-bottom route: skip every non-bottom SST, probe at most the one
-      // bottom range candidate and terminate (docs/
-      // epoch_publication_consistency.md section 8.3).
-      const SstRef* ref = snap->FindBottomFile(route, *st.ucmp, key);
-      if (ref != nullptr) {
-        s = probe_ref(*ref);
-        if (!s.ok() && !s.IsNotFound()) return s;
-      }
-      checked_bottom = true;
-    }
-  } else {
-    // Cuckoo not trusted -> always fallback.
-    need_fallback = true;
-  }
-
-  // 3.5. Fallback: scan all non-bottom partitions of this route, newest to
-  // oldest. This stays strictly route-local (docs/
-  // epoch_publication_consistency.md section 8.4).
-  if (need_fallback) {
-    for (uint32_t level = 0; level < snap->num_levels(); level++) {
-      const uint64_t partition = snap->PathPartition(route, level);
-      const auto& files = snap->PartitionFiles(level, partition);
-      // Partition files are stored oldest-first; reads must probe newest
-      // first so a stale value can never terminate before a newer version.
-      // Logical empty slots carry file_number 0 and are skipped.
-      for (auto it = files.rbegin(); it != files.rend(); ++it) {
-        if (it->file_number == 0) continue;
-        s = probe_ref(*it);
-        if (!s.ok()) return s;
-        if (st.Terminal()) {
-          return FinishGet(&st);
         }
       }
     }
@@ -1093,6 +1890,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   if (!checked_bottom) {
     const SstRef* ref = snap->FindBottomFile(route, *st.ucmp, key);
     if (ref != nullptr) {
+      metrics_.get_bottom_sst_probes.fetch_add(1, std::memory_order_relaxed);
       s = probe_ref(*ref);
       if (!s.ok() && !s.IsNotFound()) return s;
     }
@@ -1811,6 +2609,7 @@ Status EpochEngine::ExecuteCompactionTree(const CompactionTreePlan& plan) {
 
     std::map<uint64_t, std::shared_ptr<const RouteState>> next_states;
     std::map<uint64_t, std::vector<std::string>> sink_delete_keys;
+    std::vector<RouteCapacityTransition> sink_transitions;
     if (status.ok() && options_.enable_epoch_slab) {
       // Conditional deletes against the latest committed state.
       for (const std::string& user_key : processed_dedup) {
@@ -1829,12 +2628,23 @@ Status EpochEngine::ExecuteCompactionTree(const CompactionTreePlan& plan) {
         }
       }
       for (uint64_t route : sink_routes) {
+        const RouteState* old_state = current->route_state(route);
+        const std::shared_ptr<CapacityToken> old_token =
+            old_state != nullptr ? old_state->cuckoo_token : nullptr;
         std::shared_ptr<const RouteState> next_state;
-        status = RouteStateManager::ApplySink(
-            current->route_state(route), sink_delete_keys[route],
-            sink_shift_deltas[route], route_states_->hash_seed(), &next_state);
+        RouteApplyInfo apply_info;
+        status = route_states_->ApplySink(old_state, sink_delete_keys[route],
+                                          sink_shift_deltas[route], route,
+                                          &next_state, &apply_info);
         if (!status.ok()) break;
+        RecordTrustLossMetrics(apply_info);
         next_states.emplace(route, std::move(next_state));
+        const std::shared_ptr<CapacityToken> new_token =
+            next_states[route]->cuckoo_token;
+        if (old_token != new_token) {
+          sink_transitions.push_back(
+              RouteCapacityTransition{route, old_token, new_token});
+        }
       }
     }
 
@@ -1947,6 +2757,7 @@ Status EpochEngine::ExecuteCompactionTree(const CompactionTreePlan& plan) {
       // the DB mutex and the writer gate (docs/
       // epoch_publication_consistency.md sections 6.5 and 7.1).
       PublishSnapshotLocked(std::const_pointer_cast<const EpochSnapshot>(next));
+      ApplyCapacityTransitions(sink_transitions);
       SuperVersionContext sv_context(/*create_superversion=*/true);
       db_->InstallSuperVersionAndScheduleWork(cfd_, &sv_context, moptions);
       sv_context.Clean();
@@ -1989,10 +2800,17 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
   uint64_t route_count = 1;
   for (uint32_t i = 0; i < H; i++) route_count *= fanout;
 
-  route_states_ =
-      std::make_unique<RouteStateManager>(options_.slab_hash_seed);
+  // route_states_ and the provisional capacity coordinator were created by
+  // the constructor; the shared budget Q is finalized below after the route
+  // count is known.
 
   auto snapshot = std::make_shared<EpochSnapshot>(fanout, H, route_count);
+
+  // Hotness sampling state (docs section 9.1).
+  route_heat_ = std::vector<std::atomic<uint64_t>>(route_count);
+  for (auto& heat : route_heat_) {
+    heat.store(0, std::memory_order_relaxed);
+  }
 
   bool have_config = false;
   std::vector<EpochManifestRecord> applied;
@@ -2093,8 +2911,11 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
     }
   }
 
-  // ---- pass 2: rebuild every route state exclusively from authoritative
-  // Manifest deltas. No external checkpoint or historical SST scan exists.
+  // ---- pass 2: rebuild every route's canonical state exclusively from
+  // authoritative Manifest deltas. No Cuckoo is built here: memory Cuckoos
+  // are constructed once per route below under the shared budget
+  // (docs/epoch_get_and_cuckoo_capacity_design.md section 10.5).
+  std::vector<std::shared_ptr<const RouteState>> recovered_states(route_count);
   for (uint64_t route = 0; route < route_count; ++route) {
     std::shared_ptr<const RouteState> state;
 
@@ -2107,17 +2928,17 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       const auto& delta = event.delta;
       if (!delta.inserts.empty() || !delta.tombstones.empty()) {
         std::shared_ptr<const RouteState> next;
-        s = RouteStateManager::ApplyFlush(state.get(), delta.inserts,
-                                          delta.tombstones,
-                                          route_states_->hash_seed(), &next);
+        s = RouteStateManager::ApplyRecoveryDelta(
+            state.get(), &delta.inserts, nullptr, &delta.tombstones, 0, route,
+            &next);
         if (!s.ok()) return s;
         state = std::move(next);
       }
       if (!delta.deletes.empty() || delta.sink_shift_delta != 0) {
         std::shared_ptr<const RouteState> next;
-        s = RouteStateManager::ApplySink(state.get(), delta.deletes,
-                                         delta.sink_shift_delta,
-                                         route_states_->hash_seed(), &next);
+        s = RouteStateManager::ApplyRecoveryDelta(
+            state.get(), nullptr, &delta.deletes, nullptr,
+            delta.sink_shift_delta, route, &next);
         if (!s.ok()) return s;
         state = std::move(next);
       }
@@ -2130,11 +2951,89 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
         return Status::Corruption(
             "epoch engine: recovered sink shift exceeds the KSE window");
       }
-      snapshot->SetRouteState(route, state);
+      recovered_states[route] = std::move(state);
     }
   }
   snapshot->set_record_seq(max_seq);
   next_record_seq_.store(max_seq + 1, std::memory_order_relaxed);
+
+  // ---- pass 3: fund and build the memory Cuckoos under the shared budget
+  // Q=0 means unlimited. Every route either gets
+  // one exact-capacity Available table or publishes Untrusted/nullptr; a
+  // partial table is never published. When the routes' target capacities
+  // exceed Q, routes with the highest expected fallback cost (unique live
+  // key count) are restored first.
+  {
+    const uint64_t q_limit =
+        options_.route_capacity_limit != 0
+            ? options_.route_capacity_limit
+            : std::numeric_limits<uint64_t>::max();
+    capacity_ = CapacityCoordinator::Create(q_limit);
+    // Recovery admission is a foreground, sequential transaction (no
+    // reader exists before this function publishes), so tokens become
+    // resident directly.
+    RouteCapacityEnv recovery_env;
+    recovery_env.initial_capacity = options_.route_initial_capacity;
+    recovery_env.growth_factor = options_.route_growth_factor;
+    recovery_env.target_load_factor_pct =
+        options_.route_target_load_factor_pct;
+    recovery_env.reserve = [this](uint64_t route, uint64_t cap) {
+      return capacity_->TryReserveResident(route, cap);
+    };
+    RouteStateManager recovery_builder(options_.slab_hash_seed,
+                                       recovery_env);
+
+    // Pass 3a: exact unique live key count per route (preflight-equivalent
+    // replay of the canonical state, docs section 10.2).
+    std::vector<std::pair<uint64_t, uint64_t>> order;  // (unique, route)
+    order.reserve(route_count);
+    for (uint64_t route = 0; route < route_count; ++route) {
+      if (recovered_states[route] == nullptr) continue;
+      std::unordered_map<std::string, KSE> live;
+      RouteStateManager::CollectLiveKeys(*recovered_states[route], &live);
+      order.emplace_back(live.size(), route);
+    }
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+              });
+
+    // Pass 3b: admit routes in priority order until the shared budget Q is
+    // exhausted.
+    uint64_t admitted_capacity = 0;
+    for (const auto& item : order) {
+      const uint64_t route = item.second;
+      const uint64_t required =
+          recovery_builder.BuildCapacityFor(item.first);
+      if (admitted_capacity > q_limit ||
+          required > q_limit - admitted_capacity) {
+        // Not funded: publish Untrusted/nullptr; the background monitor
+        // rebuilds it once capacity frees up (docs section 10.5 step 4).
+        std::shared_ptr<const RouteState> untrusted;
+        RouteStateManager::ApplyTrustLoss(recovered_states[route].get(),
+                                          route, &untrusted);
+        snapshot->SetRouteState(route, std::move(untrusted));
+        continue;
+      }
+      std::vector<RouteKeyEntry> live;
+      {
+        std::unordered_map<std::string, KSE> live_map;
+        RouteStateManager::CollectLiveKeys(*recovered_states[route], &live_map);
+        live.reserve(live_map.size());
+        for (const auto& entry : live_map) {
+          live.push_back(RouteKeyEntry{entry.first, entry.second});
+        }
+      }
+      std::shared_ptr<const RouteState> built;
+      s = recovery_builder.BuildInitialCuckoo(route,
+                                              recovered_states[route].get(),
+                                              live, &built);
+      if (!s.ok()) return s;
+      admitted_capacity += built->cuckoo_capacity;
+      snapshot->SetRouteState(route, std::move(built));
+    }
+  }
 
   // ---- recovery publication validation (docs/
   // epoch_publication_consistency.md section 9.3): the DB opens only with a

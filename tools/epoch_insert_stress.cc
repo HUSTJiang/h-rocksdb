@@ -68,7 +68,7 @@ void DumpFailedKey(DB* db, const std::string& key) {
   const SlabKeyHash hash = SlabHash(lookup_key, engine->route_states()->hash_seed());
   const SlabLookupResult hit = state->cuckoo->Lookup(lookup_key, hash);
   fprintf(stderr, "  cuckoo found=%d trusted=%d kse=%u shift=%llu\n",
-          hit.found, state->cuckoo_trusted, static_cast<unsigned>(hit.kse),
+          hit.found, state->cuckoo_trusted(), static_cast<unsigned>(hit.kse),
           static_cast<unsigned long long>(state->sink_shift));
   if (hit.found) {
     const KeyLocation loc = snapshot->LocateKse(route, hit.kse);

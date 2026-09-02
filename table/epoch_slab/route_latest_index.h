@@ -22,9 +22,10 @@ namespace epoch {
 // uint32_t: fingerprint16 + KSE16. Bucket position supplies additional hash
 // identity without storing a full key/hash/file number per entry.
 //
-// Readers perform a fixed probe (one direct stash cell and two four-slot
-// buckets). Writers are serialized by the route CAS gate and update atomic
-// slots while the route publication sequence is odd.
+// Readers perform a fixed probe (two four-slot candidate buckets plus a
+// bounded open-addressed overflow). Writers are serialized by the route
+// publication gate and only detach the chunks they actually change; the
+// published index is never mutated in place.
 class RouteLatestIndex {
  public:
   struct Change {
@@ -36,6 +37,17 @@ class RouteLatestIndex {
     // journal. This disambiguates an update from a new key sharing a tag
     // without storing a full-key directory in the Cuckoo read plane.
     bool key_exists = false;
+  };
+
+  // One attributable insertion failure (docs/
+  // epoch_get_and_cuckoo_capacity_design.md section 6.2): the candidate
+  // bucket pair b1/b2 of the key that could not be inserted. Both buckets
+  // must be marked dirty, because the failure proves that the whole
+  // candidate group cannot safely represent the key.
+  struct InsertFailure {
+    SlabKeyHash hash;
+    uint64_t first_bucket = 0;
+    uint64_t second_bucket = 0;
   };
 
   RouteLatestIndex(uint64_t hash_seed, uint64_t reserve_entries = 0);
@@ -50,7 +62,20 @@ class RouteLatestIndex {
 
   SlabLookupResult Lookup(const Slice& key, const SlabKeyHash& hash) const;
   Status Apply(const std::vector<Change>& changes);
+  // Same as above, but collects every attributable insertion failure instead
+  // of stopping at the first one. Remaining changes are still applied after
+  // a failure so the dirty marking covers exactly the keys that are missing.
+  Status Apply(const std::vector<Change>& changes,
+               std::vector<InsertFailure>* failures);
   uint64_t NumEntries() const { return entry_count_; }
+  // Declared logical entry capacity of this table generation (the
+  // reserve_entries value it was constructed with).
+  uint64_t Capacity() const { return capacity_; }
+  uint64_t bucket_count() const { return bucket_count_; }
+  // Candidate buckets b1 = FirstBucket(hash.low64),
+  // b2 = AlternateBucket(b1, tag) (docs section 6.2).
+  void CandidateBuckets(const SlabKeyHash& hash, uint64_t* b1,
+                        uint64_t* b2) const;
   uint64_t EstimatedBytes() const;
   uint64_t SlotBytes() const { return slot_count_ * sizeof(uint32_t); }
   uint64_t SlotCount() const { return slot_count_; }
@@ -129,11 +154,13 @@ class RouteLatestIndex {
   bool FindPayload(const SlabKeyHash& hash, uint16_t tag,
                    uint64_t* slot_index, bool* in_stash) const;
   bool InsertIntoBuckets(uint64_t first, uint64_t second, uint32_t payload);
-  bool InsertPayload(const SlabKeyHash& hash, uint32_t payload);
+  bool InsertPayload(const SlabKeyHash& hash, uint32_t payload,
+                     uint64_t* out_first, uint64_t* out_second);
   static std::string HashKey(const SlabKeyHash& hash);
   static SlabKeyHash HashFromKey(const std::string& key);
 
   uint64_t hash_seed_ = 0;
+  uint64_t capacity_ = 0;
   uint64_t bucket_count_ = 0;
   uint64_t slot_count_ = 0;
   // Immutable persistent chunk directories. Missing chunks represent zeroed

@@ -395,10 +395,10 @@ Crequired >= ceil(unique_live_keys / 0.90)
 
 ### 7.2 共享总容量
 
-若用户未显式配置：
+若用户未显式配置，或显式设置 `Q=0`：
 
 ```text
-Q = route_count * C0 * 2
+Q = unlimited
 ```
 
 `Q` 是所有 route 共享的 capacity budget。没有任何 route 预先独占配额，避免局部热 route 因固定小上限提前击穿。
