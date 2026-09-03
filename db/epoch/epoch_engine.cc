@@ -794,6 +794,8 @@ Status EpochEngine::InstallPrestageScatterLocked(
     EpochManifestRecord rec;
     rec.kind = ManifestRecordKind::kRouteDelta;
     rec.route_delta = std::move(payload);
+    rec.route_delta.cuckoo_capacity =
+        next->route_state(item.first)->cuckoo_capacity;
     records->push_back(std::move(rec));
   }
 
@@ -941,6 +943,8 @@ Status EpochEngine::FinalizeFlushBatchLocked(
       EpochManifestRecord rec;
       rec.kind = ManifestRecordKind::kRouteDelta;
       rec.route_delta = std::move(payload);
+      rec.route_delta.cuckoo_capacity =
+          next->route_state(route)->cuckoo_capacity;
       records.push_back(std::move(rec));
     }
     // Routes that only receive tombstones still need their delta recorded.
@@ -972,6 +976,8 @@ Status EpochEngine::FinalizeFlushBatchLocked(
       EpochManifestRecord rec;
       rec.kind = ManifestRecordKind::kRouteDelta;
       rec.route_delta = std::move(payload);
+      rec.route_delta.cuckoo_capacity =
+          next->route_state(item.first)->cuckoo_capacity;
       records.push_back(std::move(rec));
     }
     delta->route_tombstones.clear();
@@ -1835,7 +1841,9 @@ bool EpochEngine::AdmitRebuildJob(const PreflightResult& pre) {
     job.route = pre.route;
     job.source_generation = pre.captured_generation;
     job.build_capacity = pre.build_capacity;
-    job.is_grow = pre.is_grow;
+    job.kind = pre.is_grow ? RouteRebuildJob::Kind::kGrow
+                           : RouteRebuildJob::Kind::kRebuild;
+    job.source_capacity = 0;
     job.reservation = std::move(reservation);
     job.captured_keys = pre.live_keys;
     job.captured_generation = pre.captured_generation;
@@ -1854,11 +1862,25 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
   uint64_t caught_up_generation = job->captured_generation;
   // Live-key image for the compacted canonical log: the exact current key
   // set is captured keys + catch-up changes (see the ring replay invariants
-  // in RouteStateManager::CollectLiveKeys).
+  // in RouteStateManager::CollectLiveKeys). Keyed by the 128-bit hash
+  // identity the index uses for collision ownership (docs
+  // route_cuckoo_collision_and_shrink_design.md section 4).
+  const uint64_t hash_seed = route_states_->hash_seed();
+  auto identity_of = [hash_seed](const std::string& slab_key) {
+    const SlabKeyHash hash = SlabHash(slab_key, hash_seed);
+    std::string identity(sizeof(hash.low64) + sizeof(hash.high64), '\0');
+    std::memcpy(identity.data(), &hash.low64, sizeof(hash.low64));
+    std::memcpy(identity.data() + sizeof(hash.low64), &hash.high64,
+                sizeof(hash.high64));
+    return identity;
+  };
   std::unordered_map<std::string, KSE> live;
   live.reserve(job->captured_keys.size() * 2 + 1);
+  std::unordered_map<std::string, KSE> live_by_identity;
+  live_by_identity.reserve(job->captured_keys.size() * 2 + 1);
   for (const auto& entry : job->captured_keys) {
     live.emplace(entry.key, entry.kse);
+    live_by_identity.emplace(identity_of(entry.key), entry.kse);
   }
   auto apply_changes = [&](const std::vector<RouteCuckooChange>& changes,
                            std::vector<RouteLatestIndex::InsertFailure>* f,
@@ -1870,14 +1892,37 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
       cuckoo_changes.push_back(RouteLatestIndex::Change{
           change.key, change.kse, change.remove, false, false});
     }
-    Status s = cuckoo->Apply(cuckoo_changes, f);
+    // The tracked live-key image answers collision ownership questions
+    // exactly (docs/route_cuckoo_collision_and_shrink_design.md section 4).
+    std::function<bool(const std::string&, KSE*)> is_live =
+        [&live_by_identity](const std::string& key, KSE* kse) {
+          const auto it = live_by_identity.find(key);
+          if (it == live_by_identity.end()) return false;
+          *kse = it->second;
+          return true;
+        };
+    std::vector<CollisionGroupId> pendings;
+    RouteLatestIndex::ApplyContext ctx;
+    ctx.failures = f;
+    ctx.pending_discovered = &pendings;
+    ctx.is_live = &is_live;
+    Status s = cuckoo->Apply(cuckoo_changes, &ctx);
     if (!s.ok()) return false;
+    if (!pendings.empty()) {
+      // A group whose member identities are not all recoverable can only be
+      // resolved by a fresh full build over a complete live-key image; this
+      // candidate is discarded and the monitor re-preflights.
+      return false;
+    }
     if (track_live) {
       for (const auto& change : changes) {
+        const std::string identity = identity_of(change.key);
         if (change.remove) {
           live.erase(change.key);
+          live_by_identity.erase(identity);
         } else {
           live[change.key] = change.kse;
+          live_by_identity[identity] = change.kse;
         }
       }
     }
@@ -1943,7 +1988,7 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
       std::vector<RouteLatestIndex::InsertFailure> final_failures;
       if (ok) {
         ok = apply_changes(final_changes, &final_failures,
-                           /*track_live=*/false);
+                           /*track_live=*/true);
         if (ok && !final_failures.empty()) ok = false;
       }
       if (ok) {
@@ -1973,13 +2018,52 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
         metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    if (ok && !job->is_grow && st != nullptr &&
-        st->trust_state == RouteTrustState::kAvailable) {
-      // The route became Available through some other publication; the
-      // candidate is dropped (should not happen with inflight dedup).
+    if (ok && st == nullptr) {
       ok = false;
     }
-    if (ok && st == nullptr) {
+    // Full-build validation (docs/route_cuckoo_collision_and_shrink_design.md
+    // section 8 step 9): every live key must be represented, with no insertion
+    // failure remnant, no pending collision group and a clean dirty set. The
+    // dirty set is clean by construction (nullptr on success); the entry
+    // count and pending state are checked explicitly here.
+    if (ok) {
+      if (cuckoo == nullptr ||
+          cuckoo->PendingGroupCount() != 0 ||
+          cuckoo->NumEntries() != live.size()) {
+        ok = false;
+      }
+    }
+    if (ok && job->kind == RouteRebuildJob::Kind::kShrink) {
+      // Shrink publication validation (docs
+      // route_cuckoo_collision_and_shrink_design.md sections 8 and 9): the
+      // source must still be Available at the same committed tier, and both
+      // capacity conditions are re-checked against the final live set.
+      // Cancelled candidates keep the old table; a new sink is required to
+      // try again.
+      if (st->trust_state != RouteTrustState::kAvailable ||
+          st->cuckoo_capacity != job->source_capacity) {
+        ok = false;
+        metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        const uint64_t final_live = live.size();
+        // A racing flush may have lifted the live count back over the 35%
+        // trigger (docs section 9).
+        if (final_live * 100 >= job->source_capacity * 35) {
+          ok = false;
+          metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+        }
+        // The target must never be pushed past the grow watermark.
+        if (ok && final_live * 100 > job->build_capacity * 90) {
+          ok = false;
+          metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+    if (ok && job->kind != RouteRebuildJob::Kind::kGrow &&
+        st->trust_state == RouteTrustState::kAvailable &&
+        job->kind == RouteRebuildJob::Kind::kRebuild) {
+      // The route became Available through some other publication; the
+      // candidate is dropped (should not happen with inflight dedup).
       ok = false;
     }
     if (ok) {
@@ -1996,27 +2080,50 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
       new_state->keys = compacted_log;
       next->SetRouteState(job->route,
                           std::shared_ptr<const RouteState>(new_state));
-      PublishSnapshotLocked(std::move(next));
-      std::vector<RouteCapacityTransition> transitions;
-      transitions.push_back(RouteCapacityTransition{
-          job->route, st->cuckoo_token, job->reservation});
-      ApplyCapacityTransitions(transitions);
-      SuperVersionContext sv_context(/*create_superversion=*/true);
-      db_->InstallSuperVersionAndScheduleWork(
-          cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
-      sv_context.Clean();
-      MaybeUpdateBackpressureLocked();
-      status = Status::OK();
+      // The committed tier enters the Manifest in the same transaction
+      // (docs section 11): a capacity-only route delta. Recovery must
+      // never rebuild a route below a committed tier, so grow and rebuild
+      // publications record their tier as well.
+      Status persist = PersistRouteCapacityLocked(job->route,
+                                                  job->build_capacity);
+      if (!persist.ok()) {
+        // Manifest failure: the publication is aborted wholesale; the old
+        // table stays resident and the reservation is released below.
+        ok = false;
+        metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        PublishSnapshotLocked(std::move(next));
+        std::vector<RouteCapacityTransition> transitions;
+        transitions.push_back(RouteCapacityTransition{
+            job->route, st->cuckoo_token, job->reservation});
+        ApplyCapacityTransitions(transitions);
+        SuperVersionContext sv_context(/*create_superversion=*/true);
+        db_->InstallSuperVersionAndScheduleWork(
+            cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
+        sv_context.Clean();
+        MaybeUpdateBackpressureLocked();
+      }
+      if (ok) {
+        status = Status::OK();
+      } else {
+        status = Status::Busy("epoch engine: rebuild publish aborted");
+      }
     } else {
       status = Status::Busy("epoch engine: rebuild publish aborted");
     }
   }
 
   if (status.ok()) {
-    if (job->is_grow) {
-      metrics_.grow_success.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      metrics_.rebuild_success.fetch_add(1, std::memory_order_relaxed);
+    switch (job->kind) {
+      case RouteRebuildJob::Kind::kGrow:
+        metrics_.grow_success.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case RouteRebuildJob::Kind::kShrink:
+        metrics_.shrink_success.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case RouteRebuildJob::Kind::kRebuild:
+        metrics_.rebuild_success.fetch_add(1, std::memory_order_relaxed);
+        break;
     }
   } else {
     if (job->reservation != nullptr && capacity_ != nullptr &&
@@ -2024,9 +2131,136 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
       capacity_->ReleaseBuild(job->reservation.get());
     }
     job->reservation.reset();
-    metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+    if (job->kind == RouteRebuildJob::Kind::kShrink) {
+      metrics_.shrink_failure.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   return status.ok();
+}
+
+Status EpochEngine::PersistRouteCapacityLocked(uint64_t route,
+                                               uint64_t capacity) {
+  // Writer gate + DB mutex held. One capacity-only route delta carries the
+  // committed tier into the Manifest (docs
+  // route_cuckoo_collision_and_shrink_design.md section 11); the sink/shift
+  // fields stay zero so replay treats it as a pure capacity update.
+  EpochManifestRecord record;
+  record.kind = ManifestRecordKind::kRouteDelta;
+  record.route_delta.route = route;
+  record.route_delta.cuckoo_capacity = capacity;
+  const uint64_t record_seq = next_record_seq_.fetch_add(1);
+  record.record_seq = record_seq;
+  std::vector<EpochManifestRecord> records;
+  records.push_back(std::move(record));
+  std::string blob;
+  EncodeRecords(records, &blob);
+  if (blob.empty()) return Status::OK();
+  VersionEdit edit;
+  edit.SetEpochSlabRecords(blob);
+  return db_->versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
+                                     &edit, &db_->mutex_,
+                                     db_->directories_.GetDbDir());
+}
+
+void EpochEngine::ProcessShrinkHints(
+    const std::shared_ptr<const EpochSnapshot>& snapshot) {
+  std::vector<ShrinkHint> hints;
+  {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    hints.reserve(shrink_hints_.size());
+    for (const auto& item : shrink_hints_) hints.push_back(item.second);
+  }
+  for (const ShrinkHint& hint : hints) {
+    const RouteState* st = snapshot->route_state(hint.route);
+    auto drop_hint = [&]() {
+      std::lock_guard<std::mutex> cl(capacity_mu_);
+      shrink_hints_.erase(hint.route);
+    };
+    // The hint is valid only against the exact post-sink state it was
+    // created from (docs section 8 step 2): unchanged generation and
+    // capacity, Available, resident table. Anything else is stale - a new
+    // sink creates a fresh hint.
+    if (st == nullptr || st->trust_state != RouteTrustState::kAvailable ||
+        st->cuckoo == nullptr ||
+        st->generation != hint.post_sink_generation ||
+        st->cuckoo_capacity != hint.current_capacity) {
+      drop_hint();
+      metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> cl(capacity_mu_);
+      if (rebuild_jobs_.count(hint.route) != 0) {
+        // grow/rebuild/shrink already running for the route: no second
+        // candidate (docs section 9).
+        shrink_hints_.erase(hint.route);
+        metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+    }
+    const std::vector<RouteKeyEntry> live_keys =
+        RouteStateManager::DedupLiveKeys(*st);
+    const uint64_t live = live_keys.size();
+    const uint64_t current_capacity = st->cuckoo_capacity;
+    const uint64_t c0 = route_states_->env().initial_capacity;
+    if (current_capacity <= c0 || live * 100 >= current_capacity * 35) {
+      // The route no longer satisfies the trigger (a racing flush lifted
+      // the load, or the table is already at C0): cancel (docs section 9).
+      drop_hint();
+      metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    const uint64_t target = route_states_->ShrinkTargetCapacity(
+        current_capacity, live);
+    if (target == 0) {
+      drop_hint();
+      metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    // Shrink builds use hard-limit admission: the publication immediately
+    // retires the replaced generation, but the accounted total may still
+    // never exceed 100% Q (docs section 12).
+    auto reservation = capacity_->TryReserveBuild(
+        hint.route, target, BuildAdmission::kShrink);
+    if (reservation == nullptr) {
+      // Reservation failure only defers the shrink; the hint stays valid
+      // and is retried when capacity frees up (docs section 8).
+      metrics_.capacity_admission_failure.fetch_add(1,
+                                                    std::memory_order_relaxed);
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> cl(capacity_mu_);
+      if (rebuild_jobs_.count(hint.route) != 0) {
+        shrink_hints_.erase(hint.route);
+        metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      shrink_hints_.erase(hint.route);  // one attempt per hint (docs section 6)
+      RouteRebuildJob& job = rebuild_jobs_[hint.route];
+      job.route = hint.route;
+      job.source_generation = hint.post_sink_generation;
+      job.build_capacity = target;
+      job.kind = RouteRebuildJob::Kind::kShrink;
+      job.source_capacity = current_capacity;
+      job.reservation = std::move(reservation);
+      job.captured_keys = live_keys;
+      job.captured_generation = hint.post_sink_generation;
+    }
+    RouteRebuildJob job_copy;
+    {
+      std::lock_guard<std::mutex> cl(capacity_mu_);
+      auto it = rebuild_jobs_.find(hint.route);
+      if (it == rebuild_jobs_.end()) continue;
+      job_copy = std::move(it->second);
+      rebuild_jobs_.erase(it);
+    }
+    BuildAndPublishRebuildJob(&job_copy);
+    // One shrink per monitor pass.
+    return;
+  }
 }
 
 Status EpochEngine::EvictRouteOnce(uint64_t route) {
@@ -2195,7 +2429,13 @@ void EpochEngine::RunCapacityMonitorOnce() {
       ++it;
     }
   }
-  if (best_route == std::numeric_limits<uint64_t>::max()) return;
+  if (best_route == std::numeric_limits<uint64_t>::max()) {
+    // No trust-rebuild/grow candidate: sink-created shrink hints get their
+    // chance, so an opportunistic shrink can never delay a correctness
+    // rebuild (docs/route_cuckoo_collision_and_shrink_design.md section 9).
+    ProcessShrinkHints(snapshot);
+    return;
+  }
 
   // 3. Read-only preflight (docs section 10.2): no state change, no
   // reservation, no task.
@@ -2262,6 +2502,14 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
   out.catchup_overflow =
       metrics_.catchup_overflow.load(std::memory_order_relaxed);
   out.grow_success = metrics_.grow_success.load(std::memory_order_relaxed);
+  out.shrink_hint_count =
+      metrics_.shrink_hint_count.load(std::memory_order_relaxed);
+  out.shrink_success =
+      metrics_.shrink_success.load(std::memory_order_relaxed);
+  out.shrink_failure =
+      metrics_.shrink_failure.load(std::memory_order_relaxed);
+  out.shrink_cancelled =
+      metrics_.shrink_cancelled.load(std::memory_order_relaxed);
   if (capacity_ != nullptr) {
     out.capacity_limit_q = capacity_->limit_q();
     out.resident_capacity = capacity_->resident_capacity();
@@ -2583,23 +2831,17 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
         }
       }
       if (fast_path) {
-        // A tag shared by multiple full keys is only a candidate. Never
-        // treat it as a direct hit: the exact side directory is
-        // intentionally outside the fast read plane, so use the ordered
-        // route fallback instead.
-        const bool collision_tag =
-            cuckoo->HasCollisionTag(
-                TagFromHigh64(hash.high64, SlabTagMode::kAligned16));
-        const bool nonrepresentative_collision =
-            cuckoo->IsNonRepresentativeCollision(slab_key, hash);
-        const SlabLookupResult hit =
-            nonrepresentative_collision ? SlabLookupResult{}
-                                        : cuckoo->Lookup(slab_key, hash);
+        // One group-aware probe classifies the authority of the answer
+        // (docs/route_cuckoo_collision_and_shrink_design.md section 3): a
+        // physical or exact-group hit is a direct KSE candidate, a pending
+        // collision group forces the route fallback, and everything else is
+        // an authoritative miss.
+        const RouteLatestIndex::GroupProbe probe = cuckoo->Probe(hash);
 
-        if (hit.found) {
+        if (probe.found) {
           SampledAdd(&metrics_.get_cuckoo_hit);
           // Cuckoo says key exists: locate via KSE and probe the SST.
-          const KeyLocation loc = snap->LocateKse(route, hit.kse);
+          const KeyLocation loc = snap->LocateKse(route, probe.kse);
           if (loc.level < snap->num_levels()) {
             // Non-bottom level: direct SST probe. SstAt() returns nullptr
             // for logical empty slots; they are never probed physically
@@ -2640,12 +2882,12 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
             // the unique bottom range. Re-check bottom at the end.
             need_fallback = true;
           }
-        } else if (collision_tag || nonrepresentative_collision) {
-          // Hash-collision routes are never authoritative: the stored
-          // entry may belong to a different key (the side directory is
-          // outside the fast read plane). Probe the route newest to
-          // oldest instead of terminating
-          // (docs/epoch_publication_consistency.md section 12.6).
+        } else if (probe.kind ==
+                   RouteLatestIndex::GroupProbe::Kind::kPendingGroup) {
+          // The collision group was discovered incrementally and is not
+          // built yet; its buckets are published dirty, so this branch is
+          // defensive only. Never treat the unanswered probe as
+          // authoritative (docs section 4).
           need_fallback = true;
         } else {
           // Authoritative miss (docs section 5.4): both candidate buckets
@@ -3692,6 +3934,15 @@ Status EpochEngine::ApplyTaskDelta(
           &next_state, &apply_info);
       if (!status.ok()) return status;
       RecordTrustLossMetrics(apply_info);
+      if (apply_info.shrink_hint_created) {
+        // A published sink that deleted live entries creates the only
+        // legal shrink opportunity (docs
+        // route_cuckoo_collision_and_shrink_design.md section 7). Merging
+        // per route: the newest hint replaces older ones.
+        std::lock_guard<std::mutex> cl(capacity_mu_);
+        shrink_hints_[route] = apply_info.shrink_hint;
+        metrics_.shrink_hint_count.fetch_add(1, std::memory_order_relaxed);
+      }
       next_states.emplace(route, std::move(next_state));
       const std::shared_ptr<CapacityToken> new_token =
           next_states[route]->cuckoo_token;
@@ -3758,6 +4009,7 @@ Status EpochEngine::ApplyTaskDelta(
       delta.route_delta.route = route;
       delta.route_delta.sink_shift_delta = shift_deltas[route];
       delta.route_delta.deletes = sink_delete_keys[route];
+      delta.route_delta.cuckoo_capacity = next_states[route]->cuckoo_capacity;
       records->push_back(std::move(delta));
       continue;
     }
@@ -4161,8 +4413,11 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
   // ---- pass 2: rebuild every route's canonical state exclusively from
   // authoritative Manifest deltas. No Cuckoo is built here: memory Cuckoos
   // are constructed once per route below under the shared budget
-  // (docs/epoch_get_and_cuckoo_capacity_design.md section 10.5).
+  // (docs/epoch_get_and_cuckoo_capacity_design.md section 10.5). The last
+  // committed capacity tier of each route is captured alongside (docs
+  // route_cuckoo_collision_and_shrink_design.md section 11). ----
   std::vector<std::shared_ptr<const RouteState>> recovered_states(route_count);
+  std::vector<uint64_t> committed_capacity(route_count, 0);
   for (uint64_t route = 0; route < route_count; ++route) {
     std::shared_ptr<const RouteState> state;
 
@@ -4173,6 +4428,9 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
               });
     for (const auto& event : events) {
       const auto& delta = event.delta;
+      if (delta.cuckoo_capacity != 0) {
+        committed_capacity[route] = delta.cuckoo_capacity;
+      }
       if (!delta.inserts.empty() || !delta.tombstones.empty()) {
         std::shared_ptr<const RouteState> next;
         s = RouteStateManager::ApplyRecoveryDelta(
@@ -4323,12 +4581,17 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
               });
 
     // Pass 3b: admit routes in priority order until the shared budget Q is
-    // exhausted.
+    // exhausted. The build capacity is the exact-fit tier or the last
+    // committed Manifest tier, whichever is larger: reopening must never
+    // pick a smaller capacity than a committed publication recorded, which
+    // would be an implicit sink-less shrink (docs
+    // route_cuckoo_collision_and_shrink_design.md section 11).
     uint64_t admitted_capacity = 0;
     for (const auto& item : order) {
       const uint64_t route = item.second;
       const uint64_t required =
-          recovery_builder.BuildCapacityFor(item.first);
+          std::max(recovery_builder.BuildCapacityFor(item.first),
+                   committed_capacity[route]);
       if (admitted_capacity > q_limit ||
           required > q_limit - admitted_capacity) {
         // Not funded: publish Untrusted/nullptr; the background monitor
@@ -4351,7 +4614,8 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       std::shared_ptr<const RouteState> built;
       s = recovery_builder.BuildInitialCuckoo(route,
                                               recovered_states[route].get(),
-                                              live, &built);
+                                              live, &built,
+                                              committed_capacity[route]);
       if (!s.ok()) return s;
       admitted_capacity += built->cuckoo_capacity;
       snapshot->SetRouteState(route, std::move(built));

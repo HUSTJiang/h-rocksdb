@@ -117,6 +117,7 @@ void EncodeRouteDelta(const RouteDeltaPayload& payload, std::string* out) {
     PutLengthPrefixedSlice(out, tombstone.end);
     PutFixed64(out, tombstone.seqno);
   }
+  PutFixed64(out, payload.cuckoo_capacity);
 }
 
 Status DecodeRouteDelta(Slice* in, RouteDeltaPayload* payload) {
@@ -159,6 +160,17 @@ Status DecodeRouteDelta(Slice* in, RouteDeltaPayload* payload) {
     }
     tombstone.start.assign(start.data(), start.size());
     tombstone.end.assign(end.data(), end.size());
+  }
+  if (!GetFixed64(in, &payload->cuckoo_capacity)) {
+    // Backward compatibility: MANIFESTs written before the sink-shrink
+    // design (docs/route_cuckoo_collision_and_shrink_design.md section 11)
+    // carry no capacity tier. An absent tier means "unchanged" (0); recovery
+    // rebuilds at the exact-fit tier instead of failing to open.
+    if (in->empty()) {
+      payload->cuckoo_capacity = 0;
+      return Status::OK();
+    }
+    return Status::Corruption("epoch manifest: truncated route capacity");
   }
   return Status::OK();
 }
@@ -292,6 +304,9 @@ Status BuildManifestSnapshot(const std::vector<EpochManifestRecord>& replay,
     std::map<std::string, KSE> keys;
     std::vector<RouteTombstone> tombstones;
     uint64_t sink_shift = 0;
+    // Latest committed capacity tier of the route Cuckoo (0 = never
+    // recorded). Folding is last-non-zero-wins.
+    uint64_t cuckoo_capacity = 0;
     bool touched = false;
   };
   using Partition = std::pair<int, uint64_t>;
@@ -325,6 +340,9 @@ Status BuildManifestSnapshot(const std::vector<EpochManifestRecord>& replay,
       RouteImage& route = routes[delta.route];
       route.touched = true;
       route.sink_shift += delta.sink_shift_delta;
+      if (delta.cuckoo_capacity != 0) {
+        route.cuckoo_capacity = delta.cuckoo_capacity;
+      }
       for (const auto& entry : delta.inserts) {
         route.keys[entry.key] = entry.kse;
       }
@@ -405,6 +423,7 @@ Status BuildManifestSnapshot(const std::vector<EpochManifestRecord>& replay,
     record.record_seq = max_seq;
     record.route_delta.route = item.first;
     record.route_delta.sink_shift_delta = image.sink_shift;
+    record.route_delta.cuckoo_capacity = image.cuckoo_capacity;
     record.route_delta.tombstones = std::move(image.tombstones);
     record.route_delta.inserts.reserve(image.keys.size());
     for (auto& entry : image.keys) {

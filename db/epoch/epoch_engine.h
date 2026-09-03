@@ -116,6 +116,11 @@ struct EpochEngineMetrics {
   uint64_t catchup_overflow = 0;
   uint64_t grow_success = 0;
   uint64_t rebuild_inflight = 0;
+  // ---- sink shrink (docs/route_cuckoo_collision_and_shrink_design.md) ----
+  uint64_t shrink_hint_count = 0;
+  uint64_t shrink_success = 0;
+  uint64_t shrink_failure = 0;
+  uint64_t shrink_cancelled = 0;
   // ---- compaction coordinator (docs/compaction_optimization_design.md
   // section 12) ----
   uint64_t plan_count = 0;
@@ -451,6 +456,21 @@ class EpochEngine {
   const RouteState* TEST_RouteState(uint64_t route) const {
     return current_snapshot()->route_state(route);
   }
+  // Test hook: number of routes currently holding an unconsumed sink
+  // shrink hint (docs/route_cuckoo_collision_and_shrink_design.md section 7).
+  uint64_t TEST_PendingShrinkHints() const {
+    std::lock_guard<std::mutex> cl(capacity_mu_);
+    return shrink_hints_.size();
+  }
+  // Test hook: reserve build capacity directly to simulate external budget
+  // pressure (shrink admission tests). The caller owns the token.
+  std::shared_ptr<CapacityToken> TEST_ReserveBuild(uint64_t route,
+                                                   uint64_t capacity) {
+    return capacity_ == nullptr
+               ? nullptr
+               : capacity_->TryReserveBuild(route, capacity,
+                                            BuildAdmission::kForeground);
+  }
 
   // Test hook: the currently published immutable PreStage view (nullptr
   // when the buffer is disabled or nothing has been published yet).
@@ -507,16 +527,22 @@ class EpochEngine {
  private:
   friend class EpochFlushContext::Impl;
 
-  // Formal rebuild/grow job: at most one per route (rebuild_inflight dedup,
-  // docs section 10.3). Guarded by capacity_mu_.
+  // Formal rebuild/grow/shrink job: at most one per route (rebuild_inflight
+  // dedup, docs section 10.3). Guarded by capacity_mu_.
   struct RouteRebuildJob {
+    enum class Kind : uint8_t { kRebuild = 0, kGrow = 1, kShrink = 2 };
     uint64_t route = 0;
     uint64_t source_generation = 0;
     uint64_t build_capacity = 0;
-    bool is_grow = false;
+    Kind kind = Kind::kRebuild;
+    // Shrink only: the source generation's capacity tier, against which the
+    // 35% re-validation runs (docs/route_cuckoo_collision_and_shrink_design.md
+    // section 9).
+    uint64_t source_capacity = 0;
     std::shared_ptr<CapacityToken> reservation;  // kBuild account
     std::vector<RouteKeyEntry> captured_keys;    // preflight live-key set
     uint64_t captured_generation = 0;
+    bool is_grow() const { return kind == Kind::kGrow; }
   };
 
   // ---- compaction coordinator pipeline (design sections 3-8) ----
@@ -614,8 +640,25 @@ class EpochEngine {
   // Builds one table of exactly Cbuild and replays the catch-up deltas.
   // Returns false when the candidate must be discarded (overflow, insert
   // failure, generation gap) - the reservation is released and the route
-  // stays Untrusted (docs section 10.4).
+  // stays Untrusted (docs section 10.4). Handles all three job kinds; a
+  // shrink additionally re-validates the 35%/90% capacity conditions inside
+  // the publication gate and persists the committed tier
+  // (docs/route_cuckoo_collision_and_shrink_design.md sections 8 and 9).
   bool BuildAndPublishRebuildJob(RouteRebuildJob* job);
+  // Consumes at most one sink-created shrink hint per pass: validates the
+  // hint against the latest snapshot (Available source, unchanged
+  // generation and capacity, still below the 35% trigger, no inflight
+  // route job), reserves Ctarget = Ccurrent/2^k and hands the job to
+  // BuildAndPublishRebuildJob. A stale or invalid hint is dropped; a
+  // reservation failure defers the hint to a later pass (docs sections
+  // 7-9). Only runs when no trust-rebuild/grow candidate was processed, so
+  // shrink can never delay a correctness rebuild.
+  void ProcessShrinkHints(
+      const std::shared_ptr<const EpochSnapshot>& snapshot);
+  // Persists one committed route capacity tier as a capacity-only Manifest
+  // route delta (writer gate + DB mutex held; docs section 11: only a
+  // committed publication's tier may enter the Manifest).
+  Status PersistRouteCapacityLocked(uint64_t route, uint64_t capacity);
 
   // Whole-route eviction until the accounted capacity drops below the
   // 75% target (docs sections 7.4 and 9.2).
@@ -755,6 +798,10 @@ class EpochEngine {
   std::atomic<bool> capacity_notify_{false};
   std::map<uint64_t, RouteRebuildJob> rebuild_jobs_;
   std::map<uint64_t, std::chrono::steady_clock::time_point> candidate_since_;
+  // Sink-created shrink opportunities (docs
+  // route_cuckoo_collision_and_shrink_design.md section 7), merged by route
+  // (the newest hint replaces older ones). Guarded by capacity_mu_.
+  std::map<uint64_t, ShrinkHint> shrink_hints_;
   // Transitions of the flush batch currently being finalized (writer gate).
   std::vector<RouteCapacityTransition> batch_transitions_;
   // Per-route sampled fallback heat (docs section 9.1).
@@ -780,6 +827,10 @@ class EpochEngine {
     std::atomic<uint64_t> rebuild_failure{0};
     std::atomic<uint64_t> catchup_overflow{0};
     std::atomic<uint64_t> grow_success{0};
+    std::atomic<uint64_t> shrink_hint_count{0};
+    std::atomic<uint64_t> shrink_success{0};
+    std::atomic<uint64_t> shrink_failure{0};
+    std::atomic<uint64_t> shrink_cancelled{0};
     // ---- PreStage buffer ----
     std::atomic<uint64_t> prestage_get_hit{0};
     std::atomic<uint64_t> prestage_get_miss{0};
