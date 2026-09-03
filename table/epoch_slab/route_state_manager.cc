@@ -6,6 +6,8 @@
 #include "table/epoch_slab/route_state_manager.h"
 
 #include <algorithm>
+#include <cstring>
+#include <optional>
 #include <unordered_set>
 
 namespace ROCKSDB_NAMESPACE {
@@ -17,21 +19,21 @@ using TombstoneList = std::vector<RouteTombstone>;
 
 uint64_t CeilDiv(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 
-// Applies the trust transition for a batch of attributable insertion
-// failures (docs/epoch_get_and_cuckoo_capacity_design.md section 6.4):
-// unions the candidate bucket pairs into the dirty bitset and republishes
-// Untrusted once the 40% dirty ratio is reached. On Untrusted the Cuckoo
-// and its token are dropped; a previous generation's token is retired by
-// the caller's publication transaction and a fresh build's reservation is
+// Marks the given candidate bucket pairs dirty and applies the trust
+// transition (docs/epoch_get_and_cuckoo_capacity_design.md section 6.4,
+// docs/route_cuckoo_collision_and_shrink_design.md section 4): republishes
+// Untrusted once the 40% dirty ratio is reached. On Untrusted the Cuckoo and
+// its token are dropped; a previous generation's token is retired by the
+// caller's publication transaction and a fresh build's reservation is
 // released when its dropped shared_ptr dies.
-RouteTrustState TrustAfterFailures(
-    const std::vector<RouteLatestIndex::InsertFailure>& failures,
+RouteTrustState MarkDirtyAndTrust(
+    const std::vector<std::pair<uint64_t, uint64_t>>& bucket_pairs,
     const std::shared_ptr<DirtyBucketBitset>& bitset,
     std::shared_ptr<RouteLatestIndex>* cuckoo,
     std::shared_ptr<CapacityToken>* token, RouteApplyInfo* info) {
-  for (const auto& failure : failures) {
-    bitset->Mark(failure.first_bucket);
-    bitset->Mark(failure.second_bucket);
+  for (const auto& pair : bucket_pairs) {
+    bitset->Mark(pair.first);
+    bitset->Mark(pair.second);
   }
   const uint64_t dirty_count = bitset->PopCount();
   info->new_dirty_buckets = dirty_count;
@@ -65,6 +67,50 @@ std::shared_ptr<CapacityToken> ReserveInitial(const RouteCapacityEnv& env,
   return CapacityToken::MakeUnmanaged(route, capacity);
 }
 
+// Lazily scans the canonical live-key image the first time an ambiguous
+// change needs update-vs-new-key classification; later queries are map
+// lookups. The image is keyed by the 128-bit hash identity the index uses
+// for collision ownership. Batches that discover ambiguous changes
+// therefore scan the canonical image exactly once (docs
+// route_cuckoo_collision_and_shrink_design.md section 4).
+class LazyLiveImage {
+ public:
+  LazyLiveImage(const RouteState* old_state, uint64_t hash_seed,
+                uint64_t* scan_counter)
+      : old_state_(old_state), hash_seed_(hash_seed),
+        scan_counter_(scan_counter) {}
+
+  bool operator()(const std::string& identity, KSE* kse) {
+    if (!image_.has_value()) {
+      image_.emplace();
+      if (old_state_ != nullptr) {
+        std::unordered_map<std::string, KSE> live;
+        RouteStateManager::CollectLiveKeys(*old_state_, &live);
+        for (const auto& item : live) {
+          const SlabKeyHash hash = SlabHash(item.first, hash_seed_);
+          std::string hash_identity(sizeof(hash.low64) + sizeof(hash.high64),
+                                    '\0');
+          std::memcpy(hash_identity.data(), &hash.low64, sizeof(hash.low64));
+          std::memcpy(hash_identity.data() + sizeof(hash.low64), &hash.high64,
+                      sizeof(hash.high64));
+          image_->emplace(std::move(hash_identity), item.second);
+        }
+      }
+      if (scan_counter_ != nullptr) ++*scan_counter_;
+    }
+    const auto it = image_->find(identity);
+    if (it == image_->end()) return false;
+    *kse = it->second;
+    return true;
+  }
+
+ private:
+  const RouteState* old_state_;
+  uint64_t hash_seed_;
+  uint64_t* scan_counter_;
+  std::optional<std::unordered_map<std::string, KSE>> image_;
+};
+
 }  // namespace
 
 std::shared_ptr<RouteLatestIndex> RouteStateManager::BuildCuckoo(
@@ -77,11 +123,32 @@ std::shared_ptr<RouteLatestIndex> RouteStateManager::BuildCuckoo(
   if (!raw_entries.empty()) {
     std::vector<RouteLatestIndex::Change> changes;
     changes.reserve(raw_entries.size());
+    // Identity -> KSE image of the batch itself: a full build knows every
+    // live identity, so ambiguous ownership questions are answered exactly
+    // and no group ever enters the pending state (docs section 4).
+    std::unordered_map<std::string, KSE> image;
+    image.reserve(raw_entries.size() * 2 + 1);
     for (const auto& entry : raw_entries) {
       changes.push_back(
           RouteLatestIndex::Change{entry.key, entry.kse, false, false, false});
+      const SlabKeyHash hash = SlabHash(entry.key, hash_seed);
+      std::string identity(sizeof(hash.low64) + sizeof(hash.high64), '\0');
+      std::memcpy(identity.data(), &hash.low64, sizeof(hash.low64));
+      std::memcpy(identity.data() + sizeof(hash.low64), &hash.high64,
+                  sizeof(hash.high64));
+      image.emplace(std::move(identity), entry.kse);
     }
-    Status s = index->Apply(changes, failures);
+    std::function<bool(const std::string&, KSE*)> is_live =
+        [&image](const std::string& identity, KSE* kse) {
+          const auto it = image.find(identity);
+          if (it == image.end()) return false;
+          *kse = it->second;
+          return true;
+        };
+    RouteLatestIndex::ApplyContext ctx;
+    ctx.failures = failures;
+    ctx.is_live = &is_live;
+    Status s = index->Apply(changes, &ctx);
     if (!s.ok()) {
       // Unattributable failure (structural): the caller must publish
       // Untrusted and discard the index.
@@ -157,6 +224,14 @@ Status RouteStateManager::ApplyFlush(const RouteState* old_state,
         old_state != nullptr ? old_state->tombstones : nullptr;
   }
 
+  // Canonical live-key image for collision ownership classification; the
+  // scan happens lazily, at most once per batch (docs section 4).
+  LazyLiveImage live_image(old_state, hash_seed_, &canonical_image_scans_);
+  std::function<bool(const std::string&, KSE*)> is_live =
+      [&live_image](const std::string& identity, KSE* kse) {
+        return live_image(identity, kse);
+      };
+
   // ---- Cuckoo delta ----
   std::vector<RouteCuckooChange> ring_changes;
 
@@ -194,9 +269,14 @@ Status RouteStateManager::ApplyFlush(const RouteState* old_state,
         state->cuckoo_capacity = capacity;
         if (!failures.empty()) {
           info->insert_failed = true;
+          std::vector<std::pair<uint64_t, uint64_t>> pairs;
+          pairs.reserve(failures.size());
+          for (const auto& failure : failures) {
+            pairs.emplace_back(failure.first_bucket, failure.second_bucket);
+          }
           auto bitset = DirtySetFor(nullptr, cuckoo.get());
           state->trust_state =
-              TrustAfterFailures(failures, bitset, &cuckoo, &token, info);
+              MarkDirtyAndTrust(pairs, bitset, &cuckoo, &token, info);
           if (state->trust_state == RouteTrustState::kUntrusted) {
             state->cuckoo = nullptr;
             state->cuckoo_token = nullptr;
@@ -229,7 +309,12 @@ Status RouteStateManager::ApplyFlush(const RouteState* old_state,
             RouteCuckooChange{insert.key, insert.kse, false});
       }
       std::vector<RouteLatestIndex::InsertFailure> failures;
-      Status s = cuckoo->Apply(changes, &failures);
+      std::vector<CollisionGroupId> pendings;
+      RouteLatestIndex::ApplyContext ctx;
+      ctx.failures = &failures;
+      ctx.pending_discovered = &pendings;
+      ctx.is_live = &is_live;
+      Status s = cuckoo->Apply(changes, &ctx);
       if (!s.ok()) {
         // Unattributable failure: the whole route loses trust
         // (docs section 6.2).
@@ -241,11 +326,22 @@ Status RouteStateManager::ApplyFlush(const RouteState* old_state,
         state->cuckoo_capacity = 0;
         state->dirty_buckets = nullptr;
         info->became_untrusted = true;
-      } else if (!failures.empty()) {
-        info->insert_failed = true;
+      } else if (!failures.empty() || !pendings.empty()) {
+        info->insert_failed = !failures.empty();
+        info->collision_pending_groups = pendings.size();
+        std::vector<std::pair<uint64_t, uint64_t>> pairs;
+        pairs.reserve(failures.size() + pendings.size());
+        for (const auto& failure : failures) {
+          pairs.emplace_back(failure.first_bucket, failure.second_bucket);
+        }
+        for (const auto& group : pendings) {
+          // Both buckets of a pending collision group force the route-local
+          // fallback until a full build resolves the group (docs section 4).
+          pairs.emplace_back(group.low_bucket, group.high_bucket);
+        }
         auto bitset = DirtySetFor(old_state, cuckoo.get());
         state->trust_state =
-            TrustAfterFailures(failures, bitset, &cuckoo, &token, info);
+            MarkDirtyAndTrust(pairs, bitset, &cuckoo, &token, info);
         if (state->trust_state == RouteTrustState::kUntrusted) {
           state->cuckoo = nullptr;
           state->cuckoo_token = nullptr;
@@ -296,7 +392,25 @@ Status RouteStateManager::ApplySink(const RouteState* old_state,
           ? old_state->trust_state
           : RouteTrustState::kAvailable;
 
+  // Live entries actually removed from the resident Cuckoo decide whether
+  // this sink creates a shrink opportunity (docs section 7). A key that is
+  // not resident (already sunk, or never inserted) is not a deletion.
+  uint64_t deleted_live = 0;
+  std::unordered_set<std::string> unique_deletes;
+  unique_deletes.reserve(delete_keys.size() * 2 + 1);
+  if (old_state != nullptr && old_state->cuckoo != nullptr) {
+    for (const auto& key : delete_keys) {
+      if (!unique_deletes.insert(key).second) continue;
+      const SlabKeyHash hash = SlabHash(key, hash_seed_);
+      if (old_state->cuckoo->Lookup(key, hash).found) ++deleted_live;
+    }
+  } else {
+    for (const auto& key : delete_keys) unique_deletes.insert(key);
+  }
+  info->sink_deleted_live_entries = deleted_live;
+
   std::vector<RouteCuckooChange> ring_changes;
+  const std::vector<std::string>& applied_deletes = delete_keys;
 
   // Sink deletions are canonical history even for untrusted routes; rebuilds
   // must not resurrect keys already sunk to bottom.
@@ -312,6 +426,14 @@ Status RouteStateManager::ApplySink(const RouteState* old_state,
     key_node->prev = state->keys;
     state->keys = std::move(key_node);
   }
+
+  // Canonical live-key image for ownership-checked cuckoo removals; the
+  // scan happens lazily, at most once per batch (docs section 4).
+  LazyLiveImage live_image(old_state, hash_seed_, &canonical_image_scans_);
+  std::function<bool(const std::string&, KSE*)> is_live =
+      [&live_image](const std::string& identity, KSE* kse) {
+        return live_image(identity, kse);
+      };
 
   if (old_state == nullptr) {
     // A logical-empty sink on a fresh route materializes the initial state
@@ -333,16 +455,18 @@ Status RouteStateManager::ApplySink(const RouteState* old_state,
         state->trust_state = RouteTrustState::kAvailable;
       }
     }
-  } else if (old_state->cuckoo != nullptr && !delete_keys.empty()) {
+  } else if (old_state->cuckoo != nullptr && !applied_deletes.empty()) {
     auto cuckoo = old_state->cuckoo->Clone();
     std::vector<RouteLatestIndex::Change> changes;
-    changes.reserve(delete_keys.size());
-    ring_changes.reserve(delete_keys.size());
-    for (const auto& key : delete_keys) {
+    changes.reserve(applied_deletes.size());
+    ring_changes.reserve(applied_deletes.size());
+    for (const auto& key : applied_deletes) {
       changes.push_back(RouteLatestIndex::Change{key, 0, true, false, false});
       ring_changes.push_back(RouteCuckooChange{key, 0, true});
     }
-    Status s = cuckoo->Apply(changes);
+    RouteLatestIndex::ApplyContext ctx;
+    ctx.is_live = &is_live;
+    Status s = cuckoo->Apply(changes, &ctx);
     if (!s.ok()) {
       // Unattributable deletion failure: whole-route trust loss.
       s.PermitUncheckedError();
@@ -363,6 +487,22 @@ Status RouteStateManager::ApplySink(const RouteState* old_state,
     state->cuckoo_token = old_state->cuckoo_token;
     state->cuckoo_capacity = old_state->cuckoo_capacity;
     state->dirty_buckets = old_state->dirty_buckets;
+  }
+
+  // Shrink hint (docs section 7): only a successfully published sink that
+  // actually deleted live entries from the resident Cuckoo creates one. The
+  // monitor re-validates every capacity condition against a fresh snapshot
+  // before it schedules the shrink build.
+  if (state->trust_state == RouteTrustState::kAvailable &&
+      state->cuckoo != nullptr && deleted_live > 0) {
+    const uint64_t post_sink_live =
+        old_state->cuckoo->NumEntries() > deleted_live
+            ? old_state->cuckoo->NumEntries() - deleted_live
+            : 0;
+    info->shrink_hint_created = true;
+    info->shrink_hint = ShrinkHint{route, new_generation,
+                                   state->cuckoo_capacity, post_sink_live,
+                                   deleted_live};
   }
 
   AppendRingDelta(old_state, new_generation, std::move(ring_changes),
@@ -422,9 +562,14 @@ Status RouteStateManager::ApplyRecoveryDelta(
 Status RouteStateManager::BuildInitialCuckoo(
     uint64_t route, const RouteState* canonical,
     const std::vector<RouteKeyEntry>& live_keys,
-    std::shared_ptr<const RouteState>* out) {
+    std::shared_ptr<const RouteState>* out, uint64_t min_capacity) {
   auto state = std::make_shared<RouteState>(*canonical);
-  const uint64_t capacity = BuildCapacityFor(live_keys.size());
+  // A fresh build either covers every live key (Available + clean bitset) or
+  // publishes Untrusted without a table; a stale dirty bitset of the source
+  // generation is never carried over.
+  state->dirty_buckets = nullptr;
+  const uint64_t capacity =
+      std::max(min_capacity, BuildCapacityFor(live_keys.size()));
   auto token = ReserveInitial(env_, route, capacity);
   if (token == nullptr) {
     state->trust_state = RouteTrustState::kUntrusted;
@@ -562,6 +707,24 @@ uint64_t RouteStateManager::NextGrowCapacity(uint64_t current_capacity) const {
 uint64_t RouteStateManager::BuildCapacityFor(uint64_t unique_keys) const {
   return RoundUpCapacity(
       RequiredCapacityFor(unique_keys, env_.target_load_factor_pct));
+}
+
+uint64_t RouteStateManager::ShrinkTargetCapacity(uint64_t current_capacity,
+                                                 uint64_t live_entries) const {
+  const uint64_t c0 =
+      env_.initial_capacity == 0 ? 65536 : env_.initial_capacity;
+  if (current_capacity <= c0) return 0;
+  // Strict trigger: exactly 35% does not shrink (docs section 6).
+  if (live_entries * 100 >= current_capacity * 35) return 0;
+  // The smallest legal power-of-two sub-tier Ccurrent/2^k whose load stays
+  // at most 70%; halving never drops below C0 (docs section 6). One sink
+  // may merge several tiers; the next sink is a separate opportunity.
+  uint64_t target = current_capacity;
+  while (target / 2 >= c0 && live_entries * 100 <= (target / 2) * 70) {
+    target /= 2;
+  }
+  if (target == current_capacity) return 0;
+  return target;
 }
 
 RouteStateStats RouteStateManager::EstimateStats(

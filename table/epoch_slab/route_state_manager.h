@@ -73,6 +73,19 @@ struct RouteCapacityEnv {
   uint32_t target_load_factor_pct = 90;
 };
 
+// One sink-created shrink opportunity
+// (docs/route_cuckoo_collision_and_shrink_design.md section 7). Created only
+// by a successfully published sink that actually deleted live entries from
+// the route Cuckoo; carries no key material. The capacity monitor consumes
+// it and re-validates every condition against a fresh snapshot.
+struct ShrinkHint {
+  uint64_t route = 0;
+  uint64_t post_sink_generation = 0;
+  uint64_t current_capacity = 0;
+  uint64_t post_sink_live_entries = 0;
+  uint64_t deleted_live_entries = 0;
+};
+
 // Diagnostic output of one delta application.
 struct RouteApplyInfo {
   bool built_initial_table = false;
@@ -80,6 +93,16 @@ struct RouteApplyInfo {
   bool became_untrusted = false;
   bool admission_denied = false;
   uint64_t new_dirty_buckets = 0;
+  // Collision groups discovered incrementally whose pre-existing member's
+  // identity is not recoverable; the group's buckets were marked dirty and
+  // the route published PartiallyUntrusted (or Untrusted at the threshold)
+  // until a full build resolves them (docs section 4).
+  uint64_t collision_pending_groups = 0;
+  // Sink outputs: live entries actually deleted from the resident Cuckoo
+  // and the shrink opportunity they created (docs section 7).
+  uint64_t sink_deleted_live_entries = 0;
+  bool shrink_hint_created = false;
+  ShrinkHint shrink_hint;
 };
 
 class RouteStateManager {
@@ -132,9 +155,13 @@ class RouteStateManager {
   // route state and funds it through the capacity environment
   // (docs section 10.5). The result is Available, or Untrusted when the
   // budget cannot fund the table or the fresh build failed unattributably.
+  // `min_capacity` floors the build capacity at a previously committed tier
+  // (docs/route_cuckoo_collision_and_shrink_design.md section 11: reopening
+  // must never pick a smaller capacity than the Manifest recorded).
   Status BuildInitialCuckoo(uint64_t route, const RouteState* canonical,
                             const std::vector<RouteKeyEntry>& live_keys,
-                            std::shared_ptr<const RouteState>* out);
+                            std::shared_ptr<const RouteState>* out,
+                            uint64_t min_capacity = 0);
 
   // Rebuilds a Cuckoo index from a deduplicated live-key set with an exact
   // declared capacity. Attributable failures are reported to the caller.
@@ -168,11 +195,26 @@ class RouteStateManager {
   // Exact build capacity for `unique_keys`, rounded to a legal tier.
   uint64_t BuildCapacityFor(uint64_t unique_keys) const;
 
+  // ---- sink shrink (docs/route_cuckoo_collision_and_shrink_design.md
+  // sections 6 and 8) ----
+
+  // Target capacity of a sink-triggered shrink, or 0 when shrinking is not
+  // allowed. The trigger requires current > C0 and a strict sub-35% load;
+  // the target is the smallest legal power-of-two sub-tier Ccurrent/2^k
+  // (>= C0) whose load stays at most 70%. When the C0 floor is the binding
+  // constraint the resulting load may sit below 35% (documented exception).
+  uint64_t ShrinkTargetCapacity(uint64_t current_capacity,
+                                uint64_t live_entries) const;
+
   RouteStateStats EstimateStats(
       const std::vector<std::shared_ptr<const RouteState>>& states) const;
 
   uint64_t hash_seed() const { return hash_seed_; }
   const RouteCapacityEnv& env() const { return env_; }
+  // Number of canonical live-key image scans performed for collision
+  // ownership classification. Batches that discover ambiguous changes must
+  // scan the canonical image exactly once (docs section 4).
+  uint64_t canonical_image_scans() const { return canonical_image_scans_; }
 
  private:
   // Appends one node to the catch-up ring (bounded by kRouteDeltaRingMax).
@@ -182,6 +224,7 @@ class RouteStateManager {
 
   uint64_t hash_seed_ = 0;
   RouteCapacityEnv env_;
+  uint64_t canonical_image_scans_ = 0;
 };
 
 }  // namespace epoch

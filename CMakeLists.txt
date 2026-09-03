@@ -1657,6 +1657,13 @@ if(WITH_BENCHMARK_TOOLS)
   set_target_properties(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
     PROPERTIES OUTPUT_NAME epoch_capacity_trust_test)
 
+  add_executable(epoch_route_shrink_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_route_shrink_test.cc)
+  target_link_libraries(epoch_route_shrink_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  set_target_properties(epoch_route_shrink_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME epoch_route_shrink_test)
+
   # The epoch publication tests rely on TEST_SYNC_POINT parking, which is a
   # no-op in NDEBUG builds, so only build them for debug configurations.
   if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT NDEBUG)

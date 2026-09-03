@@ -28,7 +28,7 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
-constexpr uint32_t kEpochSlabManifestFormatVersion = 102;
+constexpr uint32_t kEpochSlabManifestFormatVersion = 103;
 
 enum class ManifestRecordKind : uint32_t {
   kConfig = 0,          // partition map + fanout/levels + seeds, at creation
@@ -62,6 +62,12 @@ struct RouteDeltaPayload {
   std::vector<RouteKeyEntry> inserts;
   std::vector<std::string> deletes;
   std::vector<RouteTombstone> tombstones;
+  // Committed capacity tier of the route Cuckoo generation at this delta
+  // (docs/route_cuckoo_collision_and_shrink_design.md section 11). Zero
+  // means "unchanged". A capacity-only record (everything else empty) is
+  // how a committed shrink/grow publication persists its tier; recovery
+  // must never rebuild a route below this tier.
+  uint64_t cuckoo_capacity = 0;
 };
 
 // PreStage buffer canonical delta (docs/prestage_buffer_design.md section

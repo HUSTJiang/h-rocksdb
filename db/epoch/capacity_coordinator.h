@@ -32,6 +32,18 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
+// Admission class of one build reservation (docs/
+// route_cuckoo_collision_and_shrink_design.md section 12). Every class is
+// bounded by the hard limit; proactive builds are additionally bounded by
+// the rebuild watermark, while a shrink build may use the full hard limit
+// because its publication immediately releases the replaced generation's
+// capacity (it must still never push the accounted total past 100% Q).
+enum class BuildAdmission : uint8_t {
+  kForeground = 0,  // correctness-driven first touch / trust rebuild
+  kProactive = 1,   // background grow / formal rebuild
+  kShrink = 2,      // sink-triggered shrink build
+};
+
 // The account a capacity token currently belongs to. A token's capacity
 // lives in exactly one account at any time; the account is updated by the
 // coordinator's linearized transfer operations.
@@ -129,6 +141,13 @@ class CapacityCoordinator
   std::shared_ptr<CapacityToken> TryReserveBuild(uint64_t route,
                                                  uint64_t capacity,
                                                  bool proactive_build);
+  // Admission-classified variant (docs
+  // route_cuckoo_collision_and_shrink_design.md section 12): kShrink is
+  // bounded by the hard limit only - it releases capacity on publication -
+  // but like every class it may never push the accounted total past 100% Q.
+  std::shared_ptr<CapacityToken> TryReserveBuild(uint64_t route,
+                                                 uint64_t capacity,
+                                                 BuildAdmission admission);
 
   // Directly accounts a published generation. Only valid during DB open
   // recovery: no reader exists yet, so no build/retire window is needed

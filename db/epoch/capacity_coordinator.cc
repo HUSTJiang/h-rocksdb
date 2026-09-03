@@ -18,11 +18,19 @@ CapacityToken::~CapacityToken() {
 
 std::shared_ptr<CapacityToken> CapacityCoordinator::TryReserveBuild(
     uint64_t route, uint64_t capacity, bool proactive_build) {
+  return TryReserveBuild(route, capacity, proactive_build
+                                              ? BuildAdmission::kProactive
+                                              : BuildAdmission::kForeground);
+}
+
+std::shared_ptr<CapacityToken> CapacityCoordinator::TryReserveBuild(
+    uint64_t route, uint64_t capacity, BuildAdmission admission) {
   std::lock_guard<std::mutex> lock(mu_);
-  const uint64_t accounted = resident_ + build_ + retired_;
   const uint64_t bound = LimitAtPercent(
-      proactive_build ? watermarks_.rebuild_limit_pct
-                      : watermarks_.hard_limit_pct);
+      admission == BuildAdmission::kProactive
+          ? watermarks_.rebuild_limit_pct
+          : watermarks_.hard_limit_pct);
+  const uint64_t accounted = resident_ + build_ + retired_;
   if (capacity == 0 || accounted > bound || capacity > bound - accounted) {
     return nullptr;
   }

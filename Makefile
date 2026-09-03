@@ -1355,6 +1355,9 @@ epoch_capacity_trust_test: $(OBJ_DIR)/db/epoch/epoch_capacity_trust_test.o $(TES
 epoch_compaction_optimization_test: $(OBJ_DIR)/db/epoch/epoch_compaction_optimization_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
+epoch_route_shrink_test: $(OBJ_DIR)/db/epoch/epoch_route_shrink_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
 epoch_prestage_test: $(OBJ_DIR)/db/epoch/epoch_prestage_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
