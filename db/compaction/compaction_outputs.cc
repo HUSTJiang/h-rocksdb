@@ -265,8 +265,11 @@ bool CompactionOutputs::ShouldStopBefore(const CompactionIterator& c_iter) {
     return true;
   }
 
-  // files output to Level 0 won't be split
-  if (compaction_->output_level() == 0) {
+  // files output to Level 0 won't be split, unless the caller explicitly
+  // allows it (epoch sink bottom files live in vanilla L0 but must still
+  // roll by target_file_size).
+  if (compaction_->output_level() == 0 &&
+      !compaction_->allow_l0_target_split()) {
     return false;
   }
 

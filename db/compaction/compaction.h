@@ -225,7 +225,23 @@ class Compaction {
   bool bottommost_level() const { return bottommost_level_; }
   // Epoch may produce non-bottom logical leaves while all physical files live
   // in L0, so ordinary level arithmetic cannot determine tombstone GC safety.
-  void SetBottommostLevelForEpoch(bool value) { bottommost_level_ = value; }
+  void SetBottommostLevelForEpoch(bool value) {
+    bottommost_level_ = value;
+    // max_output_file_size_ was computed in the constructor using the
+    // constructor-derived bottommost flag; recompute it here so a forced
+    // non-bottom epoch compaction still rolls outputs at the target size.
+    max_output_file_size_ =
+        bottommost_level_ || grandparents_.empty() ||
+                !immutable_options_.level_compaction_dynamic_file_size
+            ? target_output_file_size_
+            : 2 * target_output_file_size_;
+  }
+  // Epoch installs every physical output into vanilla L0 but still needs
+  // size-rolled outputs (e.g. sink bottom files split by target_file_size).
+  // Vanilla never splits L0 outputs; setting this allows the
+  // max_output_file_size cut for L0 outputs of this compaction only.
+  void SetAllowL0TargetSplit(bool value) { allow_l0_target_split_ = value; }
+  bool allow_l0_target_split() const { return allow_l0_target_split_; }
 
   // Is the compaction compact to the last level
   bool is_last_level() const {
@@ -486,6 +502,10 @@ class Compaction {
 
   // Is this compaction creating a file in the bottom most level?
   bool bottommost_level_;
+  // Epoch-only: allow the max_output_file_size cut for L0 outputs so sink
+  // bottom files can be rolled by target_file_size. Vanilla callers never
+  // set this; default preserves the historical never-split-L0 behavior.
+  bool allow_l0_target_split_ = false;
   // Does this compaction include all sst files?
   const bool is_full_compaction_;
 

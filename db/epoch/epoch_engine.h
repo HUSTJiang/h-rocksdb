@@ -77,6 +77,12 @@ void ResetEpochLookupFileCalls();
 uint64_t EpochFallbackGets();
 void ResetEpochFallbackGets();
 
+// Get fast-path rdtsc stage profiler (enabled with EPOCH_GET_PROF=1).
+bool EpochGetProfEnabled();
+uint64_t EpochGetProfStart();
+void EpochGetProfTotal(uint64_t t0);
+std::string EpochGetProfReport();
+
 // Observability (docs/epoch_get_and_cuckoo_capacity_design.md section 14).
 // Get-branch counters are sampled on the hot path; the sampling shift can be
 // forced to zero for exact test assertions.
@@ -226,7 +232,11 @@ struct CompactionTask {
   std::vector<SstRef> merge_inputs;
   std::map<uint64_t, std::vector<SstRef>> bottom_inputs;
   std::map<uint64_t, std::vector<SstRef>> bottom_keeps;
-  std::map<Leaf, SstRef> outputs;
+  // One entry per final leaf, in ascending key order. Non-bottom (stage)
+  // leaves hold at most one SST so FIFO slots keep their 1:1 KSE arithmetic;
+  // bottom leaves hold one SST per target_file_size split of the sink
+  // overlap-merge output (range-disjoint, still binary-searchable).
+  std::map<Leaf, std::vector<SstRef>> outputs;
   TrivialMoveCandidate trivial;
 
   // Physical job state; only touched by the owning worker after Prepare
@@ -274,11 +284,16 @@ struct FlushEpochDelta {
 
   // ---- PreStage buffer fields (docs/prestage_buffer_design.md) ----
 
-  // The flush's single unpartitioned PreStage SST (prestage mode only).
-  std::optional<SstRef> prestage_ref;
-  // Unique slab keys (MakeSlabLookupKey) of the flush, in build order; they
-  // become the key->slot delta of the new PreStage slot.
-  std::vector<std::string> prestage_keys;
+  // One unpartitioned PreStage SST produced by the flush, with the unique
+  // slab keys it carries. A flush normally yields exactly one slot; when
+  // the memtable output exceeds target_file_size_base the flush is rolled
+  // into several slots (same threshold as a default flush), each counting
+  // toward the fanout window independently.
+  struct PrestageSlot {
+    SstRef ref;
+    std::vector<std::string> keys;
+  };
+  std::vector<PrestageSlot> prestage_slots;
   // Prebuilt scatter of a window that this flush's install completes. Built
   // outside the gate in BuildAndStage; validated against the writer state
   // (source generation + consumed file list) inside the gate.
@@ -379,6 +394,50 @@ class EpochEngine {
 
   std::unique_ptr<EpochFlushContext> PrepareFlushLocked(
       const std::vector<MemTable*>& mems);
+
+  // Shared per-delta application used by both the flush writer gate and the
+  // recovery-flush install: KSE finalization, tombstone lane, stage-0
+  // outputs, route deltas and the PreStage scatter/slot block. Appends
+  // Version AddFile/DeleteFile entries to `edit` and epoch records to
+  // `records`; route-capacity transitions and PreStage undos are returned
+  // through the out vectors for the caller to apply or discard. `*next_io`
+  // is cloned from `current` on first use and mutated in place afterwards.
+  // Record sequence numbers are NOT stamped here; the caller stamps them
+  // from next_record_seq_ in true commit order.
+  Status ApplyOneFlushDeltaLocked(
+      VersionEdit* edit, FlushEpochDelta* delta, const EpochSnapshot& current,
+      std::shared_ptr<EpochSnapshot>* next_io,
+      std::vector<EpochManifestRecord>* records,
+      std::vector<RouteCapacityTransition>* transitions,
+      std::vector<PrestageBuffer::Undo>* undos);
+
+  // Stamps `records` with a fresh record sequence and merges them into the
+  // epoch blob already carried by `edit` (a recovery VersionEdit may
+  // accumulate several installs; each call consumes a distinct sequence so
+  // Manifest replay order stays deterministic). Returns the stamped
+  // sequence for snapshot bookkeeping.
+  Status AppendEpochRecordsToEdit(VersionEdit* edit,
+                                  std::vector<EpochManifestRecord>* records,
+                                  uint64_t* seq_out);
+
+  // Installs a recovery-flush delta (WAL-replay memtable flushed by
+  // WriteLevel0TableForRecovery) into the epoch view and the recovery
+  // VersionEdit. Single-threaded: no gate, no SuperVersion install; the
+  // snapshot is published directly and capacity transitions applied inline.
+  // The encoded records are MERGED into any epoch blob the edit already
+  // carries so multiple recovery flushes sharing one VersionEdit stay
+  // complete. On error the DB open must fail; no rollback is performed.
+  Status InstallRecoveryFlushDelta(std::shared_ptr<FlushEpochDelta> delta,
+                                   VersionEdit* edit);
+
+  // Adopts Version-L0 SSTs that no epoch structure references (e.g. files
+  // built by a pre-fix recovery flush) into stage-0 slots via a mini
+  // scatter, and removes the originals from the Version. Files containing
+  // range deletions are NOT adopted (the mini scatter drops them); they are
+  // un-queued from the reclaim list and left visible to the vanilla path
+  // with a warning. Adopted files are also un-queued from the reclaim list
+  // so a later install can no longer unlink live data.
+  Status AdoptUnindexedL0Files(VersionEdit* edit);
 
   // ---- final install transaction (db mutex held; docs/
   // epoch_publication_consistency.md sections 6.1 and 6.4) ----
@@ -693,12 +752,15 @@ class EpochEngine {
                               SnapshotChecker* snapshot_checker,
                               FlushEpochDelta::PrestageScatter* out);
   // Installs a validated scatter inside the writer gate: stage-0 partition
-  // appends + route deltas + PreStage reset in one publication.
+  // appends + route deltas + PreStage reset in one publication. When
+  // reset_prestage_view is false (orphan adoption during recovery) the live
+  // PreStage view is left untouched and no reset record is emitted.
   Status InstallPrestageScatterLocked(
       VersionEdit* edit, EpochSnapshot* next,
       const FlushEpochDelta::PrestageScatter& sc,
       const std::vector<uint64_t>& version_files_to_delete,
-      std::vector<EpochManifestRecord>* records);
+      std::vector<EpochManifestRecord>* records,
+      bool reset_prestage_view = true);
 
   // Custom SST builder shared by flush/scatter/sink.
   Status BuildSstFromEntries(
@@ -710,6 +772,24 @@ class EpochEngine {
       const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
       SnapshotChecker* snapshot_checker,
       bool preserve_range_tombstones = false);
+
+  // Roll sorted point rows into ~target-byte chunks (same threshold as a
+  // default flush rolling by target_file_size_base) and build one SST per
+  // chunk. Returns the built refs with their per-chunk deduped slab keys,
+  // in key order; chunks that build to zero bytes are dropped with their
+  // keys. A zero target disables rolling (single chunk, historical
+  // behavior).
+  struct SplitChunk {
+    SstRef ref;
+    std::vector<std::string> keys;
+  };
+  Status BuildSplitSsts(
+      ColumnFamilyData* cfd, const MutableCFOptions& moptions,
+      const FileOptions& fopts,
+      const std::vector<std::pair<std::string, std::string>>& rows,
+      uint64_t target_file_size,
+      const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
+      SnapshotChecker* snapshot_checker, std::vector<SplitChunk>* chunks);
 
   DBImpl* db_;
   ColumnFamilyData* cfd_;
@@ -771,6 +851,29 @@ class EpochEngine {
   // L0 files that the rebuilt index proves unreachable; reclaimed via the
   // first post-recovery edit.
   std::vector<uint64_t> pending_l0_reclaim_;
+  // WAL recovery accumulates every recovery flush into ONE combined
+  // VersionEdit, but VersionBuilder applies a single edit's deletes before
+  // its adds. A recovery scatter must therefore not DeleteFile a slot that
+  // was AddFile'd by an earlier recovery flush of the same combined edit.
+  // Such deletes go to recovery_deferred_ instead, which is drained ONLY by
+  // AdoptUnindexedL0Files into the first post-recovery edit (background
+  // compactions demonstrably install between recovery commit and Adopt, so
+  // the shared pending_l0_reclaim_ channel cannot provide exactly-once
+  // ownership here). recovery_added_l0_ tracks exactly the in-combined-edit
+  // additions. Guarded by the DB mutex (WAL recovery runs single-threaded
+  // under it); recovery_deferred_ additionally uses pending_mu_ because
+  // Adopt inspects it.
+  bool in_recovery_install_ = false;
+  std::set<uint64_t> recovery_added_l0_;
+  std::vector<uint64_t> recovery_deferred_;
+  // Every physical file number ever added by a replayed epoch record
+  // (stage/bottom/tombstone partition adds, PreStage slot adds). A
+  // Version-resident L0 file in this set that no live structure references
+  // was indexed and later consumed (e.g. a deferred recovery-scatter input
+  // whose deferral was lost to a crash between recovery commit and Adopt):
+  // it must be deleted, never re-adopted. Files outside this set are
+  // genuinely unindexed and remain adoption candidates.
+  std::set<uint64_t> epoch_indexed_files_;
   std::vector<uint64_t> pending_l0_delete_;  // physical deletions
   // Deferred records/reclaims consumed by the CURRENT flush batch's finalize
   // (writer gate). Restored to the pending lists when that batch aborts so

@@ -138,6 +138,7 @@ void DBImpl::SetRecoverableStatePreReleaseCallback(
 }
 
 Status DBImpl::Write(const WriteOptions& write_options, WriteBatch* my_batch) {
+  uint64_t t0 = immutable_db_options_.clock->NowMicros();
   Status s;
   if (write_options.protection_bytes_per_key > 0) {
     s = WriteBatchInternal::UpdateProtectionInfo(
@@ -146,6 +147,10 @@ Status DBImpl::Write(const WriteOptions& write_options, WriteBatch* my_batch) {
   if (s.ok()) {
     s = WriteImpl(write_options, my_batch, /*callback=*/nullptr,
                   /*log_used=*/nullptr);
+  }
+  uint64_t t1 = immutable_db_options_.clock->NowMicros() - t0;
+  if (t1 > 100000) {
+    fprintf(stderr, "[SLOW-OUTER] tot=%.3fs\n", t1 / 1000000.0);
   }
   return s;
 }
@@ -173,7 +178,13 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
                          bool disable_memtable, uint64_t* seq_used,
                          size_t batch_cnt,
                          PreReleaseCallback* pre_release_callback,
-                         PostMemTableCallback* post_memtable_callback) {
+                          PostMemTableCallback* post_memtable_callback) {
+  uint64_t t_entry = immutable_db_options_.clock->NowMicros();
+  static std::atomic<uint64_t> wcnt{0};
+  uint64_t my_w = wcnt.fetch_add(1);
+  if (my_w < 3) {
+    fprintf(stderr, "[WRITE-ENTRY] #%lu\n", (unsigned long)my_w);
+  }
   assert(!seq_per_batch_ || batch_cnt != 0);
   assert(my_batch == nullptr || my_batch->Count() == 0 ||
          write_options.protection_bytes_per_key == 0 ||
@@ -358,6 +369,10 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
       *seq_used = w.sequence;
     }
     // write is complete and leader has updated sequence
+    uint64_t t_early = immutable_db_options_.clock->NowMicros() - t_entry;
+    if (t_early > 100000) {
+      fprintf(stderr, "[SLOW-EARLY] tot=%.3fs\n", t_early / 1000000.0);
+    }
     return w.FinalStatus();
   }
   // else we are the leader of the write batch group
@@ -372,6 +387,8 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
   WriteThread::WriteGroup write_group;
   bool in_parallel_group = false;
   uint64_t last_sequence = kMaxSequenceNumber;
+  uint64_t t_w0 = immutable_db_options_.clock->NowMicros();
+  uint64_t t_pre_us = 0, t_wal_us = 0, t_mem_us = 0;
 
   assert(!two_write_queues_ || !disable_memtable);
   {
@@ -382,7 +399,9 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
     // PreprocessWrite does its own perf timing.
     PERF_TIMER_STOP(write_pre_and_post_process_time);
 
+    uint64_t t_pre0 = immutable_db_options_.clock->NowMicros();
     status = PreprocessWrite(write_options, &log_context, &write_context);
+    t_pre_us = immutable_db_options_.clock->NowMicros() - t_pre0;
     if (!two_write_queues_) {
       // Assign it after ::PreprocessWrite since the sequence might advance
       // inside it by WriteRecoverableState
@@ -490,10 +509,12 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
         LogFileNumberSize& log_file_number_size =
             *(log_context.log_file_number_size);
         PERF_TIMER_GUARD(write_wal_time);
+        uint64_t t_wal0 = immutable_db_options_.clock->NowMicros();
         io_s =
             WriteToWAL(write_group, log_context.writer, log_used,
                        log_context.need_log_sync, log_context.need_log_dir_sync,
                        last_sequence + 1, log_file_number_size);
+        t_wal_us = immutable_db_options_.clock->NowMicros() - t_wal0;
       }
     } else {
       if (status.ok() && !write_options.disableWAL) {
@@ -548,12 +569,23 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
 
       if (!parallel) {
         // w.sequence will be set inside InsertInto
+        uint64_t t_mem0 = immutable_db_options_.clock->NowMicros();
         w.status = WriteBatchInternal::InsertInto(
             write_group, current_sequence, column_family_memtables_.get(),
             &flush_scheduler_, &trim_history_scheduler_,
             write_options.ignore_missing_column_families,
             0 /*recovery_log_number*/, this, parallel, seq_per_batch_,
             batch_per_txn_);
+        t_mem_us = immutable_db_options_.clock->NowMicros() - t_mem0;
+        uint64_t t_tot = immutable_db_options_.clock->NowMicros() - t_w0;
+        if (t_tot > 100000) {
+          fprintf(stderr,
+                  "[SLOW-BREAKDOWN] tot=%.3fs pre=%.3fs wal=%.3fs mem=%.3fs "
+                  "grp=%zu\n",
+                  t_tot / 1000000.0, t_pre_us / 1000000.0,
+                  t_wal_us / 1000000.0, t_mem_us / 1000000.0,
+                  write_group.size);
+        }
       } else {
         write_group.last_sequence = last_sequence;
         write_thread_.LaunchParallelMemTableWriters(&write_group);
@@ -650,6 +682,13 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
   if (status.ok()) {
     status = w.FinalStatus();
   }
+  uint64_t t_total = immutable_db_options_.clock->NowMicros() - t_entry;
+  if (t_total > 100000) {
+    fprintf(stderr,
+            "[SLOW-FULL] tot=%.3fs pre=%.3fs wal=%.3fs mem=%.3fs grp=%zu\n",
+            t_total / 1000000.0, t_pre_us / 1000000.0, t_wal_us / 1000000.0,
+            t_mem_us / 1000000.0, write_group.size);
+  }
   return status;
 }
 
@@ -657,6 +696,8 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
                                   WriteBatch* my_batch, WriteCallback* callback,
                                   uint64_t* log_used, uint64_t log_ref,
                                   bool disable_memtable, uint64_t* seq_used) {
+  uint64_t t_p0 = immutable_db_options_.clock->NowMicros();
+  uint64_t t_pPre = 0, t_pWal = 0, t_pMem = 0;
   PERF_TIMER_GUARD(write_pre_and_post_process_time);
   StopWatch write_sw(immutable_db_options_.clock, stats_, DB_WRITE);
 
@@ -666,6 +707,7 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
                         disable_memtable, /*_batch_cnt=*/0,
                         /*_pre_release_callback=*/nullptr);
   write_thread_.JoinBatchGroup(&w);
+  uint64_t t_pJoin = immutable_db_options_.clock->NowMicros() - t_p0;
   TEST_SYNC_POINT("DBImplWrite::PipelinedWriteImpl:AfterJoinBatchGroup");
   if (w.state == WriteThread::STATE_GROUP_LEADER) {
     WriteThread::WriteGroup wal_write_group;
@@ -675,7 +717,9 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
     LogContext log_context(!write_options.disableWAL && write_options.sync);
     // PreprocessWrite does its own perf timing.
     PERF_TIMER_STOP(write_pre_and_post_process_time);
+    uint64_t t_pPre0 = immutable_db_options_.clock->NowMicros();
     w.status = PreprocessWrite(write_options, &log_context, &write_context);
+    t_pPre = immutable_db_options_.clock->NowMicros() - t_pPre0;
     PERF_TIMER_START(write_pre_and_post_process_time);
 
     // This can set non-OK status if callback fail.
@@ -742,10 +786,12 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       assert(log_context.log_file_number_size);
       LogFileNumberSize& log_file_number_size =
           *(log_context.log_file_number_size);
+      uint64_t t_pWal0 = immutable_db_options_.clock->NowMicros();
       io_s =
           WriteToWAL(wal_write_group, log_context.writer, log_used,
                      log_context.need_log_sync, log_context.need_log_dir_sync,
                      current_sequence, log_file_number_size);
+      t_pWal = immutable_db_options_.clock->NowMicros() - t_pWal0;
       w.status = io_s;
     }
 
@@ -782,16 +828,21 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
   if (w.state == WriteThread::STATE_MEMTABLE_WRITER_LEADER) {
     PERF_TIMER_GUARD(write_memtable_time);
     assert(w.ShouldWriteToMemtable());
+    uint64_t t_pMem0 = immutable_db_options_.clock->NowMicros();
     write_thread_.EnterAsMemTableWriter(&w, &memtable_write_group);
+    uint64_t t_pMemEnter = immutable_db_options_.clock->NowMicros() - t_pMem0;
     if (memtable_write_group.size > 1 &&
         immutable_db_options_.allow_concurrent_memtable_write) {
       write_thread_.LaunchParallelMemTableWriters(&memtable_write_group);
     } else {
+      uint64_t t_pIns0 = immutable_db_options_.clock->NowMicros();
       memtable_write_group.status = WriteBatchInternal::InsertInto(
           memtable_write_group, w.sequence, column_family_memtables_.get(),
           &flush_scheduler_, &trim_history_scheduler_,
           write_options.ignore_missing_column_families, 0 /*log_number*/, this,
           false /*concurrent_memtable_writes*/, seq_per_batch_, batch_per_txn_);
+      t_pMem =
+          immutable_db_options_.clock->NowMicros() - t_pIns0 + t_pMemEnter;
       versions_->SetLastSequence(memtable_write_group.last_sequence);
       write_thread_.ExitAsMemTableWriter(&w, memtable_write_group);
     }
@@ -822,6 +873,13 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
   }
 
   assert(w.state == WriteThread::STATE_COMPLETED);
+  uint64_t t_pTot = immutable_db_options_.clock->NowMicros() - t_p0;
+  if (t_pTot > 100000) {
+    fprintf(stderr,
+            "[SLOW-PIPE] tot=%.3fs join=%.3fs pre=%.3fs wal=%.3fs mem=%.3fs\n",
+            t_pTot / 1000000.0, t_pJoin / 1000000.0, t_pPre / 1000000.0,
+            t_pWal / 1000000.0, t_pMem / 1000000.0);
+  }
   return w.FinalStatus();
 }
 
@@ -1145,6 +1203,8 @@ void DBImpl::MemTableInsertStatusCheck(const Status& status) {
 Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
                                LogContext* log_context,
                                WriteContext* write_context) {
+  uint64_t t_pp0 = immutable_db_options_.clock->NowMicros();
+  uint64_t t_ppFlush = 0, t_ppDelay = 0, t_ppWbm = 0, t_ppTrim = 0, t_ppWal = 0;
   assert(write_context != nullptr && log_context != nullptr);
   Status status;
 
@@ -1156,6 +1216,7 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
   PERF_TIMER_GUARD(write_scheduling_flushes_compactions_time);
 
   if (UNLIKELY(status.ok() && total_log_size_ > GetMaxTotalWalSize())) {
+    uint64_t t_w0 = immutable_db_options_.clock->NowMicros();
     assert(versions_);
     InstrumentedMutexLock l(&mutex_);
     const ColumnFamilySet* const column_families =
@@ -1167,6 +1228,7 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
       WaitForPendingWrites();
       status = SwitchWAL(write_context);
     }
+    t_ppWal = immutable_db_options_.clock->NowMicros() - t_w0;
   }
 
   if (UNLIKELY(status.ok() && write_buffer_manager_->ShouldFlush())) {
@@ -1181,14 +1243,25 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
   }
 
   if (UNLIKELY(status.ok() && !trim_history_scheduler_.Empty())) {
+    uint64_t t_t0 = immutable_db_options_.clock->NowMicros();
     InstrumentedMutexLock l(&mutex_);
     status = TrimMemtableHistory(write_context);
+    t_ppTrim = immutable_db_options_.clock->NowMicros() - t_t0;
   }
 
   if (UNLIKELY(status.ok() && !flush_scheduler_.Empty())) {
+    uint64_t t_f0 = immutable_db_options_.clock->NowMicros();
+    uint64_t t_m0 = immutable_db_options_.clock->NowMicros();
     InstrumentedMutexLock l(&mutex_);
+    uint64_t t_mWait = immutable_db_options_.clock->NowMicros() - t_m0;
     WaitForPendingWrites();
     status = ScheduleFlushes(write_context);
+    uint64_t t_fTot = immutable_db_options_.clock->NowMicros() - t_f0;
+    t_ppFlush = t_fTot;
+    if (t_fTot > 50000) {
+      fprintf(stderr, "[SLOW-FLUSH-SCHED] tot=%.3fs mutexWait=%.3fs\n",
+              t_fTot / 1000000.0, t_mWait / 1000000.0);
+    }
   }
 
   PERF_TIMER_STOP(write_scheduling_flushes_compactions_time);
@@ -1196,6 +1269,10 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
 
   if (UNLIKELY(status.ok() && (write_controller_.IsStopped() ||
                                write_controller_.NeedsDelay()))) {
+    uint64_t t_d0 = immutable_db_options_.clock->NowMicros();
+    bool dbg_stopped = write_controller_.IsStopped();
+    bool dbg_needDelay = write_controller_.NeedsDelay();
+    uint64_t dbg_rate = write_controller_.delayed_write_rate();
     PERF_TIMER_STOP(write_pre_and_post_process_time);
     PERF_TIMER_GUARD(write_delay_time);
     // We don't know size of curent batch so that we always use the size
@@ -1204,6 +1281,13 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
     // Can optimize it if it is an issue.
     InstrumentedMutexLock l(&mutex_);
     status = DelayWrite(last_batch_group_size_, write_thread_, write_options);
+    t_ppDelay = immutable_db_options_.clock->NowMicros() - t_d0;
+    if (t_ppDelay > 50000) {
+      fprintf(stderr,
+              "[SLOW-DELAY] sleep=%.3fs stopped=%d needDelay=%d rate=%lu\n",
+              t_ppDelay / 1000000.0, (int)dbg_stopped, (int)dbg_needDelay,
+              (unsigned long)dbg_rate);
+    }
     PERF_TIMER_START(write_pre_and_post_process_time);
   }
 
@@ -1214,6 +1298,7 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
   // exceeded at this point so no new write (including current one) will go
   // through until memory usage is decreased.
   if (UNLIKELY(status.ok() && write_buffer_manager_->ShouldStall())) {
+    uint64_t t_s0 = immutable_db_options_.clock->NowMicros();
     default_cf_internal_stats_->AddDBStats(
         InternalStats::kIntStatsWriteBufferManagerLimitStopsCounts, 1,
         true /* concurrent */);
@@ -1223,6 +1308,7 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
       InstrumentedMutexLock l(&mutex_);
       WriteBufferManagerStallWrites();
     }
+    t_ppWbm = immutable_db_options_.clock->NowMicros() - t_s0;
   }
   InstrumentedMutexLock l(&log_write_mutex_);
   if (status.ok() && log_context->need_log_sync) {
@@ -1254,6 +1340,16 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
       log_context->need_log_dir_sync && !log_dir_synced_;
   log_context->log_file_number_size = std::addressof(alive_log_files_.back());
 
+  uint64_t t_ppTot = immutable_db_options_.clock->NowMicros() - t_pp0;
+  if (t_ppTot > 50000) {
+    fprintf(stderr,
+            "[SLOW-PRE] tot=%.3fs flush=%.3fs delay=%.3fs wbm=%.3fs trim=%.3fs "
+            "wal=%.3fs empty=%d\n",
+            t_ppTot / 1000000.0, t_ppFlush / 1000000.0,
+            t_ppDelay / 1000000.0, t_ppWbm / 1000000.0,
+            t_ppTrim / 1000000.0, t_ppWal / 1000000.0,
+            (int)flush_scheduler_.Empty());
+  }
   return status;
 }
 
@@ -2150,6 +2246,7 @@ void DBImpl::NotifyOnMemTableSealed(ColumnFamilyData* /*cfd*/,
 // two_write_queues_ is true (This is to simplify the reasoning.)
 Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
   mutex_.AssertHeld();
+  uint64_t sm_start = immutable_db_options_.clock->NowMicros();
   if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
     Status epoch_status = epoch_engine_->CheckMemtableSealAllowedLocked();
     if (!epoch_status.ok()) return epoch_status;
@@ -2360,6 +2457,13 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
   // that is okay.  If we did, it most likely means that s was already an error.
   // In any case, ignore any unchecked error for i_os here.
   io_s.PermitUncheckedError();
+  uint64_t sm_elapsed = immutable_db_options_.clock->NowMicros() - sm_start;
+  if (sm_elapsed > 100000) {
+    fprintf(stderr,
+            "[SLOW-SEAL] %.3fs log=%lu imm_before=%d\n",
+            sm_elapsed / 1000000.0, (unsigned long)new_log_number,
+            num_imm_unflushed);
+  }
   return s;
 }
 

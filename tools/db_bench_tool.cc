@@ -1650,6 +1650,12 @@ DEFINE_int64(keys_per_prefix, 0,
              "control average number of keys generated per prefix, 0 means no "
              "special handling of the prefix, i.e. use the prefix comes with "
              "the generated random number.");
+DEFINE_bool(reverse_key_bytes, false,
+            "Encode the int portion of generated keys little-endian (low byte "
+            "first) so the leading key bytes are uniform. Needed for "
+            "ordered-prefix routing benchmarks: default big-endian encoding "
+            "leaves leading zero bytes constant and collapses all keys into "
+            "route 0.");
 DEFINE_bool(total_order_seek, false,
             "Enable total order seek regardless of index format.");
 DEFINE_bool(prefix_same_as_start, false,
@@ -3242,7 +3248,11 @@ class Benchmark {
     }
 
     int bytes_to_fill = std::min(key_size_ - static_cast<int>(pos - start), 8);
-    if (port::kLittleEndian) {
+    if (FLAGS_reverse_key_bytes) {
+      for (int i = 0; i < bytes_to_fill; ++i) {
+        pos[i] = (v >> (i << 3)) & 0xFF;
+      }
+    } else if (port::kLittleEndian) {
       for (int i = 0; i < bytes_to_fill; ++i) {
         pos[i] = (v >> ((bytes_to_fill - i - 1) << 3)) & 0xFF;
       }
@@ -3998,6 +4008,9 @@ class Benchmark {
                       engine->background_sink_count()),
                   static_cast<unsigned long long>(epoch::EpochLookupFileCalls()),
                   static_cast<unsigned long long>(epoch::EpochFallbackGets()));
+          if (epoch::EpochGetProfEnabled()) {
+            fprintf(stdout, "%s\n", epoch::EpochGetProfReport().c_str());
+          }
         }
       }
     }
@@ -4860,11 +4873,15 @@ class Benchmark {
       // update those sources as well so the epoch setting is not overwritten.
       FLAGS_level0_slowdown_writes_trigger = 400000000;
       FLAGS_level0_stop_writes_trigger = 400000000;
+      // KSE engine replaces background compaction and requires this.
+      opts->disable_auto_compactions = true;
+      FLAGS_disable_auto_compactions = true;
       opts->epoch_slab_options.enable_epoch_system = true;
       opts->epoch_slab_options.enable_epoch_slab = true;
       opts->epoch_slab_options.fanout = 4;
-      // Required benchmark topology: fanout=4 with three non-bottom stages.
-      opts->epoch_slab_options.non_bottom_stages = 3;
+      // Benchmark topology: fanout=4 with two non-bottom stages
+      // (16 routes).
+      opts->epoch_slab_options.non_bottom_stages = 2;
       // Benchmark the compaction implementation without an artificial pending
       // group throttle; L0 and epoch-window limits are handled by the compaction
       // scheduler itself and must not turn into writer stalls here.
@@ -4872,6 +4889,16 @@ class Benchmark {
       // Capacity is intentionally unlimited for the current performance
       // evaluation; eviction/secondary-cache policy is a separate phase.
       opts->epoch_slab_options.slab_memory_capacity_bytes = 0;
+      opts->epoch_slab_options.route_capacity_limit = 0;
+      // Benchmark-requested route Cuckoo initial capacity C0 (1M entries).
+      opts->epoch_slab_options.route_initial_capacity = 262144;
+      // Prestage ENABLED for this benchmark run (per request): every flush
+      // produces one unpartitioned PreStage SST; scatter after fanout=4.
+      opts->epoch_slab_options.enable_epoch_prestage_buffer = true;
+      // Window working set at 4 MiB memtables is ~4 x 44K ~= 175K keys;
+      // 256 Ki entries stay under the 80% predictive-growth watermark while
+      // shrinking the Cuckoo table 32x for read-locality.
+      opts->epoch_slab_options.prestage_cuckoo_initial_capacity = 262144;
       opts->epoch_slab_options.target_file_size = FLAGS_target_file_size_base;
       // Use the full 16-bit tag within the fixed 4 B/key retrieval budget.
       // The packed-12 layout creates avoidable false-positive direct hits,
@@ -5608,7 +5635,21 @@ class Benchmark {
       }
       if (!use_blob_db_) {
         // Not stacked BlobDB
+        uint64_t wstart = FLAGS_env->NowMicros();
         s = db_with_cfh->db->Write(write_options_, &batch);
+        uint64_t welapsed = FLAGS_env->NowMicros() - wstart;
+        if (welapsed > 500000) {
+          std::string v1, v2, v3, v4;
+          db_with_cfh->db->GetProperty("rocksdb.num-immutable-mem-table", &v1);
+          db_with_cfh->db->GetProperty("rocksdb.num-running-flushes", &v2);
+          db_with_cfh->db->GetProperty("rocksdb.num-running-compactions",
+                                       &v3);
+          db_with_cfh->db->GetProperty("rocksdb.level-0-num-files", &v4);
+          fprintf(stderr,
+                  "[SLOW-WRITE] %.3fs op_idx=%ld imm=%s flush=%s comp=%s l0files=%s\n",
+                  welapsed / 1000000.0, (long)num_written, v1.c_str(),
+                  v2.c_str(), v3.c_str(), v4.c_str());
+        }
       }
       thread->stats.FinishedOps(db_with_cfh, db_with_cfh->db,
                                 entries_per_batch_, kWrite);

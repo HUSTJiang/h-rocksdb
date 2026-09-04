@@ -10,6 +10,8 @@
 #include "db/compaction/compaction.h"
 
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "db/column_family.h"
@@ -289,6 +291,18 @@ Compaction::Compaction(
               !_immutable_options.level_compaction_dynamic_file_size
           ? target_output_file_size_
           : 2 * target_output_file_size_;
+  if (getenv("EPOCH_LOG_COMPACTION_PARAMS") != nullptr) {
+    fprintf(stderr,
+            "[COMPACT-PARAMS] start=%d out=%d bottom=%d target=%lu max=%lu "
+            "gp=%zu dyn_fs=%d dyn_lb=%d maxsub=%u reason=%d\n",
+            start_level_, output_level_, bottommost_level_ ? 1 : 0,
+            static_cast<unsigned long>(target_output_file_size_),
+            static_cast<unsigned long>(max_output_file_size_),
+            grandparents_.size(),
+            _immutable_options.level_compaction_dynamic_file_size ? 1 : 0,
+            _immutable_options.level_compaction_dynamic_level_bytes ? 1 : 0,
+            max_subcompactions_, static_cast<int>(_compaction_reason));
+  }
 
 #ifndef NDEBUG
   for (size_t i = 1; i < inputs_.size(); ++i) {
