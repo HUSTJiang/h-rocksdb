@@ -187,6 +187,10 @@ class RouteLatestIndex {
   // Group-aware probe used by the read plane: one lookup that also
   // classifies which structure is authoritative (see GroupProbe).
   GroupProbe Probe(const SlabKeyHash& hash) const;
+  // Probe() with the two candidate buckets precomputed by the caller (they
+  // were already needed for the dirty-bitset check); avoids recomputing
+  // the bucket addresses on the read hot path.
+  GroupProbe Probe(const SlabKeyHash& hash, uint64_t b1, uint64_t b2) const;
 
  private:
   using Core = Cuckoo32Core<RouteCuckooTraits>;
@@ -198,6 +202,9 @@ class RouteLatestIndex {
   static uint32_t Signature(const SlabKeyHash& hash);
   bool FindPayload(const SlabKeyHash& hash, uint16_t tag,
                    uint64_t* slot_index, bool* in_stash) const;
+  bool FindPayloadBuckets(const SlabKeyHash& hash, uint16_t tag, uint64_t b1,
+                          uint64_t b2, uint64_t* slot_index,
+                          bool* in_stash) const;
   // Scans the two candidate buckets for a physically stored entry with the
   // given tag. Stash entries are signature-addressed and therefore never
   // ambiguous; they are deliberately excluded.

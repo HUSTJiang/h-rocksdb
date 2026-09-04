@@ -1694,6 +1694,41 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
 
   const uint64_t start_micros = immutable_db_options_.clock->NowMicros();
 
+  // Epoch-managed column family: stage the memtable through the epoch flush
+  // path instead of a vanilla BuildTable, so the outputs enter the epoch
+  // view (stage slots / PreStage slots, route KSE, Manifest records) in the
+  // same atomic recovery edit. A vanilla install here would leave the keys
+  // invisible to the epoch read path, and a later reclaim would unlink
+  // live data.
+  if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
+    auto ctx = epoch_engine_->PrepareFlushLocked({mem});
+    if (ctx == nullptr) {
+      return Status::OK();
+    }
+    const MutableCFOptions& epoch_moptions =
+        *cfd->GetLatestMutableCFOptions();
+    Status bs = ctx->BuildAndStage(cfd, epoch_moptions,
+                                   file_options_for_compaction_, {mem},
+                                   /*existing_snapshots=*/{},
+                                   kMaxSequenceNumber,
+                                   /*snapshot_checker=*/nullptr);
+    if (!bs.ok()) {
+      return bs;
+    }
+    std::shared_ptr<ROCKSDB_NAMESPACE::epoch::FlushEpochDelta> delta =
+        ctx->TakeDelta();
+    if (delta == nullptr) {
+      return Status::OK();
+    }
+    Status is =
+        epoch_engine_->InstallRecoveryFlushDelta(std::move(delta), edit);
+    if (!is.ok()) {
+      return is;
+    }
+    LogFlush(immutable_db_options_.info_log);
+    return Status::OK();
+  }
+
   FileMetaData meta;
   std::vector<BlobFileAddition> blob_file_additions;
 
@@ -2132,6 +2167,24 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   }
   if (s.ok()) {
     s = impl->LogAndApplyForRecovery(recovery_ctx);
+  }
+  if (s.ok() && impl->epoch_engine_ != nullptr) {
+    // Adopt Version-L0 SSTs that no epoch structure references (e.g. files
+    // built by a pre-fix recovery flush): index them into stage-0 slots so
+    // the epoch read path sees them, and retire the originals in the same
+    // atomic edit. Runs after the recovery LogAndApply so the Version
+    // already contains every recovery install.
+    VersionEdit adopt_edit;
+    s = impl->epoch_engine_->AdoptUnindexedL0Files(&adopt_edit);
+    if (s.ok() && (adopt_edit.HasEpochSlabRecords() ||
+                   !adopt_edit.GetNewFiles().empty() ||
+                   !adopt_edit.GetDeletedFiles().empty())) {
+      ColumnFamilyData* default_cfd =
+          impl->versions_->GetColumnFamilySet()->GetDefault();
+      s = impl->versions_->LogAndApply(
+          default_cfd, *default_cfd->GetLatestMutableCFOptions(), &adopt_edit,
+          &impl->mutex_, impl->directories_.GetDbDir());
+    }
   }
 
   if (s.ok() && impl->immutable_db_options_.persist_stats_to_disk) {

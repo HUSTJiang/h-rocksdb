@@ -25,8 +25,10 @@
 #include "db/epoch/partition_map.h"
 #include "rocksdb/rocksdb_namespace.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <utility>
 #include <vector>
@@ -42,6 +44,10 @@ namespace ROCKSDB_NAMESPACE {
 class InternalKeyComparator;
 
 namespace epoch {
+
+// Stack-array capacity for the KSE locator hot path (LocateKse /
+// ComputeEAdjForRoute): the level count is f^H bounded and always tiny.
+constexpr uint32_t kKseStackLevels = 8;
 
 // Copy-on-write work of one install transaction
 // (docs/compaction_optimization_design.md section 12). A snapshot candidate
@@ -65,6 +71,7 @@ CowSnapshotStats* EndCowCollection();
 class EpochSnapshot {
  public:
   EpochSnapshot(uint32_t fanout, uint32_t num_levels, uint64_t route_count);
+  ~EpochSnapshot();
 
   uint32_t fanout() const { return fanout_; }
   uint32_t num_levels() const { return num_levels_; }
@@ -105,6 +112,20 @@ class EpochSnapshot {
   // smallest user key.
   const SstRef* FindBottomFile(uint64_t route, const Comparator& ucmp,
                                const Slice& user_key) const;
+
+  // 16-byte big-endian prefix of a bottom boundary's user key. The numeric
+  // array keeps the binary search inside one or two cache lines; the probe
+  // result is always re-verified with the user comparator, so a divergent
+  // prefix order can only cost the string search, never correctness.
+  struct BottomPrefixEntry {
+    uint64_t smallest;
+    uint64_t largest;
+  };
+  struct BottomPrefixTable {
+    bool usable = false;
+    std::vector<uint64_t> offsets;  // route_count + 1 entries
+    std::vector<BottomPrefixEntry> entries;
+  };
 
   // Immutable PreStage view published in the same transaction as this
   // snapshot (nullptr when the PreStage buffer is disabled or empty).
@@ -160,6 +181,9 @@ class EpochSnapshot {
   void EnsureLevelUnique(uint32_t level);
   void EnsureBottomUnique();
   void EnsureRoutesUnique();
+  // Lazily-built numeric boundary prefixes for the bottom binary search
+  // (built once on the first FindBottomFile, shared by every later Get).
+  const BottomPrefixTable* EnsureBottomPrefixes() const;
   size_t ChunkIndex(uint64_t id) const { return id / kDirectoryChunk; }
   size_t ChunkOffset(uint64_t id) const { return id % kDirectoryChunk; }
 
@@ -173,6 +197,11 @@ class EpochSnapshot {
   std::shared_ptr<const std::vector<SstRef>> tombstone_ssts_;
   std::shared_ptr<std::vector<std::shared_ptr<RouteChunk>>> routes_;
   std::shared_ptr<const PrestageView> prestage_;
+
+  // Bottom-search prefix cache: lazily built on first FindBottomFile,
+  // immutable afterwards. Get never blocks on the mutex after the build.
+  mutable std::mutex bottom_prefixes_mutex_;
+  mutable std::atomic<BottomPrefixTable*> bottom_prefixes_{nullptr};
 };
 
 // Compaction plans over a snapshot.

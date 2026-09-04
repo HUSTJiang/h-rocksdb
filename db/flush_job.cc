@@ -910,9 +910,11 @@ Status FlushJob::WriteLevel0Table() {
           TEST_SYNC_POINT("EpochFlushContext::BuildAndStage:Marked");
           TEST_SYNC_POINT("EpochFlushContext::BuildAndStage:Hold");
         }
-        if (first != 0) {
-          meta_.fd = FileDescriptor(first, 0, 0);
-        }
+        // NOTE: first_file_number() is only used for the log line below.
+        // It is intentionally NOT stuffed into meta_.fd: epoch outputs are
+        // real SSTs committed by the epoch writer gate (which AddFiles them
+        // itself); a size-0 meta_ would only produce a phantom "0 bytes"
+        // table entry in logs and stats.
         ROCKS_LOG_BUFFER(
             log_buffer_,
             "[%s] [JOB %d] Level-0 epoch flush: first output #%" PRIu64
@@ -1025,14 +1027,20 @@ Status FlushJob::WriteLevel0Table() {
     }
     }  // standard (non-epoch) build path
 
-    ROCKS_LOG_BUFFER(log_buffer_,
-                     "[%s] [JOB %d] Level-0 flush table #%" PRIu64 ": %" PRIu64
-                     " bytes %s"
-                     "%s",
-                     cfd_->GetName().c_str(), job_context_->job_id,
-                     meta_.fd.GetNumber(), meta_.fd.GetFileSize(),
-                     s.ToString().c_str(),
-                     meta_.marked_for_compaction ? " (needs compaction)" : "");
+    // Epoch path builds no vanilla table (its real SSTs are committed by
+    // the epoch writer gate); meta_ stays empty so no phantom entry is
+    // logged or committed.
+    if (epoch_ctx_ == nullptr) {
+      ROCKS_LOG_BUFFER(log_buffer_,
+                       "[%s] [JOB %d] Level-0 flush table #%" PRIu64 ": %" PRIu64
+                       " bytes %s"
+                       "%s",
+                       cfd_->GetName().c_str(), job_context_->job_id,
+                       meta_.fd.GetNumber(), meta_.fd.GetFileSize(),
+                       s.ToString().c_str(),
+                       meta_.marked_for_compaction ? " (needs compaction)"
+                                                   : "");
+    }
 
     if (s.ok() && output_file_directory_ != nullptr && sync_output_directory_) {
       s = output_file_directory_->FsyncWithDirOptions(

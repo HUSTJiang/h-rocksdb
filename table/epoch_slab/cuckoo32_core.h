@@ -114,42 +114,27 @@ class Cuckoo32Core {
             uint32_t match_mask, uint32_t signature, uint64_t* index,
             bool* in_stash) const {
     if (bucket_count_ == 0) return false;
-    if (stash_entries_ != 0) {
-      const uint32_t start = StashIndex(signature);
-      for (uint32_t probe = 0; probe < kStashSlots; ++probe) {
-        const uint32_t idx = (start + probe) % kStashSlots;
-        const uint64_t stash_value = LoadStash(idx);
-        if (stash_value == 0) break;
-        if (static_cast<uint32_t>(stash_value >> 32) == signature) {
-          *index = idx;
-          *in_stash = true;
-          return true;
-        }
-      }
+    if (stash_entries_ != 0 && StashFind(signature, index, in_stash)) {
+      return true;
     }
     const uint64_t first = FirstBucket(hash_low64);
     const uint64_t second = AlternateBucket(first, hint);
-    for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
-      const uint64_t idx = SlotIndex(first, i);
-      const uint32_t entry = LoadSlot(idx);
-      if (entry != 0 && (entry & match_mask) == match_bits) {
-        *index = idx;
-        *in_stash = false;
-        return true;
-      }
+    return FindInBuckets(match_bits, match_mask, first, second, index,
+                         in_stash);
+  }
+
+  // Find() with the two candidate buckets precomputed by the caller. The
+  // read hot path needs them for the dirty-bitset check anyway, so the
+  // FastRange64/MixHint recomputation here would be pure overhead.
+  bool FindBuckets(uint32_t match_bits, uint32_t match_mask,
+                   uint32_t signature, uint64_t first, uint64_t second,
+                   uint64_t* index, bool* in_stash) const {
+    if (bucket_count_ == 0) return false;
+    if (stash_entries_ != 0 && StashFind(signature, index, in_stash)) {
+      return true;
     }
-    if (second != first) {
-      for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
-        const uint64_t idx = SlotIndex(second, i);
-        const uint32_t entry = LoadSlot(idx);
-        if (entry != 0 && (entry & match_mask) == match_bits) {
-          *index = idx;
-          *in_stash = false;
-          return true;
-        }
-      }
-    }
-    return false;
+    return FindInBuckets(match_bits, match_mask, first, second, index,
+                         in_stash);
   }
 
   // Inserts with bounded relocation. Returns false when both buckets and the
@@ -411,6 +396,46 @@ class Cuckoo32Core {
             current = queue[current].parent;
           }
           StoreSlot(empty, payload);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  bool StashFind(uint32_t signature, uint64_t* index, bool* in_stash) const {
+    const uint32_t start = StashIndex(signature);
+    for (uint32_t probe = 0; probe < kStashSlots; ++probe) {
+      const uint32_t idx = (start + probe) % kStashSlots;
+      const uint64_t stash_value = LoadStash(idx);
+      if (stash_value == 0) break;
+      if (static_cast<uint32_t>(stash_value >> 32) == signature) {
+        *index = idx;
+        *in_stash = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool FindInBuckets(uint32_t match_bits, uint32_t match_mask, uint64_t first,
+                     uint64_t second, uint64_t* index, bool* in_stash) const {
+    for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
+      const uint64_t idx = SlotIndex(first, i);
+      const uint32_t entry = LoadSlot(idx);
+      if (entry != 0 && (entry & match_mask) == match_bits) {
+        *index = idx;
+        *in_stash = false;
+        return true;
+      }
+    }
+    if (second != first) {
+      for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
+        const uint64_t idx = SlotIndex(second, i);
+        const uint32_t entry = LoadSlot(idx);
+        if (entry != 0 && (entry & match_mask) == match_bits) {
+          *index = idx;
+          *in_stash = false;
           return true;
         }
       }

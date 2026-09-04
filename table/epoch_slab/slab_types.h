@@ -17,6 +17,7 @@
 #include "rocksdb/rocksdb_namespace.h"
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "rocksdb/slice.h"
@@ -45,17 +46,64 @@ inline std::string MakeSlabLookupKey(uint32_t cf_id, const Slice& user_key) {
   return out;
 }
 
+// Heap-free builder for the read path: fills `buf` (capacity
+// `4 + kSlabLookupKeyInlineMax` or the exact size when larger) and returns
+// the byte view. The result is only valid while the backing storage lives.
+constexpr size_t kSlabLookupKeyInlineMax = 256;
+
+class SlabLookupKeyScratch {
+ public:
+  // Returns the (CFID, user_key) concatenation as a Slice backed by this
+  // object (inline buffer, or a heap string for oversized keys).
+  const Slice& Make(uint32_t cf_id, const Slice& user_key) {
+    const size_t total = 4 + user_key.size();
+    if (total <= sizeof(inline_buf_)) {
+      char* dst = inline_buf_;
+      dst[0] = static_cast<char>(cf_id & 0xFF);
+      dst[1] = static_cast<char>((cf_id >> 8) & 0xFF);
+      dst[2] = static_cast<char>((cf_id >> 16) & 0xFF);
+      dst[3] = static_cast<char>((cf_id >> 24) & 0xFF);
+      memcpy(dst + 4, user_key.data(), user_key.size());
+      view_ = Slice(dst, total);
+    } else {
+      heap_.clear();
+      heap_.reserve(total);
+      heap_.push_back(static_cast<char>(cf_id & 0xFF));
+      heap_.push_back(static_cast<char>((cf_id >> 8) & 0xFF));
+      heap_.push_back(static_cast<char>((cf_id >> 16) & 0xFF));
+      heap_.push_back(static_cast<char>((cf_id >> 24) & 0xFF));
+      heap_.append(user_key.data(), user_key.size());
+      view_ = Slice(heap_);
+    }
+    return view_;
+  }
+
+ private:
+  char inline_buf_[4 + kSlabLookupKeyInlineMax];
+  std::string heap_;
+  Slice view_;
+};
+
 struct SlabKeyHash {
   uint64_t low64;
   uint64_t high64;
 };
 
-// XXH3-128 with the slab seed: low 64 bits feed the cuckoo buckets, high 64
-// bits generate the 16-bit tag.
+// XXH3-64 with the slab seed; the second word is a splitmix64 finalizer
+// over (hash ^ seed). The XXH3-128 high64 was itself a nonlinear merge of
+// the same lane state rather than an independent digest, so a derived
+// second word keeps the bucket range (low64), the 16-bit tag and the
+// 28-bit fingerprint independent in the same practical sense while
+// skipping the 128-bit merge round on every probe. Both tables stay
+// decorrelated through their distinct seeds.
 inline SlabKeyHash SlabHash(const Slice& cfid_user_key, uint64_t seed) {
-  XXH128_hash_t h =
-      XXH3_128bits_withSeed(cfid_user_key.data(), cfid_user_key.size(), seed);
-  return SlabKeyHash{h.low64, h.high64};
+  const uint64_t h =
+      XXH3_64bits_withSeed(cfid_user_key.data(), cfid_user_key.size(), seed);
+  uint64_t m = h ^ (seed + 0x9E3779B97F4A7C15ull);
+  m = (m ^ (m >> 30)) * 0xBF58476D1CE4E5B9ull;
+  m = (m ^ (m >> 27)) * 0x94D049BB133111EBull;
+  m = m ^ (m >> 31);
+  return SlabKeyHash{h, m};
 }
 
 // Tag derivation modes.

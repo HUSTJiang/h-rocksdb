@@ -2371,9 +2371,12 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
           "epoch slab: merge operands / wide columns are not supported");
     }
     const bool is_latest = read_options.snapshot == nullptr;
+    const uint64_t t_epoch_get =
+        ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
     Status s = epoch_engine_->Get(read_options, sv, snapshot, is_latest, key,
                                   get_impl_options.value,
                                   get_impl_options.callback);
+    ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_get);
     if (s.ok() && epoch_slab_options_.verify_against_full_l0_oracle &&
         is_latest) {
       PinnableSlice oracle_value;

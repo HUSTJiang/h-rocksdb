@@ -65,6 +65,70 @@ EpochSnapshot::EpochSnapshot(uint32_t fanout, uint32_t num_levels,
   tombstone_ssts_ = std::make_shared<const FileList>();
 }
 
+EpochSnapshot::~EpochSnapshot() {
+  delete bottom_prefixes_.load(std::memory_order_acquire);
+}
+
+namespace {
+const std::vector<SstRef>& EmptyBottomList() {
+  static const std::vector<SstRef> empty;
+  return empty;
+}
+// Big-endian 64-bit view of the first 8 user-key bytes: identical ordering
+// to BytewiseComparator for keys of at least 8 bytes without interior NULs
+// (the numeric search result is re-verified with the user comparator, so a
+// divergent key can only trigger the exact string search below).
+bool BottomPrefix64(const Slice& user_key, uint64_t* out) {
+  if (user_key.size() < sizeof(uint64_t)) return false;
+  const unsigned char* p =
+      reinterpret_cast<const unsigned char*>(user_key.data());
+  *out = (static_cast<uint64_t>(p[0]) << 56) |
+         (static_cast<uint64_t>(p[1]) << 48) |
+         (static_cast<uint64_t>(p[2]) << 40) |
+         (static_cast<uint64_t>(p[3]) << 32) |
+         (static_cast<uint64_t>(p[4]) << 24) |
+         (static_cast<uint64_t>(p[5]) << 16) |
+         (static_cast<uint64_t>(p[6]) << 8) | static_cast<uint64_t>(p[7]);
+  return true;
+}
+}  // namespace
+
+const EpochSnapshot::BottomPrefixTable*
+EpochSnapshot::EnsureBottomPrefixes() const {
+  BottomPrefixTable* table = bottom_prefixes_.load(std::memory_order_acquire);
+  if (table != nullptr) return table;
+  std::lock_guard<std::mutex> lock(bottom_prefixes_mutex_);
+  table = bottom_prefixes_.load(std::memory_order_relaxed);
+  if (table != nullptr) return table;
+  table = new BottomPrefixTable();
+  table->offsets.reserve(route_count_ + 1);
+  table->offsets.push_back(0);
+  bool usable = true;
+  size_t total = 0;
+  for (uint64_t route = 0; route < route_count_; route++) {
+    const auto& entry = (*(*bottom_)[ChunkIndex(route)])[ChunkOffset(route)];
+    const FileList& files = entry == nullptr ? EmptyBottomList() : *entry;
+    for (const SstRef& ref : files) {
+      BottomPrefixEntry pe{0, 0};
+      if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty() ||
+          !BottomPrefix64(ExtractUserKey(Slice(ref.smallest_internal_key)),
+                          &pe.smallest) ||
+          !BottomPrefix64(ExtractUserKey(Slice(ref.largest_internal_key)),
+                          &pe.largest)) {
+        usable = false;
+        break;
+      }
+      table->entries.push_back(pe);
+      ++total;
+    }
+    table->offsets.push_back(total);
+    if (!usable) break;
+  }
+  table->usable = usable;
+  bottom_prefixes_.store(table, std::memory_order_release);
+  return table;
+}
+
 uint64_t EpochSnapshot::PartitionCount(uint32_t level) const {
   // f^(level+1)
   uint64_t count = fanout_;
@@ -160,6 +224,35 @@ const SstRef* EpochSnapshot::FindBottomFile(uint64_t route,
     return nullptr;
   }
 
+  // Numeric fast path: binary search over contiguous 16-byte boundary
+  // prefixes (1-2 cache lines) instead of scattered SstRef strings, then
+  // verify the single candidate with the exact comparator. Any divergence
+  // (short keys, interior NULs, out-of-order prefixes) falls through to the
+  // exact string search, so correctness never depends on the prefixes.
+  const BottomPrefixTable* prefixes = EnsureBottomPrefixes();
+  if (prefixes->usable) {
+    const uint64_t begin = prefixes->offsets[route];
+    const BottomPrefixEntry* arr = prefixes->entries.data() + begin;
+    const size_t n = prefixes->offsets[route + 1] - begin;
+    uint64_t key_prefix = 0;
+    if (n == files.size() && BottomPrefix64(user_key, &key_prefix)) {
+      size_t lo = 0;
+      size_t hi = n;
+      while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (key_prefix < arr[mid].smallest) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      if (lo > 0) {
+        const SstRef& candidate = files[lo - 1];
+        if (covers(candidate)) return &candidate;
+      }
+    }
+  }
+
   // Binary search on the smallest user key. Ranges are sorted and mutually
   // non-overlapping, so at most the last file whose smallest key does not
   // exceed `user_key` can cover it.
@@ -188,6 +281,15 @@ void EpochSnapshot::CountsAlongPath(uint64_t route, uint64_t* counts) const {
 }
 
 uint64_t EpochSnapshot::ComputeEAdjForRoute(uint64_t route) const {
+  // Read-hot: no heap. num_levels_ is f^H stage count, always tiny;
+  // fall back to a vector only in the impossible case.
+  if (num_levels_ <= kKseStackLevels) {
+    uint64_t counts[kKseStackLevels];
+    CountsAlongPath(route, counts);
+    const RouteState* st = route_state(route);
+    const uint64_t shift = st == nullptr ? 0 : st->sink_shift;
+    return ComputeEAdj(counts, num_levels_, fanout_, shift);
+  }
   std::vector<uint64_t> counts(num_levels_);
   CountsAlongPath(route, counts.data());
   const RouteState* st = route_state(route);
@@ -196,6 +298,19 @@ uint64_t EpochSnapshot::ComputeEAdjForRoute(uint64_t route) const {
 }
 
 KeyLocation EpochSnapshot::LocateKse(uint64_t route, KSE kse) const {
+  if (num_levels_ <= kKseStackLevels) {
+    uint64_t counts[kKseStackLevels];
+    uint64_t partitions[kKseStackLevels];
+    CountsAlongPath(route, counts);
+    for (uint32_t level = 0; level < num_levels_; level++) {
+      partitions[level] = PathPartition(route, level);
+    }
+    const RouteState* st = route_state(route);
+    const uint64_t shift = st == nullptr ? 0 : st->sink_shift;
+    const uint64_t e_adj = ComputeEAdj(counts, num_levels_, fanout_, shift);
+    return LocateByDelta(KseDelta(e_adj, kse), counts, partitions,
+                         num_levels_, fanout_);
+  }
   std::vector<uint64_t> counts(num_levels_);
   CountsAlongPath(route, counts.data());
   std::vector<uint64_t> partitions(num_levels_);
@@ -461,10 +576,15 @@ SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
       if (mandatory.inputs.empty()) {
         mandatory.route = route;
         mandatory.background = false;
-        // A sink consumes a logical closure for this route.  Keep every
-        // currently queued slot (including explicit empty slots) in the
-        // closure so the route bias advances by the exact logical width.
-        mandatory.inputs.assign(files.begin(), files.end());
+        // A mandatory sink consumes exactly one closure: the oldest
+        // `fanout` slots (explicit empty slots included). The bias then
+        // advances by f * f^(H-1) = W, i.e. zero modulo the KSE window
+        // (docs/physical_sst_compaction_design.md section "KSE"), so every
+        // surviving key keeps its delta and position. Slots queued beyond the
+        // closure stay for the next closure-aligned sink.
+        mandatory.inputs.assign(
+            files.begin(),
+            files.begin() + static_cast<long>(snapshot.fanout()));
       }
     } else if (background.inputs.empty() ||
                files.size() < background_queue_size) {

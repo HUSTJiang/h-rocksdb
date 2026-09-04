@@ -78,6 +78,14 @@ bool RouteLatestIndex::FindPayload(const SlabKeyHash& hash, uint16_t tag,
                     0xffff0000u, Signature(hash), slot_index, in_stash);
 }
 
+bool RouteLatestIndex::FindPayloadBuckets(const SlabKeyHash& hash, uint16_t tag,
+                                          uint64_t b1, uint64_t b2,
+                                          uint64_t* slot_index,
+                                          bool* in_stash) const {
+  return core_.FindBuckets(static_cast<uint32_t>(tag) << 16, 0xffff0000u,
+                           Signature(hash), b1, b2, slot_index, in_stash);
+}
+
 bool RouteLatestIndex::FindBucketTagEntry(const CollisionGroupId& group,
                                           uint64_t* slot_index) const {
   for (uint32_t i = 0; i < Core::kSlotsPerBucket; ++i) {
@@ -121,14 +129,38 @@ SlabLookupResult RouteLatestIndex::Lookup(const Slice& /*key*/,
 
 RouteLatestIndex::GroupProbe RouteLatestIndex::Probe(
     const SlabKeyHash& hash) const {
-  const uint16_t tag = Tag(hash.high64);
-  const auto& collision = collision_data_;
   uint64_t b1 = 0;
   uint64_t b2 = 0;
   CandidateBuckets(hash, &b1, &b2);
+  return Probe(hash, b1, b2);
+}
+
+RouteLatestIndex::GroupProbe RouteLatestIndex::Probe(
+    const SlabKeyHash& hash, uint64_t b1, uint64_t b2) const {
+  const uint16_t tag = Tag(hash.high64);
+  const auto& collision = collision_data_;
+  GroupProbe probe;
+  // No collision group was ever discovered for this table: the side
+  // directory is empty, so the answer comes straight from the physical
+  // probe with the caller's precomputed buckets. This is the steady-state
+  // path for every route without a pending/exact collision group.
+  if (collision->pending_groups.empty() && collision->exact_groups.empty()) {
+    probe.kind = GroupProbe::Kind::kPhysical;
+    uint64_t index = 0;
+    bool in_stash = false;
+    if (!FindPayloadBuckets(hash, tag, b1, b2, &index, &in_stash)) {
+      return probe;
+    }
+    const uint32_t payload =
+        in_stash
+            ? static_cast<uint32_t>(core_.LoadStash(static_cast<uint32_t>(index)))
+            : core_.LoadSlot(index);
+    probe.found = true;
+    probe.kse = static_cast<KSE>(payload & 0xffffu);
+    return probe;
+  }
   if (b2 < b1) std::swap(b1, b2);
   const CollisionGroupId group{tag, b1, b2};
-  GroupProbe probe;
   if (collision->pending_groups.count(group) != 0) {
     // The group's pre-existing member keeps its physical entry and the
     // discovering keys are unplaced; both buckets are published dirty and
