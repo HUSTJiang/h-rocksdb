@@ -180,7 +180,6 @@ TEST(PrestageTest, FanoutInvariantUpdatesDeletesAndScatter) {
 
   Model model;
   uint64_t flushes = 0;
-  uint64_t last_window_capacity = 0;
   for (int gen = 0; gen < 12; ++gen) {
     for (uint64_t i = 0; i < static_cast<uint64_t>(200); ++i) {
       ASSERT_OK(db->Put(WriteOptions(), KeyOf(i), ValueOf(i, gen)));
@@ -209,24 +208,10 @@ TEST(PrestageTest, FanoutInvariantUpdatesDeletesAndScatter) {
     ASSERT_NE(view, nullptr);
     // Hard invariant: published PreStage SST count never exceeds fanout.
     EXPECT_LE(view->slots.size(), static_cast<size_t>(fanout));
-    // With the synchronous blocking rebuild, every installed flush leaves a
-    // fully trusted view behind.
-    EXPECT_FALSE(view->growth_required);
-    EXPECT_EQ(view->trust_state, RouteTrustState::kAvailable);
-    // Scatter windows: after fanout flushes the buffer is cleared and the
-    // window landed in stage 0 (Cuckoo, dirty bitset and collision
-    // directory are replaced O(1), never deleted key by key).
+    // The window is physical metadata only; keys are indexed by route
+    // Handle-Locator tables. No standalone prestage Cuckoo is retained.
     if (flushes % fanout == 0) {
       EXPECT_TRUE(view->slots.empty()) << "flush " << flushes;
-      ASSERT_NE(view->cuckoo, nullptr);
-      EXPECT_EQ(view->cuckoo->NumEntries(), 0u);
-      EXPECT_EQ(view->cuckoo->CollisionKeyCount(), 0u);
-      EXPECT_EQ(view->trust_state, RouteTrustState::kAvailable);
-      EXPECT_EQ(view->dirty_buckets, nullptr);
-      // No shrink across generations: the fresh empty table keeps the
-      // historical capacity high watermark.
-      EXPECT_GE(view->cuckoo_capacity, last_window_capacity);
-      last_window_capacity = view->cuckoo_capacity;
     } else {
       EXPECT_EQ(view->slots.size(), 1u);
     }
@@ -234,13 +219,10 @@ TEST(PrestageTest, FanoutInvariantUpdatesDeletesAndScatter) {
   }
   VerifyAgainstModel(db.get(), model, /*with_iterator=*/true);
 
-  // The scatter must have actually run, and the small prestage capacity
-  // (1024) against 200+ live keys forces predictive growth.
+  // The scatter must have actually run. Growth is owned by route
+  // Handle-Locator tables, not a prestage table.
   EXPECT_GE(engine->GetMetrics().prestage_scatter_count,
             flushes / fanout);
-  EXPECT_GE(engine->GetMetrics().prestage_predictive_growth +
-                engine->GetMetrics().prestage_blocking_growth,
-            1u);
   ASSERT_OK(db->Close());
 }
 
@@ -338,8 +320,8 @@ TEST(PrestageTest, ReopenRebuildsViewWithoutDataLoss) {
     const auto view = engine->TEST_PrestageView();
     ASSERT_NE(view, nullptr);
     EXPECT_LE(view->slots.size(), 3u);
-    EXPECT_EQ(view->trust_state, RouteTrustState::kAvailable);
-    EXPECT_FALSE(view->growth_required);
+    // Only physical slots are exposed here; route Handle-Locator tables are
+    // rebuilt independently during recovery.
     VerifyAgainstModel(db.get(), model, true);
     ASSERT_OK(db->Close());
   }
@@ -434,6 +416,114 @@ TEST(PrestageTest, DifferentialRandomWorkload) {
     VerifyAgainstModel(db.get(), model, true);
     ASSERT_OK(db->Close());
   }
+}
+
+TEST(PrestageTest, DifferentialAgainstLevelingDatabase) {
+  const std::string epoch_path = test::TmpDir() + "/prestage_diff_epoch_db";
+  const std::string level_path = test::TmpDir() + "/prestage_diff_level_db";
+  DestroyDB(epoch_path, Options());
+  DestroyDB(level_path, Options());
+
+  Options epoch_options = MakePrestageOptions(
+      epoch_path, /*fanout=*/4, /*prestage_on=*/true,
+      /*prestage_capacity=*/64);
+  Options level_options;
+  level_options.create_if_missing = true;
+  level_options.disable_auto_compactions = true;
+  level_options.write_buffer_size = 1ull << 20;
+
+  std::unique_ptr<DB> epoch_db;
+  std::unique_ptr<DB> level_db;
+  {
+    DB* raw = nullptr;
+    ASSERT_OK(DB::Open(epoch_options, epoch_path, &raw));
+    epoch_db.reset(raw);
+    raw = nullptr;
+    ASSERT_OK(DB::Open(level_options, level_path, &raw));
+    level_db.reset(raw);
+  }
+
+  auto compare = [&](uint64_t step) {
+    for (uint64_t i = 0; i < 256; ++i) {
+      const std::string key = KeyOf(i);
+      std::string epoch_value;
+      std::string level_value;
+      const Status epoch_status = epoch_db->Get(ReadOptions(), key,
+                                                &epoch_value);
+      const Status level_status = level_db->Get(ReadOptions(), key,
+                                                &level_value);
+      ASSERT_EQ(epoch_status.IsNotFound(), level_status.IsNotFound())
+          << "step=" << step << " key=" << key << " epoch="
+          << epoch_status.ToString() << " level=" << level_status.ToString();
+      ASSERT_EQ(epoch_status.ok(), level_status.ok())
+          << "step=" << step << " key=" << key;
+      if (epoch_status.ok()) {
+        ASSERT_EQ(epoch_value, level_value)
+            << "step=" << step << " key=" << key;
+      }
+    }
+  };
+
+  uint64_t rng = 0x9e3779b97f4a7c15ull;
+  auto next = [&rng](uint64_t limit) {
+    rng ^= rng << 7;
+    rng ^= rng >> 9;
+    rng ^= rng << 8;
+    return rng % limit;
+  };
+  for (uint64_t step = 0; step < 300; ++step) {
+    const uint64_t begin = next(256);
+    const std::string key = KeyOf(begin);
+    switch (next(8)) {
+      case 0:
+      case 1:
+        ASSERT_OK(epoch_db->Delete(WriteOptions(), key));
+        ASSERT_OK(level_db->Delete(WriteOptions(), key));
+        break;
+      case 2: {
+        const uint64_t end = begin + 1 + next(256 - begin);
+        const std::string end_key = KeyOf(end);
+        if (end_key <= key) break;
+        ASSERT_OK(epoch_db->DeleteRange(WriteOptions(),
+                                        epoch_db->DefaultColumnFamily(), key,
+                                        end_key));
+        ASSERT_OK(level_db->DeleteRange(WriteOptions(),
+                                        level_db->DefaultColumnFamily(), key,
+                                        end_key));
+        break;
+      }
+      default: {
+        const std::string value = ValueOf(begin, static_cast<int>(step));
+        ASSERT_OK(epoch_db->Put(WriteOptions(), key, value));
+        ASSERT_OK(level_db->Put(WriteOptions(), key, value));
+        break;
+      }
+    }
+    if (step % 7 == 6) {
+      ASSERT_OK(epoch_db->Flush(FlushOptions()));
+      ASSERT_OK(level_db->Flush(FlushOptions()));
+    }
+    if (step % 11 == 0) compare(step);
+  }
+  ASSERT_OK(epoch_db->Flush(FlushOptions()));
+  ASSERT_OK(level_db->Flush(FlushOptions()));
+  compare(300);
+  ASSERT_OK(epoch_db->Close());
+  ASSERT_OK(level_db->Close());
+
+  epoch_db.reset();
+  level_db.reset();
+  {
+    DB* raw = nullptr;
+    epoch_options.create_if_missing = false;
+    ASSERT_OK(DB::Open(epoch_options, epoch_path, &raw));
+    epoch_db.reset(raw);
+    raw = nullptr;
+    level_options.create_if_missing = false;
+    ASSERT_OK(DB::Open(level_options, level_path, &raw));
+    level_db.reset(raw);
+  }
+  compare(301);
 }
 
 TEST(PrestageTest, InjectedFinalizeFailureLeavesNoHalfState) {

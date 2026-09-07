@@ -1,11 +1,20 @@
 // Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
 //
-// Generic 32-bit-entry Cuckoo core (docs/prestage_buffer_design.md section
-// 4.1). This is the business-logic-free substrate extracted from
-// RouteLatestIndex: opaque uint32_t slot storage, 4-slot buckets with
-// two-bucket probing, involutive alternate-bucket reflection, bounded
-// relocation search, bounded open-addressed stash, chunk-level copy-on-write
-// publication, and attributable insertion-failure bucket reporting.
+// Generic Cuckoo core (docs/prestage_buffer_design.md section 4.1,
+// docs/handle_locator_design.md section 4.4). This is the
+// business-logic-free substrate extracted from RouteLatestIndex: opaque slot
+// storage of kEntryBytes per entry (4 for the KSE/prestage tables, 3 for the
+// 24-bit handle-locator entries: 16-bit fingerprint + 8-bit handle code),
+// 4-slot buckets with two-bucket probing, involutive alternate-bucket
+// reflection, bounded relocation search, bounded open-addressed stash,
+// chunk-level copy-on-write publication, and attributable insertion-failure
+// bucket reporting.
+//
+// Slots are stored packed (memcpy-based, never an unaligned uint32_t*): a
+// 4-slot handle bucket is 12 bytes, 4-byte aligned, zero padding. The all-zero
+// entry keeps meaning "empty" for every width (no valid pack produces zero:
+// the fingerprint/tag is folded away from zero and the handle code is
+// handle + 1).
 //
 // The core never interprets the payload. A wrapper supplies, per key:
 //   * the first bucket input (hash.low64),
@@ -45,8 +54,10 @@ inline uint64_t CuckooMixHint(uint16_t hint) {
   return x ^ (x >> 31);
 }
 
-template <class Traits>
+template <class Traits, uint32_t kEntryBytes = 4>
 class Cuckoo32Core {
+  static_assert(kEntryBytes >= 1 && kEntryBytes <= 4,
+                "cuckoo slot width must be 1..4 bytes");
  public:
   static constexpr uint32_t kSlotsPerBucket = 4;
   // Overflow is an open-addressed set, not a direct-mapped cell (a
@@ -195,7 +206,13 @@ class Cuckoo32Core {
     const auto& leaf = mid->leaves[leaf_index];
     if (!leaf) return 0;
     const auto& value = leaf->chunks[chunk_index];
-    return value ? (*value).values[index % kChunkSlots] : 0;
+    if (!value) return 0;
+    const uint8_t* p = (*value).bytes.data() + (index % kChunkSlots) * kEntryBytes;
+    uint32_t entry = 0;
+    for (uint32_t i = 0; i < kEntryBytes; ++i) {
+      entry |= static_cast<uint32_t>(p[i]) << (8 * i);
+    }
+    return entry;
   }
 
   uint64_t LoadStash(uint32_t index) const {
@@ -244,7 +261,10 @@ class Cuckoo32Core {
       copy = old ? std::make_shared<SlotChunk>(*old) : std::make_shared<SlotChunk>();
       leaf->chunks[chunk_index] = copy;
     }
-    copy->values[index % kChunkSlots] = value;
+    uint8_t* p = copy->bytes.data() + (index % kChunkSlots) * kEntryBytes;
+    for (uint32_t i = 0; i < kEntryBytes; ++i) {
+      p[i] = static_cast<uint8_t>(value >> (8 * i));
+    }
   }
 
   void StoreStash(uint32_t index, uint64_t value) {
@@ -306,13 +326,13 @@ class Cuckoo32Core {
 
   uint64_t EstimatedBytes() const {
     if (bucket_count_ == 0) return sizeof(*this);
-    return sizeof(*this) + slot_count_ * sizeof(uint32_t) +
+    return sizeof(*this) + slot_count_ * kEntryBytes +
            kStashSlots * sizeof(uint64_t);
   }
 
  private:
   struct SlotChunk {
-    std::array<uint32_t, kChunkSlots> values{};
+    std::array<uint8_t, kChunkSlots * kEntryBytes> bytes{};
   };
   struct StashChunk {
     std::array<uint64_t, kChunkSlots> values{};

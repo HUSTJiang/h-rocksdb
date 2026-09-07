@@ -208,6 +208,9 @@ LIB_SOURCES =                                                   \
   table/get_context.cc                                          \
   table/epoch_slab/route_latest_index.cc                        \
   table/epoch_slab/route_state_manager.cc                       \
+  table/epoch_slab/route_handle_index.cc                        \
+  table/epoch_slab/route_handle_locator.cc                      \
+  table/epoch_slab/route_handle_state_manager.cc                \
   table/epoch_slab/prestage_latest_index.cc                     \
   db/epoch/prestage_buffer.cc                                   \
   table/iterator.cc                                             \
@@ -440,9 +443,12 @@ TOOLS_MAIN_SOURCES =                                                    \
   tools/block_cache_analyzer/block_cache_trace_analyzer_tool.cc         \
   tools/db_repl_stress.cc                                               \
   tools/db_sanity_test.cc                                               \
-  tools/epoch_diff_driver.cc                                            \
+  tools/epoch_diag_tool.cc                                                \
+  tools/epoch_handle_debug.cc                                           \
   tools/epoch_insert_stress.cc                                          \
-  tools/epoch_unit_driver.cc                                            \
+  tools/epoch_overwrite_probe.cc                                          \
+  tools/epoch_reopen_probe.cc                                             \
+  tools/epoch_value_diff.cc                                             \
   tools/ldb.cc                                                          \
   tools/io_tracer_parser.cc                                             \
   tools/sst_dump.cc                                                     \
@@ -599,8 +605,8 @@ TEST_MAIN_SOURCES =                                                     \
   table/sst_file_reader_test.cc                                         \
   table/table_test.cc                                                   \
   table/block_fetcher_test.cc                                           \
-  db/epoch/epoch_kse_test.cc                                            \
-  table/epoch_slab/route_state_manager_test.cc                          \
+  table/epoch_slab/route_handle_index_test.cc                           \
+  table/epoch_slab/route_handle_state_manager_test.cc                   \
   test_util/testutil_test.cc                                            \
   tools/block_cache_analyzer/block_cache_trace_analyzer_test.cc         \
   tools/io_tracer_parser_test.cc                                        \

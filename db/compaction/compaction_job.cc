@@ -286,6 +286,17 @@ void CompactionJob::Prepare() {
     compact_->sub_compact_states.emplace_back(c, std::nullopt, std::nullopt,
                                               /*sub_job_id*/ 0);
   }
+  // Apply optional per-subcompaction output-size caps. Exact-size match
+  // only: any divergence falls back to the compaction-wide target (never a
+  // shifted mapping).
+  if (!subcompaction_max_output_sizes_.empty() &&
+      subcompaction_max_output_sizes_.size() ==
+          compact_->sub_compact_states.size()) {
+    for (size_t i = 0; i < compact_->sub_compact_states.size(); ++i) {
+      compact_->sub_compact_states[i].max_output_file_size_override =
+          subcompaction_max_output_sizes_[i];
+    }
+  }
 
   // collect all seqno->time information from the input files which will be used
   // to encode seqno->time to the output files.
@@ -351,6 +362,12 @@ void CompactionJob::SetSubcompactionBoundaries(
   assert(compact_->sub_compact_states.empty());
   boundaries_ = std::move(boundaries);
   custom_boundaries_ = true;
+}
+
+void CompactionJob::SetSubcompactionMaxOutputSizes(
+    std::vector<uint64_t> sizes) {
+  assert(compact_->sub_compact_states.empty());
+  subcompaction_max_output_sizes_ = std::move(sizes);
 }
 
 uint64_t CompactionJob::GetSubcompactionsLimit() {
@@ -1948,7 +1965,12 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
       cfd->GetName(), sub_compact->compaction->output_level(),
       bottommost_level_, TableFileCreationReason::kCompaction,
       0 /* oldest_key_time */, current_time, db_id_, db_session_id_,
-      sub_compact->compaction->max_output_file_size(), file_number);
+      // Per-subcompaction cap (epoch bottom/stage policy) or the
+      // compaction-wide target when unset.
+      (sub_compact->max_output_file_size_override != 0
+           ? sub_compact->max_output_file_size_override
+           : sub_compact->compaction->max_output_file_size()),
+      file_number);
 
   outputs.NewBuilder(tboptions);
 

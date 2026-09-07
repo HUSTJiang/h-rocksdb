@@ -51,6 +51,12 @@ class SubcompactionState {
  public:
   const Compaction* compaction;
 
+  // Optional per-subcompaction output-size cap. Zero (default) uses
+  // compaction->max_output_file_size(). Epoch sets this per final leaf:
+  // bottom (range-disjoint, binary-searchable) leaves keep the size roll
+  // while stage leaves disable it (exactly one output SST per leaf).
+  uint64_t max_output_file_size_override = 0;
+
   // The boundaries of the key-range this compaction is interested in. No two
   // sub-compactions may have overlapping key-ranges.
   // 'start' is inclusive, 'end' is exclusive, and nullptr means unbounded

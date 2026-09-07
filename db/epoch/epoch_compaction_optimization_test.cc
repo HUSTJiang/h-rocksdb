@@ -1081,13 +1081,16 @@ TEST_F(EpochCompactionOptTest, CowIdentitySinkOnlyPublication) {
 
   // The scatter consumed (0,2) and appended one slot to every child
   // (1,10..14): exactly the level-0/1 directories and six partition
-  // lists were COWed; nothing deeper changed (section 9).
+  // lists were COWed. Route 50's handles named the consumed files, so its
+  // route chunk is COWed by the mandatory remap (leaving it behind would
+  // dangle the locator once the inputs are deleted); the handle-less
+  // route 64 and everything deeper are untouched (section 9).
   EXPECT_NE(level0, after->LevelDirectoryIdentity(0));
   EXPECT_NE(level1, after->LevelDirectoryIdentity(1));
   EXPECT_EQ(level2, after->LevelDirectoryIdentity(2));
   EXPECT_EQ(bottom_chunk0, after->BottomChunkIdentity(50));
   EXPECT_EQ(bottom_chunk1, after->BottomChunkIdentity(64));
-  EXPECT_EQ(route_chunk0, after->RouteChunkIdentity(50));
+  EXPECT_NE(route_chunk0, after->RouteChunkIdentity(50));
   EXPECT_EQ(route_chunk1, after->RouteChunkIdentity(64));
   EXPECT_EQ(tombstones, after->TombstoneDirectoryIdentity());
   const auto metrics_after = engine->GetMetrics();
@@ -1099,7 +1102,7 @@ TEST_F(EpochCompactionOptTest, CowIdentitySinkOnlyPublication) {
                     metrics_before.cow_partition_lists_copied);
   EXPECT_EQ(0u, metrics_after.bottom_chunks_copied -
                     metrics_before.bottom_chunks_copied);
-  EXPECT_EQ(0u, metrics_after.route_chunks_copied -
+  EXPECT_EQ(1u, metrics_after.route_chunks_copied -
                     metrics_before.route_chunks_copied);
   EXPECT_EQ(0u, metrics_after.tombstone_list_copied -
                     metrics_before.tombstone_list_copied);

@@ -63,10 +63,12 @@ EpochSnapshot::EpochSnapshot(uint32_t fanout, uint32_t num_levels,
     (*routes_)[i] = std::make_shared<RouteChunk>(n);
   }
   tombstone_ssts_ = std::make_shared<const FileList>();
+  prestage_slots_ = std::make_shared<const FileList>();
 }
 
 EpochSnapshot::~EpochSnapshot() {
   delete bottom_prefixes_.load(std::memory_order_acquire);
+  delete file_index_.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -280,57 +282,13 @@ void EpochSnapshot::CountsAlongPath(uint64_t route, uint64_t* counts) const {
   }
 }
 
-uint64_t EpochSnapshot::ComputeEAdjForRoute(uint64_t route) const {
-  // Read-hot: no heap. num_levels_ is f^H stage count, always tiny;
-  // fall back to a vector only in the impossible case.
-  if (num_levels_ <= kKseStackLevels) {
-    uint64_t counts[kKseStackLevels];
-    CountsAlongPath(route, counts);
-    const RouteState* st = route_state(route);
-    const uint64_t shift = st == nullptr ? 0 : st->sink_shift;
-    return ComputeEAdj(counts, num_levels_, fanout_, shift);
-  }
-  std::vector<uint64_t> counts(num_levels_);
-  CountsAlongPath(route, counts.data());
-  const RouteState* st = route_state(route);
-  const uint64_t shift = st == nullptr ? 0 : st->sink_shift;
-  return ComputeEAdj(counts.data(), num_levels_, fanout_, shift);
-}
-
-KeyLocation EpochSnapshot::LocateKse(uint64_t route, KSE kse) const {
-  if (num_levels_ <= kKseStackLevels) {
-    uint64_t counts[kKseStackLevels];
-    uint64_t partitions[kKseStackLevels];
-    CountsAlongPath(route, counts);
-    for (uint32_t level = 0; level < num_levels_; level++) {
-      partitions[level] = PathPartition(route, level);
-    }
-    const RouteState* st = route_state(route);
-    const uint64_t shift = st == nullptr ? 0 : st->sink_shift;
-    const uint64_t e_adj = ComputeEAdj(counts, num_levels_, fanout_, shift);
-    return LocateByDelta(KseDelta(e_adj, kse), counts, partitions,
-                         num_levels_, fanout_);
-  }
-  std::vector<uint64_t> counts(num_levels_);
-  CountsAlongPath(route, counts.data());
-  std::vector<uint64_t> partitions(num_levels_);
-  for (uint32_t level = 0; level < num_levels_; level++) {
-    partitions[level] = PathPartition(route, level);
-  }
-  const RouteState* st = route_state(route);
-  const uint64_t shift = st == nullptr ? 0 : st->sink_shift;
-  const uint64_t e_adj =
-      ComputeEAdj(counts.data(), num_levels_, fanout_, shift);
-  return LocateByDelta(KseDelta(e_adj, kse), counts.data(), partitions.data(),
-                       num_levels_, fanout_);
-}
-
 std::shared_ptr<EpochSnapshot> EpochSnapshot::Clone() const {
   auto copy =
       std::make_shared<EpochSnapshot>(fanout_, num_levels_, route_count_);
   copy->levels_ = levels_;
   copy->bottom_ = bottom_;
   copy->tombstone_ssts_ = tombstone_ssts_;
+  copy->prestage_slots_ = prestage_slots_;
   copy->routes_ = routes_;
   copy->record_seq_ = record_seq_;
   copy->prestage_ = prestage_;
@@ -421,6 +379,72 @@ void EpochSnapshot::AppendTombstoneSst(const SstRef& ref) {
   auto mutable_copy = std::make_shared<FileList>(*tombstone_ssts_);
   mutable_copy->push_back(ref);
   tombstone_ssts_ = std::move(mutable_copy);
+}
+
+void EpochSnapshot::AppendPrestageSlot(const SstRef& ref) {
+  assert(ref.file_number != 0);
+  RecordCowCopy(&CowSnapshotStats::prestage_slot_lists_copied);
+  auto mutable_copy = std::make_shared<FileList>(*prestage_slots_);
+  mutable_copy->push_back(ref);
+  prestage_slots_ = std::move(mutable_copy);
+}
+
+bool EpochSnapshot::RemoveOldestPrestageSlots(
+    const std::vector<uint64_t>& expected_file_numbers) {
+  if (expected_file_numbers.empty()) return true;
+  const FileList& files = *prestage_slots_;
+  if (files.size() < expected_file_numbers.size()) return false;
+  for (size_t i = 0; i < expected_file_numbers.size(); ++i) {
+    if (expected_file_numbers[i] == 0 ||
+        files[i].file_number != expected_file_numbers[i]) {
+      return false;
+    }
+  }
+  RecordCowCopy(&CowSnapshotStats::prestage_slot_lists_copied);
+  auto remaining = std::make_shared<FileList>(
+      files.begin() +
+          static_cast<long>(expected_file_numbers.size()),
+      files.end());
+  prestage_slots_ = std::move(remaining);
+  return true;
+}
+
+const SstRef* EpochSnapshot::FindFile(uint64_t file_number) const {
+  if (file_number == 0) return nullptr;
+  auto* index = file_index_.load(std::memory_order_acquire);
+  if (index == nullptr) {
+    std::lock_guard<std::mutex> lock(file_index_mutex_);
+    index = file_index_.load(std::memory_order_relaxed);
+    if (index == nullptr) {
+      auto* built = new std::unordered_map<uint64_t, const SstRef*>();
+      const auto insert_list = [&built](const FileList& files) {
+        for (const SstRef& ref : files) {
+          if (ref.file_number != 0 &&
+              built->find(ref.file_number) == built->end()) {
+            (*built)[ref.file_number] = &ref;
+          }
+        }
+      };
+      for (uint32_t level = 0; level < num_levels_; ++level) {
+        const auto& directory = *(*levels_)[level];
+        for (const auto& slot : directory) {
+          if (slot != nullptr) insert_list(*slot);
+        }
+      }
+      for (const auto& chunk : *bottom_) {
+        if (chunk == nullptr) continue;
+        for (const auto& entry : *chunk) {
+          if (entry != nullptr) insert_list(*entry);
+        }
+      }
+      insert_list(*tombstone_ssts_);
+      insert_list(*prestage_slots_);
+      file_index_.store(built, std::memory_order_release);
+      index = built;
+    }
+  }
+  const auto it = index->find(file_number);
+  return it == index->end() ? nullptr : it->second;
 }
 
 void EpochSnapshot::SetRouteState(uint64_t route,

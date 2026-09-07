@@ -44,6 +44,7 @@
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "table/epoch_slab/route_handle_state_manager.h"
 #include "table/epoch_slab/route_state_manager.h"
 #include "table/internal_iterator.h"
 #include "util/autovector.h"
@@ -91,6 +92,10 @@ void SetEpochGetStatsSamplingShift(uint32_t shift);
 struct EpochEngineMetrics {
   // ---- Get branches ----
   uint64_t get_cuckoo_hit = 0;
+  uint64_t get_probe_exact_hit = 0;
+  uint64_t get_probe_candidate = 0;
+  uint64_t get_probe_clean_miss = 0;
+  uint64_t get_probe_untrusted = 0;
   uint64_t get_authoritative_miss = 0;
   uint64_t get_partial_clean_lookup = 0;
   uint64_t get_partial_dirty_fallback = 0;
@@ -304,6 +309,10 @@ struct FlushEpochDelta {
     std::vector<uint64_t> consumed;
     std::vector<std::pair<uint64_t, SstRef>> partition_refs;
     std::map<uint64_t, std::vector<RouteKeyEntry>> route_inserts;
+    // All routes that had keys in the consumed window (even if they have no
+    // new data in this scatter). These routes need a retire-only sink to
+    // retire handles pointing to consumed files.
+    std::vector<uint64_t> affected_routes;
   };
   std::shared_ptr<PrestageScatter> prestage_scatter;
 };
@@ -369,6 +378,7 @@ class EpochEngine {
   ColumnFamilyData* column_family() const { return cfd_; }
   const PartitionMap& partition_map() const { return partition_map_; }
   RouteStateManager* route_states() { return route_states_.get(); }
+  HandleStateManager* handle_states() { return handle_states_.get(); }
 
   std::shared_ptr<const EpochSnapshot> current_snapshot() const {
     return std::atomic_load(&published_);
@@ -396,12 +406,13 @@ class EpochEngine {
       const std::vector<MemTable*>& mems);
 
   // Shared per-delta application used by both the flush writer gate and the
-  // recovery-flush install: KSE finalization, tombstone lane, stage-0
-  // outputs, route deltas and the PreStage scatter/slot block. Appends
+  // recovery-flush install: tombstone lane, stage-0 outputs, per-route
+  // handle allocations (stage sources and PreStage window slots share one
+  // route table) and the PreStage window scatter/slot block. Appends
   // Version AddFile/DeleteFile entries to `edit` and epoch records to
-  // `records`; route-capacity transitions and PreStage undos are returned
-  // through the out vectors for the caller to apply or discard. `*next_io`
-  // is cloned from `current` on first use and mutated in place afterwards.
+  // `records`; route-capacity transitions are returned through the out
+  // vector for the caller to apply or discard. `*next_io` is cloned from
+  // `current` on first use and mutated in place afterwards.
   // Record sequence numbers are NOT stamped here; the caller stamps them
   // from next_record_seq_ in true commit order.
   Status ApplyOneFlushDeltaLocked(
@@ -410,6 +421,40 @@ class EpochEngine {
       std::vector<EpochManifestRecord>* records,
       std::vector<RouteCapacityTransition>* transitions,
       std::vector<PrestageBuffer::Undo>* undos);
+
+  // One route's handle publication for a flush batch: allocates one handle
+  // per source SST, moves the batch keys onto the new handles and advances
+  // the route generation by one. On handle-namespace exhaustion the route
+  // is synchronously rebased (dense handle reassignment, which also grows
+  // the table) and the flush retried once; a second Aborted fails the batch
+  // (the existing abort machinery retries the flush later).
+  Status ApplyHandleFlushForRouteLocked(
+      uint64_t route,
+      std::vector<HandleStateManager::FlushSource> sources,
+      std::vector<RouteTombstone> tombstones, EpochSnapshot* next,
+      std::vector<EpochManifestRecord>* records,
+      std::vector<RouteCapacityTransition>* transitions);
+
+  // Synchronously rebases one route when its handle namespace is close to
+  // exhaustion (docs/handle_locator_design.md section 6.3): dense handle
+  // reassignment over the live files, fresh right-sized table, single-node
+  // log rewrite, published as one kHandleSnapshot record. No-op unless the
+  // route needs it; a failed rebase keeps the old view (reads fall back)
+  // and reports OK so the caller can proceed degraded.
+  Status MaybeRebaseRouteLocked(
+      uint64_t route, EpochSnapshot* next,
+      std::vector<EpochManifestRecord>* records,
+      std::vector<RouteCapacityTransition>* transitions);
+
+  // Newest-file locator for rebase (handle design section 14.3): resolves
+  // the physical SST holding the newest version of `slab_key` among the
+  // route's non-bottom files, newest first. Returns NotFound when no
+  // non-bottom file can hold the key (bottom-resident: legitimately dropped
+  // from the rebuilt image); any other failure aborts the rebase. A stale
+  // homing only costs a fallback probe, never correctness.
+  Status LocateNewestInRoute(uint64_t route, const std::string& slab_key,
+                             const EpochSnapshot& snap,
+                             uint64_t* file_number);
 
   // Stamps `records` with a fresh record sequence and merges them into the
   // epoch blob already carried by `edit` (a recovery VersionEdit may
@@ -534,11 +579,21 @@ class EpochEngine {
   // Test hook: the currently published immutable PreStage view (nullptr
   // when the buffer is disabled or nothing has been published yet).
   std::shared_ptr<const PrestageView> TEST_PrestageView() const {
-    return prestage_ != nullptr ? prestage_->published() : nullptr;
+    if (!options_.enable_epoch_prestage_buffer) return nullptr;
+    auto snap = current_snapshot();
+    if (snap == nullptr) return nullptr;
+    // Compatibility inspection object only: the prestage window is physical
+    // metadata; its keys live in per-route Handle-Locator tables.  In
+    // particular, this view deliberately has no independent Cuckoo index.
+    auto view = std::make_shared<PrestageView>();
+    view->generation = snap->record_seq();
+    view->slots = snap->PrestageSlots();
+    view->trust_state = RouteTrustState::kAvailable;
+    return view;
   }
   // Test hook: canonical live-key count of the PreStage writer state.
   uint64_t TEST_PrestageLiveCount() const {
-    return prestage_ != nullptr ? prestage_->live_count() : 0;
+    return 0;
   }
 
   // Test hooks for the transient physical-SST reservation boundary.
@@ -752,15 +807,16 @@ class EpochEngine {
                               SnapshotChecker* snapshot_checker,
                               FlushEpochDelta::PrestageScatter* out);
   // Installs a validated scatter inside the writer gate: stage-0 partition
-  // appends + route deltas + PreStage reset in one publication. When
-  // reset_prestage_view is false (orphan adoption during recovery) the live
-  // PreStage view is left untouched and no reset record is emitted.
+  // appends + per-route handle moves (key -> new L0 handle) + drained-handle
+  // retire + window-slot consumption in one publication. When
+  // consume_window is false (orphan adoption during recovery) the live
+  // window is left untouched and no slot-removal record is emitted.
   Status InstallPrestageScatterLocked(
       VersionEdit* edit, EpochSnapshot* next,
       const FlushEpochDelta::PrestageScatter& sc,
       const std::vector<uint64_t>& version_files_to_delete,
       std::vector<EpochManifestRecord>* records,
-      bool reset_prestage_view = true);
+      bool consume_window = true);
 
   // Custom SST builder shared by flush/scatter/sink.
   Status BuildSstFromEntries(
@@ -796,6 +852,11 @@ class EpochEngine {
   EpochSlabOptions options_;
   PartitionMap partition_map_;
   std::unique_ptr<RouteStateManager> route_states_;
+  // Handle-locator route builder (docs/handle_locator_design.md): the only
+  // writer of per-route key -> handle indexes, locators, refcounts and the
+  // allocator cursor. RouteStateManager stays for the canonical-log helpers
+  // and the KSE dev-tool math; the engine no longer publishes KSE tables.
+  std::unique_ptr<HandleStateManager> handle_states_;
   // PreStage buffer writer state (docs/prestage_buffer_design.md); null
   // unless enable_epoch_prestage_buffer is set. All mutations happen inside
   // the epoch writer gate; the read plane rides the EpochSnapshot.
@@ -912,6 +973,10 @@ class EpochEngine {
   // Metrics (relaxed atomics; sampled on the Get hot path).
   struct MetricsCounters {
     std::atomic<uint64_t> get_cuckoo_hit{0};
+    std::atomic<uint64_t> get_probe_exact_hit{0};
+    std::atomic<uint64_t> get_probe_candidate{0};
+    std::atomic<uint64_t> get_probe_clean_miss{0};
+    std::atomic<uint64_t> get_probe_untrusted{0};
     std::atomic<uint64_t> get_authoritative_miss{0};
     std::atomic<uint64_t> get_partial_clean_lookup{0};
     std::atomic<uint64_t> get_partial_dirty_fallback{0};

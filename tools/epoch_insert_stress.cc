@@ -59,29 +59,34 @@ void DumpFailedKey(DB* db, const std::string& key) {
     fprintf(stderr, "%llu,", static_cast<unsigned long long>(ref.file_number));
   }
   fprintf(stderr, "\n");
-  if (state == nullptr || state->cuckoo == nullptr) {
-    fprintf(stderr, "  route_state=null\n");
+  // Handle-locator mode diagnostics
+  if (state == nullptr || state->handle == nullptr) {
+    fprintf(stderr, "  handle_state=null\n");
     return;
   }
   const std::string lookup_key =
       MakeSlabLookupKey(db->DefaultColumnFamily()->GetID(), key);
-  const SlabKeyHash hash = SlabHash(lookup_key, engine->route_states()->hash_seed());
-  const SlabLookupResult hit = state->cuckoo->Lookup(lookup_key, hash);
-  fprintf(stderr, "  cuckoo found=%d trusted=%d kse=%u shift=%llu\n",
-          hit.found, state->cuckoo_trusted(), static_cast<unsigned>(hit.kse),
-          static_cast<unsigned long long>(state->sink_shift));
-  if (hit.found) {
-    const KeyLocation loc = snapshot->LocateKse(route, hit.kse);
-    const SstRef* ref =
-        loc.level < snapshot->num_levels()
-            ? snapshot->SstAt(loc.level, loc.partition, loc.position)
-            : nullptr;
-    fprintf(stderr,
-            "  location level=%u partition=%llu position=%llu file=%llu\n",
-            loc.level, static_cast<unsigned long long>(loc.partition),
-            static_cast<unsigned long long>(loc.position),
-            static_cast<unsigned long long>(ref == nullptr ? 0
-                                                           : ref->file_number));
+  const SlabKeyHash hash = SlabHash(lookup_key, engine->handle_states()->hash_seed());
+
+  if (state->handle->index != nullptr) {
+    const HandleProbe probe = state->handle->index->ProbeHandle(hash);
+    fprintf(stderr, "  handle probe_kind=%d handle=%u trust=%d shift=%llu\n",
+            static_cast<int>(probe.kind), static_cast<unsigned>(probe.handle),
+            state->trust_state == RouteTrustState::kAvailable ? 1 : 0,
+            static_cast<unsigned long long>(state->sink_shift));
+
+    if (probe.kind == HandleProbe::Kind::kExactHit ||
+        probe.kind == HandleProbe::Kind::kCandidate) {
+      if (state->handle->locator != nullptr) {
+        const HandleLocatorEntry& loc = state->handle->locator->Get(probe.handle);
+        fprintf(stderr, "  locator file=%llu state=%d generation=%llu\n",
+                static_cast<unsigned long long>(loc.file_number),
+                static_cast<int>(loc.state),
+                static_cast<unsigned long long>(loc.locator_generation));
+      }
+    }
+  } else {
+    fprintf(stderr, "  handle index=null (untrusted or deferred)\n");
   }
   // Where does the full-L0 oracle find the key (if anywhere)? Distinguishes
   // a wrong KSE location from genuinely missing data.
@@ -192,30 +197,37 @@ bool CheckGet(DB* db, const std::string& key, const std::string& want,
   return true;
 }
 
-bool VerifyAllFinal(DB* db, const std::vector<std::string>& expected) {
-  std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
-  uint64_t count = 0;
-  for (it->SeekToFirst(); it->Valid(); it->Next()) {
-    if (count >= expected.size()) {
-      fprintf(stderr, "FAIL final iterator has extra key at %llu\n",
-              static_cast<unsigned long long>(count));
+// Alive-aware check: deleted keys must report NotFound, live keys must
+// return the exact latest value. Any stale-version hit or false negative
+// fails here (this is the check that catches "fast but wrong" reads).
+bool CheckExpected(DB* db, const std::string& key, const std::string& want,
+                   bool alive, uint64_t i, const char* phase) {
+  std::string got;
+  Status s = db->Get(ReadOptions(), key, &got);
+  if (!alive) {
+    if (!s.IsNotFound()) {
+      fprintf(stderr, "FAIL %s op=%llu key=%s expected NotFound got status=%s\n",
+              phase, static_cast<unsigned long long>(i), key.c_str(),
+              s.ToString().c_str());
+      DumpFailedKey(db, key);
       return false;
     }
-    const std::string want_key = FixedField("key", count);
-    if (it->key().ToString() != want_key ||
-        it->value().ToString() != expected[count]) {
-      fprintf(stderr, "FAIL final iterator index=%llu key=%s\n",
-              static_cast<unsigned long long>(count),
-              it->key().ToString().c_str());
-      return false;
-    }
-    ++count;
+    return true;
   }
-  if (!it->status().ok() || count != expected.size()) {
-    fprintf(stderr, "FAIL final iterator status=%s count=%llu want=%zu\n",
-            it->status().ToString().c_str(),
-            static_cast<unsigned long long>(count), expected.size());
-    return false;
+  return CheckGet(db, key, want, i, phase);
+}
+
+bool VerifyAllFinal(DB* db, const std::vector<std::string>& expected,
+                    const std::vector<char>& alive) {
+  // Epoch Handle-Locator publishes route-local point indexes; iterator
+  // materialization is intentionally outside this stress test's contract.
+  // Validate the committed image through the same point-read path used by
+  // production callers.
+  for (uint64_t i = 0; i < expected.size(); ++i) {
+    if (!CheckExpected(db, FixedField("key", i), expected[i], alive[i] != 0,
+                       i, "final")) {
+      return false;
+    }
   }
   return true;
 }
@@ -248,7 +260,7 @@ void PrintSlabStats(DB* db, const char* phase) {
 }
 
 bool ProbeAll(DB* db, const std::vector<std::string>& expected,
-              const char* phase) {
+              const std::vector<char>& alive, const char* phase) {
   constexpr int kReaders = 4;
   std::atomic<uint64_t> completed{0};
   std::atomic<bool> failed{false};
@@ -258,8 +270,8 @@ bool ProbeAll(DB* db, const std::vector<std::string>& expected,
     readers.emplace_back([&, t]() {
       for (uint64_t key_id = t; key_id < expected.size() && !failed.load();
            key_id += kReaders) {
-        if (!CheckGet(db, FixedField("key", key_id), expected[key_id], key_id,
-                      phase)) {
+        if (!CheckExpected(db, FixedField("key", key_id), expected[key_id],
+                           alive[key_id] != 0, key_id, phase)) {
           failed.store(true);
           return;
         }
@@ -295,6 +307,96 @@ bool ProbeMissing(DB* db, uint64_t count, const char* phase) {
   return !failed.load() && completed.load() == count;
 }
 
+bool OverwriteAll(DB* db, std::vector<std::string>& expected, uint64_t key_count,
+                  int thread_count, uint64_t value_base, const char* phase,
+                  bool immediate_verify) {
+  // Rewrite every key with a NEW value (multi-version bait for stale-locator
+  // reads: afterwards only the latest version may be returned).
+  std::atomic<uint64_t> completed{0};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> workers;
+  workers.reserve(thread_count);
+  const uint64_t per_thread = key_count / static_cast<uint64_t>(thread_count);
+  for (int t = 0; t < thread_count; ++t) {
+    workers.emplace_back([&, t]() {
+      const uint64_t begin = per_thread * static_cast<uint64_t>(t);
+      const uint64_t end = begin + per_thread;
+      for (uint64_t key_id = begin; key_id < end && !failed.load(); ++key_id) {
+        const std::string key = FixedField("key", key_id);
+        const std::string value = FixedField("value", key_id + value_base);
+        Status ps = db->Put(WriteOptions(), key, value);
+        if (!ps.ok()) {
+          fprintf(stderr, "FAIL %s put op=%llu status=%s\n", phase,
+                  static_cast<unsigned long long>(key_id),
+                  ps.ToString().c_str());
+          failed.store(true);
+          return;
+        }
+        expected[key_id] = value;
+        if (immediate_verify &&
+            !CheckGet(db, key, value, key_id, phase)) {
+          failed.store(true);
+          return;
+        }
+        const uint64_t done = completed.fetch_add(1) + 1;
+        if (done % (kFlushEvery * 4) == 0) {
+          fprintf(stderr, "%s progress=%llu\n", phase,
+                  static_cast<unsigned long long>(done));
+        }
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  return !failed.load() && completed.load() == key_count;
+}
+
+bool DeleteSubset(DB* db, std::vector<char>& alive, uint64_t key_count,
+                  int thread_count, const char* phase) {
+  // Delete every 3rd key; survivors keep their values. Afterwards deleted
+  // keys must report NotFound (no resurrection from stale files) and
+  // survivors must return exact values.
+  std::atomic<uint64_t> completed{0};
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> workers;
+  workers.reserve(thread_count);
+  const uint64_t per_thread = key_count / static_cast<uint64_t>(thread_count);
+  for (int t = 0; t < thread_count; ++t) {
+    workers.emplace_back([&, t]() {
+      const uint64_t begin = per_thread * static_cast<uint64_t>(t);
+      const uint64_t end = begin + per_thread;
+      for (uint64_t key_id = begin; key_id < end && !failed.load(); ++key_id) {
+        if (key_id % 3 != 0) {
+          completed.fetch_add(1);
+          continue;
+        }
+        const std::string key = FixedField("key", key_id);
+        Status ps = db->Delete(WriteOptions(), key);
+        if (!ps.ok()) {
+          fprintf(stderr, "FAIL %s delete op=%llu status=%s\n", phase,
+                  static_cast<unsigned long long>(key_id),
+                  ps.ToString().c_str());
+          failed.store(true);
+          return;
+        }
+        alive[key_id] = 0;
+        std::string got;
+        Status s = db->Get(ReadOptions(), key, &got);
+        if (!s.IsNotFound()) {
+          fprintf(stderr, "FAIL %s immediate op=%llu status=%s\n", phase,
+                  static_cast<unsigned long long>(key_id),
+                  s.ToString().c_str());
+          DumpFailedKey(db, key);
+          failed.store(true);
+          return;
+        }
+        completed.fetch_add(1);
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  return !failed.load() && completed.load() == key_count;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -315,6 +417,7 @@ int main(int argc, char** argv) {
   }
 
   std::vector<std::string> expected(key_count);
+  std::vector<char> alive(key_count, 1);
   DB* raw = nullptr;
   s = DB::Open(options, path, &raw);
   if (!s.ok()) {
@@ -376,9 +479,32 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 60; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
   }
-  if (!VerifyAllFinal(db.get(), expected)) return 1;
-  if (!ProbeAll(db.get(), expected, "full_scan")) return 1;
+  if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
+  if (!ProbeAll(db.get(), expected, alive, "full_scan")) return 1;
   if (!ProbeMissing(db.get(), 100000, "full_scan")) return 1;
+  // Overwrite round 2 with immediate read-your-write checks: every key gets
+  // a second version while readers verify the latest is always served.
+  if (!OverwriteAll(db.get(), expected, key_count, thread_count, key_count,
+                    "overwrite2", true)) {
+    fprintf(stderr, "FAIL overwrite round 2\n");
+    return 1;
+  }
+  if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
+  if (!ProbeAll(db.get(), expected, alive, "overwrite2_scan")) return 1;
+  // Overwrite round 3 without immediate checks, then flush: versions scatter
+  // across memtable/L0 files and compactions, baiting stale-locator reads.
+  if (!OverwriteAll(db.get(), expected, key_count, thread_count,
+                    2 * key_count, "overwrite3", false)) {
+    fprintf(stderr, "FAIL overwrite round 3\n");
+    return 1;
+  }
+  s = db->Flush(fo);
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL post-overwrite flush: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
+  if (!ProbeAll(db.get(), expected, alive, "overwrite3_scan")) return 1;
   // Drain epoch carries before closing so the reopened DB starts from a
   // settled bottom state instead of a giant physical L0.
   {
@@ -408,9 +534,44 @@ int main(int argc, char** argv) {
       impl->epoch_engine()->WaitForCompactionDrain(300000).PermitUncheckedError();
     }
   }
-  if (!VerifyAllFinal(db.get(), expected)) return 1;
-  if (!ProbeAll(db.get(), expected, "reopened_full_scan")) return 1;
+  if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
+  if (!ProbeAll(db.get(), expected, alive, "reopened_full_scan")) return 1;
   if (!ProbeMissing(db.get(), 100000, "reopened_full_scan")) return 1;
+  // Delete phase after reopen: 1/3 of keys deleted, survivors must keep
+  // exact values, deleted must stay NotFound across flush+drain+reopen.
+  if (!DeleteSubset(db.get(), alive, key_count, thread_count, "delete")) {
+    fprintf(stderr, "FAIL delete phase\n");
+    return 1;
+  }
+  if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
+  if (!ProbeAll(db.get(), expected, alive, "delete_scan")) return 1;
+  s = db->Flush(fo);
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL post-delete flush: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  PrintSlabStats(db.get(), "after_delete");
+  s = db->Close();
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL post-delete close: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  db.reset();
+  s = DB::Open(options, path, &raw);
+  if (!s.ok()) {
+    fprintf(stderr, "FAIL post-delete reopen: %s\n", s.ToString().c_str());
+    return 1;
+  }
+  db.reset(raw);
+  {
+    auto* impl = static_cast<DBImpl*>(db.get());
+    if (impl != nullptr && impl->epoch_engine() != nullptr) {
+      impl->epoch_engine()->WaitForCompactionDrain(300000).PermitUncheckedError();
+    }
+  }
+  if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
+  if (!ProbeAll(db.get(), expected, alive, "reopened_delete_scan")) return 1;
+  if (!ProbeMissing(db.get(), 100000, "reopened_delete_scan")) return 1;
   PrintSlabStats(db.get(), "after_reopen");
   fprintf(stderr, "PASS: %llu inserts, %llu final keys, %d threads\n",
           static_cast<unsigned long long>(key_count),

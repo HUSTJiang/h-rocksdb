@@ -4008,6 +4008,18 @@ class Benchmark {
                       engine->background_sink_count()),
                   static_cast<unsigned long long>(epoch::EpochLookupFileCalls()),
                   static_cast<unsigned long long>(epoch::EpochFallbackGets()));
+          {
+            const epoch::EpochEngineMetrics gm = engine->GetMetrics();
+            fprintf(stdout,
+                    "epoch probe_kinds exact=%llu candidate=%llu clean_miss=%llu "
+                    "untrusted=%llu cuckoo_hit=%llu auth_miss=%llu\n",
+                    static_cast<unsigned long long>(gm.get_probe_exact_hit),
+                    static_cast<unsigned long long>(gm.get_probe_candidate),
+                    static_cast<unsigned long long>(gm.get_probe_clean_miss),
+                    static_cast<unsigned long long>(gm.get_probe_untrusted),
+                    static_cast<unsigned long long>(gm.get_cuckoo_hit),
+                    static_cast<unsigned long long>(gm.get_authoritative_miss));
+          }
           if (epoch::EpochGetProfEnabled()) {
             fprintf(stdout, "%s\n", epoch::EpochGetProfReport().c_str());
           }
@@ -4891,10 +4903,17 @@ class Benchmark {
       opts->epoch_slab_options.slab_memory_capacity_bytes = 0;
       opts->epoch_slab_options.route_capacity_limit = 0;
       // Benchmark-requested route Cuckoo initial capacity C0 (1M entries).
-      opts->epoch_slab_options.route_initial_capacity = 262144;
+      // 524288 keeps 250K/route at 47% load (no grow) for 4M uniform.
+      opts->epoch_slab_options.route_initial_capacity = 524288;
+      opts->epoch_slab_options.route_target_load_factor_pct = 90;
       // Prestage ENABLED for this benchmark run (per request): every flush
       // produces one unpartitioned PreStage SST; scatter after fanout=4.
       opts->epoch_slab_options.enable_epoch_prestage_buffer = true;
+      // Uniform load: reverse the 8-byte integer prefix so the varying low
+      // bytes become the leading bytes that PartitionMap (ordered, uniform
+      // 1B split) uses. Without this all 4M sequential keys have leading
+      // 0x00 and collapse to route 0.
+      FLAGS_reverse_key_bytes = true;
       // Window working set at 4 MiB memtables is ~4 x 44K ~= 175K keys;
       // 256 Ki entries stay under the 80% predictive-growth watermark while
       // shrinking the Cuckoo table 32x for read-locality.
