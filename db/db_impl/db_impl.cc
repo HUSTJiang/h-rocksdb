@@ -2721,7 +2721,32 @@ std::vector<Status> DBImpl::MultiGet(
         (read_options.read_tier == kPersistedTier &&
          has_unpersisted_data_.load(std::memory_order_relaxed));
     bool done = false;
-    if (!skip_memtable) {
+    // Epoch-Slab engine route (mirrors GetImpl; MultiGetImpl already does
+    // the same): point reads of the managed column family go through the
+    // engine, never Version::Get (physical L0 epoch ordering is
+    // untrustworthy for carries that produce standard L0 files). The
+    // engine performs its own memtable check internally, and the batch's
+    // pinned super_version is reused directly (no per-key re-acquire).
+    // Timestamped CFs keep the legacy path (behavior unchanged).
+    auto* mg_epoch_engine = epoch_engine_.get();
+    ColumnFamilyData* mg_cfd = cfh->cfd();
+    if (mg_epoch_engine != nullptr &&
+        mg_cfd == mg_epoch_engine->column_family() &&
+        cfh->GetComparator()->timestamp_size() == 0) {
+      const bool mg_is_latest = read_options.snapshot == nullptr;
+      PinnableSlice mg_value;
+      const uint64_t t_epoch_mget =
+          ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
+      s = mg_epoch_engine->Get(read_options, super_version, consistent_seqnum,
+                               mg_is_latest, keys[keys_read], &mg_value,
+                               read_callback);
+      ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_mget);
+      if (s.ok()) {
+        value->assign(mg_value.data(), mg_value.size());
+      }
+      done = true;
+    }
+    if (!done && !skip_memtable) {
       if (super_version->mem->Get(
               lkey, value, /*columns=*/nullptr, timestamp, &s, &merge_context,
               &max_covering_tombstone_seq, read_options,

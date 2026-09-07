@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -45,10 +46,6 @@ class InternalKeyComparator;
 
 namespace epoch {
 
-// Stack-array capacity for the KSE locator hot path (LocateKse /
-// ComputeEAdjForRoute): the level count is f^H bounded and always tiny.
-constexpr uint32_t kKseStackLevels = 8;
-
 // Copy-on-write work of one install transaction
 // (docs/compaction_optimization_design.md section 12). A snapshot candidate
 // is always built by exactly one thread, so collection is thread-local and
@@ -60,6 +57,7 @@ struct CowSnapshotStats {
   uint64_t bottom_chunks_copied = 0;
   uint64_t route_chunks_copied = 0;
   uint64_t tombstone_lists_copied = 0;
+  uint64_t prestage_slot_lists_copied = 0;
 };
 
 // Install a thread-local COW collector around candidate construction. Only
@@ -94,6 +92,18 @@ class EpochSnapshot {
   const std::vector<SstRef>& TombstoneSsts() const {
     return *tombstone_ssts_;
   }
+
+  // Unpartitioned PreStage window slots (handle mode only), oldest-first.
+  // Empty when the PreStage window is disabled or drained.
+  const std::vector<SstRef>& PrestageSlots() const { return *prestage_slots_; }
+
+  // Snapshot-consistent file lookup by number over partitions, bottom,
+  // tombstones and prestage slots. Returns nullptr for unknown numbers
+  // (including the zero-file logical slots). The result points into this
+  // snapshot's immutable lists and stays valid while the snapshot lives.
+  // Built lazily once per snapshot; Get never blocks on the mutex after
+  // the build.
+  const SstRef* FindFile(uint64_t file_number) const;
 
   // Test/diagnostic identity hooks. Equal identities across snapshots prove
   // an untouched directory chunk was shared rather than copied.
@@ -142,12 +152,6 @@ class EpochSnapshot {
 
   // counts[i] = CountAt(route, i) for i in [0, H).
   void CountsAlongPath(uint64_t route, uint64_t* counts) const;
-  uint64_t ComputeEAdjForRoute(uint64_t route) const;
-
-  // Locate a KSE along the route's partition path. Bottom (level == H) is
-  // returned for stale/deleted entries that walk past every hash level.
-  KeyLocation LocateKse(uint64_t route, KSE kse) const;
-
   // Deep-ish copy: shares unchanged per-partition lists (COW semantics).
   std::shared_ptr<EpochSnapshot> Clone() const;
 
@@ -163,6 +167,12 @@ class EpochSnapshot {
                         const std::vector<uint64_t>& expected_file_numbers);
   void SetBottom(uint64_t route, std::vector<SstRef> files);
   void AppendTombstoneSst(const SstRef& ref);
+  void AppendPrestageSlot(const SstRef& ref);
+  // Removes the `count` oldest prestage slots. Returns false when the
+  // current oldest entries do not match `expected_file_numbers` (stale
+  // plan); zero entries are never valid slots and always fail.
+  bool RemoveOldestPrestageSlots(
+      const std::vector<uint64_t>& expected_file_numbers);
   void SetRouteState(uint64_t route, std::shared_ptr<const RouteState> state);
 
  private:
@@ -195,6 +205,7 @@ class EpochSnapshot {
   std::shared_ptr<LevelsDirectory> levels_;
   std::shared_ptr<std::vector<std::shared_ptr<BottomChunk>>> bottom_;
   std::shared_ptr<const std::vector<SstRef>> tombstone_ssts_;
+  std::shared_ptr<const std::vector<SstRef>> prestage_slots_;
   std::shared_ptr<std::vector<std::shared_ptr<RouteChunk>>> routes_;
   std::shared_ptr<const PrestageView> prestage_;
 
@@ -202,6 +213,10 @@ class EpochSnapshot {
   // immutable afterwards. Get never blocks on the mutex after the build.
   mutable std::mutex bottom_prefixes_mutex_;
   mutable std::atomic<BottomPrefixTable*> bottom_prefixes_{nullptr};
+  // File-number index cache for FindFile: same lazy discipline.
+  mutable std::mutex file_index_mutex_;
+  mutable std::atomic<std::unordered_map<uint64_t, const SstRef*>*>
+      file_index_{nullptr};
 };
 
 // Compaction plans over a snapshot.

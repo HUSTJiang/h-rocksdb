@@ -129,5 +129,36 @@ struct SlabLookupResult {
   KSE kse = 0;
 };
 
+// The true collision identity shared by the KSE route table and the
+// handle-locator route table (docs/route_cuckoo_collision_and_shrink_design.md
+// section 2, docs/handle_locator_design.md section 5.1). A reader probes
+// exactly the two candidate buckets b1 = FirstBucket(hash.low64) and
+// b2 = AlternateBucket(b1, tag/fingerprint), matching stored entries by the
+// 16-bit tag alone. Two keys are therefore indistinguishable by the main
+// table iff they share the tag AND the same *unordered* candidate bucket
+// pair; a key whose first bucket is the other key's alternate bucket lands
+// on the same pair (the alternate reflection is an involution). Same tag
+// with a different normalized pair is not a collision: the two keys never
+// share a probed bucket (an entry with tag t only ever lives inside its
+// own pair).
+struct CollisionGroupId {
+  uint16_t tag = 0;
+  uint64_t low_bucket = 0;   // min(b1, b2)
+  uint64_t high_bucket = 0;  // max(b1, b2)
+
+  bool operator==(const CollisionGroupId& other) const {
+    return tag == other.tag && low_bucket == other.low_bucket &&
+           high_bucket == other.high_bucket;
+  }
+  bool operator!=(const CollisionGroupId& other) const {
+    return !(*this == other);
+  }
+  bool operator<(const CollisionGroupId& other) const {
+    if (tag != other.tag) return tag < other.tag;
+    if (low_bucket != other.low_bucket) return low_bucket < other.low_bucket;
+    return high_bucket < other.high_bucket;
+  }
+};
+
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

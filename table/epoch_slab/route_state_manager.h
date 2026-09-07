@@ -103,6 +103,13 @@ struct RouteApplyInfo {
   uint64_t sink_deleted_live_entries = 0;
   bool shrink_hint_created = false;
   ShrinkHint shrink_hint;
+  // Handle-locator pre-batch oracle diagnostics
+  // (docs/handle_locator_design.md: exact O(batch) liveness resolution):
+  // keys decided through the resident index, deferred identities and
+  // canonical-log walks. Informational only; never drives control flow.
+  uint64_t prebatch_index_decided = 0;
+  uint64_t prebatch_deferred = 0;
+  uint64_t prebatch_walks = 0;
 };
 
 class RouteStateManager {

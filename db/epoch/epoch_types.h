@@ -40,7 +40,9 @@
 #include <vector>
 
 #include "db/epoch/capacity_coordinator.h"
+#include "table/epoch_slab/route_handle_locator.h"
 #include "table/epoch_slab/route_latest_index.h"
+#include "table/epoch_slab/slab_trust.h"
 #include "table/epoch_slab/slab_types.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -104,83 +106,19 @@ struct RouteTombstoneLogNode {
 };
 
 // ---- trust states -------------------------------------------------------
-
-enum class RouteTrustState : uint8_t {
-  kAvailable = 0,
-  kPartiallyUntrusted = 1,
-  kUntrusted = 2,
-};
-
-// Immutable-after-publication dirty bucket bitset over one Cuckoo table's
-// bucket space (docs section 6.2/6.3). The state manager mutates a private
-// copy while constructing the next route state; readers only ever see the
-// published shared_ptr.
-class DirtyBucketBitset {
- public:
-  explicit DirtyBucketBitset(uint64_t bucket_count)
-      : words_((bucket_count + 63) / 64, 0), bucket_count_(bucket_count) {}
-
-  uint64_t bucket_count() const { return bucket_count_; }
-
-  void Mark(uint64_t bucket) {
-    assert(bucket < bucket_count_);
-    words_[bucket >> 6] |= (1ull << (bucket & 63));
-  }
-
-  bool Test(uint64_t bucket) const {
-    assert(bucket < bucket_count_);
-    return (words_[bucket >> 6] >> (bucket & 63)) & 1ull;
-  }
-
-  uint64_t PopCount() const {
-    uint64_t count = 0;
-    for (const uint64_t word : words_) {
-      count += static_cast<uint64_t>(__builtin_popcountll(word));
-    }
-    return count;
-  }
-
-  // DirtyRatio = popcount / bucket_count, in percent (docs section 6.3).
-  uint64_t DirtyRatioPct() const {
-    if (bucket_count_ == 0) return 0;
-    return PopCount() * 100 / bucket_count_;
-  }
-
-  const std::vector<uint64_t>& words() const { return words_; }
-
- private:
-  std::vector<uint64_t> words_;
-  uint64_t bucket_count_;
-};
-
-// The only reader-visible decision of the trust state machine
-// (docs section 5.2): can this query use the Cuckoo fast path at all?
-inline bool RouteFastPathUsable(RouteTrustState state, bool b1_dirty,
-                                bool b2_dirty) {
-  switch (state) {
-    case RouteTrustState::kAvailable:
-      return true;
-    case RouteTrustState::kPartiallyUntrusted:
-      // Both candidate buckets must be clean; any dirty bucket forces the
-      // route-local fallback.
-      return !b1_dirty && !b2_dirty;
-    case RouteTrustState::kUntrusted:
-      return false;
-  }
-  return false;
-}
-
-// Dirty threshold (docs section 6.3): DirtyRatio >= threshold% publishes
-// Untrusted; anything smaller stays PartiallyUntrusted. Dirty bits are only
-// ever cleared by a full Manifest rebuild.
-inline RouteTrustState RouteTrustAfterDirty(uint64_t dirty_count,
-                                            uint64_t bucket_count,
-                                            uint64_t threshold_pct = 40) {
-  if (bucket_count == 0) return RouteTrustState::kUntrusted;
-  return dirty_count * 100 >= bucket_count * threshold_pct
-             ? RouteTrustState::kUntrusted
-             : RouteTrustState::kPartiallyUntrusted;
-}
+// Route trust is the three-state machine shared with the handle-locator
+// route table (docs/epoch_get_and_cuckoo_capacity_design.md section 6,
+// docs/handle_locator_design.md section 5.2). The single definition lives
+// in table/epoch_slab/slab_trust.h so both the KSE index and the handle
+// index use it without pulling in db/epoch types:
+//   Available           - clean bitset; hit and miss are both authoritative
+//   PartiallyUntrusted  - damage bounded to the dirty bucket bitset; a query
+//                         whose two candidate buckets are both clean still
+//                         uses the fast path
+//   Untrusted           - cuckoo == nullptr; every query takes the
+//                         route-local fallback
+// `Evicted`, `Rebuilding`, `Corrupt` and `EmptyTrusted` do not exist; they
+// are actions or metadata, never reader-visible states.
 
 // ---- catch-up delta ring -------------------------------------------------
 
@@ -214,6 +152,13 @@ constexpr uint64_t kRouteDeltaRingMax = 512;
 struct RouteState {
   std::shared_ptr<const RouteKeyLogNode> keys;
   std::shared_ptr<RouteLatestIndex> cuckoo;
+  // Handle-locator view (docs/handle_locator_design.md section 4.2): the
+  // per-route key -> handle Cuckoo, handle -> file locator, refcounts and
+  // allocator cursor. In handle mode RouteKeyEntry.kse carries the key's
+  // handle and `cuckoo` (the KSE table) stays null; in KSE mode `handle`
+  // stays null. Non-null `handle` with a null index means Untrusted with
+  // surviving locator/refs/cursor (docs section 5.2).
+  std::shared_ptr<RouteHandleState> handle;
   std::shared_ptr<const RouteTombstoneLogNode> tombstones;
   uint64_t sink_shift = 0;
   RouteTrustState trust_state = RouteTrustState::kAvailable;
@@ -237,19 +182,17 @@ struct RouteState {
   }
 };
 
-// Result of locating a KSE against the current partition counts.
-struct KeyLocation {
-  // 0 <= level < num_levels for hash levels; level == num_levels means the
-  // bottom partition (scan). partition/position are only valid for hash
-  // levels.
-  uint32_t level = 0;
-  uint64_t partition = 0;
-  uint64_t position = 0;
-};
-
 // Manifest pseudo-level for tombstone-only SSTs. They never belong to a
 // partition; the index tracks them so restart reclamation keeps them live.
 constexpr int kTombstoneSstLevel = 254;
+
+// Manifest pseudo-level for the unpartitioned PreStage window slot SSTs in
+// handle mode (docs/handle_locator_design.md section 8.1). Slot files are
+// physical L0 SSTs (added to the Version like any flush output) but live
+// outside the partition FIFOs: each slot is addressed per-route through the
+// handle locators until the window scatter partitions it into stage files.
+// The snapshot tracks them as one global oldest-first window list.
+constexpr int kPrestageSlotLevel = 253;
 
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

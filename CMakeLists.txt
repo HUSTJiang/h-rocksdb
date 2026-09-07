@@ -849,6 +849,9 @@ set(SOURCES
         table/cuckoo/cuckoo_table_reader.cc
         table/epoch_slab/prestage_latest_index.cc
         table/epoch_slab/route_latest_index.cc
+        table/epoch_slab/route_handle_index.cc
+        table/epoch_slab/route_handle_locator.cc
+        table/epoch_slab/route_handle_state_manager.cc
         table/epoch_slab/route_state_manager.cc
         table/format.cc
         table/get_context.cc
@@ -1632,37 +1635,20 @@ if(WITH_BENCHMARK_TOOLS)
     ${ROCKSDB_LIB} ${GFLAGS_LIB} ${FOLLY_LIBS})
 endif()
 
-# The KSE route-state test has no dependency on Debug-only DBImpl TEST_*
-# hooks, so keep it available in optimized builds as well. It is intentionally
-# a standalone target rather than part of the general Release test suite.
 if(WITH_BENCHMARK_TOOLS)
-  add_executable(epoch_kse_test${ARTIFACT_SUFFIX}
-    db/epoch/epoch_kse_test.cc)
-  target_link_libraries(epoch_kse_test${ARTIFACT_SUFFIX}
+  add_executable(route_handle_index_test${ARTIFACT_SUFFIX}
+    table/epoch_slab/route_handle_index_test.cc)
+  target_link_libraries(route_handle_index_test${ARTIFACT_SUFFIX}
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(epoch_kse_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME epoch_kse_test)
+  set_target_properties(route_handle_index_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME route_handle_index_test)
 
-  add_executable(route_state_manager_test${ARTIFACT_SUFFIX}
-    table/epoch_slab/route_state_manager_test.cc)
-  target_link_libraries(route_state_manager_test${ARTIFACT_SUFFIX}
+  add_executable(route_handle_state_manager_test${ARTIFACT_SUFFIX}
+    table/epoch_slab/route_handle_state_manager_test.cc)
+  target_link_libraries(route_handle_state_manager_test${ARTIFACT_SUFFIX}
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(route_state_manager_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME route_state_manager_test)
-
-  add_executable(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
-    db/epoch/epoch_capacity_trust_test.cc)
-  target_link_libraries(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
-    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(epoch_capacity_trust_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME epoch_capacity_trust_test)
-
-  add_executable(epoch_route_shrink_test${ARTIFACT_SUFFIX}
-    db/epoch/epoch_route_shrink_test.cc)
-  target_link_libraries(epoch_route_shrink_test${ARTIFACT_SUFFIX}
-    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(epoch_route_shrink_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME epoch_route_shrink_test)
+  set_target_properties(route_handle_state_manager_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME route_handle_state_manager_test)
 
   # The epoch publication tests rely on TEST_SYNC_POINT parking, which is a
   # no-op in NDEBUG builds, so only build them for debug configurations.

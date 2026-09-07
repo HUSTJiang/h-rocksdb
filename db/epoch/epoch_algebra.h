@@ -41,23 +41,5 @@ Status ValidateFanoutConfig(uint32_t fanout, uint32_t non_bottom_levels);
 // f^levels with overflow rejection.
 Status CheckedPow(uint32_t fanout, uint32_t levels, uint64_t* out);
 
-// E_adj = sum_i counts[i] * f^i + sink_shift.
-uint64_t ComputeEAdj(const uint64_t* counts, uint32_t num_levels,
-                     uint32_t fanout, uint64_t sink_shift);
-
-// delta of a key against the current state.
-inline uint64_t KseDelta(uint64_t e_adj, KSE kse) {
-  return (e_adj + kKseWindow - static_cast<uint64_t>(kse)) & (kKseWindow - 1);
-}
-
-// Boundary walk. `delta` must be the true (unwrapped) distance from the
-// newest end, 1 <= delta <= D_{H-1}. `partition_of[level]` is the key's
-// partition id at that level. Returns level == num_levels (bottom scan) when
-// the delta does not fall inside any hash level (stale/deleted entry or
-// bottom-resident key).
-KeyLocation LocateByDelta(uint64_t delta, const uint64_t* counts,
-                          const uint64_t* partition_of, uint32_t num_levels,
-                          uint32_t fanout);
-
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

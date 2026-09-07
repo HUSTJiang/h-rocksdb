@@ -182,6 +182,13 @@ class CompactionJob {
   // compaction uses this to keep each route in its own subcompaction while
   // retaining the standard merge and tombstone processing.
   void SetSubcompactionBoundaries(std::vector<std::string> boundaries);
+  // Optional per-subcompaction output-size caps, parallel to the
+  // subcompaction index (with custom boundaries, subcompaction i covers the
+  // i-th ordered leaf range). Applied only on exact size match with the
+  // built subcompaction states; otherwise the compaction-wide
+  // max_output_file_size() governs. Epoch uses this to let bottom leaves
+  // roll by size while stage leaves emit exactly one SST.
+  void SetSubcompactionMaxOutputSizes(std::vector<uint64_t> sizes);
   // Epoch compaction may retain consumed input files in the physical Version
   // until Slab retirement. Give its replacement outputs a distinct epoch so
   // VersionBuilder does not reject the intentionally overlapping graveyard.
@@ -344,6 +351,7 @@ class CompactionJob {
   // Stores the Slices that designate the boundaries for each subcompaction
   std::vector<std::string> boundaries_;
   bool custom_boundaries_ = false;
+  std::vector<uint64_t> subcompaction_max_output_sizes_;
   Env::Priority thread_pri_;
   std::string full_history_ts_low_;
   std::string trim_ts_;

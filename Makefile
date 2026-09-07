@@ -1334,28 +1334,28 @@ write_stress: $(OBJ_DIR)/tools/write_stress.o $(LIBRARY)
 db_sanity_test: $(OBJ_DIR)/tools/db_sanity_test.o $(LIBRARY)
 	$(AM_LINK)
 
-epoch_diff_driver: $(OBJ_DIR)/tools/epoch_diff_driver.o $(TOOLS_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
 epoch_insert_stress: $(OBJ_DIR)/tools/epoch_insert_stress.o $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
-epoch_unit_driver: $(OBJ_DIR)/tools/epoch_unit_driver.o $(TOOLS_LIBRARY) $(LIBRARY)
+epoch_value_diff: $(OBJ_DIR)/tools/epoch_value_diff.o $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
-epoch_kse_test: $(OBJ_DIR)/db/epoch/epoch_kse_test.o $(TEST_LIBRARY) $(LIBRARY)
+epoch_handle_debug: $(OBJ_DIR)/tools/epoch_handle_debug.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_overwrite_probe: $(OBJ_DIR)/tools/epoch_overwrite_probe.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_reopen_probe: $(OBJ_DIR)/tools/epoch_reopen_probe.o $(TOOLS_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+epoch_diag_tool: $(OBJ_DIR)/tools/epoch_diag_tool.o $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 epoch_publication_test: $(OBJ_DIR)/db/epoch/epoch_publication_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
-epoch_capacity_trust_test: $(OBJ_DIR)/db/epoch/epoch_capacity_trust_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
 epoch_compaction_optimization_test: $(OBJ_DIR)/db/epoch/epoch_compaction_optimization_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
-epoch_route_shrink_test: $(OBJ_DIR)/db/epoch/epoch_route_shrink_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 epoch_prestage_test: $(OBJ_DIR)/db/epoch/epoch_prestage_test.o $(TEST_LIBRARY) $(LIBRARY)
@@ -1367,7 +1367,10 @@ prestage_latest_index_test: $(OBJ_DIR)/table/epoch_slab/prestage_latest_index_te
 epoch_get_repro: $(OBJ_DIR)/db/epoch/epoch_get_repro.o $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
-route_state_manager_test: $(OBJ_DIR)/table/epoch_slab/route_state_manager_test.o $(TEST_LIBRARY) $(LIBRARY)
+route_handle_index_test: $(OBJ_DIR)/table/epoch_slab/route_handle_index_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+route_handle_state_manager_test: $(OBJ_DIR)/table/epoch_slab/route_handle_state_manager_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 db_repl_stress: $(OBJ_DIR)/tools/db_repl_stress.o $(LIBRARY)

@@ -42,43 +42,5 @@ Status ValidateFanoutConfig(uint32_t fanout, uint32_t non_bottom_levels) {
   return Status::OK();
 }
 
-uint64_t ComputeEAdj(const uint64_t* counts, uint32_t num_levels,
-                     uint32_t fanout, uint64_t sink_shift) {
-  uint64_t epoch = sink_shift;
-  uint64_t power = 1;
-  for (uint32_t i = 0; i < num_levels; i++) {
-    epoch += counts[i] * power;
-    power *= fanout;
-  }
-  return epoch;
-}
-
-KeyLocation LocateByDelta(uint64_t delta, const uint64_t* counts,
-                          const uint64_t* partition_of, uint32_t num_levels,
-                          uint32_t fanout) {
-  KeyLocation loc;
-  // delta == 0 cannot happen for a live entry; treat it defensively as a
-  // bottom scan.
-  if (delta == 0) {
-    loc.level = num_levels;
-    return loc;
-  }
-  uint64_t cumulative = 0;
-  uint64_t power = 1;
-  for (uint32_t level = 0; level < num_levels; level++) {
-    cumulative += counts[level] * power;
-    if (delta <= cumulative) {
-      const uint64_t offset = cumulative - delta;
-      loc.level = level;
-      loc.partition = partition_of[level];
-      loc.position = offset / power;
-      return loc;
-    }
-    power *= fanout;
-  }
-  loc.level = num_levels;
-  return loc;
-}
-
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE
