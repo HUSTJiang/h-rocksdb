@@ -140,30 +140,9 @@ class LazyLiveHandles {
   std::optional<std::unordered_map<std::string, Handle>> image_;
 };
 
-// 128-bit key identity as a value type (no per-key allocation on the
-// write hot path; SlabKeyHash packs into it directly).
-struct KeyIdentity {
-  uint64_t lo = 0;
-  uint64_t hi = 0;
-  bool operator==(const KeyIdentity& o) const {
-    return lo == o.lo && hi == o.hi;
-  }
-};
-struct KeyIdentityHash {
-  size_t operator()(const KeyIdentity& h) const noexcept {
-    return static_cast<size_t>(h.lo * 0x9e3779b97f4a7c15ull ^ h.hi);
-  }
-};
-inline KeyIdentity IdentityOfHash(const SlabKeyHash& hash) {
-  return KeyIdentity{hash.low64, hash.high64};
-}
-// Parses a 16-byte hash128 identity string (the index Apply callback form).
-inline bool IdentityOfString(const std::string& identity, KeyIdentity* out) {
-  if (identity.size() != 2 * sizeof(uint64_t)) return false;
-  std::memcpy(&out->lo, identity.data(), sizeof(out->lo));
-  std::memcpy(&out->hi, identity.data() + sizeof(out->lo), sizeof(out->hi));
-  return true;
-}
+// 128-bit key identity as a value type (KeyIdentity, KeyIdentityHash,
+// IdentityOfHash, IdentityOfString) lives in table/epoch_slab/slab_types.h
+// so batch code across TUs shares one type without per-key allocation.
 
 // O(batch) pre-batch liveness oracle for one flush publication.
 //
@@ -545,9 +524,20 @@ void AppendHandleRingDelta(const RouteState* old_state, uint64_t to_generation,
                            RouteState* state) {
   auto node = std::make_shared<RouteDeltaNode>();
   node->changes = std::move(changes);
-  node->prev = old_state != nullptr ? old_state->delta_tail : nullptr;
   node->to_generation = to_generation;
-  state->delta_tail = std::move(node);
+  auto chain = std::make_shared<RouteDeltaChain>();
+  chain->nodes.push_back(std::move(node));
+  if (old_state != nullptr && old_state->delta_tail != nullptr) {
+    // Suffix-share the retained history (see
+    // RouteStateManager::AppendRingDelta): at most kRouteDeltaRingMax - 1
+    // older nodes by pointer copy; shared nodes are never mutated.
+    const auto& prev = old_state->delta_tail->nodes;
+    const size_t keep =
+        std::min(prev.size(), static_cast<size_t>(kRouteDeltaRingMax - 1));
+    chain->nodes.insert(chain->nodes.end(), prev.begin(),
+                        prev.begin() + keep);
+  }
+  state->delta_tail = std::move(chain);
 }
 
 // A replay record whose base_generation does not match: the chain is
@@ -755,19 +745,15 @@ Status HandleStateManager::ApplyFlush(
   // identities below also feed the add-only live gate carried in the new
   // handle state.
   PreBatchOracle oracle(old_state, old_handle, hash_seed_);
-  std::vector<std::string> batch_identities;
+  std::vector<KeyIdentity> batch_identities;
   if (!allocations.empty()) {
     batch_identities.reserve(log_inserts.size());
     for (const auto& allocation : allocations) {
       for (const auto& key : allocation.keys) {
-        // One hash per key shared by the probe (below) and the gate: the
-        // packed bytes are exactly HashIdentityOf(key).
+        // One hash per key shared by the probe (below) and the gate; the
+        // value form is bit-identical to the packed HashIdentityOf(key).
         const SlabKeyHash h = SlabHash(key, hash_seed_);
-        std::string identity(sizeof(h.low64) + sizeof(h.high64), '\0');
-        std::memcpy(identity.data(), &h.low64, sizeof(h.low64));
-        std::memcpy(identity.data() + sizeof(h.low64), &h.high64,
-                    sizeof(h.high64));
-        batch_identities.push_back(std::move(identity));
+        batch_identities.push_back(IdentityOfHash(h));
         // Probed up front (not only on the indexed path below): Untrusted
         // routes skip the index block but still advance refcounts, and the
         // oracle must have seen every batch identity before Resolve().
@@ -880,7 +866,7 @@ Status HandleStateManager::ApplyFlush(
     dec.reserve(batch_identities.size());
     for (const auto& identity : batch_identities) {
       Handle prev = kHandleNull;
-      if (oracle.Lookup(identity, &prev)) {
+      if (oracle.LookupHash(identity, &prev)) {
         dec.push_back(prev);
       }
     }
@@ -909,11 +895,11 @@ Status HandleStateManager::ApplyFlush(
     const uint64_t src_adds =
         old_handle != nullptr ? old_handle->live_bloom_adds : 0;
     if (oracle.HealAvailable()) {
-      std::vector<std::string> gate_ids;
+      std::vector<KeyIdentity> gate_ids;
       gate_ids.reserve(oracle.healed_image().size() +
                        batch_identities.size());
       for (const auto& item : oracle.healed_image()) {
-        gate_ids.push_back(HashIdentityOf(item.first, hash_seed_));
+        gate_ids.push_back(IdentityOfHash(SlabHash(item.first, hash_seed_)));
       }
       gate_ids.insert(gate_ids.end(), batch_identities.begin(),
                       batch_identities.end());
@@ -1003,10 +989,10 @@ Status HandleStateManager::ApplyFlushFrozenLocked(
   if (old_handle != nullptr && !sources.empty()) {
     // The frozen log still grows the live set: the carried gate must learn
     // the batch identities (add-only stays the safe direction).
-    std::vector<std::string> gate_ids;
+    std::vector<KeyIdentity> gate_ids;
     gate_ids.reserve(frozen_inserts.size());
     for (const auto& entry : frozen_inserts) {
-      gate_ids.push_back(HashIdentityOf(entry.key, hash_seed_));
+      gate_ids.push_back(IdentityOfHash(SlabHash(entry.key, hash_seed_)));
     }
     RouteLiveBloomAddBatch(frozen->live_bloom, frozen->live_bloom_adds,
                            /*is_fresh_route=*/false, gate_ids,
@@ -1186,8 +1172,13 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
   // Fresh install-time listings never trip this (same-state predicate);
   // replay passes consumed_files == nullptr (verbatim).
   std::vector<std::string> applied_deletes;
+  // Identity carried alongside each applied delete: the filter index i
+  // aligns with delete_ids, so downstream lookups reuse the hash computed
+  // once above instead of rehashing every key.
+  std::vector<KeyIdentity> applied_ids;
   {
     applied_deletes.reserve(unique_deletes.size());
+    applied_ids.reserve(unique_deletes.size());
     const LocatorDirectory* locator =
         old_handle != nullptr ? old_handle->locator.get() : nullptr;
     for (size_t i = 0; i < unique_deletes.size(); ++i) {
@@ -1203,7 +1194,10 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
           }
         }
       }
-      if (!survives) applied_deletes.push_back(unique_deletes[i]);
+      if (!survives) {
+        applied_ids.push_back(delete_ids[i]);
+        applied_deletes.push_back(std::move(unique_deletes[i]));
+      }
     }
   }
 
@@ -1261,19 +1255,18 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
   uint64_t deleted_live = 0;
 
   // Delete decs + ring over the APPLIED set, reusing the oracle probed
-  // above (LookupHash is a map lookup; the per-key hash here is the only
-  // repeated work and costs ~50ns against the index Apply below).
+  // above (LookupHash is a map lookup over the carried identities; no
+  // key is rehashed here).
   {
     dec.reserve(applied_deletes.size());
-    for (const auto& key : applied_deletes) {
+    for (size_t i = 0; i < applied_deletes.size(); ++i) {
       Handle owner = kHandleNull;
-      if (sink_oracle.LookupHash(IdentityOfHash(SlabHash(key, hash_seed_)),
-                                 &owner) &&
+      if (sink_oracle.LookupHash(applied_ids[i], &owner) &&
           owner != kHandleNull) {
         ++deleted_live;
         dec.push_back(owner);
       }
-      ring_changes.push_back(RouteCuckooChange{key, 0, true});
+      ring_changes.push_back(RouteCuckooChange{applied_deletes[i], 0, true});
     }
   }
   if (old_handle != nullptr && old_handle->index != nullptr &&

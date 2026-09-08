@@ -149,8 +149,9 @@ TEST(HandleFlushTest, AllocatesDenseHandlesAndTruth) {
   EXPECT_EQ(ProbeOne(*state, SlabKey("c")), 2u);
   // Catch-up ring carries the batch.
   ASSERT_NE(state->delta_tail, nullptr);
-  EXPECT_EQ(state->delta_tail->to_generation, 1u);
-  EXPECT_EQ(state->delta_tail->changes.size(), 3u);
+  ASSERT_EQ(state->delta_tail->nodes.size(), 1u);
+  EXPECT_EQ(state->delta_tail->nodes.front()->to_generation, 1u);
+  EXPECT_EQ(state->delta_tail->nodes.front()->changes.size(), 3u);
 }
 
 TEST(HandleFlushTest, TombstoneOnlyFirstFlushFundsTheTable) {
@@ -883,6 +884,47 @@ TEST(HandleSnapshotFoldTest, FrozenChainPassesThroughVerbatim) {
                                           &s2, &c2));
   EXPECT_EQ(s2->trust_state, RouteTrustState::kUntrusted);
   EXPECT_EQ(LiveImage(s2), LiveImage(live));
+}
+
+TEST(HandleRingBoundTest, TruncatesCatchUpChainAtMaxDepth) {
+  HandleStateManager mgr = Mgr();
+  std::vector<HandleStateManager::FlushSource> sources;
+  sources.push_back(Source(7, {"k"}));
+  std::shared_ptr<const RouteState> state;
+  HandleFlushPayload payload;
+  RouteApplyInfo info;
+  ASSERT_OK(mgr.ApplyFlush(nullptr, std::move(sources), {}, kRoute,
+                           /*watermark=*/0, &state, &payload, &info));
+  // Tombstone-only publications advance the generation and append (empty)
+  // ring nodes without consuming handle namespace.
+  constexpr int kPubs = 520;  // past kRouteDeltaRingMax (512)
+  for (int i = 1; i < kPubs; ++i) {
+    RouteTombstone tomb;
+    tomb.start = SlabKey("t" + std::to_string(i));
+    tomb.end = SlabKey("t" + std::to_string(i) + "~");
+    tomb.seqno = static_cast<uint64_t>(i);
+    HandleFlushPayload p2;
+    RouteApplyInfo info2;
+    ASSERT_OK(mgr.ApplyFlush(state.get(), {}, {tomb}, kRoute,
+                             /*watermark=*/0, &state, &p2, &info2));
+  }
+  ASSERT_NE(state, nullptr);
+  EXPECT_EQ(state->generation, static_cast<uint64_t>(kPubs));
+  // Bound enforced: the retained chain holds exactly the newest 512 nodes.
+  ASSERT_NE(state->delta_tail, nullptr);
+  EXPECT_EQ(state->delta_tail->nodes.size(), kRouteDeltaRingMax);
+  // Suffix-shared, newest-first, generations consecutive: the retained
+  // window is exactly [kPubs - 511, kPubs].
+  for (size_t i = 0; i < state->delta_tail->nodes.size(); ++i) {
+    EXPECT_EQ(state->delta_tail->nodes[i]->to_generation,
+              static_cast<uint64_t>(kPubs - i));
+  }
+  // Truncation drops only history links: the live view is intact and the
+  // newest node still lines up with its generation.
+  EXPECT_EQ(state->delta_tail->nodes.front()->to_generation,
+            state->generation);
+  EXPECT_EQ(ProbeOne(*state, SlabKey("k")), 1u);
+  EXPECT_EQ(LiveImage(state).size(), 1u);
 }
 
 }  // namespace

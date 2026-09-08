@@ -1258,10 +1258,30 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
     std::vector<EpochManifestRecord>* records,
     std::vector<RouteCapacityTransition>* transitions,
     std::vector<PrestageBuffer::Undo>* undos) {
-  db_->mutex_.AssertHeld();
+  // Serialization is by the writer gate (the caller holds EpochInstallGuard),
+  // NOT by the DB mutex: the flush/install commit may release the DB mutex
+  // during the apply so the front-end and other background work are not
+  // blocked by the O(n) per-key index work. All publishers (including
+  // capacity admission) take the gate, so `current`/`cfd_->current()` are
+  // stable across the unlocked window. `cfd_->NewEpochNumber()` is an atomic
+  // fetch_add and `db_->versions_->NewFileNumber()` is atomic, so both are
+  // safe to call without the DB mutex held.
   (void)undos;  // retained ABI plumbing; prestage has no mutable index now
+  const bool record_flush_metrics = !in_recovery_install_;
+  if (record_flush_metrics) {
+    metrics_.flush_count.fetch_add(1, std::memory_order_relaxed);
+  }
   if (*next_io == nullptr) {
+    const auto clone_start = std::chrono::steady_clock::now();
     *next_io = current.Clone();
+    if (record_flush_metrics) {
+      metrics_.flush_snapshot_clone_ns.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - clone_start)
+                  .count()),
+          std::memory_order_relaxed);
+    }
   }
   EpochSnapshot* next = next_io->get();
 
@@ -1298,6 +1318,7 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
     // Handle mode: one handle per (route, source SST). The route's keys of
     // this flush live in exactly one stage-0 partition SST (a route maps to
     // a single level-0 partition), which becomes the route's new source.
+    const auto route_apply_start = std::chrono::steady_clock::now();
     for (auto& item : delta->route_inserts) {
       const uint64_t route = item.first;
       const uint64_t stage_partition = next->PathPartition(route, 0);
@@ -1346,6 +1367,14 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
       }
     }
     delta->route_tombstones.clear();
+    if (record_flush_metrics) {
+      metrics_.flush_route_apply_ns.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - route_apply_start)
+                  .count()),
+          std::memory_order_relaxed);
+    }
 
     // ---- PreStage window install (docs/handle_locator_design.md sections
     // 4.1 and 8.1): the window lives in the snapshot (PrestageSlots), not
@@ -1476,6 +1505,7 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
             slot_sources[route_keys.first].push_back(std::move(source));
           }
         }
+        const auto slot_apply_start = std::chrono::steady_clock::now();
         for (auto& route_sources : slot_sources) {
           Status st = ApplyHandleFlushForRouteLocked(
               route_sources.first, std::move(route_sources.second), {},
@@ -1484,10 +1514,19 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
             return st;
           }
         }
+        if (record_flush_metrics) {
+          metrics_.flush_route_apply_ns.fetch_add(
+              static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now() - slot_apply_start)
+                      .count()),
+              std::memory_order_relaxed);
+        }
       }
     }
-    records->insert(records->end(), local_records.begin(),
-                    local_records.end());
+    records->insert(records->end(),
+                    std::make_move_iterator(local_records.begin()),
+                    std::make_move_iterator(local_records.end()));
     // Window-cap backstop (fail-loud): the rolling rule guarantees a flush
     // contributes at most fanout slots and the scatter above consumes a full
     // window first, so the post-install window must stay within fanout. Never
@@ -1500,6 +1539,21 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
   return Status::OK();
 }
 
+void EpochEngine::EncodeRecordsCounted(
+    const std::vector<EpochManifestRecord>& records, std::string* blob) {
+  const auto encode_start = std::chrono::steady_clock::now();
+  EncodeRecords(records, blob);
+  if (!in_recovery_install_) {
+    metrics_.manifest_encode_ns.fetch_add(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - encode_start)
+                .count()),
+        std::memory_order_relaxed);
+    metrics_.manifest_encode_count.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
 Status EpochEngine::AppendEpochRecordsToEdit(
     VersionEdit* edit, std::vector<EpochManifestRecord>* records,
     uint64_t* seq_out) {
@@ -1509,11 +1563,13 @@ Status EpochEngine::AppendEpochRecordsToEdit(
     std::vector<EpochManifestRecord> existing;
     Status s = DecodeRecords(edit->GetEpochSlabRecords(), &existing);
     if (!s.ok()) return s;
-    existing.insert(existing.end(), records->begin(), records->end());
+    existing.insert(existing.end(),
+                      std::make_move_iterator(records->begin()),
+                      std::make_move_iterator(records->end()));
     *records = std::move(existing);
   }
   std::string blob;
-  EncodeRecords(*records, &blob);
+  EncodeRecordsCounted(*records, &blob);
   if (!blob.empty()) edit->SetEpochSlabRecords(blob);
   if (seq_out != nullptr) *seq_out = record_seq;
   return Status::OK();
@@ -1772,33 +1828,67 @@ Status EpochEngine::FinalizeFlushBatchLocked(
   // applied to `next` in exactly this order, so a route that receives
   // several flushes in one batch sees each flush's EAdj *after* the
   // previous one's slot append - identical to the Manifest replay order.
-  for (VersionEdit* edit : edit_list) {
-    std::shared_ptr<FlushEpochDelta> delta = edit->GetEpochFlushDelta();
-    if (delta == nullptr) continue;
-    have_epoch_edit = true;
-    if (next == nullptr) {
-      next = current->Clone();
-    }
-
-    // Shared application (KSE finalization, tombstone lane, stage-0
-    // outputs, route deltas, PreStage block); record sequencing, reclaim
-    // attach and Manifest encoding below stay gate-specific.
+  //
+  // The O(n) per-key apply (clone + index rebuild + PreStage scatter) is the
+  // dominant commit cost. It runs with the writer gate held but the DB mutex
+  // RELEASED (see ApplyOneFlushDeltaLocked), so the front-end write threads
+  // and background workers are not blocked on the mutex while it runs; the
+  // gate keeps `published_` and `cfd_->current()` stable, so the captured
+  // `current` cannot go stale. Per-edit results are staged, then stamped/
+  // encoded once the mutex is re-acquired.
+  struct StagedEdit {
+    VersionEdit* edit;
     std::vector<EpochManifestRecord> records;
-    Status ds = ApplyOneFlushDeltaLocked(edit, delta.get(), *current, &next,
-                                         &records, &batch_transitions_,
-                                         &batch_prestage_undo_);
-    if (!ds.ok()) {
-      flush_batch_candidate_.reset();
-      return ds;  // gate stays held; CompleteFlushBatchLocked exits it
+    std::vector<uint64_t> deferred_reclaim;
+  };
+  std::vector<StagedEdit> staged;
+  staged.reserve(edit_list.size());
+  {
+    db_->mutex_.Unlock();
+    for (VersionEdit* edit : edit_list) {
+      std::shared_ptr<FlushEpochDelta> delta = edit->GetEpochFlushDelta();
+      if (delta == nullptr) continue;
+      have_epoch_edit = true;
+      if (next == nullptr) {
+        next = current->Clone();
+      }
+      std::vector<EpochManifestRecord> records;
+      Status ds = ApplyOneFlushDeltaLocked(edit, delta.get(), *current, &next,
+                                           &records, &batch_transitions_,
+                                           &batch_prestage_undo_);
+      if (!ds.ok()) {
+        // Re-acquire the mutex before returning so the caller's lock state
+        // (DB mutex held) is preserved; the gate stays held and
+        // CompleteFlushBatchLocked exits it.
+        db_->mutex_.Lock();
+        flush_batch_candidate_.reset();
+        return ds;
+      }
+      staged.push_back(
+          StagedEdit{edit, std::move(records), std::vector<uint64_t>()});
     }
+    db_->mutex_.Lock();
+  }
 
+  if (!have_epoch_edit) {
+    // Nothing to commit for the epoch engine in this batch (e.g. a pure WAL
+    // bookkeeping edit). The gate stays held: CompleteFlushBatchLocked is
+    // the single exit point for this install transaction, so a concurrent
+    // publisher cannot slip in through the LogAndApply window below.
+    return Status::OK();
+  }
+
+  // Stamped/encoded under the DB mutex in true commit order.
+  for (auto& item : staged) {
+    VersionEdit* edit = item.edit;
+    std::vector<EpochManifestRecord>& records = item.records;
     // record_seq is allocated inside the gate in true commit order: one per
     // committed edit, strictly increasing with the Manifest append order.
     const uint64_t record_seq = next_record_seq_.fetch_add(1);
     last_record_seq = record_seq;
     for (auto& rec : records) rec.record_seq = record_seq;
 
-    std::vector<uint64_t> deferred_reclaim;
+    std::vector<uint64_t>& deferred_reclaim = item.deferred_reclaim;
 
     // Deferred recovery records (fresh config, L0 reclaim) ride the first
     // epoch-bearing edit of the first post-recovery batch. They are taken
@@ -1830,16 +1920,8 @@ Status EpochEngine::FinalizeFlushBatchLocked(
     }
 
     std::string blob;
-    EncodeRecords(records, &blob);
+    EncodeRecordsCounted(records, &blob);
     if (!blob.empty()) edit->SetEpochSlabRecords(blob);
-  }
-
-  if (!have_epoch_edit) {
-    // Nothing to commit for the epoch engine in this batch (e.g. a pure WAL
-    // bookkeeping edit). The gate stays held: CompleteFlushBatchLocked is
-    // the single exit point for this install transaction, so a concurrent
-    // publisher cannot slip in through the LogAndApply window below.
-    return Status::OK();
   }
 
   next->set_record_seq(last_record_seq);
@@ -2441,15 +2523,23 @@ bool EpochEngine::CollectCatchUpChanges(
   // from_generation + 1.
   std::vector<const std::vector<RouteCuckooChange>*> collected;
   uint64_t depth = 0;
-  const RouteDeltaNode* node = state->delta_tail.get();
-  while (node != nullptr) {
+  // Hold the chain object for the whole walk: publications replace (never
+  // mutate) it, so this snapshot's suffix stays stable under concurrency.
+  const std::shared_ptr<const RouteDeltaChain> tail = state->delta_tail;
+  if (tail == nullptr || tail->nodes.empty()) return true;
+  size_t idx = 0;
+  for (; idx < tail->nodes.size(); ++idx) {
+    const RouteDeltaNode* node = tail->nodes[idx].get();
     if (node->to_generation <= from_generation) break;  // covered
     if (++depth > kRouteDeltaRingMax) return false;     // ring rotated past
     collected.push_back(&node->changes);
-    if (node->prev == nullptr) {
-      return node->to_generation - depth == from_generation;
-    }
-    node = node->prev.get();
+  }
+  if (idx == tail->nodes.size()) {
+    // Reached the retained start: covered iff the generations line up
+    // exactly (mirrors the linked-chain prev == nullptr check, including
+    // its empty-out early return).
+    const RouteDeltaNode* oldest = tail->nodes.back().get();
+    return oldest->to_generation - depth == from_generation;
   }
   for (auto it = collected.rbegin(); it != collected.rend(); ++it) {
     out->insert(out->end(), (*it)->begin(), (*it)->end());
@@ -2476,6 +2566,12 @@ bool EpochEngine::PreflightCandidate(
 
 bool EpochEngine::AdmitRebuildJob(const PreflightResult& pre) {
   InstrumentedMutexLock lock(&db_->mutex_);
+  // Admission publishes an Untrusted snapshot (capacity trust loss). Take the
+  // writer gate so every publisher is serialized by it: this lets a flush/
+  // install release the DB mutex while it applies deltas (the gate, not the
+  // mutex, is what keeps `published_` stable across the apply), without an
+  // admission sneaking a publication in during the unlocked window.
+  EpochInstallGuard gate(this);
   auto current = std::atomic_load(&published_);
   if (current == nullptr) return false;
   const RouteState* st = current->route_state(pre.route);
@@ -2840,7 +2936,7 @@ Status EpochEngine::PersistRouteCapacityLocked(uint64_t route,
   std::vector<EpochManifestRecord> records;
   records.push_back(std::move(record));
   std::string blob;
-  EncodeRecords(records, &blob);
+  EncodeRecordsCounted(records, &blob);
   if (blob.empty()) return Status::OK();
   VersionEdit edit;
   edit.SetEpochSlabRecords(blob);
@@ -3251,6 +3347,15 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       metrics_.prestage_seal_count.load(std::memory_order_relaxed);
   out.prestage_scatter_count =
       metrics_.prestage_scatter_count.load(std::memory_order_relaxed);
+  out.flush_count = metrics_.flush_count.load(std::memory_order_relaxed);
+  out.flush_snapshot_clone_ns =
+      metrics_.flush_snapshot_clone_ns.load(std::memory_order_relaxed);
+  out.flush_route_apply_ns =
+      metrics_.flush_route_apply_ns.load(std::memory_order_relaxed);
+  out.manifest_encode_ns =
+      metrics_.manifest_encode_ns.load(std::memory_order_relaxed);
+  out.manifest_encode_count =
+      metrics_.manifest_encode_count.load(std::memory_order_relaxed);
   // Prestage keys are accounted by route Handle-Locator state.  There is no
   // standalone prestage Cuckoo/capacity to report anymore.
   // ---- compaction coordinator metrics (design section 12) ----
@@ -3281,6 +3386,11 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
   out.job_output_sst_bytes =
       cmetrics_.job_output_sst_bytes.load(std::memory_order_relaxed);
   out.job_run_time_ns = cmetrics_.job_run_time_ns.load(std::memory_order_relaxed);
+  out.scatter_job_count =
+      cmetrics_.scatter_job_count.load(std::memory_order_relaxed);
+  out.scatter_job_ns = cmetrics_.scatter_job_ns.load(std::memory_order_relaxed);
+  out.sink_job_count = cmetrics_.sink_job_count.load(std::memory_order_relaxed);
+  out.sink_job_ns = cmetrics_.sink_job_ns.load(std::memory_order_relaxed);
   out.trivial_move_count =
       cmetrics_.trivial_move_count.load(std::memory_order_relaxed);
   out.trivial_move_bytes =
@@ -3295,6 +3405,20 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       cmetrics_.output_backpressure_ns.load(std::memory_order_relaxed);
   out.install_count = cmetrics_.install_count.load(std::memory_order_relaxed);
   out.install_ns = cmetrics_.install_ns.load(std::memory_order_relaxed);
+  out.install_apply_ns =
+      cmetrics_.install_apply_ns.load(std::memory_order_relaxed);
+  out.install_apply_scatter_ns =
+      cmetrics_.install_apply_scatter_ns.load(std::memory_order_relaxed);
+  out.install_apply_sink_ns =
+      cmetrics_.install_apply_sink_ns.load(std::memory_order_relaxed);
+  out.install_resolve_ns =
+      cmetrics_.install_resolve_ns.load(std::memory_order_relaxed);
+  out.install_sinkloop_ns =
+      cmetrics_.install_sinkloop_ns.load(std::memory_order_relaxed);
+  out.install_encode_ns =
+      cmetrics_.install_encode_ns.load(std::memory_order_relaxed);
+  out.install_logapply_ns =
+      cmetrics_.install_logapply_ns.load(std::memory_order_relaxed);
   out.manifest_bytes = cmetrics_.manifest_bytes.load(std::memory_order_relaxed);
   out.cow_levels_copied =
       cmetrics_.cow_levels_copied.load(std::memory_order_relaxed);
@@ -4470,13 +4594,23 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
     // receives exactly one output SST. Subcompaction i covers
     // ordered_leaves[i] (custom boundaries), hence the caps are parallel
     // to it; the extractor still enforces the single-stage-output rule
-    // fail-loud. The compaction-wide target is fail-safe (no split): if
-    // the per-subcompaction caps ever failed to apply, outputs only get
-    // larger, never incorrect.
+    // fail-loud.
+    //
+    // Sink-only tasks (every leaf is a bottom leaf: standalone sinks and
+    // all-bottom trees) additionally roll at the compaction-wide level.
+    // The per-leaf caps above only take effect when explicit subcompaction
+    // boundaries exist; a single-leaf sink has none, so without a
+    // compaction-wide target it would emit one giant SST (observed: 25MB
+    // single-file route bottoms). With no stage leaf anywhere the
+    // single-stage-output rule cannot be violated, and the extractor plus
+    // the install bottom path already accept multiple SSTs per bottom
+    // leaf — so this changes nothing except sink-output sizes. Tasks with
+    // any stage leaf keep the fail-safe no-split wide target (outputs only
+    // get larger, never incorrect).
     const uint32_t snap_levels = snapshot->num_levels();
     const uint64_t base_target = moptions.target_file_size_base;
     const uint64_t no_split = std::numeric_limits<uint64_t>::max();
-    const uint64_t split_target = no_split;
+    uint64_t split_target = no_split;
     std::vector<uint64_t> subcompaction_sizes;
     bool has_stage_leaf = false;
     if (partition_map_.mode() == PathAssignmentMode::kOrderedPrefix) {
@@ -4507,10 +4641,20 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
       }
       subcompaction_sizes.push_back(hash_target);
     }
+    if (!has_stage_leaf && base_target > 0) {
+      // Sink-only task (standalone sink or all-bottom tree): roll outputs
+      // at the compaction-wide level. Per-leaf caps need explicit
+      // subcompaction boundaries, which single-leaf sinks lack; without
+      // this the native job emits one giant SST per bottom leaf. Stage
+      // bearing tasks never reach here, so the 1:1 handle-to-file and
+      // FIFO-slot invariants are untouched (extractor enforces fail-loud).
+      split_target = base_target;
+    }
     task->compaction = std::make_unique<Compaction>(
         storage, *cfd_->ioptions(), moptions, db_->mutable_db_options_,
         std::move(inputs), /*output_level=*/0,
-        split_target,  // fail-safe no-split; per-leaf caps govern below.
+        split_target,  // base_target for sink-only tasks, else fail-safe
+                       // no-split with per-leaf caps governing below.
         std::numeric_limits<uint64_t>::max(), /*output_path_id=*/0,
         compression, moptions.compression_opts, Temperature::kUnknown,
         static_cast<uint32_t>(std::max<size_t>(1, leaves.size())),
@@ -4576,12 +4720,18 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
   TEST_SYNC_POINT("EpochEngine::CompactionJob:BeforeRun");
   task->run_status = task->job->Run();
   TEST_SYNC_POINT("EpochEngine::CompactionJob:AfterRun");
-  cmetrics_.job_run_time_ns.fetch_add(
-      static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now() - start)
-              .count()),
-      std::memory_order_relaxed);
+  const uint64_t job_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count());
+  cmetrics_.job_run_time_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  if (task->has_sink || task->standalone_sink) {
+    cmetrics_.sink_job_count.fetch_add(1, std::memory_order_relaxed);
+    cmetrics_.sink_job_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  } else {
+    cmetrics_.scatter_job_count.fetch_add(1, std::memory_order_relaxed);
+    cmetrics_.scatter_job_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  }
   if (!task->run_status.ok()) return;
 
   const auto& snapshot = task->source;
@@ -4773,6 +4923,10 @@ Status EpochEngine::ApplyTaskDelta(
       // The image is per-route; build it lazily on first undecided key.
       std::map<uint64_t, std::unordered_map<std::string, Handle>>
           exact_images;
+      const auto resolve_start = std::chrono::steady_clock::now();
+      const uint32_t cfid = cfd_->GetID();
+      const uint64_t seed = handle_states_->hash_seed();
+      SlabLookupKeyScratch scratch;
       for (const std::string& user_key : task->processed_dedup) {
         const uint64_t route =
             partition_map_.AssignStableRoute(Slice(user_key));
@@ -4781,13 +4935,14 @@ Status EpochEngine::ApplyTaskDelta(
         if (state == nullptr || state->handle == nullptr) {
           continue;
         }
-        const std::string slab_key =
-            MakeSlabLookupKey(cfd_->GetID(), Slice(user_key));
+        // Heap-free slab view (inline buffer, heap fallback only for
+        // oversized keys): an owned string is materialized solely for
+        // undecided image lookups and surviving delete candidates.
+        const Slice slab_view = scratch.Make(cfid, Slice(user_key));
         Handle handle = kHandleNull;
         bool decided = false;
         if (state->handle->index != nullptr) {
-          const SlabKeyHash hash =
-              SlabHash(slab_key, handle_states_->hash_seed());
+          const SlabKeyHash hash = SlabHash(slab_view, seed);
           const HandleProbe probe =
               state->handle->index->ProbeHandle(hash);
           if (probe.kind == HandleProbe::Kind::kExactHit ||
@@ -4798,6 +4953,9 @@ Status EpochEngine::ApplyTaskDelta(
             continue;  // authoritative: not live, nothing to delete
           }
         }
+        // Slab keys always carry the 4-byte CFID prefix, so emptiness
+        // exactly marks "not yet materialized".
+        std::string slab_owned;
         if (!decided) {
           auto img_it = exact_images.find(route);
           if (img_it == exact_images.end()) {
@@ -4805,7 +4963,8 @@ Status EpochEngine::ApplyTaskDelta(
             HandleStateManager::CollectLiveHandles(*state, &image);
             img_it = exact_images.emplace(route, std::move(image)).first;
           }
-          const auto it = img_it->second.find(slab_key);
+          slab_owned.assign(slab_view.data(), slab_view.size());
+          const auto it = img_it->second.find(slab_owned);
           if (it == img_it->second.end()) continue;
           handle = it->second;
         }
@@ -4814,10 +4973,20 @@ Status EpochEngine::ApplyTaskDelta(
             state->handle->locator->Get(handle);
         if (entry.state == HandleLocatorState::kFile &&
             consumed_files.count(entry.file_number) != 0) {
-          sink_delete_keys[route].push_back(slab_key);
+          if (slab_owned.empty()) {
+            slab_owned.assign(slab_view.data(), slab_view.size());
+          }
+          sink_delete_keys[route].push_back(std::move(slab_owned));
         }
       }
+      cmetrics_.install_resolve_ns.fetch_add(
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - resolve_start)
+                  .count()),
+          std::memory_order_relaxed);
     }
+    const auto sinkloop_start = std::chrono::steady_clock::now();
     for (uint64_t route : task->sink_routes) {
       const RouteState* old_state = current.route_state(route);
       const std::shared_ptr<CapacityToken> old_token =
@@ -4851,6 +5020,12 @@ Status EpochEngine::ApplyTaskDelta(
       sink_rec.handle_sink = std::move(sink_payload);
       records->push_back(std::move(sink_rec));
     }
+    cmetrics_.install_sinkloop_ns.fetch_add(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - sinkloop_start)
+                .count()),
+        std::memory_order_relaxed);
   }
 
   // ---- partition / bottom deltas ----
@@ -5056,10 +5231,19 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
     auto current = std::atomic_load(&published_);
     CowSnapshotStats cow;
     BeginCowCollection(&cow);
+    const auto install_apply_start = std::chrono::steady_clock::now();
     auto next = current->Clone();
     std::vector<EpochManifestRecord> records;
     std::vector<RouteCapacityTransition> transitions;
     std::vector<CompactionTask*> accepted;
+    // The O(n) per-task apply (COW delta + per-route sink/scatter index
+    // rebuild) runs with the writer gate held but the DB mutex RELEASED, so
+    // the front-end write threads and other background work are not blocked
+    // by it. The gate keeps `published_`/`cfd_->current()` stable, so the
+    // captured `current` cannot go stale. Only the (brief) commit that
+    // follows - InstallInto, encode, LogAndApply, SuperVersion install -
+    // holds the DB mutex.
+    db_->mutex_.Unlock();
     for (CompactionTask* task : tasks) {
       Status v = ValidateTaskAgainst(*task, *current);
       if (!v.ok()) {
@@ -5067,7 +5251,21 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
         task->run_status = v;
         continue;
       }
+      const auto task_apply_start = std::chrono::steady_clock::now();
       v = ApplyTaskDelta(task, *current, next.get(), &records, &transitions);
+      {
+        const uint64_t task_apply_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - task_apply_start)
+                .count());
+        if (task->has_sink || task->standalone_sink) {
+          cmetrics_.install_apply_sink_ns.fetch_add(task_apply_ns,
+                                                    std::memory_order_relaxed);
+        } else {
+          cmetrics_.install_apply_scatter_ns.fetch_add(
+              task_apply_ns, std::memory_order_relaxed);
+        }
+      }
       if (!v.ok()) {
         cmetrics_.stale_plan_retry.fetch_add(1, std::memory_order_relaxed);
         task->run_status = v;
@@ -5075,6 +5273,7 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
       }
       accepted.push_back(task);
     }
+    db_->mutex_.Lock();
     CowSnapshotStats* collected = EndCowCollection();
     if (collected != nullptr) {
       cmetrics_.cow_levels_copied.fetch_add(collected->levels_copied,
@@ -5090,6 +5289,12 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
       cmetrics_.tombstone_list_copied.fetch_add(
           collected->tombstone_lists_copied, std::memory_order_relaxed);
     }
+    cmetrics_.install_apply_ns.fetch_add(
+        static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - install_apply_start)
+                .count()),
+        std::memory_order_relaxed);
 
     if (!accepted.empty()) {
       const uint64_t record_seq = next_record_seq_.fetch_add(1);
@@ -5108,7 +5313,14 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
       }
       if (status.ok()) {
         std::string blob;
-        EncodeRecords(all_records, &blob);
+        const auto install_encode_start = std::chrono::steady_clock::now();
+        EncodeRecordsCounted(all_records, &blob);
+        cmetrics_.install_encode_ns.fetch_add(
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - install_encode_start)
+                    .count()),
+            std::memory_order_relaxed);
         if (!blob.empty()) edit.SetEpochSlabRecords(blob);
         cmetrics_.manifest_bytes.fetch_add(blob.size(),
                                           std::memory_order_relaxed);
@@ -5126,9 +5338,16 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
           }
         }
         if (status.ok()) {
+          const auto install_logapply_start = std::chrono::steady_clock::now();
           status = db_->versions_->LogAndApply(cfd_, moptions, &edit,
                                                &db_->mutex_,
                                                db_->directories_.GetDbDir());
+          cmetrics_.install_logapply_ns.fetch_add(
+              static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now() - install_logapply_start)
+                      .count()),
+              std::memory_order_relaxed);
         }
       }
       if (status.ok()) {

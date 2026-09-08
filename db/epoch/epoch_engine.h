@@ -156,6 +156,13 @@ struct EpochEngineMetrics {
   uint64_t output_backpressure_ns = 0;
   uint64_t install_count = 0;
   uint64_t install_ns = 0;
+  uint64_t install_apply_ns = 0;
+  uint64_t install_apply_scatter_ns = 0;
+  uint64_t install_apply_sink_ns = 0;
+  uint64_t install_resolve_ns = 0;
+  uint64_t install_sinkloop_ns = 0;
+  uint64_t install_encode_ns = 0;
+  uint64_t install_logapply_ns = 0;
   uint64_t manifest_bytes = 0;
   uint64_t cow_levels_copied = 0;
   uint64_t cow_partition_directories_copied = 0;
@@ -182,6 +189,16 @@ struct EpochEngineMetrics {
   uint64_t prestage_visible_sst_count = 0;
   uint64_t prestage_seal_count = 0;
   uint64_t prestage_scatter_count = 0;
+  // ---- flush/install segments (write-path only; never touched by Get) ----
+  uint64_t flush_count = 0;
+  uint64_t flush_snapshot_clone_ns = 0;
+  uint64_t flush_route_apply_ns = 0;
+  uint64_t manifest_encode_ns = 0;
+  uint64_t manifest_encode_count = 0;
+  uint64_t scatter_job_count = 0;
+  uint64_t scatter_job_ns = 0;
+  uint64_t sink_job_count = 0;
+  uint64_t sink_job_ns = 0;
 };
 
 // One capacity transfer recorded inside a publication transaction. Applied
@@ -401,7 +418,6 @@ class EpochEngine {
   Status CheckMemtableSealAllowedLocked();
   // Notifies the compaction loop after a flush install.
   void FlushInstallDoneLocked(EpochFlushContext* ctx);
-
   std::unique_ptr<EpochFlushContext> PrepareFlushLocked(
       const std::vector<MemTable*>& mems);
 
@@ -436,6 +452,7 @@ class EpochEngine {
       std::vector<RouteCapacityTransition>* transitions);
 
   // Synchronously rebases one route when its handle namespace is close to
+  // Synchronously rebases one route when its handle namespace is close to
   // exhaustion (docs/handle_locator_design.md section 6.3): dense handle
   // reassignment over the live files, fresh right-sized table, single-node
   // log rewrite, published as one kHandleSnapshot record. No-op unless the
@@ -462,8 +479,13 @@ class EpochEngine {
   // Manifest replay order stays deterministic). Returns the stamped
   // sequence for snapshot bookkeeping.
   Status AppendEpochRecordsToEdit(VersionEdit* edit,
-                                  std::vector<EpochManifestRecord>* records,
-                                  uint64_t* seq_out);
+                                   std::vector<EpochManifestRecord>* records,
+                                   uint64_t* seq_out);
+
+  // EncodeRecords + write-path manifest-encode accounting (skipped during
+  // WAL-recovery install so open replay never pollutes live metrics).
+  void EncodeRecordsCounted(const std::vector<EpochManifestRecord>& records,
+                            std::string* blob);
 
   // Installs a recovery-flush delta (WAL-replay memtable flushed by
   // WriteLevel0TableForRecovery) into the epoch view and the recovery
@@ -1012,6 +1034,12 @@ class EpochEngine {
     std::atomic<uint64_t> prestage_growth_failed{0};
     std::atomic<uint64_t> prestage_seal_count{0};
     std::atomic<uint64_t> prestage_scatter_count{0};
+    // ---- flush/install segments (write-path only) ----
+    std::atomic<uint64_t> flush_count{0};
+    std::atomic<uint64_t> flush_snapshot_clone_ns{0};
+    std::atomic<uint64_t> flush_route_apply_ns{0};
+    std::atomic<uint64_t> manifest_encode_ns{0};
+    std::atomic<uint64_t> manifest_encode_count{0};
   };
   MetricsCounters metrics_;
 
@@ -1027,6 +1055,10 @@ class EpochEngine {
     std::atomic<uint64_t> job_output_sst_count{0};
     std::atomic<uint64_t> job_output_sst_bytes{0};
     std::atomic<uint64_t> job_run_time_ns{0};
+    std::atomic<uint64_t> scatter_job_count{0};
+    std::atomic<uint64_t> scatter_job_ns{0};
+    std::atomic<uint64_t> sink_job_count{0};
+    std::atomic<uint64_t> sink_job_ns{0};
     std::atomic<uint64_t> trivial_move_count{0};
     std::atomic<uint64_t> trivial_move_bytes{0};
     std::atomic<uint64_t> metadata_only_count{0};
@@ -1035,6 +1067,13 @@ class EpochEngine {
     std::atomic<uint64_t> output_backpressure_ns{0};
     std::atomic<uint64_t> install_count{0};
     std::atomic<uint64_t> install_ns{0};
+    std::atomic<uint64_t> install_apply_ns{0};
+    std::atomic<uint64_t> install_apply_scatter_ns{0};
+    std::atomic<uint64_t> install_apply_sink_ns{0};
+    std::atomic<uint64_t> install_resolve_ns{0};
+    std::atomic<uint64_t> install_sinkloop_ns{0};
+    std::atomic<uint64_t> install_encode_ns{0};
+    std::atomic<uint64_t> install_logapply_ns{0};
     std::atomic<uint64_t> manifest_bytes{0};
     std::atomic<uint64_t> cow_levels_copied{0};
     std::atomic<uint64_t> cow_partition_directories_copied{0};

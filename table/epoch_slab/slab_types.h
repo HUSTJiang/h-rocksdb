@@ -160,5 +160,32 @@ struct CollisionGroupId {
   }
 };
 
+// 128-bit key identity as a value type (no per-key allocation on the
+// write hot path; SlabKeyHash packs into it directly). The packed 16-byte
+// string form (HashIdentityOf) is bit-identical and remains the index
+// Apply callback form; prefer this value type for all new batch code.
+struct KeyIdentity {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  bool operator==(const KeyIdentity& o) const {
+    return lo == o.lo && hi == o.hi;
+  }
+};
+struct KeyIdentityHash {
+  size_t operator()(const KeyIdentity& h) const noexcept {
+    return static_cast<size_t>(h.lo * 0x9e3779b97f4a7c15ull ^ h.hi);
+  }
+};
+inline KeyIdentity IdentityOfHash(const SlabKeyHash& hash) {
+  return KeyIdentity{hash.low64, hash.high64};
+}
+// Parses a 16-byte hash128 identity string (the index Apply callback form).
+inline bool IdentityOfString(const std::string& identity, KeyIdentity* out) {
+  if (identity.size() != 2 * sizeof(uint64_t)) return false;
+  std::memcpy(&out->lo, identity.data(), sizeof(out->lo));
+  std::memcpy(&out->hi, identity.data() + sizeof(out->lo), sizeof(out->hi));
+  return true;
+}
+
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

@@ -33,6 +33,7 @@
 #include "table/epoch_slab/handle_types.h"
 #include "table/epoch_slab/route_handle_index.h"
 #include "table/epoch_slab/slab_trust.h"
+#include "table/epoch_slab/slab_types.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
@@ -83,6 +84,14 @@ void RouteLiveBloomAddBatch(
     const std::vector<std::shared_ptr<const RouteLiveBloom>>& src,
     uint64_t src_adds, bool is_fresh_route,
     const std::vector<std::string>& identities,
+    std::vector<std::shared_ptr<const RouteLiveBloom>>* dst,
+    uint64_t* dst_adds);
+// Allocation-free overload on pre-hashed identities (KeyIdentity{lo, hi});
+// bit-identical to the string overload for well-formed 16-byte identities.
+void RouteLiveBloomAddBatch(
+    const std::vector<std::shared_ptr<const RouteLiveBloom>>& src,
+    uint64_t src_adds, bool is_fresh_route,
+    const std::vector<KeyIdentity>& identities,
     std::vector<std::shared_ptr<const RouteLiveBloom>>* dst,
     uint64_t* dst_adds);
 // True when any segment may contain `identity` (or the gate is unknown).
