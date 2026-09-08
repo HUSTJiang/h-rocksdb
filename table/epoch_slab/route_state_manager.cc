@@ -165,8 +165,20 @@ void RouteStateManager::AppendRingDelta(
   auto node = std::make_shared<RouteDeltaNode>();
   node->changes = std::move(changes);
   node->to_generation = to_generation;
-  if (old_state != nullptr) node->prev = old_state->delta_tail;
-  out->delta_tail = std::move(node);
+  auto chain = std::make_shared<RouteDeltaChain>();
+  chain->nodes.push_back(std::move(node));
+  if (old_state != nullptr && old_state->delta_tail != nullptr) {
+    // Suffix-share the retained history (pointer copies only): the fresh
+    // chain object keeps at most kRouteDeltaRingMax - 1 older nodes, so
+    // total retention stays flat while older snapshots keep their exact
+    // chains. Shared node objects are never mutated.
+    const auto& prev = old_state->delta_tail->nodes;
+    const size_t keep =
+        std::min(prev.size(), static_cast<size_t>(kRouteDeltaRingMax - 1));
+    chain->nodes.insert(chain->nodes.end(), prev.begin(),
+                        prev.begin() + keep);
+  }
+  out->delta_tail = std::move(chain);
 }
 
 Status RouteStateManager::ApplyFlush(const RouteState* old_state,

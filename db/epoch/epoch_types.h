@@ -132,9 +132,19 @@ struct RouteCuckooChange {
 
 struct RouteDeltaNode {
   std::vector<RouteCuckooChange> changes;
-  std::shared_ptr<const RouteDeltaNode> prev;
   // Generation this delta produced (== the new route state's generation).
   uint64_t to_generation = 0;
+};
+
+// Bounded catch-up chain: the newest-first suffix (at most
+// kRouteDeltaRingMax nodes) of a route's publication history. Immutable
+// and suffix-shared by pointer: every publication builds a fresh chain
+// object referencing the retained node objects, so older snapshots keep
+// their exact chains (and their readers their exact verdicts) while total
+// retention stays flat no matter how many publications accumulate.
+struct RouteDeltaChain {
+  // Newest first; generations strictly consecutive within a chain.
+  std::vector<std::shared_ptr<const RouteDeltaNode>> nodes;
 };
 
 // Maximum catch-up depth a rebuild/grow will replay before discarding its
@@ -171,7 +181,7 @@ struct RouteState {
   // the catch-up chain are both expressed in generations.
   uint64_t generation = 0;
   // Catch-up ring tail (bounded by kRouteDeltaRingMax nodes).
-  std::shared_ptr<const RouteDeltaNode> delta_tail;
+  std::shared_ptr<const RouteDeltaChain> delta_tail;
   // Capacity token of the current Cuckoo generation (null iff cuckoo ==
   // nullptr or the table is unmanaged). Shared by every clone of this
   // generation; its destructor returns the capacity to the coordinator.

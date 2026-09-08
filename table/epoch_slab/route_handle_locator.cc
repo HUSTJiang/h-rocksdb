@@ -262,15 +262,18 @@ Status HandleRefTable::ApplyBatch(uint32_t new_size,
   return Status::OK();
 }
 
-void RouteLiveBloomAddBatch(
+namespace {
+// Shared segment-fill core for both RouteLiveBloomAddBatch overloads:
+// hash_of(i, &h1, &h2) supplies the double-hash pair of identity i.
+template <typename HashOf>
+void AddIdentitiesToBloom(
     const std::vector<std::shared_ptr<const RouteLiveBloom>>& src,
-    uint64_t src_adds, bool is_fresh_route,
-    const std::vector<std::string>& identities,
+    uint64_t src_adds, bool is_fresh_route, size_t n, HashOf hash_of,
     std::vector<std::shared_ptr<const RouteLiveBloom>>* dst,
     uint64_t* dst_adds) {
   *dst = src;
   *dst_adds = src_adds;
-  if (identities.empty()) return;
+  if (n == 0) return;
   if (dst->empty()) {
     // Unknown gate on a route that may predate it: never synthesize a
     // partial gate (a missing older key would read as absent). Only a
@@ -280,7 +283,7 @@ void RouteLiveBloomAddBatch(
     *dst_adds = 0;
   }
   size_t pos = 0;
-  while (pos < identities.size()) {
+  while (pos < n) {
     if (*dst_adds >= RouteLiveBloom::kKeysPerSegment) {
       dst->push_back(std::make_shared<RouteLiveBloom>());
       *dst_adds = 0;
@@ -289,13 +292,13 @@ void RouteLiveBloomAddBatch(
     // same copy.
     const size_t room = static_cast<size_t>(RouteLiveBloom::kKeysPerSegment -
                                             *dst_adds);
-    const size_t take = std::min(room, identities.size() - pos);
+    const size_t take = std::min(room, n - pos);
     std::shared_ptr<RouteLiveBloom> tail =
         std::make_shared<RouteLiveBloom>(*dst->back());
     for (size_t i = 0; i < take; ++i) {
       uint64_t h1 = 0;
       uint64_t h2 = 0;
-      BloomHashes(identities[pos + i], &h1, &h2);
+      hash_of(pos + i, &h1, &h2);
       for (uint64_t k = 0; k < RouteLiveBloom::kHashes; ++k) {
         const uint64_t bit = (h1 + k * h2) & (RouteLiveBloom::kBits - 1);
         tail->words[bit >> 6] |= (1ull << (bit & 63));
@@ -305,6 +308,37 @@ void RouteLiveBloomAddBatch(
     *dst_adds += take;
     pos += take;
   }
+}
+
+}  // namespace
+
+void RouteLiveBloomAddBatch(
+    const std::vector<std::shared_ptr<const RouteLiveBloom>>& src,
+    uint64_t src_adds, bool is_fresh_route,
+    const std::vector<std::string>& identities,
+    std::vector<std::shared_ptr<const RouteLiveBloom>>* dst,
+    uint64_t* dst_adds) {
+  AddIdentitiesToBloom(
+      src, src_adds, is_fresh_route, identities.size(),
+      [&](size_t i, uint64_t* h1, uint64_t* h2) {
+        BloomHashes(identities[i], h1, h2);
+      },
+      dst, dst_adds);
+}
+
+void RouteLiveBloomAddBatch(
+    const std::vector<std::shared_ptr<const RouteLiveBloom>>& src,
+    uint64_t src_adds, bool is_fresh_route,
+    const std::vector<KeyIdentity>& identities,
+    std::vector<std::shared_ptr<const RouteLiveBloom>>* dst,
+    uint64_t* dst_adds) {
+  AddIdentitiesToBloom(
+      src, src_adds, is_fresh_route, identities.size(),
+      [&](size_t i, uint64_t* h1, uint64_t* h2) {
+        *h1 = identities[i].lo;
+        *h2 = identities[i].hi | 1ull;
+      },
+      dst, dst_adds);
 }
 
 bool RouteLiveBloomMayContain(

@@ -4026,6 +4026,75 @@ class Benchmark {
         }
       }
     }
+    if (FLAGS_epoch_slab &&
+        (name == Slice("filluniquerandom") || name == Slice("fillrandom") ||
+         name == Slice("fillseq") || name == Slice("overwrite"))) {
+      if (db_.db != nullptr) {
+        auto* epoch_impl = static_cast<DBImpl*>(db_.db);
+        auto* engine = epoch_impl->epoch_engine();
+        if (engine != nullptr && engine->options().enable_epoch_slab) {
+          // Point-in-time: background scatter/sink may still be in flight.
+          const epoch::EpochEngineMetrics wm = engine->GetMetrics();
+          fprintf(stdout,
+                  "epoch write flush_count=%llu clone_ms=%.1f route_apply_ms=%.1f "
+                  "manifest_encode_ms=%.1f encodes=%llu\n",
+                  static_cast<unsigned long long>(wm.flush_count),
+                  wm.flush_snapshot_clone_ns / 1e6,
+                  wm.flush_route_apply_ns / 1e6,
+                  wm.manifest_encode_ns / 1e6,
+                  static_cast<unsigned long long>(wm.manifest_encode_count));
+          fprintf(stdout,
+                  "epoch write jobs scatter=%llu/%.1fms sink=%llu/%.1fms "
+                  "run_ms=%.1f install=%llu/%.1fms in=%.1fMB out=%.1fMB "
+                  "trivial=%llu meta=%llu manifest=%.1fMB backpressure_ms=%.1f\n",
+                  static_cast<unsigned long long>(wm.scatter_job_count),
+                  wm.scatter_job_ns / 1e6,
+                  static_cast<unsigned long long>(wm.sink_job_count),
+                  wm.sink_job_ns / 1e6,
+                  wm.job_run_time_ns / 1e6,
+                  static_cast<unsigned long long>(wm.install_count),
+                  wm.install_ns / 1e6,
+                  wm.job_input_sst_bytes / 1048576.0,
+                  wm.job_output_sst_bytes / 1048576.0,
+                  static_cast<unsigned long long>(wm.trivial_move_count),
+                  static_cast<unsigned long long>(wm.metadata_only_count),
+                  wm.manifest_bytes / 1048576.0,
+                  wm.output_backpressure_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write install split apply_ms=%.1f encode_ms=%.1f "
+                  "logapply_ms=%.1f\n",
+                  wm.install_apply_ns / 1e6, wm.install_encode_ns / 1e6,
+                  wm.install_logapply_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write install apply split scatter_ms=%.1f sink_ms=%.1f\n",
+                  wm.install_apply_scatter_ns / 1e6,
+                  wm.install_apply_sink_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write install sink split resolve_ms=%.1f sinkloop_ms=%.1f\n",
+                  wm.install_resolve_ns / 1e6, wm.install_sinkloop_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write cow levels=%llu pdirs=%llu plists=%llu "
+                  "bottom=%llu route=%llu tomb=%llu seal=%llu scatter=%llu "
+                  "evict=%llu rebuild_ok=%llu grow=%llu sinks=%llu bgsinks=%llu\n",
+                  static_cast<unsigned long long>(wm.cow_levels_copied),
+                  static_cast<unsigned long long>(
+                      wm.cow_partition_directories_copied),
+                  static_cast<unsigned long long>(
+                      wm.cow_partition_lists_copied),
+                  static_cast<unsigned long long>(wm.bottom_chunks_copied),
+                  static_cast<unsigned long long>(wm.route_chunks_copied),
+                  static_cast<unsigned long long>(wm.tombstone_list_copied),
+                  static_cast<unsigned long long>(wm.prestage_seal_count),
+                  static_cast<unsigned long long>(wm.prestage_scatter_count),
+                  static_cast<unsigned long long>(wm.eviction_count),
+                  static_cast<unsigned long long>(wm.rebuild_success),
+                  static_cast<unsigned long long>(wm.grow_success),
+                  static_cast<unsigned long long>(engine->sink_count()),
+                  static_cast<unsigned long long>(
+                      engine->background_sink_count()));
+        }
+      }
+    }
     if (name == Slice("epochreadrandom")) {
       const uint64_t found = epoch_mv_read_found_.load(std::memory_order_relaxed);
       fprintf(stdout, "epochreadrandom aggregate_found=%llu of %llu (%.2f%%)\n",
