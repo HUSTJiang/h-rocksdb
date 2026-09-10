@@ -25,6 +25,8 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "rocksdb/rocksdb_namespace.h"
@@ -57,15 +59,107 @@ struct HandleRemap {
   bool empty = false;
 };
 
+// Writer-only current owner image.  It is intentionally separate from the
+// reader Cuckoo/locator view: a publication can update these immutable COW
+// chunks without exposing hash-map state to Get().  The exact key is retained
+// so a 128-bit identity collision is fail-safe (never guessed).
+struct OwnerRecord {
+  KeyIdentity identity;
+  std::string key;
+  Handle handle = kHandleNull;
+  uint64_t file_number = 0;
+  uint64_t generation = 0;
+};
+
+struct OwnerExit {
+  KeyIdentity identity;
+  std::string key;
+  Handle expected_handle = kHandleNull;
+  uint64_t expected_file = 0;
+};
+
+struct OwnerRelocate {
+  Handle handle = kHandleNull;
+  uint64_t expected_file = 0;
+  uint64_t new_file = 0;
+};
+
+class OwnerDirectory {
+ public:
+  static constexpr uint32_t kChunkCount = 256;
+
+  const OwnerRecord* Lookup(const KeyIdentity& identity,
+                            const std::string& exact_key) const;
+  bool HasCollision(const KeyIdentity& identity,
+                    const std::string& exact_key) const;
+  bool LookupIdentity(const KeyIdentity& identity, Handle* handle) const;
+  void CollectAll(std::vector<OwnerRecord>* records) const;
+  void CollectByHandle(Handle handle, uint64_t file_number,
+                       std::vector<std::string>* keys) const;
+  uint64_t size() const { return size_; }
+
+  // Apply a batch to an immutable base.  Only identity chunks touched by
+  // enters/exits are copied.  Relocations are physical and update every
+  // owner of the handle while preserving identity and generation.
+  Status Apply(const std::vector<OwnerRecord>& enters,
+               const std::vector<OwnerExit>& exits,
+               const std::vector<OwnerRelocate>& relocates,
+               OwnerDirectory* out) const;
+
+ private:
+  using Chunk = std::unordered_map<KeyIdentity, std::vector<OwnerRecord>,
+                                   KeyIdentityHash>;
+  struct OwnerRef {
+    KeyIdentity identity;
+    std::string key;
+  };
+  using HandleChunk = std::unordered_map<Handle, std::vector<OwnerRef>>;
+  static uint32_t ChunkFor(const KeyIdentity& identity) {
+    return static_cast<uint32_t>(KeyIdentityHash{}(identity) &
+                                 (kChunkCount - 1));
+  }
+
+  std::array<std::shared_ptr<const Chunk>, kChunkCount> chunks_{};
+  std::array<std::shared_ptr<const HandleChunk>, kChunkCount>
+      handle_chunks_{};
+  uint64_t size_ = 0;
+};
+
+struct FileHandleChange {
+  uint64_t file_number = 0;
+  Handle handle = kHandleNull;
+  bool add = false;
+};
+
+// Writer-only reverse image: consumed file -> live handles.  Compaction sink
+// generation uses this relation directly and never exports processed keys.
+class FileHandleDirectory {
+ public:
+  static constexpr uint32_t kChunkCount = 256;
+
+  const std::vector<Handle>* Lookup(uint64_t file_number) const;
+  Status Apply(const std::vector<FileHandleChange>& changes,
+               FileHandleDirectory* out) const;
+
+ private:
+  using Chunk = std::unordered_map<uint64_t, std::vector<Handle>>;
+  static uint32_t ChunkFor(uint64_t file_number) {
+    return static_cast<uint32_t>((file_number * 0x9e3779b97f4a7c15ull) &
+                                 (kChunkCount - 1));
+  }
+
+  std::array<std::shared_ptr<const Chunk>, kChunkCount> chunks_{};
+};
+
 // Probabilistic live-key gate for the flush write path. One segment is
 // 2^19 bits (64KB) holding up to kKeysPerSegment identities at ~1% FP;
 // a route opens a new segment when the tail fills, so appends cost one
 // 64KB COW copy plus O(batch) bit sets and queries touch every segment.
-// Bits are add-only (deletes leave stale bits): a NEGATIVE answer proves
-// absence exactly, a positive answer falls through to the canonical scan.
-// An empty segment list means "unknown" (behave as all-positive); it is
-// only ever populated from a full canonical image (rebase, trust rebuild,
-// or the oracle's lazy heal), never synthesized incrementally.
+// Bits are add-only (deletes leave stale bits) and are used only as a
+// recovery/rebase hint.  Online ownership decisions come from OwnerDirectory;
+// a missing/unknown bloom never authorizes a canonical-history walk.
+// An empty segment list means "unknown" and is populated only when a complete
+// image is rebuilt.
 struct RouteLiveBloom {
   static constexpr uint64_t kBits = 1ull << 19;
   static constexpr uint64_t kWords = kBits / 64;
@@ -251,6 +345,11 @@ struct RouteHandleState {
   std::shared_ptr<const RouteHandleIndex> index;
   std::shared_ptr<const LocatorDirectory> locator;
   std::shared_ptr<const HandleRefTable> refs;
+  // Writer-only immutable images. Readers never touch these maps; they are
+  // published with the same RouteState so compaction workers can resolve a
+  // consumed file to live handles without a canonical/history scan.
+  std::shared_ptr<const OwnerDirectory> owners;
+  std::shared_ptr<const FileHandleDirectory> file_handles;
   // Committed bucket space of the route table (0 when never funded). Survives
   // deferred recovery replay and trust loss so a later funded rebuild can
   // validate against the recorded geometry; equal to index->bucket_count()

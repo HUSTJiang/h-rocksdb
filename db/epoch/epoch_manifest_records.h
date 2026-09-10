@@ -30,7 +30,10 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
-constexpr uint32_t kEpochSlabManifestFormatVersion = 104;
+// 105 is the first format emitted by the fully fact-driven writer.  The
+// previous handle writer (104) is intentionally not replay-compatible: it
+// lacks the owner/reverse-image publication facts required by this path.
+constexpr uint32_t kEpochSlabManifestFormatVersion = 105;
 
 enum class ManifestRecordKind : uint32_t {
   kConfig = 0,          // partition map + fanout/levels + seeds, at creation

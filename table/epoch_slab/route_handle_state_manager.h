@@ -241,9 +241,9 @@ class HandleStateManager {
       std::unordered_map<std::string, Handle>* out);
 
   // Resolves the pre-batch live handle of every key in `keys` (kHandleNull
-  // when absent): exact and O(batch) through the resident index, with a
-  // bloom-gated canonical walk only for the undecidable identities.
-  // Powers compaction sink listing without a full canonical scan.
+  // when absent) from the immutable writer owner image.  This compatibility
+  // helper is O(batch) and never performs a canonical-history walk; online
+  // callers must use the image carried by the snapshot.
   static Status ResolvePreBatchHandles(
       const RouteState* old_state, uint64_t hash_seed,
       const std::vector<std::string>& keys, std::vector<Handle>* handles_out);

@@ -23,6 +23,7 @@
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "db/builder.h"
 #include "db/column_family.h"
@@ -367,6 +368,18 @@ Status EpochFlushContext::Impl::BuildAndStage(
   const uint32_t cfid = cfd->GetID();
   PartitionMap map_copy = engine->partition_map_;
   auto delta = std::make_shared<FlushEpochDelta>();
+  delta->metadata_patch = std::make_shared<MetadataPatch>();
+  if (auto published = std::atomic_load(&engine->published_);
+      published != nullptr) {
+    delta->metadata_patch->base_record_seq = published->record_seq();
+    for (uint64_t route = 0; route < published->route_count(); ++route) {
+      const RouteState* state = published->route_state(route);
+      if (state != nullptr) {
+        delta->metadata_patch->base_route_generation.emplace(
+            route, state->generation);
+      }
+    }
+  }
   const bool prestage_mode = engine->options_.enable_epoch_prestage_buffer;
   // PreStage mode: one unpartitioned SST carries every point entry.
   std::vector<std::pair<std::string, std::string>> prestage_rows;
@@ -384,6 +397,10 @@ Status EpochFlushContext::Impl::BuildAndStage(
 
   std::unordered_map<std::string, std::pair<uint64_t, uint64_t>>
       route_of_key;  // user key -> (route, partition)
+  // Deduplicate exact slab keys, not only their 128-bit identities: a hash
+  // collision must remain representable and is handled by OwnerDirectory's
+  // exact-key vector rather than silently dropping an enter.
+  std::unordered_set<std::string> enter_seen;
   std::map<uint64_t, std::vector<std::pair<std::string, std::string>>>
       partition_rows;
   for (merged->SeekToFirst(); merged->Valid(); merged->Next()) {
@@ -394,6 +411,15 @@ Status EpochFlushContext::Impl::BuildAndStage(
     if (prestage_mode) {
       prestage_rows.emplace_back(merged->key().ToString(),
                                  merged->value().ToString());
+      const std::string slab = MakeSlabLookupKey(cfid, ikey.user_key);
+      const KeyIdentity identity = IdentityOfHash(
+          SlabHash(Slice(slab), engine->options_.slab_hash_seed));
+      const uint64_t route = map_copy.AssignStableRoute(ikey.user_key);
+      if (enter_seen.insert(slab).second) {
+        delta->metadata_patch->logical_enter.push_back(
+            EnterDescriptor{route, identity, slab, 0, ikey.sequence,
+                            delta->metadata_patch->logical_enter.size()});
+      }
       continue;
     }
     auto pit = route_of_key.find(ukey);
@@ -406,6 +432,15 @@ Status EpochFlushContext::Impl::BuildAndStage(
     }
     partition_rows[pit->second.second].emplace_back(
         merged->key().ToString(), merged->value().ToString());
+    const std::string slab = MakeSlabLookupKey(cfid, ikey.user_key);
+    const KeyIdentity identity =
+        IdentityOfHash(SlabHash(Slice(slab), engine->options_.slab_hash_seed));
+    if (enter_seen.insert(slab).second) {
+      delta->metadata_patch->logical_enter.push_back(
+          EnterDescriptor{pit->second.first, identity, slab, 0,
+                          ikey.sequence,
+                          delta->metadata_patch->logical_enter.size()});
+    }
   }
   Status s = merged->status();
   if (!s.ok()) return s;
@@ -469,18 +504,6 @@ Status EpochFlushContext::Impl::BuildAndStage(
     }
   }
 
-  // ---- route inserts (no KSE yet: finalized inside the writer gate at
-  // commit time, because older flushes or compactions may commit first) ----
-  for (const auto& item : partition_rows) {
-    for (const auto& row : item.second) {
-      ParsedInternalKey ikey;
-      s = ParseInternalKey(Slice(row.first), &ikey, false);
-      if (!s.ok()) return s;
-      const uint64_t route = map_copy.AssignStableRoute(ikey.user_key);
-      delta->route_inserts[route].push_back(
-          RouteKeyEntry{MakeSlabLookupKey(cfid, ikey.user_key), /*kse=*/0});
-    }
-  }
   for (auto& item : route_tombs) {
     delta->route_tombstones[item.first] = std::move(item.second);
   }
@@ -524,6 +547,32 @@ Status EpochFlushContext::Impl::BuildAndStage(
         FlushEpochDelta::PrestageSlot slot;
         slot.ref = std::move(ch.ref);
         slot.keys = std::move(ch.keys);
+        FileFact fact;
+        fact.file_number = slot.ref.file_number;
+        fact.level = kPrestageSlotLevel;
+        fact.partition = 0;
+        fact.file_size = slot.ref.file_size;
+        fact.smallest_seqno = slot.ref.smallest_seqno;
+        fact.largest_seqno = slot.ref.largest_seqno;
+        fact.smallest_internal_key = slot.ref.smallest_internal_key;
+        fact.largest_internal_key = slot.ref.largest_internal_key;
+        delta->metadata_patch->files_add.push_back(std::move(fact));
+        for (size_t i = 0; i < slot.keys.size(); ++i) {
+          const std::string& slab = slot.keys[i];
+          const Slice user(slab.data() + 4, slab.size() - 4);
+          const KeyIdentity identity =
+              IdentityOfHash(SlabHash(Slice(slab), engine->options_.slab_hash_seed));
+          auto it = std::find_if(
+              delta->metadata_patch->logical_enter.begin(),
+              delta->metadata_patch->logical_enter.end(),
+              [&](const EnterDescriptor& d) {
+                return d.identity == identity && d.key == slab;
+              });
+          if (it != delta->metadata_patch->logical_enter.end()) {
+            it->source_file = slot.ref.file_number;
+            it->ordinal = i;
+          }
+        }
         delta->prestage_slots.push_back(std::move(slot));
       }
     }
@@ -551,7 +600,8 @@ Status EpochFlushContext::Impl::BuildAndStage(
       auto sc = std::make_shared<FlushEpochDelta::PrestageScatter>();
       Status ss = engine->BuildPrestageScatter(
           inputs, published->record_seq(), &moptions, fopts,
-          existing_snapshots, job_snapshot, snapshot_checker, sc.get());
+          existing_snapshots, job_snapshot, snapshot_checker, sc.get(),
+          published.get());
       if (!ss.ok()) return ss;
       delta->prestage_scatter = std::move(sc);
     }
@@ -580,7 +630,21 @@ Status EpochFlushContext::Impl::BuildAndStage(
         /*write_range_tombstones=*/false, meta.fd.GetNumber(), &meta,
         existing_snapshots, job_snapshot, snapshot_checker);
     if (!bs.ok()) return bs;
-    if (meta.fd.GetFileSize() == 0) continue;  // all entries dropped
+    if (meta.fd.GetFileSize() == 0) {
+      // Snapshot filtering can drop every row in a partition.  Remove the
+      // corresponding enter facts so publication does not allocate a handle
+      // whose source file never became visible.
+      delta->metadata_patch->logical_enter.erase(
+          std::remove_if(delta->metadata_patch->logical_enter.begin(),
+                         delta->metadata_patch->logical_enter.end(),
+                         [&](const EnterDescriptor& descriptor) {
+                           return descriptor.source_file == 0 &&
+                                  map_copy.PathForRoute(descriptor.route, 0) ==
+                                      item.first;
+                         }),
+          delta->metadata_patch->logical_enter.end());
+      continue;
+    }
     SstRef ref;
     ref.file_number = meta.fd.GetNumber();
     ref.file_size = meta.fd.GetFileSize();
@@ -590,6 +654,27 @@ Status EpochFlushContext::Impl::BuildAndStage(
     ref.smallest_internal_key = meta.smallest.Encode().ToString();
     ref.largest_internal_key = meta.largest.Encode().ToString();
     delta->output_refs.emplace_back(item.first, std::move(ref));
+    const SstRef& output = delta->output_refs.back().second;
+    FileFact fact;
+    fact.file_number = output.file_number;
+    fact.level = 0;
+    fact.partition = item.first;
+    fact.file_size = output.file_size;
+    fact.smallest_seqno = output.smallest_seqno;
+    fact.largest_seqno = output.largest_seqno;
+    fact.smallest_internal_key = output.smallest_internal_key;
+    fact.largest_internal_key = output.largest_internal_key;
+    delta->metadata_patch->files_add.push_back(std::move(fact));
+    for (auto& descriptor : delta->metadata_patch->logical_enter) {
+      if (descriptor.source_file != 0 || descriptor.key.size() <= 4) {
+        continue;
+      }
+      const Slice user(descriptor.key.data() + 4, descriptor.key.size() - 4);
+      if (map_copy.AssignStableRoute(user) == descriptor.route &&
+          map_copy.PathForRoute(descriptor.route, 0) == item.first) {
+        descriptor.source_file = output.file_number;
+      }
+    }
   }
 
   }
@@ -628,7 +713,24 @@ Status EpochFlushContext::Impl::BuildAndStage(
       ref.smallest_internal_key = meta.smallest.Encode().ToString();
       ref.largest_internal_key = meta.largest.Encode().ToString();
       delta->tombstone_ref = std::move(ref);
+      const SstRef& tomb = *delta->tombstone_ref;
+      FileFact fact;
+      fact.file_number = tomb.file_number;
+      fact.level = kTombstoneSstLevel;
+      fact.partition = 0;
+      fact.file_size = tomb.file_size;
+      fact.smallest_seqno = tomb.smallest_seqno;
+      fact.largest_seqno = tomb.largest_seqno;
+      fact.smallest_internal_key = tomb.smallest_internal_key;
+      fact.largest_internal_key = tomb.largest_internal_key;
+      delta->metadata_patch->files_add.push_back(std::move(fact));
     }
+  }
+
+  for (const auto& item : route_tombs) {
+    delta->metadata_patch->tombstones.insert(
+        delta->metadata_patch->tombstones.end(), item.second.begin(),
+        item.second.end());
   }
 
   delta_ = std::move(delta);
@@ -749,8 +851,14 @@ Status EpochEngine::BuildPrestageScatter(
     const std::vector<SstRef>& inputs, uint64_t source_generation,
     const MutableCFOptions* moptions, const FileOptions& fopts,
     const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
-    SnapshotChecker* snapshot_checker, FlushEpochDelta::PrestageScatter* out) {
+    SnapshotChecker* snapshot_checker, FlushEpochDelta::PrestageScatter* out,
+    const EpochSnapshot* source_snapshot) {
+  if (out == nullptr) {
+    return Status::InvalidArgument("epoch prestage scatter: null output");
+  }
   out->source_generation = source_generation;
+  out->metadata_patch = std::make_shared<MetadataPatch>();
+  out->metadata_patch->base_record_seq = source_generation;
   out->consumed.reserve(inputs.size());
   for (const auto& ref : inputs) {
     out->consumed.push_back(ref.file_number);
@@ -783,6 +891,7 @@ Status EpochEngine::BuildPrestageScatter(
   std::map<uint64_t, std::vector<std::pair<std::string, std::string>>>
       partition_rows;
   std::map<uint64_t, std::unordered_set<std::string>> route_key_seen;
+  std::map<uint64_t, std::vector<std::string>> route_keys;
   for (merged->SeekToFirst(); merged->Valid(); merged->Next()) {
     ParsedInternalKey ikey;
     Status s = ParseInternalKey(merged->key(), &ikey, false);
@@ -793,7 +902,7 @@ Status EpochEngine::BuildPrestageScatter(
                                            merged->value().ToString());
     std::string slab = MakeSlabLookupKey(cfd_->GetID(), ikey.user_key);
     if (route_key_seen[route].insert(slab).second) {
-      out->route_inserts[route].push_back(RouteKeyEntry{slab, /*kse=*/0});
+      route_keys[route].push_back(std::move(slab));
     }
   }
   Status s = merged->status();
@@ -829,6 +938,131 @@ Status EpochEngine::BuildPrestageScatter(
     ref.smallest_internal_key = meta.smallest.Encode().ToString();
     ref.largest_internal_key = meta.largest.Encode().ToString();
     out->partition_refs.emplace_back(item.first, std::move(ref));
+  }
+
+  // The merge has already enumerated the complete physical fact.  Build the
+  // route patch from that fact while still outside publication.  Existing
+  // owners in consumed files become remaps; only keys with no consumed owner
+  // are logical enters.  A missing output for an existing owner is explicitly
+  // trust loss, never an arbitrary first-file choice.
+  std::map<uint64_t, SstRef> output_by_partition;
+  for (const auto& item : out->partition_refs) {
+    output_by_partition[item.first] = item.second;
+    FileFact fact;
+    fact.file_number = item.second.file_number;
+    fact.level = 0;
+    fact.partition = item.first;
+    fact.file_size = item.second.file_size;
+    fact.smallest_seqno = item.second.smallest_seqno;
+    fact.largest_seqno = item.second.largest_seqno;
+    fact.smallest_internal_key = item.second.smallest_internal_key;
+    fact.largest_internal_key = item.second.largest_internal_key;
+    out->metadata_patch->files_add.push_back(std::move(fact));
+  }
+  std::set<uint64_t> consumed_files;
+  for (const auto& ref : inputs) {
+    if (ref.file_number != 0) consumed_files.insert(ref.file_number);
+  }
+  for (const auto& item : route_keys) {
+    const uint64_t route = item.first;
+    const uint64_t partition = partition_map_.PathForRoute(route, 0);
+    const auto output = output_by_partition.find(partition);
+    const bool has_output = output != output_by_partition.end() &&
+                            output->second.file_number != 0;
+    const RouteState* state =
+        source_snapshot != nullptr ? source_snapshot->route_state(route)
+                                   : nullptr;
+    std::unordered_set<std::string> consumed_keys;
+    if (state != nullptr && state->handle != nullptr &&
+        state->handle->locator != nullptr &&
+        state->handle->owners != nullptr &&
+        state->handle->file_handles != nullptr && has_output) {
+      for (uint64_t file : consumed_files) {
+        const auto* handles = state->handle->file_handles->Lookup(file);
+        if (handles == nullptr) continue;
+        for (Handle handle : *handles) {
+          const HandleLocatorEntry& loc = state->handle->locator->Get(handle);
+          if (loc.state != HandleLocatorState::kFile ||
+              loc.file_number != file) {
+            continue;
+          }
+          std::vector<std::string> keys;
+          state->handle->owners->CollectByHandle(handle, file, &keys);
+          for (const auto& key : keys) consumed_keys.insert(key);
+          out->metadata_patch->physical_relocate.push_back(
+              RelocateDescriptor{route, handle, file,
+                                 output->second.file_number, false});
+        }
+      }
+    }
+    if (!has_output && !consumed_keys.empty()) {
+      out->metadata_patch->trust_loss_routes.insert(route);
+    }
+    for (const auto& key : item.second) {
+      if (consumed_keys.count(key) != 0) continue;
+      // A newer owner outside the consumed window wins over this older
+      // transient occurrence.  Re-entering it would make the scatter
+      // overwrite a racing flush; leave the existing owner untouched.
+      if (state != nullptr && state->handle != nullptr &&
+          state->handle->owners != nullptr) {
+        const KeyIdentity id =
+            IdentityOfHash(SlabHash(key, handle_states_->hash_seed()));
+        if (state->handle->owners->Lookup(id, key) != nullptr) continue;
+      }
+      if (!has_output) {
+        return Status::Corruption(
+            "epoch prestage scatter: transient key has no output file");
+      }
+      out->metadata_patch->logical_enter.push_back(EnterDescriptor{
+          route, IdentityOfHash(SlabHash(key, handle_states_->hash_seed())),
+          key, output->second.file_number, 0,
+          out->metadata_patch->logical_enter.size()});
+    }
+    if (!item.second.empty() || !consumed_keys.empty()) {
+      if (state != nullptr) {
+        out->metadata_patch->base_route_generation.emplace(route,
+                                                            state->generation);
+      }
+    }
+  }
+  // A route can own a consumed slot without contributing a key to this
+  // scatter (for example, a route whose keys all fell outside the emitted
+  // partition range).  Its reverse image still needs an explicit remap or
+  // trust loss; do not require a canonical-key side list to discover it.
+  if (source_snapshot != nullptr) {
+    for (uint64_t route = 0; route < source_snapshot->route_count(); ++route) {
+      const RouteState* state = source_snapshot->route_state(route);
+      if (state == nullptr || state->handle == nullptr ||
+          state->handle->file_handles == nullptr ||
+          state->handle->locator == nullptr) {
+        continue;
+      }
+      const uint64_t partition = partition_map_.PathForRoute(route, 0);
+      const auto output = output_by_partition.find(partition);
+      const bool has_output = output != output_by_partition.end() &&
+                              output->second.file_number != 0;
+      for (uint64_t file : consumed_files) {
+        const auto* handles = state->handle->file_handles->Lookup(file);
+        if (handles == nullptr) continue;
+        out->metadata_patch->base_route_generation.emplace(
+            route, state->generation);
+        for (Handle handle : *handles) {
+          const HandleLocatorEntry& loc =
+              state->handle->locator->Get(handle);
+          if (loc.state != HandleLocatorState::kFile ||
+              loc.file_number != file) {
+            continue;
+          }
+          if (!has_output) {
+            out->metadata_patch->trust_loss_routes.insert(route);
+            continue;
+          }
+          out->metadata_patch->physical_relocate.push_back(
+              RelocateDescriptor{route, handle, file,
+                                 output->second.file_number, false});
+        }
+      }
+    }
   }
   return Status::OK();
 }
@@ -871,113 +1105,87 @@ Status EpochEngine::InstallPrestageScatterLocked(
     edit->AddFile(0, f);
   }
 
-  // Handle mode per-key transform (docs/handle_locator_design.md section
-  // 8.1): every scattered key moves onto its route's new L0 handle. A pure
-  // locator remap cannot serve here - the window slots are retired and
-  // their files leave the Version, so the keys need a live home. The move
-  // drains the slot handles; the retire-only sink in the same publication
-  // reclaims them (unconditional retire scan).
-  //
-  // Build the consumed_files set for the retire-only sink: all window slot
-  // files being consumed by this scatter. The sink's staleness filter
-  // (route_handle_state_manager.cc ApplySink section 7.3) needs this to
-  // distinguish keys homed to the consumed slots (which must retire) from
-  // keys re-written by a racing flush to new files (which must survive).
-  std::set<uint64_t> consumed_files;
-  consumed_files.insert(version_files_to_delete.begin(),
-                        version_files_to_delete.end());
-
-  // Expand affected_routes to include all routes whose handles point to
-  // consumed files, even if they have no new data in this scatter.
-  std::set<uint64_t> all_affected_routes(sc.affected_routes.begin(),
-                                         sc.affected_routes.end());
-  const uint64_t route_count = next->route_count();
-  size_t extra_routes = 0;
-  for (uint64_t route = 0; route < route_count; ++route) {
-    if (all_affected_routes.count(route) > 0) continue;
-    const RouteState* state = next->route_state(route);
-    if (state == nullptr || state->handle == nullptr ||
-        state->handle->locator == nullptr) {
+  if (sc.metadata_patch == nullptr) {
+    return Status::Corruption(
+        "epoch prestage scatter: missing immutable metadata patch");
+  }
+  // Apply the already-built route facts.  No owner/reverse lookup or SST
+  // access is performed in this publication function.
+  std::map<uint64_t, std::vector<HandleRemap>> remaps_by_route;
+  for (const auto& relocate : sc.metadata_patch->physical_relocate) {
+    if (sc.metadata_patch->trust_loss_routes.count(relocate.route) != 0) {
       continue;
     }
-    const auto& locator = *state->handle->locator;
-    for (uint32_t h = 1; h <= locator.size(); ++h) {
-      const HandleLocatorEntry& entry = locator.Get(h);
-      if (entry.state == HandleLocatorState::kFile &&
-          consumed_files.count(entry.file_number) > 0) {
-        all_affected_routes.insert(route);
-        ++extra_routes;
-        fprintf(stderr,
-                "[PRESTAGE-RETIRE] route=%llu has handle=%u pointing to "
-                "consumed file=%llu\n",
-                static_cast<unsigned long long>(route), h,
-                static_cast<unsigned long long>(entry.file_number));
-        break;
-      }
-    }
+    remaps_by_route[relocate.route].push_back(
+        HandleRemap{relocate.handle, relocate.output_file, relocate.empty});
   }
-  if (extra_routes > 0) {
-    fprintf(stderr, "[PRESTAGE-RETIRE] found %zu extra routes to retire\n",
-            extra_routes);
-  }
-
-  // Process all affected routes: routes with new data get a flush+sink,
-  // routes without new data get a retire-only sink to retire handles
-  // pointing to consumed files.
-  std::set<uint64_t> routes_with_inserts;
-  for (const auto& item : sc.route_inserts) {
-    routes_with_inserts.insert(item.first);
-  }
-
-  for (uint64_t route : all_affected_routes) {
-    auto it = sc.route_inserts.find(route);
-    if (it != sc.route_inserts.end()) {
-      // Route has new data: flush then sink
-      const uint64_t stage_partition = next->PathPartition(route, 0);
-      auto bit = built.find(stage_partition);
-      if (bit == built.end()) {
-        // The route's partition built to zero bytes (every row dropped by
-        // snapshot visibility): no live home exists for the moved keys.
-        return Status::Corruption(
-            "epoch engine: scatter route without output SST (route " +
-            std::to_string(route) + ")");
-      }
-      HandleStateManager::FlushSource source;
-      source.file_number = bit->second.file_number;
-      source.keys.reserve(it->second.size());
-      for (const auto& entry : it->second) {
-        source.keys.push_back(entry.key);
-      }
-      std::vector<HandleStateManager::FlushSource> sources;
-      sources.push_back(std::move(source));
-      Status st = ApplyHandleFlushForRouteLocked(
-          route, std::move(sources), {}, next, records, &batch_transitions_);
-      if (!st.ok()) return st;
-    }
-
-    // Sink for all affected routes (retire-only for routes without new data)
-    const RouteState* moved_state = next->route_state(route);
-    const std::shared_ptr<CapacityToken> sink_old_token =
-        moved_state != nullptr ? moved_state->cuckoo_token : nullptr;
-    std::shared_ptr<const RouteState> sunk_state;
-    HandleSinkPayload sink_payload;
-    RouteApplyInfo sink_info;
-    Status st = handle_states_->ApplySink(moved_state, {}, /*shift_delta=*/0, route,
-                                   /*watermark=*/0, &sunk_state, &sink_payload,
-                                   &sink_info, &consumed_files);
+  for (auto& item : remaps_by_route) {
+    const uint64_t route = item.first;
+    const RouteState* before = next->route_state(route);
+    if (before == nullptr) continue;
+    std::sort(item.second.begin(), item.second.end(),
+              [](const HandleRemap& a, const HandleRemap& b) {
+                return a.handle < b.handle;
+              });
+    item.second.erase(
+        std::unique(item.second.begin(), item.second.end(),
+                    [](const HandleRemap& a, const HandleRemap& b) {
+                      return a.handle == b.handle;
+                    }),
+        item.second.end());
+    const std::shared_ptr<CapacityToken> old_token = before->cuckoo_token;
+    std::shared_ptr<const RouteState> remapped;
+    HandleScatterPayload payload;
+    Status st = handle_states_->ApplyScatterRemap(
+        before, std::move(item.second), route, 0, &remapped, &payload);
     if (!st.ok()) return st;
-    next->SetRouteState(route, std::move(sunk_state));
-    RecordTrustLossMetrics(sink_info);
-    const std::shared_ptr<CapacityToken> sink_new_token =
+    next->SetRouteState(route, std::move(remapped));
+    const std::shared_ptr<CapacityToken> new_token =
         next->route_state(route)->cuckoo_token;
-    if (sink_old_token != sink_new_token) {
+    if (old_token != new_token) {
       batch_transitions_.push_back(
-          RouteCapacityTransition{route, sink_old_token, sink_new_token});
+          RouteCapacityTransition{route, old_token, new_token});
     }
-    EpochManifestRecord sink_rec;
-    sink_rec.kind = ManifestRecordKind::kHandleSink;
-    sink_rec.handle_sink = std::move(sink_payload);
-    records->push_back(std::move(sink_rec));
+    EpochManifestRecord rec;
+    rec.kind = ManifestRecordKind::kHandleScatter;
+    rec.handle_scatter = std::move(payload);
+    records->push_back(std::move(rec));
+  }
+
+  std::map<uint64_t, std::vector<HandleStateManager::FlushSource>> enters;
+  for (const auto& enter : sc.metadata_patch->logical_enter) {
+    auto& sources = enters[enter.route];
+    auto it = std::find_if(sources.begin(), sources.end(),
+                           [&](const HandleStateManager::FlushSource& source) {
+                             return source.file_number == enter.source_file;
+                           });
+    if (it == sources.end()) {
+      sources.push_back(HandleStateManager::FlushSource{});
+      it = std::prev(sources.end());
+      it->file_number = enter.source_file;
+    }
+    it->keys.push_back(enter.key);
+  }
+  for (auto& item : enters) {
+    Status st = ApplyHandleFlushForRouteLocked(
+        item.first, std::move(item.second), {}, next, records,
+        &batch_transitions_);
+    if (!st.ok()) return st;
+  }
+  for (uint64_t route : sc.metadata_patch->trust_loss_routes) {
+    const RouteState* before = next->route_state(route);
+    if (before == nullptr) continue;
+    const std::shared_ptr<CapacityToken> old_token = before->cuckoo_token;
+    std::shared_ptr<const RouteState> untrusted;
+    Status st = HandleStateManager::ApplyTrustLoss(before, route, &untrusted);
+    if (!st.ok()) return st;
+    next->SetRouteState(route, untrusted);
+    batch_transitions_.push_back(
+        RouteCapacityTransition{route, old_token, nullptr});
+    EpochManifestRecord rec;
+    rec.kind = ManifestRecordKind::kHandleSnapshot;
+    rec.handle_snapshot = handle_states_->SnapshotOf(*untrusted, route);
+    records->push_back(std::move(rec));
   }
 
   // Step 1 of the atomic install order: the sealed PreStage SSTs leave the
@@ -1268,6 +1476,18 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
   // safe to call without the DB mutex held.
   (void)undos;  // retained ABI plumbing; prestage has no mutable index now
   const bool record_flush_metrics = !in_recovery_install_;
+  if (delta->metadata_patch == nullptr) {
+    return Status::Corruption("epoch flush: missing metadata patch");
+  }
+  if (delta->metadata_patch->base_record_seq > current.record_seq()) {
+    return Status::Incomplete("epoch flush: patch from a future snapshot");
+  }
+  for (const auto& item : delta->metadata_patch->base_route_generation) {
+    const RouteState* state = current.route_state(item.first);
+    if (state != nullptr && state->generation < item.second) {
+      return Status::Incomplete("epoch flush: patch route generation is future");
+    }
+  }
   if (record_flush_metrics) {
     metrics_.flush_count.fetch_add(1, std::memory_order_relaxed);
   }
@@ -1319,37 +1539,39 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
     // this flush live in exactly one stage-0 partition SST (a route maps to
     // a single level-0 partition), which becomes the route's new source.
     const auto route_apply_start = std::chrono::steady_clock::now();
-    for (auto& item : delta->route_inserts) {
-      const uint64_t route = item.first;
-      const uint64_t stage_partition = next->PathPartition(route, 0);
-      uint64_t stage_file = 0;
-      for (const auto& out : delta->output_refs) {
-        if (out.first == stage_partition) {
-          stage_file = out.second.file_number;
-          break;
-        }
-      }
-      if (stage_file == 0) {
+    std::map<uint64_t, std::vector<HandleStateManager::FlushSource>> sources_by_route;
+    if (!options_.enable_epoch_prestage_buffer) {
+      if (delta->metadata_patch == nullptr) {
         return Status::Corruption(
-            "epoch engine: stage route without output SST (route " +
-            std::to_string(route) + ")");
+            "epoch flush: missing immutable metadata patch");
       }
-      HandleStateManager::FlushSource source;
-      source.file_number = stage_file;
-      source.keys.reserve(item.second.size());
-      for (auto& entry : item.second) {
-        source.keys.push_back(std::move(entry.key));
+      for (const auto& descriptor : delta->metadata_patch->logical_enter) {
+        if (descriptor.source_file == 0) {
+          return Status::Corruption("epoch flush: enter without source file");
+        }
+        auto& sources = sources_by_route[descriptor.route];
+        auto it = std::find_if(
+            sources.begin(), sources.end(), [&](const auto& source) {
+              return source.file_number == descriptor.source_file;
+            });
+        if (it == sources.end()) {
+          sources.push_back(HandleStateManager::FlushSource{});
+          it = std::prev(sources.end());
+          it->file_number = descriptor.source_file;
+        }
+        it->keys.push_back(descriptor.key);
       }
+    }
+    for (auto& item : sources_by_route) {
+      const uint64_t route = item.first;
       std::vector<RouteTombstone> tombstones;
       auto tit = delta->route_tombstones.find(route);
       if (tit != delta->route_tombstones.end()) {
         tombstones = std::move(tit->second);
         delta->route_tombstones.erase(tit);
       }
-      std::vector<HandleStateManager::FlushSource> sources;
-      sources.push_back(std::move(source));
       Status st = ApplyHandleFlushForRouteLocked(
-          route, std::move(sources), std::move(tombstones), next,
+          route, std::move(item.second), std::move(tombstones), next,
           &local_records, transitions);
       if (!st.ok()) {
         return st;
@@ -1412,32 +1634,29 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
           }
           usable = delta->prestage_scatter->consumed == expected;
         }
-        FlushEpochDelta::PrestageScatter local;
         const FlushEpochDelta::PrestageScatter* sc;
         if (usable) {
           sc = delta->prestage_scatter.get();
         } else {
-          // Barrier path (rare): BuildAndStage ran against an older view, so
-          // the scatter is built here, inside the commit gate, from the
-          // candidate's current window. The inputs are already
-          // snapshot-filtered; no further dropping, db-default file options.
-          std::vector<SstRef> inputs;
-          inputs.reserve(keep_old + consume_new);
-          const std::vector<SstRef>& window = next->PrestageSlots();
-          for (size_t i = 0; i < keep_old; ++i) {
-            inputs.push_back(window[i]);
+          // A worker patch is immutable.  Rebuilding a scatter from SSTs in
+          // the publication gate would violate the narrow-gate contract;
+          // abort the whole flush batch and let the normal flush retry build
+          // against the latest window instead.
+          return Status::Incomplete(
+              "epoch prestage scatter: stale worker patch");
+        }
+        if (sc->metadata_patch != nullptr) {
+          if (sc->metadata_patch->base_record_seq != current.record_seq()) {
+            return Status::Incomplete(
+                "epoch prestage scatter: metadata base is stale");
           }
-          for (size_t i = 0; i < consume_new; ++i) {
-            inputs.push_back(delta->prestage_slots[i].ref);
+          for (const auto& item : sc->metadata_patch->base_route_generation) {
+            const RouteState* state = current.route_state(item.first);
+            if (state == nullptr || state->generation != item.second) {
+              return Status::Incomplete(
+                  "epoch prestage scatter: route generation is stale");
+            }
           }
-          Status bs = BuildPrestageScatter(
-              inputs, current.record_seq(), nullptr,
-              db_->file_options_for_compaction_, {}, kMaxSequenceNumber,
-              nullptr, &local);
-          if (!bs.ok()) {
-            return bs;
-          }
-          sc = &local;
         }
         std::vector<uint64_t> version_files_to_delete;
         {
@@ -1733,7 +1952,8 @@ Status EpochEngine::AdoptUnindexedL0Files(VersionEdit* edit) {
     Status s = BuildPrestageScatter(
         adoptable, /*source_generation=*/0, /*moptions=*/nullptr,
         db_->file_options_for_compaction_, /*snapshots=*/{},
-        kMaxSequenceNumber, /*snapshot_checker=*/nullptr, &sc);
+        kMaxSequenceNumber, /*snapshot_checker=*/nullptr, &sc,
+        current.get());
     if (!s.ok()) return s;
     auto next = current->Clone();
     std::vector<EpochManifestRecord> records;
@@ -4254,6 +4474,119 @@ bool EpochEngine::SstProvablyTombstoneFree(const SstRef& ref) {
 // Planning
 // ---------------------------------------------------------------------
 
+Status EpochEngine::BuildTrivialTaskPatch(CompactionTask* task) {
+  if (task == nullptr || task->source == nullptr) {
+    return Status::InvalidArgument("epoch compaction: null trivial task");
+  }
+  auto patch = std::make_shared<MetadataPatch>();
+  patch->base_record_seq = task->source_record_seq;
+
+  std::set<uint64_t> consumed_files;
+  for (const auto& ref : task->merge_inputs) {
+    if (ref.file_number != 0) consumed_files.insert(ref.file_number);
+  }
+  // Metadata-only/trivial sink tasks do not carry merge_inputs from the
+  // native planner.  Their candidate is still the authoritative consumed
+  // physical fact and must be represented in the patch.
+  if (consumed_files.empty() && task->trivial.ref.file_number != 0) {
+    consumed_files.insert(task->trivial.ref.file_number);
+  }
+
+  const uint32_t bottom = task->source->num_levels();
+  for (uint64_t route = 0; route < task->source->route_count(); ++route) {
+    const RouteState* state = task->source->route_state(route);
+    if (state == nullptr || state->handle == nullptr ||
+        state->handle->file_handles == nullptr) {
+      continue;
+    }
+    std::vector<HandleRemap> remaps;
+    const bool exits_to_bottom = task->sink_routes.count(route) != 0;
+    for (uint64_t file : consumed_files) {
+      const auto* handles = state->handle->file_handles->Lookup(file);
+      if (handles == nullptr) continue;
+      patch->base_route_generation.emplace(route, state->generation);
+      if (exits_to_bottom) {
+        if (state->handle->owners == nullptr) {
+          return Status::Corruption(
+              "epoch compaction: sink reverse image is missing");
+        }
+        for (Handle handle : *handles) {
+          const HandleLocatorEntry& loc =
+              state->handle->locator != nullptr
+                  ? state->handle->locator->Get(handle)
+                  : LocatorDirectory::kInvalidEntry();
+          if (loc.state != HandleLocatorState::kFile ||
+              loc.file_number != file) {
+            continue;
+          }
+          std::vector<std::string> keys;
+          state->handle->owners->CollectByHandle(handle, file, &keys);
+          for (const auto& key : keys) {
+            patch->logical_exit.push_back(ExitDescriptor{
+                route, IdentityOfHash(SlabHash(key, handle_states_->hash_seed())),
+                key, handle, file});
+          }
+        }
+        continue;
+      }
+
+      CompactionTask::Leaf serving_leaf{0, 0};
+      size_t serving_count = 0;
+      for (const auto& leaf : task->leaves) {
+        if (leaf.first == bottom) continue;
+        if (task->source->PathPartition(route, leaf.first) == leaf.second) {
+          serving_leaf = leaf;
+          ++serving_count;
+        }
+      }
+      const auto output = task->outputs.find(serving_leaf);
+      if (serving_count != 1 || output == task->outputs.end() ||
+          output->second.size() != 1) {
+        // A handle split across multiple output files cannot be represented
+        // by one locator entry.  Preserve correctness by publishing trust
+        // loss; the route-local fallback/rebase will repair it later.
+        patch->trust_loss_routes.insert(route);
+        continue;
+      }
+      const uint64_t target = output->second.front().file_number;
+      if (target == 0) {
+        patch->trust_loss_routes.insert(route);
+        continue;
+      }
+      for (Handle handle : *handles) {
+        const HandleLocatorEntry& loc =
+            state->handle->locator != nullptr
+                ? state->handle->locator->Get(handle)
+                : LocatorDirectory::kInvalidEntry();
+        if (loc.state == HandleLocatorState::kFile &&
+            loc.file_number == file) {
+          remaps.push_back(HandleRemap{handle, target, false});
+        }
+      }
+    }
+    if (!remaps.empty()) {
+      std::sort(remaps.begin(), remaps.end(),
+                [](const HandleRemap& a, const HandleRemap& b) {
+                  return a.handle < b.handle;
+                });
+      remaps.erase(std::unique(remaps.begin(), remaps.end(),
+                               [](const HandleRemap& a, const HandleRemap& b) {
+                                 return a.handle == b.handle;
+                               }),
+                   remaps.end());
+      for (const auto& remap : remaps) {
+        const HandleLocatorEntry& old_loc =
+            state->handle->locator->Get(remap.handle);
+        patch->physical_relocate.push_back(RelocateDescriptor{
+            route, remap.handle, old_loc.file_number, remap.file_number,
+            remap.empty});
+      }
+    }
+  }
+  task->metadata_patch = std::move(patch);
+  return Status::OK();
+}
+
 std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
     const std::shared_ptr<const EpochSnapshot>& snapshot,
     CompactionTreePlan plan) {
@@ -4282,6 +4615,7 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
       task->kind = CompactionTask::Kind::kScatterTrivial;
       task->trivial = cand;
       task->outputs[{cand.target_level, cand.target_partition}] = {cand.ref};
+      task->merge_inputs.push_back(cand.ref);
       task->reservation.physical_files.push_back(cand.ref.file_number);
       // Reserve both sides of the metadata move.  The target child is
       // exclusive while the move is in flight, and the consumed root prefix
@@ -4292,6 +4626,11 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
       CollectTreeConsumedPartitions(task->plan.root, true,
                                     &task->reservation.logical_inputs);
       if (!TryReserveTask(task.get())) {
+        return std::unique_ptr<CompactionTask>();
+      }
+      Status patch_status = BuildTrivialTaskPatch(task.get());
+      if (!patch_status.ok()) {
+        ReleaseReservation(task->reservation);
         return std::unique_ptr<CompactionTask>();
       }
       return task;
@@ -4396,6 +4735,7 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
       task->kind = CompactionTask::Kind::kSinkTrivial;
       task->trivial = cand;
       task->outputs[{H, sink.route}] = {cand.ref};
+      task->merge_inputs.push_back(cand.ref);
       task->reservation.physical_files.push_back(cand.ref.file_number);
       // A trivial sink still consumes the H-1 oldest prefix and mutates the
       // bottom/route state.  Register all corresponding reservation domains
@@ -4405,6 +4745,11 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
       task->reservation.bottom_routes.push_back(sink.route);
       task->reservation.route_mutations.push_back(sink.route);
       if (!TryReserveTask(task.get())) {
+        return nullptr;
+      }
+      Status patch_status = BuildTrivialTaskPatch(task.get());
+      if (!patch_status.ok()) {
+        ReleaseReservation(task->reservation);
         return nullptr;
       }
       return task;
@@ -4427,6 +4772,13 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
     task->trivial.kind = TrivialMoveKind::kNone;
   }
   if (!TryReserveTask(task.get())) return nullptr;
+  if (task->kind != CompactionTask::Kind::kPhysicalTree) {
+    Status patch_status = BuildTrivialTaskPatch(task.get());
+    if (!patch_status.ok()) {
+      ReleaseReservation(task->reservation);
+      return nullptr;
+    }
+  }
   return task;
 }
 
@@ -4706,9 +5058,6 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
           std::move(subcompaction_sizes));
     }
     task->job->SetOutputEpochNumber(cfd_->NewEpochNumber());
-    if (!task->sink_routes.empty()) {
-      task->job->SetProcessedUserKeys(&task->processed_user_keys);
-    }
     task->job->Prepare();
   }
   return Status::OK();
@@ -4783,20 +5132,93 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
     slot.push_back(std::move(ref));
   }
 
-  // Section 11.2: order-preserving deduplication of the processed keys so
-  // the conditional delete inside the gate hashes and looks each user key
-  // up exactly once.
-  task->processed_dedup.reserve(task->processed_user_keys.size());
-  {
-    std::unordered_set<std::string> seen_user_keys;
-    for (const std::string& user_key : task->processed_user_keys) {
-      if (seen_user_keys.insert(user_key).second) {
-        task->processed_dedup.push_back(user_key);
+  // Build the immutable compaction patch from consumed-file reverse images.
+  // The native iterator has already produced closed output files; no
+  // processed-key side channel or canonical history walk is needed.
+  auto patch = std::make_shared<MetadataPatch>();
+  patch->base_record_seq = task->source_record_seq;
+  for (const auto& item : task->outputs) {
+    for (const auto& ref : item.second) {
+      FileFact fact;
+      fact.file_number = ref.file_number;
+      fact.level = item.first.first;
+      fact.partition = item.first.second;
+      fact.file_size = ref.file_size;
+      fact.smallest_seqno = ref.smallest_seqno;
+      fact.largest_seqno = ref.largest_seqno;
+      fact.smallest_internal_key = ref.smallest_internal_key;
+      fact.largest_internal_key = ref.largest_internal_key;
+      patch->files_add.push_back(std::move(fact));
+    }
+  }
+  std::set<uint64_t> consumed_files;
+  for (const auto& ref : task->merge_inputs) {
+    if (ref.file_number != 0) {
+      consumed_files.insert(ref.file_number);
+      patch->files_remove.push_back(FileFact{ref.file_number});
+    }
+  }
+  for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
+    const RouteState* state = snapshot->route_state(route);
+    if (state == nullptr || state->handle == nullptr ||
+        state->handle->locator == nullptr ||
+        state->handle->file_handles == nullptr ||
+        state->handle->owners == nullptr) {
+      continue;
+    }
+    if (task->sink_routes.count(route) != 0) {
+      patch->base_route_generation.emplace(route, state->generation);
+    }
+    for (uint64_t file : consumed_files) {
+      const std::vector<Handle>* handles =
+          state->handle->file_handles->Lookup(file);
+      if (handles == nullptr) continue;
+      patch->base_route_generation.emplace(route, state->generation);
+      const bool exits_to_bottom = task->sink_routes.count(route) != 0;
+      uint64_t output_file = 0;
+      if (!exits_to_bottom) {
+        CompactionTask::Leaf serving_leaf{0, 0};
+        size_t serving_count = 0;
+        for (const auto& leaf : task->leaves) {
+          if (leaf.first == H) continue;
+          if (snapshot->PathPartition(route, leaf.first) == leaf.second) {
+            serving_leaf = leaf;
+            ++serving_count;
+          }
+        }
+        if (serving_count == 1) {
+          const auto out_it = task->outputs.find(serving_leaf);
+          if (out_it != task->outputs.end() && out_it->second.size() == 1) {
+            output_file = out_it->second.front().file_number;
+          } else if (out_it != task->outputs.end() && out_it->second.size() > 1) {
+            patch->trust_loss_routes.insert(route);
+          }
+        } else {
+          patch->trust_loss_routes.insert(route);
+        }
+      }
+      for (Handle handle : *handles) {
+        const HandleLocatorEntry& loc = state->handle->locator->Get(handle);
+        if (loc.state != HandleLocatorState::kFile ||
+            loc.file_number != file) {
+          continue;
+        }
+        if (exits_to_bottom) {
+          std::vector<std::string> keys;
+          state->handle->owners->CollectByHandle(handle, file, &keys);
+          for (const auto& key : keys) {
+            patch->logical_exit.push_back(ExitDescriptor{
+                route, IdentityOfHash(SlabHash(key, handle_states_->hash_seed())),
+                key, handle, file});
+          }
+        } else if (output_file != 0) {
+          patch->physical_relocate.push_back(
+              RelocateDescriptor{route, handle, file, output_file, false});
+        }
       }
     }
   }
-  task->processed_user_keys.clear();
-  task->processed_user_keys.shrink_to_fit();
+  task->metadata_patch = std::move(patch);
 }
 
 void EpochEngine::CleanupNativeTask(CompactionTask* task) {
@@ -4850,6 +5272,52 @@ Status EpochEngine::ValidateTaskAgainst(const CompactionTask& task,
   if (!TreeRemovalsValid(current, plan.root, true)) {
     return Status::Incomplete("epoch compaction tree: stale plan");
   }
+  if (task.metadata_patch == nullptr) {
+    return Status::Incomplete("epoch compaction patch: missing patch");
+  }
+  {
+    if (task.metadata_patch->base_record_seq != task.source_record_seq ||
+        task.source_record_seq != current.record_seq()) {
+      return Status::Incomplete("epoch compaction patch: stale base sequence");
+    }
+    for (const auto& item : task.metadata_patch->base_route_generation) {
+      const RouteState* state = current.route_state(item.first);
+      if (state == nullptr || state->generation != item.second) {
+        return Status::Incomplete("epoch compaction patch: stale route generation");
+      }
+    }
+    for (const auto& relocate : task.metadata_patch->physical_relocate) {
+      const RouteState* state = current.route_state(relocate.route);
+      if (state == nullptr || state->handle == nullptr ||
+          state->handle->locator == nullptr) {
+        return Status::Incomplete("epoch compaction patch: missing relocate route");
+      }
+      const HandleLocatorEntry& loc =
+          state->handle->locator->Get(relocate.handle);
+      if (relocate.expected_file != 0 &&
+          (loc.state != HandleLocatorState::kFile ||
+           loc.file_number != relocate.expected_file)) {
+        return Status::Incomplete(
+            "epoch compaction patch: relocate expected file changed");
+      }
+    }
+    for (const auto& exit : task.metadata_patch->logical_exit) {
+      const RouteState* state = current.route_state(exit.route);
+      if (state == nullptr || state->handle == nullptr ||
+          state->handle->owners == nullptr) {
+        return Status::Incomplete("epoch compaction patch: missing exit route");
+      }
+      const OwnerRecord* owner = state->handle->owners->Lookup(
+          exit.identity, exit.key);
+      if (owner == nullptr ||
+          (exit.expected_handle != kHandleNull &&
+           owner->handle != exit.expected_handle) ||
+          owner->file_number != exit.expected_file) {
+        return Status::Incomplete(
+            "epoch compaction patch: exit expected owner changed");
+      }
+    }
+  }
   for (uint64_t route : task.sink_routes) {
     const auto& before = task.source->BottomFiles(route);
     const auto& now = current.BottomFiles(route);
@@ -4876,10 +5344,9 @@ Status EpochEngine::ApplyTaskDelta(
 
   // ---- sink route state: conditional handle deletes + shift advance ----
   //
-  // A sink retires only keys whose current handle resolves to a file this
-  // task actually consumed. Physical tasks report the keys that crossed the
-  // merge; trivial moves derive the exact set from the canonical key log:
-  // every live entry homed to the moved SST physically lives in it.
+  // A sink retires only keys whose current owner resolves to a file this
+  // task actually consumed. Physical tasks report exits from the reverse
+  // image; trivial moves derive the same set from that image directly.
   // Versions written by a flush that raced the compaction resolve to a
   // different file through the locator and survive (section 7.3 /
   // acceptance 13.1).
@@ -4895,96 +5362,15 @@ Status EpochEngine::ApplyTaskDelta(
     for (const SstRef& ref : task->merge_inputs) {
       if (ref.file_number != 0) consumed_files.insert(ref.file_number);
     }
-    if (task->trivial.kind == TrivialMoveKind::kSinkToBottom) {
-      const uint64_t route = task->trivial.target_partition;
-      const RouteState* state = current.route_state(route);
-      if (state != nullptr && state->handle != nullptr) {
-        const LocatorDirectory* locator =
-            state->handle->locator.get();
-        std::unordered_map<std::string, Handle> live;
-        HandleStateManager::CollectLiveHandles(*state, &live);
-        for (const auto& item : live) {
-          if (locator != nullptr) {
-            const HandleLocatorEntry& entry = locator->Get(item.second);
-            if (entry.state == HandleLocatorState::kFile &&
-                entry.file_number == task->trivial.ref.file_number) {
-              sink_delete_keys[route].push_back(item.first);
-            }
-          }
-        }
-      }
-    } else {
-      // Physical sink: every reported key resolves through the resident
-      // index; keys the index cannot decide (dirty buckets, pending
-      // groups, missing table) resolve exactly through the canonical
-      // image instead. Skipping an undecided key is not an option: a
-      // live key homed to a consumed file must be deleted, or the
-      // locator dangles after the consume.
-      // The image is per-route; build it lazily on first undecided key.
-      std::map<uint64_t, std::unordered_map<std::string, Handle>>
-          exact_images;
-      const auto resolve_start = std::chrono::steady_clock::now();
-      const uint32_t cfid = cfd_->GetID();
-      const uint64_t seed = handle_states_->hash_seed();
-      SlabLookupKeyScratch scratch;
-      for (const std::string& user_key : task->processed_dedup) {
-        const uint64_t route =
-            partition_map_.AssignStableRoute(Slice(user_key));
-        if (task->sink_routes.count(route) == 0) continue;
-        const RouteState* state = current.route_state(route);
-        if (state == nullptr || state->handle == nullptr) {
-          continue;
-        }
-        // Heap-free slab view (inline buffer, heap fallback only for
-        // oversized keys): an owned string is materialized solely for
-        // undecided image lookups and surviving delete candidates.
-        const Slice slab_view = scratch.Make(cfid, Slice(user_key));
-        Handle handle = kHandleNull;
-        bool decided = false;
-        if (state->handle->index != nullptr) {
-          const SlabKeyHash hash = SlabHash(slab_view, seed);
-          const HandleProbe probe =
-              state->handle->index->ProbeHandle(hash);
-          if (probe.kind == HandleProbe::Kind::kExactHit ||
-              probe.kind == HandleProbe::Kind::kCandidate) {
-            handle = probe.handle;
-            decided = true;
-          } else if (probe.kind == HandleProbe::Kind::kCleanMiss) {
-            continue;  // authoritative: not live, nothing to delete
-          }
-        }
-        // Slab keys always carry the 4-byte CFID prefix, so emptiness
-        // exactly marks "not yet materialized".
-        std::string slab_owned;
-        if (!decided) {
-          auto img_it = exact_images.find(route);
-          if (img_it == exact_images.end()) {
-            std::unordered_map<std::string, Handle> image;
-            HandleStateManager::CollectLiveHandles(*state, &image);
-            img_it = exact_images.emplace(route, std::move(image)).first;
-          }
-          slab_owned.assign(slab_view.data(), slab_view.size());
-          const auto it = img_it->second.find(slab_owned);
-          if (it == img_it->second.end()) continue;
-          handle = it->second;
-        }
-        if (state->handle->locator == nullptr) continue;
-        const HandleLocatorEntry& entry =
-            state->handle->locator->Get(handle);
-        if (entry.state == HandleLocatorState::kFile &&
-            consumed_files.count(entry.file_number) != 0) {
-          if (slab_owned.empty()) {
-            slab_owned.assign(slab_view.data(), slab_view.size());
-          }
-          sink_delete_keys[route].push_back(std::move(slab_owned));
-        }
-      }
-      cmetrics_.install_resolve_ns.fetch_add(
-          static_cast<uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now() - resolve_start)
-                  .count()),
-          std::memory_order_relaxed);
+    // Every task has an immutable patch prepared by the planner/worker.  The
+    // publication gate only groups its already-materialized conditional exits;
+    // it never reconstructs ownership from a canonical image.
+    if (task->metadata_patch == nullptr) {
+      return Status::Corruption(
+          "epoch compaction: task has no metadata patch");
+    }
+    for (const auto& exit : task->metadata_patch->logical_exit) {
+      sink_delete_keys[exit.route].push_back(exit.key);
     }
     const auto sinkloop_start = std::chrono::steady_clock::now();
     for (uint64_t route : task->sink_routes) {
@@ -5026,6 +5412,32 @@ Status EpochEngine::ApplyTaskDelta(
                 std::chrono::steady_clock::now() - sinkloop_start)
                 .count()),
         std::memory_order_relaxed);
+  }
+
+  // A physical handle cannot be represented by one locator entry when the
+  // output split it across several leaves.  Apply the precomputed trust-loss
+  // facts before remaps and persist a complete route snapshot; leaving the
+  // old reader index live would make it point at consumed files.
+  if (task->metadata_patch != nullptr &&
+      !task->metadata_patch->trust_loss_routes.empty()) {
+    for (uint64_t route : task->metadata_patch->trust_loss_routes) {
+      const RouteState* old_state = next->route_state(route);
+      if (old_state == nullptr) continue;
+      const std::shared_ptr<CapacityToken> old_token =
+          old_state->cuckoo_token;
+      std::shared_ptr<const RouteState> untrusted;
+      Status us = HandleStateManager::ApplyTrustLoss(
+          old_state, route, &untrusted);
+      if (!us.ok()) return us;
+      next->SetRouteState(route, untrusted);
+      transitions->push_back(
+          RouteCapacityTransition{route, old_token, nullptr});
+      EpochManifestRecord snapshot_record;
+      snapshot_record.kind = ManifestRecordKind::kHandleSnapshot;
+      snapshot_record.handle_snapshot = handle_states_->SnapshotOf(
+          *untrusted, route);
+      records->push_back(std::move(snapshot_record));
+    }
   }
 
   // ---- partition / bottom deltas ----
@@ -5108,19 +5520,10 @@ Status EpochEngine::ApplyTaskDelta(
     records->push_back(std::move(record));
   }
 
-  // ---- scatter handle remap (docs/handle_locator_design.md section 8.2):
-  // consumed files move slots, handles follow. Keys keep their Cuckoo
-  // payload and refcounts are untouched; only the affected handles'
-  // locator entries are rewritten to the route's output file (or kEmpty).
-  // Every kFile handle naming a consumed file is remapped - including
-  // zero-ref ones - so the locator never names a file the index dropped
-  // (reopen validates this). Routes with no consumed handle at all are
-  // untouched: no record, no generation advance, no COW.
-  //
-  // The remap reads the post-sink candidate (`next`), never `current`: a
-  // sink in the same task already deleted the consumed-bottom keys, and
-  // remapping from the pre-sink image would resurrect them (and regress
-  // the generation chain).
+  // ---- scatter handle remap ---------------------------------------------
+  // Physical workers already emitted exact handle->output facts.  Apply
+  // those facts directly; trivial tasks derive the same mapping through the
+  // writer reverse image without scanning a canonical key log.
   if (options_.enable_epoch_slab && !task->leaves.empty()) {
     for (const auto& sunk : next_states) {
       next->SetRouteState(sunk.first, sunk.second);
@@ -5129,84 +5532,50 @@ Status EpochEngine::ApplyTaskDelta(
     for (const SstRef& ref : task->merge_inputs) {
       if (ref.file_number != 0) consumed.insert(ref.file_number);
     }
-    if (!consumed.empty()) {
-      for (uint64_t route = 0; route < next->route_count(); ++route) {
-        const RouteState* old_state = next->route_state(route);
-        if (old_state == nullptr || old_state->handle == nullptr ||
-            old_state->handle->locator == nullptr ||
-            old_state->handle->refs == nullptr) {
+    std::map<uint64_t, std::vector<HandleRemap>> remaps_by_route;
+    if (task->metadata_patch != nullptr) {
+      for (const auto& relocate : task->metadata_patch->physical_relocate) {
+        if (task->metadata_patch->trust_loss_routes.count(relocate.route) !=
+            0) {
           continue;
         }
-        const LocatorDirectory* locator = old_state->handle->locator.get();
-        std::vector<HandleRemap> remaps;
-        for (Handle h = 1; h <= locator->size(); ++h) {
-          const HandleLocatorEntry& entry = locator->Get(h);
-          if (entry.state == HandleLocatorState::kFile &&
-              consumed.count(entry.file_number) != 0) {
-            remaps.push_back(HandleRemap{h, 0, false});
-          }
-        }
-        if (remaps.empty()) continue;
-        // The route's single output leaf: stage leaves serve it by
-        // partition ancestry; bottom leaves belong to sinks (handled
-        // above, never remapped here).
-        CompactionTask::Leaf serving_leaf{0, 0};
-        size_t serving_count = 0;
-        for (const CompactionTask::Leaf& leaf : task->leaves) {
-          if (leaf.first == H) continue;
-          if (current.PathPartition(route, leaf.first) == leaf.second) {
-            serving_leaf = leaf;
-            ++serving_count;
-          }
-        }
-        if (serving_count != 1) {
-          // Split handle (one input handle's keys scattered to several
-          // outputs) or orphaned inputs: no silent first-file choice.
-          // Publish trust loss; the route-local fallback keeps reads
-          // correct until a rebase heals it.
-          std::shared_ptr<const RouteState> untrusted;
-          const std::shared_ptr<CapacityToken> old_token =
-              old_state->cuckoo_token;
-          Status us = HandleStateManager::ApplyTrustLoss(old_state, route,
-                                                         &untrusted);
-          if (!us.ok()) return us;
-          next->SetRouteState(route, std::move(untrusted));
-          const std::shared_ptr<CapacityToken> new_token =
-              next->route_state(route)->cuckoo_token;
-          if (old_token != new_token) {
-            transitions->push_back(
-                RouteCapacityTransition{route, old_token, new_token});
-          }
-          continue;
-        }
-        auto out_it = task->outputs.find(serving_leaf);
-        const bool empty =
-            out_it == task->outputs.end() || out_it->second.empty();
-        const uint64_t target = empty ? 0 : out_it->second.front().file_number;
-        for (auto& remap : remaps) {
-          remap.file_number = target;
-          remap.empty = empty;
-        }
-        const std::shared_ptr<CapacityToken> old_token =
-            old_state->cuckoo_token;
-        std::shared_ptr<const RouteState> remapped;
-        HandleScatterPayload scatter_payload;
-        Status ss = handle_states_->ApplyScatterRemap(
-            old_state, std::move(remaps), route, /*watermark=*/0, &remapped,
-            &scatter_payload);
-        if (!ss.ok()) return ss;
-        next->SetRouteState(route, std::move(remapped));
-        const std::shared_ptr<CapacityToken> new_token =
-            next->route_state(route)->cuckoo_token;
-        if (old_token != new_token) {
-          transitions->push_back(
-              RouteCapacityTransition{route, old_token, new_token});
-        }
-        EpochManifestRecord scatter_rec;
-        scatter_rec.kind = ManifestRecordKind::kHandleScatter;
-        scatter_rec.handle_scatter = std::move(scatter_payload);
-        records->push_back(std::move(scatter_rec));
+        remaps_by_route[relocate.route].push_back(
+            HandleRemap{relocate.handle, relocate.output_file, relocate.empty});
       }
+    }
+    for (auto& item : remaps_by_route) {
+      const uint64_t route = item.first;
+      const RouteState* old_state = next->route_state(route);
+      if (old_state == nullptr) continue;
+      std::sort(item.second.begin(), item.second.end(),
+                [](const HandleRemap& a, const HandleRemap& b) {
+                  return a.handle < b.handle;
+                });
+      item.second.erase(
+          std::unique(item.second.begin(), item.second.end(),
+                      [](const HandleRemap& a, const HandleRemap& b) {
+                        return a.handle == b.handle;
+                      }),
+          item.second.end());
+      const std::shared_ptr<CapacityToken> old_token =
+          old_state->cuckoo_token;
+      std::shared_ptr<const RouteState> remapped;
+      HandleScatterPayload scatter_payload;
+      Status ss = handle_states_->ApplyScatterRemap(
+          old_state, std::move(item.second), route, /*watermark=*/0, &remapped,
+          &scatter_payload);
+      if (!ss.ok()) return ss;
+      next->SetRouteState(route, std::move(remapped));
+      const std::shared_ptr<CapacityToken> new_token =
+          next->route_state(route)->cuckoo_token;
+      if (old_token != new_token) {
+        transitions->push_back(
+            RouteCapacityTransition{route, old_token, new_token});
+      }
+      EpochManifestRecord scatter_rec;
+      scatter_rec.kind = ManifestRecordKind::kHandleScatter;
+      scatter_rec.handle_scatter = std::move(scatter_payload);
+      records->push_back(std::move(scatter_rec));
     }
   }
   return Status::OK();
@@ -5309,6 +5678,44 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
             task->job != nullptr) {
           status = task->job->InstallInto(moptions, &edit);
           if (!status.ok()) break;
+        }
+      }
+      if (status.ok()) {
+        // The VersionEdit must carry exactly the same physical file facts
+        // that the worker used to build the metadata patch.  This check is
+        // deliberately cheap (file-number sets only) and runs before
+        // LogAndApply; it prevents a future output-extraction change from
+        // publishing an SST that the owner/reverse image does not name.
+        std::set<uint64_t> expected_add;
+        std::set<uint64_t> expected_remove;
+        for (CompactionTask* task : accepted) {
+          if (task->metadata_patch == nullptr) {
+            status = Status::Corruption(
+                "epoch compaction install: accepted task has no patch");
+            break;
+          }
+          for (const auto& fact : task->metadata_patch->files_add) {
+            if (fact.file_number != 0) expected_add.insert(fact.file_number);
+          }
+          for (const auto& fact : task->metadata_patch->files_remove) {
+            if (fact.file_number != 0) expected_remove.insert(fact.file_number);
+          }
+        }
+        if (status.ok()) {
+          std::set<uint64_t> actual_add;
+          for (const auto& file : edit.GetNewFiles()) {
+            if (file.second.fd.GetNumber() != 0) {
+              actual_add.insert(file.second.fd.GetNumber());
+            }
+          }
+          std::set<uint64_t> actual_remove;
+          for (const auto& file : edit.GetDeletedFiles()) {
+            if (file.second != 0) actual_remove.insert(file.second);
+          }
+          if (actual_add != expected_add || actual_remove != expected_remove) {
+            status = Status::Corruption(
+                "epoch compaction install: VersionEdit/file-fact mismatch");
+          }
         }
       }
       if (status.ok()) {

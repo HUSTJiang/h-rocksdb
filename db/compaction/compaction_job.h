@@ -195,11 +195,6 @@ class CompactionJob {
   void SetOutputEpochNumber(uint64_t epoch_number) {
     output_epoch_number_ = epoch_number;
   }
-  // Optional Epoch sink hook. Records the user keys that survive the native
-  // CompactionIterator so Cuckoo retirement can be limited to affected keys.
-  void SetProcessedUserKeys(std::vector<std::string>* keys) {
-    processed_user_keys_ = keys;
-  }
   // REQUIRED mutex not held
   // Launch threads for each subcompaction and wait for them to finish. After
   // that, verify table is usable and finally do bookkeeping to unify
@@ -248,7 +243,6 @@ class CompactionJob {
   CompactionJobStats* compaction_job_stats_;
   VersionEdit* install_edit_override_ = nullptr;
   uint64_t output_epoch_number_ = 0;
-  std::vector<std::string>* processed_user_keys_ = nullptr;
 
  private:
   friend class CompactionJobTestBase;
