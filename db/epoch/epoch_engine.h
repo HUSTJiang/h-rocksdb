@@ -211,6 +211,57 @@ struct RouteCapacityTransition {
   std::shared_ptr<CapacityToken> new_token;
 };
 
+// Immutable physical facts produced by flush/compaction workers.  A patch is
+// either committed in full at the publication point or discarded as stale.
+struct FileFact {
+  uint64_t file_number = 0;
+  uint32_t level = 0;
+  uint64_t partition = 0;
+  uint64_t file_size = 0;
+  uint64_t smallest_seqno = 0;
+  uint64_t largest_seqno = 0;
+  std::string smallest_internal_key;
+  std::string largest_internal_key;
+};
+
+struct EnterDescriptor {
+  uint64_t route = 0;
+  KeyIdentity identity;
+  std::string key;
+  uint64_t source_file = 0;
+  uint64_t sequence = 0;
+  uint64_t ordinal = 0;
+};
+
+struct RelocateDescriptor {
+  uint64_t route = 0;
+  Handle handle = kHandleNull;
+  uint64_t expected_file = 0;
+  uint64_t output_file = 0;
+  bool empty = false;
+};
+
+struct ExitDescriptor {
+  uint64_t route = 0;
+  KeyIdentity identity;
+  std::string key;
+  Handle expected_handle = kHandleNull;
+  uint64_t expected_file = 0;
+};
+
+struct MetadataPatch {
+  uint64_t base_record_seq = 0;
+  std::map<uint64_t, uint64_t> base_route_generation;
+  std::vector<FileFact> files_add;
+  std::vector<FileFact> files_remove;
+  std::vector<EnterDescriptor> logical_enter;
+  std::vector<RelocateDescriptor> physical_relocate;
+  std::vector<ExitDescriptor> logical_exit;
+  std::vector<std::pair<uint64_t, uint64_t>> prestage_fifo_delta;
+  std::vector<RouteTombstone> tombstones;
+  std::set<uint64_t> trust_loss_routes;
+};
+
 // ---- compaction coordinator types (docs/compaction_optimization_design.md)
 //
 // The four reservation domains a task must hold exclusively for its whole
@@ -269,17 +320,16 @@ struct CompactionTask {
   std::unique_ptr<LogBuffer> log_buffer;
   std::unique_ptr<std::list<uint64_t>::iterator> pending_output;
   CompactionJobStats job_stats;
-  std::vector<std::string> processed_user_keys;
   bool native_registered = false;
   bool native_scheduled = false;
   Status run_status;  // CompactionJob::Run() outcome / extraction failure
   uint64_t job_run_ns = 0;
 
-  // Section 11.2/11.3: order-preserving deduplicated processed keys and the
-  // precomputed final leaf ranges, both produced outside the writer gate.
-  std::vector<std::string> processed_dedup;
+  // Section 11.2/11.3: precomputed final leaf ranges and immutable physical
+  // metadata facts, all produced outside the writer gate.
   std::vector<std::pair<Leaf, KeyRange>> ordered_leaves;
   std::vector<std::string> subcompaction_boundaries;
+  std::shared_ptr<MetadataPatch> metadata_patch;
 };
 
 // Immutable flush delta produced by BuildAndStage() (docs/
@@ -294,13 +344,11 @@ struct CompactionTask {
 // encoded into the Manifest itself; the EpochManifestRecords produced at
 // finalize time are what reaches the Manifest.
 struct FlushEpochDelta {
+  std::shared_ptr<MetadataPatch> metadata_patch;
   // Output SSTs grouped by L0 partition, in build order.
   std::vector<std::pair<uint64_t, SstRef>> output_refs;
   // Tombstone-only SST (sorts as the oldest L0 child of this flush).
   std::optional<SstRef> tombstone_ref;
-  // Full-key hash material per affected route, in build order. The KSE of
-  // each entry is finalized at commit time.
-  std::map<uint64_t, std::vector<RouteKeyEntry>> route_inserts;
   // Route tombstones clipped to each affected route's bottom range.
   std::map<uint64_t, std::vector<RouteTombstone>> route_tombstones;
 
@@ -321,11 +369,13 @@ struct FlushEpochDelta {
   // (source generation + consumed file list) inside the gate.
   struct PrestageScatter {
     uint64_t source_generation = 0;
+    // Fully materialized route metadata built together with the scatter SSTs.
+    // Install only validates this patch against the pinned snapshot.
+    std::shared_ptr<MetadataPatch> metadata_patch;
     // File numbers consumed by the scatter (the sealed PreStage slots, plus
     // this flush's own SST when the window completes with it).
     std::vector<uint64_t> consumed;
     std::vector<std::pair<uint64_t, SstRef>> partition_refs;
-    std::map<uint64_t, std::vector<RouteKeyEntry>> route_inserts;
     // All routes that had keys in the consumed window (even if they have no
     // new data in this scatter). These routes need a retire-only sink to
     // retire handles pointing to consumed files.
@@ -694,6 +744,10 @@ class EpochEngine {
   std::unique_ptr<CompactionTask> PlanScatterTask(
       const std::shared_ptr<const EpochSnapshot>& snapshot,
       CompactionTreePlan plan);
+  // Builds the immutable metadata facts for a metadata-only/trivial task.
+  // This is deliberately executed by the planner, outside the publication
+  // gate; InstallTaskBatch only validates and applies the resulting patch.
+  Status BuildTrivialTaskPatch(CompactionTask* task);
   // Coordinator-side physical job construction under the DB mutex: native
   // Compaction, registration, pending outputs and CompactionJob::Prepare.
   Status PreparePhysicalTask(CompactionTask* task);
@@ -827,7 +881,8 @@ class EpochEngine {
                               const std::vector<SequenceNumber>& snapshots,
                               SequenceNumber job_snapshot,
                               SnapshotChecker* snapshot_checker,
-                              FlushEpochDelta::PrestageScatter* out);
+                              FlushEpochDelta::PrestageScatter* out,
+                              const EpochSnapshot* source_snapshot = nullptr);
   // Installs a validated scatter inside the writer gate: stage-0 partition
   // appends + per-route handle moves (key -> new L0 handle) + drained-handle
   // retire + window-slot consumption in one publication. When

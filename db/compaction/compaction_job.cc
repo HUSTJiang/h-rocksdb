@@ -835,20 +835,6 @@ Status CompactionJob::Run() {
   }
   compact_->compaction->SetOutputTableProperties(std::move(tp));
 
-  if (processed_user_keys_ != nullptr) {
-    size_t key_count = 0;
-    for (const auto& state : compact_->sub_compact_states) {
-      key_count += state.epoch_processed_user_keys.size();
-    }
-    processed_user_keys_->reserve(processed_user_keys_->size() + key_count);
-    for (auto& state : compact_->sub_compact_states) {
-      processed_user_keys_->insert(
-          processed_user_keys_->end(),
-          std::make_move_iterator(state.epoch_processed_user_keys.begin()),
-          std::make_move_iterator(state.epoch_processed_user_keys.end()));
-    }
-  }
-
   // Finish up all book-keeping to unify the subcompaction results
   compact_->AggregateCompactionStats(compaction_stats_, *compaction_job_stats_);
   UpdateCompactionStats();
@@ -1323,9 +1309,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       sub_compact->compaction, compaction_filter, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
       preclude_last_level_min_seqno_,
-      processed_user_keys_ == nullptr
-          ? nullptr
-          : &sub_compact->epoch_processed_user_keys);
+      nullptr);
   c_iter->SeekToFirst();
 
   // Assign range delete aggregator to the target output level, which makes sure

@@ -246,6 +246,11 @@ Status DecodeKeyUpdates(Slice* in, std::vector<HandleKeyUpdate>* updates,
   if (!GetFixed64(in, &count)) {
     return Status::Corruption("epoch manifest: truncated key updates");
   }
+  if (count > 1000000 || count > in->size()) {
+    return Status::Corruption("epoch manifest: key update count " +
+                              std::to_string(count) + " remaining " +
+                              std::to_string(in->size()));
+  }
   updates->resize(count);
   for (auto& update : *updates) {
     Slice key;

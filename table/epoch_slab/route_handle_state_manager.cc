@@ -18,7 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
-#include <optional>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -98,6 +98,34 @@ void SortDeletedKeys(std::vector<std::string>* keys, uint64_t hash_seed) {
   *keys = std::move(sorted);
 }
 
+// Obtain the writer images carried by the immutable snapshot.  Missing images
+// are not repaired by walking the canonical log on an online write: that was
+// the old writer path's hidden O(live-key-history) cost.  Recovery/rebase are
+// the only places allowed to materialize a fresh image.
+void SeedWriterImages(const RouteState* state, const RouteHandleState* handle,
+                      uint64_t hash_seed,
+                      std::shared_ptr<const OwnerDirectory>* owners_out,
+                      std::shared_ptr<const FileHandleDirectory>* files_out) {
+  (void)state;
+  (void)hash_seed;
+  if (owners_out == nullptr || files_out == nullptr) return;
+  if (handle != nullptr && handle->owners != nullptr &&
+      handle->file_handles != nullptr) {
+    *owners_out = handle->owners;
+    *files_out = handle->file_handles;
+    return;
+  }
+  if (handle != nullptr) {
+    *owners_out = nullptr;
+    *files_out = nullptr;
+    return;
+  }
+  OwnerDirectory owners;
+  FileHandleDirectory files;
+  *owners_out = std::make_shared<const OwnerDirectory>(std::move(owners));
+  *files_out = std::make_shared<const FileHandleDirectory>(std::move(files));
+}
+
 // Funds an unmanaged standalone generation when the environment carries no
 // shared coordinator (unit tests, recovery pre-admission).
 std::shared_ptr<CapacityToken> ReserveHandleInitial(const RouteCapacityEnv& env,
@@ -107,54 +135,11 @@ std::shared_ptr<CapacityToken> ReserveHandleInitial(const RouteCapacityEnv& env,
   return CapacityToken::MakeUnmanaged(route, capacity);
 }
 
-// Lazily scans the canonical live-key image the first time an ambiguous
-// change needs ownership classification; later queries are map lookups.
-class LazyLiveHandles {
- public:
-  LazyLiveHandles(const RouteState* old_state, uint64_t hash_seed)
-      : old_state_(old_state), hash_seed_(hash_seed) {}
-
-  bool operator()(const std::string& identity, Handle* handle) {
-    EnsureImage();
-    const auto it = image_->find(identity);
-    if (it == image_->end()) return false;
-    *handle = it->second;
-    return true;
-  }
-
- private:
-  void EnsureImage() {
-    if (image_.has_value()) return;
-    image_.emplace();
-    if (old_state_ != nullptr) {
-      std::unordered_map<std::string, Handle> live;
-      HandleStateManager::CollectLiveHandles(*old_state_, &live);
-      for (const auto& item : live) {
-        image_->emplace(HashIdentityOf(item.first, hash_seed_), item.second);
-      }
-    }
-  }
-
-  const RouteState* old_state_;
-  uint64_t hash_seed_;
-  std::optional<std::unordered_map<std::string, Handle>> image_;
-};
-
 // 128-bit key identity as a value type (KeyIdentity, KeyIdentityHash,
 // IdentityOfHash, IdentityOfString) lives in table/epoch_slab/slab_types.h
 // so batch code across TUs shares one type without per-key allocation.
 
-// O(batch) pre-batch liveness oracle for one flush publication.
-//
-// Replaces the all-or-nothing canonical-image scan (LazyLiveHandles): every
-// batch key resolves through the previous publication's resident Cuckoo
-// index in O(1), and only the genuinely undecidable identities (dirty pair,
-// pending group, missing table, fingerprint-twin ambiguity) fall through
-// to the canonical log - gated by the add-only live bloom so proven-absent
-// keys skip the walk entirely. Answers are exact in every case: the index
-// paths are authoritative by construction (see ProbeHash), the bloom can
-// only cause extra walks (never wrong answers), and the walk mirrors
-// CollectLiveHandles key-for-key.
+/*
 class PreBatchOracle {
  public:
   PreBatchOracle(const RouteState* old_state,
@@ -371,6 +356,7 @@ class PreBatchOracle {
   bool healed_valid_ = false;
   std::unordered_map<std::string, Handle> healed_;
 };
+*/
 
 // Builds a dirty bitset over `index`'s bucket space, preserving buckets
 // already marked by the previous state of the same geometry.
@@ -737,37 +723,64 @@ Status HandleStateManager::ApplyFlush(
   LocatorDirectory locator = *locator_base;
   HandleRefTable refs = *refs_base;
 
+  std::shared_ptr<const OwnerDirectory> owners_base;
+  std::shared_ptr<const FileHandleDirectory> files_base;
+  SeedWriterImages(old_state, old_handle, hash_seed_, &owners_base,
+                   &files_base);
+  if (old_handle != nullptr &&
+      (owners_base == nullptr || files_base == nullptr)) {
+    // A poisoned/legacy image cannot be guessed safely on the online path.
+    // Ask the engine to take its explicit rebase path instead of performing a
+    // hidden canonical-history walk here.
+    return Status::Aborted(
+        "handle flush: writer owner image unavailable; rebase required");
+  }
+  OwnerDirectory owners = owners_base != nullptr ? *owners_base : OwnerDirectory();
+  FileHandleDirectory files =
+      files_base != nullptr ? *files_base : FileHandleDirectory();
+
   // Buckets this publication newly marks dirty (Manifest payload + replay).
   std::vector<uint64_t> new_dirty_buckets;
-  // One shared pre-batch oracle for index ownership (is_live) and refcount
-  // dec: O(batch) resident-index probes plus a single bloom-gated
-  // resolution for the undecidable identities (usually none). The batch
-  // identities below also feed the add-only live gate carried in the new
-  // handle state.
-  PreBatchOracle oracle(old_state, old_handle, hash_seed_);
+  // Resolve ownership through the writer image.  This is a direct
+  // identity/exact-key lookup and never walks the canonical history on the
+  // online path.
   std::vector<KeyIdentity> batch_identities;
-  if (!allocations.empty()) {
-    batch_identities.reserve(log_inserts.size());
-    for (const auto& allocation : allocations) {
-      for (const auto& key : allocation.keys) {
-        // One hash per key shared by the probe (below) and the gate; the
-        // value form is bit-identical to the packed HashIdentityOf(key).
-        const SlabKeyHash h = SlabHash(key, hash_seed_);
-        batch_identities.push_back(IdentityOfHash(h));
-        // Probed up front (not only on the indexed path below): Untrusted
-        // routes skip the index block but still advance refcounts, and the
-        // oracle must have seen every batch identity before Resolve().
-        oracle.ProbeHash(h);
+  std::vector<Handle> previous_handles;
+  bool identity_collision = false;
+  std::unordered_map<KeyIdentity, std::string, KeyIdentityHash>
+      batch_identity_keys;
+  batch_identities.reserve(log_inserts.size());
+  previous_handles.reserve(log_inserts.size());
+  for (const auto& allocation : allocations) {
+    for (const auto& key : allocation.keys) {
+      const KeyIdentity identity = IdentityOfHash(SlabHash(key, hash_seed_));
+      batch_identities.push_back(identity);
+      if (owners.HasCollision(identity, key)) identity_collision = true;
+      auto batch_key = batch_identity_keys.emplace(identity, key);
+      if (!batch_key.second && batch_key.first->second != key) {
+        identity_collision = true;
       }
+      const OwnerRecord* owner = owners.Lookup(identity, key);
+      previous_handles.push_back(owner != nullptr ? owner->handle : kHandleNull);
     }
   }
-  if (index != nullptr && !allocations.empty()) {
-    // Ownership classification without a canonical scan: the oracle answers
-    // from the resident table; an already-live key moves its reference to
-    // the new handle (decided after Resolve() below).
+  if (identity_collision) {
+    // A collision in the exact owner image cannot be represented by the
+    // reader Cuckoo's identity-only callback.  Keep the physical owner
+    // truth, but publish this route Untrusted so fallback/rebase remains
+    // authoritative instead of guessing an owner.
+    state->trust_state = RouteTrustState::kUntrusted;
+    state->dirty_buckets = nullptr;
+    index.reset();
+    token.reset();
+    capacity = 0;
+    info->became_untrusted = true;
+  } else if (index != nullptr && !allocations.empty()) {
     std::function<bool(const std::string&, Handle*)> is_live =
-        [&oracle](const std::string& identity, Handle* handle) {
-          return oracle.Lookup(identity, handle);
+        [&owners](const std::string& identity, Handle* handle) {
+          KeyIdentity id;
+          if (!IdentityOfString(identity, &id)) return false;
+          return owners.LookupIdentity(id, handle);
         };
     std::vector<RouteHandleIndex::Change> changes;
     changes.reserve(log_inserts.size());
@@ -777,8 +790,6 @@ Status HandleStateManager::ApplyFlush(
             RouteHandleIndex::Change{key, allocation.handle, false});
       }
     }
-    oracle.Resolve(info);
-    info->prebatch_index_decided += oracle.decided_count();
     std::vector<RouteHandleIndex::InsertFailure> failures;
     std::vector<CollisionGroupId> pendings;
     RouteHandleIndex::ApplyContext ctx;
@@ -859,16 +870,9 @@ Status HandleStateManager::ApplyFlush(
         inc.push_back(allocation.handle);
       }
     }
-    // The pre-batch oracle decides the decrement: keys already live move
-    // their reference to the new handle. Resolve() is a no-op when the
-    // index path above already resolved (Untrusted routes resolve here).
-    oracle.Resolve(info);
-    dec.reserve(batch_identities.size());
-    for (const auto& identity : batch_identities) {
-      Handle prev = kHandleNull;
-      if (oracle.LookupHash(identity, &prev)) {
-        dec.push_back(prev);
-      }
+    dec.reserve(previous_handles.size());
+    for (Handle prev : previous_handles) {
+      if (prev != kHandleNull) dec.push_back(prev);
     }
     LocatorDirectory next_locator;
     Status s = locator.ExtendAndRemap(next_handle - 1, remaps,
@@ -884,7 +888,58 @@ Status HandleStateManager::ApplyFlush(
       std::make_shared<const LocatorDirectory>(std::move(locator));
   new_handle_state->refs =
       std::make_shared<const HandleRefTable>(std::move(refs));
-  // Carry the add-only live gate: the batch identities join the carried
+  // Advance writer-only owner and reverse images from the same allocation
+  // facts.  A logical enter replaces the current owner for an exact key;
+  // stale reverse entries are pruned only when no owner still references the
+  // old handle/file pair, so a handle shared by many keys remains visible.
+  if (!allocations.empty() || owners_base != nullptr) {
+    std::vector<OwnerRecord> owner_enters;
+    owner_enters.reserve(log_inserts.size());
+    for (const auto& allocation : allocations) {
+      for (const auto& key : allocation.keys) {
+        owner_enters.push_back(OwnerRecord{
+            IdentityOfHash(SlabHash(key, hash_seed_)), key, allocation.handle,
+            allocation.file_number, state->generation});
+      }
+    }
+    OwnerDirectory next_owners;
+    Status owner_status = owners.Apply(owner_enters, {}, {}, &next_owners);
+    if (!owner_status.ok()) return owner_status;
+    std::vector<FileHandleChange> file_changes;
+    std::set<std::pair<uint64_t, Handle>> old_pairs;
+    for (size_t i = 0; i < previous_handles.size(); ++i) {
+      const Handle prev = previous_handles[i];
+      if (prev == kHandleNull) continue;
+      const OwnerRecord* previous =
+          owners.Lookup(batch_identities[i], log_inserts[i].key);
+      if (previous != nullptr && previous->file_number != 0) {
+        old_pairs.emplace(previous->file_number, prev);
+      }
+    }
+    for (const auto& pair : old_pairs) {
+      std::vector<std::string> still_live;
+      next_owners.CollectByHandle(pair.second, pair.first, &still_live);
+      if (still_live.empty()) {
+        file_changes.push_back(FileHandleChange{pair.first, pair.second,
+                                                false});
+      }
+    }
+    for (const auto& allocation : allocations) {
+      if (allocation.keys.empty()) continue;
+      file_changes.push_back(
+          FileHandleChange{allocation.file_number, allocation.handle, true});
+    }
+    FileHandleDirectory next_files;
+    Status file_status = files.Apply(file_changes, &next_files);
+    if (!file_status.ok()) return file_status;
+    owners = std::move(next_owners);
+    files = std::move(next_files);
+  }
+  new_handle_state->owners =
+      std::make_shared<const OwnerDirectory>(std::move(owners));
+  new_handle_state->file_handles =
+      std::make_shared<const FileHandleDirectory>(std::move(files));
+    // Carry the add-only live gate: the batch identities join the carried
   // segments (or heal the gate from the oracle's full image when it
   // rebuilt one). Tombstone-only publications carry the gate unchanged;
   // deletes only ever leave stale bits, which is the safe direction.
@@ -894,20 +949,7 @@ Status HandleStateManager::ApplyFlush(
         old_handle != nullptr ? old_handle->live_bloom : kNoBloom;
     const uint64_t src_adds =
         old_handle != nullptr ? old_handle->live_bloom_adds : 0;
-    if (oracle.HealAvailable()) {
-      std::vector<KeyIdentity> gate_ids;
-      gate_ids.reserve(oracle.healed_image().size() +
-                       batch_identities.size());
-      for (const auto& item : oracle.healed_image()) {
-        gate_ids.push_back(IdentityOfHash(SlabHash(item.first, hash_seed_)));
-      }
-      gate_ids.insert(gate_ids.end(), batch_identities.begin(),
-                      batch_identities.end());
-      // Complete image: safe to open the gate even on a non-fresh route.
-      RouteLiveBloomAddBatch(kNoBloom, 0, /*is_fresh_route=*/true, gate_ids,
-                             &new_handle_state->live_bloom,
-                             &new_handle_state->live_bloom_adds);
-    } else if (!batch_identities.empty()) {
+    if (!batch_identities.empty()) {
       RouteLiveBloomAddBatch(src_bloom, src_adds,
                              /*is_fresh_route=*/old_handle == nullptr,
                              batch_identities,
@@ -1086,6 +1128,43 @@ Status HandleStateManager::ApplyScatterRemap(
   if (!s.ok()) return s;
   new_handle_state->locator =
       std::make_shared<const LocatorDirectory>(std::move(next_locator));
+  // Physical scatter remaps update only writer owner/reverse images.  The
+  // Cuckoo payload and refcounts remain untouched.
+  if (old_handle->owners == nullptr || old_handle->file_handles == nullptr) {
+    return Status::Aborted(
+        "handle scatter: writer owner image unavailable; rebase required");
+  }
+  {
+    std::vector<OwnerRelocate> relocates;
+    std::vector<FileHandleChange> changes;
+    relocates.reserve(remaps.size());
+    changes.reserve(remaps.size() * 2);
+    for (const auto& remap : remaps) {
+      const HandleLocatorEntry& old_loc = old_handle->locator->Get(remap.handle);
+      if (old_loc.state != HandleLocatorState::kFile ||
+          old_loc.file_number == 0) {
+        continue;
+      }
+      const uint64_t target = remap.empty ? 0 : remap.file_number;
+      relocates.push_back(
+          OwnerRelocate{remap.handle, old_loc.file_number, target});
+      changes.push_back(
+          FileHandleChange{old_loc.file_number, remap.handle, false});
+      if (target != 0) {
+        changes.push_back(FileHandleChange{target, remap.handle, true});
+      }
+    }
+    OwnerDirectory next_owners;
+    Status os = old_handle->owners->Apply({}, {}, relocates, &next_owners);
+    if (!os.ok()) return os;
+    FileHandleDirectory next_files;
+    Status fs = old_handle->file_handles->Apply(changes, &next_files);
+    if (!fs.ok()) return fs;
+    new_handle_state->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    new_handle_state->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
+  }
   state->handle = std::move(new_handle_state);
 
   payload->route = route;
@@ -1128,40 +1207,48 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
   const RouteHandleState* old_handle =
       old_state != nullptr ? old_state->handle.get() : nullptr;
 
-  // Deduplicate the delete list: one logical delete per key (identity
-  // dedup: a 128-bit collision would merge two keys, cryptographically
-  // negligible and fail-safe downstream).
+  // Deduplicate exact keys.  Identity collisions remain explicit in the
+  // owner vector and must never cause one unrelated key's delete to vanish.
   std::vector<std::string> unique_deletes;
   {
-    std::unordered_set<KeyIdentity, KeyIdentityHash> seen;
+    std::unordered_set<std::string> seen;
     unique_deletes.reserve(delete_keys.size());
     for (const auto& key : delete_keys) {
-      if (seen
-              .insert(IdentityOfHash(SlabHash(key, hash_seed_)))
-              .second) {
-        unique_deletes.push_back(key);
-      }
+      if (seen.insert(key).second) unique_deletes.push_back(key);
     }
   }
 
-  // One shared pre-batch oracle for staleness filtering (below), the
-  // delete decs and index ownership (is_live below): O(batch)
-  // resident-index probes, bloom-gated walk only for the undecidable
-  // identities. Refcounts stay canonical-log driven (they advance with or
-  // without a resident table). Built before the frozen branch so both
-  // paths filter identically.
-  PreBatchOracle sink_oracle(old_state, old_handle, hash_seed_);
+  std::shared_ptr<const OwnerDirectory> owners_base;
+  std::shared_ptr<const FileHandleDirectory> files_base;
+  SeedWriterImages(old_state, old_handle, hash_seed_, &owners_base,
+                   &files_base);
+  if (old_handle != nullptr &&
+      (owners_base == nullptr || files_base == nullptr)) {
+    if (!old_handle->replay_poisoned) {
+      return Status::Aborted(
+          "handle sink: writer owner image unavailable; rebase required");
+    }
+    owners_base = std::make_shared<const OwnerDirectory>();
+    files_base = std::make_shared<const FileHandleDirectory>();
+  }
+  OwnerDirectory owners =
+      owners_base != nullptr ? *owners_base : OwnerDirectory();
   std::vector<KeyIdentity> delete_ids;
+  bool identity_collision = false;
+  std::unordered_map<KeyIdentity, std::string, KeyIdentityHash>
+      delete_identity_keys;
   if (!unique_deletes.empty()) {
     delete_ids.reserve(unique_deletes.size());
     for (const auto& key : unique_deletes) {
       const SlabKeyHash h = SlabHash(key, hash_seed_);
-      delete_ids.push_back(IdentityOfHash(h));
-      sink_oracle.ProbeHash(h);
-    }
-    sink_oracle.Resolve(info);
-    if (info != nullptr) {
-      info->prebatch_index_decided += sink_oracle.decided_count();
+      const KeyIdentity id = IdentityOfHash(h);
+      auto known = delete_identity_keys.emplace(id, key);
+      if (!known.second && known.first->second != key) {
+        identity_collision = true;
+      }
+      if (owners.HasCollision(id, key)) identity_collision = true;
+      delete_ids.push_back(id);
+      (void)h;
     }
   }
   // Staleness filter for worker-precomputed listings (section 7.3): a key
@@ -1183,11 +1270,10 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
         old_handle != nullptr ? old_handle->locator.get() : nullptr;
     for (size_t i = 0; i < unique_deletes.size(); ++i) {
       bool survives = false;
-      if (consumed_files != nullptr && locator != nullptr) {
-        Handle owner = kHandleNull;
-        if (sink_oracle.LookupHash(delete_ids[i], &owner) &&
-            owner != kHandleNull && owner <= locator->size()) {
-          const HandleLocatorEntry& le = locator->Get(owner);
+      const OwnerRecord* owner = owners.Lookup(delete_ids[i], unique_deletes[i]);
+      if (consumed_files != nullptr && locator != nullptr && owner != nullptr) {
+        if (owner->handle != kHandleNull && owner->handle <= locator->size()) {
+          const HandleLocatorEntry& le = locator->Get(owner->handle);
           if (le.state == HandleLocatorState::kFile &&
               consumed_files->count(le.file_number) == 0) {
             survives = true;
@@ -1254,26 +1340,32 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
   std::vector<Handle> dec;
   uint64_t deleted_live = 0;
 
-  // Delete decs + ring over the APPLIED set, reusing the oracle probed
-  // above (LookupHash is a map lookup over the carried identities; no
-  // key is rehashed here).
+  // Delete decs + ring over the APPLIED set, reusing the writer owner image.
   {
     dec.reserve(applied_deletes.size());
     for (size_t i = 0; i < applied_deletes.size(); ++i) {
-      Handle owner = kHandleNull;
-      if (sink_oracle.LookupHash(applied_ids[i], &owner) &&
-          owner != kHandleNull) {
+      const OwnerRecord* owner =
+          owners.Lookup(applied_ids[i], applied_deletes[i]);
+      if (owner != nullptr && owner->handle != kHandleNull) {
         ++deleted_live;
-        dec.push_back(owner);
+        dec.push_back(owner->handle);
       }
       ring_changes.push_back(RouteCuckooChange{applied_deletes[i], 0, true});
     }
   }
-  if (old_handle != nullptr && old_handle->index != nullptr &&
+  if (identity_collision) {
+    state->trust_state = RouteTrustState::kUntrusted;
+    state->cuckoo_token = nullptr;
+    state->cuckoo_capacity = 0;
+    state->dirty_buckets = nullptr;
+    info->became_untrusted = true;
+  } else if (old_handle != nullptr && old_handle->index != nullptr &&
       !applied_deletes.empty()) {
     std::function<bool(const std::string&, Handle*)> is_live =
-        [&sink_oracle](const std::string& identity, Handle* handle) {
-          return sink_oracle.Lookup(identity, handle);
+        [&owners](const std::string& identity, Handle* handle) {
+          KeyIdentity id;
+          if (!IdentityOfString(identity, &id)) return false;
+          return owners.LookupIdentity(id, handle);
         };
     auto index = old_handle->index->Clone();
     std::vector<RouteHandleIndex::Change> changes;
@@ -1385,6 +1477,48 @@ Status HandleStateManager::ApplySink(const RouteState* old_state,
     // Deletes only leave stale bits (safe direction): carry the gate.
     new_handle_state->live_bloom = old_handle->live_bloom;
     new_handle_state->live_bloom_adds = old_handle->live_bloom_adds;
+  }
+  // Apply conditional owner exits and reverse-file cleanup from the same
+  // delete/retire facts.  An expected-file mismatch is a no-op, which makes
+  // racing flushes safe without consulting canonical history.
+  if (owners_base != nullptr) {
+    std::vector<OwnerExit> exits;
+    exits.reserve(applied_deletes.size());
+    for (size_t i = 0; i < applied_deletes.size(); ++i) {
+      const OwnerRecord* owner =
+          owners.Lookup(applied_ids[i], applied_deletes[i]);
+      if (owner == nullptr) continue;
+      exits.push_back(OwnerExit{applied_ids[i], applied_deletes[i],
+                                owner->handle, owner->file_number});
+    }
+    OwnerDirectory next_owners;
+    Status os = owners.Apply({}, exits, {}, &next_owners);
+    if (!os.ok()) return os;
+    FileHandleDirectory files =
+        files_base != nullptr ? *files_base : FileHandleDirectory();
+    std::vector<FileHandleChange> changes;
+    for (const auto& exit : exits) {
+      std::vector<std::string> remain;
+      next_owners.CollectByHandle(exit.expected_handle, exit.expected_file,
+                                  &remain);
+      if (remain.empty()) {
+        changes.push_back(FileHandleChange{exit.expected_file,
+                                           exit.expected_handle, false});
+      }
+    }
+    for (Handle h : retired) {
+      const HandleLocatorEntry& loc = old_handle->locator->Get(h);
+      if (loc.state == HandleLocatorState::kFile && loc.file_number != 0) {
+        changes.push_back(FileHandleChange{loc.file_number, h, false});
+      }
+    }
+    FileHandleDirectory next_files;
+    Status fs = files.Apply(changes, &next_files);
+    if (!fs.ok()) return fs;
+    new_handle_state->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    new_handle_state->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
   }
   state->handle = std::move(new_handle_state);
 
@@ -1531,6 +1665,19 @@ Status HandleStateManager::ApplyRecordedFlush(
     new_handle_state->recorded_bucket_count =
         old_handle->recorded_bucket_count;
   }
+  std::shared_ptr<const OwnerDirectory> owners_base;
+  std::shared_ptr<const FileHandleDirectory> files_base;
+  SeedWriterImages(old_state, old_handle, hash_seed_, &owners_base,
+                   &files_base);
+  if (old_handle != nullptr &&
+      (owners_base == nullptr || files_base == nullptr)) {
+    return Status::Corruption(
+        "handle replay: writer owner image unavailable");
+  }
+  OwnerDirectory owners =
+      owners_base != nullptr ? *owners_base : OwnerDirectory();
+  FileHandleDirectory files =
+      files_base != nullptr ? *files_base : FileHandleDirectory();
   state->handle = new_handle_state;
 
   // Locator: extend the namespace and land every allocation on its file.
@@ -1557,59 +1704,30 @@ Status HandleStateManager::ApplyRecordedFlush(
   }
 
   // Refcounts: every updated key moves its reference from the old handle
-  // (pre-fold image) to the new one. The shared pre-batch oracle answers
-  // from the resident table in O(batch); the full canonical image is only
-  // built when the live gate is unknown (first post-recovery record).
+  // image to the new one. Recovery uses the same owner image as the live
+  // writer path; it does not re-walk the canonical log per record.
   std::vector<Handle> inc;
   std::vector<Handle> dec;
   inc.reserve(payload.key_updates.size());
   for (const auto& update : payload.key_updates) {
     inc.push_back(update.handle);
   }
-  {
-    PreBatchOracle oracle(old_state, old_handle, hash_seed_);
-    std::vector<std::string> gate_ids;
-    gate_ids.reserve(payload.key_updates.size());
-    std::vector<KeyIdentity> probe_ids;
-    probe_ids.reserve(payload.key_updates.size());
-    for (const auto& update : payload.key_updates) {
-      const SlabKeyHash h = SlabHash(update.key, hash_seed_);
-      std::string id(sizeof(h.low64) + sizeof(h.high64), '\0');
-      std::memcpy(id.data(), &h.low64, sizeof(h.low64));
-      std::memcpy(id.data() + sizeof(h.low64), &h.high64, sizeof(h.high64));
-      gate_ids.push_back(std::move(id));
-      probe_ids.push_back(IdentityOfHash(h));
-      oracle.ProbeHash(h);
-    }
-    oracle.Resolve(nullptr);
-    dec.reserve(payload.key_updates.size());
-    for (const auto& id : probe_ids) {
-      Handle h = kHandleNull;
-      if (oracle.LookupHash(id, &h) && h != kHandleNull) {
-        dec.push_back(h);
-      }
-    }
-    // Maintain the live gate across the replay stream: the first record
-    // opens it, later records extend it, and a heal repopulates it whole.
-    const std::vector<std::shared_ptr<const RouteLiveBloom>> kNoBloom;
-    if (oracle.HealAvailable()) {
-      std::vector<std::string> full_ids;
-      full_ids.reserve(oracle.healed_image().size() + gate_ids.size());
-      for (const auto& item : oracle.healed_image()) {
-        full_ids.push_back(HashIdentityOf(item.first, hash_seed_));
-      }
-      full_ids.insert(full_ids.end(), gate_ids.begin(), gate_ids.end());
-      RouteLiveBloomAddBatch(kNoBloom, 0, /*is_fresh_route=*/true, full_ids,
-                             &new_handle_state->live_bloom,
-                             &new_handle_state->live_bloom_adds);
-    } else {
-      RouteLiveBloomAddBatch(
-          old_handle != nullptr ? old_handle->live_bloom : kNoBloom,
-          old_handle != nullptr ? old_handle->live_bloom_adds : 0,
-          /*is_fresh_route=*/old_state == nullptr, gate_ids,
-          &new_handle_state->live_bloom, &new_handle_state->live_bloom_adds);
+  std::vector<KeyIdentity> ids;
+  ids.reserve(payload.key_updates.size());
+  for (const auto& update : payload.key_updates) {
+    const KeyIdentity id = IdentityOfHash(SlabHash(update.key, hash_seed_));
+    ids.push_back(id);
+    const OwnerRecord* previous = owners.Lookup(id, update.key);
+    if (previous != nullptr && previous->handle != kHandleNull) {
+      dec.push_back(previous->handle);
     }
   }
+  RouteLiveBloomAddBatch(
+      old_handle != nullptr ? old_handle->live_bloom
+                            : std::vector<std::shared_ptr<const RouteLiveBloom>>{},
+      old_handle != nullptr ? old_handle->live_bloom_adds : 0,
+      /*is_fresh_route=*/old_state == nullptr, ids, &new_handle_state->live_bloom,
+      &new_handle_state->live_bloom_adds);
   HandleRefTable base_refs =
       old_handle != nullptr && old_handle->refs != nullptr
           ? *old_handle->refs
@@ -1624,6 +1742,61 @@ Status HandleStateManager::ApplyRecordedFlush(
   if (!s.ok()) return s;
   new_handle_state->refs =
       std::make_shared<const HandleRefTable>(std::move(next_refs));
+
+  std::vector<OwnerRecord> owner_enters;
+  owner_enters.reserve(payload.key_updates.size());
+  std::vector<std::pair<uint64_t, Handle>> old_owner_pairs;
+  old_owner_pairs.reserve(payload.key_updates.size());
+  for (const auto& update : payload.key_updates) {
+    if (update.handle == kHandleNull) continue;
+    auto alloc_it = std::find_if(
+        payload.allocations.begin(), payload.allocations.end(),
+        [&](const HandleAllocRecord& alloc) {
+          return alloc.handle == update.handle;
+        });
+    if (alloc_it == payload.allocations.end()) {
+      return Status::Corruption("handle replay: key allocation missing");
+    }
+    const KeyIdentity identity = IdentityOfHash(SlabHash(update.key, hash_seed_));
+    const OwnerRecord* previous = owners.Lookup(identity, update.key);
+    if (previous != nullptr && previous->handle != kHandleNull &&
+        previous->file_number != 0) {
+      old_owner_pairs.emplace_back(previous->file_number, previous->handle);
+    }
+    owner_enters.push_back(OwnerRecord{
+        identity, update.key,
+        update.handle, alloc_it->file_number, state->generation});
+  }
+  OwnerDirectory next_owners;
+  s = owners.Apply(owner_enters, {}, {}, &next_owners);
+  if (!s.ok()) return s;
+  std::vector<FileHandleChange> file_changes;
+  std::unordered_set<Handle> used_handles;
+  used_handles.reserve(payload.key_updates.size() * 2 + 1);
+  for (const auto& update : payload.key_updates) {
+    if (update.handle != kHandleNull) used_handles.insert(update.handle);
+  }
+  for (const auto& alloc : payload.allocations) {
+    if (used_handles.count(alloc.handle) != 0) {
+      file_changes.push_back(FileHandleChange{alloc.file_number, alloc.handle,
+                                              true});
+    }
+  }
+  for (const auto& old_pair : old_owner_pairs) {
+    std::vector<std::string> still_live;
+    next_owners.CollectByHandle(old_pair.second, old_pair.first, &still_live);
+    if (still_live.empty()) {
+      file_changes.push_back(
+          FileHandleChange{old_pair.first, old_pair.second, false});
+    }
+  }
+  FileHandleDirectory next_files;
+  s = files.Apply(file_changes, &next_files);
+  if (!s.ok()) return s;
+  new_handle_state->owners =
+      std::make_shared<const OwnerDirectory>(std::move(next_owners));
+  new_handle_state->file_handles =
+      std::make_shared<const FileHandleDirectory>(std::move(next_files));
 
   // Deferred replay folds only the metadata: the post-fold image is
   // rebuilt once per route afterwards (BuildInitialHandleState), so the
@@ -1709,6 +1882,38 @@ Status HandleStateManager::ApplyRecordedScatter(
   auto new_handle_state = std::make_shared<RouteHandleState>(*old_handle);
   new_handle_state->locator =
       std::make_shared<const LocatorDirectory>(std::move(next_locator));
+  if (old_handle->owners == nullptr || old_handle->file_handles == nullptr) {
+    return Status::Corruption("handle replay: writer owner image unavailable");
+  }
+  {
+    std::vector<OwnerRelocate> relocates;
+    std::vector<FileHandleChange> changes;
+    for (const auto& remap : remaps) {
+      const HandleLocatorEntry& old_loc = old_handle->locator->Get(remap.handle);
+      if (old_loc.state != HandleLocatorState::kFile ||
+          old_loc.file_number == 0) {
+        continue;
+      }
+      const uint64_t target = remap.empty ? 0 : remap.file_number;
+      relocates.push_back(OwnerRelocate{remap.handle, old_loc.file_number,
+                                        target});
+      changes.push_back(FileHandleChange{old_loc.file_number, remap.handle,
+                                         false});
+      if (target != 0) {
+        changes.push_back(FileHandleChange{target, remap.handle, true});
+      }
+    }
+    OwnerDirectory next_owners;
+    s = old_handle->owners->Apply({}, {}, relocates, &next_owners);
+    if (!s.ok()) return s;
+    FileHandleDirectory next_files;
+    s = old_handle->file_handles->Apply(changes, &next_files);
+    if (!s.ok()) return s;
+    new_handle_state->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    new_handle_state->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
+  }
   state->handle = std::move(new_handle_state);
 
   AppendHandleRingDelta(old_state, state->generation, {}, state.get());
@@ -1780,41 +1985,30 @@ Status HandleStateManager::ApplyRecordedSink(
     new_handle_state->live_bloom = old_handle->live_bloom;
     new_handle_state->live_bloom_adds = old_handle->live_bloom_adds;
   }
+  std::shared_ptr<const OwnerDirectory> owners_base;
+  std::shared_ptr<const FileHandleDirectory> files_base;
+  SeedWriterImages(old_state, old_handle, hash_seed_, &owners_base,
+                   &files_base);
+  if (old_handle != nullptr &&
+      (owners_base == nullptr || files_base == nullptr)) {
+    return Status::Corruption(
+        "handle replay: writer owner image unavailable");
+  }
+  OwnerDirectory owners =
+      owners_base != nullptr ? *owners_base : OwnerDirectory();
   state->handle = new_handle_state;
 
-  // Refcounts from the pre-sink image: only the deleted live keys move.
-  // The shared pre-batch oracle answers in O(batch); the full image is
-  // only built when the live gate is unknown.
+  // Refcounts from the pre-sink writer image: only deleted live owners move.
   std::vector<Handle> dec;
   dec.reserve(payload.deleted_keys.size());
-  if (!payload.deleted_keys.empty()) {
-    PreBatchOracle oracle(old_state, old_handle, hash_seed_);
-    std::vector<KeyIdentity> probe_ids;
-    probe_ids.reserve(payload.deleted_keys.size());
-    for (const auto& key : payload.deleted_keys) {
-      const SlabKeyHash h = SlabHash(key, hash_seed_);
-      probe_ids.push_back(IdentityOfHash(h));
-      oracle.ProbeHash(h);
-    }
-    oracle.Resolve(nullptr);
-    for (const auto& id : probe_ids) {
-      Handle h = kHandleNull;
-      if (oracle.LookupHash(id, &h)) {
-        dec.push_back(h);
-      }
-    }
-    if (oracle.HealAvailable()) {
-      // A heal rebuilt the complete pre-sink image: refresh the gate from
-      // it (the deletes only leave stale bits on top).
-      std::vector<std::string> full_ids;
-      full_ids.reserve(oracle.healed_image().size());
-      for (const auto& item : oracle.healed_image()) {
-        full_ids.push_back(HashIdentityOf(item.first, hash_seed_));
-      }
-      const std::vector<std::shared_ptr<const RouteLiveBloom>> kNoBloom;
-      RouteLiveBloomAddBatch(kNoBloom, 0, /*is_fresh_route=*/true, full_ids,
-                             &new_handle_state->live_bloom,
-                             &new_handle_state->live_bloom_adds);
+  std::vector<KeyIdentity> delete_ids;
+  delete_ids.reserve(payload.deleted_keys.size());
+  for (const auto& key : payload.deleted_keys) {
+    const KeyIdentity id = IdentityOfHash(SlabHash(key, hash_seed_));
+    delete_ids.push_back(id);
+    const OwnerRecord* owner = owners.Lookup(id, key);
+    if (owner != nullptr && owner->handle != kHandleNull) {
+      dec.push_back(owner->handle);
     }
   }
   HandleRefTable base_refs =
@@ -1878,6 +2072,48 @@ Status HandleStateManager::ApplyRecordedSink(
   } else {
     new_handle_state->locator =
         std::make_shared<const LocatorDirectory>(std::move(base_locator));
+  }
+
+  if (owners_base != nullptr) {
+    std::vector<OwnerExit> exits;
+    exits.reserve(payload.deleted_keys.size());
+    for (size_t i = 0; i < payload.deleted_keys.size(); ++i) {
+      const KeyIdentity id =
+          IdentityOfHash(SlabHash(payload.deleted_keys[i], hash_seed_));
+      const OwnerRecord* owner = owners.Lookup(id, payload.deleted_keys[i]);
+      if (owner != nullptr) {
+        exits.push_back(OwnerExit{id, payload.deleted_keys[i], owner->handle,
+                                  owner->file_number});
+      }
+    }
+    OwnerDirectory next_owners;
+    Status os = owners.Apply({}, exits, {}, &next_owners);
+    if (!os.ok()) return os;
+    FileHandleDirectory files =
+        files_base != nullptr ? *files_base : FileHandleDirectory();
+    std::vector<FileHandleChange> changes;
+    for (const auto& exit : exits) {
+      std::vector<std::string> remain;
+      next_owners.CollectByHandle(exit.expected_handle, exit.expected_file,
+                                  &remain);
+      if (remain.empty()) {
+        changes.push_back(FileHandleChange{exit.expected_file,
+                                           exit.expected_handle, false});
+      }
+    }
+    for (Handle h : drained) {
+      const HandleLocatorEntry& loc = base_locator.Get(h);
+      if (loc.state == HandleLocatorState::kFile && loc.file_number != 0) {
+        changes.push_back(FileHandleChange{loc.file_number, h, false});
+      }
+    }
+    FileHandleDirectory next_files;
+    Status fs = files.Apply(changes, &next_files);
+    if (!fs.ok()) return fs;
+    new_handle_state->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    new_handle_state->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
   }
 
   // Deferred replay folds only the metadata (same rule as the flush
@@ -2048,6 +2284,35 @@ Status HandleStateManager::ApplyRecordedSnapshot(
     new_handle_state->locator = std::make_shared<const LocatorDirectory>();
     new_handle_state->refs = std::make_shared<const HandleRefTable>();
   }
+  {
+    OwnerDirectory owners;
+    FileHandleDirectory files;
+    std::vector<OwnerRecord> enters;
+    std::vector<FileHandleChange> changes;
+    enters.reserve(payload.key_updates.size());
+    changes.reserve(payload.key_updates.size());
+    for (const auto& update : payload.key_updates) {
+      const HandleLocatorEntry& loc =
+          new_handle_state->locator->Get(update.handle);
+      if (loc.state != HandleLocatorState::kFile || loc.file_number == 0) {
+        return Status::Corruption("handle snapshot: key locator is not a file");
+      }
+      enters.push_back(OwnerRecord{
+          IdentityOfHash(SlabHash(update.key, hash_seed_)), update.key,
+          update.handle, loc.file_number, payload.generation});
+      changes.push_back(FileHandleChange{loc.file_number, update.handle, true});
+    }
+    OwnerDirectory next_owners;
+    Status os = owners.Apply(enters, {}, {}, &next_owners);
+    if (!os.ok()) return os;
+    FileHandleDirectory next_files;
+    Status fs = files.Apply(changes, &next_files);
+    if (!fs.ok()) return fs;
+    new_handle_state->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    new_handle_state->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
+  }
   state->handle = new_handle_state;
 
   if (payload.trust_state == RouteTrustState::kUntrusted) {
@@ -2164,6 +2429,37 @@ Status HandleStateManager::BuildInitialHandleState(
   }
   handle->index = std::move(index);
   handle->recorded_bucket_count = handle->index->bucket_count();
+  // Recovery pass 3 materializes the writer images once, alongside the
+  // rebuilt reader index. Subsequent online flush/compaction operations use
+  // these immutable directories directly.
+  {
+    OwnerDirectory owners;
+    FileHandleDirectory files;
+    std::vector<OwnerRecord> enters;
+    std::vector<FileHandleChange> changes;
+    enters.reserve(image.size());
+    changes.reserve(image.size());
+    for (const auto& item : image) {
+      const HandleLocatorEntry& loc = handle->locator->Get(item.second);
+      if (loc.state != HandleLocatorState::kFile || loc.file_number == 0) {
+        return publish_untrusted();
+      }
+      enters.push_back(OwnerRecord{
+          IdentityOfHash(SlabHash(item.first, hash_seed_)), item.first,
+          item.second, loc.file_number, state->generation});
+      changes.push_back(FileHandleChange{loc.file_number, item.second, true});
+    }
+    OwnerDirectory next_owners;
+    Status os = owners.Apply(enters, {}, {}, &next_owners);
+    if (!os.ok()) return os;
+    FileHandleDirectory next_files;
+    Status fs = files.Apply(changes, &next_files);
+    if (!fs.ok()) return fs;
+    handle->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    handle->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
+  }
   // The funded image is complete: open the live gate over it, so the first
   // post-recovery flush resolves through the index without a walk.
   {
@@ -2332,6 +2628,34 @@ Status HandleStateManager::RebaseRoute(
   handle->locator =
       std::make_shared<const LocatorDirectory>(std::move(next_locator));
   handle->refs = std::make_shared<const HandleRefTable>(std::move(next_refs));
+  {
+    OwnerDirectory owners;
+    FileHandleDirectory files;
+    std::vector<OwnerRecord> enters;
+    std::vector<FileHandleChange> changes;
+    enters.reserve(new_image.size());
+    changes.reserve(new_image.size());
+    for (const auto& item : new_image) {
+      const HandleLocatorEntry& loc = handle->locator->Get(item.second);
+      if (loc.state != HandleLocatorState::kFile || loc.file_number == 0) {
+        return Status::Incomplete("handle rebase: owner locator missing");
+      }
+      enters.push_back(OwnerRecord{
+          IdentityOfHash(SlabHash(item.first, hash_seed_)), item.first,
+          item.second, loc.file_number, next->generation});
+      changes.push_back(FileHandleChange{loc.file_number, item.second, true});
+    }
+    OwnerDirectory next_owners;
+    s = owners.Apply(enters, {}, {}, &next_owners);
+    if (!s.ok()) return s;
+    FileHandleDirectory next_files;
+    s = files.Apply(changes, &next_files);
+    if (!s.ok()) return s;
+    handle->owners =
+        std::make_shared<const OwnerDirectory>(std::move(next_owners));
+    handle->file_handles =
+        std::make_shared<const FileHandleDirectory>(std::move(next_files));
+  }
   handle->recorded_bucket_count = handle->index->bucket_count();
   handle->replay_poisoned = false;  // the rebase healed the chain
   handle->next_handle = cursor;
@@ -2462,19 +2786,17 @@ Status HandleStateManager::ResolvePreBatchHandles(
   if (keys.empty()) return Status::OK();
   const RouteHandleState* old_handle =
       old_state != nullptr ? old_state->handle.get() : nullptr;
-  PreBatchOracle oracle(old_state, old_handle, hash_seed);
-  std::vector<KeyIdentity> probe_ids;
-  probe_ids.reserve(keys.size());
-  for (const auto& key : keys) {
-    const SlabKeyHash h = SlabHash(key, hash_seed);
-    probe_ids.push_back(IdentityOfHash(h));
-    oracle.ProbeHash(h);
+  std::shared_ptr<const OwnerDirectory> owners;
+  std::shared_ptr<const FileHandleDirectory> files;
+  SeedWriterImages(old_state, old_handle, hash_seed, &owners, &files);
+  if (owners == nullptr || files == nullptr) {
+    return Status::Aborted(
+        "handle resolve: writer owner image unavailable; rebase required");
   }
-  oracle.Resolve(nullptr);
-  for (const auto& id : probe_ids) {
-    Handle h = kHandleNull;
-    oracle.LookupHash(id, &h);
-    handles_out->push_back(h);
+  for (const auto& key : keys) {
+    const KeyIdentity id = IdentityOfHash(SlabHash(key, hash_seed));
+    const OwnerRecord* owner = owners->Lookup(id, key);
+    handles_out->push_back(owner != nullptr ? owner->handle : kHandleNull);
   }
   return Status::OK();
 }

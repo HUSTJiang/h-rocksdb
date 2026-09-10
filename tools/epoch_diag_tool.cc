@@ -136,6 +136,12 @@ int main(int argc, char** argv) {
     if (!s.ok()) {
       fprintf(stderr, "edit #%llu epoch decode failed: %s\n",
               static_cast<unsigned long long>(edits), s.ToString().c_str());
+      const std::string& blob = edit.GetEpochSlabRecords();
+      fprintf(stderr, "epoch blob size=%zu hex=", blob.size());
+      for (size_t i = 0; i < blob.size() && i < 256; ++i) {
+        fprintf(stderr, "%02x", static_cast<unsigned char>(blob[i]));
+      }
+      fprintf(stderr, "\n");
       continue;
     }
     for (const auto& r : records) {

@@ -231,6 +231,265 @@ Status LocatorDirectory::Retire(const std::vector<Handle>& handles,
   return Status::OK();
 }
 
+const OwnerRecord* OwnerDirectory::Lookup(
+    const KeyIdentity& identity, const std::string& exact_key) const {
+  const auto& chunk = chunks_[ChunkFor(identity)];
+  if (chunk == nullptr) return nullptr;
+  const auto it = chunk->find(identity);
+  if (it == chunk->end()) return nullptr;
+  for (const auto& record : it->second) {
+    if (record.key == exact_key) return &record;
+  }
+  return nullptr;
+}
+
+bool OwnerDirectory::HasCollision(const KeyIdentity& identity,
+                                  const std::string& exact_key) const {
+  const auto& chunk = chunks_[ChunkFor(identity)];
+  if (chunk == nullptr) return false;
+  const auto it = chunk->find(identity);
+  if (it == chunk->end()) return false;
+  for (const auto& record : it->second) {
+    if (record.key != exact_key) return true;
+  }
+  return false;
+}
+
+bool OwnerDirectory::LookupIdentity(const KeyIdentity& identity,
+                                    Handle* handle) const {
+  if (handle == nullptr) return false;
+  const auto& chunk = chunks_[ChunkFor(identity)];
+  if (chunk == nullptr) return false;
+  const auto it = chunk->find(identity);
+  if (it == chunk->end() || it->second.size() != 1) return false;
+  *handle = it->second.front().handle;
+  return *handle != kHandleNull;
+}
+
+void OwnerDirectory::CollectAll(std::vector<OwnerRecord>* records) const {
+  if (records == nullptr) return;
+  for (const auto& chunk : chunks_) {
+    if (chunk == nullptr) continue;
+    for (const auto& item : *chunk) {
+      records->insert(records->end(), item.second.begin(), item.second.end());
+    }
+  }
+}
+
+void OwnerDirectory::CollectByHandle(Handle handle, uint64_t file_number,
+                                     std::vector<std::string>* keys) const {
+  if (keys == nullptr || handle == kHandleNull) return;
+  const uint32_t bucket = static_cast<uint32_t>(
+      (static_cast<uint32_t>(handle) * 0x9e3779b9u) &
+      (OwnerDirectory::kChunkCount - 1));
+  const auto& chunk = handle_chunks_[bucket];
+  if (chunk == nullptr) return;
+  const auto it = chunk->find(handle);
+  if (it == chunk->end()) return;
+  for (const auto& ref : it->second) {
+    const OwnerRecord* record = Lookup(ref.identity, ref.key);
+    if (record != nullptr &&
+        (file_number == 0 || record->file_number == file_number)) {
+      keys->push_back(record->key);
+    }
+  }
+}
+
+Status OwnerDirectory::Apply(const std::vector<OwnerRecord>& enters,
+                             const std::vector<OwnerExit>& exits,
+                             const std::vector<OwnerRelocate>& relocates,
+                             OwnerDirectory* out) const {
+  if (out == nullptr) return Status::InvalidArgument("owners: null out");
+  OwnerDirectory next;
+  next.chunks_ = chunks_;
+  next.handle_chunks_ = handle_chunks_;
+  next.size_ = size_;
+  std::array<std::shared_ptr<Chunk>, kChunkCount> writable{};
+  std::array<std::shared_ptr<HandleChunk>, kChunkCount> handle_writable{};
+  auto mutable_chunk = [&](uint32_t index) -> Chunk* {
+    if (writable[index] == nullptr) {
+      writable[index] = chunks_[index] == nullptr
+                            ? std::make_shared<Chunk>()
+                            : std::make_shared<Chunk>(*chunks_[index]);
+      next.chunks_[index] = writable[index];
+    }
+    return writable[index].get();
+  };
+  auto mutable_handle_chunk = [&](Handle handle) -> HandleChunk* {
+    const uint32_t index = static_cast<uint32_t>(
+        (static_cast<uint32_t>(handle) * 0x9e3779b9u) &
+        (OwnerDirectory::kChunkCount - 1));
+    if (handle_writable[index] == nullptr) {
+      handle_writable[index] =
+          handle_chunks_[index] == nullptr
+              ? std::make_shared<HandleChunk>()
+              : std::make_shared<HandleChunk>(*handle_chunks_[index]);
+      next.handle_chunks_[index] = handle_writable[index];
+    }
+    return handle_writable[index].get();
+  };
+  auto add_handle_ref = [&](Handle handle, const KeyIdentity& identity,
+                            const std::string& key) {
+    if (handle == kHandleNull) return;
+    HandleChunk* chunk = mutable_handle_chunk(handle);
+    auto& refs = (*chunk)[handle];
+    auto it = std::find_if(refs.begin(), refs.end(),
+                           [&](const OwnerRef& ref) {
+                             return ref.identity == identity && ref.key == key;
+                           });
+    if (it == refs.end()) refs.push_back(OwnerRef{identity, key});
+  };
+  auto remove_handle_ref = [&](Handle handle, const KeyIdentity& identity,
+                               const std::string& key) {
+    if (handle == kHandleNull) return;
+    HandleChunk* chunk = mutable_handle_chunk(handle);
+    auto it = chunk->find(handle);
+    if (it == chunk->end()) return;
+    auto& refs = it->second;
+    refs.erase(std::remove_if(refs.begin(), refs.end(),
+                              [&](const OwnerRef& ref) {
+                                return ref.identity == identity &&
+                                       ref.key == key;
+                              }),
+               refs.end());
+    if (refs.empty()) chunk->erase(it);
+  };
+  for (const auto& enter : enters) {
+    if (enter.handle == kHandleNull || enter.file_number == 0 ||
+        enter.key.empty()) {
+      return Status::InvalidArgument("owners: malformed logical enter");
+    }
+    Chunk* chunk = mutable_chunk(ChunkFor(enter.identity));
+    auto& records = (*chunk)[enter.identity];
+    bool replaced = false;
+    for (auto& record : records) {
+      if (record.key == enter.key) {
+        const Handle old_handle = record.handle;
+        record = enter;
+        if (old_handle != enter.handle) {
+          remove_handle_ref(old_handle, enter.identity, enter.key);
+          add_handle_ref(enter.handle, enter.identity, enter.key);
+        }
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      records.push_back(enter);
+      add_handle_ref(enter.handle, enter.identity, enter.key);
+      ++next.size_;
+    }
+  }
+  for (const auto& exit : exits) {
+    if (exit.expected_file == 0 || exit.key.empty()) {
+      return Status::InvalidArgument("owners: malformed logical exit");
+    }
+    Chunk* chunk = mutable_chunk(ChunkFor(exit.identity));
+    auto it = chunk->find(exit.identity);
+    if (it == chunk->end()) continue;
+    auto& records = it->second;
+    auto record = std::find_if(records.begin(), records.end(),
+                               [&](const OwnerRecord& candidate) {
+                                 return candidate.key == exit.key;
+                               });
+    if (record == records.end()) continue;
+    if ((exit.expected_handle != kHandleNull &&
+         record->handle != exit.expected_handle) ||
+        record->file_number != exit.expected_file) {
+      continue;
+    }
+    const Handle old_handle = record->handle;
+    records.erase(record);
+    remove_handle_ref(old_handle, exit.identity, exit.key);
+    --next.size_;
+    if (records.empty()) chunk->erase(it);
+  }
+  for (const auto& relocate : relocates) {
+    if (relocate.handle == kHandleNull || relocate.expected_file == 0) {
+      return Status::InvalidArgument("owners: malformed physical relocate");
+    }
+    const uint32_t hindex = static_cast<uint32_t>(
+        (static_cast<uint32_t>(relocate.handle) * 0x9e3779b9u) &
+        (OwnerDirectory::kChunkCount - 1));
+    const auto& hchunk = next.handle_chunks_[hindex];
+    if (hchunk == nullptr) continue;
+    const auto hit = hchunk->find(relocate.handle);
+    if (hit == hchunk->end()) continue;
+    // Copy the refs because removing an owner mutates the handle chunk.
+    const std::vector<OwnerRef> refs = hit->second;
+    for (const auto& ref : refs) {
+      Chunk* chunk = mutable_chunk(ChunkFor(ref.identity));
+      auto it = chunk->find(ref.identity);
+      if (it == chunk->end()) continue;
+      auto record = std::find_if(it->second.begin(), it->second.end(),
+                                 [&](const OwnerRecord& candidate) {
+                                   return candidate.key == ref.key &&
+                                          candidate.handle == relocate.handle &&
+                                          candidate.file_number ==
+                                              relocate.expected_file;
+                                 });
+      if (record == it->second.end()) continue;
+      if (relocate.new_file == 0) {
+        it->second.erase(record);
+        remove_handle_ref(relocate.handle, ref.identity, ref.key);
+        if (next.size_ == 0) {
+          return Status::Corruption("owners: size underflow on relocate");
+        }
+        --next.size_;
+      } else {
+        record->file_number = relocate.new_file;
+      }
+      if (it->second.empty()) chunk->erase(it);
+    }
+  }
+  *out = std::move(next);
+  return Status::OK();
+}
+
+const std::vector<Handle>* FileHandleDirectory::Lookup(
+    uint64_t file_number) const {
+  if (file_number == 0) return nullptr;
+  const auto& chunk = chunks_[ChunkFor(file_number)];
+  if (chunk == nullptr) return nullptr;
+  const auto it = chunk->find(file_number);
+  return it == chunk->end() ? nullptr : &it->second;
+}
+
+Status FileHandleDirectory::Apply(const std::vector<FileHandleChange>& changes,
+                                  FileHandleDirectory* out) const {
+  if (out == nullptr) return Status::InvalidArgument("file handles: null out");
+  FileHandleDirectory next;
+  next.chunks_ = chunks_;
+  std::array<std::shared_ptr<Chunk>, kChunkCount> writable{};
+  auto mutable_chunk = [&](uint32_t index) -> Chunk* {
+    if (writable[index] == nullptr) {
+      writable[index] = chunks_[index] == nullptr
+                            ? std::make_shared<Chunk>()
+                            : std::make_shared<Chunk>(*chunks_[index]);
+      next.chunks_[index] = writable[index];
+    }
+    return writable[index].get();
+  };
+  for (const auto& change : changes) {
+    if (change.file_number == 0 || change.handle == kHandleNull) {
+      return Status::InvalidArgument("file handles: malformed change");
+    }
+    Chunk* chunk = mutable_chunk(ChunkFor(change.file_number));
+    auto& handles = (*chunk)[change.file_number];
+    auto it = std::lower_bound(handles.begin(), handles.end(), change.handle);
+    if (change.add) {
+      if (it == handles.end() || *it != change.handle) {
+        handles.insert(it, change.handle);
+      }
+    } else if (it != handles.end() && *it == change.handle) {
+      handles.erase(it);
+    }
+    if (handles.empty()) chunk->erase(change.file_number);
+  }
+  *out = std::move(next);
+  return Status::OK();
+}
+
 Status HandleRefTable::ApplyBatch(uint32_t new_size,
                                   const std::vector<Handle>& inc,
                                   const std::vector<Handle>& dec,
