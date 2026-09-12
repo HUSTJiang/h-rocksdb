@@ -27,6 +27,7 @@
 #include "rocksdb/utilities/table_backup.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
+#include "utilities/table_backup/table_backup_test_util.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
@@ -2218,6 +2219,121 @@ TEST_F(GDCTTxnTest, LocalBackupRetentionSurvivesUpstreamXminAdvancing) {
       db, nullptr, delta_cf_, provider.get(), BackupRequest("xmin-moves"), &result));
   EXPECT_EQ(result.entry_count, 1U);
   EXPECT_LT(result.xmin, oldest_xid_getter_.GetOldestXid());
+}
+
+// Own the wrapping Env until after the reopened transaction DB is closed.
+// The existing fault-injection Env remains underneath it, including all its
+// open-file bookkeeping; only the selected backup's I/O gets a new fault.
+class GDCTBackupIoFaultTest : public GDCTTxnTest {
+ public:
+  GDCTBackupIoFaultTest() {
+    CloseDBNoDelete();
+    fault_fs_ = std::make_shared<table_backup_test::BackupFaultFileSystem>(
+        env->GetFileSystem());
+    fault_env_ = NewCompositeEnv(fault_fs_);
+    options.env = fault_env_.get();
+    OpenDeltaColumnFamilyNoDelete();
+  }
+
+  ~GDCTBackupIoFaultTest() override {
+    fault_fs_->Disarm();
+    CloseDBNoDelete();
+    options.env = env;
+  }
+
+ protected:
+  void CheckFailedBackupReleasesProtection(
+      table_backup_test::BackupIoFault fault,
+      GaussdbTableBackupProtection protection =
+          GaussdbTableBackupProtection::kLocalConservative) {
+    const std::string key = MakeDeltaKey(1, 1, 910, 1, 1);
+    ASSERT_NE(CommitBaselineValue(key, "before-failure", 910), kInvalidCsn);
+    auto* gaussdb = static_cast_with_check<GaussdbTxnDB>(db);
+    auto* csnlog = gaussdb->TEST_GetCsnLog();
+    const SequenceNumber truncate_before = csnlog->GetTruncateLsn();
+    // Make the history-pin release observable without racing the background
+    // worker that would otherwise immediately consume the re-scheduled prune.
+    GetHotspotManager()->SetScheduleDeltaWorkCallback({});
+    unsigned destroyed_leases = 0;
+    // With no concurrent transactions/DDL and a fixed xmin, this fixture can
+    // also provide the complete source lease required by upstream-managed.
+    auto opts = BackupProviderOptions(
+        protection,
+        [&](TestBackupSourceLease* lease) {
+          lease->on_destroy = [&] { ++destroyed_leases; };
+          lease->on_snapshot = [&](SequenceNumber) {
+            EXPECT_FALSE(GetHotspotManager()->HasPendingGDCTFlush());
+            csnlog->EnableCsnlogTruncate(true);
+            csnlog->TruncateCSNLOG(truncate_before + 1);
+            EXPECT_EQ(csnlog->GetTruncateLsn(), truncate_before);
+            return Status::OK();
+          };
+        });
+    std::unique_ptr<TableBackupContextProvider> provider;
+    ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+    auto request = BackupRequest("io-failed");
+    fault_fs_->Arm(fault, request.options.backup_root,
+                   request.options.backup_id);
+    TableBackupResult result;
+    Status failure = TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+        db, nullptr, delta_cf_, provider.get(), request, &result);
+    fault_fs_->Disarm();
+    EXPECT_TRUE(failure.IsIOError()) << failure.ToString();
+    EXPECT_EQ(fault_fs_->hits(), 1U);
+    EXPECT_EQ(destroyed_leases, 1U);
+    EXPECT_TRUE(result.backup_dir.empty());
+    EXPECT_TRUE(env->FileExists(request.options.backup_root + "/io-failed")
+                    .IsNotFound());
+    EXPECT_OK(env->FileExists(request.options.backup_root +
+                               "/io-failed.inprogress"));
+    EXPECT_TRUE(GetHotspotManager()->HasPendingGDCTFlush());
+    csnlog->TruncateCSNLOG(truncate_before + 1);
+    EXPECT_EQ(csnlog->GetTruncateLsn(), truncate_before + 1);
+
+    // A leaked exclusive admission flag fails this bounded probe rather than
+    // silently letting the next transaction hang at its first publication.
+    ASSERT_OK(gaussdb->PausePublicationsForBackup(50));
+    gaussdb->ResumePublicationsAfterBackup();
+    ExpectReadValueAt(GetCurrentCsn(), key, "before-failure");
+    const std::string later_key = MakeDeltaKey(1, 1, 911, 1, 1);
+    ASSERT_NE(CommitBaselineValue(later_key, "after-failure", 911), kInvalidCsn);
+    FlushDeltaCF();  // Proves the local background pause was released too.
+    ExpectReadValueAt(GetCurrentCsn(), later_key, "after-failure");
+
+    // Use a fresh source lease and fresh ID; failed artifacts are not reused.
+    provider.reset();
+    ASSERT_OK(NewGaussdbTableBackupContextProvider(
+        db, BackupProviderOptions(protection), &provider));
+    ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+        db, nullptr, delta_cf_, provider.get(), BackupRequest("io-new-id"),
+        &result));
+    EXPECT_EQ(result.entry_count, 2U);
+  }
+
+  std::shared_ptr<table_backup_test::BackupFaultFileSystem> fault_fs_;
+  std::unique_ptr<Env> fault_env_;
+};
+
+TEST_F(GDCTBackupIoFaultTest, SstWriteFailureReleasesLocalGuards) {
+  CheckFailedBackupReleasesProtection(
+      table_backup_test::BackupIoFault::kSstAppendNoSpace);
+}
+
+TEST_F(GDCTBackupIoFaultTest, MetadataSyncFailureReleasesLocalGuards) {
+  CheckFailedBackupReleasesProtection(
+      table_backup_test::BackupIoFault::kMetadataSync);
+}
+
+TEST_F(GDCTBackupIoFaultTest, SstWriteFailureReleasesUpstreamGuards) {
+  CheckFailedBackupReleasesProtection(
+      table_backup_test::BackupIoFault::kSstAppendNoSpace,
+      GaussdbTableBackupProtection::kUpstreamManaged);
+}
+
+TEST_F(GDCTBackupIoFaultTest, MetadataSyncFailureReleasesUpstreamGuards) {
+  CheckFailedBackupReleasesProtection(
+      table_backup_test::BackupIoFault::kMetadataSync,
+      GaussdbTableBackupProtection::kUpstreamManaged);
 }
 
 TEST_F(GDCTTxnTest, ReopenRebuildsFileRefsFromExistingSsts) {

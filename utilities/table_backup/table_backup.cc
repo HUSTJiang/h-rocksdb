@@ -36,6 +36,7 @@
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "table/sst_file_writer_collectors.h"
+#include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/crc32c.h"
@@ -2801,6 +2802,7 @@ Status TableBackupEngine::CreateTargets(
   if (!s.ok()) return s;
   s = SyncBackupDataDirectories(db, staging_dir, manifest);
   if (!s.ok()) return s;
+  TEST_SYNC_POINT("TableBackup::Create:AfterDataSync");
 
   std::string metadata;
   s = EncodeManifest(manifest, &metadata);
@@ -2817,10 +2819,13 @@ Status TableBackupEngine::CreateTargets(
   if (!s.ok()) return s;
   s = read_view->Revalidate();
   if (!s.ok()) return s;
+  TEST_SYNC_POINT("TableBackup::Create:BeforePublish");
   s = env->RenameFile(staging_dir, final_dir);
   if (!s.ok()) return s;
+  TEST_SYNC_POINT("TableBackup::Create:AfterPublish");
   s = FsyncDirectory(db, backup_root);
   if (!s.ok()) return s;
+  TEST_SYNC_POINT("TableBackup::Create:AfterRootSync");
 
   if (result != nullptr) {
     result->backup_dir = final_dir;
@@ -2984,8 +2989,10 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
     args.emplace_back(std::move(arg));
   }
   if (!args.empty()) {
+    TEST_SYNC_POINT("TableBackup::Restore:BeforeIngest");
     s = db->IngestExternalFiles(args);
     if (!s.ok()) return s;
+    TEST_SYNC_POINT("TableBackup::Restore:AfterIngest");
   }
 
   if (result != nullptr) {

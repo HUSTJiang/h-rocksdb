@@ -15,13 +15,14 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <random>
-#include <sstream>
 #include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -40,6 +41,8 @@
 #include "rocksdb/types.h"
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "tools/gdct_simulation_backup.h"
+#include "tools/gdct_simulation_backup_coordinator.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
@@ -95,6 +98,23 @@ struct SimConfig {
   int enable_gdct_delete_fast_path_override = -1;
   int enable_gdct_delete_fast_path_skip_duplicate_locks_override = -1;
   int enable_gdct_barrier_wal_persist_override = -1;
+  // Optional runtime backup demo; no snapshot is created by parsing/opening.
+  std::string backup_mode = "off";
+  std::string backup_cf;
+  std::string backup_tables;
+  std::vector<uint32_t> backup_table_ids;
+  uint64_t backup_after_ms = 20;
+  uint64_t backup_jitter_ms = 0;
+  uint64_t backup_seed = 1;
+  std::string backup_trigger_file;
+  bool backup_cudesc = false;
+  uint64_t backup_reference_max_bytes = 64ULL << 20;
+  uint64_t backup_drain_timeout_ms = 5000;
+  // Restore selectors are independent but must be a subset of this backup.
+  // "all" below means all backed-up tables, not all source catalog tables.
+  std::string restore_cf;
+  std::string restore_tables = "all";
+  std::vector<TableBackupTargetIdentity> restore_targets;
 };
 
 struct DeltaL0StatsSummary {
@@ -129,6 +149,19 @@ struct ManifestFileStats {
 };
 
 struct SimResult {
+  bool backup_requested = false;
+  bool backup_triggered = false;
+  std::string backup_status = "disabled";
+  SimulationBackupVerificationResult backup;
+  uint64_t backup_trigger_inserted_rows = 0;
+  uint64_t backup_trigger_completed_cuids = 0;
+  uint64_t backup_admission_wait_us = 0;
+  uint64_t backup_publication_wait_us = 0;
+  uint64_t backup_admission_wait_count = 0;
+  uint64_t backup_publication_wait_count = 0;
+  uint64_t backup_local_pause_us = 0;
+  uint64_t backup_publication_fence_us = 0;
+  uint64_t backup_drain_us = 0;
   std::string mode;
   std::string workload_cf;
   bool enable_partition = false;
@@ -394,6 +427,27 @@ struct MockOldestXidGetter {
 
   Xid GetOldestXid() const {
     std::lock_guard<std::mutex> lock(mu_);
+    return GetOldestXidLocked();
+  }
+
+  // Compute and pin the watermark in one critical section. No collector may
+  // observe an advanced floor between these two operations.
+  Xid RegisterReaderAtCurrentXmin(Xid xid, CommitSequenceNumber snapshot_csn) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const Xid xmin = GetOldestXidLocked();
+    active_readers_[xid] = ActiveReader{xmin, snapshot_csn};
+    return xmin;
+  }
+
+  Xid AllocateWriter(std::atomic<Xid>* next_xid) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const Xid xid = next_xid->fetch_add(1, std::memory_order_relaxed);
+    active_writers_.insert(xid);
+    return xid;
+  }
+
+ private:
+  Xid GetOldestXidLocked() const {
     Xid oldest = writer_floor_xid_;
     if (!active_writers_.empty() && *active_writers_.begin() != kInvalidXid) {
       oldest = std::min(oldest, *active_writers_.begin());
@@ -406,6 +460,7 @@ struct MockOldestXidGetter {
     return oldest;
   }
 
+ public:
   void RefreshWriterFloorXid(Xid xid) {
     std::lock_guard<std::mutex> lock(mu_);
     writer_floor_xid_ = xid;
@@ -546,6 +601,7 @@ struct CuidScanProgress {
 };
 
 struct SimContext {
+  SimulationBackupCoordinator backup_coordinator;
   TransactionDB* db = nullptr;
   ColumnFamilyHandle* workload_cf = nullptr;
   std::string workload_cf_name;
@@ -817,12 +873,12 @@ void RequireOk(const Status& s, const char* step) {
 }
 
 Transaction* BeginTxn(SimContext* ctx, Xid* xid_out) {
+  ctx->backup_coordinator.EnterTransaction();
   WriteOptions wo;
   wo.sync = false;  // no WAL fsync per commit
   Transaction* txn = ctx->db->BeginTransaction(wo, TransactionOptions());
-  Xid xid = ctx->next_xid.fetch_add(1, std::memory_order_relaxed);
+  Xid xid = ctx->oldest_xid_getter.AllocateWriter(&ctx->next_xid);
   RequireOk(txn->SetName(std::to_string(xid)), "SetName");
-  ctx->oldest_xid_getter.RegisterWriter(xid);
   ctx->dws_txn_status.Register(xid);
   if (xid_out != nullptr) {
     *xid_out = xid;
@@ -833,6 +889,9 @@ Transaction* BeginTxn(SimContext* ctx, Xid* xid_out) {
 Transaction* BeginTxn(SimContext* ctx) { return BeginTxn(ctx, nullptr); }
 
 void CommitTxn(SimContext* ctx, Transaction* txn) {
+  // Simulation-only publication contract: C cannot pass an incompletely
+  // published commit (including its GDCT and DWS status publication).
+  ctx->backup_coordinator.BeginPublication();
   const Xid xid = static_cast<Xid>(std::stoull(txn->GetName()));
   const CommitSequenceNumber csn =
       ctx->next_csn.fetch_add(1, std::memory_order_relaxed);
@@ -846,6 +905,8 @@ void CommitTxn(SimContext* ctx, Transaction* txn) {
   ctx->oldest_xid_getter.UnregisterWriter(xid);
   ctx->oldest_xid_getter.RefreshWriterFloorXid(
       ctx->next_xid.load(std::memory_order_acquire));
+  ctx->backup_coordinator.EndPublication();
+  ctx->backup_coordinator.LeaveTransaction();
   RequireOk(status, "CommitWithCsn");
 }
 
@@ -856,6 +917,7 @@ void RollbackTxn(SimContext* ctx, Transaction* txn) {
   ctx->oldest_xid_getter.UnregisterWriter(xid);
   ctx->oldest_xid_getter.RefreshWriterFloorXid(
       ctx->next_xid.load(std::memory_order_acquire));
+  ctx->backup_coordinator.LeaveTransaction();
   RequireOk(status, "Rollback");
 }
 
@@ -882,8 +944,8 @@ class ScopedRegisteredReader {
                          CommitSequenceNumber snapshot_csn)
       : ctx_(ctx), xid_(xid) {
     if (ctx_ != nullptr && xid_ != kInvalidXid) {
-      xmin_ = ctx_->oldest_xid_getter.GetOldestXid();
-      ctx_->oldest_xid_getter.RegisterReader(xid_, xmin_, snapshot_csn);
+      xmin_ = ctx_->oldest_xid_getter.RegisterReaderAtCurrentXmin(xid_,
+                                                                  snapshot_csn);
       UpdateReaderWatermark(ctx_);
       registered_ = true;
     }
@@ -913,6 +975,18 @@ std::string MakeDeltaCuidPrefix(uint32_t dbid, uint32_t tableid,
   AppendBigEndian32(&prefix, tableid);
   AppendBigEndian64(&prefix, cuid);
   return prefix;
+}
+
+void PutSyntheticCUDesc(const SimConfig& config, SimContext* ctx,
+                        Transaction* txn, uint32_t table_id, uint64_t cuid,
+                        const std::string& phase) {
+  if (!config.backup_cudesc) return;
+  // Real 16-byte key layout, deliberately synthetic metadata value. This is
+  // NOT a catalog mapping or a backup of the CU's external column data files.
+  const std::string value = "simulation-cudesc-v1:" + phase;
+  RequireOk(txn->Put(ctx->handles.front(),
+                     MakeDeltaCuidPrefix(1, table_id, cuid), value),
+            "synthetic CUDesc put");
 }
 
 bool IsExpectedDeltaScanBoundary(const Status& status) {
@@ -1366,6 +1440,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     PutRowRange(txn, ctx->workload_cf, table_id, cuid, /*start_row=*/0,
                 config.rows_per_cuid, /*udseq=*/1, val, "insert",
                 &local->insert_put_us, config.get_sample_interval, nullptr);
+    PutSyntheticCUDesc(config, ctx, txn, table_id, cuid, "insert");
     CommitTxn(ctx, txn);
     delete txn;
     result->inserted_rows.fetch_add(config.rows_per_cuid,
@@ -1405,6 +1480,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     }
     ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
                       "ins merge del");
+    PutSyntheticCUDesc(config, ctx, txn, table_id, cuid, "insert-merged");
     result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
                                         std::memory_order_relaxed);
     CommitTxn(ctx, txn);
@@ -1490,6 +1566,8 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
       }
       ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
                         "upd merge del");
+      PutSyntheticCUDesc(config, ctx, txn, table_id, cuid,
+                         "merge-" + std::to_string(round));
       result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
                                           std::memory_order_relaxed);
       CommitTxn(ctx, txn);
@@ -1732,9 +1810,27 @@ void OpenDB(const SimConfig& config, const std::string& mode,
                                             ctx->manifest_write_io_count);
   ctx->options.env = ctx->manifest_counting_env.get();
 
-  std::filesystem::remove_all(db_path);
-  std::filesystem::create_directories(
-      std::filesystem::path(db_path).parent_path());
+  if (config.backup_mode != "off") {
+    // Reserve a fresh source directory atomically as well as checking during
+    // argument parsing. A runtime backup demo never removes an existing DB,
+    // including one created between validation and this open.
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(db_path).parent_path(), ec);
+    RequireOk(ec ? Status::IOError("create simulation parent", ec.message())
+                 : Status::OK(),
+              "reserve backup source parent");
+    const bool created = std::filesystem::create_directory(db_path, ec);
+    RequireOk(
+        ec ? Status::IOError("reserve simulation source", ec.message())
+           : (created ? Status::OK()
+                      : Status::InvalidArgument("source path already exists")),
+        "reserve backup source directory");
+  } else {
+    std::filesystem::remove_all(db_path);
+    std::filesystem::create_directories(
+        std::filesystem::path(db_path).parent_path());
+  }
 
   if (use_default_cf) {
     RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path,
@@ -1896,10 +1992,185 @@ ManifestFileStats CollectManifestFileStats(const std::string& db_path,
 
 // --- Run ---
 
+class SimulationBackupSourceLease final : public GaussdbTableBackupSourceLease {
+ public:
+  explicit SimulationBackupSourceLease(SimContext* ctx) : ctx_(ctx) {}
+  ~SimulationBackupSourceLease() override {
+    if (reader_xid_ != kInvalidXid) {
+      ctx_->oldest_xid_getter.UnregisterReader(reader_xid_);
+    }
+  }
+  void RegisterSnapshot() {
+    // Local callers have drained all transactions before entering the native
+    // provider. Upstream callers hold the publication fence here through S.
+    read_options.snapshot_csn = CurrentReaderSnapshotCsn(ctx_);
+    reader_xid_ = ctx_->next_xid.fetch_add(1, std::memory_order_relaxed);
+    read_options.xmin = ctx_->oldest_xid_getter.RegisterReaderAtCurrentXmin(
+        reader_xid_, read_options.snapshot_csn);
+  }
+  Status Revalidate() const override {
+    // The simulation catalog is immutable for RunOneMode's entire lifetime;
+    // reader ownership and both CF handles are retained through publication.
+    if (reader_xid_ == kInvalidXid ||
+        ctx_->oldest_xid_getter.GetOldestXid() > read_options.xmin) {
+      return Status::Aborted("simulation backup reader lost its xmin pin");
+    }
+    return Status::OK();
+  }
+  Status SnapshotAcquired(SequenceNumber) override {
+    publication_fence.reset();  // Only the short C/S publication window.
+    return Status::OK();
+  }
+  std::unique_ptr<SimulationBackupCoordinator::LocalPause> local_pause;
+  std::unique_ptr<SimulationBackupCoordinator::PublicationFence>
+      publication_fence;
+
+ private:
+  SimContext* ctx_;
+  Xid reader_xid_ = kInvalidXid;
+};
+
+Status RunRequestedBackup(SimContext* ctx, const SimConfig& config,
+                          SimResult* result) {
+  std::error_code ec;
+  std::string job_dir;
+  for (uint64_t attempt = 0; attempt < 100; ++attempt) {
+    job_dir = config.db_root + "/backup-" + result->mode + "-" +
+              std::to_string(NowSteadyMicros()) + "-" + std::to_string(attempt);
+    if (std::filesystem::create_directory(job_dir, ec)) break;
+    if (ec) return Status::IOError("create backup job directory", ec.message());
+    job_dir.clear();
+  }
+  if (job_dir.empty()) return Status::IOError("cannot reserve backup job path");
+
+  DeltaKeyLayoutTableBackupRuntimeRequest request;
+  request.options.backup_root = job_dir;
+  request.options.backup_id = "snapshot";
+  for (const auto cf :
+       {TableBackupColumnFamily::kDefault, TableBackupColumnFamily::kDelta}) {
+    if (config.backup_cf != "both" &&
+        config.backup_cf !=
+            (cf == TableBackupColumnFamily::kDefault ? "default" : "delta"))
+      continue;
+    DeltaKeyLayoutTableBackupScope scope;
+    scope.column_family = cf;
+    scope.mode = config.backup_tables == "all"
+                     ? TableBackupSelectionMode::kAll
+                     : TableBackupSelectionMode::kExplicit;
+    if (scope.mode == TableBackupSelectionMode::kExplicit) {
+      for (const auto id : config.backup_table_ids)
+        scope.tables.push_back({1, id});
+    }
+    request.scopes.push_back(std::move(scope));
+  }
+
+  const bool local = config.backup_mode == "local";
+  // Lock order is EXTERNAL admission drain -> native local publication gate.
+  // Draining in acquire_source would invert commit's order and can deadlock.
+  std::unique_ptr<SimulationBackupCoordinator::LocalPause> local_pause;
+  if (local) {
+    const uint64_t start = NowSteadyMicros();
+    Status s = ctx->backup_coordinator.AcquireLocalPause(
+        config.backup_drain_timeout_ms, &local_pause);
+    result->backup_drain_us = NowSteadyMicros() - start;
+    if (!s.ok()) return s;
+  }
+  GaussdbTableBackupProviderOptions options;
+  options.protection = local ? GaussdbTableBackupProtection::kLocalConservative
+                             : GaussdbTableBackupProtection::kUpstreamManaged;
+  options.publication_drain_timeout_ms = config.backup_drain_timeout_ms;
+  options.acquire_source =
+      [&](const DeltaKeyLayoutTableBackupRuntimeRequest& r,
+          std::unique_ptr<GaussdbTableBackupSourceLease>* out) {
+        auto lease = std::make_unique<SimulationBackupSourceLease>(ctx);
+        if (local) {
+          lease->local_pause = std::move(local_pause);
+        } else {
+          Status s = ctx->backup_coordinator.AcquirePublicationFence(
+              config.backup_drain_timeout_ms, &lease->publication_fence);
+          if (!s.ok()) return s;
+        }
+        lease->RegisterSnapshot();
+        // This immutable synthetic catalog includes configured but unwritten
+        // tables. It asserts no relationship to a production logical table ID.
+        for (const auto& scope : r.scopes) {
+          if (scope.mode == TableBackupSelectionMode::kAll) {
+            for (uint32_t i = 0; i < config.table_count; ++i) {
+              lease->targets.push_back({scope.column_family,
+                                        {1, config.table_id_base + i},
+                                        "simulation-fixed-schema-v1"});
+            }
+          } else {
+            for (const auto& table : scope.tables) {
+              lease->targets.push_back(
+                  {scope.column_family, table, "simulation-fixed-schema-v1"});
+            }
+          }
+        }
+        *out = std::move(lease);
+        return Status::OK();
+      };
+  std::unique_ptr<TableBackupContextProvider> provider;
+  Status s = NewGaussdbTableBackupContextProvider(ctx->db, options, &provider);
+  if (!s.ok()) return s;
+  return RunSimulationTableBackup(
+      ctx->db, ctx->handles.front(), ctx->delta_cf, provider.get(), request,
+      config.restore_targets, job_dir + "/restored",
+      config.backup_reference_max_bytes, &result->backup);
+}
+
+void BackupRequestThread(SimContext* ctx, const SimConfig& config,
+                         SimResult* result,
+                         std::chrono::steady_clock::time_point writer_start) {
+  try {
+    std::mt19937_64 rng(config.backup_seed);
+    const auto delay = std::chrono::milliseconds(
+        config.backup_after_ms + std::uniform_int_distribution<uint64_t>(
+                                     0, config.backup_jitter_ms)(rng));
+    // Only a request scheduler lives at startup. Acquire happens below, after
+    // the external request/delay, first insert commit, and liveness checks.
+    while (!ctx->all_done.load(std::memory_order_acquire)) {
+      std::error_code ec;
+      const bool arrived =
+          config.backup_trigger_file.empty()
+              ? std::chrono::steady_clock::now() >= writer_start + delay
+              : std::filesystem::exists(config.backup_trigger_file, ec);
+      if (ec) {
+        result->backup_status = "request file error: " + ec.message();
+        return;
+      }
+      if (arrived &&
+          result->inserted_rows.load(std::memory_order_acquire) > 0) {
+        const uint64_t completed = result->completed_cuids.load();
+        if (completed >= config.cuid_count || ctx->all_done.load()) break;
+        result->backup_triggered = true;
+        result->backup_trigger_inserted_rows = result->inserted_rows.load();
+        result->backup_trigger_completed_cuids = completed;
+        std::cerr << "BACKUP_REQUEST_TRIGGERED mode=" << config.backup_mode
+                  << " inserted_rows=" << result->backup_trigger_inserted_rows
+                  << " completed_cuids=" << completed << "\n";
+        result->backup_status =
+            RunRequestedBackup(ctx, config, result).ToString();
+        std::cerr << "BACKUP_REQUEST_FINISHED " << result->backup_status
+                  << "\n";
+        return;
+      }
+      std::unique_lock<std::mutex> lock(ctx->active_mutex);
+      ctx->active_cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+    result->backup_status =
+        "not executed: workload ended before runtime request";
+  } catch (const std::exception& e) {
+    result->backup_status = std::string("backup exception: ") + e.what();
+  }
+}
+
 void RunOneMode(const SimConfig& config, const std::string& mode,
                 SimResult* result) {
   const auto mode_start = std::chrono::steady_clock::now();
   SimContext ctx;
+  result->backup_requested = config.backup_mode != "off";
+  ctx.backup_coordinator.Enable(result->backup_requested);
   const ModeFeatures features = FeaturesForMode(config, mode);
   result->mode = mode;
   result->enable_partition = features.enable_partition;
@@ -1934,6 +2205,12 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   }
 
   const auto total_start = std::chrono::steady_clock::now();
+  std::thread backup_thread;
+  if (result->backup_requested) {
+    std::cerr << "BACKUP_REQUEST_READY mode=" << config.backup_mode << "\n";
+    backup_thread = std::thread(BackupRequestThread, &ctx, std::cref(config),
+                                result, total_start);
+  }
   if (UseTableActiveWorkload(config)) {
     RunTableActiveWriters(&ctx, config, mode, result);
   } else {
@@ -1946,6 +2223,19 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   ctx.all_done.store(true, std::memory_order_release);
   ctx.active_cv.notify_all();
   for (auto& t : scan_threads) t.join();
+  // Source handles and business coordinators must outlive export/restore.
+  // Manual compaction and CloseDB are deliberately after this join.
+  if (backup_thread.joinable()) backup_thread.join();
+  result->backup_admission_wait_us = ctx.backup_coordinator.admission_wait_us();
+  result->backup_publication_wait_us =
+      ctx.backup_coordinator.publication_wait_us();
+  result->backup_admission_wait_count =
+      ctx.backup_coordinator.admission_wait_count();
+  result->backup_publication_wait_count =
+      ctx.backup_coordinator.publication_wait_count();
+  result->backup_local_pause_us = ctx.backup_coordinator.local_pause_us();
+  result->backup_publication_fence_us =
+      ctx.backup_coordinator.publication_fence_us();
 
   result->delta_l0_precompact = CollectDeltaL0Stats(ctx.db, ctx.delta_cf);
 
@@ -2098,6 +2388,74 @@ void PrintDeltaL0StatsJson(const char* name, const DeltaL0StatsSummary& s,
       << "    \"max_partition_l0_bytes\": "
       << s.max_partition_l0_bytes << "\n"
       << "  }" << (trailing_comma ? "," : "") << "\n";
+}
+
+std::string BackupJsonString(const std::string& value) {
+  std::ostringstream out;
+  out << '"';
+  for (const unsigned char ch : value) {
+    if (ch == '"' || ch == '\\')
+      out << '\\' << ch;
+    else if (ch < 0x20)
+      out << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+          << static_cast<unsigned>(ch);
+    else
+      out << ch;
+  }
+  out << '"';
+  return out.str();
+}
+
+void PrintBackupJson(const SimConfig& config, const SimResult& r) {
+  const auto number = [](const char* key, uint64_t value) {
+    std::cout << "  \"backup_" << key << "\": " << value << ",\n";
+  };
+  const auto string = [](const char* key, const std::string& value) {
+    std::cout << "  \"backup_" << key << "\": " << BackupJsonString(value)
+              << ",\n";
+  };
+  std::cout << "  \"backup_requested\": "
+            << (r.backup_requested ? "true" : "false") << ",\n"
+            << "  \"backup_triggered\": "
+            << (r.backup_triggered ? "true" : "false") << ",\n"
+            << "  \"backup_verified\": "
+            << (r.backup.verified ? "true" : "false") << ",\n";
+  string("mode", config.backup_mode);
+  string("cf", config.backup_cf);
+  string("tables", config.backup_tables);
+  string("status", r.backup_status);
+  string("dir", r.backup.backup.backup_dir);
+  string("restore_dir", r.backup.restore_dir);
+  string("restore_cf", config.restore_cf);
+  string("restore_tables", config.restore_tables);
+  number("restore_reference_entries", r.backup.restore_reference_entries);
+  number("restore_reference_bytes", r.backup.restore_reference_bytes);
+  number("restore_entry_count", r.backup.restored.entry_count);
+  number("restore_target_count", r.backup.restored.target_count);
+  number("restore_file_count", r.backup.restored.file_count);
+  number("trigger_inserted_rows", r.backup_trigger_inserted_rows);
+  number("trigger_completed_cuids", r.backup_trigger_completed_cuids);
+  number("snapshot_sequence", r.backup.backup.snapshot_sequence);
+  number("snapshot_csn", r.backup.backup.snapshot_csn);
+  number("snapshot_xmin", r.backup.backup.xmin);
+  number("reference_entries", r.backup.reference_entries);
+  number("reference_bytes", r.backup.reference_bytes);
+  number("entry_count", r.backup.backup.entry_count);
+  number("target_count", r.backup.backup.target_count);
+  number("file_count", r.backup.backup.file_count);
+  number("acquire_us", r.backup.acquire_us);
+  number("reference_scan_us", r.backup.reference_scan_us);
+  number("context_hold_us", r.backup.context_hold_us);
+  number("total_us", r.backup.backup_total_us);
+  number("restore_us", r.backup.restore_us);
+  number("verify_us", r.backup.verify_us);
+  number("drain_us", r.backup_drain_us);
+  number("admission_wait_us", r.backup_admission_wait_us);
+  number("admission_wait_count", r.backup_admission_wait_count);
+  number("publication_wait_us", r.backup_publication_wait_us);
+  number("publication_wait_count", r.backup_publication_wait_count);
+  number("local_pause_us", r.backup_local_pause_us);
+  number("publication_fence_us", r.backup_publication_fence_us);
 }
 
 void PrintResult(const SimConfig& config, SimResult& r) {
@@ -2279,28 +2637,96 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << std::fixed << std::setprecision(1)
     << r.gdct_manifest_barrier_add_avg_batch_size << ",\n"
     << "  \"gdct_memory_bytes\": " << r.gdct_memory_bytes << ",\n";
+  PrintBackupJson(config, r);
   PrintDeltaL0StatsJson("delta_l0_precompact", r.delta_l0_precompact, true);
   PrintDeltaL0StatsJson("delta_l0_postcompact", r.delta_l0_postcompact, false);
   std::cout << "}\n";
 }
 
+uint64_t ParseBackupNumber(const std::string& value) {
+  if (value.empty() ||
+      value.find_first_not_of("0123456789") != std::string::npos) {
+    throw std::invalid_argument(
+        "backup numeric values must be unsigned decimal integers");
+  }
+  return std::stoull(value);
+}
+
+uint32_t ParseSimulationTableNumber(const std::string& value) {
+  const uint64_t parsed = ParseBackupNumber(value);
+  if (parsed > std::numeric_limits<uint32_t>::max()) {
+    throw std::invalid_argument("table ID/count exceeds uint32");
+  }
+  return static_cast<uint32_t>(parsed);
+}
+
 SimConfig ParseArgs(int argc, char** argv) {
   SimConfig c;
+  std::set<std::string> backup_args;
+  bool explicit_db_root = false;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     auto pos = arg.find('=');
-    if (pos == std::string::npos || arg.rfind("--", 0) != 0) continue;
+    if (pos == std::string::npos || arg.rfind("--", 0) != 0) {
+      if (arg.rfind("--backup_", 0) == 0 || arg.rfind("--restore_", 0) == 0) {
+        throw std::invalid_argument(
+            "backup/restore arguments require --key=value");
+      }
+      continue;
+    }
     std::string key = arg.substr(2, pos - 2);
     std::string val = arg.substr(pos + 1);
-    if (key == "db_root") c.db_root = val;
-    else if (key == "mode") c.mode = val;
+    if (key.rfind("backup_", 0) == 0 || key.rfind("restore_", 0) == 0) {
+      if (!backup_args.insert(key).second) {
+        throw std::invalid_argument("duplicate backup/restore argument: " +
+                                    key);
+      }
+      if (key == "backup_mode")
+        c.backup_mode = val;
+      else if (key == "backup_cf")
+        c.backup_cf = val;
+      else if (key == "backup_tables")
+        c.backup_tables = val;
+      else if (key == "restore_cf")
+        c.restore_cf = val;
+      else if (key == "restore_tables")
+        c.restore_tables = val;
+      else if (key == "backup_after_ms")
+        c.backup_after_ms = ParseBackupNumber(val);
+      else if (key == "backup_jitter_ms")
+        c.backup_jitter_ms = ParseBackupNumber(val);
+      else if (key == "backup_seed")
+        c.backup_seed = ParseBackupNumber(val);
+      else if (key == "backup_trigger_file")
+        c.backup_trigger_file = val;
+      else if (key == "backup_reference_max_bytes")
+        c.backup_reference_max_bytes = ParseBackupNumber(val);
+      else if (key == "backup_drain_timeout_ms")
+        c.backup_drain_timeout_ms = ParseBackupNumber(val);
+      else if (key == "backup_cudesc") {
+        if (val != "true" && val != "false") {
+          throw std::invalid_argument("backup_cudesc must be true or false");
+        }
+        c.backup_cudesc = val == "true";
+      } else
+        throw std::invalid_argument("unknown backup/restore argument: " + key);
+      continue;
+    }
+    if (key == "db_root") {
+      c.db_root = val;
+      explicit_db_root = true;
+    } else if (key == "mode")
+      c.mode = val;
     else if (key == "vanilla_workload_cf") c.vanilla_workload_cf = val;
     else if (key == "archive_log_dir") c.archive_log_dir = val;
     else if (key == "workload_model") c.workload_model = val;
     else if (key == "table_assignment") c.table_assignment = val;
-    else if (key == "table_id") c.table_id_base = std::stoul(val);
-    else if (key == "table_id_base") c.table_id_base = std::stoul(val);
-    else if (key == "table_count") c.table_count = std::stoul(val);
+    else if (key == "table_id")
+      c.table_id_base = ParseSimulationTableNumber(val);
+    else if (key == "table_id_base")
+      c.table_id_base = ParseSimulationTableNumber(val);
+    else if (key == "table_count")
+      c.table_count = ParseSimulationTableNumber(val);
     else if (key == "cuid_count") c.cuid_count = std::stoull(val);
     else if (key == "num_cuids") c.cuid_count = std::stoull(val);
     else if (key == "rows_per_cuid") c.rows_per_cuid = std::stoul(val);
@@ -2434,6 +2860,141 @@ SimConfig ParseArgs(int argc, char** argv) {
     std::cerr << "--scan_threads must be > 0 when --scans_per_cuid > 0\n";
     std::exit(1);
   }
+  if (c.backup_mode != "off" && c.backup_mode != "local" &&
+      c.backup_mode != "upstream") {
+    throw std::invalid_argument("backup_mode must be off, local or upstream");
+  }
+  if (c.backup_mode == "off") {
+    if (backup_args.size() > backup_args.count("backup_mode")) {
+      throw std::invalid_argument(
+          "backup options require backup_mode=local or upstream");
+    }
+    return c;
+  }
+  if (!explicit_db_root || c.db_root.empty()) {
+    throw std::invalid_argument(
+        "runtime backup demo requires an explicit fresh db_root");
+  }
+  if (c.mode != "vanilla" && c.mode != "partition" && c.mode != "gdct_only" &&
+      c.mode != "gdct") {
+    throw std::invalid_argument(
+        "runtime backup requires one explicit workload mode");
+  }
+  if (c.vanilla_workload_cf != "delta") {
+    throw std::invalid_argument(
+        "backup demo requires delta workload; default historical workload uses "
+        "28B keys");
+  }
+  if (c.backup_cf != "default" && c.backup_cf != "delta" &&
+      c.backup_cf != "both") {
+    throw std::invalid_argument(
+        "explicit backup_cf=default, delta or both is required");
+  }
+  if (c.backup_cf != "delta" && !c.backup_cudesc) {
+    throw std::invalid_argument(
+        "default/both backup requires backup_cudesc=true (synthetic metadata)");
+  }
+  if (c.backup_reference_max_bytes == 0 || c.backup_drain_timeout_ms == 0 ||
+      c.backup_drain_timeout_ms > 86400000 || c.backup_after_ms > 86400000 ||
+      c.backup_jitter_ms > 86400000) {
+    throw std::invalid_argument(
+        "backup limits: reference bytes > 0, drain in [1,86400000] ms, "
+        "delay/jitter <= 86400000 ms");
+  }
+  const uint64_t table_end =
+      static_cast<uint64_t>(c.table_id_base) + c.table_count;
+  if (table_end > (1ULL << 32))
+    throw std::invalid_argument("table ID range overflows uint32");
+  if (c.backup_tables.empty())
+    throw std::invalid_argument(
+        "explicit backup_tables=list or all is required");
+  if (c.backup_tables != "all") {
+    std::set<uint32_t> ids;
+    size_t start = 0;
+    do {
+      const size_t end = c.backup_tables.find(',', start);
+      const uint64_t id =
+          ParseBackupNumber(c.backup_tables.substr(start, end - start));
+      if (id < c.table_id_base || id >= table_end ||
+          !ids.insert(static_cast<uint32_t>(id)).second) {
+        throw std::invalid_argument(
+            "backup table IDs must be unique and within configured catalog");
+      }
+      if (end == std::string::npos) break;
+      start = end + 1;
+    } while (true);
+    c.backup_table_ids.assign(ids.begin(), ids.end());
+  }
+  if (!backup_args.count("restore_cf")) c.restore_cf = c.backup_cf;
+  if (c.restore_cf != "default" && c.restore_cf != "delta" &&
+      c.restore_cf != "both") {
+    throw std::invalid_argument("restore_cf must be default, delta or both");
+  }
+  if (c.backup_cf != "both" && c.restore_cf != c.backup_cf) {
+    throw std::invalid_argument("restore_cf must be included in backup_cf");
+  }
+  if (c.restore_tables.empty()) {
+    throw std::invalid_argument(
+        "restore_tables must be a nonempty list or all");
+  }
+  std::vector<uint32_t> restore_ids;
+  if (c.restore_tables == "all") {
+    if (c.backup_tables == "all") {
+      for (uint64_t id = c.table_id_base; id < table_end; ++id) {
+        restore_ids.push_back(static_cast<uint32_t>(id));
+      }
+    } else {
+      restore_ids = c.backup_table_ids;
+    }
+  } else {
+    std::set<uint32_t> ids;
+    size_t start = 0;
+    do {
+      const size_t end = c.restore_tables.find(',', start);
+      const uint64_t id =
+          ParseBackupNumber(c.restore_tables.substr(start, end - start));
+      if (id < c.table_id_base || id >= table_end ||
+          (c.backup_tables != "all" &&
+           !std::binary_search(c.backup_table_ids.begin(),
+                               c.backup_table_ids.end(),
+                               static_cast<uint32_t>(id))) ||
+          !ids.insert(static_cast<uint32_t>(id)).second) {
+        throw std::invalid_argument(
+            "restore table IDs must be unique and included in backup_tables");
+      }
+      if (end == std::string::npos) break;
+      start = end + 1;
+    } while (true);
+    restore_ids.assign(ids.begin(), ids.end());
+  }
+  for (const auto id : restore_ids) {
+    if (c.restore_cf != "delta") {
+      c.restore_targets.push_back({TableBackupColumnFamily::kDefault, {1, id}});
+    }
+    if (c.restore_cf != "default") {
+      c.restore_targets.push_back({TableBackupColumnFamily::kDelta, {1, id}});
+    }
+  }
+  if (backup_args.count("backup_trigger_file")) {
+    if (c.backup_trigger_file.empty() || backup_args.count("backup_after_ms") ||
+        backup_args.count("backup_jitter_ms")) {
+      throw std::invalid_argument(
+          "nonempty backup_trigger_file is exclusive with delay/jitter");
+    }
+    if (std::filesystem::exists(c.backup_trigger_file)) {
+      throw std::invalid_argument(
+          "backup trigger file must be created after workload starts");
+    }
+  }
+  // OpenDB's historical behavior deletes its source path. Backup demos must
+  // refuse a pre-existing source DB before any filesystem mutation.
+  const auto source_path = std::filesystem::path(c.db_root) / c.mode;
+  if (std::filesystem::symlink_status(source_path).type() !=
+      std::filesystem::file_type::not_found) {
+    throw std::invalid_argument(
+        "backup demo source path must not already exist: " +
+        source_path.string());
+  }
   return c;
 }
 
@@ -2442,7 +3003,13 @@ SimConfig ParseArgs(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   using namespace ROCKSDB_NAMESPACE;
-  SimConfig config = ParseArgs(argc, argv);
+  SimConfig config;
+  try {
+    config = ParseArgs(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << "Invalid arguments: " << e.what() << "\n";
+    return 2;
+  }
 
   std::cerr << "Config: cuid_count=" << config.cuid_count
             << " rows_per_cuid=" << config.rows_per_cuid
@@ -2495,6 +3062,14 @@ int main(int argc, char** argv) {
             << " archive_log_dir=" << config.archive_log_dir
             << " mode=" << config.mode << "\n";
 
+  // Enabled backup accepts only one mode, so it has an unambiguous result
+  // and failure exit status; normal benchmark mode selection stays unchanged.
+  if (config.backup_mode != "off") {
+    auto r = std::make_unique<SimResult>();
+    RunOneMode(config, config.mode, r.get());
+    PrintResult(config, *r);
+    return r->backup.verified && r->data_errors.load() == 0 ? 0 : 1;
+  }
   const bool run_all = (config.mode == "all");
   if (run_all || config.mode == "vanilla") {
     auto r = std::make_unique<SimResult>();

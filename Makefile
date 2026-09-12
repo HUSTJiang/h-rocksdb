@@ -627,6 +627,7 @@ STRESS_OBJECTS =  $(patsubst %.cc, $(OBJ_DIR)/%.o, $(STRESS_LIB_SOURCES))
 # Exclude build_version.cc -- a generated source file -- from all sources.  Not needed for dependencies
 ALL_SOURCES  = $(filter-out util/build_version.cc, $(LIB_SOURCES)) $(TEST_LIB_SOURCES) $(MOCK_LIB_SOURCES) $(GTEST_DIR)/gtest/gtest-all.cc
 ALL_SOURCES += $(TOOL_LIB_SOURCES) $(BENCH_LIB_SOURCES) $(CACHE_BENCH_LIB_SOURCES) $(ANALYZER_LIB_SOURCES) $(STRESS_LIB_SOURCES)
+ALL_SOURCES += tools/gdct_simulation_backup.cc
 ALL_SOURCES += $(TEST_MAIN_SOURCES) $(TOOL_MAIN_SOURCES) $(BENCH_MAIN_SOURCES)
 ALL_SOURCES += $(ROCKSDB_PLUGIN_SOURCES) $(ROCKSDB_PLUGIN_TESTS)
 
@@ -1307,7 +1308,10 @@ librocksdb_env_basic_test.a: $(OBJ_DIR)/env/env_basic_test.o $(LIB_OBJECTS) $(TE
 db_bench: $(OBJ_DIR)/tools/db_bench.o $(BENCH_OBJECTS) $(TESTUTIL) $(LIBRARY)
 	$(AM_LINK)
 
-gdct_simulation_bench: $(OBJ_DIR)/tools/gdct_simulation_bench.o $(LIBRARY)
+gdct_simulation_bench: $(OBJ_DIR)/tools/gdct_simulation_bench.o $(OBJ_DIR)/tools/gdct_simulation_backup.o $(LIBRARY)
+	$(AM_LINK)
+
+gdct_simulation_backup_coordinator_test: $(OBJ_DIR)/tools/gdct_simulation_backup_coordinator_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 trace_analyzer: $(OBJ_DIR)/tools/trace_analyzer.o $(ANALYZE_OBJECTS) $(TOOLS_LIBRARY) $(LIBRARY)
@@ -1589,6 +1593,12 @@ checkpoint_test: $(OBJ_DIR)/utilities/checkpoint/checkpoint_test.o $(TEST_LIBRAR
 	$(AM_LINK)
 
 table_backup_test: $(OBJ_DIR)/utilities/table_backup/table_backup_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+table_backup_fault_test: $(OBJ_DIR)/utilities/table_backup/table_backup_fault_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+table_backup_crash_test: $(OBJ_DIR)/utilities/table_backup/table_backup_crash_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 cache_simulator_test: $(OBJ_DIR)/utilities/simulator_cache/cache_simulator_test.o $(TEST_LIBRARY) $(LIBRARY)
