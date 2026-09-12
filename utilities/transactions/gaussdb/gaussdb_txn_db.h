@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
+
 #include "logging/logging.h"
 #include "utilities/transactions/csnlog/csnlog.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
@@ -41,6 +44,29 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   virtual Status Close() override;
 
+  Status NewTableBackupContextProvider(
+      const GaussdbTableBackupProviderOptions& options,
+      std::unique_ptr<TableBackupContextProvider>* provider) override;
+
+  // Shared admission for normal publications, exclusive drain for the local
+  // backup fallback. Nested calls on the same thread are supported; normal
+  // transactions remain concurrent when no local backup is active.
+  class BackupPublicationScope {
+   public:
+    explicit BackupPublicationScope(GaussdbTxnDB* db);
+    ~BackupPublicationScope();
+    BackupPublicationScope(const BackupPublicationScope&) = delete;
+    BackupPublicationScope& operator=(const BackupPublicationScope&) = delete;
+   private:
+    GaussdbTxnDB* db_;
+  };
+  Status PausePublicationsForBackup(uint64_t timeout_ms);
+  void ResumePublicationsAfterBackup();
+  void RecordIncompleteBackupPublication(const Status& error);
+  void PinCsnLogForTableBackup() { db_impl_->lsn_csn_log_.PinForTableBackup(); }
+  void UnpinCsnLogForTableBackup() { db_impl_->lsn_csn_log_.UnpinForTableBackup(); }
+  CSNLOGCtlData* TEST_GetCsnLog() { return &db_impl_->lsn_csn_log_; }
+
   Status Initialize(const std::vector<size_t>& compaction_enabled_cf_indices,
                     const std::vector<ColumnFamilyHandle*>& handles) override;
 
@@ -70,11 +96,13 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   Iterator* NewBackupIterator(const ReadOptions& options,
                               ColumnFamilyHandle* column_family,
                               GaussdbTxn* txn,
-                              SequenceNumber expected_snapshot);
+                              SequenceNumber expected_snapshot,
+                              bool reject_unresolved = false);
 
   Status ValidateBackupReadView(const ReadOptions& options,
                                 const GaussdbTxn* txn,
-                                SequenceNumber expected_snapshot) const;
+                                SequenceNumber expected_snapshot,
+                                bool local_history_pinned = false) const;
 
   // mapping transaction's unprepare_seq to its commit csn when commit
   void AddCommitted(const std::vector<SequenceNumber>& unprepare_seqs,
@@ -262,6 +290,12 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   std::function<Xid()> get_oldest_xid_callback_;
 
  private:
+  std::mutex backup_publication_mutex_;
+  std::condition_variable backup_publication_cv_;
+  size_t backup_active_publications_ = 0;
+  bool backup_publications_paused_ = false;
+  Status backup_publication_failure_;
+
   friend class GaussdbTxnCommitPreReleaseCallback;
   friend class GaussdbTxnWritePreReleaseCallback;
   friend class GaussdbTxnSnapshotChecker;

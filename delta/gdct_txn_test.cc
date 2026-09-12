@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <limits>
@@ -34,6 +35,22 @@
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
+
+class TestBackupSourceLease final : public GaussdbTableBackupSourceLease {
+ public:
+  ~TestBackupSourceLease() override {
+    if (on_destroy) on_destroy();
+  }
+  Status Revalidate() const override {
+    return on_revalidate ? on_revalidate() : Status::OK();
+  }
+  Status SnapshotAcquired(SequenceNumber sequence) override {
+    return on_snapshot ? on_snapshot(sequence) : Status::OK();
+  }
+  std::function<void()> on_destroy;
+  std::function<Status()> on_revalidate;
+  std::function<Status(SequenceNumber)> on_snapshot;
+};
 
 void AppendBigEndian32(std::string* dst, uint32_t value) {
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -173,11 +190,13 @@ class GDCTTxnTest : public TransactionTestBase {
     options.xlog_db_id = 1;
 
     ReopenWithDeltaColumnFamily();
+    EXPECT_OK(DestroyDir(env, dbname + "/table-backups"));
   }
 
   ~GDCTTxnTest() override {
     SyncPoint::GetInstance()->DisableProcessing();
     SyncPoint::GetInstance()->ClearAllCallBacks();
+    EXPECT_OK(DestroyDir(env, dbname + "/table-backups"));
     for (auto* handle : handles_) {
       delete handle;
     }
@@ -281,6 +300,43 @@ class GDCTTxnTest : public TransactionTestBase {
   }
 
   CommitSequenceNumber GetCurrentCsn() const { return csn_.load(); }
+
+  GaussdbTableBackupProviderOptions BackupProviderOptions(
+      GaussdbTableBackupProtection mode,
+      std::function<void(TestBackupSourceLease*)> configure = {}) {
+    GaussdbTableBackupProviderOptions result;
+    result.protection = mode;
+    result.acquire_source =
+        [this, configure](
+            const DeltaKeyLayoutTableBackupRuntimeRequest& request,
+            std::unique_ptr<GaussdbTableBackupSourceLease>* output) {
+          auto lease = std::make_unique<TestBackupSourceLease>();
+          lease->read_options = GetReadOptions();
+          for (const auto& scope : request.scopes) {
+            if (scope.mode != TableBackupSelectionMode::kExplicit) {
+              return Status::NotSupported("test has no authoritative catalog");
+            }
+            for (const auto& table : scope.tables) {
+              lease->targets.push_back(
+                  {scope.column_family, table, "test-schema"});
+            }
+          }
+          if (configure) configure(lease.get());
+          *output = std::move(lease);
+          return Status::OK();
+        };
+    return result;
+  }
+
+  DeltaKeyLayoutTableBackupRuntimeRequest BackupRequest(const std::string& id) {
+    DeltaKeyLayoutTableBackupRuntimeRequest request;
+    request.options.backup_root = dbname + "/table-backups";
+    request.options.backup_id = id;
+    request.scopes.push_back({TableBackupColumnFamily::kDelta,
+                              TableBackupSelectionMode::kExplicit,
+                              {{1, 1}}});
+    return request;
+  }
 
   CommitSequenceNumber GetNextCsn() { return csn_.fetch_add(1); }
 
@@ -1323,6 +1379,10 @@ TEST_F(GDCTTxnTest, ParallelThreadsCommitAndRollbackDifferentCUIDsDoNotCrossCont
       result->status = Status::Busy("BeginTransaction returned null");
       return;
     }
+    // This tests transaction isolation, not zero-wait lock admission. The
+    // fixture's 0 ms default can fail on a transient lock-manager mutex even
+    // when the two CUIDs do not conflict.
+    txn->SetLockTimeout(1000);
     Status s = txn->SetName(std::to_string(xid));
     if (s.ok()) txn->SetSnapshot();
     if (s.ok()) s = txn->SetCsnForValidation(snapshot_csn);
@@ -1343,6 +1403,7 @@ TEST_F(GDCTTxnTest, ParallelThreadsCommitAndRollbackDifferentCUIDsDoNotCrossCont
       result->status = Status::Busy("BeginTransaction returned null");
       return;
     }
+    txn->SetLockTimeout(1000);
     Status s = txn->SetName(std::to_string(xid));
     if (s.ok()) txn->SetSnapshot();
     if (s.ok()) s = txn->SetCsnForValidation(snapshot_csn);
@@ -1850,6 +1911,313 @@ TEST_F(GDCTTxnTest, BackupReadViewPinsOneSnapshotForDefaultAndDelta) {
 
   view.reset();
   delete backup_txn;
+}
+
+TEST_F(GDCTTxnTest, LocalBackupProviderBlocksPublicationThroughFinalDirectory) {
+  const std::string key = MakeDeltaKey(1, 1, 890, 1, 1);
+  std::unique_ptr<Transaction> initial(BeginNamedTxn(890));
+  ASSERT_OK(initial->Put(delta_cf_, key, "memtable-value"));
+  ASSERT_OK(initial->Put(handles_[0], key.substr(0, 16), "cudesc-value"));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(initial.get(), 890), kInvalidCsn);
+  initial.reset();
+  auto request = BackupRequest("local-publication");
+  request.scopes.push_back({TableBackupColumnFamily::kDefault,
+                           TableBackupSelectionMode::kExplicit, {{1, 1}}});
+  std::promise<void> waiting;
+  auto waiting_future = waiting.get_future();
+  std::future<Status> writer;
+  bool released_after_publish = false;
+  bool first_snapshot = true;
+  SyncPoint::GetInstance()->SetCallBack(
+      "GaussdbTxnDB::BackupPublication:Waiting",
+      [&](void*) { waiting.set_value(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto provider_options = BackupProviderOptions(
+      GaussdbTableBackupProtection::kLocalConservative,
+      [&](TestBackupSourceLease* lease) {
+        lease->on_destroy = [&] {
+          released_after_publish =
+              env->FileExists(request.options.backup_root + "/" +
+                              request.options.backup_id)
+                  .ok();
+        };
+        lease->on_snapshot = [&](SequenceNumber) {
+          if (!first_snapshot) return Status::OK();
+          first_snapshot = false;
+          writer = std::async(std::launch::async, [&] {
+            std::unique_ptr<Transaction> txn(BeginNamedTxn(891));
+            Status s =
+                txn->Put(delta_cf_, MakeDeltaKey(1, 1, 891, 1, 1), "late");
+            return s.ok() ? txn->CommitWithCsn(GetNextCsn()) : s;
+          });
+          return waiting_future.wait_for(std::chrono::seconds(5)) ==
+                         std::future_status::ready
+                     ? Status::OK()
+                     : Status::TimedOut("writer did not enter gate");
+        };
+      });
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(
+      NewGaussdbTableBackupContextProvider(db, provider_options, &provider));
+  TableBackupResult result;
+  Status backup = TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+      db, handles_[0], delta_cf_, provider.get(), request, &result);
+  Status write =
+      writer.valid() ? writer.get() : Status::Aborted("writer not started");
+  ASSERT_OK(backup);
+  ASSERT_OK(write);
+  EXPECT_TRUE(released_after_publish);
+  EXPECT_EQ(result.entry_count, 2U);
+  EXPECT_EQ(result.column_family_count, 2U);
+
+  // A second request must capture a new S and include the completed writer.
+  TableBackupResult second;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+      db, nullptr, delta_cf_, provider.get(), BackupRequest("local-second"),
+      &second));
+  EXPECT_GT(second.snapshot_sequence, result.snapshot_sequence);
+  EXPECT_EQ(second.entry_count, 2U);
+}
+
+TEST_F(GDCTTxnTest, UpstreamBackupProviderAllowsWritesAndPinsLocalHistory) {
+  const std::string key = MakeDeltaKey(1, 1, 892, 1, 1);
+  ASSERT_NE(CommitBaselineValue(key, "baseline", 892), kInvalidCsn);
+  auto* csnlog = static_cast_with_check<GaussdbTxnDB>(db)->TEST_GetCsnLog();
+  SequenceNumber original_truncate = csnlog->GetTruncateLsn();
+  // This fixture stands in for an upstream lease: oldest xid stays fixed,
+  // and the only later commit gets CSN >= the acquired C.
+  auto opts = BackupProviderOptions(
+      GaussdbTableBackupProtection::kUpstreamManaged,
+      [&](TestBackupSourceLease* lease) {
+        lease->on_snapshot = [&](SequenceNumber) {
+          csnlog->EnableCsnlogTruncate(true);
+          csnlog->TruncateCSNLOG(original_truncate + 1);
+          if (csnlog->GetTruncateLsn() != original_truncate) {
+            return Status::Aborted("backup CSNLog pin was revoked");
+          }
+          std::unique_ptr<Transaction> txn(BeginNamedTxn(893));
+          Status s = txn->Put(delta_cf_, MakeDeltaKey(1, 1, 893, 1, 1), "late");
+          return s.ok() ? txn->CommitWithCsn(GetNextCsn()) : s;
+        };
+      });
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  TableBackupResult result;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+      db, nullptr, delta_cf_, provider.get(), BackupRequest("upstream"),
+      &result));
+  EXPECT_EQ(result.entry_count, 1U);
+}
+
+TEST_F(GDCTTxnTest, LocalBackupRejectsUnresolvedVersionsAndCanRetry) {
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 894, 1, 1), "base", 894),
+            kInvalidCsn);
+  std::unique_ptr<Transaction> pending(BeginNamedTxn(895));
+  ASSERT_OK(pending->Put(delta_cf_, MakeDeltaKey(1, 1, 895, 1, 1), "pending"));
+  ASSERT_OK(pending->FlushWriteBufferToDB());
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(
+      db,
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative),
+      &provider));
+  auto request = BackupRequest("unresolved");
+  TableBackupResult result;
+  for (int prepared = 0; prepared != 2; ++prepared) {
+    request.options.backup_id = prepared ? "unresolved-prepared" : "unresolved";
+    if (prepared) {
+      ASSERT_OK(pending->Prepare());
+    }
+    Status s = TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+        db, nullptr, delta_cf_, provider.get(), request, &result);
+    EXPECT_TRUE(s.IsBusy()) << s.ToString();
+    EXPECT_TRUE(env->FileExists(request.options.backup_root + "/" +
+                                request.options.backup_id)
+                    .IsNotFound());
+  }
+  ASSERT_OK(pending->Rollback());
+  pending.reset();
+  request.options.backup_id = "unresolved-retry";
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+      db, nullptr, delta_cf_, provider.get(), request, &result));
+  EXPECT_EQ(result.entry_count, 1U);
+}
+
+TEST_F(GDCTTxnTest, LocalBackupDrainIncludesPostWriteGDCTPublication) {
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 896, 1, 1), "base", 896),
+            kInvalidCsn);
+  std::promise<void> in_gap;
+  auto in_gap_future = in_gap.get_future();
+  std::promise<void> resume;
+  auto resume_future = resume.get_future();
+  SyncPoint::GetInstance()->SetCallBack(
+      "GaussdbTxn::CommitWithoutPrepare:BeforeGDCTPublication", [&](void*) {
+        in_gap.set_value();
+        resume_future.wait();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto writer = std::async(std::launch::async, [&] {
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(897));
+    Status s = txn->Put(delta_cf_, MakeDeltaKey(1, 1, 897, 1, 1), "new");
+    return s.ok() ? txn->CommitWithCsn(GetNextCsn()) : s;
+  });
+  const bool reached_gap = in_gap_future.wait_for(std::chrono::seconds(5)) ==
+                           std::future_status::ready;
+  auto opts =
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative);
+  opts.publication_drain_timeout_ms = 10;
+  std::unique_ptr<TableBackupContextProvider> provider;
+  Status creation = NewGaussdbTableBackupContextProvider(db, opts, &provider);
+  std::unique_ptr<TableBackupRuntimeContext> context;
+  Status acquisition = creation.ok()
+                           ? provider->Acquire(BackupRequest("gap"), &context)
+                           : creation;
+  resume.set_value();
+  Status write = writer.get();
+  ASSERT_TRUE(reached_gap);
+  ASSERT_OK(creation);
+  EXPECT_TRUE(acquisition.IsBusy()) << acquisition.ToString();
+  EXPECT_EQ(context, nullptr);
+  ASSERT_OK(write);
+  ASSERT_OK(provider->Acquire(BackupRequest("gap-retry"), &context));
+}
+
+TEST_F(GDCTTxnTest, BackupSourceFailureReleasesLocalProtection) {
+  auto opts =
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative);
+  opts.acquire_source = [](const DeltaKeyLayoutTableBackupRuntimeRequest&,
+                           std::unique_ptr<GaussdbTableBackupSourceLease>*) {
+    return Status::Aborted("source unavailable");
+  };
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  std::unique_ptr<TableBackupRuntimeContext> context;
+  EXPECT_TRUE(
+      provider->Acquire(BackupRequest("source-fail"), &context).IsAborted());
+  ASSERT_NE(
+      CommitBaselineValue(MakeDeltaKey(1, 1, 898, 1, 1), "after-fail", 898),
+      kInvalidCsn);
+  FlushDeltaCF();  // background work was resumed as well
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(
+      db,
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative),
+      &provider));
+  ASSERT_OK(provider->Acquire(BackupRequest("source-retry"), &context));
+}
+
+TEST_F(GDCTTxnTest, BackupSourceInvalidationPreventsPublication) {
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 899, 1, 1), "base", 899),
+            kInvalidCsn);
+  bool valid = true;
+  auto opts = BackupProviderOptions(
+      GaussdbTableBackupProtection::kLocalConservative,
+      [&](TestBackupSourceLease* lease) {
+        lease->on_revalidate = [&] {
+          return valid ? Status::OK() : Status::Aborted("lease expired");
+        };
+      });
+  auto request = BackupRequest("invalidated");
+  request.options.validate_key = [&](const TableBackupTableIdentity&,
+                                     TableBackupColumnFamily, const Slice&) {
+    valid = false;
+    return Status::OK();
+  };
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  TableBackupResult result;
+  EXPECT_TRUE(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+                  db, nullptr, delta_cf_, provider.get(), request, &result)
+                  .IsAborted());
+  EXPECT_TRUE(env->FileExists(request.options.backup_root + "/" +
+                              request.options.backup_id)
+                  .IsNotFound());
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 900, 1, 1), "after", 900),
+            kInvalidCsn);
+}
+
+TEST_F(GDCTTxnTest, BackupHistoryPinsNestAndLocalBackupDoesNotNest) {
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 901, 1, 1), "base", 901),
+            kInvalidCsn);
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(
+      db, BackupProviderOptions(GaussdbTableBackupProtection::kUpstreamManaged),
+      &provider));
+  std::unique_ptr<TableBackupRuntimeContext> first, second;
+  ASSERT_OK(provider->Acquire(BackupRequest("pin-1"), &first));
+  ASSERT_OK(provider->Acquire(BackupRequest("pin-2"), &second));
+  auto* csnlog = static_cast_with_check<GaussdbTxnDB>(db)->TEST_GetCsnLog();
+  const SequenceNumber before = csnlog->GetTruncateLsn();
+  first.reset();
+  csnlog->TruncateCSNLOG(before + 1);
+  EXPECT_EQ(csnlog->GetTruncateLsn(), before);
+  EXPECT_FALSE(GetHotspotManager()->HasPendingGDCTFlush());
+  second.reset();
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(
+      db,
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative),
+      &provider));
+  ASSERT_OK(provider->Acquire(BackupRequest("exclusive-1"), &first));
+  EXPECT_TRUE(
+      provider->Acquire(BackupRequest("exclusive-2"), &second).IsBusy());
+  first.reset();
+  ASSERT_OK(provider->Acquire(BackupRequest("exclusive-retry"), &second));
+}
+
+TEST_F(GDCTTxnTest,
+       BackupProviderRejectsInvalidSourceAndIncompletePublication) {
+  auto opts =
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative,
+                            [](TestBackupSourceLease* lease) {
+                              lease->read_options.snapshot_csn = kInvalidCsn;
+                            });
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  std::unique_ptr<TableBackupRuntimeContext> context;
+  EXPECT_TRUE(provider->Acquire(BackupRequest("bad-csn"), &context)
+                  .IsInvalidArgument());
+  opts = BackupProviderOptions(
+      GaussdbTableBackupProtection::kLocalConservative,
+      [](TestBackupSourceLease* lease) {
+        lease->on_snapshot = [](SequenceNumber) {
+          return Status::Aborted("snapshot handoff failed");
+        };
+      });
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  EXPECT_TRUE(
+      provider->Acquire(BackupRequest("bad-handoff"), &context).IsAborted());
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 902, 1, 1), "after", 902),
+            kInvalidCsn);
+  auto* gaussdb = static_cast_with_check<GaussdbTxnDB>(db);
+  gaussdb->RecordIncompleteBackupPublication(
+      Status::IOError("GDCT publish failed"));
+  opts =
+      BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative);
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  Status s = provider->Acquire(BackupRequest("incomplete"), &context);
+  EXPECT_TRUE(s.IsAborted()) << s.ToString();
+  EXPECT_EQ(context, nullptr);
+  // A rejected backup must not leave publication admission closed.
+  ASSERT_NE(
+      CommitBaselineValue(MakeDeltaKey(1, 1, 903, 1, 1), "after-reject", 903),
+      kInvalidCsn);
+}
+
+TEST_F(GDCTTxnTest, LocalBackupRetentionSurvivesUpstreamXminAdvancing) {
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 904, 1, 1), "retained", 904),
+            kInvalidCsn);
+  auto opts = BackupProviderOptions(GaussdbTableBackupProtection::kLocalConservative,
+      [&](TestBackupSourceLease* lease) {
+        lease->on_snapshot = [&](SequenceNumber) {
+          oldest_xid_getter_.RefreshOldestXid(1000);
+          return Status::OK();
+        };
+      });
+  std::unique_ptr<TableBackupContextProvider> provider;
+  ASSERT_OK(NewGaussdbTableBackupContextProvider(db, opts, &provider));
+  TableBackupResult result;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+      db, nullptr, delta_cf_, provider.get(), BackupRequest("xmin-moves"), &result));
+  EXPECT_EQ(result.entry_count, 1U);
+  EXPECT_LT(result.xmin, oldest_xid_getter_.GetOldestXid());
 }
 
 TEST_F(GDCTTxnTest, ReopenRebuildsFileRefsFromExistingSsts) {

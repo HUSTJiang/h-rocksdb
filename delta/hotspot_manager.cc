@@ -170,6 +170,9 @@ void HotspotManager::SetScheduleDeltaWorkCallback(
 }
 
 bool HotspotManager::HasPendingGDCTFlush() const {
+  if (table_backup_history_pins_.load(std::memory_order_acquire) != 0) {
+    return false;
+  }
   if (!live_file_refs_ready_.load(std::memory_order_acquire)) {
     return false;
   }
@@ -1059,6 +1062,7 @@ void HotspotManager::RecoverLiveFileRefs() {
 }
 
 void HotspotManager::PruneObsoleteBarriersIfNeeded() {
+  std::lock_guard<std::mutex> backup_lock(backup_prune_mutex_);
   while (HasPendingGDCTFlush()) {
     const uint64_t requested_epoch =
         prune_requested_epoch_.load(std::memory_order_acquire);
@@ -1151,6 +1155,20 @@ GDCTRuntimeStats HotspotManager::GetRuntimeStats() const {
 
 uint64_t HotspotManager::ApproximateMemoryUsage() const {
   return delete_table_.ApproximateMemoryUsage();
+}
+
+void HotspotManager::PinHistoryForTableBackup() {
+  std::lock_guard<std::mutex> lock(backup_prune_mutex_);
+  table_backup_history_pins_.fetch_add(1, std::memory_order_release);
+}
+
+void HotspotManager::UnpinHistoryForTableBackup() {
+  {
+    std::lock_guard<std::mutex> lock(backup_prune_mutex_);
+    assert(table_backup_history_pins_.load() > 0);
+    table_backup_history_pins_.fetch_sub(1, std::memory_order_release);
+  }
+  MarkPruneDirty();
 }
 
 void HotspotManager::MarkPruneDirty() {

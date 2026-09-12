@@ -22,6 +22,8 @@
 namespace ROCKSDB_NAMESPACE {
 
 class TransactionDBMutexFactory;
+class TableBackupContextProvider;
+struct GaussdbTableBackupProviderOptions;
 
 enum TxnDBWritePolicy {
   WRITE_COMMITTED = 0,  // write only the committed data
@@ -405,6 +407,10 @@ struct DeadlockPath {
 
 class TransactionDB : public StackableDB {
  public:
+  virtual Status NewTableBackupContextProvider(
+      const GaussdbTableBackupProviderOptions&,
+      std::unique_ptr<TableBackupContextProvider>*);
+
   // Optimized version of ::Write that receives more optimization request such
   // as skip_concurrency_control.
   using StackableDB::Write;

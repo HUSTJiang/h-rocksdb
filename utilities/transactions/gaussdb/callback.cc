@@ -7,7 +7,8 @@ namespace ROCKSDB_NAMESPACE {
 GaussdbTxnReadCallback::GaussdbTxnReadCallback(
     GaussdbTxnDB* db, SequenceNumber snapshot, CommitSequenceNumber csn,
     SequenceNumber oldest_lsn,
-    const std::map<SequenceNumber, size_t>& unprep_seqs)
+    const std::map<SequenceNumber, size_t>& unprep_seqs,
+    bool reject_unresolved)
     // Pass our last uncommitted seq as the snapshot to the parent class to
     // ensure that the parent will not prematurely filter out own writes. We
     // will do the exact comparison against snapshots in IsVisibleFullCheck
@@ -17,9 +18,25 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
       unprep_seqs_(unprep_seqs),
       snapshot_(snapshot),
       csn_(csn),
-      oldest_lsn_(oldest_lsn) {}
+      oldest_lsn_(oldest_lsn),
+      reject_unresolved_(reject_unresolved) {}
 
 bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
+  if (reject_unresolved_) {
+    if (!backup_status_.ok()) return false;
+    CommitSequenceNumber csn;
+    backup_status_ = gaussdb_->GetCommitSeqeunceNumber(seq, csn);
+    if (!backup_status_.ok()) return false;
+    if (CSNIsAborted(csn)) return false;
+    if (CSNIsFrozen(csn)) return true;
+    if (!CSNIsCommitted(csn)) {
+      backup_status_ = Status::Busy(
+          "local backup encountered unresolved transaction at sequence " +
+          std::to_string(seq));
+      return false;
+    }
+    return GetCSN(csn) < csn_;
+  }
   // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
   // in unprep_seqs, we have to check if seq is equal to prep_seq or any of
   // the prepare_batch_cnt seq nums after it.

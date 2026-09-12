@@ -33,6 +33,8 @@ enum class TableBackupColumnFamily : uint8_t {
 // is part of the backup format and must remain stable.
 constexpr char kDeltaKeyLayoutTableBackupCodecId[] =
     "gaussdb.fixed-be32-db-table-u64-cuid-u32-offset-u64-udseq.v1";
+constexpr char kCUDescKeyLayoutTableBackupCodecId[] =
+    "gaussdb.fixed-be32-db-table-u64-cuid.v1";
 
 struct TableBackupTableIdentity {
   uint32_t db_id = 0;
@@ -48,6 +50,22 @@ struct TableBackupTableIdentity {
   }
 };
 
+struct TableBackupTargetIdentity {
+  TableBackupColumnFamily column_family = TableBackupColumnFamily::kDefault;
+  TableBackupTableIdentity table;
+
+  bool operator==(const TableBackupTargetIdentity& other) const {
+    return column_family == other.column_family && table == other.table;
+  }
+
+  bool operator<(const TableBackupTargetIdentity& other) const {
+    return table < other.table ||
+           (!(other.table < table) &&
+            static_cast<uint8_t>(column_family) <
+                static_cast<uint8_t>(other.column_family));
+  }
+};
+
 // All ranges are half-open [begin, end). When end_is_infinite is true, `end`
 // is ignored and the range extends to the end of the column family.
 struct TableBackupKeyRange {
@@ -56,13 +74,10 @@ struct TableBackupKeyRange {
   bool end_is_infinite = false;
 };
 
-// RocksDB has no table catalog. For this low-level spec, the caller must
-// resolve every selected table to its complete key domains in both column
-// families before invoking Create(). An empty default range list means the
-// schema has no default-CF key domain; it must not be used merely because the
-// table happens to contain no rows. Phase 1 always requires delta_ranges to
-// contain the table's one full canonical delta range, even when that range
-// currently has no rows.
+// Legacy two-CF resolved form. New code should prefer
+// ResolvedTableBackupTarget so a request can select the CF independently for
+// every table. Empty ranges mean that CF is not selected, rather than that the
+// selected table happens to contain no rows.
 struct ResolvedTableBackupSpec {
   TableBackupTableIdentity table;
   std::string key_codec_id;
@@ -71,14 +86,29 @@ struct ResolvedTableBackupSpec {
   std::vector<TableBackupKeyRange> delta_ranges;
 };
 
-// A table using the fixed binary key layout used by the current delta
-// workload in both column families:
-//   db_id[4] | table_id[4] | cuid[8] | offset[4] | udseq[8], big-endian.
-//
-// The engine derives the complete [table-prefix, prefix-successor) range for
-// both default and delta. The input list must still come from a stable catalog
-// view; key-range scanning cannot discover empty tables.
+// The physical unit consumed by the RocksDB backup engine. A selected target
+// always names exactly one column family and one logical table. Its ranges
+// describe the complete key domain for that target, including an empty table.
+struct ResolvedTableBackupTarget {
+  TableBackupColumnFamily column_family = TableBackupColumnFamily::kDefault;
+  TableBackupTableIdentity table;
+  std::string key_codec_id;
+  std::string schema_fingerprint;
+  std::vector<TableBackupKeyRange> ranges;
+};
+
+// Legacy convenience form selecting the same identity in both CFs. New code
+// should use DeltaKeyLayoutTableBackupTarget. Delta keys use the complete 28B
+// layout while default/CUDesc keys share its BE32(db_id)|BE32(table_id)
+// prefix. The engine derives the same prefix range, then validates default as
+// the exact 16B CUDesc layout and delta as the exact 28B delta layout.
 struct DeltaKeyLayoutTableBackupSpec {
+  TableBackupTableIdentity table;
+  std::string schema_fingerprint;
+};
+
+struct DeltaKeyLayoutTableBackupTarget {
+  TableBackupColumnFamily column_family = TableBackupColumnFamily::kDefault;
   TableBackupTableIdentity table;
   std::string schema_fingerprint;
 };
@@ -132,13 +162,28 @@ struct TableBackupOptions {
       validate_key;
 };
 
-// A request submitted while the DB is already serving traffic. A subset
-// request carries explicit table identities. For an all-tables request the
-// list must be empty; the provider enumerates the authoritative catalog while
-// holding its catalog/DDL guard.
+enum class TableBackupSelectionMode : uint8_t {
+  kExplicit = 0,
+  kAll = 1,
+};
+
+// One runtime selection scope. kExplicit requires a non-empty, duplicate-free
+// table list. kAll requires an empty list and asks the provider to enumerate
+// that CF's complete authoritative catalog under its catalog/DDL guard.
+struct DeltaKeyLayoutTableBackupScope {
+  TableBackupColumnFamily column_family = TableBackupColumnFamily::kDefault;
+  TableBackupSelectionMode mode = TableBackupSelectionMode::kExplicit;
+  std::vector<TableBackupTableIdentity> tables;
+};
+
+// A request submitted while the DB is already serving traffic. `scopes` is
+// the v2 representation and may select default-only, delta-only, or different
+// tables in each CF. When scopes is empty, the legacy tables/all_tables fields
+// retain their v1 meaning and select both CFs.
 struct DeltaKeyLayoutTableBackupRuntimeRequest {
   TableBackupOptions options;
   std::vector<TableBackupTableIdentity> tables;
+  std::vector<DeltaKeyLayoutTableBackupScope> scopes;
 };
 
 // Per-request RAII state returned by TableBackupContextProvider. In addition
@@ -149,11 +194,15 @@ class TableBackupRuntimeContext : public TableBackupReadView {
  public:
   ~TableBackupRuntimeContext() override = default;
 
-  // The complete, schema-fingerprinted table set resolved under the same
-  // catalog guard as the read view. The reference must remain stable for the
-  // lifetime of this context.
+  // V2 providers override this and return exactly the requested physical
+  // targets. The reference must remain stable for this context's lifetime.
+  virtual const std::vector<DeltaKeyLayoutTableBackupTarget>&
+  resolved_targets() const;
+
+  // Compatibility hook for v1 providers. When resolved_targets() is empty,
+  // the runtime entry point expands each legacy descriptor to both CFs.
   virtual const std::vector<DeltaKeyLayoutTableBackupSpec>& resolved_tables()
-      const = 0;
+      const;
 };
 
 // The provider object may be long-lived, but Acquire() must build a fresh
@@ -169,12 +218,67 @@ class TableBackupContextProvider {
       std::unique_ptr<TableBackupRuntimeContext>* context) = 0;
 };
 
+enum class GaussdbTableBackupProtection : uint8_t {
+  // Drain and block local transaction publication for the ENTIRE backup,
+  // pause flush/compaction, and pin CSNLog/GDCT history. Unresolved versions
+  // encountered by the scan fail with Busy instead of consulting/waiting on
+  // upstream transactions. This is a conservative local fallback, NOT proof
+  // that an upstream/global CSN boundary is complete.
+  kLocalConservative = 0,
+  // The source lease guarantees publication completeness, an active-reader
+  // xmin/data-version pin and stable catalog/DDL. Local writes may continue.
+  // CSNLog and GDCT pruning are still pinned locally as defense in depth.
+  kUpstreamManaged = 1,
+};
+
+// Acquired anew on each request, before the provider creates its transaction
+// and RocksDB snapshot. The provider owns this lease through final fsync.
+// In local mode it supplies C/xmin and explicit stable physical identities;
+// in upstream mode it additionally owns the upstream guards described above.
+// Neither mode derives a safe global C from CSNLog or permits concurrent DDL,
+// raw root-DB writes, ingestion, XLOG replay, or administrative maintenance.
+class GaussdbTableBackupSourceLease {
+ public:
+  virtual ~GaussdbTableBackupSourceLease() = default;
+  ReadOptions read_options;
+  std::vector<DeltaKeyLayoutTableBackupTarget> targets;
+  virtual Status Revalidate() const = 0;
+
+  // Called once after S has been captured. An upstream implementation may
+  // release its short publication fence here, retaining all history/DDL pins.
+  virtual Status SnapshotAcquired(SequenceNumber /*sequence*/) {
+    return Status::OK();
+  }
+};
+
+struct GaussdbTableBackupProviderOptions {
+  GaussdbTableBackupProtection protection =
+      GaussdbTableBackupProtection::kLocalConservative;
+  // Bounds waiting for in-flight local transaction publications, not the
+  // subsequent background-job drain or total backup duration.
+  uint64_t publication_drain_timeout_ms = 5000;
+  std::function<Status(const DeltaKeyLayoutTableBackupRuntimeRequest&,
+                       std::unique_ptr<GaussdbTableBackupSourceLease>*)>
+      acquire_source;
+};
+
+// Creates a reusable provider, NOT a snapshot. DB must outlive the provider
+// and every request context. Use explicit targets without a catalog; kAll
+// still requires authoritative enumeration by acquire_source. Hooks must not
+// write to this DB or start a nested local backup while local protection is
+// held. No automatic fallback from upstream mode to local mode is performed.
+Status NewGaussdbTableBackupContextProvider(
+    TransactionDB* db, const GaussdbTableBackupProviderOptions& options,
+    std::unique_ptr<TableBackupContextProvider>* provider);
+
 struct TableBackupResult {
   std::string backup_dir;
   SequenceNumber snapshot_sequence = 0;
   CommitSequenceNumber snapshot_csn = kInvalidCsn;
   Xid xmin = kInvalidXid;
   uint64_t table_count = 0;
+  uint64_t target_count = 0;
+  uint64_t column_family_count = 0;
   uint64_t file_count = 0;
   uint64_t entry_count = 0;
   uint64_t logical_bytes = 0;
@@ -183,17 +287,25 @@ struct TableBackupResult {
 struct TableRestoreOptions {
   std::string backup_dir;
 
-  // Empty means all tables recorded in BACKUP_META.
+  // V2 target selection. Empty means all recorded targets unless the legacy
+  // `tables` selector below is non-empty.
+  std::vector<TableBackupTargetIdentity> targets;
+
+  // Legacy selector: selects every recorded CF target for each listed table.
+  // It is mutually exclusive with `targets`. Both empty means restore all.
   std::vector<TableBackupTableIdentity> tables;
 
   // Phase-1 restore only supports identity mapping into physically pristine
-  // default and delta column families. The caller must keep the DB offline
-  // (no reads, writes, snapshots, DDL, or compactions) for the whole call.
+  // selected column families. Unselected CFs need not be pristine or bound,
+  // but the caller must keep the DB offline (no reads, writes, snapshots, DDL,
+  // or compactions) for the whole call.
   bool require_pristine_column_families = true;
 };
 
 struct TableRestoreResult {
   uint64_t table_count = 0;
+  uint64_t target_count = 0;
+  uint64_t column_family_count = 0;
   uint64_t file_count = 0;
   uint64_t entry_count = 0;
 };
@@ -211,15 +323,21 @@ class TableBackupEngine {
       const DeltaKeyLayoutTableBackupRuntimeRequest& request,
       TableBackupResult* result);
 
-  // Convenience entry point for the fixed binary layout described by
-  // DeltaKeyLayoutTableBackupSpec. It derives identical canonical table
-  // ranges for default and delta and validates every scanned key against the
-  // exact 28-byte codec. Both column families must report bytewise-compatible
-  // comparator order using BytewiseComparator's stable name.
+  // Legacy convenience entry point selecting both CFs for every identity. It
+  // derives identical canonical prefix ranges, validates default as 16-byte
+  // CUDesc and delta as 28-byte delta keys, and requires bytewise order.
   static Status CreateForDeltaKeyLayoutTables(
       DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
       TableBackupReadView* read_view,
       const std::vector<DeltaKeyLayoutTableBackupSpec>& tables,
+      const TableBackupOptions& options, TableBackupResult* result);
+
+  // V2 fixed-prefix entry point. Each target independently selects one CF.
+  // A handle may be null when that CF is not selected by any target.
+  static Status CreateForDeltaKeyLayoutTargets(
+      DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
+      TableBackupReadView* read_view,
+      const std::vector<DeltaKeyLayoutTableBackupTarget>& targets,
       const TableBackupOptions& options, TableBackupResult* result);
 
   // Creates <backup_root>/<backup_id> through an adjacent .inprogress
@@ -231,8 +349,16 @@ class TableBackupEngine {
                        const TableBackupOptions& options,
                        TableBackupResult* result);
 
-  // Restores all or a selected subset of the recorded tables. Non-empty SSTs
-  // for default and delta are installed by one IngestExternalFiles() call.
+  // V2 low-level entry point. Only handles referenced by `targets` are
+  // required. Every target must contain at least one complete range.
+  static Status CreateTargets(
+      DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
+      TableBackupReadView* read_view,
+      const std::vector<ResolvedTableBackupTarget>& targets,
+      const TableBackupOptions& options, TableBackupResult* result);
+
+  // Restores all or a selected subset of recorded physical targets. Non-empty
+  // SSTs for all selected CFs are installed by one IngestExternalFiles() call.
   static Status Restore(DB* db, ColumnFamilyHandle* default_cf,
                         ColumnFamilyHandle* delta_cf,
                         const TableRestoreOptions& options,
@@ -261,5 +387,12 @@ TableBackupKeyRange MakeDeltaTableBackupRange(uint32_t db_id,
                                               uint32_t table_id);
 bool DeltaKeyBelongsToTable(const Slice& key,
                             const TableBackupTableIdentity& table);
+bool CUDescKeyBelongsToTable(const Slice& key,
+                             const TableBackupTableIdentity& table);
+
+// Checks the shared BE32(db_id)|BE32(table_id) prefix. Unlike the delta
+// helper, this accepts the shorter default/CUDesc key layout.
+bool TablePrefixKeyBelongsToTable(const Slice& key,
+                                  const TableBackupTableIdentity& table);
 
 }  // namespace ROCKSDB_NAMESPACE

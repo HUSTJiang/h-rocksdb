@@ -1,47 +1,59 @@
 # 单 RocksDB 指定表全量备份与恢复设计
 
-> 文档状态：Draft v1.3（实现进度版 + 运行期按请求备份设计）
+> 文档状态：Draft v1.6（列族可选 + 运行期双模式保护）
 >
 > 目标分支：`port/delta`
 >
-> 日期：2026-08-24
+> 日期：2026-09-12；快速阅读：[总体方案与进展](table_backup_restore_overview.md)
 > 适用列族：`default`、`delta`
 
 ## 1. 先看这页：方案与实现进度
 
 ### 1.1 方案一句话说明
 
-业务运行期间收到备份请求后，把指定表转换成 `default`、`delta` 上的 Key Range，在**请求到来后新取得的同一个逻辑快照**上扫描这些范围，重新生成只含目标表数据的外部 SST，最后用 `BACKUP_META` 描述并原子发布；恢复时再按表选择 SST，校验后批量 ingest 到目标 RocksDB。
+业务运行期间收到备份请求后，把每个用户选择的 `(列族, db_id, table_id)` 转换成 Key Range，在**请求到来后新取得的同一个逻辑快照**上只扫描这些目标，重新生成只含目标数据的外部 SST，最后用 `BACKUP_META` 描述并原子发布；恢复时再按同样的目标粒度选择 SST，校验后批量 ingest 到目标 RocksDB。
 
 ```text
 运行中收到请求
-  → 表 ID / 全表清单
-  → 每张表的 default + delta Key Range
+  → 选择 default / delta，以及各自的表 ID 或 ALL
+  → 每个 (CF, db_id, table_id) 的 Key Range
   → 每个请求只取得一次 {snapshot_lsn, snapshot_csn, xmin}
-  → 扫描两个 CF，生成 table × CF 专用 SST
+  → 只扫描被选择的 CF/range，生成 table × CF 专用 SST
   → 写 BACKUP_META，目录 rename 发布
   → 在全新且离线的目标库中按表恢复
 ```
 
-这里的“全量”是目标表在一个逻辑快照时刻的完整可见 KV，不是复制源 SST、WAL、内部版本链或 GDCT barrier。备份请求**不与 DB open 或业务启动绑定**，也不能复用启动时创建的旧 snapshot；备份点是该请求成功取得统一 read view 的时刻。短暂建立 publication fence 后，普通 DML 应继续运行，snapshot/GC pin 与 DDL guard 则保持到备份发布完成。
+这里的“全量”是每个被选中 `(CF, db_id, table_id)` 在一个读视图下的完整可见 KV，不是“强制把同一 ID 在所有 CF 都备份”，也不是复制源 SST、WAL、内部版本链或 GDCT barrier。备份请求**不与 DB open 或业务启动绑定**，也不能复用启动时创建的旧 snapshot。上层保障模式在取得一致的 C/S 后允许普通 DML 继续运行，历史版本和 DDL 保护保持到备份发布完成；本地保守模式则在整个备份期间阻塞本实例事务发布并暂停后台回收，不能据此宣称上层全局事务边界已经完整。
+
+典型请求可以是：
+
+```text
+default only:  (default, db=1, table=CUDesc-A)
+delta only:    (delta,   db=1, table=Data-B)
+混合请求:      (default, db=1, table=CUDesc-A)
+               (delta,   db=1, table=Data-B)
+同 ID 双 CF:   只有调用方明确同时列出两个目标时才成立
+```
 
 ### 1.2 当前做到哪里
 
 | 模块 | 当前状态 | 简单说明 |
 | --- | --- | --- |
-| 固定 workload 表范围 | **已完成** | 从 `(db_id, table_id)` 自动生成两个 CF 的 `[prefix, PrefixSuccessor(prefix))` |
-| 双 CF 一致快照扫描 | **数据面已完成** | default/delta 共用一个借入的 `TableBackupReadView`；尚缺请求级 fence/GC/DDL 上下文提供者 |
+| Delta 表范围 | **已完成** | 从 `(db_id, table_id)` 自动生成 `[prefix, PrefixSuccessor(prefix))` |
+| CUDesc 表范围 | **已完成** | key 为 `dbid|tableid|cuid`（16B），前 8 字节与 delta 相同；使用相同表前缀范围，并按 CUDesc 完整键长度校验 |
+| 列族/表独立选择 | **已完成** | 最小目标是 `(CF, db_id, table_id)`；支持 default-only、delta-only、混合不同表和显式同 ID 双 CF |
+| 统一快照扫描 | **数据面已完成** | 所选 CF/range 共用一个读视图；新增 provider 自行创建请求级事务和 Snapshot，外部 DDL/事务保证通过 lease 接入 |
 | 专用备份 SST | **已完成** | 一份 SST 只属于一个 `table × CF × range-shard`，含归属、统计和 CRC32C 校验 |
 | `BACKUP_META` 与原子发布 | **已完成** | versioned metadata；只有最终目录 rename 后才算成功备份 |
-| 指定表/全部已记录表恢复 | **最小版已完成** | 只支持原 ID，目标 default/delta 必须整体 pristine，调用期间保持离线 |
+| 指定目标/全部已记录目标恢复 | **列族可选最小版已完成** | 只支持原 ID；只要求本次实际恢复的 CF 满足 pristine，未选 CF 可不传 handle 且不受检查，调用期间保持离线 |
 | 运行期按请求协调层 | **接口已完成** | 每个请求即时 Acquire 一次上下文并由 RAII 持有；不能在启动阶段缓存快照 |
-| 生产级上下文 provider | **待接入** | 仓库没有现成的 publication fence、GC/xmin pin 和逻辑 DDL guard，需由上层事务/目录系统实现 |
-| catalog/真正 `ALL_TABLES` | **待接入** | 运行期接口已支持 provider 返回全表清单；权威枚举仍需真实 catalog，不能扫 key 猜测，否则会漏空表 |
+| GaussDB 上下文 provider | **双模式实现已补充** | 本地保守模式阻塞事务发布并暂停后台回收；上层模式持有外部 lease 并允许并发写。两者都保留 CSNLog/GDCT 历史；真实上层 lease/DDL guard 待接入，见 [总体介绍](table_backup_restore_overview.md) |
+| catalog/真正 `ALL_TABLES` | **待接入** | `ALL` 必须按 CF 由 provider 权威枚举，包括空表；当前尚未找到逻辑表、CUDesc 表与 Delta 表的目录映射，不能扫 key 猜测 |
 | 生产恢复闭环 | **未完成** | RestoreGate、CUID reservation、commit/ready marker、启动 reconciliation 尚未交付 |
 
-本轮验证结果：`table_backup_test` 24/24 通过，其中 4 个是新增的运行期请求测试；GaussDB 的双 CF 固定快照用例也通过。
+当前工作区的专项验证结果是 `table_backup_test` **30/30 通过**，GaussDB 的 `BackupReadViewPinsOneSnapshotForDefaultAndDelta` 也通过。新增用例覆盖 CUDesc 16B key、default-only、delta-only、两个 CF 选择不同表、同 ID 双 CF 独立 codec/统计、只恢复一个物理 target，以及 scoped runtime 请求在请求到达后只 Acquire 一次快照。旧 v1 metadata 的解码兼容代码已实现，但仍应补一份由旧版本真实产物生成的长期兼容 fixture。
 
-所以目前已经具备“业务运行中收到请求 → 当场 Acquire 一次上下文 → 生成可按表恢复的双 CF 备份”的执行入口。普通 RocksDB provider 可以在 `Acquire()` 中现场调用 `DB::GetSnapshot()`；本分支的 GaussDB/delta 生产环境仍需接入 publication fence、GC/xmin pin 和 DDL/catalog guard，不能把只有物理 snapshot 的实现当成完整逻辑一致性方案。恢复端也仍未在线化，尚不能幂等跨崩溃收敛。
+所以目前已经具备“业务运行中收到请求 → 当场 Acquire 一次上下文 → 按显式 `(CF, db_id, table_id)` 生成可选择恢复的备份”的数据面。新接口不再自动补齐另一个 CF；旧双 CF 入口只作为兼容 wrapper 保留。普通 RocksDB provider 可以在 `Acquire()` 中现场调用 `DB::GetSnapshot()`；本分支的 GaussDB/delta 生产环境仍需接入 publication fence、GC/xmin pin 和 DDL/catalog guard，不能把只有物理 snapshot 的实现当成完整逻辑一致性方案。恢复端也仍未在线化，尚不能幂等跨崩溃收敛。
 
 ### 1.3 本轮新增与紧接着要做的事
 
@@ -49,11 +61,11 @@
 
 1. 每次备份请求都调用一次 `TableBackupContextProvider::Acquire()`，即时取得本次请求专属的表清单、read view 和稳定性上下文。
 2. 上下文由任务 RAII 持有到最终目录发布完成；失败时释放 transaction/snapshot/guard，绝不跨请求复用。
-3. 所有表、ranges 和两个 CF 共用该次 Acquire 得到的唯一快照。
+3. 所有被选择的目标和 ranges 共用该次 Acquire 得到的唯一快照；只选择一个 CF 时仍按同一规则取得请求级快照。
 4. 在最终目录 rename 前再次 `Revalidate()`，防止快照或外部 guard 在发布前失效。
-5. 已加入运行期 fake provider 测试，证明 provider 可以先于业务请求长期存在，但 snapshot 只在请求内建立；snapshot 后的 default/delta 新写入都不会混入备份。
+5. 已加入运行期 fake provider 测试，证明 provider 可以先于业务请求长期存在，但 snapshot 只在请求内建立；snapshot 后对被选 CF 的新写入不会混入备份。
 
-紧接着的下一步是实现真实 GaussDB provider：由上层事务管理器提供 publication fence 和 active-reader/GC pin，由表目录提供 read guard、schema fingerprint 及全表枚举，再在 `Acquire()` 中创建本请求专用的只读 transaction/snapshot。当前仓库没有这三类生产 hook，因此本轮只定义并验证了 SPI，没有伪造一个“看起来能跑、实际不能封住逻辑可见性窗口”的实现。
+列族可选改造完成后，已补充可直接调用的 GaussDB provider：每次请求通过 source lease 取得 C/xmin 和目标清单，再创建只读 transaction/snapshot。默认本地保守模式持有发布门控、暂停后台 flush/compaction，并保护 CSNLog/GDCT 历史；上层保障模式由外部 lease 提供完整发布和活跃读者保护，允许业务继续写。未决事务在本地模式下报 Busy，不能静默遗漏或等待被自身门控阻塞的提交。真实上层 lease 和权威目录仍待接入；显式 `(CF, db_id, table_id)` 不依赖逻辑 catalog 映射。接口与使用限制见 [总体介绍](table_backup_restore_overview.md)。
 
 本文其余章节保留详细正确性约束。实际公开接口以 [`include/rocksdb/utilities/table_backup.h`](../include/rocksdb/utilities/table_backup.h) 为准，目标态草案不表示对应状态机已经存在。
 
@@ -104,17 +116,19 @@ PingCAP 官方架构文档说明：TiKV backup worker 读取 BackupTS 对应的�
 ### 3.1 长期目标
 
 - 支持显式指定一张或多张表，也支持通过目录枚举全部表。
-- 对每张目标表同时处理 `default` 和 `delta`，不允许静默漏掉某个列族。
+- 列族是请求的一部分；最小选择单位是 `(CF, db_id, table_id)`，不自动增加用户没有选择的列族。
+- 支持 default-only、delta-only、两个 CF 选择不同表，以及由调用方明确选择的同 ID 双 CF 请求。
+- `ALL_TABLES` 按 CF 表达，例如可以只备份 delta 中的全部表；不把 whole-CF blind scan 冒充带空表描述的全表备份。
 - 备份期间允许业务继续写；写入是否属于备份只由统一快照边界决定。
-- 备份产物可再次选择其中部分表进行恢复。
+- 备份产物可再次按 `(CF, db_id, table_id)` 选择其中部分目标进行恢复。
 - 支持原 ID 恢复；设计上支持恢复到新表 ID 的前缀改写。
 - 备份文件损坏、范围配置错误、列族配置不兼容时 fail closed。
-- 两个列族的恢复在崩溃恢复后满足 all-or-nothing。
+- 同一恢复请求实际选中的一个或多个列族在崩溃恢复后满足 all-or-nothing；未选列族不参与也不应被要求为空。
 - 失败任务可诊断，重试不会无意中混入另一个快照时刻。
 
-### 3.2 本次 v1 实际交付范围
+### 3.2 已提交 v1 的实际交付范围
 
-- 保留接收 `vector<ResolvedTableBackupSpec>` 的低层入口；另提供 `CreateForDeltaKeyLayoutTables`，针对当前两个 CF 都使用固定 28B key 的 workload，只接收表身份和 schema 指纹并自动计算 ranges。
+- v1 曾只提供接收 `vector<ResolvedTableBackupSpec>` 的低层入口和 `CreateForDeltaKeyLayoutTables`，并把同一表身份同时展开到 default/delta、两者都按 28B Delta key 校验。当前 v2 已修正该限制；这些旧入口仅作为 source compatibility wrapper 保留。
 - 提供 `CreateForDeltaKeyLayoutTablesAtRuntime`、`TableBackupContextProvider` 和 `TableBackupRuntimeContext`：静态校验通过的每个请求只 Acquire 一次新上下文，并持有到最终目录发布及 backup-root fsync 完成；显式表模式严格核对请求与解析结果，全表模式由 provider 在 guard 下返回完整 descriptor 清单。
 - 低层入口中每张表显式给出 `default_ranges`，并给出与 `(db_id, table_id)` 完全一致的单个 canonical `delta_ranges`；固定布局入口则为两个 CF 都生成同一个 canonical range。
 - 在一个调用方提供的 `TableBackupReadView` 上顺序扫描两个 CF，生成按 `table × CF × range-shard` 归属的外部 SST。
@@ -123,7 +137,17 @@ PingCAP 官方架构文档说明：TiKV backup worker 读取 BackupTS 对应的�
 - 仅支持 source/target 表身份不变的恢复；实现检查整个目标 `default` 和 `delta` CF 无 live SST/live blob file/memtable、DB 无 snapshot，且 GDCT MANIFEST/runtime 表为空，并由调用方保证 CUID allocator 等其余条件和 DB 全程离线。
 - 非空的两个 CF 文件通过一次 `DB::IngestExternalFiles()` 调用导入；某 CF 无文件时不构造空 arg。
 
-### 3.3 本次 v1 明确不交付
+### 3.3 本轮已实现的列族可选范围
+
+- 请求显式携带一个或多个 `TableBackupScope`；每个 scope 固定一个 CF，并选择显式 table IDs 或该 CF 的 `ALL`。
+- 解析后的最小记录改为 `ResolvedTableBackupTarget{cf, table, ranges, codec, schema}`，而不是一张表内固定放 `default_ranges + delta_ranges`。
+- 对显式 ID，default/CUDesc 和 delta 都直接用 `BE32(db_id)||BE32(table_id)` 生成 canonical range，不需要 catalog 中的逻辑表映射。
+- CUDesc 完整 key 按已确认契约为 `dbid[4]|tableid[4]|cuid[8]`，共 16B；表范围和通用归属校验只依赖前 8B，不再要求它长成 28B Delta key。
+- create/manifest/restore 只处理实际选中的 CF；未选择 CF 不要求传有效 handle，也不要求 pristine。
+- 一个请求选择多个 CF 时仍共用一次 `Acquire()` 和同一 read view，恢复时仍用一次 multi-CF ingest 保留请求内原子性。
+- `ALL` 按 CF 由 provider 返回完整 target 列表；在上层 catalog 映射接入前，显式模式先可用，真正 `ALL` 继续 fail closed。
+
+### 3.4 本轮仍明确不交付
 
 - 增量备份、日志备份和 PITR。
 - 恢复内部 RocksDB sequence、事务版本链、WAL、CSNLog 或源 MANIFEST。
@@ -132,8 +156,8 @@ PingCAP 官方架构文档说明：TiKV backup worker 读取 BackupTS 对应的�
 - 在不同 comparator、不同 key codec 或不兼容 schema 间自动转换。
 - 含命名列的 wide-column entity 编码/恢复；v1 只接受 iterator 表示为单一匿名 default 列的值，发现命名列时 fail closed，并将接受的值物化为普通 `Put`。
 - 备份/恢复期间并行执行 DDL。
-- `TableCatalog`、通用 `default` key codec、表名/filter 解析或内置的全部表枚举；当前运行期 SPI 可接收 provider 枚举结果，但仓库本身没有权威目录实现，只内置已确认的固定 28B workload codec。空 catalog 的全表备份也暂不支持。
-- 真实 GaussDB `TableBackupContextProvider`，以及它所需的 publication fence、GC/xmin active-reader pin 和逻辑 DDL/catalog guard；当前只交付协调接口和生命周期约束。
+- `TableCatalog`、表名/filter 解析、逻辑表自动展开为 CUDesc/Delta 物理目标，或内置的按 CF 全部表枚举；当前运行期 SPI 可接收 provider 枚举结果，但仓库本身没有找到权威目录映射。空 catalog 的全表备份也暂不支持。
+- 真实 GaussDB 上层 source lease（完整提交边界、active-reader pin、逻辑 DDL/catalog guard）；已有双模式 provider 和本地保守保护，不等同于生产上层契约已验证。
 - source→target ID/prefix rewrite。
 - 在线 `RestoreGate`、事务/compaction drain、DB open 时的 serving block。
 - `__table_restore_meta`、commit/ready marker、确定性 operation id、幂等 retry 与启动 reconciliation。
@@ -149,12 +173,13 @@ RocksDB 只看到按 comparator 排序的用户 key。它没有表目录，也�
 
 - 全部可备份表的枚举；
 - 表名到稳定逻辑标识的解析；
-- 每个表在每个列族上的 Key Range；
+- 名称或逻辑对象如何展开为一个或多个 `(CF, db_id, table_id)`；
+- 每个 CF 的完整表清单（`ALL` 模式必须包括空表）；
 - 可选的 schema blob/fingerprint 与前缀改写规则。
 
-本次引擎层保留一个低级接口，允许调用方直接传入已解析的 `ResolvedTableBackupSpec`。此外，当前 workload 的 key layout 已明确时，可以走固定 codec 的高层薄封装，只传入表身份，由引擎生成 ranges。这两种入口都不会假装能从 RocksDB 自动发现表；表清单仍来自调用方的稳定 catalog/config 视图。
+但显式请求并不需要等待 catalog 接入：调用方只要直接给出 `(CF, db_id, table_id)`，引擎就能根据下面已确认的两个 key codec 生成范围。只有表名解析、一个逻辑表自动展开成哪些 CUDesc/Delta 目标，以及按 CF 的 `ALL` 枚举必须来自稳定 catalog/config 视图；这几件事不能由 RocksDB 扫描现有 key 推断。
 
-### 4.2 `delta` 表范围可以在本仓库内精确构造
+### 4.2 CUDesc 与 Delta 都可以从前 8B 精确构造表范围
 
 [`delta/delta_key.h`](../delta/delta_key.h) 定义的真实用户键为：
 
@@ -171,9 +196,22 @@ range = [P, PrefixSuccessor(P))
 
 `PrefixSuccessor` 从末尾找到第一个非 `0xff` 字节，加一并截断其后字节；若整个前缀均为 `0xff`，上界为无穷。范围构造、边界比较和 key 归属检查必须使用目标列族 comparator，而不是直接假设 `memcmp`；内置 delta codec 仅在 comparator 与该大端布局兼容时启用。
 
-当前仓库中的 `gdct_simulation_bench` 在 workload 使用 `default` CF 时，原样复用上述 28B Delta key；因此对这个**已确认的固定 workload**，default 和 delta 都可用同一个 8B 表前缀。`CreateForDeltaKeyLayoutTables` 会为两个 CF 自动填入同一个 canonical range，固定写入版本化 codec id，并要求两个 CF 都使用 `BytewiseComparator`；扫描和恢复校验都要求 key 恰为 28B 且能反解出相同 `(db_id, table_id)`。这避免了仅凭“前 8B 碰巧相同”而夹带 malformed key。
+业务方现已确认 `default` 中 CUDesc 的完整 key 为：
 
-这不等于仓库已经拥有任意生产 default-CF 的通用 codec。若真实 schema 的 heap/index/partition 使用多个物理 relid、不同前缀域或不同长度，仍必须由上层 `DefaultTableKeyCodec`/catalog 为一张逻辑表返回全部范围，或者继续调用低层 `Create` 并传入完整 `default_ranges` 与可选归属 callback。不能从当前出现的 key 样本反推这些 domain。
+```text
+dbid[4] | tableid[4] | cuid[8]
+```
+
+其中 `dbid/tableid` 与 Delta 使用相同的大端编码。因此两种 CF 的一张物理表都使用同一个 8B 前缀和同一个范围公式：
+
+```text
+P = BE32(dbid) || BE32(tableid)
+range = [P, PrefixSuccessor(P))
+```
+
+二者只在前缀之后不同：CUDesc key 是 16B，Delta key 是 28B。范围构造只依赖 key 的 8B 表前缀。通用 `TablePrefixKeyBelongsToTable()` 因此接受任意至少 8B 且前缀匹配的 key；固定布局备份入口使用更严格的 CF 专属 codec：default 必须是 16B CUDesc key，delta 必须是 28B Delta key。这样既不再把 default 错当成 28B，也不会让畸形 CUDesc key 靠前缀蒙混通过。
+
+这个结论解决了“给定物理 CF 和数值表 ID，如何生成 range”，不等于解决 catalog 映射。若一个上层逻辑对象对应多个 CUDesc 表或 Delta 表 ID，仍由上层展开成多个独立 `(CF, db_id, table_id)` 目标；引擎不假设两个 CF 中相同 table ID 具有业务关联。
 
 ### 4.3 一致性不只有 RocksDB sequence
 
@@ -225,24 +263,36 @@ sequence-0 文件写入 `FileMetaData` 时，`smallest_seqno/largest_seqno` 仍�
 
 新建 RocksDB 实例可满足物理/GDCT 初始条件，因此目标态可把备份中的任意表子集恢复到新库；恢复器在 ready 前还必须持久化 CUID allocator 的保留状态。放宽约束需要先把 `GDCTKey` 扩为 `(dbid, relid, cuid)`，或提供全生命周期可证明的全局 CUID 隔离/重写方案，属于后续独立设计项。
 
-本次 v1 检查两个目标 CF 没有 live SST、live blob file、memtable entry 或 live snapshot，并拒绝非空的 GDCT MANIFEST/runtime 表；但它**没有**检查或保留上层 CUID namespace，也没有覆盖所有可能并发变化的原子 `RestoreGate`/`ReserveRestoredCUIDs()`。因此需要恢复的 delta 表集合必须在一次调用中选全；第一次实际安装非空 SST 后目标 CF 已不再 pristine，不能用第二次调用追加（若所选表两个 CF 都为空，本次没有 marker，空恢复不会改变 pristine 状态）。更重要的是，在集成层持久化保证恢复 CUID 永不复用之前，不能据此恢复成功状态直接开放 GDCT 业务。
+本轮只检查实际恢复的 CF 没有 live SST、live blob file、memtable entry 或 live snapshot；若包含 delta，还拒绝非空的 GDCT MANIFEST/runtime 表。未选择的 default 或 delta 不参与检查。但它**没有**检查或保留上层 CUID namespace，也没有覆盖所有可能并发变化的原子 `RestoreGate`/`ReserveRestoredCUIDs()`。因此需要恢复的 delta target 必须在一次调用中选全；第一次实际安装非空 delta SST 后该 CF 已不再 pristine，不能用第二次调用追加。更重要的是，在集成层持久化保证恢复 CUID 永不复用之前，不能据此恢复成功状态直接开放 GDCT 业务。
 
 ## 5. 语义定义
 
 ### 5.1 选择语义
 
 ```text
-EXPLICIT_TABLES: 指定若干稳定 TableIdentity
-ALL_TABLES:      由同一 catalog snapshot 枚举所有用户表
+EXPLICIT_TABLES(cf): 指定该 CF 中若干稳定 TableIdentity
+ALL_TABLES(cf):      由同一 catalog snapshot 枚举该 CF 的全部用户表
 ```
 
-`TableIdentity` 至少包含 `dbid + relid`，表名仅用于展示和用户选择。使用数值 ID 的原因是名称可以重命名，最终范围由 ID/codec 决定。
+一次请求由一个或多个 CF scope 组成，每个 scope 只能在 `EXPLICIT_TABLES` 与 `ALL_TABLES` 中选择一种模式。`TableIdentity` 至少包含 `dbid + relid`，表名仅用于展示和用户选择。最小且唯一的目标身份是 `(cf, dbid, relid)`；相同 `(dbid, relid)` 出现在不同 CF 时是两个目标，只有请求同时列出它们时才都备份。
 
-目标态中“选择全部表”和“选择若干表”走完全相同的管线。本次 v1 引擎内部没有 catalog 枚举：低层入口仍由调用方自行枚举，`all_tables=true` 只记录其意图；新增运行期入口则要求 identity 列表为空，并由注入的 provider 在外部 catalog guard 下返回每张表的完整 descriptor。两条路径都拒绝缺少逐表 range plan 和归属元数据的 blind whole-CF scan。
+以下请求都合法：
+
+```text
+scopes = [{cf=default, tables=[CUDesc-1, CUDesc-2]}]
+scopes = [{cf=delta,   tables=[Data-7]}]
+scopes = [{cf=default, tables=[CUDesc-1]},
+          {cf=delta,   tables=[Data-7, Data-8]}]
+scopes = [{cf=delta,   mode=ALL}]
+scopes = [{cf=default, mode=ALL},
+          {cf=delta,   tables=[Data-7]}]
+```
+
+目标态中“选择全部表”和“选择若干表”在解析后走完全相同的扫描管线。显式模式可直接从请求 identity 生成 range，不依赖 catalog 中 CUDesc/Delta/逻辑表映射。`ALL` 模式必须由 provider 在 catalog guard 下按该 CF 返回包含空表的完整 descriptor；两种模式都拒绝把 blind whole-CF scan 当作可逐表恢复的 `ALL_TABLES`。
 
 ### 5.2 数据语义
 
-对于每个选中表和列族，备份包含快照时刻普通读操作能够看到的全部 `(user_key, value)`：
+对于每个选中的 `(CF, db_id, table_id)`，备份包含快照时刻普通读操作能够看到的全部 `(user_key, value)`：
 
 - 每个 user key 最多输出一次；
 - MergeOperand 被解析为最终值，再以 `Put` 写入备份 SST；
@@ -260,9 +310,9 @@ ALL_TABLES:      由同一 catalog snapshot 枚举所有用户表
 EMPTY_RANGE_ONLY + IDENTITY_OR_PREFIX_REWRITE
 ```
 
-本次 v1 实际只提供 `WHOLE_COLUMN_FAMILIES_PRISTINE + IDENTITY` 的受限接口：实现检查目标两个 CF 没有 live SST/live blob file/memtable 且 DB 没有 snapshot，调用方还必须保证更强的 pristine/GDCT 条件并全程保持 DB 离线。它不提供 default-only 既有库特例，不提供 range-level restore，也不提供 prefix rewrite。
+已提交 v1 实际只提供 `WHOLE_COLUMN_FAMILIES_PRISTINE + IDENTITY` 的受限双 CF 接口。当前 v2 仍是 whole-selected-CF pristine：只检查此次实际恢复的 CF，没有被选中的 CF 不需要 handle、也不要求为空。调用方仍必须保证更强的 pristine/GDCT 条件并全程保持 DB 离线；当前仍不提供 range-level restore 或 prefix rewrite。
 
-目标态才考虑：常规请求同时恢复 `default/delta` 且目标为新建实例；只有 schema/目录明确声明目标表永久不使用 delta 时，低级 default-only 接口才允许已有库中的 `PHYSICALLY_PRISTINE_RANGE`。该检查要求整个声明范围不存在任何内部版本、point/range tombstone、memtable、live SST overlap 或 compaction output；仅仅普通查询为空不够。
+目标态才考虑把 whole-CF 限制放宽成 `PHYSICALLY_PRISTINE_RANGE`。该检查要求整个声明范围不存在任何内部版本、point/range tombstone、memtable、live SST overlap 或 compaction output；仅仅普通查询为空不够。delta 仍受 4.5 节更强的 GDCT/CUID 全局约束，不能因为本次只选 delta 中的一张表就把检查缩成普通 range empty。
 
 不提供普通 `OVERWRITE`：外部 SST 即使覆盖同名 key，也不会删除“目标存在但备份不存在”的 key，最终状态不是备份快照。未来的 `REPLACE` 必须通过影子 DB/CF 或一个包含 range clear 与 ingest 的新原子协议实现，不能用“先 DeleteRange，再 ingest”冒充原子替换。
 
@@ -270,16 +320,15 @@ EMPTY_RANGE_ONLY + IDENTITY_OR_PREFIX_REWRITE
 
 ```text
                       ┌─────────────────────────────┐
-table names / all ───▶│ TableCatalog + TableKeyCodec│
+CF scopes / ids / all ─▶│ TableCatalog + TableKeyCodec│
                       └──────────────┬──────────────┘
-                                     │ ResolvedTableSpec
+                                     │ ResolvedTableTarget[]
                                      ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ TableBackupEngine                                               │
 │  acquire one pinned {snapshot_lsn, snapshot_csn, xmin, ddl_epoch}│
-│       ├─ default visible range iterator ─▶ default SstFileWriter │
-│       └─ delta   visible range iterator ─▶ delta SstFileWriter   │
-│                                            + CUID collector      │
+│       └─ each selected (CF, table, range):                       │
+│          visible iterator ─▶ CF-specific writer (+ delta CUID)   │
 │  files + meta complete ─▶ checksums ─▶ atomic directory publish │
 └─────────────────────────────────────────────────────────────────┘
                                      │
@@ -295,7 +344,7 @@ table names / all ───▶│ TableCatalog + TableKeyCodec│
 
 | 组件 | 职责 |
 | --- | --- |
-| `TableCatalog` | 在一个 DDL/catalog snapshot 上解析显式表或枚举全部表，提供 schema fingerprint |
+| `TableCatalog` | 解析名称/逻辑对象，或在一个 DDL/catalog snapshot 上按 CF 枚举全部表，提供 schema fingerprint |
 | `TableKeyCodec` | 为 `table × CF` 生成范围、验证 key 归属、生成 rewrite rule |
 | `BackupReadView` | RAII 持有事务 snapshot LSN、CSN、xmin/GC pin 和 catalog guard |
 | `TableBackupEngine` | 范围规范化、可见扫描、SST 切分、校验与元数据提交 |
@@ -303,13 +352,13 @@ table names / all ───▶│ TableCatalog + TableKeyCodec│
 | `TableRestoreEngine` | 选择、校验、改写、原子多 CF ingest、恢复确认 |
 | `RestoreGate` | 由上层提供的可 drain 维护令牌，阻止恢复期间的读写、DDL、snapshot、CUID 分配和 compaction，并支持启动时保持 serving blocked |
 
-上述图和组件表描述生产目标态。本次 v1 的实际入口已经位于 `TableBackupEngine`：通用低层入口接收 resolved specs，固定 28B workload 入口接收表身份，两者都复用一个借用的 read view；恢复端没有 `TableRestoreEngine`/`RestoreGate`/catalog 层，调用方直接使用 `TableBackupEngine::Restore()` 并承担离线隔离责任。实际 API 见 13.1 节。
+上述图和组件表描述生产目标态。本轮入口仍位于 `TableBackupEngine`：`CreateTargets` 接收已解析物理目标，`CreateForDeltaKeyLayoutTargets` 接收 `(CF, table)` 并自动生成公共前缀范围；两者都复用一个借用的 read view。恢复端没有 `TableRestoreEngine`/`RestoreGate`/catalog 层，调用方直接使用 `TableBackupEngine::Restore()` 并承担离线隔离责任。旧双 CF API 暂时保留为兼容层，实际 API 见 13.1 节。
 
 ## 7. 范围解析与校验
 
 ### 7.1 接口模型
 
-目标态建议的核心模型如下，具体 C++ 命名可在实现时调整：
+本轮核心模型如下：
 
 ```cpp
 struct TableIdentity {
@@ -324,32 +373,37 @@ struct KeyRange {
   std::optional<std::string> end;  // exclusive; nullopt = +infinity
 };
 
-struct ResolvedTableSpec {
+struct ResolvedTableBackupTarget {
+  TableBackupColumnFamily column_family;
   TableIdentity table;
-  std::map<std::string, std::vector<KeyRange>> ranges_by_cf;
   std::string key_codec_id;
   std::string schema_fingerprint;
-  std::string opaque_schema_blob;
+  std::vector<KeyRange> ranges;
 };
 
-struct ResolvedRestoreSpec {
-  TableIdentity source;
-  ResolvedTableSpec target;
+enum class TableBackupSelectionMode { kExplicit, kAll };
+
+struct DeltaKeyLayoutTableBackupScope {
+  TableBackupColumnFamily column_family;
+  TableBackupSelectionMode mode;
+  std::vector<TableIdentity> tables;  // kAll 时必须为空
 };
 ```
 
-目标态高层接口接收表过滤条件，低层接口直接接收 `vector<ResolvedTableSpec>`。`default`、`delta` 两项都必须出现。空表仍必须保留 codec 定义的完整 ranges 并扫描出零 KV；空 range list 只表示该 schema 在这个 CF **没有任何合法 key domain**（例如经目录确认的永久 default-only/delta-only 表），不能表示“当前恰好没数据”。
+一个 `ResolvedTableBackupTarget` 只属于一个 CF 和一个数值表。`default`、`delta` 不要求同时出现；但一个已选择 target 必须保留 codec 定义的完整 range，即使扫描结果为零 KV，不能因为表当前为空就把 range list 留空。目标唯一键是 `(column_family, db_id, table_id)`，重复 target 或同 CF 跨表 range overlap 直接拒绝。
 
-本次 v1 尚没有表名/filter/catalog 高层接口，但新增了固定 codec 的薄封装 `CreateForDeltaKeyLayoutTables`。其输入 `DeltaKeyLayoutTableBackupSpec` 只包含 `table` 和 `schema_fingerprint`，引擎为 default/delta 自动生成相同的 canonical range。通用低层入口仍接收 `ResolvedTableBackupSpec`；调用方对自定义 default ranges 的完整性和 schema/catalog 稳定性负责。无论走哪条入口，引擎都要求每张表的 delta ranges 规范化后恰好等于 `MakeDeltaTableBackupRange(db_id, table_id)`，不接受 delta-only 子范围或空 range。
+固定布局薄封装 `CreateForDeltaKeyLayoutTargets` 的每项输入是 `DeltaKeyLayoutTableBackupTarget{column_family, table, schema_fingerprint}`，引擎根据该 CF 选择 CUDesc 或 Delta codec，并自动生成同一个 canonical prefix range。通用低层入口 `CreateTargets` 直接接收 resolved targets；调用方对自定义 ranges 的完整性和 schema/catalog 稳定性负责。
+
+旧 `ResolvedTableBackupSpec{default_ranges, delta_ranges}`、`CreateForDeltaKeyLayoutTables` 和 runtime request 的 `tables + options.all_tables` 暂时保留兼容。兼容入口仍把同一 identity 展开成两个 CF；新调用方必须使用 targets/scopes，不能依赖该默认扩展表达业务选择。
 
 ### 7.2 规范化规则
 
 - 所有范围统一为 `[begin, end)`。
 - 使用该 CF comparator 检查 `begin < end`。
 - 同一 `table × CF` 内允许合并相交或相邻范围。
-- 本次 v1 的 delta 规范化结果必须是该表唯一、完整的 canonical range；通用 default 仍允许多个不相交 range，固定 28B codec 的 default 则也必须恰好是同一个 canonical range。
+- 固定布局入口中，无论 CF 是 default 还是 delta，规范化结果都必须是该表唯一、完整的 canonical prefix range；通用 resolved target 可由 codec 提供多个不相交 range。
 - 不跨表合并范围；不同表范围发生重叠时直接拒绝，避免一个 KV 被备份两次或错误归属。
-- 目标态 codec 提供 `BelongsToTable(key, table)`；本次 v1 对 delta 始终使用内置身份校验，对固定 28B codec 的 default 也强制进行相同的精确 28B 身份校验，其他 default layout 才依赖调用方可选的 `validate_key` callback。用户 callback 不会被覆盖，内置校验通过后仍会调用。扫描到明确不属于目标表的 key 时终止，而不是悄悄夹带。
+- 固定 Delta codec 要求完整 28B 布局并反解相同 `(db_id, table_id)`；固定 default/CUDesc codec 要求完整 16B 布局并复核相同公共表前缀。用户 `validate_key` callback 不会被覆盖，内置完整键校验通过后仍会调用，可继续叠加部署自己的业务约束。
 - 范围、表 ID、codec id 和 schema fingerprint 全部写入元数据，恢复时重新验证。
 - 目标态在扫描结束时再次核对 catalog epoch；本次 v1 不记录 catalog epoch。运行期 context 可以由外部 provider 持有并复验 DDL/schema guard，低层入口则仍把它作为调用方前置条件。
 
@@ -367,14 +421,14 @@ struct ResolvedRestoreSpec {
    - `verify_checksums = true`
    - `total_order_seek = true`
    - 配置顺序扫描 readahead
-5. 所有范围依次通过同一 transaction 的 `kReadOnlyBackup` adapter 创建 iterator；adapter 对两个 CF 都固定 `max_visible_seq=snapshot_lsn`，单个 iterator 用完立即销毁。
+5. 所有被选 CF/range 依次通过同一 transaction 的 `kReadOnlyBackup` adapter 创建 iterator；adapter 对每个被选 CF 都固定 `max_visible_seq=snapshot_lsn`，单个 iterator 用完立即销毁。
 6. 最终目录 rename 且 backup root fsync 成功后，才释放事务 snapshot、xmin/GC pin 和 catalog guard。
 
 ### 8.2 本次 v1 实际边界
 
 本次保留直接借用 `TableBackupReadView` 的低层入口，同时新增运行期入口。运行期入口在业务请求到来后调用一次 `TableBackupContextProvider::Acquire()`；返回的 `TableBackupRuntimeContext` 本身就是 read view，并同时负责持有 catalog/DDL guard、publication token、逻辑 GC/xmin pin 和只读 transaction。引擎把它持有到最终目录 rename 与 backup-root fsync 全部完成，失败路径也由 RAII 释放。provider 对象可以在 DB open 时初始化，但严禁在此时预建 snapshot/context，也严禁跨请求复用；真正的备份时刻是本次 `Acquire()` 内建立 snapshot 的时刻。
 
-普通 RocksDB 可在 provider 的 `Acquire()` 中使用 `NewDBSnapshotTableBackupReadView()`。GaussDB provider 则必须在该次 Acquire 中新建 snapshot-bearing transaction，再使用 `NewGaussdbTableBackupReadView()`，并保证 transaction 没有 pending/曾 flush 的写入。所有范围、两个 CF 均从同一 context 创建 iterator。引擎会在开始扫描前、扫描完成后以及最终目录 rename 前调用动态分派的 `Revalidate()`；生产 context 必须同时复验底层 read view 和所有外部 guard/pin，且不能借机更换快照。
+普通 RocksDB 可在 provider 的 `Acquire()` 中使用 `NewDBSnapshotTableBackupReadView()`。GaussDB provider 则必须在该次 Acquire 中新建 snapshot-bearing transaction，再使用 `NewGaussdbTableBackupReadView()`，并保证 transaction 没有 pending/曾 flush 的写入。所有被选范围均从同一 context 创建 iterator，即使请求只选一个 CF 也不改变 Acquire 时机。引擎会在开始扫描前、扫描完成后以及最终目录 rename 前调用动态分派的 `Revalidate()`；生产 context 必须同时复验底层 read view 和所有外部 guard/pin，且不能借机更换快照。
 
 `snapshot_sequence/snapshot_csn/xmin` 会写入 metadata，但数值被记录不代表引擎已经完成 CSN publication fence、GC pin 或 DDL guard；真实 provider 仍是集成方责任。本次 API 也没有把 `catalog_epoch` 写入 metadata。仓库现有 Gauss factory 只验证调用方传入的已有 transaction，并不会自行 `SetSnapshot()`，所以不能把它单独当作“请求时新建”的保证。
 
@@ -386,10 +440,10 @@ GaussDB `Transaction` 及其 active iterator 容器没有线程安全承诺。�
 
 ### 9.1 准备阶段
 
-1. 业务在任意运行时刻提交请求。先做 DB/CF handle、显式/全表模式和重复 table identity 等静态校验；不在 DB open 或服务启动阶段建立备份 snapshot。
-2. 运行期入口只调用一次 `provider->Acquire()`，得到本请求专属且 RAII 持有的统一 context。显式模式要求 `resolved_tables()` 与请求 identity 集合完全一致；全表模式要求请求列表为空，由 provider 在同一 catalog guard 下枚举包含空表在内的完整清单。本次不支持 catalog 中零张表的全表备份。
-3. 固定 28B 入口把解析后的表 descriptor 转换为两个 CF 的 canonical ranges；随后与低层入口一样规范化全部 `ResolvedTableBackupSpec`。当前引擎不解析名称/filter，也不自行枚举 catalog。
-4. 确认 `default`、`delta` handle 和 options 合法，记录每个 CF 的名称、comparator、timestamp size、merge operator 和 table factory 名称；`key_codec_id/schema_fingerprint` 记录在 table descriptor 中。本次不记录完整格式参数或关键 delta options fingerprint。
+1. 业务在任意运行时刻提交请求。先校验 scopes、每个 CF 的显式/全表模式、重复 `(CF, table)` 和被选 CF handle；不在 DB open 或服务启动阶段建立备份 snapshot。未选 CF 的 handle 可以为 null。
+2. 运行期入口只调用一次 `provider->Acquire()`，得到本请求专属且 RAII 持有的统一 context。每个 `kExplicit` scope 要求 provider 的 `resolved_targets()` 对该 CF 返回与请求完全相同的 identity 集合；每个 `kAll` scope 的请求 tables 必须为空，由 provider 在同一 catalog guard 下枚举该 CF 包含空表在内的完整清单。未请求的 CF 不允许被 provider 静默补入。本次不支持 catalog 中零张表的全表备份。
+3. 固定布局入口把每个 `(CF, table)` target 转换为 canonical prefix range，并按 CF 选择 CUDesc/Delta ownership 校验；随后与低层 `CreateTargets` 一样规范化全部 `ResolvedTableBackupTarget`。当前引擎不解析名称/filter，也不自行枚举 catalog。
+4. 只确认被选择的 CF handle/options 合法，并在 metadata 中只记录这些 CF 的名称、comparator、timestamp size、merge operator和 table factory；`key_codec_id/schema_fingerprint` 记录在 target descriptor 中。本次不记录完整格式参数或关键 delta options fingerprint。
 5. 在 backup root 下排他创建 `<backup_id>.inprogress/`；该目录创建本身提供同一 `backup_id` 粒度的互斥，本次没有独立 `BACKUP_LOCK`。in-progress 与最终目录位于同一父目录，保证最后的 directory rename 原子。目标态还要用 no-follow/openat 或等价存储原语拒绝符号链接逃逸；本次 v1 只接受实现生成的 canonical 相对路径并拒绝 `/`、`\\`、`.`、`..` 组件，不把可被攻击者替换目录项的介质视为信任边界。
 
 ### 9.2 扫描并写 SST
@@ -470,23 +524,23 @@ trailing metadata_crc32c
 
 尾部 CRC32C 用于发现偶发损坏。本次 v1 没有 SHA-256，不能把 CRC32C 当作防碰撞或防恶意篡改摘要；目标态的 operation identity 才要求对原始 metadata 做 SHA-256。
 
-### 10.2 本次 v1 已编码字段
+### 10.2 当前编码字段与 v2 选择语义
 
 - 根字段：`backup_id`、`snapshot_sequence`、`snapshot_csn`、`xmin`、`all_tables` 审计标志以及 CF/table/file records；不含创建/完成时间、filter 文本或 `catalog_epoch`。
-- CF descriptor：kind/name、comparator、merge operator、table factory、timestamp size；不含完整 options fingerprint。
-- table descriptor：数值 `(db_id, table_id)`、`key_codec_id`、`schema_fingerprint`、两个 CF 的规范化 ranges 以及各 CF 的 entry/key/value/logical-CRC32C 统计；不含表名、schema blob 或 CUID reservation material。
+- CF descriptor：只记录本次至少有一个 target 的 CF，包括 kind/name、comparator、merge operator、table factory、timestamp size；不含完整 options fingerprint。
+- target descriptor：每条只记录一个 `(CF, db_id, table_id)`，并带自己的 `key_codec_id`、`schema_fingerprint`、规范化 ranges 及 entry/key/value/logical-CRC32C 统计。同一数值 table ID 若同时选择两个 CF，会编码为两个彼此独立的 target，不再共享 codec/schema 字段。
 - file descriptor：安全相对路径、file/table/CF/range/part 身份、请求 range、实际 key bounds、逻辑统计、file size、whole-file CRC32C、sequence number 和 range-deletion count。
 - SST user properties：format/backup/file/table/CF 身份；delta SST 始终带严格的 `gdct_cuids` property。目标 delta CF 开启 GDCT 时，ingest 还会把该 property 转为持久化/runtime file refs。
 
-恢复端会重新读取 SST，验证 metadata、路径、文件大小/CRC32C、SST properties、sequence 0、无 delete/merge/range tombstone、实际 bounds 和逻辑统计后才 ingest。随后把期望大小/CRC32C 传给 ingestion job，并为两个 CF 都开启 `require_plain_sequence_zero_entries`；job 在 CopyFile 后重新解析 DB 内部私有副本，逐条 raw 扫描 point record，强制 `sequence==0 && type==kTypeValue`，再核对大小/CRC32C。因此首尾为 0 但中间 sequence 非 0、blob index/其他 value type，以及预检与复制之间源路径被替换，都不会成为已安装文件。delta 还叠加实际 key CUID 集合与 `gdct_cuids` 的精确核对。
+本轮写出 metadata major v2，并继续读取旧的 major v1 双 CF 备份。v1 的“一张表内含两个 CF”记录在 decode 后展开成两个 flat targets；v2 原生允许一个请求只有一个 CF，或者两个 CF 选择完全不同的 table IDs。恢复端会重新读取 SST，验证 metadata、路径、文件大小/CRC32C、SST properties、sequence 0、无 delete/merge/range tombstone、实际 bounds 和逻辑统计后才 ingest。随后把期望大小/CRC32C 传给 ingestion job，并为所有实际选中 CF 开启 `require_plain_sequence_zero_entries`；job 在 CopyFile 后重新解析 DB 内部私有副本，逐条 raw 扫描 point record，强制 `sequence==0 && type==kTypeValue`，再核对大小/CRC32C。因此首尾为 0 但中间 sequence 非 0、blob index/其他 value type，以及预检与复制之间源路径被替换，都不会成为已安装文件。delta 还叠加实际 key CUID 集合与 `gdct_cuids` 的精确核对。
 
 ### 10.3 生产目标态扩展
 
 后续生产格式还需要加入 catalog epoch、表展示名称/filter、schema blob、关键 CF/delta options fingerprint、RocksDB file-checksum 信息、CUID 精确 reservation material，以及用于确定性 operation/install plan 的 SHA-256。新增字段须遵循 major/minor/tag 兼容规则，不能在不升级格式的情况下改变现有字段语义。
 
-## 11. 恢复流程：本次 v1 与生产目标态
+## 11. 恢复流程：当前最小版与生产目标态
 
-### 11.0 本次 v1 实际恢复路径
+### 11.0 本轮实际恢复路径
 
 本次交付的恢复路径有意收窄为离线、identity-only 的最小闭环：
 
@@ -494,21 +548,21 @@ trailing metadata_crc32c
 2. 读取 `BACKUP_META`，按数值 `(db_id, table_id)` 选择表；`tables` 为空表示选择 metadata 中已经记录的全部表，而不是从目标 catalog 枚举全部表。
 3. 校验 metadata CRC32C、canonical 相对路径、SST whole-file CRC32C、SST properties、sequence 0、无 delete/merge/range deletion、实际 key bounds 和表/CF 逻辑统计；DB 私有副本再逐条验证所有 internal point record 都是 sequence-0 plain value。
 4. 只支持 source/target identity 相同；不生成 staging rewrite SST，也不支持 source→target ID/prefix rewrite。
-5. 要求目标整个 `default`、`delta` CF 均没有 live SST、live blob file 或 memtable entry、DB 没有 live snapshot，并要求 GDCT MANIFEST/runtime 表为空。该检查是 whole-CF 粒度，不是目标 ranges 的在线原子 pristine checker，也不替代 CUID allocator reservation 或调用方离线 gate。
-6. 把非空的 default/delta 文件组成参数，只调用一次 `DB::IngestExternalFiles()`；`allow_global_seqno=false`、`move_files=false`，并传入每个文件的期望 size/CRC32C。ingestion job 复制到 DB 私有路径后重新解析并核验该副本；GDCT 开启时还逐 key 核对 delta 文件的实际 CUID 集合与严格 `gdct_cuids` property，再把 file refs 纳入同一个 VersionEdit。
+5. 只要求本次所选 target 涉及的 CF 整体没有 live SST、live blob file 或 memtable entry，且 DB 没有 live snapshot；选中 delta 时才要求 GDCT MANIFEST/runtime 表为空。该检查是 whole-selected-CF 粒度，不是目标 ranges 的在线原子 pristine checker，也不替代 CUID allocator reservation 或调用方离线 gate。
+6. 把实际选中 CF 的非空文件组成参数，只调用一次 `DB::IngestExternalFiles()`；只有一个 CF 时传一个 arg，多个 CF 时传多个 arg。`allow_global_seqno=false`、`move_files=false`，并传入每个文件的期望 size/CRC32C。ingestion job 复制到 DB 私有路径后重新解析并核验该副本；选中 delta 时还逐 key 核对实际 CUID 集合与严格 `gdct_cuids` property，再把 file refs 纳入同一个 VersionEdit。
 7. 函数成功仅表示本次 ingest 调用成功返回；没有 `__table_restore_meta`、commit/ready marker、operation id、post-verify 或启动 reconciliation。
 
 由于没有持久化 marker，若 ingest 进入 MANIFEST 提交后返回非 OK，本次 API 不能自动区分 definite-not-committed 与 commit-outcome-unknown，也不能安全地把同一请求当作幂等操作直接重放。ingestion job 在 MANIFEST I/O 结果不确定时会保留 DB 私有 SST 和 pending-output guard，直到 close/reopen 判定 MANIFEST 是否引用这些文件，避免错误清理造成“MANIFEST 已引用但 SST 缺失”；但该保留策略不等于提交结果消歧。此时必须继续保持 DB 离线，由集成方 close/reopen、检查数据并人工处置。由于没有 CUID reservation，GDCT 部署还必须由集成方在开放服务前持久化保证恢复出的 CUID 不会被后续分配复用。
 
-以下 11.1～11.5 节描述的是**生产目标态**，不是本次 v1 已实现行为。
+以下 11.1～11.5 节描述的是**生产目标态**，不是本轮已实现行为。
 
 ### 11.1 生产目标态前置条件
 
 - 调用方持有 `RestoreGate`：先阻止新业务读写、DDL、snapshot、iterator、backup/restore、CUID 分配与 compaction 调度，再等待既有事务、pending write/publish、DB SnapshotList、iterator/backup read view、GDCT pending merge/group-commit/`OnCUCommit` 和相关 compaction 全部退出。该 gate 必须保持到 serving-ready marker 持久化。
-- `default`、`delta` 已按应用配置创建；本功能不自行执行 DDL。
+- 请求涉及的 `default`/`delta` 已按应用配置创建；本功能不自行执行 DDL，未选 CF 不参与。
 - 内部列族 `__table_restore_meta` 已用 bytewise comparator、Level compaction style、无 merge、`disable_auto_compactions=true` 创建并在以后每次 DB open 时列出；它只接收本协议生成的 sequence-0 marker SST，不允许普通 Put、flush、manual compaction 或用户访问。
 - 目标 comparator、codec 和 schema fingerprint 与 metadata 兼容。
-- 常规双 CF 恢复的整个目标 `delta` CF/GDCT/CUID namespace 满足 4.5 节的 pristine 条件；default-only 特例的全部目标 ranges 满足物理 pristine 条件。
+- 只要恢复选择含 delta，整个目标 `delta` CF/GDCT/CUID namespace 就必须满足 4.5 节的 pristine 条件；只含 default 时不要求 delta handle 或 delta pristine。
 - 备份目录只读，恢复临时文件放在独立 staging 目录。
 
 ### 11.2 生产目标态计划与校验
@@ -656,26 +710,32 @@ Universal Compaction 在已有 level 带非零最大 sequence 时，即使 key r
 
 ## 13. API：本次 v1 与目标态草案
 
-### 13.1 本次 v1 实际公开 API
+### 13.1 本轮实际公开 API
 
 下面仅摘录决定能力边界的字段；完整定义以 [`include/rocksdb/utilities/table_backup.h`](../include/rocksdb/utilities/table_backup.h) 为准：
 
 ```cpp
-struct ResolvedTableBackupSpec {
-  TableBackupTableIdentity table;  // db_id + table_id
+struct ResolvedTableBackupTarget {
+  TableBackupColumnFamily column_family;
+  TableBackupTableIdentity table;
   std::string key_codec_id;
   std::string schema_fingerprint;
-  std::vector<TableBackupKeyRange> default_ranges;
-  std::vector<TableBackupKeyRange> delta_ranges;
+  std::vector<TableBackupKeyRange> ranges;
 };
 
-struct DeltaKeyLayoutTableBackupSpec {
+struct DeltaKeyLayoutTableBackupTarget {
+  TableBackupColumnFamily column_family;
   TableBackupTableIdentity table;
   std::string schema_fingerprint;
 };
 
-constexpr char kDeltaKeyLayoutTableBackupCodecId[] =
-    "gaussdb.fixed-be32-db-table-u64-cuid-u32-offset-u64-udseq.v1";
+enum class TableBackupSelectionMode { kExplicit, kAll };
+
+struct DeltaKeyLayoutTableBackupScope {
+  TableBackupColumnFamily column_family;
+  TableBackupSelectionMode mode;
+  std::vector<TableBackupTableIdentity> tables;
+};
 
 class TableBackupReadView {
  public:
@@ -700,16 +760,17 @@ struct TableBackupOptions {
 
 struct DeltaKeyLayoutTableBackupRuntimeRequest {
   TableBackupOptions options;
-  // options.all_tables=false: explicit identities, non-empty and unique.
-  // options.all_tables=true: must be empty; provider enumerates the catalog.
-  std::vector<TableBackupTableIdentity> tables;
+  std::vector<DeltaKeyLayoutTableBackupScope> scopes;  // v2
+  std::vector<TableBackupTableIdentity> tables;        // v1 compatibility
 };
 
 class TableBackupRuntimeContext : public TableBackupReadView {
  public:
-  // Stable descriptors resolved under this context's catalog/DDL guard.
+  virtual const std::vector<DeltaKeyLayoutTableBackupTarget>&
+  resolved_targets() const;
+  // v1 provider compatibility hook; empty resolved_targets 时才使用。
   virtual const std::vector<DeltaKeyLayoutTableBackupSpec>&
-  resolved_tables() const = 0;
+  resolved_tables() const;
 };
 
 class TableBackupContextProvider {
@@ -731,6 +792,18 @@ class TableBackupEngine {
       DB*, ColumnFamilyHandle* default_cf,
       ColumnFamilyHandle* delta_cf, TableBackupContextProvider*,
       const DeltaKeyLayoutTableBackupRuntimeRequest&, TableBackupResult*);
+  static Status CreateForDeltaKeyLayoutTargets(
+      DB*, ColumnFamilyHandle* default_cf,
+      ColumnFamilyHandle* delta_cf, TableBackupReadView*,
+      const std::vector<DeltaKeyLayoutTableBackupTarget>&,
+      const TableBackupOptions&, TableBackupResult*);
+  static Status CreateTargets(
+      DB*, ColumnFamilyHandle* default_cf,
+      ColumnFamilyHandle* delta_cf, TableBackupReadView*,
+      const std::vector<ResolvedTableBackupTarget>&,
+      const TableBackupOptions&, TableBackupResult*);
+
+  // 以下两个创建入口是 v1 双 CF 兼容层。
   static Status CreateForDeltaKeyLayoutTables(
       DB*, ColumnFamilyHandle* default_cf,
       ColumnFamilyHandle* delta_cf, TableBackupReadView*,
@@ -747,13 +820,15 @@ class TableBackupEngine {
 };
 ```
 
-`CreateForDeltaKeyLayoutTables` 是当前固定 workload 的数据面薄封装：调用方仍负责给出包含空表在内的完整表清单；引擎固定写入版本化 codec id，并自动生成 default/delta ranges。对该旧/低层入口，`all_tables=true` 仍只是审计声明，不触发 key scan 或 catalog discovery。
+`CreateForDeltaKeyLayoutTargets` 是新的固定前缀入口：调用方逐项指定 CF；default 使用严格 16B CUDesc 校验，delta 使用严格 28B Delta 校验，两者的范围都由公共 8B 前缀生成。只有 target 实际涉及的 CF handle 才必须非 null。`CreateTargets` 是新的低层 resolved-range 入口。
 
-`CreateForDeltaKeyLayoutTablesAtRuntime` 是本轮新增的请求入口。静态校验通过后，它只调用一次 provider 的 `Acquire()`；provider 可以是常驻服务对象，但每次必须返回新建且不跨请求复用的 context。显式模式会核对 `resolved_tables()` identity 集合与请求完全相等；全表模式的请求 identity 列表必须为空，provider 负责在 guard 下枚举。context 继承 `TableBackupReadView`，所以它的动态 `Revalidate()` 可以统一检查 snapshot、catalog epoch/guard、publication token 和 GC pin；其生命周期覆盖扫描、metadata、最终 rename 和 backup-root fsync。
+`CreateForDeltaKeyLayoutTablesAtRuntime` 保持一个入口，但请求主语义改为 `scopes`。静态校验通过后，它只调用一次 provider 的 `Acquire()`；provider 可以是常驻服务对象，但每次必须返回新建且不跨请求复用的 context。显式 scope 核对 `resolved_targets()` 中该 CF 的 identity 集合与请求完全相等；`kAll` scope 由 provider 在 guard 下按 CF 枚举。context 继承 `TableBackupReadView`，所以其动态 `Revalidate()` 可以统一检查 snapshot、catalog epoch/guard、publication token 和 GC pin；生命周期覆盖扫描、metadata、最终 rename 和 backup-root fsync。
+
+为已有调用方保留两条兼容路径：`CreateForDeltaKeyLayoutTables/Create` 继续接收一张表内含两个 CF 的旧结构；runtime request 在 `scopes.empty()` 时继续解释旧 `tables + options.all_tables`，并自动展开为双 CF。新代码不得使用兼容路径表达列族选择。
 
 另提供普通 RocksDB snapshot 和 GaussDB transaction 两种 read-view factory，以及 delta range/归属 helper。`GetPlainValue()` 是 fail-closed 契约：本次 writer 只生成普通 value，遇到含命名列的 wide-column entity 必须返回 `NotSupported`，不能只取匿名列而静默丢数据。Gauss 工厂通过 `Transaction` 的虚 capability 校验动态实现、所属 DB、物理 snapshot 和 transaction validation CSN，不对公共基类指针做 unchecked downcast。
 
-该 API 有运行期 provider SPI，但仓库尚无真实的 `TableCatalog`、publication fence、GC/xmin pin 或逻辑 DDL guard 实现；也没有表名 `TableSelector`、可注入的通用 `DefaultTableKeyCodec`、rewrite mapping、`RestoreGate`、restore-meta CF、operation/commit state 或 CUID reservation 回调。`key_codec_id/schema_fingerprint` 会随 metadata 保存，但由于恢复 API 没有目标 catalog/codec 入参，本次不能独立验证其与目标 schema 的一致性；固定 codec 只能验证 key layout/range 本身。
+该 API 有运行期 provider SPI，但仓库尚无真实的 `TableCatalog`、publication fence、GC/xmin pin 或逻辑 DDL guard 实现；也没有表名 `TableSelector`、逻辑表到 CUDesc/Delta target 的自动映射、rewrite mapping、`RestoreGate`、restore-meta CF、operation/commit state 或 CUID reservation 回调。显式数值 targets 不依赖这些映射，按 CF 的 `ALL` 和名称选择则仍需上层接入。
 
 ### 13.2 生产目标态 API 草案（未交付）
 
@@ -769,12 +844,13 @@ struct TableBackupOptions {
 
 struct TableBackupRequest {
   TableBackupOptions options;
-  TableSelector selector;  // explicit ids/names or all
+  std::vector<TableTargetSelector> targets;
+  // 每项包含 CF + explicit ids/names 或该 CF 的 ALL。
 };
 
 struct TableRestoreRequest {
   std::string backup_dir;
-  TableSelector selector;
+  std::vector<TableTargetSelector> targets;
   std::vector<TableRewrite> rewrites;  // empty = identity
   std::string request_id;  // optional, audit only; not an idempotency key
 };
@@ -847,7 +923,7 @@ class TableBackupEngine {
       ColumnFamilyHandle* default_cf,
       ColumnFamilyHandle* delta_cf,
       BackupVisibilityProvider* visibility,
-      const std::vector<ResolvedTableSpec>& specs,
+      const std::vector<ResolvedTableBackupTarget>& targets,
       const TableBackupOptions& options,
       TableBackupResult* result);
 };
@@ -881,11 +957,11 @@ class TableRestoreEngine {
 
 目标态的 `BackupReadView::NewRangeIterator()` 必须落到 GaussDB 的只读备份路径，不能退化为通用 root iterator。`BackupVisibilityProvider` 同时用于备份和恢复后逻辑校验；`RestoreGate` 还承接部署层的 DB identity、CUID allocator 与 serving 状态，因为 RocksDB utility 无法自行获得这些信息。目标态 `operation_id` 由引擎确定性生成并返回，不能靠调用方临时生成 UUID。
 
-即使未来增加 `CreateResolved/RestoreResolved`，它们也不能替代 catalog 锁：调用方必须保证传入 spec 在整个操作期间受同一个 DDL/schema guard 保护，并把稳定 epoch/fingerprint 放入结果元数据。本次 v1 没有承载 epoch/guard 的接口，仅把这项责任作为外部前置条件。
+即使未来增加 `CreateResolved/RestoreResolved`，它们也不能替代 catalog 锁：调用方必须保证传入 target 在整个操作期间受同一个 DDL/schema guard 保护，并把稳定 epoch/fingerprint 放入结果元数据。本轮没有承载 epoch/guard 的接口，仅把这项责任作为外部前置条件。
 
 ## 14. 错误处理与可观测性
 
-### 14.1 本次 v1 错误边界
+### 14.1 当前最小版错误边界
 
 - `InvalidArgument/NotFound`：参数、range/overlap、路径、表选择、目标非 pristine 或 CF 配置不匹配。
 - `NotSupported`：timestamp-aware comparator、不能证明目标 pristine，或关闭 `require_pristine_column_families`。
@@ -923,7 +999,7 @@ class TableRestoreEngine {
 - metadata 中只接受规范化相对路径，拒绝 `..`、绝对路径、NUL 和目录逃逸。
 - 打开文件后核验实际大小与 checksum，限制 metadata 声明的计数/长度，防止恶意分配。
 - 备份目录在恢复期间只读；`move_files=false`，确保一次恢复不会消费备份；导入前对 DB 私有副本复验 size/CRC32C 和结构，关闭预检到复制之间的路径替换窗口。
-- 本次 v1 校验 CF name、comparator name、timestamp size、merge operator 与 table factory，并拒绝 timestamp-aware comparator。固定 codec id 还会触发 canonical default range、Bytewise comparator 和 28B key layout 校验；`schema_fingerprint` 仍只记录、不与目标 catalog 独立比对。完整 on-disk options、通用 codec/schema 和关键 delta options 兼容矩阵属于目标态。
+- 本轮对实际选中 CF 校验 name、comparator name、timestamp size、merge operator 与 table factory，并拒绝 timestamp-aware comparator。固定 codec 会触发 canonical prefix range 和 Bytewise comparator 校验；delta 做 28B 完整布局校验，default/CUDesc 做 16B 完整布局校验，两者都复核公共 8B 表前缀。`schema_fingerprint` 仍只记录、不与目标 catalog 独立比对。
 - CF id 不要求相同；按稳定 CF name 映射。
 - major format version 不兼容时拒绝；minor/tag 采用可跳过扩展。
 - 备份产物写入当前版本号，跨版本恢复必须进入显式兼容矩阵测试，不能默认兼容。
@@ -940,10 +1016,10 @@ class TableRestoreEngine {
 
 ## 18. 代码改动边界
 
-### 18.1 本次 v1 实际改动
+### 18.1 当前实际改动
 
-- [`include/rocksdb/utilities/table_backup.h`](../include/rocksdb/utilities/table_backup.h)：resolved-range 模型、read-view 抽象、运行期 request/context/provider SPI、Create/Restore API 及 delta helper。
-- `utilities/table_backup/table_backup.cc`：每请求一次 Acquire 的运行期入口、请求/解析表集合核对、顺序 scan、SST writer/collector、TLV metadata、CRC32C、最终 rename 前复验、目录发布、文件验证、whole-CF pristine 检查和 identity multi-CF ingest。
+- [`include/rocksdb/utilities/table_backup.h`](../include/rocksdb/utilities/table_backup.h)：增加 flat `ResolvedTableBackupTarget`、固定前缀 target、per-CF scopes、`resolved_targets()`、`CreateTargets/CreateForDeltaKeyLayoutTargets` 和公共表前缀 helper；旧双 CF API 保留兼容。
+- `utilities/table_backup/table_backup.cc`：每请求一次 Acquire 的运行期入口、按 `(CF, table)` 核对请求/解析结果、只扫描选中 CF、CUDesc 前缀与 Delta 完整键分别校验、flat-target v2 metadata（兼容读 v1）、CRC32C、最终 rename 前复验、目录发布、文件验证、whole-selected-CF pristine 检查和 identity ingest。
 - `utilities/table_backup/table_backup_test.cc`：首版数据路径、失败前置检查，以及请求时新建 snapshot、两次请求不复用 snapshot、全表/显式选择约束、context 生命周期和最终发布前失效测试。
 - `CMakeLists.txt`、`Makefile`、`TARGETS`、`src.mk`：加入 library/test 源文件。
 - `include/rocksdb/utilities/transaction.h`、`utilities/transactions/gaussdb/gaussdb_txn.{h,cc}`、`gaussdb_txn_db.{h,cc}`：以 fail-closed 虚 capability 接入 GaussDB 专用 read view/iterator，核对 transaction owner、validation CSN，并使两个 CF 复用同一 snapshot sequence/CSN/xmin；公共 factory 不执行 unchecked downcast。
@@ -969,14 +1045,14 @@ class TableRestoreEngine {
 
 ## 19. 测试计划
 
-### 19.1 本次 v1 当前覆盖
+### 19.1 当前覆盖
 
-`utilities/table_backup/table_backup_test.cc` 当前直接覆盖：
+`utilities/table_backup/table_backup_test.cc` 当前共 30 项，直接覆盖：
 
 - delta `(db_id, table_id)` range/归属 helper，包括精确大端 golden bytes、`table_id=0xffffffff` 向 db 前缀进位、全 `0xff` 无穷上界以及 27/29B malformed key 拒绝。
-- 固定 28B 高层入口从乱序表身份自动生成两个 CF 的 ranges，备份并恢复两个非空表，同时把无现存 key 的空表保留在 metadata 中；用户 ownership callback 仍会执行。
-- 固定 28B 显式表选择不会夹带相邻 table id 在任一 CF 中的 key；固定 codec 的 comparator 限制也不会扩散到低层自定义 codec 路径。
-- 固定 codec 遇到 default 范围内的 malformed key 时 fail closed，default 非 Bytewise comparator 时在创建 staging 前返回 `NotSupported`。
+- 旧双 CF wrapper 从乱序表身份自动生成两个 CF 的 ranges，按 default/CUDesc 16B 与 delta 28B 分别校验，备份并恢复两个非空表，同时把无现存 key 的空表保留在 metadata 中；用户 ownership callback 仍会执行。
+- 显式表选择不会夹带相邻 table id 在任一 CF 中的 key；固定 codec 的 comparator 限制也不会扩散到低层自定义 codec 路径。
+- 固定 codec 遇到 default 范围内非 16B CUDesc key 时 fail closed，default 非 Bytewise comparator 时在创建 staging 前返回 `NotSupported`。
 - 运行期 provider 可以先于业务请求存在，但直到调用运行期入口才 Acquire snapshot；snapshot 建立后的 default/delta 写入继续成功且不进入备份。
 - 同一个 provider 收到两次请求会 Acquire 两个请求期 snapshot；显式表集合必须与解析结果完全一致，全表请求必须留空显式 identity 并由 provider 返回 descriptor，重复表和空 context 均 fail closed。
 - context 在最终目录 rename 与 backup-root fsync 完成后才析构；开始、扫描后、最终 rename 前共三次动态 `Revalidate()`，第三次注入失败只留下 `.inprogress`，不会发布最终目录。
@@ -996,6 +1072,17 @@ class TableRestoreEngine {
 现有两项 post-barrier compaction 回归也用于确认：普通 delta 版本不会再被清零后误当 frozen baseline，旧版本可删除而新版本仍保持可见。
 
 这些测试证明首版数据路径和运行期协调 SPI，不覆盖真实名称/ALL_TABLES catalog、生产 publication fence/GC/DDL provider、rewrite、在线 gate、marker/reconciliation、SHA-256 或 CUID reservation，因为相应功能尚未交付。
+
+本轮新增且已经通过：
+
+- default-only、delta-only 和两个 CF 选择不同 table ID 的 create；未选 CF handle 为 null。
+- CUDesc 16B key 成功备份，default 不再要求 28B；长度错误或公共前缀不符仍 fail closed；Delta malformed 28B 规则保持不变。
+- runtime `kExplicit` scope 原样传给 provider、精确核对 `(CF, table)`，并证明每个请求只 Acquire 一次请求时快照。
+- flat-target metadata v2 通过实际 create/restore round-trip；同一数值 table ID 可在两个 CF 记录独立 codec/schema/ranges/stats。
+- default-only 恢复不要求 delta handle/pristine，delta-only 恢复不要求 default handle/pristine；选中多个 CF 时任一失败仍不得单边安装。
+- 相同数值 table ID 在不同 CF 使用独立 codec/schema/ranges/stats，两个 CF 选择不同 IDs 时不会发生错误配对。
+
+仍需补充一份长期兼容 fixture：由旧二进制生成真实 v1 `BACKUP_META` 与 SST，持续验证“v1 双 CF table record 解码为两个 flat targets”。当前兼容解码路径已实现并经过代码审查，但本轮 30 项测试没有伪造旧产物来替代真实 fixture。scoped `kAll` 的零表/空表目录边界也应与生产 catalog provider 一起补齐。
 
 ### 19.2 生产目标态单元测试清单
 
@@ -1046,19 +1133,20 @@ class TableRestoreEngine {
 
 ### Phase 0：接入契约确认
 
-生产接入前必须确认三项上层契约；本次 v1 通过“调用方传表 ID 或 resolved ranges/read view、恢复全程离线”暂时把它们留在引擎之外：
+当前契约状态如下：
 
-1. `default` 列族真实表 key codec，以及一张表是否对应多个数据/索引/分区范围。当前固定 28B workload 已确认并内置；任何其他生产布局仍须单独确认。
-2. 如何从应用事务管理器原子获取并 pin `{snapshot_csn, xmin}`，以及如何取得 DDL catalog read guard 和 restore maintenance gate。
-3. 目标 DB identity 与 CUID namespace 生命周期；当前恢复由部署层保证目标是尚未承载业务的全新实例，并另行保证恢复 CUID 不被复用。
+1. **已确认**：`default`/CUDesc key 是 `BE32(dbid)|BE32(tableid)|u64(cuid)`；`delta` 是 28B key；两者的表范围都由相同前 8B 计算，default 不再套用 28B 校验。
+2. **不阻塞显式模式、仍阻塞目录模式**：尚未在当前代码中找到 catalog 内“上层逻辑表、CUDesc 表、Delta 表”的权威 ID 映射。因此显式 `(CF, db_id, table_id)` 先直接工作；名称选择、逻辑表自动展开和 per-CF `ALL` 仍需上层补充。
+3. **生产备份仍待确认**：如何从应用事务管理器原子获取并 pin `{snapshot_csn, xmin}`，以及如何取得 publication fence 与 DDL/catalog read guard。
+4. **生产恢复仍待确认**：目标 DB identity 与 CUID namespace 生命周期；当前恢复由部署层保证目标是尚未承载业务的全新实例，并另行保证恢复 CUID 不被复用。
 
-这三项不能由 RocksDB 代码安全猜测。
+后两项不能由 RocksDB 代码安全猜测；第 2 项不能通过扫描 key 取代，因为那会漏掉空表。
 
-### Phase 1A：已交付——运行期备份数据面 + 离线恢复最小闭环
+### Phase 1A：已交付——双 CF 运行期数据面 + 离线恢复最小闭环
 
 - 本地存储。
 - 显式 `ResolvedTableBackupSpec`，由调用方给出两个 CF 的完整 ranges。
-- 固定 28B workload 的 `CreateForDeltaKeyLayoutTables`：由 `(db_id, table_id)` 自动生成 default/delta canonical ranges，强制 Bytewise comparator 与精确 28B ownership 校验，并保留空表 descriptor。
+- 旧 `CreateForDeltaKeyLayoutTables` wrapper：由 `(db_id, table_id)` 自动生成 default/delta canonical ranges，强制 Bytewise comparator，分别执行 16B CUDesc 与 28B Delta ownership 校验，并保留空表 descriptor。
 - 一个调用方提供的 read view 上顺序扫描 `default/delta`，生成逻辑快照 SST。
 - 运行期 request/context/provider SPI：每个请求一次 Acquire，严格核对表选择，context 覆盖最终发布和 root fsync，最终 rename 前第三次复验。
 - versioned metadata、metadata/logical/file CRC32C 和原子目录发布。
@@ -1068,10 +1156,20 @@ class TableRestoreEngine {
 
 Phase 1A **不含** 真实 GaussDB publication fence/GC/DDL provider、catalog/通用 default codec/name filter、SHA-256、rewrite、在线 RestoreGate、marker/reconciliation、declared-range 原子检查、post-verify 或 CUID reservation，因此不是生产完整闭环。
 
+### Phase 1A.1：已交付——列族与表独立选择
+
+- 增加 `ResolvedTableBackupTarget` 和 `DeltaKeyLayoutTableBackupTarget`，最小物理单位为 `(CF, db_id, table_id)`。
+- 增加 `TableBackupSelectionMode` 与 per-CF scopes，支持 default-only、delta-only、混合不同表和每 CF 的 `ALL`。
+- 修正 CUDesc ownership：使用公共前 8B 表前缀划分范围，并对 default 执行完整 16B CUDesc 校验；Delta 仍执行完整 28B 校验。
+- 新增 `CreateTargets/CreateForDeltaKeyLayoutTargets`；未选 CF 的 handle 可以为 null。
+- metadata 升级为 flat-target v2，并兼容读取 v1 双 CF metadata。
+- create/restore 只校验实际选中 CF；多个被选 CF 仍共享一次请求快照并在恢复时一次 multi-CF ingest。
+- 旧 tables/spec API 作为兼容层保留，但不再作为新业务请求推荐入口。
+
 ### Phase 1B-Backup：下一步——接入生产运行期上下文
 
 - 在上层事务管理器增加“等待早 CSN 完整发布”的 publication fence，并让 active-reader registry 在 context 生命周期内 pin `xmin`，保护 CSNLog/GDCT 历史。
-- 在表目录增加 read guard/epoch；显式模式解析并核对 schema fingerprint，全表模式在同一 guard 下枚举包含空表在内的 descriptor。
+- 在表目录增加 read guard/epoch；显式数值 target 可直接核对 schema fingerprint，名称模式负责解析映射，全表模式在同一 guard 下按 CF 枚举包含空表在内的 target descriptor。
 - 实现真实 `GaussdbTableBackupContextProvider`：只在请求的 `Acquire()` 中新建无写 transaction 和 snapshot，不在 DB open 时预建，不跨请求复用。
 - 增加 data/CSNLog/`OnCUCommit` 延迟发布、DDL 并发、GC 推进和长时间扫描测试；全部通过后才能把运行期备份标为生产完成。
 
@@ -1085,7 +1183,7 @@ Phase 1A **不含** 真实 GaussDB publication fence/GC/DDL provider、catalog/�
 
 ### Phase 2：产品化表选择
 
-- 在 Phase 1B-Backup 的基础目录 guard 上接入通用 `DefaultTableKeyCodec`，扩展名称/filter/分区索引选择，并产品化 `ALL_TABLES`。
+- 在 Phase 1B-Backup 的基础目录 guard 上接入名称/逻辑表到物理 `(CF, db_id, table_id)` 的映射，扩展 filter/分区索引选择，并产品化 per-CF `ALL_TABLES`。
 - source→target ID rewrite。
 - marker 历史/冲突查询、staging/in-progress 自动清理与批量运维；commit/ready 证据默认不自动删除。
 - CLI、进度、限速和取消。

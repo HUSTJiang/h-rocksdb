@@ -467,6 +467,7 @@ Status GaussdbTxn::MaybeFlushWriteBatchToDB() {
 }
 
 Status GaussdbTxn::FlushWriteBatchToDB(bool prepared) {
+  GaussdbTxnDB::BackupPublicationScope backup_publication(gaussdb_);
   // If the current write batch contains savepoints, then some special handling
   // is required so that RollbackToSavepoint can work.
   //
@@ -927,10 +928,12 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
     return s;
   }
 
+  TEST_SYNC_POINT("GaussdbTxn::CommitInternal:BeforeGDCTPublication");
   if (validation_csn_ != kInvalidCsn && hotspot_mgr != nullptr) {
     s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn),
                                 gdct_barrier_durable_in_wal);
     if (!s.ok()) {
+      gaussdb_->RecordIncompleteBackupPublication(s);
       return s;
     }
   }
@@ -949,6 +952,7 @@ Status GaussdbTxn::CommitInternal(CommitSequenceNumber csn) {
 }
 
 Status GaussdbTxn::RollbackInternal() {
+  GaussdbTxnDB::BackupPublicationScope backup_publication(gaussdb_);
   if (unprep_seqs_.empty()) {
     if (validation_csn_ != kInvalidCsn) {
       if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
@@ -1059,6 +1063,7 @@ Status GaussdbTxn::RollbackToSavePoint() {
 }
 
 Status GaussdbTxn::RollbackToSavePointInternal() {
+  GaussdbTxnDB::BackupPublicationScope backup_publication(gaussdb_);
   InvariantCheckForSavePoint();
 
   Status s;
@@ -1348,6 +1353,7 @@ Status GaussdbTxn::Commit() {
 }
 
 Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
+  GaussdbTxnDB::BackupPublicationScope backup_publication(gaussdb_);
   bool commit_without_prepare = false;
   bool commit_prepared = false;
 
@@ -1534,6 +1540,7 @@ Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
   if (!s.ok()) {
     return s;
   }
+  TEST_SYNC_POINT("GaussdbTxn::CommitWithoutPrepare:BeforeGDCTPublication");
   if (validation_csn_ != kInvalidCsn) {
     if (auto* hotspot_mgr = db_impl_->GetHotspotManager()) {
       const bool barrier_durable_in_wal =
@@ -1542,6 +1549,7 @@ Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
       s = hotspot_mgr->OnCUCommit(xid_, static_cast<uint64_t>(csn),
                                   barrier_durable_in_wal);
       if (!s.ok()) {
+        gaussdb_->RecordIncompleteBackupPublication(s);
         return s;
       }
     }

@@ -182,6 +182,8 @@ class HotspotManager {
 
   bool HasPendingGDCTFlush() const;
   void PruneObsoleteBarriersIfNeeded();
+  void PinHistoryForTableBackup();
+  void UnpinHistoryForTableBackup();
   Status CheckpointBarrierStateToManifest(DBImpl* db_impl);
 
   void UpdateCompactionRefCount(
@@ -226,6 +228,8 @@ class HotspotManager {
   const InternalKeyComparator* internal_comparator_;
   DeltaOptions delta_options_;
   GlobalDeleteCountTable delete_table_;
+  std::mutex backup_prune_mutex_;
+  std::atomic<size_t> table_backup_history_pins_{0};
   GaussdbTxnDB* gaussdb_txn_db_ = nullptr;
 
   // Multi-cuid pending merges: xid -> vector of pending records.

@@ -75,7 +75,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
  public:
   GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot,
                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
-                         const std::map<SequenceNumber, size_t>& unprep_seqs);
+                         const std::map<SequenceNumber, size_t>& unprep_seqs,
+                         bool reject_unresolved = false);
 
   virtual ~GaussdbTxnReadCallback() {}
 
@@ -84,6 +85,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
   inline bool valid() { return snap_released_ == false; }
 
   void Refresh(SequenceNumber seq) override;
+  Status backup_status() const { return backup_status_; }
+  void ResetBackupStatus() { backup_status_ = Status::OK(); }
 
  private:
   GaussdbTxnDB* gaussdb_;
@@ -94,6 +97,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
   bool snap_released_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
+  bool reject_unresolved_ = false;
+  Status backup_status_;
 };
 
 class GaussdbTxnCommitPreReleaseCallback : public PreReleaseCallback {

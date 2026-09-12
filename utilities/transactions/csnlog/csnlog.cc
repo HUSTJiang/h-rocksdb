@@ -470,8 +470,9 @@ SequenceNumber CSNLOGCtlData::GetTruncateLsn() const
  */
 void CSNLOGCtlData::TruncateCSNLOG(uint64_t oldestlsn)
 {
+    std::lock_guard<std::mutex> lock(truncate_mutex_);
     // add for stop truncate csnlog when lsm backup
-    if (disable_csnlog_truncate_ > 0) {
+    if (disable_csnlog_truncate_ > 0 || table_backup_pins_ > 0) {
         return;
     }
 

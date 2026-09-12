@@ -5,6 +5,9 @@
 
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
+#include <chrono>
+#include <unordered_map>
+
 #include "db/arena_wrapped_db_iter.h"
 #include "delta/hotspot_manager.h"
 #include "logging/logging.h"
@@ -15,6 +18,74 @@
 #include "utilities/transactions/write_prepared_txn_db.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+thread_local std::unordered_map<GaussdbTxnDB*, size_t> backup_publication_depth;
+}  // namespace
+
+GaussdbTxnDB::BackupPublicationScope::BackupPublicationScope(GaussdbTxnDB* db)
+    : db_(db) {
+  auto& depth = backup_publication_depth[db_];
+  if (depth++ != 0) return;
+  std::unique_lock<std::mutex> lock(db_->backup_publication_mutex_);
+  if (db_->backup_publications_paused_) {
+    TEST_SYNC_POINT("GaussdbTxnDB::BackupPublication:Waiting");
+  }
+  db_->backup_publication_cv_.wait(
+      lock, [this] { return !db_->backup_publications_paused_; });
+  ++db_->backup_active_publications_;
+}
+
+GaussdbTxnDB::BackupPublicationScope::~BackupPublicationScope() {
+  auto it = backup_publication_depth.find(db_);
+  assert(it != backup_publication_depth.end() && it->second > 0);
+  if (--it->second != 0) return;
+  backup_publication_depth.erase(it);
+  std::lock_guard<std::mutex> lock(db_->backup_publication_mutex_);
+  assert(db_->backup_active_publications_ > 0);
+  --db_->backup_active_publications_;
+  db_->backup_publication_cv_.notify_all();
+}
+
+Status GaussdbTxnDB::PausePublicationsForBackup(uint64_t timeout_ms) {
+  if (backup_publication_depth.count(this) != 0) {
+    return Status::Busy(
+        "cannot acquire backup inside a transaction publication");
+  }
+  std::unique_lock<std::mutex> lock(backup_publication_mutex_);
+  if (backup_publications_paused_) {
+    return Status::Busy("a local conservative backup is already active");
+  }
+  backup_publications_paused_ = true;
+  if (!backup_publication_cv_.wait_for(
+          lock, std::chrono::milliseconds(timeout_ms),
+          [this] { return backup_active_publications_ == 0; })) {
+    backup_publications_paused_ = false;
+    backup_publication_cv_.notify_all();
+    return Status::Busy("timed out draining local transaction publications");
+  }
+  if (!backup_publication_failure_.ok()) {
+    backup_publications_paused_ = false;
+    backup_publication_cv_.notify_all();
+    return Status::Aborted(
+        "incomplete GDCT publication; recover DB before local backup",
+        backup_publication_failure_.ToString());
+  }
+  return Status::OK();
+}
+
+void GaussdbTxnDB::RecordIncompleteBackupPublication(const Status& error) {
+  assert(!error.ok());
+  std::lock_guard<std::mutex> lock(backup_publication_mutex_);
+  backup_publication_failure_ = error;
+}
+
+void GaussdbTxnDB::ResumePublicationsAfterBackup() {
+  std::lock_guard<std::mutex> lock(backup_publication_mutex_);
+  assert(backup_publications_paused_ && backup_active_publications_ == 0);
+  backup_publications_paused_ = false;
+  backup_publication_cv_.notify_all();
+}
 
 GaussdbTxnDB::~GaussdbTxnDB() {
   ROCKS_LOG_INFO(info_log_, "close gaussdb txn db");
@@ -458,8 +529,10 @@ struct GaussdbTxnDB::IteratorState {
       : callback(txn_db, sequence, csn, oldest_lsn,
                  txn->GetUnpreparedSequenceNumbers()) {}
   IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
-                CommitSequenceNumber csn, SequenceNumber oldest_lsn)
-      : callback(txn_db, sequence, csn, oldest_lsn, EmptyUnpreparedSeqs()) {}
+                CommitSequenceNumber csn, SequenceNumber oldest_lsn,
+                bool reject_unresolved = false)
+      : callback(txn_db, sequence, csn, oldest_lsn, EmptyUnpreparedSeqs(),
+                 reject_unresolved) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;
@@ -472,6 +545,47 @@ struct GaussdbTxnDB::IteratorState {
 };
 
 namespace {
+// ReadCallback visibility is boolean; surface its CSNLog/unresolved-state
+// error explicitly rather than silently exporting an incomplete table.
+class CheckedBackupIterator final : public Iterator {
+ public:
+  CheckedBackupIterator(Iterator* iter, GaussdbTxnReadCallback* callback)
+      : iter_(iter), callback_(callback) {}
+  bool Valid() const override {
+    return callback_->backup_status().ok() && iter_->Valid();
+  }
+  void SeekToFirst() override {
+    callback_->ResetBackupStatus();
+    iter_->SeekToFirst();
+  }
+  void SeekToLast() override {
+    callback_->ResetBackupStatus();
+    iter_->SeekToLast();
+  }
+  void Seek(const Slice& key) override {
+    callback_->ResetBackupStatus();
+    iter_->Seek(key);
+  }
+  void SeekForPrev(const Slice& key) override {
+    callback_->ResetBackupStatus();
+    iter_->SeekForPrev(key);
+  }
+  void Next() override { iter_->Next(); }
+  void Prev() override { iter_->Prev(); }
+  Slice key() const override { return iter_->key(); }
+  Slice value() const override { return iter_->value(); }
+  const WideColumns& columns() const override { return iter_->columns(); }
+  Status status() const override {
+    Status s = callback_->backup_status();
+    return s.ok() ? iter_->status() : s;
+  }
+
+ private:
+  // iter_'s registered cleanup owns callback_.
+  std::unique_ptr<Iterator> iter_;
+  GaussdbTxnReadCallback* callback_;
+};
+
 static void CleanupGaussdbTxnDBIterator(void* arg1, void* /*arg2*/) {
   delete reinterpret_cast<GaussdbTxnDB::IteratorState*>(arg1);
 }
@@ -604,7 +718,7 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
 
 Status GaussdbTxnDB::ValidateBackupReadView(
     const ReadOptions& options, const GaussdbTxn* txn,
-    SequenceNumber expected_snapshot) const {
+    SequenceNumber expected_snapshot, bool local_history_pinned) const {
   if (txn == nullptr) {
     return Status::InvalidArgument("backup transaction is null");
   }
@@ -639,7 +753,11 @@ Status GaussdbTxnDB::ValidateBackupReadView(
         "GaussDB backup transaction must not contain pending or flushed "
         "writes");
   }
-  Xid oldest_xid = get_oldest_xid_callback_ ? get_oldest_xid_callback_()
+  // The local provider already checked xmin on acquisition and has stopped
+  // data GC since before S was taken. A subsequently advancing upstream xmin
+  // does not revoke that local retention. Ordinary/upstream views still check.
+  Xid oldest_xid = !local_history_pinned && get_oldest_xid_callback_
+                      ? get_oldest_xid_callback_()
                                             : kInvalidXid;
   if (oldest_xid != kInvalidXid && options.xmin < oldest_xid) {
     return Status::TxnSnapshotTooOld(
@@ -652,8 +770,10 @@ Status GaussdbTxnDB::ValidateBackupReadView(
 Iterator* GaussdbTxnDB::NewBackupIterator(const ReadOptions& options,
                                           ColumnFamilyHandle* column_family,
                                           GaussdbTxn* txn,
-                                          SequenceNumber expected_snapshot) {
-  Status s = ValidateBackupReadView(options, txn, expected_snapshot);
+                                          SequenceNumber expected_snapshot,
+                                          bool reject_unresolved) {
+  Status s = ValidateBackupReadView(options, txn, expected_snapshot,
+                                    /*local_history_pinned=*/reject_unresolved);
   if (!s.ok()) {
     return NewErrorIterator(s);
   }
@@ -672,12 +792,14 @@ Iterator* GaussdbTxnDB::NewBackupIterator(const ReadOptions& options,
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
 
   auto* state = new IteratorState(this, snapshot_seq, options_cpy.snapshot_csn,
-                                  oldest_lsn);
+                                  oldest_lsn, reject_unresolved);
   auto* db_iter = db_impl_->NewIteratorImpl(
       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
       expose_blob_index, allow_refresh);
   db_iter->RegisterCleanup(CleanupGaussdbTxnDBIterator, state, nullptr);
-  return db_iter;
+  return reject_unresolved
+             ? new CheckedBackupIterator(db_iter, &state->callback)
+             : static_cast<Iterator*>(db_iter);
 }
 
 Status GaussdbTxnDB::Put([[maybe_unused]] const WriteOptions& options,
@@ -730,6 +852,7 @@ Status GaussdbTxnDB::Write(const WriteOptions& opts,
 Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
                                    WriteBatch* batch, size_t batch_cnt,
                                    GaussdbTxn* txn, CommitSequenceNumber csn) {
+  BackupPublicationScope backup_publication(this);
   ROCKS_LOG_DETAILS(db_impl_->immutable_db_options().info_log,
                     "CommitBatchInternal");
   if (batch->Count() == 0) {

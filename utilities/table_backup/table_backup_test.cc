@@ -47,6 +47,14 @@ std::string DeltaKey(uint32_t db_id, uint32_t table_id, uint64_t cuid,
   return key;
 }
 
+std::string CUDescKey(uint32_t db_id, uint32_t table_id, uint64_t cuid) {
+  std::string key;
+  AppendBigEndian32(&key, db_id);
+  AppendBigEndian32(&key, table_id);
+  AppendBigEndian64(&key, cuid);
+  return key;
+}
+
 struct OpenedDb {
   DB* db = nullptr;
   std::vector<ColumnFamilyHandle*> handles;
@@ -79,9 +87,12 @@ class RuntimeTestContext final : public TableBackupRuntimeContext {
  public:
   RuntimeTestContext(std::unique_ptr<TableBackupReadView> read_view,
                      std::vector<DeltaKeyLayoutTableBackupSpec> resolved_tables,
+                     std::vector<DeltaKeyLayoutTableBackupTarget>
+                         resolved_targets,
                      RuntimeContextState* state)
       : read_view_(std::move(read_view)),
         resolved_tables_(std::move(resolved_tables)),
+        resolved_targets_(std::move(resolved_targets)),
         state_(state) {}
 
   ~RuntimeTestContext() override {
@@ -127,9 +138,15 @@ class RuntimeTestContext final : public TableBackupRuntimeContext {
     return resolved_tables_;
   }
 
+  const std::vector<DeltaKeyLayoutTableBackupTarget>& resolved_targets()
+      const override {
+    return resolved_targets_;
+  }
+
  private:
   std::unique_ptr<TableBackupReadView> read_view_;
   std::vector<DeltaKeyLayoutTableBackupSpec> resolved_tables_;
+  std::vector<DeltaKeyLayoutTableBackupTarget> resolved_targets_;
   RuntimeContextState* state_;
 };
 
@@ -140,7 +157,15 @@ class RuntimeTestContextProvider final : public TableBackupContextProvider {
       RuntimeContextState* state)
       : db_(db), resolved_tables_(std::move(resolved_tables)), state_(state) {}
 
-  Status Acquire(const DeltaKeyLayoutTableBackupRuntimeRequest&,
+  RuntimeTestContextProvider(
+      DB* db,
+      std::vector<DeltaKeyLayoutTableBackupTarget> resolved_targets,
+      RuntimeContextState* state)
+      : db_(db),
+        resolved_targets_(std::move(resolved_targets)),
+        state_(state) {}
+
+  Status Acquire(const DeltaKeyLayoutTableBackupRuntimeRequest& request,
                  std::unique_ptr<TableBackupRuntimeContext>* context) override {
     ++state_->acquire_calls;
     if (context == nullptr) {
@@ -149,6 +174,10 @@ class RuntimeTestContextProvider final : public TableBackupContextProvider {
     context->reset();
     if (!acquire_status.ok()) return acquire_status;
     if (return_null_context) return Status::OK();
+    if (on_acquire) {
+      Status s = on_acquire(request);
+      if (!s.ok()) return s;
+    }
 
     std::unique_ptr<TableBackupReadView> read_view;
     Status s = NewDBSnapshotTableBackupReadView(db_, ReadOptions(), &read_view);
@@ -158,18 +187,22 @@ class RuntimeTestContextProvider final : public TableBackupContextProvider {
       s = after_snapshot();
       if (!s.ok()) return s;
     }
-    context->reset(
-        new RuntimeTestContext(std::move(read_view), resolved_tables_, state_));
+    context->reset(new RuntimeTestContext(std::move(read_view),
+                                          resolved_tables_, resolved_targets_,
+                                          state_));
     return Status::OK();
   }
 
   Status acquire_status;
   bool return_null_context = false;
   std::function<Status()> after_snapshot;
+  std::function<Status(const DeltaKeyLayoutTableBackupRuntimeRequest&)>
+      on_acquire;
 
  private:
   DB* db_;
   std::vector<DeltaKeyLayoutTableBackupSpec> resolved_tables_;
+  std::vector<DeltaKeyLayoutTableBackupTarget> resolved_targets_;
   RuntimeContextState* state_;
 };
 
@@ -302,12 +335,31 @@ TEST_F(TableBackupTest, DeltaRangeAndOwnershipHelpers) {
   ASSERT_TRUE(infinite.end.empty());
 }
 
+TEST_F(TableBackupTest, CUDescOwnershipHelperRequiresExact16ByteKey) {
+  const TableBackupTableIdentity table{0x01020304, 0xfffffffe};
+  const std::string matching = CUDescKey(table.db_id, table.table_id, 5);
+  ASSERT_EQ(matching.size(), 16U);
+  ASSERT_TRUE(CUDescKeyBelongsToTable(matching, table));
+  ASSERT_TRUE(TablePrefixKeyBelongsToTable(matching, table));
+
+  ASSERT_FALSE(CUDescKeyBelongsToTable(
+      Slice(matching.data(), matching.size() - 1), table));
+  ASSERT_FALSE(CUDescKeyBelongsToTable(matching + "x", table));
+  ASSERT_FALSE(CUDescKeyBelongsToTable(
+      CUDescKey(table.db_id, table.table_id + 1, 5), table));
+
+  const std::string delta = DeltaKey(table.db_id, table.table_id, 5, 7, 9);
+  ASSERT_FALSE(CUDescKeyBelongsToTable(delta, table));
+  ASSERT_TRUE(TablePrefixKeyBelongsToTable(delta, table));
+  ASSERT_FALSE(TablePrefixKeyBelongsToTable("short", table));
+}
+
 TEST_F(TableBackupTest,
        DeltaKeyLayoutTablesDeriveBothCfRangesAndRecordEmptyTables) {
   ASSERT_OK(Open(root_ + "/fixed-layout-source", false, &source_));
 
-  const std::string default11 = DeltaKey(7, 11, 100, 1, 1);
-  const std::string default22 = DeltaKey(7, 22, 200, 1, 1);
+  const std::string default11 = CUDescKey(7, 11, 100);
+  const std::string default22 = CUDescKey(7, 22, 200);
   const std::string delta11 = DeltaKey(7, 11, 101, 2, 2);
   const std::string delta22 = DeltaKey(7, 22, 201, 2, 2);
   ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], default11,
@@ -376,8 +428,8 @@ TEST_F(TableBackupTest,
 
 TEST_F(TableBackupTest, DeltaKeyLayoutExplicitSelectionExcludesAdjacentTable) {
   ASSERT_OK(Open(root_ + "/fixed-subset-source", false, &source_));
-  const std::string default11 = DeltaKey(7, 11, 100, 1, 1);
-  const std::string default12 = DeltaKey(7, 12, 100, 1, 1);
+  const std::string default11 = CUDescKey(7, 11, 100);
+  const std::string default12 = CUDescKey(7, 12, 100);
   const std::string delta11 = DeltaKey(7, 11, 101, 1, 1);
   const std::string delta12 = DeltaKey(7, 12, 101, 1, 1);
   ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], default11,
@@ -424,6 +476,242 @@ TEST_F(TableBackupTest, DeltaKeyLayoutExplicitSelectionExcludesAdjacentTable) {
 }
 
 TEST_F(TableBackupTest,
+       DefaultOnlyBackupAndRestoreDoesNotRequireOrInspectDelta) {
+  ASSERT_OK(Open(root_ + "/default-only-source", false, &source_));
+  const std::string selected = CUDescKey(7, 11, 100);
+  const std::string adjacent = CUDescKey(7, 12, 100);
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], selected,
+                            "cudesc-11"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], adjacent,
+                            "cudesc-12"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1],
+                            DeltaKey(7, 11, 100, 1, 1), "ignored-delta"));
+
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/default-only-backups";
+  options.backup_id = "default-only";
+  TableBackupResult backup_result;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTargets(
+      source_.db, source_.handles[0], nullptr, view.get(),
+      {{TableBackupColumnFamily::kDefault, {7, 11}, "cudesc-schema"}},
+      options, &backup_result));
+  EXPECT_EQ(backup_result.table_count, 1U);
+  EXPECT_EQ(backup_result.target_count, 1U);
+  EXPECT_EQ(backup_result.column_family_count, 1U);
+  EXPECT_EQ(backup_result.entry_count, 1U);
+
+  ASSERT_OK(Open(root_ + "/default-only-target", false, &target_));
+  const std::string delta_sentinel = DeltaKey(99, 99, 1, 1, 1);
+  ASSERT_OK(target_.db->Put(WriteOptions(), target_.handles[1],
+                            delta_sentinel, "keep-delta"));
+  TableRestoreOptions restore_options;
+  restore_options.backup_dir = backup_result.backup_dir;
+  TableRestoreResult restore_result;
+  ASSERT_OK(TableBackupEngine::Restore(target_.db, target_.handles[0], nullptr,
+                                       restore_options, &restore_result));
+  EXPECT_EQ(restore_result.table_count, 1U);
+  EXPECT_EQ(restore_result.target_count, 1U);
+  EXPECT_EQ(restore_result.column_family_count, 1U);
+  EXPECT_EQ(restore_result.entry_count, 1U);
+
+  std::string value;
+  ASSERT_OK(
+      target_.db->Get(ReadOptions(), target_.handles[0], selected, &value));
+  EXPECT_EQ(value, "cudesc-11");
+  EXPECT_TRUE(
+      target_.db->Get(ReadOptions(), target_.handles[0], adjacent, &value)
+          .IsNotFound());
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[1], delta_sentinel,
+                            &value));
+  EXPECT_EQ(value, "keep-delta");
+}
+
+TEST_F(TableBackupTest,
+       DeltaOnlyBackupAndRestoreDoesNotRequireOrInspectDefault) {
+  ASSERT_OK(Open(root_ + "/delta-only-source", false, &source_));
+  const std::string selected = DeltaKey(7, 22, 100, 1, 1);
+  const std::string adjacent = DeltaKey(7, 23, 100, 1, 1);
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1], selected,
+                            "delta-22"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1], adjacent,
+                            "delta-23"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0],
+                            CUDescKey(7, 22, 100), "ignored-cudesc"));
+
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/delta-only-backups";
+  options.backup_id = "delta-only";
+  TableBackupResult backup_result;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTargets(
+      source_.db, nullptr, source_.handles[1], view.get(),
+      {{TableBackupColumnFamily::kDelta, {7, 22}, "delta-schema"}}, options,
+      &backup_result));
+  EXPECT_EQ(backup_result.table_count, 1U);
+  EXPECT_EQ(backup_result.target_count, 1U);
+  EXPECT_EQ(backup_result.column_family_count, 1U);
+  EXPECT_EQ(backup_result.entry_count, 1U);
+
+  ASSERT_OK(Open(root_ + "/delta-only-target", false, &target_));
+  const std::string default_sentinel = CUDescKey(99, 99, 1);
+  ASSERT_OK(target_.db->Put(WriteOptions(), target_.handles[0],
+                            default_sentinel, "keep-default"));
+  TableRestoreOptions restore_options;
+  restore_options.backup_dir = backup_result.backup_dir;
+  TableRestoreResult restore_result;
+  ASSERT_OK(TableBackupEngine::Restore(target_.db, nullptr, target_.handles[1],
+                                       restore_options, &restore_result));
+  EXPECT_EQ(restore_result.table_count, 1U);
+  EXPECT_EQ(restore_result.target_count, 1U);
+  EXPECT_EQ(restore_result.column_family_count, 1U);
+  EXPECT_EQ(restore_result.entry_count, 1U);
+
+  std::string value;
+  ASSERT_OK(
+      target_.db->Get(ReadOptions(), target_.handles[1], selected, &value));
+  EXPECT_EQ(value, "delta-22");
+  EXPECT_TRUE(
+      target_.db->Get(ReadOptions(), target_.handles[1], adjacent, &value)
+          .IsNotFound());
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[0],
+                            default_sentinel, &value));
+  EXPECT_EQ(value, "keep-default");
+}
+
+TEST_F(TableBackupTest, DifferentTablesCanBeSelectedInDefaultAndDelta) {
+  ASSERT_OK(Open(root_ + "/mixed-target-source", false, &source_));
+  const std::string default11 = CUDescKey(7, 11, 100);
+  const std::string default22 = CUDescKey(7, 22, 100);
+  const std::string delta11 = DeltaKey(7, 11, 100, 1, 1);
+  const std::string delta22 = DeltaKey(7, 22, 100, 1, 1);
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], default11,
+                            "selected-default-11"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], default22,
+                            "unselected-default-22"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1], delta11,
+                            "unselected-delta-11"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1], delta22,
+                            "selected-delta-22"));
+
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/mixed-target-backups";
+  options.backup_id = "default-11-delta-22";
+  TableBackupResult backup_result;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTargets(
+      source_.db, source_.handles[0], source_.handles[1], view.get(),
+      {{TableBackupColumnFamily::kDefault, {7, 11}, "cudesc-schema-11"},
+       {TableBackupColumnFamily::kDelta, {7, 22}, "delta-schema-22"}},
+      options, &backup_result));
+  EXPECT_EQ(backup_result.table_count, 2U);
+  EXPECT_EQ(backup_result.target_count, 2U);
+  EXPECT_EQ(backup_result.column_family_count, 2U);
+  EXPECT_EQ(backup_result.entry_count, 2U);
+
+  ASSERT_OK(Open(root_ + "/mixed-target-target", false, &target_));
+  TableRestoreOptions restore_options;
+  restore_options.backup_dir = backup_result.backup_dir;
+  TableRestoreResult restore_result;
+  ASSERT_OK(TableBackupEngine::Restore(target_.db, target_.handles[0],
+                                       target_.handles[1], restore_options,
+                                       &restore_result));
+  EXPECT_EQ(restore_result.table_count, 2U);
+  EXPECT_EQ(restore_result.target_count, 2U);
+
+  std::string value;
+  ASSERT_OK(
+      target_.db->Get(ReadOptions(), target_.handles[0], default11, &value));
+  EXPECT_EQ(value, "selected-default-11");
+  EXPECT_TRUE(
+      target_.db->Get(ReadOptions(), target_.handles[0], default22, &value)
+          .IsNotFound());
+  EXPECT_TRUE(
+      target_.db->Get(ReadOptions(), target_.handles[1], delta11, &value)
+          .IsNotFound());
+  ASSERT_OK(
+      target_.db->Get(ReadOptions(), target_.handles[1], delta22, &value));
+  EXPECT_EQ(value, "selected-delta-22");
+}
+
+TEST_F(TableBackupTest,
+       SameTableIdCanUseIndependentCodecsAndRestoreOneCfTarget) {
+  ASSERT_OK(Open(root_ + "/independent-codec-source", false, &source_));
+  const TableBackupTableIdentity table{7, 33};
+  const std::string cudesc = CUDescKey(table.db_id, table.table_id, 100);
+  const std::string delta =
+      DeltaKey(table.db_id, table.table_id, 100, 1, 1);
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], cudesc,
+                            "cudesc-value"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1], delta,
+                            "delta-value"));
+
+  ResolvedTableBackupTarget default_target;
+  default_target.column_family = TableBackupColumnFamily::kDefault;
+  default_target.table = table;
+  default_target.key_codec_id = "test.cudesc-codec.v7";
+  default_target.schema_fingerprint = "cudesc-schema";
+  default_target.ranges.push_back(
+      MakeDeltaTableBackupRange(table.db_id, table.table_id));
+  ResolvedTableBackupTarget delta_target;
+  delta_target.column_family = TableBackupColumnFamily::kDelta;
+  delta_target.table = table;
+  delta_target.key_codec_id = "test.delta-codec.v9";
+  delta_target.schema_fingerprint = "delta-schema";
+  delta_target.ranges.push_back(
+      MakeDeltaTableBackupRange(table.db_id, table.table_id));
+
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/independent-codec-backups";
+  options.backup_id = "same-id-two-codecs";
+  TableBackupResult backup_result;
+  ASSERT_OK(TableBackupEngine::CreateTargets(
+      source_.db, source_.handles[0], source_.handles[1], view.get(),
+      {default_target, delta_target}, options, &backup_result));
+  EXPECT_EQ(backup_result.table_count, 1U);
+  EXPECT_EQ(backup_result.target_count, 2U);
+  EXPECT_EQ(backup_result.column_family_count, 2U);
+  EXPECT_EQ(backup_result.entry_count, 2U);
+
+  std::string metadata;
+  ASSERT_OK(ReadFileToString(env_, backup_result.backup_dir + "/BACKUP_META",
+                             &metadata));
+  EXPECT_NE(metadata.find(default_target.key_codec_id), std::string::npos);
+  EXPECT_NE(metadata.find(delta_target.key_codec_id), std::string::npos);
+
+  ASSERT_OK(Open(root_ + "/independent-codec-target", false, &target_));
+  const std::string delta_sentinel = DeltaKey(99, 99, 1, 1, 1);
+  ASSERT_OK(target_.db->Put(WriteOptions(), target_.handles[1],
+                            delta_sentinel, "keep-delta"));
+  TableRestoreOptions restore_options;
+  restore_options.backup_dir = backup_result.backup_dir;
+  restore_options.targets.push_back(
+      {TableBackupColumnFamily::kDefault, table});
+  TableRestoreResult restore_result;
+  ASSERT_OK(TableBackupEngine::Restore(target_.db, target_.handles[0], nullptr,
+                                       restore_options, &restore_result));
+  EXPECT_EQ(restore_result.table_count, 1U);
+  EXPECT_EQ(restore_result.target_count, 1U);
+  EXPECT_EQ(restore_result.column_family_count, 1U);
+  EXPECT_EQ(restore_result.entry_count, 1U);
+
+  std::string value;
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[0], cudesc, &value));
+  EXPECT_EQ(value, "cudesc-value");
+  EXPECT_TRUE(
+      target_.db->Get(ReadOptions(), target_.handles[1], delta, &value)
+          .IsNotFound());
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[1], delta_sentinel,
+                            &value));
+  EXPECT_EQ(value, "keep-delta");
+}
+
+TEST_F(TableBackupTest,
        RuntimeRequestAcquiresSnapshotOnlyAfterTheRequestArrives) {
   ASSERT_OK(Open(root_ + "/runtime-source", false, &source_));
 
@@ -436,14 +724,14 @@ TEST_F(TableBackupTest,
   // The provider may exist for the lifetime of the service. Business writes
   // still happen before the backup request and must be captured by the fresh
   // snapshot acquired inside Acquire().
-  const std::string early_default = DeltaKey(7, 11, 100, 1, 1);
+  const std::string early_default = CUDescKey(7, 11, 100);
   const std::string early_delta = DeltaKey(7, 11, 101, 1, 1);
   ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], early_default,
                             "early-default"));
   ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[1], early_delta,
                             "early-delta"));
 
-  const std::string late_default = DeltaKey(7, 11, 200, 1, 1);
+  const std::string late_default = CUDescKey(7, 11, 200);
   const std::string late_delta = DeltaKey(7, 11, 201, 1, 1);
   provider.after_snapshot = [&]() {
     Status s = source_.db->Put(WriteOptions(), source_.handles[0], late_default,
@@ -492,10 +780,73 @@ TEST_F(TableBackupTest,
           .IsNotFound());
 }
 
+TEST_F(TableBackupTest,
+       ScopedRuntimeRequestIsPassedOnceAndUsesRequestTimeSnapshot) {
+  ASSERT_OK(Open(root_ + "/runtime-scope-source", false, &source_));
+
+  RuntimeContextState state;
+  const std::vector<DeltaKeyLayoutTableBackupTarget> resolved_targets{
+      {TableBackupColumnFamily::kDefault, {7, 44}, "cudesc-schema-44"}};
+  RuntimeTestContextProvider provider(source_.db, resolved_targets, &state);
+  ASSERT_EQ(state.acquire_calls, 0U);
+  ASSERT_TRUE(state.acquired_sequences.empty());
+
+  const std::string before_request = CUDescKey(7, 44, 1);
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], before_request,
+                            "before-request"));
+
+  bool received_scope = false;
+  provider.on_acquire = [&](const DeltaKeyLayoutTableBackupRuntimeRequest& r) {
+    if (r.scopes.size() != 1 ||
+        r.scopes[0].column_family != TableBackupColumnFamily::kDefault ||
+        r.scopes[0].mode != TableBackupSelectionMode::kExplicit ||
+        r.scopes[0].tables != std::vector<TableBackupTableIdentity>{{7, 44}}) {
+      return Status::InvalidArgument("provider received a different scope");
+    }
+    received_scope = true;
+    return Status::OK();
+  };
+  const std::string after_snapshot = CUDescKey(7, 44, 2);
+  provider.after_snapshot = [&]() {
+    return source_.db->Put(WriteOptions(), source_.handles[0], after_snapshot,
+                           "after-snapshot");
+  };
+
+  DeltaKeyLayoutTableBackupRuntimeRequest request;
+  request.scopes.push_back({TableBackupColumnFamily::kDefault,
+                            TableBackupSelectionMode::kExplicit, {{7, 44}}});
+  request.options.backup_root = root_ + "/runtime-scope-backups";
+  request.options.backup_id = "default-request-time-snapshot";
+  TableBackupResult backup_result;
+  ASSERT_OK(TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
+      source_.db, source_.handles[0], nullptr, &provider, request,
+      &backup_result));
+  EXPECT_TRUE(received_scope);
+  EXPECT_EQ(state.acquire_calls, 1U);
+  ASSERT_EQ(state.acquired_sequences.size(), 1U);
+  EXPECT_EQ(state.destroyed_contexts, 1U);
+  EXPECT_EQ(backup_result.target_count, 1U);
+  EXPECT_EQ(backup_result.column_family_count, 1U);
+  EXPECT_EQ(backup_result.entry_count, 1U);
+
+  ASSERT_OK(Open(root_ + "/runtime-scope-target", false, &target_));
+  TableRestoreOptions restore_options;
+  restore_options.backup_dir = backup_result.backup_dir;
+  ASSERT_OK(TableBackupEngine::Restore(target_.db, target_.handles[0], nullptr,
+                                       restore_options, nullptr));
+  std::string value;
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[0], before_request,
+                            &value));
+  EXPECT_EQ(value, "before-request");
+  EXPECT_TRUE(
+      target_.db->Get(ReadOptions(), target_.handles[0], after_snapshot, &value)
+          .IsNotFound());
+}
+
 TEST_F(TableBackupTest, RuntimeRequestsDoNotReuseAnEarlierSnapshot) {
   ASSERT_OK(Open(root_ + "/runtime-repeat-source", false, &source_));
   ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0],
-                            DeltaKey(7, 11, 1, 1, 1), "first"));
+                            CUDescKey(7, 11, 1), "first"));
 
   RuntimeContextState state;
   RuntimeTestContextProvider provider(source_.db, {{{7, 11}, "schema-11"}},
@@ -579,7 +930,7 @@ TEST_F(TableBackupTest,
        RuntimeContextIsRevalidatedImmediatelyBeforeFinalPublish) {
   ASSERT_OK(Open(root_ + "/runtime-revalidate-source", false, &source_));
   ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0],
-                            DeltaKey(7, 11, 1, 1, 1), "value"));
+                            CUDescKey(7, 11, 1), "value"));
 
   RuntimeContextState state;
   state.env = env_;
@@ -715,6 +1066,11 @@ TEST_F(TableBackupTest, GaussFactoryRejectsNonGaussTransaction) {
                                                  read_options, &view);
   EXPECT_TRUE(s.IsNotSupported()) << s.ToString();
   EXPECT_EQ(view, nullptr);
+
+  std::unique_ptr<TableBackupContextProvider> provider;
+  EXPECT_TRUE(NewGaussdbTableBackupContextProvider(
+      transaction_db, GaussdbTableBackupProviderOptions(), &provider).IsNotSupported());
+  EXPECT_EQ(provider, nullptr);
 
   delete transaction;
   delete transaction_db;

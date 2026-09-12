@@ -2,6 +2,7 @@
 #pragma once
 
 #include <string>
+#include <mutex>
 
 #include "rocksdb/types.h"
 #include "rocksdb/env.h"
@@ -67,9 +68,11 @@ public:
 
     // add for lsm backup
     void DisableCsnlogTruncate() {
+        std::lock_guard<std::mutex> lock(truncate_mutex_);
         ++disable_csnlog_truncate_;
     }
     void EnableCsnlogTruncate(bool force) {
+        std::lock_guard<std::mutex> lock(truncate_mutex_);
         // if force, we need to enable file deletions right away
         if (force) {
             // This operation is atomic and does not require CAS
@@ -86,9 +89,24 @@ public:
         // if (expected == 0) do nothing
     }
 
+    // Separate from file-deletion pins: EnableFileDeletions(force=true) must
+    // not revoke a live table-backup lease. Taking the mutex also drains any
+    // truncate that had already passed its counter check.
+    void PinForTableBackup() {
+        std::lock_guard<std::mutex> lock(truncate_mutex_);
+        ++table_backup_pins_;
+    }
+    void UnpinForTableBackup() {
+        std::lock_guard<std::mutex> lock(truncate_mutex_);
+        assert(table_backup_pins_ > 0);
+        --table_backup_pins_;
+    }
+
     void TEST_Crash();
 
 private:
+    std::mutex truncate_mutex_;
+    size_t table_backup_pins_ = 0;
     std::atomic<SequenceNumber> truncateLsn{kMinUnCommittedSeq};
     /*
     * Link to shared-memory data structures for CLOG control
