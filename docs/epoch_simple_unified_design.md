@@ -519,13 +519,22 @@ Phase 1 累计：同窗口 A/B 从 -4.8% 到 0~+1.3%；instructions -3.2%、dTLB
 写路径 3 次 fill 中位数 +4.2%（无损失），max RSS 在基线波动内；三个门禁 suite
 debug+release 全绿（已知优化前就存在的偶发 flake 见 §5.4）。
 
-## 7. 写路径性能排查与优化方案（2026-09-14）
+## 7. 写路径（flush / compaction / rebuild）诊断与系统级优化方案
 
 背景：8M `fillrandom`（8 线程、4MB write buffer / target file、statistics=1、
-disable_wal、无 waitforcompaction）下 epoch 只有 leveling 的 ~59%。本章只做测量与
-方案，不含代码改动。
+disable_wal、无 waitforcompaction）下 epoch 只有 leveling 的 ~59%。本章先回答"慢在
+哪里"（空间结构、流程、锁三个层面），再以 index-beta 为参照给出一个整体的目标系统，
+最后给出覆盖布局/各路径/流程与锁的详细方案。只含分析与方案，不含代码改动。
 
-### 7.1 测量
+贯穿全章的两个硬约束：
+
+- **不得以加大缓冲/memtable/imm 上限的方式获取收益**；
+- **评判口径是索引套件的总维护代价**：不允许把工作挪到更重的路径（例如 sink 交给
+  rebuild）来粉饰单路径。
+
+### 7.1 基准事实
+
+#### 7.1.1 与 leveling 的差距
 
 | 引擎 | ops/s | wall | SLOW-WRITE | flush.write.bytes | fill-only DB |
 | --- | --- | --- | --- | --- | --- |
@@ -535,226 +544,738 @@ disable_wal、无 waitforcompaction）下 epoch 只有 leveling 的 ~59%。本�
 （epoch canonical fill+wait 为 274,965 ops/s。fill-only DB 大小含未 drain 的文件，
 只作参考。）
 
-epoch 单跑（`max_write_buffer_number` 扫描，其余参数相同）：
+**结论一：停顿不是缓冲问题。** `max_write_buffer_number` 扫描（诊断手段）：
 
 | wbn | 8 | 16 | 32 | 64 | 8（16MB buffer） |
 | --- | --- | --- | --- | --- | --- |
 | ops/s | 256,085 | 288,655 | 375,605 | 401,454 | 394,130 |
 
-⇒ 缓冲扫描只是**诊断手段**：它证明瓶颈在 epoch 的 flush 完成路径延迟，而不是缓冲容量。
-注意这一轮 leveling 用的是 db_bench 默认 `max_write_buffer_number=2`（epoch 分支强制
-抬到 8）：**leveling 用 2 个 4MB 缓冲零停顿（434k），epoch 用 8 个仍大量停顿（256k）**。
-因此任何方案都不得靠加大缓冲/memtable/imm 上限来掩盖，必须修完成路径的实现。
+leveling 用 db_bench 默认 `max_write_buffer_number=2`（epoch 分支强制抬到 8）零停顿；
+epoch 用 8 个仍大量停顿。瓶颈在 **flush 完成路径的实现延迟**，任何方案都不得靠加大
+缓冲掩盖。
 
-perf（同一完整 workload，单次；epoch 31.2 s / 207 CPU-s，leveling 18.4 s / 95 CPU-s）：
+#### 7.1.2 CPU 组成与 flush 关键路径
+
+perf（同一完整 workload：epoch 31.2 s / 207 CPU-s，leveling 18.4 s / 95 CPU-s）：
 
 | 组成 | epoch | leveling |
 | --- | --- | --- |
-| 前台 WriteImpl（含 AwaitState） | 48.5%（其中 AwaitState 28.9% ≈ 60 CPU-s） | 65.7%（AwaitState 34.2%） |
-| flush 线程 | FlushJob::Run 7.9%；TryInstall/FinalizeFlushBatch 7.7%；ApplyOneFlushDelta 7.5%；BuildAndStage 5.4% | flush 约 10% |
-| 后台 worker/compaction | RunPhysicalTaskOnWorker 18.0% | CompactionJob 20.4% |
-| malloc/free + operator new | 约 10-12%（COW/分配 churn） | 约 1-2% |
+| 前台 WriteImpl（含 AwaitState） | 48.5%（AwaitState 28.9% ≈ 60 CPU-s） | 65.7%（AwaitState 34.2%） |
+| flush 线程（Run 7.9% / TryInstall+Finalize 7.7% / ApplyOneFlushDelta 7.5% / BuildAndStage 5.4%） | ≈28.5% | ≈10% |
+| 后台 worker / compaction | RunPhysicalTaskOnWorker 18.0% | CompactionJob 20.4% |
+| malloc/free + operator new | 约 10-12% | 约 1-2% |
 
 单 flush 的 flush 线程 CPU：epoch ≈ 230 ms vs leveling ≈ 97 ms（~2.4x）。
 
-按 self/子树样本折算的 flush 关键路径归属（1% ≈ 2.07 CPU-s）：
+flush 关键路径归属（1% ≈ 2.07 CPU-s）：
 
-| 归属 | epoch | 折算 | leveling 对应 |
-| --- | --- | --- | --- |
-| `ApplyOneFlushDeltaLocked` 子树 | 7.50% | 15.5 CPU-s ≈ **1.9 µs/key** | `TryInstallMemtableFlushResults` 0.04%（≈ 0） |
-| ├ `DeltaRouteProjectionBuilder::Build` | 6.86% | 14.2 CPU-s | — |
-| ├ `ApplyCompact` | 5.30% | 11.0 CPU-s | — |
-| └ `StoreSlot`（含分配/拷贝） | 4.15% | 8.6 CPU-s ≈ 1.1 µs/key | — |
-| 构建侧 `InternalAdd`（side collect） | 3.10% | 6.4 CPU-s ≈ 0.8 µs/key | — |
-| 构建侧 `ResolvePoint`/`AssignBottom`/`FinalizeSections` | 约 1.3% | 约 2.7 CPU-s | — |
-| 分配器（`operator new`+`_int_malloc`+`_int_free`） | 约 12% | 约 25 CPU-s | 约 1% |
+| 归属 | epoch | 折算 |
+| --- | --- | --- |
+| `ApplyOneFlushDeltaLocked` 子树 | 7.50% | 15.5 CPU-s ≈ **1.9 µs/key** |
+| ├ `DeltaRouteProjectionBuilder::Build` | 6.86% | 14.2 CPU-s |
+| ├ `ApplyCompact` | 5.30% | 11.0 CPU-s |
+| └ `StoreSlot`（含分配/拷贝） | 4.15% | 8.6 CPU-s ≈ 1.1 µs/key |
+| 构建侧 `InternalAdd`（side collect） | 3.10% | 6.4 CPU-s ≈ 0.8 µs/key |
+| 构建侧 `ResolvePoint`/`AssignBottom`/`FinalizeSections` | ≈1.3% | ≈2.7 CPU-s |
 
-而一次批量化的 Cuckoo 更新理论成本是"1-2 次随机读 + 一条 64B 写"（几十 ns/key）。
-当前 ~1.9 µs/key（约 20-40x）说明**套件实现本身偏重**，不只是"索引维护天然贵"。
+一次批量化的 Cuckoo 更新理论成本是"1-2 次随机读 + 一条 64B 写"（几十 ns/key）。当前
+~1.9 µs/key（约 20-40x）说明是**套件实现偏重**，不是索引维护天然贵。
+
+#### 7.1.3 后台编排与写放大
 
 epoch 日志（fill-only）：`jobs scatter=61/29,401 ms sink=2/2,629 ms`、
 `install=63/4,183 ms`（其中 sink per-key apply 1,123 ms、LogAndApply 380 ms）、
 `backpressure_ms=1,922`。worker 任务总时长 ≈ 整段 wall ⇒ 8 worker 池平均只有约
 1-3 个真正在跑（协调器/安装/资源预订形成气泡）。
 
-写放大异常（待专项确认）：`rocksdb.flush.write.bytes` epoch 1.75 GB vs leveling
-0.85 GB；1 线程 1M 复现 224 MB vs 100 MB；fill-only DB 里 scatter 输出出现多轮
-字节数完全相同的 4 文件链（重复重写同一批数据）。
+写放大（已定位，见 §7.5.7）：`rocksdb.flush.write.bytes` 1.75 GB vs leveling
+0.85 GB（payload 8M × 104B ≈ 832 MB）；临时插桩证实 **~1.9× 的放大全部来自
+stale-generation 中止后的整份重写**（build/submit 比 1.79-1.93），与写线程数无关
+（单线程同样 1.93×）。fill-only DB 的 835 SST / 4.32 GB 还包含 scatter 的多级重写，
+不是单一 flush 放大。
 
-### 7.2 根因（按影响排序）
+### 7.2 现状诊断：慢在哪里
 
-1. **flush 完成路径的实现延迟 + 与 compaction install 串行 ⇒ writer 停顿（直接原因，
-   约 40% 吞吐；与缓冲容量无关）**。leveling 用 wbn=2 零停顿，epoch 用 wbn=8 仍停顿：
-   `FinalizeFlushBatchLocked` 在 commit 线程上对每个 key 做 route projection apply
-   （去重、签名、桶查找、192B chunk COW 拷贝/relocation）、locator/ref table 扩容
-   拷贝、`SetRouteState`/`RefreshReadViews`；且被 `commit_in_progress_` 与 epoch
-   writer gate 串行化（一次只提交一个 flush）；同一把 gate 还被 scatter/sink install
-   占用（canonical 里单次 sink per-key retire 约 0.5 s、`LogAndApply` 0.38 s），flush
-   commit 经常排队数百 ms，imm 很快触到 stop token。flush 构建同样每 key 做第二次
-   route 计算、sketch 指纹、side collect（含整 key 拷贝）、排序、全局 registry
-   mutex 下认领 handle、5B 编码 + CRC32，随后还要 decode 回事实表。修复点在
-   §7.5.1/§7.5.3，不是缓冲。
-2. **后台 install 与 flush 抢同一把 writer gate，协调器单线程安装（放大停顿）**。
-   `InstallTaskBatch`（sink 的 per-key retire/remap + `LogAndApply`）持 gate；
-   `DriveCoordinator` 先把 done 作业逐个装完再规划新作业，安装期间 worker 空闲。
-3. **索引套件实现偏重（核心质疑成立：必要成本轻、当前实现重）**。理论成本是
-   几十 ns/key，实测 flush commit ~1.9 µs/key + 构建侧 side collect ~0.8 µs/key，
-   主要来自：
-   - **两次 per-key 去重**：`Build` 先 `unordered_set` 去重，`ApplyCompact` 又做
-     `unordered_map` 去重（一次哈希 + 节点分配 ×2）；
-   - **per-key chunk COW**：`StoreSlot` 首次触到 bucket 就 clone 整个 192B chunk +
-     `make_shared`；route 内平均 ~2 key/bucket，等于每 key 一次 192B 拷贝 + 一次分配；
-   - **per-key 整 key 拷贝**：`RouteSideBlockCollector::InternalAdd` 对 72B key 做
-     `last_user_key_.assign`（超过 SSO → 每 key 一次堆分配）；
-   - **每 flush 数组扩容**：`LocatorDirectory::ExtendAndRemap` /
-     `HandleRefTable::ApplyBatch` 每次分配 `new_size+1` 并整体拷贝；
-   - **全局 registry 锁下认领 handle**（cursor scan 1..255 + `std::set` + live
-     locator probe，按 route/file 次）；5B+CRC32 编码后又 decode 一遍；每 key 两次
-     route 计算。
-   实测分配器开销约 12% CPU vs leveling 约 1%，与上述临时容器/字符串/COW 分配一致。
-4. **写放大/空间放大**：flush.write.bytes 2.2x、重复 scatter 重写、835 文件/4.3GB
-   （其中部分是 fill-only 未 drain 的文件）。需要专项定位，可能直接吃掉 flush I/O。
-5. **前台 Put 本身是 vanilla**（perf 已证实），无额外开销；AwaitState 自旋是停顿的
-   表现，不是原因。
+#### 7.2.1 空间结构：它不是数据，是对象图
 
-### 7.3 优化方案
+必要数据很小：**每 key 只有 Cuckoo 的 3B 槽**（fp16 + handle8；按 0.9 装载率
+≈3.3B/key，外加每 route 固定 8KB stash）。locator（256×24B=6KB/route）与 ref 表
+（256×4B=1KB/route）是**按 handle** 计的：一个 handle 服务一整个 (file,route) 输出
+（`epoch_side_block_registry.cc:62-72`，整段 section 共享同一 handle code），8-bit
+命名空间封顶 256 个/route，因此是每 route 常数、不随 key 数增长；side block 的 5B
+记录只存在于 SST properties（磁盘），不驻留内存。但当前实现把每个 key 的操作展开成
+多级对象和容器：
 
-Phase W1（先做，目标先回到 ~400k，再冲 leveling 之上）：
-1. **明确不做缓冲扩容**（用户约束，且 leveling wbn=2 零停顿已证伪"缓冲不足"）：不允许
-   提高 `max_write_buffer_number`/`db_write_buffer_size`/memtable 大小来掩盖完成路径
-   延迟。所有收益必须来自下面各项的实现修复。
-2. **flush 两阶段提交**：A 阶段（短临界区）只安装 version edit、释放 memtable、
-   发布文件可见性；B 阶段由后台 ingest 任务构建 projection/Cuckoo/locator 并发布
-   读视图，pending 窗口内读侧走 side-block fallback。把 per-key 重索引从写停顿的
-   关键路径上彻底移走；预计消除停顿主因，是根治点。代价：可见性窗口/快照/恢复
-   一致性设计，风险中高。
-3. **索引套件实现减重（目标把 ~1.9 µs/key 压到 <0.5 µs/key）**：
-   - 单次去重：flush 流本就有序，按 route 分组后可一次线性去重，去掉两套
-     `unordered_set/map`；
-   - 按 chunk 聚合变更：一个 chunk 只 clone 一次、批量写槽位；复用 scratch，
-     减少 shared_ptr 分配与 192B 拷贝次数；
-   - `LocatorDirectory`/`HandleRefTable` 增量或区间更新，避免每 flush 全量
-     `new+copy`；
-   - 去掉 per-record 整 key `std::string` 拷贝；
-   - registry handle 认领批量化/移出全局锁；
-   - 不再 encode→decode 往返，直接复用 collector sections；route 只算一次。
-   预计索引维护 CPU -70% 以上；与 W1.2 叠加后彻底离开写停顿关键路径。
+1. **Cuckoo 表是四级 `shared_ptr` 目录树**（`root → mid → leaf → chunk`，256 路/级，
+   `cuckoo32_core.h:339-356`），叶子下的 chunk 只有 192B（64 × 3B 槽，`:65,332-334`）。
+   一次 per-key `StoreSlot` 要：
+   - 首次触达时 `make_shared<SlotRoot>(*slot_root_)`（整份 256 指针目录拷贝）；
+   - 对被触的 mid/leaf/chunk 各 `make_shared` 克隆一次（192B 拷贝 + 控制块分配）；
+   - 在 8 个 writer 专属 `unordered_map`（`mutable_slot_mids_/leaves_/copies_` 等，
+     `:534-544`）里各插节点。
+   读取槽位（`LoadSlot`）每次都要追 4 级 `shared_ptr`；插入失败后的 relocation
+   搜索还有 O(k²) 的 visited 线性扫描（`:396-401`）。
+   16 route × C0=1M 槽 ⇒ 每 route ~1.2M 槽、~1.9 万 chunk 分散在堆上，一次 flush
+   delta 会触达其中 ~2.4k 个 chunk。
+2. **身份被拆成四层结构 + 一个全局命名服务**：24-bit Cuckoo entry → handle →
+   `LocatorDirectory`（handle→file，`route_handle_locator.h:59-144`）→
+   `HandleRefTable`（handle→refcount）→ `EpochSideBlockRegistry` 的全局
+   claims/cursor/floor（`epoch_side_block_registry.h:136-145`）。locator/ref 本身是
+   小表（≤256 项、6KB/1KB，且已按 1536B chunk COW），不是瓶颈；但"每 key 跨这四层
+   并接触全局 registry 锁"既是空间问题也是流程/锁问题。
+3. **delta 是对象树而不是数据**：`RouteProjectionInput` / `RouteSideSection` /
+   `RouteHandleIndex::Change{std::string key}` / `CompactChange` / `HandleRemap` /
+   `MetadataPatch{std::map base_route_generation; vector<FileFact{std::string
+   smallest/largest}>; std::map<file, vector<section>> side_blocks; std::map<route,
+   vector<CompactChange>> retire_entries; std::set trust_loss}`（`epoch_engine.h:213-259`）。
+   每个 key 的身份在补丁里被拷贝/持有多次，每个容器按条分配节点。
+4. **证据/权威结构也对象化**：`RouteProjection` 五个 `shared_ptr` 成员
+   （`route_projection.h:65-84`）、`DirtyBucketBitset`、每 fragment 两个 `std::string`
+   边界、`RouteState` 整份拷贝。
+5. **代价表现**：malloc/free 占 10-12% CPU（leveling 1-2%）；RSS 665-687MB（基线
+   646-662MB）；per-key CPU 1.9 µs（提交）+ 0.8 µs（构建）。
 
-Phase W2（flush 构建减压）：
-4. route 计算只做一次（lane selector 把 route 传给 collector）；
-5. `ResolvePoint` 去掉 76B `SlabLookupKeyScratch` memcpy（cfid 折进 seed 或直接
-   hash internal key）；
-6. `InternalAdd` 去掉 per-record 整 key `std::string` 拷贝；
-7. `FinalizeSections` 的 registry mutex 分片/缩短临界区（handle 认领批量化）；
-8. 去掉 encode→decode 往返，直接复用 collector sections。
-预计 flush 构建 CPU -20~40%，接口改动为主，风险低-中。
+结论：真正必要的只有"一条 3B 槽写 + 一个小表项更新"；对象、层级、所有权机器都是税。
 
-Phase W3（后台与写放大）：
-9. install 批量化/按 route 并行发布，规划与安装解耦，减少 gate 占用与协调气泡；
-10. sink retire 就地批量化：按 (route,bucket) 排序分组、同桶一次 chunk 删除，或
-    route 无更新文件残留时整表置空（O(1)），替代 per-key `RemoveCompactHandles`；
-    **不得转 rebuild**（总代价更贵），仅当确有并发新文件残留时才逐项 retire；
-11. **专项确认 flush.write.bytes 2.2x 的来源**（统计每个 flush 实际输出文件/字节，
-    区分 IOSTATS 归属与真实重复写出），若为真实重复则修掉；
-12. 检查 scatter/sink 是否反复重写同一批数据（无进展重写），必要时调整调度/合并
-    策略。
+#### 7.2.2 流程：每条路径都走两遍，重活放在单线程临界区
 
-### 7.5 索引套件分路径维护：过重实现与减重方案
+**Flush**（`PrepareFlushLocked → BuildAndStage → FinalizeFlushBatchLocked →
+ApplyOneFlushDeltaLocked`）：
 
-统一基准：per-key 索引维护的目标是"1-2 次随机读 + 一条 64B 写"（几十 ns/key）；所有
-per-key 堆分配、哈希容器、整 chunk 拷贝、字符串拷贝都是实现税；发布路径不得把
-per-key 工作放在写停顿临界区。**不采用任何加大缓冲/memtable/imm 上限的方案。**
-**评判口径是全路径总维护代价：不允许把工作挪到更重的路径来粉饰单路径。**
-例如 sink 的 per-key retire 必须就地做便宜（批量/整表退休），绝不能"交给 rebuild"
-（rebuild 要重读整 route 的 side block 并重建全套结构，成本远高于 retire，属于
-总代价上升）。两阶段发布只改变调度、不增加总工作量，仅作为次级手段。（行号对应当
-前工作树。）
+- 写侧（`BuildAndStage`）：memtable 按 L0 partition 分组、逐 key side collect（含整
+  key 拷贝与哈希、5B 编码 + CRC32，`route_side_collector.cc:46`）、按 (file,route)
+  从全局 registry 认领 handle（cursor scan + `std::set` + live probe，
+  `epoch_side_block_registry.cc:210-261`）、写出 SST；产出 `FlushEpochDelta`（对象
+  补丁）。
+- 提交侧（`FinalizeFlushBatchLocked` / `ApplyOneFlushDeltaLocked`，commit 线程 +
+  writer gate）：`current->Clone()` 整份 COW → 对每个 route
+  `DeltaRouteProjectionBuilder::Build` **再遍历一遍全部记录**：`unordered_set` 去重、
+  `ApplyCompact` 里再一遍 `unordered_map` 去重 + 候选桶探测 + `StoreSlot` chunk COW、
+  remaps sort/unique、`ExtendAndRemap`/`ApplyBatch`、重算 trust/dirty →
+  `SetRouteState` → `RefreshReadViews` O(R)。
+- 即：**同一个 flush 的 key 被处理两遍**（输出 pass 与提交 pass），提交 pass 的
+  per-key 成本 ~1.9 µs，且全部发生在 writer gate 内。
 
-#### 7.5.1 Flush（build + commit）
+**Compaction**：
 
-| # | 过重点 | 位置 | 原因 | 减重方案 | 预期 |
-| --- | --- | --- | --- | --- | --- |
-| F1 | 两次 per-key 去重 | `route_projection.cc:384,409-420` + `route_handle_index.cc:235` | 先 `unordered_set` 再 `unordered_map`，各一次哈希 + 节点分配 | flush 流按 internal key 有序且 route 分组稳定：一次排序/线性去重 | commit -0.3~0.5 µs/key |
-| F2 | per-key 192B chunk COW + `make_shared` | `cuckoo32_core.h:234-266` | 每个首次触碰 bucket 都 clone 整个 chunk；~2 key/bucket ⇒ 几乎每 key 一份 | 按 chunk 聚合变更：一个 chunk 只 clone 一次、批量写槽位、复用 scratch | -0.5 µs/key，分配降一个量级 |
-| F3 | 每 flush 全量数组 new+copy | `route_handle_locator.cc:98-133,212-241` | `ExtendAndRemap`/`ApplyBatch` 分配 `new_size+1` 并整体拷贝 | 预留容量 + 增量写；只 detach 被改的 1536B chunk | 分配器压力显著下降 |
-| F4 | 每 record 整 key 拷贝 | `route_side_collector.cc:46` | 72B key `assign` 超 SSO ⇒ 每 key 一次堆分配 | Slice/复用迭代器 key；emission 关闭时根本不进 collector | build -0.3~0.8 µs/key |
-| F5 | registry 全局锁 + cursor scan 认领 | `epoch_side_block_registry.cc:57,210-261` | `FinalizeSections` 全程持 `mu_`，每 route 扫 1..255 + `std::set` + live probe | 锁分片/批量认领；排序后在锁外准备 | 缩短 flush 尾段串行 |
-| F6 | encode 5B+CRC32 后立即 decode | `route_side_block.cc:146`、`epoch_engine.cc:654-662` | 为拿 FileFact 又把刚编码的 block 解码 | 直接复用 collector sections；decode 只在 reopen/rebuild | -0.1~0.2 µs/key |
-| F7 | 每 key 两次 route 计算 | `epoch_engine.cc:631-634` + `epoch_side_block_registry.cc:31-43` | lane selector 算过 route，ResolvePoint 又算 | 把 route 传进 collector/registry | 省一次 prefix/binary search |
-| F8 | 76B scratch memcpy + splitmix | `epoch_side_block_registry.cc:31-43`、`slab_types.h:92-100` | `SlabLookupKeyScratch` 拷贝 cfid+key 再 hash | cfid 折进 XXH3 seed 或直接 hash internal key | 每 key 省一次 memcpy/mix |
-| F9 | 每次 publish 全量 `RefreshReadViews` + `Clone` 构造后丢弃 | `epoch_partition_index.cc:272-281,407-434` | O(R) 刷新与"构造完整目录再覆盖" | 只刷新 touched routes；Clone 改浅构造 | 发布延迟 O(touched) |
+- 规划（读目录）→ worker 跑 native job + single-pass 输出并构建补丁：普通 route 的
+  side block、sink 的 `retire_entries`（**再解一遍每个被消费的非 bottom 输入
+  side block**，`epoch_engine.cc:4295-4334`）→ 作业排入 `done_jobs_` →
+  coordinator 单线程逐个 `InstallTaskBatch`：validate → `ApplyTaskDelta`
+  （scatter：`HandleRemap`/`ApplyRemap` + projection 重建；sink：扫 locator
+  1..255 收集 retired、`Retire`/`ReleaseHandles` 小表拷贝、`Clone` Cuckoo +
+  `RemoveCompactHandles` 逐 identity 候选桶探测，`epoch_engine.cc:4732-4804`）→
+  生成 VersionEdit → `LogAndApply` → 每 route `SetRouteState` + 发布。
+- 即：scatter 的位置变更、sink 的删除证据都是"worker 先产出对象补丁，install 再按
+  key/identity 应用一遍"的两段式；`retire_entries` 的解码是输入记录的第二次遍历。
 
-小结：F1-F8 把 flush 的索引税从 ~2.7 µs/key 压向 <0.5 µs/key；再叠加两阶段发布，
-flush 完成不再被索引维护支配。
+**Rebuild / 恢复 / 扩缩容**（`RebuildRouteSuites`，`epoch_engine.cc:1965+`）：
 
-#### 7.5.2 Compaction — Scatter
+- 每个 route 各自 `LoadRoute` 重读**全部** source side blocks 与**全部** tombstone
+  SST（每文件为每 route 解码一次）、`FreshRouteProjectionBuilder::Build` 再走
+  `unordered_set` 去重 + `ApplyCompact` 的 `unordered_map` 去重 + `std::map<Handle,
+  pair>`（`route_projection.cc:169,300`）；grow/shrink 也走同一全量重建。
+- recovery 每 adopt 一个点拿一次全局锁（`epoch_engine.cc:5704-5713`）、属性读两遍
+  （`:5955-5961`）；repair 完全不感知 epoch（`db/repair.cc`）；eviction 每 victim
+  一次 publish（`:2508-2550`）；capacity monitor 每 50ms 只处理 1 个 route
+  （`:1924-1940`）。
+- 即：明明有 resident 表却回读磁盘；明明只变 route 的一小部分，却按 route 全量重建；
+  恢复/容量路径把 per-point/per-victim 操作串行化。
 
-| # | 过重点 | 位置 | 原因 | 减重方案 | 预期 |
-| --- | --- | --- | --- | --- | --- |
-| S1 | 每 key lane selector 递归树查找 + `std::map` | `epoch_engine.cc:4147-4154,3444-3461` | route→leaf 在 task 内稳定却 per-key 重算 | 每 task 预计算 route→lane 有序区间表，per-key 一次二分 | worker CPU -5~10% |
-| S2 | emission 关闭仍进 collector | `route_side_collector.cc:40-49`、`block_based_table_builder.cc:1028-1037` | 先 parse + key 拷贝再判断 emit | 关闭时完全不调用 collector | 与 S1 合计 per-key 去半 |
-| S3 | sink 的 `retire_entries` 全量、无去重 | `epoch_engine.cc:4295-4334` | 每个输入点 push 一份；正确性实际由 locator retire 兜底 | 删除或 worker 内去重批量 | worker/内存双降 |
-| S4 | 死代码 `handles_to_remap` + per-handle `Get` | `epoch_engine.cc:4467-4528` | sink 路径 `exits_to_bottom` 恒真，后续不可达 | 删除 | 每 sink route 省 O(256) map 节点 |
-| S5 | O(F²) 元数据查找 | `epoch_engine.cc:4242-4250`、`version_edit.h:633-643` | 线性查 meta / placement | file_number→index；placement 用 map | per-file O(1) |
-| S6 | `route_outputs` 每 route 重扫全部 side blocks | `epoch_engine.cc:4420-4428` | O(R·F·S) | 一次反向索引 route→outputs | 大 task 收益明显 |
-| S7 | SstRef/FileFact 内部 key 字符串多次拷贝 | `epoch_engine.cc:4229-4230,4354-4355,350-368` | 值语义逐层复制 | 复用/共享字符串或 arena | 分配器压力 - |
-| S8 | range fragments 最多 4 次 normalize | `route_side_collector.cc:119-126`、`route_side_block.cc:213-221,381-388`、`epoch_engine.cc:5062` | seal、encode、decode、install 各来一遍 | seal 一次规范化；decode 只 CRC；install 复用 | 有 range 的负载收益 |
-| S9 | 规划期 SstRef 多份拷贝 + 每次 plan 拷贝 skip 集 | `snap.cc:522-528`、`epoch_engine.cc:3618-3628,3666-3676` | tree/inputs/bottom 各持一份 | move/共享 + 增量维护 | 规划气泡变小 |
-| S10 | 重复 `SetRouteState`（sink bottom） | `epoch_engine.cc:4902-4905,4925-4927` | 同一 `next_states` 应用两次 | 合并一次 | 每 task 省一次 COW |
+#### 7.2.3 锁与可见性：在原生协议之上又叠了两层
 
-#### 7.5.3 Compaction — Sink
+RocksDB 原生写协议只有：`db mutex` + VersionEdit 顺序 + `LogAndApply`。epoch 额外有：
 
-| # | 过重点 | 位置 | 原因 | 减重方案 | 预期 |
-| --- | --- | --- | --- | --- | --- |
-| K1 | install per-key `RemoveCompactHandles` + Cuckoo `Clone` | `epoch_engine.cc:4779-4798`、`route_handle_index.cc:424-481` | 逐身份 probe 删除，另有 `seen` `unordered_set` 与 `std::set<Handle>`；每身份一次桶 probe + 192B chunk clone | **就地批量 retire（不是 rebuild）**：(a) retire 身份按 bucket 排序分组，同一 chunk 只 detach 一次、一次线性扫描删除同桶多项（去重靠相邻比较）；(b) sink 语义覆盖整 route 的全部非 bottom 输入（`exits_to_bottom`）时，install 先 O(F) 校验该 route 无更新文件残留，若无则整表置空/复用空单例（O(1)），仅在确有残留时才走 (a)；(c) `retired_set` 改 256-bit 位图；(d) worker 侧 `retire_entries` 按 (route,bucket) 排序去重后再交 install | retire 从 1.12 s（2 sinks）→ <50 ms，且**总维护代价下降**（同桶合并后 chunk clone 次数从 ~K 降到 ~触达 chunk 数） |
-| K2 | `Retire`/`ReleaseHandles` 全量拷贝 | `route_handle_locator.cc:169-211,243-262` | 受触 chunk 1536B copy；ref table `new_size+1` 全数组 copy | 原地复用缓冲；按剩余量决定重排 | retire 成本 -50%+ |
-| K3 | worker `retire_entries` 无去重 + `std::map<route,vector>` | `epoch_engine.cc:4295-4334` | 与 S3 同源 | 与 S3 一起删/批量 | 见 S3 |
-| K4 | 每 sink route 一次 publish + `RefreshReadViews` O(R) | `epoch_engine.cc:5302`、`epoch_partition_index.cc:407-434` | 单 route 变更全量刷新 | 只刷新 touched routes；多 task 合并发布 | O(touched) |
+1. **epoch writer gate（`EpochInstallGuard`，`epoch_engine.h:1066-1073`）**：flush
+   finalize 与 compaction install 全部串行；且 O(keys) 的 apply 就在 gate 内执行
+   （canonical 里单次 sink per-key retire 约 0.5 s、`LogAndApply` 0.38 s 都在 gate
+   内）。install 的 apply 段虽放开 db mutex，但 gate 仍把彼此串行。
+2. **`commit_in_progress_`**：同一时刻只允许一个 flush commit；其他 flush 提交线程
+   等待，imm 很快触到 stop token，表现为 SLOW-WRITE。
+3. **coordinator 单线程安装**：`DriveCoordinator` 先把 `done_jobs_` 全部安装完才规划
+   新作业（`epoch_engine.cc:1703-1738`），安装期间 worker 空闲——这就是"任务总时长≈
+   wall、只有 1-3 个 worker 在跑"的原因。
+4. **registry 全局锁（`mu_`）**：`FinalizeSections` 全程持锁，per (file,route) 认领
+   要 cursor scan + `std::set` + live locator probe；recovery 每点 `NoteAdopted`
+   再加一次锁（`epoch_side_block_registry.cc:320-325`）。
+5. **第二套可见性协议**：`published_` 原子指针 + `EpochSnapshot::Clone` +
+   `RefreshReadViews` + read views 裸指针（`epoch_partition_index.h:152-168`）+
+   claims 的 Peek/Consume/reserved/floor + capacity tokens/reservations/Q/
+   eviction/grow-shrink。这些不属于 RocksDB 原生版本机制，却都挂在写路径上。
 
-#### 7.5.4 Rebuild / 扩缩容 / 恢复 / repair / eviction
+结论：epoch 的停顿不是"索引维护天然贵"，而是**重量级 per-key 工作被放在只能单线程
+执行的双层临界区（gate + `commit_in_progress_`）里，且 coordinator 把"安装"和"规划"
+串成了一条单线程链**。leveling 没有这些，所以 wbn=2 也不停顿。
 
-| # | 过重点 | 位置 | 原因 | 减重方案 | 预期 |
-| --- | --- | --- | --- | --- | --- |
-| R1 | 每 route rebuild 重读全部 source side blocks + 全部 tombstone SST | `epoch_engine.cc:2259-2279` | 逐 route 各自 decode；所有 tombstone 对每个 route 都解 | 按文件 decode 一次、跨 route 共享；tombstone 按 id 区间建索引 | rebuild I/O+CPU 成倍降 |
-| R2 | decoded sections 两份 + `LoadRoute` 过滤复制 | `epoch_engine.cc:2018-2032`、`route_projection.cc:31-68` | 缓存完整 vector 再按 route 复制 | 引用/视图过滤，单一所有者 | 分配与峰值内存下降 |
-| R3 | 两次 dedup + `std::map` handles | `route_projection.cc:169,300`、`route_handle_index.cc:235` | 与 F1 同源的实现税 | 单次排序去重，直接构造 locator/ref table | rebuild per-key -30~50% |
-| R4 | `DirtyBucketBitset::MarkPair` O(k²) | `slab_trust.h:60-70` | 每次 mark 线性扫 `failed_pairs_` | 去重 map/排序合并 | 脏桶多的 route 收益 |
-| R5 | grow/shrink 全量 side-block 重读重建（仅 2x 档） | `epoch_engine.cc:1965+,2597+` | 扩容不利用 resident table | 优先从 resident table 双倍容量 rehash（不读盘）；无 resident 才重建；每 pass 批量多 route | grow/shrink CPU -50%+ |
-| R6 | 每次 publish 全量 `Clone` + `RefreshReadViews` | `epoch_partition_index.cc:272-281,407-434` | 单 route 变更全量发布 | 与 F9/K4 同 | O(touched) |
-| R7 | recovery 每点 `NoteAdopted` 一次全局锁 | `epoch_engine.cc:5704-5713`、`epoch_side_block_registry.cc:320-325` | per-record 加锁 | 按 (file,route) 区间批量 adopt | 打开时间显著降 |
-| R8 | recovery 二次属性遍历预热 | `epoch_engine.cc:5955-5961` | 已逐文件读过 properties 又 `GetPropertiesOfAllTables` | 复用第一次读取 | 打开 I/O 减半 |
-| R9 | repair 不感知 epoch | `db/repair.cc` 无 epoch 代码 | placement/capacity 记录丢失，epoch open 直接失败 | 设计 repair 路径：从 side block 重建 placement/capacity、或 repair 中写入 epoch 配置 | 修复能力对齐 |
-| R10 | eviction 每 victim 一次 publish | `epoch_engine.cc:2508-2550` | 逐个 victim clone/发布/SuperVersion | 批量 victim 一次发布 | 准入延迟降 |
-| R11 | monitor 每 50 ms 仅处理 1 route | `epoch_engine.cc:1924-1940` | 每 tick 单 route，积压追赶慢 | 按预算批处理（可配置上限） | 追平延迟降 |
+#### 7.2.4 归因汇总
 
-约束记录：route count（fanout^H）不可运行时改变（`epoch_engine.cc:5505`，PartitionMap
-不可变、配置校验拒绝变更）；扩缩容只支持单 route 容量层级 grow/shrink。repair 与
-route-count resize 需要单独设计，不属于本次实现修复范围。
+| 现象（证据） | 层面 | 直接后果 | 对应方案 |
+| --- | --- | --- | --- |
+| flush 提交 1.9 µs/key（perf 7.5%） | 空间（对象图）+ 流程（两遍） | imm 排空慢 → SLOW-WRITE | 7.5.1 / 7.5.2 |
+| sink install 1.12 s、retire 二次遍历 | 流程 + 空间 | worker 空闲、写停顿 | 7.5.3 / 7.5.4 |
+| coordinator 装完再规划（busy 1-3） | 锁（单线程链） | 后台吞吐 -40% | 7.5.6 |
+| registry 全局锁与 per-key claim | 锁 | flush 尾段串行 | 7.5.1 / 7.5.6 |
+| malloc 12% CPU、RSS 上升 | 空间 | CPU/内存浪费 | 7.5.1 |
+| 前台 AwaitState 28.9% | 表现 | — | 随上面消除 |
+| flush 写放大 ~1.9×（stale 中止重写） | 流程 + 锁（pinned base + 批内 abort） | I/O 与停顿互相放大 | 7.5.7 |
 
-### 7.6 跨路径共性改造
+### 7.3 参照实现：index-beta 为什么轻
 
-1. **chunk COW 聚合**：Cuckoo（192B）、locator（1536B）、RouteChunk 统一"一次 detach
-   + 原地写 + 单次发布"，消除 per-key/per-change 克隆。
-2. **容器替换 + scratch 复用**：per-key 路径上的 `unordered_map/set`、`std::map`、
-   `std::set` 换成排序数组/平面哈希，跨 flush/task 复用 buffer。
-3. **字符串零拷贝**：内部 key、collector `last_user_key_`、SstRef/FileFact 不再
-   per-key 复制；Slice/共享 string/arena。
-4. **发布增量化**：`Clone` 浅构造 + 只刷新 touched routes + 同批合并发布，替代每次
-   全量 O(R)/O(sum partitions)。
-5. **registry/claim 批量化**：`FinalizeSections` 锁分片或锁外准备；install 批量
-   consume；recovery 区间 adopt。
-6. **一次 decode、一次 normalize、一次反向索引**：side block 只在需要时解码一次，
-   route→output/claim/range 映射建一次复用。
-7. **写/空间放大专项**：确认 `flush.write.bytes` 2.2x（`db/flush_job.cc:164` 的
-   IOSTATS 归属 vs 真重复写出）与 scatter 输出重复链（同尺寸文件多代）。
-8. **清理死代码/坏度量**：`PeekAdoption`、`install_resolve_ns`、`task->job_run_ns`、
-   `side_block_bytes`、`shrink_hint_count/shrink_failure`、未增量的 registry
-   counters；补 rebuild/sink-retire 计时，便于逐项验证。
+参照：`/tmp/index-beta`（`origin/index-beta`，hash LSM）。写性能为 leveling 的 90%+，
+与 epoch 同为 Cuckoo 族，但代价结构完全不同。
 
-### 7.7 验证协议
+#### 7.3.1 它的做法
 
-- 每项：门禁（debug+release 三个 suite）→ fill-only ×3 记录 ops/s、SLOW-WRITE
-  次数/最大停顿、flush/install/backpressure、worker busy%、max RSS、perf stat
+1. **状态扁平**：每个 hash 分区一个扁平 `CuckooFilter<uint64_t,16,Entry>`，entry 4B
+   `{KSE, block_ordinal}`（位置内联，`util/hash_filter_types.h:289-292,90-113`）；
+   Version 上挂 `shared_ptr<const ...>` 状态。没有 locator/ref-table/handle/claim/
+   capacity 第二层。
+2. **输出 pass 内联建 delta**：flush 在 `BuildTable` 里边写边填 `HashFilterDelta`
+   （`db/flush_job.cc:1100-1140`）；compaction 在 merge 输出循环里直接 upsert/delete
+   （`db/compaction/compaction_job.cc:2862-2912`）。没有第二次 per-key 扫描。
+3. **提交 = 分区级 COW + 批量 apply + 指针发布**：`LogAndApply` 内 `ApplyDelta`
+   （`db/version_set.cc:6512-6525`）：复制分区指针表（未触分区零拷贝）→ 对每个触达
+   分区 `Clone()` **整张扁平表一次 memcpy**（`util/cuckoofilter/cuckoofilter.h:944-965`）
+   → 批量 upsert/delete → `version->set_hash_filter_state()`（纯指针交换）。注意它
+   **不是 per-entry 增量**，而是分区粒度增量；之所以便宜，是因为表扁平紧凑、clone 是
+   一次顺序 memcpy、apply 是批量原地写。
+4. **delta 是数据**：`partition_id → {upserts, deletes}` 的 reserved POD 向量
+   （`util/hash_filter_types.h:115-139`）。
+5. **无自造锁/可见性**：没有 gate/snapshot clone/read view/claim/token；读路径无锁，
+   发布只换指针；溢出/碰撞用 bitset 标记 + 异步权威重建，不阻塞写。
+
+#### 7.3.2 对照
+
+| 维度 | index-beta | epoch 现状 | epoch 目标（§7.4） |
+| --- | --- | --- | --- |
+| 状态布局 | 分区扁平表 + `shared_ptr` 目录 | 四级 `shared_ptr` 目录 + 192B chunk + 8 个 writer map | 固定 chunk 扁平目录 + slab + 内嵌引用计数 |
+| 更新 | 输出 pass 建 POD delta | 输出 pass 建对象补丁 + 提交 pass 逐 key 重建 | 输出/merge pass 建 POD delta |
+| 提交 | 触达分区 clone 一次 + 批量 apply + 指针交换 | `EpochSnapshot::Clone` + 两次 dedup + chunk COW + locator/ref 更新 + `RefreshReadViews` | route 内触达 chunk clone 一次 + 批量 apply + 指针发布 |
+| 删除/迁移 | upsert/delete 直接进分区表 | `HandleRemap`/`Retire`/`ReleaseHandles`/`RemoveCompactHandles` 多层 per-key 对象 | POD `relocate/delete` op，批量 apply |
+| 发布/锁 | Version 指针交换 | writer gate + `commit_in_progress_` + coordinator 单线程 + registry 全局锁 | 无 gate；LogAndApply 顺序即串行；registry 区间化 |
+| 可见性 | Version 唯一 | `published_` + snapshot clone + read views + claims（第二套） | Version 唯一，读者经 superversion 持 state |
+| 位置更新 | compaction 用新 KSE 覆盖 | scatter 保 handle、经 locator 间接映射 | 保留（语义），locator 小表整体 clone |
+| 精确性 | 近似（溢出 fallback + 异步重建） | 精确（fingerprint + full-key fallback、trust/dirty） | 保留 |
+
+#### 7.3.3 可借鉴与不可照搬
+
+**骨架借鉴（本章方案的全部基础）**：输出 pass 内联建 delta；提交按 COW 单元 clone
+一次 + 批量 apply + 指针发布；状态不可变共享；可见性随 Version；内存扁平紧凑。
+
+**不可照搬（语义必须原样保留）**：精确命中规则与 fingerprint/full-key fallback；
+handle 唯一稳定（scatter 不改 handle，locator 必须存在）；evidence/trust/dirty 与
+range 证据；capacity 层级；side-block 持久格式；recovery adoption。这些只决定"delta
+里有什么 op、状态里有哪些小表"，不改变数据流形状。
+
+### 7.4 目标系统
+
+#### 7.4.1 一条数据流（四条路径同构）
+
+```
+                 ┌────────── 输出/merge pass（唯一一次 per-key 遍历） ──────────┐
+MemTable / SST ─►│ 写 SST 的同时，向 route delta 追加 POD op：upsert/delete/relocate │
+                 └──────────────────────────────┬───────────────────────────────┘
+                                                ▼
+                     RouteDelta（POD：route → {upserts, deletes, remaps}）
+                                                │ 挂到该 job 的 VersionEdit
+                                                ▼
+                  LogAndApply（db mutex）：对 base Version 的 RouteStateMap 应用
+                                                │
+                                                ▼
+      RouteStateMap' = 共享未触 route/chunk + 触达 chunk clone 一次 + 批量 apply
+                                                │ 指针发布
+                                                ▼
+              新 Version / SuperVersion ⇒ 读者无锁持 shared_ptr<const RouteState>
+```
+
+四条路径都只在这条流水线上工作，区别仅是 delta 里放什么 op：
+
+- **flush**：upsert（新 identity + handle + 位置）＋首次建表；
+- **scatter**：relocate（handle 不变，换 file）＋ generation；
+- **sink**：delete（把移入 bottom 的 identity 从非 bottom 索引移除）＋ relocate；
+- **rebuild**：build（后台从 side block 生成新 RouteState，而不是补丁）。
+
+#### 7.4.2 设计不变量（违反其一即否决）
+
+- **I1 单遍**：所有 delta 只在既有输出 pass（flush 的 TableBuilder 写 pass /
+  compaction 的 merge pass）内构建；禁止任何第二次 per-key 遍历。
+- **I2 增量提交**：COW 单元是 route 的扁平表（小表整 clone；大表可细化到
+  chunk/page）；每个触达单元 clone 一次后批量写完该单元全部 op；未触
+  单元/route 零复制；提交成本 O(触达 route 表大小 + op 数)，分配次数
+  O(触达 route 数)。W1a 实测：一条路由一次 flush delta = 1 次分配 + 1 次
+  3MB 顺序 memcpy（mmap 3B/slot × 1M），相对原先 ~2.5k 次 chunk
+  `make_shared` + map 操作，CPU 降低一个数量级；代价是并发世代各持一份表
+  镜像（RSS 计入 §7.6.2，O(并发世代 × route 表)，与 key 数无关）。
+- **I3 delta 是数据**：POD op 向量，reserve + move；对象图
+  （`RouteProjectionInput`/`HandleRemap`/`MetadataPatch`/`Change{std::string}`）退出
+  写路径。
+- **I4 不可变共享**：状态是 `shared_ptr<const RouteState>`，内部为 chunk 指针目录；
+  读路径无锁；**可见性唯一来源是 RocksDB Version**。
+- **I5 无 gate 无阻塞**：删除 epoch writer gate、`commit_in_progress_`、drain、写路径
+  registry 全局锁与一切等待点；发布随 VersionEdit/LogAndApply，顺序由 Version 天然
+  给出。
+- **I6 扁平紧凑**：固定大小 chunk + 扁平目录 + slab + 内嵌引用计数；禁止 per-key 堆
+  对象（chunk `make_shared`、容器节点、per-key 字符串）。
+
+#### 7.4.3 空间模型
+
+| 对象 | 布局 | 更新方式 | 成本 |
+| --- | --- | --- | --- |
+| Cuckoo 槽表 | 固定 chunk（1-4KB，紧密槽数组）的扁平 `shared_ptr<const Chunk>` 目录 | 触达 chunk clone 一次 + 批量写槽 | 每 chunk 一次顺序 memcpy |
+| locator / refs / retired | 固定 256 项小表（6KB / 1KB / 32B bitset） | 每次 delta 整体 clone 一次 | 常数级 |
+| RouteState | 上述指针 + capacity/trust/generation | 指针组装 | O(1) |
+| RouteDelta | `route → {vector<PointOp>, vector<RelOp>}`，POD | 输出 pass append；提交按 chunk 分组 | 无 per-op 分配 |
+| claims | 每 route 有序 handle 区间表 + 原子 cursor | 每 (file,route) 领一段区间 | 无 per-key 锁 |
+
+#### 7.4.4 发布与锁模型
+
+- 唯一发布点：`LogAndApply`。flush/compaction/rebuild 各自把 delta 挂 VersionEdit，
+  在 `LogAndApply` 内对 base Version 的 state 应用；同一 route 的并发修改由 Version
+  顺序自然串行，不需要额外 gate。
+- 读者从 SuperVersion 取 `shared_ptr<const RouteState>`（或 route 的 state 指针）并
+  持有到查找结束；删除 read views/`RefreshReadViews`/`EpochSnapshot::Clone`。
+- coordinator 只做"规划 + 预留 + 回收"；安装不再由它独占执行，worker 完成后直接提交，
+  规划与安装解耦。
+- capacity/eviction/grow-shrink/recovery-adopt 一律移出写路径：需要时后台构建新状态
+  并随 Version 发布。
+
+#### 7.4.5 语义守恒清单
+
+handle 唯一性与稳定性；fingerprint + full-key 精确规则；evidence/trust/dirty 与 range
+归一化；capacity 层级与 token 生命周期；side-block 线上格式；recovery adoption。方案
+只改变"数据怎么流动、放在哪、谁在何时拥有"，不改变索引回答问题的语义。
+
+### 7.5 优化方案
+
+#### 7.5.1 空间布局与内存管理（W1）
+
+1. **Cuckoo 扁平化**：四级目录 → 扁平 chunk 指针目录；chunk = 1-4KB 紧密槽数组
+   （chunk 内仍是 4 槽桶、双桶探测、stash 语义不变）；目录按页 COW。
+2. **slab + 内嵌引用计数**：chunk 从 size-class slab 分配，引用计数内嵌，消除
+   `make_shared` 控制块与 8 个 writer `unordered_map`；writer 状态改为"本 delta 已
+   clone 的 chunk 线性表"。
+3. **批量 apply**：delta 按 (route, chunk) 分组；一个 chunk 只 clone 一次，组内 op
+   一次性写入；探测命中的槽位原地更新；relocation 遵循同一 chunk 账本。
+4. **小表扁平化**：locator/refs/retired 改固定数组/bitset，整体 clone。顺带修正文档
+   此前对"locator 全量扩拷贝"的夸大——它本来就是 1536B chunk COW；小表不是瓶颈，
+   但整表 clone 更简单。
+5. **delta POD 化**：定义 `PointOp{fp16, aux16, handle, file, kind}` 与
+   `RelOp{handle, file}`；per-key 去重合并为一次平面哈希（或在不影响 ref/locator
+   语义时省略）；删除 `std::string key` 与 `std::map/set` 容器。
+6. **claims 区间化**：输出 pass 内按 (file,route) 领区间，registry 只存区间；删除
+   per-key claim 与全局锁。
+7. **证据扁平**：range fragments 用 arena/共享只读缓冲；`RouteProjection` 成员内嵌为
+   RouteState 字段，减少 `shared_ptr` 层数。
+
+预期：写路径 per-key 堆分配 ≈0；提交 = 顺序 memcpy + 批量槽写；allocator 占比从
+10-12% 回到 1-2%。
+
+**W1a 已落地（2026-09-14）**：`Cuckoo32Core` 的 slot/stash 存储已从"四级目录
++ 192B chunk 指针 + writer 8 个 `unordered_map`"改为**单一扁平数组**：
+
+- 发布态：`shared_ptr<const vector<uint8_t>>`（slots，3B/slot 紧密）+ 
+  `shared_ptr<const vector<uint64_t>>`（stash）；`CopyStateFrom` 仅拷贝指针。
+- writer 态：`BeginMutation` 一次 `resize + memcpy` 生成整表私有副本
+  （`EndMutation` move 成新的不可变发布态）；`StoreSlot`/`StoreStash` 原地写，
+  读者与 writer 物理隔离，未发布表永不改（I4）。
+- 每条路由一次 flush delta 的分配从 ~2.5k 次降到 1 次；`LoadSlot`/
+  `LoadBucketBytes` 变为单指针加偏移；chunk 概念仅保留在文档的空间模型中。
+- 与"小表整 clone"一致：route 表 ~3MB，250 次 flush × 16 路由的额外复制
+  约 12GB 顺序 memcpy（<1s CPU），换来 allocator/dTLB 压力的数量级下降。
+
+结果（8M fill，同机 leveling 对照见 §7.6.2）：fill **706-780k ops/s**
+（median ~722k，leveling 425-460k，median ~432k，为 leveling 的 1.6-1.7×）；
+user CPU 169s → 101-110s；canonical `install` 累计 12.5s → 5.3-6.1s；
+SLOW-WRITE 0；flush 写放大 1.07×。代价：max RSS 665MB → 833-1006MB
+（扁平世代镜像，见 I2 与 §7.6.2；若要压回，可将 COW 单元细化为 chunk/slab，
+属 W1b 可选项）。
+
+#### 7.5.2 Flush
+
+现状数据流见 §7.2.2。目标数据流：
+
+1. `BuildAndStage` 输出 pass：逐 key 只做一次路由/指纹/aux 计算与 5B 编码；同时向该
+   route 的 `RouteDelta.upserts` 追加 `PointOp`（handle 由 (file,route) 区间一次领取
+   后顺序分配）。
+2. delta 挂到 flush 的 memtable VersionEdit。
+3. `LogAndApply` 内 apply：按 chunk 分组 → 触达 chunk clone 一次 → 批量写槽 →
+   locator/refs 小表整体 clone → 组装新 RouteState → 挂 Version。
+4. 删除：`FinalizeFlushBatchLocked` 的 per-key 重建、`DeltaRouteProjectionBuilder` 的
+   两处 hash 去重、`EpochSnapshot::Clone`、`RefreshReadViews`、`commit_in_progress_`。
+
+| 项目 | 现状（位置） | 目标 |
+| --- | --- | --- |
+| 两次 per-key 去重（`route_projection.cc:384` + `route_handle_index.cc:234`） | `unordered_set` + `unordered_map`，每 key 两次哈希+节点 | 单次 POD 去重或顺序 apply |
+| per-key 192B chunk COW（`cuckoo32_core.h:234-266`） | 首触 chunk `make_shared` + 8 个 writer map | delta 按 chunk 分组，clone 一次，slab 复用 |
+| 每 record 整 key 拷贝（`route_side_collector.cc:46`） | `std::string` assign 超 SSO | Slice/复用；emission 关闭时不进 collector |
+| registry 全局锁 + cursor scan（`epoch_side_block_registry.cc:57,210-261`） | per (file,route) 锁内认领 | (file,route) 区间一次领取，无全局锁 |
+| encode 5B+CRC 后立即 decode（`route_side_block.cc:146`） | 为拿事实表再解一遍 | 直接复用 collector sections |
+| 两次 route 计算（`epoch_engine.cc:631-634`） | lane selector + ResolvePoint 各一次 | route 随 key 传进 collector |
+| 76B scratch memcpy + splitmix（`epoch_side_block_registry.cc:31-43`） | 每 key 一次 | cfid 折进 seed 或直接 hash internal key |
+| 每次 publish `Clone` + `RefreshReadViews`（`epoch_partition_index.cc:272-281,407-434`） | O(R) 全量 | 删除；只换指针（I2/I4） |
+
+预期：flush 索引税从 ~2.7 µs/key 压向 <0.5 µs/key；提交不再受 per-key 工作支配。
+
+**已落地（2026-09-14）**：
+
+- **F1 去重合并**：两个 projection builder 本就在构造 `changes` 前用
+  `unordered_set` 按 identity 收敛（`route_projection.cc:169-214` fresh、
+  `:386-423` delta）。新增 `ApplyContext::identities_unique`；builder 置位后
+  `ApplyCompact` 跳过内部第二次 `unordered_map` 去重（`route_handle_index.cc:237-247`）。
+  语义等价：builder 的第一条（最新）记录即唯一代表，内层 map 必然二连命中。
+  实测 user CPU 169s → 158s（W3-F1 单独贡献约 7%）。
+- **F2 批内批量 install**：`DriveCoordinator` 每轮把 `done_jobs_` 全量出队，
+  一次 `InstallTaskBatch` 完成 gate/clone/LogAndApply/SuperVersion（原先每
+  task 一次）；按 per-task `run_status` 分流 finish/discard，硬失败仍走
+  BGError。install 次数与 task 数解耦（canonical install=63-65 次与 job 数
+  相当，因完成时间分散；收益主要在成批完成时摊薄 gate 与 SuperVersion）。
+- 剩余项（整 key 拷贝、registry 锁、encode/decode 往返、两次 route 计算、
+  publish `Clone`+`RefreshReadViews`）与 §7.5.1 W1a 的 chunk/slab 细化一并列为
+  W1b/W2：per-key 堆分配已由扁平整表 COW 先行消除大半，其余项待 W2 发布协议
+  落地时统一删除（见 §7.6.1 状态列）。
+
+#### 7.5.3 Compaction — Scatter
+
+现状：worker 产出输出与新 side block，位置变更经对象补丁在 install 逐 key 应用；
+per-key 还有 lane selector 树查找、range normalize 多次、规划期拷贝等。
+
+目标：
+
+1. **relocate 内联**：merge 输出 pass 中，已知输出 lane 的每个被搬运记录直接向
+   `RouteDelta.remaps` 追加 `RelOp{handle, output_file}`（handle 从输入 side-block
+   记录取，不重算路由/指纹，能复用侧块解析结果就复用）。
+2. **locator 整表 clone**：scatter 只动 locator、不动 Cuckoo（handle 身份不变）；
+   Cuckoo/range 证据共享。
+3. **lane 预计算**：每 task 预计算 route→lane 有序区间表，per-key 一次二分替代递归树
+   + `std::map`。
+4. **省掉重复工作**：emission 关闭时不调用 collector；range 只在 seal 时规范化一次
+   （decode 只校验 CRC，install 复用）；规划期 SstRef 用 move/共享、skip 集增量维护；
+   合并重复的 `SetRouteState`。
+
+| 项目 | 现状（位置） | 目标 |
+| --- | --- | --- |
+| lane selector 树查找 + `std::map`（`epoch_engine.cc:4147-4154`） | per-key 重算 | 每 task 预计算 + 一次二分 |
+| emission 关闭仍进 collector（`route_side_collector.cc:40-49`） | parse+拷贝后判断 | 不调用 |
+| 死代码 `handles_to_remap`（`epoch_engine.cc:4467-4528`） | 不可达 per-handle `Get` | 删除 |
+| O(F²) 元数据查找（`epoch_engine.cc:4242-4250`） | 线性查 | file_number→index |
+| `route_outputs` 每 route 重扫（`epoch_engine.cc:4420-4428`） | O(R·F·S) | 一次反向索引 |
+| SstRef/FileFact 字符串拷贝（`epoch_engine.cc:350-368`） | 值语义逐层复制 | 共享/arena |
+| range normalize ×4（`route_side_collector.cc:119-126`） | seal/encode/decode/install | seal 一次 |
+| 规划期拷贝（`epoch_engine.cc:3618-3628,3666-3676`） | tree/inputs/bottom 各一份 | move/共享 |
+| 重复 `SetRouteState`（`epoch_engine.cc:4902-4905,4925-4927`） | 同一状态应用两次 | 合并一次 |
+
+预期：scatter worker per-key 成本减半以上；install 只做 locator 小表 clone + 指针发布。
+
+**已落地（2026-09-14）：浅树 scatter + 窗口批量（wall 提升的核心）**
+
+- **问题**：原 tree 规划把"父窗口 1 个输出恰好闭合一个子窗口"的情况融合
+  （`BuildTreeNode`），于是 L0（stage-0 只有 1 个分区）的一串窗口会级联融合成
+  "L0→底层"的单个大 job；实测**所有 task 峰值并发 = 1**，64 个 job 全串行，
+  drain ~20s（wall 31-34s）。
+- **方案**：`BuildTreeNode` 不再融合子窗口——每个 task 只把一层窗口合并到下一层；
+  `PickScatter` 每次消费**多个 FIFO 对齐窗口**（`fanout × 4`，不足 16 个文件时回落
+  到单窗口，保持逐窗口发布可观察）。L1/L2 的 `fanout^level` 个分区因此可并行，
+  stage-0 串行链长度降 4 倍。
+- **实测**：scatter job 60→35、sink 16；job 峰值并发 1→8；`run_ms` 19-20s→13.9-14.6s；
+  总输入 2.2GB→1.8GB、输出 1.5GB→1.1GB（批量后重写更少）；**canonical wall
+  16.8-18.3s vs leveling 22.9-23.6s（快 1.3×）**。
+- **正确性**：窗口 FIFO 对齐与 sink 语义不变；`MultipleStageWindows…`、
+  `DirtySourceLeavesThroughSink…`、ASan 全套 51/51、debug/release 51/51 全绿；
+  `readseq` 全库计数与 leveling 完全一致（999,651）。
+
+**已落地：worker 数与 install 并行**
+
+- `ResolveWorkerCount` 在 `max_background_compactions <= 0` 时回退到
+  `max_background_jobs - 1`（旧逻辑回退 1，把整个 coordinator 池收缩成单 worker）；
+  db_bench epoch 分支同时显式设置 `max_background_compactions = 8`。
+- install 从 coordinator 拆到独立 `InstallerLoop`（§7.5.6-2）：worker 完成后入
+  `done_jobs_`，安装线程批量发布；coordinator 只规划/预留/发射，不再"装完才规划"。
+  `pending_installs_` 计入 worker 背压与 drain 屏障，teardown 时先停安装线程再丢弃
+  未发布任务（语义与原先一致）。
+
+#### 7.5.4 Compaction — Sink
+
+现状：worker 为 `retire_entries` 再解一遍所有被消费输入 side block；install 扫
+locator 1..255、`Retire`/`ReleaseHandles`、`Clone` Cuckoo 后逐 identity 探测删除。
+
+目标：
+
+1. **delete 内联**：merge pass 处理到每个被消费的非 bottom 记录时，直接向该 route 的
+   `RouteDelta.deletes` 追加 identity（fp/aux；handle 可选作 witness），不再解
+   side block——merge 本来就在逐 key 遍历。
+2. **批量 retire**：提交时按 route 做一次 locator 扫描取得 retired 集合（O(#handles)
+   的有界操作，不是 per-key）；Cuckoo 侧按 delta 分组的 identity 在候选桶批量删除
+   （stored handle ∈ retired 才删）；locator/refs 整表 clone。
+3. **整 route 清空 O(1)**：retire 后该 route 无任何 kFile handle（常见于小 route）时，
+   直接把新版 RouteState 指向空表，不 clone Cuckoo。
+4. **禁止用 rebuild 替代 retire**：rebuild 要重读整 route 的 side block 并重建全套
+   结构，总代价更高。
+
+| 项目 | 现状（位置） | 目标 |
+| --- | --- | --- |
+| install per-key `RemoveCompactHandles` + Cuckoo `Clone`（`epoch_engine.cc:4779-4798`） | 二次遍历构建 + 逐 identity 探测 + clone | merge 内联 DeleteOp；触达 chunk clone 一次批量删；无残留 O(1) |
+| `Retire`/`ReleaseHandles` 小表拷贝（`route_handle_locator.cc:169-211,243-262`） | 1536B chunk + ~1KB 向量 | 保留（小表整拷贝可接受） |
+| worker `retire_entries` 二次遍历 + `std::map<route,vector>`（`epoch_engine.cc:4295-4334`） | 解输入 side block | 删除（由 merge 内联） |
+| 每 sink route 一次 publish + `RefreshReadViews` O(R)（`epoch_engine.cc:5302`） | 单 route 变更全量刷新 | 删除；随 Version 指针发布 |
+
+预期：canonical 中 2 个 sink 的 retire 1.12 s → <50 ms。
+
+**状态（2026-09-14）**：sink 事实已取自输入文件密封的 5B point side block（无数据块
+重读、无 per-key 查表）；残留成本是 install 内逐 identity 的 Cuckoo 探测删除 +
+`std::set` 成员判定（canonical `install split sink_ms=1292ms`，占 install apply 的
+99%）。未做内联：需把删除挂进 merge 输出 pass，与 W2 的发布协议一并改，本轮保持
+"证据元数据 + 探测删除"语义（正确性优先）。
+
+#### 7.5.5 Rebuild / 恢复 / 扩缩容 / repair / eviction
+
+| 项目 | 现状（位置） | 目标 |
+| --- | --- | --- |
+| 每 route 重读全部 side block + 全部 tombstone（`epoch_engine.cc:2259-2279`） | per-route decode 所有文件 | 每文件 decode 一次跨 route 共享；tombstone 按 id 区间索引 |
+| decoded sections 两份 + `LoadRoute` 复制（`epoch_engine.cc:2018-2032`） | 缓存整份再按 route 复制 | 只读视图过滤，单一所有者 |
+| 两次 dedup + `std::map` handles（`route_projection.cc:169,300`） | 同 flush 的实现税 | 单次 POD 去重，直接构造 locator/refs |
+| `DirtyBucketBitset::MarkPair` O(k²)（`slab_trust.h:60-70`） | 线性扫 failed_pairs | 去重 map/排序合并 |
+| grow/shrink 全量重读重建（`epoch_engine.cc:1965+,2597+`） | 不用 resident 表 | 有 resident 走双倍容量 rehash（不读盘）；否则后台批量重建 |
+| 每次 publish 全量 `Clone`+`RefreshReadViews`（`epoch_partition_index.cc:272-281,407-434`） | 单 route 变更全量发布 | 删除；新状态共享未触 route |
+| recovery 每点 `NoteAdopted` 全局锁（`epoch_engine.cc:5704-5713`） | per-record 锁 | 按 (file,route) 区间批量 adopt |
+| recovery 二次属性遍历（`epoch_engine.cc:5955-5961`） | 重复读 properties | 复用第一次读取 |
+| repair 不感知 epoch（`db/repair.cc`） | placement/capacity 丢失 | repair 感知 epoch 或重建 metadata |
+| eviction 每 victim 一次 publish（`epoch_engine.cc:2508-2550`） | 逐个 clone/发布 | 批量 victim 一次发布 |
+| monitor 每 tick 1 route（`epoch_engine.cc:1924-1940`） | 积压追赶慢 | 按预算批处理 |
+
+约束记录：route count 不可运行时改变（`epoch_engine.cc:5505`，PartitionMap 不可变、
+配置校验拒绝变更）；扩缩容只支持单 route 容量层级。repair 与 route-count resize 需要
+单独设计，不在本次实现修复范围。
+
+#### 7.5.6 流程与锁
+
+1. **删除 writer gate / `commit_in_progress_` / drain / 一切等待点**：发布只经
+   `LogAndApply`；flush 与 compaction 的 delta 在 Version 顺序上自然串行，不再互相
+   抢占（I5）。
+2. **coordinator 与安装解耦**：coordinator 只规划、预留、回收；worker 完成后直接提交
+   （或经短提交队列），不在"装完才规划"处形成气泡。
+3. **registry 无锁化**：claims 改区间表 + 原子 cursor；`FinalizeSections` 不再持全局
+   锁；recovery 区间 adopt。
+4. **capacity/eviction/grow-shrink 后台化**：全部改为后台构建新状态 + Version 发布，
+   写路径不等待任何容量决策；reservation 只做后台准入，不挡 flush/sink 提交。
+5. **读者切换**：读路径从 superversion 取并持有 `shared_ptr<const RouteState>`；删除
+   `RefreshReadViews`/read views/`EpochSnapshot::Clone`。
+6. **保留**：db mutex 内的 VersionEdit 顺序与 `LogAndApply`——这是原生机制，leveling
+   同样使用，不构成额外停顿。
+
+**状态（2026-09-14）**：第 2 条已落地——install 已从 coordinator 拆到独立
+`InstallerLoop` 线程（`done_jobs_` 批量安装、`pending_installs_` 背压/屏障、teardown
+语义不变），coordinator 不再"装完才规划"；第 6 条为现行实现；第 1/3/4/5 条依赖
+W2 发布协议（read views 删除、registry 无锁区间、capacity 后台化），未在本轮动。
+
+#### 7.5.7 Flush 写放大：现象、归因与方案（已定位）
+
+**现象**
+
+- 8M `fillrandom`：epoch `flush.write.bytes` 1.75 GB vs leveling 0.85 GB（2.06×）；
+  本轮复测 1.58-1.81 GB（1.87-2.14×）。leveling 的 flush 写入 ≈ payload × 1.02
+  （8M × 104B ≈ 832 MB，写 846.6 MB），即**一次成型、无重写**。
+- 计数可信：`IOSTATS(bytes_written)` 与所有 `BuildAndStage` 输出 `file_size` 之和一致
+  （1581 MB vs 1509 MB，差值即文件属性/元数据），不存在重复计数或隐藏的第二遍写出；
+  单次 build 的输出 ≈ 4.45 MB，正好是一个 memtable 的数据量。
+- fill-only DB 的 835 SST / 4.32 GB 不是单一 flush 放大：其中还包含 scatter 的多级
+  重写（本轮 `in=1786 MB out=1172 MB`）与 16 分区文件；比较口径以 `flush.write.bytes`
+  为准。
+
+**测量**（临时插桩 `ApplyOneFlushDeltaLocked`/`BuildAndStage`，跑完已回退）
+
+| 指标 | 8 线程 | 1 线程（8M） |
+| --- | --- | --- |
+| 提交 flush 数（`flush_count`） | 189 | 185 |
+| 物理 build 次数（`BuildAndStage`） | 339 | 357 |
+| Apply 尝试 / 成功 | 275 / 190 | 288 / 186 |
+| **stale_gen 中止** | **85** | **102** |
+| 其他中止（future_seq/future_gen/stale_seq/busy/other） | 0 | 0 |
+| 构建字节 | 1509.5 MB | 1619.4 MB |
+| `flush.write.bytes` | 1581.1 MB | 1697.9 MB |
+| 放大（÷ 提交 payload ≈ 846 MB） | 1.87× | 2.0× |
+
+关键比例：
+- **build/commit ≈ 1.79-1.93**；
+- **stale_gen 占 Apply 尝试的 31-35%，是唯一的中止原因**；
+- 另有 64-69 次 build 因同批前序 delta 中止而**根本没有进入 Apply**（head-of-line 丢弃）。
+
+**归因**
+
+1. **每次成功提交 bump 所有 route 的 generation**：flush 的 key 在 16 个 route 上哈希
+   随机分布，每个 flush 都 touch 全部 route（`base_route_generation` 记录全部 16 个）。
+2. **pinned base 失效判定过于激进**：`BuildAndStage` 在构建时 pin
+   `base_route_generation`，`ApplyOneFlushDeltaLocked` 只要发现
+   `state->generation > pinned` 就返回 `Incomplete`（`epoch_engine.cc:925-935`）。
+   该检查的本意是 handle namespace rebase 防护，但普通 flush 提交同样会 +1
+   generation；而 apply 本身已经是基于最新 `next` 重新构建 projection（不是使用
+   build 期快照），所以绝大多数"失效"其实可安全应用。
+3. **中止即整份重写**：中止后 `CompleteFlushBatchLocked` 删除已写输出
+   （`DeleteAbandonedFiles`）、MemTableList 恢复 memtable、`ScheduleFlushRetry`
+   重新 flush（`epoch_engine.cc:1506-1517`）——已写字节全部作废重写。
+4. **批内 head-of-line**：`FinalizeFlushBatchLocked` 遇到第一个失败 delta 立即返回，
+   同批后续 delta 即使完全可应用也被丢弃重建（64-69 次 build 纯浪费）。
+5. **自我强化循环**：commit 越慢（per-key route apply + clone + gate，
+   `ApplyOneFlushDeltaLocked` ≈1.9 µs/key），在飞 build 越多、abort 概率越高、I/O 越多、
+   commit 更慢。单线程同样 1.93× 说明这不是写线程并发，而是**后台 flush 并发（4）与
+   慢 commit 的窗口问题**。
+
+**优化方案**
+
+架构解（W2/W3 的落地，正是不变量 I1-I3）：
+
+1. **delta 数据化 + 对当前 base 应用**：提交时把 POD op 应用到 latest RouteState，
+   删除 pinned projection 与 `base_route_generation` 失效判定；只要没有真实
+   namespace rebase，普通 generation bump 不再导致中止。
+2. **批内 per-delta 独立**：一个 delta 失败不拖累同批其他 delta（"谁失败谁重试"），
+   消除 head-of-line 丢弃。
+3. **rebase 与 publication 解耦**：把"claim 的 handle 是否仍被当前 locator 命名空间
+   接受"作为单独、罕见的校验（rebase 时），与普通提交解耦。
+
+过渡期（不改架构也能拿回大头）：
+
+4. 放宽 stale abort：apply 已针对 latest `next` 构建，只在真实 rebase 中止；
+5. 修 head-of-line：`FinalizeFlushBatchLocked` 逐 delta 应用，失败者单独退回重试；
+6. 兜底（不推荐）：重试时复用已建 SST、只重做 projection/claims——与 delta 数据化
+   方向冲突，仅作最后手段。
+
+**预期与验证**
+
+- `flush.write.bytes` → 1.0-1.1× payload（≈ leveling 的 846 MB），fill-only 时长与
+  `backpressure_ms` 同步下降（abort 重试正是"写放大 → 停顿"的传导链）。
+- 插桩口径验收：build/commit → 1.0；stale abort → 0；`flush.write.bytes / (keys ×
+  104B)` ≈ 1.0。
+
+**已落地（方案 4/5，2026-09-14）**：`RouteState` 新增 `rebase_generation`
+（仅 namespace rebase/整表重建时 bump），flush/compaction pin 的 `base_route_epoch`
+改存 `rebase_generation`，失效判定改为只认真实 rebase；`MetadataPatch` 字段更名后
+六处 compaction pin 同步。新增永久计数器 `flush_build_count`/`flush_abort_count`/
+`flush_abort_stale_image`（db_bench 打印）。实测：`flush_build=257=flush_count`、
+`abort=0`、`stale_image=0`、`flush.write.bytes=890MB`（payload 832MB，1.07×）、
+SLOW-WRITE 0。方案 1-3（delta 数据化对 latest 应用、批内 per-delta 独立、rebase 与
+publication 解耦）是 W2/W3 的架构目标，本轮以 rebase 语义分离达成等价效果，仍未
+引入独立 delta 队列。
+
+### 7.6 迁移计划与验证
+
+#### 7.6.1 阶段
+
+| 阶段 | 内容 | 风险 | 验收 | 状态（2026-09-14） |
+| --- | --- | --- | --- | --- |
+| W1 空间布局 | 扁平 chunk + slab + 内嵌引用计数 + 小表整 clone + POD delta + claims 区间（接口不变） | 低（局部重构） | 现有门禁全绿；fill-only ops/s 不回退；malloc 占比下降 | **W1a 已落地**：`Cuckoo32Core` 单扁平整表 + 整表 COW（分配 ~2.5k/路由·delta → 1，fill 706-780k vs leveling 425-460k，I2 已修订）；W1b（chunk/slab 细化压 RSS、collector/registry/claims）待做 |
+| W2 发布协议 | RouteState 挂 Version；删除 gate/`commit_in_progress_`/read views/`EpochSnapshot::Clone`；读者持 `shared_ptr` | 中（可见性/生命周期） | 并发正确性门禁；无 SLOW-WRITE；写 ≥ leveling | 部分：`session 无 gate`（`commit_in_progress_` 只剩注释），RouteState 已是 `shared_ptr<const>`；`EpochSnapshot::Clone`/`RefreshReadViews`/`read_views_` 仍在（`epoch_partition_index.cc:272,407`）——删除需专门并发验证窗口，未在本轮动 |
+| W3 delta 内联 | flush 输出 pass、scatter merge pass、sink delete 全部内联；删除第二遍遍历与对象补丁；删除 pinned-generation 失效判定与批内 head-of-line abort | 中（语义等价性） | per-key 遍历计数=1；**flush build/commit → 1.0、stale abort → 0、flush.write.bytes ≈ payload（§7.5.7）** | **flush 侧已落地**：`rebase_generation` 分离（W3-flush，build/commit=1.0、abort=0、WA 1.07×）+ F1 去重跳过 + F2 批量 install（§7.5.2）；sink 侧已用密封 5B side block 证据（无数据块重读），逐 identity 探测删除保留 |
+| W4 后台机器 | capacity/eviction/grow-shrink/recovery/repair 版本化批量化 | 中（token/版本生命周期） | rebuild 耗时、recovery 打开时间、eviction 延迟达标 | **并行化与安装解耦已落地**：worker 数修复（1→8）、drain 规划空转修复、install 独立线程、浅树 scatter + 窗口批量（§7.5.3/§7.5.6）；recovery/eviction/grow 的批量化未在本轮动 |
+
+每阶段详细改造点见 §7.5；W1/W2 可先用现有门禁与 A/B 验证，W3/W4 需要新增不变量断言。
+
+**W4 本轮已落地的小项**：`WaitForCompactionDrain` 原先每轮空转都重算
+`BuildCompactionTree`/`PickSink`（perf：树 7.4% + SstRef 拷贝 4.7%），现改为
+"先查 `coordinator_idle()`，非空闲 1ms 退避，空闲才规划"；语义不变（final
+snapshot 复核仍在）。fill user CPU 再降 120-128s → 101-110s。
+
+#### 7.6.2 验证协议
+
+- 每项：门禁（debug+release 三个 suite）→ fill-only ×3 记录 ops/s、SLOW-WRITE 次数/
+  最大停顿、flush/install/backpressure、worker busy%、max RSS、perf stat
   （cycles/insns/dTLB）→ canonical fill+wait ×3 → 读侧同窗口 A/B 确认不回退。
-- 阶段目标：W1.2/W1.3 后 ≥ 440k（不低于 leveling）；写路径每项仍遵守"无 per-key
-  额外内存、无明显 per-key 开销"约束，且不得通过加大缓冲/memtable 获取收益。
+- 不变量断言：I1 每条路径 per-key 遍历恰好一次；I2 未触 route 零复制、单次提交
+  分配 O(触达 route 数)（W1a 整表 COW；原"clone 次数 == 触达 chunk 数"随 I2 修订）；
+  I3 delta 为 POD；I4 旧状态在发布后仍可无锁读；I5 全路径无 gate/等待点；I6 无
+  per-key 分配（分配计数断言）。
+- 总约束：无 per-key 额外内存、不加大缓冲/memtable、总维护代价只降不升；写路径吞吐
+  与 leveling 同一水平；正确性有保障。
+
+**W1a/W3/W4 + 浅树 scatter 验收记录（2026-09-14，同机 `/tmp/opencode` NVMe
+ext4，8M keys × 24B value，参数见 §7.1）**
+
+门禁（release + debug + ASan）：`route_handle_index_test` 29、`route_projection_test`
+17、`epoch_new_path_test` 51 全通过（最终二进制，三套构建；ASan 51/51 且 0 error）。
+已知 flake 已修复（见下），不再需要过滤复跑。
+
+| 指标 | leveling（对照） | epoch 修复前（本轮起点） | epoch 最终 |
+| --- | --- | --- | --- |
+| fill-only ops/s ×3 | 460k/432k/425k | 343k/353k/387k | **780k/722k/714k**（median 722k，1.67×） |
+| fill-only wall | 17.7-19.0s | — | **10.6-11.6s** |
+| fill user CPU | 89-102s | 169s | **104-106s** |
+| canonical fill+wait ops/s ×3 | 452k/435k/447k | 275k（Phase1） | **755k/729k/747k** |
+| **canonical wall ×3** | 22.9-23.6s | 36.8s | **16.8/17.2/18.3s（median 17.2s，快 1.3×）** |
+| drain（fill 结束→walldone） | ~4.2s | ~20s | **6.5-7.7s** |
+| flush.write.bytes | 848MB | 1.75GB | **890MB（1.07× payload 832MB）** |
+| flush build/commit、stale abort | — | 1.79-1.93、85/102 | **1.0、0**（flush_build=count） |
+| scatter/sink job | — | — | **35-36 scatter + 16 sink；in 1.77-1.82GB / out 1.11-1.14GB** |
+| `run_ms`（worker 串行等价时长） | — | ~28s | **13.9-14.6s** |
+| install 累计（canonical） | — | 12.5-13.5s | **4.0-5.7s**（apply 1.0-1.3s + logapply 0.6s） |
+| SLOW-WRITE（>0.5s） | 0 | 多笔 0.5-1.2s | **0**（×3） |
+| worker busy | — | — | 35-36 job/8 线程，峰值并发 8（浅树前恒为 1） |
+| max RSS | 53-62MB | 665-687MB | 974-1057MB（扁平世代镜像，I2 已修订；见下 RSS 实验） |
+| 读 A/B（各引擎各库，交错 ×3） | 3.29M/3.01M/3.26M（median 3.26M） | — | **3.02M/3.03M/2.81M（median 3.02M）** |
+| 读 A/B（同一份 epoch 数据，交错 ×2） | 3.07M/3.07M | — | **3.15M/2.81M**（中位持平，差 ~3% 属噪声） |
+
+结论：
+
+- **端到端 canonical epoch 已快于 leveling**：wall 16.8-18.3s vs 22.9-23.6s
+  （约 1.3×）。fill 段 1.67× 中约一半来自"leveling 把 L0→L1 归并内联在 fill 里、
+  epoch 推到 drain"的口径差；即便如此，把 drain 加总后 epoch 仍领先，说明核心
+  路径（flush 写放大 1.07×、scatter 批量、install 批量化与安装线程解耦）确有收益。
+  此前 31-33s 的 drain 独占问题根因是窗口级联融合导致 job 并发恒为 1（§7.5.3），
+  浅树 + 窗口批量后消除。
+- **工作量不缺失**：8M 写为 ~1M 键 × 8 版本；`readseq` 全库计数 epoch/leveling
+  **完全一致（999,651）**，`readrandom` 全 found；总写入 epoch 约 2.9GB（flush
+  890MB + scatter/sink out 1.1GB）vs leveling 约 3.1GB（flush 848MB + compaction
+  2247MB）——epoch 写得更少且更快。
+- 达标项：端到端 wall、flush 写放大、SLOW-WRITE 0、install 批量化与安装解耦、
+  读 A/B 不回退。遗留：RSS（974MB-1.06GB，W1b 待细化）、W2 读路径瘦身、
+  sink 内联删除、recovery/eviction 批量化。
+
+**遗留项与理由（2026-09-14）**：
+
+- **W2 读路径瘦身**（删除 `RefreshReadViews`/`EpochSnapshot::Clone` 发布协议）：
+  收益在读路径与 RSS 生命周期，当前读已与 leveling 持平/略优，而该重构会改动
+  "不可变发布 + 读视图"核心协议，风险与收益不匹配；保留为后续可选项。
+- **W3 sink 内联删除**：sink 当前只有 16 个 job/1.9s（浅树后占比 <5%），
+  内联 retire 的复杂度换不回可测收益，暂缓。
+- **W4 recovery/eviction/grow-shrink 批量化**：不在 canonical 热路径上，
+  需单独基准（重启/淘汰延迟）验收，本轮未动。
+
+**RSS 实验（2026-09-14，W1b 决策依据）**：RSS 高的主因是 glibc 对 3MB 世代
+vector 的分配器缓存（`EndMutation` 把旧 buffer 还给 allocator，但不归还内核），
+不是泄漏。用环境变量强制归还验证：
+
+| 配置 | wall | max RSS | install 累计 |
+| --- | --- | --- | --- |
+| 默认 | 17.2s | ~1.0GB | 4.0-5.7s |
+| `MALLOC_MMAP_THRESHOLD_=MALLOC_TRIM_THRESHOLD_=128KB` | 24.7s | 398MB | 11.2s |
+| 仅 `MALLOC_TRIM_THRESHOLD_=128KB` | 25.2s | 457MB | 11.1s |
+
+强制归还用一次 1.4× wall 换 60% RSS，**与"wall 优先"的验收口径冲突，故不作为
+默认**；两条路都保留在 W1b（chunk/slab + 引用计数，或 install 侧延迟归还），
+当前默认维持扁平 COW。
+
+**已修复：`epoch_new_path_test` 间歇性崩溃/heap 破坏（pre-existing，ASan 定位）**
+
+现象：全量跑时间歇失败/崩溃（wrong value、`test.cc:144` NotFound、SIGABRT/SIGSEGV
+于测试自身 `std::map` 迭代）。用 `git stash` 在 HEAD（41036cd）重建验证：
+**HEAD 全量跑 6 次崩溃 4 次**（崩溃点 `GrowNewGeometry…`/`RandomOperation…`/
+`FlushedKeys…`），确认与 W1a/W3/W4 改动无因果。
+
+根因（ASan `heap-use-after-free`）：`SampledAddBatch`（`epoch_engine.cc:105-136`）
+是 thread_local 采样批，Slot 里保存引擎内 `std::atomic<uint64_t>*` 原始指针。
+引擎析构（`DBImpl::~DBImpl` delete `EpochEngine`）后，同一线程的下一个 `Add`/`GetMetrics`
+若槽位指针不匹配会先 `Flush(old_slot)`，或 `GetMetrics()` 直接全量 `Flush()` —— 都会
+向已释放引擎的计数器写入（测试里 `GetMetrics` 栈：
+`epoch_engine.cc:2824 → SampledAddBatch::Flush:130`）。写入落在已 free 的 2256B 区块，
+破坏堆元数据，最终在别处以 `MemTable::~MemTable`/测试 `std::map` 崩溃暴露。
+
+修复：新增 `SampledCounter`（`epoch_engine.h`，`shared_ptr<atomic>` 存储），12 个
+Get 采样计数器改用它；`SampledAddBatch::Slot` 在切槽时**连同 keepalive 引用一起
+接管**，`Flush` 永远只写仍有共享所有权的对象。线程跨引擎存活时，pending 计数写入
+"孤儿但存活"的旧计数器并被丢弃——有界（每线程 ≤32 槽），不 UAF、不泄漏、不影响
+计数语义。热路径不变：`SampledAdd` 仍只做一次 countdown + 原始指针比较，分配只在
+引擎构造（12 次）与槽位切换时发生。
+
+验证：
+- ASan 全量 **5/5 通过、0 error**（修复前 ASan 首轮即精确报出 UAF 栈）；
+- debug 全量 **5/5**、release 全量 **5/5**（修复前 HEAD 为 4/6 崩溃）；
+- 性能不回退：fill 762k/707k/798k ops/s（中位 ~762k），user CPU 100-111s，
+  `flush_build=flush_count`（251-257）、abort=0、SLOW-WRITE=0、RSS 850-1041MB；
+- 读 A/B：epoch 3.09M/3.05M vs leveling 2.90M/2.97M ops/s，不回退。

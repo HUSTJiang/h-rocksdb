@@ -4061,9 +4061,14 @@ class Benchmark {
                   wm.flush_snapshot_clone_ns / 1e6,
                   wm.flush_route_apply_ns / 1e6);
           fprintf(stdout,
+                  "epoch write flush_build=%llu abort=%llu stale_image=%llu\n",
+                  static_cast<unsigned long long>(wm.flush_build_count),
+                  static_cast<unsigned long long>(wm.flush_abort_count),
+                  static_cast<unsigned long long>(wm.flush_abort_stale_image));
+          fprintf(stdout,
                   "epoch write jobs scatter=%llu/%.1fms sink=%llu/%.1fms "
                   "run_ms=%.1f install=%llu/%.1fms in=%.1fMB out=%.1fMB "
-                  "backpressure_ms=%.1f\n",
+                  "backpressure_ms=%.1f worker_ms=%.1f\n",
                   static_cast<unsigned long long>(wm.scatter_job_count),
                   wm.scatter_job_ns / 1e6,
                   static_cast<unsigned long long>(wm.sink_job_count),
@@ -4073,11 +4078,19 @@ class Benchmark {
                   wm.install_ns / 1e6,
                   wm.job_input_sst_bytes / 1048576.0,
                   wm.job_output_sst_bytes / 1048576.0,
-                  wm.output_backpressure_ns / 1e6);
+                  wm.output_backpressure_ns / 1e6,
+                  wm.worker_utilization_ns / 1e6);
           fprintf(stdout,
                   "epoch write install split apply_ms=%.1f logapply_ms=%.1f\n",
                   wm.install_apply_ns / 1e6,
                   wm.install_logapply_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write plan count=%llu resfail=%llu overlap=%llu "
+                  "stale=%llu\n",
+                  static_cast<unsigned long long>(wm.plan_count),
+                  static_cast<unsigned long long>(wm.reservation_failure),
+                  static_cast<unsigned long long>(wm.overlap_rejection_count),
+                  static_cast<unsigned long long>(wm.stale_plan_retry));
           fprintf(stdout,
                   "epoch write install apply split scatter_ms=%.1f sink_ms=%.1f\n",
                   wm.install_apply_scatter_ns / 1e6,
@@ -4965,6 +4978,11 @@ class Benchmark {
       FLAGS_max_write_buffer_number =
           std::max(FLAGS_max_write_buffer_number, 8);
       FLAGS_max_background_jobs = std::max(FLAGS_max_background_jobs, 8);
+      // The epoch coordinator sizes its worker pool from
+      // max_background_compactions when set; keep it explicit so the pool is
+      // not collapsed to the legacy single worker by the generic defaults.
+      FLAGS_max_background_compactions =
+          std::max(FLAGS_max_background_compactions, 8);
       FLAGS_max_background_flushes =
           std::max(FLAGS_max_background_flushes, 4);
       // Epoch compaction owns L0 movement.  Do not let the ordinary L0 file-count

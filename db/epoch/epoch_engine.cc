@@ -85,8 +85,10 @@ struct FlushPendingOutputGuard {
 // do not ping-pong a shared cache line with a locked RMW per Get. Tests force
 // shift 0 for exact assertions and then take the immediate path. A tail
 // smaller than the flush batch may be dropped when a thread exits, which is
-// within the sampling budget; no destructor flushes engine-owned counters so
-// a thread that outlives the engine can never touch freed memory.
+// within the sampling budget. Every batched counter is a SampledCounter, so
+// the batch holds shared ownership of any counter with pending samples: a
+// thread that outlives an engine flushes into the orphaned (still alive)
+// counter instead of freed memory (ASan: heap-use-after-free fix).
 namespace {
 std::atomic<uint32_t>& GetStatsSamplingShift() {
   static std::atomic<uint32_t> shift{4};
@@ -104,11 +106,17 @@ class FlushCowCollectorScope {
 
 class SampledAddBatch {
  public:
-  void Add(std::atomic<uint64_t>* counter, uint64_t delta) {
-    Slot& s = slots_[(reinterpret_cast<uintptr_t>(counter) >> 4) & (kSlots - 1)];
-    if (s.counter != counter) {
+  void Add(const SampledCounter& counter, uint64_t delta) {
+    std::atomic<uint64_t>* raw = counter.raw();
+    Slot& s = slots_[(reinterpret_cast<uintptr_t>(raw) >> 4) & (kSlots - 1)];
+    if (s.counter != raw) {
+      // Flush the previous counter while the slot's keepalive still owns it,
+      // then adopt the new counter together with its keepalive. A raw pointer
+      // is never retained without shared ownership, so a thread that samples
+      // across an engine destruction can never write into freed memory.
       Flush(s);
-      s.counter = counter;
+      s.counter = raw;
+      s.keepalive = counter.keepalive();
     }
     s.pending += delta;
     if (s.pending >= kFlushAt) Flush(s);
@@ -120,6 +128,7 @@ class SampledAddBatch {
  private:
   struct Slot {
     std::atomic<uint64_t>* counter = nullptr;
+    std::shared_ptr<std::atomic<uint64_t>> keepalive;
     uint64_t pending = 0;
   };
   static constexpr size_t kSlots = 32;
@@ -140,11 +149,11 @@ SampledAddBatch& SampledAddTls() {
   return batch;
 }
 
-inline void SampledAdd(std::atomic<uint64_t>* counter) {
+inline void SampledAdd(const SampledCounter& counter) {
   thread_local uint64_t countdown = 0;
   const uint32_t shift = GetStatsSamplingShift().load(std::memory_order_relaxed);
   if (shift == 0) {
-    counter->fetch_add(1, std::memory_order_relaxed);
+    counter.fetch_add(1, std::memory_order_relaxed);
     return;
   }
   if ((countdown++ & ((1ull << shift) - 1)) == 0) {
@@ -732,11 +741,11 @@ Status EpochFlushContext::Impl::BuildAndStage(
   // and only these, so a flush commit stays O(touched) instead of
   // O(route_count); untouched routes cannot be invalidated by this patch.
   if (pinned_base != nullptr) {
-    auto& base_gen = delta->metadata_patch->base_route_generation;
+    auto& base_gen = delta->metadata_patch->base_route_epoch;
     auto note_route = [&](uint64_t route) {
       const RouteState* state = pinned_base->route_state(route);
       if (state != nullptr) {
-        base_gen.emplace(route, state->generation);
+        base_gen.emplace(route, state->rebase_generation);
       }
     };
     for (const auto& file_sections : delta->metadata_patch->side_blocks) {
@@ -749,6 +758,7 @@ Status EpochFlushContext::Impl::BuildAndStage(
     }
   }
 
+  engine->metrics_.flush_build_count.fetch_add(1, std::memory_order_relaxed);
   delta_guard.armed = false;
   delta->pending_output_guard = pending_guard_;
   delta_ = std::move(delta);
@@ -892,27 +902,31 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
     return Status::Corruption("epoch flush: missing metadata patch");
   }
   if (delta->metadata_patch->base_record_seq > current.record_seq()) {
+    if (record_flush_metrics) {
+      metrics_.flush_abort_count.fetch_add(1, std::memory_order_relaxed);
+    }
     return Status::Incomplete("epoch flush: patch from a future snapshot");
   }
   std::set<uint64_t> stale_routes;
-  for (const auto& item : delta->metadata_patch->base_route_generation) {
+  for (const auto& item : delta->metadata_patch->base_route_epoch) {
     const RouteState* state = current.route_state(item.first);
     if (state == nullptr) continue;
-    if (state->generation < item.second) {
-      return Status::Incomplete("epoch flush: patch route generation is future");
-    }
-    if (state->generation > item.second) {
-      // The route moved after the worker pinned its base. The patch still
-      // merges correctly (its memtable is newer than every published file),
-      // but a namespace-exhaustion
-      // rebase must not run in the gate for an already-stale patch: abort
-      // and let the flush rebuild against the fresh base (design 13.2).
+    if (state->rebase_generation != item.second) {
+      // A wholesale rebuild (trust-loss reset / eviction / recovery install)
+      // replaced the route image after this patch was sealed. Ordinary
+      // publications (other flushes) do not bump the whole-image epoch, so
+      // they no longer invalidate this delta (docs 7.5.7).
       stale_routes.insert(item.first);
     }
   }
   if (!stale_routes.empty()) {
+    if (record_flush_metrics) {
+      metrics_.flush_abort_count.fetch_add(1, std::memory_order_relaxed);
+      metrics_.flush_abort_stale_image.fetch_add(1,
+                                                 std::memory_order_relaxed);
+    }
     return Status::Incomplete(
-        "epoch flush: route generation changed before publication");
+        "epoch flush: route image rebuilt before publication");
   }
   if (record_flush_metrics) {
     metrics_.flush_count.fetch_add(1, std::memory_order_relaxed);
@@ -937,6 +951,9 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
   if (delta->metadata_patch->newest_flush_sequence != 0 &&
       delta->metadata_patch->newest_flush_sequence <
           next->newest_flush_sequence()) {
+    if (record_flush_metrics) {
+      metrics_.flush_abort_count.fetch_add(1, std::memory_order_relaxed);
+    }
     return Status::Incomplete("epoch flush: stale logical sequence");
   }
 
@@ -969,6 +986,7 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
       input.side_sections = std::move(route_sections.second);
       std::shared_ptr<const RouteProjection> projection;
       Status projection_status;
+      bool wholesale_build = true;
       if (base_state != nullptr && base_state->projection != nullptr &&
           base_state->projection->location != nullptr &&
           base_state->projection->location->locator != nullptr &&
@@ -977,21 +995,35 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
             cfd_->GetID(), options_.slab_hash_seed, cfd_->user_comparator(),
             base_state->projection, input.generation);
         projection_status = builder.Build({input}, &projection);
+        wholesale_build = false;
       } else {
         FreshRouteProjectionBuilder builder(
             cfd_->GetID(), options_.slab_hash_seed, cfd_->user_comparator());
         projection_status = builder.Build({input}, &projection);
       }
-      if (!projection_status.ok()) return projection_status;
+      if (!projection_status.ok()) {
+        if (record_flush_metrics) {
+          metrics_.flush_abort_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        return projection_status;
+      }
       auto updated = base_state != nullptr
                          ? std::make_shared<RouteState>(*base_state)
                          : std::make_shared<RouteState>();
+      if (wholesale_build) {
+        updated->rebase_generation =
+            (base_state != nullptr ? base_state->rebase_generation : 0) + 1;
+      }
       if (updated->cuckoo_token == nullptr && projection->capacity != 0) {
       std::shared_ptr<CapacityToken> token;
       if (capacity_ != nullptr) {
         token = capacity_->TryReserveBuild(route, projection->capacity,
                                             /*proactive_build=*/false);
         if (token == nullptr) {
+          if (record_flush_metrics) {
+            metrics_.flush_abort_count.fetch_add(1,
+                                                 std::memory_order_relaxed);
+          }
           return Status::Busy("epoch flush: capacity admission failed");
         }
       } else {
@@ -1122,6 +1154,7 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
       projection->location = std::move(location);
       projection->generation = 1;
       auto created = std::make_shared<RouteState>();
+      created->rebase_generation = 1;
       created->projection = std::move(projection);
       created->trust_state = RouteTrustState::kAvailable;
       created->generation = 1;
@@ -1556,6 +1589,14 @@ uint32_t EpochEngine::ResolveWorkerCount() const {
   if (db_ == nullptr) return 1;
   int bg = db_->mutable_db_options_.max_background_compactions;
   if (bg <= 0) {
+    // `max_background_compactions <= 0` means "derive from
+    // max_background_jobs" in RocksDB. Reserve one job slot for flush, then
+    // expose the rest to the epoch coordinator: with the historical default
+    // of 0/-1 this used to collapse to a single worker and serialize every
+    // scatter/sink job (total wall dominated by drain).
+    bg = db_->mutable_db_options_.max_background_jobs - 1;
+  }
+  if (bg <= 0) {
     bg = 1;
   }
   const unsigned cpus = std::thread::hardware_concurrency();
@@ -1569,6 +1610,13 @@ void EpochEngine::StartCompactionThread() {
   std::lock_guard<std::mutex> l(compaction_mu_);
   if (compaction_thread_.joinable() || stop_compaction_) return;
   stop_compaction_ = false;
+  {
+    std::lock_guard<std::mutex> il(installer_mu_);
+    stop_installer_ = false;
+    if (!installer_thread_.joinable()) {
+      installer_thread_ = std::thread([this] { InstallerLoop(); });
+    }
+  }
   compaction_thread_ = std::thread([this] { CompactionLoop(); });
   {
     std::lock_guard<std::mutex> cl(capacity_mu_);
@@ -1595,11 +1643,18 @@ void EpochEngine::StopCompactionThread() {
   if (compaction_thread_.joinable()) {
     compaction_thread_.join();
   }
+  {
+    std::lock_guard<std::mutex> il(installer_mu_);
+    stop_installer_ = true;
+  }
+  installer_cv_.notify_all();
+  if (installer_thread_.joinable()) installer_thread_.join();
 }
 
 void EpochEngine::NotifyCompaction() {
   notify_compaction_requested_.store(true, std::memory_order_release);
   compaction_cv_.notify_all();
+  installer_cv_.notify_all();
 }
 
 void EpochEngine::CompactionLoop() {
@@ -1643,6 +1698,15 @@ void EpochEngine::CompactionLoop() {
   for (auto& w : to_join) {
     if (w.joinable()) w.join();
   }
+  // Stop the install executor before discarding leftovers: anything still
+  // queued at teardown is abandoned without publishing (design section
+  // 10.1), matching the previous coordinator-install behavior.
+  {
+    std::lock_guard<std::mutex> il(installer_mu_);
+    stop_installer_ = true;
+  }
+  installer_cv_.notify_all();
+  if (installer_thread_.joinable()) installer_thread_.join();
   std::vector<std::unique_ptr<CompactionTask>> leftover;
   {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
@@ -1686,64 +1750,92 @@ void EpochEngine::WorkerLoop() {
       std::lock_guard<std::mutex> sched(compaction_exec_mu_);
       --jobs_in_flight_;
       done_jobs_.push_back(std::move(task));
+      ++pending_installs_;
     }
     // Merged wakeup (section 11.5): completions only set the single
-    // compaction-requested flag; the coordinator drains all queues per pass.
+    // compaction-requested flag; the coordinator drains all queues per pass
+    // and the install executor publishes without blocking planning.
     NotifyCompaction();
+  }
+}
+
+void EpochEngine::InstallBatchOnInstaller(
+    std::vector<std::unique_ptr<CompactionTask>>& batch) {
+  std::vector<CompactionTask*> installable;
+  installable.reserve(batch.size());
+  for (auto& task : batch) {
+    if (task->run_status.ok()) installable.push_back(task.get());
+  }
+  Status s = Status::OK();
+  if (!installable.empty()) {
+    s = InstallTaskBatch(installable);
+  }
+  if (s.ok()) {
+    // Accepted tasks published; rejected ones carry their per-task status.
+    for (auto& task : batch) {
+      if (task->run_status.ok()) {
+        CleanupNativeTask(task.get());
+        FinishTask(std::move(task));
+      } else {
+        DiscardTask(std::move(task));
+      }
+    }
+    return;
+  }
+  // Hard failure (or every plan in the batch went stale): discard every
+  // physical output and release every reservation (sections 10.1, 10.2).
+  // Already published work is untouched.
+  for (auto& task : batch) {
+    DiscardTask(std::move(task));
+  }
+  if (s.IsIncomplete() || s.IsBusy()) {
+    // Stale or contended: reservations were released above; the plan will be
+    // picked again fresh (stale_plan_retry is counted inside the install
+    // transaction per rejected task).
+    return;
+  }
+  if (db_ != nullptr) {
+    InstrumentedMutexLock lock(&db_->mutex_);
+    db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
+  }
+}
+
+void EpochEngine::InstallerLoop() {
+  while (true) {
+    std::vector<std::unique_ptr<CompactionTask>> batch;
+    {
+      std::unique_lock<std::mutex> l(installer_mu_);
+      installer_cv_.wait(l, [this] {
+        if (stop_installer_) return true;
+        std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+        return !done_jobs_.empty();
+      });
+      if (stop_installer_) return;
+    }
+    {
+      std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+      while (!done_jobs_.empty()) {
+        batch.push_back(std::move(done_jobs_.front()));
+        done_jobs_.pop_front();
+      }
+      pending_installs_ -= batch.size();
+    }
+    if (batch.empty()) continue;
+    InstallBatchOnInstaller(batch);
   }
 }
 
 bool EpochEngine::DriveCoordinator() {
   bool progressed = false;
 
-  // Priority 2: install finished physical jobs one by one. Completion order
-  // does not decide commit order; every install re-validates against the
-  // latest snapshot and a stale plan is discarded, never rebased
-  // (sections 5 and 8.2).
-  for (;;) {
-    std::unique_ptr<CompactionTask> task;
-    {
-      std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-      if (done_jobs_.empty()) break;
-      task = std::move(done_jobs_.front());
-      done_jobs_.pop_front();
-    }
-    Status s;
-    if (task->run_status.ok()) {
-      s = InstallTaskBatch({task.get()});
-    } else {
-      s = task->run_status;
-    }
-    if (s.ok()) {
-      CleanupNativeTask(task.get());
-      FinishTask(std::move(task));
-      progressed = true;
-      continue;
-    }
-    // Job failed or the plan went stale: discard the physical outputs and
-    // release every reservation (sections 10.1 and 10.2). Already
-    // published work is untouched.
-    DiscardTask(std::move(task));
-    if (s.IsIncomplete() || s.IsBusy()) {
-      // Stale or contended: reservations were released above; the plan
-      // will be picked again fresh (stale_plan_retry is counted inside the
-      // install transaction per rejected task).
-      continue;
-    }
-    if (db_ != nullptr) {
-      InstrumentedMutexLock lock(&db_->mutex_);
-      db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
-    }
-    return progressed;
-  }
-
-  // Launch as much independent new work as the reservation and worker
-  // limits allow (section 8.1).
+  // Launch as much independent new work as the reservation, worker and
+  // pending-install limits allow (section 8.1). Installs are published by the
+  // dedicated installer thread, so the coordinator never stalls on the DB
+  // mutex / LogAndApply while planning the next closure (docs 7.5.6).
   for (;;) {
     {
       std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-      if (!done_jobs_.empty()) break;
-      if (ready_jobs_.size() + jobs_in_flight_ >=
+      if (ready_jobs_.size() + jobs_in_flight_ + pending_installs_ >=
           static_cast<uint64_t>(num_workers_)) {
         // Task backpressure (section 8.3): only new launches are throttled,
         // never already-published data.
@@ -1806,7 +1898,7 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
   const auto coordinator_idle = [this]() {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
     return ready_jobs_.empty() && done_jobs_.empty() &&
-           jobs_in_flight_ == 0 &&
+           jobs_in_flight_ == 0 && pending_installs_ == 0 &&
            reserved_physical_files_.empty() &&
            reserved_consumed_partitions_.empty() &&
            reserved_bottom_routes_.empty() && reserved_route_mutations_.empty();
@@ -1814,6 +1906,17 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   for (;;) {
+    // Planning walks every level/partition (tree + sink) and copies input
+    // file lists; while reservations or jobs are in flight the coordinator
+    // owns the pipeline, so re-planning would only burn CPU. Wait for
+    // quiescence first.
+    if (!coordinator_idle()) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return Status::TimedOut("epoch compaction drain timeout");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
     auto snapshot = current_snapshot();
     CompactionTreePlan tree = BuildCompactionTree(*snapshot);
     SinkPlan sink = PickSink(*snapshot, /*allow_background=*/false);
@@ -1821,8 +1924,10 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
       if (std::chrono::steady_clock::now() >= deadline) {
         return Status::TimedOut("epoch compaction drain timeout");
       }
+      // Without background workers this executes the task inline; with
+      // workers the coordinator owns it and we fall back to waiting.
       if (!RunOneCompaction()) {
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       continue;
     }
@@ -1830,16 +1935,14 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
     // reserved or in-flight task" plus a recheck of the published snapshot
     // (a task planned between the two checks still violates quiescence, so
     // the loop re-runs).
-    if (coordinator_idle()) {
-      snapshot = current_snapshot();
-      if (mandatory_drain_complete(*snapshot)) {
-        return Status::OK();
-      }
+    snapshot = current_snapshot();
+    if (mandatory_drain_complete(*snapshot)) {
+      return Status::OK();
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       return Status::TimedOut("epoch compaction drain timeout");
     }
-    std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 }
 
@@ -2203,6 +2306,7 @@ bool EpochEngine::AdmitRebuildJob(const PreflightResult& pre) {
     untrusted_mut->cuckoo_capacity = 0;
     untrusted_mut->cuckoo_token.reset();
     untrusted_mut->generation = st->generation + 1;
+    untrusted_mut->rebase_generation = st->rebase_generation + 1;
     std::shared_ptr<const RouteState> untrusted = std::move(untrusted_mut);
     auto next = current->Clone();
     transitions.push_back(
@@ -2324,6 +2428,7 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
         updated->cuckoo_capacity = job->build_capacity;
         updated->cuckoo_token = job->reservation;
         updated->generation = current_state->generation + 1;
+        updated->rebase_generation = current_state->rebase_generation + 1;
         VersionEdit capacity_edit;
         PersistRouteCapacityLocked(&capacity_edit, job->route,
                                    job->reservation->capacity(),
@@ -2535,6 +2640,7 @@ Status EpochEngine::EvictRouteOnce(uint64_t route) {
   untrusted_mut->cuckoo_capacity = 0;
   untrusted_mut->cuckoo_token.reset();
   untrusted_mut->generation = st->generation + 1;
+  untrusted_mut->rebase_generation = st->rebase_generation + 1;
   std::shared_ptr<const RouteState> untrusted = std::move(untrusted_mut);
   auto next = current->Clone();
   const std::shared_ptr<CapacityToken> old_token = st->cuckoo_token;
@@ -2833,6 +2939,12 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       metrics_.flush_snapshot_clone_ns.load(std::memory_order_relaxed);
   out.flush_route_apply_ns =
       metrics_.flush_route_apply_ns.load(std::memory_order_relaxed);
+  out.flush_build_count =
+      metrics_.flush_build_count.load(std::memory_order_relaxed);
+  out.flush_abort_count =
+      metrics_.flush_abort_count.load(std::memory_order_relaxed);
+  out.flush_abort_stale_image =
+      metrics_.flush_abort_stale_image.load(std::memory_order_relaxed);
   // ---- compaction coordinator metrics (design section 12) ----
   out.plan_count = cmetrics_.plan_count.load(std::memory_order_relaxed);
   out.reservation_success =
@@ -3065,7 +3177,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
     if (ref == nullptr) return Status::OK();
     // Sampled: one unconditional shared atomic RMW per Get measurably
     // degrades multi-thread scaling (cache-line ping-pong).
-    SampledAdd(&metrics_.get_bottom_sst_probes);
+    SampledAdd(metrics_.get_bottom_sst_probes);
     return probe_ref(*ref);
   };
 
@@ -3116,9 +3228,9 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           dirty != nullptr && dirty->Test(b2));
       if (trust == RouteTrustState::kPartiallyUntrusted) {
         if (__builtin_expect(fast_path, 1)) {
-          SampledAdd(&metrics_.get_partial_clean_lookup);
+          SampledAdd(metrics_.get_partial_clean_lookup);
         } else {
-          SampledAdd(&metrics_.get_partial_dirty_fallback);
+          SampledAdd(metrics_.get_partial_dirty_fallback);
         }
       }
       if (fast_path) {
@@ -3132,11 +3244,11 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
         if (__builtin_expect(probe.kind == HandleProbe::Kind::kExactHit ||
                                      probe.kind == HandleProbe::Kind::kCandidate,
                                  1)) {
-          SampledAdd(&metrics_.get_cuckoo_hit);
+          SampledAdd(metrics_.get_cuckoo_hit);
           if (probe.kind == HandleProbe::Kind::kExactHit) {
-            SampledAdd(&metrics_.get_probe_exact_hit);
+            SampledAdd(metrics_.get_probe_exact_hit);
           } else {
-            SampledAdd(&metrics_.get_probe_candidate);
+            SampledAdd(metrics_.get_probe_candidate);
           }
           Handle selected_handle = probe.handle;
           if (selected_handle == kHandleNull && checked_bottom) {
@@ -3165,7 +3277,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
               // a visible version of the full key. This is a normal
               // full-key miss and must fall back, never count as
               // authoritative (design section 7.3).
-              SampledAdd(&metrics_.get_direct_probe_full_key_miss);
+              SampledAdd(metrics_.get_direct_probe_full_key_miss);
               need_fallback = true;
             } else {
               // The locator names a file the index no longer tracks; the
@@ -3181,7 +3293,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           // The probe landed on evidence that cannot be arbitrated locally
           // (a dirty bucket pair, or an entry whose identity was never
           // resolved). Never treat the unanswered probe as authoritative.
-          SampledAdd(&metrics_.get_probe_untrusted);
+          SampledAdd(metrics_.get_probe_untrusted);
           need_fallback = true;
         } else {
           // Authoritative miss (design section 7.2) requires BOTH candidate
@@ -3195,11 +3307,11 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           // route-local fallback may decide.
           const bool range_ready = route_view.range_complete;
           if (!range_ready) {
-            SampledAdd(&metrics_.get_probe_untrusted);
+            SampledAdd(metrics_.get_probe_untrusted);
             need_fallback = true;
           } else {
-            SampledAdd(&metrics_.get_probe_clean_miss);
-            SampledAdd(&metrics_.get_authoritative_miss);
+            SampledAdd(metrics_.get_probe_clean_miss);
+            SampledAdd(metrics_.get_authoritative_miss);
             s = probe_bottom();
             if (!s.ok() && !s.IsNotFound()) return s;
             checked_bottom = true;
@@ -3211,13 +3323,13 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
         // conclusion is never consulted; the route-local fallback keeps
         // the read correct (docs section 3.3).
         if (trust == RouteTrustState::kUntrusted) {
-          SampledAdd(&metrics_.get_untrusted_fallback);
+          SampledAdd(metrics_.get_untrusted_fallback);
         }
         need_fallback = true;
       }
     } else {
       // Untrusted route (index == nullptr): always fallback.
-      SampledAdd(&metrics_.get_untrusted_fallback);
+      SampledAdd(metrics_.get_untrusted_fallback);
       need_fallback = true;
     }
   }
@@ -3233,7 +3345,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
       // Partition files are stored oldest-first; reads must probe newest
       // first so a stale value can never terminate before a newer version.
       for (auto it = files.rbegin(); it != files.rend(); ++it) {
-        SampledAdd(&metrics_.get_fallback_sst_probes);
+        SampledAdd(metrics_.get_fallback_sst_probes);
         s = probe_ref(*it);
         if (!s.ok()) return s;
         if (st.Terminal()) {
@@ -3251,7 +3363,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
       // Sampled like every other Get-path counter: an unconditional shared
       // atomic RMW per Get measurably degrades multi-thread scaling
       // (cache-line ping-pong).
-      SampledAdd(&metrics_.get_bottom_sst_probes);
+      SampledAdd(metrics_.get_bottom_sst_probes);
       s = probe_ref(*ref);
       if (!s.ok() && !s.IsNotFound()) return s;
     }
@@ -4386,7 +4498,7 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
         // explicit trust-loss transition and keep all physical evidence in
         // the live Version for that rebuild.
         patch->trust_loss_routes.insert(route);
-        patch->base_route_generation.emplace(route, state->generation);
+        patch->base_route_epoch.emplace(route, state->rebase_generation);
         continue;
       }
       // Every live handle naming a consumed input must either be present in
@@ -4435,7 +4547,7 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
               consumed_files.count(loc.file_number) == 0) {
             continue;
           }
-          patch->base_route_generation.emplace(route, state->generation);
+          patch->base_route_epoch.emplace(route, state->rebase_generation);
           patch->physical_relocate.push_back(RelocateDescriptor{
               route, handle, loc.file_number, target_file});
         }
@@ -4444,13 +4556,13 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
         // Keep the old projection live and let the normal live-side-block
         // repair path rebuild it instead of publishing an ambiguous image.
         patch->trust_loss_routes.insert(route);
-        patch->base_route_generation.emplace(route, state->generation);
+        patch->base_route_epoch.emplace(route, state->rebase_generation);
       } else if (!consumed_handles.empty()) {
         // The output consumed point files but emitted no point section.  This
         // is evidence loss (typically an empty/invalid side block), not a
         // normal compaction result.
         patch->trust_loss_routes.insert(route);
-        patch->base_route_generation.emplace(route, state->generation);
+        patch->base_route_epoch.emplace(route, state->rebase_generation);
       }
       // Do not fall through to a full-key scan. Any missing
       // output evidence is handled by the route-local trust-loss rebuild.
@@ -4461,7 +4573,7 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
       continue;
     }
     if (task->sink_routes.count(route) != 0) {
-      patch->base_route_generation.emplace(route, state->generation);
+      patch->base_route_epoch.emplace(route, state->rebase_generation);
     }
     // Route projection locator is the sole reverse lookup for remapping.
     std::map<Handle, uint64_t> handles_to_remap;
@@ -4473,7 +4585,7 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
       }
     }
     if (!handles_to_remap.empty()) {
-      patch->base_route_generation.emplace(route, state->generation);
+      patch->base_route_epoch.emplace(route, state->rebase_generation);
     }
     const bool exits_to_bottom = task->sink_routes.count(route) != 0;
     // The serving output leaf depends only on the route: resolve it once on
@@ -4633,10 +4745,11 @@ Status EpochEngine::ValidateTaskAgainst(const CompactionTask& task,
     if (task.metadata_patch->base_record_seq != task.source_record_seq) {
       return Status::Incomplete("epoch compaction patch: stale base sequence");
     }
-    for (const auto& item : task.metadata_patch->base_route_generation) {
+    for (const auto& item : task.metadata_patch->base_route_epoch) {
       const RouteState* state = current.route_state(item.first);
-      if (state == nullptr || state->generation != item.second) {
-        return Status::Incomplete("epoch compaction patch: stale route generation");
+      if (state == nullptr || state->rebase_generation != item.second) {
+        return Status::Incomplete(
+            "epoch compaction patch: stale route image");
       }
     }
     for (const auto& relocate : task.metadata_patch->physical_relocate) {
@@ -4822,6 +4935,7 @@ Status EpochEngine::ApplyTaskDelta(
       updated->cuckoo_capacity = 0;
       updated->cuckoo_token.reset();
       updated->generation = old_state->generation + 1;
+      updated->rebase_generation = old_state->rebase_generation + 1;
       next_states.emplace(
           route, std::shared_ptr<const RouteState>(std::move(updated)));
       transitions->push_back(
@@ -4863,6 +4977,7 @@ Status EpochEngine::ApplyTaskDelta(
       updated->cuckoo_capacity = 0;
       updated->cuckoo_token.reset();
       updated->generation = old_state->generation + 1;
+      updated->rebase_generation = old_state->rebase_generation + 1;
       next->SetRouteState(
           route, std::shared_ptr<const RouteState>(std::move(updated)));
       transitions->push_back(
@@ -5841,6 +5956,8 @@ Status EpochEngine::Recover() {
     const RouteState* prior = snapshot->route_state(route);
     auto next = prior != nullptr ? std::make_shared<RouteState>(*prior)
                                  : std::make_shared<RouteState>();
+    next->rebase_generation =
+        (prior != nullptr ? prior->rebase_generation : 0) + 1;
     next->projection = std::move(projection);
     next->trust_state = next->projection->trust;
     next->dirty_buckets = next->projection->dirty_buckets;

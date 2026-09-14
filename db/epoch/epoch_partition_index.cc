@@ -474,6 +474,12 @@ ScatterPlan PickScatter(
     const EpochSnapshot& snapshot,
     const std::set<std::pair<uint32_t, uint64_t>>& skip) {
   ScatterPlan plan;
+  // Batching stage windows: stage0 is a single partition, so its FIFO chain
+  // is strictly serial. Consuming several FIFO-aligned windows per job
+  // shortens that chain without changing per-key work; deeper levels then see
+  // `b * fanout` fresh inputs and their independent partitions can run in
+  // parallel.
+  const uint64_t take = snapshot.fanout() * 4;
   for (uint32_t level = 0; level + 1 < snapshot.num_levels(); level++) {
     const uint64_t partitions = snapshot.PartitionCount(level);
     for (uint64_t p = 0; p < partitions; p++) {
@@ -482,8 +488,12 @@ ScatterPlan PickScatter(
       if (files.size() < snapshot.fanout()) continue;
       plan.level = level;
       plan.partition = p;
+      // Batch only when a full batch is available; otherwise consume exactly
+      // one stage window so per-window publication order stays observable.
+      const uint64_t n =
+          files.size() >= take ? take : snapshot.fanout();
       plan.inputs.assign(files.begin(),
-                         files.begin() + static_cast<long>(snapshot.fanout()));
+                         files.begin() + static_cast<long>(n));
       return plan;
     }
   }
@@ -503,30 +513,13 @@ CompactionTreeNode BuildTreeNode(
     node.sink_leaf = true;
     return node;
   }
-
-  const uint32_t child_level = level + 1;
-  const uint64_t first = partition * snapshot.fanout();
-  for (uint64_t child = first; child < first + snapshot.fanout(); ++child) {
-    const auto& existing = snapshot.PartitionFiles(child_level, child);
-    // This node contributes at most one real output SST to every child (a
-    // non-bottom leaf is one file; an empty output contributes nothing).
-    // Fusion is valid only when the parent's single output closes exactly
-    // one child closure: the child must be one real SST short of a full
-    // closure. If the child was already full, its oldest closure and the
-    // parent's new output belong to different epoch groups and must not be
-    // merged into one tree node.
-    if (existing.size() + 1 != snapshot.fanout()) continue;
-    // A child whose closure is already reserved by an in-flight task is not
-    // fused here; this node's output still lands as one appended real SST.
-    if (!skip.empty() && skip.count({child_level, child}) != 0) continue;
-    std::vector<SstRef> selected;
-    selected.reserve(snapshot.fanout());
-    // Consume every existing real SST of the child closure. The parent's
-    // contribution is produced by this same job and is never a stored slot.
-    selected.insert(selected.end(), existing.begin(), existing.end());
-    node.children.push_back(BuildTreeNode(snapshot, child_level, child,
-                                          std::move(selected), skip));
-  }
+  // Shallow scatter (docs 7.5.3): a task merges exactly one level into the
+  // next and never fuses a child closure. The former fusion made the single
+  // stage-0 partition the root of one giant L0-to-leaf chain, so every job
+  // serialized behind the previous one (measured peak job concurrency = 1,
+  // drain ~20 s). Per-level tasks let the `fanout^level` independent
+  // partitions run concurrently; the extra rewrite pass is offset by batching
+  // several FIFO-aligned stage windows per task (PickScatter).
   return node;
 }
 }  // namespace

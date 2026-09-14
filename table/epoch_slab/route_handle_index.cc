@@ -231,13 +231,20 @@ Status RouteHandleIndex::ApplyCompact(
   // The input is Version ordered. Repeated compact identities denote the
   // same physical Cuckoo evidence class, so the first (newest) record wins.
   // Full-key collisions are intentionally handled by candidate validation and
-  // route-local fallback; no resident collision table is maintained.
+  // route-local fallback; no resident collision table is maintained. Callers
+  // that already collapsed identities (the projection builders) skip this map
+  // entirely (docs 7.5.2 F1).
+  const bool dedup_identities = ctx == nullptr || !ctx->identities_unique;
   std::unordered_map<uint32_t, bool> seen;
-  seen.reserve(changes.size() * 2 + 1);
+  if (dedup_identities) {
+    seen.reserve(changes.size() * 2 + 1);
+  }
   for (const auto& change : changes) {
-    const uint32_t identity =
-        (static_cast<uint32_t>(change.fingerprint) << 16) | change.aux;
-    if (!seen.emplace(identity, true).second) continue;
+    if (dedup_identities) {
+      const uint32_t identity =
+          (static_cast<uint32_t>(change.fingerprint) << 16) | change.aux;
+      if (!seen.emplace(identity, true).second) continue;
+    }
 
     const uint32_t signature =
         CompactSignature(change.fingerprint, change.aux);

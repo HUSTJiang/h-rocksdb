@@ -182,6 +182,13 @@ struct EpochEngineMetrics {
   uint64_t flush_count = 0;
   uint64_t flush_snapshot_clone_ns = 0;
   uint64_t flush_route_apply_ns = 0;
+  // ---- flush delta acceptance (docs 7.5.7) ----
+  // Physical SST builds (BuildAndStage) vs committed flush publications.
+  uint64_t flush_build_count = 0;
+  // Aborted flush applications (Incomplete/Busy) and the subset aborted
+  // because a wholesale route rebuild replaced the sealed image.
+  uint64_t flush_abort_count = 0;
+  uint64_t flush_abort_stale_image = 0;
   uint64_t scatter_job_count = 0;
   uint64_t scatter_job_ns = 0;
   uint64_t sink_job_count = 0;
@@ -241,7 +248,10 @@ struct MetadataPatch {
   // an ordering fence for blind identity replacement; compaction patches
   // leave it zero because they do not introduce newer logical versions.
   uint64_t newest_flush_sequence = 0;
-  std::map<uint64_t, uint64_t> base_route_generation;
+  // Per-touched-route whole-image epoch (RouteState::rebase_generation)
+  // pinned when the patch was sealed. Ordinary delta publications do not
+  // change it, so only a wholesale rebuild invalidates the patch.
+  std::map<uint64_t, uint64_t> base_route_epoch;
   std::vector<FileFact> files_add;
   std::vector<FileFact> files_remove;
   std::vector<RelocateDescriptor> physical_relocate;
@@ -415,6 +425,36 @@ class EpochFlushContext {
   friend class EpochEngine;
   class Impl;
   std::unique_ptr<Impl> impl_;
+};
+
+// A Get-hot-path counter with shared-ownership-stable storage. The engine
+// holds one reference and the sampling batch holds a keepalive reference for
+// every counter it has pending writes to, so a thread that sampled a counter
+// from one engine can never write into a destroyed engine (see
+// SampledAddBatch in epoch_engine.cc). GetMetrics reads the same object.
+class SampledCounter {
+ public:
+  SampledCounter() : value_(std::make_shared<std::atomic<uint64_t>>(0)) {}
+
+  std::atomic<uint64_t>* raw() const { return value_.get(); }
+  const std::shared_ptr<std::atomic<uint64_t>>& keepalive() const {
+    return value_;
+  }
+
+  uint64_t load(std::memory_order mo = std::memory_order_seq_cst) const {
+    return value_->load(mo);
+  }
+  void store(uint64_t v,
+             std::memory_order mo = std::memory_order_seq_cst) const {
+    value_->store(v, mo);
+  }
+  uint64_t fetch_add(uint64_t v,
+                     std::memory_order mo = std::memory_order_seq_cst) const {
+    return value_->fetch_add(v, mo);
+  }
+
+ private:
+  std::shared_ptr<std::atomic<uint64_t>> value_;
 };
 
 class EpochEngine {
@@ -706,6 +746,10 @@ class EpochEngine {
 
   void CompactionLoop();
   void WorkerLoop();
+  // Publishes completed physical jobs (done_jobs_) through InstallTaskBatch.
+  void InstallerLoop();
+  void InstallBatchOnInstaller(
+      std::vector<std::unique_ptr<CompactionTask>>& batch);
   void CapacityLoop();
   void NotifyCompaction();
   void AttachPendingReclaimsToEdit(VersionEdit* edit);
@@ -919,6 +963,19 @@ class EpochEngine {
   bool stop_workers_ = false;
   bool workers_started_ = false;
   uint32_t num_workers_ = 0;
+  // Dedicated install executor (docs 7.5.6 point 2): completed physical jobs
+  // are published on this thread so the coordinator can keep planning and
+  // launching while an install waits on the DB mutex, LogAndApply and the
+  // SuperVersion swap. Installs stay serialized (one executor); only the
+  // planning/execution overlap with publication is new.
+  std::thread installer_thread_;
+  std::mutex installer_mu_;
+  std::condition_variable installer_cv_;
+  bool stop_installer_ = false;
+  // Tasks completed by workers but not yet published. Guarded by
+  // compaction_exec_mu_ (same lock as done_jobs_); used as backpressure and
+  // as the drain barrier.
+  uint64_t pending_installs_ = 0;
   // Four reservation domains (section 4), guarded by compaction_exec_mu_.
   std::set<uint64_t> reserved_physical_files_;
   std::set<std::pair<uint32_t, uint64_t>> reserved_consumed_partitions_;
@@ -983,18 +1040,18 @@ class EpochEngine {
   std::vector<std::atomic<uint64_t>> route_heat_;
   // Metrics (relaxed atomics; sampled on the Get hot path).
   struct MetricsCounters {
-    std::atomic<uint64_t> get_cuckoo_hit{0};
-    std::atomic<uint64_t> get_probe_exact_hit{0};
-    std::atomic<uint64_t> get_probe_candidate{0};
-    std::atomic<uint64_t> get_probe_clean_miss{0};
-    std::atomic<uint64_t> get_probe_untrusted{0};
-    std::atomic<uint64_t> get_authoritative_miss{0};
-    std::atomic<uint64_t> get_partial_clean_lookup{0};
-    std::atomic<uint64_t> get_partial_dirty_fallback{0};
-    std::atomic<uint64_t> get_untrusted_fallback{0};
-    std::atomic<uint64_t> get_direct_probe_full_key_miss{0};
-    std::atomic<uint64_t> get_fallback_sst_probes{0};
-    std::atomic<uint64_t> get_bottom_sst_probes{0};
+    SampledCounter get_cuckoo_hit;
+    SampledCounter get_probe_exact_hit;
+    SampledCounter get_probe_candidate;
+    SampledCounter get_probe_clean_miss;
+    SampledCounter get_probe_untrusted;
+    SampledCounter get_authoritative_miss;
+    SampledCounter get_partial_clean_lookup;
+    SampledCounter get_partial_dirty_fallback;
+    SampledCounter get_untrusted_fallback;
+    SampledCounter get_direct_probe_full_key_miss;
+    SampledCounter get_fallback_sst_probes;
+    SampledCounter get_bottom_sst_probes;
     std::atomic<uint64_t> trust_loss_insert_failure{0};
     std::atomic<uint64_t> trust_loss_dirty_threshold{0};
     std::atomic<uint64_t> trust_loss_eviction{0};
@@ -1013,6 +1070,9 @@ class EpochEngine {
     std::atomic<uint64_t> flush_count{0};
     std::atomic<uint64_t> flush_snapshot_clone_ns{0};
     std::atomic<uint64_t> flush_route_apply_ns{0};
+    std::atomic<uint64_t> flush_build_count{0};
+    std::atomic<uint64_t> flush_abort_count{0};
+    std::atomic<uint64_t> flush_abort_stale_image{0};
   };
   MetricsCounters metrics_;
 
