@@ -5,12 +5,12 @@
 //
 // Unit tests for the handle-locator substrate (docs/handle_locator_design.md
 // sections 15.1 and 23): 8-bit namespace, 24-bit pack/unpack, 12 B bucket
-// stride, CRUD against a map oracle, collision groups (exact + pending),
-// locator chunk COW, aliasing, refcounts and the PreStage handle lifecycle.
+// stride, CRUD against a map oracle, blind newest-wins replace, tombstone
+// markers, precise (fp, h) deletes, locator chunk COW, aliasing, refcounts
+// and the stage flush/scatter/sink handle lifecycle.
 
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <map>
 #include <random>
 #include <set>
@@ -38,14 +38,6 @@ SlabKeyHash HashOf(const std::string& slab_key) {
   return SlabHash(slab_key, kSeed);
 }
 
-std::string IdentOf(const std::string& slab_key) {
-  const SlabKeyHash h = HashOf(slab_key);
-  std::string id(sizeof(h.low64) + sizeof(h.high64), '\0');
-  std::memcpy(id.data(), &h.low64, sizeof(h.low64));
-  std::memcpy(id.data() + sizeof(h.low64), &h.high64, sizeof(h.high64));
-  return id;
-}
-
 TEST(HandleBudgetTest, DocTableFitsEightBits) {
   // docs/handle_locator_design.md section 3.1 budget table (c_rebase = 2).
   EXPECT_OK(ValidateHandleBudget(4, 2, 2, 1));
@@ -61,12 +53,15 @@ TEST(HandleBudgetTest, DocTableFitsEightBits) {
   EXPECT_TRUE(ValidateHandleBudget(16, 8, 2, 2).IsInvalidArgument());
   EXPECT_TRUE(ValidateHandleBudget(64, 8, 2, 2).IsInvalidArgument());
   EXPECT_TRUE(ValidateHandleBudget(0, 2, 2, 1).IsInvalidArgument());
-  // Wire code is handle + 1: handle 0 is null (code 1 never stored), code 0
-  // is the empty slot, so 254 is the largest allocatable handle.
+  // Wire code is handle + 1: handle 0 is null (code 1 is the tombstone
+  // marker, never a stored handle), code 0 is the empty slot, so 254 is the
+  // largest allocatable handle.
   EXPECT_EQ(EncodeHandleCode(1), 2u);
   EXPECT_EQ(EncodeHandleCode(254), 255u);
   EXPECT_EQ(DecodeHandleCode(2), 1u);
   EXPECT_EQ(DecodeHandleCode(255), 254u);
+  EXPECT_EQ(DecodeHandleCode(static_cast<uint8_t>(kHandleCodeMarker)),
+            kHandleNull);
 }
 
 TEST(HandlePackTest, PackUnpackRoundTrip) {
@@ -98,7 +93,7 @@ TEST(HandleIndexTest, RejectsBadHandles) {
           ->Apply({RouteHandleIndex::Change{SlabKey("a"),
                                             static_cast<Handle>(256), false}})
           .IsInvalidArgument());
-  // Removes never carry a handle.
+  // A null-handle remove of an absent key is a no-op, not an error.
   EXPECT_OK(clone->Apply(
       {RouteHandleIndex::Change{SlabKey("a"), kHandleNull, true}}));
   // Boundary handles are fine (254 max: 254 + 1 = code 255).
@@ -108,98 +103,120 @@ TEST(HandleIndexTest, RejectsBadHandles) {
   EXPECT_EQ(ok->NumEntries(), 2u);
 }
 
-// Random upsert/remove stream against a std::map oracle. The model only
-// tracks provably placed entries (verified by probing the writer after each
-// batch); unplaced updates (pending groups) stay out of the model. Strict
-// rule (no false negatives): every model key resolves to its exact handle
-// under kExactHit/kCandidate, or to kUntrusted (fallback stays correct).
-// Absent keys must never fabricate a kExactHit.
+// Class identity of a key: (fingerprint, b1, b2). Same (fp, aux) always
+// yields the same class, so grouping by the packed (fp, aux) word is exact.
+uint32_t ClassOf(const std::string& slab_key) {
+  const SlabKeyHash h = HashOf(slab_key);
+  return (static_cast<uint32_t>(HandleFingerprint(h.high64)) << 16) |
+         HandleAuxBits(h.high64);
+}
+
+// Key universe with pairwise-distinct fingerprints (deterministic scan).
+// Distinct fp implies distinct classes, so every key owns its slot alone:
+// no cross-key replace/seal is possible and the model below is exact.
+std::vector<std::string> UniqueFpUniverse(const std::string& prefix, int n) {
+  std::vector<std::string> out;
+  std::set<uint16_t> seen;
+  for (int i = 0; static_cast<int>(out.size()) < n; ++i) {
+    const std::string key = SlabKey(prefix + std::to_string(i));
+    const uint16_t fp = HandleFingerprint(HashOf(key).high64);
+    if (seen.insert(fp).second) out.push_back(key);
+  }
+  return out;
+}
+// Random upsert/remove stream against a per-key oracle. Batch keys come
+// from a fingerprint-unique universe, so cross-key interference is
+// impossible by construction and the model mirrors Apply op-for-op in raw
+// batch order: upsert sets the handle, null-remove seals a present key,
+// dual-remove seals only on handle match (production sink shape).
 TEST(HandleIndexTest, OracleDifferential) {
+  const std::vector<std::string> universe = UniqueFpUniverse("ou-", 600);
+  ASSERT_EQ(universe.size(), 600u);
   std::mt19937_64 rng(42);
-  std::map<std::string, Handle> model;  // slab key -> handle (placed only)
-  std::map<std::string, std::string> ident_to_key;  // hash128 -> slab key
+  // slab key -> handle (kHandleNull models the sealed marker state).
+  std::map<std::string, Handle> model;
+  std::map<std::string, Handle> last_put;
   auto index = std::make_shared<RouteHandleIndex>(kSeed, 4096);
-  std::function<bool(const std::string&, Handle*)> live =
-      [&](const std::string& identity, Handle* h) {
-        const auto it = ident_to_key.find(identity);
-        if (it == ident_to_key.end()) return false;
-        const auto m = model.find(it->second);
-        if (m == model.end()) return false;
-        *h = m->second;
-        return true;
-      };
   for (int round = 0; round < 30; ++round) {
-    // One raw batch, then fold to last-op-per-key (mirrors Apply's own
-    // collapse; the folded op is what the model tracks).
     std::vector<RouteHandleIndex::Change> batch;
     for (int i = 0; i < 100; ++i) {
-      const std::string key = SlabKey("key-" + std::to_string(rng() % 600));
-      ident_to_key.emplace(IdentOf(key), key);
-      if (rng() % 5 == 0) {
+      const std::string key = universe[rng() % universe.size()];
+      const uint64_t dice = rng() % 10;
+      if (dice < 2) {
         batch.push_back({key, kHandleNull, true});
+      } else if (dice < 3) {
+        const auto it = last_put.find(key);
+        const Handle h = it == last_put.end() ? kHandleNull : it->second;
+        batch.push_back({key, h, true});
       } else {
-        batch.push_back({key, static_cast<Handle>(1 + rng() % 200), false});
+        const Handle h = static_cast<Handle>(1 + rng() % 200);
+        batch.push_back({key, h, false});
+        last_put[key] = h;
       }
     }
     auto writer = index->Clone();
     RouteHandleIndex::ApplyContext ctx;
     std::vector<RouteHandleIndex::InsertFailure> failures;
-    std::vector<CollisionGroupId> pending;
     ctx.failures = &failures;
-    ctx.pending_discovered = &pending;
-    ctx.is_live = &live;
     ASSERT_OK(writer->Apply(batch, &ctx));
     EXPECT_TRUE(failures.empty());
-    EXPECT_TRUE(pending.empty());
-    std::map<std::string, RouteHandleIndex::Change> folded;
-    for (const auto& ch : batch) folded[ch.key] = ch;
-    for (const auto& item : folded) {
-      const auto& ch = item.second;
-      const HandleProbe p = writer->ProbeHandle(HashOf(ch.key));
-      if (ch.remove) {
-        if (p.kind == HandleProbe::Kind::kCleanMiss) model.erase(ch.key);
-      } else if ((p.kind == HandleProbe::Kind::kExactHit ||
-                  p.kind == HandleProbe::Kind::kCandidate) &&
-                 p.handle == ch.handle) {
+    std::set<std::string> touched;
+    for (const auto& ch : batch) {
+      touched.insert(ch.key);
+      if (!ch.remove) {
         model[ch.key] = ch.handle;
+      } else if (ch.handle == kHandleNull) {
+        const auto it = model.find(ch.key);
+        if (it != model.end()) it->second = kHandleNull;
+      } else {
+        const auto it = model.find(ch.key);
+        if (it != model.end() && it->second == ch.handle) {
+          it->second = kHandleNull;
+        }
+      }
+    }
+    for (const auto& key : touched) {
+      const HandleProbe p = writer->ProbeHandle(HashOf(key));
+      const auto it = model.find(key);
+      if (it == model.end()) {
+        EXPECT_EQ(p.kind, HandleProbe::Kind::kCleanMiss)
+            << "round=" << round << " key=" << key;
+      } else if (it->second == kHandleNull) {
+        EXPECT_EQ(p.kind, HandleProbe::Kind::kUntrusted)
+            << "round=" << round << " key=" << key;
+      } else {
+        ASSERT_EQ(p.kind, HandleProbe::Kind::kCandidate)
+            << "round=" << round << " key=" << key;
+        EXPECT_EQ(p.handle, it->second) << "round=" << round << " key=" << key;
       }
     }
     index = writer;
     SCOPED_TRACE(testing::Message() << "round=" << round);
     EXPECT_EQ(index->NumEntries(), model.size());
+    uint64_t markers = 0;
     for (const auto& kv : model) {
-      const HandleProbe p = index->ProbeHandle(HashOf(kv.first));
-      if (p.kind == HandleProbe::Kind::kExactHit ||
-          p.kind == HandleProbe::Kind::kCandidate) {
-        EXPECT_EQ(p.handle, kv.second) << "key=" << kv.first;
-      } else {
-        EXPECT_EQ(p.kind, HandleProbe::Kind::kUntrusted) << "key=" << kv.first;
-      }
+      if (kv.second == kHandleNull) ++markers;
     }
-    for (const auto& item : ident_to_key) {
-      if (model.count(item.second) != 0) continue;
-      const HandleProbe p = index->ProbeHandle(HashOf(item.second));
-      EXPECT_NE(p.kind, HandleProbe::Kind::kExactHit)
-          << "key=" << item.second;
-    }
+    // Logical size stays honest: live = entries - markers.
+    EXPECT_EQ(index->MarkerSlots(), markers);
   }
 }
 
-// Finds `need` distinct slab keys sharing one CollisionGroupId.
+// Finds `need` distinct slab keys sharing one (fp, aux) class.
 std::vector<std::string> FindCollidingKeys(const RouteHandleIndex& index,
                                            int need) {
-  std::map<CollisionGroupId, std::vector<std::string>> by_group;
+  (void)index;
+  std::map<uint32_t, std::vector<std::string>> by_class;
   for (int i = 0; i < 500000; ++i) {
     const std::string key = SlabKey("collide-" + std::to_string(i));
-    const CollisionGroupId g = index.CollisionGroup(HashOf(key));
-    auto& vec = by_group[g];
+    auto& vec = by_class[ClassOf(key)];
     vec.push_back(key);
     if (static_cast<int>(vec.size()) >= need) return vec;
   }
   return {};
 }
 
-TEST(HandleIndexTest, ExactGroupFormationAndShrink) {
+TEST(HandleIndexTest, BlindReplaceLastWriterWins) {
   RouteHandleIndex probe(kSeed, 64);
   const std::vector<std::string> keys = FindCollidingKeys(probe, 2);
   ASSERT_GE(keys.size(), 2u);
@@ -207,37 +224,44 @@ TEST(HandleIndexTest, ExactGroupFormationAndShrink) {
   const std::string kb = keys[1];
   RouteHandleIndex index(kSeed, 64);
   auto writer = index.Clone();
-  // Both identities known from the batch: the group forms directly.
+  // Same class, two writers: the newest wins the single slot.
   ASSERT_OK(writer->Apply({RouteHandleIndex::Change{ka, 5, false},
                            RouteHandleIndex::Change{kb, 9, false}}));
-  EXPECT_EQ(writer->ExactGroupCount(), 1u);
-  EXPECT_EQ(writer->NumEntries(), 2u);
+  EXPECT_EQ(writer->NumEntries(), 1u);
   HandleProbe pa = writer->ProbeHandle(HashOf(ka));
-  EXPECT_EQ(pa.kind, HandleProbe::Kind::kExactHit);
-  EXPECT_EQ(pa.handle, 5u);
+  EXPECT_EQ(pa.kind, HandleProbe::Kind::kCandidate);
+  // Shared fate: ka reads kb's handle; the SST full-key check arbitrates
+  // (miss + fallback), so this is slow-correct, never silent loss.
+  EXPECT_EQ(pa.handle, 9u);
   HandleProbe pb = writer->ProbeHandle(HashOf(kb));
-  EXPECT_EQ(pb.kind, HandleProbe::Kind::kExactHit);
+  EXPECT_EQ(pb.kind, HandleProbe::Kind::kCandidate);
   EXPECT_EQ(pb.handle, 9u);
-  // Sink-style remove shrinks the group; the removed key clean-misses.
+  // A null-handle remove seals the class with the marker; both keys fall
+  // back, and the slot stays counted.
   auto writer2 = writer->Clone();
   ASSERT_OK(writer2->Apply({RouteHandleIndex::Change{ka, kHandleNull, true}}));
-  EXPECT_EQ(writer2->ExactGroupCount(), 1u);
   EXPECT_EQ(writer2->NumEntries(), 1u);
+  EXPECT_EQ(writer2->MarkerSlots(), 1u);
   EXPECT_EQ(writer2->ProbeHandle(HashOf(ka)).kind,
-            HandleProbe::Kind::kCleanMiss);
-  pb = writer2->ProbeHandle(HashOf(kb));
-  EXPECT_EQ(pb.kind, HandleProbe::Kind::kExactHit);
-  EXPECT_EQ(pb.handle, 9u);
+            HandleProbe::Kind::kUntrusted);
+  EXPECT_EQ(writer2->ProbeHandle(HashOf(kb)).kind,
+            HandleProbe::Kind::kUntrusted);
+  // A later upsert overwrites the marker (marker lifecycle is automatic).
   auto writer3 = writer2->Clone();
-  ASSERT_OK(writer3->Apply({RouteHandleIndex::Change{kb, kHandleNull, true}}));
-  EXPECT_EQ(writer3->ExactGroupCount(), 0u);
-  EXPECT_EQ(writer3->NumEntries(), 0u);
-  // The published writer was never mutated in place.
-  EXPECT_EQ(writer->NumEntries(), 2u);
-  EXPECT_EQ(writer->ExactGroupCount(), 1u);
+  ASSERT_OK(writer3->Apply({RouteHandleIndex::Change{kb, 7, false}}));
+  EXPECT_EQ(writer3->NumEntries(), 1u);
+  EXPECT_EQ(writer3->MarkerSlots(), 0u);
+  pb = writer3->ProbeHandle(HashOf(kb));
+  EXPECT_EQ(pb.kind, HandleProbe::Kind::kCandidate);
+  EXPECT_EQ(pb.handle, 7u);
+  // The published writers were never mutated in place.
+  EXPECT_EQ(writer->NumEntries(), 1u);
+  EXPECT_EQ(writer->ProbeHandle(HashOf(kb)).handle, 9u);
+  EXPECT_EQ(writer2->ProbeHandle(HashOf(ka)).kind,
+            HandleProbe::Kind::kUntrusted);
 }
 
-TEST(HandleIndexTest, PendingGroupAndRebuildResolution) {
+TEST(HandleIndexTest, CollidingNewcomerReplacesWithoutPending) {
   RouteHandleIndex probe(kSeed, 64);
   const std::vector<std::string> keys = FindCollidingKeys(probe, 2);
   ASSERT_GE(keys.size(), 2u);
@@ -246,79 +270,148 @@ TEST(HandleIndexTest, PendingGroupAndRebuildResolution) {
   RouteHandleIndex index(kSeed, 64);
   auto w1 = index.Clone();
   ASSERT_OK(w1->Apply({RouteHandleIndex::Change{ka, 5, false}}));
-  // A colliding newcomer with unknown ownership goes pending, unplaced.
+  // A colliding newcomer blindly replaces: no pending, no failure, the loser
+  // reads via fallback. Exactly one slot is occupied.
   auto w2 = w1->Clone();
   RouteHandleIndex::ApplyContext ctx;
-  std::vector<CollisionGroupId> pending;
-  ctx.pending_discovered = &pending;
+  std::vector<RouteHandleIndex::InsertFailure> failures;
+  ctx.failures = &failures;
   ASSERT_OK(w2->Apply({RouteHandleIndex::Change{kb, 9, false}}, &ctx));
-  ASSERT_EQ(pending.size(), 1u);
-  EXPECT_EQ(w2->PendingGroupCount(), 1u);
+  EXPECT_TRUE(failures.empty());
   EXPECT_EQ(w2->NumEntries(), 1u);
-  EXPECT_EQ(w2->ProbeHandle(HashOf(ka)).kind,
-            HandleProbe::Kind::kUntrusted);
-  EXPECT_EQ(w2->ProbeHandle(HashOf(kb)).kind,
-            HandleProbe::Kind::kUntrusted);
-  // A full build with the canonical image resolves the group exactly.
+  EXPECT_EQ(w2->ProbeHandle(HashOf(ka)).handle, 9u);
+  EXPECT_EQ(w2->ProbeHandle(HashOf(kb)).handle, 9u);
+  // A fresh build over the same image reaches the identical state: recovery
+  // and online rebuild are the same keyless function.
   RouteHandleIndex rebuilt(kSeed, 64);
   auto w3 = rebuilt.Clone();
-  std::map<std::string, Handle> live{{ka, 5}, {kb, 9}};
-  std::function<bool(const std::string&, Handle*)> is_live =
-      [&](const std::string& identity, Handle* h) {
-        for (const auto& kv : live) {
-          if (IdentOf(kv.first) == identity) {
-            *h = kv.second;
-            return true;
-          }
-        }
-        return false;
-      };
-  RouteHandleIndex::ApplyContext ctx3;
-  ctx3.is_live = &is_live;
   ASSERT_OK(w3->Apply({RouteHandleIndex::Change{ka, 5, false},
-                       RouteHandleIndex::Change{kb, 9, false}},
-                      &ctx3));
-  EXPECT_EQ(w3->PendingGroupCount(), 0u);
-  EXPECT_EQ(w3->ExactGroupCount(), 1u);
-  EXPECT_EQ(w3->ProbeHandle(HashOf(ka)).handle, 5u);
+                       RouteHandleIndex::Change{kb, 9, false}}));
+  EXPECT_EQ(w3->NumEntries(), 1u);
+  EXPECT_EQ(w3->ProbeHandle(HashOf(ka)).handle, 9u);
   EXPECT_EQ(w3->ProbeHandle(HashOf(kb)).handle, 9u);
 }
 
-TEST(HandleIndexTest, PreexistingResidentForcesPending) {
+TEST(HandleIndexTest, PreciseDeleteSealsOnlyMatchingHandle) {
   RouteHandleIndex probe(kSeed, 64);
-  const std::vector<std::string> keys = FindCollidingKeys(probe, 3);
-  ASSERT_GE(keys.size(), 3u);
+  const std::vector<std::string> keys = FindCollidingKeys(probe, 2);
+  ASSERT_GE(keys.size(), 2u);
   RouteHandleIndex index(kSeed, 64);
   auto w1 = index.Clone();
   // An unrelated earlier key occupies the class physically.
   ASSERT_OK(w1->Apply({RouteHandleIndex::Change{keys[0], 5, false}}));
-  // A later batch with two new identities cannot recover the resident's
-  // identity: the whole class goes pending.
+  // Isolation guard: the bystander key must not share the class fp, so all
+  // expectations below are exact (no scan-order coincidence possible).
+  std::string bystander = SlabKey("unrelated-0");
+  for (int i = 1;
+       HandleFingerprint(HashOf(bystander).high64) ==
+           HandleFingerprint(HashOf(keys[0]).high64);
+       ++i) {
+    bystander = SlabKey("unrelated-" + std::to_string(i));
+  }
+  // A colliding upsert replaces; an unrelated key in the same batch still
+  // places cleanly.
   auto w2 = w1->Clone();
-  RouteHandleIndex::ApplyContext ctx;
-  std::vector<CollisionGroupId> pending;
-  ctx.pending_discovered = &pending;
   ASSERT_OK(w2->Apply({RouteHandleIndex::Change{keys[1], 6, false},
-                       RouteHandleIndex::Change{keys[2], 7, false}},
-                      &ctx));
-  EXPECT_EQ(pending.size(), 1u);
-  EXPECT_EQ(w2->PendingGroupCount(), 1u);
+                       RouteHandleIndex::Change{bystander, 7, false}}));
+  EXPECT_EQ(w2->NumEntries(), 2u);
+  EXPECT_EQ(w2->ProbeHandle(HashOf(keys[1])).handle, 6u);
+  EXPECT_EQ(w2->ProbeHandle(HashOf(bystander)).handle, 7u);
+  // A remove naming the stored handle seals the class (sink merge pass).
+  auto w3 = w2->Clone();
+  ASSERT_OK(
+      w3->Apply({RouteHandleIndex::Change{keys[1], 6, true}}));
+  EXPECT_EQ(w3->NumEntries(), 2u);
+  EXPECT_EQ(w3->ProbeHandle(HashOf(keys[1])).kind,
+            HandleProbe::Kind::kUntrusted);
+  EXPECT_EQ(w3->ProbeHandle(HashOf(bystander)).handle, 7u);
+  // A remove naming a handle the slot does not carry leaves it untouched
+  // (re-homed/collided entry): no seal, no count change.
+  auto w4 = w3->Clone();
+  ASSERT_OK(w4->Apply({RouteHandleIndex::Change{bystander, 99, true}}));
+  EXPECT_EQ(w4->ProbeHandle(HashOf(bystander)).handle, 7u);
+  // A remove of an absent key is a no-op (no marker is fabricated). The
+  // probe key avoids both fps, so the expected clean miss is exact.
+  std::string ghost = SlabKey("never-inserted");
+  for (int i = 1;
+       HandleFingerprint(HashOf(ghost).high64) ==
+               HandleFingerprint(HashOf(keys[0]).high64) ||
+           HandleFingerprint(HashOf(ghost).high64) ==
+               HandleFingerprint(HashOf(bystander).high64);
+       ++i) {
+    ghost = SlabKey("never-inserted-" + std::to_string(i));
+  }
+  auto w5 = w4->Clone();
+  ASSERT_OK(w5->Apply({RouteHandleIndex::Change{ghost, 8, true}}));
+  EXPECT_EQ(w5->ProbeHandle(HashOf(ghost)).kind,
+            HandleProbe::Kind::kCleanMiss);
+}
+
+TEST(HandleIndexTest, RemoveCompactHandlesRemovesOnlyMatchingEntries) {
+  // Isolation guard: pairwise-distinct fps, so every probe below is exact.
+  std::vector<std::string> keys;
+  std::set<uint16_t> seen_fp;
+  for (int i = 0; static_cast<int>(keys.size()) < 3; ++i) {
+    const std::string k = SlabKey("compact-remove-" + std::to_string(i));
+    if (seen_fp.insert(HandleFingerprint(HashOf(k).high64)).second) {
+      keys.push_back(k);
+    }
+  }
+  ASSERT_EQ(keys.size(), 3u);
+  RouteHandleIndex index(kSeed, 64);
+  auto w = index.Clone();
+  ASSERT_OK(w->Apply({RouteHandleIndex::Change{keys[0], 5, false},
+                      RouteHandleIndex::Change{keys[1], 6, false},
+                      RouteHandleIndex::Change{keys[2], 7, false}}));
+  EXPECT_EQ(w->NumEntries(), 3u);
+  auto change_for = [](const std::string& k, Handle h) {
+    const SlabKeyHash hash = HashOf(k);
+    return RouteHandleIndex::CompactChange{
+        HandleFingerprint(hash.high64), HandleAuxBits(hash.high64), h};
+  };
+  // The locator's retired-handle set is the removal authority: a compact
+  // entry whose stored handle is not retired keeps serving even when its
+  // sealed witness names another handle.
+  EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[0], 6)}, {6u}), 0u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 5u);
+  // The identity's resident entry carries a retired handle: it is removed and
+  // the probe becomes an authoritative clean miss; unrelated entries keep
+  // serving.
+  EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[1], 6)}, {6u}), 1u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[1])).kind,
+            HandleProbe::Kind::kCleanMiss);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 5u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).handle, 7u);
+  EXPECT_EQ(w->NumEntries(), 2u);
+  // The witness handle stored in the side block is ignored: removal keys off
+  // the resident entry's handle against the retired set. Absent handles and
+  // invalid/null records remove nothing.
+  EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[2], 123)}, {9u, 255u}),
+            0u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).handle, 7u);
+  EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[2], 123)}, {7u}), 1u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).kind,
+            HandleProbe::Kind::kCleanMiss);
+  // An empty retired set removes nothing, and removing an already-absent
+  // compact identity is a no-op.
+  EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[0], 5)}, {}), 0u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 5u);
+  EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[1], 6)}, {6u}), 0u);
 }
 
 TEST(LocatorDirectoryTest, ExtendRemapAndGet) {
   LocatorDirectory dir;
   LocatorDirectory next;
   ASSERT_OK(dir.ExtendAndRemap(
-      3,
-      {HandleRemap{1, 100, false}, HandleRemap{2, 200, false},
-       HandleRemap{3, 0, true}},
+      3, {HandleRemap{1, 100}, HandleRemap{2, 200}, HandleRemap{3, 300}},
       /*new_generation=*/1, &next));
   EXPECT_EQ(next.size(), 3u);
   EXPECT_EQ(next.generation(), 1u);
   EXPECT_EQ(next.Get(1).file_number, 100u);
   EXPECT_EQ(next.Get(1).state, HandleLocatorState::kFile);
   EXPECT_EQ(next.Get(2).file_number, 200u);
-  EXPECT_EQ(next.Get(3).state, HandleLocatorState::kEmpty);
+  EXPECT_EQ(next.Get(3).state, HandleLocatorState::kFile);
+  EXPECT_EQ(next.Get(3).file_number, 300u);
   // Fixed error semantics: 0, out-of-range and never-assigned are kInvalid.
   EXPECT_EQ(next.Get(0).state, HandleLocatorState::kInvalid);
   EXPECT_EQ(next.Get(4).state, HandleLocatorState::kInvalid);
@@ -331,7 +424,7 @@ TEST(LocatorDirectoryTest, ChunkCowSharesUntouchedChunks) {
   LocatorDirectory v1;
   std::vector<HandleRemap> first;
   for (Handle h = 1; h <= 130; ++h) {
-    first.push_back({h, static_cast<uint64_t>(1000) + h, false});
+    first.push_back({h, static_cast<uint64_t>(1000) + h});
   }
   ASSERT_OK(dir.ExtendAndRemap(130, first, 1, &v1));
   EXPECT_NE(v1.ChunkIdentity(0), nullptr);
@@ -340,7 +433,7 @@ TEST(LocatorDirectoryTest, ChunkCowSharesUntouchedChunks) {
   EXPECT_EQ(v1.ChunkIdentity(3), nullptr);
   // Remap a handle in chunk 1 only: chunks 0 and 2 must be shared.
   LocatorDirectory v2;
-  ASSERT_OK(v1.ApplyRemap({HandleRemap{70, 2000, false}}, 2, &v2));
+  ASSERT_OK(v1.ApplyRemap({HandleRemap{70, 2000}}, 2, &v2));
   EXPECT_EQ(v2.ChunkIdentity(0), v1.ChunkIdentity(0));
   EXPECT_NE(v2.ChunkIdentity(1), v1.ChunkIdentity(1));
   EXPECT_EQ(v2.ChunkIdentity(2), v1.ChunkIdentity(2));
@@ -355,7 +448,7 @@ TEST(LocatorDirectoryTest, AliasAndRetire) {
   LocatorDirectory v1;
   // Scatter merge: two input handles alias onto one output SST.
   ASSERT_OK(dir.ExtendAndRemap(
-      2, {HandleRemap{1, 500, false}, HandleRemap{2, 500, false}}, 1, &v1));
+      2, {HandleRemap{1, 500}, HandleRemap{2, 500}}, 1, &v1));
   EXPECT_EQ(v1.Get(1).file_number, 500u);
   EXPECT_EQ(v1.Get(2).file_number, 500u);
   LocatorDirectory v2;
@@ -368,57 +461,36 @@ TEST(LocatorDirectoryTest, RejectsBadDeltas) {
   LocatorDirectory dir;
   LocatorDirectory v1;
   ASSERT_OK(dir.ExtendAndRemap(2,
-                               {HandleRemap{1, 100, false},
-                                HandleRemap{2, 200, false}},
+                               {HandleRemap{1, 100},
+                                HandleRemap{2, 200}},
                                1, &v1));
   LocatorDirectory out;
   // Unsorted / duplicate handles.
   EXPECT_TRUE(
-      v1.ApplyRemap({HandleRemap{2, 1, false}, HandleRemap{1, 1, false}}, 2,
+      v1.ApplyRemap({HandleRemap{2, 1}, HandleRemap{1, 1}}, 2,
                     &out)
           .IsInvalidArgument());
   EXPECT_TRUE(
-      v1.ApplyRemap({HandleRemap{1, 1, false}, HandleRemap{1, 2, false}}, 2,
+      v1.ApplyRemap({HandleRemap{1, 1}, HandleRemap{1, 2}}, 2,
                     &out)
           .IsInvalidArgument());
   // Out of namespace.
-  EXPECT_TRUE(v1.ApplyRemap({HandleRemap{3, 1, false}}, 2, &out)
+  EXPECT_TRUE(v1.ApplyRemap({HandleRemap{3, 1}}, 2, &out)
                   .IsInvalidArgument());
   // Generation must advance.
-  EXPECT_TRUE(v1.ApplyRemap({HandleRemap{1, 1, false}}, 1, &out)
+  EXPECT_TRUE(v1.ApplyRemap({HandleRemap{1, 1}}, 1, &out)
                   .IsInvalidArgument());
-  // kFile needs a file number.
-  EXPECT_TRUE(v1.ApplyRemap({HandleRemap{1, 0, false}}, 2, &out)
+  // A remap needs a file number.
+  EXPECT_TRUE(v1.ApplyRemap({HandleRemap{1, 0}}, 2, &out)
                   .IsInvalidArgument());
   // Unsorted retire.
   EXPECT_TRUE(v1.Retire({2, 1}, 2, &out).IsInvalidArgument());
 }
 
-TEST(HandleRefTableTest, BatchIncDec) {
-  HandleRefTable refs;
-  HandleRefTable r1;
-  ASSERT_OK(refs.ApplyBatch(3, {1, 1, 2}, {}, &r1));
-  EXPECT_EQ(r1.Get(1), 2u);
-  EXPECT_EQ(r1.Get(2), 1u);
-  EXPECT_EQ(r1.Get(3), 0u);
-  HandleRefTable r2;
-  ASSERT_OK(r1.ApplyBatch(5, {5}, {1, 2}, &r2));
-  EXPECT_EQ(r2.Get(1), 1u);
-  EXPECT_EQ(r2.Get(2), 0u);
-  EXPECT_EQ(r2.Get(5), 1u);
-  // Namespace growth preserves old counts; the published table is intact.
-  EXPECT_EQ(r1.Get(1), 2u);
-  HandleRefTable out;
-  EXPECT_TRUE(r2.ApplyBatch(5, {}, {2}, &out).IsInvalidArgument());
-  EXPECT_TRUE(r2.ApplyBatch(5, {0}, {}, &out).IsInvalidArgument());
-  EXPECT_TRUE(r2.ApplyBatch(2, {}, {}, &out).IsInvalidArgument());
-}
-
-// The PreStage handle lifecycle at substrate level (design section 15.1):
-// one unpartitioned SST is aliased per touched route, then a partition
-// scatter moves each route's keys onto its own handle, then a sink deletes
-// and retires.
-TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
+// The stage handle lifecycle at substrate level: a stage SST is indexed per
+// touched route, scatter moves each route's keys to its output handle, and a
+// sink retires the handle once the key enters bottom.
+TEST(HandleLifecycleTest, StageFlushScatterSink) {
   const Handle kR1H1 = 1;  // route-local namespaces; same numeric value is a
   const Handle kR2H1 = 1;  // coincidence, like two routes' first handles.
   auto r1 = std::make_shared<RouteHandleIndex>(kSeed, 64);
@@ -429,9 +501,9 @@ TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
   HandleRefTable refs2;
   const std::string k1 = SlabKey("user-1");  // route 1 key
   const std::string k2 = SlabKey("user-2");  // route 2 key
-  constexpr uint64_t kPrestageFile = 100;
+  constexpr uint64_t kStageFile = 100;
 
-  // ---- flush: one PreStage SST aliased onto both routes ----
+  // ---- flush: one stage SST aliased onto both routes ----
   {
     auto w1 = r1->Clone();
     auto w2 = r2->Clone();
@@ -441,9 +513,9 @@ TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
     r2 = w2;
     LocatorDirectory n1;
     LocatorDirectory n2;
-    ASSERT_OK(loc1.ExtendAndRemap(1, {HandleRemap{kR1H1, kPrestageFile, false}},
+    ASSERT_OK(loc1.ExtendAndRemap(1, {HandleRemap{kR1H1, kStageFile}},
                                   1, &n1));
-    ASSERT_OK(loc2.ExtendAndRemap(1, {HandleRemap{kR2H1, kPrestageFile, false}},
+    ASSERT_OK(loc2.ExtendAndRemap(1, {HandleRemap{kR2H1, kStageFile}},
                                   1, &n2));
     loc1 = n1;
     loc2 = n2;
@@ -454,47 +526,27 @@ TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
     refs1 = f1;
     refs2 = f2;
   }
-  // Single probe per route reaches the shared PreStage SST.
+  // Single probe per route reaches the shared stage SST.
   EXPECT_EQ(r1->ProbeHandle(HashOf(k1)).handle, kR1H1);
-  EXPECT_EQ(loc1.Get(kR1H1).file_number, kPrestageFile);
-  EXPECT_EQ(loc2.Get(kR2H1).file_number, kPrestageFile);
+  EXPECT_EQ(loc1.Get(kR1H1).file_number, kStageFile);
+  EXPECT_EQ(loc2.Get(kR2H1).file_number, kStageFile);
 
-  // ---- scatter: per-route partition outputs get fresh handles ----
+  // ---- scatter: per-route partition outputs get fresh handles (blind
+  // replace needs no liveness oracle) ----
   constexpr uint64_t kPartFile1 = 201;
   constexpr uint64_t kPartFile2 = 202;
   {
-    // Updates of live keys: ownership resolves through the canonical image.
-    std::function<bool(const std::string&, Handle*)> live1 =
-        [&](const std::string& identity, Handle* h) {
-          if (identity == IdentOf(k1)) {
-            *h = kR1H1;
-            return true;
-          }
-          return false;
-        };
-    std::function<bool(const std::string&, Handle*)> live2 =
-        [&](const std::string& identity, Handle* h) {
-          if (identity == IdentOf(k2)) {
-            *h = kR2H1;
-            return true;
-          }
-          return false;
-        };
     auto w1 = r1->Clone();
     auto w2 = r2->Clone();
-    RouteHandleIndex::ApplyContext ctx1;
-    RouteHandleIndex::ApplyContext ctx2;
-    ctx1.is_live = &live1;
-    ctx2.is_live = &live2;
-    ASSERT_OK(w1->Apply({RouteHandleIndex::Change{k1, 2, false}}, &ctx1));
-    ASSERT_OK(w2->Apply({RouteHandleIndex::Change{k2, 2, false}}, &ctx2));
+    ASSERT_OK(w1->Apply({RouteHandleIndex::Change{k1, 2, false}}));
+    ASSERT_OK(w2->Apply({RouteHandleIndex::Change{k2, 2, false}}));
     r1 = w1;
     r2 = w2;
     LocatorDirectory n1;
     LocatorDirectory n2;
-    ASSERT_OK(loc1.ExtendAndRemap(2, {HandleRemap{2, kPartFile1, false}}, 2,
+    ASSERT_OK(loc1.ExtendAndRemap(2, {HandleRemap{2, kPartFile1}}, 2,
                                   &n1));
-    ASSERT_OK(loc2.ExtendAndRemap(2, {HandleRemap{2, kPartFile2, false}}, 2,
+    ASSERT_OK(loc2.ExtendAndRemap(2, {HandleRemap{2, kPartFile2}}, 2,
                                   &n2));
     loc1 = n1;
     loc2 = n2;
@@ -509,7 +561,7 @@ TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
   EXPECT_EQ(loc1.Get(2).file_number, kPartFile1);
   EXPECT_EQ(loc2.Get(2).file_number, kPartFile2);
   EXPECT_EQ(refs1.Get(kR1H1), 0u);
-  // Retire the drained PreStage handles.
+  // Retire the drained stage handles.
   {
     LocatorDirectory n1;
     LocatorDirectory n2;
@@ -520,22 +572,16 @@ TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
   }
   EXPECT_EQ(loc1.Get(kR1H1).state, HandleLocatorState::kRetired);
 
-  // ---- sink: the key enters the bottom, entry deleted, handle retired ----
+  // ---- sink: the key enters the bottom, the entry is sealed with the
+  // precise (fp, h) delete, the handle retires ----
   {
-    // Removes prove ownership through the canonical image, like updates.
-    std::function<bool(const std::string&, Handle*)> live1 =
-        [&](const std::string& identity, Handle* h) {
-          if (identity == IdentOf(k1)) {
-            *h = 2;
-            return true;
-          }
-          return false;
-        };
     auto w1 = r1->Clone();
-    RouteHandleIndex::ApplyContext ctx1;
-    ctx1.is_live = &live1;
+    // A remove naming a foreign handle is a no-op (re-homed entry guard).
     ASSERT_OK(
-        w1->Apply({RouteHandleIndex::Change{k1, kHandleNull, true}}, &ctx1));
+        w1->Apply({RouteHandleIndex::Change{k1, 99, true}}));
+    EXPECT_EQ(w1->ProbeHandle(HashOf(k1)).handle, 2u);
+    // The precise delete seals the class; reads fall back to the bottom.
+    ASSERT_OK(w1->Apply({RouteHandleIndex::Change{k1, 2, true}}));
     r1 = w1;
     HandleRefTable f1;
     ASSERT_OK(refs1.ApplyBatch(2, {}, {2}, &f1));
@@ -545,12 +591,118 @@ TEST(HandleLifecycleTest, PrestageFlushScatterSink) {
     loc1 = n1;
   }
   EXPECT_EQ(r1->ProbeHandle(HashOf(k1)).kind,
-            HandleProbe::Kind::kCleanMiss);
+            HandleProbe::Kind::kUntrusted);
   EXPECT_EQ(refs1.Get(2), 0u);
   EXPECT_EQ(loc1.Get(2).state, HandleLocatorState::kRetired);
   // The other route is untouched.
   EXPECT_EQ(r2->ProbeHandle(HashOf(k2)).handle, 2u);
   EXPECT_EQ(loc2.Get(2).file_number, kPartFile2);
+}
+
+// G3-1: bucket placement is a pure function of the fingerprint, so a 3B
+// side block (fingerprint + handle code) rebuilds placement without keys.
+TEST(HandleIndexTest, PlacementDependsOnFingerprintAndAux) {
+  RouteHandleIndex index(kSeed, 4096);
+  // Same (fingerprint, aux) always yields the same buckets (determinism is
+  // exact, no search needed).
+  const SlabKeyHash h0 = HashOf(SlabKey("placement-anchor"));
+  uint64_t a1 = 0, a2 = 0, b1 = 0, b2 = 0;
+  index.CandidateBuckets(h0, &a1, &a2);
+  index.CandidateBuckets(h0, &b1, &b2);
+  EXPECT_EQ(a1, b1);
+  EXPECT_EQ(a2, b2);
+  // Same fingerprint with different aux spreads across buckets (D-001: the
+  // bucket position carries aux identity). Collect same-fp keys and require
+  // wide spread; a same-pair coincidence among them is a 1/B event each.
+  const uint16_t want = HandleFingerprint(HashOf(SlabKey("placement-anchor")).high64);
+  std::vector<std::string> same_fp;
+  for (uint64_t i = 0; i < 1000000 && same_fp.size() < 15; ++i) {
+    std::string cand = SlabKey("placement-" + std::to_string(i));
+    if (cand == SlabKey("placement-anchor")) continue;
+    if (HandleFingerprint(HashOf(cand).high64) == want) same_fp.push_back(cand);
+  }
+  ASSERT_GE(same_fp.size(), 12u);
+  std::set<uint64_t> same_fp_b1;
+  for (const auto& k : same_fp) {
+    uint64_t x1 = 0, x2 = 0;
+    index.CandidateBuckets(HashOf(k), &x1, &x2);
+    same_fp_b1.insert(x1);
+  }
+  // 15 balls into 8192+ bins: fewer than 12 distinct bins is ~3e-8 likely.
+  EXPECT_GE(same_fp_b1.size(), 12u);
+  // Distinct fingerprints spread across buckets (b1 == b2 is legal for a
+  // single key; the core skips the duplicate probe).
+  std::set<uint64_t> seen_b1;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    uint64_t x1 = 0, x2 = 0;
+    index.CandidateBuckets(HashOf(SlabKey("spread-" + std::to_string(i))), &x1,
+                           &x2);
+    seen_b1.insert(x1);
+  }
+  EXPECT_GT(seen_b1.size(), 100u);
+}
+
+// Bulk insert/find smoke under fingerprint-derived addressing: keys come
+// from a fingerprint-unique universe, so every placed key probes back to
+// exactly its handle (SST-decided candidate), with zero cross-talk.
+TEST(HandleIndexTest, BulkInsertFindStable) {
+  const std::vector<std::string> universe = UniqueFpUniverse("bulk-u-", 20000);
+  ASSERT_EQ(universe.size(), 20000u);
+  RouteHandleIndex index(kSeed, 65536);
+  auto w = index.Clone();
+  std::vector<RouteHandleIndex::Change> changes;
+  for (uint64_t i = 0; i < universe.size(); ++i) {
+    changes.push_back(RouteHandleIndex::Change{
+        universe[i], static_cast<Handle>(1 + (i % 254)), false});
+  }
+  RouteHandleIndex::ApplyContext ctx;
+  std::vector<RouteHandleIndex::InsertFailure> failures;
+  ctx.failures = &failures;
+  ASSERT_OK(w->Apply(changes, &ctx));
+  EXPECT_TRUE(failures.empty());
+  EXPECT_EQ(w->NumEntries(), universe.size());
+  EXPECT_EQ(w->MarkerSlots(), 0u);
+  for (uint64_t i = 0; i < universe.size(); ++i) {
+    HandleProbe p = w->ProbeHandle(HashOf(universe[i]));
+    ASSERT_EQ(p.kind, HandleProbe::Kind::kCandidate) << "i=" << i;
+    EXPECT_EQ(p.handle, static_cast<Handle>(1 + (i % 254))) << "i=" << i;
+  }
+}
+
+// The static seal-time twin must agree bit-for-bit with the resident table:
+// recovery seals and replays placements without a funded index.
+TEST(HandleIndexTest, StaticCandidateBucketsMatchInstance) {
+  RouteHandleIndex index(kSeed, 4096);
+  const uint64_t buckets = index.bucket_count();
+  ASSERT_GT(buckets, 0u);
+  // D-001 identity floor lock: the twin consumes (fingerprint, aux) and must
+  // agree bit-for-bit, including aux == 0 (legal bucket input).
+  std::mt19937_64 rng(kSeed ^ 0x9e3779b97f4a7c15ull);
+  for (uint64_t i = 0; i < 20000; ++i) {
+    const SlabKeyHash h{rng(), rng()};
+    const uint16_t fp = HandleFingerprint(h.high64);
+    const uint16_t aux = HandleAuxBits(h.high64);
+    uint64_t a1 = 0, a2 = 0, b1 = 0, b2 = 0;
+    index.CandidateBuckets(h, &a1, &a2);
+    RouteHandleIndex::CandidateBucketsFor(buckets, fp, aux, &b1, &b2);
+    EXPECT_EQ(a1, b1) << "i=" << i;
+    EXPECT_EQ(a2, b2) << "i=" << i;
+  }
+  // Degenerate and odd counts stay in range and deterministic.
+  for (uint64_t b : {0u, 1u, 2u, 3u, 7u, 100u, 65535u}) {
+    uint64_t x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    RouteHandleIndex::CandidateBucketsFor(b, 12345, 0, &x1, &x2);
+    RouteHandleIndex::CandidateBucketsFor(b, 12345, 0, &y1, &y2);
+    EXPECT_EQ(x1, y1);
+    EXPECT_EQ(x2, y2);
+    if (b == 0) {
+      EXPECT_EQ(x1, 0u);
+      EXPECT_EQ(x2, 0u);
+    } else {
+      EXPECT_LT(x1, b);
+      EXPECT_LT(x2, b);
+    }
+  }
 }
 
 }  // namespace

@@ -1,17 +1,16 @@
 // Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
 //
-// KSE Epoch Engine (docs/physical_sst_compaction_design.md).
+// Epoch-Slab engine (docs/epoch_simple_unified_design.md).
 //
 // One engine instance per open DB with `enable_epoch_system` set. The engine
 // owns, for the (single) epoch column family:
-//   * the partition-organized SST index (EpochSnapshot) and its manifest
-//     records;
-//   * the per-route Cuckoo/Journal/tombstone state;
+//   * the partition-organized SST view (EpochSnapshot);
+//   * the per-route Cuckoo and evidence state;
 //   * the flush builder that materializes one SST per touched L0 partition;
 //   * the scatter/sink compaction executor with its serial background loop;
-//   * the KSE Get path (Cuckoo -> boundary walk -> SST probe) with an
-//     optional full-L0 oracle double read;
-//   * KSE-window backpressure through the WriteController.
+//   * the Get path (route -> Cuckoo -> handle -> locator -> SST Get) with the
+//     route-local FIFO fallback and an optional full-L0 oracle double read;
+//   * write backpressure through the WriteController.
 //
 // Invariant: an engine snapshot is published atomically; a reader pins
 // (snapshot, SuperVersion) pairs that always stay mutually readable because
@@ -23,6 +22,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -35,16 +35,17 @@
 #include <vector>
 
 #include "db/epoch/capacity_coordinator.h"
-#include "db/epoch/epoch_manifest_records.h"
 #include "db/epoch/epoch_partition_index.h"
-#include "db/epoch/prestage_buffer.h"
+#include "db/epoch/epoch_side_block_registry.h"
+#include "db/version_set.h"
 #include "monitoring/instrumented_mutex.h"
 #include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/epoch_slab_options.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
-#include "table/epoch_slab/route_handle_state_manager.h"
+#include "table/epoch_slab/route_handle_index.h"
+#include "table/epoch_slab/route_side_block.h"
 #include "table/epoch_slab/route_state_manager.h"
 #include "table/internal_iterator.h"
 #include "util/autovector.h"
@@ -71,6 +72,8 @@ struct MutableCFOptions;
 struct ReadOptions;
 
 namespace epoch {
+
+struct FlushPendingOutputGuard;
 
 // Benchmark observability for latest-Get physical SST probes.
 uint64_t EpochLookupFileCalls();
@@ -103,7 +106,6 @@ struct EpochEngineMetrics {
   uint64_t get_direct_probe_full_key_miss = 0;
   uint64_t get_fallback_sst_probes = 0;
   uint64_t get_bottom_sst_probes = 0;
-  uint64_t get_logical_slots_skipped = 0;
   // ---- route state ----
   uint64_t routes_available = 0;
   uint64_t routes_partially_untrusted = 0;
@@ -127,7 +129,7 @@ struct EpochEngineMetrics {
   uint64_t catchup_overflow = 0;
   uint64_t grow_success = 0;
   uint64_t rebuild_inflight = 0;
-  // ---- sink shrink (docs/route_cuckoo_collision_and_shrink_design.md) ----
+  // ---- sink shrink (docs/route_cuckoo_shrink_design.md) ----
   uint64_t shrink_hint_count = 0;
   uint64_t shrink_success = 0;
   uint64_t shrink_failure = 0;
@@ -146,9 +148,6 @@ struct EpochEngineMetrics {
   uint64_t job_output_sst_count = 0;
   uint64_t job_output_sst_bytes = 0;
   uint64_t job_run_time_ns = 0;
-  uint64_t trivial_move_count = 0;
-  uint64_t trivial_move_bytes = 0;
-  uint64_t metadata_only_count = 0;
   uint64_t worker_count = 0;
   uint64_t worker_utilization_ns = 0;
   uint64_t jobs_in_flight = 0;
@@ -161,44 +160,31 @@ struct EpochEngineMetrics {
   uint64_t install_apply_sink_ns = 0;
   uint64_t install_resolve_ns = 0;
   uint64_t install_sinkloop_ns = 0;
-  uint64_t install_encode_ns = 0;
   uint64_t install_logapply_ns = 0;
-  uint64_t manifest_bytes = 0;
   uint64_t cow_levels_copied = 0;
   uint64_t cow_partition_directories_copied = 0;
   uint64_t cow_partition_lists_copied = 0;
   uint64_t bottom_chunks_copied = 0;
   uint64_t route_chunks_copied = 0;
   uint64_t tombstone_list_copied = 0;
-  // ---- PreStage buffer (docs/prestage_buffer_design.md section 15) ----
-  uint64_t prestage_get_hit = 0;
-  uint64_t prestage_get_miss = 0;
-  uint64_t prestage_direct_sst_probe = 0;
-  uint64_t prestage_false_candidate_fallback = 0;
-  uint64_t prestage_partial_dirty_fallback = 0;
-  uint64_t prestage_untrusted_fallback = 0;
-  uint64_t prestage_fallback_sst_probes = 0;
-  uint64_t prestage_collision_groups = 0;
-  uint64_t prestage_collision_keys = 0;
-  uint64_t prestage_entries = 0;
-  uint64_t prestage_capacity = 0;
-  uint64_t prestage_dirty_buckets = 0;
-  uint64_t prestage_predictive_growth = 0;
-  uint64_t prestage_blocking_growth = 0;
-  uint64_t prestage_growth_failed = 0;
-  uint64_t prestage_visible_sst_count = 0;
-  uint64_t prestage_seal_count = 0;
-  uint64_t prestage_scatter_count = 0;
   // ---- flush/install segments (write-path only; never touched by Get) ----
   uint64_t flush_count = 0;
   uint64_t flush_snapshot_clone_ns = 0;
   uint64_t flush_route_apply_ns = 0;
-  uint64_t manifest_encode_ns = 0;
-  uint64_t manifest_encode_count = 0;
   uint64_t scatter_job_count = 0;
   uint64_t scatter_job_ns = 0;
   uint64_t sink_job_count = 0;
   uint64_t sink_job_ns = 0;
+  // ---- file-level delta acceptance (docs/file_level_delta_metadata_design.md
+  // E1; A4/A7 pins) ----
+  // Sealed side-block bytes (C4; wired when seal sites report sizes).
+  uint64_t side_block_bytes = 0;
+  // Number of live SST side-block property reads performed by repair/recovery.
+  uint64_t side_block_read_count = 0;
+  // Derived: rebuild_success + rebuild_failure.
+  uint64_t rebuild_count = 0;
+  // Derived: shrink_success.
+  uint64_t shrink_count = 0;
 };
 
 // One capacity transfer recorded inside a publication transaction. Applied
@@ -215,51 +201,50 @@ struct RouteCapacityTransition {
 // either committed in full at the publication point or discarded as stale.
 struct FileFact {
   uint64_t file_number = 0;
+  uint32_t path_id = 0;
   uint32_t level = 0;
   uint64_t partition = 0;
   uint64_t file_size = 0;
   uint64_t smallest_seqno = 0;
   uint64_t largest_seqno = 0;
+  uint64_t epoch_number = 0;
   std::string smallest_internal_key;
   std::string largest_internal_key;
-};
-
-struct EnterDescriptor {
-  uint64_t route = 0;
-  KeyIdentity identity;
-  std::string key;
-  uint64_t source_file = 0;
-  uint64_t sequence = 0;
-  uint64_t ordinal = 0;
 };
 
 struct RelocateDescriptor {
   uint64_t route = 0;
   Handle handle = kHandleNull;
-  uint64_t expected_file = 0;
-  uint64_t output_file = 0;
-  bool empty = false;
+  uint64_t expected_file = 0;  // current locator target (stale-plan guard)
+  uint64_t output_file = 0;    // physical SST that now serves the handle
 };
 
-struct ExitDescriptor {
-  uint64_t route = 0;
-  KeyIdentity identity;
-  std::string key;
-  Handle expected_handle = kHandleNull;
-  uint64_t expected_file = 0;
-};
+// Stage 3 removed the key-level sink exit channel (ExitDescriptor /
+// logical_exit): sink publications retire file→handle segments, and stale
+// per-key residue is treated as absent through retired-handle validation
+// (docs/file_level_delta_metadata_design.md rule 5).
 
 struct MetadataPatch {
   uint64_t base_record_seq = 0;
+  // Highest user sequence in a flush delta. Publication uses this scalar as
+  // an ordering fence for blind identity replacement; compaction patches
+  // leave it zero because they do not introduce newer logical versions.
+  uint64_t newest_flush_sequence = 0;
   std::map<uint64_t, uint64_t> base_route_generation;
   std::vector<FileFact> files_add;
   std::vector<FileFact> files_remove;
-  std::vector<EnterDescriptor> logical_enter;
   std::vector<RelocateDescriptor> physical_relocate;
-  std::vector<ExitDescriptor> logical_exit;
-  std::vector<std::pair<uint64_t, uint64_t>> prestage_fifo_delta;
-  std::vector<RouteTombstone> tombstones;
   std::set<uint64_t> trust_loss_routes;
+  // Worker-produced side-block evidence keyed by output file. This is a
+  // transient publication input; it is never encoded into the Manifest.
+  std::map<uint64_t, std::vector<RouteSideSection>> side_blocks;
+  // Sink-only: exact compact entries named by the consumed non-bottom input
+  // files (fingerprint, aux, handle). The install removes those entries from
+  // the route Cuckoo incrementally; there is no bucket/slot sweep and no
+  // second SST scan. Entries whose side block is missing simply stay for the
+  // retired-handle fallback (locator truth) to keep correctness.
+  std::map<uint64_t, std::vector<RouteHandleIndex::CompactChange>>
+      retire_entries;
 };
 
 // ---- compaction coordinator types (docs/compaction_optimization_design.md)
@@ -270,25 +255,19 @@ struct MetadataPatch {
 struct CompactionReservation {
   // Non-zero physical input file numbers.
   std::vector<uint64_t> physical_files;
-  // (level, partition) prefixes the task consumes.
-  std::vector<std::pair<uint32_t, uint64_t>> logical_inputs;
+  // (level, partition) real-SST prefixes the task consumes.
+  std::vector<std::pair<uint32_t, uint64_t>> consumed_partitions;
   // Routes whose bottom SST lists the task reads and rewrites.
   std::vector<uint64_t> bottom_routes;
-  // Routes whose Cuckoo/sink-shift state the task mutates.
+  // Routes whose retired-handle state the task mutates.
   std::vector<uint64_t> route_mutations;
 };
 
 // Internal namespace-level task record. The coordinator owns the lifetime:
 // plan -> (optional physical job on a worker) -> install -> release.
 struct CompactionTask {
-  enum class Kind : uint32_t {
-    kPhysicalTree = 0,   // merge required: runs on a worker
-    kScatterTrivial = 1, // metadata-only scatter trivial move
-    kSinkTrivial = 2,    // metadata-only sink trivial move
-  };
   using Leaf = std::pair<uint32_t, uint64_t>;
 
-  Kind kind = Kind::kPhysicalTree;
   CompactionTreePlan plan;
   // S0: the immutable plan snapshot. Install validation runs against the
   // latest committed snapshot; a stale plan is discarded, never rebased.
@@ -306,11 +285,10 @@ struct CompactionTask {
   std::map<uint64_t, std::vector<SstRef>> bottom_inputs;
   std::map<uint64_t, std::vector<SstRef>> bottom_keeps;
   // One entry per final leaf, in ascending key order. Non-bottom (stage)
-  // leaves hold at most one SST so FIFO slots keep their 1:1 KSE arithmetic;
-  // bottom leaves hold one SST per target_file_size split of the sink
-  // overlap-merge output (range-disjoint, still binary-searchable).
+  // leaves hold exactly one real SST; an empty output holds none. Bottom
+  // leaves hold one SST per target_file_size split of the sink overlap-merge
+  // output (range-disjoint, still binary-searchable).
   std::map<Leaf, std::vector<SstRef>> outputs;
-  TrivialMoveCandidate trivial;
 
   // Physical job state; only touched by the owning worker after Prepare
   // handed them over, cleaned up by the coordinator.
@@ -329,21 +307,47 @@ struct CompactionTask {
   // metadata facts, all produced outside the writer gate.
   std::vector<std::pair<Leaf, KeyRange>> ordered_leaves;
   std::vector<std::string> subcompaction_boundaries;
+  // One shared merge stream is dispatched to one builder per final leaf.
+  // File numbers are reserved during PreparePhysicalTask and consumed by
+  // the single-pass worker; native CompactionJob remains the lifecycle
+  // registration/cleanup shell.
+  std::vector<uint64_t> single_pass_file_numbers;
+  // First physical lane and rollover chain for each logical leaf. Bottom
+  // leaves may reserve several chained lanes for target-size splitting;
+  // non-bottom leaves reserve exactly one.
+  std::vector<size_t> single_pass_lane_roots;
+  std::vector<size_t> single_pass_lane_rollover;
+  bool single_pass = false;
+  std::vector<FileMetaData> single_pass_metas;
+  std::vector<TableProperties> single_pass_properties;
+  std::vector<std::string> single_pass_side_blocks;
+  uint64_t single_pass_epoch_number = 0;
+  std::vector<SequenceNumber> epoch_snapshots;
+  SequenceNumber epoch_earliest_write_conflict_snapshot = 0;
+  SnapshotChecker* epoch_snapshot_checker = nullptr;
   std::shared_ptr<MetadataPatch> metadata_patch;
 };
 
 // Immutable flush delta produced by BuildAndStage() (docs/
-// epoch_publication_consistency.md section 6.4). It carries everything the
-// final install transaction needs but deliberately fixes no KSE: other older
-// flushes or compactions may commit first, so the KSE of every insert is
-// finalized inside the writer gate against the then-latest committed
-// EpochSnapshot, immediately before the batch's Manifest record is encoded.
+// epoch_publication_consistency.md section 6.4, docs/
+// write_path_sst_lifecycle_refactor_design.md section 11). It carries
+// everything the final install transaction needs. Handle allocation and the
+// per-key index work are prebuilt here, outside the writer gate, against the
+// pinned reader snapshot; the gate installs those results verbatim when the
+// route generation still matches. Other older flushes or compactions may
+// commit first, and then the gate falls back to applying the carried
+// descriptors against the evolved state (the prebuilt result is dropped and
+// its capacity reservation released).
 //
 // The delta travels as a process-internal attachment on the flush's
 // memtable VersionEdit (VersionEdit::SetEpochFlushDelta). It is never
-// encoded into the Manifest itself; the EpochManifestRecords produced at
-// finalize time are what reaches the Manifest.
+// encoded into the Manifest.
 struct FlushEpochDelta {
+  // Keeps every physical output protected from obsolete-file cleanup until
+  // the memtable edit is durably committed (or its rollback destroys this
+  // delta). This mirrors native FlushJob ownership while allowing multiple
+  // epoch SSTs per flush.
+  std::shared_ptr<FlushPendingOutputGuard> pending_output_guard;
   std::shared_ptr<MetadataPatch> metadata_patch;
   // Output SSTs grouped by L0 partition, in build order.
   std::vector<std::pair<uint64_t, SstRef>> output_refs;
@@ -352,36 +356,6 @@ struct FlushEpochDelta {
   // Route tombstones clipped to each affected route's bottom range.
   std::map<uint64_t, std::vector<RouteTombstone>> route_tombstones;
 
-  // ---- PreStage buffer fields (docs/prestage_buffer_design.md) ----
-
-  // One unpartitioned PreStage SST produced by the flush, with the unique
-  // slab keys it carries. A flush normally yields exactly one slot; when
-  // the memtable output exceeds target_file_size_base the flush is rolled
-  // into several slots (same threshold as a default flush), each counting
-  // toward the fanout window independently.
-  struct PrestageSlot {
-    SstRef ref;
-    std::vector<std::string> keys;
-  };
-  std::vector<PrestageSlot> prestage_slots;
-  // Prebuilt scatter of a window that this flush's install completes. Built
-  // outside the gate in BuildAndStage; validated against the writer state
-  // (source generation + consumed file list) inside the gate.
-  struct PrestageScatter {
-    uint64_t source_generation = 0;
-    // Fully materialized route metadata built together with the scatter SSTs.
-    // Install only validates this patch against the pinned snapshot.
-    std::shared_ptr<MetadataPatch> metadata_patch;
-    // File numbers consumed by the scatter (the sealed PreStage slots, plus
-    // this flush's own SST when the window completes with it).
-    std::vector<uint64_t> consumed;
-    std::vector<std::pair<uint64_t, SstRef>> partition_refs;
-    // All routes that had keys in the consumed window (even if they have no
-    // new data in this scatter). These routes need a retire-only sink to
-    // retire handles pointing to consumed files.
-    std::vector<uint64_t> affected_routes;
-  };
-  std::shared_ptr<PrestageScatter> prestage_scatter;
 };
 
 // Per-flush context handed to FlushJob. Life cycle (docs/
@@ -391,15 +365,15 @@ struct FlushEpochDelta {
 //   2. FlushJob::WriteLevel0Table (no mutex) calls BuildAndStage(): the
 //      engine groups memtable entries per L0 partition, builds one SST per
 //      touched partition plus one tombstone SST, and produces an immutable
-//      FlushEpochDelta. No publishable snapshot is created and no KSE is
+//      FlushEpochDelta. No publishable snapshot is created and no handle is
 //      fixed at this stage.
 //   3. The delta is attached to the flush's memtable edit. The actual commit
 //      thread (which may not be this flush's thread: TryInstallMemtableFlushResults
 //      supports commit_in_progress_ and multi-flush batches) finalizes all
 //      attached deltas inside the epoch writer gate, in memtable commit
-//      order, applies them to the latest committed EpochSnapshot, encodes
-//      the Manifest records into the edits, and commits with one
-//      LogAndApply. On success the batch's final snapshot is published once.
+//      order, applies them to the latest committed EpochSnapshot, and commits
+//      the file-level VersionEdits with one LogAndApply. On success the batch's
+//      final snapshot is published once.
 class EpochFlushContext {
  public:
   ~EpochFlushContext();
@@ -420,6 +394,12 @@ class EpochFlushContext {
   // First output file number (for flush bookkeeping); 0 when nothing built.
   uint64_t first_file_number() const;
 
+  // Reclaims every SST built by this context. Called by FlushJob on a failure
+  // that happens before the memtable commit path can take ownership (e.g. CF
+  // drop or shutdown after the build), so worker output never leaks
+  // (docs/write_path_sst_lifecycle_refactor_design.md section 6).
+  void DiscardBuiltOutputs();
+
  private:
   friend class EpochEngine;
   class Impl;
@@ -434,8 +414,8 @@ class EpochEngine {
   EpochEngine(const EpochEngine&) = delete;
   EpochEngine& operator=(const EpochEngine&) = delete;
 
-  // Rebuild state from replayed manifest records and the current Version.
-  Status Recover(const std::vector<EpochManifestRecord>& replay);
+  // Rebuild derived state from the current Version and live SST side blocks.
+  Status Recover();
 
   void StartCompactionThread();
   void StopCompactionThread();
@@ -445,7 +425,6 @@ class EpochEngine {
   ColumnFamilyData* column_family() const { return cfd_; }
   const PartitionMap& partition_map() const { return partition_map_; }
   RouteStateManager* route_states() { return route_states_.get(); }
-  HandleStateManager* handle_states() { return handle_states_.get(); }
 
   std::shared_ptr<const EpochSnapshot> current_snapshot() const {
     return std::atomic_load(&published_);
@@ -462,19 +441,18 @@ class EpochEngine {
 
   // ---- write path (db mutex held) ----
 
-  // Stall writers when a route's cumulative slot count (the upper bound on
-  // every live KSE delta) approaches the uint16 decode window and compaction
-  // has fallen behind.
-  Status CheckMemtableSealAllowedLocked();
-  // Notifies the compaction loop after a flush install.
-  void FlushInstallDoneLocked(EpochFlushContext* ctx);
+  // Releases the flush context after the batch's commit path finished.
+  // Returns true when the batch committed; false when it aborted inside the
+  // writer gate (a stale worker patch). On false the memtables were restored
+  // by MemTableList and a retry flush is already queued, so the caller must
+  // not install a SuperVersion or notify a flush for this attempt.
+  bool FlushInstallDoneLocked(EpochFlushContext* ctx);
   std::unique_ptr<EpochFlushContext> PrepareFlushLocked(
-      const std::vector<MemTable*>& mems);
+      const std::vector<MemTable*>& mems, uint64_t first_file_number = 0);
 
   // Shared per-delta application used by both the flush writer gate and the
   // recovery-flush install: tombstone lane, stage-0 outputs, per-route
-  // handle allocations (stage sources and PreStage window slots share one
-  // route table) and the PreStage window scatter/slot block. Appends
+  // handle allocations for stage sources. Appends
   // Version AddFile/DeleteFile entries to `edit` and epoch records to
   // `records`; route-capacity transitions are returned through the out
   // vector for the caller to apply or discard. `*next_io` is cloned from
@@ -484,77 +462,20 @@ class EpochEngine {
   Status ApplyOneFlushDeltaLocked(
       VersionEdit* edit, FlushEpochDelta* delta, const EpochSnapshot& current,
       std::shared_ptr<EpochSnapshot>* next_io,
-      std::vector<EpochManifestRecord>* records,
-      std::vector<RouteCapacityTransition>* transitions,
-      std::vector<PrestageBuffer::Undo>* undos);
-
-  // One route's handle publication for a flush batch: allocates one handle
-  // per source SST, moves the batch keys onto the new handles and advances
-  // the route generation by one. On handle-namespace exhaustion the route
-  // is synchronously rebased (dense handle reassignment, which also grows
-  // the table) and the flush retried once; a second Aborted fails the batch
-  // (the existing abort machinery retries the flush later).
-  Status ApplyHandleFlushForRouteLocked(
-      uint64_t route,
-      std::vector<HandleStateManager::FlushSource> sources,
-      std::vector<RouteTombstone> tombstones, EpochSnapshot* next,
-      std::vector<EpochManifestRecord>* records,
       std::vector<RouteCapacityTransition>* transitions);
-
-  // Synchronously rebases one route when its handle namespace is close to
-  // Synchronously rebases one route when its handle namespace is close to
-  // exhaustion (docs/handle_locator_design.md section 6.3): dense handle
-  // reassignment over the live files, fresh right-sized table, single-node
-  // log rewrite, published as one kHandleSnapshot record. No-op unless the
-  // route needs it; a failed rebase keeps the old view (reads fall back)
-  // and reports OK so the caller can proceed degraded.
-  Status MaybeRebaseRouteLocked(
-      uint64_t route, EpochSnapshot* next,
-      std::vector<EpochManifestRecord>* records,
-      std::vector<RouteCapacityTransition>* transitions);
-
-  // Newest-file locator for rebase (handle design section 14.3): resolves
-  // the physical SST holding the newest version of `slab_key` among the
-  // route's non-bottom files, newest first. Returns NotFound when no
-  // non-bottom file can hold the key (bottom-resident: legitimately dropped
-  // from the rebuilt image); any other failure aborts the rebase. A stale
-  // homing only costs a fallback probe, never correctness.
-  Status LocateNewestInRoute(uint64_t route, const std::string& slab_key,
-                             const EpochSnapshot& snap,
-                             uint64_t* file_number);
-
-  // Stamps `records` with a fresh record sequence and merges them into the
-  // epoch blob already carried by `edit` (a recovery VersionEdit may
-  // accumulate several installs; each call consumes a distinct sequence so
-  // Manifest replay order stays deterministic). Returns the stamped
-  // sequence for snapshot bookkeeping.
-  Status AppendEpochRecordsToEdit(VersionEdit* edit,
-                                   std::vector<EpochManifestRecord>* records,
-                                   uint64_t* seq_out);
-
-  // EncodeRecords + write-path manifest-encode accounting (skipped during
-  // WAL-recovery install so open replay never pollutes live metrics).
-  void EncodeRecordsCounted(const std::vector<EpochManifestRecord>& records,
-                            std::string* blob);
 
   // Installs a recovery-flush delta (WAL-replay memtable flushed by
   // WriteLevel0TableForRecovery) into the epoch view and the recovery
   // VersionEdit. Single-threaded: no gate, no SuperVersion install; the
   // snapshot is published directly and capacity transitions applied inline.
-  // The encoded records are MERGED into any epoch blob the edit already
-  // carries so multiple recovery flushes sharing one VersionEdit stay
-  // complete. On error the DB open must fail; no rollback is performed.
+  // Multiple recovery flushes may share one VersionEdit. On error the DB open
+  // fails; no partial snapshot is published.
   Status InstallRecoveryFlushDelta(std::shared_ptr<FlushEpochDelta> delta,
                                    VersionEdit* edit);
 
-  // Adopts Version-L0 SSTs that no epoch structure references (e.g. files
-  // built by a pre-fix recovery flush) into stage-0 slots via a mini
-  // scatter, and removes the originals from the Version. Files containing
-  // range deletions are NOT adopted (the mini scatter drops them); they are
-  // un-queued from the reclaim list and left visible to the vanilla path
-  // with a warning. Adopted files are also un-queued from the reclaim list
-  // so a later install can no longer unlink live data.
-  Status AdoptUnindexedL0Files(VersionEdit* edit);
+  // Finalizes deletes deferred while several WAL-recovery flushes shared one
+  // VersionEdit. No SST adoption or compatibility recovery is performed.
+  Status FinalizeRecovery(VersionEdit* edit);
 
   // ---- final install transaction (db mutex held; docs/
   // epoch_publication_consistency.md sections 6.1 and 6.4) ----
@@ -567,11 +488,18 @@ class EpochEngine {
   // Called by MemTableList right before the batch's LogAndApply, with the db
   // mutex held. Enters the writer gate, loads the latest committed
   // EpochSnapshot, finalizes the flush deltas attached to `edit_list` in
-  // memtable commit order (accurate KSE/locator/record_seq), applies them to
-  // a private candidate snapshot and encodes the matching Manifest records
-  // into the edits. On success the candidate stays private until
+  // memtable commit order (accurate handle/locator/record_seq), applies them to
+  // a private candidate snapshot. On success it stays private until
   // CompleteFlushBatchLocked() publishes it after the LogAndApply commits.
   Status FinalizeFlushBatchLocked(const autovector<VersionEdit*>& edit_list);
+
+  // Deletes worker-built SSTs that never became visible because their batch
+  // aborted before LogAndApply (docs/write_path_sst_lifecycle_refactor_design
+  // .md section 6: Building -> failure must delete the pending output, never
+  // publish it). Only patch outputs are collected; consumed inputs stay
+  // untouched. Best-effort: failures are logged and ignored.
+  void DeleteAbandonedFlushOutputs(const FlushEpochDelta& delta);
+  void DeleteAbandonedFiles(const std::vector<uint64_t>& files);
 
   // Called by MemTableList right after the batch's LogAndApply (or after a
   // failed finalize), with the db mutex held. Publishes the finalized batch
@@ -599,8 +527,8 @@ class EpochEngine {
 
   // Pick + execute one compaction task synchronously (compaction test
   // driver, WaitForCompactionDrain and single-threaded executors). Returns
-  // false when nothing is ready or the coordinator is busy. Trivial moves
-  // and metadata-only tasks take the same pipeline as physical jobs.
+  // false when nothing is ready or the coordinator is busy. Every task runs
+  // as a physical merge on the same pipeline.
   bool RunOneCompaction();
 
   // Number of physical CompactionJob workers the coordinator may run
@@ -629,11 +557,15 @@ class EpochEngine {
   EpochEngineMetrics GetMetrics() const;
 
   // Test hooks.
+  // Explicitly exercises the normal whole-route trust-loss transaction so
+  // tests can verify resident capacity is released before repair admission.
+  Status TEST_EvictRouteOnce(uint64_t route) { return EvictRouteOnce(route); }
+  bool TEST_PreflightCandidate(uint64_t route, bool is_grow);
   const RouteState* TEST_RouteState(uint64_t route) const {
     return current_snapshot()->route_state(route);
   }
   // Test hook: number of routes currently holding an unconsumed sink
-  // shrink hint (docs/route_cuckoo_collision_and_shrink_design.md section 7).
+  // shrink hint (docs/route_cuckoo_shrink_design.md section 7).
   uint64_t TEST_PendingShrinkHints() const {
     std::lock_guard<std::mutex> cl(capacity_mu_);
     return shrink_hints_.size();
@@ -646,26 +578,6 @@ class EpochEngine {
                ? nullptr
                : capacity_->TryReserveBuild(route, capacity,
                                             BuildAdmission::kForeground);
-  }
-
-  // Test hook: the currently published immutable PreStage view (nullptr
-  // when the buffer is disabled or nothing has been published yet).
-  std::shared_ptr<const PrestageView> TEST_PrestageView() const {
-    if (!options_.enable_epoch_prestage_buffer) return nullptr;
-    auto snap = current_snapshot();
-    if (snap == nullptr) return nullptr;
-    // Compatibility inspection object only: the prestage window is physical
-    // metadata; its keys live in per-route Handle-Locator tables.  In
-    // particular, this view deliberately has no independent Cuckoo index.
-    auto view = std::make_shared<PrestageView>();
-    view->generation = snap->record_seq();
-    view->slots = snap->PrestageSlots();
-    view->trust_state = RouteTrustState::kAvailable;
-    return view;
-  }
-  // Test hook: canonical live-key count of the PreStage writer state.
-  uint64_t TEST_PrestageLiveCount() const {
-    return 0;
   }
 
   // Test hooks for the transient physical-SST reservation boundary.
@@ -688,11 +600,6 @@ class EpochEngine {
   // section 4).
   bool TEST_TryReserve(const CompactionReservation& r) { return TryReserve(r); }
   void TEST_Release(const CompactionReservation& r) { ReleaseReservation(r); }
-
-  // Test hook: planner-visible trivial move decision for the current first
-  // scatter/sink, including the physical range-tombstone proof.
-  bool TEST_TryScatterTrivialMove(TrivialMoveCandidate* out);
-  bool TEST_TrySinkTrivialMove(uint64_t route, TrivialMoveCandidate* out);
 
   // Test hooks: plan one task (holding its reservation) and validate any
   // plan against an arbitrary snapshot (design sections 5 and 13.1).
@@ -722,11 +629,10 @@ class EpochEngine {
     uint64_t build_capacity = 0;
     Kind kind = Kind::kRebuild;
     // Shrink only: the source generation's capacity tier, against which the
-    // 35% re-validation runs (docs/route_cuckoo_collision_and_shrink_design.md
+    // 35% re-validation runs (docs/route_cuckoo_shrink_design.md
     // section 9).
     uint64_t source_capacity = 0;
     std::shared_ptr<CapacityToken> reservation;  // kBuild account
-    std::vector<RouteKeyEntry> captured_keys;    // preflight live-key set
     uint64_t captured_generation = 0;
     bool is_grow() const { return kind == Kind::kGrow; }
   };
@@ -744,10 +650,6 @@ class EpochEngine {
   std::unique_ptr<CompactionTask> PlanScatterTask(
       const std::shared_ptr<const EpochSnapshot>& snapshot,
       CompactionTreePlan plan);
-  // Builds the immutable metadata facts for a metadata-only/trivial task.
-  // This is deliberately executed by the planner, outside the publication
-  // gate; InstallTaskBatch only validates and applies the resulting patch.
-  Status BuildTrivialTaskPatch(CompactionTask* task);
   // Coordinator-side physical job construction under the DB mutex: native
   // Compaction, registration, pending outputs and CompactionJob::Prepare.
   Status PreparePhysicalTask(CompactionTask* task);
@@ -763,11 +665,9 @@ class EpochEngine {
   // and bottom lists must still match the planned positions.
   Status ValidateTaskAgainst(const CompactionTask& task,
                              const EpochSnapshot& current) const;
-  // Applies one validated task's minimal COW delta to `next` and appends
-  // the matching Manifest records (section 9).
+  // Applies one validated task's minimal COW delta to `next`.
   Status ApplyTaskDelta(CompactionTask* task, const EpochSnapshot& current,
                         EpochSnapshot* next,
-                        std::vector<EpochManifestRecord>* records,
                         std::vector<RouteCapacityTransition>* transitions);
   // Releases the four reservation domains of a finished task.
   void FinishTask(std::unique_ptr<CompactionTask> task);
@@ -776,7 +676,8 @@ class EpochEngine {
   bool DriveCoordinator();
   // Releases native job bookkeeping of a task whose result is discarded or
   // has just been installed (unregister, pending outputs, scheduling).
-  void CleanupNativeTask(CompactionTask* task);
+  void CleanupNativeTask(CompactionTask* task,
+                         const Status& release_status = Status::OK());
   // Drops a task without installing: outputs are reclaimed through the
   // pending-output mechanism and reservations are released (sections 10.1
   // and 10.2).
@@ -786,9 +687,6 @@ class EpochEngine {
   // atomically (design section 4).
   bool TryReserveTask(CompactionTask* task);
   void ReleaseReservation(const CompactionReservation& r);
-  // Proof required by section 7.2: the moved SST must provably carry no
-  // range tombstone. Failure to prove rejects the trivial move.
-  bool SstProvablyTombstoneFree(const SstRef& ref);
 
   // Per-publication COW counters of the flush finalize path (design
   // section 12); staged here by FinalizeFlushBatchLocked and folded into
@@ -799,30 +697,88 @@ class EpochEngine {
   void WorkerLoop();
   void CapacityLoop();
   void NotifyCompaction();
-  void MaybeUpdateBackpressureLocked();
-  void AttachPendingToEdit(VersionEdit* edit,
-                           std::vector<EpochManifestRecord>* records);
+  void AttachPendingReclaimsToEdit(VersionEdit* edit);
 
   // Applies the recorded capacity transitions of one publication (writer
   // gate / DB mutex held): promote fresh reservations to resident and move
   // replaced generations to retired (docs sections 6.5 and 7.3).
   void ApplyCapacityTransitions(
       const std::vector<RouteCapacityTransition>& transitions);
-  // Preflight of one candidate route: dedup replay of the canonical key log
-  // (the Manifest snapshot + delta equivalent), exact build capacity and
-  // generation capture. Read-only: no state change, no reservation, no task
-  // (docs section 10.2).
+  // Preflight of one candidate route from resident projection counters.
+  // Read-only: no key capture, state change, reservation, or task.
   struct PreflightResult {
     uint64_t route = 0;
     uint64_t captured_generation = 0;
     uint64_t unique_keys = 0;
     uint64_t build_capacity = 0;
     bool is_grow = false;
-    std::vector<RouteKeyEntry> live_keys;
   };
   bool PreflightCandidate(const std::shared_ptr<const EpochSnapshot>& snapshot,
                           uint64_t route, bool is_grow,
                           PreflightResult* out);
+
+  // ---- 统一套件重建接口 (docs/epoch_simple_unified_design.md) ----
+  //
+  // Recovery, grow, shrink and untrusted repair are the same operation over
+  // different scopes and target capacities. This capability performs exactly
+  // docs steps 1-5 and nothing else:
+  //   1. collect the route's non-bottom point side blocks in Version/FIFO
+  //      order (the caller supplies that order in `sources`);
+  //   2. never read, generate or attach anything for a bottom SST - bottom
+  //      files never appear in `sources`;
+  //   3. invoke the existing projection builder for the Cuckoo, locator and
+  //      trust/dirty planes;
+  //   4. answer "unusable / must fall back" for missing or damaged evidence
+  //      instead of guessing an owner, and accept a partially trusted image
+  //      when some candidate bucket pair cannot take an entry;
+  //   5. return the candidate projection and its required capacity.
+  //
+  // It deliberately does NOT publish, does NOT mutate the current snapshot and
+  // does NOT touch capacity tokens. The caller owns scope + target capacity
+  // and, after its own generation check, publishes once and performs the token
+  // transfer. This is what keeps one recovery story instead of three, and what
+  // stops a single route's rebuild from growing into a whole-snapshot COW.
+  struct RouteSuiteCandidate {
+    uint64_t route = 0;
+    // Null iff `usable` is false.
+    std::shared_ptr<const RouteProjection> projection;
+    // The target tier this candidate was built at (docs "扩缩容" step 3).
+    uint64_t required_capacity = 0;
+    // False => point evidence for this route is unusable (a missing or
+    // undecodable non-bottom side block, or a builder rejection). The caller
+    // must keep the old projection / serve the route-local fallback; it must
+    // never publish a guessed image.
+    bool usable = false;
+    // True => the range plane could not be established from the tombstone
+    // lane. The returned projection carries `range->complete = false` so a
+    // Cuckoo miss is never read as an authoritative miss.
+    bool range_gap = false;
+  };
+
+  struct RouteSuiteRequest {
+    // route -> Version/FIFO ordered (file_number, generation), newest first.
+    // Bottom SSTs never appear here (docs step 2).
+    std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> sources;
+    // route -> explicit target capacity tier. A route without an entry has no
+    // committed tier and falls back to the configured C0, exactly like a
+    // brand-new route.
+    std::map<uint64_t, uint64_t> target_capacity;
+    // Files of the independent tombstone lane. They contribute range evidence
+    // only and are never required to own a point side block.
+    std::set<uint64_t> range_only_files;
+    // Routes already known to lack range evidence (recovery derives this from
+    // tombstone geometry, which sees more than a section lookup can). ORed
+    // with the gaps the loader itself reports.
+    std::set<uint64_t> range_gap_routes;
+    // Reads and decodes one live file's side block. Returns
+    // Status::NotFound for a range-only (tombstone-lane) file whose section is
+    // absent or undecodable - a range-plane evidence gap, never point-evidence
+    // loss - and Status::Corruption for unusable point evidence.
+    epoch::LiveSstSideBlocks::Loader loader;
+  };
+  Status RebuildRouteSuites(const RouteSuiteRequest& request,
+                            std::vector<RouteSuiteCandidate>* out);
+
   // Formal request transaction (docs section 10.3): verify watermarks,
   // reserve the exact Cbuild, publish/enforce source Untrusted when needed,
   // enqueue. All-or-nothing; dedup per (route, source generation).
@@ -833,7 +789,7 @@ class EpochEngine {
   // stays Untrusted (docs section 10.4). Handles all three job kinds; a
   // shrink additionally re-validates the 35%/90% capacity conditions inside
   // the publication gate and persists the committed tier
-  // (docs/route_cuckoo_collision_and_shrink_design.md sections 8 and 9).
+  // (docs/route_cuckoo_shrink_design.md sections 8 and 9).
   bool BuildAndPublishRebuildJob(RouteRebuildJob* job);
   // Consumes at most one sink-created shrink hint per pass: validates the
   // hint against the latest snapshot (Available source, unchanged
@@ -845,10 +801,29 @@ class EpochEngine {
   // shrink can never delay a correctness rebuild.
   void ProcessShrinkHints(
       const std::shared_ptr<const EpochSnapshot>& snapshot);
-  // Persists one committed route capacity tier as a capacity-only Manifest
-  // route delta (writer gate + DB mutex held; docs section 11: only a
-  // committed publication's tier may enter the Manifest).
-  Status PersistRouteCapacityLocked(uint64_t route, uint64_t capacity);
+  // Records one committed route capacity tier (route, capacity, generation)
+  // into the VersionEdit that is about to publish this route's projection.
+  // The persistent tier and the published projection are therefore the same
+  // commit fact; a tier equal to the last committed one emits nothing, so the
+  // Manifest keeps at most one record per change (docs
+  // epoch_simple_unified_design.md "Reopen"). Callers invoke this only on a
+  // successful publication path, never for a build reservation, a failed
+  // candidate or a discarded projection.
+  //
+  // The tier becomes "committed" in memory only through
+  // CommitStagedRouteCapacities(), which the publication path calls after its
+  // LogAndApply returned OK. A failed Manifest write therefore never leaves a
+  // stale in-memory tier behind (which would otherwise suppress the record of
+  // the retried publication).
+  void PersistRouteCapacityLocked(VersionEdit* edit, uint64_t route,
+                                  uint64_t capacity, uint64_t generation);
+  void CommitStagedRouteCapacities();
+  void ClearStagedRouteCapacities();
+  // Last committed tier known to this process (route -> capacity; an absent
+  // entry means "no committed record yet", i.e. the configured C0). Guarded
+  // by the writer gate: written only from publication paths.
+  std::map<uint64_t, uint64_t> committed_route_capacity_;
+  std::vector<std::pair<uint64_t, uint64_t>> staged_route_capacity_;
 
   // Whole-route eviction until the accounted capacity drops below the
   // 75% target (docs sections 7.4 and 9.2).
@@ -856,12 +831,6 @@ class EpochEngine {
   // One eviction transaction: publish Untrusted/nullptr for the victim and
   // retire its generation, all inside the writer gate (docs section 6.5).
   Status EvictRouteOnce(uint64_t route);
-  // Bounded catch-up ring replay of one route (docs section 10.4). Returns
-  // false when the ring no longer covers (from_gen, current].
-  static bool CollectCatchUpChanges(const RouteState* state,
-                                    uint64_t from_generation,
-                                    std::vector<RouteCuckooChange>* out);
-
   void RecordTrustLossMetrics(const RouteApplyInfo& info);
 
   // Hotness sampling (docs sections 5.6 and 9.1): thread-local sampled,
@@ -869,32 +838,9 @@ class EpochEngine {
   void RecordRouteFallbackCost(uint64_t route, uint64_t probes);
   uint64_t DrainRouteHeat(uint64_t route);
 
-  // ---- PreStage buffer (docs/prestage_buffer_design.md) ----
-  // Merges the given unpartitioned SSTs (a sealed PreStage window, optionally
-  // plus the completing flush SST) and builds one stage-0 partition SST per
-  // touched partition. Runs outside the writer gate from BuildAndStage; the
-  // in-gate retry path uses db-default file options.
-  Status BuildPrestageScatter(const std::vector<SstRef>& inputs,
-                              uint64_t source_generation,
-                              const MutableCFOptions* moptions,
-                              const FileOptions& fopts,
-                              const std::vector<SequenceNumber>& snapshots,
-                              SequenceNumber job_snapshot,
-                              SnapshotChecker* snapshot_checker,
-                              FlushEpochDelta::PrestageScatter* out,
-                              const EpochSnapshot* source_snapshot = nullptr);
   // Installs a validated scatter inside the writer gate: stage-0 partition
   // appends + per-route handle moves (key -> new L0 handle) + drained-handle
   // retire + window-slot consumption in one publication. When
-  // consume_window is false (orphan adoption during recovery) the live
-  // window is left untouched and no slot-removal record is emitted.
-  Status InstallPrestageScatterLocked(
-      VersionEdit* edit, EpochSnapshot* next,
-      const FlushEpochDelta::PrestageScatter& sc,
-      const std::vector<uint64_t>& version_files_to_delete,
-      std::vector<EpochManifestRecord>* records,
-      bool consume_window = true);
-
   // Custom SST builder shared by flush/scatter/sink.
   Status BuildSstFromEntries(
       const MutableCFOptions& moptions, const FileOptions& fopts,
@@ -904,25 +850,9 @@ class EpochEngine {
       bool write_range_tombstones, uint64_t file_number, FileMetaData* meta,
       const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
       SnapshotChecker* snapshot_checker,
-      bool preserve_range_tombstones = false);
-
-  // Roll sorted point rows into ~target-byte chunks (same threshold as a
-  // default flush rolling by target_file_size_base) and build one SST per
-  // chunk. Returns the built refs with their per-chunk deduped slab keys,
-  // in key order; chunks that build to zero bytes are dropped with their
-  // keys. A zero target disables rolling (single chunk, historical
-  // behavior).
-  struct SplitChunk {
-    SstRef ref;
-    std::vector<std::string> keys;
-  };
-  Status BuildSplitSsts(
-      ColumnFamilyData* cfd, const MutableCFOptions& moptions,
-      const FileOptions& fopts,
-      const std::vector<std::pair<std::string, std::string>>& rows,
-      uint64_t target_file_size,
-      const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
-      SnapshotChecker* snapshot_checker, std::vector<SplitChunk>* chunks);
+      bool preserve_range_tombstones = false,
+      std::string* route_side_block = nullptr,
+      bool flush_output = false);
 
   DBImpl* db_;
   ColumnFamilyData* cfd_;
@@ -931,22 +861,31 @@ class EpochEngine {
   std::unique_ptr<RouteStateManager> route_states_;
   // Handle-locator route builder (docs/handle_locator_design.md): the only
   // writer of per-route key -> handle indexes, locators, refcounts and the
-  // allocator cursor. RouteStateManager stays for the canonical-log helpers
-  // and the KSE dev-tool math; the engine no longer publishes KSE tables.
-  std::unique_ptr<HandleStateManager> handle_states_;
-  // PreStage buffer writer state (docs/prestage_buffer_design.md); null
-  // unless enable_epoch_prestage_buffer is set. All mutations happen inside
-  // the epoch writer gate; the read plane rides the EpochSnapshot.
-  std::unique_ptr<PrestageBuffer> prestage_;
-  // Per-batch undo records of the PreStage writer state, replayed in reverse
-  // when the batch aborts (writer gate).
-  std::vector<PrestageBuffer::Undo> batch_prestage_undo_;
-
+  // allocator cursor and capacity policy.
+  // Side-block claim registry + resolver (file-level delta design G3-2):
+  // seals per-file (fingerprint, handle) metadata at SST-build time and
+  // coordinates verbatim adoption at install. Shared with the table-builder
+  // collector factory installed on the column family; declared after
+  // partition_map_ (whose stable address it borrows) so it is destroyed
+  // first. Collectors must not outlive the engine.
+  std::shared_ptr<EpochSideBlockRegistry> sideblock_registry_;
   std::shared_ptr<const EpochSnapshot> published_;
   // Private candidate of the flush batch currently being finalized inside
   // the writer gate. Non-null only between FinalizeFlushBatchLocked() and
   // CompleteFlushBatchLocked().
   std::shared_ptr<const EpochSnapshot> flush_batch_candidate_;
+  // Set when the current flush batch aborted before its Manifest write (the
+  // candidate was never published). Consumed by FlushInstallDoneLocked; only
+  // meaningful on the flush commit thread, under the DB mutex.
+  bool last_flush_batch_aborted_ = false;
+  // Worker-built output files of the flush batch currently being finalized.
+  // Deleted by CompleteFlushBatchLocked when the batch aborts before its
+  // VersionEdits become durable (section 6); cleared on success.
+  std::vector<uint64_t> batch_flush_outputs_;
+  // Matching pending-output guards are released only after the batch's
+  // LogAndApply outcome is known, including flushes that finished while
+  // another thread held commit_in_progress_.
+  std::vector<std::shared_ptr<FlushPendingOutputGuard>> batch_flush_guards_;
   // Writer-only install gate state; guarded by the DB mutex. The cond var
   // is created lazily against the DB mutex because some unit tests build a
   // bare engine without a DBImpl.
@@ -964,7 +903,6 @@ class EpochEngine {
   std::condition_variable coordinator_cv_;
   std::vector<std::thread> workers_;
   std::deque<std::unique_ptr<CompactionTask>> ready_jobs_;
-  std::deque<std::unique_ptr<CompactionTask>> trivial_tasks_;
   std::deque<std::unique_ptr<CompactionTask>> done_jobs_;
   uint64_t jobs_in_flight_ = 0;
   bool stop_workers_ = false;
@@ -972,7 +910,7 @@ class EpochEngine {
   uint32_t num_workers_ = 0;
   // Four reservation domains (section 4), guarded by compaction_exec_mu_.
   std::set<uint64_t> reserved_physical_files_;
-  std::set<std::pair<uint32_t, uint64_t>> reserved_logical_inputs_;
+  std::set<std::pair<uint32_t, uint64_t>> reserved_consumed_partitions_;
   std::set<uint64_t> reserved_bottom_routes_;
   std::set<uint64_t> reserved_route_mutations_;
   std::atomic<bool> notify_compaction_requested_{false};
@@ -981,11 +919,8 @@ class EpochEngine {
   std::atomic<uint64_t> background_sink_count_{0};
   std::atomic<uint64_t> next_record_seq_{1};
 
-  // Deferred recovery manifest writes (a fresh config record must not
-  // LogAndApply inside DBImpl::Recover; they ride along with the first
-  // post-recovery manifest edit instead).
+  // Deferred file reclamation during WAL recovery.
   std::mutex pending_mu_;
-  std::vector<EpochManifestRecord> pending_records_;
   // L0 files that the rebuilt index proves unreachable; reclaimed via the
   // first post-recovery edit.
   std::vector<uint64_t> pending_l0_reclaim_;
@@ -994,7 +929,7 @@ class EpochEngine {
   // its adds. A recovery scatter must therefore not DeleteFile a slot that
   // was AddFile'd by an earlier recovery flush of the same combined edit.
   // Such deletes go to recovery_deferred_ instead, which is drained ONLY by
-  // AdoptUnindexedL0Files into the first post-recovery edit (background
+  // FinalizeRecovery into the first post-recovery edit (background
   // compactions demonstrably install between recovery commit and Adopt, so
   // the shared pending_l0_reclaim_ channel cannot provide exactly-once
   // ownership here). recovery_added_l0_ tracks exactly the in-combined-edit
@@ -1004,28 +939,16 @@ class EpochEngine {
   bool in_recovery_install_ = false;
   std::set<uint64_t> recovery_added_l0_;
   std::vector<uint64_t> recovery_deferred_;
-  // Every physical file number ever added by a replayed epoch record
-  // (stage/bottom/tombstone partition adds, PreStage slot adds). A
-  // Version-resident L0 file in this set that no live structure references
-  // was indexed and later consumed (e.g. a deferred recovery-scatter input
-  // whose deferral was lost to a crash between recovery commit and Adopt):
-  // it must be deleted, never re-adopted. Files outside this set are
-  // genuinely unindexed and remain adoption candidates.
-  std::set<uint64_t> epoch_indexed_files_;
+  // Recovery-time side-block health. A degraded file is conservative: routes
+  // are published Untrusted rather than risking a false Cuckoo miss.
   std::vector<uint64_t> pending_l0_delete_;  // physical deletions
   // Deferred records/reclaims consumed by the CURRENT flush batch's finalize
   // (writer gate). Restored to the pending lists when that batch aborts so
   // an aborted batch can never lose the Manifest config record.
-  std::vector<EpochManifestRecord> batch_deferred_records_;
   std::vector<uint64_t> batch_deferred_reclaim_;
   // Restores the deferred records/reclaims consumed by the current batch
   // (writer gate held).
   void RestoreDeferredOnAbortLocked();
-
-  // Backpressure token (db mutex protects the pointer).
-  std::unique_ptr<WriteControllerToken> stop_token_;
-  bool pressure_backpressure_active_ = false;
-  std::atomic<uint64_t> backpressure_count_{0};
 
   // ---- capacity / trust management state ----
   // Shared with every capacity token: route states pinned by old
@@ -1040,7 +963,7 @@ class EpochEngine {
   std::map<uint64_t, RouteRebuildJob> rebuild_jobs_;
   std::map<uint64_t, std::chrono::steady_clock::time_point> candidate_since_;
   // Sink-created shrink opportunities (docs
-  // route_cuckoo_collision_and_shrink_design.md section 7), merged by route
+  // route_cuckoo_shrink_design.md section 7), merged by route
   // (the newest hint replaces older ones). Guarded by capacity_mu_.
   std::map<uint64_t, ShrinkHint> shrink_hints_;
   // Transitions of the flush batch currently being finalized (writer gate).
@@ -1061,7 +984,6 @@ class EpochEngine {
     std::atomic<uint64_t> get_direct_probe_full_key_miss{0};
     std::atomic<uint64_t> get_fallback_sst_probes{0};
     std::atomic<uint64_t> get_bottom_sst_probes{0};
-    std::atomic<uint64_t> get_logical_slots_skipped{0};
     std::atomic<uint64_t> trust_loss_insert_failure{0};
     std::atomic<uint64_t> trust_loss_dirty_threshold{0};
     std::atomic<uint64_t> trust_loss_eviction{0};
@@ -1076,25 +998,10 @@ class EpochEngine {
     std::atomic<uint64_t> shrink_success{0};
     std::atomic<uint64_t> shrink_failure{0};
     std::atomic<uint64_t> shrink_cancelled{0};
-    // ---- PreStage buffer ----
-    std::atomic<uint64_t> prestage_get_hit{0};
-    std::atomic<uint64_t> prestage_get_miss{0};
-    std::atomic<uint64_t> prestage_direct_sst_probe{0};
-    std::atomic<uint64_t> prestage_false_candidate_fallback{0};
-    std::atomic<uint64_t> prestage_partial_dirty_fallback{0};
-    std::atomic<uint64_t> prestage_untrusted_fallback{0};
-    std::atomic<uint64_t> prestage_fallback_sst_probes{0};
-    std::atomic<uint64_t> prestage_predictive_growth{0};
-    std::atomic<uint64_t> prestage_blocking_growth{0};
-    std::atomic<uint64_t> prestage_growth_failed{0};
-    std::atomic<uint64_t> prestage_seal_count{0};
-    std::atomic<uint64_t> prestage_scatter_count{0};
     // ---- flush/install segments (write-path only) ----
     std::atomic<uint64_t> flush_count{0};
     std::atomic<uint64_t> flush_snapshot_clone_ns{0};
     std::atomic<uint64_t> flush_route_apply_ns{0};
-    std::atomic<uint64_t> manifest_encode_ns{0};
-    std::atomic<uint64_t> manifest_encode_count{0};
   };
   MetricsCounters metrics_;
 
@@ -1114,9 +1021,6 @@ class EpochEngine {
     std::atomic<uint64_t> scatter_job_ns{0};
     std::atomic<uint64_t> sink_job_count{0};
     std::atomic<uint64_t> sink_job_ns{0};
-    std::atomic<uint64_t> trivial_move_count{0};
-    std::atomic<uint64_t> trivial_move_bytes{0};
-    std::atomic<uint64_t> metadata_only_count{0};
     std::atomic<uint64_t> worker_utilization_ns{0};
     std::atomic<uint64_t> overlap_rejection_count{0};
     std::atomic<uint64_t> output_backpressure_ns{0};
@@ -1127,9 +1031,10 @@ class EpochEngine {
     std::atomic<uint64_t> install_apply_sink_ns{0};
     std::atomic<uint64_t> install_resolve_ns{0};
     std::atomic<uint64_t> install_sinkloop_ns{0};
-    std::atomic<uint64_t> install_encode_ns{0};
     std::atomic<uint64_t> install_logapply_ns{0};
-    std::atomic<uint64_t> manifest_bytes{0};
+    // ---- file-level delta acceptance (E1; see EpochEngineMetrics) ----
+    std::atomic<uint64_t> side_block_bytes{0};
+    std::atomic<uint64_t> side_block_read_count{0};
     std::atomic<uint64_t> cow_levels_copied{0};
     std::atomic<uint64_t> cow_partition_directories_copied{0};
     std::atomic<uint64_t> cow_partition_lists_copied{0};

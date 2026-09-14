@@ -2063,7 +2063,7 @@ InternalIterator* DBImpl::NewInternalIterator(
     // Collect iterators for files in L0 - Ln
     if (read_options.read_tier != kMemtableTier) {
       if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
-        // The KSE engine keeps consumed SSTs in the Version until recovery.
+        // The Epoch engine keeps consumed SSTs in the Version until recovery.
         // The full physical history is merged here; the seq-aware wrapper
         // below applies Epoch tombstones, which preserves snapshot
         // correctness across scatter/sink rewrites.

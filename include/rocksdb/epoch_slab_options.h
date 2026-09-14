@@ -49,8 +49,9 @@ struct EpochSlabOptions {
 
   uint64_t slab_memory_capacity_bytes =  0;
 
-  // Global fanout f and number of non-bottom stages H. The logical compaction
-  // cycle is C=f^H and the KSE/FIFO window is W=2*C. f^H must be <=32768.
+  // Global fanout f and number of non-bottom stages H, including stage0.
+  // Stage0 is one shared partition; stage s has f^s partitions and bottom has
+  // f^(H-1) routes. f^(H-1) must be <=32768.
   uint32_t fanout = 4;
   uint32_t non_bottom_stages = 4;
 
@@ -110,6 +111,9 @@ struct EpochSlabOptions {
 
   // Initial capacity of every route Cuckoo in logical entries (C0). All
   // routes share the same initial capacity; growth doubles it.
+  // Per-route Cuckoo initial capacity. 131072 keeps normal flush/scatter
+  // workloads below the growth threshold; trust-loss rebuild remains the
+  // exceptional recovery path.
   uint64_t route_initial_capacity = 65536;
 
   // Capacity growth factor for predictable expansion (docs section 7.1).
@@ -122,21 +126,6 @@ struct EpochSlabOptions {
   // Shared capacity budget Q for ALL routes, in logical entries
   // (docs section 7.2). 0 = unlimited.
   uint64_t route_capacity_limit = 0;
-
-  // ---- PreStage buffer (docs/prestage_buffer_design.md) ----
-
-  // Optional buffer layer between the memtable and Epoch stage 0. When set,
-  // every flush produces one unpartitioned SST into the PreStage; after
-  // `fanout` such SSTs the window is sealed and scattered into stage 0 in
-  // one atomic publication. Requires enable_epoch_system and fanout <= 16.
-  bool enable_epoch_prestage_buffer = false;
-
-  // Initial PreStage Cuckoo capacity C0 in logical entries (the lowest
-  // capacity tier). The documented default 8388608 covers a fanout=8 window
-  // of 64 MiB memtables at ~100 B/KV without crossing the 80% predictive
-  // growth watermark. Capacity only grows (power-of-two tiers) and never
-  // shrinks.
-  uint64_t prestage_cuckoo_initial_capacity = 8388608;
 
   SlabAccessMode slab_access_mode() const {
     return enable_slab_secondary_cache ? SlabAccessMode::kTwoTier

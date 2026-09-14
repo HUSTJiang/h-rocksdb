@@ -60,8 +60,6 @@ Options EpochOptions() {
   o.epoch_slab_options.route_capacity_limit = 0;
   o.epoch_slab_options.route_initial_capacity = 524288;
   o.epoch_slab_options.route_target_load_factor_pct = 90;
-  o.epoch_slab_options.enable_epoch_prestage_buffer = true;
-  o.epoch_slab_options.prestage_cuckoo_initial_capacity = 262144;
   o.epoch_slab_options.target_file_size = 4194304;
   o.epoch_slab_options.slab_align_tags = true;
   return o;

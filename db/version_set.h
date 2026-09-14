@@ -43,7 +43,6 @@
 #include "db/range_del_aggregator.h"
 #include "db/read_callback.h"
 #include "db/table_cache.h"
-#include "db/epoch/epoch_manifest_records.h"
 #include "db/version_builder.h"
 #include "db/version_edit.h"
 #include "db/write_controller.h"
@@ -1134,11 +1133,15 @@ class VersionSet {
 
   virtual ~VersionSet();
 
-  // Epoch-Slab manifest records collected by the last Recover(), keyed by
-  // column family id (docs/hash_slab.md section 13.4).
-  const std::map<uint32_t, std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>&
-  GetEpochReplayRecords() const {
-    return epoch_replay_records_;
+  const std::map<uint32_t, std::string>& GetEpochConfigs() const {
+    return epoch_configs_;
+  }
+
+  // Last committed route capacity record per route id, per column family.
+  // Constant-size tuples only (see epoch::RouteCapacityRecord).
+  const std::map<uint32_t, epoch::RouteCapacityMap>& GetRouteCapacities()
+      const {
+    return route_capacities_;
   }
 
   Status LogAndApplyToDefaultColumnFamily(
@@ -1552,10 +1555,7 @@ class VersionSet {
   // Save current contents to *log
   Status WriteCurrentStateToManifest(
       const std::unordered_map<uint32_t, MutableCFState>& curr_state,
-      VersionEdit& wal_additions, log::Writer* log, IOStatus& io_s,
-      std::map<uint32_t,
-               std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>*
-          compacted_epoch_records);
+      VersionEdit& wal_additions, log::Writer* log, IOStatus& io_s);
 
   void AppendVersion(ColumnFamilyData* column_family_data, Version* v);
 
@@ -1643,10 +1643,11 @@ class VersionSet {
   // Current size of manifest file
   uint64_t manifest_file_size_;
 
-  // Epoch state image from the latest Manifest snapshot plus records appended
-  // since that snapshot. It is compacted whenever the Manifest rolls over.
-  std::map<uint32_t, std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>
-      epoch_replay_records_;
+  std::map<uint32_t, std::string> epoch_configs_;
+
+  // Committed route capacity tier per route, per column family. A route that
+  // never committed a record is absent and is treated as brand new on reopen.
+  std::map<uint32_t, epoch::RouteCapacityMap> route_capacities_;
 
   std::vector<ObsoleteFileInfo> obsolete_files_;
   std::vector<ObsoleteBlobFileInfo> obsolete_blob_files_;

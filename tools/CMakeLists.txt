@@ -17,9 +17,7 @@ if(WITH_TOOLS)
     write_stress.cc
     db_repl_stress.cc
     epoch_insert_stress.cc
-    epoch_diag_tool.cc
     epoch_value_diff.cc
-    epoch_handle_debug.cc
     epoch_overwrite_probe.cc
     epoch_reopen_probe.cc
     dump/rocksdb_dump.cc

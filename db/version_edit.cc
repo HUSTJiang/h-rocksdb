@@ -96,8 +96,10 @@ void VersionEdit::Clear() {
   full_history_ts_low_.clear();
   has_xlog_lsn_ = false;
   xlog_lsn_ = 0;
-  has_epoch_slab_records_ = false;
-  epoch_slab_records_.clear();
+  has_epoch_config_ = false;
+  epoch_config_.clear();
+  has_route_capacity_ = false;
+  route_capacity_.clear();
   epoch_flush_delta_.reset();
 }
 
@@ -199,6 +201,18 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint64(&varint_epoch_number, f.epoch_number);
     PutLengthPrefixedSlice(dst, Slice(varint_epoch_number));
 
+    if (f.epoch_logical_level != INT32_MIN) {
+      PutVarint32(dst, NewFileCustomTag::kEpochLogicalLevel);
+      std::string encoded_level;
+      PutFixed32(&encoded_level,
+                 static_cast<uint32_t>(f.epoch_logical_level));
+      PutLengthPrefixedSlice(dst, encoded_level);
+      PutVarint32(dst, NewFileCustomTag::kEpochLogicalPartition);
+      std::string encoded_partition;
+      PutFixed64(&encoded_partition, f.epoch_logical_partition);
+      PutLengthPrefixedSlice(dst, encoded_partition);
+    }
+
     PutVarint32(dst, NewFileCustomTag::kFileChecksum);
     PutLengthPrefixedSlice(dst, Slice(f.file_checksum));
 
@@ -277,9 +291,21 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     PutLengthPrefixedSlice(dst, encoded);
   }
 
-  if (has_epoch_slab_records_) {
-    PutVarint32(dst, kEpochSlabRecords);
-    PutLengthPrefixedSlice(dst, epoch_slab_records_);
+  if (has_epoch_config_) {
+    PutVarint32(dst, kEpochConfig);
+    PutLengthPrefixedSlice(dst, epoch_config_);
+  }
+
+  if (has_route_capacity_) {
+    // Constant-size triplets in ascending route order; never a per-key body.
+    std::string encoded;
+    for (const auto& item : route_capacity_) {
+      PutVarint64(&encoded, item.second.route);
+      PutVarint64(&encoded, item.second.capacity);
+      PutVarint64(&encoded, item.second.generation);
+    }
+    PutVarint32(dst, kEpochRouteCapacity);
+    PutLengthPrefixedSlice(dst, encoded);
   }
 
   // 0 is default and does not need to be explicitly written
@@ -395,6 +421,17 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
         case kEpochNumber:
           if (!GetVarint64(&field, &f.epoch_number)) {
             return "invalid epoch number";
+          }
+          break;
+        case kEpochLogicalLevel: {
+          uint32_t value = 0;
+          if (!GetFixed32(&field, &value)) return "invalid epoch level";
+          f.epoch_logical_level = static_cast<int32_t>(value);
+          break;
+        }
+        case kEpochLogicalPartition:
+          if (!GetFixed64(&field, &f.epoch_logical_partition)) {
+            return "invalid epoch partition";
           }
           break;
         case kFileChecksum:
@@ -513,6 +550,17 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
         case kEpochNumber:
           if (!GetVarint64(&field, &f.epoch_number)) {
             return "invalid epoch number";
+          }
+          break;
+        case kEpochLogicalLevel: {
+          uint32_t value = 0;
+          if (!GetFixed32(&field, &value)) return "invalid epoch level";
+          f.epoch_logical_level = static_cast<int32_t>(value);
+          break;
+        }
+        case kEpochLogicalPartition:
+          if (!GetFixed64(&field, &f.epoch_logical_partition)) {
+            return "invalid epoch partition";
           }
           break;
         case kFileChecksum:
@@ -891,13 +939,36 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         }
         break;
 
-      case kEpochSlabRecords: {
+      case kEpochConfig: {
         Slice blob;
         if (GetLengthPrefixedSlice(&input, &blob)) {
-          epoch_slab_records_.assign(blob.data(), blob.size());
-          has_epoch_slab_records_ = true;
+          epoch_config_.assign(blob.data(), blob.size());
+          has_epoch_config_ = true;
         } else {
-          msg = "epoch slab records";
+          msg = "epoch config";
+        }
+        break;
+      }
+
+      case kEpochRouteCapacity: {
+        Slice blob;
+        if (!GetLengthPrefixedSlice(&input, &blob)) {
+          msg = "epoch route capacity";
+          break;
+        }
+        has_route_capacity_ = true;
+        while (!blob.empty()) {
+          uint64_t route = 0;
+          uint64_t capacity = 0;
+          uint64_t generation = 0;
+          if (!GetVarint64(&blob, &route) || !GetVarint64(&blob, &capacity) ||
+              !GetVarint64(&blob, &generation)) {
+            msg = "epoch route capacity record";
+            break;
+          }
+          // Last record for a route wins (Version order).
+          route_capacity_[route] =
+              epoch::RouteCapacityRecord{route, capacity, generation};
         }
         break;
       }

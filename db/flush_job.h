@@ -203,7 +203,7 @@ class FlushJob {
   const std::string full_history_ts_low_;
   BlobFileCompletionCallback* blob_callback_;
 
-  // ---- KSE epoch engine state (docs/physical_sst_compaction_design.md) ----
+  // ---- Epoch engine state (docs/epoch_simple_unified_design.md) ----
   epoch::EpochEngine* epoch_engine_ = nullptr;
   std::unique_ptr<epoch::EpochFlushContext> epoch_ctx_;
 

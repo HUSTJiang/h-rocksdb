@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <functional>
 
 #include "db/range_tombstone_fragmenter.h"
 #include "db/seqno_to_time_mapping.h"
@@ -37,6 +38,35 @@ class TableBuilder;
 class WritableFileWriter;
 class InternalStats;
 class BlobFileCompletionCallback;
+
+// Build multiple output tables from one compaction stream. The selector is
+// invoked for each already-compacted internal record and returns a lane index.
+// Each record is added directly to its lane builder; no intermediate key/value
+// materialization is performed.
+using BuildTableLaneSelector =
+    std::function<size_t(const ParsedInternalKey&, const Slice&)>;
+
+Status BuildTableMulti(
+    const std::string& dbname, VersionSet* versions,
+    const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
+    const FileOptions& file_options, TableCache* table_cache,
+    InternalIterator* iter, const std::vector<uint64_t>& file_numbers,
+    const BuildTableLaneSelector& lane_selector,
+    std::vector<FileMetaData>* metas, std::vector<TableProperties>* properties,
+    std::vector<std::string>* side_blocks,
+    std::vector<SequenceNumber> snapshots,
+    SequenceNumber earliest_write_conflict_snapshot,
+    SequenceNumber job_snapshot, SnapshotChecker* snapshot_checker,
+    bool paranoid_file_checks, InternalStats* internal_stats,
+    IOStatus* io_status, const std::shared_ptr<IOTracer>& io_tracer,
+    const SeqnoToTimeMapping& seqno_to_time_mapping,
+    Env::IOPriority io_priority = Env::IO_LOW,
+    const std::vector<bool>* lane_emit_route_side_block = nullptr,
+    // Optional physical-lane rollover links. When present, the selector
+    // returns the first lane of a logical output and a finished lane follows
+    // this chain after it reaches its target size. A self-link disables
+    // rollover for the final reserved lane.
+    const std::vector<size_t>* lane_rollover = nullptr);
 
 // Convenience function for NewTableBuilder on the embedded table_factory.
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,

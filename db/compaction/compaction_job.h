@@ -189,6 +189,11 @@ class CompactionJob {
   // max_output_file_size() governs. Epoch uses this to let bottom leaves
   // roll by size while stage leaves emit exactly one SST.
   void SetSubcompactionMaxOutputSizes(std::vector<uint64_t> sizes);
+  // Epoch compaction marks bottom sink subcompactions so their output table
+  // builders omit route side blocks. The vector is parallel to the prepared
+  // subcompaction states.
+  void SetEpochRouteSideBlockOutputs(const std::vector<bool>& emit);
+  size_t GetSubcompactionCount() const;
   // Epoch compaction may retain consumed input files in the physical Version
   // until Slab retirement. Give its replacement outputs a distinct epoch so
   // VersionBuilder does not reject the intentionally overlapping graveyard.

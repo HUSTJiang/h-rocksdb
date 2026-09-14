@@ -1,0 +1,1576 @@
+#include <gtest/gtest.h>
+
+#include <memory>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+#include <unistd.h>
+
+#include "rocksdb/db.h"
+#include "rocksdb/options.h"
+#include "db/db_impl/db_impl.h"
+#include "db/epoch/epoch_engine.h"
+#include "table/epoch_slab/route_handle_index.h"
+#include "table/epoch_slab/slab_types.h"
+#include "test_util/testharness.h"
+#include "test_util/sync_point.h"
+
+namespace ROCKSDB_NAMESPACE {
+namespace {
+
+// Failure-injection tests use the SyncPoint runtime, which only exists in
+// Debug builds (NDEBUG compiles it away); their Release bodies are empty.
+Options EpochOptions() {
+  Options o;
+  o.create_if_missing = true;
+  o.disable_auto_compactions = true;
+  o.write_buffer_size = 32 << 10;
+  o.max_write_buffer_number = 3;
+  o.level0_file_num_compaction_trigger = 1 << 20;
+  o.level0_slowdown_writes_trigger = 1 << 20;
+  o.level0_stop_writes_trigger = 1 << 20;
+  o.epoch_slab_options.enable_epoch_system = true;
+  o.epoch_slab_options.enable_epoch_slab = true;
+  o.epoch_slab_options.fanout = 4;
+  o.epoch_slab_options.non_bottom_stages = 1;
+  o.epoch_slab_options.max_pending_groups = 128;
+  o.epoch_slab_options.route_initial_capacity = 131072;
+  o.epoch_slab_options.route_target_load_factor_pct = 90;
+  o.epoch_slab_options.target_file_size = 32 << 10;
+  return o;
+}
+
+std::string TestPath(const char* name) {
+  return test::TmpDir() + "/epoch_new_path_" + name + "_" +
+         std::to_string(static_cast<unsigned long long>(getpid()));
+}
+
+void OpenFresh(const std::string& path, std::unique_ptr<DB>* db) {
+  Options options = EpochOptions();
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db->reset(raw);
+}
+
+TEST(EpochNewPathTest, FlushAndReopenUsesVersionSideBlocks) {
+  const std::string path = TestPath("reopen");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "alpha", "one"));
+  ASSERT_OK(db->Put(WriteOptions(), "beta", "two"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "alpha", &value));
+  EXPECT_EQ(value, "one");
+  db.reset();
+  Options options = EpochOptions();
+  options.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  const auto* capacity = impl->epoch_engine()->capacity_coordinator();
+  ASSERT_NE(capacity, nullptr);
+  EXPECT_GT(capacity->resident_capacity(), 0U);
+  EXPECT_EQ(capacity->build_reservation(), 0U);
+  ASSERT_OK(db->Get(ReadOptions(), "beta", &value));
+  EXPECT_EQ(value, "two");
+}
+
+TEST(EpochNewPathTest, ManifestRolloverPreservesPlacementAcrossRepeatedOpen) {
+  const std::string path = TestPath("manifest_rollover_placement");
+  Options options = EpochOptions();
+  options.max_manifest_file_size = 1;
+  ASSERT_OK(DestroyDB(path, options));
+  for (int pass = 0; pass < 4; ++pass) {
+    DB* raw = nullptr;
+    ASSERT_OK(DB::Open(options, path, &raw));
+    std::unique_ptr<DB> db(raw);
+    for (int key = 0; key < pass; ++key) {
+      std::string value;
+      ASSERT_OK(db->Get(ReadOptions(), "rollover-" + std::to_string(key), &value));
+      ASSERT_EQ(value, "value-" + std::to_string(key));
+    }
+    ASSERT_OK(db->Put(WriteOptions(), "rollover-" + std::to_string(pass),
+                      "value-" + std::to_string(pass)));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+}
+
+void VerifyFastPhysicalLifecycle(bool overwrite) {
+  const std::string path = TestPath(overwrite ? "overwrite_lifecycle_fast"
+                                            : "physical_lifecycle_fast");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.write_buffer_size = 4 << 20;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  struct SamplingGuard {
+    SamplingGuard() { epoch::SetEpochGetStatsSamplingShift(0); }
+    ~SamplingGuard() { epoch::SetEpochGetStatsSamplingShift(10); }
+  } sampling;
+  std::map<std::string, std::string> expected;
+  auto verify = [&]() {
+    // Exhaustive lifecycle validation belongs in this test, never in the
+    // production flush/compaction publication path.
+    std::set<uint64_t> routes;
+    for (const auto& entry : expected) {
+      routes.insert(engine->partition_map().AssignStableRoute(entry.first));
+    }
+    for (uint64_t route : routes) {
+      const auto* state = engine->TEST_RouteState(route);
+      ASSERT_NE(state, nullptr);
+      ASSERT_NE(state->projection, nullptr);
+      EXPECT_EQ(state->projection->trust, epoch::RouteTrustState::kAvailable);
+      EXPECT_EQ(state->projection->dirty_buckets, nullptr);
+      EXPECT_TRUE(state->projection->location_complete());
+    }
+    const auto before = engine->GetMetrics();
+    const auto fallback = epoch::EpochFallbackGets();
+    for (const auto& entry : expected) {
+      std::string value;
+      ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+      ASSERT_EQ(value, entry.second);
+    }
+    const auto after = engine->GetMetrics();
+    EXPECT_LE((epoch::EpochFallbackGets() - fallback) * 100,
+              expected.size());
+    EXPECT_GE((after.get_cuckoo_hit - before.get_cuckoo_hit +
+               after.get_authoritative_miss - before.get_authoritative_miss) * 100,
+              expected.size() * 99);
+    EXPECT_EQ(after.get_untrusted_fallback, before.get_untrusted_fallback);
+  };
+  for (int batch = 0; batch < 16; ++batch) {
+    for (int i = 0; i < 256; ++i) {
+      std::string key(1, static_cast<char>((i % 4) * 64 + 1));
+      key += "key-" + std::to_string(overwrite ? i : batch * 256 + i);
+      const std::string value = "value-" + std::to_string(batch * 256 + i);
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+      expected[key] = value;
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+    verify();
+    for (int step = 0; step < 16; ++step) {
+      auto task = engine->TEST_PlanNextTask(false);
+      if (task == nullptr) break;
+      ASSERT_OK(engine->TEST_StressExecuteTask(std::move(task)));
+      verify();
+    }
+  }
+  for (int step = 0; step < 64; ++step) {
+    auto task = engine->TEST_PlanNextTask(true);
+    if (task == nullptr) break;
+    ASSERT_OK(engine->TEST_StressExecuteTask(std::move(task)));
+    verify();
+  }
+  ASSERT_GT(engine->compaction_count(), 0U);
+  ASSERT_GT(engine->sink_count(), 0U);
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  verify();
+}
+
+TEST(EpochNewPathTest, FlushedKeysStayFastAcrossScatterSinkAndReopen) {
+  VerifyFastPhysicalLifecycle(false);
+}
+
+TEST(EpochNewPathTest, OverwrittenKeysStayFastAcrossScatterSinkAndReopen) {
+  VerifyFastPhysicalLifecycle(true);
+}
+
+TEST(EpochNewPathTest, LatestPointOperationWinsAfterSecondFlush) {
+  const std::string path = TestPath("overwrite");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "same", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), "same", "new"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "same", &value));
+  EXPECT_EQ(value, "new");
+}
+
+TEST(EpochNewPathTest, DeleteRangeKeepsUncoveredPointVisible) {
+  const std::string path = TestPath("range");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "a", "A"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "B"));
+  ASSERT_OK(db->Put(WriteOptions(), "c", "C"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a",
+                            "c"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  bool covered_a = false;
+  bool covered_b = false;
+  for (uint64_t route = 0; route < 256; ++route) {
+    const epoch::RouteState* state = engine->TEST_RouteState(route);
+    if (state == nullptr || state->projection == nullptr ||
+        state->projection->range == nullptr) {
+      continue;
+    }
+    covered_a |= state->projection->range->CoveringSequence(
+                     Slice("a"), *BytewiseComparator(), kMaxSequenceNumber) !=
+                 0;
+    covered_b |= state->projection->range->CoveringSequence(
+                     Slice("b"), *BytewiseComparator(), kMaxSequenceNumber) !=
+                 0;
+  }
+  EXPECT_TRUE(covered_a);
+  EXPECT_TRUE(covered_b);
+  std::string value;
+  EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "c", &value));
+  EXPECT_EQ(value, "C");
+}
+
+TEST(EpochNewPathTest, MultiRouteBatchFlushesAndReopens) {
+  const std::string path = TestPath("multiroute");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  for (int i = 0; i < 64; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "route-key-" + std::to_string(i),
+                      "value-" + std::to_string(i)));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  db.reset();
+  Options options = EpochOptions();
+  options.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  for (int i = 0; i < 64; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "route-key-" + std::to_string(i),
+                      &value));
+    EXPECT_EQ(value, "value-" + std::to_string(i));
+  }
+}
+
+TEST(EpochNewPathTest, PointDeleteRemovesValue) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("point_delete"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "k", "v"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Delete(WriteOptions(), "k"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; EXPECT_TRUE(db->Get(ReadOptions(), "k", &v).IsNotFound());
+}
+
+TEST(EpochNewPathTest, EmptyValueRoundTrips) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("empty_value"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "empty", ""));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; ASSERT_OK(db->Get(ReadOptions(), "empty", &v));
+  EXPECT_TRUE(v.empty());
+}
+
+TEST(EpochNewPathTest, BatchAtomicValuesVisible) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("batch"), &db);
+  WriteBatch b; b.Put("a", "1"); b.Put("b", "2"); b.Delete("a");
+  ASSERT_OK(db->Write(WriteOptions(), &b));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; EXPECT_TRUE(db->Get(ReadOptions(), "a", &v).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "b", &v)); EXPECT_EQ(v, "2");
+}
+
+TEST(EpochNewPathTest, RangeEndIsExclusive) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("range_exclusive"), &db);
+  for (const char* k : {"a", "b", "c", "d"}) ASSERT_OK(db->Put(WriteOptions(), k, k));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "b", "d"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; ASSERT_OK(db->Get(ReadOptions(), "a", &v));
+  EXPECT_TRUE(db->Get(ReadOptions(), "b", &v).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), "c", &v).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "d", &v)); EXPECT_EQ(v, "d");
+}
+
+TEST(EpochNewPathTest, RangeDeleteThenPointPutWins) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("range_reinsert"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "m", "old")); ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a", "z"));
+  ASSERT_OK(db->Put(WriteOptions(), "m", "new")); ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; ASSERT_OK(db->Get(ReadOptions(), "m", &v)); EXPECT_EQ(v, "new");
+}
+
+TEST(EpochNewPathTest, PointAndRangeDeleteInSameFlushUseNewestOperation) {
+  std::unique_ptr<DB> db;
+  OpenFresh(TestPath("same_flush_range"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "a", "A"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "B"));
+  ASSERT_OK(db->Put(WriteOptions(), "z", "Z"));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a",
+                            "c"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string value;
+  EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "z", &value));
+  EXPECT_EQ(value, "Z");
+  const std::string path = TestPath("same_flush_range");
+  db.reset();
+  Options reopen = EpochOptions();
+  reopen.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "z", &value));
+  EXPECT_EQ(value, "Z");
+}
+
+TEST(EpochNewPathTest, RepeatedFlushesPreserveAllKeys) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("repeated_flush"), &db);
+  for (int i = 0; i < 8; ++i) {
+    std::string k = "k" + std::to_string(i);
+    ASSERT_OK(db->Put(WriteOptions(), k, std::to_string(i)));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  for (int i = 0; i < 8; ++i) { std::string v; Status s = db->Get(ReadOptions(), "k" + std::to_string(i), &v); ASSERT_OK(s) << "missing index " << i; EXPECT_EQ(v, std::to_string(i)); }
+}
+
+TEST(EpochNewPathTest, FullStageWindowScattersWithoutNextFlush) {
+  std::unique_ptr<DB> db;
+  OpenFresh(TestPath("immediate_scatter"), &db);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "scatter-" + std::to_string(i), "v"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(5000));
+  EXPECT_TRUE(impl->epoch_engine()->TEST_CoordinatorIdle());
+  EXPECT_GT(impl->epoch_engine()->sink_count(), 0U);
+  for (int i = 0; i < 4; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "scatter-" + std::to_string(i), &value));
+    EXPECT_EQ(value, "v");
+  }
+}
+
+TEST(EpochNewPathTest, MultipleStageWindowsBuildAndPublishInOrder) {
+  const std::string path = TestPath("multiple_windows");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "multi-window-" + std::to_string(i),
+                      "v" + std::to_string(i)));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto first = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(first->merge_inputs.size(), 4U);
+  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(first)));
+  auto second = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(second->merge_inputs.size(), 4U);
+  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(second)));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (int i = 0; i < 8; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "multi-window-" + std::to_string(i),
+                      &value));
+    EXPECT_EQ(value, "v" + std::to_string(i));
+  }
+}
+
+TEST(EpochNewPathTest, ScatterBuildFailureKeepsWindowRetryable) {
+#ifndef NDEBUG
+  const std::string path = TestPath("scatter_failure");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "scatter-fail-" + std::to_string(i),
+                      "v"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  bool inject = true;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::CompactionJob:AfterRun",
+                    [&inject](void* arg) {
+                      if (inject) {
+                        inject = false;
+                        static_cast<epoch::CompactionTask*>(arg)->run_status =
+                            Status::Incomplete(
+                                "injected scatter build failure");
+                      }
+                    });
+  sync->EnableProcessing();
+  EXPECT_FALSE(engine->RunOneCompaction());
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  // The failed closure is retained, not dropped: the files stay in the
+  // published snapshot and the drain replans the same physical inputs.
+  ASSERT_OK(engine->WaitForCompactionDrain(5000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (int i = 0; i < 2; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "scatter-fail-" + std::to_string(i),
+                      &value));
+    EXPECT_EQ(value, "v");
+  }
+  db.reset();
+  Options reopen = options;
+  reopen.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  std::string reopened_value;
+  ASSERT_OK(db->Get(ReadOptions(), "scatter-fail-0", &reopened_value));
+  EXPECT_EQ(reopened_value, "v");
+#endif  // NDEBUG
+}
+
+TEST(EpochNewPathTest, FanoutBoundaryWindowsScatterImmediately) {
+  for (uint32_t fanout : {2U, 4U, 8U, 16U}) {
+    const std::string path = TestPath(
+        (std::string("fanout_") + std::to_string(fanout)).c_str());
+    Options options = EpochOptions();
+    options.epoch_slab_options.fanout = fanout;
+    options.epoch_slab_options.non_bottom_stages = 1;
+    options.epoch_slab_options.target_file_size = 1 << 20;
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DestroyDB(path, options));
+    DB* raw = nullptr;
+    ASSERT_OK(DB::Open(options, path, &raw));
+    db.reset(raw);
+    auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+    ASSERT_NE(engine, nullptr);
+    for (uint32_t i = 0; i < fanout; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(),
+                        "boundary-" + std::to_string(fanout) + "-" +
+                            std::to_string(i),
+                        "v"));
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    ASSERT_OK(engine->WaitForCompactionDrain(10000));
+    EXPECT_TRUE(engine->TEST_CoordinatorIdle()) << "fanout=" << fanout;
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(),
+                      "boundary-" + std::to_string(fanout) + "-0", &value));
+    EXPECT_EQ(value, "v");
+  }
+}
+
+TEST(EpochNewPathTest, RandomOperationDifferentialAcrossReopen) {
+  const std::string path = TestPath("random_differential");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  std::map<std::string, std::string> expected;
+  std::mt19937 rng(17);
+  for (int step = 0; step < 1200; ++step) {
+    const int key_id = static_cast<int>(rng() % 64);
+    const std::string key = std::string("d-") + (key_id < 10 ? "0" : "") +
+                            std::to_string(key_id);
+    const int op = static_cast<int>(rng() % 10);
+    if (op < 6) {
+      const std::string value = "v-" + std::to_string(step);
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+      expected[key] = value;
+    } else if (op < 9) {
+      ASSERT_OK(db->Delete(WriteOptions(), key));
+      expected.erase(key);
+    } else {
+      const int end_id = key_id + static_cast<int>(rng() % 8) + 1;
+      const std::string end = std::string("d-") + (end_id < 10 ? "0" : "") +
+                              std::to_string(end_id);
+      ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                                key, end));
+      for (auto it = expected.lower_bound(key);
+           it != expected.end() && it->first < end;) {
+        it = expected.erase(it);
+      }
+    }
+    if (step % 37 == 0) {
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (const auto& item : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), item.first, &value));
+    EXPECT_EQ(value, item.second);
+  }
+  db.reset();
+  Options reopen = EpochOptions();
+  reopen.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  for (const auto& item : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), item.first, &value));
+    EXPECT_EQ(value, item.second);
+  }
+}
+
+TEST(EpochNewPathTest, CompactionPublicationFailureIsRetryable) {
+#ifndef NDEBUG
+  const std::string path = TestPath("compaction_failure_retry");
+  Options options = EpochOptions();
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "same-route", "v" + std::to_string(i)));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  impl->epoch_engine()->StopCompactionThread();
+  bool inject = true;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::CompactionInstall:InjectLogAndApplyFailure",
+                    [&inject](void* arg) {
+                      if (inject) {
+                        inject = false;
+                        *static_cast<Status*>(arg) =
+                            Status::IOError("injected compaction publication failure");
+                      }
+                    });
+  sync->EnableProcessing();
+  const bool first = impl->epoch_engine()->RunOneCompaction();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  EXPECT_FALSE(first);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+  EXPECT_EQ(value, "v4");
+  EXPECT_TRUE(impl->epoch_engine()->RunOneCompaction());
+  ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+  EXPECT_EQ(value, "v4");
+#endif  // NDEBUG
+}
+
+TEST(EpochNewPathTest, FlushPublicationFailurePreservesStateAndRetries) {
+#ifndef NDEBUG
+  const std::string path = TestPath("flush_failure_retry");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "before"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "after"));
+
+  bool inject = true;
+  bool injected = false;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::FlushBatchFinalize:InjectFailure",
+                    [&inject, &injected](void* arg) {
+                      if (inject) {
+                        inject = false;
+                        injected = true;
+                        *static_cast<Status*>(arg) =
+                            Status::IOError("injected flush publication failure");
+                      }
+                    });
+  sync->EnableProcessing();
+  Status failed = db->Flush(FlushOptions());
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_OK(failed);
+  EXPECT_TRUE(injected);
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
+  EXPECT_EQ(value, "after");
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
+  EXPECT_EQ(value, "after");
+
+  db.reset();
+  Options reopen = EpochOptions();
+  reopen.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
+  EXPECT_EQ(value, "after");
+#endif  // NDEBUG
+}
+
+TEST(EpochNewPathTest, GrowAdmissionFailureKeepsProjectionAndBudgetAtomic) {
+  const std::string path = TestPath("grow_admission_failure");
+  Options options = EpochOptions();
+  options.epoch_slab_options.route_initial_capacity = 8;
+  options.epoch_slab_options.route_capacity_limit = 32;
+  options.epoch_slab_options.route_target_load_factor_pct = 50;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "budget-" + std::to_string(i), "v"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  uint64_t route = std::numeric_limits<uint64_t>::max();
+  for (uint64_t r = 0; r < 2; ++r) {
+    const auto* state = engine->TEST_RouteState(r);
+    if (state != nullptr && state->projection != nullptr &&
+        state->projection->cuckoo != nullptr &&
+        state->projection->cuckoo->NumEntries() >= 8) {
+      route = r;
+      break;
+    }
+  }
+  ASSERT_NE(route, std::numeric_limits<uint64_t>::max());
+  const auto* before = engine->TEST_RouteState(route);
+  ASSERT_NE(before, nullptr);
+  ASSERT_NE(before->projection, nullptr);
+  const uint64_t generation = before->generation;
+  const uint64_t capacity = before->projection->capacity;
+  auto blocker = engine->TEST_ReserveBuild(route, 64);
+  EXPECT_EQ(blocker, nullptr);
+  const auto* after = engine->TEST_RouteState(route);
+  ASSERT_NE(after, nullptr);
+  ASSERT_NE(after->projection, nullptr);
+  EXPECT_EQ(after->generation, generation);
+  EXPECT_EQ(after->projection->capacity, capacity);
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+}
+
+TEST(EpochNewPathTest, CompactionPlanGenerationStaleIsRejected) {
+  const std::string path = TestPath("compaction_stale_plan");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 1;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "stale-" + std::to_string(i), "v"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  std::unique_ptr<epoch::CompactionTask> task =
+      engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  ASSERT_NE(task, nullptr);
+  const auto before = engine->current_snapshot();
+  ASSERT_NE(before, nullptr);
+  ASSERT_EQ(task->source_record_seq, before->record_seq());
+
+  // Release only the test reservation, then let the normal coordinator
+  // consume the same oldest prefix. The original plan must be rejected by
+  // the expected file-set guard rather than rebased onto the new snapshot.
+  engine->TEST_Release(task->reservation);
+  task->reservation = epoch::CompactionReservation();
+  std::unique_ptr<epoch::CompactionTask> replacement =
+      engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  ASSERT_NE(replacement, nullptr);
+  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(replacement)));
+  const auto after = engine->current_snapshot();
+  ASSERT_NE(after, nullptr);
+  EXPECT_TRUE(engine->TEST_ValidateTask(*task, *after).IsIncomplete());
+}
+
+TEST(EpochNewPathTest, CompactionCarriesRouteRangeEvidence) {
+  const std::string path = TestPath("compaction_range_evidence");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 1;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  ASSERT_OK(db->Put(WriteOptions(), "a", "A"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "B"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a",
+                            "c"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), "d", "D"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(10000));
+  std::string value;
+  EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "d", &value));
+  EXPECT_EQ(value, "D");
+  db.reset();
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), "d", &value));
+  EXPECT_EQ(value, "D");
+}
+
+TEST(EpochNewPathTest, RecoveredFullStageWindowSchedulesScatter) {
+  const std::string path = TestPath("recovered_full_stage");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  impl->epoch_engine()->StopCompactionThread();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "recover-slot-" + std::to_string(i), "v"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  db.reset();
+
+  Options reopen = EpochOptions();
+  reopen.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  impl = static_cast<DBImpl*>(db.get());
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(5000));
+  EXPECT_TRUE(impl->epoch_engine()->TEST_CoordinatorIdle());
+  for (int i = 0; i < 4; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "recover-slot-" + std::to_string(i),
+                      &value));
+    EXPECT_EQ(value, "v");
+  }
+}
+
+
+TEST(EpochNewPathTest, IteratorSeesSortedLiveView) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("iterator"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "c", "3")); ASSERT_OK(db->Put(WriteOptions(), "a", "1"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "2")); ASSERT_OK(db->Flush(FlushOptions()));
+  std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions())); it->SeekToFirst();
+  ASSERT_TRUE(it->Valid()); EXPECT_EQ(it->key().ToString(), "a"); it->Next();
+  ASSERT_TRUE(it->Valid()); EXPECT_EQ(it->key().ToString(), "b"); it->Next();
+  ASSERT_TRUE(it->Valid()); EXPECT_EQ(it->key().ToString(), "c");
+}
+
+TEST(EpochNewPathTest, SnapshotReadsOldPointAfterOverwrite) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("snapshot"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "k", "old")); ASSERT_OK(db->Flush(FlushOptions()));
+  const Snapshot* snap = db->GetSnapshot();
+  ASSERT_OK(db->Put(WriteOptions(), "k", "new")); ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; ReadOptions ro; ro.snapshot = snap; ASSERT_OK(db->Get(ro, "k", &v)); EXPECT_EQ(v, "old");
+  db->ReleaseSnapshot(snap);
+}
+
+TEST(EpochNewPathTest, SnapshotReadsOldPointAcrossScatter) {
+  std::unique_ptr<DB> db;
+  OpenFresh(TestPath("snapshot_scatter"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "snapshot-key", "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const Snapshot* snapshot = db->GetSnapshot();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "snapshot-key", "new-" +
+                                                 std::to_string(i)));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_OK(engine->WaitForCompactionDrain(10000));
+  ReadOptions ro;
+  ro.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(db->Get(ro, "snapshot-key", &value));
+  EXPECT_EQ(value, "old");
+  db->ReleaseSnapshot(snapshot);
+}
+
+TEST(EpochNewPathTest, LargeDeleteRangeLeavesTailFastPath) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("range_heavy"), &db);
+  for (int i = 0; i < 256; ++i) ASSERT_OK(db->Put(WriteOptions(), "k" + std::to_string(i), "v"));
+  ASSERT_OK(db->Put(WriteOptions(), "zz", "tail"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int i = 0; i < 32; ++i) ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "k" + std::to_string(i * 2), "k" + std::to_string(i * 2 + 1)));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; ASSERT_OK(db->Get(ReadOptions(), "zz", &v)); EXPECT_EQ(v, "tail");
+}
+
+TEST(EpochNewPathTest, FlushWithoutWritesIsStable) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("empty_flush"), &db);
+  ASSERT_OK(db->Flush(FlushOptions())); ASSERT_OK(db->Flush(FlushOptions()));
+}
+
+TEST(EpochNewPathTest, WalRecoveryReplaysUnflushedWrite) {
+  const std::string path = TestPath("wal_recovery"); std::unique_ptr<DB> db; OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "durable", "yes")); db.reset();
+  Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(DB::Open(o, path, &raw)); db.reset(raw);
+  std::string v; ASSERT_OK(db->Get(ReadOptions(), "durable", &v)); EXPECT_EQ(v, "yes");
+}
+
+TEST(EpochNewPathTest, ReopenAfterDeleteRange) {
+  const std::string path = TestPath("reopen_range"); std::unique_ptr<DB> db; OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "a", "1")); ASSERT_OK(db->Put(WriteOptions(), "z", "2")); ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a", "z")); ASSERT_OK(db->Flush(FlushOptions())); db.reset();
+  Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(DB::Open(o, path, &raw)); db.reset(raw);
+  std::string v; EXPECT_TRUE(db->Get(ReadOptions(), "a", &v).IsNotFound()); ASSERT_OK(db->Get(ReadOptions(), "z", &v));
+}
+
+TEST(EpochNewPathTest, CrossRouteRangeEvidenceIsClippedAfterRecovery) {
+  const std::string path = TestPath("cross_route_range_recovery");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  // These keys span the ordered bottom-route space.  The range excludes the
+  // upper endpoint and must remain correct after Version-only recovery.
+  for (const char* key : {"aa", "hm", "mz", "zz"}) {
+    ASSERT_OK(db->Put(WriteOptions(), key, key));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "aa",
+                            "zz"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  db.reset();
+
+  Options reopen = EpochOptions();
+  reopen.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  std::string value;
+  for (const char* key : {"aa", "hm", "mz"}) {
+    EXPECT_TRUE(db->Get(ReadOptions(), key, &value).IsNotFound()) << key;
+  }
+  ASSERT_OK(db->Get(ReadOptions(), "zz", &value));
+  EXPECT_EQ(value, "zz");
+}
+
+TEST(EpochNewPathTest, ManyRoutesRemainReadableAfterReopen) {
+  const std::string path = TestPath("many_routes"); std::unique_ptr<DB> db; OpenFresh(path, &db);
+  for (int i = 0; i < 512; ++i) ASSERT_OK(db->Put(WriteOptions(), "route/" + std::to_string(i), "x"));
+  ASSERT_OK(db->Flush(FlushOptions())); db.reset(); Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(DB::Open(o, path, &raw)); db.reset(raw);
+  for (int i : {0, 17, 255, 511}) { std::string v; ASSERT_OK(db->Get(ReadOptions(), "route/" + std::to_string(i), &v)); EXPECT_EQ(v, "x"); }
+}
+
+TEST(EpochNewPathTest, OverwriteDeleteReinsertAcrossFlushes) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("lifecycle"), &db); std::string v;
+  ASSERT_OK(db->Put(WriteOptions(), "k", "1")); ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Delete(WriteOptions(), "k")); ASSERT_OK(db->Flush(FlushOptions())); EXPECT_TRUE(db->Get(ReadOptions(), "k", &v).IsNotFound());
+  ASSERT_OK(db->Put(WriteOptions(), "k", "2")); ASSERT_OK(db->Flush(FlushOptions())); ASSERT_OK(db->Get(ReadOptions(), "k", &v)); EXPECT_EQ(v, "2");
+}
+
+TEST(EpochNewPathTest, PrefixRangeDoesNotDeleteOutsidePrefix) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("prefix_range"), &db);
+  ASSERT_OK(db->Put(WriteOptions(), "aa", "1")); ASSERT_OK(db->Put(WriteOptions(), "ab", "2")); ASSERT_OK(db->Put(WriteOptions(), "b", "3")); ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "aa", "b")); ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v; EXPECT_TRUE(db->Get(ReadOptions(), "aa", &v).IsNotFound()); EXPECT_TRUE(db->Get(ReadOptions(), "ab", &v).IsNotFound()); ASSERT_OK(db->Get(ReadOptions(), "b", &v)); EXPECT_EQ(v, "3");
+}
+
+TEST(EpochNewPathTest, LargeValuesSurviveSideBlockPath) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("large_values"), &db); std::string large(8192, 'q');
+  ASSERT_OK(db->Put(WriteOptions(), "large", large)); ASSERT_OK(db->Flush(FlushOptions())); std::string got; ASSERT_OK(db->Get(ReadOptions(), "large", &got)); EXPECT_EQ(got, large);
+}
+
+TEST(EpochNewPathTest, BinaryKeysAndValuesRoundTrip) {
+  std::unique_ptr<DB> db; OpenFresh(TestPath("binary"), &db); std::string k("a\0b", 3), v("x\0y", 3);
+  ASSERT_OK(db->Put(WriteOptions(), k, v)); ASSERT_OK(db->Flush(FlushOptions())); std::string got; ASSERT_OK(db->Get(ReadOptions(), k, &got)); EXPECT_EQ(got, v);
+}
+
+TEST(EpochNewPathTest, ConcurrentWritersFlushCorrectly) {
+  std::unique_ptr<DB> db;
+  OpenFresh(TestPath("concurrent"), &db);
+  std::vector<std::thread> ts;
+  for (int t = 0; t < 4; ++t) {
+    ts.emplace_back([&db, t] {
+      for (int i = 0; i < 16; ++i) {
+        ASSERT_OK(db->Put(WriteOptions(),
+                          "t" + std::to_string(t) + "/" + std::to_string(i),
+                          "v"));
+      }
+    });
+  }
+  for (auto& t : ts) {
+    t.join();
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string v;
+  ASSERT_OK(db->Get(ReadOptions(), "t3/15", &v));
+  EXPECT_EQ(v, "v");
+}
+
+TEST(EpochNewPathTest, ConcurrentWritersAndRepeatedFlushDrain) {
+  std::unique_ptr<DB> db;
+  OpenFresh(TestPath("concurrent_flush_drain"), &db);
+  std::atomic<bool> start{false};
+  std::vector<std::thread> writers;
+  for (int t = 0; t < 4; ++t) {
+    writers.emplace_back([&db, &start, t] {
+      while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+      for (int i = 0; i < 128; ++i) {
+        ASSERT_OK(db->Put(WriteOptions(),
+                          "long/" + std::to_string(t) + "/" +
+                              std::to_string(i),
+                          "v"));
+      }
+    });
+  }
+  start.store(true, std::memory_order_release);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  for (auto& writer : writers) writer.join();
+  ASSERT_OK(db->Flush(FlushOptions()));
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_OK(engine->WaitForCompactionDrain(15000));
+  std::string value;
+  for (int t : {0, 2, 3}) {
+    for (int i : {0, 63, 127}) {
+      ASSERT_OK(db->Get(ReadOptions(),
+                        "long/" + std::to_string(t) + "/" +
+                            std::to_string(i),
+                        &value));
+      EXPECT_EQ(value, "v");
+    }
+  }
+}
+
+TEST(EpochNewPathTest, ScatterCompactionAndCapacityMonitorInterleave) {
+  const std::string path = TestPath("scatter_capacity_interleave");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.route_initial_capacity = 8;
+  options.epoch_slab_options.route_capacity_limit = 8192;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  std::atomic<bool> start{false};
+  std::thread writer([&] {
+    while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+    for (int i = 0; i < 160; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), "interleave-" + std::to_string(i),
+                        "value-" + std::to_string(i)));
+    }
+  });
+  start.store(true, std::memory_order_release);
+  for (int i = 0; i < 24; ++i) {
+    ASSERT_OK(db->Flush(FlushOptions()));
+    engine->RunCapacityMonitorOnce();
+  }
+  writer.join();
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(15000));
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  for (int i : {0, 31, 79, 159}) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "interleave-" + std::to_string(i),
+                      &value));
+    EXPECT_EQ(value, "value-" + std::to_string(i));
+  }
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+}
+
+TEST(EpochNewPathTest, CollisionCandidateKeysRemainReadableAfterRecovery) {
+  const std::string path = TestPath("collision_rebuild");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  const Options options = EpochOptions();
+  struct Group {
+    uint16_t fp;
+    uint64_t low;
+    uint64_t high;
+    bool operator<(const Group& rhs) const {
+      return std::tie(fp, low, high) < std::tie(rhs.fp, rhs.low, rhs.high);
+    }
+  };
+  std::map<Group, std::string> seen;
+  std::string first;
+  std::string second;
+  for (uint64_t i = 0; i < 500000 && second.empty(); ++i) {
+    const std::string key = "collision-key-" + std::to_string(i);
+    const epoch::SlabKeyHash hash = epoch::SlabHash(
+        Slice(epoch::MakeSlabLookupKey(0, Slice(key))),
+        options.epoch_slab_options.slab_hash_seed);
+    uint64_t b1 = 0;
+    uint64_t b2 = 0;
+    const uint16_t fp = epoch::HandleFingerprint(hash.high64);
+    epoch::RouteHandleIndex::CandidateBucketsFor(
+        16, fp,
+        epoch::HandleAuxBits(hash.high64), &b1, &b2);
+    if (b2 < b1) std::swap(b1, b2);
+    Group group{fp, b1, b2};
+    auto inserted = seen.emplace(group, key);
+    if (!inserted.second && inserted.first->second != key) {
+      first = inserted.first->second;
+      second = key;
+    }
+  }
+  ASSERT_FALSE(second.empty());
+  ASSERT_OK(db->Put(WriteOptions(), first, "first"));
+  ASSERT_OK(db->Put(WriteOptions(), second, "second"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_NE(first, second);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), first, &value)); EXPECT_EQ(value, "first");
+  ASSERT_OK(db->Get(ReadOptions(), second, &value)); EXPECT_EQ(value, "second");
+  db.reset();
+  Options reopen = EpochOptions(); reopen.create_if_missing = false;
+  DB* raw = nullptr; ASSERT_OK(DB::Open(reopen, path, &raw)); db.reset(raw);
+  ASSERT_OK(db->Get(ReadOptions(), first, &value)); EXPECT_EQ(value, "first");
+  ASSERT_OK(db->Get(ReadOptions(), second, &value)); EXPECT_EQ(value, "second");
+}
+
+TEST(EpochNewPathTest, ReopenRejectsChangedEpochConfig) {
+  const std::string path = TestPath("config_mismatch");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  db.reset();
+
+  Options changed = EpochOptions();
+  changed.create_if_missing = false;
+  ++changed.epoch_slab_options.slab_hash_seed;
+  DB* raw = nullptr;
+  Status s = DB::Open(changed, path, &raw);
+  EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  delete raw;
+}
+
+TEST(EpochNewPathTest, ReopenRejectsMissingEpochConfig) {
+  const std::string path = TestPath("config_missing");
+  Options plain;
+  plain.create_if_missing = true;
+  ASSERT_OK(DestroyDB(path, plain));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(plain, path, &raw));
+  delete raw;
+
+  Options epoch = EpochOptions();
+  epoch.create_if_missing = false;
+  raw = nullptr;
+  Status s = DB::Open(epoch, path, &raw);
+  EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+  delete raw;
+}
+
+TEST(EpochNewPathTest, VersionOnlyRecoveryContinuesWriting) {
+  const std::string path = TestPath("version_only_continue");
+  std::unique_ptr<DB> db;
+  OpenFresh(path, &db);
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "old-" + std::to_string(i), "v"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  db.reset();
+
+  Options reopen = EpochOptions();
+  reopen.create_if_missing = false;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "new-" + std::to_string(i), "n"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    std::string old_value;
+    Status old_status = db->Get(ReadOptions(), "old-0", &old_value);
+    ASSERT_OK(old_status) << "lost after new flush " << i;
+  }
+  for (const char* prefix : {"old-", "new-"}) {
+    for (int i = 0; i < 6; ++i) {
+      std::string value;
+      ASSERT_OK(db->Get(ReadOptions(),
+                        std::string(prefix) + std::to_string(i), &value))
+          << prefix << i;
+    }
+  }
+}
+
+TEST(EpochNewPathTest, CapacityMonitorGrowsResidentRouteWithoutSstRead) {
+  const std::string path = TestPath("capacity_grow");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 1;
+  options.epoch_slab_options.route_initial_capacity = 8;
+  options.epoch_slab_options.route_target_load_factor_pct = 50;
+  options.epoch_slab_options.route_capacity_limit = 64;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "grow-" + std::to_string(i), "v"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int i = 4; i < 8; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "grow-" + std::to_string(i), "v"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  uint64_t route = std::numeric_limits<uint64_t>::max();
+  for (uint64_t r = 0; r < 2; ++r) {
+    const epoch::RouteState* state = engine->TEST_RouteState(r);
+    if (state != nullptr && state->projection != nullptr &&
+        state->projection->cuckoo != nullptr &&
+        state->projection->cuckoo->NumEntries() >= 8) {
+      route = r;
+      EXPECT_EQ(state->projection->capacity, 8U);
+    }
+  }
+  ASSERT_NE(route, std::numeric_limits<uint64_t>::max());
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  const epoch::RouteState* grown = engine->TEST_RouteState(route);
+  ASSERT_NE(grown, nullptr);
+  ASSERT_NE(grown->projection, nullptr);
+  EXPECT_EQ(grown->projection->trust, epoch::RouteTrustState::kAvailable);
+  EXPECT_EQ(grown->projection->capacity, 16U);
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+  for (int i = 0; i < 8; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "grow-" + std::to_string(i), &value));
+    EXPECT_EQ(value, "v");
+  }
+}
+
+TEST(EpochNewPathTest, GrowNewGeometryCollisionUsesLiveSideBlockFallback) {
+  const std::string path = TestPath("grow_geometry_collision");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 1;
+  options.epoch_slab_options.route_initial_capacity = 32768;
+  options.epoch_slab_options.route_target_load_factor_pct = 50;
+  options.epoch_slab_options.route_capacity_limit = 131072;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* engine = impl->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+
+  const epoch::RouteHandleIndex base_index(
+      options.epoch_slab_options.slab_hash_seed, 32768);
+  const epoch::RouteHandleIndex grown_index(
+      options.epoch_slab_options.slab_hash_seed, 65536);
+  struct Geometry {
+    uint16_t fp;
+    uint64_t low;
+    uint64_t high;
+    bool operator<(const Geometry& other) const {
+      return std::tie(fp, low, high) <
+             std::tie(other.fp, other.low, other.high);
+    }
+  };
+  std::map<Geometry, std::pair<std::string, Geometry>> seen;
+  std::string first;
+  std::string second;
+  for (uint64_t i = 0; i < 2000000 && second.empty(); ++i) {
+    const std::string key = "grow-db-witness-" + std::to_string(i);
+    const auto hash = epoch::SlabHash(
+        Slice(epoch::MakeSlabLookupKey(0, Slice(key))),
+        options.epoch_slab_options.slab_hash_seed);
+    const uint16_t fp = epoch::HandleFingerprint(hash.high64);
+    const uint16_t aux = epoch::HandleAuxBits(hash.high64);
+    uint64_t low_base = 0;
+    uint64_t high_base = 0;
+    uint64_t low_grown = 0;
+    uint64_t high_grown = 0;
+    epoch::RouteHandleIndex::CandidateBucketsFor(
+        base_index.bucket_count(), fp, aux, &low_base, &high_base);
+    epoch::RouteHandleIndex::CandidateBucketsFor(
+        grown_index.bucket_count(), fp, aux, &low_grown, &high_grown);
+    if (high_base < low_base) std::swap(low_base, high_base);
+    if (high_grown < low_grown) std::swap(low_grown, high_grown);
+    const Geometry grown{fp, low_grown, high_grown};
+    const Geometry base{fp, low_base, high_base};
+    auto prior = seen.find(grown);
+    if (prior != seen.end() &&
+        (prior->second.second.fp != base.fp ||
+         prior->second.second.low != base.low ||
+         prior->second.second.high != base.high)) {
+      first = prior->second.first;
+      second = key;
+      break;
+    }
+    seen.emplace(grown, std::make_pair(key, base));
+  }
+  ASSERT_FALSE(second.empty());
+  const uint64_t target_route = engine->partition_map().AssignStableRoute(
+      Slice(first));
+  ASSERT_EQ(engine->partition_map().AssignStableRoute(Slice(second)),
+            target_route);
+
+  std::vector<std::string> keys;
+  keys.reserve(18002);
+  keys.push_back(first);
+  keys.push_back(second);
+  for (uint64_t i = 0; keys.size() < 18002 && i < 1000000; ++i) {
+    const std::string key = "grow-db-key-" + std::to_string(i);
+    if (key == first || key == second ||
+        engine->partition_map().AssignStableRoute(Slice(key)) != target_route) {
+      continue;
+    }
+    keys.push_back(key);
+  }
+  ASSERT_EQ(keys.size(), 18002U);
+  for (const auto& key : keys) ASSERT_OK(db->Put(WriteOptions(), key, "v"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  const auto before = engine->TEST_RouteState(target_route);
+  ASSERT_NE(before, nullptr);
+  ASSERT_NE(before->projection, nullptr);
+  ASSERT_EQ(before->projection->capacity, 32768U);
+  ASSERT_GE(before->projection->cuckoo->NumEntries(), 18000U);
+  const auto metrics_before = engine->GetMetrics();
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  const auto after = engine->TEST_RouteState(target_route);
+  ASSERT_NE(after, nullptr);
+  ASSERT_NE(after->projection, nullptr);
+  EXPECT_EQ(after->projection->capacity, 65536U);
+  EXPECT_EQ(after->projection->trust, epoch::RouteTrustState::kAvailable);
+  ASSERT_NE(after->projection->cuckoo, nullptr);
+  EXPECT_GT(engine->GetMetrics().grow_success, metrics_before.grow_success);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), first, &value));
+  EXPECT_EQ(value, "v");
+  ASSERT_OK(db->Get(ReadOptions(), second, &value));
+  EXPECT_EQ(value, "v");
+
+  db.reset();
+  Options reopen = options;
+  reopen.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  ASSERT_OK(db->Get(ReadOptions(), first, &value));
+  EXPECT_EQ(value, "v");
+  ASSERT_OK(db->Get(ReadOptions(), second, &value));
+  EXPECT_EQ(value, "v");
+}
+
+TEST(EpochNewPathTest, DirtySourceLeavesThroughSinkBeforeFreshRebuild) {
+  const std::string path = TestPath("dirty_source_sink_rebuild");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.route_initial_capacity = 32768;
+  options.epoch_slab_options.route_capacity_limit = 131072;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  const epoch::RouteHandleIndex index(
+      options.epoch_slab_options.slab_hash_seed, 32768);
+  struct Geometry {
+    uint16_t fp;
+    uint64_t low;
+    uint64_t high;
+    bool operator<(const Geometry& other) const {
+      return std::tie(fp, low, high) <
+             std::tie(other.fp, other.low, other.high);
+    }
+  };
+  std::map<Geometry, std::string> seen;
+  std::string first;
+  std::string second;
+  for (uint64_t i = 0; i < 2000000 && second.empty(); ++i) {
+    const std::string key = "dirty-sink-witness-" + std::to_string(i);
+    const auto hash = epoch::SlabHash(
+        Slice(epoch::MakeSlabLookupKey(0, Slice(key))),
+        options.epoch_slab_options.slab_hash_seed);
+    uint64_t low = 0;
+    uint64_t high = 0;
+    epoch::RouteHandleIndex::CandidateBucketsFor(
+        index.bucket_count(), epoch::HandleFingerprint(hash.high64),
+        epoch::HandleAuxBits(hash.high64), &low, &high);
+    if (high < low) std::swap(low, high);
+    const Geometry geometry{epoch::HandleFingerprint(hash.high64), low, high};
+    auto prior = seen.find(geometry);
+    if (prior != seen.end()) {
+      first = prior->second;
+      second = key;
+      break;
+    }
+    seen.emplace(geometry, key);
+  }
+  ASSERT_FALSE(second.empty());
+  const uint64_t route = engine->partition_map().AssignStableRoute(Slice(first));
+  ASSERT_EQ(engine->partition_map().AssignStableRoute(Slice(second)), route);
+  for (int flush = 0; flush < 4; ++flush) {
+    ASSERT_OK(db->Put(WriteOptions(), first, "first-" + std::to_string(flush)));
+    ASSERT_OK(db->Put(WriteOptions(), second, "second-" + std::to_string(flush)));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  const auto dirty_before = engine->TEST_RouteState(route);
+  ASSERT_NE(dirty_before, nullptr);
+  ASSERT_NE(dirty_before->projection, nullptr);
+  const auto preflight_metrics = engine->GetMetrics();
+  // Admission inspection is resident-only: it must not re-read side blocks.
+  EXPECT_EQ(engine->GetMetrics().side_block_read_count,
+            preflight_metrics.side_block_read_count);
+  EXPECT_EQ(engine->TEST_RouteState(route)->projection->dirty_buckets, nullptr);
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+
+  auto planned = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  ASSERT_NE(planned, nullptr);
+  ASSERT_OK(engine->TEST_ValidateTask(*planned, *engine->current_snapshot()));
+  std::set<uint64_t> consumed_sources;
+  for (const auto& ref : planned->merge_inputs) {
+    if (ref.file_number != 0) consumed_sources.insert(ref.file_number);
+  }
+  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(planned)));
+  const auto after_sink = engine->TEST_RouteState(route);
+  ASSERT_NE(after_sink, nullptr);
+  ASSERT_NE(after_sink->projection, nullptr);
+  // Every handle that named a consumed input must have left the locator: the
+  // sink retires it from the exact file facts instead of leaving a dangling
+  // file reference behind.
+  if (after_sink->projection->location_complete()) {
+    const auto& location = *after_sink->projection->location;
+    for (epoch::Handle h = 1; h <= location.locator->size(); ++h) {
+      const epoch::HandleLocatorEntry& entry = location.locator->Get(h);
+      if (entry.state == epoch::HandleLocatorState::kFile) {
+        EXPECT_EQ(consumed_sources.count(entry.file_number), 0U);
+      }
+    }
+  }
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+  for (int step = 0; step < 32; ++step) {
+    auto next = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+    if (next == nullptr) break;
+    ASSERT_OK(engine->TEST_ValidateTask(*next, *engine->current_snapshot()));
+    ASSERT_OK(engine->TEST_StressExecuteTask(std::move(next)));
+  }
+  EXPECT_GT(engine->sink_count(), 0U);
+  const auto after_drain = engine->TEST_RouteState(route);
+  ASSERT_NE(after_drain, nullptr);
+  ASSERT_NE(after_drain->projection, nullptr);
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  const auto rebuilt = engine->TEST_RouteState(route);
+  ASSERT_NE(rebuilt, nullptr);
+  ASSERT_NE(rebuilt->projection, nullptr);
+  EXPECT_EQ(rebuilt->projection->trust, epoch::RouteTrustState::kAvailable);
+  EXPECT_EQ(rebuilt->projection->dirty_buckets, nullptr);
+  ASSERT_NE(rebuilt->projection->cuckoo, nullptr);
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), first, &value));
+  EXPECT_EQ(value, "first-3");
+  ASSERT_OK(db->Get(ReadOptions(), second, &value));
+  EXPECT_EQ(value, "second-3");
+  db.reset();
+  Options reopen = options;
+  reopen.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(reopen, path, &raw));
+  db.reset(raw);
+  ASSERT_OK(db->Get(ReadOptions(), first, &value));
+  EXPECT_EQ(value, "first-3");
+  ASSERT_OK(db->Get(ReadOptions(), second, &value));
+  EXPECT_EQ(value, "second-3");
+}
+
+TEST(EpochNewPathTest, CapacityEvictionReleasesCuckooAndRebuilds) {
+  const std::string path = TestPath("capacity_eviction");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 2;
+  options.epoch_slab_options.non_bottom_stages = 1;
+  options.epoch_slab_options.route_initial_capacity = 8;
+  options.epoch_slab_options.route_capacity_limit = 24;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  ASSERT_OK(db->Put(WriteOptions(), "a-key", "a"));
+  const std::string high_key("\xF0-key", 5);
+  ASSERT_OK(db->Put(WriteOptions(), high_key, "z"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const uint64_t route_count = engine->partition_map().BottomRangeCount();
+  ASSERT_EQ(route_count, 1U);
+  ASSERT_EQ(engine->capacity_coordinator()->resident_capacity(), 8U);
+
+  uint64_t evicted_route = std::numeric_limits<uint64_t>::max();
+  for (uint64_t r = 0; r < route_count; ++r) {
+    const epoch::RouteState* state = engine->TEST_RouteState(r);
+    if (state != nullptr && state->projection != nullptr &&
+        state->projection->trust == epoch::RouteTrustState::kAvailable) {
+      evicted_route = r;
+      break;
+    }
+  }
+  ASSERT_NE(evicted_route, std::numeric_limits<uint64_t>::max());
+  ASSERT_OK(engine->TEST_EvictRouteOnce(evicted_route));
+  const epoch::RouteState* evicted = engine->TEST_RouteState(evicted_route);
+  ASSERT_NE(evicted, nullptr);
+  EXPECT_EQ(evicted->projection->cuckoo, nullptr);
+  EXPECT_EQ(evicted->projection->capacity, 0U);
+  EXPECT_EQ(evicted->cuckoo_token, nullptr);
+  EXPECT_EQ(engine->capacity_coordinator()->resident_capacity(), 0U);
+
+  // The released capacity makes the same route eligible for a fresh
+  // side-block rebuild in the ordinary monitor pass.
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  const epoch::RouteState* rebuilt = engine->TEST_RouteState(evicted_route);
+  ASSERT_NE(rebuilt, nullptr);
+  ASSERT_NE(rebuilt->projection, nullptr);
+  EXPECT_EQ(rebuilt->projection->trust, epoch::RouteTrustState::kAvailable);
+  EXPECT_NE(rebuilt->projection->cuckoo, nullptr);
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "a-key", &value));
+  EXPECT_EQ(value, "a");
+  ASSERT_OK(db->Get(ReadOptions(), high_key, &value));
+  EXPECT_EQ(value, "z");
+}
+
+TEST(EpochNewPathTest, SideBlockRepairFailurePreservesUntrustedStateAndRetries) {
+#ifndef NDEBUG
+  const std::string path = TestPath("side_block_repair_failure");
+  Options options = EpochOptions();
+  options.epoch_slab_options.route_initial_capacity = 8;
+  options.epoch_slab_options.route_capacity_limit = 24;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  ASSERT_OK(db->Put(WriteOptions(), "repair-key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  uint64_t route = engine->partition_map().AssignStableRoute(
+      Slice("repair-key"));
+  ASSERT_OK(engine->TEST_EvictRouteOnce(route));
+  const auto* evicted = engine->TEST_RouteState(route);
+  ASSERT_NE(evicted, nullptr);
+  ASSERT_NE(evicted->projection, nullptr);
+  ASSERT_EQ(evicted->projection->trust, epoch::RouteTrustState::kUntrusted);
+  const uint64_t generation = evicted->generation;
+  const auto before = engine->GetMetrics();
+
+  bool inject = true;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::Rebuild:InjectSideBlockFailure",
+                    [&inject](void* arg) {
+                      if (inject) {
+                        inject = false;
+                        *static_cast<Status*>(arg) =
+                            Status::Corruption("injected side block failure");
+                      }
+                    });
+  sync->EnableProcessing();
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  const auto* failed = engine->TEST_RouteState(route);
+  ASSERT_NE(failed, nullptr);
+  ASSERT_NE(failed->projection, nullptr);
+  EXPECT_EQ(failed->generation, generation);
+  EXPECT_EQ(failed->projection->trust, epoch::RouteTrustState::kUntrusted);
+  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
+  EXPECT_GT(engine->GetMetrics().rebuild_failure, before.rebuild_failure);
+
+  engine->RunCapacityMonitorOnce();
+  engine->WaitForCapacityMonitorIdle();
+  const auto* rebuilt = engine->TEST_RouteState(route);
+  ASSERT_NE(rebuilt, nullptr);
+  ASSERT_NE(rebuilt->projection, nullptr);
+  EXPECT_EQ(rebuilt->projection->trust, epoch::RouteTrustState::kAvailable);
+  ASSERT_NE(rebuilt->projection->cuckoo, nullptr);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "repair-key", &value));
+  EXPECT_EQ(value, "value");
+#endif  // NDEBUG
+}
+
+TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
+  const std::string path = TestPath("fast_path_metrics");
+  Options options = EpochOptions();
+  options.epoch_slab_options.non_bottom_stages = 1;
+  options.epoch_slab_options.route_initial_capacity = 32;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  engine->StopCompactionThread();
+  for (int i = 0; i < 64; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "fast-" + std::to_string(i), "v"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  epoch::SetEpochGetStatsSamplingShift(0);
+  const epoch::EpochEngineMetrics before = engine->GetMetrics();
+  for (int i = 0; i < 64; ++i) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "fast-" + std::to_string(i), &value));
+    ASSERT_EQ(value, "v");
+  }
+  for (int i = 0; i < 16; ++i) {
+    std::string value;
+    ASSERT_TRUE(db->Get(ReadOptions(), "absent-" + std::to_string(i), &value)
+                    .IsNotFound());
+  }
+  const epoch::EpochEngineMetrics metrics = engine->GetMetrics();
+  EXPECT_GT(metrics.get_cuckoo_hit - before.get_cuckoo_hit, 0U);
+  EXPECT_GT(metrics.get_authoritative_miss - before.get_authoritative_miss, 0U);
+  EXPECT_EQ(metrics.get_untrusted_fallback - before.get_untrusted_fallback, 0U);
+  EXPECT_EQ(metrics.get_partial_dirty_fallback - before.get_partial_dirty_fallback,
+            0U);
+  EXPECT_EQ(metrics.rebuild_success - before.rebuild_success, 0U);
+  EXPECT_EQ(metrics.rebuild_failure - before.rebuild_failure, 0U);
+  epoch::SetEpochGetStatsSamplingShift(10);
+}
+
+}  // namespace
+}  // namespace ROCKSDB_NAMESPACE
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

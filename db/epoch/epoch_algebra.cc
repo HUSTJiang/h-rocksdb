@@ -32,14 +32,7 @@ Status ValidateFanoutConfig(uint32_t fanout, uint32_t non_bottom_levels) {
     return Status::InvalidArgument("epoch slab: non_bottom_stages must be >= 1");
   }
   uint64_t routes = 0;
-  Status s = CheckedPow(fanout, non_bottom_levels, &routes);
-  if (!s.ok()) return s;
-  if (routes > 32768) {
-    return Status::InvalidArgument(
-        "epoch slab: fanout^non_bottom_stages must be <= 32768 so every "
-        "KSE delta fits the uint16 window");
-  }
-  return Status::OK();
+  return CheckedPow(fanout, non_bottom_levels - 1, &routes);
 }
 
 }  // namespace epoch

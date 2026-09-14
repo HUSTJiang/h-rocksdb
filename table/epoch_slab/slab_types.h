@@ -3,14 +3,13 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 //
-// Basic types of the KSE (Key Sequence Encoding) lookup plane
-// (docs/physical_sst_compaction_design.md section "KSE").
+// Basic types of the epoch point lookup plane
+// (docs/epoch_simple_unified_design.md "route 索引").
 //
-// A key's KSE is its absolute logical slot inside its route's partition
-// path, assigned once at flush time and never rewritten afterwards.
-// Scatter compaction preserves the physical meaning of every stored KSE;
-// sink compaction retires KSEs by deleting their keys from the route
-// Cuckoo index and advancing the per-route sink shift.
+// A key's per-route lookup identity is the 32-bit (fingerprint16, aux16)
+// pair stored in the route's Cuckoo index; the locator turns that identity
+// into the containing SST and the SST probe turns it into the entry. No
+// absolute slot, no window and no shift is ever stored.
 
 #pragma once
 
@@ -26,12 +25,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
-
-// KSE is stored as uint16_t. The decode window is the full 16-bit space
-// (65536); the fanout guard f^H <= 32768 plus backpressure keep every live
-// delta strictly below it.
-using KSE = uint16_t;
-constexpr uint64_t kKseWindow = 1ull << 16;
 
 // Lookup key material: (CFID, user key). Single-CF deployments still keep
 // the CFID in the hash input.
@@ -117,74 +110,22 @@ inline uint16_t TagFromHigh64(uint64_t high64, SlabTagMode /*mode*/) {
   return static_cast<uint16_t>(high64 >> 48);
 }
 
-// Result of one route Cuckoo probe.
-struct RouteCuckooHit {
-  bool found = false;
-  KSE kse = 0;
-};
-
-// Cuckoo probe result used by the index itself.
-struct SlabLookupResult {
-  bool found = false;  // tag match; verify at the SST level
-  KSE kse = 0;
-};
-
-// The true collision identity shared by the KSE route table and the
-// handle-locator route table (docs/route_cuckoo_collision_and_shrink_design.md
-// section 2, docs/handle_locator_design.md section 5.1). A reader probes
-// exactly the two candidate buckets b1 = FirstBucket(hash.low64) and
-// b2 = AlternateBucket(b1, tag/fingerprint), matching stored entries by the
-// 16-bit tag alone. Two keys are therefore indistinguishable by the main
-// table iff they share the tag AND the same *unordered* candidate bucket
-// pair; a key whose first bucket is the other key's alternate bucket lands
-// on the same pair (the alternate reflection is an involution). Same tag
-// with a different normalized pair is not a collision: the two keys never
-// share a probed bucket (an entry with tag t only ever lives inside its
-// own pair).
-struct CollisionGroupId {
-  uint16_t tag = 0;
-  uint64_t low_bucket = 0;   // min(b1, b2)
-  uint64_t high_bucket = 0;  // max(b1, b2)
-
-  bool operator==(const CollisionGroupId& other) const {
-    return tag == other.tag && low_bucket == other.low_bucket &&
-           high_bucket == other.high_bucket;
-  }
-  bool operator!=(const CollisionGroupId& other) const {
-    return !(*this == other);
-  }
-  bool operator<(const CollisionGroupId& other) const {
-    if (tag != other.tag) return tag < other.tag;
-    if (low_bucket != other.low_bucket) return low_bucket < other.low_bucket;
-    return high_bucket < other.high_bucket;
-  }
-};
-
-// 128-bit key identity as a value type (no per-key allocation on the
-// write hot path; SlabKeyHash packs into it directly). The packed 16-byte
-// string form (HashIdentityOf) is bit-identical and remains the index
-// Apply callback form; prefer this value type for all new batch code.
-struct KeyIdentity {
-  uint64_t lo = 0;
-  uint64_t hi = 0;
-  bool operator==(const KeyIdentity& o) const {
-    return lo == o.lo && hi == o.hi;
-  }
-};
-struct KeyIdentityHash {
-  size_t operator()(const KeyIdentity& h) const noexcept {
-    return static_cast<size_t>(h.lo * 0x9e3779b97f4a7c15ull ^ h.hi);
-  }
-};
-inline KeyIdentity IdentityOfHash(const SlabKeyHash& hash) {
-  return KeyIdentity{hash.low64, hash.high64};
+// Handle-index fingerprint shared by the online index and the side block
+// (G3-1): the tag with zero folded to one, so the all-zero slot keeps
+// meaning "empty" and every stored fingerprint is a valid placement input.
+inline uint16_t HandleFingerprint(uint64_t high64) {
+  const uint16_t fp = TagFromHigh64(high64, SlabTagMode::kAligned16);
+  return fp == 0 ? 1 : fp;
 }
-// Parses a 16-byte hash128 identity string (the index Apply callback form).
-inline bool IdentityOfString(const std::string& identity, KeyIdentity* out) {
-  if (identity.size() != 2 * sizeof(uint64_t)) return false;
-  std::memcpy(&out->lo, identity.data(), sizeof(out->lo));
-  std::memcpy(&out->hi, identity.data() + sizeof(out->lo), sizeof(out->hi));
-  return true;
+
+// Bucket-input aux shared by the online index and the side block (D-001):
+// the low 16 bits of high64. high64 is a uniform 64-bit word, so two
+// disjoint 16-bit slices (top = fingerprint, bottom = aux) are jointly
+// uniform: identity is 32 bits (fp16 + aux16) while the slot keeps only the
+// tag. Zero is a legal bucket input (it never participates in slot
+// comparison), so unlike the fingerprint there is no folding.
+inline uint16_t HandleAuxBits(uint64_t high64) {
+  return static_cast<uint16_t>(high64);
 }
 
 }  // namespace epoch

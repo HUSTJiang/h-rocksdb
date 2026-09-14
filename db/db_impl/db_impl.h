@@ -83,6 +83,7 @@ namespace epoch {
 class EpochEngine;
 class RouteStateManager;
 class EpochFlushContext;
+struct FlushPendingOutputGuard;
 }  // namespace epoch
 class TaskLimiterToken;
 class Version;
@@ -437,7 +438,7 @@ class DBImpl : public DB {
   virtual FileSystem* GetFileSystem() const override;
   using DB::GetOptions;
   virtual Options GetOptions(ColumnFamilyHandle* column_family) const override;
-  // Internal observability for KSE-engine validation tools.
+  // Internal observability for Epoch-engine validation tools.
   ROCKSDB_NAMESPACE::epoch::RouteStateManager* epoch_route_states() const;
   ROCKSDB_NAMESPACE::epoch::EpochEngine* epoch_engine() const {
     return epoch_engine_.get();
@@ -1247,7 +1248,8 @@ class DBImpl : public DB {
 
   // Initialize a brand new DB. The DB directory is expected to be empty before
   // calling it. Push new manifest file name into `new_filenames`.
-  Status NewDB(std::vector<std::string>* new_filenames);
+  Status NewDB(std::vector<std::string>* new_filenames,
+               const std::string* epoch_config = nullptr);
 
   // This is to be used only by internal rocksdb classes.
   static Status Open(const DBOptions& db_options, const std::string& name,
@@ -2309,6 +2311,13 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
 
   void SchedulePendingFlush(const FlushRequest& req);
 
+  // Queues a fresh flush for a CF whose previous flush batch aborted in the
+  // epoch writer gate (stale worker patch). The memtables were restored by
+  // MemTableList; this is what lets a synchronous DB::Flush() complete via
+  // the normal background path instead of waiting forever. Called with the
+  // DB mutex held by EpochEngine::CompleteFlushBatchLocked.
+  void ScheduleFlushRetry(ColumnFamilyData* cfd);
+
   void SchedulePendingCompaction(ColumnFamilyData* cfd);
   void SchedulePendingPurge(std::string fname, std::string dir_to_sync,
                             FileType type, uint64_t number, int job_id);
@@ -2997,6 +3006,7 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   std::unique_ptr<ROCKSDB_NAMESPACE::epoch::EpochEngine> epoch_engine_;
   friend class ROCKSDB_NAMESPACE::epoch::EpochEngine;
   friend class ROCKSDB_NAMESPACE::epoch::EpochFlushContext;
+  friend struct ROCKSDB_NAMESPACE::epoch::FlushPendingOutputGuard;
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

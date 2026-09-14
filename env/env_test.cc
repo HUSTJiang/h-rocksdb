@@ -3326,7 +3326,8 @@ TEST_F(CreateEnvTest, CreateCompositeEnv) {
   ASSERT_NE(env, Env::Default());
   ASSERT_TRUE(guard->AreEquivalent(options, copy.get(), &mismatch));
 
-  guard.reset(new CompositeEnvWrapper(nullptr, timed_fs, clock));
+  guard.reset(new CompositeEnvWrapper(nullptr, timed_fs, clock,
+                                      Env::Default()->GetThreadSystem()));
   ColumnFamilyOptions cf_opts;
   DBOptions db_opts;
   db_opts.env = guard.get();

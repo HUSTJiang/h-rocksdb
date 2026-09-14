@@ -3973,7 +3973,7 @@ class Benchmark {
         (name == Slice("readrandom") && FLAGS_epoch_slab)) {
       const bool epoch_workload = name == Slice("epochreadrandom");
       if (!epoch_workload) {
-        fprintf(stdout, "readrandom KSE diagnostics (epoch workload counters not applicable)\n");
+        fprintf(stdout, "readrandom epoch diagnostics (epoch workload counters not applicable)\n");
       }
       if (db_.db != nullptr) {
         auto* epoch_impl = static_cast<DBImpl*>(db_.db);
@@ -3995,7 +3995,7 @@ class Benchmark {
             bottom_files += snapshot->BottomCount(route);
           }
           fprintf(stdout,
-                  "kse engine=%p snapshots_files=%llu bottom_files=%llu "
+                  "epoch engine=%p snapshots_files=%llu bottom_files=%llu "
                   "max_partition_count=%llu compactions=%llu sinks=%llu "
                   "background_sinks=%llu lookup_file_calls=%llu fallback=%llu\n",
                   static_cast<void*>(engine),
@@ -4019,6 +4019,19 @@ class Benchmark {
                     static_cast<unsigned long long>(gm.get_probe_untrusted),
                     static_cast<unsigned long long>(gm.get_cuckoo_hit),
                     static_cast<unsigned long long>(gm.get_authoritative_miss));
+            fprintf(stdout,
+                    "epoch get_branches full_key_miss=%llu untrusted_fb=%llu "
+                    "partial_dirty_fb=%llu partial_clean=%llu "
+                    "fallback_sst_probes=%llu bottom_sst_probes=%llu\n",
+                    static_cast<unsigned long long>(
+                        gm.get_direct_probe_full_key_miss),
+                    static_cast<unsigned long long>(gm.get_untrusted_fallback),
+                    static_cast<unsigned long long>(
+                        gm.get_partial_dirty_fallback),
+                    static_cast<unsigned long long>(gm.get_partial_clean_lookup),
+                    static_cast<unsigned long long>(
+                        gm.get_fallback_sst_probes),
+                    static_cast<unsigned long long>(gm.get_bottom_sst_probes));
           }
           if (epoch::EpochGetProfEnabled()) {
             fprintf(stdout, "%s\n", epoch::EpochGetProfReport().c_str());
@@ -4033,20 +4046,24 @@ class Benchmark {
         auto* epoch_impl = static_cast<DBImpl*>(db_.db);
         auto* engine = epoch_impl->epoch_engine();
         if (engine != nullptr && engine->options().enable_epoch_slab) {
-          // Point-in-time: background scatter/sink may still be in flight.
+          // Drain epoch workers before sampling metrics. Scatter is an
+          // asynchronous file build; sampling while it is still running
+          // under-reports both its count and elapsed time.
+          Status drain_status = engine->WaitForCompactionDrain(10 * 60 * 1000);
+          if (!drain_status.ok()) {
+            fprintf(stderr, "epoch metrics drain failed: %s\n",
+                    drain_status.ToString().c_str());
+          }
           const epoch::EpochEngineMetrics wm = engine->GetMetrics();
           fprintf(stdout,
-                  "epoch write flush_count=%llu clone_ms=%.1f route_apply_ms=%.1f "
-                  "manifest_encode_ms=%.1f encodes=%llu\n",
+                  "epoch write flush_count=%llu clone_ms=%.1f route_apply_ms=%.1f\n",
                   static_cast<unsigned long long>(wm.flush_count),
                   wm.flush_snapshot_clone_ns / 1e6,
-                  wm.flush_route_apply_ns / 1e6,
-                  wm.manifest_encode_ns / 1e6,
-                  static_cast<unsigned long long>(wm.manifest_encode_count));
+                  wm.flush_route_apply_ns / 1e6);
           fprintf(stdout,
                   "epoch write jobs scatter=%llu/%.1fms sink=%llu/%.1fms "
                   "run_ms=%.1f install=%llu/%.1fms in=%.1fMB out=%.1fMB "
-                  "trivial=%llu meta=%llu manifest=%.1fMB backpressure_ms=%.1f\n",
+                  "backpressure_ms=%.1f\n",
                   static_cast<unsigned long long>(wm.scatter_job_count),
                   wm.scatter_job_ns / 1e6,
                   static_cast<unsigned long long>(wm.sink_job_count),
@@ -4056,14 +4073,10 @@ class Benchmark {
                   wm.install_ns / 1e6,
                   wm.job_input_sst_bytes / 1048576.0,
                   wm.job_output_sst_bytes / 1048576.0,
-                  static_cast<unsigned long long>(wm.trivial_move_count),
-                  static_cast<unsigned long long>(wm.metadata_only_count),
-                  wm.manifest_bytes / 1048576.0,
                   wm.output_backpressure_ns / 1e6);
           fprintf(stdout,
-                  "epoch write install split apply_ms=%.1f encode_ms=%.1f "
-                  "logapply_ms=%.1f\n",
-                  wm.install_apply_ns / 1e6, wm.install_encode_ns / 1e6,
+                  "epoch write install split apply_ms=%.1f logapply_ms=%.1f\n",
+                  wm.install_apply_ns / 1e6,
                   wm.install_logapply_ns / 1e6);
           fprintf(stdout,
                   "epoch write install apply split scatter_ms=%.1f sink_ms=%.1f\n",
@@ -4074,8 +4087,8 @@ class Benchmark {
                   wm.install_resolve_ns / 1e6, wm.install_sinkloop_ns / 1e6);
           fprintf(stdout,
                   "epoch write cow levels=%llu pdirs=%llu plists=%llu "
-                  "bottom=%llu route=%llu tomb=%llu seal=%llu scatter=%llu "
-                  "evict=%llu rebuild_ok=%llu grow=%llu sinks=%llu bgsinks=%llu\n",
+                  "bottom=%llu route=%llu tomb=%llu evict=%llu "
+                  "rebuild_ok=%llu grow=%llu sinks=%llu bgsinks=%llu\n",
                   static_cast<unsigned long long>(wm.cow_levels_copied),
                   static_cast<unsigned long long>(
                       wm.cow_partition_directories_copied),
@@ -4084,8 +4097,6 @@ class Benchmark {
                   static_cast<unsigned long long>(wm.bottom_chunks_copied),
                   static_cast<unsigned long long>(wm.route_chunks_copied),
                   static_cast<unsigned long long>(wm.tombstone_list_copied),
-                  static_cast<unsigned long long>(wm.prestage_seal_count),
-                  static_cast<unsigned long long>(wm.prestage_scatter_count),
                   static_cast<unsigned long long>(wm.eviction_count),
                   static_cast<unsigned long long>(wm.rebuild_success),
                   static_cast<unsigned long long>(wm.grow_success),
@@ -4945,6 +4956,17 @@ class Benchmark {
     // ordinary process restarts.
     if (FLAGS_epoch_slab) {
       opts->compaction_style = kCompactionStyleLevel;
+      // Epoch owns the flush/merge pipeline. Keep enough immutable memtables
+      // and background workers in flight that the foreground writer is not
+      // serialized behind a single flush. These are the long-standing
+      // benchmark defaults used by benchmark.sh; apply them here too because
+      // InitializeOptionsGeneral() otherwise copies db_bench's small generic
+      // defaults (two write buffers) over the epoch configuration.
+      FLAGS_max_write_buffer_number =
+          std::max(FLAGS_max_write_buffer_number, 8);
+      FLAGS_max_background_jobs = std::max(FLAGS_max_background_jobs, 8);
+      FLAGS_max_background_flushes =
+          std::max(FLAGS_max_background_flushes, 4);
       // Epoch compaction owns L0 movement.  Do not let the ordinary L0 file-count
       // backpressure throttle writers while compaction is draining its queue.
       // The compaction worker is the only mechanism that reduces these files.
@@ -4954,15 +4976,15 @@ class Benchmark {
       // update those sources as well so the epoch setting is not overwritten.
       FLAGS_level0_slowdown_writes_trigger = 400000000;
       FLAGS_level0_stop_writes_trigger = 400000000;
-      // KSE engine replaces background compaction and requires this.
+      // The epoch engine replaces background compaction and requires this.
       opts->disable_auto_compactions = true;
       FLAGS_disable_auto_compactions = true;
       opts->epoch_slab_options.enable_epoch_system = true;
       opts->epoch_slab_options.enable_epoch_slab = true;
       opts->epoch_slab_options.fanout = 4;
-      // Benchmark topology: fanout=4 with two non-bottom stages
-      // (16 routes).
-      opts->epoch_slab_options.non_bottom_stages = 2;
+      // Benchmark topology: fanout=4 with three non-bottom stages
+      // (stage partitions 1-4-16, 16 bottom routes).
+      opts->epoch_slab_options.non_bottom_stages = 3;
       // Benchmark the compaction implementation without an artificial pending
       // group throttle; L0 and epoch-window limits are handled by the compaction
       // scheduler itself and must not turn into writer stalls here.
@@ -4971,22 +4993,21 @@ class Benchmark {
       // evaluation; eviction/secondary-cache policy is a separate phase.
       opts->epoch_slab_options.slab_memory_capacity_bytes = 0;
       opts->epoch_slab_options.route_capacity_limit = 0;
-      // Benchmark-requested route Cuckoo initial capacity C0 (1M entries).
-      // 524288 keeps 250K/route at 47% load (no grow) for 4M uniform.
-      opts->epoch_slab_options.route_initial_capacity = 524288;
+      // Benchmark-requested route Cuckoo initial capacity C0.  The 8M/8
+      // workload uses 16 routes (about 500K keys/route); C0 = 1M keeps the
+      // read-path footprint small (docs section 7.3 A/B: same throughput and
+      // fewer page faults than 4M) while staying above the per-route key
+      // count, so the capacity monitor never grows during the benchmark.
+      opts->epoch_slab_options.route_initial_capacity = 1 << 20;
       opts->epoch_slab_options.route_target_load_factor_pct = 90;
-      // Prestage ENABLED for this benchmark run (per request): every flush
-      // produces one unpartitioned PreStage SST; scatter after fanout=4.
-      opts->epoch_slab_options.enable_epoch_prestage_buffer = true;
       // Uniform load: reverse the 8-byte integer prefix so the varying low
       // bytes become the leading bytes that PartitionMap (ordered, uniform
       // 1B split) uses. Without this all 4M sequential keys have leading
       // 0x00 and collapse to route 0.
       FLAGS_reverse_key_bytes = true;
-      // Window working set at 4 MiB memtables is ~4 x 44K ~= 175K keys;
-      // 256 Ki entries stay under the 80% predictive-growth watermark while
-      // shrinking the Cuckoo table 32x for read-locality.
-      opts->epoch_slab_options.prestage_cuckoo_initial_capacity = 262144;
+      // The benchmark fixes target_file_size_base = 4 MiB; the epoch
+      // output-size limit follows the same flag so compaction and flush
+      // outputs stay aligned.
       opts->epoch_slab_options.target_file_size = FLAGS_target_file_size_base;
       // Use the full 16-bit tag within the fixed 4 B/key retrieval budget.
       // The packed-12 layout creates avoidable false-positive direct hits,
@@ -8480,8 +8501,9 @@ class Benchmark {
   void WaitForCompactionHelper(DBWithColumnFamilies& db) {
     // Epoch's mandatory closure criterion is metadata-driven. Ensure every
     // non-bottom partition is below fanout before joining the ordinary
-    // RocksDB pending/running-job wait below. Partial H-1 queues are left for
+    // RocksDB flush/running-job wait below. Partial H-1 queues are left for
     // the opportunistic low-load sink scheduler.
+    bool epoch_drained = false;
     if (FLAGS_epoch_slab) {
       auto* impl = static_cast<DBImpl*>(db.db);
       if (impl->epoch_engine() != nullptr) {
@@ -8492,16 +8514,23 @@ class Benchmark {
                   es.ToString().c_str());
           exit(1);
         }
+        epoch_drained = true;
       }
     }
     // This is an imperfect way of waiting for compaction. The loop and sleep
     // is done because a thread that finishes a compaction job should get a
     // chance to pickup a new compaction job.
-
+    //
+    // kCompactionPending is a picker-score predicate that is not maintained
+    // for an epoch column family (the vanilla scheduler never runs epoch
+    // compactions), so it must not gate the wait once the epoch drain is
+    // complete.
     std::vector<std::string> keys = {DB::Properties::kMemTableFlushPending,
                                      DB::Properties::kNumRunningFlushes,
-                                     DB::Properties::kCompactionPending,
                                      DB::Properties::kNumRunningCompactions};
+    if (!epoch_drained) {
+      keys.push_back(DB::Properties::kCompactionPending);
+    }
 
     fprintf(stdout, "waitforcompaction(%s): started\n",
             db.db->GetName().c_str());
