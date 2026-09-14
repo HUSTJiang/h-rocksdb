@@ -119,9 +119,13 @@ uint32_t RouteHandleIndex::CompactSignature(uint16_t fingerprint,
 bool RouteHandleIndex::FindPayload(const SlabKeyHash& hash,
                                    uint16_t fingerprint, uint64_t* slot_index,
                                    bool* in_stash) const {
+  // The stash signature is only consumed by the (bounded) overflow probe;
+  // skipping the mix on the common empty-stash table is semantics-free.
+  const uint32_t signature =
+      core_.StashEntries() != 0 ? Signature(hash) : 0;
   return core_.Find(BucketInputFromAux(HandleAuxBits(hash.high64)),
                     fingerprint, FingerprintMatchBits(fingerprint),
-                    kFingerprintMatchMask, Signature(hash), slot_index,
+                    kFingerprintMatchMask, signature, slot_index,
                     in_stash);
 }
 
@@ -129,8 +133,10 @@ bool RouteHandleIndex::FindPayloadBuckets(const SlabKeyHash& hash,
                                           uint16_t fingerprint, uint64_t b1,
                                           uint64_t b2, uint64_t* slot_index,
                                           bool* in_stash) const {
+  const uint32_t signature =
+      core_.StashEntries() != 0 ? Signature(hash) : 0;
   return core_.FindBuckets(FingerprintMatchBits(fingerprint),
-                           kFingerprintMatchMask, Signature(hash), b1, b2,
+                           kFingerprintMatchMask, signature, b1, b2,
                            slot_index, in_stash);
 }
 

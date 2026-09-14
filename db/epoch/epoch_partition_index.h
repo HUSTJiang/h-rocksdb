@@ -142,6 +142,31 @@ class EpochSnapshot {
                : nullptr;
   }
 
+  // Pre-resolved per-route read view: raw pointers into this snapshot's
+  // immutable projection objects plus POD flags, so the Get hot path does
+  // not walk RouteState -> RouteProjection -> member shared_ptr chains per
+  // probe. Built exactly once by RefreshReadViews() on the publication gate
+  // and immutable afterwards (the pointed-to objects are owned by the route
+  // states, so they live as long as this snapshot). A snapshot that was
+  // never refreshed (unpublished candidate) reports route_present=false.
+  struct RouteReadView {
+    const RouteHandleIndex* cuckoo = nullptr;
+    const LocatorDirectory* locator = nullptr;
+    const DirtyBucketBitset* dirty = nullptr;
+    const RouteRangeEvidence* range = nullptr;
+    uint8_t trust = 0;  // RouteTrustState
+    bool route_present = false;
+    bool point_fast_path = false;
+    bool location_complete = false;
+    bool range_complete = false;
+    bool has_range_fragments = false;
+  };
+  void RefreshReadViews() const;
+  const RouteReadView& read_view(uint64_t route) const {
+    static const RouteReadView kEmpty;
+    return route < read_views_.size() ? read_views_[route] : kEmpty;
+  }
+
   // Deep-ish copy: shares unchanged per-partition lists (COW semantics).
   std::shared_ptr<EpochSnapshot> Clone() const;
 
@@ -198,6 +223,9 @@ class EpochSnapshot {
   mutable std::mutex file_index_mutex_;
   mutable std::atomic<std::unordered_map<uint64_t, const SstRef*>*>
       file_index_{nullptr};
+  // Per-route read views; refreshed once on the publication gate. Mutable so
+  // the const publication path can fill it before the snapshot is exposed.
+  mutable std::vector<RouteReadView> read_views_;
 };
 
 // Compaction plans over a snapshot.

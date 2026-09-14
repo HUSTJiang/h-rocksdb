@@ -123,7 +123,7 @@ class SampledAddBatch {
     uint64_t pending = 0;
   };
   static constexpr size_t kSlots = 32;
-  static constexpr uint64_t kFlushAt = 32;
+  static constexpr uint64_t kFlushAt = 256;
 
   static void Flush(Slot& s) {
     if (s.pending != 0 && s.counter != nullptr) {
@@ -173,9 +173,19 @@ namespace {
 
 std::atomic<uint64_t> g_epoch_lookup_file_calls{0};
 std::atomic<uint64_t> g_epoch_fallback_gets{0};
-const bool kCollectLookupFileStats =
-    std::getenv("EPOCH_SLAB_COLLECT_STATS") != nullptr;
-const bool kEpochGetProfEnabled = std::getenv("EPOCH_GET_PROF") != nullptr;
+// Diagnostics-only switches. Both are compile-time off unless the
+// corresponding define is set, so the read hot path carries no runtime
+// branch (a per-Get global load) for either of them.
+#if defined(EPOCH_SLAB_COLLECT_STATS) || defined(EPOCH_SLAB_COLLECT_STATS_BUILD)
+constexpr bool kCollectLookupFileStats = true;
+#else
+constexpr bool kCollectLookupFileStats = false;
+#endif
+#if defined(EPOCH_GET_PROF) || defined(EPOCH_GET_PROF_BUILD)
+constexpr bool kEpochGetProfEnabled = true;
+#else
+constexpr bool kEpochGetProfEnabled = false;
+#endif
 
 // Get fast-path rdtsc stage profiler (EPOCH_GET_PROF=1). Pure diagnostics:
 // every mark/add pair compiles to a single branch when the env var is unset.
@@ -387,9 +397,11 @@ void ResetEpochFallbackGets() {
 
 
 
-bool EpochGetProfEnabled() { return kEpochGetProfEnabled; }
-uint64_t EpochGetProfStart() { return EpochGetProfMark(); }
-void EpochGetProfTotal(uint64_t t0) { EpochGetProfAdd(0, t0); }
+#if defined(EPOCH_GET_PROF_BUILD) || defined(EPOCH_GET_PROF)
+bool EpochGetProfEnabledImpl() { return kEpochGetProfEnabled; }
+uint64_t EpochGetProfStartImpl() { return EpochGetProfMark(); }
+void EpochGetProfTotalImpl(uint64_t t0) { EpochGetProfAdd(0, t0); }
+#endif
 std::string EpochGetProfReport() {
   static const char* kNames[10] = {
       "total", "ctor", "mem", "assign", "tomb", "routecore", "findbottom",
@@ -850,6 +862,9 @@ void EpochEngine::EndEpochInstallLocked() {
 void EpochEngine::PublishSnapshotLocked(
     std::shared_ptr<const EpochSnapshot> next) {
   db_->mutex_.AssertHeld();
+  // Freeze the per-route read views before the snapshot becomes visible:
+  // the Get hot path reads only these raw pointers and POD flags.
+  next->RefreshReadViews();
   // The column family's SuperVersion-bound view and the writer-visible
   // latest pointer are updated together under the DB mutex, so every
   // SuperVersion assembled from this point on pairs the new Version with
@@ -2971,7 +2986,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   }
   const uint64_t t_assign = EpochGetProfMark();
   const uint64_t route = partition_map_.AssignStableRoute(key);
-  const RouteState* rstate = snap->route_state(route);
+  const EpochSnapshot::RouteReadView& route_view = snap->read_view(route);
 
   // Heap-free slab lookup key: built once for the Get. The slab key hash is
   // memoized per seed; the route table hash seed is fixed for the DB.
@@ -3055,26 +3070,20 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   };
 
   // 2. Route range evidence establishes the covering tombstone watermark.
-  // The projection is the sole source of covering-range evidence.  A missing
-  // projection is a local evidence gap and forces the route-local fallback;
-  // no auxiliary tombstone log is consulted.
+  // The projection is the sole source of covering-range evidence; an empty
+  // fragment list (the steady state without range tombstones) needs no call.
   const uint64_t t_tomb = EpochGetProfMark();
-  if (rstate != nullptr && rstate->projection != nullptr &&
-      rstate->projection->range != nullptr) {
+  if (route_view.has_range_fragments) {
     st.max_covering_tombstone_seq =
         std::max(st.max_covering_tombstone_seq,
-                 rstate->projection->range->CoveringSequence(
-                     key, *st.ucmp, snapshot));
-  } else {
-    // The new protocol has no tombstone log fallback. Missing range evidence
-    // is a local trust loss; the route walk remains the correctness path.
+                 route_view.range->CoveringSequence(key, *st.ucmp, snapshot));
   }
   EpochGetProfAdd(4, t_tomb);
 
   bool need_fallback = false;
   bool checked_bottom = false;
 
-  if (rstate == nullptr) {
+  if (!route_view.route_present) {
     // The route has no usable projection. This is either an empty route or a
     // locally damaged side-block image; in both cases the route-local FIFO
     // fallback below remains the correctness path.
@@ -3089,11 +3098,9 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
     bool fast_path = false;
     const RouteHandleIndex* index = nullptr;
     const LocatorDirectory* locator = nullptr;
-    if (rstate->projection != nullptr &&
-        rstate->projection->point_fast_path() &&
-        rstate->projection->location_complete()) {
-      index = rstate->projection->cuckoo.get();
-      locator = rstate->projection->location->locator.get();
+    if (route_view.point_fast_path && route_view.location_complete) {
+      index = route_view.cuckoo;
+      locator = route_view.locator;
     }
     if (__builtin_expect(index != nullptr && locator != nullptr, 1)) {
       const uint64_t t_rc = EpochGetProfMark();
@@ -3102,13 +3109,8 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
       uint64_t b2 = 0;
       index->CandidateBuckets(hash, &b1, &b2);
       const RouteTrustState trust =
-          rstate->projection != nullptr
-              ? rstate->projection->trust
-              : rstate->trust_state;
-      const auto& dirty =
-          rstate->projection != nullptr
-              ? rstate->projection->dirty_buckets
-              : rstate->dirty_buckets;
+          static_cast<RouteTrustState>(route_view.trust);
+      const DirtyBucketBitset* dirty = route_view.dirty;
       fast_path = RouteFastPathUsable(
           trust, dirty != nullptr && dirty->Test(b1),
           dirty != nullptr && dirty->Test(b2));
@@ -3144,13 +3146,14 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           if (__builtin_expect(loc.state == HandleLocatorState::kFile &&
                                    loc.file_number != 0,
                                1)) {
-            // An exact-group hit names the key's authoritative file: the
-            // SST-level full-key check still runs, but the bloom pre-filter
-            // is pure overhead there (it almost always reports "maybe
-            // present"), so it is skipped. Fingerprint candidates keep the
-            // filter (false positives are common in the 16-bit space).
-            const bool skip_filters =
-                probe.kind == HandleProbe::Kind::kExactHit;
+            // The Cuckoo/locator resolves only non-bottom SSTs, and this
+            // trusted hit names the identity's authoritative file (or a
+            // 16-bit fingerprint candidate; observed false-positive rate
+            // 112/4.98M). The SST-level full-key check still arbitrates, so
+            // the bloom pre-filter is pure overhead here: it would almost
+            // always report "maybe present" for a fingerprint hit, and a
+            // rare false positive only costs one extra index/data read.
+            const bool skip_filters = true;
             bool probed = false;
             s = probe_file_number(loc.file_number, skip_filters, &probed);
             if (!s.ok() && !s.IsNotFound()) return s;
@@ -3190,9 +3193,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           // watermark cannot be established, so the Cuckoo miss must NOT be
           // treated as authoritative - only the native tombstone-aware
           // route-local fallback may decide.
-          const bool range_ready =
-              rstate->projection != nullptr &&
-              rstate->projection->range_complete();
+          const bool range_ready = route_view.range_complete;
           if (!range_ready) {
             SampledAdd(&metrics_.get_probe_untrusted);
             need_fallback = true;

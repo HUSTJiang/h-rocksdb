@@ -438,27 +438,88 @@ class Cuckoo32Core {
 
   bool FindInBuckets(uint32_t match_bits, uint32_t match_mask, uint64_t first,
                      uint64_t second, uint64_t* index, bool* in_stash) const {
-    for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
-      const uint64_t idx = SlotIndex(first, i);
-      const uint32_t entry = LoadSlot(idx);
-      if (entry != 0 && (entry & match_mask) == match_bits) {
-        *index = idx;
-        *in_stash = false;
+    const uint8_t* first_bytes = LoadBucketBytes(first);
+    if (MatchBucketBytes(first_bytes, first, match_bits, match_mask, index,
+                         in_stash)) {
+      return true;
+    }
+    if (second != first) {
+      const uint8_t* second_bytes = LoadBucketBytes(second);
+      if (MatchBucketBytes(second_bytes, second, match_bits, match_mask, index,
+                           in_stash)) {
         return true;
       }
     }
-    if (second != first) {
+    return false;
+  }
+
+  bool MatchBucketBytes(const uint8_t* p, uint64_t bucket,
+                        uint32_t match_bits, uint32_t match_mask,
+                        uint64_t* index, bool* in_stash) const {
+    if (p == nullptr) return false;
+    if (kEntryBytes == 3) {
+      // A 12-byte bucket is two in-bounds unaligned loads (offset <= 180,
+      // 180 + 12 == 192). Peel the four 24-bit entries in registers.
+      uint64_t lo = 0;
+      uint32_t hi = 0;
+      std::memcpy(&lo, p, sizeof(lo));
+      std::memcpy(&hi, p + sizeof(lo), sizeof(hi));
+      const uint32_t e0 = static_cast<uint32_t>(lo & 0xffffffu);
+      const uint32_t e1 = static_cast<uint32_t>((lo >> 24) & 0xffffffu);
+      const uint32_t e2 = static_cast<uint32_t>(
+          ((lo >> 48) | (static_cast<uint64_t>(hi) << 16)) & 0xffffffu);
+      const uint32_t e3 = static_cast<uint32_t>(hi >> 8);
+      const uint32_t entries[kSlotsPerBucket] = {e0, e1, e2, e3};
       for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
-        const uint64_t idx = SlotIndex(second, i);
-        const uint32_t entry = LoadSlot(idx);
+        const uint32_t entry = entries[i];
         if (entry != 0 && (entry & match_mask) == match_bits) {
-          *index = idx;
+          *index = SlotIndex(bucket, i);
           *in_stash = false;
           return true;
         }
       }
+      return false;
+    }
+    for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
+      const uint8_t* q = p + i * kEntryBytes;
+      uint32_t entry = 0;
+      for (uint32_t b = 0; b < kEntryBytes; ++b) {
+        entry |= static_cast<uint32_t>(q[b]) << (8 * b);
+      }
+      if (entry != 0 && (entry & match_mask) == match_bits) {
+        *index = SlotIndex(bucket, i);
+        *in_stash = false;
+        return true;
+      }
     }
     return false;
+  }
+
+  // Resolves one bucket's packed slot bytes with a single directory walk
+  // (the shared_ptr chase is the read path's dominant cost; four per-bucket
+  // slot probes must not pay it four times). A bucket never straddles a
+  // chunk because kChunkSlots is a multiple of kSlotsPerBucket, so the
+  // returned span is exactly kSlotsPerBucket * kEntryBytes bytes inside one
+  // chunk. Returns nullptr when the bucket is out of range or its directory
+  // path is missing (same empty-table semantics as LoadSlot).
+  const uint8_t* LoadBucketBytes(uint64_t bucket) const {
+    const uint64_t index = bucket * kSlotsPerBucket;
+    if (index >= slot_count_) return nullptr;
+    const uint32_t chunk = static_cast<uint32_t>(index / kChunkSlots);
+    const uint32_t leaf_index = (chunk >> 8) & 0xffu;
+    const uint32_t mid_index = (chunk >> 16) & 0xffu;
+    const uint32_t chunk_index = chunk & 0xffu;
+    const SlotRoot* root = mutable_slot_root_ != nullptr
+                               ? mutable_slot_root_.get()
+                               : slot_root_.get();
+    if (root == nullptr) return nullptr;
+    const auto& mid = root->mids[mid_index];
+    if (!mid) return nullptr;
+    const auto& leaf = mid->leaves[leaf_index];
+    if (!leaf) return nullptr;
+    const auto& value = leaf->chunks[chunk_index];
+    if (!value) return nullptr;
+    return (*value).bytes.data() + (index % kChunkSlots) * kEntryBytes;
   }
 
   uint64_t bucket_count_ = 0;
