@@ -253,7 +253,9 @@ Status FreshRouteProjectionBuilder::Build(
     }
   }
 
-  RouteHandleIndex::ApplyContext ctx; ctx.failures = &failures;
+  RouteHandleIndex::ApplyContext ctx;
+  ctx.failures = &failures;
+  ctx.identities_unique = true;
   // The resident table holds at most `Capacity()` identities. A route whose
   // live evidence exceeds its committed tier (for example a bulked recovery
   // flush of a cold route) cannot admit the overflow: attempting the insert
@@ -435,6 +437,7 @@ Status DeltaRouteProjectionBuilder::Build(
   if (index != nullptr) {
     RouteHandleIndex::ApplyContext context;
     context.failures = &failures;
+    context.identities_unique = true;
     // Same admission bound as the fresh builder: a full route table cannot
     // hold the new identities, so admit only the free tier entries and mark
     // the overflow's candidate pairs dirty rather than paying a failed

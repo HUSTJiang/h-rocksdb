@@ -32,6 +32,7 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 #include "rocksdb/rocksdb_namespace.h"
 
@@ -81,10 +82,13 @@ class Cuckoo32Core {
   void CopyStateFrom(const Cuckoo32Core& other) {
     bucket_count_ = other.bucket_count_;
     slot_count_ = other.slot_count_;
-    slot_root_ = other.slot_root_;
-    stash_root_ = other.stash_root_;
+    slots_ = other.slots_;
+    stash_ = other.stash_;
     entry_count_ = other.entry_count_;
     stash_entries_ = other.stash_entries_;
+    mutable_slots_.clear();
+    mutable_stash_.clear();
+    mutating_ = false;
   }
 
   uint64_t NumEntries() const { return entry_count_; }
@@ -191,21 +195,9 @@ class Cuckoo32Core {
 
   uint32_t LoadSlot(uint64_t index) const {
     if (index >= slot_count_) return 0;
-    const uint32_t chunk = static_cast<uint32_t>(index / kChunkSlots);
-    const uint32_t leaf_index = (chunk >> 8) & 0xffu;
-    const uint32_t mid_index = (chunk >> 16) & 0xffu;
-    const uint32_t chunk_index = chunk & 0xffu;
-    const SlotRoot* root = mutable_slot_root_ != nullptr
-                               ? mutable_slot_root_.get()
-                               : slot_root_.get();
-    if (root == nullptr) return 0;
-    const auto& mid = root->mids[mid_index];
-    if (!mid) return 0;
-    const auto& leaf = mid->leaves[leaf_index];
-    if (!leaf) return 0;
-    const auto& value = leaf->chunks[chunk_index];
-    if (!value) return 0;
-    const uint8_t* p = (*value).bytes.data() + (index % kChunkSlots) * kEntryBytes;
+    const uint8_t* base = SlotBytesBase();
+    if (base == nullptr) return 0;
+    const uint8_t* p = base + index * kEntryBytes;
     uint32_t entry = 0;
     for (uint32_t i = 0; i < kEntryBytes; ++i) {
       entry |= static_cast<uint32_t>(p[i]) << (8 * i);
@@ -215,111 +207,56 @@ class Cuckoo32Core {
 
   uint64_t LoadStash(uint32_t index) const {
     if (index >= kStashSlots) return 0;
-    const uint32_t chunk = index / kChunkSlots;
-    const uint32_t leaf_index = (chunk >> 8) & 0xffu;
-    const uint32_t mid_index = (chunk >> 16) & 0xffu;
-    const uint32_t chunk_index = chunk & 0xffu;
-    const StashRoot* root = mutable_stash_root_ != nullptr
-                                ? mutable_stash_root_.get()
-                                : stash_root_.get();
-    if (root == nullptr) return 0;
-    const auto& mid = root->mids[mid_index];
-    if (!mid) return 0;
-    const auto& leaf = mid->leaves[leaf_index];
-    if (!leaf) return 0;
-    const auto& value = leaf->chunks[chunk_index];
-    return value ? (*value).values[index % kChunkSlots] : 0;
+    if (mutating_) {
+      return index < mutable_stash_.size() ? mutable_stash_[index] : 0;
+    }
+    return stash_ != nullptr && index < stash_->size() ? (*stash_)[index] : 0;
   }
 
   void StoreSlot(uint64_t index, uint32_t value) {
-    if (mutable_slot_root_ == nullptr) {
-      mutable_slot_root_ = slot_root_ ? std::make_shared<SlotRoot>(*slot_root_)
-                                      : std::make_shared<SlotRoot>();
-    }
-    const uint32_t chunk = static_cast<uint32_t>(index / kChunkSlots);
-    const uint32_t leaf_index = (chunk >> 8) & 0xffu;
-    const uint32_t mid_index = (chunk >> 16) & 0xffu;
-    const uint32_t chunk_index = chunk & 0xffu;
-    auto& mid = mutable_slot_mids_[mid_index];
-    if (!mid) {
-      const auto old = slot_root_ ? slot_root_->mids[mid_index] : nullptr;
-      mid = old ? std::make_shared<SlotMid>(*old) : std::make_shared<SlotMid>();
-      mutable_slot_root_->mids[mid_index] = mid;
-    }
-    const uint32_t leaf_key = (mid_index << 8) | leaf_index;
-    auto& leaf = mutable_slot_leaves_[leaf_key];
-    if (!leaf) {
-      const auto old = mid->leaves[leaf_index];
-      leaf = old ? std::make_shared<SlotLeaf>(*old) : std::make_shared<SlotLeaf>();
-      mid->leaves[leaf_index] = leaf;
-    }
-    auto& copy = mutable_slot_copies_[chunk];
-    if (!copy) {
-      const auto old = leaf->chunks[chunk_index];
-      copy = old ? std::make_shared<SlotChunk>(*old) : std::make_shared<SlotChunk>();
-      leaf->chunks[chunk_index] = copy;
-    }
-    uint8_t* p = copy->bytes.data() + (index % kChunkSlots) * kEntryBytes;
+    if (index >= slot_count_) return;
+    if (!mutating_) BeginMutation();
+    uint8_t* p = mutable_slots_.data() + index * kEntryBytes;
     for (uint32_t i = 0; i < kEntryBytes; ++i) {
       p[i] = static_cast<uint8_t>(value >> (8 * i));
     }
   }
 
   void StoreStash(uint32_t index, uint64_t value) {
-    if (mutable_stash_root_ == nullptr) {
-      mutable_stash_root_ =
-          stash_root_ ? std::make_shared<StashRoot>(*stash_root_)
-                      : std::make_shared<StashRoot>();
-    }
-    const uint32_t chunk = index / kChunkSlots;
-    const uint32_t leaf_index = (chunk >> 8) & 0xffu;
-    const uint32_t mid_index = (chunk >> 16) & 0xffu;
-    const uint32_t chunk_index = chunk & 0xffu;
-    auto& mid = mutable_stash_mids_[mid_index];
-    if (!mid) {
-      const auto old = stash_root_ ? stash_root_->mids[mid_index] : nullptr;
-      mid = old ? std::make_shared<StashMid>(*old)
-                : std::make_shared<StashMid>();
-      mutable_stash_root_->mids[mid_index] = mid;
-    }
-    const uint32_t leaf_key = (mid_index << 8) | leaf_index;
-    auto& leaf = mutable_stash_leaves_[leaf_key];
-    if (!leaf) {
-      const auto old = mid->leaves[leaf_index];
-      leaf = old ? std::make_shared<StashLeaf>(*old)
-                 : std::make_shared<StashLeaf>();
-      mid->leaves[leaf_index] = leaf;
-    }
-    auto& copy = mutable_stash_copies_[chunk];
-    if (!copy) {
-      const auto old = leaf->chunks[chunk_index];
-      copy = old ? std::make_shared<StashChunk>(*old)
-                 : std::make_shared<StashChunk>();
-      leaf->chunks[chunk_index] = copy;
-    }
-    copy->values[index % kChunkSlots] = value;
+    if (index >= kStashSlots) return;
+    if (!mutating_) BeginMutation();
+    mutable_stash_[index] = value;
   }
 
+  // Starts a writer-private replica of the whole flat table. The published
+  // shared tables are never mutated; EndMutation moves the replica into a new
+  // immutable generation. One allocation + one sequential memcpy per touched
+  // route per delta replaces the former per-chunk shared_ptr churn
+  // (docs 7.5.1 W1).
   void BeginMutation() {
-    mutable_slot_root_.reset();
-    mutable_slot_mids_.clear();
-    mutable_slot_leaves_.clear();
-    mutable_slot_copies_.clear();
-    mutable_stash_root_.reset();
-    mutable_stash_mids_.clear();
-    mutable_stash_leaves_.clear();
-    mutable_stash_copies_.clear();
+    if (mutating_) return;
+    const size_t slot_bytes = static_cast<size_t>(slot_count_) * kEntryBytes;
+    mutable_slots_.resize(slot_bytes);
+    if (slot_bytes != 0 && slots_ != nullptr && !slots_->empty()) {
+      std::memcpy(mutable_slots_.data(), slots_->data(),
+                  std::min(slot_bytes, slots_->size()));
+    }
+    mutable_stash_.resize(kStashSlots, 0);
+    if (stash_ != nullptr && !stash_->empty()) {
+      std::memcpy(mutable_stash_.data(), stash_->data(),
+                  std::min(static_cast<size_t>(kStashSlots), stash_->size()) *
+                      sizeof(uint64_t));
+    }
+    mutating_ = true;
   }
 
   void EndMutation() {
-    if (mutable_slot_root_) slot_root_ = std::move(mutable_slot_root_);
-    if (mutable_stash_root_) stash_root_ = std::move(mutable_stash_root_);
-    mutable_slot_mids_.clear();
-    mutable_slot_leaves_.clear();
-    mutable_slot_copies_.clear();
-    mutable_stash_mids_.clear();
-    mutable_stash_leaves_.clear();
-    mutable_stash_copies_.clear();
+    if (!mutating_) return;
+    slots_ = std::make_shared<const std::vector<uint8_t>>(
+        std::move(mutable_slots_));
+    stash_ = std::make_shared<const std::vector<uint64_t>>(
+        std::move(mutable_stash_));
+    mutating_ = false;
   }
 
   uint64_t EstimatedBytes() const {
@@ -329,31 +266,11 @@ class Cuckoo32Core {
   }
 
  private:
-  struct SlotChunk {
-    std::array<uint8_t, kChunkSlots * kEntryBytes> bytes{};
-  };
-  struct StashChunk {
-    std::array<uint64_t, kChunkSlots> values{};
-  };
-
-  template <class Chunk>
-  struct DirectoryLeaf {
-    std::array<std::shared_ptr<const Chunk>, 256> chunks{};
-  };
-  template <class Chunk>
-  struct DirectoryMid {
-    std::array<std::shared_ptr<const DirectoryLeaf<Chunk>>, 256> leaves{};
-  };
-  template <class Chunk>
-  struct DirectoryRoot {
-    std::array<std::shared_ptr<const DirectoryMid<Chunk>>, 256> mids{};
-  };
-  using SlotLeaf = DirectoryLeaf<SlotChunk>;
-  using SlotMid = DirectoryMid<SlotChunk>;
-  using SlotRoot = DirectoryRoot<SlotChunk>;
-  using StashLeaf = DirectoryLeaf<StashChunk>;
-  using StashMid = DirectoryMid<StashChunk>;
-  using StashRoot = DirectoryRoot<StashChunk>;
+  // Flat immutable storage shared by every clone until a writer mutates.
+  const uint8_t* SlotBytesBase() const {
+    if (mutating_) return mutable_slots_.data();
+    return slots_ != nullptr ? slots_->data() : nullptr;
+  }
 
   bool InsertIntoBuckets(uint64_t first, uint64_t second, uint32_t payload) {
     for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
@@ -505,43 +422,26 @@ class Cuckoo32Core {
   const uint8_t* LoadBucketBytes(uint64_t bucket) const {
     const uint64_t index = bucket * kSlotsPerBucket;
     if (index >= slot_count_) return nullptr;
-    const uint32_t chunk = static_cast<uint32_t>(index / kChunkSlots);
-    const uint32_t leaf_index = (chunk >> 8) & 0xffu;
-    const uint32_t mid_index = (chunk >> 16) & 0xffu;
-    const uint32_t chunk_index = chunk & 0xffu;
-    const SlotRoot* root = mutable_slot_root_ != nullptr
-                               ? mutable_slot_root_.get()
-                               : slot_root_.get();
-    if (root == nullptr) return nullptr;
-    const auto& mid = root->mids[mid_index];
-    if (!mid) return nullptr;
-    const auto& leaf = mid->leaves[leaf_index];
-    if (!leaf) return nullptr;
-    const auto& value = leaf->chunks[chunk_index];
-    if (!value) return nullptr;
-    return (*value).bytes.data() + (index % kChunkSlots) * kEntryBytes;
+    const uint8_t* base = SlotBytesBase();
+    if (base == nullptr) return nullptr;
+    return base + index * kEntryBytes;
   }
 
   uint64_t bucket_count_ = 0;
   uint64_t slot_count_ = 0;
-  std::shared_ptr<const SlotRoot> slot_root_;
-  std::shared_ptr<const StashRoot> stash_root_;
+  // Flat immutable slot/stash generations. A writer copies the whole table
+  // once (BeginMutation) and mutates the private replica in place;
+  // EndMutation publishes it with a shared_ptr swap. Readers only ever see
+  // immutable tables, so no partially written chunk is observable.
+  std::shared_ptr<const std::vector<uint8_t>> slots_;
+  std::shared_ptr<const std::vector<uint64_t>> stash_;
   uint64_t entry_count_ = 0;
   uint64_t stash_entries_ = 0;
 
-  // Writer-only COW state; contains only the nodes/chunks touched by the
-  // current delta. Readers never inspect it.
-  std::shared_ptr<SlotRoot> mutable_slot_root_;
-  std::unordered_map<uint32_t, std::shared_ptr<SlotMid>> mutable_slot_mids_;
-  std::unordered_map<uint32_t, std::shared_ptr<SlotLeaf>> mutable_slot_leaves_;
-  std::unordered_map<uint32_t, std::shared_ptr<SlotChunk>>
-      mutable_slot_copies_;
-  std::shared_ptr<StashRoot> mutable_stash_root_;
-  std::unordered_map<uint32_t, std::shared_ptr<StashMid>> mutable_stash_mids_;
-  std::unordered_map<uint32_t, std::shared_ptr<StashLeaf>>
-      mutable_stash_leaves_;
-  std::unordered_map<uint32_t, std::shared_ptr<StashChunk>>
-      mutable_stash_copies_;
+  // Writer-only replica; non-empty only while mutating_.
+  std::vector<uint8_t> mutable_slots_;
+  std::vector<uint64_t> mutable_stash_;
+  bool mutating_ = false;
 };
 
 }  // namespace epoch

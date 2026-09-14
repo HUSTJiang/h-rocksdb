@@ -120,6 +120,13 @@ struct RouteState {
   // Monotonic per-route publication counter; the rebuild request dedup and
   // the catch-up chain are both expressed in generations.
   uint64_t generation = 0;
+  // Monotonic *whole-image replacement* counter (trust-loss reset, eviction,
+  // recovery/rebuild install). Ordinary delta publications (flush / scatter /
+  // sink) never bump it. In-flight deltas pin this value and abort only when a
+  // wholesale rebuild actually replaced the route image, so concurrent
+  // ordinary flushes cannot invalidate each other
+  // (docs/epoch_simple_unified_design.md 7.5.7).
+  uint64_t rebase_generation = 0;
   // Capacity token of the current Cuckoo generation (null iff cuckoo ==
   // nullptr or the table is unmanaged). Shared by every clone of this
   // generation; its destructor returns the capacity to the coordinator.

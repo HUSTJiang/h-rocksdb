@@ -99,6 +99,11 @@ class RouteHandleIndex {
 
   // Optional context of one Apply batch.
   struct ApplyContext {
+    // The caller already collapsed repeated compact identities (the projection
+    // builders do this while walking side sections). Skipping the internal
+    // identity map removes one hash container per key from the flush/rebuild
+    // commit path (docs 7.5.2 F1).
+    bool identities_unique = false;
     // Collects every attributable insertion failure instead of stopping at
     // the first one. Remaining changes are still applied after a failure so
     // the dirty marking covers exactly the keys that are missing.
