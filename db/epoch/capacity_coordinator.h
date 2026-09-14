@@ -33,7 +33,7 @@ namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
 // Admission class of one build reservation (docs/
-// route_cuckoo_collision_and_shrink_design.md section 12). Every class is
+// route_cuckoo_shrink_design.md section 12). Every class is
 // bounded by the hard limit; proactive builds are additionally bounded by
 // the rebuild watermark, while a shrink build may use the full hard limit
 // because its publication immediately releases the replaced generation's
@@ -142,7 +142,7 @@ class CapacityCoordinator
                                                  uint64_t capacity,
                                                  bool proactive_build);
   // Admission-classified variant (docs
-  // route_cuckoo_collision_and_shrink_design.md section 12): kShrink is
+  // route_cuckoo_shrink_design.md section 12): kShrink is
   // bounded by the hard limit only - it releases capacity on publication -
   // but like every class it may never push the accounted total past 100% Q.
   std::shared_ptr<CapacityToken> TryReserveBuild(uint64_t route,

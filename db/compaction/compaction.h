@@ -243,6 +243,12 @@ class Compaction {
   void SetAllowL0TargetSplit(bool value) { allow_l0_target_split_ = value; }
   bool allow_l0_target_split() const { return allow_l0_target_split_; }
 
+  // Epoch owns the physical merge lifecycle (scatter/sink) even though it
+  // uses CompactionJob as the SST writer. Keep those jobs out of vanilla
+  // compaction statistics and scheduling diagnostics.
+  void SetEpochCompaction(bool value) { epoch_compaction_ = value; }
+  bool is_epoch_compaction() const { return epoch_compaction_; }
+
   // Is the compaction compact to the last level
   bool is_last_level() const {
     return output_level_ == immutable_options_.num_levels - 1;
@@ -506,6 +512,7 @@ class Compaction {
   // bottom files can be rolled by target_file_size. Vanilla callers never
   // set this; default preserves the historical never-split-L0 behavior.
   bool allow_l0_target_split_ = false;
+  bool epoch_compaction_ = false;
   // Does this compaction include all sst files?
   const bool is_full_compaction_;
 

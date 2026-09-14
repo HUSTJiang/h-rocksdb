@@ -38,6 +38,7 @@
 #include "table/format.h"
 #include "table/internal_iterator.h"
 #include "table/unique_id_impl.h"
+#include "table/epoch_slab/route_side_block.h"
 #include "test_util/sync_point.h"
 #include "util/stop_watch.h"
 
@@ -478,6 +479,161 @@ Status BuildTable(
       file_checksum_func_name);
 
   return s;
+}
+
+Status BuildTableMulti(
+    const std::string& dbname, VersionSet* versions,
+    const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
+    const FileOptions& file_options, TableCache* table_cache,
+    InternalIterator* iter, const std::vector<uint64_t>& file_numbers,
+    const BuildTableLaneSelector& lane_selector,
+    std::vector<FileMetaData>* metas, std::vector<TableProperties>* properties,
+    std::vector<std::string>* side_blocks,
+    std::vector<SequenceNumber> snapshots,
+    SequenceNumber earliest_write_conflict_snapshot,
+    SequenceNumber job_snapshot, SnapshotChecker* snapshot_checker,
+    bool paranoid_file_checks, InternalStats* internal_stats,
+    IOStatus* io_status, const std::shared_ptr<IOTracer>& io_tracer,
+    const SeqnoToTimeMapping& seqno_to_time_mapping,
+    Env::IOPriority io_priority,
+    const std::vector<bool>* lane_emit_route_side_block,
+    const std::vector<size_t>* lane_rollover) {
+  if (file_numbers.empty() || !metas || !properties || !side_blocks ||
+      file_numbers.size() != metas->size() || metas->size() != properties->size() ||
+      properties->size() != side_blocks->size() || !lane_selector) {
+    return Status::InvalidArgument("invalid multi-table build arguments");
+  }
+  auto& ioptions = tboptions.ioptions;
+  auto& moptions = tboptions.moptions;
+  metas->assign(file_numbers.size(), FileMetaData());
+  properties->assign(file_numbers.size(), TableProperties());
+  side_blocks->assign(file_numbers.size(), std::string());
+  std::vector<std::unique_ptr<WritableFileWriter>> writers(file_numbers.size());
+  std::vector<TableBuilder*> builders(file_numbers.size(), nullptr);
+  std::vector<bool> nonempty(file_numbers.size(), false);
+  std::vector<std::string> names(file_numbers.size());
+  FileSystem* fs = db_options.fs.get();
+  if (!fs) return Status::IOError("missing filesystem");
+  Status s;
+  auto create_lane = [&](size_t i) -> Status {
+    (*metas)[i].fd = FileDescriptor(file_numbers[i], 0, 0);
+    names[i] = TableFileName(ioptions.cf_paths, file_numbers[i], 0);
+    std::unique_ptr<FSWritableFile> file;
+    IOStatus ios = NewWritableFile(fs, names[i], &file, file_options);
+    if (!ios.ok()) return ios;
+    file->SetIOPriority(io_priority);
+    writers[i].reset(new WritableFileWriter(
+        std::move(file), names[i], file_options, ioptions.clock, io_tracer,
+        ioptions.stats, ioptions.listeners,
+        ioptions.file_checksum_gen_factory.get(), false, false));
+    TableBuilderOptions lane_opts(
+        tboptions.ioptions, tboptions.moptions, tboptions.internal_comparator,
+        tboptions.int_tbl_prop_collector_factories, tboptions.compression_type,
+        tboptions.compression_opts, tboptions.column_family_id,
+        tboptions.column_family_name, tboptions.level_at_creation,
+        tboptions.is_bottommost, tboptions.reason, tboptions.oldest_key_time,
+        tboptions.file_creation_time, tboptions.db_id, tboptions.db_session_id,
+        tboptions.target_file_size, file_numbers[i]);
+    if (lane_emit_route_side_block != nullptr &&
+        i < lane_emit_route_side_block->size()) {
+      lane_opts.epoch_emit_route_side_block =
+          (*lane_emit_route_side_block)[i];
+    }
+    builders[i] = NewTableBuilder(lane_opts, writers[i].get());
+    return Status::OK();
+  };
+  auto* ucmp = tboptions.internal_comparator.user_comparator();
+  MergeHelper merge(db_options.env, ucmp, ioptions.merge_operator.get(), nullptr,
+                    ioptions.logger, true, snapshots.empty() ? 0 : snapshots.back(),
+                    snapshot_checker);
+  std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
+      new CompactionRangeDelAggregator(&tboptions.internal_comparator,
+                                       snapshots, nullptr));
+  const std::atomic<bool> canceled{false};
+  iter->SeekToFirst();
+  CompactionIterator c_iter(
+      iter, ucmp, &merge, kMaxSequenceNumber, &snapshots,
+      earliest_write_conflict_snapshot, job_snapshot, snapshot_checker,
+      db_options.env, false, true, range_del_agg.get(), nullptr,
+      ioptions.allow_data_in_errors, ioptions.enforce_single_del_contracts,
+      canceled, nullptr, nullptr, nullptr, db_options.info_log, nullptr);
+  c_iter.SeekToFirst();
+  for (; c_iter.Valid(); c_iter.Next()) {
+    const size_t lane = lane_selector(c_iter.ikey(), c_iter.key());
+    if (lane >= builders.size()) { s = Status::InvalidArgument("lane selector out of range"); break; }
+    size_t physical_lane = lane;
+    // Rollover is deliberately checked before adding the next compacted
+    // record. The selector still chooses the logical leaf exactly once; the
+    // optional chain only determines which physical file receives the next
+    // record for that leaf.
+    if (lane_rollover != nullptr && lane < lane_rollover->size() &&
+        tboptions.target_file_size != 0) {
+      // Follow a reserved chain, allowing a sequence of full files to be
+      // crossed before this record is emitted. The bounded visited count
+      // prevents malformed metadata from creating a worker-side loop.
+      for (size_t hops = 0; hops < builders.size(); ++hops) {
+        if (physical_lane >= builders.size() ||
+            builders[physical_lane] == nullptr ||
+            builders[physical_lane]->FileSize() < tboptions.target_file_size) {
+          break;
+        }
+        const size_t next = (*lane_rollover)[physical_lane];
+        if (next >= builders.size() || next == physical_lane) break;
+        physical_lane = next;
+      }
+    }
+    if (builders[physical_lane] == nullptr) {
+      s = create_lane(physical_lane);
+      if (!s.ok()) break;
+    }
+    builders[physical_lane]->Add(c_iter.key(), c_iter.value());
+    if (!builders[physical_lane]->status().ok()) {
+      s = builders[physical_lane]->status();
+      break;
+    }
+    nonempty[physical_lane] = true;
+    s = (*metas)[physical_lane].UpdateBoundaries(
+        c_iter.key(), c_iter.value(),
+                                        c_iter.ikey().sequence, c_iter.ikey().type);
+    if (!s.ok()) break;
+  }
+  if (s.ok() && !c_iter.status().ok()) s = c_iter.status();
+  for (size_t i = 0; i < builders.size(); ++i) {
+    if (builders[i] == nullptr) continue;
+    if (!s.ok() || !nonempty[i]) {
+      builders[i]->Abandon();
+      continue;
+    }
+    std::string mapping;
+    seqno_to_time_mapping.Encode(mapping, (*metas)[i].fd.smallest_seqno,
+                                 (*metas)[i].fd.largest_seqno,
+                                 (*metas)[i].file_creation_time);
+    builders[i]->SetSeqnoTimeTableProperties(mapping, 0);
+    s = builders[i]->Finish();
+    if (!s.ok()) continue;
+    (*metas)[i].fd.file_size = builders[i]->FileSize();
+    (*metas)[i].marked_for_compaction = builders[i]->NeedCompact();
+    (*properties)[i] = builders[i]->GetTableProperties();
+    auto it = (*properties)[i].user_collected_properties.find(epoch::kRouteSideBlockPropertyName);
+    if (it != (*properties)[i].user_collected_properties.end()) (*side_blocks)[i] = it->second;
+  }
+  for (size_t i = 0; i < builders.size(); ++i) {
+    if (builders[i] == nullptr) continue;
+    delete builders[i];
+    if (s.ok() && nonempty[i]) {
+      IOStatus ios = writers[i]->Sync(ioptions.use_fsync);
+      s = ios;
+      if (s.ok()) {
+        ios = writers[i]->Close();
+        s = ios;
+      }
+    }
+  }
+  if (!s.ok()) {
+    for (const auto& n : names) if (!n.empty()) fs->DeleteFile(n, IOOptions(), nullptr).PermitUncheckedError();
+    return s;
+  }
+  return Status::OK();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

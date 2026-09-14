@@ -709,9 +709,9 @@ set(SOURCES
         db/epoch/capacity_coordinator.cc
         db/epoch/epoch_algebra.cc
         db/epoch/epoch_engine.cc
-        db/epoch/epoch_manifest_records.cc
+        db/epoch/epoch_config.cc
         db/epoch/epoch_partition_index.cc
-        db/epoch/prestage_buffer.cc
+        db/epoch/epoch_side_block_registry.cc
         db/epoch/partition_map.cc
         db/db_info_dumper.cc
         db/db_iter.cc
@@ -847,11 +847,11 @@ set(SOURCES
         table/cuckoo/cuckoo_table_builder.cc
         table/cuckoo/cuckoo_table_factory.cc
         table/cuckoo/cuckoo_table_reader.cc
-        table/epoch_slab/prestage_latest_index.cc
-        table/epoch_slab/route_latest_index.cc
+        table/epoch_slab/route_side_block.cc
+        table/epoch_slab/route_side_collector.cc
+        table/epoch_slab/route_projection.cc
         table/epoch_slab/route_handle_index.cc
         table/epoch_slab/route_handle_locator.cc
-        table/epoch_slab/route_handle_state_manager.cc
         table/epoch_slab/route_state_manager.cc
         table/format.cc
         table/get_context.cc
@@ -1643,43 +1643,20 @@ if(WITH_BENCHMARK_TOOLS)
   set_target_properties(route_handle_index_test${ARTIFACT_SUFFIX}
     PROPERTIES OUTPUT_NAME route_handle_index_test)
 
-  add_executable(route_handle_state_manager_test${ARTIFACT_SUFFIX}
-    table/epoch_slab/route_handle_state_manager_test.cc)
-  target_link_libraries(route_handle_state_manager_test${ARTIFACT_SUFFIX}
+  add_executable(route_projection_test${ARTIFACT_SUFFIX}
+    table/epoch_slab/route_projection_test.cc)
+  target_link_libraries(route_projection_test${ARTIFACT_SUFFIX}
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(route_handle_state_manager_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME route_handle_state_manager_test)
+  set_target_properties(route_projection_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME route_projection_test)
 
-  # The epoch publication tests rely on TEST_SYNC_POINT parking, which is a
-  # no-op in NDEBUG builds, so only build them for debug configurations.
-  if(NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT NDEBUG)
-    add_executable(epoch_publication_test${ARTIFACT_SUFFIX}
-      db/epoch/epoch_publication_test.cc)
-    target_link_libraries(epoch_publication_test${ARTIFACT_SUFFIX}
-      testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-    set_target_properties(epoch_publication_test${ARTIFACT_SUFFIX}
-      PROPERTIES OUTPUT_NAME epoch_publication_test)
-  endif()
-  add_executable(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
-    db/epoch/epoch_compaction_optimization_test.cc)
-  target_link_libraries(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
+  add_executable(epoch_new_path_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_new_path_test.cc)
+  target_link_libraries(epoch_new_path_test${ARTIFACT_SUFFIX}
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(epoch_compaction_optimization_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME epoch_compaction_optimization_test)
+  set_target_properties(epoch_new_path_test${ARTIFACT_SUFFIX}
+    PROPERTIES OUTPUT_NAME epoch_new_path_test)
 
-  add_executable(epoch_prestage_test${ARTIFACT_SUFFIX}
-    db/epoch/epoch_prestage_test.cc)
-  target_link_libraries(epoch_prestage_test${ARTIFACT_SUFFIX}
-    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(epoch_prestage_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME epoch_prestage_test)
-
-  add_executable(prestage_latest_index_test${ARTIFACT_SUFFIX}
-    table/epoch_slab/prestage_latest_index_test.cc)
-  target_link_libraries(prestage_latest_index_test${ARTIFACT_SUFFIX}
-    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(prestage_latest_index_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME prestage_latest_index_test)
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

@@ -143,6 +143,9 @@ struct TableBuilderOptions {
   // want to skip filters, that should be (for example) null filter_policy
   // in the table options of the ioptions.table_factory
   bool skip_filters = false;
+  // Epoch compaction sets this per output leaf. Bottom sink outputs do not
+  // carry route side blocks because their keys leave the fast-path suite.
+  bool epoch_emit_route_side_block = true;
   const uint64_t cur_file_num;
 };
 

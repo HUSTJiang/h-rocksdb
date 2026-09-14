@@ -1,9 +1,7 @@
 // Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
 //
-// Generic Cuckoo core (docs/prestage_buffer_design.md section 4.1,
-// docs/handle_locator_design.md section 4.4). This is the
-// business-logic-free substrate extracted from RouteLatestIndex: opaque slot
-// storage of kEntryBytes per entry (4 for the KSE/prestage tables, 3 for the
+// Generic route-local Cuckoo core with opaque slot storage.
+// storage of kEntryBytes per entry (4 for legacy generic tables, 3 for the
 // 24-bit handle-locator entries: 16-bit fingerprint + 8-bit handle code),
 // 4-slot buckets with two-bucket probing, involutive alternate-bucket
 // reflection, bounded relocation search, bounded open-addressed stash,
@@ -23,8 +21,8 @@
 //     relocation,
 //   * a match (bits, mask) pair that identifies the key's own entry,
 //   * a 32-bit stash signature.
-// Wrapper-specific semantics (fingerprint/KSE encodings, collision side
-// directories, trust machines) live entirely in the wrappers.
+// Wrapper-specific semantics (fingerprint/handle encodings, trust machines)
+// live entirely in the wrappers.
 
 #pragma once
 

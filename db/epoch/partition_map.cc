@@ -54,7 +54,8 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
   out->path_hash_seed_ = options.path_hash_seed;
   out->version_ = 1;
   uint64_t fh = 0;
-  s = CheckedPow(options.fanout, options.non_bottom_stages, &fh);
+  // H includes stage0, which is the single shared root.
+  s = CheckedPow(options.fanout, options.non_bottom_stages - 1, &fh);
   if (!s.ok()) return s;
   out->fanout_pow_h_ = fh;
 
@@ -103,13 +104,11 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
   }
 
   if (out->mode_ == PathAssignmentMode::kOrderedPrefix) {
-    // Stage s has f^(s+1) contiguous ranges; range p groups f^(H-s-1) bottom
-    // ranges. Stage H-1 ranges are exactly the f parents of the bottom
-    // f-way split (docs section 5.2).
+    // Stage s has f^s contiguous ranges; stage0 is the shared root.
     out->stage_ranges_.assign(out->non_bottom_stages_, {});
     for (uint32_t st = 0; st < out->non_bottom_stages_; st++) {
-      uint64_t count = out->fanout_;
-      for (uint32_t i = 1; i <= st; i++) count *= out->fanout_;
+      uint64_t count = 1;
+      for (uint32_t i = 0; i < st; i++) count *= out->fanout_;
       const uint64_t g = fh / count;  // bottom ranges per stage partition
       assert(g * count == fh);
       out->stage_ranges_[st].reserve(count);
@@ -156,11 +155,11 @@ uint64_t PartitionMap::AssignBottom(const Slice& user_key) const {
 
 uint64_t PartitionMap::StagePartitionCount(uint32_t stage) const {
   assert(stage < non_bottom_stages_);
-  // Level `stage` holds f^(stage+1) partitions: an f-ary tree rooted at the
-  // fanout top-level partitions, with one partition per route at the last
-  // non-bottom stage. EpochSnapshot::PartitionCount must stay identical.
-  uint64_t count = fanout_;
-  for (uint32_t i = 1; i <= stage; i++) count *= fanout_;
+  // Stage `stage` holds f^stage partitions. Stage0 is the single shared root;
+  // the last non-bottom stage has one partition per bottom-route group.
+  // EpochSnapshot::PartitionCount must stay identical.
+  uint64_t count = 1;
+  for (uint32_t i = 0; i < stage; i++) count *= fanout_;
   return count;
 }
 
@@ -186,12 +185,10 @@ uint64_t PartitionMap::AssignForStage(const Slice& user_key,
     PutFixed32(&buf, kCfId);
     buf.append(user_key.data(), user_key.size());
     const uint64_t h = Hash64(buf, path_hash_seed_);
-    // Multiplicative high-bit mapping avoids modulo bias for non-power-of-2
-    // fanout: take digits from the high bits of h. Stage s has f^(s+1)
-    // partitions, so s+1 base-f digits index it.
+    // Stage s has f^s partitions; stage0 was handled above.
     uint64_t v = h;
     uint64_t part = 0;
-    for (uint32_t i = 0; i <= stage; i++) {
+    for (uint32_t i = 0; i < stage; i++) {
       part *= fanout_;
       part += v % fanout_;
       v /= fanout_;
@@ -287,11 +284,11 @@ Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
       if (uniform) out->uniform_split_bytes_ = nb;
     }
   }
-  Status st = CheckedPow(fanout, stages, &out->fanout_pow_h_);
+  Status st = CheckedPow(fanout, stages - 1, &out->fanout_pow_h_);
   if (!st.ok()) return st;
   if (out->bottom_splits_.size() + 1 != out->fanout_pow_h_) {
     return Status::Corruption(
-        "epoch slab: partition map split count != f^H - 1");
+        "epoch slab: partition map split count != f^(H-1) - 1");
   }
   out->bottom_ranges_.clear();
   out->bottom_ranges_.reserve(out->fanout_pow_h_);
@@ -310,8 +307,8 @@ Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
   if (out->mode_ == PathAssignmentMode::kOrderedPrefix) {
     out->stage_ranges_.assign(out->non_bottom_stages_, {});
     for (uint32_t stg = 0; stg < out->non_bottom_stages_; stg++) {
-      uint64_t count = out->fanout_;
-      for (uint32_t i = 1; i <= stg; i++) count *= out->fanout_;
+      uint64_t count = 1;
+      for (uint32_t i = 0; i < stg; i++) count *= out->fanout_;
       const uint64_t g = out->fanout_pow_h_ / count;
       out->stage_ranges_[stg].reserve(count);
       for (uint64_t p = 0; p < count; p++) {

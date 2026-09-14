@@ -5187,8 +5187,6 @@ Status VersionSet::ProcessManifestWrites(
   Status s;
   IOStatus io_s;
   IOStatus manifest_io_status;
-  std::map<uint32_t, std::vector<epoch::EpochManifestRecord>>
-      compacted_epoch_records;
   {
     FileOptions opt_file_opts = fs_->OptimizeForManifestWrite(file_options_);
     mu->Unlock();
@@ -5241,8 +5239,7 @@ Status VersionSet::ProcessManifestWrites(
         descriptor_log_.reset(
             new log::Writer(std::move(file_writer), 0, false));
         s = WriteCurrentStateToManifest(
-            curr_state, wal_additions, descriptor_log_.get(), io_s,
-            &compacted_epoch_records);
+            curr_state, wal_additions, descriptor_log_.get(), io_s);
       } else {
         manifest_io_status = io_s;
         s = io_s;
@@ -5385,26 +5382,19 @@ Status VersionSet::ProcessManifestWrites(
   }
 
   if (s.ok()) {
-    if (new_descriptor_log) {
-      // The new Manifest starts from this canonical state image. Discard all
-      // pre-rollover deltas before tracking the edits appended below.
-      epoch_replay_records_ = std::move(compacted_epoch_records);
-    }
-    // Keep the in-memory replay snapshot in lockstep with custom Epoch edits
-    // after every successful manifest append.  This is needed when a later
-    // manifest rollover serializes the current state via
-    // WriteCurrentStateToManifest().
     for (auto* e : batch_edits) {
-      if (!e->HasEpochSlabRecords()) continue;
-      std::vector<epoch::EpochManifestRecord> records;
-      Status decode_status = epoch::DecodeRecords(
-          Slice(e->GetEpochSlabRecords()), &records);
-      if (!decode_status.ok()) {
-        s = decode_status;
-        break;
+      if (e->HasEpochConfig()) {
+        epoch_configs_[e->column_family_] = e->GetEpochConfig();
       }
-      auto& replay = epoch_replay_records_[e->column_family_];
-      replay.insert(replay.end(), records.begin(), records.end());
+      if (e->HasRouteCapacity()) {
+        // Version order: a later record for the same route replaces the
+        // earlier one, so this map always holds the last committed tier.
+        epoch::RouteCapacityMap& committed =
+            route_capacities_[e->column_family_];
+        for (const auto& item : e->GetRouteCapacity()) {
+          committed[item.first] = item.second;
+        }
+      }
     }
   }
 
@@ -5778,7 +5768,8 @@ Status VersionSet::Recover(
       current_manifest_file_size = reader.GetReadOffset();
       assert(current_manifest_file_size != 0);
       handler.GetDbId(db_id);
-      epoch_replay_records_ = handler.GetEpochReplayRecords();
+      epoch_configs_ = handler.GetEpochConfigs();
+      route_capacities_ = handler.GetRouteCapacities();
     }
     if (s.ok()) {
       RecoverEpochNumbers();
@@ -6249,9 +6240,7 @@ void VersionSet::MarkMinLogNumberToKeep(uint64_t number) {
 
 Status VersionSet::WriteCurrentStateToManifest(
     const std::unordered_map<uint32_t, MutableCFState>& curr_state,
-    VersionEdit& wal_additions, log::Writer* log, IOStatus& io_s,
-    std::map<uint32_t, std::vector<epoch::EpochManifestRecord>>*
-        compacted_epoch_records) {
+    VersionEdit& wal_additions, log::Writer* log, IOStatus& io_s) {
   // TODO: Break up into multiple records to reduce memory usage on recovery?
 
   // WARNING: This method doesn't hold a mutex!!
@@ -6341,6 +6330,10 @@ Status VersionSet::WriteCurrentStateToManifest(
                        f->file_creation_time, f->epoch_number, f->file_checksum,
                        f->file_checksum_func_name, f->unique_id,
                        f->compensated_range_deletion_size);
+          // Manifest rollover must preserve the same file-level placement
+          // as the original flush/compaction edit.
+          edit.SetEpochPlacement(f->fd.GetNumber(), f->epoch_logical_level,
+                                 f->epoch_logical_partition);
         }
       }
 
@@ -6384,20 +6377,19 @@ Status VersionSet::WriteCurrentStateToManifest(
 
       edit.SetLastSequence(descriptor_last_sequence_);
 
-      // Epoch state is carried in a custom VersionEdit tag. A rollover writes
-      // one canonical state image rather than copying the historical delta
-      // stream into the new Manifest.
-      const auto epoch_it = epoch_replay_records_.find(cfd->GetID());
-      if (epoch_it != epoch_replay_records_.end() &&
-          !epoch_it->second.empty()) {
-        std::vector<epoch::EpochManifestRecord> compacted;
-        Status compact_status =
-            epoch::BuildManifestSnapshot(epoch_it->second, &compacted);
-        if (!compact_status.ok()) return compact_status;
-        std::string epoch_blob;
-        epoch::EncodeRecords(compacted, &epoch_blob);
-        edit.SetEpochSlabRecords(epoch_blob);
-        (*compacted_epoch_records)[cfd->GetID()] = std::move(compacted);
+      const auto epoch_it = epoch_configs_.find(cfd->GetID());
+      if (epoch_it != epoch_configs_.end()) {
+        edit.SetEpochConfig(epoch_it->second);
+      }
+
+      // Rollover must carry every committed route capacity tier forward; the
+      // records are the only persistent form of the routes' capacities.
+      const auto capacity_it = route_capacities_.find(cfd->GetID());
+      if (capacity_it != route_capacities_.end()) {
+        for (const auto& item : capacity_it->second) {
+          edit.SetRouteCapacity(item.second.route, item.second.capacity,
+                                item.second.generation);
+        }
       }
 
       io_s = WriteVersionEditToManifest(edit, log);

@@ -201,16 +201,19 @@ void FlushJob::PickMemTable() {
   edit_->SetLogNumber(max_next_log_number);
   edit_->SetColumnFamily(cfd_->GetID());
 
-  // Freeze the flush input and pin the engine snapshot the KSEs are
-  // computed against (docs/physical_sst_compaction_design.md).
-  if (epoch_engine_ != nullptr) {
-    epoch_ctx_ = epoch_engine_->PrepareFlushLocked(
-        std::vector<MemTable*>(mems_.begin(), mems_.end()));
-  }
-
-  // path 0 for level 0 file.
+  // Native flushes reserve the first output number under the DB mutex. Epoch
+  // uses that same number for its first physical lane and reserves only any
+  // additional lane/tombstone numbers in PrepareFlushLocked().
   meta_.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
   meta_.epoch_number = cfd_->NewEpochNumber();
+
+  // Freeze the flush input and pin the engine snapshot the outputs are
+  // computed against (docs/epoch_simple_unified_design.md).
+  if (epoch_engine_ != nullptr) {
+    epoch_ctx_ = epoch_engine_->PrepareFlushLocked(
+        std::vector<MemTable*>(mems_.begin(), mems_.end()),
+        meta_.fd.GetNumber());
+  }
 
   base_ = cfd_->current();
   base_->Ref();  // it is likely that we do not need this reference
@@ -301,6 +304,13 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   }
 
   if (!s.ok()) {
+    // This failure happened before the memtable commit path could take the
+    // epoch delta, so no engine hook will run for it. Reclaim the worker
+    // outputs here (docs/write_path_sst_lifecycle_refactor_design.md section
+    // 6: a failed build must delete its pending output).
+    if (epoch_ctx_ != nullptr) {
+      epoch_ctx_->DiscardBuiltOutputs();
+    }
     cfd_->imm()->RollbackMemtableFlush(mems_, meta_.fd.GetNumber());
   } else if (write_manifest_) {
     TEST_SYNC_POINT("FlushJob::InstallResults");
@@ -885,10 +895,10 @@ Status FlushJob::WriteLevel0Table() {
       total_memory_usage += m->ApproximateMemoryUsage();
     }
 
-    // KSE epoch flush (docs/physical_sst_compaction_design.md): the engine
-    // groups the memtable stream per L0 partition, assigns KSEs and builds
-    // one SST per touched partition plus one tombstone SST. The standard
-    // single-SST build is skipped entirely for the epoch path.
+    // Epoch flush (docs/epoch_simple_unified_design.md): the engine groups the
+    // memtable stream per stage0 partition and builds one SST per touched
+    // partition plus one tombstone SST. The standard single-SST build is
+    // skipped entirely for the epoch path.
     if (epoch_ctx_ != nullptr) {
       Status es = epoch_ctx_->BuildAndStage(
           cfd_, mutable_cf_options_, file_options_,
@@ -910,11 +920,11 @@ Status FlushJob::WriteLevel0Table() {
           TEST_SYNC_POINT("EpochFlushContext::BuildAndStage:Marked");
           TEST_SYNC_POINT("EpochFlushContext::BuildAndStage:Hold");
         }
-        // NOTE: first_file_number() is only used for the log line below.
-        // It is intentionally NOT stuffed into meta_.fd: epoch outputs are
-        // real SSTs committed by the epoch writer gate (which AddFiles them
-        // itself); a size-0 meta_ would only produce a phantom "0 bytes"
-        // table entry in logs and stats.
+        // The first physical epoch output uses the native FlushJob file
+        // number reserved in PickMemTable; additional lanes use the range
+        // reserved by PrepareFlushLocked. The size-0 native metadata remains
+        // out of the ordinary AddFile path; epoch publication adds real files
+        // from the delta.
         ROCKS_LOG_BUFFER(
             log_buffer_,
             "[%s] [JOB %d] Level-0 epoch flush: first output #%" PRIu64

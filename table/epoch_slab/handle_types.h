@@ -35,6 +35,12 @@ constexpr Handle kHandleMax = 254;
 constexpr uint32_t kHandleBits = 8;
 // Wire code stored in bits [7:0] of the 24-bit entry; 0 marks an empty slot.
 constexpr uint32_t kHandleCodeEmpty = 0;
+// Wire code 1 (handle 0, never allocated) marks a tombstone seal (D-003): the
+// slot stays occupied so later probes hit it, and readers treat it as
+// "must fall back" (HandleProbe::kUntrusted), letting the SST-level full-key
+// check arbitrate the delete. DecodeHandleCode(1) == kHandleNull, so a marker
+// naturally reads as a null handle.
+constexpr uint32_t kHandleCodeMarker = 1;
 
 inline uint8_t EncodeHandleCode(Handle h) {
   return static_cast<uint8_t>(h + 1);
@@ -43,16 +49,14 @@ inline Handle DecodeHandleCode(uint8_t code) {
   return static_cast<Handle>(code - 1);
 }
 
-// Single-route active-handle budget (docs section 3.1):
-//   Amax' = c_rebase * c_bank * H * (f - 1) + f
-// where the trailing f is the PreStage window (one handle per touched route
-// per window slot). `+2` covers the null handle and the empty-slot code; the
-// result must fit the 8-bit namespace, i.e. Amax' <= kHandleMax (254).
+// Single-route active-handle budget for the H ordinary non-bottom stages:
+//   Amax = c_rebase * c_bank * H * (f - 1)
+// `+2` covers the null handle and the empty-slot code; the result must fit
+// the 8-bit namespace, i.e. Amax <= kHandleMax (254).
 inline uint64_t HandleBudgetAmax(uint32_t fanout, uint32_t non_bottom_stages,
                                  uint32_t c_rebase, uint32_t c_bank) {
   return static_cast<uint64_t>(c_rebase) * c_bank * non_bottom_stages *
-             (fanout - 1) +
-         fanout;
+         (fanout - 1);
 }
 
 inline Status ValidateHandleBudget(uint32_t fanout, uint32_t non_bottom_stages,
@@ -65,7 +69,7 @@ inline Status ValidateHandleBudget(uint32_t fanout, uint32_t non_bottom_stages,
   if (used > 256) {
     char buf[192];
     std::snprintf(buf, sizeof(buf),
-                  "handle-locator: Amax'+2=%llu exceeds the 8-bit handle "
+                  "handle-locator: Amax+2=%llu exceeds the 8-bit handle "
                   "namespace (f=%u H=%u c_rebase=%u c_bank=%u)",
                   static_cast<unsigned long long>(used), fanout,
                   non_bottom_stages, c_rebase, c_bank);
@@ -100,7 +104,7 @@ struct HandleProbe {
     kExactHit = 0,  // unambiguous owner; still needs the SST full-key check
     kCleanMiss = 1, // authoritative non-bottom miss (latest reads only)
     kCandidate = 2, // tag hit without group authority; SST check decides
-    kUntrusted = 3, // pending group or dirty buckets; caller must fall back
+    kUntrusted = 3, // tombstone marker or dirty buckets; caller must fall back
   };
   Kind kind = Kind::kCleanMiss;
   Handle handle = kHandleNull;  // meaningful for kExactHit/kCandidate only

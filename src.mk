@@ -60,9 +60,10 @@ LIB_SOURCES =                                                   \
   db/error_handler.cc                                           \
   db/epoch/capacity_coordinator.cc                              \
   db/epoch/epoch_algebra.cc                                     \
+  db/epoch/epoch_config.cc                                      \
   db/epoch/epoch_engine.cc                                      \
-  db/epoch/epoch_manifest_records.cc                            \
   db/epoch/epoch_partition_index.cc                             \
+  db/epoch/epoch_side_block_registry.cc                         \
   db/epoch/partition_map.cc                                     \
   db/event_helpers.cc                                           \
   db/experimental.cc                                            \
@@ -206,13 +207,12 @@ LIB_SOURCES =                                                   \
   table/cuckoo/cuckoo_table_reader.cc                           \
   table/format.cc                                               \
   table/get_context.cc                                          \
-  table/epoch_slab/route_latest_index.cc                        \
   table/epoch_slab/route_state_manager.cc                       \
   table/epoch_slab/route_handle_index.cc                        \
   table/epoch_slab/route_handle_locator.cc                      \
-  table/epoch_slab/route_handle_state_manager.cc                \
-  table/epoch_slab/prestage_latest_index.cc                     \
-  db/epoch/prestage_buffer.cc                                   \
+  table/epoch_slab/route_side_block.cc                            \
+  table/epoch_slab/route_side_collector.cc                        \
+  table/epoch_slab/route_projection.cc                              \
   table/iterator.cc                                             \
   table/merging_iterator.cc                                     \
   table/compaction_merging_iterator.cc                          \
@@ -443,8 +443,6 @@ TOOLS_MAIN_SOURCES =                                                    \
   tools/block_cache_analyzer/block_cache_trace_analyzer_tool.cc         \
   tools/db_repl_stress.cc                                               \
   tools/db_sanity_test.cc                                               \
-  tools/epoch_diag_tool.cc                                                \
-  tools/epoch_handle_debug.cc                                           \
   tools/epoch_insert_stress.cc                                          \
   tools/epoch_overwrite_probe.cc                                          \
   tools/epoch_reopen_probe.cc                                             \
@@ -606,7 +604,8 @@ TEST_MAIN_SOURCES =                                                     \
   table/table_test.cc                                                   \
   table/block_fetcher_test.cc                                           \
   table/epoch_slab/route_handle_index_test.cc                           \
-  table/epoch_slab/route_handle_state_manager_test.cc                   \
+  table/epoch_slab/route_projection_test.cc                              \
+  db/epoch/epoch_new_path_test.cc                                       \
   test_util/testutil_test.cc                                            \
   tools/block_cache_analyzer/block_cache_trace_analyzer_test.cc         \
   tools/io_tracer_parser_test.cc                                        \

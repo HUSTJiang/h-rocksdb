@@ -63,7 +63,6 @@ EpochSnapshot::EpochSnapshot(uint32_t fanout, uint32_t num_levels,
     (*routes_)[i] = std::make_shared<RouteChunk>(n);
   }
   tombstone_ssts_ = std::make_shared<const FileList>();
-  prestage_slots_ = std::make_shared<const FileList>();
 }
 
 EpochSnapshot::~EpochSnapshot() {
@@ -132,9 +131,9 @@ EpochSnapshot::EnsureBottomPrefixes() const {
 }
 
 uint64_t EpochSnapshot::PartitionCount(uint32_t level) const {
-  // f^(level+1)
-  uint64_t count = fanout_;
-  for (uint32_t i = 1; i <= level; i++) count *= fanout_;
+  // stage0 is the shared root: stage s has f^s partitions.
+  uint64_t count = 1;
+  for (uint32_t i = 0; i < level; i++) count *= fanout_;
   return count;
 }
 
@@ -142,12 +141,6 @@ uint64_t EpochSnapshot::PathPartition(uint64_t route, uint32_t level) const {
   uint64_t divisor = 1;
   for (uint32_t i = level + 1; i < num_levels_; i++) divisor *= fanout_;
   return route / divisor;
-}
-
-uint64_t EpochSnapshot::CountAt(uint64_t route, uint32_t level) const {
-  if (level >= num_levels_ || route >= route_count_) return 0;
-  const auto& slot = (*(*levels_)[level])[PathPartition(route, level)];
-  return slot == nullptr ? 0 : slot->size();
 }
 
 const std::vector<SstRef>& EpochSnapshot::PartitionFiles(
@@ -276,22 +269,14 @@ const SstRef* EpochSnapshot::FindBottomFile(uint64_t route,
   return covers(candidate) ? &candidate : nullptr;
 }
 
-void EpochSnapshot::CountsAlongPath(uint64_t route, uint64_t* counts) const {
-  for (uint32_t level = 0; level < num_levels_; level++) {
-    counts[level] = CountAt(route, level);
-  }
-}
-
 std::shared_ptr<EpochSnapshot> EpochSnapshot::Clone() const {
   auto copy =
       std::make_shared<EpochSnapshot>(fanout_, num_levels_, route_count_);
   copy->levels_ = levels_;
   copy->bottom_ = bottom_;
   copy->tombstone_ssts_ = tombstone_ssts_;
-  copy->prestage_slots_ = prestage_slots_;
   copy->routes_ = routes_;
   copy->record_seq_ = record_seq_;
-  copy->prestage_ = prestage_;
   return copy;
 }
 
@@ -305,24 +290,7 @@ void EpochSnapshot::AppendSst(uint32_t level, uint64_t partition,
   auto mutable_copy = slot == nullptr ? std::make_shared<FileList>()
                                       : std::make_shared<FileList>(*slot);
   RecordCowCopy(&CowSnapshotStats::partition_lists_copied);
-  // Logical slots are immutable positions in the epoch FIFO.  An empty slot
-  // records a scatter that produced no physical SST and must never be reused
-  // by a later flush; doing so would shift the KSE mapping of older entries.
   mutable_copy->push_back(ref);
-  slot = std::move(mutable_copy);
-  levels_ = std::move(levels);
-}
-
-void EpochSnapshot::AppendEmptySlot(uint32_t level, uint64_t partition) {
-  assert(level < num_levels_);
-  assert(partition < PartitionCount(level));
-  EnsureLevelUnique(level);
-  auto levels = levels_;
-  auto& slot = (*(*levels)[level])[partition];
-  auto mutable_copy = slot == nullptr ? std::make_shared<FileList>()
-                                      : std::make_shared<FileList>(*slot);
-  RecordCowCopy(&CowSnapshotStats::partition_lists_copied);
-  mutable_copy->push_back(SstRef{});
   slot = std::move(mutable_copy);
   levels_ = std::move(levels);
 }
@@ -339,13 +307,6 @@ bool EpochSnapshot::RemoveOldestSsts(
   if (files.size() < expected_file_numbers.size()) return false;
   size_t cursor = 0;
   for (const uint64_t expected : expected_file_numbers) {
-    if (expected == 0) {
-      if (cursor == files.size() || files[cursor].file_number != 0) {
-        return false;
-      }
-      ++cursor;
-      continue;
-    }
     if (cursor == files.size() || files[cursor].file_number != expected) {
       return false;
     }
@@ -381,32 +342,15 @@ void EpochSnapshot::AppendTombstoneSst(const SstRef& ref) {
   tombstone_ssts_ = std::move(mutable_copy);
 }
 
-void EpochSnapshot::AppendPrestageSlot(const SstRef& ref) {
-  assert(ref.file_number != 0);
-  RecordCowCopy(&CowSnapshotStats::prestage_slot_lists_copied);
-  auto mutable_copy = std::make_shared<FileList>(*prestage_slots_);
-  mutable_copy->push_back(ref);
-  prestage_slots_ = std::move(mutable_copy);
-}
-
-bool EpochSnapshot::RemoveOldestPrestageSlots(
-    const std::vector<uint64_t>& expected_file_numbers) {
-  if (expected_file_numbers.empty()) return true;
-  const FileList& files = *prestage_slots_;
-  if (files.size() < expected_file_numbers.size()) return false;
-  for (size_t i = 0; i < expected_file_numbers.size(); ++i) {
-    if (expected_file_numbers[i] == 0 ||
-        files[i].file_number != expected_file_numbers[i]) {
-      return false;
-    }
+void EpochSnapshot::RemoveTombstoneSsts(const std::vector<SstRef>& refs) {
+  if (refs.empty()) return;
+  std::set<uint64_t> ids;
+  for (const auto& ref : refs) ids.insert(ref.file_number);
+  auto kept = std::make_shared<FileList>();
+  for (const auto& ref : *tombstone_ssts_) {
+    if (ids.count(ref.file_number) == 0) kept->push_back(ref);
   }
-  RecordCowCopy(&CowSnapshotStats::prestage_slot_lists_copied);
-  auto remaining = std::make_shared<FileList>(
-      files.begin() +
-          static_cast<long>(expected_file_numbers.size()),
-      files.end());
-  prestage_slots_ = std::move(remaining);
-  return true;
+  tombstone_ssts_ = std::move(kept);
 }
 
 const SstRef* EpochSnapshot::FindFile(uint64_t file_number) const {
@@ -438,7 +382,6 @@ const SstRef* EpochSnapshot::FindFile(uint64_t file_number) const {
         }
       }
       insert_list(*tombstone_ssts_);
-      insert_list(*prestage_slots_);
       file_index_.store(built, std::memory_order_release);
       index = built;
     }
@@ -536,27 +479,22 @@ CompactionTreeNode BuildTreeNode(
   const uint64_t first = partition * snapshot.fanout();
   for (uint64_t child = first; child < first + snapshot.fanout(); ++child) {
     const auto& existing = snapshot.PartitionFiles(child_level, child);
-    // The node contributes exactly one logical slot to every child.  The
-    // slot is represented by a zero-file ref here because planning must not
-    // open SSTs or guess whether that child will receive physical rows.
-    // Fusion is valid only when the parent contribution closes exactly one
-    // child closure. If the child was already full, its oldest closure and
-    // the new parent slot belong to different epoch groups and must not be
+    // This node contributes at most one real output SST to every child (a
+    // non-bottom leaf is one file; an empty output contributes nothing).
+    // Fusion is valid only when the parent's single output closes exactly
+    // one child closure: the child must be one real SST short of a full
+    // closure. If the child was already full, its oldest closure and the
+    // parent's new output belong to different epoch groups and must not be
     // merged into one tree node.
     if (existing.size() + 1 != snapshot.fanout()) continue;
     // A child whose closure is already reserved by an in-flight task is not
-    // fused here; this node's contribution still lands as one appended slot.
+    // fused here; this node's output still lands as one appended real SST.
     if (!skip.empty() && skip.count({child_level, child}) != 0) continue;
     std::vector<SstRef> selected;
     selected.reserve(snapshot.fanout());
-    // This node contributes one slot to the child. Consume exactly f-1
-    // existing oldest slots plus that contribution; selecting f existing
-    // slots would omit the parent slot and produce an invalid closure.
-    const size_t take =
-        std::min<size_t>(existing.size(), snapshot.fanout() - 1);
-    selected.insert(selected.end(), existing.begin(),
-                    existing.begin() + static_cast<ptrdiff_t>(take));
-    selected.emplace_back();  // parent contribution (logical marker)
+    // Consume every existing real SST of the child closure. The parent's
+    // contribution is produced by this same job and is never a stored slot.
+    selected.insert(selected.end(), existing.begin(), existing.end());
     node.children.push_back(BuildTreeNode(snapshot, child_level, child,
                                           std::move(selected), skip));
   }
@@ -600,12 +538,11 @@ SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
       if (mandatory.inputs.empty()) {
         mandatory.route = route;
         mandatory.background = false;
-        // A mandatory sink consumes exactly one closure: the oldest
-        // `fanout` slots (explicit empty slots included). The bias then
-        // advances by f * f^(H-1) = W, i.e. zero modulo the KSE window
-        // (docs/physical_sst_compaction_design.md section "KSE"), so every
-        // surviving key keeps its delta and position. Slots queued beyond the
-        // closure stay for the next closure-aligned sink.
+        // A mandatory sink consumes exactly one closure: the oldest `fanout`
+        // real SSTs. Consuming a whole closure keeps the surviving files'
+        // FIFO positions closure-aligned, so the sink output stays
+        // consistent with the route's remaining stage slots. Files queued
+        // beyond the closure stay for the next closure-aligned sink.
         mandatory.inputs.assign(
             files.begin(),
             files.begin() + static_cast<long>(snapshot.fanout()));
@@ -615,9 +552,8 @@ SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
       background.route = route;
       background.background = true;
       // An idle H-1 sink may consume any non-empty oldest prefix. Consume the
-      // complete sub-fanout queue in one native job to amortize bottom overlap
-      // I/O; every physical or logical slot contributes independently to the
-      // route shift.
+      // complete sub-fanout queue in one native job to amortize bottom
+      // overlap I/O; every real SST is retired independently.
       background.inputs.assign(files.begin(), files.end());
       background_queue_size = files.size();
     }
@@ -628,55 +564,7 @@ SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
 }
 
 
-// ---------------------------------------------------------------------------
-// Trivial move planning (docs/compaction_optimization_design.md sections
-// 6.2 and 7.1).
-// ---------------------------------------------------------------------------
-
 namespace {
-
-bool RefWithinRange(const SstRef& ref, const Comparator& ucmp,
-                    const KeyRange& range) {
-  if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty()) {
-    return false;
-  }
-  const Slice small_u = ExtractUserKey(Slice(ref.smallest_internal_key));
-  const Slice large_u = ExtractUserKey(Slice(ref.largest_internal_key));
-  if (range.has_smallest && ucmp.Compare(small_u, Slice(range.smallest)) < 0) {
-    return false;
-  }
-  if (range.has_largest &&
-      ucmp.Compare(large_u, Slice(range.largest_exclusive)) >= 0) {
-    return false;
-  }
-  return true;
-}
-
-bool RefsOverlap(const SstRef& a, const SstRef& b, const Comparator& ucmp) {
-  if (a.smallest_internal_key.empty() || a.largest_internal_key.empty() ||
-      b.smallest_internal_key.empty() || b.largest_internal_key.empty()) {
-    return true;  // unknown bounds: conservatively overlapping
-  }
-  const Slice a_small = ExtractUserKey(Slice(a.smallest_internal_key));
-  const Slice a_large = ExtractUserKey(Slice(a.largest_internal_key));
-  const Slice b_small = ExtractUserKey(Slice(b.smallest_internal_key));
-  const Slice b_large = ExtractUserKey(Slice(b.largest_internal_key));
-  return ucmp.Compare(b_large, a_small) >= 0 &&
-         ucmp.Compare(b_small, a_large) <= 0;
-}
-
-bool FindSinglePhysicalInput(const std::vector<SstRef>& inputs,
-                             SstRef* moved) {
-  bool have = false;
-  for (const SstRef& ref : inputs) {
-    if (ref.file_number == 0) continue;
-    if (have) return false;  // more than one physical input
-    *moved = ref;
-    have = true;
-  }
-  return have;
-}
-
 const CompactionTreeNode* FindChildForPartition(
     const CompactionTreeNode& node, uint64_t partition) {
   for (const auto& child : node.children) {
@@ -687,73 +575,14 @@ const CompactionTreeNode* FindChildForPartition(
 
 }  // namespace
 
-bool TryScatterTrivialMove(const EpochSnapshot& snapshot,
-                           const PartitionMap& map, const Comparator& ucmp,
-                           const CompactionTreePlan& plan,
-                           TrivialMoveCandidate* out) {
-  out->kind = TrivialMoveKind::kNone;
-  if (!plan.valid) return false;
-  // Leaf range nesting is only provable for ordered-prefix partitions.
-  if (map.mode() != PathAssignmentMode::kOrderedPrefix) return false;
-  const CompactionTreeNode& root = plan.root;
-  // Recursive child closures merge their own inputs; only a flat tree has a
-  // move result identical to the merge result (section 6.2 condition 6).
-  if (!root.children.empty()) return false;
-  const uint32_t child_level = root.level + 1;
-  if (child_level >= snapshot.num_levels()) return false;  // sink case
-  SstRef moved;
-  if (!FindSinglePhysicalInput(root.inputs, &moved)) return false;
-  // All keys of the input share one child iff the whole user-key range is
-  // contained in that child's stage range (ranges are contiguous and
-  // monotone in the user key).
-  const uint64_t small_route = map.AssignStableRoute(
-      Slice(ExtractUserKey(Slice(moved.smallest_internal_key))));
-  const uint64_t target = snapshot.PathPartition(small_route, child_level);
-  const uint64_t first = root.partition * snapshot.fanout();
-  if (target < first || target >= first + snapshot.fanout()) return false;
-  if (!RefWithinRange(moved, ucmp, map.StageRange(child_level, target))) {
-    return false;
-  }
-  out->kind = TrivialMoveKind::kScatterToPartition;
-  out->target_level = child_level;
-  out->target_partition = target;
-  out->ref = std::move(moved);
-  return true;
-}
-
-bool TrySinkTrivialMove(const EpochSnapshot& snapshot, const PartitionMap& map,
-                        const Comparator& ucmp, uint64_t route,
-                        const std::vector<SstRef>& inputs,
-                        TrivialMoveCandidate* out) {
-  out->kind = TrivialMoveKind::kNone;
-  if (map.mode() != PathAssignmentMode::kOrderedPrefix) return false;
-  if (route >= snapshot.route_count()) return false;
-  SstRef moved;
-  if (!FindSinglePhysicalInput(inputs, &moved)) return false;
-  // Section 7.1 condition 3: the SST belongs entirely to this bottom route.
-  if (!RefWithinRange(moved, ucmp, map.BottomRange(route))) return false;
-  // Section 7.1 condition 2 / 7.2: any bottom key-range overlap (including
-  // unknown bounds) forces the regular merge.
-  for (const SstRef& bottom_ref : snapshot.BottomFiles(route)) {
-    if (RefsOverlap(moved, bottom_ref, ucmp)) return false;
-  }
-  out->kind = TrivialMoveKind::kSinkToBottom;
-  out->target_level = snapshot.num_levels();
-  out->target_partition = route;
-  out->ref = std::move(moved);
-  return true;
-}
-
 void CollectTreeConsumedPartitions(
-    const CompactionTreeNode& node, bool root,
+    const CompactionTreeNode& node,
     std::vector<std::pair<uint32_t, uint64_t>>* partitions) {
-  size_t consumed = node.inputs.size();
-  if (!root && consumed != 0) --consumed;  // trailing virtual parent slot
-  if (consumed != 0) {
+  if (!node.inputs.empty()) {
     partitions->emplace_back(node.level, node.partition);
   }
   for (const auto& child : node.children) {
-    CollectTreeConsumedPartitions(child, false, partitions);
+    CollectTreeConsumedPartitions(child, partitions);
   }
 }
 

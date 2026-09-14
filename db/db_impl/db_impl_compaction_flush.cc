@@ -194,6 +194,17 @@ Status DBImpl::FlushMemTableToOutputFile(
                                  ? cfd->imm()->GetLatestMemTableID()
                                  : std::numeric_limits<uint64_t>::max();
 
+  // Native FlushJob owns one pending-output marker. Epoch flushes install a
+  // marker in their immutable FlushEpochDelta during PrepareFlushLocked,
+  // because a worker may finish before another flush thread commits the
+  // shared batch. Do not release an epoch marker at this function boundary.
+  std::unique_ptr<std::list<uint64_t>::iterator> pending_outputs_inserted_elem;
+  if (epoch_engine_ == nullptr || epoch_engine_->column_family() != cfd) {
+    pending_outputs_inserted_elem =
+        std::make_unique<std::list<uint64_t>::iterator>(
+            CaptureCurrentFileNumberInPendingOutputs());
+  }
+
   // If needs_to_sync_closed_wals is false, then the flush job will pick ALL
   // existing memtables of the column family when PickMemTable() is called
   // later. Although we won't call SyncClosedLogs() in this case, we may still
@@ -285,8 +296,14 @@ Status DBImpl::FlushMemTableToOutputFile(
     // The flush epoch is now installed: release the flush context and
     // update compaction scheduling / backpressure (db mutex held).
     if (epoch_engine_ != nullptr &&
-        epoch_engine_->column_family() == cfd) {
-      epoch_engine_->FlushInstallDoneLocked(flush_job.GetEpochContext());
+        epoch_engine_->column_family() == cfd &&
+        !epoch_engine_->FlushInstallDoneLocked(flush_job.GetEpochContext())) {
+      // The epoch batch aborted before its Manifest write (stale worker
+      // patch): MemTableList restored the memtables and a retry flush is
+      // queued. Nothing from this attempt became visible, so skip the
+      // SuperVersion install and the flush-completed notification.
+      ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
+      return s;
     }
     InstallSuperVersionAndScheduleWork(cfd, superversion_context,
                                        mutable_cf_options);
@@ -373,6 +390,7 @@ Status DBImpl::FlushMemTableToOutputFile(
     }
   }
   TEST_SYNC_POINT("DBImpl::FlushMemTableToOutputFile:Finish");
+  ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
   return s;
 }
 
@@ -479,6 +497,13 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         false /* sync_output_directory */, false /* write_manifest */,
         thread_pri, io_tracer_, seqno_time_mapping_, db_id_, db_session_id_,
         cfd->GetFullHistoryTsLow(), &blob_callback_));
+    // Atomic flush uses the same native FlushJob as the single-CF path.  The
+    // epoch context must be attached before PickMemTable(), otherwise this
+    // path writes an ordinary unplaced L0 file and Version-only recovery
+    // cannot reconstruct its route placement after reopen.
+    if (epoch_engine_ != nullptr && epoch_engine_->column_family() == cfd) {
+      jobs.back()->SetEpochContext(epoch_engine_.get());
+    }
   }
 
   std::vector<FileMetaData> file_meta(num_cfs);
@@ -2727,6 +2752,15 @@ ColumnFamilyData* DBImpl::PickCompactionFromQueue(
     auto first_cfd = *compaction_queue_.begin();
     compaction_queue_.pop_front();
     assert(first_cfd->queued_for_compaction());
+    if (epoch_engine_ != nullptr &&
+        first_cfd == epoch_engine_->column_family()) {
+      // An epoch CF must never reach the vanilla picker. This also cleans up
+      // a stale queue entry that may have been enqueued before the epoch
+      // engine finished opening.
+      first_cfd->set_queued_for_compaction(false);
+      first_cfd->UnrefAndTryDelete();
+      continue;
+    }
     if (!RequestCompactionToken(first_cfd, false, token, log_buffer)) {
       throttled_candidates.push_back(first_cfd);
       continue;
@@ -2741,6 +2775,18 @@ ColumnFamilyData* DBImpl::PickCompactionFromQueue(
     compaction_queue_.push_front(*iter);
   }
   return cfd;
+}
+
+void DBImpl::ScheduleFlushRetry(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  if (cfd == nullptr || cfd->IsDropped() || !cfd->imm()->IsFlushPending()) {
+    return;
+  }
+  FlushRequest req{FlushReason::kOthers,
+                   {{cfd, std::numeric_limits<uint64_t>::max()}}};
+  cfd->imm()->FlushRequested();
+  SchedulePendingFlush(req);
+  MaybeScheduleFlushOrCompaction();
 }
 
 void DBImpl::SchedulePendingFlush(const FlushRequest& flush_req) {
@@ -2774,6 +2820,13 @@ void DBImpl::SchedulePendingFlush(const FlushRequest& flush_req) {
 
 void DBImpl::SchedulePendingCompaction(ColumnFamilyData* cfd) {
   mutex_.AssertHeld();
+  // The epoch engine is the sole compaction owner for its managed column
+  // family. Native LSM scheduling would create an ordinary L0 compaction,
+  // bypass route-local scatter/sink publication and corrupt lifecycle
+  // accounting.
+  if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
+    return;
+  }
   if (!cfd->queued_for_compaction() && cfd->NeedsCompaction()) {
     AddToCompactionQueue(cfd);
     ++unscheduled_compactions_;

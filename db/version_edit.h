@@ -18,6 +18,7 @@
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_garbage.h"
 #include "db/dbformat.h"
+#include "db/epoch/epoch_capacity_record.h"
 #include "db/wal_edit.h"
 #include "memory/arena.h"
 #include "port/malloc.h"
@@ -80,10 +81,12 @@ enum Tag : uint32_t {
 
   kXlogLsn,
 
-  // Epoch-Slab LSM manifest records (docs/hash_slab.md sections 13.1/13.2):
-  // a framed stream of typed epoch records (bundle/lane/slab/committed
-  // state) carried atomically with the file edits of the same VersionEdit.
-  kEpochSlabRecords = 950,
+  kEpochConfig = 950,
+  // Route-level committed capacity records, appended only inside the
+  // VersionEdit that successfully publishes the routes' projections
+  // (docs/epoch_simple_unified_design.md "Reopen" / "扩缩容"). Constant-size
+  // (route, capacity, generation) triplets; never a per-key body.
+  kEpochRouteCapacity = 951,
 };
 
 enum NewFileCustomTag : uint32_t {
@@ -104,6 +107,8 @@ enum NewFileCustomTag : uint32_t {
   kUniqueId = 12,
   kEpochNumber = 13,
   kCompensatedRangeDeletionSize = 14,
+  kEpochLogicalLevel = 15,
+  kEpochLogicalPartition = 16,
 
   // If this bit for the custom tag is set, opening DB should fail if
   // we don't know this field.
@@ -265,6 +270,11 @@ struct FileMetaData {
   // among input files'.
   // For L0, larger `epoch_number` indicates newer L0 file.
   uint64_t epoch_number = kUnknownEpochNumber;
+
+  // Epoch placement is a per-file fact in the native Version. INT32_MIN
+  // denotes a non-Epoch file.
+  int32_t epoch_logical_level = INT32_MIN;
+  uint64_t epoch_logical_partition = 0;
 
   // File checksum
   std::string file_checksum = kUnknownFileChecksum;
@@ -494,14 +504,29 @@ class VersionEdit {
   bool HasLastSequence() const { return has_last_sequence_; }
   SequenceNumber GetLastSequence() const { return last_sequence_; }
 
-  // ---- Epoch-Slab LSM records (docs/hash_slab.md section 13) ----
-  void SetEpochSlabRecords(const std::string& records) {
-    has_epoch_slab_records_ = true;
-    epoch_slab_records_ = records;
+  void SetEpochConfig(const std::string& config) {
+    has_epoch_config_ = true;
+    epoch_config_ = config;
   }
-  bool HasEpochSlabRecords() const { return has_epoch_slab_records_; }
-  const std::string& GetEpochSlabRecords() const {
-    return epoch_slab_records_;
+  bool HasEpochConfig() const { return has_epoch_config_; }
+  const std::string& GetEpochConfig() const { return epoch_config_; }
+
+  // ---- route-level committed capacity records ----
+  // A constant-size (route, capacity, generation) tuple set. It is emitted
+  // only by a publication that successfully installed the corresponding
+  // route projections, so the persisted tier and the published projection
+  // are the same commit fact (docs/epoch_simple_unified_design.md "Reopen").
+  // At most one record per route is carried; later records replace earlier
+  // ones during Manifest replay.
+  void SetRouteCapacity(uint64_t route, uint64_t capacity,
+                        uint64_t generation) {
+    has_route_capacity_ = true;
+    route_capacity_[route] = epoch::RouteCapacityRecord{route, capacity,
+                                                        generation};
+  }
+  bool HasRouteCapacity() const { return has_route_capacity_; }
+  const epoch::RouteCapacityMap& GetRouteCapacity() const {
+    return route_capacity_;
   }
 
   // ---- Epoch flush delta (process-internal attachment only) ----
@@ -509,9 +534,7 @@ class VersionEdit {
   // EpochFlushContext::BuildAndStage() rides on the flush's memtable edit
   // until the committing thread finalizes it inside the epoch writer gate
   // (docs/epoch_publication_consistency.md sections 6.4 and 6.5). It is
-  // deliberately NOT a Manifest-encoded field: the final
-  // EpochManifestRecords are what reach the Manifest, encoded into
-  // kEpochSlabRecords at finalize time.
+  // deliberately NOT a Manifest-encoded field.
   void SetEpochFlushDelta(
       std::shared_ptr<epoch::FlushEpochDelta> delta) {
     epoch_flush_delta_ = std::move(delta);
@@ -607,6 +630,17 @@ class VersionEdit {
   // Retrieve the table files added as well as their associated levels.
   using NewFiles = std::vector<std::pair<int, FileMetaData>>;
   const NewFiles& GetNewFiles() const { return new_files_; }
+  bool SetEpochPlacement(uint64_t file_number, int32_t logical_level,
+                         uint64_t logical_partition) {
+    for (auto& entry : new_files_) {
+      if (entry.second.fd.GetNumber() == file_number) {
+        entry.second.epoch_logical_level = logical_level;
+        entry.second.epoch_logical_partition = logical_partition;
+        return true;
+      }
+    }
+    return false;
+  }
 
   // Retrieve all the compact cursors
   using CompactCursors = std::vector<std::pair<int, InternalKey>>;
@@ -845,8 +879,10 @@ class VersionEdit {
   bool has_xlog_lsn_ = false;
   uint64_t xlog_lsn_ = 0;
 
-  bool has_epoch_slab_records_ = false;
-  std::string epoch_slab_records_;
+  bool has_epoch_config_ = false;
+  std::string epoch_config_;
+  bool has_route_capacity_ = false;
+  epoch::RouteCapacityMap route_capacity_;
   std::shared_ptr<epoch::FlushEpochDelta> epoch_flush_delta_;
 };
 

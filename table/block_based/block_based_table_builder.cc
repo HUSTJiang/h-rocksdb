@@ -38,6 +38,7 @@
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/table.h"
 #include "rocksdb/types.h"
+#include "table/epoch_slab/route_side_collector.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_reader.h"
@@ -530,6 +531,31 @@ struct BlockBasedTableBuilder::Rep {
       table_properties_collectors.emplace_back(
           factory->CreateIntTblPropCollector(tbo.column_family_id,
                                              tbo.level_at_creation));
+    }
+    // Route-side collectors need the output identity and placement so Finish
+    // can claim/adopt handles or preserve existing handles in the same build.
+    for (auto& collector : table_properties_collectors) {
+      if (collector->Name() == std::string("RouteSideBlockCollector")) {
+        auto* route_collector =
+            static_cast<epoch::RouteSideBlockCollector*>(collector.get());
+        route_collector->SetOutputFileNumber(tbo.cur_file_num);
+        route_collector->SetIsFlushOutput(
+            reason == TableFileCreationReason::kFlush ||
+            reason == TableFileCreationReason::kRecovery);
+        const bool flush_or_recovery =
+            reason == TableFileCreationReason::kFlush ||
+            reason == TableFileCreationReason::kRecovery;
+        // Flush is the lifecycle enter boundary and must carry point/range
+        // evidence even when the Version currently has no lower level and
+        // marks the output as bottommost. Only true compaction bottom sinks
+        // omit sections with no consumer.
+        route_collector->SetEmitPointSections(
+            flush_or_recovery ||
+            (!tbo.is_bottommost && tbo.epoch_emit_route_side_block));
+        route_collector->SetEmitRangeSections(
+            flush_or_recovery ||
+            (!tbo.is_bottommost && tbo.epoch_emit_route_side_block));
+      }
     }
     table_properties_collectors.emplace_back(
         new BlockBasedTablePropertiesCollector(
@@ -1644,9 +1670,15 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
     property_block_builder.AddTableProperty(rep_->props);
 
     // Add use collected properties
-    NotifyCollectTableCollectorsOnFinish(rep_->table_properties_collectors,
-                                         rep_->ioptions.logger,
-                                         &property_block_builder);
+    const bool collectors_ok = NotifyCollectTableCollectorsOnFinish(
+        rep_->table_properties_collectors, rep_->ioptions.logger,
+        &property_block_builder);
+    if (!collectors_ok) {
+      // A route-side collector failure means the SST lacks authoritative
+      // lookup evidence. Do not publish such a file and let the flush retry.
+      rep_->SetStatus(Status::Corruption(
+          "table properties collector failed; refusing SST publication"));
+    }
 
     Slice block_data = property_block_builder.Finish();
     TEST_SYNC_POINT_CALLBACK(

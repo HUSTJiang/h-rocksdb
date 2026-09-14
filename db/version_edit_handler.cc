@@ -198,17 +198,20 @@ Status VersionEditHandler::Initialize() {
 Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
                                             ColumnFamilyData** cfd) {
   Status s;
-  if (edit.HasEpochSlabRecords()) {
-    // Collect the framed epoch records for engine recovery; they ride the
-    // same manifest record as the file edits (docs/hash_slab.md 13.4).
-    Slice in(edit.GetEpochSlabRecords());
-    std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord> recs;
-    s = DecodeRecords(in, &recs);
-    if (!s.ok()) {
-      return s;
+  if (edit.HasEpochConfig()) {
+    auto inserted = epoch_configs_.emplace(edit.column_family_,
+                                           edit.GetEpochConfig());
+    if (!inserted.second && inserted.first->second != edit.GetEpochConfig()) {
+      return Status::Corruption("epoch config changed within Manifest");
     }
-    auto& list = epoch_replay_records_[edit.column_family_];
-    list.insert(list.end(), recs.begin(), recs.end());
+  }
+  if (edit.HasRouteCapacity()) {
+    // Version order: a later record for the same route replaces the earlier
+    // one, so replay ends with the last committed tier of every route.
+    epoch::RouteCapacityMap& committed = route_capacities_[edit.column_family_];
+    for (const auto& item : edit.GetRouteCapacity()) {
+      committed[item.first] = item.second;
+    }
   }
   if (edit.is_column_family_add_) {
     s = OnColumnFamilyAdd(edit, cfd);

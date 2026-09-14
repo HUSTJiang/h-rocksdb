@@ -12,7 +12,6 @@
 #include <map>
 #include <vector>
 
-#include "db/epoch/epoch_manifest_records.h"
 #include "db/version_builder.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
@@ -128,12 +127,16 @@ class VersionEditHandler : public VersionEditHandlerBase {
     return version_edit_params_;
   }
 
-  // Epoch-Slab manifest records collected during the scan, keyed by column
-  // family id, in manifest order (docs/hash_slab.md section 13.4).
-  const std::map<
-      uint32_t, std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>&
-  GetEpochReplayRecords() const {
-    return epoch_replay_records_;
+  const std::map<uint32_t, std::string>& GetEpochConfigs() const {
+    return epoch_configs_;
+  }
+
+  // Last committed route capacity record per route id, folded in Version
+  // order across the whole Manifest replay, per column family. Constant-size
+  // tuples only (docs/epoch_simple_unified_design.md "Reopen").
+  const std::map<uint32_t, epoch::RouteCapacityMap>& GetRouteCapacities()
+      const {
+    return route_capacities_;
   }
 
   bool HasMissingFiles() const;
@@ -207,9 +210,9 @@ class VersionEditHandler : public VersionEditHandlerBase {
   bool initialized_;
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   EpochNumberRequirement epoch_number_requirement_;
-  std::map<uint32_t,
-            std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord>>
-      epoch_replay_records_;
+  std::map<uint32_t, std::string> epoch_configs_;
+  // Committed route capacity records per column family, last record wins.
+  std::map<uint32_t, epoch::RouteCapacityMap> route_capacities_;
 
  private:
   Status ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,

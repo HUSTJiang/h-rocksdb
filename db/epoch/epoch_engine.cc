@@ -1,18 +1,22 @@
 // Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
 //
-// KSE Epoch Engine (docs/physical_sst_compaction_design.md).
+// Epoch-Slab engine (docs/epoch_simple_unified_design.md).
 //
-// Flush: group memtable entries per L0 partition, assign KSE = E_adj(route)
-// (before the append), build one SST per touched partition plus one
-// tombstone SST, update route Cuckoo/tombstone state, publish the snapshot.
+// Topology: stage0 ... stage(H-1) + bottom.
+//
+// Flush: group memtable entries per stage0 partition, build one SST per
+// touched partition plus one tombstone SST, update the route suites
+// incrementally from the sealed side blocks, publish the snapshot.
 //
 // Scatter (partition count >= fanout, levels 0..H-2): merge the f oldest
 // SSTs, redistribute newest-per-key entries to child partitions, one output
-// SST per child. The Cuckoo index is never touched.
+// SST per child. The Cuckoo index is never touched; the affected routes'
+// handles are remapped through the side blocks.
 //
 // Sink (route partition at level H-1): merge all its SSTs with the
-// overlapping bottom SSTs, write one bottom output, delete the sinked keys
-// from the route Cuckoo and advance the route's sink shift.
+// overlapping bottom SSTs, write pure native bottom output with no side
+// block and no Epoch metadata, and retire the sinked keys' handles from the
+// route Cuckoo.
 
 #include "db/epoch/epoch_engine.h"
 
@@ -22,6 +26,9 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -44,7 +51,7 @@
 #include "logging/logging.h"
 #include "monitoring/statistics.h"
 #include "rocksdb/system_clock.h"
-#include "table/epoch_slab/route_latest_index.h"
+#include "table/epoch_slab/route_side_block.h"
 #include "table/merging_iterator.h"
 #include "table/scoped_arena_iterator.h"
 #include "table/table_builder.h"
@@ -54,10 +61,32 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
+// Native flushes keep a pending-output marker alive until their VersionEdit
+// commit callback. Epoch flushes can emit several SSTs and may return from
+// the worker before another flush thread commits their shared batch, so the
+// marker is owned by the immutable FlushEpochDelta instead.
+struct FlushPendingOutputGuard {
+  DBImpl* db = nullptr;
+  std::unique_ptr<std::list<uint64_t>::iterator> marker;
+
+  ~FlushPendingOutputGuard() {
+    if (db != nullptr && marker != nullptr) {
+      // Delta destruction occurs while the DB mutex is held (either the
+      // memtable commit callback or the flush rollback path).
+      db->ReleaseFileNumberFromPendingOutputs(marker);
+    }
+  }
+};
+
 // Get-branch metrics sampling (docs/epoch_get_and_cuckoo_capacity_design.md
 // sections 5.6 and 14): a thread-local countdown divides the shared atomic
 // traffic; each sample adds the stride so counters stay unbiased estimates.
-// Tests force shift 0 for exact assertions.
+// Samples are aggregated per thread and flushed in batches so reader threads
+// do not ping-pong a shared cache line with a locked RMW per Get. Tests force
+// shift 0 for exact assertions and then take the immediate path. A tail
+// smaller than the flush batch may be dropped when a thread exits, which is
+// within the sampling budget; no destructor flushes engine-owned counters so
+// a thread that outlives the engine can never touch freed memory.
 namespace {
 std::atomic<uint32_t>& GetStatsSamplingShift() {
   static std::atomic<uint32_t> shift{4};
@@ -73,11 +102,65 @@ class FlushCowCollectorScope {
   ~FlushCowCollectorScope() { EndCowCollection(); }
 };
 
+class SampledAddBatch {
+ public:
+  void Add(std::atomic<uint64_t>* counter, uint64_t delta) {
+    Slot& s = slots_[(reinterpret_cast<uintptr_t>(counter) >> 4) & (kSlots - 1)];
+    if (s.counter != counter) {
+      Flush(s);
+      s.counter = counter;
+    }
+    s.pending += delta;
+    if (s.pending >= kFlushAt) Flush(s);
+  }
+  void Flush() {
+    for (Slot& s : slots_) Flush(s);
+  }
+
+ private:
+  struct Slot {
+    std::atomic<uint64_t>* counter = nullptr;
+    uint64_t pending = 0;
+  };
+  static constexpr size_t kSlots = 32;
+  static constexpr uint64_t kFlushAt = 32;
+
+  static void Flush(Slot& s) {
+    if (s.pending != 0 && s.counter != nullptr) {
+      s.counter->fetch_add(s.pending, std::memory_order_relaxed);
+    }
+    s.pending = 0;
+  }
+
+  Slot slots_[kSlots];
+};
+
+SampledAddBatch& SampledAddTls() {
+  static thread_local SampledAddBatch batch;
+  return batch;
+}
+
 inline void SampledAdd(std::atomic<uint64_t>* counter) {
   thread_local uint64_t countdown = 0;
   const uint32_t shift = GetStatsSamplingShift().load(std::memory_order_relaxed);
+  if (shift == 0) {
+    counter->fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
   if ((countdown++ & ((1ull << shift) - 1)) == 0) {
-    counter->fetch_add(1ull << shift, std::memory_order_relaxed);
+    SampledAddTls().Add(counter, 1ull << shift);
+  }
+}
+
+// Immediate variant for counters drained concurrently by another thread
+// (route heat is exchanged by the capacity monitor while readers keep
+// running), where a delayed flush would change the drain result.
+inline void SampledAddImmediate(std::atomic<uint64_t>* counter) {
+  thread_local uint64_t countdown = 0;
+  const uint32_t shift = GetStatsSamplingShift().load(std::memory_order_relaxed);
+  if ((countdown++ & ((1ull << shift) - 1)) == 0) {
+    counter->fetch_add(shift == 0 ? 1 : (1ull << shift),
+                       std::memory_order_relaxed);
   }
 }
 }  // namespace
@@ -97,11 +180,11 @@ const bool kEpochGetProfEnabled = std::getenv("EPOCH_GET_PROF") != nullptr;
 // Get fast-path rdtsc stage profiler (EPOCH_GET_PROF=1). Pure diagnostics:
 // every mark/add pair compiles to a single branch when the env var is unset.
 struct EpochGetStageProf {
-  std::atomic<uint64_t> cyc[12];
-  std::atomic<uint64_t> cnt[12];
+  std::atomic<uint64_t> cyc[10];
+  std::atomic<uint64_t> cnt[10];
 };
 EpochGetStageProf& EpochGetProfState() {
-  static EpochGetStageProf* state = new EpochGetStageProf;
+  static EpochGetStageProf* state = new EpochGetStageProf();
   return *state;
 }
 #if defined(__x86_64__) || defined(__i386__)
@@ -117,11 +200,6 @@ inline void EpochGetProfAdd(int stage, uint64_t t0) {
                                            std::memory_order_relaxed);
   EpochGetProfState().cnt[stage].fetch_add(1, std::memory_order_relaxed);
 }
-
-// Stall writes at 3/4 of the uint16 KSE window. The cumulative slot count
-// D_{H-1} of any route bounds every live delta; staying below the threshold
-// keeps mod-window decoding exact even with flushes in flight.
-constexpr uint64_t kKsePressureStall = 3 * (kKseWindow / 4);
 
 // ---------------------------------------------------------------------
 // In-memory internal iterator used to feed SST builds with grouped data.
@@ -197,6 +275,14 @@ struct GetState {
                         /*blob_fetcher=*/nullptr);
   }
 
+  // Block cache hit/miss/add counters accumulate in the per-Get context
+  // (BlockBasedTable only writes the global Statistics when no GetContext is
+  // present), so report them on every exit exactly once, mirroring
+  // Version::Get. Without this the epoch read path's cache metrics are lost.
+  ~GetState() {
+    if (get_context.has_value()) get_context->ReportCounters();
+  }
+
   const Comparator* ucmp;
   const InternalKeyComparator* icmp;
   TableCache* table_cache;
@@ -221,7 +307,7 @@ struct GetState {
         /*file_read_hist=*/nullptr, skip_filters,
         /*level=*/0,
         /*max_file_size_for_l0_meta_pin=*/0);
-    EpochGetProfAdd(10, t_sg);
+    EpochGetProfAdd(8, t_sg);
     return res;
   }
 
@@ -247,7 +333,7 @@ Status FinishGet(GetState* st) {
       res = Status::NotFound();
       break;
   }
-  EpochGetProfAdd(11, t_fin);
+  EpochGetProfAdd(9, t_fin);
   return res;
 }
 
@@ -266,7 +352,22 @@ FileMetaData MakeFileMeta(const SstRef& ref, VersionStorageInfo* storage) {
     f.largest.DecodeFrom(ref.largest_internal_key);
   }
   f.epoch_number = ref.epoch_number;
+  f.epoch_logical_level = ref.logical_level;
+  f.epoch_logical_partition = ref.logical_partition;
   return f;
+}
+
+// Collects the worker-built output files of one flush delta. Consumed inputs
+// are never included: they stay live (or are reclaimed by their own owner).
+void CollectDeltaOutputs(const FlushEpochDelta& delta,
+                         std::vector<uint64_t>* out) {
+  for (const auto& o : delta.output_refs) {
+    if (o.second.file_number != 0) out->push_back(o.second.file_number);
+  }
+  if (delta.tombstone_ref.has_value() &&
+      delta.tombstone_ref->file_number != 0) {
+    out->push_back(delta.tombstone_ref->file_number);
+  }
 }
 
 }  // namespace
@@ -284,17 +385,19 @@ void ResetEpochFallbackGets() {
   g_epoch_fallback_gets.store(0, std::memory_order_relaxed);
 }
 
+
+
 bool EpochGetProfEnabled() { return kEpochGetProfEnabled; }
 uint64_t EpochGetProfStart() { return EpochGetProfMark(); }
 void EpochGetProfTotal(uint64_t t0) { EpochGetProfAdd(0, t0); }
 std::string EpochGetProfReport() {
-  static const char* kNames[12] = {
-      "total", "ctor", "mem", "assign", "tomb", "prestage", "routecore",
-      "ksewalk", "findbottom", "resolve", "sstget", "finish"};
+  static const char* kNames[10] = {
+      "total", "ctor", "mem", "assign", "tomb", "routecore", "findbottom",
+      "resolve", "sstget", "finish"};
   auto& prof = EpochGetProfState();
   const uint64_t n = prof.cnt[0].load(std::memory_order_relaxed);
   std::string out = "getprof n=" + std::to_string(n) + " cycles_per_get:";
-  for (int i = 0; i < 12; i++) {
+  for (int i = 0; i < 10; i++) {
     out += std::string(" ") + kNames[i] + "=";
     out += n == 0 ? "0"
                   : std::to_string(prof.cyc[i].load(std::memory_order_relaxed) /
@@ -312,7 +415,16 @@ class EpochFlushContext::Impl {
   friend class ROCKSDB_NAMESPACE::DBImpl;
   friend class ROCKSDB_NAMESPACE::epoch::EpochEngine;
 
-  explicit Impl(EpochEngine* engine) : engine_(engine) {}
+  explicit Impl(EpochEngine* engine, std::vector<uint64_t> reserved_files,
+                std::shared_ptr<FlushPendingOutputGuard> pending_guard)
+      : engine_(engine),
+        reserved_files_(std::move(reserved_files)),
+        pending_guard_(std::move(pending_guard)) {}
+
+  uint64_t NextReservedFile() {
+    assert(next_reserved_file_ < reserved_files_.size());
+    return reserved_files_[next_reserved_file_++];
+  }
 
   Status BuildAndStage(ColumnFamilyData* cfd, const MutableCFOptions& moptions,
                        const FileOptions& fopts,
@@ -321,15 +433,36 @@ class EpochFlushContext::Impl {
                        SequenceNumber job_snapshot,
                        SnapshotChecker* snapshot_checker);
 
+  // Deletes every output built by BuildAndStage. Only called when the flush
+  // failed before the memtable commit path could take ownership; the commit
+  // path (and its abort handling) owns cleanup afterwards.
+  void DiscardBuiltOutputs();
+
   EpochEngine* engine_;
+  // NewFileNumber is protected by the DB mutex. Flush workers build outside
+  // that mutex, so all numbers they may need are reserved by
+  // PrepareFlushLocked and consumed from this private range.
+  std::vector<uint64_t> reserved_files_;
+  size_t next_reserved_file_ = 0;
   bool built_ = false;
   // Immutable delta: filled by BuildAndStage, detached by TakeDelta. No
-  // publishable snapshot, no staged route state, no KSE assignment happens
-  // here (docs/epoch_publication_consistency.md section 6.4).
+  // publishable snapshot, no staged route state, no handle assignment
+  // happens here (docs/epoch_publication_consistency.md section 6.4).
   std::shared_ptr<FlushEpochDelta> delta_;
+  // Worker-built outputs of this context, retained for DiscardBuiltOutputs.
+  std::vector<uint64_t> built_outputs_;
+  std::shared_ptr<FlushPendingOutputGuard> pending_guard_;
 };
 
-EpochFlushContext::~EpochFlushContext() = default;
+EpochFlushContext::~EpochFlushContext() {
+  // Safety net: a context destroyed while still holding its delta never
+  // reached the memtable commit path, so its outputs are unreachable and
+  // must be reclaimed (section 6). After TakeDelta the engine owns them and
+  // this is a no-op.
+  if (impl_ != nullptr && impl_->delta_ != nullptr) {
+    impl_->DiscardBuiltOutputs();
+  }
+}
 
 Status EpochFlushContext::BuildAndStage(
     ColumnFamilyData* cfd, const MutableCFOptions& moptions,
@@ -351,9 +484,6 @@ uint64_t EpochFlushContext::first_file_number() const {
   if (impl_->delta_->tombstone_ref.has_value()) {
     return impl_->delta_->tombstone_ref->file_number;
   }
-  if (!impl_->delta_->prestage_slots.empty()) {
-    return impl_->delta_->prestage_slots.front().ref.file_number;
-  }
   return impl_->delta_->output_refs.empty()
              ? 0
              : impl_->delta_->output_refs.front().second.file_number;
@@ -369,20 +499,28 @@ Status EpochFlushContext::Impl::BuildAndStage(
   PartitionMap map_copy = engine->partition_map_;
   auto delta = std::make_shared<FlushEpochDelta>();
   delta->metadata_patch = std::make_shared<MetadataPatch>();
+  // Failure cleanup (docs/write_path_sst_lifecycle_refactor_design.md section
+  // 6.1): every output already moved into this delta is unreachable unless
+  // BuildAndStage returns OK and the flush commit path takes ownership. The
+  // internal builders clean up their own partial output; this guard covers
+  // outputs built before a later step of this function failed.
+  struct DeltaGuard {
+    EpochEngine* engine;
+    FlushEpochDelta* delta;
+    bool armed = true;
+    ~DeltaGuard() {
+      if (!armed) return;
+      std::vector<uint64_t> files;
+      CollectDeltaOutputs(*delta, &files);
+      engine->DeleteAbandonedFiles(files);
+    }
+  } delta_guard{engine, delta.get()};
+  std::shared_ptr<const EpochSnapshot> pinned_base;
   if (auto published = std::atomic_load(&engine->published_);
       published != nullptr) {
     delta->metadata_patch->base_record_seq = published->record_seq();
-    for (uint64_t route = 0; route < published->route_count(); ++route) {
-      const RouteState* state = published->route_state(route);
-      if (state != nullptr) {
-        delta->metadata_patch->base_route_generation.emplace(
-            route, state->generation);
-      }
-    }
+    pinned_base = published;
   }
-  const bool prestage_mode = engine->options_.enable_epoch_prestage_buffer;
-  // PreStage mode: one unpartitioned SST carries every point entry.
-  std::vector<std::pair<std::string, std::string>> prestage_rows;
 
   // ---- group memtable point entries per L0 partition ----
   ReadOptions ro;
@@ -395,56 +533,11 @@ Status EpochFlushContext::Impl::BuildAndStage(
       NewMergingIterator(&cfd->internal_comparator(), mem_iters.data(),
                          static_cast<int>(mem_iters.size()), &arena));
 
-  std::unordered_map<std::string, std::pair<uint64_t, uint64_t>>
-      route_of_key;  // user key -> (route, partition)
-  // Deduplicate exact slab keys, not only their 128-bit identities: a hash
-  // collision must remain representable and is handled by OwnerDirectory's
-  // exact-key vector rather than silently dropping an enter.
-  std::unordered_set<std::string> enter_seen;
-  std::map<uint64_t, std::vector<std::pair<std::string, std::string>>>
-      partition_rows;
-  for (merged->SeekToFirst(); merged->Valid(); merged->Next()) {
-    ParsedInternalKey ikey;
-    Status s = ParseInternalKey(merged->key(), &ikey, false);
-    if (!s.ok()) return s;
-    const std::string ukey(ikey.user_key.data(), ikey.user_key.size());
-    if (prestage_mode) {
-      prestage_rows.emplace_back(merged->key().ToString(),
-                                 merged->value().ToString());
-      const std::string slab = MakeSlabLookupKey(cfid, ikey.user_key);
-      const KeyIdentity identity = IdentityOfHash(
-          SlabHash(Slice(slab), engine->options_.slab_hash_seed));
-      const uint64_t route = map_copy.AssignStableRoute(ikey.user_key);
-      if (enter_seen.insert(slab).second) {
-        delta->metadata_patch->logical_enter.push_back(
-            EnterDescriptor{route, identity, slab, 0, ikey.sequence,
-                            delta->metadata_patch->logical_enter.size()});
-      }
-      continue;
-    }
-    auto pit = route_of_key.find(ukey);
-    if (pit == route_of_key.end()) {
-      const uint64_t route = map_copy.AssignStableRoute(ikey.user_key);
-      pit = route_of_key
-                .emplace(ukey,
-                         std::make_pair(route, map_copy.PathForRoute(route, 0)))
-                .first;
-    }
-    partition_rows[pit->second.second].emplace_back(
-        merged->key().ToString(), merged->value().ToString());
-    const std::string slab = MakeSlabLookupKey(cfid, ikey.user_key);
-    const KeyIdentity identity =
-        IdentityOfHash(SlabHash(Slice(slab), engine->options_.slab_hash_seed));
-    if (enter_seen.insert(slab).second) {
-      delta->metadata_patch->logical_enter.push_back(
-          EnterDescriptor{pit->second.first, identity, slab, 0,
-                          ikey.sequence,
-                          delta->metadata_patch->logical_enter.size()});
-    }
-  }
-  Status s = merged->status();
-  if (!s.ok()) return s;
-
+  // The merge stream is internal-key ordered, so every version of a user key
+  // is adjacent. Dedup by comparing with the previous user key: a hash set of
+  // full key strings costs a hash + node allocation per version for no
+  // additional safety (docs section 15). Identities are represented in the
+  // route evidence plane and arbitrated only through sealed side evidence.
   // ---- collect memtable range tombstones ----
   struct RawTomb {
     std::string start;
@@ -465,9 +558,7 @@ Status EpochFlushContext::Impl::BuildAndStage(
     }
   }
 
-  if (partition_rows.empty() && raw_tombs.empty() && prestage_rows.empty()) {
-    return Status::OK();  // empty flush
-  }
+  if (raw_tombs.empty() && mems.empty()) return Status::OK();
 
   const uint64_t route_count = map_copy.BottomRangeCount();
 
@@ -508,175 +599,67 @@ Status EpochFlushContext::Impl::BuildAndStage(
     delta->route_tombstones[item.first] = std::move(item.second);
   }
 
-  // ---- PreStage mode: the flush carries every point entry in window slots.
-  // A flush may roll into SEVERAL slots (same size threshold as a default
-  // flush). This preserves epoch/cuckoo correctness: rolled chunks are
-  // contiguous key-disjoint spans of the sorted merge stream, so every key
-  // lands in exactly one slot; slots install oldest-first; same-key versions
-  // keep merge order (newest first, dedup keeps the first); and one handle
-  // is allocated per (route, slot) source. Exactly one file per slot keeps
-  // the 1:1 handle-to-file invariant (docs/handle_locator_design.md
-  // section 16 point 11; docs/prestage_buffer_design.md sections 9/11).
-  // Window cap (strict): the rolling threshold is raised so that a single
-  // flush yields at most fanout slots. Proof: roll_target >=
-  // ceil(bytes/fanout), and (N-1) full chunks of >= roll_target bytes plus a
-  // non-empty tail give (N-1)*roll_target < bytes, hence N-1 < fanout, i.e.
-  // N <= fanout. The gate's oldest-first scatter-then-install rule then keeps
-  // the post-install window within fanout, guarded fail-loud at install. ----
-  if (prestage_mode) {
-    if (!prestage_rows.empty()) {
-      uint64_t prestage_bytes = 0;
-      for (const auto& row : prestage_rows) {
-        prestage_bytes +=
-            row.first.size() + row.second.size() + /*overhead=*/16;
-      }
-      const uint64_t base_target = moptions.target_file_size_base;
-      uint64_t roll_target = 0;  // 0 disables rolling: a single slot.
-      if (base_target > 0) {
-        uint64_t fanout = static_cast<uint64_t>(engine->options_.fanout);
-        if (fanout == 0) fanout = 1;
-        const uint64_t capped = (prestage_bytes + fanout - 1) / fanout;
-        roll_target = base_target > capped ? base_target : capped;
-      }
-      std::vector<EpochEngine::SplitChunk> built;
-      Status bs = engine->BuildSplitSsts(
-          cfd, moptions, fopts, prestage_rows, roll_target,
-          existing_snapshots, job_snapshot, snapshot_checker, &built);
-      if (!bs.ok()) return bs;
-      for (auto& ch : built) {
-        FlushEpochDelta::PrestageSlot slot;
-        slot.ref = std::move(ch.ref);
-        slot.keys = std::move(ch.keys);
-        FileFact fact;
-        fact.file_number = slot.ref.file_number;
-        fact.level = kPrestageSlotLevel;
-        fact.partition = 0;
-        fact.file_size = slot.ref.file_size;
-        fact.smallest_seqno = slot.ref.smallest_seqno;
-        fact.largest_seqno = slot.ref.largest_seqno;
-        fact.smallest_internal_key = slot.ref.smallest_internal_key;
-        fact.largest_internal_key = slot.ref.largest_internal_key;
-        delta->metadata_patch->files_add.push_back(std::move(fact));
-        for (size_t i = 0; i < slot.keys.size(); ++i) {
-          const std::string& slab = slot.keys[i];
-          const Slice user(slab.data() + 4, slab.size() - 4);
-          const KeyIdentity identity =
-              IdentityOfHash(SlabHash(Slice(slab), engine->options_.slab_hash_seed));
-          auto it = std::find_if(
-              delta->metadata_patch->logical_enter.begin(),
-              delta->metadata_patch->logical_enter.end(),
-              [&](const EnterDescriptor& d) {
-                return d.identity == identity && d.key == slab;
-              });
-          if (it != delta->metadata_patch->logical_enter.end()) {
-            it->source_file = slot.ref.file_number;
-            it->ordinal = i;
-          }
-        }
-        delta->prestage_slots.push_back(std::move(slot));
-      }
-    }
-    auto published = std::atomic_load(&engine->published_);
-    const uint32_t fanout = engine->options_.fanout;
-    const size_t slot_count =
-        published != nullptr ? published->PrestageSlots().size() : 0;
-    const size_t new_count = delta->prestage_slots.size();
-    // Prebuild the window scatter outside the gate. The composition mirrors
-    // the gate rule exactly (oldest fanout slots: existing first, then this
-    // flush's first K); any divergence fails validation and falls through
-    // to the in-gate barrier rebuild.
-    const size_t keep_old =
-        std::min(slot_count, static_cast<size_t>(fanout));
-    const bool will_scatter = slot_count + new_count >= fanout;
-    if (published != nullptr && will_scatter) {
-      std::vector<SstRef> inputs;
-      inputs.reserve(keep_old + (fanout - keep_old));
-      for (size_t i = 0; i < keep_old; ++i) {
-        inputs.push_back(published->PrestageSlots()[i]);
-      }
-      for (size_t i = 0; i < fanout - keep_old; ++i) {
-        inputs.push_back(delta->prestage_slots[i].ref);
-      }
-      auto sc = std::make_shared<FlushEpochDelta::PrestageScatter>();
-      Status ss = engine->BuildPrestageScatter(
-          inputs, published->record_seq(), &moptions, fopts,
-          existing_snapshots, job_snapshot, snapshot_checker, sc.get(),
-          published.get());
-      if (!ss.ok()) return ss;
-      delta->prestage_scatter = std::move(sc);
-    }
-  }
-
   // ---- build one SST per touched partition ----
-  if (!prestage_mode) {
-  for (auto& item : partition_rows) {
-    std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>> range_its;
-    for (MemTable* m : mems) {
-      auto* it = m->NewRangeTombstoneIterator(ro, kMaxSequenceNumber, true);
-      if (it != nullptr) {
-        if (!it->empty()) {
-          range_its.emplace_back(it);
-        } else {
-          delete it;
-        }
-      }
-    }
-    FileMetaData meta;
-    meta.fd = FileDescriptor(engine->db_->versions_->NewFileNumber(), 0, 0);
-    auto point_iter = std::make_unique<VectorInternalIterator>(
-        item.second, &cfd->internal_comparator());
-    Status bs = engine->BuildSstFromEntries(
-        moptions, fopts, point_iter.get(), std::move(range_its),
-        /*write_range_tombstones=*/false, meta.fd.GetNumber(), &meta,
-        existing_snapshots, job_snapshot, snapshot_checker);
-    if (!bs.ok()) return bs;
-    if (meta.fd.GetFileSize() == 0) {
-      // Snapshot filtering can drop every row in a partition.  Remove the
-      // corresponding enter facts so publication does not allocate a handle
-      // whose source file never became visible.
-      delta->metadata_patch->logical_enter.erase(
-          std::remove_if(delta->metadata_patch->logical_enter.begin(),
-                         delta->metadata_patch->logical_enter.end(),
-                         [&](const EnterDescriptor& descriptor) {
-                           return descriptor.source_file == 0 &&
-                                  map_copy.PathForRoute(descriptor.route, 0) ==
-                                      item.first;
-                         }),
-          delta->metadata_patch->logical_enter.end());
-      continue;
-    }
+  const uint64_t lane_count = map_copy.StagePartitionCount(0);
+  std::vector<uint64_t> lane_files(lane_count);
+  for (auto& f : lane_files) f = NextReservedFile();
+  TableBuilderOptions lane_opts(
+      *cfd->ioptions(), moptions, cfd->internal_comparator(),
+      cfd->int_tbl_prop_collector_factories(),
+      moptions.compression_per_level.empty() ? kNoCompression : moptions.compression_per_level[0],
+      moptions.compression_opts, cfd->GetID(), cfd->GetName(), 0, false,
+      TableFileCreationReason::kFlush);
+  std::vector<FileMetaData> lane_meta(lane_count);
+  std::vector<TableProperties> lane_props(lane_count);
+  std::vector<std::string> lane_side(lane_count);
+  Status multi = BuildTableMulti(
+      engine->db_->dbname_, engine->db_->versions_.get(),
+      engine->db_->immutable_db_options_, lane_opts, fopts, cfd->table_cache(),
+      merged.get(), lane_files,
+      [&](const ParsedInternalKey& ikey, const Slice&) {
+        return static_cast<size_t>(map_copy.PathForRoute(
+            map_copy.AssignStableRoute(ikey.user_key), 0));
+      }, &lane_meta, &lane_props, &lane_side, existing_snapshots,
+      0, job_snapshot, snapshot_checker, false, cfd->internal_stats(),
+      nullptr, nullptr, SeqnoToTimeMapping(), Env::IO_HIGH);
+  if (!multi.ok()) return multi;
+  for (uint64_t p = 0; p < lane_count; ++p) {
+    auto& meta = lane_meta[p];
+    if (meta.fd.GetFileSize() == 0) continue;
+    std::string& side_bytes = lane_side[p];
     SstRef ref;
     ref.file_number = meta.fd.GetNumber();
     ref.file_size = meta.fd.GetFileSize();
     ref.path_id = meta.fd.GetPathId();
     ref.smallest_seqno = meta.fd.smallest_seqno;
     ref.largest_seqno = meta.fd.largest_seqno;
+    delta->metadata_patch->newest_flush_sequence = std::max(
+        delta->metadata_patch->newest_flush_sequence, ref.largest_seqno);
     ref.smallest_internal_key = meta.smallest.Encode().ToString();
     ref.largest_internal_key = meta.largest.Encode().ToString();
-    delta->output_refs.emplace_back(item.first, std::move(ref));
+    delta->output_refs.emplace_back(p, std::move(ref));
     const SstRef& output = delta->output_refs.back().second;
+    if (!side_bytes.empty()) {
+      std::vector<RouteSideSection> sections;
+      Status ds = DecodeRouteSideBlock(
+          Slice(side_bytes), cfd->GetID(), output.file_number,
+          *cfd->user_comparator(), &sections);
+      if (!ds.ok()) return ds;
+      delta->metadata_patch->side_blocks.emplace(output.file_number,
+                                                 std::move(sections));
+    }
     FileFact fact;
     fact.file_number = output.file_number;
+    fact.path_id = output.path_id;
     fact.level = 0;
-    fact.partition = item.first;
+    fact.partition = p;
     fact.file_size = output.file_size;
     fact.smallest_seqno = output.smallest_seqno;
     fact.largest_seqno = output.largest_seqno;
+    fact.epoch_number = output.epoch_number;
     fact.smallest_internal_key = output.smallest_internal_key;
     fact.largest_internal_key = output.largest_internal_key;
     delta->metadata_patch->files_add.push_back(std::move(fact));
-    for (auto& descriptor : delta->metadata_patch->logical_enter) {
-      if (descriptor.source_file != 0 || descriptor.key.size() <= 4) {
-        continue;
-      }
-      const Slice user(descriptor.key.data() + 4, descriptor.key.size() - 4);
-      if (map_copy.AssignStableRoute(user) == descriptor.route &&
-          map_copy.PathForRoute(descriptor.route, 0) == item.first) {
-        descriptor.source_file = output.file_number;
-      }
-    }
-  }
-
   }
 
   // ---- tombstone-only SST (sorts as the oldest L0 child of this flush) ----
@@ -693,7 +676,7 @@ Status EpochFlushContext::Impl::BuildAndStage(
       }
     }
     FileMetaData meta;
-    meta.fd = FileDescriptor(engine->db_->versions_->NewFileNumber(), 0, 0);
+    meta.fd = FileDescriptor(NextReservedFile(), 0, 0);
     auto empty_iter = std::make_unique<VectorInternalIterator>(
         std::vector<std::pair<std::string, std::string>>{},
         &cfd->internal_comparator());
@@ -701,7 +684,8 @@ Status EpochFlushContext::Impl::BuildAndStage(
         moptions, fopts, empty_iter.get(), std::move(range_its),
         /*write_range_tombstones=*/true, meta.fd.GetNumber(), &meta,
         existing_snapshots, job_snapshot, snapshot_checker,
-        /*preserve_range_tombstones=*/true);
+        /*preserve_range_tombstones=*/true, nullptr,
+        /*flush_output=*/true);
     if (!bs.ok()) return bs;
     if (meta.fd.GetFileSize() > 0) {
       SstRef ref;
@@ -710,33 +694,63 @@ Status EpochFlushContext::Impl::BuildAndStage(
       ref.path_id = meta.fd.GetPathId();
       ref.smallest_seqno = meta.fd.smallest_seqno;
       ref.largest_seqno = meta.fd.largest_seqno;
+      delta->metadata_patch->newest_flush_sequence = std::max(
+          delta->metadata_patch->newest_flush_sequence, ref.largest_seqno);
       ref.smallest_internal_key = meta.smallest.Encode().ToString();
       ref.largest_internal_key = meta.largest.Encode().ToString();
       delta->tombstone_ref = std::move(ref);
       const SstRef& tomb = *delta->tombstone_ref;
       FileFact fact;
       fact.file_number = tomb.file_number;
+      fact.path_id = tomb.path_id;
       fact.level = kTombstoneSstLevel;
       fact.partition = 0;
       fact.file_size = tomb.file_size;
       fact.smallest_seqno = tomb.smallest_seqno;
       fact.largest_seqno = tomb.largest_seqno;
+      fact.epoch_number = tomb.epoch_number;
       fact.smallest_internal_key = tomb.smallest_internal_key;
       fact.largest_internal_key = tomb.largest_internal_key;
       delta->metadata_patch->files_add.push_back(std::move(fact));
     }
   }
 
-  for (const auto& item : route_tombs) {
-    delta->metadata_patch->tombstones.insert(
-        delta->metadata_patch->tombstones.end(), item.second.begin(),
-        item.second.end());
+  // Record the base generation of exactly the routes this delta modifies.
+  // The install gate validates these
+  // and only these, so a flush commit stays O(touched) instead of
+  // O(route_count); untouched routes cannot be invalidated by this patch.
+  if (pinned_base != nullptr) {
+    auto& base_gen = delta->metadata_patch->base_route_generation;
+    auto note_route = [&](uint64_t route) {
+      const RouteState* state = pinned_base->route_state(route);
+      if (state != nullptr) {
+        base_gen.emplace(route, state->generation);
+      }
+    };
+    for (const auto& file_sections : delta->metadata_patch->side_blocks) {
+      for (const auto& section : file_sections.second) {
+        note_route(section.route);
+      }
+    }
+    for (const auto& item : delta->route_tombstones) {
+      note_route(item.first);
+    }
   }
 
+  delta_guard.armed = false;
+  delta->pending_output_guard = pending_guard_;
   delta_ = std::move(delta);
+  CollectDeltaOutputs(*delta_, &built_outputs_);
   built_ = true;
   return Status::OK();
 }
+
+void EpochFlushContext::Impl::DiscardBuiltOutputs() {
+  engine_->DeleteAbandonedFiles(built_outputs_);
+  built_outputs_.clear();
+}
+
+void EpochFlushContext::DiscardBuiltOutputs() { impl_->DiscardBuiltOutputs(); }
 
 // ---------------------------------------------------------------------
 // Engine lifecycle
@@ -765,33 +779,36 @@ EpochEngine::EpochEngine(DBImpl* db, ColumnFamilyData* cfd,
     return capacity_->TryReserveBuild(route, capacity,
                                       /*proactive_build=*/false);
   };
-  // The handle builder shares the same capacity environment (initial tier,
-  // growth, reservation budget): one route, one capacity token, whether the
-  // resident table is KSE or handle addressed. The engine publishes handle
-  // tables only; the KSE builder stays for canonical-log helpers.
-  // The newest-file locator is bound per rebase call (it needs the caller's
-  // snapshot); left unset here the manager safely aborts stale rebase
-  // homings instead of guessing.
-  RouteCapacityEnv handle_env;
-  handle_env.initial_capacity = options_.route_initial_capacity;
-  handle_env.growth_factor = options_.route_growth_factor;
-  handle_env.target_load_factor_pct = options_.route_target_load_factor_pct;
-  handle_env.reserve = [this](uint64_t route, uint64_t capacity) {
-    if (capacity_ == nullptr) {
-      return CapacityToken::MakeUnmanaged(route, capacity);
-    }
-    return capacity_->TryReserveBuild(route, capacity,
-                                      /*proactive_build=*/false);
-  };
-  handle_states_ = std::make_unique<HandleStateManager>(options_.slab_hash_seed,
-                                                       std::move(handle_env));
-  // The KSE route manager shares the slab seed; rebuild/grow background
+  // The route state manager shares the slab seed; rebuild/grow background
   // jobs dereference it (it must never be null once the engine exists).
   route_states_ = std::make_unique<RouteStateManager>(options_.slab_hash_seed,
                                                       std::move(env));
-  // Prestage is now only a physical source window.  Its keys are indexed in
-  // the route Handle-Locator table; do not construct or retain the legacy
-  // process-wide PrestageLatestIndex/Cuckoo here.
+  // Side-block claim registry (file-level delta design G3-2): seals
+  // per-file (fingerprint, handle) metadata at SST-build time. Installed on
+  // the column family so every table build carries the collector; builders
+  // read the factory vector live at build start. Bare-test engines without
+  // a column family simply seal nothing (collectors are never created).
+  SideBlockRegistryDeps sideblock_deps;
+  sideblock_deps.partition_map = &partition_map_;
+  sideblock_deps.user_comparator = cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
+  sideblock_deps.slab_hash_seed = options_.slab_hash_seed;
+  sideblock_deps.snapshot_fn = [this]() { return current_snapshot(); };
+  sideblock_registry_ =
+      std::make_shared<EpochSideBlockRegistry>(std::move(sideblock_deps));
+  if (cfd_ != nullptr) {
+    // No uninstall at close: the factory is owned by the column family's
+    // vector and dies with it, while the resolver is reference-counted
+    // (collectors hold a share). Uninstalling from ~EpochEngine would touch
+    // a possibly already-freed column family: an explicit DB::Close tears
+    // down the VersionSet/column families before ~DBImpl runs the engine
+    // destructor. Engine death implies no further builds in every flow, so
+    // there is nothing to unregister.
+    auto factory = std::make_unique<RouteSideBlockCollectorFactory>(
+        sideblock_registry_);
+    cfd_->InstallTblPropCollectorFactory(std::move(factory));
+  }
+  // Every non-bottom output, including stage0, is indexed by the route's
+  // single Handle-Locator projection. There is no auxiliary source window.
   // Provisional budget until Recover() computes the real Q from the route
   // count; no capacity token can exist before the first publication.
   const uint64_t provisional_q =
@@ -844,649 +861,43 @@ void EpochEngine::PublishSnapshotLocked(
 }
 
 // ---------------------------------------------------------------------
-// PreStage buffer (docs/prestage_buffer_design.md)
+// Epoch writer
 // ---------------------------------------------------------------------
 
-Status EpochEngine::BuildPrestageScatter(
-    const std::vector<SstRef>& inputs, uint64_t source_generation,
-    const MutableCFOptions* moptions, const FileOptions& fopts,
-    const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
-    SnapshotChecker* snapshot_checker, FlushEpochDelta::PrestageScatter* out,
-    const EpochSnapshot* source_snapshot) {
-  if (out == nullptr) {
-    return Status::InvalidArgument("epoch prestage scatter: null output");
-  }
-  out->source_generation = source_generation;
-  out->metadata_patch = std::make_shared<MetadataPatch>();
-  out->metadata_patch->base_record_seq = source_generation;
-  out->consumed.reserve(inputs.size());
-  for (const auto& ref : inputs) {
-    out->consumed.push_back(ref.file_number);
-  }
-
-  // One merge stream over the complete unpartitioned window, distributed by
-  // ordered-prefix boundary into stage-0 partitions (docs section 11). The
-  // inputs are already snapshot-filtered at flush time; this is a pure
-  // merge, so nothing is dropped and no partial window is consumed.
-  ReadOptions ro;
-  ro.total_order_seek = true;
-  Arena arena;
-  VersionStorageInfo* vstorage = cfd_->current()->storage_info();
-  std::vector<InternalIterator*> iters;
-  iters.reserve(inputs.size());
-  for (const auto& ref : inputs) {
-    FileMetaData f = MakeFileMeta(ref, vstorage);
-    iters.push_back(cfd_->table_cache()->NewIterator(
-        ro, db_->file_options_for_compaction_, cfd_->internal_comparator(), f,
-        /*table_reader_ptr=*/nullptr, /*file_read_hist=*/nullptr,
-        /*prefix_extractor=*/nullptr, /*read_callback=*/nullptr,
-        TableReaderCaller::kUserIterator, &arena,
-        /*allow_file_reads=*/false, 0, 0, /*range_del_agg=*/nullptr,
-        /*blob_fetcher=*/nullptr, /*largest_seqno=*/0));
-  }
-  ScopedArenaIterator merged(NewMergingIterator(
-      &cfd_->internal_comparator(), iters.data(),
-      static_cast<int>(iters.size()), &arena));
-
-  std::map<uint64_t, std::vector<std::pair<std::string, std::string>>>
-      partition_rows;
-  std::map<uint64_t, std::unordered_set<std::string>> route_key_seen;
-  std::map<uint64_t, std::vector<std::string>> route_keys;
-  for (merged->SeekToFirst(); merged->Valid(); merged->Next()) {
-    ParsedInternalKey ikey;
-    Status s = ParseInternalKey(merged->key(), &ikey, false);
-    if (!s.ok()) return s;
-    const uint64_t route = partition_map_.AssignStableRoute(ikey.user_key);
-    const uint64_t partition = partition_map_.PathForRoute(route, 0);
-    partition_rows[partition].emplace_back(merged->key().ToString(),
-                                           merged->value().ToString());
-    std::string slab = MakeSlabLookupKey(cfd_->GetID(), ikey.user_key);
-    if (route_key_seen[route].insert(slab).second) {
-      route_keys[route].push_back(std::move(slab));
-    }
-  }
-  Status s = merged->status();
-  if (!s.ok()) return s;
-
-  // Collect all affected routes for retire-only sink
-  out->affected_routes.reserve(route_key_seen.size());
-  for (const auto& item : route_key_seen) {
-    out->affected_routes.push_back(item.first);
-  }
-  std::sort(out->affected_routes.begin(), out->affected_routes.end());
-
-  const MutableCFOptions& mo =
-      moptions != nullptr ? *moptions : *cfd_->GetLatestMutableCFOptions();
-  for (auto& item : partition_rows) {
-    FileMetaData meta;
-    meta.fd = FileDescriptor(db_->versions_->NewFileNumber(), 0, 0);
-    auto point_iter = std::make_unique<VectorInternalIterator>(
-        item.second, &cfd_->internal_comparator());
-    Status bs = BuildSstFromEntries(
-        mo, fopts, point_iter.get(),
-        std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>{},
-        /*write_range_tombstones=*/false, meta.fd.GetNumber(), &meta,
-        snapshots, job_snapshot, snapshot_checker);
-    if (!bs.ok()) return bs;
-    if (meta.fd.GetFileSize() == 0) continue;
-    SstRef ref;
-    ref.file_number = meta.fd.GetNumber();
-    ref.file_size = meta.fd.GetFileSize();
-    ref.path_id = meta.fd.GetPathId();
-    ref.smallest_seqno = meta.fd.smallest_seqno;
-    ref.largest_seqno = meta.fd.largest_seqno;
-    ref.smallest_internal_key = meta.smallest.Encode().ToString();
-    ref.largest_internal_key = meta.largest.Encode().ToString();
-    out->partition_refs.emplace_back(item.first, std::move(ref));
-  }
-
-  // The merge has already enumerated the complete physical fact.  Build the
-  // route patch from that fact while still outside publication.  Existing
-  // owners in consumed files become remaps; only keys with no consumed owner
-  // are logical enters.  A missing output for an existing owner is explicitly
-  // trust loss, never an arbitrary first-file choice.
-  std::map<uint64_t, SstRef> output_by_partition;
-  for (const auto& item : out->partition_refs) {
-    output_by_partition[item.first] = item.second;
-    FileFact fact;
-    fact.file_number = item.second.file_number;
-    fact.level = 0;
-    fact.partition = item.first;
-    fact.file_size = item.second.file_size;
-    fact.smallest_seqno = item.second.smallest_seqno;
-    fact.largest_seqno = item.second.largest_seqno;
-    fact.smallest_internal_key = item.second.smallest_internal_key;
-    fact.largest_internal_key = item.second.largest_internal_key;
-    out->metadata_patch->files_add.push_back(std::move(fact));
-  }
-  std::set<uint64_t> consumed_files;
-  for (const auto& ref : inputs) {
-    if (ref.file_number != 0) consumed_files.insert(ref.file_number);
-  }
-  for (const auto& item : route_keys) {
-    const uint64_t route = item.first;
-    const uint64_t partition = partition_map_.PathForRoute(route, 0);
-    const auto output = output_by_partition.find(partition);
-    const bool has_output = output != output_by_partition.end() &&
-                            output->second.file_number != 0;
-    const RouteState* state =
-        source_snapshot != nullptr ? source_snapshot->route_state(route)
-                                   : nullptr;
-    std::unordered_set<std::string> consumed_keys;
-    if (state != nullptr && state->handle != nullptr &&
-        state->handle->locator != nullptr &&
-        state->handle->owners != nullptr &&
-        state->handle->file_handles != nullptr && has_output) {
-      for (uint64_t file : consumed_files) {
-        const auto* handles = state->handle->file_handles->Lookup(file);
-        if (handles == nullptr) continue;
-        for (Handle handle : *handles) {
-          const HandleLocatorEntry& loc = state->handle->locator->Get(handle);
-          if (loc.state != HandleLocatorState::kFile ||
-              loc.file_number != file) {
-            continue;
-          }
-          std::vector<std::string> keys;
-          state->handle->owners->CollectByHandle(handle, file, &keys);
-          for (const auto& key : keys) consumed_keys.insert(key);
-          out->metadata_patch->physical_relocate.push_back(
-              RelocateDescriptor{route, handle, file,
-                                 output->second.file_number, false});
-        }
-      }
-    }
-    if (!has_output && !consumed_keys.empty()) {
-      out->metadata_patch->trust_loss_routes.insert(route);
-    }
-    for (const auto& key : item.second) {
-      if (consumed_keys.count(key) != 0) continue;
-      // A newer owner outside the consumed window wins over this older
-      // transient occurrence.  Re-entering it would make the scatter
-      // overwrite a racing flush; leave the existing owner untouched.
-      if (state != nullptr && state->handle != nullptr &&
-          state->handle->owners != nullptr) {
-        const KeyIdentity id =
-            IdentityOfHash(SlabHash(key, handle_states_->hash_seed()));
-        if (state->handle->owners->Lookup(id, key) != nullptr) continue;
-      }
-      if (!has_output) {
-        return Status::Corruption(
-            "epoch prestage scatter: transient key has no output file");
-      }
-      out->metadata_patch->logical_enter.push_back(EnterDescriptor{
-          route, IdentityOfHash(SlabHash(key, handle_states_->hash_seed())),
-          key, output->second.file_number, 0,
-          out->metadata_patch->logical_enter.size()});
-    }
-    if (!item.second.empty() || !consumed_keys.empty()) {
-      if (state != nullptr) {
-        out->metadata_patch->base_route_generation.emplace(route,
-                                                            state->generation);
-      }
-    }
-  }
-  // A route can own a consumed slot without contributing a key to this
-  // scatter (for example, a route whose keys all fell outside the emitted
-  // partition range).  Its reverse image still needs an explicit remap or
-  // trust loss; do not require a canonical-key side list to discover it.
-  if (source_snapshot != nullptr) {
-    for (uint64_t route = 0; route < source_snapshot->route_count(); ++route) {
-      const RouteState* state = source_snapshot->route_state(route);
-      if (state == nullptr || state->handle == nullptr ||
-          state->handle->file_handles == nullptr ||
-          state->handle->locator == nullptr) {
-        continue;
-      }
-      const uint64_t partition = partition_map_.PathForRoute(route, 0);
-      const auto output = output_by_partition.find(partition);
-      const bool has_output = output != output_by_partition.end() &&
-                              output->second.file_number != 0;
-      for (uint64_t file : consumed_files) {
-        const auto* handles = state->handle->file_handles->Lookup(file);
-        if (handles == nullptr) continue;
-        out->metadata_patch->base_route_generation.emplace(
-            route, state->generation);
-        for (Handle handle : *handles) {
-          const HandleLocatorEntry& loc =
-              state->handle->locator->Get(handle);
-          if (loc.state != HandleLocatorState::kFile ||
-              loc.file_number != file) {
-            continue;
-          }
-          if (!has_output) {
-            out->metadata_patch->trust_loss_routes.insert(route);
-            continue;
-          }
-          out->metadata_patch->physical_relocate.push_back(
-              RelocateDescriptor{route, handle, file,
-                                 output->second.file_number, false});
-        }
-      }
-    }
-  }
-  return Status::OK();
-}
-
-Status EpochEngine::InstallPrestageScatterLocked(
-    VersionEdit* edit, EpochSnapshot* next,
-    const FlushEpochDelta::PrestageScatter& sc,
-    const std::vector<uint64_t>& version_files_to_delete,
-    std::vector<EpochManifestRecord>* records, bool consume_window) {
-  // One SST per stage-0 partition. Partitions the window left untouched
-  // still advance the logical FIFO: they append an explicit zero-file slot
-  // (manifest-only, never added to the Version, never probed) so scatter
-  // closures stay aligned across partitions.
-  std::map<uint64_t, SstRef> built;
-  for (const auto& item : sc.partition_refs) {
-    built[item.first] = item.second;
-  }
-  const uint64_t stage0_partitions =
-      partition_map_.StagePartitionCount(0);
-  for (uint64_t partition = 0; partition < stage0_partitions; ++partition) {
-    EpochManifestRecord rec;
-    rec.kind = ManifestRecordKind::kPartitionFiles;
-    rec.partition_files.level = 0;
-    rec.partition_files.partition = partition;
-    rec.partition_files.add = true;
-    auto it = built.find(partition);
-    if (it == built.end()) {
-      next->AppendEmptySlot(0, partition);
-      rec.partition_files.files.push_back(SstRef{});
-      records->push_back(std::move(rec));
-      continue;
-    }
-    SstRef ref = it->second;
-    ref.epoch_number = cfd_->NewEpochNumber();
-    it->second = ref;
-    next->AppendSst(0, partition, ref);
-    rec.partition_files.files.push_back(ref);
-    records->push_back(std::move(rec));
-    FileMetaData f = MakeFileMeta(ref, nullptr);
-    edit->AddFile(0, f);
-  }
-
-  if (sc.metadata_patch == nullptr) {
-    return Status::Corruption(
-        "epoch prestage scatter: missing immutable metadata patch");
-  }
-  // Apply the already-built route facts.  No owner/reverse lookup or SST
-  // access is performed in this publication function.
-  std::map<uint64_t, std::vector<HandleRemap>> remaps_by_route;
-  for (const auto& relocate : sc.metadata_patch->physical_relocate) {
-    if (sc.metadata_patch->trust_loss_routes.count(relocate.route) != 0) {
-      continue;
-    }
-    remaps_by_route[relocate.route].push_back(
-        HandleRemap{relocate.handle, relocate.output_file, relocate.empty});
-  }
-  for (auto& item : remaps_by_route) {
-    const uint64_t route = item.first;
-    const RouteState* before = next->route_state(route);
-    if (before == nullptr) continue;
-    std::sort(item.second.begin(), item.second.end(),
-              [](const HandleRemap& a, const HandleRemap& b) {
-                return a.handle < b.handle;
-              });
-    item.second.erase(
-        std::unique(item.second.begin(), item.second.end(),
-                    [](const HandleRemap& a, const HandleRemap& b) {
-                      return a.handle == b.handle;
-                    }),
-        item.second.end());
-    const std::shared_ptr<CapacityToken> old_token = before->cuckoo_token;
-    std::shared_ptr<const RouteState> remapped;
-    HandleScatterPayload payload;
-    Status st = handle_states_->ApplyScatterRemap(
-        before, std::move(item.second), route, 0, &remapped, &payload);
-    if (!st.ok()) return st;
-    next->SetRouteState(route, std::move(remapped));
-    const std::shared_ptr<CapacityToken> new_token =
-        next->route_state(route)->cuckoo_token;
-    if (old_token != new_token) {
-      batch_transitions_.push_back(
-          RouteCapacityTransition{route, old_token, new_token});
-    }
-    EpochManifestRecord rec;
-    rec.kind = ManifestRecordKind::kHandleScatter;
-    rec.handle_scatter = std::move(payload);
-    records->push_back(std::move(rec));
-  }
-
-  std::map<uint64_t, std::vector<HandleStateManager::FlushSource>> enters;
-  for (const auto& enter : sc.metadata_patch->logical_enter) {
-    auto& sources = enters[enter.route];
-    auto it = std::find_if(sources.begin(), sources.end(),
-                           [&](const HandleStateManager::FlushSource& source) {
-                             return source.file_number == enter.source_file;
-                           });
-    if (it == sources.end()) {
-      sources.push_back(HandleStateManager::FlushSource{});
-      it = std::prev(sources.end());
-      it->file_number = enter.source_file;
-    }
-    it->keys.push_back(enter.key);
-  }
-  for (auto& item : enters) {
-    Status st = ApplyHandleFlushForRouteLocked(
-        item.first, std::move(item.second), {}, next, records,
-        &batch_transitions_);
-    if (!st.ok()) return st;
-  }
-  for (uint64_t route : sc.metadata_patch->trust_loss_routes) {
-    const RouteState* before = next->route_state(route);
-    if (before == nullptr) continue;
-    const std::shared_ptr<CapacityToken> old_token = before->cuckoo_token;
-    std::shared_ptr<const RouteState> untrusted;
-    Status st = HandleStateManager::ApplyTrustLoss(before, route, &untrusted);
-    if (!st.ok()) return st;
-    next->SetRouteState(route, untrusted);
-    batch_transitions_.push_back(
-        RouteCapacityTransition{route, old_token, nullptr});
-    EpochManifestRecord rec;
-    rec.kind = ManifestRecordKind::kHandleSnapshot;
-    rec.handle_snapshot = handle_states_->SnapshotOf(*untrusted, route);
-    records->push_back(std::move(rec));
-  }
-
-  // Step 1 of the atomic install order: the sealed PreStage SSTs leave the
-  // Version (they remain pinned by old SuperVersions until restart). Only
-  // the previous view's slots were ever added to the Version; the completing
-  // flush's own SST was consumed by the scatter before any publication and
-  // is reclaimed as an orphan output.
-  for (uint64_t file_number : version_files_to_delete) {
-    if (in_recovery_install_ &&
-        recovery_added_l0_.count(file_number) != 0) {
-      // WAL recovery merges every recovery flush into one combined edit,
-      // whose deletes VersionBuilder applies before its adds: this slot was
-      // added by an earlier recovery flush of the same edit, so deleting it
-      // here would corrupt the open ("not in the LSM tree"). The scatter
-      // outputs are still added normally; the input delete is deferred to
-      // the Adopt-exclusive recovery_deferred_ list, drained into the first
-      // post-recovery edit when the recovery add is persistent. It must
-      // NOT ride pending_l0_reclaim_: background compactions install
-      // between recovery commit and Adopt and would consume it first,
-      // leaving Adopt to re-adopt the consumed file and double-delete it.
-      recovery_added_l0_.erase(file_number);
-      {
-        std::lock_guard<std::mutex> g(pending_mu_);
-        recovery_deferred_.push_back(file_number);
-      }
-      ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                     "epoch engine: deferring recovery-scatter delete of L0 "
-                     "file #%" PRIu64 " to the first post-recovery edit",
-                     file_number);
-      continue;
-    }
-    edit->DeleteFile(0, file_number);
-  }
-
-  // Steps 4-5: consume the sealed window slots from the snapshot window
-  // and the Version (they remain pinned by old SuperVersions until
-  // restart). Only the previous window's slots were ever added to the
-  // Version; the completing flush's own SSTs were consumed by the scatter
-  // before any publication and are reclaimed as orphan outputs. Orphan
-  // adoption (consume_window == false) partitions files that were never in
-  // the window, so it leaves the live window (and its record stream)
-  // untouched.
-  if (consume_window) {
-    std::vector<SstRef> consumed_refs;
-    {
-      const std::vector<SstRef>& window = next->PrestageSlots();
-      std::set<uint64_t> doomed(version_files_to_delete.begin(),
-                                version_files_to_delete.end());
-      for (const SstRef& ref : window) {
-        if (doomed.count(ref.file_number) != 0) {
-          consumed_refs.push_back(ref);
-          doomed.erase(ref.file_number);
-        }
-      }
-      if (!doomed.empty()) {
-        return Status::Corruption(
-            "epoch engine: scatter consumes unknown window slots");
-      }
-    }
-    if (!next->RemoveOldestPrestageSlots(version_files_to_delete)) {
-      return Status::Corruption(
-          "epoch engine: scatter window changed under the gate");
-    }
-    EpochManifestRecord rec;
-    rec.kind = ManifestRecordKind::kPartitionFiles;
-    rec.partition_files.level = kPrestageSlotLevel;
-    rec.partition_files.partition = 0;
-    rec.partition_files.add = false;
-    rec.partition_files.files = std::move(consumed_refs);
-    records->push_back(std::move(rec));
-    metrics_.prestage_seal_count.fetch_add(1, std::memory_order_relaxed);
-    metrics_.prestage_scatter_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  return Status::OK();
-}
-
-// Shared per-delta application for the flush writer gate and the
-// recovery-flush install (see epoch_engine.h). The caller owns commit
-// ordering, record sequencing, publication and rollback.
-namespace {
-// Every live physical file number of the snapshot: stage partitions,
-// bottom, tombstones and the PreStage window slots.
-void CollectLiveFiles(const EpochSnapshot& snap, std::set<uint64_t>* out) {
-  for (uint32_t level = 0; level < snap.num_levels(); ++level) {
-    for (uint64_t partition = 0; partition < snap.PartitionCount(level);
-         ++partition) {
-      for (const SstRef& ref : snap.PartitionFiles(level, partition)) {
-        if (ref.file_number != 0) out->insert(ref.file_number);
-      }
-    }
-  }
-  for (uint64_t route = 0; route < snap.route_count(); ++route) {
-    for (const SstRef& ref : snap.BottomFiles(route)) {
-      if (ref.file_number != 0) out->insert(ref.file_number);
-    }
-  }
-  for (const SstRef& ref : snap.TombstoneSsts()) {
-    if (ref.file_number != 0) out->insert(ref.file_number);
-  }
-  for (const SstRef& ref : snap.PrestageSlots()) {
-    if (ref.file_number != 0) out->insert(ref.file_number);
-  }
-}
-}  // namespace
-
-Status EpochEngine::LocateNewestInRoute(uint64_t route,
-                                       const std::string& slab_key,
-                                       const EpochSnapshot& snap,
-                                       uint64_t* file_number) {
-  // User key hides behind the 4-byte little-endian CFID prefix of the slab
-  // lookup key (MakeSlabLookupKey).
-  if (slab_key.size() <= 4) return Status::Corruption("epoch engine: bad slab key");
-  const Slice user_key(slab_key.data() + 4, slab_key.size() - 4);
-  const Comparator* ucmp = cfd_->user_comparator();
-  // Newest first: the route's stage partitions from the newest slot back,
-  // then the window slots from the newest back. The first file whose range
-  // contains the key wins. A stale homing only costs a fallback probe, but
-  // dropping a key the bottom does not hold would lose data, so the absence
-  // of every container is a rebase abort, not a silent drop.
-  const uint32_t num_levels = snap.num_levels();
-  for (uint32_t level = 0; level < num_levels; ++level) {
-    const uint64_t partition = snap.PathPartition(route, level);
-    const std::vector<SstRef>& files = snap.PartitionFiles(level, partition);
-    for (auto it = files.rbegin(); it != files.rend(); ++it) {
-      if (it->file_number == 0) continue;
-      if (it->smallest_internal_key.empty() ||
-          it->largest_internal_key.empty()) {
-        continue;
-      }
-      const Slice smallest_user =
-          ExtractUserKey(Slice(it->smallest_internal_key));
-      const Slice largest_user =
-          ExtractUserKey(Slice(it->largest_internal_key));
-      if (ucmp->Compare(user_key, smallest_user) >= 0 &&
-          ucmp->Compare(user_key, largest_user) <= 0) {
-        *file_number = it->file_number;
-        return Status::OK();
-      }
-    }
-  }
-  const std::vector<SstRef>& slots = snap.PrestageSlots();
-  for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
-    if (it->file_number == 0) continue;
-    if (it->smallest_internal_key.empty() ||
-        it->largest_internal_key.empty()) {
-      continue;
-    }
-    const Slice smallest_user =
-        ExtractUserKey(Slice(it->smallest_internal_key));
-    const Slice largest_user =
-        ExtractUserKey(Slice(it->largest_internal_key));
-    if (ucmp->Compare(user_key, smallest_user) >= 0 &&
-        ucmp->Compare(user_key, largest_user) <= 0) {
-      *file_number = it->file_number;
-      return Status::OK();
-    }
-  }
-  // No non-bottom container: bottom-resident keys are legitimately dropped
-  // from the rebuilt image (prototype NotFound semantics).
-  const SstRef* bottom = snap.FindBottomFile(route, *ucmp, user_key);
-  if (bottom != nullptr) return Status::NotFound();
-  return Status::Corruption(
-      "epoch engine: rebase key has no physical home (route " +
-      std::to_string(route) + ")");
-}
-
-Status EpochEngine::MaybeRebaseRouteLocked(
-    uint64_t route, EpochSnapshot* next,
-    std::vector<EpochManifestRecord>* records,
-    std::vector<RouteCapacityTransition>* transitions) {
-  const RouteState* old_state = next->route_state(route);
-  if (old_state == nullptr || old_state->handle == nullptr) return Status::OK();
-  if (!handle_states_->NeedsRebase(old_state)) return Status::OK();
-  std::set<uint64_t> live_files;
-  CollectLiveFiles(*next, &live_files);
-  // The locator binds this snapshot: stale-homed keys resolve against the
-  // exact file image the rebase publishes on top of.
-  handle_states_->set_locate_newest(
-      [this, route, next](const std::string& slab_key, uint64_t* file_number) {
-        return LocateNewestInRoute(route, slab_key, *next, file_number);
-      });
-  std::shared_ptr<const RouteState> new_state;
-  HandleSnapshotPayload snapshot;
-  Status st =
-      handle_states_->RebaseRoute(old_state, route, live_files, &new_state,
-                                  &snapshot);
-  handle_states_->set_locate_newest(HandleLocateNewestFn{});
-  // Reopen replays this snapshot strictly: every kFile entry must name a
-  // file live in the committed snapshot. A dangling handle reads correctly
-  // in memory (fallback) but bricks the next reopen after a manifest roll
-  // folds it into the canonical image - fail fast here, with the full
-  // in-memory state available, instead of at reopen.
-  if (st.ok()) {
-    for (const auto& entry : snapshot.handles) {
-      if (entry.state == HandleLocatorState::kFile &&
-          (entry.file_number == 0 ||
-           live_files.count(entry.file_number) == 0)) {
-        st = Status::Corruption(
-            "epoch engine: rebase snapshot names non-live file (route " +
-            std::to_string(route) + " gen " +
-            std::to_string(snapshot.generation) + " handle " +
-            std::to_string(entry.handle) + " file " +
-            std::to_string(entry.file_number) + ")");
-        break;
-      }
-    }
-  }
-  if (!st.ok()) {
-    ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                   "epoch engine: route %" PRIu64
-                   " rebase skipped (%s); reads fall back",
-                   route, st.ToString().c_str());
-    return Status::OK();
-  }
-  const std::shared_ptr<CapacityToken> old_token = old_state->cuckoo_token;
-  next->SetRouteState(route, std::move(new_state));
-  const std::shared_ptr<CapacityToken> new_token =
-      next->route_state(route)->cuckoo_token;
-  if (old_token != new_token) {
-    transitions->push_back(
-        RouteCapacityTransition{route, old_token, new_token});
-  }
-  EpochManifestRecord rec;
-  rec.kind = ManifestRecordKind::kHandleSnapshot;
-  rec.handle_snapshot = std::move(snapshot);
-  records->push_back(std::move(rec));
-  return Status::OK();
-}
-
-Status EpochEngine::ApplyHandleFlushForRouteLocked(
-    uint64_t route,
-    std::vector<HandleStateManager::FlushSource> sources,
-    std::vector<RouteTombstone> tombstones, EpochSnapshot* next,
-    std::vector<EpochManifestRecord>* records,
-    std::vector<RouteCapacityTransition>* transitions) {
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    const RouteState* old_route_state = next->route_state(route);
-    const std::shared_ptr<CapacityToken> old_token =
-        old_route_state != nullptr ? old_route_state->cuckoo_token : nullptr;
-    std::shared_ptr<const RouteState> next_state;
-    RouteApplyInfo apply_info;
-    HandleFlushPayload payload;
-    Status st = handle_states_->ApplyFlush(
-        old_route_state, sources, tombstones, route, /*watermark=*/0,
-        &next_state, &payload, &apply_info);
-    if (st.IsAborted()) {
-      // Handle-namespace exhaustion: compact the route synchronously
-      // (dense reassignment, which also grows the table) and retry once.
-      // ApplyFlush is side-effect free on Aborted, so the retry sees the
-      // rebased state with identical inputs.
-      Status rs = MaybeRebaseRouteLocked(route, next, records, transitions);
-      if (!rs.ok()) return rs;
-      continue;
-    }
-    if (!st.ok()) return st;
-    next->SetRouteState(route, std::move(next_state));
-    RecordTrustLossMetrics(apply_info);
-    const std::shared_ptr<CapacityToken> new_token =
-        next->route_state(route)->cuckoo_token;
-    if (old_token != new_token) {
-      transitions->push_back(
-          RouteCapacityTransition{route, old_token, new_token});
-    }
-    EpochManifestRecord rec;
-    rec.kind = ManifestRecordKind::kHandleFlush;
-    rec.handle_flush = std::move(payload);
-    records->push_back(std::move(rec));
-    return Status::OK();
-  }
-  return Status::Aborted(
-      "epoch engine: handle flush still exhausted after rebase (route " +
-      std::to_string(route) + ")");
-}
 
 Status EpochEngine::ApplyOneFlushDeltaLocked(
     VersionEdit* edit, FlushEpochDelta* delta, const EpochSnapshot& current,
     std::shared_ptr<EpochSnapshot>* next_io,
-    std::vector<EpochManifestRecord>* records,
-    std::vector<RouteCapacityTransition>* transitions,
-    std::vector<PrestageBuffer::Undo>* undos) {
-  // Serialization is by the writer gate (the caller holds EpochInstallGuard),
-  // NOT by the DB mutex: the flush/install commit may release the DB mutex
-  // during the apply so the front-end and other background work are not
-  // blocked by the O(n) per-key index work. All publishers (including
-  // capacity admission) take the gate, so `current`/`cfd_->current()` are
-  // stable across the unlocked window. `cfd_->NewEpochNumber()` is an atomic
-  // fetch_add and `db_->versions_->NewFileNumber()` is atomic, so both are
-  // safe to call without the DB mutex held.
-  (void)undos;  // retained ABI plumbing; prestage has no mutable index now
+    std::vector<RouteCapacityTransition>* transitions) {
+  // All output file numbers were reserved by PrepareFlushLocked while the DB
+  // mutex was held; this publication step only consumes immutable metadata.
+  (void)transitions;  // projection publication does not swap token state
   const bool record_flush_metrics = !in_recovery_install_;
-  if (delta->metadata_patch == nullptr) {
+    if (delta->metadata_patch == nullptr) {
     return Status::Corruption("epoch flush: missing metadata patch");
   }
   if (delta->metadata_patch->base_record_seq > current.record_seq()) {
     return Status::Incomplete("epoch flush: patch from a future snapshot");
   }
+  std::set<uint64_t> stale_routes;
   for (const auto& item : delta->metadata_patch->base_route_generation) {
     const RouteState* state = current.route_state(item.first);
-    if (state != nullptr && state->generation < item.second) {
+    if (state == nullptr) continue;
+    if (state->generation < item.second) {
       return Status::Incomplete("epoch flush: patch route generation is future");
     }
+    if (state->generation > item.second) {
+      // The route moved after the worker pinned its base. The patch still
+      // merges correctly (its memtable is newer than every published file),
+      // but a namespace-exhaustion
+      // rebase must not run in the gate for an already-stale patch: abort
+      // and let the flush rebuild against the fresh base (design 13.2).
+      stale_routes.insert(item.first);
+    }
+  }
+  if (!stale_routes.empty()) {
+    return Status::Incomplete(
+        "epoch flush: route generation changed before publication");
   }
   if (record_flush_metrics) {
     metrics_.flush_count.fetch_add(1, std::memory_order_relaxed);
@@ -1504,18 +915,99 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
     }
   }
   EpochSnapshot* next = next_io->get();
+  // Flush deltas use blind newest-wins identity replacement. Physical flush
+  // completion can be out of order, so never let a logically older delta
+  // overwrite a newer committed candidate. The native flush path retries an
+  // Incomplete delta against the current snapshot.
+  if (delta->metadata_patch->newest_flush_sequence != 0 &&
+      delta->metadata_patch->newest_flush_sequence <
+          next->newest_flush_sequence()) {
+    return Status::Incomplete("epoch flush: stale logical sequence");
+  }
 
-  std::vector<EpochManifestRecord> local_records;
+  // Install worker-produced projection deltas without reopening SSTs.
+  for (const auto& item : delta->metadata_patch->side_blocks) {
+    if (item.second.empty()) continue;
+    std::map<uint64_t, std::vector<RouteSideSection>> by_route;
+    for (const auto& section : item.second) by_route[section.route].push_back(section);
+  for (auto& route_sections : by_route) {
+      const uint64_t route = route_sections.first;
+      const RouteState* base_state = next->route_state(route);
+      RouteProjectionInput input;
+      input.route = route;
+      input.file_number = item.first;
+      input.order = current.record_seq() + 1;
+      input.generation = (base_state != nullptr ? base_state->generation : 0) + 1;
+      // First table of a route: the target tier is the configured C0, never a
+      // value re-estimated from this flush's own key count. A route that
+      // already owns a resident tier keeps it (the flush only appends to the
+      // existing generation); a route whose tier was retired (evicted /
+      // fully untrusted, capacity 0) starts again at C0 exactly like a
+      // brand-new route (docs "Reopen" and "统一套件重建接口": capacity is
+      // committed metadata, never derived from live key counts).
+      input.capacity = base_state != nullptr && base_state->projection != nullptr &&
+                               base_state->projection->capacity != 0
+                           ? base_state->projection->capacity
+                           : (route_states_->env().initial_capacity == 0
+                                  ? 65536
+                                  : route_states_->env().initial_capacity);
+      input.side_sections = std::move(route_sections.second);
+      std::shared_ptr<const RouteProjection> projection;
+      Status projection_status;
+      if (base_state != nullptr && base_state->projection != nullptr &&
+          base_state->projection->location != nullptr &&
+          base_state->projection->location->locator != nullptr &&
+          base_state->projection->location->refs != nullptr) {
+        DeltaRouteProjectionBuilder builder(
+            cfd_->GetID(), options_.slab_hash_seed, cfd_->user_comparator(),
+            base_state->projection, input.generation);
+        projection_status = builder.Build({input}, &projection);
+      } else {
+        FreshRouteProjectionBuilder builder(
+            cfd_->GetID(), options_.slab_hash_seed, cfd_->user_comparator());
+        projection_status = builder.Build({input}, &projection);
+      }
+      if (!projection_status.ok()) return projection_status;
+      auto updated = base_state != nullptr
+                         ? std::make_shared<RouteState>(*base_state)
+                         : std::make_shared<RouteState>();
+      if (updated->cuckoo_token == nullptr && projection->capacity != 0) {
+      std::shared_ptr<CapacityToken> token;
+      if (capacity_ != nullptr) {
+        token = capacity_->TryReserveBuild(route, projection->capacity,
+                                            /*proactive_build=*/false);
+        if (token == nullptr) {
+          return Status::Busy("epoch flush: capacity admission failed");
+        }
+      } else {
+        token = CapacityToken::MakeUnmanaged(route, projection->capacity);
+      }
+      updated->cuckoo_capacity = projection->capacity;
+      updated->cuckoo_token = token;
+      transitions->push_back(
+          RouteCapacityTransition{route, nullptr, token});
+      // The first resident table of this route commits its tier in the same
+      // VersionEdit that carries the flush's file facts (docs "Reopen").
+      // Staged until that edit is durable; see
+      // FinalizeFlushBatchLocked/CompleteFlushBatchLocked.
+      PersistRouteCapacityLocked(edit, route, token->capacity(),
+                                 updated->generation);
+      }
+      updated->projection = std::move(projection);
+      updated->trust_state = updated->projection->trust;
+      updated->dirty_buckets = updated->projection->dirty_buckets;
+      updated->cuckoo_capacity = updated->projection->capacity;
+      updated->generation = updated->projection->generation;
+      next->SetRouteState(
+          route, std::shared_ptr<const RouteState>(std::move(updated)));
+    }
+  }
+
     if (delta->tombstone_ref.has_value()) {
       SstRef ref = *delta->tombstone_ref;
       ref.epoch_number = cfd_->NewEpochNumber();
+      ref.logical_level = kTombstoneSstLevel;
       next->AppendTombstoneSst(ref);
-      EpochManifestRecord rec;
-      rec.kind = ManifestRecordKind::kPartitionFiles;
-      rec.partition_files.level = kTombstoneSstLevel;
-      rec.partition_files.add = true;
-      rec.partition_files.files.push_back(ref);
-      local_records.push_back(std::move(rec));
       // The tombstone SST must also be part of the Version's L0 so that the
       // standard iterator path sees the range deletions.
       FileMetaData tf = MakeFileMeta(ref, nullptr);
@@ -1524,71 +1016,103 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
     for (auto& item : delta->output_refs) {
       SstRef ref = item.second;
       ref.epoch_number = cfd_->NewEpochNumber();
+      ref.logical_level = 0;
+      ref.logical_partition = item.first;
       next->AppendSst(0, item.first, ref);
-      EpochManifestRecord rec;
-      rec.kind = ManifestRecordKind::kPartitionFiles;
-      rec.partition_files.level = 0;
-      rec.partition_files.partition = item.first;
-      rec.partition_files.add = true;
-      rec.partition_files.files.push_back(ref);
-      local_records.push_back(std::move(rec));
       FileMetaData f = MakeFileMeta(ref, nullptr);
       edit->AddFile(0, f);
     }
-    // Handle mode: one handle per (route, source SST). The route's keys of
-    // this flush live in exactly one stage-0 partition SST (a route maps to
-    // a single level-0 partition), which becomes the route's new source.
+    // Side-block publication is file-level. Build the claim-consumption set
+    // directly from the sealed route directory.
     const auto route_apply_start = std::chrono::steady_clock::now();
-    std::map<uint64_t, std::vector<HandleStateManager::FlushSource>> sources_by_route;
-    if (!options_.enable_epoch_prestage_buffer) {
-      if (delta->metadata_patch == nullptr) {
-        return Status::Corruption(
-            "epoch flush: missing immutable metadata patch");
-      }
-      for (const auto& descriptor : delta->metadata_patch->logical_enter) {
-        if (descriptor.source_file == 0) {
-          return Status::Corruption("epoch flush: enter without source file");
+    std::map<uint64_t, std::vector<uint64_t>> sources_by_route;
+    {
+      for (const auto& file_sections : delta->metadata_patch->side_blocks) {
+        std::set<uint64_t> file_routes;
+        for (const auto& section : file_sections.second) {
+          file_routes.insert(section.route);
         }
-        auto& sources = sources_by_route[descriptor.route];
-        auto it = std::find_if(
-            sources.begin(), sources.end(), [&](const auto& source) {
-              return source.file_number == descriptor.source_file;
-            });
-        if (it == sources.end()) {
-          sources.push_back(HandleStateManager::FlushSource{});
-          it = std::prev(sources.end());
-          it->file_number = descriptor.source_file;
+        for (const uint64_t route : file_routes) {
+          sources_by_route[route].push_back(file_sections.first);
         }
-        it->keys.push_back(descriptor.key);
       }
     }
     for (auto& item : sources_by_route) {
       const uint64_t route = item.first;
-      std::vector<RouteTombstone> tombstones;
-      auto tit = delta->route_tombstones.find(route);
-      if (tit != delta->route_tombstones.end()) {
-        tombstones = std::move(tit->second);
-        delta->route_tombstones.erase(tit);
+      // The side-block projection is the complete flush enter publication.
+      // Once installed, do not run a second key->handle allocator or emit
+      // a runtime Manifest record.  Claims are consumed here because this
+      // route's file facts have been committed into the projection.
+      const RouteState* projected = next->route_state(route);
+      if (projected != nullptr && projected->projection != nullptr) {
+        if (sideblock_registry_ != nullptr) {
+          sideblock_registry_->ConsumeClaims(route, item.second);
+        }
+        continue;
       }
-      Status st = ApplyHandleFlushForRouteLocked(
-          route, std::move(item.second), std::move(tombstones), next,
-          &local_records, transitions);
-      if (!st.ok()) {
-        return st;
-      }
+      return Status::Corruption(
+          "epoch flush: route lacks projection side-block evidence");
     }
-    // Routes that only receive tombstones still need their delta recorded
-    // (key-less publication: generation advances, tombstone log appends).
+    // Range evidence is independent of point-source publication.  A flush
+    // may contain both point records and a range tombstone for the same
+    // route; in that case the tombstone fragments must be appended to the
+    // projection built above in this same atomic publication.  Only the
+    // physical tombstone SST is the persistent source; this projection is
+    // the route-local evidence plane used by the read fast path.
     for (auto& item : delta->route_tombstones) {
-      std::vector<HandleStateManager::FlushSource> no_sources;
-      Status st = ApplyHandleFlushForRouteLocked(
-          item.first, std::move(no_sources), std::move(item.second), next,
-          &local_records, transitions);
-      if (!st.ok()) {
-        return st;
+      const uint64_t route = item.first;
+      if (next->route_state(route) != nullptr &&
+          next->route_state(route)->projection != nullptr) {
+        // Range tombstones are evidence-plane state.  Install the clipped
+        // fragments into the route projection in the same publication as the
+        // tombstone SST; the SST remains the physical source of truth.
+        const RouteState* base = next->route_state(route);
+        auto updated = std::make_shared<RouteState>(*base);
+        auto projection = std::make_shared<RouteProjection>(*base->projection);
+        auto range = projection->range != nullptr
+                         ? std::make_shared<RouteRangeEvidence>(*projection->range)
+                         : std::make_shared<RouteRangeEvidence>();
+        for (const auto& tomb : item.second) {
+          range->fragments.push_back(RouteRangeEvidence::Fragment{
+              RouteSideRangeShape::kInterior, tomb.start, tomb.end, tomb.seqno});
+        }
+        projection->range = std::move(range);
+        projection->generation = base->generation + 1;
+        updated->generation = projection->generation;
+        updated->projection = std::move(projection);
+        next->SetRouteState(route,
+                            std::shared_ptr<const RouteState>(std::move(updated)));
+        continue;
       }
+      // A range-only flush can touch a route before its point projection is
+      // installed (the point and tombstone lanes are published together).
+      // Do not manufacture an Untrusted/null-Cuckoo state here: an empty
+      // point image is fully authoritative for this route until a point lane
+      // is merged below.  Untrusted is reserved for actual evidence loss.
+      auto projection = std::make_shared<RouteProjection>();
+      projection->cuckoo = std::make_shared<const RouteHandleIndex>(
+          options_.slab_hash_seed, 1);
+      projection->capacity = 1;
+      projection->trust = RouteTrustState::kAvailable;
+      projection->range = std::make_shared<RouteRangeEvidence>();
+      auto range = std::make_shared<RouteRangeEvidence>();
+      for (const auto& tomb : item.second) {
+        range->fragments.push_back(RouteRangeEvidence::Fragment{
+            RouteSideRangeShape::kInterior, tomb.start, tomb.end, tomb.seqno});
+      }
+      projection->range = std::move(range);
+      auto location = std::make_shared<RouteLocationPlane>();
+      location->locator = std::make_shared<LocatorDirectory>();
+      location->refs = std::make_shared<HandleRefTable>();
+      projection->location = std::move(location);
+      projection->generation = 1;
+      auto created = std::make_shared<RouteState>();
+      created->projection = std::move(projection);
+      created->trust_state = RouteTrustState::kAvailable;
+      created->generation = 1;
+      next->SetRouteState(
+          route, std::shared_ptr<const RouteState>(std::move(created)));
     }
-    delta->route_tombstones.clear();
     if (record_flush_metrics) {
       metrics_.flush_route_apply_ns.fetch_add(
           static_cast<uint64_t>(
@@ -1598,199 +1122,12 @@ Status EpochEngine::ApplyOneFlushDeltaLocked(
           std::memory_order_relaxed);
     }
 
-    // ---- PreStage window install (docs/handle_locator_design.md sections
-    // 4.1 and 8.1): the window lives in the snapshot (PrestageSlots), not
-    // in a separate buffer. Every slot key is addressed by its route's
-    // single Cuckoo table under a per-(route, slot) handle - no second
-    // prestage Cuckoo exists. A flush may carry several slots when its
-    // output was rolled by target_file_size_base; the window always seals
-    // on exactly fanout slots (oldest first), the rest starts the next
-    // window. ----
-    if (options_.enable_epoch_prestage_buffer &&
-        (!delta->prestage_slots.empty() ||
-         delta->prestage_scatter != nullptr)) {
-      const uint32_t fanout = options_.fanout;
-      const size_t slot_count = next->PrestageSlots().size();
-      const size_t new_count = delta->prestage_slots.size();
-      const size_t keep_old = std::min(slot_count, size_t{fanout});
-      const bool do_scatter = slot_count + new_count >= fanout;
-      // New slots consumed by this install's scatter (the first K); the
-      // rest are installed as fresh window slots afterwards.
-      const size_t consume_new =
-          do_scatter ? std::min(new_count, size_t{fanout} - keep_old) : 0;
-      if (do_scatter) {
-        bool usable = false;
-        if (delta->prestage_scatter != nullptr &&
-            delta->prestage_scatter->source_generation ==
-                current.record_seq()) {
-          std::vector<uint64_t> expected;
-          expected.reserve(keep_old + consume_new);
-          const std::vector<SstRef>& window = next->PrestageSlots();
-          for (size_t i = 0; i < keep_old; ++i) {
-            expected.push_back(window[i].file_number);
-          }
-          for (size_t i = 0; i < consume_new; ++i) {
-            expected.push_back(delta->prestage_slots[i].ref.file_number);
-          }
-          usable = delta->prestage_scatter->consumed == expected;
-        }
-        const FlushEpochDelta::PrestageScatter* sc;
-        if (usable) {
-          sc = delta->prestage_scatter.get();
-        } else {
-          // A worker patch is immutable.  Rebuilding a scatter from SSTs in
-          // the publication gate would violate the narrow-gate contract;
-          // abort the whole flush batch and let the normal flush retry build
-          // against the latest window instead.
-          return Status::Incomplete(
-              "epoch prestage scatter: stale worker patch");
-        }
-        if (sc->metadata_patch != nullptr) {
-          if (sc->metadata_patch->base_record_seq != current.record_seq()) {
-            return Status::Incomplete(
-                "epoch prestage scatter: metadata base is stale");
-          }
-          for (const auto& item : sc->metadata_patch->base_route_generation) {
-            const RouteState* state = current.route_state(item.first);
-            if (state == nullptr || state->generation != item.second) {
-              return Status::Incomplete(
-                  "epoch prestage scatter: route generation is stale");
-            }
-          }
-        }
-        std::vector<uint64_t> version_files_to_delete;
-        {
-          const std::vector<SstRef>& window = next->PrestageSlots();
-          // Only the already-published window files are Version members.
-          // New files from this flush are transient outputs consumed by the
-          // scatter and must not be passed to the window-removal/deletion
-          // path; doing so makes the oldest-window validation fail.
-          version_files_to_delete.reserve(keep_old);
-          for (size_t i = 0; i < keep_old; ++i) {
-            version_files_to_delete.push_back(window[i].file_number);
-          }
-        }
-        Status ss = InstallPrestageScatterLocked(edit, next, *sc,
-                                                 version_files_to_delete,
-                                                 &local_records,
-                                                 /*consume_window=*/true);
-        if (!ss.ok()) {
-          return ss;
-        }
-        delta->prestage_scatter.reset();
-      }
-      for (size_t i = consume_new; i < new_count; ++i) {
-        // Normal install: one unpartitioned SST becomes the next window
-        // slot. Its keys are indexed per-route below (slotted into the
-        // route tables together with the scatter outputs, if any).
-        SstRef ref = delta->prestage_slots[i].ref;
-        ref.epoch_number = cfd_->NewEpochNumber();
-        next->AppendPrestageSlot(ref);
-        EpochManifestRecord rec;
-        rec.kind = ManifestRecordKind::kPartitionFiles;
-        rec.partition_files.level = kPrestageSlotLevel;
-        rec.partition_files.partition = 0;
-        rec.partition_files.add = true;
-        rec.partition_files.files.push_back(ref);
-        local_records.push_back(std::move(rec));
-        edit->AddFile(0, MakeFileMeta(ref, nullptr));
-      }
-      // Index the newly installed slots into their routes' single Cuckoo
-      // tables: one handle per (route, slot), aliasing the slot file across
-      // every route it touches. Sources stay in window (oldest-first)
-      // order; same-batch duplicates keep the first (newest) occurrence,
-      // matching the merge order of the slot builders.
-      if (consume_new < new_count) {
-        std::map<uint64_t, std::vector<HandleStateManager::FlushSource>>
-            slot_sources;
-        for (size_t i = consume_new; i < new_count; ++i) {
-          const uint64_t file_number =
-              delta->prestage_slots[i].ref.file_number;
-          std::map<uint64_t, std::vector<std::string>> keys_by_route;
-          for (const auto& slab_key : delta->prestage_slots[i].keys) {
-            if (slab_key.size() <= 4) {
-              return Status::Corruption(
-                  "epoch engine: bad prestage slab key");
-            }
-            const Slice user_key(slab_key.data() + 4, slab_key.size() - 4);
-            const uint64_t route =
-                partition_map_.AssignStableRoute(user_key);
-            keys_by_route[route].push_back(slab_key);
-          }
-          for (auto& route_keys : keys_by_route) {
-            HandleStateManager::FlushSource source;
-            source.file_number = file_number;
-            source.keys = std::move(route_keys.second);
-            slot_sources[route_keys.first].push_back(std::move(source));
-          }
-        }
-        const auto slot_apply_start = std::chrono::steady_clock::now();
-        for (auto& route_sources : slot_sources) {
-          Status st = ApplyHandleFlushForRouteLocked(
-              route_sources.first, std::move(route_sources.second), {},
-              next, &local_records, transitions);
-          if (!st.ok()) {
-            return st;
-          }
-        }
-        if (record_flush_metrics) {
-          metrics_.flush_route_apply_ns.fetch_add(
-              static_cast<uint64_t>(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now() - slot_apply_start)
-                      .count()),
-              std::memory_order_relaxed);
-        }
-      }
-    }
-    records->insert(records->end(),
-                    std::make_move_iterator(local_records.begin()),
-                    std::make_move_iterator(local_records.end()));
-    // Window-cap backstop (fail-loud): the rolling rule guarantees a flush
-    // contributes at most fanout slots and the scatter above consumes a full
-    // window first, so the post-install window must stay within fanout. Never
-    // silently keep an oversized window: recovery treats it as corruption.
-    if (next->PrestageSlots().size() > options_.fanout) {
-      return Status::Corruption(
-          "epoch engine: prestage window exceeded fanout after flush "
-          "install");
-    }
-  return Status::OK();
-}
-
-void EpochEngine::EncodeRecordsCounted(
-    const std::vector<EpochManifestRecord>& records, std::string* blob) {
-  const auto encode_start = std::chrono::steady_clock::now();
-  EncodeRecords(records, blob);
-  if (!in_recovery_install_) {
-    metrics_.manifest_encode_ns.fetch_add(
-        static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - encode_start)
-                .count()),
-        std::memory_order_relaxed);
-    metrics_.manifest_encode_count.fetch_add(1, std::memory_order_relaxed);
+    delta->route_tombstones.clear();
+  if (delta->metadata_patch->newest_flush_sequence != 0) {
+    next->set_newest_flush_sequence(std::max(
+        next->newest_flush_sequence(),
+        delta->metadata_patch->newest_flush_sequence));
   }
-}
-
-Status EpochEngine::AppendEpochRecordsToEdit(
-    VersionEdit* edit, std::vector<EpochManifestRecord>* records,
-    uint64_t* seq_out) {
-  const uint64_t record_seq = next_record_seq_.fetch_add(1);
-  for (auto& rec : *records) rec.record_seq = record_seq;
-  if (edit->HasEpochSlabRecords()) {
-    std::vector<EpochManifestRecord> existing;
-    Status s = DecodeRecords(edit->GetEpochSlabRecords(), &existing);
-    if (!s.ok()) return s;
-    existing.insert(existing.end(),
-                      std::make_move_iterator(records->begin()),
-                      std::make_move_iterator(records->end()));
-    *records = std::move(existing);
-  }
-  std::string blob;
-  EncodeRecordsCounted(*records, &blob);
-  if (!blob.empty()) edit->SetEpochSlabRecords(blob);
-  if (seq_out != nullptr) *seq_out = record_seq;
   return Status::OK();
 }
 
@@ -1800,45 +1137,50 @@ Status EpochEngine::InstallRecoveryFlushDelta(
   if (delta == nullptr) return Status::OK();
   auto current = std::atomic_load(&published_);
   std::shared_ptr<EpochSnapshot> next;
-  std::vector<EpochManifestRecord> records;
   std::vector<RouteCapacityTransition> transitions;
-  // Undos are only needed to roll back an aborted gate batch. A failed
-  // recovery install fails the DB open, so they are discarded.
-  std::vector<PrestageBuffer::Undo> undos;
   in_recovery_install_ = true;
   Status s = ApplyOneFlushDeltaLocked(edit, delta.get(), *current, &next,
-                                      &records, &transitions, &undos);
+                                      &transitions);
   in_recovery_install_ = false;
-  if (!s.ok()) return s;
-  // Track this recovery flush's L0 additions: a later recovery flush of the
-  // same combined WAL-recovery edit may scatter-consume them, and such a
-  // delete must be deferred (see InstallPrestageScatterLocked), because
-  // VersionBuilder applies one edit's deletes before its adds.
+  if (!s.ok()) {
+    // The open fails, so these worker outputs can never become visible;
+    // reclaim them instead of leaving permanent garbage. The capacity tiers
+    // staged by the failed apply never reach the Manifest either.
+    ClearStagedRouteCapacities();
+    DeleteAbandonedFlushOutputs(*delta);
+    return s;
+  }
+  // Track this recovery flush's L0 additions for recovery-time ownership.
   for (const auto& nf : edit->GetNewFiles()) {
     if (nf.first == 0 && nf.second.fd.GetNumber() != 0) {
       recovery_added_l0_.insert(nf.second.fd.GetNumber());
     }
   }
-  uint64_t seq = 0;
-  s = AppendEpochRecordsToEdit(edit, &records, &seq);
-  if (!s.ok()) return s;
+  AttachPendingReclaimsToEdit(edit);
   if (next != nullptr) {
-    next->set_record_seq(seq);
+    next->set_record_seq(next_record_seq_.fetch_add(1));
     PublishSnapshotLocked(std::const_pointer_cast<const EpochSnapshot>(next));
   }
   ApplyCapacityTransitions(transitions);
+  // Recovery flush tiers are staged into the WAL-recovery VersionEdit the
+  // caller commits; they become committed truth in FinalizeRecovery(), which
+  // runs only after that edit is durable (docs "Reopen").
   return Status::OK();
 }
 
-Status EpochEngine::AdoptUnindexedL0Files(VersionEdit* edit) {
+Status EpochEngine::FinalizeRecovery(VersionEdit* edit) {
   db_->mutex_.AssertHeld();
   // The WAL-recovery combined edit is persistent now (this runs after
-  // LogAndApplyForRecovery), so recovery tracking ends here.
+  // LogAndApplyForRecovery), so recovery tracking ends here and the capacity
+  // tiers staged by InstallRecoveryFlushDelta become the process's committed
+  // truth: the persisted tier and the recovered projection were written in
+  // the same VersionEdit (docs "Reopen").
   in_recovery_install_ = false;
   recovery_added_l0_.clear();
+  CommitStagedRouteCapacities();
   auto current = std::atomic_load(&published_);
-  // Every file number the epoch view references (stage lists including
-  // logical empty slots, PreStage slots, tombstone lane, bottom lists).
+  // Every file number the epoch view references (stage lists, tombstone lane,
+  // and bottom lists).
   std::set<uint64_t> referenced;
   for (uint32_t level = 0; level < current->num_levels(); ++level) {
     for (uint64_t p = 0; p < current->PartitionCount(level); ++p) {
@@ -1846,12 +1188,6 @@ Status EpochEngine::AdoptUnindexedL0Files(VersionEdit* edit) {
         if (ref.file_number != 0) referenced.insert(ref.file_number);
       }
     }
-  }
-  // Handle-Locator prestage is represented directly by the snapshot's
-  // physical window.  The legacy PrestageView is intentionally absent and
-  // must not be used for reachability during recovery/adoption.
-  for (const auto& sl : current->PrestageSlots()) {
-    if (sl.file_number != 0) referenced.insert(sl.file_number);
   }
   for (const auto& ref : current->TombstoneSsts()) {
     if (ref.file_number != 0) referenced.insert(ref.file_number);
@@ -1861,149 +1197,14 @@ Status EpochEngine::AdoptUnindexedL0Files(VersionEdit* edit) {
       if (ref.file_number != 0) referenced.insert(ref.file_number);
     }
   }
-  VersionStorageInfo* vstorage = cfd_->current()->storage_info();
-  std::vector<SstRef> orphans;
-  for (const FileMetaData* f : vstorage->LevelFiles(0)) {
-    const uint64_t fn = f->fd.GetNumber();
-    if (fn == 0 || referenced.count(fn) != 0) continue;
-    {
-      // A Version-resident L0 file no live structure references is either a
-      // deferred recovery-scatter input (owned exclusively by the drain
-      // below) or a ghost indexed-and-consumed in an earlier incarnation
-      // (e.g. a deferral lost to a crash between recovery commit and Adopt,
-      // re-detected here via epoch_indexed_files_): both must be deleted,
-      // never re-indexed, because the epoch view already consumed their
-      // keys and re-adopting would duplicate live data under a wrong KSE
-      // clock. Only files outside epoch_indexed_files_ are genuinely
-      // unindexed and remain adoption candidates.
-      std::lock_guard<std::mutex> g(pending_mu_);
-      if (std::find(recovery_deferred_.begin(), recovery_deferred_.end(),
-                    fn) != recovery_deferred_.end()) {
-        continue;
-      }
-      if (epoch_indexed_files_.count(fn) != 0) {
-        recovery_deferred_.push_back(fn);
-        continue;
-      }
-    }
-    SstRef ref;
-    ref.file_number = fn;
-    ref.file_size = f->fd.GetFileSize();
-    ref.path_id = f->fd.GetPathId();
-    ref.smallest_seqno = f->fd.smallest_seqno;
-    ref.largest_seqno = f->fd.largest_seqno;
-    ref.smallest_internal_key = f->smallest.Encode().ToString();
-    ref.largest_internal_key = f->largest.Encode().ToString();
-    orphans.push_back(std::move(ref));
-  }
-  // Note: no early return when orphans is empty. Files owned by
-  // recovery_deferred_ are deliberately excluded from orphans above, so the
-  // deferred list can be non-empty while orphans is empty; the drain below
-  // must still run.
-
-  // The mini scatter below drops range deletions, so files carrying any
-  // are left alone: un-queued from the reclaim list (deleting them would
-  // lose user data) and kept visible to the vanilla path, with a warning.
-  ReadOptions ro;
-  ro.total_order_seek = true;
-  std::vector<SstRef> adoptable;
-  std::vector<uint64_t> skipped;
-  for (const auto& ref : orphans) {
-    FileMetaData fmd = MakeFileMeta(ref, vstorage);
-    std::unique_ptr<FragmentedRangeTombstoneIterator> rit;
-    Status s = cfd_->table_cache()->GetRangeTombstoneIterator(
-        ro, cfd_->internal_comparator(), fmd, &rit);
-    if (!s.ok()) return s;
-    bool has_dels = false;
-    if (rit != nullptr) {
-      for (rit->SeekToFirst(); rit->Valid(); rit->Next()) {
-        has_dels = true;
-        break;
-      }
-    }
-    if (has_dels) {
-      skipped.push_back(ref.file_number);
-    } else {
-      adoptable.push_back(ref);
-    }
-  }
+  // Drain deletes deferred because WAL recovery combined several flushes in
+  // one VersionEdit. Files still referenced by the final snapshot stay live.
   {
     std::lock_guard<std::mutex> g(pending_mu_);
-    for (uint64_t fn : skipped) {
-      pending_l0_reclaim_.erase(
-          std::remove(pending_l0_reclaim_.begin(), pending_l0_reclaim_.end(),
-                      fn),
-          pending_l0_reclaim_.end());
-    }
-  }
-  for (uint64_t fn : skipped) {
-    ROCKS_LOG_WARN(db_->immutable_db_options_.info_log,
-                   "epoch engine: L0 file #%" PRIu64
-                   " carries range deletions and is not indexed; leaving it "
-                   "to the vanilla path",
-                   fn);
-  }
-  if (!adoptable.empty()) {
-    // Partition the orphan stream into stage-0 slots (one per touched
-    // partition, logical empty slots elsewhere to keep the KSE clock in
-    // lockstep), index every key with the pre-append EAdj, and retire the
-    // originals from the Version in the same edit.
-    FlushEpochDelta::PrestageScatter sc;
-    Status s = BuildPrestageScatter(
-        adoptable, /*source_generation=*/0, /*moptions=*/nullptr,
-        db_->file_options_for_compaction_, /*snapshots=*/{},
-        kMaxSequenceNumber, /*snapshot_checker=*/nullptr, &sc,
-        current.get());
-    if (!s.ok()) return s;
-    auto next = current->Clone();
-    std::vector<EpochManifestRecord> records;
-    std::vector<uint64_t> version_files_to_delete;
-    for (const auto& ref : adoptable) {
-      version_files_to_delete.push_back(ref.file_number);
-    }
-    s = InstallPrestageScatterLocked(edit, next.get(), sc,
-                                     version_files_to_delete, &records,
-                                     /*reset_prestage_view=*/false);
-    if (!s.ok()) return s;
-    uint64_t seq = 0;
-    s = AppendEpochRecordsToEdit(edit, &records, &seq);
-    if (!s.ok()) return s;
-    next->set_record_seq(seq);
-    PublishSnapshotLocked(std::const_pointer_cast<const EpochSnapshot>(next));
-    // Route inserts may have grown a Cuckoo generation; complete the transfer
-    // now (no gate batch exists to do it later).
-    ApplyCapacityTransitions(batch_transitions_);
-    batch_transitions_.clear();
-    {
-      std::lock_guard<std::mutex> g(pending_mu_);
-      for (uint64_t fn : version_files_to_delete) {
-        pending_l0_reclaim_.erase(
-            std::remove(pending_l0_reclaim_.begin(), pending_l0_reclaim_.end(),
-                        fn),
-            pending_l0_reclaim_.end());
-      }
-    }
-    ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                   "epoch engine: adopted %zu unindexed L0 SSTs into stage-0 "
-                   "slots",
-                   adoptable.size());
-  }
-  // Drain the Adopt-exclusive deferred deletes (recovery-scatter inputs
-  // deferred during WAL recovery, ghosts re-detected above): every entry
-  // references a file that is persistent in the Version now, so the deletes
-  // are valid in this post-recovery edit, and no background compaction can
-  // observe or consume this list. Adopting runs inside DB::Open, so this
-  // also closes the transient duplicate-file window immediately instead of
-  // waiting for the first flush/compaction batch. pending_l0_reclaim_ is
-  // deliberately NOT drained here: its consumers (flush batches,
-  // CompactionInstall) race with Adopt, which is exactly what the
-  // recovery_deferred_ channel exists to avoid.
-  {
-    std::lock_guard<std::mutex> g(pending_mu_);
-    // A recovery-scatter input can be reintroduced as the live prestage
-    // source by a later WAL flush in the same open.  Never delete a file that
-    // the reconstructed snapshot still references, even if it was recorded
-    // in the deferred duplicate list earlier in recovery.
+    // A recovery-scatter input can be reintroduced by a later WAL flush in
+    // the same open. Never delete a file that the reconstructed snapshot
+    // still references, even if it was recorded in the deferred duplicate
+    // list earlier in recovery.
     size_t deleted_deferred = 0;
     for (uint64_t fn : recovery_deferred_) {
       if (referenced.count(fn) != 0) {
@@ -2024,14 +1225,70 @@ Status EpochEngine::AdoptUnindexedL0Files(VersionEdit* edit) {
   return Status::OK();
 }
 
+void EpochEngine::DeleteAbandonedFlushOutputs(const FlushEpochDelta& delta) {
+  std::vector<uint64_t> abandoned;
+  CollectDeltaOutputs(delta, &abandoned);
+  DeleteAbandonedFiles(abandoned);
+}
+
+void EpochEngine::DeleteAbandonedFiles(const std::vector<uint64_t>& files) {
+  // Abandoned outputs never installed: their sealed claims (if any) must
+  // not linger as outstanding reservations (the cursor stays monotonic, so
+  // the only cost of a missed release would be namespace pressure).
+  if (sideblock_registry_ != nullptr) {
+    for (uint64_t fn : files) sideblock_registry_->ReleaseFile(fn);
+  }
+  for (uint64_t fn : files) {
+    // Epoch worker outputs are created by BuildTable with
+    // TableFileName(cfd_->ioptions()->cf_paths, number, path_id=0); reclaim
+    // them through the identical path construction.
+    const std::string fname =
+        TableFileName(cfd_->ioptions()->cf_paths, fn, 0);
+    Status ds = db_->GetEnv()->DeleteFile(fname);
+    if (ds.ok()) {
+      ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
+                     "epoch engine: reclaimed abandoned worker output #%" PRIu64,
+                     fn);
+    } else {
+      ROCKS_LOG_WARN(db_->immutable_db_options_.info_log,
+                     "epoch engine: failed to reclaim abandoned worker output "
+                     "#%" PRIu64 ": %s",
+                     fn, ds.ToString().c_str());
+    }
+  }
+}
+
 Status EpochEngine::FinalizeFlushBatchLocked(
     const autovector<VersionEdit*>& edit_list) {
   db_->mutex_.AssertHeld();
   TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Enter");
+
+  // Physical flush completion and logical publication are independent. The
+  // immutable stage0 delta remains attached to this edit until the atomic
+  // Version/Epoch publication below.
   BeginEpochInstallLocked();
+  last_flush_batch_aborted_ = false;
   assert(flush_batch_candidate_ == nullptr);
   batch_transitions_.clear();
-  batch_prestage_undo_.clear();
+  // Snapshot the batch's worker outputs now: CompleteFlushBatchLocked deletes
+  // them if the batch aborts before its VersionEdits are durable (section 6).
+  batch_flush_outputs_.clear();
+  batch_flush_guards_.clear();
+  for (VersionEdit* edit : edit_list) {
+    if (edit == nullptr) continue;
+    const std::shared_ptr<FlushEpochDelta>& delta =
+        edit->GetEpochFlushDelta();
+    if (delta != nullptr) {
+      CollectDeltaOutputs(*delta, &batch_flush_outputs_);
+      if (delta->pending_output_guard != nullptr) {
+        batch_flush_guards_.push_back(delta->pending_output_guard);
+      }
+    }
+  }
+  std::sort(batch_flush_outputs_.begin(), batch_flush_outputs_.end());
+  batch_flush_outputs_.erase(
+      std::unique(batch_flush_outputs_.begin(), batch_flush_outputs_.end()),
+      batch_flush_outputs_.end());
   flush_cow_staging_ = CowSnapshotStats();
   FlushCowCollectorScope flush_cow(&flush_cow_staging_);
 
@@ -2047,18 +1304,17 @@ Status EpochEngine::FinalizeFlushBatchLocked(
   // MemTableList from the memtable list's oldest end. Every delta is
   // applied to `next` in exactly this order, so a route that receives
   // several flushes in one batch sees each flush's EAdj *after* the
-  // previous one's slot append - identical to the Manifest replay order.
+  // previous one's slot append.
   //
-  // The O(n) per-key apply (clone + index rebuild + PreStage scatter) is the
+  // The O(n) per-key apply (clone + index rebuild + stage publication) is the
   // dominant commit cost. It runs with the writer gate held but the DB mutex
   // RELEASED (see ApplyOneFlushDeltaLocked), so the front-end write threads
   // and background workers are not blocked on the mutex while it runs; the
   // gate keeps `published_` and `cfd_->current()` stable, so the captured
-  // `current` cannot go stale. Per-edit results are staged, then stamped/
-  // encoded once the mutex is re-acquired.
+  // `current` cannot go stale. Per-edit results are staged until the mutex is
+  // re-acquired.
   struct StagedEdit {
     VersionEdit* edit;
-    std::vector<EpochManifestRecord> records;
     std::vector<uint64_t> deferred_reclaim;
   };
   std::vector<StagedEdit> staged;
@@ -2072,20 +1328,20 @@ Status EpochEngine::FinalizeFlushBatchLocked(
       if (next == nullptr) {
         next = current->Clone();
       }
-      std::vector<EpochManifestRecord> records;
       Status ds = ApplyOneFlushDeltaLocked(edit, delta.get(), *current, &next,
-                                           &records, &batch_transitions_,
-                                           &batch_prestage_undo_);
+                                           &batch_transitions_);
       if (!ds.ok()) {
         // Re-acquire the mutex before returning so the caller's lock state
         // (DB mutex held) is preserved; the gate stays held and
-        // CompleteFlushBatchLocked exits it.
+        // CompleteFlushBatchLocked exits it. Nothing in this batch became
+        // visible; CompleteFlushBatchLocked reclaims every worker-built
+        // output recorded above (section 6).
         db_->mutex_.Lock();
         flush_batch_candidate_.reset();
+        last_flush_batch_aborted_ = true;
         return ds;
       }
-      staged.push_back(
-          StagedEdit{edit, std::move(records), std::vector<uint64_t>()});
+      staged.push_back(StagedEdit{edit, std::vector<uint64_t>()});
     }
     db_->mutex_.Lock();
   }
@@ -2098,31 +1354,18 @@ Status EpochEngine::FinalizeFlushBatchLocked(
     return Status::OK();
   }
 
-  // Stamped/encoded under the DB mutex in true commit order.
+  // Allocate publication generations under the DB mutex in commit order.
   for (auto& item : staged) {
     VersionEdit* edit = item.edit;
-    std::vector<EpochManifestRecord>& records = item.records;
-    // record_seq is allocated inside the gate in true commit order: one per
-    // committed edit, strictly increasing with the Manifest append order.
+    // record_seq is process-local and strictly follows commit order.
     const uint64_t record_seq = next_record_seq_.fetch_add(1);
     last_record_seq = record_seq;
-    for (auto& rec : records) rec.record_seq = record_seq;
 
     std::vector<uint64_t>& deferred_reclaim = item.deferred_reclaim;
 
-    // Deferred recovery records (fresh config, L0 reclaim) ride the first
-    // epoch-bearing edit of the first post-recovery batch. They are taken
-    // out of the pending lists here and restored if the batch aborts, so an
-    // aborted batch cannot lose the Manifest config record (docs/
-    // epoch_publication_consistency.md section 12.5).
-    if (!pending_records_.empty() || !pending_l0_reclaim_.empty()) {
+    // Deferred native-L0 reclamation rides the first post-recovery batch.
+    if (!pending_l0_reclaim_.empty()) {
       std::lock_guard<std::mutex> g(pending_mu_);
-      for (auto& r : pending_records_) {
-        r.record_seq = record_seq;
-        batch_deferred_records_.push_back(r);
-        records.push_back(std::move(r));
-      }
-      pending_records_.clear();
       batch_deferred_reclaim_.insert(batch_deferred_reclaim_.end(),
                                      pending_l0_reclaim_.begin(),
                                      pending_l0_reclaim_.end());
@@ -2139,9 +1382,6 @@ Status EpochEngine::FinalizeFlushBatchLocked(
                      deferred_reclaim.size());
     }
 
-    std::string blob;
-    EncodeRecordsCounted(records, &blob);
-    if (!blob.empty()) edit->SetEpochSlabRecords(blob);
   }
 
   next->set_record_seq(last_record_seq);
@@ -2154,7 +1394,11 @@ Status EpochEngine::FinalizeFlushBatchLocked(
     TEST_SYNC_POINT_CALLBACK("EpochEngine::FlushBatchFinalize:InjectFailure",
                              &injected);
     if (!injected.ok()) {
+      // The staged worker outputs never reached the Manifest;
+      // CompleteFlushBatchLocked reclaims them when the hook reports the
+      // failure (section 6).
       RestoreDeferredOnAbortLocked();
+      last_flush_batch_aborted_ = true;
       return injected;
     }
   }
@@ -2163,13 +1407,9 @@ Status EpochEngine::FinalizeFlushBatchLocked(
 }
 
 void EpochEngine::RestoreDeferredOnAbortLocked() {
-  // The batch that consumed the deferred records aborted before its Manifest
-  // write: put them back so a later batch re-attaches them.
+  // The batch aborted before its Manifest write: restore deferred native
+  // file reclamation for a later retry.
   std::lock_guard<std::mutex> g(pending_mu_);
-  pending_records_.insert(pending_records_.end(),
-                          std::make_move_iterator(batch_deferred_records_.begin()),
-                          std::make_move_iterator(batch_deferred_records_.end()));
-  batch_deferred_records_.clear();
   pending_l0_reclaim_.insert(pending_l0_reclaim_.end(),
                              std::make_move_iterator(batch_deferred_reclaim_.begin()),
                              std::make_move_iterator(batch_deferred_reclaim_.end()));
@@ -2202,32 +1442,65 @@ void EpochEngine::CompleteFlushBatchLocked(const Status& s) {
       PublishSnapshotLocked(flush_batch_candidate_);
       // The publication transaction completes the capacity transfers of
       // this batch: fresh table reservations become resident and replaced
-      // generations move to retired (docs section 7.3).
+      // generations move to retired (docs section 7.3). Only now do the
+      // tiers staged into this batch's edits become committed truths.
       ApplyCapacityTransitions(batch_transitions_);
+      CommitStagedRouteCapacities();
       TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Committed");
-      // The deferred records rode a committed edit; drop the batch copies.
+      // The deferred reclamation rode a committed edit; drop its batch copy.
       std::lock_guard<std::mutex> g(pending_mu_);
-      batch_deferred_records_.clear();
       batch_deferred_reclaim_.clear();
     } else {
       // Abort semantics: the candidate was never published, so dropping it
       // is the whole rollback. Restoring any previously published global
       // pointer here would be able to overwrite a concurrent, successful
       // publication and is explicitly forbidden. The deferred records the
-      // batch consumed never reached the Manifest: restore them.
+      // batch consumed never reached the Manifest: restore them. The staged
+      // capacity tiers die with the aborted batch for the same reason.
+      ClearStagedRouteCapacities();
       RestoreDeferredOnAbortLocked();
       TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Aborted");
-      // Prestage has no independent mutable index to roll back; route handle
-      // state is rolled back by discarding the unpublished snapshot.
+      // Route handle state is rolled back by discarding the unpublished
+      // snapshot.
     }
     flush_batch_candidate_.reset();
   } else {
     TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:Empty");
-    // No standalone prestage state exists in Handle-Locator mode.
+    // No auxiliary source-window state exists in Handle-Locator mode.
+    ClearStagedRouteCapacities();
   }
-  batch_prestage_undo_.clear();
   batch_transitions_.clear();
+  // Batch outputs that never became Version-visible are unreachable garbage;
+  // reclaim them once the LogAndApply/finalize outcome is known (section 6).
+  if (!s.ok() && !batch_flush_outputs_.empty()) {
+    DeleteAbandonedFiles(batch_flush_outputs_);
+  }
+  batch_flush_outputs_.clear();
+  // The Manifest outcome is now final. Release pending-output markers while
+  // the DB mutex is held; the associated deltas may be destroyed later on a
+  // memtable reclamation thread, but their guards are already inert.
+  for (auto& guard : batch_flush_guards_) {
+    if (guard != nullptr) guard->marker.reset();
+  }
+  batch_flush_guards_.clear();
   EndEpochInstallLocked();
+  // Only optimistic races and transient resource admission failures are
+  // retryable.  Re-queuing permanent corruption/io errors would make a
+  // synchronous DB::Flush wait forever while producing and discarding the
+  // same SST repeatedly.
+  if (!s.ok() && (s.IsIncomplete() || s.IsBusy()) && cfd_ != nullptr &&
+      !cfd_->IsDropped()) {
+    // Liveness: an aborted batch leaves its memtables restored by
+    // MemTableList (RemoveMemTablesOrRestoreFlags) but no FlushRequest in
+    // the queue, so a synchronous DB::Flush() waiting in
+    // WaitForFlushMemTables would wait forever. Queue a fresh flush of the
+    // same CF so the normal path rebuilds the stale worker patch against the
+    // latest window (docs/write_path_sst_lifecycle_refactor_design.md
+    // sections 7.3 and 13.2). Fault-injection tests park here to observe the
+    // fully rolled-back state before the retry is queued.
+    TEST_SYNC_POINT("EpochEngine::FlushBatchFinalize:BeforeRetry");
+    db_->ScheduleFlushRetry(cfd_);
+  }
   NotifyCompaction();
   NotifyCapacityMonitor();
 }
@@ -2253,7 +1526,7 @@ void EpochEngine::ApplyCapacityTransitions(
 //
 // One coordinator thread owns pick/plan, reservation, launch and install
 // ordering. Fixed-size workers execute physical CompactionJobs outside all
-// engine locks; trivial-move and metadata-only tasks never occupy a worker.
+// engine locks; every planned task is a real merge of real input SSTs.
 // Installs serialize through the writer gate exactly like the flush path,
 // so parallelism cannot change the publication consistency model.
 // ---------------------------------------------------------------------
@@ -2360,10 +1633,6 @@ void EpochEngine::CompactionLoop() {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
     workers_started_ = false;
     stop_workers_ = false;
-    while (!trivial_tasks_.empty()) {
-      leftover.push_back(std::move(trivial_tasks_.front()));
-      trivial_tasks_.pop_front();
-    }
     while (!done_jobs_.empty()) {
       leftover.push_back(std::move(done_jobs_.front()));
       done_jobs_.pop_front();
@@ -2412,31 +1681,6 @@ void EpochEngine::WorkerLoop() {
 bool EpochEngine::DriveCoordinator() {
   bool progressed = false;
 
-  // Priority 1 (section 8.2): batch all queued metadata-only deltas into
-  // one publication (section 11.1).
-  std::vector<std::unique_ptr<CompactionTask>> trivial_owned;
-  std::vector<CompactionTask*> trivial_ptrs;
-  {
-    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-    while (!trivial_tasks_.empty()) {
-      trivial_owned.push_back(std::move(trivial_tasks_.front()));
-      trivial_tasks_.pop_front();
-    }
-  }
-  if (!trivial_owned.empty()) {
-    for (auto& t : trivial_owned) trivial_ptrs.push_back(t.get());
-    Status s = InstallTaskBatch(trivial_ptrs);
-    for (auto& t : trivial_owned) {
-      FinishTask(std::move(t));
-    }
-    if (s.ok()) {
-      progressed = true;
-    } else if (!s.IsIncomplete() && !s.IsBusy() && db_ != nullptr) {
-      InstrumentedMutexLock lock(&db_->mutex_);
-      db_->error_handler_.SetBGError(s, BackgroundErrorReason::kCompaction);
-    }
-  }
-
   // Priority 2: install finished physical jobs one by one. Completion order
   // does not decide commit order; every install re-validates against the
   // latest snapshot and a stale plan is discarded, never rebased
@@ -2483,7 +1727,7 @@ bool EpochEngine::DriveCoordinator() {
   for (;;) {
     {
       std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-      if (!trivial_tasks_.empty() || !done_jobs_.empty()) break;
+      if (!done_jobs_.empty()) break;
       if (ready_jobs_.size() + jobs_in_flight_ >=
           static_cast<uint64_t>(num_workers_)) {
         // Task backpressure (section 8.3): only new launches are throttled,
@@ -2504,15 +1748,6 @@ bool EpochEngine::DriveCoordinator() {
     }
     auto task = PlanNextTask(allow_background);
     if (task == nullptr) break;
-    const bool physical = task->kind == CompactionTask::Kind::kPhysicalTree;
-    if (!physical) {
-      {
-        std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-        trivial_tasks_.push_back(std::move(task));
-      }
-      progressed = true;
-      continue;
-    }
     Status s = PreparePhysicalTask(task.get());
     if (s.IsIncomplete() || s.IsBusy()) {
       CleanupNativeTask(task.get());
@@ -2543,8 +1778,8 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
     for (uint32_t level = 0; level < snapshot.num_levels(); ++level) {
       for (uint64_t partition = 0; partition < snapshot.PartitionCount(level);
            ++partition) {
-        // PartitionFiles contains physical SSTs and zero-file logical slots,
-        // so this is the exact waitforcompaction stability invariant.
+        // PartitionFiles contains only real SSTs, so this is the exact
+        // waitforcompaction stability invariant.
         if (snapshot.PartitionFiles(level, partition).size() >=
             snapshot.fanout()) {
           return false;
@@ -2555,10 +1790,10 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
   };
   const auto coordinator_idle = [this]() {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-    return ready_jobs_.empty() && trivial_tasks_.empty() &&
-           done_jobs_.empty() && jobs_in_flight_ == 0 &&
+    return ready_jobs_.empty() && done_jobs_.empty() &&
+           jobs_in_flight_ == 0 &&
            reserved_physical_files_.empty() &&
-           reserved_logical_inputs_.empty() &&
+           reserved_consumed_partitions_.empty() &&
            reserved_bottom_routes_.empty() && reserved_route_mutations_.empty();
   };
   const auto deadline =
@@ -2595,75 +1830,56 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
 
 
 std::unique_ptr<EpochFlushContext> EpochEngine::PrepareFlushLocked(
-    const std::vector<MemTable*>& mems) {
+    const std::vector<MemTable*>& mems, uint64_t first_file_number) {
   if (mems.empty()) return nullptr;
+  db_->mutex_.AssertHeld();
+  // Reserve every physical output number before the worker drops the DB
+  // mutex. The lane count is fixed for the current stage map; a tombstone
+  // lane may add one output.
+  auto pending_guard = std::make_shared<FlushPendingOutputGuard>();
+  pending_guard->db = db_;
+  pending_guard->marker = std::make_unique<std::list<uint64_t>::iterator>(
+      db_->CaptureCurrentFileNumberInPendingOutputs());
+  // Flush always targets the shared stage0 partition. A tombstone lane may
+  // add one additional physical file.
+  const size_t output_count =
+      static_cast<size_t>(partition_map_.StagePartitionCount(0)) + 1;
+  std::vector<uint64_t> reserved;
+  reserved.reserve(std::max<size_t>(1, output_count));
+  if (first_file_number != 0) {
+    reserved.push_back(first_file_number);
+  }
+  const size_t already_reserved = reserved.size();
+  for (size_t i = already_reserved;
+       i < std::max<size_t>(1, output_count); ++i) {
+    reserved.push_back(db_->versions_->NewFileNumber());
+  }
   auto ctx = std::make_unique<EpochFlushContext>();
-  ctx->impl_ = std::make_unique<EpochFlushContext::Impl>(this);
+  ctx->impl_ = std::make_unique<EpochFlushContext::Impl>(
+      this, std::move(reserved), std::move(pending_guard));
   return ctx;
 }
 
-void EpochEngine::FlushInstallDoneLocked(EpochFlushContext* /*ctx*/) {
-  MaybeUpdateBackpressureLocked();
+bool EpochEngine::FlushInstallDoneLocked(EpochFlushContext* /*ctx*/) {
+  const bool committed = !last_flush_batch_aborted_;
+  last_flush_batch_aborted_ = false;
   NotifyCompaction();
+  // FinalizeFlushBatchLocked can abort after the native flush job has
+  // produced an otherwise successful result (for example a stale epoch
+  // patch or an injected publication failure).  In that case the memtables
+  // are restored, so returning success without queueing another flush leaves
+  // synchronous Flush waiters waiting forever for an ID that is still live.
+  // Queue the same retry while the DB mutex is held; the retry path rebuilds
+  // the epoch patch against the unchanged published snapshot.
+  if (!committed && cfd_ != nullptr && !cfd_->IsDropped()) {
+    db_->ScheduleFlushRetry(cfd_);
+  }
+  return committed;
 }
 
 // ---------------------------------------------------------------------
 // Write path guards
 // ---------------------------------------------------------------------
-
-namespace {
-uint64_t MaxRouteSlots(const EpochSnapshot& snapshot) {
-  const uint32_t H = snapshot.num_levels();
-  const uint32_t fanout = snapshot.fanout();
-  std::vector<uint64_t> counts(H);
-  uint64_t max_slots = 0;
-  for (uint64_t route = 0; route < snapshot.route_count(); route++) {
-    snapshot.CountsAlongPath(route, counts.data());
-    uint64_t slots = 0;
-    uint64_t power = 1;
-    for (uint32_t i = 0; i < H; i++) {
-      slots += counts[i] * power;
-      power *= fanout;
-    }
-    const RouteState* st = snapshot.route_state(route);
-    if (st != nullptr) slots += st->sink_shift;
-    if (slots > max_slots) max_slots = slots;
-  }
-  return max_slots;
-}
-}  // namespace
-
-Status EpochEngine::CheckMemtableSealAllowedLocked() {
-  auto snapshot = std::atomic_load(&published_);
-  if (MaxRouteSlots(*snapshot) >= kKsePressureStall) {
-    MaybeUpdateBackpressureLocked();
-    NotifyCompaction();
-    return Status::TryAgain(
-        "epoch engine: KSE window pressure; compaction must drain partition "
-        "backlogs before another memtable seal");
-  }
-  return Status::OK();
-}
-
-void EpochEngine::MaybeUpdateBackpressureLocked() {
-  auto snapshot = std::atomic_load(&published_);
-  if (MaxRouteSlots(*snapshot) < kKsePressureStall) {
-    const bool was_stopped = stop_token_ != nullptr;
-    stop_token_.reset();
-    pressure_backpressure_active_ = false;
-    if (was_stopped) db_->bg_cv_.SignalAll();
-    return;
-  }
-  if (!pressure_backpressure_active_) {
-    pressure_backpressure_active_ = true;
-    backpressure_count_.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (stop_token_ == nullptr) {
-    stop_token_ = db_->versions_->GetColumnFamilySet()
-                      ->write_controller()
-                      ->GetStopToken();
-  }
-}
 
 // ---------------------------------------------------------------------
 // Capacity / trust management
@@ -2711,7 +1927,7 @@ void EpochEngine::CapacityLoop() {
 void EpochEngine::RecordRouteFallbackCost(uint64_t route, uint64_t probes) {
   (void)probes;
   if (route < route_heat_.size()) {
-    SampledAdd(&route_heat_[route]);
+    SampledAddImmediate(&route_heat_[route]);
   }
 }
 
@@ -2731,56 +1947,181 @@ void EpochEngine::RecordTrustLossMetrics(const RouteApplyInfo& info) {
   }
 }
 
-bool EpochEngine::CollectCatchUpChanges(
-    const RouteState* state, uint64_t from_generation,
-    std::vector<RouteCuckooChange>* out) {
+Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
+                                       std::vector<RouteSuiteCandidate>* out) {
+  if (out == nullptr) {
+    return Status::InvalidArgument("route suite rebuild: null output");
+  }
   out->clear();
-  if (state == nullptr) return from_generation == 0;
-  // Collected newest-first; applied in reverse (oldest first). Route
-  // generations are strictly consecutive, so the ring covers the captured
-  // generation iff the chain reaches a node with to_generation <=
-  // from_generation, or the chain start lines up exactly with
-  // from_generation + 1.
-  std::vector<const std::vector<RouteCuckooChange>*> collected;
-  uint64_t depth = 0;
-  // Hold the chain object for the whole walk: publications replace (never
-  // mutate) it, so this snapshot's suffix stays stable under concurrency.
-  const std::shared_ptr<const RouteDeltaChain> tail = state->delta_tail;
-  if (tail == nullptr || tail->nodes.empty()) return true;
-  size_t idx = 0;
-  for (; idx < tail->nodes.size(); ++idx) {
-    const RouteDeltaNode* node = tail->nodes[idx].get();
-    if (node->to_generation <= from_generation) break;  // covered
-    if (++depth > kRouteDeltaRingMax) return false;     // ring rotated past
-    collected.push_back(&node->changes);
+  if (cfd_ == nullptr || cfd_->current() == nullptr) {
+    return Status::InvalidArgument("route suite rebuild: no live Version");
   }
-  if (idx == tail->nodes.size()) {
-    // Reached the retained start: covered iff the generations line up
-    // exactly (mirrors the linked-chain prev == nullptr check, including
-    // its empty-out early return).
-    const RouteDeltaNode* oldest = tail->nodes.back().get();
-    return oldest->to_generation - depth == from_generation;
+  const uint64_t c0 = route_states_->env().initial_capacity == 0
+                          ? 65536
+                          : route_states_->env().initial_capacity;
+
+  epoch::LiveSstSideBlocks::Loader loader = request.loader;
+  if (!loader) {
+    // Default source: the live Version's own per-file side block. A file that
+    // owns no route side block at all (the tombstone lane, or an output whose
+    // point consumer is intentionally empty) is reported as NotFound so the
+    // caller can distinguish "no evidence this file" from "damaged evidence".
+    loader = [&](uint64_t file_number,
+                 std::vector<RouteSideSection>* sections) -> Status {
+      sections->clear();
+      const FileMetaData* meta =
+          cfd_->current()->storage_info()->GetFileMetaDataByNumber(file_number);
+      if (meta == nullptr) {
+        return Status::Corruption(
+            "route suite rebuild: source file not live in the Version");
+      }
+      std::shared_ptr<const TableProperties> props;
+      cmetrics_.side_block_read_count.fetch_add(1, std::memory_order_relaxed);
+      Status ps = cfd_->current()->GetTableProperties(&props, meta);
+      Status injected_side_block = Status::OK();
+      TEST_SYNC_POINT_CALLBACK("EpochEngine::Rebuild:InjectSideBlockFailure",
+                               &injected_side_block);
+      if (!injected_side_block.ok()) return injected_side_block;
+      if (!ps.ok()) return ps;
+      if (props == nullptr) {
+        return Status::Corruption(
+            "route suite rebuild: missing table properties");
+      }
+      const auto it = props->user_collected_properties.find(
+          kRouteSideBlockPropertyName);
+      if (it == props->user_collected_properties.end()) {
+        return Status::NotFound("route suite rebuild: no route side block");
+      }
+      return DecodeRouteSideBlock(Slice(it->second), cfd_->GetID(),
+                                  file_number, *cfd_->user_comparator(),
+                                  sections);
+    };
   }
-  for (auto it = collected.rbegin(); it != collected.rend(); ++it) {
-    out->insert(out->end(), (*it)->begin(), (*it)->end());
+  // A multi-route SST is a source of several rebuilt routes; read and decode
+  // it once per call. The cache holds decoded side-block evidence only, never
+  // key history.
+  std::map<uint64_t, std::pair<Status, std::vector<RouteSideSection>>> cache;
+  auto cached =
+      [&](uint64_t file_number,
+          std::vector<RouteSideSection>* sections) -> Status {
+    auto it = cache.find(file_number);
+    if (it == cache.end()) {
+      std::vector<RouteSideSection> loaded;
+      Status s = loader(file_number, &loaded);
+      it = cache.emplace(file_number,
+                         std::make_pair(std::move(s), std::move(loaded)))
+               .first;
+    }
+    if (it->second.first.ok()) *sections = it->second.second;
+    return it->second.first;
+  };
+  epoch::LiveSstSideBlocks source(std::move(cached));
+
+  for (const auto& entry : request.sources) {
+    const uint64_t route = entry.first;
+    RouteSuiteCandidate candidate;
+    candidate.route = route;
+    const auto cap_it = request.target_capacity.find(route);
+    candidate.required_capacity =
+        cap_it != request.target_capacity.end() && cap_it->second != 0
+            ? cap_it->second
+            : c0;
+    candidate.range_gap = request.range_gap_routes.count(route) != 0;
+
+    epoch::LiveSstSideBlocks::CollectionResult collected;
+    // Step 1: only this route's non-bottom point side blocks, in the
+    // Version/FIFO order the caller supplied. Step 2: bottom SSTs are never
+    // in `entry.second` at all. Step 4: missing or damaged evidence is
+    // reported, never guessed around.
+    Status ls = source.LoadRoute(route, entry.second, request.range_only_files,
+                                 &collected);
+    if (!ls.ok()) return ls;
+    if (collected.point_evidence_lost) {
+      // Unusable point evidence. The caller keeps the old projection (or the
+      // route-local fallback) and must not publish a guessed owner image.
+      out->push_back(std::move(candidate));
+      continue;
+    }
+    candidate.range_gap = candidate.range_gap || collected.range_gap;
+    for (auto& input : collected.inputs) {
+      input.capacity = candidate.required_capacity;
+    }
+
+    // Step 3: the existing projection builder owns the Cuckoo, locator and
+    // trust/dirty planes. This interface never reimplements them, and never
+    // re-derives the target tier from the live key count. An empty input set
+    // is a legitimate sink-emptied route: the builder's empty trusted image
+    // is the correct answer, not an error.
+    std::shared_ptr<const RouteProjection> projection;
+    FreshRouteProjectionBuilder builder(cfd_->GetID(),
+                                        route_states_->hash_seed(),
+                                        cfd_->user_comparator());
+    Status bs = builder.Build(collected.inputs, &projection);
+    if (!bs.ok() || projection == nullptr) {
+      out->push_back(std::move(candidate));
+      continue;
+    }
+
+    // Step 4 (range plane): an evidence gap is never "this route has no
+    // tombstone". A Cuckoo miss on such a route must fall back to the native
+    // tombstone-aware walk, so the plane is published incomplete.
+    if (candidate.range_gap && projection->range != nullptr &&
+        projection->range->complete) {
+      auto patched = std::make_shared<RouteProjection>(*projection);
+      auto range = std::make_shared<RouteRangeEvidence>(*projection->range);
+      range->complete = false;
+      patched->range = std::move(range);
+      projection = std::move(patched);
+    }
+
+    // Step 5: return the candidate and its required capacity. Nothing is
+    // published here, no snapshot is touched and no capacity token is taken.
+    candidate.projection = std::move(projection);
+    candidate.usable = true;
+    out->push_back(std::move(candidate));
   }
-  return true;
+  return Status::OK();
 }
 
 bool EpochEngine::PreflightCandidate(
     const std::shared_ptr<const EpochSnapshot>& snapshot, uint64_t route,
     bool is_grow, PreflightResult* out) {
   const RouteState* st = snapshot->route_state(route);
-  if (st == nullptr) return false;
+  // Resize admission is resident-only.  A route without a complete new
+  // projection is a trust-loss rebuild candidate and must be sourced from
+  // live SST side blocks by the fresh builder, never from retained key data.
+  if (st == nullptr || st->projection == nullptr ||
+      !st->projection->range_complete()) {
+    return false;
+  }
+  if (is_grow && (!st->projection->point_fast_path() ||
+                  !st->projection->location_complete())) {
+    return false;
+  }
   out->route = route;
   out->is_grow = is_grow;
   out->captured_generation = st->generation;
-  out->live_keys = RouteStateManager::DedupLiveKeys(*st);
-  out->unique_keys = out->live_keys.size();
-  out->build_capacity =
-      is_grow ? route_states_->NextGrowCapacity(st->cuckoo_capacity)
-              : route_states_->BuildCapacityFor(out->unique_keys);
-  if (is_grow && out->build_capacity <= st->cuckoo_capacity) return false;
+  if (st->projection->cuckoo != nullptr) {
+    const uint64_t entries = st->projection->cuckoo->NumEntries();
+    const uint64_t markers = st->projection->cuckoo->MarkerSlots();
+    out->unique_keys = entries >= markers ? entries - markers : 0;
+  }
+  // Target capacity is never re-estimated from the live key population
+  // (docs/epoch_simple_unified_design.md "扩缩容" step 3 and "统一套件重建
+  // 接口"): grow uses exactly twice the current tier, shrink exactly half of
+  // it, and an ordinary repair/rebuild keeps the current tier unchanged. A
+  // route whose current tier is 0 (evicted or fully untrusted) has no tier to
+  // keep and falls back to the configured C0, exactly like a brand-new route.
+  const uint64_t resident_capacity = st->projection->capacity;
+  if (is_grow) {
+    out->build_capacity = route_states_->NextGrowCapacity(resident_capacity);
+    if (out->build_capacity <= resident_capacity) return false;
+  } else {
+    const uint64_t c0 = route_states_->env().initial_capacity == 0
+                            ? 65536
+                            : route_states_->env().initial_capacity;
+    out->build_capacity = resident_capacity != 0 ? resident_capacity : c0;
+  }
   return true;
 }
 
@@ -2818,19 +2159,43 @@ bool EpochEngine::AdmitRebuildJob(const PreflightResult& pre) {
     return false;
   }
   std::vector<RouteCapacityTransition> transitions;
+  const RouteTrustState source_trust =
+      st != nullptr && st->projection != nullptr
+          ? st->projection->trust
+          : (st != nullptr ? st->trust_state : RouteTrustState::kUntrusted);
+  uint64_t admitted_generation = pre.captured_generation;
   if (!pre.is_grow && st != nullptr &&
-      st->trust_state == RouteTrustState::kPartiallyUntrusted) {
-    // Admission of a PartiallyUntrusted candidate publishes Untrusted and
-    // retires the resident table inside the same transaction (docs section
-    // 10.3).
-    std::shared_ptr<const RouteState> untrusted;
-    RouteStateManager::ApplyTrustLoss(st, pre.route, &untrusted);
+      source_trust == RouteTrustState::kUntrusted &&
+      (st->cuckoo_token != nullptr ||
+       (st->projection != nullptr && st->projection->cuckoo != nullptr))) {
+    // A fully untrusted route has no usable resident table, so release its
+    // capacity while the fresh image is built.  A partially-untrusted route
+    // deliberately stays published and continues serving clean buckets; its
+    // rebuild is COW and is installed atomically only after success.
+    auto untrusted_mut = std::make_shared<RouteState>(*st);
+    if (untrusted_mut->projection != nullptr) {
+      auto projection = std::make_shared<RouteProjection>(
+          *untrusted_mut->projection);
+      projection->trust = RouteTrustState::kUntrusted;
+      projection->cuckoo.reset();
+      projection->dirty_buckets.reset();
+      projection->capacity = 0;
+      projection->generation = st->generation + 1;
+      untrusted_mut->projection = std::move(projection);
+    }
+    untrusted_mut->dirty_buckets.reset();
+    untrusted_mut->trust_state = RouteTrustState::kUntrusted;
+    untrusted_mut->cuckoo_capacity = 0;
+    untrusted_mut->cuckoo_token.reset();
+    untrusted_mut->generation = st->generation + 1;
+    std::shared_ptr<const RouteState> untrusted = std::move(untrusted_mut);
     auto next = current->Clone();
     transitions.push_back(
         RouteCapacityTransition{pre.route, st->cuckoo_token, nullptr});
     next->SetRouteState(pre.route, std::move(untrusted));
     PublishSnapshotLocked(std::move(next));
     ApplyCapacityTransitions(transitions);
+    admitted_generation = st->generation + 1;
     SuperVersionContext sv_context(/*create_superversion=*/true);
     db_->InstallSuperVersionAndScheduleWork(
         cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
@@ -2840,329 +2205,189 @@ bool EpochEngine::AdmitRebuildJob(const PreflightResult& pre) {
     std::lock_guard<std::mutex> cl(capacity_mu_);
     RouteRebuildJob& job = rebuild_jobs_[pre.route];
     job.route = pre.route;
+    // Keep the source generation for bookkeeping. The admitted generation
+    // is captured separately below to reject stale publications.
     job.source_generation = pre.captured_generation;
     job.build_capacity = pre.build_capacity;
     job.kind = pre.is_grow ? RouteRebuildJob::Kind::kGrow
                            : RouteRebuildJob::Kind::kRebuild;
     job.source_capacity = 0;
     job.reservation = std::move(reservation);
-    job.captured_keys = pre.live_keys;
-    job.captured_generation = pre.captured_generation;
+    job.captured_generation = admitted_generation;
   }
   return true;
 }
 
 bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
-  // One table of exactly Cbuild; no resize during the build (docs section
-  // 10.4).
-  std::vector<RouteLatestIndex::InsertFailure> failures;
-  auto cuckoo = RouteStateManager::BuildCuckoo(
-      job->captured_keys, route_states_->hash_seed(), job->build_capacity,
-      &failures);
-  bool ok = cuckoo != nullptr && failures.empty();
-  uint64_t caught_up_generation = job->captured_generation;
-  // Live-key image for the compacted canonical log: the exact current key
-  // set is captured keys + catch-up changes (see the ring replay invariants
-  // in RouteStateManager::CollectLiveKeys). Keyed by the 128-bit hash
-  // identity the index uses for collision ownership (docs
-  // route_cuckoo_collision_and_shrink_design.md section 4).
-  const uint64_t hash_seed = route_states_->hash_seed();
-  auto identity_of = [hash_seed](const std::string& slab_key) {
-    const SlabKeyHash hash = SlabHash(slab_key, hash_seed);
-    std::string identity(sizeof(hash.low64) + sizeof(hash.high64), '\0');
-    std::memcpy(identity.data(), &hash.low64, sizeof(hash.low64));
-    std::memcpy(identity.data() + sizeof(hash.low64), &hash.high64,
-                sizeof(hash.high64));
-    return identity;
-  };
-  std::unordered_map<std::string, KSE> live;
-  live.reserve(job->captured_keys.size() * 2 + 1);
-  std::unordered_map<std::string, KSE> live_by_identity;
-  live_by_identity.reserve(job->captured_keys.size() * 2 + 1);
-  for (const auto& entry : job->captured_keys) {
-    live.emplace(entry.key, entry.kse);
-    live_by_identity.emplace(identity_of(entry.key), entry.kse);
-  }
-  auto apply_changes = [&](const std::vector<RouteCuckooChange>& changes,
-                           std::vector<RouteLatestIndex::InsertFailure>* f,
-                           bool track_live) -> bool {
-    if (changes.empty()) return true;
-    std::vector<RouteLatestIndex::Change> cuckoo_changes;
-    cuckoo_changes.reserve(changes.size());
-    for (const auto& change : changes) {
-      cuckoo_changes.push_back(RouteLatestIndex::Change{
-          change.key, change.kse, change.remove, false, false});
-    }
-    // The tracked live-key image answers collision ownership questions
-    // exactly (docs/route_cuckoo_collision_and_shrink_design.md section 4).
-    std::function<bool(const std::string&, KSE*)> is_live =
-        [&live_by_identity](const std::string& key, KSE* kse) {
-          const auto it = live_by_identity.find(key);
-          if (it == live_by_identity.end()) return false;
-          *kse = it->second;
-          return true;
-        };
-    std::vector<CollisionGroupId> pendings;
-    RouteLatestIndex::ApplyContext ctx;
-    ctx.failures = f;
-    ctx.pending_discovered = &pendings;
-    ctx.is_live = &is_live;
-    Status s = cuckoo->Apply(cuckoo_changes, &ctx);
-    if (!s.ok()) return false;
-    if (!pendings.empty()) {
-      // A group whose member identities are not all recoverable can only be
-      // resolved by a fresh full build over a complete live-key image; this
-      // candidate is discarded and the monitor re-preflights.
-      return false;
-    }
-    if (track_live) {
-      for (const auto& change : changes) {
-        const std::string identity = identity_of(change.key);
-        if (change.remove) {
-          live.erase(change.key);
-          live_by_identity.erase(identity);
-        } else {
-          live[change.key] = change.kse;
-          live_by_identity[identity] = change.kse;
-        }
-      }
-    }
-    return true;
-  };
-
-  // Catch-up outside the gate; only the final validation stays inside
-  // (docs section 10.4: replay the deltas after the preflight position).
-  std::vector<RouteCuckooChange> pending;
-  for (int attempt = 0; attempt < 8 && ok; attempt++) {
-    auto snapshot = current_snapshot();
-    const RouteState* st =
-        snapshot == nullptr ? nullptr : snapshot->route_state(job->route);
-    const uint64_t target_gen = st != nullptr ? st->generation : 0;
-    if (target_gen == caught_up_generation) break;
-    if (!CollectCatchUpChanges(st, caught_up_generation, &pending)) {
-      ok = false;
-      metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
-      break;
-    }
-    std::vector<RouteLatestIndex::InsertFailure> catchup_failures;
-    if (!apply_changes(pending, &catchup_failures, /*track_live=*/true) ||
-        !catchup_failures.empty()) {
-      // Catch-up no longer fits Cbuild: discard the candidate.
-      ok = false;
-      metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
-      break;
-    }
-    caught_up_generation = target_gen;
+  // 统一套件重建接口 (docs/epoch_simple_unified_design.md): grow, shrink and
+  // repair are one operation, so this function is only the *caller* half of the
+  // interface. It fixes the scope (one route) and the target capacity (decided
+  // strictly by the job kind: grow = 2x, shrink = 1/2, repair = unchanged),
+  // asks RebuildRouteSuites for a candidate, and then, after its own generation
+  // check, publishes once and transfers the token. It never collects, decodes
+  // or assembles a projection itself.
+  if (job == nullptr) return false;
+  auto resident_snapshot = current_snapshot();
+  if (resident_snapshot == nullptr || cfd_->current() == nullptr) {
+    metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+    return false;
   }
 
-  // Pre-build the compacted canonical log for the caught-up generation.
-  std::shared_ptr<const RouteKeyLogNode> compacted_log;
-  if (ok) {
-    std::vector<RouteKeyEntry> entries;
-    entries.reserve(live.size());
-    for (const auto& item : live) {
-      entries.push_back(RouteKeyEntry{item.first, item.second});
+  RouteSuiteRequest request;
+  request.target_capacity[job->route] = job->build_capacity;
+  std::vector<std::pair<uint64_t, uint64_t>>* sources =
+      &request.sources[job->route];
+  // Non-bottom point sources, in canonical recency order (docs "FIFO 顺序"):
+  // shallow stage first, and inside a stage newest epoch first. Bottom SSTs are
+  // never added: they participate in neither collection nor range evidence
+  // (docs step 2, "bottom SST 不参与套件输入").
+  for (uint32_t level = 0; level < resident_snapshot->num_levels(); ++level) {
+    const auto& level_files = resident_snapshot->PartitionFiles(
+        level, resident_snapshot->PathPartition(job->route, level));
+    for (auto it = level_files.rbegin(); it != level_files.rend(); ++it) {
+      if (it->file_number != 0) {
+        sources->emplace_back(it->file_number, job->captured_generation);
+      }
     }
-    auto node = std::make_shared<RouteKeyLogNode>();
-    node->appended =
-        std::make_shared<const std::vector<RouteKeyEntry>>(
-            std::move(entries));
-    node->generation = caught_up_generation;
-    node->cumulative = node->appended->size();
-    compacted_log = std::move(node);
+  }
+  // The tombstone lane contributes range evidence only (docs step 2): a
+  // tombstone SST is never required to own a point side block, so a
+  // missing/undecodable property there is a range-plane evidence gap for the
+  // affected routes, not a reason to abort the point rebuild. It sits at the
+  // end of the order because it is never a point source.
+  for (auto it = resident_snapshot->TombstoneSsts().rbegin();
+       it != resident_snapshot->TombstoneSsts().rend(); ++it) {
+    if (it->file_number != 0) {
+      sources->emplace_back(it->file_number, job->captured_generation);
+      request.range_only_files.insert(it->file_number);
+    }
   }
 
-  Status status;
-  if (!ok) {
-    status = Status::Busy("epoch engine: rebuild candidate discarded");
-  } else {
-    InstrumentedMutexLock lock(&db_->mutex_);
-    EpochInstallGuard gate(this);
-    auto current = std::atomic_load(&published_);
-    const RouteState* st =
-        current == nullptr ? nullptr : current->route_state(job->route);
-    const uint64_t target_gen = st != nullptr ? st->generation : 0;
-    if (target_gen != caught_up_generation) {
-      // Final in-gate catch-up, then validate.
-      std::vector<RouteCuckooChange> final_changes;
-      ok = CollectCatchUpChanges(st, caught_up_generation, &final_changes);
-      std::vector<RouteLatestIndex::InsertFailure> final_failures;
-      if (ok) {
-        ok = apply_changes(final_changes, &final_failures,
-                           /*track_live=*/true);
-        if (ok && !final_failures.empty()) ok = false;
-      }
-      if (ok) {
-        // Append the final deltas to the compacted log as one small node.
-        auto node = std::make_shared<RouteKeyLogNode>();
-        auto appended_entries =
-            std::make_shared<std::vector<RouteKeyEntry>>();
-        auto deleted_keys = std::make_shared<std::vector<std::string>>();
-        for (const auto& change : final_changes) {
-          if (change.remove) {
-            deleted_keys->push_back(change.key);
-          } else {
-            appended_entries->push_back(
-                RouteKeyEntry{change.key, change.kse});
-          }
+  std::vector<RouteSuiteCandidate> candidates;
+  Status rs = RebuildRouteSuites(request, &candidates);
+  if (!rs.ok()) {
+    metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  // A candidate is unusable when its point evidence is missing or damaged, or
+  // when the builder rejected it. Either way the route keeps its old
+  // projection and serves the route-local fallback until a later attempt; a
+  // guessed owner image is never published (docs step 4).
+  //
+  // A live `kRouteSideDirtyIdentity` section, or a candidate tier that cannot
+  // physically hold every live record, is *not* a reason to refuse: the builder
+  // re-derives the affected bucket pairs against the candidate geometry and
+  // publishes a partially trusted image ("插入新 Cuckoo 时如果某个候选 bucket
+  // pair 无法容纳条目，只把对应 bucket pair 标脏并继续构造部分可信
+  // projection，不要求每次重建都得到全量 Available 套件"). A sink may likewise
+  // leave the route with no point evidence at all; the builder's empty trusted
+  // image is then the correct answer, and reads still probe the route's bottom
+  // candidate after an authoritative Cuckoo miss.
+  if (candidates.size() == 1 && candidates.front().usable) {
+    std::shared_ptr<const RouteProjection> projection =
+        candidates.front().projection;
+    {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      EpochInstallGuard gate(this);
+      MutableCFOptions moptions = *cfd_->GetLatestMutableCFOptions();
+      auto current = std::atomic_load(&published_);
+      const RouteState* current_state =
+          current == nullptr ? nullptr : current->route_state(job->route);
+      if (current_state != nullptr &&
+          current_state->generation == job->captured_generation) {
+        // The committed capacity tier rides the same Manifest boundary as the
+        // resize publication: the VersionEdit holds exactly the constant-size
+        // (route, capacity, generation) record, and the snapshot swap below
+        // happens only after LogAndApply returned OK (docs "扩缩容": "这个事实
+        // 只能在 grow/shrink/repair 的候选 projection 成功发布后写入，不能在
+        // 候选失败或仅完成 build reservation 时写入").
+        auto next = current->Clone();
+        auto updated = std::make_shared<RouteState>(*current_state);
+        updated->projection = std::move(projection);
+        updated->trust_state = updated->projection->trust;
+        updated->dirty_buckets = updated->projection->dirty_buckets;
+        updated->cuckoo_capacity = job->build_capacity;
+        updated->cuckoo_token = job->reservation;
+        updated->generation = current_state->generation + 1;
+        VersionEdit capacity_edit;
+        PersistRouteCapacityLocked(&capacity_edit, job->route,
+                                   job->reservation->capacity(),
+                                   updated->generation);
+        Status ls = Status::OK();
+        if (capacity_edit.HasRouteCapacity()) {
+          ls = db_->versions_->LogAndApply(cfd_, moptions, &capacity_edit,
+                                           &db_->mutex_,
+                                           db_->directories_.GetDbDir());
         }
-        node->appended = std::move(appended_entries);
-        node->deleted = std::move(deleted_keys);
-        node->generation = target_gen;
-        node->cumulative =
-            (compacted_log != nullptr ? compacted_log->cumulative : 0) +
-            node->appended->size();
-        node->prev = compacted_log;
-        compacted_log = std::move(node);
-        caught_up_generation = target_gen;
-      } else {
-        metrics_.catchup_overflow.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-    if (ok && st == nullptr) {
-      ok = false;
-    }
-    // Full-build validation (docs/route_cuckoo_collision_and_shrink_design.md
-    // section 8 step 9): every live key must be represented, with no insertion
-    // failure remnant, no pending collision group and a clean dirty set. The
-    // dirty set is clean by construction (nullptr on success); the entry
-    // count and pending state are checked explicitly here.
-    if (ok) {
-      if (cuckoo == nullptr ||
-          cuckoo->PendingGroupCount() != 0 ||
-          cuckoo->NumEntries() != live.size()) {
-        ok = false;
-      }
-    }
-    if (ok && job->kind == RouteRebuildJob::Kind::kShrink) {
-      // Shrink publication validation (docs
-      // route_cuckoo_collision_and_shrink_design.md sections 8 and 9): the
-      // source must still be Available at the same committed tier, and both
-      // capacity conditions are re-checked against the final live set.
-      // Cancelled candidates keep the old table; a new sink is required to
-      // try again.
-      if (st->trust_state != RouteTrustState::kAvailable ||
-          st->cuckoo_capacity != job->source_capacity) {
-        ok = false;
-        metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        const uint64_t final_live = live.size();
-        // A racing flush may have lifted the live count back over the 35%
-        // trigger (docs section 9).
-        if (final_live * 100 >= job->source_capacity * 35) {
-          ok = false;
-          metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
+        if (!ls.ok()) {
+          ClearStagedRouteCapacities();
+          metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+          return false;
         }
-        // The target must never be pushed past the grow watermark.
-        if (ok && final_live * 100 > job->build_capacity * 90) {
-          ok = false;
-          metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-    }
-    if (ok && job->kind != RouteRebuildJob::Kind::kGrow &&
-        st->trust_state == RouteTrustState::kAvailable &&
-        job->kind == RouteRebuildJob::Kind::kRebuild) {
-      // The route became Available through some other publication; the
-      // candidate is dropped (should not happen with inflight dedup).
-      ok = false;
-    }
-    if (ok) {
-      // Success publication (docs section 10.4 step 3): Available + new
-      // Cuckoo generation + clean bitset, capacity promotion, one
-      // SuperVersion.
-      auto next = current->Clone();
-      auto new_state = std::make_shared<RouteState>(*st);
-      new_state->cuckoo = cuckoo;
-      new_state->cuckoo_token = job->reservation;
-      new_state->cuckoo_capacity = job->build_capacity;
-      new_state->trust_state = RouteTrustState::kAvailable;
-      new_state->dirty_buckets = nullptr;
-      new_state->keys = compacted_log;
-      next->SetRouteState(job->route,
-                          std::shared_ptr<const RouteState>(new_state));
-      // The committed tier enters the Manifest in the same transaction
-      // (docs section 11): a capacity-only route delta. Recovery must
-      // never rebuild a route below a committed tier, so grow and rebuild
-      // publications record their tier as well.
-      Status persist = PersistRouteCapacityLocked(job->route,
-                                                  job->build_capacity);
-      if (!persist.ok()) {
-        // Manifest failure: the publication is aborted wholesale; the old
-        // table stays resident and the reservation is released below.
-        ok = false;
-        metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
-      } else {
+        CommitStagedRouteCapacities();
+        next->SetRouteState(
+            job->route, std::shared_ptr<const RouteState>(std::move(updated)));
         PublishSnapshotLocked(std::move(next));
-        std::vector<RouteCapacityTransition> transitions;
-        transitions.push_back(RouteCapacityTransition{
-            job->route, st->cuckoo_token, job->reservation});
-        ApplyCapacityTransitions(transitions);
+        ApplyCapacityTransitions({RouteCapacityTransition{
+            job->route, current_state->cuckoo_token, job->reservation}});
+        job->reservation.reset();
         SuperVersionContext sv_context(/*create_superversion=*/true);
-        db_->InstallSuperVersionAndScheduleWork(
-            cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
+        db_->InstallSuperVersionAndScheduleWork(cfd_, &sv_context, moptions);
         sv_context.Clean();
-        MaybeUpdateBackpressureLocked();
+        if (job->kind == RouteRebuildJob::Kind::kGrow) {
+          metrics_.grow_success.fetch_add(1, std::memory_order_relaxed);
+        } else if (job->kind == RouteRebuildJob::Kind::kShrink) {
+          metrics_.shrink_success.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          metrics_.rebuild_success.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
       }
-      if (ok) {
-        status = Status::OK();
-      } else {
-        status = Status::Busy("epoch engine: rebuild publish aborted");
-      }
-    } else {
-      status = Status::Busy("epoch engine: rebuild publish aborted");
     }
   }
 
-  if (status.ok()) {
-    switch (job->kind) {
-      case RouteRebuildJob::Kind::kGrow:
-        metrics_.grow_success.fetch_add(1, std::memory_order_relaxed);
-        break;
-      case RouteRebuildJob::Kind::kShrink:
-        metrics_.shrink_success.fetch_add(1, std::memory_order_relaxed);
-        break;
-      case RouteRebuildJob::Kind::kRebuild:
-        metrics_.rebuild_success.fetch_add(1, std::memory_order_relaxed);
-        break;
-    }
-  } else {
-    if (job->reservation != nullptr && capacity_ != nullptr &&
-        job->reservation->account() == CapacityAccount::kBuild) {
-      capacity_->ReleaseBuild(job->reservation.get());
-    }
-    job->reservation.reset();
-    if (job->kind == RouteRebuildJob::Kind::kShrink) {
-      metrics_.shrink_failure.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
-    }
+  if (job->reservation != nullptr && capacity_ != nullptr &&
+      job->reservation->account() == CapacityAccount::kBuild) {
+    capacity_->ReleaseBuild(job->reservation.get());
   }
-  return status.ok();
+  job->reservation.reset();
+  // Failed candidates never change the serving generation. In particular,
+  // never roll a generation backwards: doing so could admit a stale worker
+  // patch after its original source image has already been released.
+  metrics_.rebuild_failure.fetch_add(1, std::memory_order_relaxed);
+  return false;
 }
 
-Status EpochEngine::PersistRouteCapacityLocked(uint64_t route,
-                                               uint64_t capacity) {
-  // Writer gate + DB mutex held. One capacity-only route delta carries the
-  // committed tier into the Manifest (docs
-  // route_cuckoo_collision_and_shrink_design.md section 11); the sink/shift
-  // fields stay zero so replay treats it as a pure capacity update.
-  EpochManifestRecord record;
-  record.kind = ManifestRecordKind::kRouteDelta;
-  record.route_delta.route = route;
-  record.route_delta.cuckoo_capacity = capacity;
-  const uint64_t record_seq = next_record_seq_.fetch_add(1);
-  record.record_seq = record_seq;
-  std::vector<EpochManifestRecord> records;
-  records.push_back(std::move(record));
-  std::string blob;
-  EncodeRecordsCounted(records, &blob);
-  if (blob.empty()) return Status::OK();
-  VersionEdit edit;
-  edit.SetEpochSlabRecords(blob);
-  return db_->versions_->LogAndApply(cfd_, *cfd_->GetLatestMutableCFOptions(),
-                                     &edit, &db_->mutex_,
-                                     db_->directories_.GetDbDir());
+void EpochEngine::PersistRouteCapacityLocked(VersionEdit* edit, uint64_t route,
+                                             uint64_t capacity,
+                                             uint64_t generation) {
+  if (edit == nullptr) return;
+  // Contract (docs epoch_simple_unified_design.md "Reopen" / "统一套件重建接口"):
+  // the committed route capacity tier is a constant-size record (route,
+  // capacity, generation) written *inside the very VersionEdit that
+  // successfully publishes this route's new projection*, so the persisted
+  // tier and the published projection are one and the same commit fact. A
+  // rebuild/grow/shrink therefore never needs to re-derive capacity from the
+  // live key population after reopen, and a candidate that fails admission or
+  // publication leaves no trace. Only a change of the committed tier emits a
+  // record, which keeps the Manifest bounded to one entry per transition.
+  auto it = committed_route_capacity_.find(route);
+  if (it != committed_route_capacity_.end() && it->second == capacity) {
+    return;
+  }
+  edit->SetRouteCapacity(static_cast<uint32_t>(route), capacity, generation);
+  staged_route_capacity_.emplace_back(route, capacity);
+}
+
+void EpochEngine::CommitStagedRouteCapacities() {
+  for (const auto& item : staged_route_capacity_) {
+    committed_route_capacity_[item.first] = item.second;
+  }
+  staged_route_capacity_.clear();
+}
+
+void EpochEngine::ClearStagedRouteCapacities() {
+  staged_route_capacity_.clear();
 }
 
 void EpochEngine::ProcessShrinkHints(
@@ -3183,10 +2408,12 @@ void EpochEngine::ProcessShrinkHints(
     // created from (docs section 8 step 2): unchanged generation and
     // capacity, Available, resident table. Anything else is stale - a new
     // sink creates a fresh hint.
-    if (st == nullptr || st->trust_state != RouteTrustState::kAvailable ||
-        st->cuckoo == nullptr ||
+    if (st == nullptr || st->projection == nullptr ||
+        !st->projection->point_fast_path() ||
+        !st->projection->location_complete() ||
+        !st->projection->range_complete() ||
         st->generation != hint.post_sink_generation ||
-        st->cuckoo_capacity != hint.current_capacity) {
+        st->projection->capacity != hint.current_capacity) {
       drop_hint();
       metrics_.shrink_cancelled.fetch_add(1, std::memory_order_relaxed);
       continue;
@@ -3201,10 +2428,10 @@ void EpochEngine::ProcessShrinkHints(
         continue;
       }
     }
-    const std::vector<RouteKeyEntry> live_keys =
-        RouteStateManager::DedupLiveKeys(*st);
-    const uint64_t live = live_keys.size();
-    const uint64_t current_capacity = st->cuckoo_capacity;
+    const uint64_t entries = st->projection->cuckoo->NumEntries();
+    const uint64_t markers = st->projection->cuckoo->MarkerSlots();
+    const uint64_t live = entries >= markers ? entries - markers : 0;
+    const uint64_t current_capacity = st->projection->capacity;
     const uint64_t c0 = route_states_->env().initial_capacity;
     if (current_capacity <= c0 || live * 100 >= current_capacity * 35) {
       // The route no longer satisfies the trigger (a racing flush lifted
@@ -3247,7 +2474,6 @@ void EpochEngine::ProcessShrinkHints(
       job.kind = RouteRebuildJob::Kind::kShrink;
       job.source_capacity = current_capacity;
       job.reservation = std::move(reservation);
-      job.captured_keys = live_keys;
       job.captured_generation = hint.post_sink_generation;
     }
     RouteRebuildJob job_copy;
@@ -3274,16 +2500,27 @@ Status EpochEngine::EvictRouteOnce(uint64_t route) {
       st->cuckoo_token->account() != CapacityAccount::kResident) {
     return Status::Busy("epoch engine: eviction victim vanished");
   }
-  if (st->handle != nullptr) {
-    return Status::Busy("epoch engine: handle routes are never KSE-evicted");
-  }
   // Untrusted publication order (docs section 6.5): the new state carries
   // cuckoo == nullptr, readers switch to the route-local fallback, and the
   // old generation's capacity moves to retired in the same linearized
   // transaction. Memory is freed when the last old reader exits (token
   // destructor).
-  std::shared_ptr<const RouteState> untrusted;
-  RouteStateManager::ApplyTrustLoss(st, route, &untrusted);
+  auto untrusted_mut = std::make_shared<RouteState>(*st);
+  if (untrusted_mut->projection != nullptr) {
+    auto projection = std::make_shared<RouteProjection>(*untrusted_mut->projection);
+    projection->trust = RouteTrustState::kUntrusted;
+    projection->cuckoo.reset();
+    projection->dirty_buckets.reset();
+    projection->capacity = 0;
+    projection->generation = st->generation + 1;
+    untrusted_mut->projection = std::move(projection);
+  }
+  untrusted_mut->dirty_buckets.reset();
+  untrusted_mut->trust_state = RouteTrustState::kUntrusted;
+  untrusted_mut->cuckoo_capacity = 0;
+  untrusted_mut->cuckoo_token.reset();
+  untrusted_mut->generation = st->generation + 1;
+  std::shared_ptr<const RouteState> untrusted = std::move(untrusted_mut);
   auto next = current->Clone();
   const std::shared_ptr<CapacityToken> old_token = st->cuckoo_token;
   next->SetRouteState(route, std::move(untrusted));
@@ -3294,7 +2531,6 @@ Status EpochEngine::EvictRouteOnce(uint64_t route) {
   db_->InstallSuperVersionAndScheduleWork(
       cfd_, &sv_context, *cfd_->GetLatestMutableCFOptions());
   sv_context.Clean();
-  MaybeUpdateBackpressureLocked();
   return Status::OK();
 }
 
@@ -3313,20 +2549,21 @@ void EpochEngine::EvictToTarget(
           st->cuckoo_token->account() != CapacityAccount::kResident) {
         continue;
       }
-      // Handle routes are never KSE-evicted: their capacity token funds the
-      // handle table, and dropping it here would orphan the resident index.
-      if (st->handle != nullptr) continue;
       {
         std::lock_guard<std::mutex> cl(capacity_mu_);
         if (rebuild_jobs_.count(route) != 0) continue;
       }
       const uint64_t heat = DrainRouteHeat(route);
-      const uint64_t dirty =
-          st->dirty_buckets == nullptr ? 0 : st->dirty_buckets->PopCount();
+      const uint64_t dirty = st->projection != nullptr &&
+                                     st->projection->dirty_buckets != nullptr
+                                 ? st->projection->dirty_buckets->PopCount()
+                                 : 0;
       const int64_t score = static_cast<int64_t>(heat) * 4 +
                             static_cast<int64_t>(dirty) -
                             static_cast<int64_t>(
-                                std::min<uint64_t>(st->cuckoo_capacity,
+                                std::min<uint64_t>(st->projection != nullptr
+                                                       ? st->projection->capacity
+                                                       : 0,
                                                    1ull << 40) /
                                 1024);
       if (score < best_score) {
@@ -3367,21 +2604,54 @@ void EpochEngine::RunCapacityMonitorOnce() {
   for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
     const RouteState* st = snapshot->route_state(route);
     if (st == nullptr) continue;
-    // Handle routes are invisible to the KSE rebuild/grow machinery: growth
-    // and rebase happen synchronously inside the writer gate (which needs
-    // no catch-up), and KSE table builds must never touch handle states.
-    if (st->handle != nullptr) continue;
     bool is_candidate = false;
     bool is_grow = false;
-    switch (st->trust_state) {
+    const RouteTrustState trust = st->projection != nullptr
+                                      ? st->projection->trust
+                                      : st->trust_state;
+    switch (trust) {
       case RouteTrustState::kUntrusted:
+        // A tombstone-only route has no point table to repair. Defer its
+        // first Cuckoo allocation until a flush contributes point evidence.
+        // Compact evidence is intentionally incremental and may be empty
+        // after a sink. Rebuild eligibility comes from live route state, not
+        // from retaining a full per-key evidence vector in the projection.
+        if (st->projection != nullptr) {
+          const auto& p = *st->projection;
+          const bool has_live_location =
+              p.location != nullptr && p.location->locator != nullptr &&
+              p.location->locator->size() != 0;
+          is_candidate = p.cuckoo != nullptr || has_live_location;
+        }
+        break;
       case RouteTrustState::kPartiallyUntrusted:
-        is_candidate = true;
+        // Plan threshold (docs/epoch_simple_unified_design.md "统一套件重建
+        // 接口"): a partially untrusted route keeps serving its clean bucket
+        // pairs on the fast path and falls back only on the affected pairs.
+        // A background plan is therefore only allowed once the unusable
+        // bucket *pair* ratio reaches the threshold; the metric is the
+        // failed pair count, never the dirty bucket bit count (one failed
+        // pair dirties two buckets, and adjacent dirty bits are not two
+        // independent failures). Below the threshold nothing is rebuilt.
+        if (st->projection != nullptr) {
+          const auto& dirty = st->projection->dirty_buckets;
+          if (dirty != nullptr && dirty->ExceedsRebuildPairThreshold()) {
+            const auto& p = *st->projection;
+            const bool has_live_location =
+                p.location != nullptr && p.location->locator != nullptr &&
+                p.location->locator->size() != 0;
+            is_candidate = p.cuckoo != nullptr || has_live_location;
+          }
+        }
         break;
       case RouteTrustState::kAvailable:
-        is_grow = st->cuckoo != nullptr &&
-                  st->cuckoo->NumEntries() * 100 >=
-                      st->cuckoo_capacity * env.target_load_factor_pct;
+        if (st->projection != nullptr && st->projection->cuckoo != nullptr) {
+          const uint64_t entries = st->projection->cuckoo->NumEntries();
+          const uint64_t markers = st->projection->cuckoo->MarkerSlots();
+          const uint64_t live = entries >= markers ? entries - markers : 0;
+          is_grow = live * 100 >= st->projection->capacity *
+                                      env.target_load_factor_pct;
+        }
         is_candidate = is_grow;
         break;
     }
@@ -3402,16 +2672,18 @@ void EpochEngine::RunCapacityMonitorOnce() {
             .count());
     const uint64_t heat = DrainRouteHeat(route);
     const uint64_t dirty =
-        st->dirty_buckets == nullptr ? 0 : st->dirty_buckets->PopCount();
+        st->projection != nullptr && st->projection->dirty_buckets != nullptr
+            ? st->projection->dirty_buckets->PopCount()
+            : 0;
     const uint64_t required =
-        is_grow ? route_states_->NextGrowCapacity(st->cuckoo_capacity) : 0;
+        is_grow ? route_states_->NextGrowCapacity(st->projection->capacity) : 0;
     // Strict priority Untrusted > PartiallyUntrusted; within a state:
     // weighted heat, fallback cost, wait time (anti-starvation), dirty
     // ratio and required build capacity (docs section 9.1).
     const int64_t trust_prio =
-        st->trust_state == RouteTrustState::kUntrusted
+        trust == RouteTrustState::kUntrusted
             ? 2
-            : (st->trust_state == RouteTrustState::kPartiallyUntrusted ? 1
+            : (trust == RouteTrustState::kPartiallyUntrusted ? 1
                                                                        : 0);
     const int64_t score = trust_prio * 1000000000ll +
                           static_cast<int64_t>(std::min<uint64_t>(heat,
@@ -3443,7 +2715,7 @@ void EpochEngine::RunCapacityMonitorOnce() {
   if (best_route == std::numeric_limits<uint64_t>::max()) {
     // No trust-rebuild/grow candidate: sink-created shrink hints get their
     // chance, so an opportunistic shrink can never delay a correctness
-    // rebuild (docs/route_cuckoo_collision_and_shrink_design.md section 9).
+    // rebuild (docs/route_cuckoo_shrink_design.md section 9).
     ProcessShrinkHints(snapshot);
     return;
   }
@@ -3478,6 +2750,9 @@ void EpochEngine::RunCapacityMonitorOnce() {
 }
 
 EpochEngineMetrics EpochEngine::GetMetrics() const {
+  // Publish this thread's batched samples so same-thread diagnostics are
+  // exact up to the per-slot batch tail.
+  SampledAddTls().Flush();
   EpochEngineMetrics out;
   out.get_cuckoo_hit = metrics_.get_cuckoo_hit.load(std::memory_order_relaxed);
   out.get_probe_exact_hit =
@@ -3502,8 +2777,6 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       metrics_.get_fallback_sst_probes.load(std::memory_order_relaxed);
   out.get_bottom_sst_probes =
       metrics_.get_bottom_sst_probes.load(std::memory_order_relaxed);
-  out.get_logical_slots_skipped =
-      metrics_.get_logical_slots_skipped.load(std::memory_order_relaxed);
   out.trust_loss_insert_failure =
       metrics_.trust_loss_insert_failure.load(std::memory_order_relaxed);
   out.trust_loss_dirty_threshold =
@@ -3540,44 +2813,11 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
     std::lock_guard<std::mutex> cl(const_cast<std::mutex&>(capacity_mu_));
     out.rebuild_inflight = rebuild_jobs_.size();
   }
-  // ---- PreStage buffer metrics (docs/prestage_buffer_design.md sec. 15) ----
-  out.prestage_get_hit =
-      metrics_.prestage_get_hit.load(std::memory_order_relaxed);
-  out.prestage_get_miss =
-      metrics_.prestage_get_miss.load(std::memory_order_relaxed);
-  out.prestage_direct_sst_probe =
-      metrics_.prestage_direct_sst_probe.load(std::memory_order_relaxed);
-  out.prestage_false_candidate_fallback =
-      metrics_.prestage_false_candidate_fallback.load(
-          std::memory_order_relaxed);
-  out.prestage_partial_dirty_fallback =
-      metrics_.prestage_partial_dirty_fallback.load(
-          std::memory_order_relaxed);
-  out.prestage_untrusted_fallback =
-      metrics_.prestage_untrusted_fallback.load(std::memory_order_relaxed);
-  out.prestage_fallback_sst_probes =
-      metrics_.prestage_fallback_sst_probes.load(std::memory_order_relaxed);
-  out.prestage_predictive_growth =
-      metrics_.prestage_predictive_growth.load(std::memory_order_relaxed);
-  out.prestage_blocking_growth =
-      metrics_.prestage_blocking_growth.load(std::memory_order_relaxed);
-  out.prestage_growth_failed =
-      metrics_.prestage_growth_failed.load(std::memory_order_relaxed);
-  out.prestage_seal_count =
-      metrics_.prestage_seal_count.load(std::memory_order_relaxed);
-  out.prestage_scatter_count =
-      metrics_.prestage_scatter_count.load(std::memory_order_relaxed);
   out.flush_count = metrics_.flush_count.load(std::memory_order_relaxed);
   out.flush_snapshot_clone_ns =
       metrics_.flush_snapshot_clone_ns.load(std::memory_order_relaxed);
   out.flush_route_apply_ns =
       metrics_.flush_route_apply_ns.load(std::memory_order_relaxed);
-  out.manifest_encode_ns =
-      metrics_.manifest_encode_ns.load(std::memory_order_relaxed);
-  out.manifest_encode_count =
-      metrics_.manifest_encode_count.load(std::memory_order_relaxed);
-  // Prestage keys are accounted by route Handle-Locator state.  There is no
-  // standalone prestage Cuckoo/capacity to report anymore.
   // ---- compaction coordinator metrics (design section 12) ----
   out.plan_count = cmetrics_.plan_count.load(std::memory_order_relaxed);
   out.reservation_success =
@@ -3588,8 +2828,7 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
     std::lock_guard<std::mutex> sched(
         const_cast<std::mutex&>(compaction_exec_mu_));
     out.active_jobs = jobs_in_flight_;
-    out.install_queue_depth =
-        trivial_tasks_.size() + done_jobs_.size() + ready_jobs_.size();
+    out.install_queue_depth = done_jobs_.size() + ready_jobs_.size();
   }
   out.worker_count = num_workers_;
   out.jobs_in_flight = out.active_jobs;
@@ -3611,12 +2850,6 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
   out.scatter_job_ns = cmetrics_.scatter_job_ns.load(std::memory_order_relaxed);
   out.sink_job_count = cmetrics_.sink_job_count.load(std::memory_order_relaxed);
   out.sink_job_ns = cmetrics_.sink_job_ns.load(std::memory_order_relaxed);
-  out.trivial_move_count =
-      cmetrics_.trivial_move_count.load(std::memory_order_relaxed);
-  out.trivial_move_bytes =
-      cmetrics_.trivial_move_bytes.load(std::memory_order_relaxed);
-  out.metadata_only_count =
-      cmetrics_.metadata_only_count.load(std::memory_order_relaxed);
   out.worker_utilization_ns =
       cmetrics_.worker_utilization_ns.load(std::memory_order_relaxed);
   out.overlap_rejection_count =
@@ -3635,11 +2868,14 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       cmetrics_.install_resolve_ns.load(std::memory_order_relaxed);
   out.install_sinkloop_ns =
       cmetrics_.install_sinkloop_ns.load(std::memory_order_relaxed);
-  out.install_encode_ns =
-      cmetrics_.install_encode_ns.load(std::memory_order_relaxed);
   out.install_logapply_ns =
       cmetrics_.install_logapply_ns.load(std::memory_order_relaxed);
-  out.manifest_bytes = cmetrics_.manifest_bytes.load(std::memory_order_relaxed);
+  out.side_block_bytes =
+      cmetrics_.side_block_bytes.load(std::memory_order_relaxed);
+  out.side_block_read_count =
+      cmetrics_.side_block_read_count.load(std::memory_order_relaxed);
+  out.rebuild_count = out.rebuild_success + out.rebuild_failure;
+  out.shrink_count = out.shrink_success;
   out.cow_levels_copied =
       cmetrics_.cow_levels_copied.load(std::memory_order_relaxed);
   out.cow_partition_directories_copied =
@@ -3657,7 +2893,9 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
     for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
       const RouteState* st = snapshot->route_state(route);
       if (st == nullptr) continue;
-      switch (st->trust_state) {
+      const RouteTrustState trust =
+          st->projection != nullptr ? st->projection->trust : st->trust_state;
+      switch (trust) {
         case RouteTrustState::kAvailable:
           out.routes_available++;
           break;
@@ -3668,8 +2906,11 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
           out.routes_untrusted++;
           break;
       }
-      if (st->dirty_buckets != nullptr) {
-        out.dirty_bucket_count += st->dirty_buckets->PopCount();
+      const auto& dirty = st->projection != nullptr
+                              ? st->projection->dirty_buckets
+                              : st->dirty_buckets;
+      if (dirty != nullptr) {
+        out.dirty_bucket_count += dirty->PopCount();
       }
     }
   }
@@ -3771,7 +3012,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
                                        ? probe_storage->GetFileMetaDataByNumber(
                                              file_number)
                                        : nullptr;
-    EpochGetProfAdd(9, t_res);
+    EpochGetProfAdd(7, t_res);
     return resident;
   };
   auto probe_ref = [&](const SstRef& ref, bool skip_filters = false) -> Status {
@@ -3805,7 +3046,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   auto probe_bottom = [&]() -> Status {
     const uint64_t t_fb = EpochGetProfMark();
     const SstRef* ref = snap->FindBottomFile(route, *st.ucmp, key);
-    EpochGetProfAdd(8, t_fb);
+    EpochGetProfAdd(6, t_fb);
     if (ref == nullptr) return Status::OK();
     // Sampled: one unconditional shared atomic RMW per Get measurably
     // degrades multi-thread scaling (cache-line ping-pong).
@@ -3813,41 +3054,31 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
     return probe_ref(*ref);
   };
 
-  // 2. Route tombstones establish the covering tombstone watermark
-  // (docs section 5.1: the route range-tombstone index of the same
-  // EpochSnapshot).
+  // 2. Route range evidence establishes the covering tombstone watermark.
+  // The projection is the sole source of covering-range evidence.  A missing
+  // projection is a local evidence gap and forces the route-local fallback;
+  // no auxiliary tombstone log is consulted.
   const uint64_t t_tomb = EpochGetProfMark();
-  for (const RouteTombstoneLogNode* node = rstate == nullptr
-                                               ? nullptr
-                                               : rstate->tombstones.get();
-       node != nullptr; node = node->prev.get()) {
-    for (const auto& tomb : *node->tombstones) {
-      if (tomb.seqno > snapshot) continue;
-      if (st.ucmp->Compare(key, Slice(tomb.start)) >= 0 &&
-          st.ucmp->Compare(key, Slice(tomb.end)) < 0 &&
-          tomb.seqno > st.max_covering_tombstone_seq) {
-        st.max_covering_tombstone_seq = tomb.seqno;
-      }
-    }
+  if (rstate != nullptr && rstate->projection != nullptr &&
+      rstate->projection->range != nullptr) {
+    st.max_covering_tombstone_seq =
+        std::max(st.max_covering_tombstone_seq,
+                 rstate->projection->range->CoveringSequence(
+                     key, *st.ucmp, snapshot));
+  } else {
+    // The new protocol has no tombstone log fallback. Missing range evidence
+    // is a local trust loss; the route walk remains the correctness path.
   }
   EpochGetProfAdd(4, t_tomb);
 
-  // (Handle mode has no second prestage probe: prestage keys share the
-  // route's single Cuckoo table, and their slot SST is just another locator
-  // target - docs/handle_locator_design.md section 7.1. Unindexed window
-  // slots are still covered by the route-local fallback below.)
-
   bool need_fallback = false;
   bool checked_bottom = false;
-  bool tombstones_untrusted = false;
 
   if (rstate == nullptr) {
-    // The route has no published state at all, so it has no non-bottom
-    // SSTs (every physical slot is created by a flush that also publishes
-    // the route state). The route-local fallback over the single bottom
-    // candidate is complete (docs section 5.5); no global L0 scan.
+    // The route has no usable projection. This is either an empty route or a
+    // locally damaged side-block image; in both cases the route-local FIFO
+    // fallback below remains the correctness path.
     need_fallback = true;
-    tombstones_untrusted = true;
   } else {
     // 3. Handle-locator single probe (docs/handle_locator_design.md
     // section 7.1): one route Cuckoo lookup yields a handle, one locator
@@ -3858,24 +3089,31 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
     bool fast_path = false;
     const RouteHandleIndex* index = nullptr;
     const LocatorDirectory* locator = nullptr;
-    if (__builtin_expect(rstate->handle != nullptr &&
-                                 rstate->handle->index != nullptr,
-                             1)) {
-      index = rstate->handle->index.get();
-      locator = rstate->handle->locator.get();
+    if (rstate->projection != nullptr &&
+        rstate->projection->point_fast_path() &&
+        rstate->projection->location_complete()) {
+      index = rstate->projection->cuckoo.get();
+      locator = rstate->projection->location->locator.get();
     }
     if (__builtin_expect(index != nullptr && locator != nullptr, 1)) {
       const uint64_t t_rc = EpochGetProfMark();
-      const SlabKeyHash& hash = ensure_slab_hash(handle_states_->hash_seed());
+      const SlabKeyHash& hash = ensure_slab_hash(options_.slab_hash_seed);
       uint64_t b1 = 0;
       uint64_t b2 = 0;
       index->CandidateBuckets(hash, &b1, &b2);
+      const RouteTrustState trust =
+          rstate->projection != nullptr
+              ? rstate->projection->trust
+              : rstate->trust_state;
+      const auto& dirty =
+          rstate->projection != nullptr
+              ? rstate->projection->dirty_buckets
+              : rstate->dirty_buckets;
       fast_path = RouteFastPathUsable(
-          rstate->trust_state,
-          rstate->dirty_buckets != nullptr && rstate->dirty_buckets->Test(b1),
-          rstate->dirty_buckets != nullptr && rstate->dirty_buckets->Test(b2));
-      if (rstate->trust_state == RouteTrustState::kPartiallyUntrusted) {
-      if (__builtin_expect(fast_path, 1)) {
+          trust, dirty != nullptr && dirty->Test(b1),
+          dirty != nullptr && dirty->Test(b2));
+      if (trust == RouteTrustState::kPartiallyUntrusted) {
+        if (__builtin_expect(fast_path, 1)) {
           SampledAdd(&metrics_.get_partial_clean_lookup);
         } else {
           SampledAdd(&metrics_.get_partial_dirty_fallback);
@@ -3885,10 +3123,9 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
         // One probe classifies the authority of the answer (design section
         // 13.1): an exact hit or a fingerprint candidate resolves through
         // the locator to a single SST (the SST-level full-key check
-        // decides); a pending collision group forces the route fallback;
-        // anything else is an authoritative miss.
+        // decides); anything else is an authoritative miss.
         const HandleProbe probe = index->ProbeHandle(hash, b1, b2);
-        EpochGetProfAdd(6, t_rc);
+        EpochGetProfAdd(5, t_rc);
 
         if (__builtin_expect(probe.kind == HandleProbe::Kind::kExactHit ||
                                      probe.kind == HandleProbe::Kind::kCandidate,
@@ -3899,7 +3136,11 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
           } else {
             SampledAdd(&metrics_.get_probe_candidate);
           }
-          const HandleLocatorEntry& loc = locator->Get(probe.handle);
+          Handle selected_handle = probe.handle;
+          if (selected_handle == kHandleNull && checked_bottom) {
+            return FinishGet(&st);
+          }
+          const HandleLocatorEntry& loc = locator->Get(selected_handle);
           if (__builtin_expect(loc.state == HandleLocatorState::kFile &&
                                    loc.file_number != 0,
                                1)) {
@@ -3929,35 +3170,46 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
               need_fallback = true;
             }
           } else {
-            SampledAdd(&metrics_.get_logical_slots_skipped);
-            // Empty/retired/invalid locator entries are never terminal;
-            // search the route from newest to oldest.
+            // Retired/invalid locator entries are never terminal; search the
+            // route from newest to oldest.
             need_fallback = true;
           }
         } else if (probe.kind == HandleProbe::Kind::kUntrusted) {
-          // The collision group was discovered incrementally and is not
-          // built yet; its buckets are published dirty. Never treat the
-          // unanswered probe as authoritative.
+          // The probe landed on evidence that cannot be arbitrated locally
+          // (a dirty bucket pair, or an entry whose identity was never
+          // resolved). Never treat the unanswered probe as authoritative.
           SampledAdd(&metrics_.get_probe_untrusted);
           need_fallback = true;
         } else {
-          // Authoritative miss (design section 7.2): both candidate buckets
-          // are trusted, so this proves the whole route's non-bottom SSTs
-          // do not hold a newer version of the key in this read view.
-          // Skip every non-bottom SST, probe at most the one bottom range
-          // candidate and terminate without fallback.
-          SampledAdd(&metrics_.get_probe_clean_miss);
-          SampledAdd(&metrics_.get_authoritative_miss);
-          s = probe_bottom();
-          if (!s.ok() && !s.IsNotFound()) return s;
-          checked_bottom = true;
+          // Authoritative miss (design section 7.2) requires BOTH candidate
+          // buckets to be trusted AND a complete range plane. A complete
+          // range plane proves every non-bottom SST holds no newer version of
+          // the key in this read view, so the route walk can be skipped. A
+          // missing/incomplete range plane is an evidence gap (docs/
+          // epoch_simple_unified_design.md "Reopen"): the covering tombstone
+          // watermark cannot be established, so the Cuckoo miss must NOT be
+          // treated as authoritative - only the native tombstone-aware
+          // route-local fallback may decide.
+          const bool range_ready =
+              rstate->projection != nullptr &&
+              rstate->projection->range_complete();
+          if (!range_ready) {
+            SampledAdd(&metrics_.get_probe_untrusted);
+            need_fallback = true;
+          } else {
+            SampledAdd(&metrics_.get_probe_clean_miss);
+            SampledAdd(&metrics_.get_authoritative_miss);
+            s = probe_bottom();
+            if (!s.ok() && !s.IsNotFound()) return s;
+            checked_bottom = true;
+          }
         }
       } else {
-        EpochGetProfAdd(6, t_rc);
+        EpochGetProfAdd(5, t_rc);
         // Dirty candidate bucket(s) or an Untrusted route: the Cuckoo
         // conclusion is never consulted; the route-local fallback keeps
         // the read correct (docs section 3.3).
-        if (rstate->trust_state == RouteTrustState::kUntrusted) {
+        if (trust == RouteTrustState::kUntrusted) {
           SampledAdd(&metrics_.get_untrusted_fallback);
         }
         need_fallback = true;
@@ -3970,41 +3222,21 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   }
 
   // 3.5. Route-local fallback (docs section 5.5): only the files of this
-  // key's unique route, newest to oldest - the unpartitioned window slots
-  // first (newest layer above stage 0), then the partitions on the route
-  // path. Logical empty slots (file_number == 0) are skipped and can never
-  // terminate the walk.
+  // key's route, newest to oldest across stage0..stage(H-1).
   if (need_fallback) {
     g_epoch_fallback_gets.fetch_add(1, std::memory_order_relaxed);
     RecordRouteFallbackCost(route, /*probes=*/1);
-    if (!tombstones_untrusted) {
-      const auto& slots = snap->PrestageSlots();
-      for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
-        if (it->file_number == 0) continue;
+    for (uint32_t level = 0; level < snap->num_levels(); level++) {
+      const uint64_t partition = snap->PathPartition(route, level);
+      const auto& files = snap->PartitionFiles(level, partition);
+      // Partition files are stored oldest-first; reads must probe newest
+      // first so a stale value can never terminate before a newer version.
+      for (auto it = files.rbegin(); it != files.rend(); ++it) {
         SampledAdd(&metrics_.get_fallback_sst_probes);
         s = probe_ref(*it);
         if (!s.ok()) return s;
         if (st.Terminal()) {
           return FinishGet(&st);
-        }
-      }
-      for (uint32_t level = 0; level < snap->num_levels(); level++) {
-        const uint64_t partition = snap->PathPartition(route, level);
-        const auto& files = snap->PartitionFiles(level, partition);
-        // Partition files are stored oldest-first; reads must probe newest
-        // first so a stale value can never terminate before a newer
-        // version.
-        for (auto it = files.rbegin(); it != files.rend(); ++it) {
-          if (it->file_number == 0) {
-            SampledAdd(&metrics_.get_logical_slots_skipped);
-            continue;
-          }
-          SampledAdd(&metrics_.get_fallback_sst_probes);
-          s = probe_ref(*it);
-          if (!s.ok()) return s;
-          if (st.Terminal()) {
-            return FinishGet(&st);
-          }
         }
       }
     }
@@ -4120,68 +3352,6 @@ Status EpochEngine::FullL0OracleGet(const ReadOptions& read_options,
 // SST building helper
 // ---------------------------------------------------------------------
 
-// Roll sorted point rows into ~target-byte chunks (the same threshold a
-// default flush applies via target_file_size_base) and build one SST per
-// chunk. A zero target disables rolling: one chunk, historical behavior.
-Status EpochEngine::BuildSplitSsts(
-    ColumnFamilyData* cfd, const MutableCFOptions& moptions,
-    const FileOptions& fopts,
-    const std::vector<std::pair<std::string, std::string>>& rows,
-    uint64_t target_file_size,
-    const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
-    SnapshotChecker* snapshot_checker, std::vector<SplitChunk>* chunks) {
-  chunks->clear();
-  if (rows.empty()) return Status::OK();
-  static constexpr uint64_t kPerEntryOverhead = 16;
-  std::vector<std::pair<size_t, size_t>> spans;  // [begin, end), >= 1 row
-  size_t begin = 0, acc = 0;
-  for (size_t i = 0; i < rows.size(); ++i) {
-    if (target_file_size > 0 && acc >= target_file_size && i > begin) {
-      spans.emplace_back(begin, i);
-      begin = i;
-      acc = 0;
-    }
-    acc += rows[i].first.size() + rows[i].second.size() + kPerEntryOverhead;
-  }
-  spans.emplace_back(begin, rows.size());
-  const uint32_t cfid = cfd->GetID();
-  for (const auto& span : spans) {
-    std::vector<std::pair<std::string, std::string>> chunk_rows(
-        rows.begin() + span.first, rows.begin() + span.second);
-    auto point_iter = std::make_unique<VectorInternalIterator>(
-        chunk_rows, &cfd->internal_comparator());
-    FileMetaData meta;
-    meta.fd = FileDescriptor(db_->versions_->NewFileNumber(), 0, 0);
-    Status bs = BuildSstFromEntries(
-        moptions, fopts, point_iter.get(),
-        std::vector<std::unique_ptr<FragmentedRangeTombstoneIterator>>{},
-        /*write_range_tombstones=*/false, meta.fd.GetNumber(), &meta,
-        snapshots, job_snapshot, snapshot_checker);
-    if (!bs.ok()) return bs;
-    if (meta.fd.GetFileSize() == 0) continue;  // all entries dropped
-    SplitChunk chunk;
-    chunk.ref.file_number = meta.fd.GetNumber();
-    chunk.ref.file_size = meta.fd.GetFileSize();
-    chunk.ref.path_id = meta.fd.GetPathId();
-    chunk.ref.smallest_seqno = meta.fd.smallest_seqno;
-    chunk.ref.largest_seqno = meta.fd.largest_seqno;
-    chunk.ref.smallest_internal_key = meta.smallest.Encode().ToString();
-    chunk.ref.largest_internal_key = meta.largest.Encode().ToString();
-    std::unordered_set<std::string> seen;
-    for (const auto& row : chunk_rows) {
-      ParsedInternalKey ikey;
-      Status s = ParseInternalKey(Slice(row.first), &ikey, false);
-      if (!s.ok()) return s;
-      std::string slab_key = MakeSlabLookupKey(cfid, ikey.user_key);
-      if (seen.insert(slab_key).second) {
-        chunk.keys.push_back(std::move(slab_key));
-      }
-    }
-    chunks->push_back(std::move(chunk));
-  }
-  return Status::OK();
-}
-
 Status EpochEngine::BuildSstFromEntries(
     const MutableCFOptions& moptions, const FileOptions& fopts,
     InternalIterator* point_iter,
@@ -4189,7 +3359,8 @@ Status EpochEngine::BuildSstFromEntries(
         range_del_iters,
     bool write_range_tombstones, uint64_t file_number, FileMetaData* meta,
     const std::vector<SequenceNumber>& snapshots, SequenceNumber job_snapshot,
-    SnapshotChecker* snapshot_checker, bool preserve_range_tombstones) {
+    SnapshotChecker* snapshot_checker, bool preserve_range_tombstones,
+    std::string* route_side_block, bool flush_output) {
   meta->fd = FileDescriptor(file_number, 0, 0);
   TableBuilderOptions tboptions(
       *cfd_->ioptions(), moptions, cfd_->internal_comparator(),
@@ -4198,14 +3369,16 @@ Status EpochEngine::BuildSstFromEntries(
           ? kNoCompression
           : moptions.compression_per_level[0],
       moptions.compression_opts, cfd_->GetID(), cfd_->GetName(), 0 /* level */,
-      /*is_bottommost=*/false, TableFileCreationReason::kCompaction,
+      /*is_bottommost=*/false,
+      flush_output ? TableFileCreationReason::kFlush
+                   : TableFileCreationReason::kCompaction,
       /*oldest_key_time=*/0,
       /*file_creation_time=*/0, /*db_id=*/"", /*db_session_id=*/"",
       /*target_file_size=*/0, file_number);
   std::vector<BlobFileAddition> blob_additions;
   IOStatus io_s;
   TableProperties tp;
-  return BuildTable(
+  Status status = BuildTable(
       db_->dbname_, db_->versions_.get(), db_->immutable_db_options_, tboptions,
       fopts, cfd_->table_cache(), point_iter, std::move(range_del_iters), meta,
       &blob_additions, snapshots,
@@ -4218,17 +3391,23 @@ Status EpochEngine::BuildSstFromEntries(
       /*num_input_entries=*/nullptr, /*memtable_payload_bytes=*/nullptr,
       /*memtable_garbage_bytes=*/nullptr, write_range_tombstones,
       preserve_range_tombstones);
+  if (status.ok() && route_side_block != nullptr) {
+    const auto it = tp.user_collected_properties.find(
+        kRouteSideBlockPropertyName);
+    route_side_block->clear();
+    if (it != tp.user_collected_properties.end()) {
+      *route_side_block = it->second;
+    }
+  }
+  return status;
 }
 
 // ---------------------------------------------------------------------
 // Snapshot helpers
 // ---------------------------------------------------------------------
 
-void EpochEngine::AttachPendingToEdit(
-    VersionEdit* edit, std::vector<EpochManifestRecord>* records) {
+void EpochEngine::AttachPendingReclaimsToEdit(VersionEdit* edit) {
   std::lock_guard<std::mutex> g(pending_mu_);
-  for (auto& r : pending_records_) records->push_back(std::move(r));
-  pending_records_.clear();
   for (uint64_t fn : pending_l0_reclaim_) {
     edit->DeleteFile(0, fn);
   }
@@ -4248,17 +3427,16 @@ bool TreeHasSinkLeaf(const CompactionTreeNode& node) {
   return false;
 }
 
-void CollectTreePhysicalInputs(const CompactionTreeNode& node, bool root,
+void CollectTreePhysicalInputs(const CompactionTreeNode& node,
                                std::vector<SstRef>* inputs) {
-  size_t count = node.inputs.size();
-  // A non-root node's last entry is the virtual slot contributed by its
-  // parent. It has no physical file and never existed in the snapshot.
-  if (!root && count != 0) --count;
-  for (size_t i = 0; i < count; ++i) {
-    if (node.inputs[i].file_number != 0) inputs->push_back(node.inputs[i]);
+  // Every node input is a real SST: empty scatter leaves append no record and
+  // non-root nodes carry no parent placeholder (the parent's contribution is
+  // produced by this same job and never stored in the plan).
+  for (const SstRef& ref : node.inputs) {
+    if (ref.file_number != 0) inputs->push_back(ref);
   }
   for (const auto& child : node.children) {
-    CollectTreePhysicalInputs(child, false, inputs);
+    CollectTreePhysicalInputs(child, inputs);
   }
 }
 
@@ -4292,22 +3470,6 @@ void CollectTreeSinkRoutes(const CompactionTreeNode& node,
   }
 }
 
-void CollectTreeSinkShiftDeltas(const EpochSnapshot& snapshot,
-                                const CompactionTreeNode& node,
-                                std::map<uint64_t, uint64_t>* deltas) {
-  if (node.sink_leaf) {
-    uint64_t slot_weight = 1;
-    for (uint32_t level = 1; level < snapshot.num_levels(); ++level) {
-      slot_weight *= snapshot.fanout();
-    }
-    (*deltas)[node.partition] += node.inputs.size() * slot_weight;
-    return;
-  }
-  for (const auto& child : node.children) {
-    CollectTreeSinkShiftDeltas(snapshot, child, deltas);
-  }
-}
-
 void SplitBottomOverlaps(const std::vector<SstRef>& tree_inputs,
                          const std::vector<SstRef>& bottom,
                          const InternalKeyComparator& icmp,
@@ -4338,32 +3500,17 @@ void SplitBottomOverlaps(const std::vector<SstRef>& tree_inputs,
   }
 }
 
-bool RemoveTreeInputs(EpochSnapshot* snapshot, const CompactionTreeNode& node,
-                      bool root, std::vector<EpochManifestRecord>* records) {
-  size_t count = node.inputs.size();
-  if (!root && count != 0) --count;
+bool RemoveTreeInputs(EpochSnapshot* snapshot, const CompactionTreeNode& node) {
   std::vector<uint64_t> numbers;
-  numbers.reserve(count);
-  std::vector<SstRef> refs;
-  refs.reserve(count);
-  for (size_t i = 0; i < count; ++i) {
-    numbers.push_back(node.inputs[i].file_number);
-    refs.push_back(node.inputs[i]);
+  numbers.reserve(node.inputs.size());
+  for (const SstRef& ref : node.inputs) {
+    numbers.push_back(ref.file_number);
   }
   if (!snapshot->RemoveOldestSsts(node.level, node.partition, numbers)) {
     return false;
   }
-  if (!refs.empty()) {
-    EpochManifestRecord record;
-    record.kind = ManifestRecordKind::kPartitionFiles;
-    record.partition_files.level = node.level;
-    record.partition_files.partition = node.partition;
-    record.partition_files.add = false;
-    record.partition_files.files = std::move(refs);
-    records->push_back(std::move(record));
-  }
   for (const auto& child : node.children) {
-    if (!RemoveTreeInputs(snapshot, child, false, records)) return false;
+    if (!RemoveTreeInputs(snapshot, child)) return false;
   }
   return true;
 }
@@ -4375,16 +3522,14 @@ bool RemoveTreeInputs(EpochSnapshot* snapshot, const CompactionTreeNode& node,
 
 namespace {
 bool TreeRemovalsValid(const EpochSnapshot& snapshot,
-                       const CompactionTreeNode& node, bool root) {
-  size_t count = node.inputs.size();
-  if (!root && count != 0) --count;
+                       const CompactionTreeNode& node) {
   const auto& files = snapshot.PartitionFiles(node.level, node.partition);
-  if (files.size() < count) return false;
-  for (size_t i = 0; i < count; ++i) {
+  if (files.size() < node.inputs.size()) return false;
+  for (size_t i = 0; i < node.inputs.size(); ++i) {
     if (files[i].file_number != node.inputs[i].file_number) return false;
   }
   for (const auto& child : node.children) {
-    if (!TreeRemovalsValid(snapshot, child, false)) return false;
+    if (!TreeRemovalsValid(snapshot, child)) return false;
   }
   return true;
 }
@@ -4399,8 +3544,8 @@ bool EpochEngine::TryReserve(const CompactionReservation& r) {
       return false;
     }
   }
-  for (const auto& slot : r.logical_inputs) {
-    if (reserved_logical_inputs_.count(slot) != 0) {
+  for (const auto& slot : r.consumed_partitions) {
+    if (reserved_consumed_partitions_.count(slot) != 0) {
       cmetrics_.reservation_failure.fetch_add(1, std::memory_order_relaxed);
       cmetrics_.overlap_rejection_count.fetch_add(1, std::memory_order_relaxed);
       return false;
@@ -4423,8 +3568,8 @@ bool EpochEngine::TryReserve(const CompactionReservation& r) {
   for (uint64_t file : r.physical_files) {
     if (file != 0) reserved_physical_files_.insert(file);
   }
-  for (const auto& slot : r.logical_inputs) {
-    reserved_logical_inputs_.insert(slot);
+  for (const auto& slot : r.consumed_partitions) {
+    reserved_consumed_partitions_.insert(slot);
   }
   for (uint64_t route : r.bottom_routes) reserved_bottom_routes_.insert(route);
   for (uint64_t route : r.route_mutations) {
@@ -4437,8 +3582,8 @@ bool EpochEngine::TryReserve(const CompactionReservation& r) {
 void EpochEngine::ReleaseReservation(const CompactionReservation& r) {
   std::lock_guard<std::mutex> sched(compaction_exec_mu_);
   for (uint64_t file : r.physical_files) reserved_physical_files_.erase(file);
-  for (const auto& slot : r.logical_inputs) {
-    reserved_logical_inputs_.erase(slot);
+  for (const auto& slot : r.consumed_partitions) {
+    reserved_consumed_partitions_.erase(slot);
   }
   for (uint64_t route : r.bottom_routes) reserved_bottom_routes_.erase(route);
   for (uint64_t route : r.route_mutations) {
@@ -4446,154 +3591,14 @@ void EpochEngine::ReleaseReservation(const CompactionReservation& r) {
   }
 }
 
-bool EpochEngine::SstProvablyTombstoneFree(const SstRef& ref) {
-  if (db_ == nullptr || cfd_ == nullptr) {
-    // Bare planner-test engines have no Version: the metadata proof from
-    // the planner is all that is available (and all that is asserted).
-    return true;
-  }
-  FileMetaData copy;
-  {
-    InstrumentedMutexLock lock(&db_->mutex_);
-    FileMetaData* resident =
-        cfd_->current()->storage_info()->GetFileMetaDataByNumber(
-            ref.file_number);
-    if (resident == nullptr) return false;  // input already left the Version
-    copy = *resident;
-  }
-  std::shared_ptr<const TableProperties> props;
-  Status s = cfd_->table_cache()->GetTableProperties(
-      db_->file_options_for_compaction_, cfd_->internal_comparator(), copy,
-      &props);
-  // Section 7.2: an impact range that cannot be proven from the persisted
-  // metadata must go through the regular merge, never through a move.
-  return s.ok() && props != nullptr && props->num_range_deletions == 0;
-}
-
 // ---------------------------------------------------------------------
 // Planning
 // ---------------------------------------------------------------------
 
-Status EpochEngine::BuildTrivialTaskPatch(CompactionTask* task) {
-  if (task == nullptr || task->source == nullptr) {
-    return Status::InvalidArgument("epoch compaction: null trivial task");
-  }
-  auto patch = std::make_shared<MetadataPatch>();
-  patch->base_record_seq = task->source_record_seq;
-
-  std::set<uint64_t> consumed_files;
-  for (const auto& ref : task->merge_inputs) {
-    if (ref.file_number != 0) consumed_files.insert(ref.file_number);
-  }
-  // Metadata-only/trivial sink tasks do not carry merge_inputs from the
-  // native planner.  Their candidate is still the authoritative consumed
-  // physical fact and must be represented in the patch.
-  if (consumed_files.empty() && task->trivial.ref.file_number != 0) {
-    consumed_files.insert(task->trivial.ref.file_number);
-  }
-
-  const uint32_t bottom = task->source->num_levels();
-  for (uint64_t route = 0; route < task->source->route_count(); ++route) {
-    const RouteState* state = task->source->route_state(route);
-    if (state == nullptr || state->handle == nullptr ||
-        state->handle->file_handles == nullptr) {
-      continue;
-    }
-    std::vector<HandleRemap> remaps;
-    const bool exits_to_bottom = task->sink_routes.count(route) != 0;
-    for (uint64_t file : consumed_files) {
-      const auto* handles = state->handle->file_handles->Lookup(file);
-      if (handles == nullptr) continue;
-      patch->base_route_generation.emplace(route, state->generation);
-      if (exits_to_bottom) {
-        if (state->handle->owners == nullptr) {
-          return Status::Corruption(
-              "epoch compaction: sink reverse image is missing");
-        }
-        for (Handle handle : *handles) {
-          const HandleLocatorEntry& loc =
-              state->handle->locator != nullptr
-                  ? state->handle->locator->Get(handle)
-                  : LocatorDirectory::kInvalidEntry();
-          if (loc.state != HandleLocatorState::kFile ||
-              loc.file_number != file) {
-            continue;
-          }
-          std::vector<std::string> keys;
-          state->handle->owners->CollectByHandle(handle, file, &keys);
-          for (const auto& key : keys) {
-            patch->logical_exit.push_back(ExitDescriptor{
-                route, IdentityOfHash(SlabHash(key, handle_states_->hash_seed())),
-                key, handle, file});
-          }
-        }
-        continue;
-      }
-
-      CompactionTask::Leaf serving_leaf{0, 0};
-      size_t serving_count = 0;
-      for (const auto& leaf : task->leaves) {
-        if (leaf.first == bottom) continue;
-        if (task->source->PathPartition(route, leaf.first) == leaf.second) {
-          serving_leaf = leaf;
-          ++serving_count;
-        }
-      }
-      const auto output = task->outputs.find(serving_leaf);
-      if (serving_count != 1 || output == task->outputs.end() ||
-          output->second.size() != 1) {
-        // A handle split across multiple output files cannot be represented
-        // by one locator entry.  Preserve correctness by publishing trust
-        // loss; the route-local fallback/rebase will repair it later.
-        patch->trust_loss_routes.insert(route);
-        continue;
-      }
-      const uint64_t target = output->second.front().file_number;
-      if (target == 0) {
-        patch->trust_loss_routes.insert(route);
-        continue;
-      }
-      for (Handle handle : *handles) {
-        const HandleLocatorEntry& loc =
-            state->handle->locator != nullptr
-                ? state->handle->locator->Get(handle)
-                : LocatorDirectory::kInvalidEntry();
-        if (loc.state == HandleLocatorState::kFile &&
-            loc.file_number == file) {
-          remaps.push_back(HandleRemap{handle, target, false});
-        }
-      }
-    }
-    if (!remaps.empty()) {
-      std::sort(remaps.begin(), remaps.end(),
-                [](const HandleRemap& a, const HandleRemap& b) {
-                  return a.handle < b.handle;
-                });
-      remaps.erase(std::unique(remaps.begin(), remaps.end(),
-                               [](const HandleRemap& a, const HandleRemap& b) {
-                                 return a.handle == b.handle;
-                               }),
-                   remaps.end());
-      for (const auto& remap : remaps) {
-        const HandleLocatorEntry& old_loc =
-            state->handle->locator->Get(remap.handle);
-        patch->physical_relocate.push_back(RelocateDescriptor{
-            route, remap.handle, old_loc.file_number, remap.file_number,
-            remap.empty});
-      }
-    }
-  }
-  task->metadata_patch = std::move(patch);
-  return Status::OK();
-}
-
 std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
     const std::shared_ptr<const EpochSnapshot>& snapshot,
     CompactionTreePlan plan) {
-  const Comparator* ucmp =
-      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
   auto task = std::make_unique<CompactionTask>();
-  task->kind = CompactionTask::Kind::kPhysicalTree;
   task->plan = std::move(plan);
   task->source = snapshot;
   task->source_record_seq = snapshot->record_seq();
@@ -4603,42 +3608,14 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
   }
   CollectTreeLeaves(*snapshot, task->plan.root, &task->leaves);
 
-  if (!options_.disable_trivial_move_for_testing && ucmp != nullptr) {
-    TrivialMoveCandidate cand;
-    if (TryScatterTrivialMove(*snapshot, partition_map_, *ucmp, task->plan,
-                              &cand) &&
-        SstProvablyTombstoneFree(cand.ref)) {
-      // Section 6.2: the whole payload already lies inside one target
-      // child; move it as-is, never opening or rewriting the SST. The
-      // target partition is reserved so no other task competes for it
-      // (condition 5).
-      task->kind = CompactionTask::Kind::kScatterTrivial;
-      task->trivial = cand;
-      task->outputs[{cand.target_level, cand.target_partition}] = {cand.ref};
-      task->merge_inputs.push_back(cand.ref);
-      task->reservation.physical_files.push_back(cand.ref.file_number);
-      // Reserve both sides of the metadata move.  The target child is
-      // exclusive while the move is in flight, and the consumed root prefix
-      // must remain reserved as well; otherwise this path would rely on the
-      // coordinator's current "trivial queue first" ordering for safety.
-      task->reservation.logical_inputs.emplace_back(cand.target_level,
-                                                    cand.target_partition);
-      CollectTreeConsumedPartitions(task->plan.root, true,
-                                    &task->reservation.logical_inputs);
-      if (!TryReserveTask(task.get())) {
-        return std::unique_ptr<CompactionTask>();
-      }
-      Status patch_status = BuildTrivialTaskPatch(task.get());
-      if (!patch_status.ok()) {
-        ReleaseReservation(task->reservation);
-        return std::unique_ptr<CompactionTask>();
-      }
-      return task;
-    }
-  }
+  // Physical-file trivial moves are intentionally disabled. Every task that
+  // consumes an SST must open the inputs, merge the records, and seal a fresh
+  // output. This keeps side-block metadata, handle relocation, and Version
+  // lifecycle on one protocol path; it also guarantees the output stream is
+  // scanned once per distinct user key when constructing FileDelta.
 
   std::vector<SstRef> tree_inputs;
-  CollectTreePhysicalInputs(task->plan.root, true, &tree_inputs);
+  CollectTreePhysicalInputs(task->plan.root, &tree_inputs);
   task->merge_inputs = tree_inputs;
   const InternalKeyComparator& icmp = cfd_->internal_comparator();
   for (uint64_t route : task->sink_routes) {
@@ -4649,10 +3626,10 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
                               task->bottom_inputs[route].begin(),
                               task->bottom_inputs[route].end());
   }
-  if (task->merge_inputs.empty() && task->sink_routes.empty()) {
-    // Section 11.6 fast no-op: an all-logical scatter has no physical
-    // work at all; the metadata-only install replaces the job.
-    task->kind = CompactionTask::Kind::kScatterTrivial;
+  if (task->merge_inputs.empty()) {
+    // A valid scatter closure always names real input SSTs; an empty merge
+    // set would install no physical work and only livelock the planner.
+    return std::unique_ptr<CompactionTask>();
   }
   if (!TryReserveTask(task.get())) {
     return std::unique_ptr<CompactionTask>();
@@ -4662,16 +3639,14 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanScatterTask(
 
 bool EpochEngine::TryReserveTask(CompactionTask* task) {
   CompactionReservation& r = task->reservation;
-  // Section 4: physical inputs and consumed logical prefixes must be
-  // exclusive across concurrent tasks.
-  if (task->kind == CompactionTask::Kind::kPhysicalTree) {
-    for (const auto& ref : task->merge_inputs) {
-      if (ref.file_number != 0) {
-        r.physical_files.push_back(ref.file_number);
-      }
+  // Section 4: physical input files and consumed real-SST partition prefixes
+  // must be exclusive across concurrent tasks.
+  for (const auto& ref : task->merge_inputs) {
+    if (ref.file_number != 0) {
+      r.physical_files.push_back(ref.file_number);
     }
   }
-  CollectTreeConsumedPartitions(task->plan.root, true, &r.logical_inputs);
+  CollectTreeConsumedPartitions(task->plan.root, &r.consumed_partitions);
   for (uint64_t route : task->sink_routes) {
     r.bottom_routes.push_back(route);
     r.route_mutations.push_back(route);
@@ -4689,19 +3664,17 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
   std::set<uint64_t> skip_routes;
   {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-    skip_partitions = reserved_logical_inputs_;
+    skip_partitions = reserved_consumed_partitions_;
     skip_routes = reserved_bottom_routes_;
     skip_routes.insert(reserved_route_mutations_.begin(),
                        reserved_route_mutations_.end());
     const uint32_t h1 = snapshot->num_levels() - 1;
-    for (const auto& slot : reserved_logical_inputs_) {
+    for (const auto& slot : reserved_consumed_partitions_) {
       if (slot.first == h1) skip_routes.insert(slot.second);
     }
   }
 
   const uint32_t H = snapshot->num_levels();
-  const Comparator* ucmp =
-      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
 
   CompactionTreePlan tree = BuildCompactionTree(*snapshot, skip_partitions);
   if (tree.valid) {
@@ -4725,39 +3698,11 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
   task->sink_routes.insert(sink.route);
   task->leaves.insert({H, sink.route});
 
-  if (!options_.disable_trivial_move_for_testing && ucmp != nullptr) {
-    TrivialMoveCandidate cand;
-    if (TrySinkTrivialMove(*snapshot, partition_map_, *ucmp, sink.route,
-                           sink.inputs, &cand) &&
-        SstProvablyTombstoneFree(cand.ref)) {
-      // Section 7.1: single H-1 SST, no bottom overlap, range inside the
-      // route's bottom: sink by moving the SstRef as-is.
-      task->kind = CompactionTask::Kind::kSinkTrivial;
-      task->trivial = cand;
-      task->outputs[{H, sink.route}] = {cand.ref};
-      task->merge_inputs.push_back(cand.ref);
-      task->reservation.physical_files.push_back(cand.ref.file_number);
-      // A trivial sink still consumes the H-1 oldest prefix and mutates the
-      // bottom/route state.  Register all corresponding reservation domains
-      // just like the regular sink task before returning early.
-      CollectTreeConsumedPartitions(task->plan.root, true,
-                                    &task->reservation.logical_inputs);
-      task->reservation.bottom_routes.push_back(sink.route);
-      task->reservation.route_mutations.push_back(sink.route);
-      if (!TryReserveTask(task.get())) {
-        return nullptr;
-      }
-      Status patch_status = BuildTrivialTaskPatch(task.get());
-      if (!patch_status.ok()) {
-        ReleaseReservation(task->reservation);
-        return nullptr;
-      }
-      return task;
-    }
-  }
-
+  // A sink always uses the regular merge path so file deletion, side-block
+  // generation, and locator retirement share one lifecycle. PickSink never
+  // names an empty route, so the merge set always contains real SSTs.
   std::vector<SstRef> tree_inputs;
-  CollectTreePhysicalInputs(task->plan.root, true, &tree_inputs);
+  CollectTreePhysicalInputs(task->plan.root, &tree_inputs);
   task->merge_inputs = tree_inputs;
   const InternalKeyComparator& icmp = cfd_->internal_comparator();
   SplitBottomOverlaps(tree_inputs, snapshot->BottomFiles(sink.route), icmp,
@@ -4767,48 +3712,12 @@ std::unique_ptr<CompactionTask> EpochEngine::PlanNextTask(
                             task->bottom_inputs[sink.route].begin(),
                             task->bottom_inputs[sink.route].end());
   if (task->merge_inputs.empty()) {
-    // All-logical sink: metadata-only install (shift advance, no output).
-    task->kind = CompactionTask::Kind::kSinkTrivial;
-    task->trivial.kind = TrivialMoveKind::kNone;
+    // Unreachable: PickSink requires a non-empty real-SST prefix. A defensive
+    // refusal is strictly safer than publishing an empty physical job.
+    return nullptr;
   }
   if (!TryReserveTask(task.get())) return nullptr;
-  if (task->kind != CompactionTask::Kind::kPhysicalTree) {
-    Status patch_status = BuildTrivialTaskPatch(task.get());
-    if (!patch_status.ok()) {
-      ReleaseReservation(task->reservation);
-      return nullptr;
-    }
-  }
   return task;
-}
-
-bool EpochEngine::TEST_TryScatterTrivialMove(TrivialMoveCandidate* out) {
-  auto snapshot = current_snapshot();
-  const std::set<std::pair<uint32_t, uint64_t>> no_skip;
-  CompactionTreePlan plan = BuildCompactionTree(*snapshot, no_skip);
-  const Comparator* ucmp =
-      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
-  if (ucmp == nullptr) return false;
-  if (!TryScatterTrivialMove(*snapshot, partition_map_, *ucmp, plan, out)) {
-    return false;
-  }
-  return SstProvablyTombstoneFree(out->ref);
-}
-
-bool EpochEngine::TEST_TrySinkTrivialMove(uint64_t route,
-                                          TrivialMoveCandidate* out) {
-  auto snapshot = current_snapshot();
-  const Comparator* ucmp =
-      cfd_ != nullptr ? cfd_->user_comparator() : nullptr;
-  if (ucmp == nullptr) return false;
-  const auto& files = snapshot->PartitionFiles(snapshot->num_levels() - 1,
-                                               route);
-  std::vector<SstRef> inputs(files.begin(), files.end());
-  if (!TrySinkTrivialMove(*snapshot, partition_map_, *ucmp, route, inputs,
-                          out)) {
-    return false;
-  }
-  return SstProvablyTombstoneFree(out->ref);
 }
 
 std::unique_ptr<CompactionTask> EpochEngine::TEST_PlanNextTask(
@@ -4825,20 +3734,17 @@ std::unique_ptr<CompactionTask> EpochEngine::TEST_StressPlanScatter(
 
 Status EpochEngine::TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task) {
   if (task == nullptr) return Status::InvalidArgument("null stress task");
-  // The stress hook must exercise the same physical path as the coordinator;
-  // installing a task with a null CompactionJob would only test metadata.
-  if (task->kind == CompactionTask::Kind::kPhysicalTree) {
-    Status prepared = PreparePhysicalTask(task.get());
-    if (!prepared.ok()) {
-      DiscardTask(std::move(task));
-      return prepared;
-    }
-    RunPhysicalTaskOnWorker(task.get());
-    if (!task->run_status.ok()) {
-      Status failed = task->run_status;
-      DiscardTask(std::move(task));
-      return failed;
-    }
+  // The stress hook exercises the same physical path as the coordinator.
+  Status prepared = PreparePhysicalTask(task.get());
+  if (!prepared.ok()) {
+    DiscardTask(std::move(task));
+    return prepared;
+  }
+  RunPhysicalTaskOnWorker(task.get());
+  if (!task->run_status.ok()) {
+    Status failed = task->run_status;
+    DiscardTask(std::move(task));
+    return failed;
   }
   Status s = InstallTaskBatch({task.get()});
   if (s.ok()) {
@@ -4851,11 +3757,25 @@ Status EpochEngine::TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task)
 }
 
 bool EpochEngine::TEST_CoordinatorIdle() {
-  std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-  return ready_jobs_.empty() && trivial_tasks_.empty() && done_jobs_.empty() &&
-         jobs_in_flight_ == 0 && reserved_physical_files_.empty() &&
-         reserved_logical_inputs_.empty() && reserved_bottom_routes_.empty() &&
-         reserved_route_mutations_.empty();
+  {
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    if (!ready_jobs_.empty() || !done_jobs_.empty() ||
+        jobs_in_flight_ != 0 ||
+        !reserved_physical_files_.empty() ||
+        !reserved_consumed_partitions_.empty() ||
+        !reserved_bottom_routes_.empty() ||
+        !reserved_route_mutations_.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool EpochEngine::TEST_PreflightCandidate(uint64_t route, bool is_grow) {
+  auto snapshot = current_snapshot();
+  if (snapshot == nullptr) return false;
+  PreflightResult result;
+  return PreflightCandidate(std::move(snapshot), route, is_grow, &result);
 }
 
 // ---------------------------------------------------------------------
@@ -4942,7 +3862,7 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
     // (range-disjoint, binary-searchable) leaf keeps the size roll by
     // target_file_size_base — no giant bottom SST. A stage (non-bottom)
     // leaf must NOT size-split: one handle locates exactly one file and
-    // stage slots keep exact 1:1 FIFO/KSE arithmetic, so each stage leaf
+    // stage slots keep exact 1:1 FIFO arithmetic, so each stage leaf
     // receives exactly one output SST. Subcompaction i covers
     // ordered_leaves[i] (custom boundaries), hence the caps are parallel
     // to it; the extractor still enforces the single-stage-output rule
@@ -5013,6 +3933,7 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
         std::vector<FileMetaData*>(), /*manual_compaction=*/false,
         /*trim_ts=*/"", /*score=*/-1, /*deletion_compaction=*/false,
         /*l0_files_might_overlap=*/true, CompactionReason::kUnknown);
+    task->compaction->SetEpochCompaction(true);
     task->compaction->SetInputVersion(cfd_->current());
     task->compaction->SetBottommostLevelForEpoch(false);
     task->compaction->SetAllowL0TargetSplit(!has_stage_leaf &&
@@ -5032,6 +3953,10 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
     db_->GetSnapshotContext(task->job_context.get(), &snapshot_seqs,
                             &earliest_write_conflict_snapshot,
                             &snapshot_checker);
+    task->epoch_snapshots = snapshot_seqs;
+    task->epoch_earliest_write_conflict_snapshot =
+        earliest_write_conflict_snapshot;
+    task->epoch_snapshot_checker = snapshot_checker;
     task->log_buffer = std::make_unique<LogBuffer>(
         InfoLogLevel::INFO_LEVEL,
         db_->immutable_db_options_.info_log.get());
@@ -5058,17 +3983,184 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
           std::move(subcompaction_sizes));
     }
     task->job->SetOutputEpochNumber(cfd_->NewEpochNumber());
+    task->single_pass_epoch_number = cfd_->NewEpochNumber();
     task->job->Prepare();
+    // Carry the logical leaf kind into each native output builder. Scatter
+    // leaves persist route evidence; sink leaves retire their keys into
+    // bottom and therefore emit no route side block.
+    std::vector<bool> emit_side_block;
+    emit_side_block.reserve(task->job->GetSubcompactionCount());
+    if (!task->ordered_leaves.empty() &&
+        task->ordered_leaves.size() == task->job->GetSubcompactionCount()) {
+      for (const auto& leaf : task->ordered_leaves) {
+        emit_side_block.push_back(
+            leaf.first.first != snapshot->num_levels());
+      }
+    } else {
+      bool has_nonbottom_leaf = false;
+      for (const auto& leaf : task->leaves) {
+        if (leaf.first != snapshot->num_levels()) {
+          has_nonbottom_leaf = true;
+          break;
+        }
+      }
+      emit_side_block.assign(task->job->GetSubcompactionCount(),
+                            has_nonbottom_leaf);
+    }
+    task->job->SetEpochRouteSideBlockOutputs(emit_side_block);
+    // Epoch compaction uses one merge stream and one builder per final leaf.
+    // Reserve those output numbers here, while the task is still owned by the
+    // coordinator; the worker never allocates file numbers.
+    // Reserve one lane for every stage leaf. Bottom leaves may roll at the
+    // configured target size, so reserve a conservative chain based on the
+    // total input bytes. The final lane self-links and therefore degrades to
+    // a single file if an unusually inflated output exhausts the estimate.
+    std::vector<CompactionTask::Leaf> lane_leaves;
+    if (!task->ordered_leaves.empty()) {
+      for (const auto& item : task->ordered_leaves) lane_leaves.push_back(item.first);
+    } else {
+      lane_leaves.assign(task->leaves.begin(), task->leaves.end());
+      std::sort(lane_leaves.begin(), lane_leaves.end());
+    }
+    uint64_t input_bytes = 0;
+    for (const auto& ref : merge_inputs) input_bytes += ref.file_size;
+    const uint64_t target = moptions.target_file_size_base;
+    const size_t bottom_lane_budget =
+        target == 0 ? 1 : static_cast<size_t>(std::min<uint64_t>(
+                             1024, input_bytes / target + 2));
+    task->single_pass_file_numbers.clear();
+    task->single_pass_lane_roots.clear();
+    task->single_pass_lane_rollover.clear();
+    for (const auto& leaf : lane_leaves) {
+      const size_t root = task->single_pass_file_numbers.size();
+      task->single_pass_lane_roots.push_back(root);
+      const size_t count = leaf.first == snapshot->num_levels()
+                               ? bottom_lane_budget
+                               : size_t{1};
+      for (size_t n = 0; n < count; ++n) {
+        task->single_pass_file_numbers.push_back(
+            db_->versions_->NewFileNumber());
+        task->single_pass_lane_rollover.push_back(root + n + 1 < root + count
+                                                       ? root + n + 1
+                                                       : root + n);
+      }
+    }
+    task->single_pass = true;
   }
   return Status::OK();
 }
 
 void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
   if (task->job == nullptr) return;
+  // Pin the input Version for metadata and table-property lookups. A
+  // concurrent flush/install may swap and free cfd_->current() while this
+  // worker runs; the Compaction holds a ref on its input Version for the
+  // task's lifetime, so that snapshot is stable and still lists every
+  // consumed input (the picker keeps them out of any other compaction).
+  Version* pinned_version =
+      task->compaction != nullptr ? task->compaction->input_version() : nullptr;
+  if (pinned_version == nullptr) {
+    task->run_status = Status::Corruption(
+        "epoch compaction: physical task lost its input Version");
+    return;
+  }
   const auto start = std::chrono::steady_clock::now();
   TEST_SYNC_POINT("EpochEngine::CompactionJob:BeforeRun");
-  task->run_status = task->job->Run();
-  TEST_SYNC_POINT("EpochEngine::CompactionJob:AfterRun");
+  if (!task->single_pass) {
+    task->run_status = task->job->Run();
+  } else {
+    // All physical inputs are consumed by one merge iterator.  The selector
+    // dispatches each compacted record exactly once to its final leaf
+    // builder; no leaf reopens or rescans the parent SSTs.
+    std::vector<CompactionTask::Leaf> lanes;
+    if (!task->ordered_leaves.empty()) {
+      for (const auto& item : task->ordered_leaves) lanes.push_back(item.first);
+    } else {
+      lanes.assign(task->leaves.begin(), task->leaves.end());
+      std::sort(lanes.begin(), lanes.end());
+    }
+    const uint32_t H = task->source->num_levels();
+    std::map<CompactionTask::Leaf, size_t> lane_ids;
+    if (task->single_pass_lane_roots.size() != lanes.size()) {
+      task->run_status = Status::Corruption(
+          "epoch compaction: physical lane roots do not match leaves");
+      return;
+    }
+    for (size_t i = 0; i < lanes.size(); ++i) {
+      lane_ids[lanes[i]] = task->single_pass_lane_roots[i];
+    }
+
+    ReadOptions ro;
+    ro.verify_checksums = true;
+    ro.fill_cache = false;
+    ro.total_order_seek = true;
+    CompactionRangeDelAggregator range_del_agg(
+        &cfd_->internal_comparator(), task->epoch_snapshots, nullptr);
+    std::unique_ptr<InternalIterator> input(db_->versions_->MakeInputIterator(
+        ro, task->compaction.get(), &range_del_agg,
+        db_->file_options_for_compaction_, std::nullopt, std::nullopt));
+    if (input == nullptr) {
+      task->run_status = Status::Corruption(
+          "epoch compaction: failed to create single merge iterator");
+    } else {
+      MutableCFOptions moptions;
+      {
+        InstrumentedMutexLock lock(&db_->mutex_);
+        moptions = *cfd_->GetLatestMutableCFOptions();
+      }
+      const CompressionType compression =
+          moptions.compression_per_level.empty()
+              ? kNoCompression
+              : moptions.compression_per_level[0];
+      TableBuilderOptions tboptions(
+          *cfd_->ioptions(), moptions, cfd_->internal_comparator(),
+          cfd_->int_tbl_prop_collector_factories(), compression,
+          moptions.compression_opts, cfd_->GetID(), cfd_->GetName(), 0, false,
+          TableFileCreationReason::kCompaction,
+          /*oldest_key_time=*/0, /*file_creation_time=*/0, db_->db_id_,
+          db_->db_session_id_, moptions.target_file_size_base);
+      std::vector<bool> emit_side(task->single_pass_file_numbers.size(), true);
+      for (size_t i = 0; i < lanes.size(); ++i) {
+        const bool is_stage = lanes[i].first != H;
+        const size_t root = task->single_pass_lane_roots[i];
+        for (size_t lane = root; lane < emit_side.size(); ++lane) {
+          if (lane != root &&
+              task->single_pass_lane_rollover[lane - 1] != lane) {
+            break;
+          }
+          emit_side[lane] = is_stage;
+          if (task->single_pass_lane_rollover[lane] == lane) break;
+        }
+      }
+      task->single_pass_metas.resize(task->single_pass_file_numbers.size());
+      task->single_pass_properties.resize(task->single_pass_file_numbers.size());
+      task->single_pass_side_blocks.resize(task->single_pass_file_numbers.size());
+      const SequenceNumber job_snapshot =
+          task->job_context != nullptr
+              ? task->job_context->GetJobSnapshotSequence()
+              : kMaxSequenceNumber;
+      task->run_status = BuildTableMulti(
+          db_->dbname_, db_->versions_.get(), db_->immutable_db_options_,
+          tboptions, db_->file_options_for_compaction_, cfd_->table_cache(),
+          input.get(), task->single_pass_file_numbers,
+          [&](const ParsedInternalKey& ikey, const Slice&) {
+            const uint64_t route =
+                partition_map_.AssignStableRoute(ikey.user_key);
+            const CompactionTask::Leaf leaf =
+                TreeLeafForRoute(*task->source, task->plan.root, route);
+            const auto it = lane_ids.find(leaf);
+            return it == lane_ids.end() ? lanes.size() : it->second;
+          },
+          &task->single_pass_metas, &task->single_pass_properties,
+          &task->single_pass_side_blocks, task->epoch_snapshots,
+          task->epoch_earliest_write_conflict_snapshot, job_snapshot,
+          task->epoch_snapshot_checker, moptions.paranoid_file_checks,
+          cfd_->internal_stats(), nullptr, db_->io_tracer_,
+          SeqnoToTimeMapping(), Env::IO_LOW, &emit_side,
+          &task->single_pass_lane_rollover);
+    }
+  }
+  TEST_SYNC_POINT_CALLBACK("EpochEngine::CompactionJob:AfterRun", task);
   const uint64_t job_ns = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start)
@@ -5085,13 +4177,20 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
 
   const auto& snapshot = task->source;
   const uint32_t H = snapshot->num_levels();
-  auto out_files = task->job->GetOutputFiles();
   std::vector<FileMetaData*> pending;
-  pending.reserve(out_files.size());
-  for (auto& result : out_files) {
-    pending.push_back(&result.second);
+  std::vector<std::pair<int, FileMetaData>> native_outputs;
+  if (task->single_pass) {
+    for (size_t i = 0; i < task->single_pass_metas.size(); ++i) {
+      if (task->single_pass_metas[i].fd.GetFileSize() == 0) continue;
+      native_outputs.emplace_back(0, task->single_pass_metas[i]);
+    }
+  } else {
+    native_outputs = task->job->GetOutputFiles();
   }
+  pending.reserve(native_outputs.size());
+  for (auto& result : native_outputs) pending.push_back(&result.second);
   const InternalKeyComparator& out_icmp = cfd_->internal_comparator();
+  std::map<uint64_t, std::vector<RouteSideSection>> output_side_blocks;
   std::sort(pending.begin(), pending.end(),
             [&out_icmp](const FileMetaData* a, const FileMetaData* b) {
               return out_icmp.Compare(a->smallest, b->smallest) < 0;
@@ -5112,9 +4211,9 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
     }
     auto& slot = task->outputs[leaf];
     if (leaf.first != H && !slot.empty()) {
-      // Stage leaves keep exact 1:1 FIFO-slot/KSE arithmetic: at most one
-      // SST per leaf. Only bottom leaves (range-disjoint, binary-searched)
-      // may hold one SST per target_file_size split.
+      // Stage leaves hold exactly one real SST. Only bottom leaves
+      // (range-disjoint, binary-searched) may hold one SST per
+      // target_file_size split.
       task->run_status = Status::Corruption(
           "epoch compaction tree: native output produced multiple files "
           "for one non-bottom leaf");
@@ -5128,24 +4227,129 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
     ref.largest_seqno = meta->fd.largest_seqno;
     ref.smallest_internal_key = meta->smallest.Encode().ToString();
     ref.largest_internal_key = meta->largest.Encode().ToString();
-    ref.epoch_number = meta->epoch_number;
+    ref.epoch_number = task->single_pass
+                           ? task->single_pass_epoch_number
+                           : meta->epoch_number;
+    ref.logical_level = leaf.first;
+    ref.logical_partition = leaf.second;
+    meta->epoch_logical_level = leaf.first;
+    meta->epoch_logical_partition = leaf.second;
+    std::shared_ptr<const TableProperties> props;
+    std::string single_side_bytes;
+    Status ps;
+    if (task->single_pass) {
+      for (size_t i = 0; i < task->single_pass_metas.size(); ++i) {
+        if (task->single_pass_metas[i].fd.GetNumber() ==
+            meta->fd.GetNumber()) {
+          props = std::make_shared<TableProperties>(
+              task->single_pass_properties[i]);
+          single_side_bytes = task->single_pass_side_blocks[i];
+          break;
+        }
+      }
+      if (props == nullptr) {
+        task->run_status = Status::Corruption(
+            "epoch compaction: missing single-pass output properties");
+        return;
+      }
+    } else {
+      ps = pinned_version->GetTableProperties(&props, meta);
+      if (!ps.ok()) {
+        task->run_status = ps;
+        return;
+      }
+    }
+    // Bottom outputs are the sink's physical truth. Their keys retire from
+    // the non-bottom locator, so a bottom file never contributes route
+    // side-block evidence to the in-memory acceleration set.
+    if (props != nullptr && leaf.first != H) {
+      const auto pit = props->user_collected_properties.find(
+          kRouteSideBlockPropertyName);
+      const Slice side_slice = !single_side_bytes.empty()
+                                   ? Slice(single_side_bytes)
+                                   : (pit != props->user_collected_properties.end()
+                                          ? Slice(pit->second)
+                                          : Slice());
+      if (!side_slice.empty()) {
+        std::vector<RouteSideSection> sections;
+        ps = DecodeRouteSideBlock(
+            side_slice, cfd_->GetID(), ref.file_number,
+            *cfd_->user_comparator(), &sections);
+        if (!ps.ok()) {
+          task->run_status = ps;
+          return;
+        }
+        output_side_blocks.emplace(ref.file_number, std::move(sections));
+      }
+    }
     slot.push_back(std::move(ref));
   }
 
-  // Build the immutable compaction patch from consumed-file reverse images.
-  // The native iterator has already produced closed output files; no
-  // processed-key side channel or canonical history walk is needed.
+  // Sink retire evidence: decode the point side blocks of every consumed
+  // non-bottom input to know exactly which (fingerprint, aux, handle)
+  // entries must leave the route Cuckoo. This metadata was sealed with the
+  // input SST itself: no data block is re-read, no key is looked up and no
+  // route bucket space is swept. A missing/undecodable block is tolerated:
+  // the locator retire still makes those reads fall back to bottom.
+  std::map<uint64_t, std::vector<RouteHandleIndex::CompactChange>>
+      retire_entries;
+  if (!task->sink_routes.empty()) {
+    VersionStorageInfo* input_storage = pinned_version->storage_info();
+    for (const SstRef& ref : task->merge_inputs) {
+      if (ref.file_number == 0 ||
+          ref.logical_level == static_cast<int32_t>(H)) {
+        continue;  // bottom inputs never entered the point Cuckoo
+      }
+      const FileMetaData* meta =
+          input_storage != nullptr
+              ? input_storage->GetFileMetaDataByNumber(ref.file_number)
+              : nullptr;
+      if (meta == nullptr) continue;
+      std::shared_ptr<const TableProperties> props;
+      Status ps = pinned_version->GetTableProperties(&props, meta);
+      if (!ps.ok() || props == nullptr) continue;
+      const auto pit =
+          props->user_collected_properties.find(kRouteSideBlockPropertyName);
+      if (pit == props->user_collected_properties.end()) continue;
+      std::vector<RouteSideSection> sections;
+      ps = DecodeRouteSideBlock(Slice(pit->second), cfd_->GetID(),
+                                ref.file_number, *cfd_->user_comparator(),
+                                &sections);
+      if (!ps.ok()) continue;
+      for (const auto& section : sections) {
+        if (section.kind != kRouteSidePoint5B ||
+            task->sink_routes.count(section.route) == 0) {
+          continue;
+        }
+        auto& out = retire_entries[section.route];
+        for (const auto& record : section.points) {
+          if (record.handle_code <= kHandleCodeMarker) continue;
+          out.push_back(RouteHandleIndex::CompactChange{
+              record.fingerprint, record.aux,
+              DecodeHandleCode(record.handle_code)});
+        }
+      }
+    }
+  }
+
+  // Build the immutable file-level compaction patch. The native iterator has
+  // already produced closed output files and their side-block evidence; no
+  // processed-key side channel or history walk is needed.
   auto patch = std::make_shared<MetadataPatch>();
   patch->base_record_seq = task->source_record_seq;
+  patch->side_blocks = std::move(output_side_blocks);
+  patch->retire_entries = std::move(retire_entries);
   for (const auto& item : task->outputs) {
     for (const auto& ref : item.second) {
       FileFact fact;
       fact.file_number = ref.file_number;
+      fact.path_id = ref.path_id;
       fact.level = item.first.first;
       fact.partition = item.first.second;
       fact.file_size = ref.file_size;
       fact.smallest_seqno = ref.smallest_seqno;
       fact.largest_seqno = ref.largest_seqno;
+      fact.epoch_number = ref.epoch_number;
       fact.smallest_internal_key = ref.smallest_internal_key;
       fact.largest_internal_key = ref.largest_internal_key;
       patch->files_add.push_back(std::move(fact));
@@ -5158,25 +4362,135 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
       patch->files_remove.push_back(FileFact{ref.file_number});
     }
   }
-  for (uint64_t route = 0; route < snapshot->route_count(); ++route) {
+  // Restrict locator maintenance to routes named by this task's output side
+  // blocks or sink set. No complete route-universe walk is needed.
+  std::set<uint64_t> affected_routes = task->sink_routes;
+  for (const auto& output : patch->side_blocks) {
+    for (const auto& section : output.second) affected_routes.insert(section.route);
+  }
+  for (uint64_t route : affected_routes) {
     const RouteState* state = snapshot->route_state(route);
-    if (state == nullptr || state->handle == nullptr ||
-        state->handle->locator == nullptr ||
-        state->handle->file_handles == nullptr ||
-        state->handle->owners == nullptr) {
+    // New projection path: output side blocks already contain the exact
+    // compact identities and handles emitted by the worker. For relocate
+    // (non-sink) compactions, inspect only those bounded records and consult
+    // the immutable locator for the old file. This replaces the old
+    // consumed-file locator walk and scales with output delta.
+    if (state != nullptr && state->projection != nullptr &&
+        state->projection->location != nullptr &&
+        state->projection->location->locator != nullptr &&
+        task->sink_routes.count(route) == 0) {
+      if (!state->projection->location_complete()) {
+        // An incomplete handle image cannot be remapped. Compaction cannot
+        // manufacture one without a fresh side-block rebuild, so publish an
+        // explicit trust-loss transition and keep all physical evidence in
+        // the live Version for that rebuild.
+        patch->trust_loss_routes.insert(route);
+        patch->base_route_generation.emplace(route, state->generation);
+        continue;
+      }
+      // Every live handle naming a consumed input must either be present in
+      // the output side-block evidence (and therefore receive an explicit
+      // physical remap) or force a route-local trust loss.  A compaction
+      // output may legitimately omit the point section (for example when a
+      // bottom consumer has no side-block consumer); silently continuing in
+      // that case would leave the locator naming a file removed by the
+      // VersionEdit.
+      std::set<Handle> consumed_handles;
+      for (Handle h = 1; h <= state->projection->location->locator->size();
+           ++h) {
+        const HandleLocatorEntry& loc =
+            state->projection->location->locator->Get(h);
+        if (loc.state == HandleLocatorState::kFile &&
+            consumed_files.count(loc.file_number) != 0) {
+          consumed_handles.insert(h);
+        }
+      }
+      // A stage leaf has exactly one output SST for a route.  The side-block
+      // collector intentionally gives every point in that output one
+      // existing route-local handle (there is no per-key handle allocation),
+      // but the input may contain several handles because it merged several
+      // source SSTs.  Every consumed handle for this route therefore has the
+      // same physical destination.  Discover that destination from the
+      // output file facts, then remap the complete consumed handle set in
+      // one bounded file-level pass.  Looking only at the handle written in
+      // the output side block leaves the other consumed handles apparently
+      // orphaned and incorrectly escalates an ordinary compaction to route
+      // trust loss.
+      std::set<uint64_t> route_outputs;
+      for (const auto& out_side : patch->side_blocks) {
+        for (const auto& section : out_side.second) {
+          if (section.route == route &&
+              section.kind == kRouteSidePoint5B) {
+            route_outputs.insert(out_side.first);
+          }
+        }
+      }
+      if (route_outputs.size() == 1) {
+        const uint64_t target_file = *route_outputs.begin();
+        for (Handle handle : consumed_handles) {
+          const HandleLocatorEntry& loc =
+              state->projection->location->locator->Get(handle);
+          if (loc.state != HandleLocatorState::kFile ||
+              consumed_files.count(loc.file_number) == 0) {
+            continue;
+          }
+          patch->base_route_generation.emplace(route, state->generation);
+          patch->physical_relocate.push_back(RelocateDescriptor{
+              route, handle, loc.file_number, target_file});
+        }
+      } else if (route_outputs.size() > 1) {
+        // A single route handle cannot name multiple physical output files.
+        // Keep the old projection live and let the normal live-side-block
+        // repair path rebuild it instead of publishing an ambiguous image.
+        patch->trust_loss_routes.insert(route);
+        patch->base_route_generation.emplace(route, state->generation);
+      } else if (!consumed_handles.empty()) {
+        // The output consumed point files but emitted no point section.  This
+        // is evidence loss (typically an empty/invalid side block), not a
+        // normal compaction result.
+        patch->trust_loss_routes.insert(route);
+        patch->base_route_generation.emplace(route, state->generation);
+      }
+      // Do not fall through to a full-key scan. Any missing
+      // output evidence is handled by the route-local trust-loss rebuild.
+      continue;
+    }
+    if (state == nullptr || state->projection == nullptr ||
+        !state->projection->location_complete()) {
       continue;
     }
     if (task->sink_routes.count(route) != 0) {
       patch->base_route_generation.emplace(route, state->generation);
     }
-    for (uint64_t file : consumed_files) {
-      const std::vector<Handle>* handles =
-          state->handle->file_handles->Lookup(file);
-      if (handles == nullptr) continue;
+    // Route projection locator is the sole reverse lookup for remapping.
+    std::map<Handle, uint64_t> handles_to_remap;
+    for (Handle h = 1; h <= state->projection->location->locator->size(); ++h) {
+      const HandleLocatorEntry& entry = state->projection->location->locator->Get(h);
+      if (entry.state == HandleLocatorState::kFile &&
+          consumed_files.count(entry.file_number) != 0) {
+        handles_to_remap.emplace(h, entry.file_number);
+      }
+    }
+    if (!handles_to_remap.empty()) {
       patch->base_route_generation.emplace(route, state->generation);
-      const bool exits_to_bottom = task->sink_routes.count(route) != 0;
-      uint64_t output_file = 0;
-      if (!exits_to_bottom) {
+    }
+    const bool exits_to_bottom = task->sink_routes.count(route) != 0;
+    // The serving output leaf depends only on the route: resolve it once on
+    // the first eligible handle instead of once per handle.
+    bool serving_ready = false;
+    uint64_t serving_output = 0;
+    bool serving_trust_loss = false;
+    for (const auto& entry : handles_to_remap) {
+      const Handle handle = entry.first;
+      const uint64_t file = entry.second;
+      const HandleLocatorEntry& loc =
+          state->projection->location->locator->Get(handle);
+      if (loc.state != HandleLocatorState::kFile ||
+          loc.file_number != file) {
+        continue;
+      }
+      if (!exits_to_bottom && !serving_ready) {
+        serving_ready = true;
         CompactionTask::Leaf serving_leaf{0, 0};
         size_t serving_count = 0;
         for (const auto& leaf : task->leaves) {
@@ -5189,46 +4503,46 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
         if (serving_count == 1) {
           const auto out_it = task->outputs.find(serving_leaf);
           if (out_it != task->outputs.end() && out_it->second.size() == 1) {
-            output_file = out_it->second.front().file_number;
+            serving_output = out_it->second.front().file_number;
           } else if (out_it != task->outputs.end() && out_it->second.size() > 1) {
-            patch->trust_loss_routes.insert(route);
+            serving_trust_loss = true;
           }
         } else {
-          patch->trust_loss_routes.insert(route);
+          serving_trust_loss = true;
         }
       }
-      for (Handle handle : *handles) {
-        const HandleLocatorEntry& loc = state->handle->locator->Get(handle);
-        if (loc.state != HandleLocatorState::kFile ||
-            loc.file_number != file) {
-          continue;
-        }
-        if (exits_to_bottom) {
-          std::vector<std::string> keys;
-          state->handle->owners->CollectByHandle(handle, file, &keys);
-          for (const auto& key : keys) {
-            patch->logical_exit.push_back(ExitDescriptor{
-                route, IdentityOfHash(SlabHash(key, handle_states_->hash_seed())),
-                key, handle, file});
-          }
-        } else if (output_file != 0) {
-          patch->physical_relocate.push_back(
-              RelocateDescriptor{route, handle, file, output_file, false});
-        }
+      if (exits_to_bottom) {
+        // Stage 3 (file-level delta): the merge supplies no per-key exits.
+        // The install retires every handle whose locator entry still names
+        // a consumed file (locator truth, no key scan);
+        // stale compact evidence reads as absent through retired-handle
+        // validation (rule 5). Zero-ref handles need no exit either: the
+        // sink's consumed-file retire covers them.
+      } else if (serving_trust_loss) {
+        patch->trust_loss_routes.insert(route);
+      } else if (serving_output != 0) {
+        patch->physical_relocate.push_back(
+            RelocateDescriptor{route, handle, file, serving_output});
       }
     }
   }
   task->metadata_patch = std::move(patch);
 }
 
-void EpochEngine::CleanupNativeTask(CompactionTask* task) {
+void EpochEngine::CleanupNativeTask(CompactionTask* task,
+                                    const Status& release_status) {
   if (!task->native_registered && !task->native_scheduled &&
       task->pending_output == nullptr) {
     return;
   }
   InstrumentedMutexLock lock(&db_->mutex_);
   if (task->native_registered) {
-    task->compaction->ReleaseCompactionFiles(Status::OK());
+    // A task rejected after its physical run (stale publication, validation
+    // failure, or I/O error) must release compaction bookkeeping with the
+    // failure status. Passing OK here lets VersionSet treat the inputs as a
+    // completed compaction and obsolete-file cleanup can unlink files that
+    // are still live in the published Version.
+    task->compaction->ReleaseCompactionFiles(release_status);
     task->native_registered = false;
   }
   if (task->native_scheduled) {
@@ -5248,7 +4562,20 @@ void EpochEngine::FinishTask(std::unique_ptr<CompactionTask> task) {
 }
 
 void EpochEngine::DiscardTask(std::unique_ptr<CompactionTask> task) {
-  CleanupNativeTask(task.get());
+  Status release_status = task->run_status;
+  if (release_status.ok()) {
+    release_status = Status::Aborted("epoch compaction task discarded");
+  }
+  if (sideblock_registry_ != nullptr && task->metadata_patch != nullptr) {
+    // Abandoned outputs never install: release their exclusive claims so the
+    // 8-bit namespace does not leak. Cursor floors stay monotonic.
+    for (const auto& fact : task->metadata_patch->files_add) {
+      if (fact.file_number != 0) {
+        sideblock_registry_->ReleaseFile(fact.file_number);
+      }
+    }
+  }
+  CleanupNativeTask(task.get(), release_status);
   task->run_status.PermitUncheckedError();
   FinishTask(std::move(task));
   if (db_ != nullptr) {
@@ -5269,15 +4596,40 @@ Status EpochEngine::ValidateTaskAgainst(const CompactionTask& task,
   // The consumed oldest prefixes are the optimistic-concurrency token for
   // the whole metadata plan (section 5 step 10). A stale plan is discarded
   // and replanned, never rebased.
-  if (!TreeRemovalsValid(current, plan.root, true)) {
+  if (!TreeRemovalsValid(current, plan.root)) {
     return Status::Incomplete("epoch compaction tree: stale plan");
   }
   if (task.metadata_patch == nullptr) {
+    // A task has no patch until the worker extracts outputs and builds it
+    // (RunPhysicalTaskOnWorker). Pre-execution validation must still work on
+    // the tree inputs alone; post-execution installs always carry a patch.
+    if (task.outputs.empty()) {
+      for (uint64_t route : task.sink_routes) {
+        const auto& before = task.source->BottomFiles(route);
+        const auto& now = current.BottomFiles(route);
+        if (before.size() != now.size()) {
+          return Status::Incomplete(
+              "epoch compaction tree: bottom changed during merge");
+        }
+        for (size_t i = 0; i < before.size(); ++i) {
+          if (before[i].file_number != now[i].file_number) {
+            return Status::Incomplete(
+                "epoch compaction tree: bottom changed during merge");
+          }
+        }
+      }
+      return Status::OK();
+    }
     return Status::Incomplete("epoch compaction patch: missing patch");
   }
   {
-    if (task.metadata_patch->base_record_seq != task.source_record_seq ||
-        task.source_record_seq != current.record_seq()) {
+    // The worker builds the patch from the plan-time source snapshot, so the
+    // patch base must match the source.  The install-time `current` may be
+    // newer due to unrelated flushes/compactions that committed between plan
+    // and install: those must NOT invalidate this task.  Only the routes and
+    // files this patch actually touches are validated below (generation +
+    // expected-file checks) plus the tree-prefix and bottom checks.
+    if (task.metadata_patch->base_record_seq != task.source_record_seq) {
       return Status::Incomplete("epoch compaction patch: stale base sequence");
     }
     for (const auto& item : task.metadata_patch->base_route_generation) {
@@ -5288,33 +4640,29 @@ Status EpochEngine::ValidateTaskAgainst(const CompactionTask& task,
     }
     for (const auto& relocate : task.metadata_patch->physical_relocate) {
       const RouteState* state = current.route_state(relocate.route);
-      if (state == nullptr || state->handle == nullptr ||
-          state->handle->locator == nullptr) {
+      const LocatorDirectory* locator =
+          state != nullptr && state->projection != nullptr &&
+                  state->projection->location_complete()
+              ? state->projection->location->locator.get()
+              : nullptr;
+      if (state == nullptr || locator == nullptr) {
+        // An incomplete projection is deliberately routed through the
+        // trust-loss install path. Its worker patch may still carry bounded
+        // physical remap hints, but there is no complete locator image to
+        // validate against; the trust-loss generation guard below is the
+        // authoritative stale check for this route.
+        if (state != nullptr && state->projection != nullptr &&
+            state->projection->trust == RouteTrustState::kPartiallyUntrusted) {
+          continue;
+        }
         return Status::Incomplete("epoch compaction patch: missing relocate route");
       }
-      const HandleLocatorEntry& loc =
-          state->handle->locator->Get(relocate.handle);
+      const HandleLocatorEntry& loc = locator->Get(relocate.handle);
       if (relocate.expected_file != 0 &&
           (loc.state != HandleLocatorState::kFile ||
            loc.file_number != relocate.expected_file)) {
         return Status::Incomplete(
             "epoch compaction patch: relocate expected file changed");
-      }
-    }
-    for (const auto& exit : task.metadata_patch->logical_exit) {
-      const RouteState* state = current.route_state(exit.route);
-      if (state == nullptr || state->handle == nullptr ||
-          state->handle->owners == nullptr) {
-        return Status::Incomplete("epoch compaction patch: missing exit route");
-      }
-      const OwnerRecord* owner = state->handle->owners->Lookup(
-          exit.identity, exit.key);
-      if (owner == nullptr ||
-          (exit.expected_handle != kHandleNull &&
-           owner->handle != exit.expected_handle) ||
-          owner->file_number != exit.expected_file) {
-        return Status::Incomplete(
-            "epoch compaction patch: exit expected owner changed");
       }
     }
   }
@@ -5337,23 +4685,33 @@ Status EpochEngine::ValidateTaskAgainst(const CompactionTask& task,
 
 Status EpochEngine::ApplyTaskDelta(
     CompactionTask* task, const EpochSnapshot& current, EpochSnapshot* next,
-    std::vector<EpochManifestRecord>* records,
     std::vector<RouteCapacityTransition>* transitions) {
   const auto& plan = task->plan;
   const uint32_t H = task->source->num_levels();
+  std::set<uint64_t> task_consumed_files;
+  for (const auto& ref : task->merge_inputs) {
+    if (ref.file_number != 0) task_consumed_files.insert(ref.file_number);
+  }
+  const auto output_is_bottom = [&](uint64_t file_number) {
+    for (const auto& item : task->outputs) {
+      if (item.first.first != H) continue;
+      for (const auto& ref : item.second) {
+        if (ref.file_number == file_number) return true;
+      }
+    }
+    return false;
+  };
 
-  // ---- sink route state: conditional handle deletes + shift advance ----
+  // ---- sink route state: handle retire (Stage 3) ----
   //
-  // A sink retires only keys whose current owner resolves to a file this
-  // task actually consumed. Physical tasks report exits from the reverse
-  // image; trivial moves derive the same set from that image directly.
-  // Versions written by a flush that raced the compaction resolve to a
-  // different file through the locator and survive (section 7.3 /
-  // acceptance 13.1).
-  std::map<uint64_t, std::vector<std::string>> sink_delete_keys;
+  // A sink retires every handle whose locator entry still names a file this
+  // task consumed (locator truth, O(#handles)). No per-key
+  // exit list is built anywhere: the merge supplies none, and ApplySink
+  // performs no key loop (file-level delta A4). Handles re-homed by a flush
+  // that raced the compaction name a different (live) file and survive;
+  // stale compact entries over retired handles read as absent through
+  // retired-handle validation (rule 5).
   std::map<uint64_t, std::shared_ptr<const RouteState>> next_states;
-  std::map<uint64_t, uint64_t> shift_deltas;
-  CollectTreeSinkShiftDeltas(*task->source, plan.root, &shift_deltas);
   if (!task->sink_routes.empty() && options_.enable_epoch_slab) {
     // Physical files this task consumes: the merge inputs plus the route's
     // bottom overlaps (already folded into merge_inputs at plan time, but
@@ -5362,49 +4720,111 @@ Status EpochEngine::ApplyTaskDelta(
     for (const SstRef& ref : task->merge_inputs) {
       if (ref.file_number != 0) consumed_files.insert(ref.file_number);
     }
-    // Every task has an immutable patch prepared by the planner/worker.  The
-    // publication gate only groups its already-materialized conditional exits;
-    // it never reconstructs ownership from a canonical image.
+    // Every task has an immutable patch prepared by the planner/worker. The
+    // publication gate applies its file-level facts only; it never
+    // reconstructs ownership from a secondary image.
     if (task->metadata_patch == nullptr) {
       return Status::Corruption(
           "epoch compaction: task has no metadata patch");
-    }
-    for (const auto& exit : task->metadata_patch->logical_exit) {
-      sink_delete_keys[exit.route].push_back(exit.key);
     }
     const auto sinkloop_start = std::chrono::steady_clock::now();
     for (uint64_t route : task->sink_routes) {
       const RouteState* old_state = current.route_state(route);
       const std::shared_ptr<CapacityToken> old_token =
           old_state != nullptr ? old_state->cuckoo_token : nullptr;
-      std::shared_ptr<const RouteState> next_state;
-      RouteApplyInfo apply_info;
-      HandleSinkPayload sink_payload;
-      Status status = handle_states_->ApplySink(
-          old_state, sink_delete_keys[route], shift_deltas[route], route,
-          /*watermark=*/0, &next_state, &sink_payload, &apply_info,
-          &consumed_files);
-      if (!status.ok()) return status;
-      RecordTrustLossMetrics(apply_info);
-      if (apply_info.shrink_hint_created) {
-        // (Consumed by the capacity monitor; handle routes are skipped
-        // there until the handle-aware shrink lands, so hints from handle
-        // sinks idle harmlessly.)
-        std::lock_guard<std::mutex> cl(capacity_mu_);
-        shrink_hints_[route] = apply_info.shrink_hint;
-        metrics_.shrink_hint_count.fetch_add(1, std::memory_order_relaxed);
+
+      // A bottom/range-only route may be present in the physical sink set
+      // without ever having a point projection. There are no handles to
+      // retire or dirty sources to transfer for such a route; its physical
+      // bottom facts remain the sole evidence. Do not fail the whole sink
+      // merely because this route has no point consumer.
+      if (old_state == nullptr || old_state->projection == nullptr) {
+        continue;
       }
-      next_states.emplace(route, std::move(next_state));
-      const std::shared_ptr<CapacityToken> new_token =
-          next_states[route]->cuckoo_token;
-      if (old_token != new_token) {
-        transitions->push_back(
-            RouteCapacityTransition{route, old_token, new_token});
+
+      // Projection-native sink: retire handles from locator/file facts and
+      // remove their compact Cuckoo entries. This is the sole sink exit path
+      // for routes that have adopted the new projection; it performs no
+      // auxiliary owner or key-history lookup.
+      if (old_state->projection->location_complete()) {
+        const auto& location = *old_state->projection->location;
+        std::vector<Handle> retired;
+        for (Handle h = 1; h <= location.locator->size(); ++h) {
+          const HandleLocatorEntry& entry = location.locator->Get(h);
+          if (entry.state == HandleLocatorState::kFile &&
+              consumed_files.count(entry.file_number) != 0) {
+            retired.push_back(h);
+          }
+        }
+        auto updated = std::make_shared<RouteState>(*old_state);
+        auto projection = std::make_shared<RouteProjection>(
+            *old_state->projection);
+        const uint64_t generation = old_state->generation + 1;
+        auto locator = std::make_shared<LocatorDirectory>();
+        Status status = location.locator->Retire(retired, generation,
+                                                 locator.get());
+        if (!status.ok()) return status;
+        HandleRefTable refs;
+        status = location.refs->ReleaseHandles(location.locator->size(),
+                                               retired, &refs);
+        if (!status.ok()) return status;
+        auto next_location = std::make_shared<RouteLocationPlane>(location);
+        next_location->locator = std::move(locator);
+        next_location->refs = std::make_shared<const HandleRefTable>(
+            std::move(refs));
+        next_location->retired.insert(next_location->retired.end(),
+                                      retired.begin(), retired.end());
+        projection->location = std::move(next_location);
+        if (projection->cuckoo != nullptr && !retired.empty()) {
+          // Sunk keys are now represented by the bottom range. Remove their
+          // exact route-local compact entries from the consumed files' point
+          // evidence so subsequent reads see a clean Cuckoo miss and jump
+          // directly to the bottom. This is a bounded candidate-pair update:
+          // no bucket/slot sweep, no per-key lookup and no second SST scan.
+          std::set<Handle> retired_set(retired.begin(), retired.end());
+          const std::vector<RouteHandleIndex::CompactChange>* entries = nullptr;
+          if (task->metadata_patch != nullptr) {
+            const auto it = task->metadata_patch->retire_entries.find(route);
+            if (it != task->metadata_patch->retire_entries.end()) {
+              entries = &it->second;
+            }
+          }
+          if (entries != nullptr && !entries->empty()) {
+            auto index = projection->cuckoo->Clone();
+            index->RemoveCompactHandles(*entries, retired_set);
+            projection->cuckoo = std::move(index);
+          }
+        }
+        projection->generation = generation;
+        updated->projection = std::move(projection);
+        updated->generation = generation;
+        next_states.emplace(
+            route, std::shared_ptr<const RouteState>(std::move(updated)));
+        continue;
       }
-      EpochManifestRecord sink_rec;
-      sink_rec.kind = ManifestRecordKind::kHandleSink;
-      sink_rec.handle_sink = std::move(sink_payload);
-      records->push_back(std::move(sink_rec));
+      // A partial projection has no complete locator image, so the sink
+      // cannot safely retire individual handles. It can still perform the
+      // file-level evidence transition: the route is published Untrusted with
+      // its range/location evidence retained for fallback. Capacity is
+      // released immediately; the ordinary monitor rebuilds from live SST
+      // evidence once the route is selected again.
+      auto updated = std::make_shared<RouteState>(*old_state);
+      auto projection = std::make_shared<RouteProjection>(*old_state->projection);
+      projection->trust = RouteTrustState::kUntrusted;
+      projection->cuckoo.reset();
+      projection->dirty_buckets.reset();
+      projection->capacity = 0;
+      projection->generation = old_state->generation + 1;
+      updated->projection = std::move(projection);
+      updated->trust_state = RouteTrustState::kUntrusted;
+      updated->dirty_buckets.reset();
+      updated->cuckoo_capacity = 0;
+      updated->cuckoo_token.reset();
+      updated->generation = old_state->generation + 1;
+      next_states.emplace(
+          route, std::shared_ptr<const RouteState>(std::move(updated)));
+      transitions->push_back(
+          RouteCapacityTransition{route, old_token, nullptr});
     }
     cmetrics_.install_sinkloop_ns.fetch_add(
         static_cast<uint64_t>(
@@ -5425,23 +4845,32 @@ Status EpochEngine::ApplyTaskDelta(
       if (old_state == nullptr) continue;
       const std::shared_ptr<CapacityToken> old_token =
           old_state->cuckoo_token;
-      std::shared_ptr<const RouteState> untrusted;
-      Status us = HandleStateManager::ApplyTrustLoss(
-          old_state, route, &untrusted);
-      if (!us.ok()) return us;
-      next->SetRouteState(route, untrusted);
+      if (old_state->projection == nullptr) {
+        return Status::Corruption(
+            "epoch compaction: trust-loss route lacks projection evidence");
+      }
+      auto updated = std::make_shared<RouteState>(*old_state);
+      auto projection = std::make_shared<RouteProjection>(*old_state->projection);
+      projection->cuckoo.reset();
+      projection->dirty_buckets.reset();
+      projection->trust = RouteTrustState::kUntrusted;
+      projection->capacity = 0;
+      projection->generation = old_state->generation + 1;
+      updated->projection = std::move(projection);
+      updated->trust_state = RouteTrustState::kUntrusted;
+      updated->dirty_buckets.reset();
+      updated->cuckoo_capacity = 0;
+      updated->cuckoo_token.reset();
+      updated->generation = old_state->generation + 1;
+      next->SetRouteState(
+          route, std::shared_ptr<const RouteState>(std::move(updated)));
       transitions->push_back(
           RouteCapacityTransition{route, old_token, nullptr});
-      EpochManifestRecord snapshot_record;
-      snapshot_record.kind = ManifestRecordKind::kHandleSnapshot;
-      snapshot_record.handle_snapshot = handle_states_->SnapshotOf(
-          *untrusted, route);
-      records->push_back(std::move(snapshot_record));
     }
   }
 
   // ---- partition / bottom deltas ----
-  if (!RemoveTreeInputs(next, plan.root, true, records)) {
+  if (!RemoveTreeInputs(next, plan.root)) {
     return Status::Incomplete("epoch compaction tree: stale child");
   }
   const InternalKeyComparator& icmp = cfd_->internal_comparator();
@@ -5449,37 +4878,15 @@ Status EpochEngine::ApplyTaskDelta(
     auto output = task->outputs.find(leaf);
     if (leaf.first == H) {
       const uint64_t route = leaf.second;
-      const auto& old_bottom = task->bottom_inputs[route];
-      if (!old_bottom.empty()) {
-        EpochManifestRecord remove;
-        remove.kind = ManifestRecordKind::kPartitionFiles;
-        remove.partition_files.level = H;
-        remove.partition_files.partition = route;
-        remove.partition_files.add = false;
-        remove.partition_files.files = old_bottom;
-        records->push_back(std::move(remove));
-      }
-      // A trivial sink move never merged bottom files: start from the
-      // latest committed bottom list (the reservation and validation make
-      // it identical to the planned one).
-      std::vector<SstRef> bottom =
-          task->trivial.kind == TrivialMoveKind::kSinkToBottom &&
-                  old_bottom.empty()
-              ? current.BottomFiles(route)
-              : task->bottom_keeps[route];
+      // Every physical sink is a real merge. Metadata-only sinks have no
+      // physical inputs and therefore retain the planned bottom list.
+      std::vector<SstRef> bottom = task->bottom_keeps[route];
       if (output != task->outputs.end() && !output->second.empty()) {
         // Bottom outputs of one sink leaf are range-disjoint
         // target_file_size splits, already sorted by smallest key.
-        EpochManifestRecord add;
-        add.kind = ManifestRecordKind::kPartitionFiles;
-        add.partition_files.level = H;
-        add.partition_files.partition = route;
-        add.partition_files.add = true;
         for (const SstRef& out_ref : output->second) {
           bottom.push_back(out_ref);
-          add.partition_files.files.push_back(out_ref);
         }
-        records->push_back(std::move(add));
       }
       std::sort(bottom.begin(), bottom.end(),
                 [&](const SstRef& a, const SstRef& b) {
@@ -5495,35 +4902,24 @@ Status EpochEngine::ApplyTaskDelta(
       if (state != next_states.end() && state->second != nullptr) {
         next->SetRouteState(route, state->second);
       }
-      // The route's handle delta (deletes, retire, shift) was already
-      // emitted as kHandleSink in the sink section above; bottom outputs
-      // need no per-key index rewrite.
+      // The route's handle delta (deletes, retire) was already applied
+      // in the sink section above; bottom outputs need no per-key rewrite.
       continue;
     }
-    EpochManifestRecord record;
-    record.kind = ManifestRecordKind::kPartitionFiles;
-    record.partition_files.level = leaf.first;
-    record.partition_files.partition = leaf.second;
-    record.partition_files.add = true;
     if (output == task->outputs.end() || output->second.empty()) {
-      // Section 6.3: an empty leaf only appends a logical slot; no empty
-      // SST is ever created.
-      next->AppendEmptySlot(leaf.first, leaf.second);
-      record.partition_files.files.push_back(SstRef{});
-    } else {
-      // Non-bottom leaves hold exactly one SST (enforced at extraction);
-      // bottom leaves are handled above.
-      assert(output->second.size() == 1);
-      next->AppendSst(leaf.first, leaf.second, output->second.front());
-      record.partition_files.files.push_back(output->second.front());
+      // An empty scatter leaf appends no record at all: the FIFO only ever
+      // counts real SSTs.
+      continue;
     }
-    records->push_back(std::move(record));
+    // Non-bottom leaves hold exactly one SST (enforced at extraction);
+    // bottom leaves are handled above.
+    assert(output->second.size() == 1);
+    next->AppendSst(leaf.first, leaf.second, output->second.front());
   }
 
   // ---- scatter handle remap ---------------------------------------------
-  // Physical workers already emitted exact handle->output facts.  Apply
-  // those facts directly; trivial tasks derive the same mapping through the
-  // writer reverse image without scanning a canonical key log.
+  // Physical workers already emitted exact handle->output facts. Apply those
+  // facts directly without scanning key history.
   if (options_.enable_epoch_slab && !task->leaves.empty()) {
     for (const auto& sunk : next_states) {
       next->SetRouteState(sunk.first, sunk.second);
@@ -5540,7 +4936,31 @@ Status EpochEngine::ApplyTaskDelta(
           continue;
         }
         remaps_by_route[relocate.route].push_back(
-            HandleRemap{relocate.handle, relocate.output_file, relocate.empty});
+            HandleRemap{relocate.handle, relocate.output_file});
+      }
+      // The output's point section records its output-exclusive claimed
+      // handle (one per route). Publish that single O(1) fact as a locator
+      // entry so the reservation is visible to concurrent claims and to
+      // fresh rebuilds; the per-key Cuckoo entries keep their own handles
+      // and are remapped through physical_relocate above.
+      for (const auto& output : task->metadata_patch->side_blocks) {
+        for (const auto& section : output.second) {
+          if (section.kind != kRouteSidePoint5B || section.points.empty()) {
+            continue;
+          }
+          if (task->metadata_patch->trust_loss_routes.count(section.route) !=
+              0) {
+            continue;
+          }
+          if (task->sink_routes.count(section.route) != 0) {
+            continue;
+          }
+          const Handle handle =
+              DecodeHandleCode(section.points.front().handle_code);
+          if (handle == kHandleNull) continue;
+          remaps_by_route[section.route].push_back(
+              HandleRemap{handle, output.first});
+        }
       }
     }
     for (auto& item : remaps_by_route) {
@@ -5557,25 +4977,104 @@ Status EpochEngine::ApplyTaskDelta(
                         return a.handle == b.handle;
                       }),
           item.second.end());
+
+      // Projection-native scatter keeps handle identity and changes only the
+      // physical file locator. It emits no auxiliary ownership image.
+      if (old_state->projection != nullptr &&
+          old_state->projection->location_complete()) {
+        const uint64_t generation = old_state->generation + 1;
+        auto projection = std::make_shared<RouteProjection>(
+            *old_state->projection);
+        auto locator = std::make_shared<LocatorDirectory>();
+        // Output-exclusive claims may introduce handles above the current
+        // namespace size; ExtendAndRemap grows it without touching other
+        // entries (untouched chunks stay shared).
+        uint32_t new_size = projection->location->locator->size();
+        for (const HandleRemap& remap : item.second) {
+          if (remap.handle > new_size) new_size = remap.handle;
+        }
+        Status ps = projection->location->locator->ExtendAndRemap(
+            new_size, item.second, generation, locator.get());
+        if (!ps.ok()) return ps;
+        auto location = std::make_shared<RouteLocationPlane>(
+            *projection->location);
+        location->locator = std::move(locator);
+        projection->location = std::move(location);
+        projection->generation = generation;
+        auto updated = std::make_shared<RouteState>(*old_state);
+        updated->projection = std::move(projection);
+        updated->generation = generation;
+        next->SetRouteState(
+            route, std::shared_ptr<const RouteState>(std::move(updated)));
+        continue;
+      }
+      // Partial/untrusted projections intentionally have no complete
+      // locator image. Their physical remap facts are superseded by the
+      // route-local fallback/trust-loss state transition applied above; do
+      // not reject the whole compaction merely because no remap can be
+      // validated for this route.
+      if (old_state->projection != nullptr &&
+          old_state->projection->trust != RouteTrustState::kAvailable) {
+        continue;
+      }
       const std::shared_ptr<CapacityToken> old_token =
           old_state->cuckoo_token;
-      std::shared_ptr<const RouteState> remapped;
-      HandleScatterPayload scatter_payload;
-      Status ss = handle_states_->ApplyScatterRemap(
-          old_state, std::move(item.second), route, /*watermark=*/0, &remapped,
-          &scatter_payload);
-      if (!ss.ok()) return ss;
-      next->SetRouteState(route, std::move(remapped));
-      const std::shared_ptr<CapacityToken> new_token =
-          next->route_state(route)->cuckoo_token;
-      if (old_token != new_token) {
-        transitions->push_back(
-            RouteCapacityTransition{route, old_token, new_token});
+      return Status::Corruption(
+          "epoch compaction: scatter state lacks projection evidence");
+    }
+
+    // Range fragments are evidence-plane output just like point identities.
+    // Native compaction may carry a tombstone section into a new SST even
+    // when no handle relocation is required for that route.  Merge the
+    // route-clipped output fragments into the immutable projection so the
+    // next read publication does not depend on reopening the output SST.
+    std::map<uint64_t, std::vector<RouteSideRangeRecord>> output_ranges;
+    if (task->metadata_patch != nullptr) {
+      for (const auto& output : task->metadata_patch->side_blocks) {
+        for (const auto& section : output.second) {
+          if (section.kind != kRouteSideRangeFragment) continue;
+          auto& ranges = output_ranges[section.route];
+          ranges.insert(ranges.end(), section.ranges.begin(),
+                        section.ranges.end());
+        }
       }
-      EpochManifestRecord scatter_rec;
-      scatter_rec.kind = ManifestRecordKind::kHandleScatter;
-      scatter_rec.handle_scatter = std::move(scatter_payload);
-      records->push_back(std::move(scatter_rec));
+    }
+    for (auto& item : output_ranges) {
+      const uint64_t route = item.first;
+      const RouteState* state = next->route_state(route);
+      if (state == nullptr || state->projection == nullptr) {
+        return Status::Corruption(
+            "epoch compaction: range output lacks route projection");
+      }
+      auto projection = std::make_shared<RouteProjection>(*state->projection);
+      std::vector<RouteSideRangeRecord> ranges;
+      if (projection->range != nullptr) {
+        ranges.reserve(projection->range->fragments.size() +
+                       item.second.size());
+        for (const auto& fragment : projection->range->fragments) {
+          ranges.push_back(RouteSideRangeRecord{
+              route, fragment.shape, fragment.sequence, fragment.start,
+              fragment.end});
+        }
+      }
+      ranges.insert(ranges.end(), item.second.begin(), item.second.end());
+      Status normalized = NormalizeRouteSideRanges(
+          route, *cfd_->user_comparator(), &ranges);
+      if (!normalized.ok()) return normalized;
+      auto evidence = std::make_shared<RouteRangeEvidence>();
+      evidence->fragments.reserve(ranges.size());
+      for (const auto& fragment : ranges) {
+        evidence->fragments.push_back(RouteRangeEvidence::Fragment{
+            fragment.shape, fragment.start, fragment.end, fragment.sequence});
+      }
+      projection->range = std::move(evidence);
+      projection->generation = std::max(projection->generation,
+                                        state->generation + 1);
+      auto updated = std::make_shared<RouteState>(*state);
+      updated->projection = std::move(projection);
+      updated->generation = updated->projection->generation;
+      next->SetRouteState(
+          route, std::shared_ptr<const RouteState>(std::move(updated)));
     }
   }
   return Status::OK();
@@ -5602,7 +5101,6 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
     BeginCowCollection(&cow);
     const auto install_apply_start = std::chrono::steady_clock::now();
     auto next = current->Clone();
-    std::vector<EpochManifestRecord> records;
     std::vector<RouteCapacityTransition> transitions;
     std::vector<CompactionTask*> accepted;
     // The O(n) per-task apply (COW delta + per-route sink/scatter index
@@ -5621,7 +5119,7 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
         continue;
       }
       const auto task_apply_start = std::chrono::steady_clock::now();
-      v = ApplyTaskDelta(task, *current, next.get(), &records, &transitions);
+      v = ApplyTaskDelta(task, *current, next.get(), &transitions);
       {
         const uint64_t task_apply_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -5668,24 +5166,56 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
     if (!accepted.empty()) {
       const uint64_t record_seq = next_record_seq_.fetch_add(1);
       next->set_record_seq(record_seq);
-      for (auto& record : records) record.record_seq = record_seq;
       VersionEdit edit;
-      std::vector<EpochManifestRecord> all_records;
-      AttachPendingToEdit(&edit, &all_records);
-      all_records.insert(all_records.end(), records.begin(), records.end());
+      AttachPendingReclaimsToEdit(&edit);
       for (CompactionTask* task : accepted) {
-        if (task->kind == CompactionTask::Kind::kPhysicalTree &&
-            task->job != nullptr) {
-          status = task->job->InstallInto(moptions, &edit);
-          if (!status.ok()) break;
+        if (task->job != nullptr) {
+          if (task->single_pass) {
+            // The single-pass worker already sealed the files directly;
+            // publish their exact metadata without asking CompactionJob to
+            // install a second, independently scanned output set.
+            for (const auto& fact : task->metadata_patch->files_add) {
+              SstRef ref;
+              ref.file_number = fact.file_number;
+              ref.path_id = fact.path_id;
+              ref.file_size = fact.file_size;
+              ref.smallest_seqno = fact.smallest_seqno;
+              ref.largest_seqno = fact.largest_seqno;
+              ref.epoch_number = fact.epoch_number;
+              ref.smallest_internal_key = fact.smallest_internal_key;
+              ref.largest_internal_key = fact.largest_internal_key;
+              ref.logical_level = static_cast<int32_t>(fact.level);
+              ref.logical_partition = fact.partition;
+              edit.AddFile(0, MakeFileMeta(ref, nullptr));
+            }
+            for (const auto& fact : task->metadata_patch->files_remove) {
+              edit.DeleteFile(0, fact.file_number);
+            }
+          } else {
+            status = task->job->InstallInto(moptions, &edit);
+            if (!status.ok()) break;
+          }
+          for (const auto& output : task->outputs) {
+            for (const auto& ref : output.second) {
+              if (!edit.SetEpochPlacement(ref.file_number,
+                                          output.first.first,
+                                          output.first.second)) {
+                status = Status::Corruption(
+                    "epoch compaction: output placement file missing");
+                break;
+              }
+            }
+            if (!status.ok()) break;
+          }
         }
+        if (!status.ok()) break;
       }
       if (status.ok()) {
         // The VersionEdit must carry exactly the same physical file facts
         // that the worker used to build the metadata patch.  This check is
         // deliberately cheap (file-number sets only) and runs before
         // LogAndApply; it prevents a future output-extraction change from
-        // publishing an SST that the owner/reverse image does not name.
+        // publishing an SST that the projection does not name.
         std::set<uint64_t> expected_add;
         std::set<uint64_t> expected_remove;
         for (CompactionTask* task : accepted) {
@@ -5719,18 +5249,26 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
         }
       }
       if (status.ok()) {
-        std::string blob;
-        const auto install_encode_start = std::chrono::steady_clock::now();
-        EncodeRecordsCounted(all_records, &blob);
-        cmetrics_.install_encode_ns.fetch_add(
-            static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - install_encode_start)
-                    .count()),
-            std::memory_order_relaxed);
-        if (!blob.empty()) edit.SetEpochSlabRecords(blob);
-        cmetrics_.manifest_bytes.fetch_add(blob.size(),
-                                          std::memory_order_relaxed);
+        // Committed route capacity tier, emitted inside the same VersionEdit
+        // that publishes the new projections. A transition to a fresh token
+        // commits that token's tier; a transition that retires a route
+        // without a replacement (trust loss, eviction) commits the explicit
+        // "no resident table" capacity 0. Nothing here re-derives capacity
+        // from the live key population, so reopen reads back exactly the tier
+        // that was admitted at publication time.
+        for (const RouteCapacityTransition& transition : transitions) {
+          const uint64_t route = transition.route;
+          const RouteState* published = next->route_state(route);
+          const uint64_t generation =
+              published != nullptr ? published->generation : 0;
+          const uint64_t capacity = transition.new_token != nullptr
+                                        ? transition.new_token->capacity()
+                                        : 0;
+          PersistRouteCapacityLocked(&edit, route, capacity, generation);
+        }
+        // Routes whose generation advanced without a token transfer (scatter,
+        // range/tombstone appends, catch-up) keep their committed tier, so no
+        // record is emitted and the Manifest stays bounded.
         {
           // Fault injection (docs/epoch_publication_consistency.md section
           // 12.5): the physical job succeeded but the Manifest install
@@ -5762,19 +5300,85 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
         // SuperVersion are installed together (sections 9.2 and 13).
         PublishSnapshotLocked(
             std::const_pointer_cast<const EpochSnapshot>(next));
+        if (sideblock_registry_ != nullptr) {
+          // Consume the output-exclusive claims only after the projection is
+          // published: until then they stay outstanding so no concurrent
+          // build can re-claim a handle named by an uninstalled side block.
+          // Trust-loss routes keep their claims reserved: their live output
+          // side blocks still name those handles until the route is rebuilt.
+          for (CompactionTask* task : accepted) {
+            if (task->metadata_patch == nullptr) continue;
+            std::map<uint64_t, std::vector<uint64_t>> claims_by_route;
+            for (const auto& output : task->metadata_patch->side_blocks) {
+              std::set<uint64_t> routes;
+              for (const auto& section : output.second) {
+                if (section.kind != kRouteSidePoint5B ||
+                    section.points.empty()) {
+                  continue;
+                }
+                if (task->metadata_patch->trust_loss_routes.count(
+                        section.route) != 0) {
+                  continue;
+                }
+                if (task->sink_routes.count(section.route) != 0) continue;
+                routes.insert(section.route);
+              }
+              for (uint64_t route : routes) {
+                claims_by_route[route].push_back(output.first);
+              }
+            }
+            for (auto& item : claims_by_route) {
+              sideblock_registry_->ConsumeClaims(item.first, item.second);
+            }
+          }
+        }
         ApplyCapacityTransitions(transitions);
         SuperVersionContext sv_context(/*create_superversion=*/true);
         db_->InstallSuperVersionAndScheduleWork(cfd_, &sv_context, moptions);
         sv_context.Clean();
-        MaybeUpdateBackpressureLocked();
         for (CompactionTask* task : accepted) {
           RecordInstalledTaskMetrics(*task);
+          for (uint64_t route : task->sink_routes) {
+            const RouteState* state = next->route_state(route);
+            if (state == nullptr || state->projection == nullptr ||
+                !state->projection->point_fast_path()) {
+              continue;
+            }
+            const uint64_t entries = state->projection->cuckoo->NumEntries();
+            const uint64_t markers = state->projection->cuckoo->MarkerSlots();
+            const uint64_t live = entries >= markers ? entries - markers : 0;
+            if (markers == 0 || state->projection->capacity == 0) continue;
+            ShrinkHint hint;
+            hint.route = route;
+            hint.post_sink_generation = state->generation;
+            hint.current_capacity = state->projection->capacity;
+            hint.post_sink_live_entries = live;
+            hint.deleted_live_entries = markers;
+            std::lock_guard<std::mutex> capacity_lock(capacity_mu_);
+            shrink_hints_[route] = hint;
+          }
         }
         TEST_SYNC_POINT("EpochEngine::CompactionInstall:Committed");
       }
     } else {
       status = Status::Incomplete("epoch compaction install: all plans stale");
+      for (CompactionTask* task : tasks) {
+        if (task != nullptr && !task->run_status.ok()) {
+          status = task->run_status;
+          break;
+        }
+      }
     }
+  }
+  // The Manifest write outcome is now final. Capacity tiers staged into the
+  // edits above only become the process's committed truth once the VersionEdit
+  // is durable; on a stale/failed install they are dropped together with the
+  // unpublished candidate. (docs "Reopen": a record may only exist for a
+  // publication that actually succeeded.)
+  if (status.ok()) {
+    CommitStagedRouteCapacities();
+  } else {
+    ClearStagedRouteCapacities();
   }
   cmetrics_.install_count.fetch_add(1, std::memory_order_relaxed);
   cmetrics_.install_ns.fetch_add(
@@ -5787,22 +5391,8 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
 }
 
 void EpochEngine::RecordInstalledTaskMetrics(const CompactionTask& task) {
-  switch (task.kind) {
-    case CompactionTask::Kind::kPhysicalTree:
-      cmetrics_.compaction_job_count.fetch_add(1, std::memory_order_relaxed);
-      break;
-    case CompactionTask::Kind::kScatterTrivial:
-    case CompactionTask::Kind::kSinkTrivial:
-      if (task.trivial.kind == TrivialMoveKind::kNone) {
-        cmetrics_.metadata_only_count.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        cmetrics_.trivial_move_count.fetch_add(1, std::memory_order_relaxed);
-        cmetrics_.trivial_move_bytes.fetch_add(task.trivial.ref.file_size,
-                                               std::memory_order_relaxed);
-      }
-      break;
-  }
-  if (task.kind == CompactionTask::Kind::kPhysicalTree) {
+  cmetrics_.compaction_job_count.fetch_add(1, std::memory_order_relaxed);
+  {
     uint64_t in_count = 0, in_bytes = 0;
     for (const auto& ref : task.merge_inputs) {
       ++in_count;
@@ -5860,26 +5450,20 @@ bool EpochEngine::RunOneCompaction() {
     }
     auto task = PlanNextTask(allow_background);
     if (task == nullptr) return ran_any;
-    Status s;
-    if (task->kind == CompactionTask::Kind::kPhysicalTree) {
-      s = PreparePhysicalTask(task.get());
-      if (s.ok()) {
-        RunPhysicalTaskOnWorker(task.get());
-        if (task->run_status.ok()) {
-          s = InstallTaskBatch({task.get()});
-        } else {
-          s = task->run_status;
-        }
-      }
-      if (s.ok()) {
-        CleanupNativeTask(task.get());
-        FinishTask(std::move(task));
+    Status s = PreparePhysicalTask(task.get());
+    if (s.ok()) {
+      RunPhysicalTaskOnWorker(task.get());
+      if (task->run_status.ok()) {
+        s = InstallTaskBatch({task.get()});
       } else {
-        DiscardTask(std::move(task));
+        s = task->run_status;
       }
-    } else {
-      s = InstallTaskBatch({task.get()});
+    }
+    if (s.ok()) {
+      CleanupNativeTask(task.get());
       FinishTask(std::move(task));
+    } else {
+      DiscardTask(std::move(task));
     }
     if (s.IsIncomplete() || s.IsBusy()) return ran_any;
     if (!s.ok()) {
@@ -5897,14 +5481,10 @@ bool EpochEngine::RunOneCompaction() {
 // Recovery
 // ---------------------------------------------------------------------
 
-Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
+Status EpochEngine::Recover() {
   const FileOptions fopts = db_->file_options_;
   Status s = ValidateFanoutConfig(options_.fanout, options_.non_bottom_stages);
   if (!s.ok()) return s;
-  if (options_.enable_epoch_prestage_buffer && options_.fanout > 16) {
-    return Status::InvalidArgument(
-        "epoch prestage: fanout must be <= 16 (4-bit PreStage locator)");
-  }
   s = PathAllocator(&partition_map_)
           .ValidateComparator(*cfd_->user_comparator());
   if (!s.ok()) return s;
@@ -5914,7 +5494,7 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
   }
   if (!cfd_->GetLatestMutableCFOptions()->disable_auto_compactions) {
     return Status::InvalidArgument(
-        "epoch engine: disable_auto_compactions must be true (the KSE "
+        "epoch engine: disable_auto_compactions must be true (the epoch "
         "compaction engine replaces background compaction)");
   }
   if (cfd_->user_comparator()->timestamp_size() > 0) {
@@ -5927,7 +5507,7 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
   const uint32_t H = options_.non_bottom_stages;
   const uint32_t fanout = options_.fanout;
   uint64_t route_count = 1;
-  for (uint32_t i = 0; i < H; i++) route_count *= fanout;
+  for (uint32_t i = 1; i < H; i++) route_count *= fanout;
 
   // route_states_ and the provisional capacity coordinator were created by
   // the constructor; the shared budget Q is finalized below after the route
@@ -5941,358 +5521,362 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
     heat.store(0, std::memory_order_relaxed);
   }
 
-  bool have_config = false;
-  std::vector<EpochManifestRecord> applied;
-  for (const auto& r : replay) {
-    if (r.kind == ManifestRecordKind::kConfig) {
-      s = r.config.map.ValidateAgainst(partition_map_);
-      if (!s.ok()) return s;
-      if (r.config.format_version != kEpochSlabManifestFormatVersion ||
-          r.config.enable_epoch_slab != options_.enable_epoch_slab ||
-          r.config.slab_align_tags != options_.slab_align_tags ||
-          r.config.slab_hash_seed != options_.slab_hash_seed) {
-        return Status::InvalidArgument(
-            "epoch engine: persisted options differ from configured");
-      }
-      have_config = true;
-    } else {
-      applied.push_back(r);
+  // Recovery is Version-only. The native Version live-file set is the sole
+  // physical input; no Epoch delta stream is replayed.
+  std::map<uint64_t, uint64_t> committed_capacity;
+  snapshot->set_record_seq(0);
+  next_record_seq_.store(1, std::memory_order_relaxed);
+
+  // Native Version levels are the recovery directory. Epoch-managed output
+  // files are added to the native Version; route placement is recovered from
+  // their side sections below. Keep each live file as a recovery source.
+  std::vector<SstRef> version_live_refs;
+  for (int level = 0; level < cfd_->current()->storage_info()->num_levels();
+       ++level) {
+    for (const FileMetaData* meta :
+         cfd_->current()->storage_info()->LevelFiles(level)) {
+      SstRef ref;
+      ref.file_number = meta->fd.GetNumber();
+      ref.file_size = meta->fd.GetFileSize();
+      ref.path_id = meta->fd.GetPathId();
+      ref.smallest_seqno = meta->fd.smallest_seqno;
+      ref.largest_seqno = meta->fd.largest_seqno;
+      ref.epoch_number = meta->epoch_number;
+      ref.logical_level = meta->epoch_logical_level;
+      ref.logical_partition = meta->epoch_logical_partition;
+      ref.smallest_internal_key = meta->smallest.Encode().ToString();
+      ref.largest_internal_key = meta->largest.Encode().ToString();
+      version_live_refs.push_back(std::move(ref));
     }
   }
-  if (!have_config && !applied.empty()) {
-    return Status::Corruption("epoch engine: records without config record");
-  }
-  if (!have_config) {
-    EpochManifestRecord cfg;
-    cfg.kind = ManifestRecordKind::kConfig;
-    cfg.config.map = partition_map_;
-    cfg.config.enable_epoch_slab = options_.enable_epoch_slab;
-    cfg.config.slab_align_tags = options_.slab_align_tags;
-    cfg.config.slab_hash_seed = options_.slab_hash_seed;
-    std::lock_guard<std::mutex> g(pending_mu_);
-    pending_records_.push_back(std::move(cfg));
-  }
 
-  // ---- pass 1: rebuild the physical/logical index and collect exact route
-  // deltas. Route recovery never opens historical SSTs: consumed files may
-  // have been deleted by the same atomic compaction VersionEdit.
-  struct HandleRecordEvent {
-    uint64_t seq = 0;
-    ManifestRecordKind kind = ManifestRecordKind::kHandleFlush;
-    const EpochManifestRecord* record = nullptr;
+  // Derive the immutable route view from the Version-backed file set and
+  // route side blocks. A record whose compact identity cannot be arbitrated
+  // against the live evidence is published dirty for its candidate pair and
+  // therefore falls back without risking a wrong read.
+  std::map<uint64_t, std::vector<RouteSideSection>> live_side_blocks;
+  std::set<uint64_t> untrusted_routes;
+  // Routes whose range plane cannot be established from the live tombstone
+  // lane (docs "Reopen"): a tombstone SST without a decodable range section is
+  // an evidence gap, NOT proof that the route has no tombstone. Such a route
+  // keeps its point fast path but must never treat a Cuckoo miss as
+  // authoritative; it is published with `range->complete = false` so Get falls
+  // back to the native tombstone-aware route-local walk.
+  std::set<uint64_t> range_gap_routes;
+  auto mark_file_routes_untrusted = [&](const SstRef& ref) {
+    if (ref.logical_level >= 0 &&
+        static_cast<uint32_t>(ref.logical_level) < H) {
+      for (uint64_t route = 0; route < route_count; ++route) {
+        if (partition_map_.PathForRoute(
+                route, static_cast<uint32_t>(ref.logical_level)) ==
+            ref.logical_partition) {
+          untrusted_routes.insert(route);
+        }
+      }
+    }
   };
-  std::map<uint64_t, std::vector<HandleRecordEvent>> handle_events;
-  uint64_t max_seq = 0;
-
-  for (const auto& r : applied) {
-    max_seq = std::max(max_seq, r.record_seq);
-    if (r.kind == ManifestRecordKind::kRouteDelta) {
-      // KSE-vintage records are not replayable by the handle engine (the
-      // format-version gate above already rejects pre-handle DBs; a KSE
-      // record at the current version is a committed impossibility).
-      return Status::Corruption(
-          "epoch manifest: KSE route delta is not supported in handle mode");
+  // Bottom ranges are contiguous and key-ordered in both assignment modes, so
+  // the routes a tombstone file can cover are exactly the closed id interval
+  // between the bottom ids of its two bounds. Without usable bounds the only
+  // safe answer is "every route may be affected".
+  auto mark_file_routes_range_gap = [&](const SstRef& ref) {
+    if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty()) {
+      for (uint64_t route = 0; route < route_count; ++route) {
+        range_gap_routes.insert(route);
+      }
+      return;
     }
-    if (r.kind == ManifestRecordKind::kHandleFlush ||
-        r.kind == ManifestRecordKind::kHandleScatter ||
-        r.kind == ManifestRecordKind::kHandleSink ||
-        r.kind == ManifestRecordKind::kHandleSnapshot) {
-      uint64_t route = 0;
-      if (r.kind == ManifestRecordKind::kHandleFlush) {
-        route = r.handle_flush.route;
-      } else if (r.kind == ManifestRecordKind::kHandleScatter) {
-        route = r.handle_scatter.route;
-      } else if (r.kind == ManifestRecordKind::kHandleSink) {
-        route = r.handle_sink.route;
+    const uint64_t lo = partition_map_.AssignBottom(
+        ExtractUserKey(Slice(ref.smallest_internal_key)));
+    const uint64_t hi = partition_map_.AssignBottom(
+        ExtractUserKey(Slice(ref.largest_internal_key)));
+    const uint64_t first = std::min(lo, hi);
+    const uint64_t last = std::max(lo, hi);
+    for (uint64_t route = first; route <= last && route < route_count;
+         ++route) {
+      range_gap_routes.insert(route);
+    }
+  };
+  auto collect_live_file = [&](const SstRef& ref) -> Status {
+    if (ref.file_number == 0 ||
+        live_side_blocks.find(ref.file_number) != live_side_blocks.end()) {
+      return Status::OK();
+    }
+    const FileMetaData* file_meta =
+        cfd_->current()->storage_info()->GetFileMetaDataByNumber(
+            ref.file_number);
+    if (file_meta == nullptr) {
+      return Status::Corruption("epoch projection: live file absent from Version");
+    }
+    std::shared_ptr<const TableProperties> props;
+    Status ps = cfd_->current()->GetTableProperties(&props, file_meta);
+    if (!ps.ok()) return ps;
+    if (props == nullptr) {
+      return Status::Corruption("epoch projection: missing table properties");
+    }
+    if (ref.logical_level == static_cast<int32_t>(H)) {
+      // Sink files intentionally have no recovery side-block input. The
+      // ordered bottom range is sufficient for the miss path.
+      live_side_blocks.emplace(ref.file_number,
+                               std::vector<RouteSideSection>{});
+      return Status::OK();
+    }
+    const auto pit =
+        props->user_collected_properties.find(kRouteSideBlockPropertyName);
+    if (pit == props->user_collected_properties.end()) {
+      // Bottom sink outputs intentionally have no point consumer. A tombstone
+      // SST carries no point side block either (it is range-only evidence), so
+      // a *missing* property on the tombstone lane is a range-plane evidence
+      // gap: the affected routes may not conclude "no tombstone" from a
+      // Cuckoo miss and must use the native tombstone-aware fallback (docs
+      // "Reopen"). A missing side block on any other non-bottom file is local
+      // point-evidence loss: keep the physical file in Version, but make every
+      // route covered by its stage partition use the normal fallback path.
+      if (ref.logical_level == kTombstoneSstLevel) {
+        mark_file_routes_range_gap(ref);
+        return Status::OK();
+      }
+      mark_file_routes_untrusted(ref);
+      return Status::OK();
+    }
+    std::vector<RouteSideSection> sections;
+    ps = DecodeRouteSideBlock(Slice(pit->second), cfd_->GetID(),
+                              ref.file_number, *cfd_->user_comparator(),
+                              &sections);
+    if (!ps.ok()) {
+      // The side block is a rebuild hint, not a correctness dependency. A
+      // malformed block only disables acceleration for the routes covered by
+      // this file; the ordinary route FIFO remains authoritative. On the
+      // tombstone lane the same damage is a range-evidence gap (see above):
+      // the native tombstone-aware fallback still decides, never a guessed
+      // authoritative miss.
+      if (ref.logical_level == kTombstoneSstLevel) {
+        mark_file_routes_range_gap(ref);
       } else {
-        route = r.handle_snapshot.route;
+        mark_file_routes_untrusted(ref);
       }
-      if (route >= route_count) {
-        return Status::Corruption("epoch manifest: handle route out of range");
-      }
-      handle_events[route].push_back(HandleRecordEvent{r.record_seq, r.kind, &r});
-      continue;
+      return Status::OK();
     }
-    if (r.kind == ManifestRecordKind::kPrestageDelta) {
-      continue;  // pre-handle vintage; the window now replays from slot
-                 // records below
-    }
-    if (r.kind != ManifestRecordKind::kPartitionFiles) {
-      return Status::Corruption("epoch manifest: unexpected record kind");
-    }
+    live_side_blocks.emplace(ref.file_number, std::move(sections));
+    return Status::OK();
+  };
+  std::sort(version_live_refs.begin(), version_live_refs.end(),
+            [](const SstRef& a, const SstRef& b) {
+              return EpochFileNewerThan(a, b);
+            });
+  for (const auto& ref : version_live_refs) {
+    s = collect_live_file(ref);
+    if (!s.ok()) return s;
+  }
 
-    const auto& pf = r.partition_files;
-    if (pf.level == kTombstoneSstLevel) {
-      if (pf.add) {
-        for (const auto& ref : pf.files) {
-          snapshot->AppendTombstoneSst(ref);
-          if (ref.file_number != 0) epoch_indexed_files_.insert(ref.file_number);
-        }
+  // Reconstruct the process-local physical view from native per-file Version
+  // facts. Lists are stored oldest-first, i.e. in reverse canonical recency
+  // order (docs "FIFO 顺序"), so a scatter output that carries older data
+  // under a fresh epoch number still lands at its correct FIFO position.
+  for (auto it = version_live_refs.rbegin(); it != version_live_refs.rend();
+       ++it) {
+    if (it->logical_level == kTombstoneSstLevel) {
+      snapshot->AppendTombstoneSst(*it);
+    } else if (it->logical_level >= 0 &&
+               static_cast<uint32_t>(it->logical_level) < H) {
+      if (it->logical_partition >=
+          snapshot->PartitionCount(it->logical_level)) {
+        return Status::Corruption("epoch recovery: invalid file partition");
       }
-      continue;
-    }
-    if (pf.level == kPrestageSlotLevel) {
-      // Unpartitioned window slots: global oldest-first list. Removals are
-      // always an oldest prefix by construction (window seals oldest
-      // first); anything else is a committed impossibility.
-      if (pf.partition != 0) {
-        return Status::Corruption(
-            "epoch manifest: prestage slot partition must be 0");
+      snapshot->AppendSst(it->logical_level, it->logical_partition, *it);
+    } else if (it->logical_level == static_cast<int32_t>(H)) {
+      if (it->logical_partition >= route_count) {
+        return Status::Corruption("epoch recovery: invalid bottom route");
       }
-      if (pf.add) {
-        for (const auto& ref : pf.files) {
-          if (ref.file_number == 0) {
-            return Status::Corruption(
-                "epoch manifest: zero-file prestage slot");
-          }
-          snapshot->AppendPrestageSlot(ref);
-          epoch_indexed_files_.insert(ref.file_number);
-        }
-        continue;
-      }
-      std::vector<uint64_t> drop;
-      drop.reserve(pf.files.size());
-      for (const auto& ref : pf.files) {
-        drop.push_back(ref.file_number);
-        epoch_indexed_files_.erase(ref.file_number);
-      }
-      if (!snapshot->RemoveOldestPrestageSlots(drop)) {
-        return Status::Corruption(
-            "epoch manifest: prestage slot removal is not an oldest prefix");
-      }
-      continue;
-    }
-    if (pf.level >= static_cast<int>(H)) {
-      std::vector<SstRef> bottom = snapshot->BottomFiles(pf.partition);
-      if (pf.add) {
-        bottom.insert(bottom.end(), pf.files.begin(), pf.files.end());
-        for (const auto& ref : pf.files) {
-          if (ref.file_number != 0) epoch_indexed_files_.insert(ref.file_number);
-        }
-      } else {
-        std::set<uint64_t> removed;
-        for (const auto& ref : pf.files) {
-          removed.insert(ref.file_number);
-          epoch_indexed_files_.erase(ref.file_number);
-        }
-        std::vector<SstRef> kept;
-        kept.reserve(bottom.size());
-        for (auto& ref : bottom) {
-          if (removed.count(ref.file_number) == 0) {
-            kept.push_back(std::move(ref));
-          }
-        }
-        bottom.swap(kept);
-      }
-      snapshot->SetBottom(pf.partition, std::move(bottom));
-      continue;
-    }
-
-    if (pf.add) {
-      for (const auto& ref : pf.files) {
-        snapshot->AppendSst(static_cast<uint32_t>(pf.level), pf.partition, ref);
-        if (ref.file_number != 0) epoch_indexed_files_.insert(ref.file_number);
-      }
+      std::vector<SstRef> bottom =
+          snapshot->BottomFiles(it->logical_partition);
+      bottom.push_back(*it);
+      snapshot->SetBottom(it->logical_partition, std::move(bottom));
     } else {
-      std::vector<uint64_t> numbers;
-      numbers.reserve(pf.files.size());
-      for (const auto& ref : pf.files) {
-        numbers.push_back(ref.file_number);
-        epoch_indexed_files_.erase(ref.file_number);
-      }
-      if (!snapshot->RemoveOldestSsts(static_cast<uint32_t>(pf.level),
-                                      pf.partition, numbers)) {
-        return Status::Corruption(
-            "epoch manifest: partition removal is not an oldest prefix");
-      }
+      return Status::Corruption(
+          "epoch recovery: live SST lacks Epoch placement fact");
     }
   }
 
-  // ---- pass 2: rebuild every route's canonical state exclusively from
-  // authoritative Manifest deltas. Deferred replay (docs/
-  // handle_locator_design.md section 11.3): this pass folds only the
-  // canonical log, locator, refcounts, allocator cursor and trust metadata
-  // - no index is built or consulted - so the cost is O(records), not
-  // O(records^2). Memory tables are funded once per route below
-  // (BuildInitialHandleState). The last committed capacity tier of each
-  // route is captured alongside: reopening must never pick a smaller tier
-  // than a committed publication recorded. ----
-  std::vector<std::shared_ptr<const RouteState>> recovered_states(route_count);
-  std::vector<uint64_t> committed_capacity(route_count, 0);
-  // Files referenced by historical handle records.  Recovery must validate
-  // scatter targets against this historical universe, not the final live-file
-  // set: a target can be remapped and consumed by a later publication.
-  std::set<uint64_t> replay_file_numbers;
-  for (const auto& r : applied) {
-    if (r.kind == ManifestRecordKind::kPartitionFiles) {
-      for (const auto& ref : r.partition_files.files) {
-        if (ref.file_number != 0) replay_file_numbers.insert(ref.file_number);
-      }
-    } else if (r.kind == ManifestRecordKind::kHandleFlush) {
-      for (const auto& alloc : r.handle_flush.allocations) {
-        if (alloc.file_number != 0) replay_file_numbers.insert(alloc.file_number);
-      }
-    } else if (r.kind == ManifestRecordKind::kHandleScatter) {
-      for (const auto& remap : r.handle_scatter.remaps) {
-        if (!remap.empty && remap.file_number != 0) {
-          replay_file_numbers.insert(remap.file_number);
+  // Recovery adopts the handle codes sealed in live side blocks. Raise each
+  // route's claim floor before any post-open flush can reserve a new handle.
+  if (sideblock_registry_ != nullptr) {
+    for (const auto& file : live_side_blocks) {
+      for (const auto& section : file.second) {
+        if (section.kind != kRouteSidePoint5B) continue;
+        for (const auto& point : section.points) {
+          sideblock_registry_->NoteAdopted(
+              section.route, DecodeHandleCode(point.handle_code));
         }
       }
     }
   }
-  const std::set<uint64_t>& replay_live_files = replay_file_numbers;
-  for (uint64_t route = 0; route < route_count; ++route) {
-    std::shared_ptr<const RouteState> state;
-
-    auto& events = handle_events[route];
-    // Stable sort by record sequence: one publication emits several route
-    // records under a single sequence number (a window scatter's move-flush
-    // then retire-sink; a compaction's sink then remap), and their commit
-    // order within the edit is load-bearing. Manifest file order within one
-    // edit is the commit order, which stable_sort preserves; an unstable
-    // sort flips same-sequence pairs and poisons the replayed chain.
-    std::stable_sort(events.begin(), events.end(),
-                     [](const HandleRecordEvent& a, const HandleRecordEvent& b) {
-                       return a.seq < b.seq;
-                     });
-    uint64_t capacity_out = 0;
-    for (const auto& event : events) {
-      std::shared_ptr<const RouteState> next;
-      switch (event.kind) {
-        case ManifestRecordKind::kHandleFlush: {
-          const auto& payload = event.record->handle_flush;
-          if (payload.cuckoo_capacity != 0) {
-            committed_capacity[route] = payload.cuckoo_capacity;
-          }
-          s = handle_states_->ApplyRecordedFlush(
-              state.get(), payload, replay_live_files, route,
-              committed_capacity[route], &next, &capacity_out,
-              /*defer_index=*/true);
-          if (!s.ok()) return s;
-          state = std::move(next);
-          break;
-        }
-        case ManifestRecordKind::kHandleScatter: {
-          const auto& payload = event.record->handle_scatter;
-          s = handle_states_->ApplyRecordedScatter(
-              state.get(), payload, replay_live_files, route, &next);
-          if (!s.ok()) return s;
-          state = std::move(next);
-          break;
-        }
-        case ManifestRecordKind::kHandleSink: {
-          const auto& payload = event.record->handle_sink;
-          if (payload.cuckoo_capacity != 0) {
-            committed_capacity[route] = payload.cuckoo_capacity;
-          }
-          s = handle_states_->ApplyRecordedSink(
-              state.get(), payload, replay_live_files, route,
-              committed_capacity[route], &next, &capacity_out,
-              /*defer_index=*/true);
-          if (!s.ok()) return s;
-          state = std::move(next);
-          break;
-        }
-        case ManifestRecordKind::kHandleSnapshot: {
-          const auto& payload = event.record->handle_snapshot;
-          if (payload.cuckoo_capacity != 0) {
-            committed_capacity[route] = payload.cuckoo_capacity;
-          }
-          s = handle_states_->ApplyRecordedSnapshot(
-              state.get(), payload, replay_live_files, route,
-              committed_capacity[route], &next, &capacity_out,
-              /*defer_index=*/true);
-          if (!s.ok()) return s;
-          state = std::move(next);
-          break;
-        }
-        default:
-          return Status::Corruption(
-              "epoch manifest: unexpected handle record kind");
-      }
-    }
-
-    if (state != nullptr) {
-      recovered_states[route] = std::move(state);
+  // Build the temporary recovery fan-in index once in canonical recency
+  // order (docs "FIFO 顺序"): stage depth first, then epoch number
+  // (EpochFileNewerThan). The global epoch-descending order above is *not* a
+  // recency order across stages - a scatter output carries older data under a
+  // freshly reserved epoch number - so every route's source list is re-sorted.
+  // Recovery must not rescan every live SST for every route; this index is
+  // discarded after the immutable route projections are built and is never
+  // persisted.
+  std::map<uint64_t, std::vector<const SstRef*>> refs_by_route;
+  for (const SstRef& ref : version_live_refs) {
+    const auto fit = live_side_blocks.find(ref.file_number);
+    if (fit == live_side_blocks.end()) continue;
+    std::set<uint64_t> routes_in_file;
+    for (const auto& section : fit->second) routes_in_file.insert(section.route);
+    for (uint64_t route : routes_in_file) {
+      refs_by_route[route].push_back(&ref);
     }
   }
-  // (No PreStage buffer replay exists in handle mode: the window slots are
-  // ordinary partition-file records replayed into PrestageSlots() in pass
-  // 1, and every slot key is addressed by its route's handle table
-  // replayed in pass 2. Pre-handle kPrestageDelta records were skipped in
-  // pass 1; the format-version gate above rejects pre-handle DBs.)
-
-  snapshot->set_record_seq(max_seq);
-  next_record_seq_.store(max_seq + 1, std::memory_order_relaxed);
-
-  // ---- pass 3: fund and build the memory handle tables under the shared
-  // budget Q=0 means unlimited. Every route either gets one exact-capacity
-  // Available table or keeps its deferred (index-less) state; a partial
-  // table is never published. When the routes' target capacities exceed Q,
-  // routes with the highest expected fallback cost (unique live key count)
-  // are restored first.
-  {
-    const uint64_t q_limit =
-        options_.route_capacity_limit != 0
-            ? options_.route_capacity_limit
-            : std::numeric_limits<uint64_t>::max();
-    capacity_ = CapacityCoordinator::Create(q_limit);
-    // Recovery admission is a foreground, sequential transaction (no
-    // reader exists before this function publishes), so tokens become
-    // resident directly.
-    RouteCapacityEnv recovery_env;
-    recovery_env.initial_capacity = options_.route_initial_capacity;
-    recovery_env.growth_factor = options_.route_growth_factor;
-    recovery_env.target_load_factor_pct =
-        options_.route_target_load_factor_pct;
-    recovery_env.reserve = [this](uint64_t route, uint64_t cap) {
-      return capacity_->TryReserveResident(route, cap);
-    };
-    HandleStateManager recovery_builder(options_.slab_hash_seed,
-                                        recovery_env);
-
-    // Pass 3a: exact unique live key count per route (canonical-image
-    // replay, docs/handle_locator_design.md section 20).
-    std::vector<std::pair<uint64_t, uint64_t>> order;  // (unique, route)
-    order.reserve(route_count);
-    for (uint64_t route = 0; route < route_count; ++route) {
-      if (recovered_states[route] == nullptr) continue;
-      std::unordered_map<std::string, Handle> live;
-      HandleStateManager::CollectLiveHandles(*recovered_states[route], &live);
-      order.emplace_back(live.size(), route);
-    }
-    std::sort(order.begin(), order.end(),
-              [](const auto& a, const auto& b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
+  for (auto& item : refs_by_route) {
+    std::sort(item.second.begin(), item.second.end(),
+              [](const SstRef* a, const SstRef* b) {
+                return EpochFileNewerThan(*a, *b);
               });
-
-    // Pass 3b: admit routes in priority order until the shared budget Q is
-    // exhausted. The build capacity is the exact-fit tier or the last
-    // committed Manifest tier, whichever is larger: reopening must never
-    // pick a smaller capacity than a committed publication recorded.
-    // Unfunded routes keep their deferred state (index-less, correct
-    // fallback); the rebase path funds them once capacity frees up.
-    uint64_t admitted_capacity = 0;
-    for (const auto& item : order) {
-      const uint64_t route = item.second;
-      const uint64_t required =
-          std::max(recovery_builder.BuildCapacityFor(item.first),
-                   committed_capacity[route]);
-      if (admitted_capacity > q_limit ||
-          required > q_limit - admitted_capacity) {
-        snapshot->SetRouteState(route, recovered_states[route]);
-        continue;
+  }
+  // Capacity tier is Manifest metadata, never a fact derived from the live
+  // side-block key count (docs/epoch_simple_unified_design.md "Reopen"):
+  // "route capacity 的持久化契约固定为 route 级、常量大小的 committed
+  // record ... recovery 先读取这些 committed records，再按记录中的 capacity
+  // 构造 projection；只有从未产生过 committed record 的全新 route 才使用配置
+  // C0." The last record per route (Version order) wins; a record is written
+  // only by a publication that installed that route's projection, so the
+  // recovered tier is exactly the tier that was admitted before close. A
+  // route whose last record carries capacity 0 (evicted / trust loss) has no
+  // resident table to reconstruct and keeps 0, i.e. it stays on the ordinary
+  // route-local fallback exactly like a brand-new route.
+  {
+    const auto& all_route_capacities = db_->versions_->GetRouteCapacities();
+    const auto cap_cf_it = all_route_capacities.find(cfd_->GetID());
+    const epoch::RouteCapacityMap* committed =
+        cap_cf_it == all_route_capacities.end() ? nullptr : &cap_cf_it->second;
+    if (committed != nullptr) {
+      for (const auto& item : *committed) {
+        // Every committed tier this process has ever absorbed, so a later
+        // publication of the same tier emits no redundant Manifest record.
+        // A recorded 0 is kept as committed truth: it means the route had no
+        // resident table when it was last committed (evicted / full trust
+        // loss), so the next successful publication of a real table must
+        // still write the tier change.
+        committed_route_capacity_[item.first] = item.second.capacity;
+        // A target tier is only ever taken from a real committed record. A
+        // route with no record (or a record of 0) is rebuilt at the
+        // configured C0 exactly like a brand-new route, which is precisely
+        // what RebuildRouteSuites' absent-entry default does - so such a route
+        // simply has no entry here.
+        if (item.second.capacity != 0) {
+          committed_capacity[item.first] = item.second.capacity;
+        }
       }
-      std::shared_ptr<const RouteState> built;
-      uint64_t capacity_out = 0;
-      s = recovery_builder.BuildInitialHandleState(
-          route, recovered_states[route].get(), committed_capacity[route],
-          &built, &capacity_out);
-      if (!s.ok()) return s;
-      admitted_capacity += capacity_out;
-      snapshot->SetRouteState(route, std::move(built));
     }
+  }
+  // Recovery is the whole-route scope of the 统一套件重建接口: it calls the same
+  // capability as grow/shrink/repair, once per route, and then publishes the
+  // results in one pass. The shared capability owns collection, evidence
+  // classification and the builder call; this loop owns only the scope, the
+  // target tier and the publication/token transfer (docs
+  // epoch_simple_unified_design.md "统一套件重建接口"). The scanned side blocks
+  // are already decoded above, so the loader below re-reads no SST: the seed
+  // scan must stay the only per-file read of recovery.
+  std::vector<RouteSuiteCandidate> suite_candidates;
+  {
+    RouteSuiteRequest request;
+    request.loader = [&](uint64_t file_number,
+                         std::vector<RouteSideSection>* sections) -> Status {
+      const auto fit = live_side_blocks.find(file_number);
+      // A file whose side block was missing or undecodable never entered the
+      // map (collect_live_file classified its routes as untrusted or as a
+      // range-plane gap). Reporting it as absent lets the shared capability
+      // apply the same classification to the route-local view.
+      if (fit == live_side_blocks.end()) {
+        return Status::NotFound("epoch recovery: no decoded route side block");
+      }
+      *sections = fit->second;
+      return Status::OK();
+    };
+    for (const auto& item : refs_by_route) {
+      std::vector<std::pair<uint64_t, uint64_t>>& files =
+          request.sources[item.first];
+      files.reserve(item.second.size());
+      for (const SstRef* ref : item.second) {
+        files.emplace_back(ref->file_number, snapshot->record_seq());
+      }
+    }
+    // A route whose physical data lives entirely in the ordered bottom lane
+    // still owns an immutable empty trusted projection: its Cuckoo miss must
+    // be authoritative instead of forcing the route-local fallback on every
+    // read. Seed those routes with an empty source list so the shared rebuild
+    // capability publishes the same empty image as every other route.
+    for (uint64_t route = 0; route < route_count; ++route) {
+      if (!snapshot->BottomFiles(route).empty()) {
+        request.sources.emplace(
+            route, std::vector<std::pair<uint64_t, uint64_t>>{});
+      }
+    }
+    // The tier is the committed Manifest record, never a value re-derived from
+    // the live key count or the side-block population (docs "Reopen").
+    request.target_capacity = std::move(committed_capacity);
+    request.range_gap_routes = std::move(range_gap_routes);
+    s = RebuildRouteSuites(request, &suite_candidates);
+    if (!s.ok()) return s;
+  }
+
+  for (RouteSuiteCandidate& candidate : suite_candidates) {
+    const uint64_t route = candidate.route;
+    // A trusted-by-partition source lost its point evidence: keep the physical
+    // file in Version, but this route uses the ordinary route-local fallback
+    // until a later rebuild. No guessed owner image is ever published.
+    if (untrusted_routes.count(route) != 0) continue;
+    // An unusable candidate (missing/damaged point evidence, or a builder
+    // rejection) keeps its old projection; during recovery that means the
+    // route opens with no resident table, i.e. on the ordinary fallback.
+    if (!candidate.usable || candidate.projection == nullptr) continue;
+    // An empty route still publishes the builder's empty trusted image (a
+    // one-slot empty Cuckoo with a complete location plane) so a miss is
+    // authoritative; only routes outside the rebuild scope stay stateless.
+    std::shared_ptr<const RouteProjection> projection =
+        std::move(candidate.projection);
+    const RouteState* prior = snapshot->route_state(route);
+    auto next = prior != nullptr ? std::make_shared<RouteState>(*prior)
+                                 : std::make_shared<RouteState>();
+    next->projection = std::move(projection);
+    next->trust_state = next->projection->trust;
+    next->dirty_buckets = next->projection->dirty_buckets;
+    next->cuckoo_capacity = next->projection->capacity;
+    next->generation = next->projection->generation;
+    if (next->projection->cuckoo != nullptr && next->projection->capacity != 0) {
+      next->cuckoo_token =
+          capacity_->TryReserveResident(route, next->projection->capacity);
+    } else {
+      next->cuckoo_token.reset();
+    }
+    if (next->projection->cuckoo != nullptr && next->cuckoo_token == nullptr) {
+      // Shared-budget admission failed (docs "Reopen"): "当前共享 Q 不足时，
+      // 保留历史 capacity 值但暂不 admission，对应 route 以 fallback-only
+      // 状态打开，不能重新按 key 数量缩放"; "不得缩小其持久化 tier，也不得让
+      // 恢复因为容量不足而破坏正确性". The DB therefore opens normally: this
+      // route keeps its committed tier for a later, funded rebuild, but
+      // publishes no resident table and serves the ordinary route-local
+      // fallback until the coordinator can admit it. Every other route is
+      // unaffected, and the historical tier is never rewritten here.
+      auto fallback_mut = std::make_shared<RouteState>(*next);
+      auto fallback_projection =
+          std::make_shared<RouteProjection>(*next->projection);
+      fallback_projection->cuckoo.reset();
+      fallback_projection->dirty_buckets.reset();
+      fallback_projection->trust = RouteTrustState::kUntrusted;
+      fallback_mut->projection = std::move(fallback_projection);
+      fallback_mut->trust_state = RouteTrustState::kUntrusted;
+      fallback_mut->dirty_buckets.reset();
+      fallback_mut->cuckoo_capacity = 0;
+      fallback_mut->cuckoo_token.reset();
+      metrics_.capacity_admission_failure.fetch_add(1,
+                                                    std::memory_order_relaxed);
+      snapshot->SetRouteState(route, std::move(fallback_mut));
+      continue;
+    }
+    snapshot->SetRouteState(route, std::move(next));
   }
 
   // ---- recovery publication validation (docs/
@@ -6305,7 +5889,7 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
                                 const char* what) -> Status {
       if (ref.file_number == 0) {
         return Status::Corruption(
-            "epoch engine: zero-file slot in a physical locator list");
+            "epoch engine: zero-file entry in a physical locator list");
       }
       if (vstorage->GetFileMetaDataByNumber(ref.file_number) == nullptr) {
         return Status::Corruption(
@@ -6319,7 +5903,6 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       const uint64_t partitions = snapshot->PartitionCount(level);
       for (uint64_t p = 0; p < partitions; p++) {
         for (const auto& ref : snapshot->PartitionFiles(level, p)) {
-          if (ref.file_number == 0) continue;  // logical empty slot
           s = check_ref_exists(ref, "partition index");
           if (!s.ok()) return s;
         }
@@ -6329,32 +5912,7 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
       s = check_ref_exists(ref, "tombstone list");
       if (!s.ok()) return s;
     }
-    for (const auto& ref : snapshot->PrestageSlots()) {
-      s = check_ref_exists(ref, "prestage slot window");
-      if (!s.ok()) return s;
-    }
     for (uint64_t route = 0; route < route_count; route++) {
-      const RouteState* recovered = snapshot->route_state(route);
-      if (recovered != nullptr && recovered->handle != nullptr &&
-          recovered->handle->locator != nullptr) {
-        // Every referenced locator target must exist in the Version:
-        // scatter remaps and sink retires keep the live image exact, so a
-        // dangling referenced file is a committed impossibility, never a
-        // tolerated absence. Zero-ref entries may name reclaimed files;
-        // no live key reaches them and the next rebase collects them.
-        // Retired/empty/invalid entries carry no file.
-        const LocatorDirectory* locator = recovered->handle->locator.get();
-        const HandleRefTable* refs = recovered->handle->refs.get();
-        for (Handle h = 1; h <= locator->size(); ++h) {
-          const HandleLocatorEntry& entry = locator->Get(h);
-          if (entry.state != HandleLocatorState::kFile) continue;
-          if (refs != nullptr && refs->Get(h) == 0) continue;
-          SstRef ref;
-          ref.file_number = entry.file_number;
-          s = check_ref_exists(ref, "handle locator");
-          if (!s.ok()) return s;
-        }
-      }
       const auto& bottom = snapshot->BottomFiles(route);
       for (const auto& ref : bottom) {
         s = check_ref_exists(ref, "bottom index");
@@ -6379,17 +5937,12 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
         }
       }
     }
-    // record sequence must be monotonic across the replay stream so that
-    // sorted-delta replay reproduces the exact commit order.
-    uint64_t prev_seq = 0;
-    for (const auto& r : applied) {
-      if (r.record_seq < prev_seq) {
-        return Status::Corruption(
-            "epoch engine: manifest record sequence is not monotonic");
-      }
-      prev_seq = r.record_seq;
-    }
   }
+
+  // Range fragments are already route-clipped and persisted in the v1 side
+  // block of the tombstone SST.  The Version-only builder above consumes
+  // those sections alongside point evidence; reopening the tombstone lane
+  // here would duplicate fragments and add an avoidable SST scan.
 
   // Publish before the DB installs its initial SuperVersion: the very first
   // SuperVersion must already pair the recovered Version with the recovered
@@ -6398,66 +5951,7 @@ Status EpochEngine::Recover(const std::vector<EpochManifestRecord>& replay) {
   db_->mutex_.AssertHeld();
   PublishSnapshotLocked(snapshot);
 
-  // ---- classify Version-L0 files the rebuilt index does not reference --
-  // Ghosts (in epoch_indexed_files_: indexed by an earlier incarnation and
-  // since consumed, e.g. a deferred recovery-scatter input orphaned by a
-  // crash between recovery commit and Adopt) are owned exclusively by Adopt
-  // via recovery_deferred_: queueing them to pending_l0_reclaim_ would let
-  // a background compaction delete them before Adopt runs, and Adopt would
-  // then re-adopt the leftovers and double-delete. Genuinely unindexed
-  // files are left alone for AdoptUnindexedL0Files, which reads the Version
-  // directly (queueing unindexed data for deletion by racing compactions
-  // would lose user data).
-  {
-    std::set<uint64_t> referenced;
-    for (uint32_t level = 0; level < H; level++) {
-      const uint64_t partitions = snapshot->PartitionCount(level);
-      for (uint64_t p = 0; p < partitions; p++) {
-        for (const auto& ref : snapshot->PartitionFiles(level, p)) {
-          referenced.insert(ref.file_number);
-        }
-      }
-    }
-    for (uint64_t route = 0; route < route_count; route++) {
-      for (const auto& ref : snapshot->BottomFiles(route)) {
-        referenced.insert(ref.file_number);
-      }
-    }
-    for (const auto& ref : snapshot->TombstoneSsts()) {
-      referenced.insert(ref.file_number);
-    }
-    for (const auto& ref : snapshot->PrestageSlots()) {
-      referenced.insert(ref.file_number);
-    }
-    std::vector<uint64_t> ghosts;
-    size_t genuine = 0;
-    for (const auto* f : cfd_->current()->storage_info()->LevelFiles(0)) {
-      const uint64_t fn = f->fd.GetNumber();
-      if (fn == 0 || referenced.count(fn) != 0) continue;
-      if (epoch_indexed_files_.count(fn) != 0) {
-        ghosts.push_back(fn);
-      } else {
-        ++genuine;
-      }
-    }
-    if (!ghosts.empty()) {
-      std::lock_guard<std::mutex> g(pending_mu_);
-      recovery_deferred_.insert(recovery_deferred_.end(), ghosts.begin(),
-                                ghosts.end());
-      ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                     "epoch engine: recovery queued %zu consumed-but-present "
-                     "L0 SSTs for the post-recovery edit",
-                     ghosts.size());
-    }
-    if (genuine != 0) {
-      ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                     "epoch engine: recovery found %zu unindexed L0 SSTs for "
-                     "adoption",
-                     genuine);
-    }
-  }
-
-  // Warm the table readers so the first KSE probe does not pay a serial
+  // Warm the table readers so the first Cuckoo probe does not pay a serial
   // footer/index/filter open per SST.
   {
     TablePropertiesCollection props;

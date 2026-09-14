@@ -57,6 +57,9 @@ class SubcompactionState {
   // while stage leaves disable it (exactly one output SST per leaf).
   uint64_t max_output_file_size_override = 0;
 
+  // Epoch output contract: only non-bottom leaves persist route side blocks.
+  bool epoch_emit_route_side_block = true;
+
   // The boundaries of the key-range this compaction is interested in. No two
   // sub-compactions may have overlapping key-ranges.
   // 'start' is inclusive, 'end' is exclusive, and nullptr means unbounded
@@ -147,6 +150,8 @@ class SubcompactionState {
 
   SubcompactionState(SubcompactionState&& state) noexcept
       : compaction(state.compaction),
+        max_output_file_size_override(state.max_output_file_size_override),
+        epoch_emit_route_side_block(state.epoch_emit_route_side_block),
         start(state.start),
         end(state.end),
         status(std::move(state.status)),

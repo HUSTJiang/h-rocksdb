@@ -1162,7 +1162,6 @@ TEST_F(WriteBatchTest, PrepareCommitXIDAndCSNAndLSN) {
 TEST_F(WriteBatchTest, PrepareRollbackXIDAndLSN) {
   WriteBatch batch;
   const std::string txn_name = "xid1";
-  const CommitSequenceNumber csn = 42;
   const std::map<SequenceNumber, size_t> unprep_seqs = {
     {100, 10},
     {200, 20},

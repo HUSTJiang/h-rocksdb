@@ -59,26 +59,28 @@ void DumpFailedKey(DB* db, const std::string& key) {
     fprintf(stderr, "%llu,", static_cast<unsigned long long>(ref.file_number));
   }
   fprintf(stderr, "\n");
-  // Handle-locator mode diagnostics
-  if (state == nullptr || state->handle == nullptr) {
-    fprintf(stderr, "  handle_state=null\n");
+  if (state == nullptr || state->projection == nullptr) {
+    fprintf(stderr, "  projection=null\n");
     return;
   }
   const std::string lookup_key =
       MakeSlabLookupKey(db->DefaultColumnFamily()->GetID(), key);
-  const SlabKeyHash hash = SlabHash(lookup_key, engine->handle_states()->hash_seed());
+  const SlabKeyHash hash =
+      SlabHash(lookup_key, engine->options().slab_hash_seed);
 
-  if (state->handle->index != nullptr) {
-    const HandleProbe probe = state->handle->index->ProbeHandle(hash);
-    fprintf(stderr, "  handle probe_kind=%d handle=%u trust=%d shift=%llu\n",
+  const RouteProjection& projection = *state->projection;
+  if (projection.cuckoo != nullptr) {
+    const HandleProbe probe = projection.cuckoo->ProbeHandle(hash);
+    fprintf(stderr, "  handle probe_kind=%d handle=%u trust=%d\n",
             static_cast<int>(probe.kind), static_cast<unsigned>(probe.handle),
-            state->trust_state == RouteTrustState::kAvailable ? 1 : 0,
-            static_cast<unsigned long long>(state->sink_shift));
+            state->trust_state == RouteTrustState::kAvailable ? 1 : 0);
 
     if (probe.kind == HandleProbe::Kind::kExactHit ||
         probe.kind == HandleProbe::Kind::kCandidate) {
-      if (state->handle->locator != nullptr) {
-        const HandleLocatorEntry& loc = state->handle->locator->Get(probe.handle);
+      if (projection.location != nullptr &&
+          projection.location->locator != nullptr) {
+        const HandleLocatorEntry& loc =
+            projection.location->locator->Get(probe.handle);
         fprintf(stderr, "  locator file=%llu state=%d generation=%llu\n",
                 static_cast<unsigned long long>(loc.file_number),
                 static_cast<int>(loc.state),
@@ -86,10 +88,10 @@ void DumpFailedKey(DB* db, const std::string& key) {
       }
     }
   } else {
-    fprintf(stderr, "  handle index=null (untrusted or deferred)\n");
+    fprintf(stderr, "  projection cuckoo=null (untrusted or deferred)\n");
   }
   // Where does the full-L0 oracle find the key (if anywhere)? Distinguishes
-  // a wrong KSE location from genuinely missing data.
+  // a wrong route/handle location from genuinely missing data.
   {
     ColumnFamilyData* cfd =
         static_cast_with_check<ColumnFamilyHandleImpl>(
@@ -171,14 +173,6 @@ Options MakeOptions(const std::string& /*path*/) {
       oracle != nullptr && std::string(oracle) == "1") {
     o.epoch_slab_options.verify_against_full_l0_oracle = true;
   }
-  // EPOCH_PRESTAGE=1 routes every flush through the PreStage buffer instead
-  // of the direct stage-0 partition split (docs/prestage_buffer_design.md).
-  // A small C0 forces predictive/blocking growth under the concurrent load.
-  if (const char* prestage = getenv("EPOCH_PRESTAGE");
-      prestage != nullptr && std::string(prestage) == "1") {
-    o.epoch_slab_options.enable_epoch_prestage_buffer = true;
-    o.epoch_slab_options.prestage_cuckoo_initial_capacity = 1 << 16;
-  }
   return o;
 }
 
@@ -245,17 +239,54 @@ void PrintSlabStats(DB* db, const char* phase) {
   if (engine != nullptr) {
     const auto m = engine->GetMetrics();
     fprintf(stderr,
-            "prestage stats phase=%s visible_ssts=%llu scatters=%llu "
-            "seals=%llu predictive_growth=%llu blocking_growth=%llu "
-            "capacity=%llu entries=%llu\n",
+            "lookup stats phase=%s clean=%llu dirty_fallback=%llu "
+            "untrusted_fallback=%llu fallback_sst_probes=%llu "
+            "cuckoo_hit=%llu clean_miss=%llu authoritative_miss=%llu trust_insert=%llu "
+            "trust_dirty=%llu admission=%llu rebuild=%llu\n",
             phase,
-            static_cast<unsigned long long>(m.prestage_visible_sst_count),
-            static_cast<unsigned long long>(m.prestage_scatter_count),
-            static_cast<unsigned long long>(m.prestage_seal_count),
-            static_cast<unsigned long long>(m.prestage_predictive_growth),
-            static_cast<unsigned long long>(m.prestage_blocking_growth),
-            static_cast<unsigned long long>(m.prestage_capacity),
-            static_cast<unsigned long long>(m.prestage_entries));
+            static_cast<unsigned long long>(m.get_partial_clean_lookup),
+            static_cast<unsigned long long>(m.get_partial_dirty_fallback),
+            static_cast<unsigned long long>(m.get_untrusted_fallback),
+            static_cast<unsigned long long>(m.get_fallback_sst_probes),
+            static_cast<unsigned long long>(m.get_cuckoo_hit),
+            static_cast<unsigned long long>(m.get_probe_clean_miss),
+            static_cast<unsigned long long>(m.get_authoritative_miss),
+            static_cast<unsigned long long>(m.trust_loss_insert_failure),
+            static_cast<unsigned long long>(m.trust_loss_dirty_threshold),
+            static_cast<unsigned long long>(m.capacity_admission_failure),
+            static_cast<unsigned long long>(m.rebuild_success));
+    auto snap = engine->current_snapshot();
+    uint64_t available = 0, partial = 0, untrusted = 0, cuckoo = 0,
+             loc_complete = 0, range_complete = 0, dirty = 0,
+             dirty_pairs = 0, entries = 0, buckets = 0;
+    for (uint64_t route = 0; route < snap->route_count(); ++route) {
+      const RouteState* rs = snap->route_state(route);
+      if (rs == nullptr || rs->projection == nullptr) { ++untrusted; continue; }
+      if (rs->projection->cuckoo != nullptr) ++cuckoo;
+      if (rs->projection->dirty_buckets != nullptr) {
+        dirty += rs->projection->dirty_buckets->PopCount();
+        dirty_pairs += rs->projection->dirty_buckets->FailedPairCount();
+      }
+      entries += rs->projection->cuckoo != nullptr
+                     ? rs->projection->cuckoo->NumEntries()
+                     : 0;
+      buckets += rs->projection->cuckoo != nullptr
+                     ? rs->projection->cuckoo->bucket_count()
+                     : 0;
+      if (rs->projection->location_complete()) ++loc_complete;
+      if (rs->projection->range_complete()) ++range_complete;
+      switch (rs->projection->trust) {
+        case RouteTrustState::kAvailable: ++available; break;
+        case RouteTrustState::kPartiallyUntrusted: ++partial; break;
+        case RouteTrustState::kUntrusted: ++untrusted; break;
+      }
+    }
+    fprintf(stderr, "route trust phase=%s available=%llu partial=%llu untrusted=%llu cuckoo=%llu loc=%llu range=%llu dirty=%llu dirty_pairs=%llu entries=%llu buckets=%llu\n",
+            phase, (unsigned long long)available, (unsigned long long)partial,
+            (unsigned long long)untrusted, (unsigned long long)cuckoo,
+            (unsigned long long)loc_complete, (unsigned long long)range_complete,
+            (unsigned long long)dirty, (unsigned long long)dirty_pairs,
+            (unsigned long long)entries, (unsigned long long)buckets);
   }
 }
 
@@ -400,6 +431,10 @@ bool DeleteSubset(DB* db, std::vector<char>& alive, uint64_t key_count,
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (const char* exact = getenv("EPOCH_STATS_EXACT");
+      exact != nullptr && std::string(exact) == "1") {
+    SetEpochGetStatsSamplingShift(0);
+  }
   const uint64_t key_count = argc > 1 ? strtoull(argv[1], nullptr, 10)
                                       : kDefaultKeyCount;
   const int thread_count = argc > 2 ? atoi(argv[2]) : kDefaultThreads;
@@ -443,7 +478,14 @@ int main(int argc, char** argv) {
         const std::string key = FixedField("key", key_id);
         const std::string value = FixedField("value", key_id);
         Status ps = db->Put(WriteOptions(), key, value);
-        if (!ps.ok() || !CheckGet(db.get(), key, value, key_id, "immediate")) {
+        if (!ps.ok()) {
+          fprintf(stderr, "FAIL immediate put op=%llu key=%s status=%s\n",
+                  static_cast<unsigned long long>(key_id), key.c_str(),
+                  ps.ToString().c_str());
+          failed.store(true);
+          return;
+        }
+        if (!CheckGet(db.get(), key, value, key_id, "immediate")) {
           failed.store(true);
           return;
         }
@@ -476,6 +518,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "FAIL final flush: %s\n", s.ToString().c_str());
     return 1;
   }
+  PrintSlabStats(db.get(), "post_flush_immediate");
+  if (!ProbeAll(db.get(), expected, alive, "post_flush_scan")) return 1;
+  PrintSlabStats(db.get(), "post_flush_after_reads");
   for (int i = 0; i < 60; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
   }
@@ -505,6 +550,7 @@ int main(int argc, char** argv) {
   }
   if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
   if (!ProbeAll(db.get(), expected, alive, "overwrite3_scan")) return 1;
+  PrintSlabStats(db.get(), "pre_drain");
   // Drain epoch carries before closing so the reopened DB starts from a
   // settled bottom state instead of a giant physical L0.
   {

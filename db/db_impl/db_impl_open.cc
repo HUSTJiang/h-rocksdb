@@ -12,6 +12,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/epoch/epoch_engine.h"
+#include "db/epoch/epoch_config.h"
 #include "db/periodic_task_scheduler.h"
 #include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
@@ -318,7 +319,8 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
   return Status::OK();
 }
 
-Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
+Status DBImpl::NewDB(std::vector<std::string>* new_filenames,
+                     const std::string* epoch_config) {
   VersionEdit new_db;
   Status s = SetIdentityFile(env_, dbname_);
   if (!s.ok()) {
@@ -333,6 +335,7 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
   uint64_t new_log_number = std::max(2UL, logfile_number_);
   new_db.SetNextFile(new_log_number);
   new_db.SetLastSequence(0);
+  if (epoch_config != nullptr) new_db.SetEpochConfig(*epoch_config);
 
   ROCKS_LOG_INFO(immutable_db_options_.info_log, "Creating manifest 1 \n");
   const std::string manifest = DescriptorFileName(dbname_, 1);
@@ -497,7 +500,21 @@ Status DBImpl::Recover(
     }
     if (s.IsNotFound()) {
       if (immutable_db_options_.create_if_missing) {
-        s = NewDB(&files_in_dbname);
+        std::string epoch_config;
+        const std::string* epoch_config_ptr = nullptr;
+        if (epoch_slab_options_.enable_epoch_system) {
+          if (column_families.empty() ||
+              column_families.front().options.comparator == nullptr) {
+            return Status::InvalidArgument(
+                "epoch config requires the default column family");
+          }
+          s = epoch::EncodeEpochConfig(
+              0, epoch_slab_options_,
+              *column_families.front().options.comparator, &epoch_config);
+          if (!s.ok()) return s;
+          epoch_config_ptr = &epoch_config;
+        }
+        s = NewDB(&files_in_dbname, epoch_config_ptr);
         is_new_db = true;
         if (!s.ok()) {
           return s;
@@ -604,17 +621,29 @@ Status DBImpl::Recover(
           "enable_slab_secondary_cache requires Phase 2 implementation; "
           "only kFullyResident mode is available in Phase 1");
     }
+    // The epoch writer publishes through the flush commit hooks wired into
+    // MemTableList::TryInstallMemtableFlushResults. Atomic flush installs
+    // through a separate path (InstallMemtableAtomicFlushResults) that
+    // bypasses those hooks, which would silently skip epoch publication
+    // (docs/write_path_sst_lifecycle_refactor_design.md section 17).
+    if (immutable_db_options_.atomic_flush) {
+      return Status::InvalidArgument(
+          "atomic_flush is not supported by the epoch-slab engine");
+    }
     ColumnFamilyData* default_cfd =
         versions_->GetColumnFamilySet()->GetDefault();
     epoch_engine_ = std::make_unique<ROCKSDB_NAMESPACE::epoch::EpochEngine>(
         this, default_cfd, epoch_slab_options_);
-    auto replay_it = versions_->GetEpochReplayRecords().find(
+    const auto config_it = versions_->GetEpochConfigs().find(
         default_cfd->GetID());
-    std::vector<ROCKSDB_NAMESPACE::epoch::EpochManifestRecord> replay;
-    if (replay_it != versions_->GetEpochReplayRecords().end()) {
-      replay = replay_it->second;
+    if (config_it == versions_->GetEpochConfigs().end()) {
+      return Status::Corruption("epoch config is missing from Manifest");
     }
-    s = epoch_engine_->Recover(replay);
+    s = epoch::ValidateEpochConfig(config_it->second, default_cfd->GetID(),
+                                   epoch_slab_options_,
+                                   *default_cfd->user_comparator());
+    if (!s.ok()) return s;
+    s = epoch_engine_->Recover();
     if (!s.ok()) {
       return s;
     }
@@ -1701,7 +1730,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
 
   // Epoch-managed column family: stage the memtable through the epoch flush
   // path instead of a vanilla BuildTable, so the outputs enter the epoch
-  // view (stage slots / PreStage slots, route KSE, Manifest records) in the
+  // view (stage slots and route projections) in the
   // same atomic recovery edit. A vanilla install here would leave the keys
   // invisible to the epoch read path, and a later reclaim would unlink
   // live data.
@@ -2174,20 +2203,13 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     s = impl->LogAndApplyForRecovery(recovery_ctx);
   }
   if (s.ok() && impl->epoch_engine_ != nullptr) {
-    // Adopt Version-L0 SSTs that no epoch structure references (e.g. files
-    // built by a pre-fix recovery flush): index them into stage-0 slots so
-    // the epoch read path sees them, and retire the originals in the same
-    // atomic edit. Runs after the recovery LogAndApply so the Version
-    // already contains every recovery install.
-    VersionEdit adopt_edit;
-    s = impl->epoch_engine_->AdoptUnindexedL0Files(&adopt_edit);
-    if (s.ok() && (adopt_edit.HasEpochSlabRecords() ||
-                   !adopt_edit.GetNewFiles().empty() ||
-                   !adopt_edit.GetDeletedFiles().empty())) {
+    VersionEdit finalize_edit;
+    s = impl->epoch_engine_->FinalizeRecovery(&finalize_edit);
+    if (s.ok() && !finalize_edit.GetDeletedFiles().empty()) {
       ColumnFamilyData* default_cfd =
           impl->versions_->GetColumnFamilySet()->GetDefault();
       s = impl->versions_->LogAndApply(
-          default_cfd, *default_cfd->GetLatestMutableCFOptions(), &adopt_edit,
+          default_cfd, *default_cfd->GetLatestMutableCFOptions(), &finalize_edit,
           &impl->mutex_, impl->directories_.GetDbDir());
     }
   }

@@ -17,25 +17,30 @@
 // published index is never mutated in place.
 //
 // Storage, probing, relocation, stash and COW chunk publication are provided
-// by the shared Cuckoo32Core; this wrapper adds the handle payload semantics
-// and the exact collision-group side directory.
+// by the shared Cuckoo32Core; this wrapper adds the handle payload semantics.
 //
-// Collision handling (design section 5.1): keys sharing a CollisionGroupId
-// are moved out of the main table into the exact side directory keyed by
-// (group, 128-bit key identity) -> handle, so every member keeps a direct
-// lookup. A group discovered incrementally whose pre-existing member's
-// identity cannot be recovered from the 24-bit slot enters `pending_groups`
-// instead: both of its buckets are published dirty, queries touching the pair
-// fall back, and the next full build (rebase / trust rebuild / recovery)
-// recomputes all group ids from the canonical live-key image and resolves
-// the group.
+// Write semantics (D-004 simple model):
+//   upsert - blind newest-wins replace: a fingerprint-matching entry in the
+//            candidate pair is overwritten unconditionally (a true 2^-30
+//            collision resolves to the newest writer; the SST-level full-key
+//            check keeps reads correct via fallback). Otherwise the key is
+//            inserted; a physically full pair reports an InsertFailure whose
+//            two buckets the caller must publish dirty.
+//   remove - tombstone seal (D-003): a fingerprint-matching entry is
+//            overwritten with the marker payload (fp, code 1); keys with no
+//            entry are skipped (no marker is inserted for an absent key).
+//            A remove naming a non-null handle seals only the entry carrying
+//            that handle (precise (fp, h) delete, sink merge pass).
+//            Markers are never deleted by sink/shift paths; a later upsert
+//            overwrites them and merge reseal drops them with the tombstone.
+// There is no exact/pending side directory, no per-key liveness callback,
+// and no per-pair dirt beyond insertion failures: every probe is answered
+// from the physical table alone.
 
 #pragma once
 
 #include <cassert>
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -61,8 +66,17 @@ class RouteHandleIndex {
     bool remove = false;
   };
 
+  // A compact Cuckoo evidence entry.  Placement and stash identity are
+  // derived only from the 5B side-block identity; full user keys are not
+  // required for resident re-layout or a unique fresh-build candidate.
+  struct CompactChange {
+    uint16_t fingerprint = 0;
+    uint16_t aux = 0;
+    Handle handle = kHandleNull;
+  };
+
   // One attributable insertion failure (design section 5.2, same contract as
-  // the KSE route table): the candidate bucket pair b1/b2 of the key that
+  // the route Cuckoo table): the candidate bucket pair b1/b2 of the key that
   // could not be inserted. Both buckets must be marked dirty, because the
   // failure proves that the whole candidate group cannot safely represent
   // the key.
@@ -72,18 +86,14 @@ class RouteHandleIndex {
     uint64_t second_bucket = 0;
   };
 
-  // Result of one group-aware probe. `kind` classifies the authority:
-  //   kPhysical     - no side-directory group for this (fingerprint, pair);
-  //                   the main table is authoritative (hit or miss).
-  //   kExactGroup   - the group is fully resolved; the side directory is
-  //                   authoritative (hit or miss).
-  //   kPendingGroup - the group was discovered incrementally and is not yet
-  //                   built; `found` is always false and the caller must
-  //                   take the route-local fallback.
+  // Result of one physical probe. The main table is always authoritative:
+  // a fingerprint hit is a candidate (the SST-level full-key check decides,
+  // markers included) and a miss is a clean miss.
   struct GroupProbe {
-    enum class Kind : uint8_t { kPhysical = 0, kExactGroup = 1, kPendingGroup = 2 };
+    enum class Kind : uint8_t { kPhysical = 0 };
     Kind kind = Kind::kPhysical;
     bool found = false;
+    // Stored handle; kHandleNull when the hit entry is a tombstone marker.
     Handle handle = kHandleNull;
   };
 
@@ -93,19 +103,6 @@ class RouteHandleIndex {
     // the first one. Remaining changes are still applied after a failure so
     // the dirty marking covers exactly the keys that are missing.
     std::vector<InsertFailure>* failures = nullptr;
-    // Collects the CollisionGroupId of every collision group discovered
-    // incrementally whose pre-existing member's identity is unknown. The
-    // caller must publish the group's two buckets dirty
-    // (PartiallyUntrusted) until a full build resolves the group.
-    std::vector<CollisionGroupId>* pending_discovered = nullptr;
-    // Canonical-key-log liveness: returns true and the key's latest live
-    // handle when the key is currently live in the route's canonical state.
-    // Consulted only when a change is ambiguous (a physical
-    // fingerprint-matching entry sits in the key's candidate pair and no
-    // group exists), which is a rare event; the implementation is expected
-    // to scan the canonical image at most once per batch and memoize.
-    const std::function<bool(const std::string& key, Handle* handle)>* is_live =
-        nullptr;
   };
 
   RouteHandleIndex(uint64_t hash_seed, uint64_t reserve_entries = 0);
@@ -118,54 +115,68 @@ class RouteHandleIndex {
   // actually changes; the published index is never mutated in place.
   std::shared_ptr<RouteHandleIndex> Clone() const;
 
-  // Group-aware lookup (alias of Probe; kept for call-site symmetry with
-  // the KSE route table).
+  // Group-aware lookup, mirroring the route Cuckoo probe contract so both
+  // planes classify a candidate the same way.
   GroupProbe Lookup(const Slice& key, const SlabKeyHash& hash) const;
-  // Spec probe API (design section 13.1): classifies exact/candidate/miss
-  // authority for the handle read path.
+  // Spec probe API (design section 13.1): classifies candidate/miss
+  // authority for the handle read path. A tombstone-marker hit reports
+  // kUntrusted so the caller falls back to the SST-level arbitration.
   HandleProbe ProbeHandle(const SlabKeyHash& hash) const;
   HandleProbe ProbeHandle(const SlabKeyHash& hash, uint64_t b1,
                           uint64_t b2) const;
   Status Apply(const std::vector<Change>& changes);
+  Status ApplyCompact(const std::vector<CompactChange>& changes,
+                      ApplyContext* ctx = nullptr);
   // Full-featured batch application; see ApplyContext. Upserts and removes
-  // may share one batch: an upsert-then-remove of the same key deletes
-  // exactly the entry the batch placed (the implementation tracks in-batch
-  // placements alongside the canonical log for ownership).
+  // may share one batch: upserts of the same key collapse to the last
+  // version, removes are applied in order, and an upsert-then-remove of the
+  // same key seals exactly the entry the batch placed (the replace lands
+  // first, the marker second). A remove with a null handle seals blindly;
+  // a remove naming a handle seals only the entry carrying that handle.
   Status Apply(const std::vector<Change>& changes, ApplyContext* ctx);
+  // Live (non-marker) entries: NumEntries() - MarkerSlots() == O(live
+  // non-bottom keys). Markers are cuckoo-level tombstones (D-003): they
+  // occupy slots until a rebuild drops them, exactly like LSM tombstones
+  // occupy SST space until compaction. This counter keeps the logical size
+  // honest without scanning.
+  uint64_t MarkerSlots() const { return marker_slots_; }
+  // Incremental sink retire: for every compact identity (fingerprint, aux)
+  // sealed by a consumed bottom-entering input file, probe only that
+  // identity's candidate bucket pair (and stash cell) and drop the resident
+  // entry when its locator handle is one of `retired`. The handle recorded in
+  // the side block is a per-file witness, not necessarily the handle the
+  // resident entry carries (a scatter output may collapse several consumed
+  // handles onto one file), so the caller-supplied retired set is the
+  // authority. There is no bucket/slot sweep, no per-key reverse lookup and
+  // no SST rescan. Returns the number of removed slots. Never fails; an empty
+  // set (or a zero-capacity table) removes nothing.
+  uint64_t RemoveCompactHandles(const std::vector<CompactChange>& handles,
+                                const std::set<Handle>& retired);
   uint64_t NumEntries() const { return core_.NumEntries(); }
   // Declared logical entry capacity of this table generation (the
   // reserve_entries value it was constructed with).
   uint64_t Capacity() const { return capacity_; }
   uint64_t bucket_count() const { return core_.bucket_count(); }
-  // Candidate buckets b1 = FirstBucket(hash.low64),
-  // b2 = AlternateBucket(b1, fingerprint).
+  // Candidate buckets b1 = FirstBucket(MixHint(aux + salt')) (D-001: aux-derived
+  // so the bucket position carries identity and a 5B side block (fp + aux)
+  // rebuilds placement under any bucket count), b2 = AlternateBucket(b1,
+  // fingerprint).
   void CandidateBuckets(const SlabKeyHash& hash, uint64_t* b1,
                         uint64_t* b2) const;
-  // CollisionGroupId of a key under this table generation.
-  CollisionGroupId CollisionGroup(const SlabKeyHash& hash) const;
+  // Candidate buckets for a (fingerprint, aux) pair under an explicit bucket
+  // count, without a resident index (side-block sealing / recovery when the
+  // route table is not funded). Bit-identical to CandidateBuckets on a table
+  // of this size (same FastRange64/MixHint formulas as Cuckoo32Core); a zero
+  // bucket count yields (0, 0).
+  static void CandidateBucketsFor(uint64_t bucket_count, uint16_t fingerprint,
+                                   uint16_t aux, uint64_t* b1, uint64_t* b2);
   uint64_t EstimatedBytes() const;
   // Main-table slot bytes: 3 bytes per slot (24-bit packed entries).
   uint64_t SlotBytes() const { return core_.slot_count() * kHandleEntryBytes; }
   uint64_t SlotCount() const { return core_.slot_count(); }
   uint64_t StashEntries() const { return core_.StashEntries(); }
-  // Number of fully-resolved collision groups (exact side directory).
-  uint64_t ExactGroupCount() const {
-    return collision_data_->exact_groups.size();
-  }
-  // Number of collision groups discovered but not yet resolved.
-  uint64_t PendingGroupCount() const {
-    return collision_data_->pending_groups.size();
-  }
-  // Total live keys held in the exact side directory.
-  uint64_t ExactGroupKeyCount() const {
-    uint64_t count = 0;
-    for (const auto& group : collision_data_->exact_groups) {
-      count += group.second.size();
-    }
-    return count;
-  }
-  // Group-aware probe used by the read plane: one lookup that also
-  // classifies which structure is authoritative (see GroupProbe).
+  // Physical probe used by the read plane: one lookup against the main
+  // table, which is always authoritative (see GroupProbe).
   GroupProbe Probe(const SlabKeyHash& hash) const;
   // Probe() with the two candidate buckets precomputed by the caller (they
   // were already needed for the dirty-bitset check); avoids recomputing
@@ -179,54 +190,34 @@ class RouteHandleIndex {
 
   uint16_t Fingerprint(uint64_t high64) const;
   static uint32_t Pack(uint16_t fingerprint, Handle handle) {
-    // Handle 0 is never stored (null); the wire code is handle + 1 so the
-    // all-zero slot keeps meaning "empty".
     assert(handle != kHandleNull && handle <= kHandleMax);
     return HandleCuckooTraits::Pack(fingerprint, EncodeHandleCode(handle));
+  }
+  // Tombstone-seal payload (D-003): fingerprint + marker code 1. Unpacks to
+  // kHandleNull via DecodeHandleCode, so readers see a null handle.
+  static uint32_t MarkerPayload(uint16_t fingerprint) {
+    return HandleCuckooTraits::Pack(
+        fingerprint, static_cast<uint8_t>(kHandleCodeMarker));
+  }
+  static bool IsMarkerPayload(uint32_t entry) {
+    return entry != 0 &&
+           HandleCuckooTraits::CodeOf(entry) ==
+               static_cast<uint8_t>(kHandleCodeMarker);
   }
   static Handle UnpackHandle(uint32_t entry) {
     return DecodeHandleCode(HandleCuckooTraits::CodeOf(entry));
   }
   static uint32_t Signature(const SlabKeyHash& hash);
+  static uint32_t CompactSignature(uint16_t fingerprint, uint16_t aux);
   bool FindPayload(const SlabKeyHash& hash, uint16_t fingerprint,
                    uint64_t* slot_index, bool* in_stash) const;
   bool FindPayloadBuckets(const SlabKeyHash& hash, uint16_t fingerprint,
                           uint64_t b1, uint64_t b2, uint64_t* slot_index,
                           bool* in_stash) const;
-  // Scans the two candidate buckets for a physically stored entry with the
-  // given fingerprint. Stash entries are signature-addressed and therefore
-  // never ambiguous; they are deliberately excluded.
-  bool FindBucketFingerprintEntry(const CollisionGroupId& group,
-                                  uint64_t* slot_index) const;
-  // Scans the overflow stash for fingerprint-matching entries. Returns the
-  // index of the first one whose stored handle is not in `owned_handles`, or
-  // -1 when every matching stash entry belongs to a known member (or there
-  // is none).
-  int FindUnownedStashFingerprintEntry(
-      const CollisionGroupId& group,
-      const std::set<Handle>& owned_handles) const;
-
-  // The side directory is immutable after publication (shared_ptr swap), so
-  // readers never race a writer's map mutations. Normal entries remain
-  // exactly one 24-bit payload (fingerprint16 + handle_code8).
-  struct CollisionData {
-    // Fully-resolved groups: every live member of the group is held here
-    // with its latest handle; no physical slot carries a group member.
-    std::map<CollisionGroupId, std::map<std::string, Handle>> exact_groups;
-    // Groups discovered incrementally whose pre-existing member's identity
-    // is not recoverable. The physical member stays resident; the
-    // discovering keys are not placed; both buckets are published dirty.
-    std::set<CollisionGroupId> pending_groups;
-  };
-  std::shared_ptr<const CollisionData> collision_data_ =
-      std::make_shared<const CollisionData>();
-  // Inline cache of !pending_groups.empty() || !exact_groups.empty(),
-  // maintained at every publication point. The read hot path tests this
-  // single byte instead of chasing the side-directory heap object.
-  bool has_collision_groups_ = false;
 
   uint64_t hash_seed_ = 0;
   uint64_t capacity_ = 0;
+  uint64_t marker_slots_ = 0;
   Core core_;
 };
 
