@@ -81,10 +81,21 @@ void ResetEpochLookupFileCalls();
 uint64_t EpochFallbackGets();
 void ResetEpochFallbackGets();
 
-// Get fast-path rdtsc stage profiler (enabled with EPOCH_GET_PROF=1).
-bool EpochGetProfEnabled();
-uint64_t EpochGetProfStart();
-void EpochGetProfTotal(uint64_t t0);
+// Get fast-path rdtsc stage profiler. The per-Get hooks are inline no-ops
+// unless the library is built with -DEPOCH_GET_PROF_BUILD, so the steady
+// state pays no out-of-line call around EpochEngine::Get.
+#if defined(EPOCH_GET_PROF_BUILD) || defined(EPOCH_GET_PROF)
+bool EpochGetProfEnabledImpl();
+uint64_t EpochGetProfStartImpl();
+void EpochGetProfTotalImpl(uint64_t t0);
+inline bool EpochGetProfEnabled() { return EpochGetProfEnabledImpl(); }
+inline uint64_t EpochGetProfStart() { return EpochGetProfStartImpl(); }
+inline void EpochGetProfTotal(uint64_t t0) { EpochGetProfTotalImpl(t0); }
+#else
+inline bool EpochGetProfEnabled() { return false; }
+inline uint64_t EpochGetProfStart() { return 0; }
+inline void EpochGetProfTotal(uint64_t /*t0*/) {}
+#endif
 std::string EpochGetProfReport();
 
 // Observability (docs/epoch_get_and_cuckoo_capacity_design.md section 14).

@@ -404,6 +404,35 @@ void EpochSnapshot::SetRouteState(uint64_t route,
   routes_ = std::move(routes);
 }
 
+void EpochSnapshot::RefreshReadViews() const {
+  read_views_.clear();
+  read_views_.resize(route_count_);
+  for (uint64_t route = 0; route < route_count_; ++route) {
+    RouteReadView& view = read_views_[route];
+    const RouteState* state = route_state(route);
+    if (state == nullptr) continue;
+    view.route_present = true;
+    const RouteProjection* projection = state->projection.get();
+    if (projection == nullptr) {
+      view.trust = static_cast<uint8_t>(state->trust_state);
+      view.dirty = state->dirty_buckets.get();
+      continue;
+    }
+    view.cuckoo = projection->cuckoo.get();
+    view.locator = projection->location != nullptr
+                       ? projection->location->locator.get()
+                       : nullptr;
+    view.dirty = projection->dirty_buckets.get();
+    view.range = projection->range.get();
+    view.trust = static_cast<uint8_t>(projection->trust);
+    view.point_fast_path = projection->point_fast_path();
+    view.location_complete = projection->location_complete();
+    view.range_complete = projection->range_complete();
+    view.has_range_fragments =
+        projection->range != nullptr && !projection->range->fragments.empty();
+  }
+}
+
 void EpochSnapshot::EnsureLevelsUnique() {
   if (!levels_.unique()) {
     RecordCowCopy(&CowSnapshotStats::levels_copied);
