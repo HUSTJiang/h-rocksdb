@@ -581,6 +581,10 @@ DEFINE_int64(cache_size, 8 << 20,  // 8MB
 DEFINE_bool(epoch_slab, false,
             "Enable Epoch Slab mode (mutually exclusive with leveling).");
 
+DEFINE_bool(epoch_gaussdb_route, false,
+            "Epoch Slab: route keys by the GaussDB index-key metadata prefix "
+            "(first 8 bytes = db_id + table_id, 4 bytes each).");
+
 DEFINE_int32(cache_numshardbits, -1,
              "Number of shards for the block cache"
              " is 2 ** cache_numshardbits. Negative means use default settings."
@@ -3291,7 +3295,156 @@ class Benchmark {
     return base_name + std::to_string(id);
   }
 
+  // GaussDB route mode writes every benchmark operation to the CF named
+  // "index" (docs/epoch_gaussdb_route_design.md). Verify that the epoch
+  // engine is active on that CF only, that the default CF stayed untouched,
+  // and that the index CF matches the truth DB key for key. The truth DB is
+  // expected to be filled natively (same flags without --epoch_slab), so the
+  // comparison also proves the epoch layout is content-preserving.
+  void VerifyGaussdbIndexFromDB(std::string& truth_db_name) {
+    auto* impl = static_cast<DBImpl*>(db_.db);
+    if (db_.cfh.empty() || db_.cfh[0] == nullptr) {
+      fprintf(stderr, "verify gaussdb: index column family handle missing\n");
+      exit(1);
+    }
+    ColumnFamilyHandle* db_index = db_.cfh[0];
+    ColumnFamilyHandle* db_default = db_.db->DefaultColumnFamily();
+    if (FLAGS_epoch_slab) {
+      auto* engine = impl->epoch_engine();
+      if (engine == nullptr) {
+        fprintf(stderr, "verify gaussdb: epoch engine is not active\n");
+        exit(1);
+      }
+      if (engine->column_family()->GetName() != "index") {
+        fprintf(stderr, "verify gaussdb: engine manages column family '%s'\n",
+                engine->column_family()->GetName().c_str());
+        exit(1);
+      }
+      if (engine->column_family()->GetID() != db_index->GetID()) {
+        fprintf(stderr, "verify gaussdb: engine manages CF id %u, index is %u\n",
+                engine->column_family()->GetID(), db_index->GetID());
+        exit(1);
+      }
+      // Only the index CF may carry a persisted epoch config.
+      const auto& epoch_configs = impl->TEST_EpochConfigs();
+      if (epoch_configs.count(db_index->GetID()) == 0) {
+        fprintf(stderr, "verify gaussdb: index CF has no epoch config\n");
+        exit(1);
+      }
+      if (epoch_configs.count(db_default->GetID()) != 0) {
+        fprintf(stderr, "verify gaussdb: default CF carries an epoch config\n");
+        exit(1);
+      }
+    }
+
+    ReadOptions ro;
+    ro.total_order_seek = true;
+    // Only the index CF may hold data.
+    int64_t default_keys = 0;
+    {
+      std::unique_ptr<Iterator> it(db_.db->NewIterator(ro, db_default));
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        ++default_keys;
+      }
+    }
+    if (default_keys != 0) {
+      fprintf(stderr, "verify gaussdb: default CF holds %" PRIi64 " keys\n",
+              default_keys);
+      exit(1);
+    }
+
+    std::vector<ColumnFamilyDescriptor> cf_descs = {
+        ColumnFamilyDescriptor(ROCKSDB_NAMESPACE::kDefaultColumnFamilyName,
+                               ColumnFamilyOptions(open_options_)),
+        ColumnFamilyDescriptor("index", ColumnFamilyOptions(open_options_))};
+    std::vector<ColumnFamilyHandle*> truth_handles;
+    DB* truth_raw = nullptr;
+    Status s = DB::OpenForReadOnly(open_options_, truth_db_name, cf_descs,
+                                   &truth_handles, &truth_raw);
+    if (!s.ok()) {
+      fprintf(stderr, "open error: %s\n", s.ToString().c_str());
+      exit(1);
+    }
+    std::unique_ptr<DB> truth_db(truth_raw);
+    ColumnFamilyHandle* truth_index = truth_handles[1];
+
+    int64_t truth_keys = 0;
+    int64_t checked = 0;
+    std::unique_ptr<Iterator> truth_iter(
+        truth_db->NewIterator(ro, truth_index));
+    for (truth_iter->SeekToFirst(); truth_iter->Valid(); truth_iter->Next()) {
+      ++truth_keys;
+      std::string value;
+      s = db_.db->Get(ro, db_index, truth_iter->key(), &value);
+      if (!s.ok() || Slice(value) != truth_iter->value()) {
+        const Slice expected = truth_iter->value();
+        size_t diff = 0;
+        while (diff < std::min(value.size(), expected.size()) &&
+               value[diff] == expected[diff]) {
+          ++diff;
+        }
+        fprintf(stderr,
+                "verify gaussdb: point Get mismatch for key %s: %s "
+                "(expected %zu bytes, actual %zu bytes, first diff at %zu)\n",
+                truth_iter->key().ToString(true).c_str(),
+                s.ToString().c_str(), expected.size(), value.size(), diff);
+        fprintf(stderr, "  expected[0..8]=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                static_cast<unsigned char>(expected[0]),
+                static_cast<unsigned char>(expected[1]),
+                static_cast<unsigned char>(expected[2]),
+                static_cast<unsigned char>(expected[3]),
+                static_cast<unsigned char>(expected[4]),
+                static_cast<unsigned char>(expected[5]),
+                static_cast<unsigned char>(expected[6]),
+                static_cast<unsigned char>(expected[7]));
+        fprintf(stderr, "  actual[0..8]=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                static_cast<unsigned char>(value[0]),
+                static_cast<unsigned char>(value[1]),
+                static_cast<unsigned char>(value[2]),
+                static_cast<unsigned char>(value[3]),
+                static_cast<unsigned char>(value[4]),
+                static_cast<unsigned char>(value[5]),
+                static_cast<unsigned char>(value[6]),
+                static_cast<unsigned char>(value[7]));
+        exit(1);
+      }
+      ++checked;
+    }
+    std::unique_ptr<Iterator> db_iter(db_.db->NewIterator(ro, db_index));
+    std::unique_ptr<Iterator> truth_iter2(
+        truth_db->NewIterator(ro, truth_index));
+    for (db_iter->SeekToFirst(), truth_iter2->SeekToFirst(); db_iter->Valid();
+         db_iter->Next(), truth_iter2->Next()) {
+      if (!truth_iter2->Valid() || truth_iter2->key() != db_iter->key() ||
+          truth_iter2->value() != db_iter->value()) {
+        fprintf(stderr,
+                "verify gaussdb: index CF differs from truth at key %s\n",
+                db_iter->key().ToString(true).c_str());
+        exit(1);
+      }
+    }
+    if (truth_iter2->Valid()) {
+      fprintf(stderr, "verify gaussdb: index CF is missing truth keys\n");
+      exit(1);
+    }
+    if (truth_keys == 0) {
+      fprintf(stderr, "verify gaussdb: truth DB index CF is empty\n");
+      exit(1);
+    }
+    for (auto* handle : truth_handles) {
+      delete handle;
+    }
+    fprintf(stdout,
+            "verify gaussdb: epoch_engine=%s cf=index default_cf_keys=0 "
+            "index_keys=%" PRIi64 " checked=%" PRIi64 " PASS\n",
+            FLAGS_epoch_slab ? "active" : "off", truth_keys, checked);
+  }
+
   void VerifyDBFromDB(std::string& truth_db_name) {
+    if (FLAGS_epoch_gaussdb_route) {
+      VerifyGaussdbIndexFromDB(truth_db_name);
+      return;
+    }
     DBWithColumnFamilies truth_db;
     auto s = DB::OpenForReadOnly(open_options_, truth_db_name, &truth_db.db);
     if (!s.ok()) {
@@ -5052,6 +5205,9 @@ class Benchmark {
       // The packed-12 layout creates avoidable false-positive direct hits,
       // which then pay the correctness fallback path on multi-layer reads.
       opts->epoch_slab_options.slab_align_tags = true;
+      // Optional custom route sharder (docs 7.5.9).
+      opts->epoch_slab_options.enable_gaussdb_route_router =
+          FLAGS_epoch_gaussdb_route;
     } else {
       opts->epoch_slab_options.enable_epoch_system = false;
       opts->epoch_slab_options.enable_epoch_slab = false;
@@ -5063,8 +5219,27 @@ class Benchmark {
               DBWithColumnFamilies* db) {
     uint64_t open_start = FLAGS_report_open_timing ? FLAGS_env->NowNanos() : 0;
     Status s;
-    // Open with column families if necessary.
-    if (FLAGS_num_column_families > 1) {
+    if (FLAGS_epoch_gaussdb_route && FLAGS_num_column_families <= 1 &&
+        !FLAGS_readonly && !FLAGS_optimistic_transaction_db &&
+        !FLAGS_transaction_db && !FLAGS_use_blob_db) {
+      // The GaussDB route gate activates the epoch engine only on the CF
+      // named "index" (docs/epoch_gaussdb_route_design.md); benchmark that CF
+      // so the run exercises epoch routing. The default CF stays alive inside
+      // the DB and only the index handle is kept for operations.
+      std::vector<ColumnFamilyDescriptor> cf_descs = {
+          ColumnFamilyDescriptor(ROCKSDB_NAMESPACE::kDefaultColumnFamilyName,
+                                 ColumnFamilyOptions(options)),
+          ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      std::vector<ColumnFamilyHandle*> handles;
+      options.create_missing_column_families = true;
+      s = DB::Open(options, db_name, cf_descs, &handles, &db->db);
+      if (s.ok()) {
+        delete handles[0];
+        db->cfh = {handles[1]};
+        db->num_created = 1;
+        db->num_hot = 1;
+      }
+    } else if (FLAGS_num_column_families > 1) {
       size_t num_hot = FLAGS_num_column_families;
       if (FLAGS_num_hot_column_families > 0 &&
           FLAGS_num_hot_column_families < FLAGS_num_column_families) {
@@ -5393,6 +5568,36 @@ class Benchmark {
     }
   }
 
+  // GaussDB route mode keeps every benchmark key in the CF named "index"
+  // (docs/epoch_gaussdb_route_design.md); other modes keep the legacy
+  // default-CF / num_column_families behavior.
+  ColumnFamilyHandle* SelectColumnFamily(DBWithColumnFamilies* db_with_cfh,
+                                         int64_t key_seed) {
+    if (FLAGS_epoch_gaussdb_route && !db_with_cfh->cfh.empty()) {
+      return db_with_cfh->cfh[0];
+    }
+    if (FLAGS_num_column_families <= 1) {
+      return db_with_cfh->db->DefaultColumnFamily();
+    }
+    return db_with_cfh->GetCfh(key_seed);
+  }
+
+  Iterator* NewBenchIterator(DB* db, const ReadOptions& options) {
+    if (FLAGS_epoch_gaussdb_route && db == db_.db && !db_.cfh.empty()) {
+      return db->NewIterator(options, db_.cfh[0]);
+    }
+    return db->NewIterator(options);
+  }
+
+  // For the single-DB paths that only hold a `DB*`: in GaussDB route mode the
+  // data lives in the "index" CF, otherwise the default CF is used.
+  ColumnFamilyHandle* GaussdbIndexOrDefault(DB* db) {
+    if (FLAGS_epoch_gaussdb_route && db == db_.db && !db_.cfh.empty()) {
+      return db_.cfh[0];
+    }
+    return db->DefaultColumnFamily();
+  }
+
   double SineRate(double x) {
     return FLAGS_sine_a * sin((FLAGS_sine_b * x) + FLAGS_sine_c) + FLAGS_sine_d;
   }
@@ -5617,14 +5822,10 @@ class Benchmark {
               // For the delete operation, everything happens here and we
               // skip the rest of the for-loop, which is designed for
               // inserts.
-              if (FLAGS_num_column_families <= 1) {
-                batch.Delete(key);
-              } else {
-                // We use same rand_num as seed for key and column family so
-                // that we can deterministically find the cfh corresponding to a
-                // particular key while reading the key.
-                batch.Delete(db_with_cfh->GetCfh(rand_num), key);
-              }
+              batch.Delete(SelectColumnFamily(db_with_cfh, rand_num), key);
+              // We use same rand_num as seed for key and column family so
+              // that we can deterministically find the cfh corresponding to a
+              // particular key while reading the key.
               // A delete only includes Key+Timestamp (no value).
               batch_bytes += key_size_ + user_timestamp_size_;
               bytes += key_size_ + user_timestamp_size_;
@@ -5690,13 +5891,12 @@ class Benchmark {
           } else {
             s = blobdb->Put(write_options_, key, val);
           }
-        } else if (FLAGS_num_column_families <= 1) {
-          batch.Put(key, val);
         } else {
           // We use same rand_num as seed for key and column family so that we
           // can deterministically find the cfh corresponding to a particular
-          // key while reading the key.
-          batch.Put(db_with_cfh->GetCfh(rand_num), key, val);
+          // key while reading the key. GaussDB route mode always selects the
+          // "index" CF.
+          batch.Put(SelectColumnFamily(db_with_cfh, rand_num), key, val);
         }
         batch_bytes += val.size() + key_size_ + user_timestamp_size_;
         bytes += val.size() + key_size_ + user_timestamp_size_;
@@ -5737,10 +5937,8 @@ class Benchmark {
                 // Stacked BlobDB
                 s = db_with_cfh->db->Delete(write_options_,
                                             expanded_keys[offset]);
-              } else if (FLAGS_num_column_families <= 1) {
-                batch.Delete(expanded_keys[offset]);
               } else {
-                batch.Delete(db_with_cfh->GetCfh(rand_num),
+                batch.Delete(SelectColumnFamily(db_with_cfh, rand_num),
                              expanded_keys[offset]);
               }
             }
@@ -5751,13 +5949,11 @@ class Benchmark {
             if (use_blob_db_) {
               // Stacked BlobDB
               s = db_with_cfh->db->DeleteRange(
-                  write_options_, db_with_cfh->db->DefaultColumnFamily(),
+                  write_options_, SelectColumnFamily(db_with_cfh, rand_num),
                   begin_key, end_key);
-            } else if (FLAGS_num_column_families <= 1) {
-              batch.DeleteRange(begin_key, end_key);
             } else {
-              batch.DeleteRange(db_with_cfh->GetCfh(rand_num), begin_key,
-                                end_key);
+              batch.DeleteRange(SelectColumnFamily(db_with_cfh, rand_num),
+                                begin_key, end_key);
             }
           }
         }
@@ -6177,7 +6373,7 @@ class Benchmark {
     options.adaptive_readahead = FLAGS_adaptive_readahead;
     options.async_io = FLAGS_async_io;
 
-    Iterator* iter = db->NewIterator(options);
+    Iterator* iter = NewBenchIterator(db, options);
     int64_t i = 0;
     int64_t bytes = 0;
     for (iter->SeekToFirst(); i < reads_ && iter->Valid(); iter->Next()) {
@@ -6215,15 +6411,10 @@ class Benchmark {
       key_rand++;
       read++;
       Status s;
-      if (FLAGS_num_column_families > 1) {
-        s = db_with_cfh->db->Get(read_options_, db_with_cfh->GetCfh(key_rand),
-                                 key, &pinnable_val);
-      } else {
-        pinnable_val.Reset();
-        s = db_with_cfh->db->Get(read_options_,
-                                 db_with_cfh->db->DefaultColumnFamily(), key,
-                                 &pinnable_val);
-      }
+      pinnable_val.Reset();
+      s = db_with_cfh->db->Get(
+          read_options_, SelectColumnFamily(db_with_cfh, key_rand), key,
+          &pinnable_val);
 
       if (s.ok()) {
         found++;
@@ -6265,7 +6456,7 @@ class Benchmark {
   }
 
   void ReadReverse(ThreadState* thread, DB* db) {
-    Iterator* iter = db->NewIterator(read_options_);
+    Iterator* iter = NewBenchIterator(db, read_options_);
     int64_t i = 0;
     int64_t bytes = 0;
     for (iter->SeekToLast(); i < reads_ && iter->Valid(); iter->Prev()) {
@@ -6424,12 +6615,8 @@ class Benchmark {
       for (size_t i = 0; i < pinnable_vals.size(); ++i) {
         pinnable_vals[i].Reset();
       }
-      ColumnFamilyHandle* cfh;
-      if (FLAGS_num_column_families > 1) {
-        cfh = db_with_cfh->GetCfh(key_rand);
-      } else {
-        cfh = db_with_cfh->db->DefaultColumnFamily();
-      }
+      ColumnFamilyHandle* cfh =
+          SelectColumnFamily(db_with_cfh, key_rand);
       if (read_operands_) {
         GetMergeOperandsOptions get_merge_operands_options;
         get_merge_operands_options.expected_max_number_of_operands =
@@ -6509,7 +6696,8 @@ class Benchmark {
 
     Duration duration(FLAGS_duration, reads_);
     while (!duration.Done(entries_per_batch_)) {
-      DB* db = SelectDB(thread);
+      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
+      DB* db = db_with_cfh->db;
       if (FLAGS_multiread_stride) {
         int64_t key = GetRandomKey(&thread->rand);
         if ((key + (entries_per_batch_ - 1) * FLAGS_multiread_stride) >=
@@ -6547,7 +6735,7 @@ class Benchmark {
           }
         }
       } else {
-        db->MultiGet(options, db->DefaultColumnFamily(), keys.size(),
+        db->MultiGet(options, SelectColumnFamily(db_with_cfh, 0), keys.size(),
                      keys.data(), pin_values, stat_list.data());
 
         read += entries_per_batch_;
@@ -6953,15 +7141,10 @@ class Benchmark {
       if (query_type == 0) {
         // the Get query
         gets++;
-        if (FLAGS_num_column_families > 1) {
-          s = db_with_cfh->db->Get(read_options_, db_with_cfh->GetCfh(key_rand),
-                                   key, &pinnable_val);
-        } else {
-          pinnable_val.Reset();
-          s = db_with_cfh->db->Get(read_options_,
-                                   db_with_cfh->db->DefaultColumnFamily(), key,
-                                   &pinnable_val);
-        }
+        pinnable_val.Reset();
+        s = db_with_cfh->db->Get(
+            read_options_, SelectColumnFamily(db_with_cfh, key_rand), key,
+            &pinnable_val);
 
         if (s.ok()) {
           get_found++;
@@ -7058,7 +7241,7 @@ class Benchmark {
         ts = mock_app_clock_->GetTimestampForRead(thread->rand, ts_guard.get());
         options.timestamp = &ts;
       }
-      Iterator* iter = db->NewIterator(options);
+      Iterator* iter = NewBenchIterator(db, options);
       delete iter;
       thread->stats.FinishedOps(nullptr, db, 1, kOthers);
     }
@@ -7088,7 +7271,7 @@ class Benchmark {
     std::vector<Iterator*> tailing_iters;
     if (FLAGS_use_tailing_iterator) {
       if (db_.db != nullptr) {
-        tailing_iters.push_back(db_.db->NewIterator(options));
+        tailing_iters.push_back(NewBenchIterator(db_.db, options));
       } else {
         for (const auto& db_with_cfh : multi_dbs_) {
           tailing_iters.push_back(db_with_cfh.db->NewIterator(options));
@@ -7146,7 +7329,7 @@ class Benchmark {
         iter_to_use = tailing_iters[db_idx_to_use];
       } else {
         if (db_.db != nullptr) {
-          single_iter.reset(db_.db->NewIterator(options));
+          single_iter.reset(NewBenchIterator(db_.db, options));
         } else {
           single_iter.reset(multi_dbs_[db_idx_to_use].db->NewIterator(options));
         }
@@ -7386,7 +7569,9 @@ class Benchmark {
           for (int64_t offset = 0; offset < range_tombstone_width_; ++offset) {
             GenerateKeyFromInt(begin_num + offset, FLAGS_num,
                                &expanded_keys[offset]);
-            if (!db->Delete(write_options_, expanded_keys[offset]).ok()) {
+            if (!db->Delete(write_options_, GaussdbIndexOrDefault(db),
+                            expanded_keys[offset])
+                     .ok()) {
               fprintf(stderr, "delete error: %s\n", s.ToString().c_str());
               exit(1);
             }
@@ -7395,7 +7580,7 @@ class Benchmark {
           GenerateKeyFromInt(begin_num, FLAGS_num, &begin_key);
           GenerateKeyFromInt(begin_num + range_tombstone_width_, FLAGS_num,
                              &end_key);
-          if (!db->DeleteRange(write_options_, db->DefaultColumnFamily(),
+          if (!db->DeleteRange(write_options_, GaussdbIndexOrDefault(db),
                                begin_key, end_key)
                    .ok()) {
             fprintf(stderr, "deleterange error: %s\n", s.ToString().c_str());
@@ -7952,13 +8137,8 @@ class Benchmark {
 
       Status s;
       Slice val = gen.Generate();
-      if (FLAGS_num_column_families > 1) {
-        s = db_with_cfh->db->Merge(write_options_,
-                                   db_with_cfh->GetCfh(key_rand), key, val);
-      } else {
-        s = db_with_cfh->db->Merge(
-            write_options_, db_with_cfh->db->DefaultColumnFamily(), key, val);
-      }
+      s = db_with_cfh->db->Merge(
+          write_options_, SelectColumnFamily(db_with_cfh, key_rand), key, val);
 
       if (!s.ok()) {
         fprintf(stderr, "merge error: %s\n", s.ToString().c_str());
@@ -8104,7 +8284,7 @@ class Benchmark {
       if (i % kListSize == 0) {
         // Remove trailing ','
         value.pop_back();
-        db->Merge(WriteOptions(), key, value);
+        db->Merge(WriteOptions(), GaussdbIndexOrDefault(db), key, value);
         value.clear();
       } else {
         value.append(std::to_string(i)).append(",");
@@ -8123,7 +8303,7 @@ class Benchmark {
     std::cout << "--- Get API call --- \n";
     PinnableSlice p_slice;
     uint64_t st = FLAGS_env->NowNanos();
-    db->Get(ReadOptions(), db->DefaultColumnFamily(), key, &p_slice);
+    db->Get(ReadOptions(), GaussdbIndexOrDefault(db), key, &p_slice);
     s.MakeVector(data, p_slice);
     bool found =
         binary_search(data, 0, static_cast<int>(data.size() - 1), lookup_key);
@@ -8143,7 +8323,7 @@ class Benchmark {
     GetMergeOperandsOptions get_merge_operands_options;
     get_merge_operands_options.expected_max_number_of_operands =
         (kTotalValues / 100) + 1;
-    db->GetMergeOperands(ReadOptions(), db->DefaultColumnFamily(), key,
+    db->GetMergeOperands(ReadOptions(), GaussdbIndexOrDefault(db), key,
                          a_slice.data(), &get_merge_operands_options,
                          &number_of_operands);
     for (PinnableSlice& psl : a_slice) {
@@ -8376,7 +8556,7 @@ class Benchmark {
     Iterator* iter = nullptr;
     // Only work on single database
     assert(db_.db != nullptr);
-    iter = db_.db->NewIterator(read_options_);
+    iter = NewBenchIterator(db_.db, read_options_);
 
     std::unique_ptr<const char[]> key_guard;
     Slice key = AllocateKey(&key_guard);
@@ -8392,7 +8572,7 @@ class Benchmark {
       }
       if (!FLAGS_use_tailing_iterator) {
         delete iter;
-        iter = db_.db->NewIterator(read_options_);
+        iter = NewBenchIterator(db_.db, read_options_);
       }
       // Pick a Iterator to use
 

@@ -713,6 +713,7 @@ set(SOURCES
         db/epoch/epoch_partition_index.cc
         db/epoch/epoch_side_block_registry.cc
         db/epoch/partition_map.cc
+        db/epoch/route_router.cc
         db/db_info_dumper.cc
         db/db_iter.cc
         db/dbformat.cc

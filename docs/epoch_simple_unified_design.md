@@ -1358,6 +1358,41 @@ rollover / paranoid 校验）、输出映射与安装事务——全部沿用，
   最后一个 route 被整体跳过（详见 §7.6.2 遗留项，状态：已修复）。
   `DeleteRangeAcrossLeavesWithParallelCompaction` 的重开半程已恢复完整断言。
 
+#### 7.5.9 自定义 route 分流器与自定义 comparator（2026-09-15 落地）
+
+**自定义 route 分流器**：route 归属原本只有两种规则——ordered 模式取 user key 的
+前 `ordered_prefix_bytes` 字节、hash 模式哈希整键。`EpochRouteRouter` 允许把
+"取哪段 key 作为 route key"替换为自定义、确定性的映射。
+
+- 接口（`include/rocksdb/epoch_route_router.h`）：
+  `EpochRouteRouter{Name(), EncodeConfig(), RouteKey(user_key, out),
+  ValidateComparator()}`；`EpochSlabOptions::route_router`（`shared_ptr`，默认
+  null = 原前缀规则）；设置后 `ordered_prefix_bytes` 忽略。
+- 契约：`RouteKey` 必须是 user key 的**前缀字节**、字节序与 user comparator 对
+  前导字节的排序一致（route 边界会作为 user-key 边界参与 `SstOverlapsLeafSpan`、
+  ClippingIterator、leaf 连续性检查），且必须能处理任意（含过短）key；实现需
+  线程安全。本实现只做"取哪段前缀"，不做字节序变换。
+- hash 模式：有 router 时 stage 哈希输入从整键改为 route key，同一路由键组共置
+  且组间哈希均匀。
+- 持久化与校验：router 身份（`Name()` + `EncodeConfig()`）作为 partition map 的
+  尾部扩展写入 Manifest（默认前缀模式不写扩展，旧库配置字节不变、向后兼容）；
+  `Decode` 解析扩展，`ValidateAgainst` / `ValidateEpochConfig` 逐字节校验——换
+  router、改配置或去掉 reopen 一律 `InvalidArgument`。
+
+**自定义 comparator**：`PathAllocator::ValidateComparator` 只保留"不支持 user
+timestamp"这一硬性检查，任何自定义 comparator 均可直接使用，**与是否配置 router
+无关**；配置了 router 时还会调用 `EpochRouteRouter::ValidateComparator` 钩子。
+调用方自行保证 comparator 的排序与 route-key 前缀序一致。
+
+**验收（debug/release/ASan，2026-09-15）**：
+
+- `epoch_new_path_test` 新增 2 个通用用例：
+  `RouteRouterIdentityIsPersistedAndValidated`（自定义 router：同名同配置可重开，
+  改名/改配置/去掉均失败）、`CustomComparatorWithoutRouterSupported`（默认前缀
+  路由 + 自定义 comparator 端到端 + reopen）；全套 **66/66**。
+- 内建专用路由器与其用例、基于路由的范围操作优化见
+  `docs/epoch_gaussdb_route_design.md`。
+
 ### 7.6 迁移计划与验证
 
 #### 7.6.1 阶段
@@ -1555,3 +1590,14 @@ Get 采样计数器改用它；`SampledAddBatch::Slot` 在切槽时**连同 keep
 - 性能不回退：fill 762k/707k/798k ops/s（中位 ~762k），user CPU 100-111s，
   `flush_build=flush_count`（251-257）、abort=0、SLOW-WRITE=0、RSS 850-1041MB；
 - 读 A/B：epoch 3.09M/3.05M vs leveling 2.90M/2.97M ops/s，不回退。
+
+**已修复：epoch 引擎自建 `VersionEdit` 未携带 column family id（门禁验证发现）**
+
+引擎此前只托管 default CF（id 0，可省略），Manifest 记录回放时按 id 0 归属；一旦
+托管非 default CF（GaussDB `index` CF，id 1），compaction install 与 route capacity
+记录会被归到 default CF，重开报
+`VersionBuilder: Cannot delete table file ... not in the LSM tree`。修复：
+`FinalizeRecovery`、`CompactionInstall`、route capacity edit 显式
+`SetColumnFamily(cfd_->GetID())`；回归用例 `GaussdbGateIndexCfCompactsAndReopens`
+（移除修复行即复现）。门禁 release/debug/ASan **71/71** 全绿，详见
+`docs/epoch_gaussdb_route_design.md` §8.6。

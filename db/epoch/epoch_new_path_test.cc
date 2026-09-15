@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <memory>
 #include <limits>
 #include <map>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 
 #include "rocksdb/db.h"
+#include "rocksdb/epoch_route_router.h"
 #include "rocksdb/options.h"
 #include "db/db_impl/db_impl.h"
 #include "db/epoch/epoch_engine.h"
@@ -19,6 +21,7 @@
 #include "table/epoch_slab/slab_types.h"
 #include "test_util/testharness.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -1710,6 +1713,599 @@ TEST(EpochNewPathTest, HashRoutingFallsBackToSinglePass) {
     std::string value;
     ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
     ASSERT_EQ(value, entry.second);
+  }
+}
+
+// ---- custom route sharder (docs 7.5.9) ----
+
+// GaussDB index keys: [db_id fixed32][table_id fixed32][payload]. The router
+// key is the leading metadata prefix; the comparator orders those bytes.
+class IndexTupleLikeComparator final : public Comparator {
+ public:
+  static const Comparator* Get() {
+    static IndexTupleLikeComparator comparator;
+    return &comparator;
+  }
+
+  const char* Name() const override {
+    return "obs.test.IndexTupleLikeComparator.v1";
+  }
+
+  int Compare(const Slice& lhs, const Slice& rhs) const override {
+    constexpr size_t kMetaSize = 8;
+    if (lhs.size() >= kMetaSize && rhs.size() >= kMetaSize) {
+      const int meta = std::memcmp(lhs.data(), rhs.data(), kMetaSize);
+      if (meta != 0) return meta < 0 ? -1 : 1;
+      if (lhs.size() >= kMetaSize + 4 && rhs.size() >= kMetaSize + 4) {
+        const uint32_t la = DecodeFixed32(lhs.data() + kMetaSize);
+        const uint32_t ra = DecodeFixed32(rhs.data() + kMetaSize);
+        if (la != ra) return la < ra ? -1 : 1;
+      }
+    }
+    return BytewiseComparator()->Compare(lhs, rhs);
+  }
+
+  void FindShortestSeparator(std::string*, const Slice&) const override {}
+  void FindShortSuccessor(std::string*) const override {}
+};
+
+std::string GaussdbIndexKey(uint32_t db_id, uint32_t table_id,
+                            const std::string& payload) {
+  std::string key;
+  PutFixed32(&key, db_id);
+  PutFixed32(&key, table_id);
+  key.append(payload);
+  return key;
+}
+
+TEST(EpochNewPathTest, RouteRouterGaussdbKeyEncoding) {
+  auto raw = NewGaussdbRouteRouter();
+  ASSERT_NE(raw, nullptr);
+  EXPECT_STREQ(raw->Name(), "rocksdb.GaussdbRouteRouter.v1");
+  const std::string key =
+      GaussdbIndexKey(0x01020304u, 0x05060708u, "row");
+  std::string route_key;
+  raw->RouteKey(Slice(key), &route_key);
+  EXPECT_EQ(route_key,
+            std::string("\x04\x03\x02\x01\x08\x07\x06\x05", 8));
+  // Short keys are zero padded; the result stays a leading byte prefix.
+  raw->RouteKey(Slice("ab"), &route_key);
+  EXPECT_EQ(route_key, std::string("ab\0\0\0\0\0\0", 8));
+  // Non-default offsets extend the prefix through the table-id field.
+  GaussdbRouteRouterOptions offset_options;
+  offset_options.db_id_offset = 0;
+  offset_options.table_id_offset = 8;
+  auto offset_router = NewGaussdbRouteRouter(offset_options);
+  ASSERT_NE(offset_router, nullptr);
+  offset_router->RouteKey(Slice(key), &route_key);
+  // 12-byte metadata span; the 11-byte key is zero padded on the last byte.
+  EXPECT_EQ(route_key, key + std::string(1, '\0'));
+  // Invalid widths are rejected by the factory.
+  GaussdbRouteRouterOptions bad;
+  bad.id_bytes = 0;
+  EXPECT_EQ(NewGaussdbRouteRouter(bad), nullptr);
+  bad.id_bytes = 9;
+  EXPECT_EQ(NewGaussdbRouteRouter(bad), nullptr);
+}
+
+// The GaussDB router co-locates every key of one table on a single route and
+// spreads tables with different db ids across the four uniform boundaries
+// (0x40/0x80/0xC0). The switch is persisted and validated on reopen.
+TEST(EpochNewPathTest, RouteRouterGaussdbColocatesTables) {
+  const std::string path = TestPath("gaussdb_route");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;  // 4 bottom routes
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  // The GaussDB route gate restricts the engine to the CF named "index".
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->column_family()->GetName(), "index");
+  EXPECT_EQ(engine->column_family()->GetID(), handles[1]->GetID());
+  const auto& gate_configs =
+      static_cast<DBImpl*>(db.get())->TEST_EpochConfigs();
+  EXPECT_EQ(gate_configs.count(handles[1]->GetID()), 1U);
+  EXPECT_EQ(gate_configs.count(handles[0]->GetID()), 0U);
+  ASSERT_NE(engine->partition_map().route_router(), nullptr);
+  EXPECT_EQ(engine->partition_map().route_router_name(),
+            "rocksdb.GaussdbRouteRouter.v1");
+
+  const uint32_t db_ids[4] = {0, 64, 128, 192};  // one per uniform bucket
+  std::map<std::string, std::string> expected;
+  std::set<uint64_t> table_routes;
+  for (uint32_t t = 0; t < 4; ++t) {
+    uint64_t table_route = 0;
+    for (uint32_t row = 0; row < 8; ++row) {
+      const std::string key =
+          GaussdbIndexKey(db_ids[t], 7 + t, "row-" + std::to_string(row));
+      const std::string value = "v-" + std::to_string(t * 8 + row);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+      expected[key] = value;
+      const uint64_t route =
+          engine->partition_map().AssignStableRoute(Slice(key));
+      if (row == 0) table_route = route;
+      EXPECT_EQ(route, table_route)
+          << "table " << t << " scattered across routes";
+    }
+    table_routes.insert(table_route);
+  }
+  EXPECT_EQ(table_routes.size(), 4U);
+  // The default CF is outside the gate and stays fully native.
+  ASSERT_OK(db->Put(WriteOptions(), handles[0], "default-cf-native", "d"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[0]));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->column_family()->GetID(), handles[1]->GetID());
+  std::set<uint64_t> reopened_routes;
+  for (uint32_t t = 0; t < 4; ++t) {
+    const std::string key = GaussdbIndexKey(db_ids[t], 7 + t, "row-0");
+    reopened_routes.insert(
+        engine->partition_map().AssignStableRoute(Slice(key)));
+  }
+  EXPECT_EQ(reopened_routes, table_routes);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  std::string default_value;
+  ASSERT_OK(
+      db->Get(ReadOptions(), handles[0], "default-cf-native", &default_value));
+  EXPECT_EQ(default_value, "d");
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  // Disabling the switch changes the persisted config: reopen must fail.
+  raw = nullptr;
+  Options disabled = options;
+  disabled.epoch_slab_options.enable_gaussdb_route_router = false;
+  ASSERT_NOK(DB::Open(disabled, path, &raw));
+}
+
+// A custom router is identified by Name() + EncodeConfig(); the identity is
+// persisted with the partition map and validated byte-for-byte on reopen.
+namespace {
+class TestIdentityRouteRouter final : public EpochRouteRouter {
+ public:
+  TestIdentityRouteRouter(std::string name, uint32_t marker)
+      : name_(std::move(name)), marker_(marker) {}
+
+  const char* Name() const override { return name_.c_str(); }
+
+  void EncodeConfig(std::string* out) const override {
+    out->clear();
+    PutFixed32(out, marker_);
+  }
+
+  void RouteKey(const Slice& user_key, std::string* out) const override {
+    // Identity on the first byte: monotone under the bytewise comparator.
+    out->clear();
+    if (!user_key.empty()) out->push_back(user_key[0]);
+  }
+
+ private:
+  std::string name_;
+  uint32_t marker_;
+};
+}  // namespace
+
+TEST(EpochNewPathTest, RouteRouterIdentityIsPersistedAndValidated) {
+  const std::string path = TestPath("route_router_persist");
+  auto router_a =
+      std::make_shared<TestIdentityRouteRouter>("test.identity.router.A", 1);
+  auto router_b =
+      std::make_shared<TestIdentityRouteRouter>("test.identity.router.B", 1);
+  auto router_a2 =
+      std::make_shared<TestIdentityRouteRouter>("test.identity.router.A", 2);
+
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.route_router = router_a;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->partition_map().route_router_name(),
+            "test.identity.router.A");
+  ASSERT_OK(db->Put(WriteOptions(), "a-key", "v"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  db.reset();
+
+  // Same identity reopens.
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+
+  // A different name, a different config, and no router all fail.
+  raw = nullptr;
+  Options other = options;
+  other.epoch_slab_options.route_router = router_b;
+  ASSERT_NOK(DB::Open(other, path, &raw));
+  raw = nullptr;
+  other = options;
+  other.epoch_slab_options.route_router = router_a2;
+  ASSERT_NOK(DB::Open(other, path, &raw));
+  raw = nullptr;
+  other = options;
+  other.epoch_slab_options.route_router = nullptr;
+  ASSERT_NOK(DB::Open(other, path, &raw));
+}
+
+// A router lets the engine accept a non-bytewise user comparator (the router
+// contract keeps route boundaries prefix-comparable); the GaussDB index
+// tuple comparator (metadata memcmp, then numeric attribute) exercises it.
+TEST(EpochNewPathTest, RouteRouterGaussdbWithCustomComparator) {
+  const std::string path = TestPath("gaussdb_route_custom_cmp");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->column_family()->GetName(), "index");
+
+  std::map<std::string, std::string> expected;
+  std::set<uint64_t> table_routes;
+  for (uint32_t t = 0; t < 4; ++t) {
+    const uint32_t db_id = t * 64;
+    for (uint32_t attribute = 0; attribute < 6; ++attribute) {
+      const std::string key = GaussdbIndexKey(
+          db_id, 3, "attr-" + std::to_string(attribute) + "-payload");
+      const std::string value =
+          "cmp-" + std::to_string(t) + "-" + std::to_string(attribute);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+      expected[key] = value;
+    }
+    table_routes.insert(engine->partition_map().AssignStableRoute(
+        Slice(GaussdbIndexKey(db_id, 3, "attr-0-payload"))));
+  }
+  EXPECT_EQ(table_routes.size(), 4U);
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// The GaussDB route gate activates epoch only when the managed CF exists: a
+// database without an "index" CF silently stays on native leveling, and no
+// epoch config is persisted anywhere.
+TEST(EpochNewPathTest, GaussdbGateWithoutIndexCfStaysNative) {
+  const std::string path = TestPath("gaussdb_gate_no_index");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  EXPECT_EQ(impl->epoch_engine(), nullptr);
+  EXPECT_TRUE(impl->TEST_EpochConfigs().empty());
+
+  std::map<std::string, std::string> expected;
+  for (int i = 0; i < 64; ++i) {
+    const std::string key = "native-" + std::to_string(i);
+    const std::string value = "native-value-" + std::to_string(i);
+    ASSERT_OK(db->Put(WriteOptions(), key, value));
+    expected[key] = value;
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  db.reset();
+
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  impl = static_cast<DBImpl*>(db.get());
+  EXPECT_EQ(impl->epoch_engine(), nullptr);
+  EXPECT_TRUE(impl->TEST_EpochConfigs().empty());
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+}
+
+// An empty "index" CF created after a native first open is picked up by the
+// gate on the next open: the config is generated and persisted then, and the
+// engine takes over from that point on.
+TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
+  const std::string path = TestPath("gaussdb_gate_late_empty_index");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_EQ(static_cast<DBImpl*>(db.get())->epoch_engine(), nullptr);
+  ColumnFamilyHandle* index_handle = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+                                   &index_handle));
+  delete index_handle;
+  index_handle = nullptr;
+  db.reset();
+
+  options.create_if_missing = false;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  EXPECT_EQ(impl->epoch_engine()->column_family()->GetName(), "index");
+  EXPECT_EQ(impl->TEST_EpochConfigs().count(handles[1]->GetID()), 1U);
+
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], "gated-key", "gated-value"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(20000));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "gated-key", &value));
+  EXPECT_EQ(value, "gated-value");
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  // The generated config persists: the same open validates and activates.
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  ASSERT_NE(static_cast<DBImpl*>(db.get())->epoch_engine(), nullptr);
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "gated-key", &value));
+  EXPECT_EQ(value, "gated-value");
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// Compaction/scatter installs on the "index" CF must write Manifest edits
+// that name the CF. A missing column family id makes recovery attribute the
+// file deletions to the default CF, so the reopen fails with a VersionBuilder
+// corruption (docs/epoch_gaussdb_route_design.md section 8).
+TEST(EpochNewPathTest, GaussdbGateIndexCfCompactsAndReopens) {
+  const std::string path = TestPath("gaussdb_gate_compact_reopen");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 4 << 10;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+
+  std::map<std::string, std::string> expected;
+  auto write_range = [&](int begin, int end) {
+    for (int i = begin; i < end; ++i) {
+      const std::string key =
+          "key-" + std::to_string(i) + std::string(32, '0');
+      const std::string value = "value-" + std::to_string(i);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+      expected[key] = value;
+    }
+    ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+    ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  };
+  // Two rounds force at least one scatter/compaction install with deletions.
+  write_range(0, 2000);
+  write_range(2000, 4000);
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// Data safety: if the "index" CF already holds natively laid out files but has
+// no persisted epoch config, the gate refuses to take it over.
+TEST(EpochNewPathTest, GaussdbGateNonEmptyIndexCfWithoutConfigFails) {
+  const std::string path = TestPath("gaussdb_gate_nonempty_index");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ColumnFamilyHandle* index_handle = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+                                   &index_handle));
+  ASSERT_OK(db->Put(WriteOptions(), index_handle, "native", "v"));
+  ASSERT_OK(db->Flush(FlushOptions(), index_handle));
+  delete index_handle;
+  index_handle = nullptr;
+  db.reset();
+
+  options.create_if_missing = false;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  raw = nullptr;
+  ASSERT_NOK(DB::Open(options, path, cf_descs, &handles, &raw));
+}
+
+// Without the GaussDB gate an "index" CF is just a normal CF: the engine still
+// manages the default column family (status quo).
+TEST(EpochNewPathTest, EpochWithoutGaussdbGateManagesDefaultCf) {
+  const std::string path = TestPath("epoch_no_gate_with_index");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  EXPECT_EQ(impl->epoch_engine()->column_family()->GetName(), "default");
+  EXPECT_EQ(impl->TEST_EpochConfigs().count(handles[0]->GetID()), 1U);
+  EXPECT_EQ(impl->TEST_EpochConfigs().count(handles[1]->GetID()), 0U);
+  ASSERT_OK(db->Put(WriteOptions(), handles[0], "managed", "m"));
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], "native", "n"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[0]));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(20000));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), handles[0], "managed", &value));
+  EXPECT_EQ(value, "m");
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "native", &value));
+  EXPECT_EQ(value, "n");
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// Custom comparators are supported on the default prefix routing as well: the
+// index tuple comparator (metadata memcmp, numeric attribute, bytewise
+// fallback) orders user keys consistently with the leading-byte route
+// boundaries, so routing and compaction stay correct without a router.
+TEST(EpochNewPathTest, CustomComparatorWithoutRouterSupported) {
+  const std::string path = TestPath("custom_comparator_default_route");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(engine->partition_map().route_router(), nullptr);
+  std::map<std::string, std::string> expected;
+  for (uint32_t t = 0; t < 4; ++t) {
+    const uint32_t db_id = t * 64;
+    for (uint32_t attribute = 0; attribute < 6; ++attribute) {
+      const std::string key = GaussdbIndexKey(
+          db_id, 3, "attr-" + std::to_string(attribute) + "-payload");
+      const std::string value =
+          "plain-" + std::to_string(t) + "-" + std::to_string(attribute);
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+      expected[key] = value;
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+  db.reset();
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    EXPECT_EQ(value, entry.second);
   }
 }
 

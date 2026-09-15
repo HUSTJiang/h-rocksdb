@@ -65,6 +65,7 @@ LIB_SOURCES =                                                   \
   db/epoch/epoch_partition_index.cc                             \
   db/epoch/epoch_side_block_registry.cc                         \
   db/epoch/partition_map.cc                                     \
+  db/epoch/route_router.cc                                      \
   db/event_helpers.cc                                           \
   db/experimental.cc                                            \
   db/external_sst_file_ingestion_job.cc                         \

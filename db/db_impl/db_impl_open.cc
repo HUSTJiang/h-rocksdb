@@ -394,6 +394,143 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames,
   return s;
 }
 
+ColumnFamilyData* DBImpl::FindEpochManagedColumnFamily() const {
+  if (epoch_slab_options_.enable_gaussdb_route_router) {
+    // GaussDB route gate: only the column family named "index" carries epoch
+    // behavior; every other CF (including the default one) stays on native
+    // leveling (docs/epoch_gaussdb_route_design.md).
+    return versions_->GetColumnFamilySet()->GetColumnFamily("index");
+  }
+  return versions_->GetColumnFamilySet()->GetDefault();
+}
+
+namespace {
+bool EpochColumnFamilyHasFiles(ColumnFamilyData* cfd) {
+  const VersionStorageInfo* vstorage = cfd->current()->storage_info();
+  for (int level = 0; level < vstorage->num_levels(); ++level) {
+    if (!vstorage->LevelFiles(level).empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
+Status DBImpl::InitEpochEngine(ColumnFamilyData* cfd,
+                               bool run_finalize_recovery) {
+  mutex_.AssertHeld();
+  // Phase 1 validation: reject secondary cache before it's implemented
+  if (epoch_slab_options_.enable_slab_secondary_cache) {
+    return Status::NotSupported(
+        "enable_slab_secondary_cache requires Phase 2 implementation; "
+        "only kFullyResident mode is available in Phase 1");
+  }
+  // The epoch writer publishes through the flush commit hooks wired into
+  // MemTableList::TryInstallMemtableFlushResults. Atomic flush installs
+  // through a separate path (InstallMemtableAtomicFlushResults) that
+  // bypasses those hooks, which would silently skip epoch publication
+  // (docs/write_path_sst_lifecycle_refactor_design.md section 17).
+  if (immutable_db_options_.atomic_flush) {
+    return Status::InvalidArgument(
+        "atomic_flush is not supported by the epoch-slab engine");
+  }
+
+  const auto config_it = versions_->GetEpochConfigs().find(cfd->GetID());
+  if (config_it != versions_->GetEpochConfigs().end()) {
+    Status s = epoch::ValidateEpochConfig(config_it->second, cfd->GetID(),
+                                          epoch_slab_options_,
+                                          *cfd->user_comparator());
+    if (!s.ok()) {
+      return s;
+    }
+  } else if (!epoch_slab_options_.enable_gaussdb_route_router) {
+    return Status::Corruption("epoch config is missing from Manifest");
+  } else if (EpochColumnFamilyHasFiles(cfd)) {
+    // First activation of the "index" CF: a CF that already holds files was
+    // laid out by native leveling and cannot be taken over by the engine.
+    return Status::InvalidArgument(
+        "epoch gaussdb route gate: index column family holds data but has no "
+        "persisted epoch config");
+  } else if (run_finalize_recovery) {
+    // Deferred activation after WAL replay: the recovery manifest write is
+    // already done, persist the generated config now.
+    Status s = PersistEpochConfig(cfd);
+    if (!s.ok()) {
+      return s;
+    }
+  } else {
+    // Activation during Recover: the manifest writer must stay untouched
+    // until LogAndApplyForRecovery; DBImpl::Open persists the config right
+    // after it returns.
+    epoch_config_needs_persist_ = true;
+  }
+
+  epoch_engine_ = std::make_unique<ROCKSDB_NAMESPACE::epoch::EpochEngine>(
+      this, cfd, epoch_slab_options_);
+  Status s = epoch_engine_->Recover();
+  if (!s.ok()) {
+    epoch_engine_.reset();
+    return s;
+  }
+  // Wire the final-install hooks into the flush commit path: every flush
+  // batch of the managed column family finalizes its deltas and publishes
+  // its snapshot inside the epoch writer gate, in true commit order
+  // (docs/epoch_publication_consistency.md section 6.4).
+  cfd->imm()->SetEpochCommitHooks(
+      [engine_ptr = epoch_engine_.get()](
+          const autovector<VersionEdit*>& edit_list) {
+        return engine_ptr->FinalizeFlushBatchLocked(edit_list);
+      },
+      [engine_ptr = epoch_engine_.get()](const Status& batch_status) {
+        engine_ptr->CompleteFlushBatchLocked(batch_status);
+      });
+  if (run_finalize_recovery) {
+    VersionEdit finalize_edit;
+    s = epoch_engine_->FinalizeRecovery(&finalize_edit);
+    if (!s.ok()) {
+      return s;
+    }
+    if (!finalize_edit.GetDeletedFiles().empty()) {
+      s = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+                                 &finalize_edit, &mutex_,
+                                 directories_.GetDbDir());
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
+  epoch_engine_->StartCompactionThread();
+  return s;
+}
+
+Status DBImpl::PersistEpochConfig(ColumnFamilyData* cfd) {
+  mutex_.AssertHeld();
+  std::string epoch_config;
+  Status s = epoch::EncodeEpochConfig(cfd->GetID(), epoch_slab_options_,
+                                      *cfd->user_comparator(), &epoch_config);
+  if (!s.ok()) {
+    return s;
+  }
+  VersionEdit edit;
+  edit.SetColumnFamily(cfd->GetID());
+  edit.SetEpochConfig(epoch_config);
+  return versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(), &edit,
+                                &mutex_, directories_.GetDbDir());
+}
+
+Status DBImpl::MaybeInitEpochEngineAfterColumnFamilyCreation() {
+  if (epoch_engine_ != nullptr || !epoch_slab_options_.enable_epoch_system ||
+      !epoch_slab_options_.enable_gaussdb_route_router) {
+    return Status::OK();
+  }
+  ColumnFamilyData* cfd = FindEpochManagedColumnFamily();
+  if (cfd == nullptr) {
+    // No "index" CF in this database: the gate silently stays fully native.
+    return Status::OK();
+  }
+  return InitEpochEngine(cfd, /*run_finalize_recovery=*/true);
+}
+
 IOStatus DBImpl::CreateAndNewDirectory(
     FileSystem* fs, const std::string& dirname,
     std::unique_ptr<FSDirectory>* directory) {
@@ -502,7 +639,12 @@ Status DBImpl::Recover(
       if (immutable_db_options_.create_if_missing) {
         std::string epoch_config;
         const std::string* epoch_config_ptr = nullptr;
-        if (epoch_slab_options_.enable_epoch_system) {
+        // With the GaussDB route gate the engine manages the "index" column
+        // family, so the brand-new default CF must stay byte-for-byte native
+        // (docs/epoch_gaussdb_route_design.md). Its config is generated and
+        // persisted when the CF is first activated in InitEpochEngine.
+        if (epoch_slab_options_.enable_epoch_system &&
+            !epoch_slab_options_.enable_gaussdb_route_router) {
           if (column_families.empty() ||
               column_families.front().options.comparator == nullptr) {
             return Status::InvalidArgument(
@@ -611,55 +753,20 @@ Status DBImpl::Recover(
   }
 
   // Epoch-Slab engine (docs/hash_slab.md): created before WAL recovery so
-  // replayed memtables flush under epoch control. The engine manages the
-  // default column family only.
-  if (s.ok() && !read_only &&
-      epoch_slab_options_.enable_epoch_system) {
-    // Phase 1 validation: reject secondary cache before it's implemented
-    if (epoch_slab_options_.enable_slab_secondary_cache) {
-      return Status::NotSupported(
-          "enable_slab_secondary_cache requires Phase 2 implementation; "
-          "only kFullyResident mode is available in Phase 1");
+  // replayed memtables flush under epoch control. Without the GaussDB route
+  // gate the engine manages the default column family. With the gate it
+  // manages the CF named "index" only; when that CF does not exist yet (it
+  // may be created later in this Open) the database stays fully native and
+  // DBImpl::Open retries after column-family creation
+  // (docs/epoch_gaussdb_route_design.md).
+  if (s.ok() && !read_only && epoch_slab_options_.enable_epoch_system) {
+    ColumnFamilyData* epoch_cfd = FindEpochManagedColumnFamily();
+    if (epoch_cfd != nullptr) {
+      s = InitEpochEngine(epoch_cfd, /*run_finalize_recovery=*/false);
+      if (!s.ok()) {
+        return s;
+      }
     }
-    // The epoch writer publishes through the flush commit hooks wired into
-    // MemTableList::TryInstallMemtableFlushResults. Atomic flush installs
-    // through a separate path (InstallMemtableAtomicFlushResults) that
-    // bypasses those hooks, which would silently skip epoch publication
-    // (docs/write_path_sst_lifecycle_refactor_design.md section 17).
-    if (immutable_db_options_.atomic_flush) {
-      return Status::InvalidArgument(
-          "atomic_flush is not supported by the epoch-slab engine");
-    }
-    ColumnFamilyData* default_cfd =
-        versions_->GetColumnFamilySet()->GetDefault();
-    epoch_engine_ = std::make_unique<ROCKSDB_NAMESPACE::epoch::EpochEngine>(
-        this, default_cfd, epoch_slab_options_);
-    const auto config_it = versions_->GetEpochConfigs().find(
-        default_cfd->GetID());
-    if (config_it == versions_->GetEpochConfigs().end()) {
-      return Status::Corruption("epoch config is missing from Manifest");
-    }
-    s = epoch::ValidateEpochConfig(config_it->second, default_cfd->GetID(),
-                                   epoch_slab_options_,
-                                   *default_cfd->user_comparator());
-    if (!s.ok()) return s;
-    s = epoch_engine_->Recover();
-    if (!s.ok()) {
-      return s;
-    }
-    // Wire the final-install hooks into the flush commit path: every flush
-    // batch of the managed column family finalizes its deltas and publishes
-    // its snapshot inside the epoch writer gate, in true commit order
-    // (docs/epoch_publication_consistency.md section 6.4).
-    default_cfd->imm()->SetEpochCommitHooks(
-        [engine_ptr = epoch_engine_.get()](
-            const autovector<VersionEdit*>& edit_list) {
-          return engine_ptr->FinalizeFlushBatchLocked(edit_list);
-        },
-        [engine_ptr = epoch_engine_.get()](const Status& batch_status) {
-          engine_ptr->CompleteFlushBatchLocked(batch_status);
-        });
-    epoch_engine_->StartCompactionThread();
   }
 
   if (IsWalWriteToXlog() && recovery_ctx->stream_ != nullptr) {
@@ -2206,11 +2313,14 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     VersionEdit finalize_edit;
     s = impl->epoch_engine_->FinalizeRecovery(&finalize_edit);
     if (s.ok() && !finalize_edit.GetDeletedFiles().empty()) {
-      ColumnFamilyData* default_cfd =
-          impl->versions_->GetColumnFamilySet()->GetDefault();
+      ColumnFamilyData* epoch_cfd = impl->epoch_engine_->column_family();
       s = impl->versions_->LogAndApply(
-          default_cfd, *default_cfd->GetLatestMutableCFOptions(), &finalize_edit,
+          epoch_cfd, *epoch_cfd->GetLatestMutableCFOptions(), &finalize_edit,
           &impl->mutex_, impl->directories_.GetDbDir());
+    }
+    if (s.ok() && impl->epoch_config_needs_persist_) {
+      s = impl->PersistEpochConfig(impl->epoch_engine_->column_family());
+      impl->epoch_config_needs_persist_ = false;
     }
   }
 
@@ -2255,6 +2365,13 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
           cfd, &sv_context, *cfd->GetLatestMutableCFOptions());
     }
     sv_context.Clean();
+  }
+
+  // When the GaussDB route gate found no "index" CF during Recover, that CF
+  // may have been created just above: activate the engine now, still under the
+  // DB mutex and with SuperVersions installed.
+  if (s.ok()) {
+    s = impl->MaybeInitEpochEngineAfterColumnFamilyCreation();
   }
 
   if (s.ok() && impl->immutable_db_options_.persist_stats_to_disk) {

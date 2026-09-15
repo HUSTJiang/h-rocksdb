@@ -52,6 +52,15 @@ class PartitionMap {
   uint32_t ordered_prefix_bytes() const { return ordered_prefix_bytes_; }
   uint64_t path_hash_seed() const { return path_hash_seed_; }
 
+  // Custom route sharder (docs 7.5.9). nullptr => the default leading-prefix
+  // rule. When set, the route key it produces drives AssignBottom(), the
+  // stage ranges and the hash-mode stage partitions.
+  const EpochRouteRouter* route_router() const { return route_router_.get(); }
+  const std::string& route_router_name() const { return route_router_name_; }
+  const std::string& route_router_config() const {
+    return route_router_config_;
+  }
+
   // Number of bottom ranges = f^H.
   uint64_t BottomRangeCount() const { return fanout_pow_h_; }
 
@@ -107,6 +116,12 @@ class PartitionMap {
   PathAssignmentMode mode_ = PathAssignmentMode::kOrderedPrefix;
   uint32_t ordered_prefix_bytes_ = 0;
   uint64_t path_hash_seed_ = 0;
+  // Optional custom route sharder and its persisted identity. `Decode()`
+  // recovers the identity strings but not the router object; routing with a
+  // decoded map requires re-binding the same router via Create().
+  std::shared_ptr<const EpochRouteRouter> route_router_;
+  std::string route_router_name_;
+  std::string route_router_config_;
   uint64_t version_ = 1;
   uint64_t fanout_pow_h_ = 0;
   // Uniform generated split points permit O(1) route assignment in ordered
