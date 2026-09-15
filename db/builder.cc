@@ -497,7 +497,14 @@ Status BuildTableMulti(
     const SeqnoToTimeMapping& seqno_to_time_mapping,
     Env::IOPriority io_priority,
     const std::vector<bool>* lane_emit_route_side_block,
-    const std::vector<size_t>* lane_rollover) {
+    const std::vector<size_t>* lane_rollover,
+    CompactionRangeDelAggregator* seeded_range_del_agg,
+    BuildTableMultiPhases* phases) {
+  const auto temp_now = [] { return std::chrono::steady_clock::now(); };
+  const auto temp_ns = [](const auto& a, const auto& b) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+  };
   if (file_numbers.empty() || !metas || !properties || !side_blocks ||
       file_numbers.size() != metas->size() || metas->size() != properties->size() ||
       properties->size() != side_blocks->size() || !lane_selector) {
@@ -546,20 +553,30 @@ Status BuildTableMulti(
   MergeHelper merge(db_options.env, ucmp, ioptions.merge_operator.get(), nullptr,
                     ioptions.logger, true, snapshots.empty() ? 0 : snapshots.back(),
                     snapshot_checker);
-  std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
-      new CompactionRangeDelAggregator(&tboptions.internal_comparator,
-                                       snapshots, nullptr));
+  std::unique_ptr<CompactionRangeDelAggregator> owned_range_del_agg;
+  CompactionRangeDelAggregator* range_del_agg = seeded_range_del_agg;
+  if (range_del_agg == nullptr) {
+    owned_range_del_agg.reset(new CompactionRangeDelAggregator(
+        &tboptions.internal_comparator, snapshots, nullptr));
+    range_del_agg = owned_range_del_agg.get();
+  }
   const std::atomic<bool> canceled{false};
+  const auto temp_seek_begin = temp_now();
   iter->SeekToFirst();
   CompactionIterator c_iter(
       iter, ucmp, &merge, kMaxSequenceNumber, &snapshots,
       earliest_write_conflict_snapshot, job_snapshot, snapshot_checker,
-      db_options.env, false, true, range_del_agg.get(), nullptr,
+      db_options.env, false, true, range_del_agg, nullptr,
       ioptions.allow_data_in_errors, ioptions.enforce_single_del_contracts,
       canceled, nullptr, nullptr, nullptr, db_options.info_log, nullptr);
   c_iter.SeekToFirst();
+  const auto temp_loop_begin = temp_now();
+  uint64_t temp_records = 0;
   for (; c_iter.Valid(); c_iter.Next()) {
-    const size_t lane = lane_selector(c_iter.ikey(), c_iter.key());
+    ++temp_records;
+    const size_t lane = lane_selector(c_iter.ikey(), c_iter.key(),
+                                      c_iter.IsDeleteRangeSentinelKey());
+    if (lane == kBuildTableDropLane) continue;
     if (lane >= builders.size()) { s = Status::InvalidArgument("lane selector out of range"); break; }
     size_t physical_lane = lane;
     // Rollover is deliberately checked before adding the next compacted
@@ -598,6 +615,7 @@ Status BuildTableMulti(
     if (!s.ok()) break;
   }
   if (s.ok() && !c_iter.status().ok()) s = c_iter.status();
+  const auto temp_finish_begin = temp_now();
   for (size_t i = 0; i < builders.size(); ++i) {
     if (builders[i] == nullptr) continue;
     if (!s.ok() || !nonempty[i]) {
@@ -628,6 +646,12 @@ Status BuildTableMulti(
         s = ios;
       }
     }
+  }
+  if (phases != nullptr) {
+    phases->seek_ns = temp_ns(temp_seek_begin, temp_loop_begin);
+    phases->loop_ns = temp_ns(temp_loop_begin, temp_finish_begin);
+    phases->finish_ns = temp_ns(temp_finish_begin, temp_now());
+    phases->records = temp_records;
   }
   if (!s.ok()) {
     for (const auto& n : names) if (!n.empty()) fs->DeleteFile(n, IOOptions(), nullptr).PermitUncheckedError();

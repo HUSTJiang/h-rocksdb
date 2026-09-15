@@ -9,7 +9,9 @@
 
 #include "rocksdb/comparator.h"
 #include "db/epoch/capacity_coordinator.h"
+#include "db/epoch/epoch_side_block_registry.h"
 #include "db/epoch/epoch_types.h"
+#include "db/epoch/partition_map.h"
 #include "table/epoch_slab/route_projection.h"
 #include "table/epoch_slab/route_side_collector.h"
 #include "table/epoch_slab/route_state_manager.h"
@@ -934,6 +936,88 @@ TEST(RouteProjectionTest, EveryLivePointRecordProbesOrMarksItsPair) {
   EXPECT_TRUE(projection->dirty_buckets->Test(d1) ||
               projection->dirty_buckets->Test(d2));
   EXPECT_EQ(projection->trust, RouteTrustState::kPartiallyUntrusted);
+}
+
+
+// A range tombstone whose clipped coverage reaches the open-ended last route
+// must produce a fragment for that route. Regression: the "route entirely
+// before the tombstone" / "route entirely after the tombstone" guards were
+// keyed on the wrong KeyRange bound flags, so the last route (no upper bound,
+// empty largest_exclusive placeholder) compared as "before" and was dropped
+// from the side block. After reopen its tombstone was invisible and covered
+// keys read back.
+TEST(RouteRangeSplitTest, OpenEndedLastRouteIsNeverSkipped) {
+  EpochSlabOptions options;
+  options.path_assignment_mode = PathAssignmentMode::kOrderedPrefix;
+  options.fanout = 4;
+  options.non_bottom_stages = 2;
+  PartitionMap map;
+  ASSERT_OK(PartitionMap::Create(options, &map));
+  ASSERT_EQ(map.BottomRangeCount(), 4U);
+  SideBlockRegistryDeps deps;
+  deps.partition_map = &map;
+  deps.user_comparator = BytewiseComparator();
+  EpochSideBlockRegistry registry(deps);
+
+  // Whole-space tombstone [0x00, 0xff): every route gets a fragment. Route 0
+  // has no lower bound (suffix), route 3 has no upper bound (prefix), and the
+  // middle routes are fully covered.
+  std::vector<RouteSideRangeRecord> fragments;
+  ASSERT_OK(registry.SplitRange(0, Slice("\x00", 1), Slice("\xff", 1), 7,
+                                &fragments));
+  ASSERT_EQ(fragments.size(), 4U);
+  for (uint64_t r = 0; r < fragments.size(); ++r) {
+    EXPECT_EQ(fragments[r].route, r);
+    EXPECT_EQ(fragments[r].sequence, 7U);
+  }
+  EXPECT_EQ(fragments[0].shape, RouteSideRangeShape::kSuffix);
+  EXPECT_EQ(fragments[0].start, std::string("\x00", 1));
+  EXPECT_TRUE(fragments[0].end.empty());
+  EXPECT_EQ(fragments[1].shape, RouteSideRangeShape::kFullRoute);
+  EXPECT_EQ(fragments[2].shape, RouteSideRangeShape::kFullRoute);
+  EXPECT_EQ(fragments[3].shape, RouteSideRangeShape::kPrefix);
+  EXPECT_TRUE(fragments[3].start.empty());
+  EXPECT_EQ(fragments[3].end, std::string("\xff", 1));
+
+  // A tombstone entirely inside the open-ended last route still emits exactly
+  // that route, clipped on the left.
+  fragments.clear();
+  ASSERT_OK(registry.SplitRange(0, Slice("\xd0", 1), Slice("\xe0", 1), 8,
+                                &fragments));
+  ASSERT_EQ(fragments.size(), 1U);
+  EXPECT_EQ(fragments[0].route, 3U);
+  EXPECT_EQ(fragments[0].shape, RouteSideRangeShape::kInterior);
+  EXPECT_EQ(fragments[0].start, std::string("\xd0", 1));
+  EXPECT_EQ(fragments[0].end, std::string("\xe0", 1));
+
+  // A tombstone ending exactly on a split boundary must not leak into the
+  // next route (end is exclusive).
+  fragments.clear();
+  ASSERT_OK(registry.SplitRange(0, Slice("\x00", 1), Slice("\x40", 1), 9,
+                                &fragments));
+  ASSERT_EQ(fragments.size(), 1U);
+  EXPECT_EQ(fragments[0].route, 0U);
+  EXPECT_EQ(fragments[0].shape, RouteSideRangeShape::kSuffix);
+
+  // A tombstone starting exactly on a split boundary belongs to the route on
+  // the right of it.
+  fragments.clear();
+  ASSERT_OK(registry.SplitRange(0, Slice("\x40", 1), Slice("\x50", 1), 10,
+                                &fragments));
+  ASSERT_EQ(fragments.size(), 1U);
+  EXPECT_EQ(fragments[0].route, 1U);
+  EXPECT_EQ(fragments[0].shape, RouteSideRangeShape::kPrefix);
+
+  // A tombstone touching only the first route (no lower bound) and not
+  // reaching its upper bound is an interior fragment.
+  fragments.clear();
+  ASSERT_OK(registry.SplitRange(0, Slice("", 0), Slice("\x20", 1), 11,
+                                &fragments));
+  ASSERT_EQ(fragments.size(), 1U);
+  EXPECT_EQ(fragments[0].route, 0U);
+  EXPECT_EQ(fragments[0].shape, RouteSideRangeShape::kInterior);
+  EXPECT_TRUE(fragments[0].start.empty());
+  EXPECT_EQ(fragments[0].end, std::string("\x20", 1));
 }
 
 }  // namespace

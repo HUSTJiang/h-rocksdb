@@ -4081,6 +4081,27 @@ class Benchmark {
                   wm.output_backpressure_ns / 1e6,
                   wm.worker_utilization_ns / 1e6);
           fprintf(stdout,
+                  "epoch write leafjobs count=%llu run_ms=%.1f peak=%llu "
+                  "queued=%llu active=%llu opens=%llu\n",
+                  static_cast<unsigned long long>(wm.leaf_job_count),
+                  wm.leaf_job_run_ns / 1e6,
+                  static_cast<unsigned long long>(wm.leaf_job_peak_in_flight),
+                  static_cast<unsigned long long>(wm.leaf_jobs_queued),
+                  static_cast<unsigned long long>(wm.active_leaf_jobs),
+                  static_cast<unsigned long long>(wm.leaf_job_open_count));
+          fprintf(stdout,
+                  "epoch write leafjobs phases seed_ms=%.1f iter_ms=%.1f "
+                  "build_ms=%.1f\n",
+                  wm.leaf_job_seed_ns / 1e6, wm.leaf_job_iter_ns / 1e6,
+                  wm.leaf_job_build_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write leafjobs build split seek_ms=%.1f loop_ms=%.1f "
+                  "finish_ms=%.1f\n",
+                  wm.leaf_build_seek_ns / 1e6, wm.leaf_build_loop_ns / 1e6,
+                  wm.leaf_build_finish_ns / 1e6);
+          fprintf(stdout, "epoch write leafjobs records=%llu\n",
+                  static_cast<unsigned long long>(wm.leaf_build_records));
+          fprintf(stdout,
                   "epoch write install split apply_ms=%.1f logapply_ms=%.1f\n",
                   wm.install_apply_ns / 1e6,
                   wm.install_logapply_ns / 1e6);

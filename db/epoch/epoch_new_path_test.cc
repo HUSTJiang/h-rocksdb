@@ -742,6 +742,12 @@ TEST(EpochNewPathTest, CompactionCarriesRouteRangeEvidence) {
   EXPECT_EQ(value, "D");
 }
 
+// Regression reproducer for the unlocked input-Version release: the reopened
+// engine schedules a scatter task while DB::Open still runs
+// DeleteObsoleteFiles, and destroying the task's Compaction outside the DB
+// mutex let Version::~Version append to VersionSet::obsolete_files_ while the
+// main thread scanned it (segfault inside VersionSet::GetObsoleteFiles).
+// Pre-fix this failed intermittently in a repeated-run debug loop.
 TEST(EpochNewPathTest, RecoveredFullStageWindowSchedulesScatter) {
   const std::string path = TestPath("recovered_full_stage");
   std::unique_ptr<DB> db;
@@ -1565,6 +1571,496 @@ TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
   EXPECT_EQ(metrics.rebuild_success - before.rebuild_success, 0U);
   EXPECT_EQ(metrics.rebuild_failure - before.rebuild_failure, 0U);
   epoch::SetEpochGetStatsSamplingShift(10);
+}
+
+// Parallel leaf execution (docs 7.5.8): one ordered-prefix task expands into
+// one independent job per final leaf; the dedicated pool runs them
+// concurrently and the task finalizes only after all of them finished.
+TEST(EpochNewPathTest, ParallelLeafJobsSplitMultiLeafScatter) {
+  const std::string path = TestPath("parallel_leaf_jobs");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  std::map<std::string, std::string> expected;
+  for (int batch = 0; batch < 12; ++batch) {
+    for (int i = 0; i < 64; ++i) {
+      std::string key(1, static_cast<char>((i % 4) * 64 + 1));
+      key += "par-" + std::to_string(batch * 64 + i);
+      const std::string value = "v" + std::to_string(batch * 64 + i);
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+      expected[key] = value;
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  const epoch::EpochEngineMetrics m = engine->GetMetrics();
+  ASSERT_GT(m.scatter_job_count, 0U);
+  // Every scatter task has exactly fanout final leaves; every sink task has
+  // exactly one. The leaf-job count proves the task was decomposed and run by
+  // the dedicated pool instead of one whole-task worker.
+  EXPECT_EQ(m.leaf_job_count,
+            4 * m.scatter_job_count + m.sink_job_count);
+  EXPECT_GE(m.leaf_job_peak_in_flight, 2U);
+  EXPECT_GT(m.leaf_job_open_count, 0U);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    ASSERT_EQ(value, entry.second);
+  }
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    ASSERT_EQ(value, entry.second);
+  }
+}
+
+// The leaf-span scaling knob groups adjacent leaves into one job; the group
+// still streams through one range-clipped iterator and one builder per leaf.
+TEST(EpochNewPathTest, LeafGroupJobsAmortizeOpens) {
+  const std::string path = TestPath("leaf_group_jobs");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  options.epoch_slab_options.epoch_compaction_leaf_group = 2;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  std::map<std::string, std::string> expected;
+  for (int batch = 0; batch < 8; ++batch) {
+    for (int i = 0; i < 64; ++i) {
+      std::string key(1, static_cast<char>((i % 4) * 64 + 1));
+      key += "grp-" + std::to_string(batch * 64 + i);
+      const std::string value = "g" + std::to_string(batch * 64 + i);
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+      expected[key] = value;
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  const epoch::EpochEngineMetrics m = engine->GetMetrics();
+  ASSERT_GT(m.scatter_job_count, 0U);
+  // 4 leaves / group 2 => exactly two leaf jobs per scatter task.
+  EXPECT_EQ(m.leaf_job_count,
+            2 * m.scatter_job_count + m.sink_job_count);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    ASSERT_EQ(value, entry.second);
+  }
+}
+
+// Hash routing has no usable key ranges, so the executor must fall back to
+// the single whole-task merge stream (one job per task) and stay correct.
+TEST(EpochNewPathTest, HashRoutingFallsBackToSinglePass) {
+  const std::string path = TestPath("hash_fallback");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.path_assignment_mode =
+      PathAssignmentMode::kHash;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  std::map<std::string, std::string> expected;
+  for (int batch = 0; batch < 8; ++batch) {
+    for (int i = 0; i < 64; ++i) {
+      const std::string key = "hash-" + std::to_string(batch * 64 + i);
+      const std::string value = "h" + std::to_string(batch * 64 + i);
+      ASSERT_OK(db->Put(WriteOptions(), key, value));
+      expected[key] = value;
+    }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  const epoch::EpochEngineMetrics m = engine->GetMetrics();
+  ASSERT_GT(m.scatter_job_count, 0U);
+  // Hash mode never expands into leaf jobs: one job per task.
+  EXPECT_EQ(m.leaf_job_count, m.scatter_job_count + m.sink_job_count);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    ASSERT_EQ(value, entry.second);
+  }
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), entry.first, &value));
+    ASSERT_EQ(value, entry.second);
+  }
+}
+
+// Range tombstones spanning several final leaves stay correct while the
+// parallel leaf executor runs: covered keys are absent, uncovered keys and
+// later writes survive, in memory and across reopen.
+TEST(EpochNewPathTest, DeleteRangeAcrossLeavesWithParallelCompaction) {
+  const std::string path = TestPath("range_parallel_leaves");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      "old"));
+  }
+  ASSERT_OK(db->Put(WriteOptions(), "\xfflate", "late"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  // Covers all four ordered leaves (split bytes are 0x40/0x80/0xc0).
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x00'), std::string(1, '\xff')));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), "\x81new", "new"));
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "post-" + std::to_string(i), "p"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  const epoch::EpochEngineMetrics m = engine->GetMetrics();
+  ASSERT_GT(m.scatter_job_count, 0U);
+  EXPECT_GE(m.leaf_job_peak_in_flight, 2U);
+  std::string value;
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(db->Get(ReadOptions(),
+                        std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                        &value)
+                    .IsNotFound());
+  }
+  ASSERT_OK(db->Get(ReadOptions(), "\x81new", &value));
+  EXPECT_EQ(value, "new");
+  ASSERT_OK(db->Get(ReadOptions(), "\xfflate", &value));
+  EXPECT_EQ(value, "late");
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(db->Get(ReadOptions(),
+                        std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                        &value)
+                    .IsNotFound());
+  }
+  ASSERT_OK(db->Get(ReadOptions(), "\x81new", &value));
+  EXPECT_EQ(value, "new");
+  ASSERT_OK(db->Get(ReadOptions(), "\xfflate", &value));
+  EXPECT_EQ(value, "late");
+}
+
+
+
+// Regression: a wide range tombstone covering every ordered route (including
+// the open-ended last route) must survive stage/sink compactions and reopen.
+// The tombstone SST's route side block previously dropped the last route
+// because the "entirely before/after" guards used the wrong KeyRange bound
+// flags, so after recovery the covered point was read back.
+TEST(EpochNewPathTest, WideCrossRouteTombstoneSurvivesCompactionAndReopen) {
+  const std::string path = TestPath("wide_tombstone_reopen");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      "old"));
+  }
+  ASSERT_OK(db->Put(WriteOptions(), "\xfflate", "late"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  // Covers all four ordered leaves (split bytes are 0x40/0x80/0xc0); the
+  // upper endpoint is exclusive.
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x00'), std::string(1, '\xff')));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), "\x81new", "new"));
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "post-" + std::to_string(i), "p"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  const auto verify = [&](const char* phase) {
+    SCOPED_TRACE(phase);
+    std::string value;
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_TRUE(db->Get(ReadOptions(),
+                          std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                          &value)
+                      .IsNotFound());
+    }
+    ASSERT_OK(db->Get(ReadOptions(), "\x81new", &value));
+    EXPECT_EQ(value, "new");
+    ASSERT_OK(db->Get(ReadOptions(), "\xfflate", &value));
+    EXPECT_EQ(value, "late");
+    ASSERT_OK(db->Get(ReadOptions(), "post-7", &value));
+    EXPECT_EQ(value, "p");
+  };
+  verify("in-memory after parallel compaction");
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  verify("after reopen");
+}
+
+// The last route has no upper bound: a tombstone whose clipped coverage
+// reaches it must be a prefix fragment, and the key just past the tombstone
+// end stays visible after reopen.
+TEST(EpochNewPathTest, TombstoneCoveringOpenEndedLastRouteSurvivesReopen) {
+  const std::string path = TestPath("open_ended_last_route");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      "old"));
+  }
+  ASSERT_OK(db->Put(WriteOptions(), "\xff\xff\xff\xff", "beyond"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x00'),
+                            std::string("\xff\xff\xff", 3)));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "tail-" + std::to_string(i), "t"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(db->Get(ReadOptions(),
+                        std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                        &value)
+                    .IsNotFound());
+  }
+  ASSERT_OK(db->Get(ReadOptions(), "\xff\xff\xff\xff", &value));
+  EXPECT_EQ(value, "beyond");
+}
+
+// The first route has no lower bound: a tombstone starting at the empty key
+// must clip to a suffix fragment and stay effective after reopen.
+TEST(EpochNewPathTest, TombstoneCoveringOpenLowerFirstRouteSurvivesReopen) {
+  const std::string path = TestPath("open_lower_first_route");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      "old"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  // Routes 0 and 1 (splits at 0x40/0x80); the endpoint is exclusive.
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x00'), std::string(1, '\x80')));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "mid-" + std::to_string(i), "m"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  for (int i : {0, 1}) {
+    EXPECT_TRUE(db->Get(ReadOptions(),
+                        std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                        &value)
+                    .IsNotFound());
+  }
+  for (int i : {2, 3}) {
+    ASSERT_OK(db->Get(ReadOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      &value));
+    EXPECT_EQ(value, "old");
+  }
+}
+
+// Several tombstones over disjoint route sets, with a newer point write in
+// between, arbitrate by sequence after reopen.
+TEST(EpochNewPathTest, MultipleRangeTombstonesAcrossRoutesSurviveReopen) {
+  const std::string path = TestPath("multiple_tombstones");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      "old"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x00'), std::string(1, '\x80')));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), std::string("\x41", 1) + "b", "newer"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x80'),
+                            std::string("\xff\xff\xff", 3)));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "sep-" + std::to_string(i), "s"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  EXPECT_TRUE(db->Get(ReadOptions(), std::string("\x01", 1) + "cov", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), std::string("\x41", 1) + "cov", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), std::string("\x41", 1) + "b", &value));
+  EXPECT_EQ(value, "newer");
+  EXPECT_TRUE(db->Get(ReadOptions(), std::string("\x81", 1) + "cov", &value).IsNotFound());
+  EXPECT_TRUE(db->Get(ReadOptions(), std::string("\xc1", 1) + "cov", &value).IsNotFound());
+}
+
+// A single-route tombstone (no open-ended boundary involved) must survive
+// reopen for exactly its route.
+TEST(EpochNewPathTest, SingleRouteTombstoneSurvivesReopen) {
+  const std::string path = TestPath("single_route_tombstone");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_OK(db->Put(WriteOptions(), std::string("\x41", 1) + "a", "1"));
+  ASSERT_OK(db->Put(WriteOptions(), std::string("\x41", 1) + "z", "2"));
+  ASSERT_OK(db->Put(WriteOptions(), std::string("\x81", 1) + "a", "3"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  // Interior of route 1 only (split bytes 0x40/0x80).
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string("\x41", 1) + "b",
+                            std::string("\x41", 1) + "y"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), "one-" + std::to_string(i), "o"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), std::string("\x41", 1) + "a", &value));
+  EXPECT_EQ(value, "1");
+  EXPECT_TRUE(db->Get(ReadOptions(), std::string("\x41", 1) + "m", &value).IsNotFound());
+  ASSERT_OK(db->Get(ReadOptions(), std::string("\x41", 1) + "z", &value));
+  EXPECT_EQ(value, "2");
+  ASSERT_OK(db->Get(ReadOptions(), std::string("\x81", 1) + "a", &value));
+  EXPECT_EQ(value, "3");
+}
+
+// Tombstone effectiveness is idempotent across repeated compaction/reopen
+// cycles, and newer writes after a reopen stay visible.
+TEST(EpochNewPathTest, RangeTombstoneIdempotentAcrossRepeatedReopen) {
+  const std::string path = TestPath("tombstone_repeated_reopen");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 64 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(),
+                      std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                      "old"));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                            std::string(1, '\x00'), std::string(1, '\xff')));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    db.reset();
+    options.create_if_missing = false;
+    ASSERT_OK(DB::Open(options, path, &raw));
+    db.reset(raw);
+    auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+    ASSERT_NE(engine, nullptr);
+    std::string value;
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_TRUE(db->Get(ReadOptions(),
+                          std::string(1, static_cast<char>(i * 64 + 1)) + "cov",
+                          &value)
+                      .IsNotFound());
+    }
+    ASSERT_OK(db->Put(WriteOptions(), "cycle-" + std::to_string(cycle), "c"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(engine->WaitForCompactionDrain(20000));
+    ASSERT_OK(db->Get(ReadOptions(), "cycle-" + std::to_string(cycle), &value));
+    EXPECT_EQ(value, "c");
+  }
 }
 
 }  // namespace

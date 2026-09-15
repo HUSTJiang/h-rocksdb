@@ -37,6 +37,7 @@
 #include "db/epoch/capacity_coordinator.h"
 #include "db/epoch/epoch_partition_index.h"
 #include "db/epoch/epoch_side_block_registry.h"
+#include "db/range_del_aggregator.h"
 #include "db/version_set.h"
 #include "monitoring/instrumented_mutex.h"
 #include "rocksdb/compaction_job_stats.h"
@@ -162,6 +163,24 @@ struct EpochEngineMetrics {
   uint64_t worker_count = 0;
   uint64_t worker_utilization_ns = 0;
   uint64_t jobs_in_flight = 0;
+  // ---- parallel leaf jobs (docs 7.5.8) ----
+  uint64_t leaf_job_count = 0;
+  uint64_t leaf_job_run_ns = 0;
+  // Input files opened per leaf job (metadata only; observability for the
+  // O(files x leaves) open cost of the per-leaf model).
+  uint64_t leaf_job_open_count = 0;
+  uint64_t leaf_job_peak_in_flight = 0;
+  uint64_t leaf_jobs_queued = 0;
+  uint64_t active_leaf_jobs = 0;
+  // Phase split of leaf_job_run_ns.
+  uint64_t leaf_job_iter_ns = 0;
+  uint64_t leaf_job_seed_ns = 0;
+  uint64_t leaf_job_build_ns = 0;
+  // Sub-phases of leaf_job_build_ns and processed records.
+  uint64_t leaf_build_seek_ns = 0;
+  uint64_t leaf_build_loop_ns = 0;
+  uint64_t leaf_build_finish_ns = 0;
+  uint64_t leaf_build_records = 0;
   uint64_t overlap_rejection_count = 0;
   uint64_t output_backpressure_ns = 0;
   uint64_t install_count = 0;
@@ -343,6 +362,25 @@ struct CompactionTask {
   std::vector<TableProperties> single_pass_properties;
   std::vector<std::string> single_pass_side_blocks;
   uint64_t single_pass_epoch_number = 0;
+  // ---- parallel leaf execution (docs 7.5.8) ----
+  // Leaf jobs of this task that have not finished yet. The job that
+  // decrements this to zero runs FinalizeTaskRun() (output extraction +
+  // metadata patch) and hands the task to the installer.
+  std::atomic<uint32_t> leaf_jobs_pending{0};
+  // Summed wall time of this task's leaf job builds (used for the task-level
+  // scatter/sink timing metrics).
+  std::atomic<uint64_t> run_ns{0};
+  // Task-level range tombstones, collected once from every physical input
+  // (MakeInputIterator registration) and shared as the seed of every leaf
+  // job's CompactionRangeDelAggregator. The coordinator runs the collection
+  // before queueing any leaf job (docs 7.5.8), so workers never block on the
+  // once_flag; the synchronous single-threaded driver paths still collect
+  // lazily through the same flag. `range_del_status` is published under it.
+  std::once_flag range_del_once;
+  std::unique_ptr<CompactionRangeDelAggregator> merge_range_dels;
+  Status range_del_status;
+  // Guards concurrent run_status writes from leaf jobs (first failure wins).
+  std::mutex leaf_status_mu;
   std::vector<SequenceNumber> epoch_snapshots;
   SequenceNumber epoch_earliest_write_conflict_snapshot = 0;
   SnapshotChecker* epoch_snapshot_checker = nullptr;
@@ -704,9 +742,46 @@ class EpochEngine {
   // Coordinator-side physical job construction under the DB mutex: native
   // Compaction, registration, pending outputs and CompactionJob::Prepare.
   Status PreparePhysicalTask(CompactionTask* task);
-  // Worker-side lock-free execution: CompactionJob::Run + output
-  // extraction + section 11.2 dedup.
+  // Synchronous whole-task execution (single-threaded driver / tests):
+  // expands the task into leaf jobs, runs them inline and finalizes it.
   void RunPhysicalTaskOnWorker(CompactionTask* task);
+  // ---- parallel leaf execution (docs 7.5.8) ----
+  // One unit of parallel work: a contiguous span of final leaves of a task.
+  // A span always has a contiguous key range, so one range-clipped merge
+  // iterator feeds one builder per leaf without any re-scan or buffering.
+  struct LeafJob {
+    CompactionTask* task = nullptr;
+    uint32_t first_leaf = 0;  // index into task->ordered_leaves
+    uint32_t last_leaf = 0;   // inclusive
+  };
+  // Dedicated epoch_compaction pool worker body: pop one leaf job, execute it
+  // and finalize the task when it was the last leaf job.
+  void RunLeafJob(const LeafJob& job);
+  // Build the outputs of one contiguous leaf span through one range-clipped
+  // input iterator (ordered-prefix tasks). Zero-copy: every compacted record
+  // is added directly to its leaf's TableBuilder.
+  void RunLeafGroupBuild(CompactionTask* task, uint32_t first_leaf,
+                         uint32_t last_leaf);
+  // Hash-routing fallback: one range-unbounded merge stream dispatched to
+  // every final leaf (the historical single-pass executor).
+  void RunWholeTaskBuild(CompactionTask* task);
+  // Shared task tail after every leaf job finished: output extraction, leaf
+  // boundary validation, side-block decode, retire evidence and the immutable
+  // MetadataPatch.
+  void FinalizeTaskRun(CompactionTask* task);
+  // First-failure-wins run_status update from a leaf job.
+  void SetTaskRunStatus(CompactionTask* task, const Status& s);
+  // Lazily collects the task's input range tombstones once (docs 7.5.8).
+  Status EnsureTaskRangeDels(CompactionTask* task);
+  // Expands `task` into leaf jobs (or one whole-task job for the hash
+  // fallback) and moves it into tasks_in_flight_. The caller holds
+  // compaction_exec_mu_.
+  void EnqueueLeafJobsLocked(std::unique_ptr<CompactionTask> task);
+  // Moves a fully executed task from tasks_in_flight_ to done_jobs_. The
+  // caller holds compaction_exec_mu_.
+  void CompleteTaskLocked(CompactionTask* task);
+  // Effective leaf span per job (docs 7.5.8 scaling knob).
+  uint32_t LeafGroupSize() const;
   // One DB-mutex + writer-gate transaction. Trivial tasks are batched into
   // a single publication (section 11.1); tasks that fail validation are
   // discarded without affecting the others (section 10.1).
@@ -957,9 +1032,16 @@ class EpochEngine {
   std::condition_variable worker_cv_;
   std::condition_variable coordinator_cv_;
   std::vector<std::thread> workers_;
-  std::deque<std::unique_ptr<CompactionTask>> ready_jobs_;
+  // Parallel leaf jobs waiting for the dedicated epoch_compaction pool
+  // (docs 7.5.8). Every job names its owning task; the last finished job of a
+  // task finalizes it into done_jobs_.
+  std::deque<LeafJob> leaf_jobs_;
+  // Tasks whose physical inputs are reserved and whose leaf jobs are queued
+  // or running. Owns every task until it completes (or teardown discards it).
+  std::deque<std::unique_ptr<CompactionTask>> tasks_in_flight_;
   std::deque<std::unique_ptr<CompactionTask>> done_jobs_;
-  uint64_t jobs_in_flight_ = 0;
+  uint64_t leaf_jobs_in_flight_ = 0;
+  uint64_t leaf_jobs_peak_ = 0;
   bool stop_workers_ = false;
   bool workers_started_ = false;
   uint32_t num_workers_ = 0;
@@ -1093,6 +1175,22 @@ class EpochEngine {
     std::atomic<uint64_t> sink_job_count{0};
     std::atomic<uint64_t> sink_job_ns{0};
     std::atomic<uint64_t> worker_utilization_ns{0};
+    // Parallel leaf job accounting (docs 7.5.8): one count per executed
+    // leaf/group job; peak concurrency is folded in under compaction_exec_mu_.
+    std::atomic<uint64_t> leaf_job_count{0};
+    std::atomic<uint64_t> leaf_job_run_ns{0};
+    std::atomic<uint64_t> leaf_job_open_count{0};
+    // Phase split of leaf_job_run_ns (observability for the per-leaf cost):
+    // merge-iterator construction, tombstone seeding, table build.
+    std::atomic<uint64_t> leaf_job_iter_ns{0};
+    std::atomic<uint64_t> leaf_job_seed_ns{0};
+    std::atomic<uint64_t> leaf_job_build_ns{0};
+    // Sub-phases of leaf_job_build_ns (seek/loop/finish) and the number of
+    // compacted records fed to the lane builders.
+    std::atomic<uint64_t> leaf_build_seek_ns{0};
+    std::atomic<uint64_t> leaf_build_loop_ns{0};
+    std::atomic<uint64_t> leaf_build_finish_ns{0};
+    std::atomic<uint64_t> leaf_build_records{0};
     std::atomic<uint64_t> overlap_rejection_count{0};
     std::atomic<uint64_t> output_backpressure_ns{0};
     std::atomic<uint64_t> install_count{0};

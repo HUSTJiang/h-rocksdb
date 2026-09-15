@@ -6,6 +6,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,13 +39,28 @@ class TableBuilder;
 class WritableFileWriter;
 class InternalStats;
 class BlobFileCompletionCallback;
+class CompactionRangeDelAggregator;
 
 // Build multiple output tables from one compaction stream. The selector is
 // invoked for each already-compacted internal record and returns a lane index.
 // Each record is added directly to its lane builder; no intermediate key/value
-// materialization is performed.
-using BuildTableLaneSelector =
-    std::function<size_t(const ParsedInternalKey&, const Slice&)>;
+// materialization is performed. `is_range_del` is true for range tombstone
+// sentinel keys (docs/epoch_simple_unified_design.md 7.5.8); returning
+// `kBuildTableDropLane` skips the record (used by parallel leaf jobs for
+// sentinels whose start key belongs to a different leaf, which that leaf's
+// own job emits).
+constexpr size_t kBuildTableDropLane = std::numeric_limits<size_t>::max();
+using BuildTableLaneSelector = std::function<size_t(
+    const ParsedInternalKey&, const Slice&, bool is_range_del)>;
+
+// Sub-phase wall times and processed-record count of one BuildTableMulti
+// call (epoch leaf-job observability; docs 7.5.8).
+struct BuildTableMultiPhases {
+  uint64_t seek_ns = 0;
+  uint64_t loop_ns = 0;
+  uint64_t finish_ns = 0;
+  uint64_t records = 0;
+};
 
 Status BuildTableMulti(
     const std::string& dbname, VersionSet* versions,
@@ -66,7 +82,15 @@ Status BuildTableMulti(
     // returns the first lane of a logical output and a finished lane follows
     // this chain after it reaches its target size. A self-link disables
     // rollover for the final reserved lane.
-    const std::vector<size_t>* lane_rollover = nullptr);
+    const std::vector<size_t>* lane_rollover = nullptr,
+    // Optional pre-seeded range tombstone aggregator (docs 7.5.8). Parallel
+    // leaf jobs seed one aggregator per leaf/group from the task-level
+    // tombstone collection so `ShouldDelete()` sees every tombstone that
+    // covers the leaf, including tombstones whose start key lies in an input
+    // file the leaf's range filter skipped. When null a fresh (empty)
+    // aggregator is created, preserving the single-pass fallback behavior.
+    CompactionRangeDelAggregator* seeded_range_del_agg = nullptr,
+    BuildTableMultiPhases* phases = nullptr);
 
 // Convenience function for NewTableBuilder on the embedded table_factory.
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,

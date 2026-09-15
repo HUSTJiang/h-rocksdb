@@ -34,6 +34,7 @@
 
 #include "db/builder.h"
 #include "db/column_family.h"
+#include "db/compaction/clipping_iterator.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/compaction_job.h"
 #include "db/db_impl/db_impl.h"
@@ -637,7 +638,7 @@ Status EpochFlushContext::Impl::BuildAndStage(
       engine->db_->dbname_, engine->db_->versions_.get(),
       engine->db_->immutable_db_options_, lane_opts, fopts, cfd->table_cache(),
       merged.get(), lane_files,
-      [&](const ParsedInternalKey& ikey, const Slice&) {
+      [&](const ParsedInternalKey& ikey, const Slice&, bool /*is_range_del*/) {
         return static_cast<size_t>(map_copy.PathForRoute(
             map_copy.AssignStableRoute(ikey.user_key), 0));
       }, &lane_meta, &lane_props, &lane_side, existing_snapshots,
@@ -1580,30 +1581,20 @@ void EpochEngine::ApplyCapacityTransitions(
 // ---------------------------------------------------------------------
 
 uint32_t EpochEngine::ResolveWorkerCount() const {
-  // Section 3.2: min(max_background_compactions, CPU cores / 2) with a hard
-  // cap so compaction cannot starve foreground Get/Put.
-  constexpr uint32_t kWorkerCap = 8;
-  if (options_.epoch_compaction_workers != 0) {
-    return std::min<uint32_t>(options_.epoch_compaction_workers, kWorkerCap);
-  }
-  if (db_ == nullptr) return 1;
-  int bg = db_->mutable_db_options_.max_background_compactions;
-  if (bg <= 0) {
-    // `max_background_compactions <= 0` means "derive from
-    // max_background_jobs" in RocksDB. Reserve one job slot for flush, then
-    // expose the rest to the epoch coordinator: with the historical default
-    // of 0/-1 this used to collapse to a single worker and serialize every
-    // scatter/sink job (total wall dominated by drain).
-    bg = db_->mutable_db_options_.max_background_jobs - 1;
-  }
-  if (bg <= 0) {
-    bg = 1;
-  }
-  const unsigned cpus = std::thread::hardware_concurrency();
-  const uint32_t half_cores =
-      std::max<uint32_t>(1, std::max<unsigned>(2, cpus) / 2);
-  return std::min(std::min(static_cast<uint32_t>(bg), half_cores),
-                  kWorkerCap);
+  // Dedicated `epoch_compaction` pool size (docs 7.5.8): the parameterized
+  // size of the leaf-job executors, default 8. The pool is separate from the
+  // RocksDB background pools, the coordinator and the installer.
+  constexpr uint32_t kWorkerCap = 64;
+  const uint32_t configured = options_.epoch_compaction_workers;
+  const uint32_t resolved = configured == 0 ? 8 : configured;
+  return std::min(resolved, kWorkerCap);
+}
+
+uint32_t EpochEngine::LeafGroupSize() const {
+  // 0 and 1 both mean "one leaf per job" (maximum parallelism).
+  return options_.epoch_compaction_leaf_group == 0
+             ? 1
+             : options_.epoch_compaction_leaf_group;
 }
 
 void EpochEngine::StartCompactionThread() {
@@ -1712,13 +1703,18 @@ void EpochEngine::CompactionLoop() {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
     workers_started_ = false;
     stop_workers_ = false;
+    // Every worker is joined above, so no leaf job is executing. Queued leaf
+    // jobs of tasks that never finished are abandoned together with their
+    // tasks (design section 10.1: failures never roll back committed work).
+    leaf_jobs_.clear();
+    leaf_jobs_in_flight_ = 0;
     while (!done_jobs_.empty()) {
       leftover.push_back(std::move(done_jobs_.front()));
       done_jobs_.pop_front();
     }
-    while (!ready_jobs_.empty()) {
-      leftover.push_back(std::move(ready_jobs_.front()));
-      ready_jobs_.pop_front();
+    while (!tasks_in_flight_.empty()) {
+      leftover.push_back(std::move(tasks_in_flight_.front()));
+      tasks_in_flight_.pop_front();
     }
   }
   for (auto& task : leftover) {
@@ -1728,19 +1724,22 @@ void EpochEngine::CompactionLoop() {
 
 void EpochEngine::WorkerLoop() {
   while (true) {
-    std::unique_ptr<CompactionTask> task;
+    LeafJob job;
     {
       std::unique_lock<std::mutex> sched(compaction_exec_mu_);
       worker_cv_.wait(sched, [this] {
-        return stop_workers_ || !ready_jobs_.empty();
+        return stop_workers_ || !leaf_jobs_.empty();
       });
-      if (stop_workers_ && ready_jobs_.empty()) return;
-      task = std::move(ready_jobs_.front());
-      ready_jobs_.pop_front();
-      ++jobs_in_flight_;
+      if (stop_workers_ && leaf_jobs_.empty()) return;
+      job = leaf_jobs_.front();
+      leaf_jobs_.pop_front();
+      ++leaf_jobs_in_flight_;
+      if (leaf_jobs_in_flight_ > leaf_jobs_peak_) {
+        leaf_jobs_peak_ = leaf_jobs_in_flight_;
+      }
     }
     const auto start = std::chrono::steady_clock::now();
-    RunPhysicalTaskOnWorker(task.get());
+    RunLeafJob(job);
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - start)
                              .count();
@@ -1748,9 +1747,7 @@ void EpochEngine::WorkerLoop() {
         static_cast<uint64_t>(elapsed), std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-      --jobs_in_flight_;
-      done_jobs_.push_back(std::move(task));
-      ++pending_installs_;
+      --leaf_jobs_in_flight_;
     }
     // Merged wakeup (section 11.5): completions only set the single
     // compaction-requested flag; the coordinator drains all queues per pass
@@ -1835,10 +1832,13 @@ bool EpochEngine::DriveCoordinator() {
   for (;;) {
     {
       std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-      if (ready_jobs_.size() + jobs_in_flight_ + pending_installs_ >=
+      // Task backpressure (section 8.3): a task holds the four reservation
+      // domains for its whole lifecycle, so the in-flight task count is the
+      // reservation bound; its leaf jobs are bounded by that count times the
+      // plan's leaf span. Only new launches are throttled, never
+      // already-published data.
+      if (tasks_in_flight_.size() + pending_installs_ >=
           static_cast<uint64_t>(num_workers_)) {
-        // Task backpressure (section 8.3): only new launches are throttled,
-        // never already-published data.
         cmetrics_.output_backpressure_ns.fetch_add(1000000,
                                                    std::memory_order_relaxed);
         break;
@@ -1870,11 +1870,32 @@ bool EpochEngine::DriveCoordinator() {
       }
       return progressed;
     }
+    if (task->single_pass && !task->ordered_leaves.empty()) {
+      // Seed the task's range tombstones here, on the coordinator, before
+      // any leaf job is queued (docs 7.5.8). The collection is a one-time
+      // metadata scan; if it ran lazily inside the first leaf job, every
+      // other worker that picked up a job of the same task would block on
+      // std::call_once for its duration. A failure abandons the task before
+      // any leaf executes and takes the same discard path as a worker-side
+      // seed failure.
+      Status seed = EnsureTaskRangeDels(task.get());
+      if (!seed.ok()) {
+        SetTaskRunStatus(task.get(), seed);
+        {
+          std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+          ++pending_installs_;
+          done_jobs_.push_back(std::move(task));
+        }
+        NotifyCompaction();
+        progressed = true;
+        continue;
+      }
+    }
     {
       std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-      ready_jobs_.push_back(std::move(task));
+      EnqueueLeafJobsLocked(std::move(task));
     }
-    worker_cv_.notify_one();
+    worker_cv_.notify_all();
     progressed = true;
   }
   return progressed;
@@ -1897,9 +1918,9 @@ Status EpochEngine::WaitForCompactionDrain(uint64_t timeout_ms) {
   };
   const auto coordinator_idle = [this]() {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-    return ready_jobs_.empty() && done_jobs_.empty() &&
-           jobs_in_flight_ == 0 && pending_installs_ == 0 &&
-           reserved_physical_files_.empty() &&
+    return leaf_jobs_.empty() && leaf_jobs_in_flight_ == 0 &&
+           tasks_in_flight_.empty() && done_jobs_.empty() &&
+           pending_installs_ == 0 && reserved_physical_files_.empty() &&
            reserved_consumed_partitions_.empty() &&
            reserved_bottom_routes_.empty() && reserved_route_mutations_.empty();
   };
@@ -2954,11 +2975,33 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
   {
     std::lock_guard<std::mutex> sched(
         const_cast<std::mutex&>(compaction_exec_mu_));
-    out.active_jobs = jobs_in_flight_;
-    out.install_queue_depth = done_jobs_.size() + ready_jobs_.size();
+    out.active_jobs = tasks_in_flight_.size();
+    out.install_queue_depth = done_jobs_.size() + tasks_in_flight_.size();
+    out.leaf_jobs_queued = leaf_jobs_.size();
+    out.active_leaf_jobs = leaf_jobs_in_flight_;
+    out.leaf_job_peak_in_flight = leaf_jobs_peak_;
   }
   out.worker_count = num_workers_;
   out.jobs_in_flight = out.active_jobs;
+  out.leaf_job_count = cmetrics_.leaf_job_count.load(std::memory_order_relaxed);
+  out.leaf_job_run_ns =
+      cmetrics_.leaf_job_run_ns.load(std::memory_order_relaxed);
+  out.leaf_job_open_count =
+      cmetrics_.leaf_job_open_count.load(std::memory_order_relaxed);
+  out.leaf_job_iter_ns =
+      cmetrics_.leaf_job_iter_ns.load(std::memory_order_relaxed);
+  out.leaf_job_seed_ns =
+      cmetrics_.leaf_job_seed_ns.load(std::memory_order_relaxed);
+  out.leaf_job_build_ns =
+      cmetrics_.leaf_job_build_ns.load(std::memory_order_relaxed);
+  out.leaf_build_seek_ns =
+      cmetrics_.leaf_build_seek_ns.load(std::memory_order_relaxed);
+  out.leaf_build_loop_ns =
+      cmetrics_.leaf_build_loop_ns.load(std::memory_order_relaxed);
+  out.leaf_build_finish_ns =
+      cmetrics_.leaf_build_finish_ns.load(std::memory_order_relaxed);
+  out.leaf_build_records =
+      cmetrics_.leaf_build_records.load(std::memory_order_relaxed);
   out.stale_plan_retry =
       cmetrics_.stale_plan_retry.load(std::memory_order_relaxed);
   out.compaction_job_count =
@@ -3872,8 +3915,8 @@ Status EpochEngine::TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task)
 bool EpochEngine::TEST_CoordinatorIdle() {
   {
     std::lock_guard<std::mutex> sched(compaction_exec_mu_);
-    if (!ready_jobs_.empty() || !done_jobs_.empty() ||
-        jobs_in_flight_ != 0 ||
+    if (!leaf_jobs_.empty() || leaf_jobs_in_flight_ != 0 ||
+        !tasks_in_flight_.empty() || !done_jobs_.empty() ||
         !reserved_physical_files_.empty() ||
         !reserved_consumed_partitions_.empty() ||
         !reserved_bottom_routes_.empty() ||
@@ -4158,12 +4201,504 @@ Status EpochEngine::PreparePhysicalTask(CompactionTask* task) {
                                                        : root + n);
       }
     }
+    // Pre-size the per-lane result slots before any leaf job runs: parallel
+    // leaf jobs write disjoint lane ranges, the task finalizer reads them all.
+    task->single_pass_metas.resize(task->single_pass_file_numbers.size());
+    task->single_pass_properties.resize(task->single_pass_file_numbers.size());
+    task->single_pass_side_blocks.resize(
+        task->single_pass_file_numbers.size());
     task->single_pass = true;
   }
   return Status::OK();
 }
 
+namespace {
+// True when `ref` can contribute records to the [lower, upper) user-key span,
+// mirroring VersionSet::MakeInputIterator's L0 file-skip predicate. Used only
+// for the leaf-job open/seek observability counter.
+bool SstOverlapsLeafSpan(const SstRef& ref, const Comparator* ucmp,
+                         bool has_lower, const Slice& lower, bool has_upper,
+                         const Slice& upper) {
+  if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty()) {
+    return true;  // unknown bounds: count it conservatively
+  }
+  const Slice smallest_user = ExtractUserKey(Slice(ref.smallest_internal_key));
+  const Slice largest_user = ExtractUserKey(Slice(ref.largest_internal_key));
+  if (has_lower && ucmp->CompareWithoutTimestamp(lower, largest_user) > 0) {
+    return false;
+  }
+  if (has_upper && ucmp->CompareWithoutTimestamp(upper, smallest_user) < 0) {
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
 void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
+  if (task->job == nullptr) return;
+  TEST_SYNC_POINT("EpochEngine::CompactionJob:BeforeRun");
+  if (task->single_pass && !task->ordered_leaves.empty()) {
+    // Ordered-prefix tasks run as independent, range-clipped leaf jobs; the
+    // single-threaded driver executes the exact same executor inline so the
+    // per-leaf semantics stay covered by the synchronous test paths.
+    const uint32_t n = static_cast<uint32_t>(task->ordered_leaves.size());
+    const uint32_t group = LeafGroupSize();
+    for (uint32_t first = 0; first < n; first += group) {
+      RunLeafGroupBuild(task, first, std::min(first + group - 1, n - 1));
+    }
+  } else {
+    // Hash routing has no usable key ranges: one range-unbounded merge stream
+    // dispatched to every final leaf (the historical single-pass executor).
+    RunWholeTaskBuild(task);
+  }
+  FinalizeTaskRun(task);
+}
+
+void EpochEngine::SetTaskRunStatus(CompactionTask* task, const Status& s) {
+  std::lock_guard<std::mutex> l(task->leaf_status_mu);
+  if (task->run_status.ok()) {
+    task->run_status = s;
+  }
+}
+
+Status EpochEngine::EnsureTaskRangeDels(CompactionTask* task) {
+  std::call_once(task->range_del_once, [&]() {
+    auto agg = std::make_unique<CompactionRangeDelAggregator>(
+        &cfd_->internal_comparator(), task->epoch_snapshots, nullptr);
+    ReadOptions ro;
+    ro.verify_checksums = true;
+    ro.fill_cache = false;
+    ro.total_order_seek = true;
+    // Constructing the task-level merge iterator registers every input
+    // file's range tombstones into `agg` (TableCache::NewIterator ->
+    // RangeDelAggregator::AddTombstones), clipped to the file boundaries.
+    // Only metadata is read; the iterator itself is discarded immediately.
+    std::unique_ptr<InternalIterator> input(db_->versions_->MakeInputIterator(
+        ro, task->compaction.get(), agg.get(),
+        db_->file_options_for_compaction_, std::nullopt, std::nullopt));
+    if (input == nullptr) {
+      task->range_del_status = Status::Corruption(
+          "epoch compaction: failed to collect task range tombstones");
+      return;
+    }
+    input.reset();
+    task->merge_range_dels = std::move(agg);
+    task->range_del_status = Status::OK();
+  });
+  return task->range_del_status;
+}
+
+void EpochEngine::RunLeafJob(const LeafJob& job) {
+  CompactionTask* task = job.task;
+  if (task->job == nullptr) {
+    // Defensive: a task without a physical job carries no leaf work.
+  } else if (task->single_pass && !task->ordered_leaves.empty()) {
+    RunLeafGroupBuild(task, job.first_leaf, job.last_leaf);
+  } else {
+    RunWholeTaskBuild(task);
+  }
+  if (task->leaf_jobs_pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    // Last finished leaf job: extract the task-wide outputs and build the
+    // immutable patch, then publish the completed task to the installer.
+    FinalizeTaskRun(task);
+    std::lock_guard<std::mutex> sched(compaction_exec_mu_);
+    CompleteTaskLocked(task);
+  }
+}
+
+void EpochEngine::CompleteTaskLocked(CompactionTask* task) {
+  for (auto it = tasks_in_flight_.begin(); it != tasks_in_flight_.end(); ++it) {
+    if (it->get() == task) {
+      done_jobs_.push_back(std::move(*it));
+      tasks_in_flight_.erase(it);
+      ++pending_installs_;
+      return;
+    }
+  }
+}
+
+void EpochEngine::EnqueueLeafJobsLocked(std::unique_ptr<CompactionTask> task) {
+  CompactionTask* raw = task.get();
+  tasks_in_flight_.push_back(std::move(task));
+  if (raw->job == nullptr) {
+    // Nothing to execute (defensive: an empty physical input set). The task
+    // installs through the pre-execution validation path exactly like the
+    // historical early-returning worker.
+    CompleteTaskLocked(raw);
+    return;
+  }
+  if (raw->single_pass && !raw->ordered_leaves.empty()) {
+    const uint32_t n = static_cast<uint32_t>(raw->ordered_leaves.size());
+    const uint32_t group = LeafGroupSize();
+    raw->leaf_jobs_pending.store((n + group - 1) / group,
+                                 std::memory_order_relaxed);
+    for (uint32_t first = 0; first < n; first += group) {
+      LeafJob job;
+      job.task = raw;
+      job.first_leaf = first;
+      job.last_leaf = std::min(first + group - 1, n - 1);
+      leaf_jobs_.push_back(job);
+    }
+  } else {
+    raw->leaf_jobs_pending.store(1, std::memory_order_relaxed);
+    LeafJob job;
+    job.task = raw;
+    leaf_jobs_.push_back(job);
+  }
+}
+
+void EpochEngine::RunWholeTaskBuild(CompactionTask* task) {
+  const auto start = std::chrono::steady_clock::now();
+  Version* pinned_version =
+      task->compaction != nullptr ? task->compaction->input_version() : nullptr;
+  if (pinned_version == nullptr) {
+    SetTaskRunStatus(task, Status::Corruption(
+                               "epoch compaction: physical task lost its "
+                               "input Version"));
+    return;
+  }
+  // All physical inputs are consumed by one merge iterator.  The selector
+  // dispatches each compacted record exactly once to its final leaf builder;
+  // no leaf reopens or rescans the parent SSTs.
+  std::vector<CompactionTask::Leaf> lanes;
+  if (!task->ordered_leaves.empty()) {
+    for (const auto& item : task->ordered_leaves) lanes.push_back(item.first);
+  } else {
+    lanes.assign(task->leaves.begin(), task->leaves.end());
+    std::sort(lanes.begin(), lanes.end());
+  }
+  const uint32_t H = task->source->num_levels();
+  std::map<CompactionTask::Leaf, size_t> lane_ids;
+  if (task->single_pass_lane_roots.size() != lanes.size()) {
+    SetTaskRunStatus(task, Status::Corruption(
+                               "epoch compaction: physical lane roots do not "
+                               "match leaves"));
+    return;
+  }
+  for (size_t i = 0; i < lanes.size(); ++i) {
+    lane_ids[lanes[i]] = task->single_pass_lane_roots[i];
+  }
+
+  ReadOptions ro;
+  ro.verify_checksums = true;
+  ro.fill_cache = false;
+  ro.total_order_seek = true;
+  CompactionRangeDelAggregator range_del_agg(
+      &cfd_->internal_comparator(), task->epoch_snapshots, nullptr);
+  std::unique_ptr<InternalIterator> input(db_->versions_->MakeInputIterator(
+      ro, task->compaction.get(), &range_del_agg,
+      db_->file_options_for_compaction_, std::nullopt, std::nullopt));
+  if (input == nullptr) {
+    SetTaskRunStatus(task, Status::Corruption(
+                               "epoch compaction: failed to create single "
+                               "merge iterator"));
+  } else {
+    MutableCFOptions moptions;
+    {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      moptions = *cfd_->GetLatestMutableCFOptions();
+    }
+    const CompressionType compression =
+        moptions.compression_per_level.empty()
+            ? kNoCompression
+            : moptions.compression_per_level[0];
+    TableBuilderOptions tboptions(
+        *cfd_->ioptions(), moptions, cfd_->internal_comparator(),
+        cfd_->int_tbl_prop_collector_factories(), compression,
+        moptions.compression_opts, cfd_->GetID(), cfd_->GetName(), 0, false,
+        TableFileCreationReason::kCompaction,
+        /*oldest_key_time=*/0, /*file_creation_time=*/0, db_->db_id_,
+        db_->db_session_id_, moptions.target_file_size_base);
+    std::vector<bool> emit_side(task->single_pass_file_numbers.size(), true);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+      const bool is_stage = lanes[i].first != H;
+      const size_t root = task->single_pass_lane_roots[i];
+      for (size_t lane = root; lane < emit_side.size(); ++lane) {
+        if (lane != root && task->single_pass_lane_rollover[lane - 1] != lane) {
+          break;
+        }
+        emit_side[lane] = is_stage;
+        if (task->single_pass_lane_rollover[lane] == lane) break;
+      }
+    }
+    task->single_pass_metas.resize(task->single_pass_file_numbers.size());
+    task->single_pass_properties.resize(task->single_pass_file_numbers.size());
+    task->single_pass_side_blocks.resize(
+        task->single_pass_file_numbers.size());
+    const SequenceNumber job_snapshot =
+        task->job_context != nullptr
+            ? task->job_context->GetJobSnapshotSequence()
+            : kMaxSequenceNumber;
+    task->run_status = BuildTableMulti(
+        db_->dbname_, db_->versions_.get(), db_->immutable_db_options_,
+        tboptions, db_->file_options_for_compaction_, cfd_->table_cache(),
+        input.get(), task->single_pass_file_numbers,
+        [&](const ParsedInternalKey& ikey, const Slice&, bool /*is_range_del*/) {
+          const uint64_t route =
+              partition_map_.AssignStableRoute(ikey.user_key);
+          const CompactionTask::Leaf leaf =
+              TreeLeafForRoute(*task->source, task->plan.root, route);
+          const auto it = lane_ids.find(leaf);
+          return it == lane_ids.end() ? lanes.size() : it->second;
+        },
+        &task->single_pass_metas, &task->single_pass_properties,
+        &task->single_pass_side_blocks, task->epoch_snapshots,
+        task->epoch_earliest_write_conflict_snapshot, job_snapshot,
+        task->epoch_snapshot_checker, moptions.paranoid_file_checks,
+        cfd_->internal_stats(), nullptr, db_->io_tracer_,
+        SeqnoToTimeMapping(), Env::IO_LOW, &emit_side,
+        &task->single_pass_lane_rollover);
+  }
+  const uint64_t job_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count());
+  task->run_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  cmetrics_.job_run_time_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  cmetrics_.leaf_job_count.fetch_add(1, std::memory_order_relaxed);
+  cmetrics_.leaf_job_run_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  cmetrics_.leaf_job_open_count.fetch_add(
+      task->merge_inputs.size(), std::memory_order_relaxed);
+}
+
+void EpochEngine::RunLeafGroupBuild(CompactionTask* task, uint32_t first_leaf,
+                                    uint32_t last_leaf) {
+  const auto start = std::chrono::steady_clock::now();
+  Version* pinned_version =
+      task->compaction != nullptr ? task->compaction->input_version() : nullptr;
+  if (pinned_version == nullptr) {
+    SetTaskRunStatus(task, Status::Corruption(
+                               "epoch compaction: physical task lost its "
+                               "input Version"));
+    return;
+  }
+  const uint32_t H = task->source->num_levels();
+  const auto& ordered = task->ordered_leaves;
+  const size_t lane_begin = task->single_pass_lane_roots[first_leaf];
+  const size_t lane_end =
+      last_leaf + 1 < ordered.size()
+          ? task->single_pass_lane_roots[last_leaf + 1]
+          : task->single_pass_file_numbers.size();
+  const size_t lane_count = lane_end - lane_begin;
+  std::map<CompactionTask::Leaf, size_t> lane_ids;
+  for (uint32_t i = first_leaf; i <= last_leaf; ++i) {
+    lane_ids[ordered[i].first] = task->single_pass_lane_roots[i] - lane_begin;
+  }
+  // The span is contiguous by construction (PreparePhysicalTask validated the
+  // ordered leaf ranges), so its union is one user-key range.
+  const KeyRange& first_range = ordered[first_leaf].second;
+  const KeyRange& last_range = ordered[last_leaf].second;
+  const bool has_lower = first_range.has_smallest;
+  const bool has_upper = last_range.has_largest;
+  Slice lower;
+  Slice upper;
+  if (has_lower) lower = Slice(first_range.smallest);
+  if (has_upper) upper = Slice(last_range.largest_exclusive);
+
+  const auto seed_begin = std::chrono::steady_clock::now();
+  Status seed_status = EnsureTaskRangeDels(task);
+  if (!seed_status.ok()) {
+    SetTaskRunStatus(task, seed_status);
+    return;
+  }
+
+  ReadOptions ro;
+  ro.verify_checksums = true;
+  ro.fill_cache = false;
+  ro.total_order_seek = true;
+  if (has_lower) ro.iterate_lower_bound = &lower;
+  if (has_upper) ro.iterate_upper_bound = &upper;
+  // Seed this leaf's aggregator from the task-level tombstone collection so
+  // ShouldDelete() sees every tombstone covering the span, including ones
+  // whose start key lives in an input file the range filter skips.
+  CompactionRangeDelAggregator range_del_agg(
+      &cfd_->internal_comparator(), task->epoch_snapshots, nullptr);
+  {
+    InternalKey lower_ikey;
+    InternalKey upper_ikey;
+    const InternalKey* lower_bound = nullptr;
+    const InternalKey* upper_bound = nullptr;
+    if (has_lower) {
+      lower_ikey = InternalKey(lower, kMaxSequenceNumber, kTypeRangeDeletion);
+      lower_bound = &lower_ikey;
+    }
+    if (has_upper) {
+      upper_ikey = InternalKey(upper, kMaxSequenceNumber, kTypeRangeDeletion);
+      upper_bound = &upper_ikey;
+    }
+    range_del_agg.AddTombstones(task->merge_range_dels->NewIterator(),
+                                lower_bound, upper_bound);
+  }
+  const auto seed_end = std::chrono::steady_clock::now();
+  std::unique_ptr<InternalIterator> input(db_->versions_->MakeInputIterator(
+      ro, task->compaction.get(), &range_del_agg,
+      db_->file_options_for_compaction_,
+      has_lower ? std::optional<const Slice>(lower) : std::nullopt,
+      has_upper ? std::optional<const Slice>(upper) : std::nullopt));
+  if (input == nullptr) {
+    SetTaskRunStatus(task, Status::Corruption(
+                               "epoch compaction: failed to create leaf merge "
+                               "iterator"));
+    return;
+  }
+  // ReadOptions bounds are only hints to the table iterators; the compaction
+  // merging iterator does not enforce them. Clip the merge stream to the
+  // span's internal-key range exactly like a native subcompaction does.
+  IterKey lower_ikey;
+  IterKey upper_ikey;
+  Slice lower_slice;
+  Slice upper_slice;
+  if (has_lower) {
+    lower_ikey.SetInternalKey(lower, kMaxSequenceNumber, kValueTypeForSeek);
+    lower_slice = lower_ikey.GetInternalKey();
+  }
+  if (has_upper) {
+    upper_ikey.SetInternalKey(upper, kMaxSequenceNumber, kValueTypeForSeek);
+    upper_slice = upper_ikey.GetInternalKey();
+  }
+  std::unique_ptr<ClippingIterator> clip;
+  if (has_lower || has_upper) {
+    clip = std::make_unique<ClippingIterator>(
+        input.get(), has_lower ? &lower_slice : nullptr,
+        has_upper ? &upper_slice : nullptr, &cfd_->internal_comparator());
+  }
+  InternalIterator* clipped = clip != nullptr ? clip.get() : input.get();
+  const auto iter_end = std::chrono::steady_clock::now();
+  MutableCFOptions moptions;
+  {
+    InstrumentedMutexLock lock(&db_->mutex_);
+    moptions = *cfd_->GetLatestMutableCFOptions();
+  }
+  const CompressionType compression =
+      moptions.compression_per_level.empty()
+          ? kNoCompression
+          : moptions.compression_per_level[0];
+  TableBuilderOptions tboptions(
+      *cfd_->ioptions(), moptions, cfd_->internal_comparator(),
+      cfd_->int_tbl_prop_collector_factories(), compression,
+      moptions.compression_opts, cfd_->GetID(), cfd_->GetName(), 0, false,
+      TableFileCreationReason::kCompaction,
+      /*oldest_key_time=*/0, /*file_creation_time=*/0, db_->db_id_,
+      db_->db_session_id_, moptions.target_file_size_base);
+  std::vector<uint64_t> file_numbers(
+      task->single_pass_file_numbers.begin() + lane_begin,
+      task->single_pass_file_numbers.begin() + lane_end);
+  std::vector<size_t> lane_rollover(lane_count);
+  for (size_t l = 0; l < lane_count; ++l) {
+    lane_rollover[l] =
+        task->single_pass_lane_rollover[lane_begin + l] - lane_begin;
+  }
+  std::vector<bool> emit_side(lane_count, false);
+  for (uint32_t i = first_leaf; i <= last_leaf; ++i) {
+    const bool is_stage = ordered[i].first.first != H;
+    for (size_t l = task->single_pass_lane_roots[i] - lane_begin;
+         l < lane_count; ++l) {
+      emit_side[l] = is_stage;
+      if (task->single_pass_lane_rollover[lane_begin + l] == lane_begin + l) {
+        break;
+      }
+    }
+  }
+  std::vector<FileMetaData> metas(lane_count);
+  std::vector<TableProperties> properties(lane_count);
+  std::vector<std::string> side_blocks(lane_count);
+  const SequenceNumber job_snapshot =
+      task->job_context != nullptr
+          ? task->job_context->GetJobSnapshotSequence()
+          : kMaxSequenceNumber;
+  BuildTableMultiPhases phases;
+  // A single-leaf job knows its lane without route assignment or a tree
+  // descent: the span is exactly one final leaf, so an in-span user key
+  // belongs to lane 0 by construction. This removes AssignStableRoute +
+  // TreeLeafForRoute + the lane map lookup from the hottest per-record path
+  // (docs 7.5.8).
+  const bool single_leaf = first_leaf == last_leaf;
+  const Comparator* user_cmp = cfd_->user_comparator();
+  Status s = BuildTableMulti(
+      db_->dbname_, db_->versions_.get(), db_->immutable_db_options_, tboptions,
+      db_->file_options_for_compaction_, cfd_->table_cache(), clipped,
+      file_numbers,
+      [&](const ParsedInternalKey& ikey, const Slice&, bool is_range_del) {
+        if (single_leaf) {
+          const Slice key = ikey.user_key;
+          if ((!has_lower ||
+               user_cmp->CompareWithoutTimestamp(key, lower) >= 0) &&
+              (!has_upper ||
+               user_cmp->CompareWithoutTimestamp(key, upper) < 0)) {
+            return size_t{0};
+          }
+          // A range tombstone whose start key belongs to another leaf is
+          // emitted by that leaf's own job; any other out-of-span record is
+          // an error (the ClippingIterator clips point keys to the span).
+          return is_range_del ? kBuildTableDropLane : lane_count;
+        }
+        const uint64_t route = partition_map_.AssignStableRoute(ikey.user_key);
+        const CompactionTask::Leaf leaf =
+            TreeLeafForRoute(*task->source, task->plan.root, route);
+        const auto it = lane_ids.find(leaf);
+        if (it != lane_ids.end()) return it->second;
+        // A range tombstone whose start key belongs to another leaf is
+        // emitted by that leaf's own job. Every other out-of-span record is
+        // an error: the ClippingIterator must clip point keys to the span.
+        return is_range_del ? kBuildTableDropLane : lane_count;
+      },
+      &metas, &properties, &side_blocks, task->epoch_snapshots,
+      task->epoch_earliest_write_conflict_snapshot, job_snapshot,
+      task->epoch_snapshot_checker, moptions.paranoid_file_checks,
+      cfd_->internal_stats(), nullptr, db_->io_tracer_, SeqnoToTimeMapping(),
+      Env::IO_LOW, &emit_side, &lane_rollover, &range_del_agg, &phases);
+  const auto build_end = std::chrono::steady_clock::now();
+  if (!s.ok()) {
+    SetTaskRunStatus(task, s);
+  } else {
+    for (size_t l = 0; l < lane_count; ++l) {
+      const size_t g = lane_begin + l;
+      task->single_pass_metas[g] = std::move(metas[l]);
+      task->single_pass_properties[g] = std::move(properties[l]);
+      task->single_pass_side_blocks[g] = std::move(side_blocks[l]);
+    }
+  }
+  uint64_t opens = 0;
+  if (partition_map_.mode() == PathAssignmentMode::kOrderedPrefix) {
+    const Comparator* ucmp = cfd_->user_comparator();
+    for (const SstRef& ref : task->merge_inputs) {
+      if (SstOverlapsLeafSpan(ref, ucmp, has_lower, lower, has_upper, upper)) {
+        ++opens;
+      }
+    }
+  } else {
+    opens = task->merge_inputs.size();
+  }
+  const uint64_t job_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - start)
+          .count());
+  const auto phase_ns = [](const auto& a, const auto& b) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+  };
+  task->run_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  cmetrics_.job_run_time_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  cmetrics_.leaf_job_count.fetch_add(1, std::memory_order_relaxed);
+  cmetrics_.leaf_job_run_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  cmetrics_.leaf_job_open_count.fetch_add(opens, std::memory_order_relaxed);
+  cmetrics_.leaf_job_seed_ns.fetch_add(phase_ns(seed_begin, seed_end),
+                                       std::memory_order_relaxed);
+  cmetrics_.leaf_job_iter_ns.fetch_add(phase_ns(seed_end, iter_end),
+                                       std::memory_order_relaxed);
+  cmetrics_.leaf_job_build_ns.fetch_add(phase_ns(iter_end, build_end),
+                                        std::memory_order_relaxed);
+  cmetrics_.leaf_build_seek_ns.fetch_add(phases.seek_ns,
+                                         std::memory_order_relaxed);
+  cmetrics_.leaf_build_loop_ns.fetch_add(phases.loop_ns,
+                                         std::memory_order_relaxed);
+  cmetrics_.leaf_build_finish_ns.fetch_add(phases.finish_ns,
+                                           std::memory_order_relaxed);
+  cmetrics_.leaf_build_records.fetch_add(phases.records,
+                                         std::memory_order_relaxed);
+}
+
+void EpochEngine::FinalizeTaskRun(CompactionTask* task) {
   if (task->job == nullptr) return;
   // Pin the input Version for metadata and table-property lookups. A
   // concurrent flush/install may swap and free cfd_->current() while this
@@ -4173,118 +4708,18 @@ void EpochEngine::RunPhysicalTaskOnWorker(CompactionTask* task) {
   Version* pinned_version =
       task->compaction != nullptr ? task->compaction->input_version() : nullptr;
   if (pinned_version == nullptr) {
-    task->run_status = Status::Corruption(
-        "epoch compaction: physical task lost its input Version");
-    return;
-  }
-  const auto start = std::chrono::steady_clock::now();
-  TEST_SYNC_POINT("EpochEngine::CompactionJob:BeforeRun");
-  if (!task->single_pass) {
-    task->run_status = task->job->Run();
-  } else {
-    // All physical inputs are consumed by one merge iterator.  The selector
-    // dispatches each compacted record exactly once to its final leaf
-    // builder; no leaf reopens or rescans the parent SSTs.
-    std::vector<CompactionTask::Leaf> lanes;
-    if (!task->ordered_leaves.empty()) {
-      for (const auto& item : task->ordered_leaves) lanes.push_back(item.first);
-    } else {
-      lanes.assign(task->leaves.begin(), task->leaves.end());
-      std::sort(lanes.begin(), lanes.end());
-    }
-    const uint32_t H = task->source->num_levels();
-    std::map<CompactionTask::Leaf, size_t> lane_ids;
-    if (task->single_pass_lane_roots.size() != lanes.size()) {
-      task->run_status = Status::Corruption(
-          "epoch compaction: physical lane roots do not match leaves");
-      return;
-    }
-    for (size_t i = 0; i < lanes.size(); ++i) {
-      lane_ids[lanes[i]] = task->single_pass_lane_roots[i];
-    }
-
-    ReadOptions ro;
-    ro.verify_checksums = true;
-    ro.fill_cache = false;
-    ro.total_order_seek = true;
-    CompactionRangeDelAggregator range_del_agg(
-        &cfd_->internal_comparator(), task->epoch_snapshots, nullptr);
-    std::unique_ptr<InternalIterator> input(db_->versions_->MakeInputIterator(
-        ro, task->compaction.get(), &range_del_agg,
-        db_->file_options_for_compaction_, std::nullopt, std::nullopt));
-    if (input == nullptr) {
-      task->run_status = Status::Corruption(
-          "epoch compaction: failed to create single merge iterator");
-    } else {
-      MutableCFOptions moptions;
-      {
-        InstrumentedMutexLock lock(&db_->mutex_);
-        moptions = *cfd_->GetLatestMutableCFOptions();
-      }
-      const CompressionType compression =
-          moptions.compression_per_level.empty()
-              ? kNoCompression
-              : moptions.compression_per_level[0];
-      TableBuilderOptions tboptions(
-          *cfd_->ioptions(), moptions, cfd_->internal_comparator(),
-          cfd_->int_tbl_prop_collector_factories(), compression,
-          moptions.compression_opts, cfd_->GetID(), cfd_->GetName(), 0, false,
-          TableFileCreationReason::kCompaction,
-          /*oldest_key_time=*/0, /*file_creation_time=*/0, db_->db_id_,
-          db_->db_session_id_, moptions.target_file_size_base);
-      std::vector<bool> emit_side(task->single_pass_file_numbers.size(), true);
-      for (size_t i = 0; i < lanes.size(); ++i) {
-        const bool is_stage = lanes[i].first != H;
-        const size_t root = task->single_pass_lane_roots[i];
-        for (size_t lane = root; lane < emit_side.size(); ++lane) {
-          if (lane != root &&
-              task->single_pass_lane_rollover[lane - 1] != lane) {
-            break;
-          }
-          emit_side[lane] = is_stage;
-          if (task->single_pass_lane_rollover[lane] == lane) break;
-        }
-      }
-      task->single_pass_metas.resize(task->single_pass_file_numbers.size());
-      task->single_pass_properties.resize(task->single_pass_file_numbers.size());
-      task->single_pass_side_blocks.resize(task->single_pass_file_numbers.size());
-      const SequenceNumber job_snapshot =
-          task->job_context != nullptr
-              ? task->job_context->GetJobSnapshotSequence()
-              : kMaxSequenceNumber;
-      task->run_status = BuildTableMulti(
-          db_->dbname_, db_->versions_.get(), db_->immutable_db_options_,
-          tboptions, db_->file_options_for_compaction_, cfd_->table_cache(),
-          input.get(), task->single_pass_file_numbers,
-          [&](const ParsedInternalKey& ikey, const Slice&) {
-            const uint64_t route =
-                partition_map_.AssignStableRoute(ikey.user_key);
-            const CompactionTask::Leaf leaf =
-                TreeLeafForRoute(*task->source, task->plan.root, route);
-            const auto it = lane_ids.find(leaf);
-            return it == lane_ids.end() ? lanes.size() : it->second;
-          },
-          &task->single_pass_metas, &task->single_pass_properties,
-          &task->single_pass_side_blocks, task->epoch_snapshots,
-          task->epoch_earliest_write_conflict_snapshot, job_snapshot,
-          task->epoch_snapshot_checker, moptions.paranoid_file_checks,
-          cfd_->internal_stats(), nullptr, db_->io_tracer_,
-          SeqnoToTimeMapping(), Env::IO_LOW, &emit_side,
-          &task->single_pass_lane_rollover);
-    }
+    SetTaskRunStatus(task, Status::Corruption(
+                               "epoch compaction: physical task lost its "
+                               "input Version"));
   }
   TEST_SYNC_POINT_CALLBACK("EpochEngine::CompactionJob:AfterRun", task);
-  const uint64_t job_ns = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - start)
-          .count());
-  cmetrics_.job_run_time_ns.fetch_add(job_ns, std::memory_order_relaxed);
+  const uint64_t task_ns = task->run_ns.load(std::memory_order_relaxed);
   if (task->has_sink || task->standalone_sink) {
     cmetrics_.sink_job_count.fetch_add(1, std::memory_order_relaxed);
-    cmetrics_.sink_job_ns.fetch_add(job_ns, std::memory_order_relaxed);
+    cmetrics_.sink_job_ns.fetch_add(task_ns, std::memory_order_relaxed);
   } else {
     cmetrics_.scatter_job_count.fetch_add(1, std::memory_order_relaxed);
-    cmetrics_.scatter_job_ns.fetch_add(job_ns, std::memory_order_relaxed);
+    cmetrics_.scatter_job_ns.fetch_add(task_ns, std::memory_order_relaxed);
   }
   if (!task->run_status.ok()) return;
 
@@ -4672,6 +5107,23 @@ void EpochEngine::CleanupNativeTask(CompactionTask* task,
 
 void EpochEngine::FinishTask(std::unique_ptr<CompactionTask> task) {
   ReleaseReservation(task->reservation);
+  if (task->compaction != nullptr) {
+    // The Compaction object owns the task's reference to the input Version.
+    // Destroying it drops that reference through Version::Unref, and
+    // Version::~Version appends to VersionSet::obsolete_files_, which
+    // DeleteObsoleteFiles iterates under the DB mutex. Releasing the
+    // reference outside that mutex lets a background installer or teardown
+    // thread mutate the pending list while the main thread scans it
+    // (observed as a segfault inside VersionSet::GetObsoleteFiles during
+    // DB::Open). Publish the release under the same lock as every other
+    // obsolete-file mutation.
+    if (db_ != nullptr) {
+      InstrumentedMutexLock lock(&db_->mutex_);
+      task->compaction.reset();
+    } else {
+      task->compaction.reset();
+    }
+  }
 }
 
 void EpochEngine::DiscardTask(std::unique_ptr<CompactionTask> task) {
@@ -5665,7 +6117,6 @@ Status EpochEngine::Recover() {
       version_live_refs.push_back(std::move(ref));
     }
   }
-
   // Derive the immutable route view from the Version-backed file set and
   // route side blocks. A record whose compact identity cannot be arbitrated
   // against the live evidence is published dirty for its candidate pair and
@@ -5695,24 +6146,50 @@ Status EpochEngine::Recover() {
   // the routes a tombstone file can cover are exactly the closed id interval
   // between the bottom ids of its two bounds. Without usable bounds the only
   // safe answer is "every route may be affected".
-  auto mark_file_routes_range_gap = [&](const SstRef& ref) {
+  auto file_route_span = [&](const SstRef& ref, uint64_t* first,
+                             uint64_t* last) -> bool {
+    *first = 0;
+    *last = route_count - 1;
     if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty()) {
-      for (uint64_t route = 0; route < route_count; ++route) {
-        range_gap_routes.insert(route);
-      }
-      return;
+      return true;
     }
     const uint64_t lo = partition_map_.AssignBottom(
         ExtractUserKey(Slice(ref.smallest_internal_key)));
     const uint64_t hi = partition_map_.AssignBottom(
         ExtractUserKey(Slice(ref.largest_internal_key)));
-    const uint64_t first = std::min(lo, hi);
-    const uint64_t last = std::max(lo, hi);
-    for (uint64_t route = first; route <= last && route < route_count;
-         ++route) {
+    *first = std::min(lo, hi);
+    *last = std::min(std::max(lo, hi), route_count - 1);
+    return true;
+  };
+  auto mark_file_routes_range_gap = [&](const SstRef& ref) {
+    uint64_t first = 0;
+    uint64_t last = 0;
+    file_route_span(ref, &first, &last);
+    for (uint64_t route = first; route <= last; ++route) {
       range_gap_routes.insert(route);
     }
   };
+  // A tombstone file that does carry a decodable side block must still prove
+  // that every route it can cover has an explicit range section: a covered
+  // route without one is evidence loss, never "this route has no tombstone".
+  // Without this an incomplete range block silently turns covered keys into
+  // authoritative misses (the wide cross-route tombstone regression).
+  auto audit_tombstone_range_sections =
+      [&](const SstRef& ref, const std::vector<RouteSideSection>& sections) {
+        if (ref.logical_level != kTombstoneSstLevel) return;
+        uint64_t first = 0;
+        uint64_t last = 0;
+        file_route_span(ref, &first, &last);
+        std::set<uint64_t> present;
+        for (const auto& section : sections) {
+          if (section.kind == kRouteSideRangeFragment) {
+            present.insert(section.route);
+          }
+        }
+        for (uint64_t route = first; route <= last; ++route) {
+          if (present.count(route) == 0) range_gap_routes.insert(route);
+        }
+      };
   auto collect_live_file = [&](const SstRef& ref) -> Status {
     if (ref.file_number == 0 ||
         live_side_blocks.find(ref.file_number) != live_side_blocks.end()) {
@@ -5773,6 +6250,7 @@ Status EpochEngine::Recover() {
       }
       return Status::OK();
     }
+    audit_tombstone_range_sections(ref, sections);
     live_side_blocks.emplace(ref.file_number, std::move(sections));
     return Status::OK();
   };
@@ -5996,7 +6474,6 @@ Status EpochEngine::Recover() {
     }
     snapshot->SetRouteState(route, std::move(next));
   }
-
   // ---- recovery publication validation (docs/
   // epoch_publication_consistency.md section 9.3): the DB opens only with a
   // state whose locators, bottom ordering and record sequence are sound.
