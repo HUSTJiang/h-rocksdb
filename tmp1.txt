@@ -1,229 +1,910 @@
-2026/08/21-19:41:09.572116 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:41:09.572169 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:09.572177 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:17.616506 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.628569 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.730950 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.741877 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.754940 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.756072 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
-2026/08/21-19:41:23.775063 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.785002 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.800483 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.803143 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.817383 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.822639 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.824034 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.825337 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10413] has no write, no need to commit
-2026/08/21-19:41:29.914625 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.926356 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.932110 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:41.251775 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10443]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:41.269725 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10444]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.435234 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.445885 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.455489 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.464894 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.474875 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:47.484404 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10462]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:42:17.411599 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.413109 140259528537856 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63502920. Immutable memtables: 0.
-2026/08/21-19:42:17.413427 140258350876416 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.413606 140258350876416 (Original Log Time 2026/08/21-19:42:17.413380) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.413627 140258350876416 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63502920
-2026/08/21-19:42:17.413669 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312537413654, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 32, "num_deletes": 14, "total_data_size": 1112, "memory_usage": 1345928, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.413682 140258350876416 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
-2026/08/21-19:42:28.167724 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312548167656, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502921, "file_size": 1457, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 22, "largest_seqno": 87, "non_zero_smallest_seqno": 22, "table_properties": {"data_size": 161, "index_size": 36, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 312, "raw_average_key_size": 26, "raw_value_size": 72, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 12, "num_filter_entries": 6, "num_deletions": 6, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502921, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.796451 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312553796393, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502922, "file_size": 1327, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 48, "largest_seqno": 51, "non_zero_smallest_seqno": 48, "table_properties": {"data_size": 60, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502922, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:39.376212 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312559376143, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502923, "file_size": 1362, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 8, "largest_seqno": 18, "non_zero_smallest_seqno": 8, "table_properties": {"data_size": 87, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 104, "raw_average_key_size": 26, "raw_value_size": 24, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 4, "num_filter_entries": 4, "num_deletions": 2, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502923, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:44.938916 140258350876416 EVENT_LOG_v1 {"time_micros": 1787312564938843, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63502924, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 44, "largest_seqno": 44, "non_zero_smallest_seqno": 44, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502924, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:44.939299 140258350876416 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 27525706 microseconds, and 184675 cpu microseconds.
-2026/08/21-19:42:44.957418 140258350876416 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468928 succeed
-2026/08/21-19:42:44.957465 140258350876416 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64469440 succeed
-2026/08/21-19:42:45.001380 140258350876416 (Original Log Time 2026/08/21-19:42:44.939117) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502921: 1457 bytes OK
-2026/08/21-19:42:45.001400 140258350876416 (Original Log Time 2026/08/21-19:42:44.939120) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502922: 1327 bytes OK
-2026/08/21-19:42:45.001408 140258350876416 (Original Log Time 2026/08/21-19:42:44.939121) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502923: 1362 bytes OK
-2026/08/21-19:42:45.001415 140258350876416 (Original Log Time 2026/08/21-19:42:44.939129) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63502924: 1312 bytes OK
-2026/08/21-19:42:45.001421 140258350876416 (Original Log Time 2026/08/21-19:42:44.939339) [db/memtable_list.cc:527] [index] Level-0 commit table #63502921 started
-2026/08/21-19:42:45.001428 140258350876416 (Original Log Time 2026/08/21-19:42:44.957797) [db/memtable_list.cc:727] [index] Level-0 commit table #63502921: memtable #1 done
-2026/08/21-19:42:45.001434 140258350876416 (Original Log Time 2026/08/21-19:42:44.957919) EVENT_LOG_v1 {"time_micros": 1787312564957904, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [4, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.001440 140258350876416 (Original Log Time 2026/08/21-19:42:44.958051) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[4 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.001675 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:45.001703 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:45.004302 140259528537856 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63502920. Immutable memtables: 0.
-2026/08/21-19:42:45.004698 140258342483712 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:45.004798 140258342483712 (Original Log Time 2026/08/21-19:42:45.004684) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:45.004820 140258342483712 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63502920
-2026/08/21-19:42:45.004864 140258342483712 EVENT_LOG_v1 {"time_micros": 1787312565004856, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 33, "num_deletes": 0, "total_data_size": 3234, "memory_usage": 5374616, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:45.004877 140258342483712 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63502925: started
-2026/08/21-19:42:45.424723 140258342483712 EVENT_LOG_v1 {"time_micros": 1787312565424654, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63502925, "file_size": 1997, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 7, "largest_seqno": 91, "non_zero_smallest_seqno": 7, "table_properties": {"data_size": 315, "index_size": 46, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 540, "raw_average_key_size": 27, "raw_value_size": 1053, "raw_average_value_size": 52, "num_data_blocks": 1, "num_entries": 20, "num_filter_entries": 8, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312454, "oldest_key_time": 1787312454, "file_creation_time": 1787312565, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502925, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:45.424955 140258342483712 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 420166 microseconds, and 3344 cpu microseconds.
-2026/08/21-19:42:45.425437 140258342483712 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64471064 succeed
-2026/08/21-19:42:45.425478 140258342483712 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64471240 succeed
-2026/08/21-19:42:45.470503 140258342483712 (Original Log Time 2026/08/21-19:42:45.424997) [db/memtable_list.cc:527] [delta] Level-0 commit table #63502925 started
-2026/08/21-19:42:45.470523 140258342483712 (Original Log Time 2026/08/21-19:42:45.425768) [db/memtable_list.cc:727] [delta] Level-0 commit table #63502925: memtable #1 done
-2026/08/21-19:42:45.470532 140258342483712 (Original Log Time 2026/08/21-19:42:45.425853) EVENT_LOG_v1 {"time_micros": 1787312565425838, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.470539 140258342483712 (Original Log Time 2026/08/21-19:42:45.425927) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.470610 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:45.470634 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:45.470779 140259528537856 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63502920. Immutable memtables: 0.
-2026/08/21-19:42:45.471097 140258308912896 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:45.471211 140258308912896 (Original Log Time 2026/08/21-19:42:45.471083) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:45.471231 140258308912896 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63502920
-2026/08/21-19:42:45.471278 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312565471267, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:45.471294 140258308912896 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63502926: started
-2026/08/21-19:42:45.845293 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312565845228, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63502926, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 13, "largest_seqno": 90, "non_zero_smallest_seqno": 13, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312565, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "c5a2772d-7d99-4a9a-8948-5784f2211ae6", "db_session_id": "2QC8GH39QJRLWKGOHWFX", "orig_file_number": 63502926, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:45.845486 140258308912896 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 374286 microseconds, and 9716 cpu microseconds.
-2026/08/21-19:42:45.845972 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64473472 succeed
-2026/08/21-19:42:45.846017 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64473632 succeed
-2026/08/21-19:42:45.890110 140258308912896 (Original Log Time 2026/08/21-19:42:45.845525) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63502926 started
-2026/08/21-19:42:45.890145 140258308912896 (Original Log Time 2026/08/21-19:42:45.846258) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63502926: memtable #1 done
-2026/08/21-19:42:45.890153 140258308912896 (Original Log Time 2026/08/21-19:42:45.846354) EVENT_LOG_v1 {"time_micros": 1787312565846338, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.890160 140258308912896 (Original Log Time 2026/08/21-19:42:45.846429) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.890283 140259528537856 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:45.890330 140259528537856 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:45.890677 140259528537856 [db/version_set.cc:6903] Creating manifest 63502927 (previous manifest 4)
-2026/08/21-19:42:45.892744 140259528537856 [db/version_set.cc:6990] Write manifest 63502927 and update log lsn 64473632 succeed
-2026/08/21-19:42:45.893258 140259528537856 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059594/MANIFEST-63502927 write to xlog succeed, size = 1026
-2026/08/21-19:42:45.893340 140259528537856 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63502927 succeed
-2026/08/21-19:42:45.893548 140259528537856 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:51.966960 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.967042 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:51.967260 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:52.269970 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+---------------------
+-- TestCase Name  : clsm_redis_readonly
+-- TestCase No    : 1
+-- TestCase Level : L1
+-- Description    : logical cluster insert mode redistribute for clsm
+-- Modified By    : g00881635, 2024-12-26
+---------------------
+set enable_light_proxy = false;
+set enable_fast_query_shipping = off;
+set enable_roundrobin_random_start = false;
+set max_query_retry_times = 0;
+CREATE SCHEMA clsm_redis_readonly;
+SET current_schema = clsm_redis_readonly;
+-- prepare
+CREATE OR REPLACE FUNCTION batch_modify_pgxcclass(
+  old_group_name name,
+  new_group_name name
+)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  oids_var int[];
+BEGIN
+  SELECT pg_lsm_elastic_obtain_nodeids(new_group_name) INTO oids_var;
 
+  PERFORM * FROM pg_catalog.pgxc_parallel_query(
+    'all', format('SELECT pg_lsm_elastic_modify_pgxcclass(%L, %L, %L)', old_group_name, new_group_name, oids_var), true
+    ) AS (result boolean) where result = true;
+END $$;
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -q -c "DROP SCHEMA IF EXISTS scheduler CASCADE;" 2>/ssd2/wx1485003/projects/build/regress/tmp_check/clsm_redis_readonly.log
+-- START RESIZE: write group resieze from (dn1,dn2) to (dn1, dn2, dn4)
+-- STEP1: temporarily create an expanded node group
+set xc_maintenance_mode = on;
+CREATE NODE GROUP dst_resize_group WITH(datanode1, datanode2, datanode4) distribute from write_group;
+set xc_maintenance_mode = off;
+select gs_startup_kvstore('write_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
 
+select gs_startup_kvstore('dst_resize_group');
+ gs_startup_kvstore 
+--------------------
+ t
+(1 row)
 
+-- create test TABLE
+\parallel on
+--hstore + lsm + hash
+CREATE TABLE redis_opt_clsm_hash (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+    DISTRIBUTE BY hash(a) TO GROUP dst_resize_group;
+--hstore + lsm + hash + part
+CREATE TABLE redis_opt_clsm_hash_part (a int, b int, PRIMARY KEY(a, b)) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on)
+DISTRIBUTE BY hash(a) TO GROUP dst_resize_group
+PARTITION BY RANGE(b) (
+    PARTITION P1 VALUES LESS THAN(20),
+    PARTITION P2 VALUES LESS THAN(40),
+    PARTITION P3 VALUES LESS THAN(MAXVALUE)
+);
+\parallel off
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_part_pkey" for table "redis_opt_clsm_hash_part"
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash_pkey" for table "redis_opt_clsm_hash"
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            3
+            3
+(2 rows)
 
+--TODO: AtExecSubCluster need to modify to satify moving data on OBS
+set enable_cluster_resize = on;
+ALTER TABLE redis_opt_clsm_hash TO GROUP write_group;
+ALTER TABLE redis_opt_clsm_hash_part TO GROUP write_group;
+set enable_cluster_resize = off;
+UPDATE pgxc_class SET redistributed='n';
+--insert data
+\parallel on
+insert into redis_opt_clsm_hash values (generate_series(1, 15), 1);
+insert into redis_opt_clsm_hash_part values(generate_series(0, 15), generate_series(0,15));
+insert into redis_opt_clsm_hash_part values(generate_series(51,66), generate_series(51,66));
+\parallel off
+-- data in cu
+select hstore_full_merge('redis_opt_clsm_hash');
+ hstore_full_merge 
+-------------------
+                10
+(1 row)
 
-2026/08/21-19:41:12.683673 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:41:12.683714 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:12.683724 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:17.628581 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.642391 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10398]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:17.643883 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10398] has no write, no need to commit
-2026/08/21-19:41:23.741889 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.754948 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10409]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.756105 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10409] has no write, no need to commit
-2026/08/21-19:41:23.785015 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.803156 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.817395 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:23.822650 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10413]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.932122 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s unprepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.935061 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:568] Txn[10425]'s prepared batch has no write, no need to flush to db
-2026/08/21-19:41:29.936305 140258903586560 [utilities/transactions/gaussdb/gaussdb_txn.cc:974] Txn[10425] has no write, no need to commit
-2026/08/21-19:42:17.406077 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.407685 140259018962688 [db/db_impl/db_impl_write.cc:2269] [index] New memtable created with log file: #63171256. Immutable memtables: 0.
-2026/08/21-19:42:17.409217 140258384447232 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.409791 140258384447232 (Original Log Time 2026/08/21-19:42:17.409180) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [index], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.409860 140258384447232 [db/flush_job.cc:1090] [index] [JOB 1] Flushing memtable with next log file: 63171256
-2026/08/21-19:42:17.410038 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312537409966, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 8, "num_deletes": 3, "total_data_size": 284, "memory_usage": 1344640, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.410098 140258384447232 [db/flush_job.cc:1302] [index] [JOB 1] Level-0 partitioned flush (4 partitions): started
-2026/08/21-19:42:28.171231 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312548171164, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171258, "file_size": 1326, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 20, "largest_seqno": 23, "non_zero_smallest_seqno": 20, "table_properties": {"data_size": 59, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 52, "raw_average_key_size": 26, "raw_value_size": 12, "raw_average_value_size": 6, "num_data_blocks": 1, "num_entries": 2, "num_filter_entries": 3, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171258, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.753027 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312553752975, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171259, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 10, "largest_seqno": 10, "non_zero_smallest_seqno": 10, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171259, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:34.241641 140258384447232 EVENT_LOG_v1 {"time_micros": 1787312554241567, "cf_name": "index", "job": 1, "event": "table_file_creation", "file_number": 63171260, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 29, "largest_seqno": 29, "non_zero_smallest_seqno": 29, "table_properties": {"data_size": 45, "index_size": 35, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 26, "raw_average_key_size": 26, "raw_value_size": 0, "raw_average_value_size": 0, "num_data_blocks": 1, "num_entries": 1, "num_filter_entries": 1, "num_deletions": 1, "num_merge_operands": 0, "num_range_deletions": 0, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "index", "column_family_id": 1, "comparator": "rocksdb.HashPrefixComparator(KVPack Comparator)", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.Noop", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312477, "oldest_key_time": 1787312477, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171260, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:34.241985 140258384447232 [db/flush_job.cc:1765] [index] [JOB 1] Hash-split Flush lasted 16832317 microseconds, and 134170 cpu microseconds.
-2026/08/21-19:42:34.256422 140258384447232 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467320 succeed
-2026/08/21-19:42:34.256464 140258384447232 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64467720 succeed
-2026/08/21-19:42:34.310863 140258384447232 (Original Log Time 2026/08/21-19:42:34.241829) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171258: 1326 bytes OK
-2026/08/21-19:42:34.310885 140258384447232 (Original Log Time 2026/08/21-19:42:34.241832) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171259: 1312 bytes OK
-2026/08/21-19:42:34.310893 140258384447232 (Original Log Time 2026/08/21-19:42:34.241833) [db/flush_job.cc:1480] [index] [JOB 1] Level-0 flush table #63171260: 1312 bytes OK
-2026/08/21-19:42:34.310900 140258384447232 (Original Log Time 2026/08/21-19:42:34.242043) [db/memtable_list.cc:527] [index] Level-0 commit table #63171258 started
-2026/08/21-19:42:34.310906 140258384447232 (Original Log Time 2026/08/21-19:42:34.256721) [db/memtable_list.cc:727] [index] Level-0 commit table #63171258: memtable #1 done
-2026/08/21-19:42:34.310913 140258384447232 (Original Log Time 2026/08/21-19:42:34.256825) EVENT_LOG_v1 {"time_micros": 1787312554256811, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [3, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:34.310919 140258384447232 (Original Log Time 2026/08/21-19:42:34.256945) [db/db_impl/db_impl_compaction_flush.cc:297] [index] Level summary: files[3 0 0 0 0] max score 0.25
-2026/08/21-19:42:34.311167 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:34.311203 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:34.313671 140259018962688 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #63171256. Immutable memtables: 0.
-2026/08/21-19:42:34.314057 140258275342080 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:34.314201 140258275342080 (Original Log Time 2026/08/21-19:42:34.314043) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:34.314223 140258275342080 [db/flush_job.cc:1090] [delta] [JOB 2] Flushing memtable with next log file: 63171256
-2026/08/21-19:42:34.314273 140258275342080 EVENT_LOG_v1 {"time_micros": 1787312554314262, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 14, "num_deletes": 0, "total_data_size": 899, "memory_usage": 5371816, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:34.314289 140258275342080 [db/flush_job.cc:1149] [delta] [JOB 2] Level-0 flush table #63171261: started
-2026/08/21-19:42:39.834143 140258275342080 EVENT_LOG_v1 {"time_micros": 1787312559834049, "cf_name": "delta", "job": 2, "event": "table_file_creation", "file_number": 63171261, "file_size": 1791, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 37, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 112, "index_size": 45, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 69, "raw_key_size": 180, "raw_average_key_size": 18, "raw_value_size": 167, "raw_average_value_size": 16, "num_data_blocks": 1, "num_entries": 10, "num_filter_entries": 1, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312554, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171261, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:39.834383 140258275342080 [db/flush_job.cc:1765] [delta] [JOB 2] Flush lasted 5520195 microseconds, and 42811 cpu microseconds.
-2026/08/21-19:42:39.834884 140258275342080 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468464 succeed
-2026/08/21-19:42:39.834924 140258275342080 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64468640 succeed
-2026/08/21-19:42:39.880122 140258275342080 (Original Log Time 2026/08/21-19:42:39.834424) [db/memtable_list.cc:527] [delta] Level-0 commit table #63171261 started
-2026/08/21-19:42:39.880150 140258275342080 (Original Log Time 2026/08/21-19:42:39.835258) [db/memtable_list.cc:727] [delta] Level-0 commit table #63171261: memtable #1 done
-2026/08/21-19:42:39.880158 140258275342080 (Original Log Time 2026/08/21-19:42:39.835349) EVENT_LOG_v1 {"time_micros": 1787312559835329, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:39.880165 140258275342080 (Original Log Time 2026/08/21-19:42:39.835425) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:39.880244 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:39.880272 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:39.880418 140259018962688 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #63171256. Immutable memtables: 0.
-2026/08/21-19:42:39.880717 140258334091008 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:39.880828 140258334091008 (Original Log Time 2026/08/21-19:42:39.880704) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:39.880845 140258334091008 [db/flush_job.cc:1090] [cudesc] [JOB 3] Flushing memtable with next log file: 63171256
-2026/08/21-19:42:39.880887 140258334091008 EVENT_LOG_v1 {"time_micros": 1787312559880878, "job": 3, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1160, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:39.880901 140258334091008 [db/flush_job.cc:1149] [cudesc] [JOB 3] Level-0 flush table #63171262: started
-2026/08/21-19:42:45.484802 140258334091008 EVENT_LOG_v1 {"time_micros": 1787312565484751, "cf_name": "cudesc", "job": 3, "event": "table_file_creation", "file_number": 63171262, "file_size": 1315, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 36, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312559, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "6078e728-8ab7-40ba-b59c-7a5efaf5f03a", "db_session_id": "2QC8GH39QJRLWKGOHWFY", "orig_file_number": 63171262, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:45.484921 140258334091008 [db/flush_job.cc:1765] [cudesc] [JOB 3] Flush lasted 5604104 microseconds, and 36100 cpu microseconds.
-2026/08/21-19:42:45.485232 140258334091008 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64472272 succeed
-2026/08/21-19:42:45.485272 140258334091008 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64472432 succeed
-2026/08/21-19:42:45.536824 140258334091008 (Original Log Time 2026/08/21-19:42:45.484947) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #63171262 started
-2026/08/21-19:42:45.536851 140258334091008 (Original Log Time 2026/08/21-19:42:45.485435) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #63171262: memtable #1 done
-2026/08/21-19:42:45.536859 140258334091008 (Original Log Time 2026/08/21-19:42:45.485504) EVENT_LOG_v1 {"time_micros": 1787312565485486, "job": 3, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:45.536866 140258334091008 (Original Log Time 2026/08/21-19:42:45.485558) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:45.536958 140259018962688 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:45.536991 140259018962688 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:45.537262 140259018962688 [db/version_set.cc:6903] Creating manifest 63171263 (previous manifest 4)
-2026/08/21-19:42:45.539000 140259018962688 [db/version_set.cc:6990] Write manifest 63171263 and update log lsn 64472432 succeed
-2026/08/21-19:42:45.539458 140259018962688 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059596/MANIFEST-63171263 write to xlog succeed, size = 914
-2026/08/21-19:42:45.539533 140259018962688 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-63171263 succeed
-2026/08/21-19:42:45.539727 140259018962688 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:51.347591 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.347688 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:51.347900 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.654470 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+select hstore_full_merge('redis_opt_clsm_hash_part');
+ hstore_full_merge 
+-------------------
+                21
+(1 row)
 
+-- data in delta table
+insert into redis_opt_clsm_hash values (generate_series(16, 24), 1);
+-- delete for form deletebitmap
+delete from redis_opt_clsm_hash where a = 2;
+delete from redis_opt_clsm_hash_part where a = 2;
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ count 
+-------
+    23
+(1 row)
 
+select count(*) from redis_opt_clsm_hash_part;
+ count 
+-------
+    31
+(1 row)
 
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ count 
+-------
+    19
+(1 row)
 
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+ count 
+-------
+    26
+(1 row)
 
-2026/08/21-19:41:15.793977 140257941825280 [db/db_impl/db_impl.cc:1043] ------- PERSISTING STATS -------
-2026/08/21-19:41:15.794052 140257941825280 [db/db_impl/db_impl.cc:1111] [Pre-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:41:15.794066 140257941825280 [db/db_impl/db_impl.cc:1120] [Post-GC] In-memory stats history size: 48 bytes, slice count: 0
-2026/08/21-19:42:17.409610 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1814] [index] Manual flush start.
-2026/08/21-19:42:17.409742 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1824] [index] Manual flush finished, status: OK
-2026/08/21-19:42:17.409757 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1814] [delta] Manual flush start.
-2026/08/21-19:42:17.414400 140259002177280 [db/db_impl/db_impl_write.cc:2269] [delta] New memtable created with log file: #3. Immutable memtables: 0.
-2026/08/21-19:42:17.414813 140258325698304 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:17.414973 140258325698304 (Original Log Time 2026/08/21-19:42:17.414800) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [delta], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:17.414998 140258325698304 [db/flush_job.cc:1090] [delta] [JOB 1] Flushing memtable with next log file: 3
-2026/08/21-19:42:17.415062 140258325698304 EVENT_LOG_v1 {"time_micros": 1787312537415052, "job": 1, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 5371056, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:17.415078 140258325698304 [db/flush_job.cc:1149] [delta] [JOB 1] Level-0 flush table #15: started
-2026/08/21-19:42:28.169565 140258325698304 EVENT_LOG_v1 {"time_micros": 1787312548169507, "cf_name": "delta", "job": 1, "event": "table_file_creation", "file_number": 15, "file_size": 1506, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 1, "largest_seqno": 18, "non_zero_smallest_seqno": 1, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "delta", "column_family_id": 2, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "rocksdb.CappedPrefix.16", "property_collectors": "[CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector,CompactOnDeletionCollector]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312537, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "034a4f28-f94e-45e9-a9ee-70e5d3364515", "db_session_id": "2QC8GH39QJRLWKGOHWFZ", "orig_file_number": 15, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:28.169738 140258325698304 [db/flush_job.cc:1765] [delta] [JOB 1] Flush lasted 10754778 microseconds, and 69943 cpu microseconds.
-2026/08/21-19:42:28.170177 140258325698304 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463680 succeed
-2026/08/21-19:42:28.170219 140258325698304 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64463832 succeed
-2026/08/21-19:42:28.221423 140258325698304 (Original Log Time 2026/08/21-19:42:28.169772) [db/memtable_list.cc:527] [delta] Level-0 commit table #15 started
-2026/08/21-19:42:28.221439 140258325698304 (Original Log Time 2026/08/21-19:42:28.170456) [db/memtable_list.cc:727] [delta] Level-0 commit table #15: memtable #1 done
-2026/08/21-19:42:28.221446 140258325698304 (Original Log Time 2026/08/21-19:42:28.170545) EVENT_LOG_v1 {"time_micros": 1787312548170526, "job": 1, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:28.221452 140258325698304 (Original Log Time 2026/08/21-19:42:28.170621) [db/db_impl/db_impl_compaction_flush.cc:297] [delta] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:28.221680 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1824] [delta] Manual flush finished, status: OK
-2026/08/21-19:42:28.221714 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1814] [cudesc] Manual flush start.
-2026/08/21-19:42:28.221898 140259002177280 [db/db_impl/db_impl_write.cc:2269] [cudesc] New memtable created with log file: #3. Immutable memtables: 0.
-2026/08/21-19:42:28.222326 140258308912896 [utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc:64] compute latest oldestlsn: 1
-2026/08/21-19:42:28.222441 140258308912896 (Original Log Time 2026/08/21-19:42:28.222314) [db/db_impl/db_impl_compaction_flush.cc:2944] Calling FlushMemTableToOutputFile with column family [cudesc], flush slots available 1, compaction slots available 1, flush slots scheduled 1, compaction slots scheduled 0
-2026/08/21-19:42:28.222461 140258308912896 [db/flush_job.cc:1090] [cudesc] [JOB 2] Flushing memtable with next log file: 3
-2026/08/21-19:42:28.222503 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312548222495, "job": 2, "event": "flush_started", "num_memtables": 1, "num_entries": 9, "num_deletes": 0, "total_data_size": 234, "memory_usage": 1168, "flush_reason": "Manual Flush"}
-2026/08/21-19:42:28.222515 140258308912896 [db/flush_job.cc:1149] [cudesc] [JOB 2] Level-0 flush table #16: started
-2026/08/21-19:42:33.736330 140258308912896 EVENT_LOG_v1 {"time_micros": 1787312553736277, "cf_name": "cudesc", "job": 2, "event": "table_file_creation", "file_number": 16, "file_size": 1312, "file_checksum": "", "file_checksum_func_name": "Unknown", "smallest_seqno": 2, "largest_seqno": 17, "non_zero_smallest_seqno": 2, "table_properties": {"data_size": 0, "index_size": 13, "index_partitions": 0, "top_level_index_size": 0, "index_key_is_user_key": 1, "index_value_is_delta_encoded": 1, "filter_size": 0, "raw_key_size": 144, "raw_average_key_size": 16, "raw_value_size": 72, "raw_average_value_size": 8, "num_data_blocks": 0, "num_entries": 9, "num_filter_entries": 0, "num_deletions": 9, "num_merge_operands": 0, "num_range_deletions": 9, "format_version": 0, "fixed_key_len": 0, "filter_policy": "bloomfilter", "column_family_name": "cudesc", "column_family_id": 3, "comparator": "leveldb.BytewiseComparator", "merge_operator": "nullptr", "prefix_extractor_name": "nullptr", "property_collectors": "[]", "compression": "LZ4HC", "compression_options": "window_bits=-14; level=32767; strategy=0; max_dict_bytes=0; zstd_max_train_bytes=0; enabled=0; max_dict_buffer_bytes=0; use_zstd_dict_trainer=1; ", "creation_time": 1787312460, "oldest_key_time": 1787312460, "file_creation_time": 1787312548, "slow_compression_estimated_data_size": 0, "fast_compression_estimated_data_size": 0, "db_id": "034a4f28-f94e-45e9-a9ee-70e5d3364515", "db_session_id": "2QC8GH39QJRLWKGOHWFZ", "orig_file_number": 16, "seqno_to_time_mapping": "N/A"}}
-2026/08/21-19:42:33.736464 140258308912896 [db/flush_job.cc:1765] [cudesc] [JOB 2] Flush lasted 5514034 microseconds, and 34834 cpu microseconds.
-2026/08/21-19:42:33.736839 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64464904 succeed
-2026/08/21-19:42:33.736876 140258308912896 [db/version_set.cc:6990] Write manifest 4 and update log lsn 64465048 succeed
-2026/08/21-19:42:33.780767 140258308912896 (Original Log Time 2026/08/21-19:42:33.736494) [db/memtable_list.cc:527] [cudesc] Level-0 commit table #16 started
-2026/08/21-19:42:33.780790 140258308912896 (Original Log Time 2026/08/21-19:42:33.737056) [db/memtable_list.cc:727] [cudesc] Level-0 commit table #16: memtable #1 done
-2026/08/21-19:42:33.780800 140258308912896 (Original Log Time 2026/08/21-19:42:33.737140) EVENT_LOG_v1 {"time_micros": 1787312553737120, "job": 2, "event": "flush_finished", "output_compression": "LZ4HC", "lsm_state": [1, 0, 0, 0, 0], "immutable_memtables": 0}
-2026/08/21-19:42:33.780810 140258308912896 (Original Log Time 2026/08/21-19:42:33.737205) [db/db_impl/db_impl_compaction_flush.cc:297] [cudesc] Level summary: files[1 0 0 0 0] max score 0.25
-2026/08/21-19:42:33.780897 140259002177280 [db/db_impl/db_impl_compaction_flush.cc:1824] [cudesc] Manual flush finished, status: OK
-2026/08/21-19:42:33.780929 140259002177280 [db/db_impl/db_impl.cc:1283] Checkpoint creates new manifest
-2026/08/21-19:42:33.781207 140259002177280 [db/version_set.cc:6903] Creating manifest 17 (previous manifest 4)
-2026/08/21-19:42:33.783147 140259002177280 [db/version_set.cc:6990] Write manifest 17 and update log lsn 64465048 succeed
-2026/08/21-19:42:33.783600 140259002177280 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:355] New manifest /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1/pg_tblspc/2147485076/PG_9.2_201611171_datanode1/kvstore/856204978357059598/MANIFEST-000017 write to xlog succeed, size = 551
-2026/08/21-19:42:33.783684 140259002177280 [utilities/transactions/gaussdb/db_impl_gaussdb.cc:363] Set CURRENT file to MANIFEST-000017 succeed
-2026/08/21-19:42:33.783886 140259002177280 [db/db_impl/db_impl.cc:1300] Checkpoint creates new manifest succeeded
-2026/08/21-19:42:50.767463 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:50.767590 140259897636608 [utilities/transactions/gaussdb/gaussdb_txn_db.cc:24] close gaussdb txn db
-2026/08/21-19:42:50.768277 140259897636608 [db/db_impl/db_impl.cc:610] Shutdown: canceling all background work
-2026/08/21-19:42:51.022475 140259897636608 [db/db_impl/db_impl.cc:823] Shutdown complete
+set enable_seqscan=on;
+-- END RESIZE
+-- STEP2 : simulate lsm offline expand
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_resize_group');
+WARNING:  received unexpected EOF from datanode2[140579385608104]: Interrupted system call
+CONTEXT:  referenced column: gs_lsm_stop_autocompaction
+ERROR:  Failed to read response from connections while getting next data row from the combiner, Detail: 
+CONTEXT:  referenced column: gs_lsm_stop_autocompaction
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_kvstore_checkpoint
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- 4 set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_kvstore_checkpoint
+-- 6. shutdown dest kvstore
+select gs_shutdown_kvstore('dst_resize_group');
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+CONTEXT:  referenced column: gs_shutdown_kvstore
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+CONTEXT:  referenced column: gs_shutdown_kvstore
+ERROR:  pooler: failed to send set 2 handles.
+CONTEXT:  referenced column: gs_shutdown_kvstore
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_resize_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_write_kvstore_meta_to_obs
+select gs_get_kvstore_meta_from_obs('write_group','dst_resize_group');
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+CONTEXT:  referenced column: gs_get_kvstore_meta_from_obs
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+CONTEXT:  referenced column: gs_get_kvstore_meta_from_obs
+ERROR:  pooler: failed to send set 2 handles.
+CONTEXT:  referenced column: gs_get_kvstore_meta_from_obs
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_resize_group" COPY VGROUPID FROM write_group;
+SET xc_maintenance_mode=off;
+-- 9.start dest kvstore
+SELECT gs_startup_kvstore('dst_resize_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_startup_kvstore
+-- check start
+RESET distribute_test_param;
+WARNING:  Set command(RESET distribute_test_param;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[134].
+WARNING:  Set command(RESET distribute_test_param;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[136].
+WARNING:  pooler: Failed to send set command: RESET distribute_test_param; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_resize_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  SQL statement "SELECT * FROM pg_catalog.pgxc_parallel_query('all', format('SELECT pg_lsm_elastic_modify_pgxcclass(%L, %L, %L)', old_group_name, new_group_name, oids_var), true
+    )AS (result boolean)where result = true"
+PL/pgSQL function batch_modify_pgxcclass(name,name) line 7 at PERFORM
+-- 11. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_resize_group');
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+CONTEXT:  referenced column: pgxc_clean_lsm_invalid_info
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+CONTEXT:  referenced column: pgxc_clean_lsm_invalid_info
+ERROR:  pooler: failed to send set 2 handles.
+CONTEXT:  referenced column: pgxc_clean_lsm_invalid_info
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            2
+            2
+(2 rows)
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- check end
+-- 12. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- 13. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+CHECKPOINT;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+SELECT gs_clean_kvstore_meta('write_group','dst_resize_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_clean_kvstore_meta
+-- 14. set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+-- STEP 3: check data and index
+vacuum redis_opt_clsm_hash;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+vacuum redis_opt_clsm_hash_part;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  relation redis_opt_clsm_hash not distributed on the datanode.
+select count(*) from redis_opt_clsm_hash_part;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  relation redis_opt_clsm_hash_part not distributed on the datanode.
+-- check index explain ok
+set enable_seqscan=off;
+WARNING:  Set command(set enable_seqscan=off;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[134].
+WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[136].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+set enable_seqscan=on;
+-- END RESIZE
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+checkpoint;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- STEP 4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[177].
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[181].
+WARNING:  pooler: Failed to send set command: SET xc_maintenance_mode=on; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_resize_group;
+ERROR:  Alter node group can only be executed in maintenance mode.
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_resize_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_resize_group DISTRIBUTE FROM write_group;
+ERROR:  DROP NODE GROUP ... DISTRIBUTE FROM can only be executed in maintenance mode.
+SET xc_maintenance_mode=off;
+-- start kvstore
+select gs_startup_kvstore('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_startup_kvstore
+-- check data 
+select count(*) from redis_opt_clsm_hash;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  relation redis_opt_clsm_hash not distributed on the datanode.
+select count(*) from redis_opt_clsm_hash_part;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode4) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  relation redis_opt_clsm_hash_part not distributed on the datanode.
+-- check index explain ok
+set enable_seqscan=off;
+WARNING:  Set command(set enable_seqscan=off;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[128].
+WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[151].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+set enable_seqscan=on;
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+delete from redis_opt_clsm_hash where a = 2;
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+checkpoint;
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+ERROR:  pooler: failed to send set 2 handles.
+CONTEXT:  SQL statement "EXECUTE DIRECT ON (coordinator2) 'SELECT pg_catalog.pg_try_advisory_xact_lock_shared(65535, 65535)'"
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+checkpoint;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- Simulate LSM Offline Shrink 
+-- START RESIZE: write group resieze from (dn1, dn2, dn4) to (dn1, dn2)
+-- STEP1: temporarily create an shrink node group
+set xc_maintenance_mode = on;
+WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[151].
+WARNING:  Set command(set xc_maintenance_mode = on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[155].
+WARNING:  pooler: Failed to send set command: set xc_maintenance_mode = on; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+CREATE NODE GROUP dst_shrink_group WITH(datanode1, datanode2) distribute from write_group;
+ERROR:  CREATE NODE GROUP ... DISTRIBUTE FROM can only be executed in maintenance mode.
+set xc_maintenance_mode = off;
+-- STEP2 : simulate lsm offline shrink
+-- 1. Disable automatic compaction and perform compaction for residual buckets
+SELECT gs_lsm_stop_autocompaction('write_group', 'dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_lsm_stop_autocompaction
+-- 2. kvstore checkpoint
+select gs_kvstore_checkpoint('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_kvstore_checkpoint
+-- 3. lock kvstore
+SELECT * FROM pg_catalog.pgxc_parallel_query('all', 'call pg_lock_for_lsm_offline_dilatation()') AS (num bool);
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- 4 set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=during" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=during" >/dev/null 2>&1
+-- 5. kvstore checkpoint
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+select gs_kvstore_checkpoint('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_kvstore_checkpoint
+-- 6. shutdown dest kvstore
+select gs_shutdown_kvstore('dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_shutdown_kvstore
+-- 7. transfer meta info of kvstore
+select gs_write_kvstore_meta_to_obs('write_group','dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_write_kvstore_meta_to_obs
+select gs_get_kvstore_meta_from_obs('write_group','dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_get_kvstore_meta_from_obs
+-- check start
+RESET distribute_test_param;
+WARNING:  Set command(RESET distribute_test_param;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[153].
+WARNING:  Set command(RESET distribute_test_param;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[155].
+WARNING:  pooler: Failed to send set command: RESET distribute_test_param; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 8. update VGROUPID
+SET xc_maintenance_mode=on;
+ALTER NODE GROUP "dst_shrink_group" COPY VGROUPID FROM write_group;
+ERROR:  PGXC Group dst_shrink_group: group not defined
+SET xc_maintenance_mode=off;
+-- 9.start dest kvstore
+SELECT gs_startup_kvstore('dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_startup_kvstore
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+-- check end
+-- 10. alter lsm table
+call batch_modify_pgxcclass('write_group', 'dst_shrink_group');
+ERROR:  cache lookup failed for group dst_shrink_group
+CONTEXT:  referenced column: pg_lsm_elastic_obtain_nodeids
+SQL statement "SELECT pg_lsm_elastic_obtain_nodeids(new_group_name)"
+PL/pgSQL function batch_modify_pgxcclass(name,name) line 5 at SQL statement
+-- 11. clean lsn invalid info
+select pgxc_clean_lsm_invalid_info('dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: pgxc_clean_lsm_invalid_info
+-- check node_ids
+select array_length(node_ids, 1) AS node_ids_num FROM pgxc_class where options = 'L';
+ node_ids_num 
+--------------
+            2
+            2
+(2 rows)
+
+-- check start
+RESET distribute_test_param;
+select * from redis_opt_clsm_hash order by a;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- check end
+-- 12. unlock kvstore
+SELECT 1 FROM pg_catalog.pgxc_parallel_query('all', 'call pg_unlock_for_lsm_offline_dilatation()') AS (num bool);
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- 13. checkpoint and clean metadata(1:wait old transaction 2:close residual buckets 3:clean residual buckets rocksdb)
+CHECKPOINT;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+SELECT gs_clean_kvstore_meta('write_group','dst_shrink_group');
+ERROR:  Target node group "dst_shrink_group" does not exist
+CONTEXT:  referenced column: gs_clean_kvstore_meta
+-- 14. set guc
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator1/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z coordinator -D /ssd2/wx1485003/projects/build/regress/tmp_check/coordinator2/ -c "lsm_offline_elastic=on" > /dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode1 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode2 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode3 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gs_guc reload -Z datanode -D /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4 -c "lsm_offline_elastic=on" >/dev/null 2>&1
+-- STEP 3: check data and index
+vacuum redis_opt_clsm_hash;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+vacuum redis_opt_clsm_hash_part;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select count(*) from redis_opt_clsm_hash_part;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+-- check index explain ok
+set enable_seqscan=off;
+WARNING:  Set command(set enable_seqscan=off;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[177].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=off; to 1 nodes
+ERROR:  Postgres-XC: ERROR SET query
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+set enable_seqscan=on;
+-- END RESIZE
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+checkpoint;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+-- STEP 4: RESTORE 
+-- lsm table do not join the redis phase , this step simulate the operation after redis phase
+SET xc_maintenance_mode=on;
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[158].
+WARNING:  Set command(SET xc_maintenance_mode=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[162].
+WARNING:  pooler: Failed to send set command: SET xc_maintenance_mode=on; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+ALTER NODE GROUP "write_group" COPY BUCKETS FROM dst_shrink_group;
+ERROR:  Alter node group can only be executed in maintenance mode.
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d postgres -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+\! /ssd2/wx1485003/projects/build/regress/tmp_check/install//mppdb_temp_install/bin/gsql -p 48666 -d regression -t -A -c "SET xc_maintenance_mode=on;ALTER NODE GROUP dst_shrink_group SET TABLE GROUP \"write_group\";"
+SET
+ALTER NODE GROUP
+DROP NODE GROUP dst_shrink_group DISTRIBUTE FROM write_group;
+ERROR:  PGXC Group dst_shrink_group: group not defined
+SET xc_maintenance_mode=off;
+-- start kvstore
+select gs_startup_kvstore('write_group');
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+CONTEXT:  referenced column: gs_startup_kvstore
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+select count(*) from redis_opt_clsm_hash_part;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+execute direct on(datanode1) 'select * from redis_opt_clsm_hash_part order by a;';
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+execute direct on(datanode2) 'select * from redis_opt_clsm_hash_part order by a;';
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+-- check index explain ok
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+select /*+ indexscan(redis_opt_clsm_hash_part redis_opt_clsm_hash_part_pkey)*/ count(*) from redis_opt_clsm_hash_part where a > 5;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+set enable_seqscan=on;
+-- END RESIZE
+-- check insert and checkpoint ok
+delete from redis_opt_clsm_hash;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash values (generate_series(1, 24), 1);
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+delete from redis_opt_clsm_hash where a = 2;
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+checkpoint;
+ERROR:  pooler: failed to create 1 connections, Error Message: remote node datanode2, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48678?, remote datanode datanode2
+could not connect to server: Operation now i
+-- check data OK
+select count(*) from redis_opt_clsm_hash;
+WARNING:  send session params to datanode1[0] failed, no connection to the server, remote datanode datanode1
+.
+WARNING:  send session params to datanode2[0] failed, no connection to the server, remote datanode datanode2
+.
+ERROR:  pooler: failed to send set 2 handles.
+set enable_seqscan=off;
+select /*+ indexscan(redis_opt_clsm_hash redis_opt_clsm_hash_pkey)*/ count(*) from redis_opt_clsm_hash where a > 5;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+set enable_seqscan=on;
+WARNING:  Set command(set enable_seqscan=on;) to node datanode1[2147483647] failed no connection to the server, remote datanode datanode1
+, socket[148].
+WARNING:  Set command(set enable_seqscan=on;) to node datanode2[2147483648] failed no connection to the server, remote datanode datanode2
+, socket[149].
+WARNING:  pooler: Failed to send set command: set enable_seqscan=on; to 2 nodes
+ERROR:  Postgres-XC: ERROR SET query
+-- check create/drop table and checkpoint ok
+CREATE TABLE redis_opt_clsm_hash2 (a int primary key, b int) WITH (ORIENTATION = COLUMN, COLVERSION = 3.0, CLSM_MODE=ALL, enable_hstore_opt=on) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "redis_opt_clsm_hash2_pkey" for table "redis_opt_clsm_hash2"
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+insert into redis_opt_clsm_hash2 values (generate_series(1, 24), 1);
+ERROR:  relation "redis_opt_clsm_hash2" does not exist
+LINE 1: insert into redis_opt_clsm_hash2 values (generate_series(1, ...
+                    ^
+drop table redis_opt_clsm_hash2;
+ERROR:  table "redis_opt_clsm_hash2" does not exist
+-- drop and clean
+DROP FUNCTION batch_modify_pgxcclass;
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+DROP SCHEMA clsm_redis_readonly CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to function batch_modify_pgxcclass(name,name)
+drop cascades to table redis_opt_clsm_hash_part
+drop cascades to table redis_opt_clsm_hash
+ERROR:  pooler: failed to create 2 connections, Error Message: remote node datanode1, detail: could not connect to server: Operation now in progress
+	Is the server running on host "localhost" (::1) and accepting
+	TCP/IP connections on port 48674?, remote datanode datanode1
+could not connect to server: Operation now i
+RESET CURRENT_SCHEMA;
