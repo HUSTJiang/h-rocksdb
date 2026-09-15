@@ -168,10 +168,16 @@ Status EpochSideBlockRegistry::SplitRange(
   for (uint64_t route = 0; route < map.BottomRangeCount(); ++route) {
     const KeyRange& kr = map.BottomRange(route);
     const Comparator* cmp = deps_.user_comparator;
-    const bool before = kr.has_largest &&
-                        cmp->Compare(end, Slice(kr.smallest)) <= 0;
-    const bool after = kr.has_smallest &&
-                       cmp->Compare(begin, Slice(kr.largest_exclusive)) >= 0;
+    // The route is entirely at/after the tombstone end only when it has a
+    // lower bound to compare against; the route is entirely before the
+    // tombstone begin only when it has an upper bound. Guarding these with
+    // the opposite flag reads the empty placeholder of an open-ended range
+    // (last route has no largest, first route has no smallest) and wrongly
+    // drops the route: an open-ended last route must never be skipped.
+    const bool before =
+        kr.has_smallest && cmp->Compare(end, Slice(kr.smallest)) <= 0;
+    const bool after =
+        kr.has_largest && cmp->Compare(begin, Slice(kr.largest_exclusive)) >= 0;
     if (before || after) continue;
     std::string start = begin.ToString();
     std::string finish = end.ToString();

@@ -90,12 +90,20 @@ struct EpochSlabOptions {
 
   // ---- epoch compaction optimization (docs/compaction_optimization_design.md)
   //
-  // Number of physical CompactionJob workers. 0 selects the documented
-  // default min(max_background_compactions, CPU cores / 2) with a small
-  // hard cap so background work cannot starve foreground Get/Put. A
-  // coordinator always stays single-threaded; this only sizes the worker
-  // pool that executes non-conflicting physical jobs in parallel.
+  // Size of the dedicated `epoch_compaction` thread pool that executes the
+  // parallel leaf jobs of one physical compaction task (docs section 7.5.8).
+  // 0 selects the documented default of 8. This pool is separate from every
+  // RocksDB background pool and from the coordinator/installer threads; the
+  // coordinator itself always stays single-threaded.
   uint32_t epoch_compaction_workers = 0;
+
+  // Number of adjacent final leaves handled by one leaf job (docs 7.5.8
+  // "规模扩展"). 1 = one job per leaf, i.e. maximum parallelism. Larger
+  // values amortize per-file open/seek metadata across a group and bound the
+  // job queue when one task covers thousands of leaves; the group is a
+  // contiguous leaf span, so its records still stream through one iterator
+  // and one builder per leaf without any re-scan or buffering. 0 = default 1.
+  uint32_t epoch_compaction_leaf_group = 1;
 
   // Testing only: disable scatter/sink trivial move so every task runs as a
   // physical CompactionJob (A/B correctness and performance baselines for

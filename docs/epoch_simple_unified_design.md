@@ -992,6 +992,9 @@ per-key 还有 lane selector 树查找、range normalize 多次、规划期拷�
   `done_jobs_`，安装线程批量发布；coordinator 只规划/预留/发射，不再"装完才规划"。
   `pending_installs_` 计入 worker 背压与 drain 屏障，teardown 时先停安装线程再丢弃
   未发布任务（语义与原先一致）。
+- **执行体已由 §7.5.8 定稿取代**：全局 single-pass 执行保留为 hash 模式/异常
+  回退；ordered-prefix 的物理执行改为"每叶一条 range 裁剪 iterator、零拷贝、
+  跑在专用 `epoch_compaction` 池（默认 8）"。
 
 #### 7.5.4 Compaction — Sink
 
@@ -1062,9 +1065,11 @@ locator 1..255、`Retire`/`ReleaseHandles`、`Clone` Cuckoo 后逐 identity 探�
 6. **保留**：db mutex 内的 VersionEdit 顺序与 `LogAndApply`——这是原生机制，leveling
    同样使用，不构成额外停顿。
 
-**状态（2026-09-14）**：第 2 条已落地——install 已从 coordinator 拆到独立
+**状态（2026-09-15）**：第 2 条已落地——install 已从 coordinator 拆到独立
 `InstallerLoop` 线程（`done_jobs_` 批量安装、`pending_installs_` 背压/屏障、teardown
-语义不变），coordinator 不再"装完才规划"；第 6 条为现行实现；第 1/3/4/5 条依赖
+语义不变），coordinator 不再"装完才规划"；**执行线程模型由 §7.5.8 定稿**：
+ordered-prefix 的叶 job 跑在专用 `epoch_compaction` 池（默认 8），不再复用
+`max_background_jobs` 派生的 worker 池；第 6 条为现行实现；第 1/3/4/5 条依赖
 W2 发布协议（read views 删除、registry 无锁区间、capacity 后台化），未在本轮动。
 
 #### 7.5.7 Flush 写放大：现象、归因与方案（已定位）
@@ -1155,6 +1160,204 @@ SLOW-WRITE 0。方案 1-3（delta 数据化对 latest 应用、批内 per-delta 
 publication 解耦）是 W2/W3 的架构目标，本轮以 rebase 语义分离达成等价效果，仍未
 引入独立 delta 队列。
 
+#### 7.5.8 Compaction 执行：零拷贝并行叶 iterator（最终方案，2026-09-15 定稿）
+
+**决策**：Compaction 的物理执行改为"每叶一条 iterator、零拷贝、由专用
+`epoch_compaction` 线程池并行执行"。本方案取代两个此前的候选：run-buffer
+方案（每叶记录缓冲 + DFS 依赖调度）与 native `CompactionJob` subcompaction
+路径（B，保持不启用）。`RunPhysicalTaskOnWorker` 的全局 single-pass 执行体
+保留，仅用于 hash 路由模式与异常回退。
+
+**方案取舍：复用 `CompactionJob` vs 自管 sub-job（结论：自管）**
+
+两个候选的执行语义其实相同——`CompactionJob::Run()` 内部就是"每
+subcompaction 一条 range 裁剪的 iterator + 零拷贝 `CompactionIterator` +
+`TableBuilder`"（`compaction_job.cc:657-688`）。差别在调度、生命周期与语义
+附属物：
+
+| 维度 | 复用 `CompactionJob`（native 路径） | 自管 sub-job（本方案） |
+| --- | --- | --- |
+| 线程模型 | `Run()` 为每个 subcompaction 直接 `port::Thread`（首个 inline），末尾 join（`compaction_job.cc:668-688`）；**不可注入执行器**，每个 task 最多再起 `叶数-1` 条裸线程，与"独立池默认 8"冲突，且并发度 = task 数 × 叶数，无法用池上限约束 | 每个叶一个 job 提交到专用池，并发度严格 = 池大小；调用线程不 join、不阻塞 |
+| 与 epoch 记账 | 池外线程不可见；`worker_utilization_ns`、`jobs_in_flight_`、`pending_installs_`、drain 屏障都要额外适配 | 叶 job 纳入现有计数与背压/drain 条件，语义连续 |
+| 输出文件号 | 由 `CompactionJob` 在 worker 线程 `versions_->NewFileNumber()` 现场分配，epoch 的 lane 预留（`single_pass_lane_roots/rollover`）与 FIFO 槽算术需要重新对齐 | 沿用 coordinator 预留的 lane，输出位置确定 |
+| 语义附属物 | 免费获得：job 级 range tombstone 收集/aggregator、subcompaction 输出管理、`GetOutputFiles`、per-subcompaction side-block 开关（已接线） | 需要自己补：**每叶 seed 范围墓碑**（唯一新增语义点）；其余（CompactionIterator/aggregator/side block/rollover）都是现成类，直接复用 |
+| 现状风险 | 该路径自 `single_pass = true` 起为死代码，`GetOutputFiles`/epoch 输出映射/side block 均未经验证，恢复等于重新验收一条停用已久的路径 | 新代码集中在 epoch 内部，失败面可控 |
+| 改造位置 | 需要动 `db/compaction/compaction_job.cc` 才能换执行器/线程池——把 epoch 耦合进核心 compaction，影响其他调用方 | 只动 `epoch_engine` + `builder`（seed 参数），核心路径零改动 |
+
+结论：**若放弃"独立池"要求，复用 `CompactionJob` 是更少代码的选择**（墓碑
+处理与 subcompaction 状态免费）；但独立池是硬要求，而 `CompactionJob` 的
+线程模型不可池化，改造它反而侵入核心路径。因此选**自管 sub-job + 专用
+池**，并显式承担两项成本：每叶范围墓碑 seed、叶 job 生命周期/指标。
+`Compaction`/`CompactionJob` 外壳继续只用于 Version pin、picker 注册与
+清理（现状用途），不调用其 `Run()`。
+
+**规模扩展（数千叶场景，自管方案的决定性优势）**
+
+- epoch 的 lane 模型要求 stage 叶"1 个 handle ↔ 恰好 1 个输出 SST"，因此
+  native subcompaction 的粒度被迫 = 叶粒度；而 `SetSubcompactionBoundaries`
+  是 custom boundaries：RocksDB 会跳过自身的 subcompaction 规划与节流
+  （`compaction_job.cc:266` 仅在 `!custom_boundaries_` 时规划，
+  `GenSubcompactionBoundaries` 不执行），`CompactionJob::Run()` 随后
+  **无条件为每个 subcompaction 起一条裸 `port::Thread`**（:668-688）。
+  数千叶 = 每 task 数千线程 → 线程爆炸、栈内存、调度抖动、join 延迟，且
+  没有池/优先级/背压可约束。
+- 也不能把多个叶合并进一个 native subcompaction：native 的每个
+  subcompaction 只产出一条输出流（仅按 size split），不做按叶路由，合并
+  会破坏 1:1 lane 与 FIFO 槽算术。
+- 自管 sub-job 的并发度 = 专用池大小（默认 8），与叶数无关：数千叶只是数千
+  个小的队列项 + 原子完成计数，无线程爆炸；drain/背压/优先级照常接入。
+- 自管方案随叶数增长的成本与对策：
+  1. **输入打开次数** O(输入文件数 × 叶数)：按 `FileMetaData` 的
+     smallest/largest 跳过与叶 range 不相交的文件（ordered-prefix 下深层的
+     stage 文件天然只与其子树叶相交，只有 L0/根文件覆盖全部叶）；
+  2. **叶分组参数**：当叶数 ≫ 池大小时，可让一个 job 处理一组相邻叶，组内
+     共享一次输入扫描、单线程内联分发到组内各 builder（仍零拷贝）。该参数
+     从"1 叶/job"（最大并行）到"全部叶/job"（即现状 single-pass，最少打开）
+     连续可调，是路由规模与打开次数的调节旋钮；
+  3. **范围墓碑 seed 按 range 相交筛选**（不是全量广播），成本与墓碑数而非
+     叶数乘积增长；
+  4. **公平性**：数千 job 下需按 task 轮转或按组调度，避免单 task 独占池。
+- 结论：**叶数上千时 native subcompaction 不可行（线程数=叶数），自管
+  sub-job 是唯一可扩展形态**；这也是选它的首要理由，控制面（池/记账/优先级）
+  只是附加收益。
+
+**执行模型（ordered-prefix）**
+
+1. task 在 `PreparePhysicalTask` 之后不再交给单个 worker 整体执行，而是按
+   最终叶（`task->ordered_leaves`，含 stage 与 bottom 的 `KeyRange`）展开为
+   互相独立的叶 job，提交到专用池；叶之间无依赖、无 barrier、无 DFS、无
+   优先级反转。
+2. 每个叶 job：
+   - `ReadOptions.iterate_lower_bound/iterate_upper_bound` = 该叶
+     `StageRange`/`BottomRange`；
+   - 复用 `MakeInputIterator(ro, task->compaction.get(), &seed_agg, ...)`
+     建立该叶自己的合并 iterator（与 single-pass 同一 API，
+     `epoch_engine.cc:4212`）；
+   - 调 `BuildTableMulti`（单 lane）→ 内部 `CompactionIterator` 逐条把
+     `key()/value()` 直接交给 `TableBuilder`：**零拷贝**；
+   - 写该叶预留的 lane（`single_pass_lane_roots/rollover`，
+     `epoch_engine.cc:4144-4160`）：stage 叶恰好 1 个文件，bottom 叶按
+     `target_file_size_base` roll。
+3. 输出收集与安装完全复用现状：`single_pass_metas/properties/side_blocks`
+   → 按叶映射与跨叶边界校验（`epoch_engine.cc:4294-4345`）→ `done_jobs_`
+   → `InstallerLoop`。install 事务、reservation、backpressure、drain 语义
+   不变。
+
+**专用线程池（新增）**
+
+- 新增独立的 `epoch_compaction` 线程池：不复用 RocksDB 后台池，也不与
+  coordinator/installer 混用；默认 **8** 个 worker。大小由
+  `epoch_compaction_workers` 参数化（0 = 默认 8），即 scanner/builder 的
+  并发上限；不写死任何叶数/输入文件数/路由数。
+- 生命周期由 `EpochEngine` 拥有：先停 coordinator 发射，再排空在飞叶 job，
+  最后停 installer；teardown 时未启动的叶 job 直接丢弃（与 `done_jobs_`
+  leftover 同路径）。
+- 背压与计量：`jobs_in_flight_`、`pending_installs_`、`worker_utilization_ns`
+  改为按叶 job 计数（task 完成 = 其全部叶 job 完成）；`WaitForCompactionDrain`
+  的 idle 条件把叶 job 队列与在飞计数纳入；新增叶 job 并行度、open/seek、
+  dispatch/build 耗时指标。
+- 范围墓碑收集放在 **coordinator 入队之前**（不是第一个叶 job 惰性执行）：
+  收集是一次性的元数据扫描，若留在 worker 侧，同一 task 的其余 worker 会在
+  `std::call_once` 上阻塞一个扫描时长（池越大浪费越多）；移到 coordinator 后
+  worker 永不等待，收集失败也在任何叶执行前放弃该 task。同步驱动路径
+  （`RunOneCompaction`/`TEST_StressExecuteTask`）仍是单线程，经同一
+  `call_once` 惰性收集，语义不变。
+
+**零拷贝与代价**
+
+- **数据字节**：ordered-prefix 下叶 range 互不相交，每个输入文件的每个字节
+  只被读一次（stage 文件只与其子树叶相交）；无记录拷贝、无 run 缓冲。
+- **打开/seek 不是成本（实测）**：`run_ms` 的相位拆分显示，叶 job 的
+  `MakeInputIterator` 构造（iter）全库累计 8-15ms、首次 seek 25-30ms、
+  墓碑 seed 2ms——合计不到 `run_ms` 的 0.2%。表打开走 table cache、seek
+  的值域互不重叠，重复打开的开销可以忽略；以 open 计数纳入观测即可。
+- **`run_ms` 的真实构成（实测，canonical，G=1）**：loop（逐记录
+  CompactionIterator + selector + builder Add + UpdateBoundaries）约 80%，
+  finish（每输出文件 Finish + Sync + Close）约 19%，seek/iter 合计 <0.2%。
+  单 worker 下逐记录 loop ≈ **0.73µs**；8 worker 并发时升到 **1.1-1.3µs**
+  （`cache_size=0` 下多流交错读同一文件破坏 readahead + 共享资源竞争），
+  这是 `run_ms` 高于整 task 的主要来源，属并发度本身的开销而非重复读。
+- **单叶 selector 快路径**：group=1 的 job 已知唯一叶，in-span 记录直接
+  返回 lane 0，省掉逐记录 `AssignStableRoute + TreeLeafForRoute + map` 查找
+  （低竞争下逐记录从 ~1.0µs 降到 ~0.73µs）；并发高时被 I/O 竞争掩盖。
+- **块级边界重复**：`fill_cache=false` 下跨叶边界的块可能被相邻两叶各读
+  一次，属块粒度的少量重复，不是读放大；数据字节总量仍为 1×。
+- **内存**：仅每叶 iterator/块引用与 builder 状态，O(叶数 × 块大小)，远小于
+  run-buffer 方案。
+- **hash 路由**：无 range，每叶会全量重扫（字节 ×叶数），因此 hash 模式回退
+  现有 single-pass 流式执行；`epoch_parallel_max_buffered_bytes` 仅约束回退
+  路径与在飞叶 job 数。
+
+**范围墓碑（正确性关键）**
+
+- task 级先收集一次全部输入的 range tombstone（`MakeInputIterator` 的
+  `range_del_agg` 参数已具备该能力；墓碑稀疏、开销小），为每个叶的
+  `CompactionRangeDelAggregator` seed 该集合；收集在 **coordinator 入队前**
+  完成，worker 不在 `call_once` 上互等（见"专用线程池"）。
+- 效果：每叶都能丢弃被墓碑覆盖的点键；**写出仍只发生在 start key 所属叶**
+  （该叶的流内本就含该墓碑，`CompactionIterator` 正常处理），存储位置与
+  single-pass 的 lane 路由逐字节一致，无需广播/抑制标志。
+- `BuildTableMulti` 增加"传入已 seed 的 aggregator / 墓碑列表"可选参数。
+
+**语义复用清单**：`MergingIterator`（每叶一条）、`CompactionIterator`
+（seqno 丢弃 / 快照可见性 / tombstone / 单删契约）、
+`CompactionRangeDelAggregator`、`BuildTableMulti`（per-lane side block /
+rollover / paranoid 校验）、输出映射与安装事务——全部沿用，不新增压缩语义。
+
+**代码落点（2026-09-15 实现）**
+
+- `include/rocksdb/epoch_slab_options.h`：`epoch_compaction_workers` = 专用池
+  大小（0 → 默认 8，硬上限 64）；新增 `epoch_compaction_leaf_group`（默认 1，
+  0/1 = 每叶一 job；N = 每 N 个相邻叶一个 job，即规模旋钮）。
+- `db/epoch/epoch_engine.{h,cc}`：专用池创建/停止；task→叶 job 展开
+  （`EnqueueLeafJobsLocked`）；叶 job 执行体（`RunLeafJob`/`RunLeafGroupBuild`/
+  `RunWholeTaskBuild`）；完成计数与 tail 抽取（`FinalizeTaskRun`，从
+  `RunPhysicalTaskOnWorker` 尾部重构，同步驱动 `RunPhysicalTaskOnWorker` 内联
+  跑叶 job）；`EnsureTaskRangeDels`（call_once 收集）；背压
+  （`tasks_in_flight_ + pending_installs_`）/drain/指标接入；叶 job open 计数用
+  `SstOverlapsLeafSpan` 按 `FileMetaData` smallest/largest 跳过不相交文件。
+- `db/builder.{h,cc}`：`BuildTableMulti` 的 lane selector 增加
+  `is_range_del` 与 `kBuildTableDropLane` 返回（span 外 range-del sentinel 丢弃、
+  由 owner 叶写出）；新增 `seeded_range_del_agg` 参数（传入已 seed 的
+  aggregator，其余零改动）。
+- 不改：`CompactionJob` native subcompaction 路径、install/reservation/发布
+  协议。
+
+**实现中发现并处理的三个非显然点**
+
+1. **必须 `ClippingIterator`**：`ReadOptions.iterate_lower_bound/upper_bound`
+   只被 `CompactionMergingIterator` 当作"文件可跳过"提示，不强制裁剪输出；
+   不包 `ClippingIterator`（内部 key 界 `kMaxSequenceNumber`/
+   `kValueTypeForSeek`）会报 `lane selector out of range`。
+2. **`BuildTableMulti` 的 metas/properties/side_blocks 必须预分配到 lane 数**
+   （即使单 lane job 只填自己那段），否则报 `invalid multi-table build
+   arguments`；`PreparePhysicalTask` 已统一预分配。
+3. **范围墓碑 seed 是防御性代码**：`TombstoneSsts` 从不进入 compaction 输入
+   （不在分区表的 `CollectInputs` 里），故"跨叶墓碑"在生产不可达；seed/丢弃
+   逻辑按正确性实现并用集成用例覆盖，不依赖它生效。
+
+**验收（2026-09-15，实际结果）**
+
+- 门禁 debug/release/ASan 全绿：`epoch_new_path_test` **55/55**（原 51 + 新增
+  4：`ParallelLeafJobsSplitMultiLeafScatter`、`LeafGroupJobsAmortizeOpens`、
+  `HashRoutingFallsBackToSinglePass`、`DeleteRangeAcrossLeavesWithParallelCompaction`）、
+  `route_handle_index_test` 17/17、`route_projection_test` 29/29。（同日 bug
+  修复后为 61/17/30 + ASan 61。）
+- `readseq` 计数与 leveling 一致（999,651，需先清理重开）；读 A/B 不回退
+  （epoch 3.06M vs leveling 2.94-2.99M ops/s，found 2,001,961/4M 一致）。
+- canonical wall ×3 = **16.66/16.54/16.37s**（浅树+批量基线 16.8-18.3s，不
+  回退且略优）；RSS 940MB-1.08GB；leafjobs **peak=8**、count 192/228/196
+  （44-53 scatter + 16 sink，= 4×scatter+sink，group=1 时逐叶展开成立）、
+  opens 1456-1584、`run_ms` 19.4-21.5s、backpressure 55-63ms、SLOW-WRITE 0。
+- 新增用例反证：`ParallelLeafJobsSplitMultiLeafScatter` 的
+  `leaf_job_count == 4*scatter + sink` 与 `peak_in_flight ≥ 2` 证明并发执行体
+  确已启用（非退化为整 task single-pass）。
+- 验收期间发现并修复一个既有问题（非本轮引入，用旧实现复现）：宽范围跨
+  route 墓碑 + 多次 compaction 后 reopen 会丢一条 route 的 range evidence。
+  根因是 `EpochSideBlockRegistry::SplitRange` 的开闭区间守卫写反，无上界的
+  最后一个 route 被整体跳过（详见 §7.6.2 遗留项，状态：已修复）。
+  `DeleteRangeAcrossLeavesWithParallelCompaction` 的重开半程已恢复完整断言。
+
 ### 7.6 迁移计划与验证
 
 #### 7.6.1 阶段
@@ -1164,7 +1367,7 @@ publication 解耦）是 W2/W3 的架构目标，本轮以 rebase 语义分离�
 | W1 空间布局 | 扁平 chunk + slab + 内嵌引用计数 + 小表整 clone + POD delta + claims 区间（接口不变） | 低（局部重构） | 现有门禁全绿；fill-only ops/s 不回退；malloc 占比下降 | **W1a 已落地**：`Cuckoo32Core` 单扁平整表 + 整表 COW（分配 ~2.5k/路由·delta → 1，fill 706-780k vs leveling 425-460k，I2 已修订）；W1b（chunk/slab 细化压 RSS、collector/registry/claims）待做 |
 | W2 发布协议 | RouteState 挂 Version；删除 gate/`commit_in_progress_`/read views/`EpochSnapshot::Clone`；读者持 `shared_ptr` | 中（可见性/生命周期） | 并发正确性门禁；无 SLOW-WRITE；写 ≥ leveling | 部分：`session 无 gate`（`commit_in_progress_` 只剩注释），RouteState 已是 `shared_ptr<const>`；`EpochSnapshot::Clone`/`RefreshReadViews`/`read_views_` 仍在（`epoch_partition_index.cc:272,407`）——删除需专门并发验证窗口，未在本轮动 |
 | W3 delta 内联 | flush 输出 pass、scatter merge pass、sink delete 全部内联；删除第二遍遍历与对象补丁；删除 pinned-generation 失效判定与批内 head-of-line abort | 中（语义等价性） | per-key 遍历计数=1；**flush build/commit → 1.0、stale abort → 0、flush.write.bytes ≈ payload（§7.5.7）** | **flush 侧已落地**：`rebase_generation` 分离（W3-flush，build/commit=1.0、abort=0、WA 1.07×）+ F1 去重跳过 + F2 批量 install（§7.5.2）；sink 侧已用密封 5B side block 证据（无数据块重读），逐 identity 探测删除保留 |
-| W4 后台机器 | capacity/eviction/grow-shrink/recovery/repair 版本化批量化 | 中（token/版本生命周期） | rebuild 耗时、recovery 打开时间、eviction 延迟达标 | **并行化与安装解耦已落地**：worker 数修复（1→8）、drain 规划空转修复、install 独立线程、浅树 scatter + 窗口批量（§7.5.3/§7.5.6）；recovery/eviction/grow 的批量化未在本轮动 |
+| W4 后台机器 | capacity/eviction/grow-shrink/recovery/repair 版本化批量化 | 中（token/版本生命周期） | rebuild 耗时、recovery 打开时间、eviction 延迟达标 | **并行化与安装解耦已落地**：worker 数修复（1→8）、drain 规划空转修复、install 独立线程、浅树 scatter + 窗口批量（§7.5.3/§7.5.6）；**物理执行已按 §7.5.8 落地**（每叶零拷贝 iterator + 专用 `epoch_compaction` 池默认 8，2026-09-15 验收通过）；recovery/eviction/grow 的批量化未在本轮动 |
 
 每阶段详细改造点见 §7.5；W1/W2 可先用现有门禁与 A/B 验证，W3/W4 需要新增不变量断言。
 
@@ -1227,6 +1430,45 @@ ext4，8M keys × 24B value，参数见 §7.1）**
   读 A/B 不回退。遗留：RSS（974MB-1.06GB，W1b 待细化）、W2 读路径瘦身、
   sink 内联删除、recovery/eviction 批量化。
 
+**§7.5.8 并行叶执行验收记录（2026-09-15，同机同参数）**
+
+门禁（release + debug + ASan）：`epoch_new_path_test` **55/55**（+4 新用例）、
+`route_handle_index_test` 17/17、`route_projection_test` 29/29，三套构建全绿，
+ASan 0 error。
+
+| 指标 | 浅树+批量基线（§7.5.8 前） | 并行叶执行（本轮） |
+| --- | --- | --- |
+| **canonical wall ×3** | 16.8/17.2/18.3s | **16.73/16.46/16.17s**（最终；略优） |
+| 叶 job 计数 | —（整 task 1 job） | **192/228/196**（= 4×scatter + sink，group=1 逐叶展开） |
+| 叶 job 峰值并发 | — | **8**（= 池大小） |
+| 输入打开次数（叶 job open） | — | **1456-1584** |
+| `run_ms`（worker 累计） | 13.9-14.6s | **19.4-21.5s**（80% 逐记录 loop + 19% 文件 finish；打开/seek <0.2%，见零拷贝与代价） |
+| backpressure | — | **55-63ms** |
+| SLOW-WRITE（>0.5s） | 0 | **0**（×3） |
+| max RSS | 974MB-1057MB | **940MB-1.08GB** |
+| `readseq` | 999,651 | **999,651**（一致，需清理重开） |
+| 读 A/B（readrandom） | 2.94-2.99M | **3.06M**（found 2,001,961/4M 一致） |
+
+结论：叶级并行在 wall 上不劣于整 task single-pass（略优），并行度确为池大小
+8。`run_ms` 上升不是重复打开（打开/seek <0.2%），而是：(1) 逐记录 loop 在
+8 worker 并发下由 ~0.73µs 膨胀到 ~1.1-1.3µs（无 block cache 时多流交错读同一
+文件破坏 readahead + 共享资源竞争）；(2) G=1 运行实际做了更多工作——scatter
+任务 52-56 个 vs 35-41 个，记录 +13%、输出字节 +10%：叶级并行让 task 更快
+完成/安装，planner 因而拆出更多更小的合并，属执行粒度→安装时序→规划序列的
+反馈效应（planner 策略，非执行器开销）。两者都被 8 路并行抵消后 wall 仍优。
+规模旋钮 `epoch_compaction_leaf_group` 与 open/相位计数已就位，后续叶数增长
+或想压 CPU 时可据此调节（§7.5.8 规模扩展）。
+
+**墓碑收集移到 coordinator + 单叶 selector 快路径后最终复测**：canonical
+wall ×3 = **16.73/16.46/16.17s**（同噪声带，无回退），RSS 978MB-1.05GB，
+leafjobs peak=8、count 184-216、opens 1456-1536、`run_ms` 18.8-20.0s；
+相位拆分：seed 1.2-1.5ms、iter 8-9ms、seek 25-28ms、loop 15.5-16.4s、
+finish 3.2-3.6s（逐记录 loop 与文件 finish 是全部成本，打开/seek 合计
+<0.2%）。门禁三套复跑全绿（release/debug 55/17/29 + ASan 55，0 error）。
+worker 不再在 `call_once` 上互等；单叶 job 不再逐记录做路由/树查找。
+随后（同日）两个既有 bug 修复 + 回归用例落地，门禁复跑为
+**release/debug 61/17/30 + ASan 61，0 error**（见遗留项）。
+
 **遗留项与理由（2026-09-14）**：
 
 - **W2 读路径瘦身**（删除 `RefreshReadViews`/`EpochSnapshot::Clone` 发布协议）：
@@ -1236,6 +1478,40 @@ ext4，8M keys × 24B value，参数见 §7.1）**
   内联 retire 的复杂度换不回可测收益，暂缓。
 - **W4 recovery/eviction/grow-shrink 批量化**：不在 canonical 热路径上，
   需单独基准（重启/淘汰延迟）验收，本轮未动。
+- **宽范围跨 route 墓碑 + 多次 compaction 后 reopen 丢 range evidence
+  （既有问题，2026-09-15 发现并修复）**：`DeleteRange([0x00,0xff))` 覆盖全部
+  4 个 route、随后 10 次 flush/compaction 的场景，重开后其中一条 route 的
+  点键绕过墓碑被读出；用 `git stash` 在 HEAD（6dcb186）复现，确认与 §7.5.8
+  叶执行无关。根因：`EpochSideBlockRegistry::SplitRange` 的两个守卫写反
+  （`before` 误用 `has_largest`、`after` 误用 `has_smallest`），无上界的最后
+  一个 route（`has_largest=false`、`largest_exclusive` 为空）被 `begin >= ""`
+  判为 after 而整体跳过，墓碑 side block 缺该 route 的 range section，reopen
+  后该 route 无 range evidence。修复：交换守卫；另加 recovery 加固
+  `audit_tombstone_range_sections`（side block 可解码但被覆盖 route 缺
+  `kRouteSideRangeFragment` 时记入 range_gap 走 native 回退）。回归：
+  `route_projection_test` 新增 `RouteRangeSplitTest.OpenEndedLastRouteIsNeverSkipped`，
+  `epoch_new_path_test` 新增 6 例（`WideCrossRouteTombstoneSurvivesCompactionAndReopen`、
+  `TombstoneCoveringOpenEndedLastRouteSurvivesReopen`、
+  `TombstoneCoveringOpenLowerFirstRouteSurvivesReopen`、
+  `MultipleRangeTombstonesAcrossRoutesSurviveReopen`、`SingleRouteTombstoneSurvivesReopen`、
+  `RangeTombstoneIdempotentAcrossRepeatedReopen`），并恢复
+  `DeleteRangeAcrossLeavesWithParallelCompaction` 的重开断言。
+- **`RecoveredFullStageWindowSchedulesScatter` 间歇崩溃（既有问题，
+  2026-09-15 发现并修复）**：debug 下单测约 1/40 段错误（单进程
+  `--gtest_repeat` 下约 1/300），栈在 reopen 的
+  `DB::Open → DeleteObsoleteFiles → VersionSet::GetObsoleteFiles`，读到的
+  `ObsoleteFileInfo` 元素已损坏（`metadata=nullptr`，或 shared_ptr 控制块被
+  路径字符串内容覆盖）；`git stash` 在 HEAD（6dcb186）同频率复现，确认与
+  §7.5.8 无关。根因：epoch task 销毁（installer/协调器/teardown 线程）在
+  DB mutex 之外释放 `Compaction`，其析构经 `Version::Unref` 触发
+  `Version::~Version` 向 `VersionSet::obsolete_files_` 追加，而主线程此时正
+  持锁在 `GetObsoleteFiles` 中遍历同一 vector；并发 push 触发 reallocation，
+  遍历落到已释放内存（读到 moved-from 元素或字符串覆盖的 shared_ptr）。
+  修复：`EpochEngine::FinishTask`（task 销毁唯一漏斗）在 `db_->mutex_` 下
+  `reset()` task 的 `Compaction`，与所有 `obsolete_files_` 变更同锁（也一并
+  覆盖 `~Compaction` 里的 CFD 引用释放）。该用例保留为回归复现器：修复前
+  gdb `--gtest_repeat=300` 两次均在首轮崩溃，修复后 3000 次重复 + release/
+  debug/ASan 全套门禁零崩溃。
 
 **RSS 实验（2026-09-14，W1b 决策依据）**：RSS 高的主因是 glibc 对 3MB 世代
 vector 的分配器缓存（`EndMutation` 把旧 buffer 还给 allocator，但不归还内核），
