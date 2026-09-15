@@ -1,400 +1,406 @@
-2026-08-18 15:39:35.401  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: reset index_builder_dop; successfully
-2026-08-18 15:39:35.401  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: record index 2147485198 of table 2147485137 is complete.
-2026-08-18 15:39:35.408  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: INSERT INTO data_redis.redis_index_stage_info SELECT 2147485137, 2147485198, xmin, now(), 2147485137, 0 FROM pg_class where oid=2147485198 successfully
-2026-08-18 15:39:35.414  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: END successfully
-2026-08-18 15:39:35.415  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:35.417  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:35.421  index_worker 140426631702272 [clsm_redis_insert.redis_opt_clsm_hash_part]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:35.421  index_worker 140426631702272 [regression]: cleanup connection before worker thread(140426631702272) exit.
-2026-08-18 15:39:35.515  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[1]: begin to record table 2147485137 stage 7.
-2026-08-18 15:39:35.523  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=7, updateTime=now() WHERE relid=2147485137 successfully
-2026-08-18 15:39:35.523  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:35.523  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: initial multi catchup info
-2026-08-18 15:39:35.529  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DELETE FROM data_redis.redis_catchup_round_info WHERE relid = 2147485137 successfully
-2026-08-18 15:39:35.530  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, catchupTimes : 1 
-2026-08-18 15:39:35.537  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 1, 0, 0, '2026-08-18 15:39:35', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:35.537  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: first multi-catchup.
-2026-08-18 15:39:35.537  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: refresh append mode
-2026-08-18 15:39:35.543  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:35.545  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:35.547  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:35.548  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: START TRANSACTION successfully
-2026-08-18 15:39:35.555  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash_part IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:35.555  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash_part' is renamed or dropped.
-2026-08-18 15:39:35.558  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485137 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:35.559  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485137 successfully
-2026-08-18 15:39:35.567  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485137 IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:35.571  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:35.576  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:35.604  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash_part SET (append_mode=on,rel_cn_oid=2147485137) successfully
-2026-08-18 15:39:35.608  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:35.612  master 140426889592448 step[1]: The active workers is : 2
-2026-08-18 15:39:35.617  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE data_redis.pg_delete_delta_2147485137 RENAME TO pg_delete_delta_x_2147485137 successfully
-2026-08-18 15:39:35.632  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: CREATE TABLE data_redis.pg_delete_delta_2147485137 (like data_redis.pg_delete_delta_x_2147485137) with (orientation=row, bucketnums=16) DISTRIBUTE BY ROUNDROBIN to group "write_group" successfully
-2026-08-18 15:39:35.632  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: begin to record table 2147485137 stage 8.
-2026-08-18 15:39:35.637  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=8, updateTime=now() WHERE relid=2147485137 successfully
-2026-08-18 15:39:35.637  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:35.644  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: END successfully
-2026-08-18 15:39:35.646  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:35.648  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:35.652  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:35.652  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do multiply delta catchup
-2026-08-18 15:39:35.657  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:35.659  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:35.661  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:35.662  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: START TRANSACTION successfully
-2026-08-18 15:39:35.668  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash_part IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:35.668  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash_part' is renamed or dropped.
-2026-08-18 15:39:35.671  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485137 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:35.673  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485137 successfully
-2026-08-18 15:39:35.679  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485137 IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:35.683  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
-2026-08-18 15:39:35.686  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_nodegroup_debug = on successfully
-2026-08-18 15:39:35.689  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_force_vector_engine = on; successfully
-2026-08-18 15:39:35.689  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup
-2026-08-18 15:39:35.689  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup normal
-2026-08-18 15:39:35.740  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DELETE /*+ leading[t1 t3 t2] broadcast(t3) hashjoin(t1 t3) no merge(t3) hashjoin(t1 t3 t2)*/ FROM data_redis.data_redis_tmp_2147485137 AS t1 USING data_redis.pg_delete_delta_x_2147485137 AS t2, (select /*+ set (best_agg_plan 3)*/ distinct dnrelid from data_redis.pg_delete_delta_x_2147485137) AS t3 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.partitionoid_1787038773 = t2.dnrelid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset AND t1.partitionoid_1787038773 = t3.dnrelid; successfully
-2026-08-18 15:39:35.740  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute delete delta data: DELETE 0
-2026-08-18 15:39:35.740  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: delete_catchup, spendMs: 51, delete_rows: 0.
-2026-08-18 15:39:35.743  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset expected_computing_nodegroup successfully
-2026-08-18 15:39:35.746  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_nodegroup_debug successfully
-2026-08-18 15:39:35.749  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_force_vector_engine successfully
-2026-08-18 15:39:35.750  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=0; successfully
-2026-08-18 15:39:35.777  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.777  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
-2026-08-18 15:39:35.778  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=1; successfully
-2026-08-18 15:39:35.803  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.803  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
-2026-08-18 15:39:35.804  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=2; successfully
-2026-08-18 15:39:35.830  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.830  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
-2026-08-18 15:39:35.832  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=3; successfully
-2026-08-18 15:39:35.857  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.857  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
-2026-08-18 15:39:35.858  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=4; successfully
-2026-08-18 15:39:35.884  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.884  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
-2026-08-18 15:39:35.885  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=5; successfully
-2026-08-18 15:39:35.913  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.913  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
-2026-08-18 15:39:35.914  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=6; successfully
-2026-08-18 15:39:35.939  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.939  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
-2026-08-18 15:39:35.940  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=7; successfully
-2026-08-18 15:39:35.966  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:35.966  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
-2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=-1; successfully
-2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute batch insert delta data: 0
-2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert_catchup, spendMs: 218, insert_rows: 0.
-2026-08-18 15:39:35.967  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: begin to record table 2147485137 stage 9.
-2026-08-18 15:39:35.972  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=9, updateTime=now() WHERE relid=2147485137 successfully
-2026-08-18 15:39:35.972  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:35.976  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: END successfully
-2026-08-18 15:39:35.979  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:35.981  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:35.987  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:36.008  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_x_2147485137 CASCADE successfully
-2026-08-18 15:39:36.008  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, catchupTimes:1, totalDeleteRows:0, totalDeleteCost:0, totalInsertRows:0, totalInsertCost:0
-2026-08-18 15:39:36.016  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 1, 0, 0, NULL, '2026-08-18 15:39:36', false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:36.016  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, catchupTimes : 2 
-2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 2, 0, 0, '2026-08-18 15:39:36', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: the current catch-up information : insert : 0, delete : 0, catchup cost is : 269 ms. 
-2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: the recent time of data catch up less than threshold, execute the final catchup.
-2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:36.023  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: refresh append mode
-2026-08-18 15:39:36.029  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:36.031  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:36.033  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:36.034  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: START TRANSACTION successfully
-2026-08-18 15:39:36.041  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash_part IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:36.041  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash_part' is renamed or dropped.
-2026-08-18 15:39:36.044  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485137 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:36.045  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485137 successfully
-2026-08-18 15:39:36.052  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485137 IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:36.056  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:36.060  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 1); successfully
-2026-08-18 15:39:36.086  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash_part SET (append_mode=on,rel_cn_oid=2147485137) successfully
-2026-08-18 15:39:36.091  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:36.091  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: multiply delta catchup, this is final transaction now, deleteDeltaCnt:0, insertDeltaCnt:0, catchupTimes:2
-2026-08-18 15:39:36.091  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do data final catchup
-2026-08-18 15:39:36.095  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
-2026-08-18 15:39:36.098  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_nodegroup_debug = on successfully
-2026-08-18 15:39:36.101  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set enable_force_vector_engine = on; successfully
-2026-08-18 15:39:36.101  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup
-2026-08-18 15:39:36.101  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: do delete delta data catchup normal
-2026-08-18 15:39:36.140  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DELETE /*+ leading[t1 t3 t2] broadcast(t3) hashjoin(t1 t3) no merge(t3) hashjoin(t1 t3 t2)*/ FROM data_redis.data_redis_tmp_2147485137 AS t1 USING data_redis.pg_delete_delta_2147485137 AS t2, (select /*+ set (best_agg_plan 3)*/ distinct dnrelid from data_redis.pg_delete_delta_2147485137) AS t3 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.partitionoid_1787038773 = t2.dnrelid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset AND t1.partitionoid_1787038773 = t3.dnrelid; successfully
-2026-08-18 15:39:36.140  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute delete delta data: DELETE 0
-2026-08-18 15:39:36.140  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: delete_catchup, spendMs: 39, delete_rows: 0.
-2026-08-18 15:39:36.145  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset expected_computing_nodegroup successfully
-2026-08-18 15:39:36.148  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_nodegroup_debug successfully
-2026-08-18 15:39:36.151  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: reset enable_force_vector_engine successfully
-2026-08-18 15:39:36.152  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=0; successfully
-2026-08-18 15:39:36.178  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.178  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
-2026-08-18 15:39:36.180  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=1; successfully
-2026-08-18 15:39:36.205  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.205  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
-2026-08-18 15:39:36.207  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=2; successfully
-2026-08-18 15:39:36.232  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.232  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
-2026-08-18 15:39:36.234  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=3; successfully
-2026-08-18 15:39:36.261  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.261  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
-2026-08-18 15:39:36.263  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=4; successfully
-2026-08-18 15:39:36.289  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.289  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
-2026-08-18 15:39:36.290  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=5; successfully
-2026-08-18 15:39:36.316  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.316  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
-2026-08-18 15:39:36.317  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=6; successfully
-2026-08-18 15:39:36.347  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.347  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
-2026-08-18 15:39:36.348  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=7; successfully
-2026-08-18 15:39:36.375  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert into data_redis.data_redis_tmp_2147485137 select *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid), pg_tupleid_get_offset(ctid::tid) from clsm_redis_insert.redis_opt_clsm_hash_part where ctid between pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name) and pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash_part'::text,NULL::name);  successfully
-2026-08-18 15:39:36.375  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
-2026-08-18 15:39:36.376  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: set local dn_bucketid=-1; successfully
-2026-08-18 15:39:36.376  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: redistribute batch insert delta data: 0
-2026-08-18 15:39:36.376  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: insert_catchup, spendMs: 225, insert_rows: 0.
-2026-08-18 15:39:36.382  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485137, 2, 0, 0, NULL, '2026-08-18 15:39:36', true) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:36.385  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SET enable_parallel_ddl=off successfully
-2026-08-18 15:39:36.397  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_2147485137 successfully
-2026-08-18 15:39:36.401  worker 140426875188992 [clsm_redis_insert.redis_opt_clsm_hash_part] step[2]: SET enable_parallel_ddl=on successfully
-2026-08-18 15:39:39.222  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: CREATE  TABLE data_redis.data_redis_tmp_2147485110 (LIKE clsm_redis_insert.redis_opt_clsm_hash INCLUDING STORAGE INCLUDING RELOPTIONS INCLUDING DISTRIBUTION INCLUDING CONSTRAINTS, nodeid_1787038773 int, partitionoid_1787038773 int, tupleblocknum_1787038773 bigint, tupleoffset_1787038773 int)  TABLESPACE "cu_obs_tbs" TO GROUP "dst_resize_group" successfully
-2026-08-18 15:39:39.249  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: CREATE TABLE data_redis.pg_cuid_range_2147485110 (partOid oid, bucketid int, startcuid oid, endcuid oid) with (orientation=row) DISTRIBUTE BY ROUNDROBIN to group "write_group";CREATE INDEX data_redis.pg_cuid_range_2147485110_idx ON data_redis.pg_cuid_range_2147485110 (partOid, bucketid); successfully
-2026-08-18 15:39:39.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:39.263  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash SET (append_mode=on,rel_cn_oid=2147485110) successfully
-2026-08-18 15:39:39.267  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:39.279  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: CREATE TABLE data_redis.pg_delete_delta_2147485110 (nodeid int, dnrelid int, tupleblocknum bigint, tupleoffset int) with (orientation=row, bucketnums=16) DISTRIBUTE BY ROUNDROBIN to group "write_group" successfully
-2026-08-18 15:39:39.279  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: begin to record table 2147485110 stage 2.
-2026-08-18 15:39:39.283  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: INSERT INTO data_redis.redis_rel_stage_info VALUES(2147485110, 2, now()) ON DUPLICATE KEY UPDATE stage = 2, updateTime = now(); successfully
-2026-08-18 15:39:39.283  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:39.290  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: END successfully
-2026-08-18 15:39:39.292  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:39.294  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:39.298  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[0]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:39.301  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT indexrelid FROM PG_CLASS a LEFT JOIN PG_INDEX b ON a.oid = b.indrelid where a.oid = 2147485110 AND indexrelid != 0  successfully
-2026-08-18 15:39:39.301  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: Table clsm_redis_insert.redis_opt_clsm_hash size is 0. Fetching real size via gs_table_distribution...
-2026-08-18 15:39:39.307  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: Stats updated for clsm_redis_insert.redis_opt_clsm_hash. Real size: 65536 bytes.
-2026-08-18 15:39:39.307  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: start insert all data for table: clsm_redis_insert.redis_opt_clsm_hash. 
-2026-08-18 15:39:39.311  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:39.314  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:39.316  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:39.316  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
-2026-08-18 15:39:39.321  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:39.321  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
-2026-08-18 15:39:39.324  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:39.325  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
-2026-08-18 15:39:39.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set query_dop = 8; successfully
-2026-08-18 15:39:39.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: sql clause: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name)
-2026-08-18 15:39:39.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=0; successfully
-2026-08-18 15:39:41.707  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.707  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 4 in bucket 0
-2026-08-18 15:39:41.709  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=1; successfully
-2026-08-18 15:39:41.727  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.727  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 0 in bucket 1
-2026-08-18 15:39:41.728  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=2; successfully
-2026-08-18 15:39:41.748  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.748  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 4 in bucket 2
-2026-08-18 15:39:41.749  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=3; successfully
-2026-08-18 15:39:41.767  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.767  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 1 in bucket 3
-2026-08-18 15:39:41.768  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=4; successfully
-2026-08-18 15:39:41.785  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.785  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 4 in bucket 4
-2026-08-18 15:39:41.786  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=5; successfully
-2026-08-18 15:39:41.804  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.804  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 3 in bucket 5
-2026-08-18 15:39:41.805  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=6; successfully
-2026-08-18 15:39:41.821  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.821  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 5 in bucket 6
-2026-08-18 15:39:41.823  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=7; successfully
-2026-08-18 15:39:41.839  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *,xc_node_id,tableoid,pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:41.839  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute insert delta data: INSERT 0 2 in bucket 7
-2026-08-18 15:39:41.840  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set local dn_bucketid=-1; successfully
-2026-08-18 15:39:41.840  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: redistribute batch insert delta data: 23
-2026-08-18 15:39:41.842  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset query_dop successfully
-2026-08-18 15:39:41.842  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to record table 2147485110 stage 4.
-2026-08-18 15:39:41.845  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=4, updateTime=now() WHERE relid=2147485110 successfully
-2026-08-18 15:39:41.845  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:41.851  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
-2026-08-18 15:39:41.853  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:41.854  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:41.857  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:41.861  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:41.863  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:41.864  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:41.865  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
-2026-08-18 15:39:41.869  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pg_relation_size('data_redis.data_redis_tmp_2147485110') / 8192 AS pages successfully
-2026-08-18 15:39:41.870  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT RedisUpdatePgClass('data_redis.data_redis_tmp_2147485110', 0, 23); successfully
-2026-08-18 15:39:41.870  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: Using estimate value to update table data_redis.data_redis_tmp_2147485110 done, relpages:0 reltuples:23.
-2026-08-18 15:39:41.870  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to record table 2147485110 stage 5.
-2026-08-18 15:39:41.874  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=5, updateTime=now() WHERE relid=2147485110 successfully
-2026-08-18 15:39:41.874  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:41.875  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
-2026-08-18 15:39:41.877  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:41.879  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:41.882  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:41.882  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to rebuild index on table data_redis_tmp_2147485110
-2026-08-18 15:39:41.890  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT indexid FROM data_redis.redis_index_stage_info WHERE relid=2147485110 AND indexid = 2147485133 AND indxmin=(SELECT xmin FROM pg_class where oid=2147485133) AND status = 0 successfully
-2026-08-18 15:39:41.895  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: DELETE FROM data_redis.redis_index_stage_info WHERE relid=2147485110 and indexid = 2147485133 successfully
-2026-08-18 15:39:41.898  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:41.900  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:41.902  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:41.902  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
-2026-08-18 15:39:41.907  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:41.907  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
-2026-08-18 15:39:41.909  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:41.911  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
-2026-08-18 15:39:41.912  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: SELECT pg_get_indexdef(2147485133) FROM pg_index WHERE indexrelid=2147485133 AND indrelid=2147485110 successfully
-2026-08-18 15:39:41.915  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
-2026-08-18 15:39:41.917  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:41.919  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:41.922  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:41.922  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: index def: ALTER TABLE data_redis.data_redis_tmp_2147485110 ADD CONSTRAINT data_redis_tmp_2147485110_pkey PRIMARY KEY(a)
-2026-08-18 15:39:41.925  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:41.927  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:41.929  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:41.930  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: START TRANSACTION successfully
-2026-08-18 15:39:41.958  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: DO $__$
-BEGIN
-    IF EXISTS (SELECT 1 FROM information_schema.table_constraints
-            WHERE constraint_name = 'data_redis_tmp_2147485110_pkey') 
-    THEN
-        EXECUTE 'ALTER TABLE data_redis.data_redis_tmp_2147485110 DROP CONSTRAINT data_redis_tmp_2147485110_pkey;';
-    END IF;
-END $__$; successfully
-2026-08-18 15:39:41.958  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: clean table 2147485110 index record.
-2026-08-18 15:39:41.963  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: DELETE FROM data_redis.redis_index_stage_info WHERE relid=2147485110 AND indexid = 2147485133 successfully
-2026-08-18 15:39:41.967  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: set index_builder_dop = 1; successfully
-NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "data_redis_tmp_2147485110_pkey" for table "data_redis_tmp_2147485110"
-2026-08-18 15:39:41.990  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: ALTER TABLE data_redis.data_redis_tmp_2147485110 ADD CONSTRAINT data_redis_tmp_2147485110_pkey PRIMARY KEY(a) successfully
-2026-08-18 15:39:41.993  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset index_builder_dop; successfully
-2026-08-18 15:39:41.993  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: record index 2147485133 of table 2147485110 is complete.
-2026-08-18 15:39:41.998  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: INSERT INTO data_redis.redis_index_stage_info SELECT 2147485110, 2147485133, xmin, now(), 2147485110, 0 FROM pg_class where oid=2147485133 successfully
-2026-08-18 15:39:42.004  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: END successfully
-2026-08-18 15:39:42.007  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:42.009  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:42.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:42.013  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: begin to record table 2147485110 stage 7.
-2026-08-18 15:39:42.018  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: UPDATE data_redis.redis_rel_stage_info SET stage=7, updateTime=now() WHERE relid=2147485110 successfully
-2026-08-18 15:39:42.018  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[1]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:42.018  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: initial multi catchup info
-2026-08-18 15:39:42.022  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DELETE FROM data_redis.redis_catchup_round_info WHERE relid = 2147485110 successfully
-2026-08-18 15:39:42.022  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, catchupTimes : 1 
-2026-08-18 15:39:42.027  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 1, 0, 0, '2026-08-18 15:39:42', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:42.027  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: first multi-catchup.
-2026-08-18 15:39:42.027  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: refresh append mode
-2026-08-18 15:39:42.031  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:42.033  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:42.035  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:42.036  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: START TRANSACTION successfully
-2026-08-18 15:39:42.042  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:42.043  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
-2026-08-18 15:39:42.045  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:42.047  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
-2026-08-18 15:39:42.053  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485110 IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:42.056  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:42.060  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:42.074  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash SET (append_mode=on,rel_cn_oid=2147485110) successfully
-2026-08-18 15:39:42.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:42.087  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE data_redis.pg_delete_delta_2147485110 RENAME TO pg_delete_delta_x_2147485110 successfully
-2026-08-18 15:39:42.101  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: CREATE TABLE data_redis.pg_delete_delta_2147485110 (like data_redis.pg_delete_delta_x_2147485110) with (orientation=row, bucketnums=16) DISTRIBUTE BY ROUNDROBIN to group "write_group" successfully
-2026-08-18 15:39:42.101  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: begin to record table 2147485110 stage 8.
-2026-08-18 15:39:42.104  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=8, updateTime=now() WHERE relid=2147485110 successfully
-2026-08-18 15:39:42.105  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:42.110  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: END successfully
-2026-08-18 15:39:42.112  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:42.114  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:42.118  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:42.118  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do multiply delta catchup
-2026-08-18 15:39:42.121  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:42.123  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:42.125  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:42.125  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: START TRANSACTION successfully
-2026-08-18 15:39:42.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:42.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
-2026-08-18 15:39:42.133  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:42.135  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
-2026-08-18 15:39:42.140  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485110 IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:42.143  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
-2026-08-18 15:39:42.146  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_nodegroup_debug = on successfully
-2026-08-18 15:39:42.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_force_vector_engine = on; successfully
-2026-08-18 15:39:42.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup
-2026-08-18 15:39:42.148  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup normal
-2026-08-18 15:39:42.177  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DELETE FROM data_redis.data_redis_tmp_2147485110 AS t1 USING data_redis.pg_delete_delta_x_2147485110 AS t2 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset successfully
-2026-08-18 15:39:42.177  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute delete delta data: DELETE 0
-2026-08-18 15:39:42.177  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: delete_catchup, spendMs: 28, delete_rows: 0.
-2026-08-18 15:39:42.179  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset expected_computing_nodegroup successfully
-2026-08-18 15:39:42.182  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_nodegroup_debug successfully
-2026-08-18 15:39:42.184  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_force_vector_engine successfully
-2026-08-18 15:39:42.185  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=0; successfully
-2026-08-18 15:39:42.201  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.201  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 0
-2026-08-18 15:39:42.203  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=1; successfully
-2026-08-18 15:39:42.218  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.218  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 1
-2026-08-18 15:39:42.219  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=2; successfully
-2026-08-18 15:39:42.234  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.234  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 2
-2026-08-18 15:39:42.235  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=3; successfully
-2026-08-18 15:39:42.250  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.250  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 3
-2026-08-18 15:39:42.252  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=4; successfully
-2026-08-18 15:39:42.267  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.267  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 4
-2026-08-18 15:39:42.268  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=5; successfully
-2026-08-18 15:39:42.284  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.284  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 5
-2026-08-18 15:39:42.285  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=6; successfully
-2026-08-18 15:39:42.302  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.302  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 6
-2026-08-18 15:39:42.303  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=7; successfully
-2026-08-18 15:39:42.319  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
-2026-08-18 15:39:42.319  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute insert delta data: INSERT 0 0 in bucket 7
-2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=-1; successfully
-2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute batch insert delta data: 0
-2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: insert_catchup, spendMs: 136, insert_rows: 0.
-2026-08-18 15:39:42.320  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: begin to record table 2147485110 stage 9.
-2026-08-18 15:39:42.323  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: UPDATE data_redis.redis_rel_stage_info SET stage=9, updateTime=now() WHERE relid=2147485110 successfully
-2026-08-18 15:39:42.323  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:42.327  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: END successfully
-2026-08-18 15:39:42.329  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_cstore_ring_buffer; successfully
-2026-08-18 15:39:42.331  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_disk_cache_bulkread; successfully
-2026-08-18 15:39:42.334  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_unset_hold_table_level_oldestxmin(2) successfully
-2026-08-18 15:39:47.010  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DROP TABLE IF EXISTS data_redis.pg_delete_delta_x_2147485110 CASCADE successfully
-2026-08-18 15:39:47.010  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, catchupTimes:1, totalDeleteRows:0, totalDeleteCost:0, totalInsertRows:0, totalInsertCost:0
-2026-08-18 15:39:47.016  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 1, 0, 0, NULL, '2026-08-18 15:39:47', false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:47.016  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, catchupTimes : 2 
-2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.redis_catchup_round_info (relid, round, delete_rows, insert_rows, start_time, end_time, is_final) VALUES(2147485110, 2, 0, 0, '2026-08-18 15:39:47', NULL, false) ON CONFLICT (relid, round) DO UPDATE SET delete_rows = EXCLUDED.delete_rows, insert_rows = EXCLUDED.insert_rows, start_time = COALESCE(EXCLUDED.start_time, data_redis.redis_catchup_round_info.start_time), end_time = COALESCE(EXCLUDED.end_time, data_redis.redis_catchup_round_info.end_time), is_final = EXCLUDED.is_final successfully
-2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: the current catch-up information : insert : 0, delete : 0, catchup cost is : 164 ms. 
-2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: the recent time of data catch up less than threshold, execute the final catchup.
-2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: [TRACK EXECUTOR] No breakpoint test is configured.
-2026-08-18 15:39:47.020  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: refresh append mode
-2026-08-18 15:39:47.024  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: select gs_set_hold_table_level_oldestxmin(2, true) successfully
-2026-08-18 15:39:47.026  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_cstore_ring_buffer=true; successfully
-2026-08-18 15:39:47.028  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_disk_cache_bulkread=true; successfully
-2026-08-18 15:39:47.029  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: START TRANSACTION successfully
-2026-08-18 15:39:47.036  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY clsm_redis_insert.redis_opt_clsm_hash IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:47.036  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: check whether table 'clsm_redis_insert.redis_opt_clsm_hash' is renamed or dropped.
-2026-08-18 15:39:47.039  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT a.relname, (SELECT a.oid::regclass) AS relsname, b.nspname FROM PG_CLASS a, PG_NAMESPACE b where a.oid = 2147485110 and a.relnamespace = b.oid successfully
-2026-08-18 15:39:47.041  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT pgroup FROM PGXC_CLASS where pcrelid = 2147485110 successfully
-2026-08-18 15:39:47.046  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE ONLY data_redis.data_redis_tmp_2147485110 IN EXCLUSIVE MODE successfully
-2026-08-18 15:39:47.049  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: LOCK TABLE pgxc_redistb IN ACCESS SHARE MODE successfully
-2026-08-18 15:39:47.053  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 1); successfully
-2026-08-18 15:39:47.067  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: ALTER TABLE clsm_redis_insert.redis_opt_clsm_hash SET (append_mode=on,rel_cn_oid=2147485110) successfully
-2026-08-18 15:39:47.071  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: SELECT SetRedisConfigInKernel(5, 0); successfully
-2026-08-18 15:39:47.071  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: multiply delta catchup, this is final transaction now, deleteDeltaCnt:0, insertDeltaCnt:0, catchupTimes:2
-2026-08-18 15:39:47.071  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do data final catchup
-2026-08-18 15:39:47.073  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set expected_computing_nodegroup = "dst_resize_group" successfully
-2026-08-18 15:39:47.076  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_nodegroup_debug = on successfully
-2026-08-18 15:39:47.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set enable_force_vector_engine = on; successfully
-2026-08-18 15:39:47.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup
-2026-08-18 15:39:47.078  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: do delete delta data catchup normal
-2026-08-18 15:39:47.106  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: DELETE FROM data_redis.data_redis_tmp_2147485110 AS t1 USING data_redis.pg_delete_delta_2147485110 AS t2 WHERE t1.nodeid_1787038773 = t2.nodeid AND t1.tupleblocknum_1787038773 = t2.tupleblocknum AND t1.tupleoffset_1787038773 = t2.tupleoffset successfully
-2026-08-18 15:39:47.106  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: redistribute delete delta data: DELETE 0
-2026-08-18 15:39:47.106  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: delete_catchup, spendMs: 28, delete_rows: 0.
-2026-08-18 15:39:47.109  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset expected_computing_nodegroup successfully
-2026-08-18 15:39:47.112  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_nodegroup_debug successfully
-2026-08-18 15:39:47.114  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: reset enable_force_vector_engine successfully
-2026-08-18 15:39:47.115  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: set local dn_bucketid=0; successfully
-2026-08-18 15:39:47.131  worker 140426866796288 [clsm_redis_insert.redis_opt_clsm_hash] step[2]: INSERT INTO data_redis.data_redis_tmp_2147485110 SELECT *, xc_node_id, tableoid, pg_tupleid_get_blocknum(ctid::tid),pg_tupleid_get_offset(ctid::tid) FROM ONLY clsm_redis_insert.redis_opt_clsm_hash WHERE ctid BETWEEN pg_get_redis_rel_start_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) AND pg_get_redis_rel_end_ctid(E'clsm_redis_insert.redis_opt_clsm_hash'::text,NULL::name) successfully
+2026-09-15 18:07:18.391600 +12200560 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639492 [BACKEND] LOG:  00000: statement: MERGE INTO products p   
+	USING newproducts np   
+	ON (p.product_id = np.product_id)   
+	WHEN MATCHED THEN  
+	  UPDATE SET p.product_name = np.product_name, p.category = np.category WHERE p.product_name != 'play gym'  
+	WHEN NOT MATCHED THEN  
+	  INSERT VALUES (np.product_id, np.product_name, np.category) WHERE np.category = 'books';
+2026-09-15 18:07:18.391651 +000051 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639492 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:18.395270 +003619 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639492 [BACKEND] LOG:  00000: Statistics in some tables or columns(clsm_index_dml.newproducts(product_id),clsm_index_dml.products(product_id)) are not collected.
+2026-09-15 18:07:18.395285 +000015 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639492 [BACKEND] HINT:  Do analyze for them in order to generate optimized plan.
+2026-09-15 18:07:18.395289 +000004 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639492 [BACKEND] LOCATION:  LogLackStats, runtime_analyze.cpp:944
+2026-09-15 18:07:18.395331 +000042 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639492 [BACKEND] STATEMENT:  MERGE INTO products p   
+	USING newproducts np   
+	ON (p.product_id = np.product_id)   
+	WHEN MATCHED THEN  
+	  UPDATE SET p.product_name = np.product_name, p.category = np.category WHERE p.product_name != 'play gym'  
+	WHEN NOT MATCHED THEN  
+	  INSERT VALUES (np.product_id, np.product_name, np.category) WHERE np.category = 'books';
+2026-09-15 18:07:18.719241 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:12976 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:18.719257 +000016 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:12976 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:18.719406 +000149 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:12976 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:18.719411 +000005 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:12976 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:19.152451 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:13018 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:19.152475 +000024 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:13018 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:19.226708 +074233 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:13018 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:19.226729 +000021 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:13018 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:19.333859 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:13037 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:19.333875 +000016 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:13037 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:19.409467 +075592 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:13037 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:19.409502 +000035 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:13037 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:19.721182 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:13092 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:19.721218 +000036 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:13092 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:19.794726 +073508 wx1485003 template1 localhost TID:140438481355112/140437274236672 LWP:13092 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:19.794757 +000031 wx1485003 template1 localhost TID:140438481355112/140437274236672 LWP:13092 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:20.253053 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:13267 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-15 18:07:20.253080 +000027 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:13267 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:20.253257 +000177 wx1485003 regression localhost TID:140438481359424/140436458432256 LWP:13267 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-15 18:07:20.253268 +000011 wx1485003 regression localhost TID:140438481359424/140436458432256 LWP:13267 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:20.360234 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:13320 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:20.360264 +000030 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:13320 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:20.433626 +073362 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:13320 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:20.433659 +000033 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:13320 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:20.619689 +000000 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:13427 QUERYID:72339069014639495 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:20.619737 +000048 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:13427 QUERYID:72339069014639495 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:20.620959 +001222 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:13427 QUERYID:72339069014639496 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:20.620986 +000027 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:13427 QUERYID:72339069014639496 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:20.621888 +000902 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:13427 QUERYID:72339069014639497 [BACKEND] LOG:  00000: statement: select gs_wlm_slow_readjust_relfilenode_size_table();
+2026-09-15 18:07:20.621906 +000018 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:13427 QUERYID:72339069014639497 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:20.634644 +000000 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:13437 QUERYID:72339069014639498 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:20.634698 +000054 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:13437 QUERYID:72339069014639498 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:20.635981 +001283 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:13437 QUERYID:72339069014639499 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:20.636007 +000026 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:13437 QUERYID:72339069014639499 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:20.636906 +000899 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:13437 QUERYID:72339069014639500 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:20.636925 +000019 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:13437 QUERYID:72339069014639500 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:20.819361 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:13521 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:20.819406 +000045 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:13521 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:20.890348 +070942 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:13521 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:20.890380 +000032 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:13521 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:21.352549 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:21.352606 +000057 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:21.359906 +007300 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9701, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:21.359931 +000025 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:21.362233 +002302 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9701, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:21.362252 +000019 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:21.434227 +071975 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:21.434265 +000038 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13580 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:21.441528 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:13584 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-15 18:07:21.441573 +000045 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:13584 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:21.441770 +000197 wx1485003 postgres localhost TID:140438481359424/140436458432256 LWP:13584 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-15 18:07:21.441790 +000020 wx1485003 postgres localhost TID:140438481359424/140436458432256 LWP:13584 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:21.820737 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:13618 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:21.820760 +000023 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:13618 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:21.820955 +000195 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:13618 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:21.820961 +000006 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:13618 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:22.451698 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:13701 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:22.451717 +000019 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:13701 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:22.543333 +091616 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:13701 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:22.543357 +000024 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:13701 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:22.883237 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:13769 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:22.883282 +000045 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:13769 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:22.958529 +075247 wx1485003 postgres localhost TID:140438481356960/140437324592896 LWP:13769 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:22.958566 +000037 wx1485003 postgres localhost TID:140438481356960/140437324592896 LWP:13769 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:23.217697 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:13862 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:23.217728 +000031 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:13862 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:23.291227 +073499 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:13862 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:23.291256 +000029 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:13862 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:23.449832 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:13901 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-15 18:07:23.449877 +000045 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:13901 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:23.450084 +000207 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13901 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-15 18:07:23.450103 +000019 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:13901 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:23.669846 +000000 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:13913 QUERYID:72339069014639501 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:23.669892 +000046 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:13913 QUERYID:72339069014639501 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:23.670855 +000963 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:13913 QUERYID:72339069014639502 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:23.670877 +000022 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:13913 QUERYID:72339069014639502 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:23.671734 +000857 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:13913 QUERYID:72339069014639503 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:23.671754 +000020 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:13913 QUERYID:72339069014639503 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:23.984385 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:13952 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:23.984419 +000034 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:13952 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:24.057707 +073288 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:13952 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:24.057740 +000033 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:13952 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:24.218046 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:13974 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:24.218104 +000058 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:13974 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:24.307858 +089754 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:13974 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:24.307877 +000019 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:13974 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:24.551048 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:24.551066 +000018 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:24.558071 +007005 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9701, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:24.558085 +000014 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:24.560246 +002161 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9701, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:24.560257 +000011 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:24.633152 +072895 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:24.633170 +000018 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14021 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:24.793233 +000000 wx1485003 regression [local] TID:140438481358192/140437360252672 LWP:14036 QUERYID:72339069014639504 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:24.793350 +000117 wx1485003 regression [local] TID:140438481358192/140437360252672 LWP:14036 QUERYID:72339069014639504 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:24.794640 +001290 wx1485003 regression [local] TID:140438481358192/140437360252672 LWP:14036 QUERYID:72339069014639505 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:24.794667 +000027 wx1485003 regression [local] TID:140438481358192/140437360252672 LWP:14036 QUERYID:72339069014639505 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:24.795643 +000976 wx1485003 regression [local] TID:140438481358192/140437360252672 LWP:14036 QUERYID:72339069014639506 [BACKEND] LOG:  00000: statement: select gs_wlm_rebuild_schema_hash(2147483891);
+2026-09-15 18:07:24.795663 +000020 wx1485003 regression [local] TID:140438481358192/140437360252672 LWP:14036 QUERYID:72339069014639506 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:24.819343 +000000 wx1485003 postgres [local] TID:140438481355112/140437274236672 LWP:14043 QUERYID:72339069014639507 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:24.819368 +000025 wx1485003 postgres [local] TID:140438481355112/140437274236672 LWP:14043 QUERYID:72339069014639507 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:24.820166 +000798 wx1485003 postgres [local] TID:140438481355112/140437274236672 LWP:14043 QUERYID:72339069014639508 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:24.820181 +000015 wx1485003 postgres [local] TID:140438481355112/140437274236672 LWP:14043 QUERYID:72339069014639508 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:24.820830 +000649 wx1485003 postgres [local] TID:140438481355112/140437274236672 LWP:14043 QUERYID:72339069014639509 [BACKEND] LOG:  00000: statement: select gs_wlm_rebuild_schema_hash(17381);
+2026-09-15 18:07:24.820850 +000020 wx1485003 postgres [local] TID:140438481355112/140437274236672 LWP:14043 QUERYID:72339069014639509 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:25.084404 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14072 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-15 18:07:25.084437 +000033 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14072 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:25.084560 +000123 wx1485003 postgres localhost TID:140438481359424/140436458432256 LWP:14072 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-15 18:07:25.084570 +000010 wx1485003 postgres localhost TID:140438481359424/140436458432256 LWP:14072 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:25.318102 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14092 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:25.318140 +000038 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14092 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:25.318283 +000143 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:14092 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:25.318292 +000009 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:14092 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:25.650542 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14128 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:25.650564 +000022 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14128 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:25.723158 +072594 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:14128 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:25.723187 +000029 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:14128 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:26.120444 +7725113 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639510 [BACKEND] LOG:  00000: statement: INSERT INTO products VALUES(1502, 'olympus is50', 'electrncs');
+2026-09-15 18:07:26.120465 +000021 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639510 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.184578 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14177 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:26.184613 +000035 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14177 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:26.226425 +105960 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOG:  00000: statement: INSERT INTO products VALUES (1600, 'play gym', 'toys');
+2026-09-15 18:07:26.226446 +000021 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.266174 +081561 wx1485003 postgres localhost TID:140438481356960/140437324592896 LWP:14177 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:26.266205 +000031 wx1485003 postgres localhost TID:140438481356960/140437324592896 LWP:14177 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:26.331725 +105279 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [ALL] ERROR:  23505: duplicate key value violates unique constraint "products_pkey"
+2026-09-15 18:07:26.331746 +000021 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [ALL] DETAIL:  Key (product_id, product_name)=(1600, play gym) already exists.
+2026-09-15 18:07:26.331750 +000004 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [ALL] LOCATION:  LSMInsertCommon, clsm.cpp:72
+2026-09-15 18:07:26.331777 +000027 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [ALL] STATEMENT:  INSERT INTO products VALUES (1600, 'play gym', 'toys');
+2026-09-15 18:07:26.331904 +000127 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOG:  00000: AbortTransaction
+2026-09-15 18:07:26.331909 +000005 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOCATION:  AbortTransaction, xact_internal.cpp:2173
+2026-09-15 18:07:26.331922 +000013 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] STATEMENT:  INSERT INTO products VALUES (1600, 'play gym', 'toys');
+2026-09-15 18:07:26.337097 +005175 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOG:  08000: pooler: cancel messages are sent to 2 DNs in total, cancel query id is 72339069014639511.
+2026-09-15 18:07:26.337114 +000017 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOCATION:  PoolManagerCancelQuery, poolmgr_proc_query.cpp:238
+2026-09-15 18:07:26.337139 +000025 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOG:  08000: pooler: cancel messages are sent to 1 CNs in total, cancel query id is 72339069014639511.
+2026-09-15 18:07:26.337144 +000005 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639511 [BACKEND] LOCATION:  PoolManagerCancelQuery, poolmgr_proc_query.cpp:254
+2026-09-15 18:07:26.354606 +017462 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639512 [BACKEND] LOG:  00000: statement: SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+2026-09-15 18:07:26.354622 +000016 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639512 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.356297 +001675 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639512 [BACKEND] LOG:  00000: Statistics in some tables or columns(clsm_index_dml.products(product_id)) are not collected.
+2026-09-15 18:07:26.356317 +000020 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639512 [BACKEND] HINT:  Do analyze for them in order to generate optimized plan.
+2026-09-15 18:07:26.356320 +000003 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639512 [BACKEND] LOCATION:  LogLackStats, runtime_analyze.cpp:944
+2026-09-15 18:07:26.356345 +000025 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639512 [BACKEND] STATEMENT:  SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+2026-09-15 18:07:26.367 CST 6aa917af.1 [unknown] 140438902580480 [unknown] 0 0 00000 0 [LIBCOMM] LOG: (null)created 1000 threads since last time.
+2026-09-15 18:07:26.377952 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14205 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:26.378004 +000052 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14205 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:26.450522 +072518 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:14205 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:26.450560 +000038 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:14205 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:26.616854 +260509 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639513 [BACKEND] LOG:  00000: statement: INSERT INTO products VALUES(1502,'olympusis50','electrncs');
+2026-09-15 18:07:26.616876 +000022 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639513 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.697 CST 6aa917af.1 [unknown] 140438902580480 [unknown] 0 0 00000 0 [LIBCOMM] LOG: (null)accept 1000 connections since last time.
+2026-09-15 18:07:26.706287 +000000 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:14220 QUERYID:72339069014639514 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:26.706312 +000025 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:14220 QUERYID:72339069014639514 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.707187 +000875 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:14220 QUERYID:72339069014639515 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:26.707207 +000020 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:14220 QUERYID:72339069014639515 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.707860 +000653 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:14220 QUERYID:72339069014639516 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:26.707881 +000021 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:14220 QUERYID:72339069014639516 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.722806 +105930 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639517 [BACKEND] LOG:  00000: statement: SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+2026-09-15 18:07:26.722823 +000017 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639517 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:26.724044 +001221 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639517 [BACKEND] LOG:  00000: Statistics in some tables or columns(clsm_index_dml.products(product_id)) are not collected.
+2026-09-15 18:07:26.724057 +000013 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639517 [BACKEND] HINT:  Do analyze for them in order to generate optimized plan.
+2026-09-15 18:07:26.724061 +000004 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639517 [BACKEND] LOCATION:  LogLackStats, runtime_analyze.cpp:944
+2026-09-15 18:07:26.724080 +000019 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639517 [BACKEND] STATEMENT:  SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+2026-09-15 18:07:26.748445 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14229 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-15 18:07:26.748461 +000016 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14229 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:26.748602 +000141 wx1485003 regression localhost TID:140438481359424/140436458432256 LWP:14229 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-15 18:07:26.748607 +000005 wx1485003 regression localhost TID:140438481359424/140436458432256 LWP:14229 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:27.147742 +423662 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639518 [BACKEND] LOG:  00000: statement: create table collatetest(a int, b text collate "de_DE", c int, PRIMARY KEY(a, b))
+	WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+2026-09-15 18:07:27.147763 +000021 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639518 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:27.284144 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14283 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:27.284164 +000020 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14283 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:27.318228 +170465 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639518 [BACKEND] LOG:  00000: create relation collatetest(2147485655): relfilenode 2147485655, relkind r, relpersistence p, xid 10714, [deltaOid 2147485658], [deltaIdxOid 2147485669, deltaIdxToastOid 2147485673, deltaIdxToastIdxOid 2147485675], [cudescOid 2147485661, cudescIdxOid 2147485664, cudescToastOid 2147485666]
+2026-09-15 18:07:27.318248 +000020 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639518 [BACKEND] LOCATION:  LogCreateInfo, utility_comm.cpp:251
+2026-09-15 18:07:27.318287 +000039 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639518 [BACKEND] STATEMENT:  create table collatetest(a int, b text collate "de_DE", c int, PRIMARY KEY(a, b))
+	WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+2026-09-15 18:07:27.360828 +076664 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:14283 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:27.360847 +000019 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:14283 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:27.468309 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14295 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:27.468329 +000020 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14295 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:27.564790 +096461 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:14295 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:27.564814 +000024 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:14295 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:27.707245 +388958 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639519 [BACKEND] LOG:  00000: statement: insert into collatetest values(1, 'olympusis50', 1);
+2026-09-15 18:07:27.707262 +000017 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639519 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:27.717855 +010593 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639520 [BACKEND] LOG:  00000: statement: insert into collatetest values(1, 'olympus is50', 2);
+2026-09-15 18:07:27.717873 +000018 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639520 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:27.723801 +005928 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639521 [BACKEND] LOG:  00000: statement: checkpoint;
+2026-09-15 18:07:27.723814 +000013 wx1485003 regression [local] TID:140438481356344/140437307807488 LWP:55270 QUERYID:72339069014639521 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:27.739193 +233939160 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] WARNING:  01000: replicationSlotMinLSN is InvalidXLogRecPtr!!!
+2026-09-15 18:07:27.739224 +000031 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] LOCATION:  XLogSetReplicationSlotMinimumLSN, xlog_rw.cpp:1117
+2026-09-15 18:07:27.739235 +000011 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] WARNING:  01000: replicationSlotMaxLSN is InvalidXLogRecPtr!!!
+2026-09-15 18:07:27.739252 +000017 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] LOCATION:  XLogSetReplicationSlotMaximumLSN, xlog_rw.cpp:1161
+2026-09-15 18:07:27.739239 +233899605 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOG:  00000: [cbmwriter]The request end LSN[00000000/03F0D3A8] is selected from LastCheckpointRedo[00000000/03F0D3A8] and ForceTrackLSN: [00000000/034BAF08]
+2026-09-15 18:07:27.739277 +000038 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOCATION:  CBMFollowXlog, cbmparsexlog.cpp:554
+2026-09-15 18:07:27.739288 +000011 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOG:  00000: [cbmwriter]The request end LSN 00000000/03F0D3A8 is bigger than tracked LSN 00000000/03C62540. Do CBM track one time
+2026-09-15 18:07:27.739294 +000006 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOCATION:  CBMFollowXlog, cbmparsexlog.cpp:589
+2026-09-15 18:07:27.739324 +000072 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] LOG:  00000: attempting to remove WAL segments older than log file 000000010000000000000000
+2026-09-15 18:07:27.739337 +000013 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] LOCATION:  RemoveOldXlogFiles, xlog_rw.cpp:2834
+2026-09-15 18:07:27.739369 +000032 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] LOG:  00000: create checkpoint done, info : ONLINE at 0/3F0D430, redo 0/3F0D3A8
+2026-09-15 18:07:27.739379 +000010 [unknown] [unknown] localhost TID:140438481340328/140438067472128 LWP:31486 QUERYID:0 [BACKEND] LOCATION:  CreateCheckPoint, xlog_interface_checkpoint.cpp:841
+2026-09-15 18:07:27.750670 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:27.750688 +000018 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:27.752189 +012895 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOG:  00000: reach CBM parse end. The next xlog record starts at 00000000/03F0D3A8
+2026-09-15 18:07:27.752202 +000013 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOCATION:  ParseXlogIntoCBMPages, cbmparsexlog.cpp:715
+2026-09-15 18:07:27.758255 +007567 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9701, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:27.758272 +000017 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:27.762443 +004171 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOG:  00000: update file base/2147483891/pg_internal.init.96826 of db 2147483891 success
+2026-09-15 18:07:27.762461 +000018 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOCATION:  RelationCacheRewriteInitFile, relcache_initfile.cpp:228
+2026-09-15 18:07:27.763868 +001407 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9701, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:27.763880 +000012 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:27.764888 +001008 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOG:  00000: update file base/2147483891/pg_internal.init.96826 of db 2147483891 success
+2026-09-15 18:07:27.764899 +000011 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOCATION:  RelationCacheRewriteInitFile, relcache_initfile.cpp:228
+2026-09-15 18:07:27.769361 +017159 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOG:  00000: set CBM tracked LSN point: 00000000/03F0D3A8 
+2026-09-15 18:07:27.769373 +000012 [unknown] [unknown] localhost TID:140438481342792/140437822633728 LWP:31493 QUERYID:0 [BACKEND] LOCATION:  SetCBMTrackedLSN, xlog_interface_setinfo.cpp:23
+2026-09-15 18:07:27.836706 +071807 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:27.836721 +000015 wx1485003 regression localhost TID:140438481356960/140437324592896 LWP:14322 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:28.285362 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14433 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-15 18:07:28.285390 +000028 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14433 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:28.285661 +000271 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:14433 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-15 18:07:28.285668 +000007 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:14433 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:28.568252 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:14460 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:28.568271 +000019 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:14460 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:28.568412 +000141 wx1485003 template1 localhost TID:140438481355112/140437274236672 LWP:14460 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:28.568417 +000005 wx1485003 template1 localhost TID:140438481355112/140437274236672 LWP:14460 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:28.850803 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14539 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:28.850819 +000016 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14539 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:28.927732 +076913 wx1485003 regression localhost TID:140438481359424/140436458432256 LWP:14539 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:28.927754 +000022 wx1485003 regression localhost TID:140438481359424/140436458432256 LWP:14539 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:29.384504 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14593 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:29.384524 +000020 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14593 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:29.501855 +117331 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:14593 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:29.501899 +000044 wx1485003 postgres localhost TID:140438481358808/140437379127040 LWP:14593 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:29.610199 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14606 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:29.610255 +000056 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14606 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:29.684831 +074576 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:14606 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:29.684851 +000020 wx1485003 template1 localhost TID:140438481357576/140437341378304 LWP:14606 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:29.727967 +000000 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:14616 QUERYID:72339069014639522 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:29.727988 +000021 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:14616 QUERYID:72339069014639522 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:29.729254 +001266 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:14616 QUERYID:72339069014639523 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:29.729270 +000016 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:14616 QUERYID:72339069014639523 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:29.730222 +000952 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:14616 QUERYID:72339069014639524 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:29.730232 +000010 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:14616 QUERYID:72339069014639524 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:29.949066 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14639 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-15 18:07:29.949095 +000029 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14639 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:29.949240 +000145 wx1485003 regression localhost TID:140438481358192/140437360252672 LWP:14639 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-15 18:07:29.949252 +000012 wx1485003 regression localhost TID:140438481358192/140437360252672 LWP:14639 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:30.384455 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:14689 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:30.384473 +000018 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:14689 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:30.459155 +074682 wx1485003 postgres localhost TID:140438481355112/140437274236672 LWP:14689 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:30.459171 +000016 wx1485003 postgres localhost TID:140438481355112/140437274236672 LWP:14689 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:30.708545 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14730 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:30.708574 +000029 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:14730 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:30.791390 +082816 wx1485003 template1 localhost TID:140438481359424/140436458432256 LWP:14730 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:30.791425 +000035 wx1485003 template1 localhost TID:140438481359424/140436458432256 LWP:14730 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:31.048843 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:31.048863 +000020 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:31.056173 +007310 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9706, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:31.056190 +000017 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:31.058454 +002264 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9706, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:31.058465 +000011 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:31.130400 +071935 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:31.130422 +000022 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:14771 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:31.483246 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14804 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-15 18:07:31.483271 +000025 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:14804 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:31.483449 +000178 wx1485003 postgres localhost TID:140438481357576/140437341378304 LWP:14804 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-15 18:07:31.483462 +000013 wx1485003 postgres localhost TID:140438481357576/140437341378304 LWP:14804 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:31.809447 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14835 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:31.809464 +000017 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:14835 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:31.809589 +000125 wx1485003 template1 localhost TID:140438481356960/140437324592896 LWP:14835 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:31.809595 +000006 wx1485003 template1 localhost TID:140438481356960/140437324592896 LWP:14835 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:32.148127 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14872 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:32.148161 +000034 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:14872 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:32.221220 +073059 wx1485003 regression localhost TID:140438481358192/140437360252672 LWP:14872 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:32.221247 +000027 wx1485003 regression localhost TID:140438481358192/140437360252672 LWP:14872 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:32.583577 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:14906 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:32.583608 +000031 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:14906 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:32.658261 +074653 wx1485003 postgres localhost TID:140438481355112/140437274236672 LWP:14906 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:32.658291 +000030 wx1485003 postgres localhost TID:140438481355112/140437274236672 LWP:14906 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:32.751060 +000000 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:14920 QUERYID:72339069014639525 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:32.751078 +000018 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:14920 QUERYID:72339069014639525 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:32.752181 +001103 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:14920 QUERYID:72339069014639526 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:32.752192 +000011 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:14920 QUERYID:72339069014639526 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:32.753157 +000965 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:14920 QUERYID:72339069014639527 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:32.753170 +000013 wx1485003 regression [local] TID:140438481359424/140436458432256 LWP:14920 QUERYID:72339069014639527 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:32.907846 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14931 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:32.907860 +000014 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:14931 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:32.981574 +073714 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:14931 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:32.981601 +000027 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:14931 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:33.248163 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:15031 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-15 18:07:33.248185 +000022 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:15031 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:33.248320 +000135 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:15031 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-15 18:07:33.248326 +000006 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:15031 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:33.582047 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:15049 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:33.582063 +000016 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:15049 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:33.655042 +072979 wx1485003 postgres localhost TID:140438481356960/140437324592896 LWP:15049 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:33.655063 +000021 wx1485003 postgres localhost TID:140438481356960/140437324592896 LWP:15049 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:34.009086 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:15117 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:34.009106 +000020 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:15117 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:34.083542 +074436 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:15117 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:34.083563 +000021 wx1485003 template1 localhost TID:140438481358192/140437360252672 LWP:15117 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:34.347597 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:34.347617 +000020 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:34.354974 +007357 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9706, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:34.354991 +000017 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:34.357347 +002356 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9706, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:34.357358 +000011 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:34.430196 +072838 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:34.430214 +000018 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15143 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:34.683859 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:15173 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-15 18:07:34.683875 +000016 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:15173 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:34.683993 +000118 wx1485003 postgres localhost TID:140438481359424/140436458432256 LWP:15173 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-15 18:07:34.683999 +000006 wx1485003 postgres localhost TID:140438481359424/140436458432256 LWP:15173 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:35.108235 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:15209 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:35.108281 +000046 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:15209 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:35.108477 +000196 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:15209 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:35.108495 +000018 wx1485003 template1 localhost TID:140438481358808/140437379127040 LWP:15209 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:35.448690 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:15248 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:35.448741 +000051 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:15248 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:35.522551 +073810 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:15248 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:35.522569 +000018 wx1485003 regression localhost TID:140438481357576/140437341378304 LWP:15248 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:35.766430 +000000 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15273 QUERYID:72339069014639528 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:35.766448 +000018 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15273 QUERYID:72339069014639528 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:35.767600 +001152 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15273 QUERYID:72339069014639529 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:35.767611 +000011 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15273 QUERYID:72339069014639529 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:35.768524 +000913 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15273 QUERYID:72339069014639530 [BACKEND] LOG:  00000: statement: select gs_wlm_slow_readjust_relfilenode_size_table();
+2026-09-15 18:07:35.768533 +000009 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15273 QUERYID:72339069014639530 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:35.783594 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:15276 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:35.783611 +000017 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:15276 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:35.796714 +000000 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:15277 QUERYID:72339069014639531 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:35.796731 +000017 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:15277 QUERYID:72339069014639531 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:35.797904 +001173 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:15277 QUERYID:72339069014639532 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:35.797913 +000009 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:15277 QUERYID:72339069014639532 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:35.798816 +000903 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:15277 QUERYID:72339069014639533 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:35.798825 +000009 wx1485003 regression [local] TID:140438481355112/140437274236672 LWP:15277 QUERYID:72339069014639533 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:35.860332 +076721 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:15276 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:35.860351 +000019 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:15276 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:36.206654 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:15316 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:36.206702 +000048 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:15316 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:36.279545 +072843 wx1485003 template1 localhost TID:140438481359424/140436458432256 LWP:15316 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:36.279568 +000023 wx1485003 template1 localhost TID:140438481359424/140436458432256 LWP:15316 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:36.546358 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:15354 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-15 18:07:36.546375 +000017 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:15354 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:36.546560 +000185 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:15354 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-15 18:07:36.546565 +000005 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:15354 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:36.883429 +000000 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:15386 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:36.883448 +000019 [unknown] [unknown] localhost TID:140438481357576/140437341378304 LWP:15386 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:36.956844 +073396 wx1485003 postgres localhost TID:140438481357576/140437341378304 LWP:15386 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:36.956865 +000021 wx1485003 postgres localhost TID:140438481357576/140437341378304 LWP:15386 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:37.307011 +000000 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:15439 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "template1"
+2026-09-15 18:07:37.307085 +000074 [unknown] [unknown] localhost TID:140438481356960/140437324592896 LWP:15439 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:37.378444 +071359 wx1485003 template1 localhost TID:140438481356960/140437324592896 LWP:15439 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "template1" complete
+2026-09-15 18:07:37.378464 +000020 wx1485003 template1 localhost TID:140438481356960/140437324592896 LWP:15439 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:37.648701 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:37.648718 +000017 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:37.656076 +007358 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9714, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:37.656089 +000013 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:37.658339 +002250 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9714, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-15 18:07:37.658351 +000012 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-15 18:07:37.730005 +071654 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:37.730021 +000016 wx1485003 regression localhost TID:140438481355112/140437274236672 LWP:15465 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:37.980675 +000000 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:15490 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-15 18:07:37.980726 +000051 [unknown] [unknown] localhost TID:140438481358192/140437360252672 LWP:15490 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:37.980987 +000261 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:15490 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-15 18:07:37.981000 +000013 wx1485003 postgres localhost TID:140438481358192/140437360252672 LWP:15490 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:38.413179 +000000 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:15570 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "template1"
+2026-09-15 18:07:38.413196 +000017 [unknown] [unknown] localhost TID:140438481359424/140436458432256 LWP:15570 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-15 18:07:38.413382 +000186 wx1485003 template1 localhost TID:140438481359424/140436458432256 LWP:15570 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "template1" complete
+2026-09-15 18:07:38.413387 +000005 wx1485003 template1 localhost TID:140438481359424/140436458432256 LWP:15570 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-15 18:07:38.747128 +000000 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:15656 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-15 18:07:38.747154 +000026 [unknown] [unknown] localhost TID:140438481358808/140437379127040 LWP:15656 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:38.813269 +000000 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:15663 QUERYID:72339069014639534 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:38.813287 +000018 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:15663 QUERYID:72339069014639534 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:38.814541 +001254 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:15663 QUERYID:72339069014639535 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:38.814551 +000010 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:15663 QUERYID:72339069014639535 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:38.815347 +000796 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:15663 QUERYID:72339069014639536 [BACKEND] LOG:  00000: statement: select gs_wlm_slow_readjust_relfilenode_size_table();
+2026-09-15 18:07:38.815356 +000009 wx1485003 regression [local] TID:140438481357576/140437341378304 LWP:15663 QUERYID:72339069014639536 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:38.821973 +074819 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:15656 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-15 18:07:38.821994 +000021 wx1485003 regression localhost TID:140438481358808/140437379127040 LWP:15656 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-15 18:07:38.848698 +000000 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15666 QUERYID:72339069014639537 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-15 18:07:38.848716 +000018 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15666 QUERYID:72339069014639537 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:38.850086 +001370 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15666 QUERYID:72339069014639538 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-15 18:07:38.850100 +000014 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15666 QUERYID:72339069014639538 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:38.851076 +000976 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15666 QUERYID:72339069014639539 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-15 18:07:38.851089 +000013 wx1485003 regression [local] TID:140438481356960/140437324592896 LWP:15666 QUERYID:72339069014639539 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-15 18:07:39.083624 +000000 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:15686 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-15 18:07:39.083643 +000019 [unknown] [unknown] localhost TID:140438481355112/140437274236672 LWP:15686 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-15 18:07:39.159551 +075908 wx1485003 postgres localhost TID:140438481355112/140437274236672 LWP:15686 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-15 18:07:39.159574 +000023 wx1485003 postgres localhost TID:140438481355112/140437274236672 LWP:15686 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
