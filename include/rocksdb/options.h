@@ -1491,12 +1491,17 @@ struct DBOptions {
   bool skip_delete_obsolete_files_on_db_open = false;
   bool skip_delete_obsolete_files_on_db_close = false; // not used right now
 
-  // Epoch-Slab LSM engine options (docs/hash_slab.md). When
-  // `enable_epoch_system` is set, the default column family is managed by
-  // the epoch engine: all point reads route through the engine, flushes
-  // compaction epoch state in the MANIFEST, and a background compaction thread moves
-  // data down the radix tree. The engine requires bytewise comparators,
-  // no merge operator, no user timestamps, and disable_auto_compactions.
+  // Epoch-Slab LSM engine options (docs/hash_slab.md,
+  // docs/epoch_gaussdb_route_design.md). When `enable_epoch_system` is set,
+  // one column family is managed by the epoch engine: all point reads route
+  // through the engine, flushes persist compaction epoch state in the
+  // MANIFEST, and a background compaction thread moves data down the radix
+  // tree. The managed CF is the default column family, unless the GaussDB
+  // route gate (`enable_gaussdb_route_router`) is on: then only the column
+  // family named "index" is managed, and a database without it stays fully
+  // native. The engine requires no merge operator, no user timestamps, and
+  // disable_auto_compactions; custom comparators are supported as long as the
+  // routing boundaries stay consistent with the comparator order.
   EpochSlabOptions epoch_slab_options;
 };
 

@@ -1219,6 +1219,10 @@ Status EpochEngine::InstallRecoveryFlushDelta(
 
 Status EpochEngine::FinalizeRecovery(VersionEdit* edit) {
   db_->mutex_.AssertHeld();
+  // The engine can manage a non-default column family (GaussDB gate), so its
+  // edits must name the CF explicitly; VersionEdit only omits the id for the
+  // default CF.
+  edit->SetColumnFamily(cfd_->GetID());
   // The WAL-recovery combined edit is persistent now (this runs after
   // LogAndApplyForRecovery), so recovery tracking ends here and the capacity
   // tiers staged by InstallRecoveryFlushDelta become the process's committed
@@ -2451,6 +2455,7 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
         updated->generation = current_state->generation + 1;
         updated->rebase_generation = current_state->rebase_generation + 1;
         VersionEdit capacity_edit;
+        capacity_edit.SetColumnFamily(cfd_->GetID());
         PersistRouteCapacityLocked(&capacity_edit, job->route,
                                    job->reservation->capacity(),
                                    updated->generation);
@@ -5735,6 +5740,7 @@ Status EpochEngine::InstallTaskBatch(const std::vector<CompactionTask*>& tasks) 
       const uint64_t record_seq = next_record_seq_.fetch_add(1);
       next->set_record_seq(record_seq);
       VersionEdit edit;
+      edit.SetColumnFamily(cfd_->GetID());
       AttachPendingReclaimsToEdit(&edit);
       for (CompactionTask* task : accepted) {
         if (task->job != nullptr) {
@@ -6053,6 +6059,10 @@ Status EpochEngine::Recover() {
   const FileOptions fopts = db_->file_options_;
   Status s = ValidateFanoutConfig(options_.fanout, options_.non_bottom_stages);
   if (!s.ok()) return s;
+  // Build the map first: ValidateComparator consults the map's route router
+  // (docs 7.5.9), which is bound by Create().
+  s = PartitionMap::Create(options_, &partition_map_);
+  if (!s.ok()) return s;
   s = PathAllocator(&partition_map_)
           .ValidateComparator(*cfd_->user_comparator());
   if (!s.ok()) return s;
@@ -6069,8 +6079,6 @@ Status EpochEngine::Recover() {
     return Status::InvalidArgument(
         "epoch engine: user-defined timestamps are not supported");
   }
-  s = PartitionMap::Create(options_, &partition_map_);
-  if (!s.ok()) return s;
 
   const uint32_t H = options_.non_bottom_stages;
   const uint32_t fanout = options_.fanout;

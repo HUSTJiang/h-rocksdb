@@ -31,9 +31,20 @@ std::string EncodeBeBytes(uint64_t value, uint32_t nbytes) {
 Slice PrefixOf(const Slice& key, uint32_t n) {
   return n == 0 ? key : Slice(key.data(), std::min<size_t>(key.size(), n));
 }
+
+// Trailing extension marker of the optional route-router identity block.
+constexpr uint32_t kRouteRouterExtensionMagic = 0x52525045;  // "EPRR"
 }  // namespace
 
 Slice PartitionMap::ExtractPrefix(const Slice& user_key) const {
+  if (route_router_ != nullptr) {
+    // One scratch buffer per thread: ExtractPrefix runs on the read hot path
+    // from many threads, and the returned slice is consumed before the next
+    // call on the same thread.
+    static thread_local std::string route_key;
+    route_router_->RouteKey(user_key, &route_key);
+    return Slice(route_key);
+  }
   return PrefixOf(user_key, ordered_prefix_bytes_);
 }
 
@@ -53,6 +64,21 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
   out->ordered_prefix_bytes_ = options.ordered_prefix_bytes;
   out->path_hash_seed_ = options.path_hash_seed;
   out->version_ = 1;
+  out->route_router_ = options.route_router;
+  if (out->route_router_ == nullptr && options.enable_gaussdb_route_router) {
+    out->route_router_ = NewGaussdbRouteRouter();
+    if (out->route_router_ == nullptr) {
+      return Status::InvalidArgument(
+          "epoch slab: invalid GaussDB route router options");
+    }
+  }
+  if (out->route_router_ != nullptr) {
+    out->route_router_name_ = out->route_router_->Name();
+    out->route_router_->EncodeConfig(&out->route_router_config_);
+  } else {
+    out->route_router_name_.clear();
+    out->route_router_config_.clear();
+  }
   uint64_t fh = 0;
   // H includes stage0, which is the single shared root.
   s = CheckedPow(options.fanout, options.non_bottom_stages - 1, &fh);
@@ -70,7 +96,8 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
       return Status::InvalidArgument("epoch slab: f^H too large for prefixes");
     }
   }
-  if (out->mode_ == PathAssignmentMode::kOrderedPrefix &&
+  if (out->route_router_ == nullptr &&
+      out->mode_ == PathAssignmentMode::kOrderedPrefix &&
       out->ordered_prefix_bytes_ != 0 &&
       out->ordered_prefix_bytes_ < nbytes) {
     return Status::InvalidArgument(
@@ -179,11 +206,14 @@ uint64_t PartitionMap::AssignForStage(const Slice& user_key,
   if (stage + 1 == non_bottom_stages_) return AssignBottom(user_key);
   if (mode_ == PathAssignmentMode::kHash) {
     std::string buf;
-    // Hash input: CFID || user key. Single CF uses id 1 (default column
-    // family); the constant keeps the format stable.
+    // Hash input: CFID || route key. Without a router the route key is the
+    // whole user key (prefix bytes 0), preserving the historical format;
+    // with a router it is the sharder key, so every key of one routing group
+    // (e.g. one GaussDB table) follows the same hash path.
     const uint32_t kCfId = 1;
     PutFixed32(&buf, kCfId);
-    buf.append(user_key.data(), user_key.size());
+    const Slice route_key = ExtractPrefix(user_key);
+    buf.append(route_key.data(), route_key.size());
     const uint64_t h = Hash64(buf, path_hash_seed_);
     // Stage s has f^s partitions; stage0 was handled above.
     uint64_t v = h;
@@ -237,6 +267,13 @@ void PartitionMap::Encode(std::string* out) const {
   for (const auto& sp : bottom_splits_) {
     PutLengthPrefixedSlice(out, Slice(sp));
   }
+  // Optional trailing extension: absent for the default prefix router, so
+  // databases created before the feature keep byte-identical configs.
+  if (!route_router_name_.empty()) {
+    PutFixed32(out, kRouteRouterExtensionMagic);
+    PutLengthPrefixedSlice(out, Slice(route_router_name_));
+    PutLengthPrefixedSlice(out, Slice(route_router_config_));
+  }
 }
 
 Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
@@ -270,6 +307,26 @@ Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
       return Status::Corruption("epoch slab: partition map decode failed");
     }
     out->bottom_splits_.emplace_back(sp.data(), sp.size());
+  }
+  // Optional route-router identity extension. `Decode` recovers the
+  // persisted identity only; routing requires re-binding the router through
+  // Create() (production recovery rebuilds the map from options and
+  // validates it byte-for-byte against the persisted config).
+  out->route_router_.reset();
+  out->route_router_name_.clear();
+  out->route_router_config_.clear();
+  if (!s.empty()) {
+    uint32_t magic = 0;
+    Slice name;
+    Slice config;
+    if (!GetFixed32(&s, &magic) || magic != kRouteRouterExtensionMagic ||
+        !GetLengthPrefixedSlice(&s, &name) ||
+        !GetLengthPrefixedSlice(&s, &config) || !s.empty()) {
+      return Status::Corruption(
+          "epoch slab: partition map route router extension is malformed");
+    }
+    out->route_router_name_.assign(name.data(), name.size());
+    out->route_router_config_.assign(config.data(), config.size());
   }
   if (out->mode_ == PathAssignmentMode::kOrderedPrefix) {
     for (uint32_t nb = 1; nb <= 8 && out->uniform_split_bytes_ == 0;
@@ -333,7 +390,9 @@ Status PartitionMap::ValidateAgainst(const PartitionMap& persisted) const {
       non_bottom_stages_ != persisted.non_bottom_stages_ ||
       mode_ != persisted.mode_ ||
       ordered_prefix_bytes_ != persisted.ordered_prefix_bytes_ ||
-      path_hash_seed_ != persisted.path_hash_seed_) {
+      path_hash_seed_ != persisted.path_hash_seed_ ||
+      route_router_name_ != persisted.route_router_name_ ||
+      route_router_config_ != persisted.route_router_config_) {
     return Status::InvalidArgument(
         "epoch slab: path map options differ from persisted config");
   }
@@ -347,22 +406,28 @@ Status PartitionMap::ValidateAgainst(const PartitionMap& persisted) const {
 std::string PartitionMap::DebugString() const {
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-                "PartitionMap{mode=%d f=%u H=%u bottom_ranges=%llu v=%llu}",
+                "PartitionMap{mode=%d f=%u H=%u bottom_ranges=%llu v=%llu "
+                "router=%s}",
                 static_cast<int>(mode_), fanout_, non_bottom_stages_,
-                (unsigned long long)fanout_pow_h_, (unsigned long long)version_);
+                (unsigned long long)fanout_pow_h_, (unsigned long long)version_,
+                route_router_name_.empty() ? "-"
+                                           : route_router_name_.c_str());
   return buf;
 }
 
 Status PathAllocator::ValidateComparator(const Comparator& comparator) const {
-  // Prefix boundary monotonicity requires a bytewise-compatible comparator
-  // without user timestamps (docs section 5.2).
+  // Prefix boundary monotonicity requires a comparator without user
+  // timestamps (docs section 5.2).
   if (comparator.timestamp_size() != 0) {
     return Status::InvalidArgument(
         "epoch slab: user-defined timestamps are not supported");
   }
-  if (strcmp(comparator.Name(), "leveldb.BytewiseComparator") != 0) {
-    return Status::InvalidArgument(
-        "epoch slab: only the bytewise comparator is supported");
+  // Custom comparators are supported (docs 7.5.9): the only hard requirement
+  // is the timestamp check above. The caller is responsible for ordering
+  // user keys consistently with the route-key order (a custom router may
+  // enforce additional constraints through this hook).
+  if (map_->route_router() != nullptr) {
+    return map_->route_router()->ValidateComparator(comparator);
   }
   return Status::OK();
 }

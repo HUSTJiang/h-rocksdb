@@ -443,6 +443,10 @@ class DBImpl : public DB {
   ROCKSDB_NAMESPACE::epoch::EpochEngine* epoch_engine() const {
     return epoch_engine_.get();
   }
+  // TEST hook: persisted epoch configs keyed by column family id.
+  const std::map<uint32_t, std::string>& TEST_EpochConfigs() const {
+    return versions_->GetEpochConfigs();
+  }
   using DB::GetDBOptions;
   virtual DBOptions GetDBOptions() const override;
   using DB::Flush;
@@ -2999,10 +3003,32 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   Status EnableAutoCompactionBatched(
       const std::vector<ColumnFamilyHandle*>& column_family_handles);
 
-  // ---- Epoch-Slab LSM engine (docs/hash_slab.md) ----
-  // Non-null iff epoch_slab_options_.enable_epoch_system was set at open;
-  // manages the default column family.
+  // ---- Epoch-Slab LSM engine (docs/hash_slab.md,
+  // docs/epoch_gaussdb_route_design.md) ----
+  // The managed column family: the CF named "index" when the GaussDB route
+  // gate is enabled (nullptr when it does not exist yet), the default CF
+  // otherwise.
+  ColumnFamilyData* FindEpochManagedColumnFamily() const;
+  // Creates and starts the engine on `cfd`. Persists a fresh epoch config
+  // when none exists and the CF is still empty; otherwise validates the
+  // persisted config. `run_finalize_recovery` is false for the engine created
+  // during Recover (the caller finalizes after WAL replay) and true for an
+  // engine first activated after column-family creation. A config generated
+  // during Recover is only persisted once the recovery manifest write is
+  // done (`epoch_config_needs_persist_`), because the manifest writer must
+  // stay untouched throughout Recover.
+  Status InitEpochEngine(ColumnFamilyData* cfd, bool run_finalize_recovery);
+  Status PersistEpochConfig(ColumnFamilyData* cfd);
+  // Activates the engine after missing column families were created, when the
+  // GaussDB route gate found the "index" CF absent during Recover. No-op
+  // otherwise.
+  Status MaybeInitEpochEngineAfterColumnFamilyCreation();
+  // Non-null iff the engine is active. With the GaussDB route gate enabled it
+  // manages the CF named "index"; without the gate the default CF.
   EpochSlabOptions epoch_slab_options_;
+  // Set when the gate generated an epoch config during Recover; DBImpl::Open
+  // persists it right after the recovery manifest write.
+  bool epoch_config_needs_persist_ = false;
   std::unique_ptr<ROCKSDB_NAMESPACE::epoch::EpochEngine> epoch_engine_;
   friend class ROCKSDB_NAMESPACE::epoch::EpochEngine;
   friend class ROCKSDB_NAMESPACE::epoch::EpochFlushContext;
