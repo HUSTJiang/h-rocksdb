@@ -471,17 +471,17 @@ Status DBImpl::InitEpochEngine(ColumnFamilyData* cfd,
     epoch_engine_.reset();
     return s;
   }
-  // Wire the final-install hooks into the flush commit path: every flush
-  // batch of the managed column family finalizes its deltas and publishes
-  // its snapshot inside the epoch writer gate, in true commit order
-  // (docs/epoch_publication_consistency.md section 6.4).
+  // Wire the epoch flush hooks into the native flush commit path
+  // (docs/epoch_simple_unified_design.md section 8): the preflight validates
+  // the batch before LogAndApply, the outcome hook consumes an epoch-hook
+  // failure that was already rolled back.
   cfd->imm()->SetEpochCommitHooks(
       [engine_ptr = epoch_engine_.get()](
           const autovector<VersionEdit*>& edit_list) {
-        return engine_ptr->FinalizeFlushBatchLocked(edit_list);
+        return engine_ptr->PrepareFlushBatchLocked(edit_list);
       },
       [engine_ptr = epoch_engine_.get()](const Status& batch_status) {
-        engine_ptr->CompleteFlushBatchLocked(batch_status);
+        return engine_ptr->FlushBatchOutcomeLocked(batch_status);
       });
   if (run_finalize_recovery) {
     VersionEdit finalize_edit;

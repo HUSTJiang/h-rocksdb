@@ -3,9 +3,7 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 //
-// Core types of the Epoch-Slab LSM
-// (docs/epoch_simple_unified_design.md,
-//  docs/epoch_get_and_cuckoo_capacity_design.md).
+// Core types of the Epoch-Slab LSM (docs/epoch_simple_unified_design.md).
 //
 // The design has exactly four structures:
 //   * per-route Cuckoo hash (key -> route-local 8-bit handle),
@@ -14,8 +12,8 @@
 // Every partition FIFO entry is a real live SST; an empty scatter output
 // appends no record.
 //
-// Route trust is the three-state machine of the capacity/trust design
-// (docs/epoch_get_and_cuckoo_capacity_design.md section 6):
+// Route trust is the three-state machine of docs/epoch_simple_unified_design.md
+// section 1:
 //   Available           - clean bitset; hit and miss are both authoritative
 //   PartiallyUntrusted  - damage bounded to the dirty bucket bitset; a query
 //                         whose two candidate buckets are both clean still
@@ -62,6 +60,11 @@ struct SstRef {
 
 // Per-route range tombstone. `start` inclusive, `end` exclusive.
 struct RouteTombstone {
+  // Clipped to one bottom route. An empty `start` means the tombstone covers
+  // the route's lower end (open on the left); an empty `end` means it covers
+  // the route's upper end. Synthetic route boundaries are never stored: a
+  // fragment clipped by the route boundary stays open on that side, and only
+  // real CF keys appear here.
   std::string start;
   std::string end;
   uint64_t seqno = 0;
@@ -86,23 +89,7 @@ inline bool EpochFileNewerThan(const SstRef& a, const SstRef& b) {
   return a.file_number > b.file_number;
 }
 
-// ---- trust states -------------------------------------------------------
-// Route trust is the three-state machine shared with the handle-locator
-// route table (docs/epoch_get_and_cuckoo_capacity_design.md section 6,
-// docs/handle_locator_design.md section 5.2). The single definition lives
-// in table/epoch_slab/slab_trust.h so both the Cuckoo index and the handle
-// index use it without pulling in db/epoch types:
-//   Available           - clean bitset; hit and miss are both authoritative
-//   PartiallyUntrusted  - damage bounded to the dirty bucket bitset; a query
-//                         whose two candidate buckets are both clean still
-//                         uses the fast path
-//   Untrusted           - cuckoo == nullptr; every query takes the
-//                         route-local fallback
-// `Evicted`, `Rebuilding`, `Corrupt` and `EmptyTrusted` do not exist; they
-// are actions or metadata, never reader-visible states.
-
 // ---- immutable per-route lookup state -----------------------------------
-
 
 // Immutable per-route lookup state published through the engine snapshot.
 // Version/live SST side blocks are the sole persistent input; projection
@@ -131,18 +118,6 @@ struct RouteState {
   // nullptr or the table is unmanaged). Shared by every clone of this
   // generation; its destructor returns the capacity to the coordinator.
   std::shared_ptr<CapacityToken> cuckoo_token;
-
-  bool projection_available() const {
-    return projection != nullptr && projection->point_fast_path();
-  }
-
-  bool projection_range_complete() const {
-    return projection != nullptr && projection->range_complete();
-  }
-
-  bool cuckoo_trusted() const {
-    return trust_state != RouteTrustState::kUntrusted;
-  }
 };
 
 // Manifest pseudo-level for tombstone-only SSTs. They never belong to a

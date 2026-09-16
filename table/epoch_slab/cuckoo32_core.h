@@ -63,12 +63,6 @@ class Cuckoo32Core {
   // direct-mapped stash silently overwrites colliding signatures).
   static constexpr uint32_t kStashSlots = 1024;
   static constexpr uint32_t kMaxRelocationBuckets = 512;
-  static constexpr uint32_t kChunkSlots = 64;
-
-  struct InsertFailure {
-    uint64_t first_bucket = 0;
-    uint64_t second_bucket = 0;
-  };
 
   explicit Cuckoo32Core(uint64_t reserve_entries) {
     if (reserve_entries == 0) return;
@@ -231,8 +225,7 @@ class Cuckoo32Core {
   // Starts a writer-private replica of the whole flat table. The published
   // shared tables are never mutated; EndMutation moves the replica into a new
   // immutable generation. One allocation + one sequential memcpy per touched
-  // route per delta replaces the former per-chunk shared_ptr churn
-  // (docs 7.5.1 W1).
+  // route per delta replaces per-chunk shared_ptr churn.
   void BeginMutation() {
     if (mutating_) return;
     const size_t slot_bytes = static_cast<size_t>(slot_count_) * kEntryBytes;
@@ -259,13 +252,7 @@ class Cuckoo32Core {
     mutating_ = false;
   }
 
-  uint64_t EstimatedBytes() const {
-    if (bucket_count_ == 0) return sizeof(*this);
-    return sizeof(*this) + slot_count_ * kEntryBytes +
-           kStashSlots * sizeof(uint64_t);
-  }
-
- private:
+  private:
   // Flat immutable storage shared by every clone until a writer mutates.
   const uint8_t* SlotBytesBase() const {
     if (mutating_) return mutable_slots_.data();
@@ -414,10 +401,9 @@ class Cuckoo32Core {
 
   // Resolves one bucket's packed slot bytes with a single directory walk
   // (the shared_ptr chase is the read path's dominant cost; four per-bucket
-  // slot probes must not pay it four times). A bucket never straddles a
-  // chunk because kChunkSlots is a multiple of kSlotsPerBucket, so the
-  // returned span is exactly kSlotsPerBucket * kEntryBytes bytes inside one
-  // chunk. Returns nullptr when the bucket is out of range or its directory
+  // slot probes must not pay it four times). A bucket's four slots are
+  // contiguous, so the returned span is exactly kSlotsPerBucket * kEntryBytes
+  // bytes. Returns nullptr when the bucket is out of range or its directory
   // path is missing (same empty-table semantics as LoadSlot).
   const uint8_t* LoadBucketBytes(uint64_t bucket) const {
     const uint64_t index = bucket * kSlotsPerBucket;

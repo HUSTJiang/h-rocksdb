@@ -6,6 +6,8 @@
 #include "table/epoch_slab/route_handle_locator.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ROCKSDB_NAMESPACE {
@@ -123,6 +125,24 @@ Status LocatorDirectory::ExtendAndRemap(
     entry.file_number = r.file_number;
     entry.locator_generation = new_generation;
     entry.state = HandleLocatorState::kFile;
+    // Diagnostic only (env-gated): adopting a handle that a different live
+    // file already owns would make two live SSTs share one handle and let a
+    // later sink retire the handle out from under the other file's keys.
+    // Production relies on the claim lifetime contract; this catches a
+    // regression of it in tests/benchmarks.
+    if (getenv("EPOCH_VERIFY_HANDLE_EXCLUSIVE") != nullptr) {
+      const HandleLocatorEntry& prev = Get(r.handle);
+      if (prev.state == HandleLocatorState::kFile &&
+          prev.file_number != r.file_number) {
+        std::fprintf(stderr,
+                     "epoch handle exclusivity violation (adopt): handle=%u "
+                     "live_file=%llu new_file=%llu gen=%llu\n",
+                     static_cast<unsigned>(r.handle),
+                     static_cast<unsigned long long>(prev.file_number),
+                     static_cast<unsigned long long>(r.file_number),
+                     static_cast<unsigned long long>(new_generation));
+      }
+    }
     (*mutable_chunk)[(r.handle - 1) % kChunkEntries] = entry;
   }
   if (mutable_chunk) {

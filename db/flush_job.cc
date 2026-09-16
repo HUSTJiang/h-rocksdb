@@ -912,8 +912,8 @@ Status FlushJob::WriteLevel0Table() {
         auto delta = epoch_ctx_->TakeDelta();
         if (delta != nullptr) {
           // Attach the immutable delta to this flush's memtable edit; the
-          // committing thread finalizes it inside the epoch writer gate.
-          edit_->SetEpochFlushDelta(std::move(delta));
+          // native install hook applies it inside ProcessManifestWrites.
+          edit_->SetEpochDelta(std::move(delta));
           // Marked: this flush finished building (no mutex held). Hold:
           // tests may park the flush here to force another publisher to
           // commit first; without test dependencies both points are no-ops.

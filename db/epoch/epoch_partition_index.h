@@ -85,8 +85,6 @@ class EpochSnapshot {
   uint64_t PathPartition(uint64_t route, uint32_t level) const;
   uint64_t PartitionCount(uint32_t level) const;
 
-  const SstRef* SstAt(uint32_t level, uint64_t partition,
-                      uint64_t position) const;
   const std::vector<SstRef>& PartitionFiles(uint32_t level,
                                             uint64_t partition) const;
 
@@ -103,15 +101,6 @@ class EpochSnapshot {
   // Built lazily once per snapshot; Get never blocks on the mutex after
   // the build.
   const SstRef* FindFile(uint64_t file_number) const;
-
-  // Test/diagnostic identity hooks. Equal identities across snapshots prove
-  // an untouched directory chunk was shared rather than copied.
-  const void* BottomChunkIdentity(uint64_t route) const;
-  const void* RouteChunkIdentity(uint64_t route) const;
-  const void* LevelDirectoryIdentity(uint32_t level) const;
-  const void* TombstoneDirectoryIdentity() const {
-    return tombstone_ssts_.get();
-  }
 
   // Single-value bottom lookup (docs/epoch_publication_consistency.md
   // section 8.5). Bottom ranges are ordered and non-overlapping by
@@ -179,7 +168,6 @@ class EpochSnapshot {
                         const std::vector<uint64_t>& expected_file_numbers);
   void SetBottom(uint64_t route, std::vector<SstRef> files);
   void AppendTombstoneSst(const SstRef& ref);
-  void RemoveTombstoneSsts(const std::vector<SstRef>& refs);
   void SetRouteState(uint64_t route, std::shared_ptr<const RouteState> state);
 
  private:
@@ -188,8 +176,6 @@ class EpochSnapshot {
       std::vector<std::shared_ptr<const FileList>>;
   using LevelsDirectory =
       std::vector<std::shared_ptr<PartitionDirectory>>;
-  using BottomDirectory = std::vector<std::shared_ptr<const FileList>>;
-  using RouteDirectory = std::vector<std::shared_ptr<const RouteState>>;
   static constexpr size_t kDirectoryChunk = 64;
   using BottomChunk = std::vector<std::shared_ptr<const FileList>>;
   using RouteChunk = std::vector<std::shared_ptr<const RouteState>>;
@@ -256,8 +242,6 @@ struct SinkPlan {
   uint64_t route = 0;
   bool background = false;  // count < fanout when picked
   std::vector<SstRef> inputs;          // all SSTs of (H-1, route)
-  std::vector<SstRef> bottom_overlaps; // bottom SSTs merged away
-  std::vector<SstRef> bottom_keeps;    // bottom SSTs kept untouched
 };
 
 // First (level, partition) in scan order with count >= fanout, scanning
@@ -265,7 +249,6 @@ struct SinkPlan {
 // `skip` excludes (level, partition) roots already reserved by another
 // in-flight task so one coordinator round can plan several independent
 // trees (docs/compaction_optimization_design.md section 8.1).
-ScatterPlan PickScatter(const EpochSnapshot& snapshot);
 ScatterPlan PickScatter(
     const EpochSnapshot& snapshot,
     const std::set<std::pair<uint32_t, uint64_t>>& skip);

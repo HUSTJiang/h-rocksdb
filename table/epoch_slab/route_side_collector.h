@@ -37,7 +37,6 @@ class RouteSideBlockCollector final : public IntTblPropCollector {
   void SetIsFlushOutput(bool is_flush_output) { is_flush_output_ = is_flush_output; }
   void SetEmitPointSections(bool emit) { emit_point_sections_ = emit; }
   void SetEmitRangeSections(bool emit) { emit_range_sections_ = emit; }
-  uint64_t output_file_number() const { return file_number_; }
   Status InternalAdd(const Slice& key, const Slice& value,
                      uint64_t file_size) override;
   void BlockAdd(uint64_t, uint64_t, uint64_t) override {}
@@ -70,7 +69,6 @@ class RouteSideBlockCollectorFactory final : public IntTblPropCollectorFactory {
   RouteSideBlockCollectorFactory(std::shared_ptr<RouteSideCollectorResolver> resolver,
                                  uint64_t file_number = 0)
       : resolver_(std::move(resolver)), file_number_(file_number) {}
-  void SetOutputFileNumber(uint64_t file_number) { file_number_ = file_number; }
   IntTblPropCollector* CreateIntTblPropCollector(uint32_t cf_id, int) override {
     return new RouteSideBlockCollector(resolver_, cf_id, file_number_);
   }

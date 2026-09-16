@@ -29,7 +29,6 @@ struct RouteSidePointRecord {
   // 5B wire record; they let compaction Finish probe the published Cuckoo
   // without retaining a key list or consulting a second database.
   SlabKeyHash hash{0, 0};
-  bool point_tombstone = false;
 };
 
 enum class RouteSideRangeShape : uint8_t {

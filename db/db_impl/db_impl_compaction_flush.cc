@@ -293,18 +293,6 @@ Status DBImpl::FlushMemTableToOutputFile(
   }
 
   if (s.ok()) {
-    // The flush epoch is now installed: release the flush context and
-    // update compaction scheduling / backpressure (db mutex held).
-    if (epoch_engine_ != nullptr &&
-        epoch_engine_->column_family() == cfd &&
-        !epoch_engine_->FlushInstallDoneLocked(flush_job.GetEpochContext())) {
-      // The epoch batch aborted before its Manifest write (stale worker
-      // patch): MemTableList restored the memtables and a retry flush is
-      // queued. Nothing from this attempt became visible, so skip the
-      // SuperVersion install and the flush-completed notification.
-      ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem);
-      return s;
-    }
     InstallSuperVersionAndScheduleWork(cfd, superversion_context,
                                        mutable_cf_options);
     if (made_progress) {

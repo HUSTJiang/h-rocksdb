@@ -35,6 +35,7 @@
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
 #include "db/pinned_iterators_manager.h"
+#include "db/epoch/epoch_install_hook.h"
 #include "db/table_cache.h"
 #include "db/version_builder.h"
 #include "db/version_edit_handler.h"
@@ -2125,7 +2126,14 @@ Version::Version(ColumnFamilyData* column_family_data, VersionSet* vset,
           MaxFileSizeForL0MetaPin(mutable_cf_options_)),
       version_number_(version_number),
       io_tracer_(io_tracer),
-      use_async_io_(env_->GetFileSystem()->use_async_io()) {}
+      use_async_io_(env_->GetFileSystem()->use_async_io()) {
+  // A Version inherits the committed epoch snapshot of the version it is
+  // built from; the native install hook overrides it when the batch carries
+  // epoch deltas (docs/epoch_simple_unified_design.md section 8).
+  if (column_family_data != nullptr && column_family_data->current() != nullptr) {
+    epoch_snapshot_ = column_family_data->current()->epoch_snapshot();
+  }
+}
 
 Status Version::GetBlob(const ReadOptions& read_options, const Slice& user_key,
                         const Slice& blob_index_slice,
@@ -4983,6 +4991,12 @@ Status VersionSet::ProcessManifestWrites(
   autovector<Version*> versions;
   autovector<const MutableCFOptions*> mutable_cf_options_ptrs;
   std::vector<std::unique_ptr<BaseReferencedVersionBuilder>> builder_guards;
+  // Set while this batch's epoch deltas have been applied and staged; the
+  // commit/rollback below is driven by this flag.
+  bool epoch_batch_applied = false;
+  // Derived epoch MANIFEST facts of this batch; must outlive the write phase
+  // because batch_edits references them directly.
+  std::deque<VersionEdit> epoch_facts_storage;
 
   // Tracking `max_last_sequence` is needed to ensure we write
   // `VersionEdit::last_sequence_`s in non-decreasing order according to the
@@ -5095,12 +5109,86 @@ Status VersionSet::ProcessManifestWrites(
         batch_edits.push_back(e);
       }
     }
+    // Native epoch install (docs/epoch_simple_unified_design.md section 8):
+    // apply the immutable epoch deltas of this batch in commit order and
+    // attach the resulting snapshot to the new Versions before the builder
+    // seals them. The MANIFEST writer slot is owned here, so no concurrent
+    // install can change the base snapshot. Derived MANIFEST facts are
+    // applied through the normal builder path (LogAndApplyHelper) so the
+    // native Version, the epoch snapshot and the MANIFEST stay in lockstep.
+    if (epoch_install_hook_ != nullptr &&
+        !first_writer.edit_list.front()->IsColumnFamilyManipulation()) {
+      for (size_t vi = 0; vi < versions.size(); ++vi) {
+        ColumnFamilyData* hook_cfd = versions[vi]->cfd_;
+        autovector<VersionEdit*> cf_edits;
+        bool has_epoch_delta = false;
+        for (VersionEdit* e : batch_edits) {
+          if (e->IsColumnFamilyManipulation()) {
+            continue;
+          }
+          if (e->column_family_ != hook_cfd->GetID()) {
+            continue;
+          }
+          cf_edits.push_back(e);
+          if (e->GetEpochDelta() != nullptr) {
+            has_epoch_delta = true;
+          }
+        }
+        if (!has_epoch_delta) {
+          continue;
+        }
+        epoch_facts_storage.emplace_back();
+        VersionEdit* epoch_facts = &epoch_facts_storage.back();
+        epoch_facts->SetColumnFamily(hook_cfd->GetID());
+        std::shared_ptr<const epoch::EpochSnapshot> next_snapshot;
+        Status es = epoch_install_hook_->ApplyEpochDeltas(
+            hook_cfd, versions[vi]->epoch_snapshot(), cf_edits, epoch_facts,
+            &next_snapshot);
+        if (!es.ok()) {
+          if (epoch_batch_applied) {
+            epoch_install_hook_->EpochInstallRolledBack();
+            epoch_batch_applied = false;
+          }
+          for (auto v : versions) {
+            delete v;
+          }
+          cleanupFn(es);
+          return es;
+        }
+        epoch_batch_applied = true;
+        if (next_snapshot != nullptr) {
+          versions[vi]->SetEpochSnapshot(std::move(next_snapshot));
+        }
+        if (epoch_facts->GetNewFiles().empty() &&
+            epoch_facts->GetDeletedFiles().empty() &&
+            !epoch_facts->HasRouteCapacity()) {
+          continue;
+        }
+        Status fs = LogAndApplyHelper(hook_cfd,
+                                      builder_guards[vi]->version_builder(),
+                                      epoch_facts, &max_last_sequence, mu);
+        if (!fs.ok()) {
+          epoch_install_hook_->EpochInstallRolledBack();
+          epoch_batch_applied = false;
+          for (auto v : versions) {
+            delete v;
+          }
+          cleanupFn(fs);
+          return fs;
+        }
+        batch_edits.push_back(epoch_facts);
+      }
+    }
     for (int i = 0; i < static_cast<int>(versions.size()); ++i) {
       assert(!builder_guards.empty() &&
              builder_guards.size() == versions.size());
       auto* builder = builder_guards[i]->version_builder();
       Status s = builder->SaveTo(versions[i]->storage_info());
       if (!s.ok()) {
+        if (epoch_batch_applied) {
+          epoch_install_hook_->EpochInstallRolledBack();
+          epoch_batch_applied = false;
+        }
         // free up the allocated memory
         for (auto v : versions) {
           delete v;
@@ -5396,6 +5484,12 @@ Status VersionSet::ProcessManifestWrites(
         }
       }
     }
+    if (epoch_batch_applied) {
+      // The batch's VersionEdits are durable: commit the staged epoch state
+      // (capacity tiers, claims, pending-output guards, metrics).
+      epoch_install_hook_->EpochInstallCommitted();
+      epoch_batch_applied = false;
+    }
   }
 
   if (!io_s.ok()) {
@@ -5461,6 +5555,12 @@ Status VersionSet::ProcessManifestWrites(
         AppendVersion(cfd, versions[i]);
       }
     }
+    // The new Versions (and with them the epoch locators) are current, so the
+    // install hook may now release the handle reservations that protected this
+    // batch's adopted handles (see EpochInstallHook::EpochVersionsPublished).
+    if (epoch_install_hook_ != nullptr) {
+      epoch_install_hook_->EpochVersionsPublished();
+    }
     assert(max_last_sequence >= descriptor_last_sequence_);
     descriptor_last_sequence_ = max_last_sequence;
     manifest_file_number_ = pending_manifest_file_number_;
@@ -5474,6 +5574,12 @@ Status VersionSet::ProcessManifestWrites(
     ROCKS_LOG_ERROR(db_options_->info_log,
                     "Error in committing version edit to MANIFEST: %s",
                     version_edits.c_str());
+    if (epoch_batch_applied) {
+      // The batch never became durable: drop the staged epoch state and
+      // reclaim worker outputs that were never installed.
+      epoch_install_hook_->EpochInstallRolledBack();
+      epoch_batch_applied = false;
+    }
     for (auto v : versions) {
       delete v;
     }

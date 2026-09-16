@@ -1,7 +1,7 @@
 # Epoch-GaussDB 路由与范围操作优化设计
 
 （2026-09-15。GaussDB 相关内容集中在本文件；通用的自定义 route 分流器与自定义
-comparator 见 `docs/epoch_simple_unified_design.md` §7.5.9。）
+comparator 见 `docs/epoch_simple_unified_design.md` §6。）
 
 ## 1. 背景
 
@@ -292,7 +292,7 @@ column family id。引擎此前只托管 default CF（id 0，可省略），门�
 ## 9. 落地状态
 
 - 已落地（2026-09-15）：GaussDB router（§2）、通用 route 分流器与自定义
-  comparator（`docs/epoch_simple_unified_design.md` §7.5.9）、index CF 门禁
+  comparator（`docs/epoch_simple_unified_design.md` §6）、index CF 门禁
   （§8）。
 - 门禁验证（2026-09-15）：release/debug/ASan 三套全绿（`epoch_new_path_test`
   71、`route_projection_test` 30、`route_handle_index_test` 17）；
@@ -309,3 +309,297 @@ column family id。引擎此前只托管 default CF（id 0，可省略），门�
   `db/epoch/epoch_engine.cc`（O3–O5）、`db/db_impl/db_impl_write.cc`（O1）、
   `db/epoch/epoch_new_path_test.cc`（用例）、`tools/db_bench_tool.cc`（如需
   DeleteRange 压测开关）。
+- 已修复（2026-09-15，GaussDB 集成现场）：`index` CF（门禁生效）上带 range
+  tombstone 的 flush/compaction 把合成路由边界交给了 GaussDB 的 packed
+  comparator 而 `abort()`（三份 core bt 归因一致）。修复：`SplitRange` 改路由
+  前缀域字节序，compaction 的裁剪/subcompaction 边界改用输入元数据推导的真实
+  key，并加严格 comparator 回归用例（先红后绿）；详见 §10。三套测试全绿
+  （`epoch_new_path_test` 72）且 db_bench verify 1M PASS。
+
+## 10. GaussDB 集成运行期崩溃归因：合成路由边界进入 CF comparator（已修复）
+
+> 2026-09-15 现场。三份 core bt（两份 `kManualFlush` 为同一 core 的不同截取，一份
+> `kShutDown`）与两份 SQL out（列存 resize、`clsm_dml_basic`）指向同一处缺陷。
+> 归因与修复均已落地，实现见 §10.6，验证见 §10.7。
+
+### 10.1 现象与证据
+
+三份 bt 的公共部分逐帧一致：
+
+```
+#2 ExceptionalCondition(conditionName="!(b.size() >= IndexMetaBinpacker::META_SIZE)",
+                        errorType="FailedAssertion",
+                        fileName="kvcomparator.cpp", lineNumber=65)   // assert.cpp:25
+#3 KVPack::KeyComparator::Compare(...)              // kvcomparator.cpp:65
+#4 EpochSideBlockRegistry::SplitRange(...)          // epoch_side_block_registry.cc:180
+#5 RouteSideBlockCollector::InternalAdd(...)        // route_side_collector.cc:20
+#6 NotifyCollectTableCollectorsOnAdd(...)           // meta_blocks.cc:186
+#7 BlockBasedTableBuilder::Add(...)                 // block_based_table_builder.cc:1041
+#8 BuildTable(...)                                  // builder.cc:280
+#9 EpochEngine::BuildSstFromEntries(...)            // epoch_engine.cc:3554
+#10/11 EpochFlushContext::Impl::BuildAndStage(...)  // epoch_engine.cc:710 / 497
+#12 FlushJob::WriteLevel0Table(...)                 // flush_job.cc:907
+#14 DBImpl::FlushMemTableToOutputFile(...)          // db_impl_compaction_flush.cc:286
+```
+
+差异只在 flush 原因与 tombstone sequence：
+
+| bt | flush 原因 | sequence | 配套现场 |
+| --- | --- | --- | --- |
+| 1/2（同一 core 的不同截取，帧地址一致） | `kManualFlush` | 1 | 与 SQL out 现场同一次：`checkpoint`/`gs_lsm_stop_autocompaction` 后 datanode1/2 连接被 reset，随后 pooler 连接全部失败 |
+| 3 | `kShutDown` | 36 | datanode 关闭收尾 flush |
+
+SQL 侧表现（两份 out 同型）：datanode1/datanode2 在
+`gs_lsm_stop_autocompaction`/`checkpoint` 附近被 reset，随后所有语句报
+`pooler: failed to create 2 connections ... could not connect to server ...
+port 48674/48678`。原因是 datanode 进程被 `abort()` 杀死（assert 构建），
+不是 SQL 语义错误，也不是连接/配置问题。
+
+### 10.2 触发条件
+
+1. 门禁生效（§8）：epoch 托管名为 `index` 的 CF，该 CF 的 `user_comparator` 是
+   GaussDB 的 `KVPack::KeyComparator`（packed index key，比较前对参数做结构前置
+   校验）；
+2. 该 CF 的 memtable 中存在 range tombstone（`kTypeRangeDeletion`）；GaussDB 的
+   delete/DDL/resize 搬迁都会产生 DeleteRange；
+3. 任何一次 flush（手动 `checkpoint`/`gs_lsm_stop_autocompaction`、shutdown 收尾、
+   后台）都会在 SST 构建时调用
+   `RouteSideBlockCollector::InternalAdd`（收集器由 `EpochEngine` 构造时
+   `InstallTblPropCollectorFactory` 安装，epoch_engine.cc:829），对 range deletion
+   调用 `SplitRange`（route_side_collector.cc:17-20）。
+
+因此**与 auto_compaction 无关**：托管 CF 的后台 compaction 调度已被
+`SchedulePendingCompaction` 跳过（db_impl_compaction_flush.cc:2827），三份栈也都
+停在 flush 的 SST builder 里；`disable_auto_compactions` 的取值、后台 compaction
+调度都不影响该路径。
+
+### 10.3 缺陷：`SplitRange` 混用两个 key 域
+
+`SplitRange`（epoch_side_block_registry.cc:156-214）在一次调用里同时使用两个域：
+
+- 域 A（真实 CF key）：`begin = ikey.user_key`、`end =` range tombstone 的 value
+  （DeleteRange 的 end key），来自 `InternalAdd`（route_side_collector.cc:11-20）；
+- 域 B（合成路由边界）：`PartitionMap` 的 `KeyRange::smallest` /
+  `largest_exclusive`，由 `EncodeBeBytes`（partition_map.cc:23-29）生成的 big-endian
+  前缀串，**不是 CF key**。默认 `fanout=4`、`non_bottom_stages=4` 时
+  `BottomRangeCount = 4^(4-1) = 64`，`uniform_split_bytes_ = 1`，即 1 字节。
+
+`deps_.user_comparator`（= `cfd_->user_comparator()`，epoch_engine.cc:816）只对
+域 A 合法。而第 180 行
+
+```cpp
+const bool after =
+    kr.has_largest && cmp->Compare(begin, Slice(kr.largest_exclusive)) >= 0;
+```
+
+把域 B 的 `kr.largest_exclusive` 作为第二个参数（bt 帧里的 `b`）交给 packed
+comparator。route 0 没有 `has_smallest`，第 178 行因此短路，第 180 行是本函数
+第一次把合成串交给 CF comparator；GaussDB 的比较器要求参数是结构合法的 packed
+key（帧中失败文本 `!(b.size() >= IndexMetaBinpacker::META_SIZE)`，即尺寸/格式前置
+条件不满足），1 字节合成串必然失败 → `ExceptionalCondition` → `abort()`。这与 bt
+的 `SplitRange:180` 以及在 `b` 上断言完全吻合。
+
+`SplitRange` 内所有涉及合成边界的比较都有同样问题：178/180（before/after 判定）、
+184/187（裁剪）、189/194/197（裁剪后比较与 at_left/at_right）。
+
+**为什么此前不崩**：route 边界在 epoch 内部其它地方本来就按字节序使用——
+`AssignBottom`（partition_map.cc）的 uniform 快路径与 fallback 都用字节序比较，
+flush 的 tombstone 裁剪（epoch_engine.cc:599-613）用 `lo < kr.smallest` 的
+`std::string` 比较；门禁前 epoch 托管 default CF，其 comparator 字节序兼容，合成串
+不会触发结构断言。门禁把引擎移到 `index` CF 后，`SplitRange` 成为把合成边界交给
+packed comparator 的路径，才开始 abort。
+
+**契约缺口**：`epoch_route_router.h` 与本文件 §2 只约定「route-key 字节序须与
+comparator 对前导字节的排序一致」，没有约定「comparator 可能拒绝结构外参数」；
+`PathAllocator::ValidateComparator`（partition_map.cc:418-432）只检查 user
+timestamp 并把其余校验委托给 router，因此运行期无法提前拦截该崩溃。
+
+### 10.4 与其它问题的区分
+
+- **不是 auto_compaction**：三条栈都在 flush（`FlushMemTableToOutputFile`），
+  不是 `BackgroundCompaction`；托管 CF 的原生 compaction 调度本就关闭（§10.2）；
+- 不是 §8.6 的 CF-id corruption：那个在 reopen 的 MANIFEST 回放时暴露，这里是
+  flush 现场 abort；
+- 不是数据损坏/OOM/网络问题：SQL 侧连接失败是 datanode `abort()` 的结果（进程死后
+  端口不可连），不是原因。
+
+### 10.5 同类缺陷清单（同一根因，未爆但会炸）
+
+1. `EpochEngine::PreparePhysicalTask`（epoch_engine.cc:3963-3985）：leaf 排序与
+   「相邻 leaf 连续」校验用 `ucmp->CompareWithoutTimestamp` 比较
+   `KeyRange::smallest/largest_exclusive`（合成串），epoch compaction 走到多 leaf
+   时同样会 abort。**已修复**（§10.6 实现 2：改字节序/串比较）；
+2. 同处的 `subcompaction_boundaries.push_back(current.smallest)`
+   （epoch_engine.cc:3984）把合成串当作 subcompaction 的真实 key 边界交给
+   `CompactionJob`（下游以内部 comparator 比较），同样不合法。**已修复**
+   （§10.6 实现 2：改用来自输入元数据的真实 key 分界）；
+3. `EncodeRouteSideBlock`/`NormalizeRouteSideRanges`（route_side_block.cc:53-144、
+   146-…）的排序与 `kInterior` 校验：**曾不安全，已修复**。落盘 fragment 端点
+   必须是真实 key 或空串（open 侧），被裁剪到 route 边界时 shape 必须变
+   kFullRoute/kPrefix/kSuffix；原实现只保证 `SplitRange` 满足该性质，而
+   `EpochFlushContext::Impl` 的 per-route tombstone 裁剪把合成边界
+   `kr.smallest`/`kr.largest_exclusive`（1 字节 route key）直接写进
+   `RouteTombstone`，安装为 `kInterior` fragment 后在
+   `NormalizeRouteSideRanges`(route_side_block.cc:64) 触发 comparator 违规
+   （§10.6 实现 4 修复）；后续改动必须保持该性质；
+4. 读路径 `RouteRangeEvidence::CoveringSequence`（route_projection.cc:103-114）用
+   `ucmp` 比较 query key 与 fragment 端点，依赖第 3 条的真实端点性质；修复第 3
+   条后安全；
+5. `EpochFlushContext::Impl`（epoch_engine.cc:581-665）flush 期 route tombstone
+   裁剪：**同一根因的第四处**，裁剪与开闭侧判定把 route 域端点（合成 key）当作
+   真实 key 直接存入 `RouteTombstone`，**已修复**（§10.6 实现 4）。
+
+### 10.6 修复实现（已落地）
+
+原则：**路由边界只存在于路由前缀域，只允许字节序比较；任何情况下不得作为 key
+传给 CF 的 user/internal comparator。** 修复只改比较域与边界来源，不改磁盘格式、
+persisted config、fragment 编码。
+
+**实现 1：`SplitRange` 路由域字节序**（`epoch_side_block_registry.cc`）
+
+- `PartitionMap` 增加公共只读接口 `RouteKeyFor(Slice)`（转发 `ExtractPrefix`，
+  router 生效时即 `RouteKey`；返回 thread-local scratch，调用方立即 `ToString`）；
+- `SplitRange` 先取 `begin_route`/`end_route`，`before`/`after`、裁剪、
+  `at_left`/`at_right` 全部用 `Slice::compare` 字节序对 `kr.smallest`/
+  `largest_exclusive`；真实 key 的合法性校验 `Compare(begin, end)` 保留 user
+  comparator；落盘 fragment 端点仍只用真实 begin/end（`kFullRoute` 不落端点）。
+
+**实现 2：compaction 真实 key 边界**（`epoch_engine.{h,cc}`）
+
+- `PreparePhysicalTask` 的 leaf 排序与「相邻 leaf 连续」校验改为字节序/串比较；
+- 新增与 `ordered_leaves` 平行的每 leaf 边界元数据（由输入 `SstRef` 的真实 key
+  边界推导，输入可跨 leaf，stage 文件天然如此）：
+  - `leaf_lower_user_key[i]`：与 leaf i 相交的输入中最小的 smallest user key
+    （真实 key，<= leaf i 的每个 key）；
+  - `leaf_next_user_key[i]`：从 leaf i 之后开始的输入中最小的 smallest user key
+    （真实 key，> leaf i 的每个 key）；
+  - `leaf_incoming[i]`/`leaf_outgoing[i]`：是否有相交输入跨入/跨出 leaf i；
+- `subcompaction_boundaries` 改为取 `leaf_next_user_key`（去重、用 user
+  comparator 保证严格递增），合成串不再交给 `CompactionJob`；
+- `RunLeafGroupBuild` 裁剪：下界 = 组内首个非空 leaf 的 `leaf_lower_user_key`，
+  上界 = `leaf_next_user_key[last_leaf]`（exclusive）；route-free 的
+  `single_leaf` 快路径仅在 `span_exact`（单 leaf、无 incoming/outgoing、非空）时
+  启用，避免越界记录被写进 0 号 lane；非 exact 组回到路由分 lane，与本任务其它
+  leaf 的点记录按 `kBuildTableDropLane` 丢弃（由该 leaf 自己的 lane job 写出），
+  任务范围之外的记录仍按错误处理。
+
+**实现 3：回归用例**（`epoch_new_path_test.cc`）
+
+- `IndexTupleLikeComparator` 增加 `Violations()` 计数：任一操作数 < 8 字节
+  （无 packed meta 前缀）即计数，仍回退字节序比较保证进程不 abort；
+- 新增 `GaussdbGateStrictComparatorRangeDelete`：`fanout=4`、
+  `non_bottom_stages=2`（4 个 1 字节 route）、router + 严格 comparator，写跨 route
+  key、`DeleteRange` 后 Flush、`WaitForCompactionDrain`、reopen，断言违规为 0 且
+  数据/删除语义正确。
+
+**实现 4：flush 期 route tombstone 裁剪**（`epoch_engine.cc`、`epoch_types.h`）
+
+- `EpochFlushContext::Impl` 的 `raw_tombs` → `route_tombs` 裁剪全部改到 route key
+  域（`RouteKeyFor` + 字节序）：`route_not_reached`（`has_smallest &&
+  end_route <= kr.smallest`）、`route_already_passed`（`has_largest &&
+  start_route >= kr.largest_exclusive`）跳过，左开 = `raw.start.empty() ||
+  (has_smallest && start_route <= kr.smallest)`，右开 = `raw.end.empty() ||
+  (has_largest && end_route >= kr.largest_exclusive)`；被裁掉的边界不再写成合成
+  key，open 侧存空串；
+- `RouteTombstone` 语义（`epoch_types.h`）：空 start = 覆盖 route 下界（开左）、
+  空 end = 覆盖 route 上界（开右），只存真实 CF key；
+- 新增 `RouteTombstoneShape`（epoch_engine.cc 匿名命名空间）把开闭侧映射为
+  `RouteSideRangeShape`（kFullRoute/kPrefix/kSuffix/kInterior）；两个安装点
+  （epoch_engine.cc:1169、1193）统一使用，保证落盘 fragment 端点只含真实 key。
+
+**实现 5：严格真实 DB 差分用例**（`epoch_new_path_test.cc`）
+
+- `VerifyRangeReadSurfaces`：对给定模型做全量正/反向迭代、给定界扫描（前向双界、
+  反向仅下界）、`Seek`/`SeekForPrev` 步进、全 key 点查、MultiGet，逐值与
+  `RangeModel` 比对；
+- `ApplyRandomRangeOps`：Put/Delete/DeleteRange/Flush 随机序列驱动模型与 DB 同步；
+- `RealDbRangeReadDifferentialWithTombstones`：bytewise comparator，256 个 key、
+  1500+1200 步随机含范围删除、冻结快照比对、两次 reopen 后复验；
+- `GaussdbGateStrictRangeReadDifferential`：门禁 + router + 严格 comparator
+  （操作数 <8 字节即计数违规），key 跨 route、tombstone 候选含 table-start，
+  断言 `Violations() == 0` 且数据与模型一致。
+
+**实现 6：ASan 泄漏修复**（`db_impl.cc` epoch 迭代器分支）
+
+- `NewInternalIterator` 的 epoch 分支为调用 `TableCache::NewIterator` 在 **arena**
+  里放置 `FileMetaData` 副本，其堆上持有的 InternalKey 永不释放：改为堆
+  `std::vector<FileMetaData>`（`reserve` 后取址，不会重分配）挂在返回迭代器上，
+  `RegisterCleanup(&DeleteFileMetaCopies)` 在迭代器销毁时回收；
+- tombstone-only 文件原先构造完整 `BlockBasedTableIterator`（含堆 index iter）后
+  立即丢弃、从不析构：改为直接使用 `NewEmptyInternalIterator`，不再创建表格
+  迭代器（语义不变，这些文件本来就不产出点记录）。
+
+**后续（未阻塞）**
+
+- F3 契约/防线：`EpochRouteRouter` 契约明确「comparator 只需对真实 key 前导字节
+  排序与 route key 字节序一致」；`ValidateComparator` 可增加能力位，让不接受结构
+  外参数的 comparator 显式禁用相关优化而不是崩溃。
+- F4：（可选）O2 单 route 快路径中的边界断言按同一字节序域实现。
+
+兼容性：对 bytewise comparator 行为逐字节不变；旧库可直接 reopen（新字段均为
+运行期计算，无持久化）；本修复不改变 §8.5 的 verify 结果。
+
+### 10.7 验证结果（已执行）
+
+- 复现用例先红后绿：把 `SplitRange` 临时改回 comparator 调用后，
+  `GaussdbGateStrictComparatorRangeDelete` 在 flush 阶段记录到 3 次违规并失败；
+  换回修复实现后通过。
+- flush 投影缺陷先红后绿：修复前 `GaussdbGateStrictRangeReadDifferential` 记录
+  到 **86121** 次 comparator 违规（`EncodeRouteSideBlock` 安装合成端点），修复后
+  0；中途一版开闭侧判定错误导致过度删除，同样被该用例以模型不一致抓出并修正。
+- 回归（2026-09-15，修复后）：`epoch_new_path_test` **74**（72 + 2 个新差分用例）、
+  `route_projection_test` 30、`route_handle_index_test` 17，release/debug 全绿；
+  **ASan 74/74 全绿且无泄漏**（修复前新用例 47.6MB/30.3 万次分配泄漏，见 §10.6
+  实现 6）。
+- db_bench 非墓碑 verify（§8.5 同参数，`filluniquerandom`，200k）：
+  `epoch_engine=active cf=index default_cf_keys=0 index_keys=200000 checked=200000
+  PASS`。
+- db_bench 墓碑差分（真库，1M，`fillrandom` + `--writes_before_delete_range=5000`
+  `--writes_per_range_tombstone=2000 --range_tombstone_width=100
+  --max_num_range_tombstones=200`，truth 原生 129 次 range deletion、main epoch
+  129 次；`--seed=7` 必须两边一致）：
+  - `verify`: `epoch_engine=active cf=index default_cf_keys=0
+    index_keys=455490 checked=455490 PASS`；
+  - `readseq`/`readreverse` 各 455490 次（与存活 key 数一致）；
+  - `readrandom --reads=200000` 命中 91302、`seekrandom --reads=200000` 命中
+    91219，与 truth 库逐位相同；以上读操作后再 verify 仍 PASS（reopen 稳定）。
+- 边界事实（排查记录）：epoch 库 reopen 时 recovery 会重排/回收物理文件
+  （96→33 个 SST），数据与 verify 结果不变；`--disable_wal=1` 仅在“每次运行都写
+  + 当次进程内 waitforcompaction”下使用，truth/main 必须同 flags、同 seed。
+- GaussDB 侧待其构建包含本修复后回归：`clsm_dml_basic`、集群 resize、
+  `gs_lsm_stop_autocompaction`、`checkpoint`、正常 shutdown 全跑通，无 core。
+
+### 10.8 结论
+
+三份 bt 指纹一致（`SplitRange:180` + `KVPack::KeyComparator::Compare` 结构断言），
+归因相同：epoch 的合成路由边界进入了 CF comparator。与 auto_compaction 无关；
+修复限定在 epoch 侧的比较域，不涉及数据格式。
+
+该缺陷是 **epoch 侧的 key 域混用实现错误**，不构成对 epoch 在 GaussDB 上可用性或
+KVPack comparator 的否定：comparator 只应在真实 CF key 上工作，route 边界本就不
+应进入 comparator；epoch 对替换规则的要求仅为「comparator 对真实 key 的前导字节
+排序与 route key 的字节序一致」（远弱于「接受任意字节串」）。`AssignBottom` 已按该
+原则实现；`SplitRange`、`PreparePhysicalTask` 与 flush 期 route tombstone 裁剪
+（`EpochFlushContext::Impl`）违反该原则的部分已在 §10.6 修复。修复后
+GaussDB/comparator 侧无需任何改动。
+
+## 11. 大规模回归：flush handle 命名空间耗尽修复（2026-09-16）
+
+门禁配置（H=4/fanout=4，64 bottom routes）放大到 2400 万 key 时暴露了必崩缺陷：
+8-bit handle 命名空间（`kHandleMax=254`）被 flush cohort 耗尽后，flush 侧
+`ClaimHandleLocked` 失败被当作致命错误传播（`route side: flush handle claim
+failed` → `table properties collector failed` → DB 背景错误，24M/4MB 在 ~9.9M ops
+复现）。根因是 fill 期间 planner 永远优先 L0 scatter 闭包、bottom sink 饿死
+（8M/4MB 计数：`flush_count=254`、`scatter=50`、`sink=0`）。
+
+修复两部分（引擎级，不改变 key 域与数据格式；注：该缓解已在 `docs/epoch_simple_unified_design.md`
+§9 落地后被结构性取代——handle 随文件死亡退休、压力调度与耗尽降级路径已删除，此处保留
+作为当时的归因记录）：`PlanNextTask` 在
+`HasHandlePressure`（live handle ≥ `kHandleMax - 62 = 192`）时优先后台 sink
+回收 cohort；`EpochSideBlockRegistry::FinalizeSections` 在 flush claim 失败时
+把点记录降级为 `kRouteSideDirtyIdentity`（与 compaction 输出一致，读回退 +
+capacity monitor 重建恢复），不再中止构建、不再毒化 DB。完整归因、验证与
+2400 万 key 读写对比（写总 wall 43.9 s vs 63.9 s、写 IO 7.12 GB vs 10.43 GB、
+读 883,499 ops/s vs 594,894 ops/s）见
+`docs/epoch_simple_unified_design.md` §5；退化路径的 2400 万全量 verify 通过，
+§8.5 门禁 verify 结果不受影响（release/debug 74+30+17、ASan 74+30+17 全绿）。

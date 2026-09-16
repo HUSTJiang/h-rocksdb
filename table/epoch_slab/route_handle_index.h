@@ -81,7 +81,6 @@ class RouteHandleIndex {
   // failure proves that the whole candidate group cannot safely represent
   // the key.
   struct InsertFailure {
-    SlabKeyHash hash;
     uint64_t first_bucket = 0;
     uint64_t second_bucket = 0;
   };
@@ -90,8 +89,6 @@ class RouteHandleIndex {
   // a fingerprint hit is a candidate (the SST-level full-key check decides,
   // markers included) and a miss is a clean miss.
   struct GroupProbe {
-    enum class Kind : uint8_t { kPhysical = 0 };
-    Kind kind = Kind::kPhysical;
     bool found = false;
     // Stored handle; kHandleNull when the hit entry is a tombstone marker.
     Handle handle = kHandleNull;
@@ -102,7 +99,7 @@ class RouteHandleIndex {
     // The caller already collapsed repeated compact identities (the projection
     // builders do this while walking side sections). Skipping the internal
     // identity map removes one hash container per key from the flush/rebuild
-    // commit path (docs 7.5.2 F1).
+    // commit path.
     bool identities_unique = false;
     // Collects every attributable insertion failure instead of stopping at
     // the first one. Remaining changes are still applied after a failure so
@@ -120,9 +117,6 @@ class RouteHandleIndex {
   // actually changes; the published index is never mutated in place.
   std::shared_ptr<RouteHandleIndex> Clone() const;
 
-  // Group-aware lookup, mirroring the route Cuckoo probe contract so both
-  // planes classify a candidate the same way.
-  GroupProbe Lookup(const Slice& key, const SlabKeyHash& hash) const;
   // Spec probe API (design section 13.1): classifies candidate/miss
   // authority for the handle read path. A tombstone-marker hit reports
   // kUntrusted so the caller falls back to the SST-level arbitration.
@@ -147,16 +141,36 @@ class RouteHandleIndex {
   uint64_t MarkerSlots() const { return marker_slots_; }
   // Incremental sink retire: for every compact identity (fingerprint, aux)
   // sealed by a consumed bottom-entering input file, probe only that
-  // identity's candidate bucket pair (and stash cell) and drop the resident
+  // identity's candidate bucket pair (and stash cell) and retire the resident
   // entry when its locator handle is one of `retired`. The handle recorded in
   // the side block is a per-file witness, not necessarily the handle the
   // resident entry carries (a scatter output may collapse several consumed
   // handles onto one file), so the caller-supplied retired set is the
   // authority. There is no bucket/slot sweep, no per-key reverse lookup and
-  // no SST rescan. Returns the number of removed slots. Never fails; an empty
-  // set (or a zero-capacity table) removes nothing.
+  // no SST rescan. Returns the number of retired slots. Never fails; an empty
+  // set (or a zero-capacity table) retires nothing.
+  //
+  // A retired bucket slot is sealed with a D-003 marker rather than zeroed.
+  // A bucket slot matches on the 16-bit fingerprint only, so one slot can
+  // serve several distinct identities; the handle proves that the slot's
+  // newest writer was re-homed to bottom, not that the identity whose record
+  // arrived later is that writer. Zeroing would authorize a clean miss for an
+  // aliased identity whose newest record still lives in a non-bottom file
+  // (observed false negative). The marker forces the route-local fallback for
+  // the whole fingerprint class, which is correct for the re-homed identity
+  // and for every alias. Stash cells carry the exact 32-bit signature, so
+  // there the entry is removed outright.
   uint64_t RemoveCompactHandles(const std::vector<CompactChange>& handles,
                                 const std::set<Handle>& retired);
+  // Handle-retire remap (docs/epoch_simple_unified_design.md section 9):
+  // for every record identity, if its resident entry carries a handle in
+  // `consumed`, overwrite the entry's handle with the record's handle in
+  // place (fingerprint preserved). Never inserts, relocates, marks dirty or
+  // sweeps buckets: an identity with no resident entry, or whose resident
+  // entry was already re-homed by a concurrent flush (handle not consumed),
+  // is skipped. Returns the number of rewritten slots.
+  uint64_t RemapCompactHandles(const std::vector<CompactChange>& records,
+                               const std::set<Handle>& consumed);
   uint64_t NumEntries() const { return core_.NumEntries(); }
   // Declared logical entry capacity of this table generation (the
   // reserve_entries value it was constructed with).
@@ -175,11 +189,9 @@ class RouteHandleIndex {
   // bucket count yields (0, 0).
   static void CandidateBucketsFor(uint64_t bucket_count, uint16_t fingerprint,
                                    uint16_t aux, uint64_t* b1, uint64_t* b2);
-  uint64_t EstimatedBytes() const;
   // Main-table slot bytes: 3 bytes per slot (24-bit packed entries).
   uint64_t SlotBytes() const { return core_.slot_count() * kHandleEntryBytes; }
   uint64_t SlotCount() const { return core_.slot_count(); }
-  uint64_t StashEntries() const { return core_.StashEntries(); }
   // Physical probe used by the read plane: one lookup against the main
   // table, which is always authoritative (see GroupProbe).
   GroupProbe Probe(const SlabKeyHash& hash) const;

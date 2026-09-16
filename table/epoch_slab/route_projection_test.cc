@@ -29,8 +29,6 @@ TEST(RouteCapacityTest, GrowAndShrinkUseConfiguredTiers) {
   env.growth_factor = 2;
   env.target_load_factor_pct = 90;
   RouteStateManager manager(kSeed, env);
-  EXPECT_EQ(manager.BuildCapacityFor(7), 8U);
-  EXPECT_EQ(manager.BuildCapacityFor(9), 16U);
   EXPECT_EQ(manager.NextGrowCapacity(16), 32U);
   // Shrink is exactly one halving of the committed tier, floored at C0 -
   // never a deeper multi-step descent chosen from the live entry count.
@@ -234,7 +232,7 @@ TEST(RouteProjectionTest, FreshBuildsLocationAndRangeEvidence) {
   input.side_sections.push_back(PointSection(2, 0x2345, 8, 5));
   input.side_sections.push_back(RangeSection(2, "a", "z", 11));
 
-  FreshRouteProjectionBuilder builder(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   ASSERT_OK(builder.Build({input}, &projection));
   ASSERT_NE(projection, nullptr);
@@ -257,7 +255,7 @@ TEST(RouteProjectionTest, DirtyIdentityMarksCandidatePairAndPartialTrust) {
   input.side_sections.push_back(RangeSection(0, "a", "b", 3));
   input.side_sections.push_back(DirtySection(0, 0x2222, 3));
 
-  FreshRouteProjectionBuilder builder(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   ASSERT_OK(builder.Build({input}, &projection));
   EXPECT_EQ(projection->trust, RouteTrustState::kPartiallyUntrusted);
@@ -281,7 +279,7 @@ TEST(RouteProjectionTest,
       PointSection(0, present_fp, present_aux, 2));
   dirty_input.side_sections.push_back(DirtySection(0, 0x2222, 3));
 
-  FreshRouteProjectionBuilder builder(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> dirty_projection;
   ASSERT_OK(builder.Build({dirty_input}, &dirty_projection));
   ASSERT_EQ(dirty_projection->trust, RouteTrustState::kPartiallyUntrusted);
@@ -324,7 +322,7 @@ TEST(RouteProjectionTest, DirtyIdentityIsTierIndependentEvidence) {
   input.capacity = 8;
   input.side_sections.push_back(PointSection(0, 0x1111, 1, 2));
   input.side_sections.push_back(DirtySection(0, 0x2222, 3));
-  FreshRouteProjectionBuilder fresh(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({input}, &base));
   ASSERT_NE(base, nullptr);
@@ -352,7 +350,7 @@ TEST(RouteProjectionTest, DeltaCarriesDirtyEvidenceForward) {
   base_input.generation = 1;
   base_input.capacity = 16;
   base_input.side_sections.push_back(PointSection(0, 0x1111, 1, 2));
-  FreshRouteProjectionBuilder fresh(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({base_input}, &base));
 
@@ -363,7 +361,7 @@ TEST(RouteProjectionTest, DeltaCarriesDirtyEvidenceForward) {
   dirty_input.generation = 2;
   dirty_input.capacity = 16;
   dirty_input.side_sections.push_back(DirtySection(0, 0x2222, 3));
-  DeltaRouteProjectionBuilder update(1, kSeed, BytewiseComparator(), base, 2);
+  DeltaRouteProjectionBuilder update(kSeed, BytewiseComparator(), base, 2);
   std::shared_ptr<const RouteProjection> partial;
   ASSERT_OK(update.Build({dirty_input}, &partial));
   ASSERT_NE(partial->dirty_buckets, nullptr);
@@ -381,7 +379,7 @@ TEST(RouteProjectionTest, DeltaCarriesDirtyEvidenceForward) {
   second.generation = 3;
   second.side_sections.clear();
   second.side_sections.push_back(DirtySection(0, 0x3333, 4));
-  DeltaRouteProjectionBuilder update2(1, kSeed, BytewiseComparator(),
+  DeltaRouteProjectionBuilder update2(kSeed, BytewiseComparator(),
                                       partial, 3);
   std::shared_ptr<const RouteProjection> twice;
   ASSERT_OK(update2.Build({second}, &twice));
@@ -397,7 +395,7 @@ TEST(RouteProjectionTest, DeltaDirtyEvidenceIsIdempotent) {
   base_input.order = 0;
   base_input.capacity = 16;
   base_input.side_sections.push_back(PointSection(0, 0x1111, 1, 2));
-  FreshRouteProjectionBuilder fresh(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({base_input}, &base));
 
@@ -407,7 +405,7 @@ TEST(RouteProjectionTest, DeltaDirtyEvidenceIsIdempotent) {
   dirty.generation = 2;
   dirty.side_sections.clear();
   dirty.side_sections.push_back(DirtySection(0, 0x2222, 3));
-  DeltaRouteProjectionBuilder first(1, kSeed, BytewiseComparator(), base, 2);
+  DeltaRouteProjectionBuilder first(kSeed, BytewiseComparator(), base, 2);
   std::shared_ptr<const RouteProjection> partial;
   ASSERT_OK(first.Build({dirty}, &partial));
   ASSERT_NE(partial->dirty_buckets, nullptr);
@@ -418,7 +416,7 @@ TEST(RouteProjectionTest, DeltaDirtyEvidenceIsIdempotent) {
   RouteProjectionInput retry = dirty;
   retry.order = 2;
   retry.generation = 3;
-  DeltaRouteProjectionBuilder second(1, kSeed, BytewiseComparator(), partial, 3);
+  DeltaRouteProjectionBuilder second(kSeed, BytewiseComparator(), partial, 3);
   std::shared_ptr<const RouteProjection> retried;
   ASSERT_OK(second.Build({retry}, &retried));
   ASSERT_NE(retried->dirty_buckets, nullptr);
@@ -463,7 +461,7 @@ TEST(RouteProjectionTest, RepeatedIdentityKeepsNewestSelectedLocation) {
   older.order = 1;
   older.side_sections[0] = PointSection(1, 0x3456, 9, 3);
 
-  FreshRouteProjectionBuilder builder(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   ASSERT_OK(builder.Build({newer, older}, &projection));
   ASSERT_NE(projection, nullptr);
@@ -487,8 +485,7 @@ TEST(RouteProjectionTest, RepeatedIdentityKeepsNewestRepresentative) {
   older.file_number = 30;
   older.order = 1;
   older.side_sections[0] = PointSection(5, 0x4567, 9, 3);
-  FreshRouteProjectionBuilder builder(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   ASSERT_OK(builder.Build({newer, older}, &projection));
   ASSERT_NE(projection, nullptr);
@@ -510,8 +507,7 @@ TEST(RouteProjectionTest, FreshRebuildAtNewTierPreservesEvidence) {
   input.capacity = 16;
   input.side_sections.push_back(PointSection(2, 0x2345, 8, 5));
   input.side_sections.push_back(RangeSection(2, "a", "z", 11));
-  FreshRouteProjectionBuilder fresh(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({input}, &base));
   ASSERT_EQ(base->capacity, 16U);
@@ -599,7 +595,7 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
   points.points.push_back(
       PointSection(1, second.fingerprint, second.aux, 3).points.front());
   input.side_sections.push_back(std::move(points));
-  FreshRouteProjectionBuilder base_builder(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder base_builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(base_builder.Build({input}, &base));
   ASSERT_TRUE(base->point_fast_path());
@@ -611,7 +607,7 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
   // representative, and no collision side table. The route stays Available -
   // an alias is not damage - and the non-representative key is separated by
   // the SST-level full-key check, which turns its probe into a fallback.
-  FreshRouteProjectionBuilder fresh(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   input.capacity = grown_capacity;
   std::shared_ptr<const RouteProjection> rebuilt;
   ASSERT_OK(fresh.Build({input}, &rebuilt));
@@ -658,8 +654,7 @@ TEST(RouteProjectionTest, FreshRebuildDropsHandlesAbsentFromLiveEvidence) {
   RouteSideSection points = PointSection(2, 0x2345, 8, 5);
   points.points.push_back(PointSection(2, 0x3456, 9, 6).points.front());
   before.side_sections.push_back(std::move(points));
-  FreshRouteProjectionBuilder fresh(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({before}, &base));
   ASSERT_TRUE(base->location_complete());
@@ -693,8 +688,7 @@ TEST(RouteProjectionTest, DeltaKeepsRouteLocalEvidenceAndRemapsLocator) {
   base_input.generation = 1;
   base_input.capacity = 16;
   base_input.side_sections.push_back(PointSection(4, 0x4567, 2, 1));
-  FreshRouteProjectionBuilder fresh(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({base_input}, &base));
 
@@ -706,7 +700,7 @@ TEST(RouteProjectionTest, DeltaKeepsRouteLocalEvidenceAndRemapsLocator) {
   delta.capacity = 16;
   delta.side_sections.push_back(PointSection(4, 0x4567, 2, 2));
   delta.side_sections.push_back(RangeSection(4, "m", "z", 30));
-  DeltaRouteProjectionBuilder updater(1, kSeed, BytewiseComparator(), base, 2);
+  DeltaRouteProjectionBuilder updater(kSeed, BytewiseComparator(), base, 2);
   std::shared_ptr<const RouteProjection> next;
   ASSERT_OK(updater.Build({delta}, &next));
   ASSERT_TRUE(next->location_complete());
@@ -726,8 +720,7 @@ TEST(RouteProjectionTest, DeltaOverwriteKeepsCompactEvidenceBounded) {
   input.generation = 1;
   input.capacity = 16;
   input.side_sections.push_back(PointSection(4, 0x4567, 2, 1));
-  FreshRouteProjectionBuilder fresh(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> base;
   ASSERT_OK(fresh.Build({input}, &base));
 
@@ -737,8 +730,7 @@ TEST(RouteProjectionTest, DeltaOverwriteKeepsCompactEvidenceBounded) {
   delta.generation = 2;
   delta.side_sections.clear();
   delta.side_sections.push_back(PointSection(4, 0x4567, 2, 2));
-  DeltaRouteProjectionBuilder updater(
-      1, kSeed, BytewiseComparator(), base, delta.generation);
+  DeltaRouteProjectionBuilder updater(kSeed, BytewiseComparator(), base, delta.generation);
   std::shared_ptr<const RouteProjection> next;
   ASSERT_OK(updater.Build({delta}, &next));
   EXPECT_TRUE(next->cuckoo != nullptr);
@@ -755,8 +747,7 @@ TEST(RouteProjectionTest, FreshRejectsMixedRouteInput) {
   b.file_number = 2;
   b.side_sections.clear();
   b.side_sections.push_back(PointSection(2, 0x2222, 2, 2));
-  FreshRouteProjectionBuilder builder(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   EXPECT_TRUE(builder.Build({a, b}, &projection).IsInvalidArgument());
 }
@@ -788,8 +779,7 @@ TEST(RouteProjectionTest, SideBlockChecksumRejectsCorruption) {
 }
 
 TEST(RouteProjectionTest, FreshEmptyInputPublishesEmptyEvidence) {
-  FreshRouteProjectionBuilder builder(
-      1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   ASSERT_OK(builder.Build({}, &projection));
   ASSERT_NE(projection, nullptr);
@@ -898,7 +888,7 @@ TEST(RouteProjectionTest, EveryLivePointRecordProbesOrMarksItsPair) {
   // published as dirty evidence for its own pair.
   input.side_sections.push_back(DirtySection(route, 0x7abc, 0x0123));
 
-  FreshRouteProjectionBuilder builder(1, kSeed, BytewiseComparator());
+  FreshRouteProjectionBuilder builder(kSeed, BytewiseComparator());
   std::shared_ptr<const RouteProjection> projection;
   ASSERT_OK(builder.Build({input}, &projection));
   ASSERT_NE(projection, nullptr);

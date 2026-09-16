@@ -100,7 +100,7 @@ void VersionEdit::Clear() {
   epoch_config_.clear();
   has_route_capacity_ = false;
   route_capacity_.clear();
-  epoch_flush_delta_.reset();
+  epoch_delta_.reset();
 }
 
 bool VersionEdit::EncodeTo(std::string* dst) const {

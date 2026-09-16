@@ -199,63 +199,6 @@ uint64_t PartitionMap::PathForRoute(uint64_t route_id, uint32_t stage) const {
   return route_id / divisor;
 }
 
-uint64_t PartitionMap::AssignForStage(const Slice& user_key,
-                                      uint32_t stage) const {
-  assert(stage < non_bottom_stages_);
-  if (stage == 0) return 0;  // single root (docs section 5)
-  if (stage + 1 == non_bottom_stages_) return AssignBottom(user_key);
-  if (mode_ == PathAssignmentMode::kHash) {
-    std::string buf;
-    // Hash input: CFID || route key. Without a router the route key is the
-    // whole user key (prefix bytes 0), preserving the historical format;
-    // with a router it is the sharder key, so every key of one routing group
-    // (e.g. one GaussDB table) follows the same hash path.
-    const uint32_t kCfId = 1;
-    PutFixed32(&buf, kCfId);
-    const Slice route_key = ExtractPrefix(user_key);
-    buf.append(route_key.data(), route_key.size());
-    const uint64_t h = Hash64(buf, path_hash_seed_);
-    // Stage s has f^s partitions; stage0 was handled above.
-    uint64_t v = h;
-    uint64_t part = 0;
-    for (uint32_t i = 0; i < stage; i++) {
-      part *= fanout_;
-      part += v % fanout_;
-      v /= fanout_;
-    }
-    return part;
-  }
-  // Ordered-prefix: binary search the stage range table.
-  const Slice p = ExtractPrefix(user_key);
-  const auto& ranges = stage_ranges_[stage];
-  // Find first range whose largest_exclusive > prefix.
-  uint64_t lo = 0, hi = ranges.size() - 1;
-  while (lo < hi) {
-    const uint64_t mid = lo + (hi - lo) / 2;
-    const KeyRange& kr = ranges[mid];
-    bool prefix_at_or_after_range_end =
-        !kr.has_largest || p.compare(kr.largest_exclusive) >= 0;
-    if (prefix_at_or_after_range_end) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
-}
-
-uint64_t PartitionMap::BottomChildIndex(uint32_t stage, uint64_t partition,
-                                        uint32_t child) const {
-  assert(mode_ == PathAssignmentMode::kOrderedPrefix);
-  assert(stage + 1 == non_bottom_stages_ || stage == non_bottom_stages_ - 1);
-  const uint64_t count = StagePartitionCount(stage);
-  if (stage + 1 == non_bottom_stages_) return partition;
-  const uint64_t g = fanout_pow_h_ / count;
-  const uint64_t base = partition * g;
-  const uint64_t sub = g / fanout_;
-  return base + child * sub;
-}
-
 void PartitionMap::Encode(std::string* out) const {
   PutFixed32(out, fanout_);
   PutFixed32(out, non_bottom_stages_);
@@ -383,36 +326,6 @@ Status PartitionMap::Decode(const Slice& in, PartitionMap* out) {
     }
   }
   return Status::OK();
-}
-
-Status PartitionMap::ValidateAgainst(const PartitionMap& persisted) const {
-  if (fanout_ != persisted.fanout_ ||
-      non_bottom_stages_ != persisted.non_bottom_stages_ ||
-      mode_ != persisted.mode_ ||
-      ordered_prefix_bytes_ != persisted.ordered_prefix_bytes_ ||
-      path_hash_seed_ != persisted.path_hash_seed_ ||
-      route_router_name_ != persisted.route_router_name_ ||
-      route_router_config_ != persisted.route_router_config_) {
-    return Status::InvalidArgument(
-        "epoch slab: path map options differ from persisted config");
-  }
-  if (bottom_splits_ != persisted.bottom_splits_) {
-    return Status::InvalidArgument(
-        "epoch slab: persisted partition boundaries differ");
-  }
-  return Status::OK();
-}
-
-std::string PartitionMap::DebugString() const {
-  char buf[256];
-  std::snprintf(buf, sizeof(buf),
-                "PartitionMap{mode=%d f=%u H=%u bottom_ranges=%llu v=%llu "
-                "router=%s}",
-                static_cast<int>(mode_), fanout_, non_bottom_stages_,
-                (unsigned long long)fanout_pow_h_, (unsigned long long)version_,
-                route_router_name_.empty() ? "-"
-                                           : route_router_name_.c_str());
-  return buf;
 }
 
 Status PathAllocator::ValidateComparator(const Comparator& comparator) const {

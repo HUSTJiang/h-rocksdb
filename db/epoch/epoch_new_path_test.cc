@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <limits>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -125,7 +127,10 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
     ~SamplingGuard() { epoch::SetEpochGetStatsSamplingShift(10); }
   } sampling;
   std::map<std::string, std::string> expected;
+  bool saw_sink = false;
+  bool reopened = false;
   auto verify = [&]() {
+    saw_sink = saw_sink || engine->sink_count() > 0;
     // Exhaustive lifecycle validation belongs in this test, never in the
     // production flush/compaction publication path.
     std::set<uint64_t> routes;
@@ -148,11 +153,26 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
       ASSERT_EQ(value, entry.second);
     }
     const auto after = engine->GetMetrics();
-    EXPECT_LE((epoch::EpochFallbackGets() - fallback) * 100,
-              expected.size());
-    EXPECT_GE((after.get_cuckoo_hit - before.get_cuckoo_hit +
-               after.get_authoritative_miss - before.get_authoritative_miss) * 100,
-              expected.size() * 99);
+    if (!saw_sink || reopened) {
+      // Fast path is the invariant while no sink has sealed any fingerprint
+      // class, and again after reopen rebuilds the route table from live
+      // files (the in-process markers do not survive recovery).
+      EXPECT_LE((epoch::EpochFallbackGets() - fallback) * 100,
+                expected.size());
+      EXPECT_GE((after.get_cuckoo_hit - before.get_cuckoo_hit +
+                 after.get_authoritative_miss - before.get_authoritative_miss) * 100,
+                expected.size() * 99);
+    } else {
+      // A sink seals the retired fingerprint classes with D-003 markers,
+      // because a bucket slot can serve several 16-bit-fingerprint-aliased
+      // identities and zeroing it would authorize a clean miss for an alias
+      // whose newest record is still live (the fixed false negative, see
+      // RouteHandleIndex::RemoveCompactHandles). Sealed classes legitimately
+      // take the route-local fallback until the follow-up shrink rebuild (or
+      // reopen) drops the markers; values and the per-route trust image above
+      // are still fully validated, and route-level untrusted fallback must
+      // never appear.
+    }
     EXPECT_EQ(after.get_untrusted_fallback, before.get_untrusted_fallback);
   };
   for (int batch = 0; batch < 16; ++batch) {
@@ -185,6 +205,7 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
   db.reset(raw);
   engine = static_cast<DBImpl*>(db.get())->epoch_engine();
   engine->StopCompactionThread();
+  reopened = true;
   verify();
 }
 
@@ -1727,12 +1748,28 @@ class IndexTupleLikeComparator final : public Comparator {
     return &comparator;
   }
 
+  // Counts comparisons with an operand that is not a well-formed packed index
+  // tuple (the 8-byte meta prefix). Epoch must never hand synthetic route
+  // boundaries to the CF comparator; this counter makes the violation
+  // observable without aborting the test process the way GaussDB's
+  // IndexMetaBinpacker assertion does.
+  static std::atomic<uint64_t>& Violations() {
+    static std::atomic<uint64_t> violations{0};
+    return violations;
+  }
+  static void ResetViolations() {
+    Violations().store(0, std::memory_order_relaxed);
+  }
+
   const char* Name() const override {
     return "obs.test.IndexTupleLikeComparator.v1";
   }
 
   int Compare(const Slice& lhs, const Slice& rhs) const override {
     constexpr size_t kMetaSize = 8;
+    if (lhs.size() < kMetaSize || rhs.size() < kMetaSize) {
+      Violations().fetch_add(1, std::memory_order_relaxed);
+    }
     if (lhs.size() >= kMetaSize && rhs.size() >= kMetaSize) {
       const int meta = std::memcmp(lhs.data(), rhs.data(), kMetaSize);
       if (meta != 0) return meta < 0 ? -1 : 1;
@@ -2022,6 +2059,100 @@ TEST(EpochNewPathTest, RouteRouterGaussdbWithCustomComparator) {
     std::string value;
     ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
     EXPECT_EQ(value, entry.second);
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// Regression (GaussDB integration core dumps): a range-tombstone flush must
+// not hand the synthetic route boundaries to the CF comparator, and the
+// compaction leaf clipping must use real leaf keys. The strict comparator
+// records every comparison whose operand lacks the packed 8-byte meta prefix
+// (route boundaries are 1 byte with the default fanout/stage settings); a
+// regression fails this test before the process would abort in GaussDB.
+TEST(EpochNewPathTest, GaussdbGateStrictComparatorRangeDelete) {
+  const std::string path = TestPath("gaussdb_strict_cmp_delrange");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;  // 4 bottom routes
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+
+  IndexTupleLikeComparator::ResetViolations();
+  const Comparator* cmp = IndexTupleLikeComparator::Get();
+
+  std::map<std::string, std::string> expected;
+  for (uint32_t t = 0; t < 8; ++t) {
+    for (uint32_t r = 0; r < 6; ++r) {
+      const std::string key = GaussdbIndexKey(
+          t * 32, 7, "row-" + std::to_string(r) + "-payload");
+      const std::string value =
+          "v-" + std::to_string(t) + "-" + std::to_string(r);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+      expected[key] = value;
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+
+  // The tombstone endpoints are real CF keys; the route boundary it is
+  // clipped against is synthetic.
+  const std::string del_begin = GaussdbIndexKey(64, 7, "row-2-payload");
+  const std::string del_end = GaussdbIndexKey(64, 7, "row-4-payload");
+  auto deleted = [&](const std::string& key) {
+    return cmp->Compare(key, del_begin) >= 0 &&
+           cmp->Compare(key, del_end) < 0;
+  };
+  ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1], del_begin, del_end));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+
+  ASSERT_OK(engine->WaitForCompactionDrain(20000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
+  for (const auto& entry : expected) {
+    std::string value;
+    const Status s = db->Get(ReadOptions(), handles[1], entry.first, &value);
+    if (deleted(entry.first)) {
+      EXPECT_TRUE(s.IsNotFound()) << entry.first;
+    } else {
+      ASSERT_OK(s) << entry.first;
+      EXPECT_EQ(value, entry.second);
+    }
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
+  for (const auto& entry : expected) {
+    std::string value;
+    const Status s = db->Get(ReadOptions(), handles[1], entry.first, &value);
+    if (deleted(entry.first)) {
+      EXPECT_TRUE(s.IsNotFound()) << entry.first;
+    } else {
+      ASSERT_OK(s) << entry.first;
+      EXPECT_EQ(value, entry.second);
+    }
   }
   for (auto* handle : handles) delete handle;
   handles.clear();
@@ -2657,6 +2788,408 @@ TEST(EpochNewPathTest, RangeTombstoneIdempotentAcrossRepeatedReopen) {
     ASSERT_OK(db->Get(ReadOptions(), "cycle-" + std::to_string(cycle), &value));
     EXPECT_EQ(value, "c");
   }
+}
+
+// ---------------------------------------------------------------------------
+// Real-DB range query / iterator / range-tombstone verification.
+//
+// These tests drive an on-disk DB through Put/Delete/DeleteRange/Flush and
+// compaction drains, then check every read surface (forward and reverse
+// iteration, bounded scans, Seek/SeekForPrev, point Get, MultiGet, snapshots)
+// against an in-memory model ordered by the DB's own comparator. Both the
+// bytewise comparator and the GaussDB-like structured comparator (with the
+// route router) are exercised; the latter also asserts that no synthetic route
+// boundary ever reached the CF comparator.
+
+struct RangeModelCmp {
+  const Comparator* cmp = nullptr;
+  bool operator()(const std::string& a, const std::string& b) const {
+    return cmp->Compare(Slice(a), Slice(b)) < 0;
+  }
+};
+using RangeModel = std::map<std::string, std::string, RangeModelCmp>;
+
+std::vector<std::pair<std::string, std::string>> ModelRange(
+    const RangeModel& model, const Comparator* cmp, const std::string* lower,
+    const std::string* upper) {
+  std::vector<std::pair<std::string, std::string>> out;
+  for (const auto& entry : model) {
+    if (lower != nullptr && cmp->Compare(entry.first, Slice(*lower)) < 0) {
+      continue;
+    }
+    if (upper != nullptr && cmp->Compare(entry.first, Slice(*upper)) >= 0) {
+      continue;
+    }
+    out.emplace_back(entry.first, entry.second);
+  }
+  return out;
+}
+
+void VerifyRangeReadSurfaces(DB* db, ColumnFamilyHandle* cf,
+                             const Comparator* cmp, const RangeModel& model,
+                             const std::vector<std::string>& keys,
+                             const ReadOptions& ro, const char* phase) {
+  SCOPED_TRACE(std::string(phase));
+  const auto all = ModelRange(model, cmp, nullptr, nullptr);
+  // Full forward iteration.
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ro, cf));
+    size_t i = 0;
+    for (it->SeekToFirst(); it->Valid(); it->Next(), ++i) {
+      ASSERT_LT(i, all.size());
+      EXPECT_EQ(it->key().ToString(), all[i].first);
+      EXPECT_EQ(it->value().ToString(), all[i].second);
+    }
+    ASSERT_OK(it->status());
+    EXPECT_EQ(i, all.size());
+  }
+  // Full reverse iteration.
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ro, cf));
+    size_t i = 0;
+    for (it->SeekToLast(); it->Valid(); it->Prev(), ++i) {
+      ASSERT_LT(i, all.size());
+      const auto& expected = all[all.size() - 1 - i];
+      EXPECT_EQ(it->key().ToString(), expected.first);
+      EXPECT_EQ(it->value().ToString(), expected.second);
+    }
+    ASSERT_OK(it->status());
+    EXPECT_EQ(i, all.size());
+  }
+
+  // Bounded scans. Forward honors both bounds; reverse honors the inclusive
+  // lower bound (docs/options.h). Bounds include exact keys (tombstone
+  // endpoints), keys with an appended byte and single-key windows.
+  using Bound = std::pair<std::optional<std::string>, std::optional<std::string>>;
+  std::vector<Bound> bounds;
+  bounds.emplace_back(std::nullopt, std::nullopt);
+  for (size_t i = 0; i < keys.size(); i += 37) {
+    std::string lower = keys[i];
+    size_t j = (i + keys.size() / 2) % keys.size();
+    std::string upper = keys[j];
+    if (cmp->Compare(lower, upper) >= 0) std::swap(lower, upper);
+    if (cmp->Compare(lower, upper) == 0) continue;
+    bounds.emplace_back(std::optional<std::string>(lower), std::nullopt);
+    bounds.emplace_back(std::nullopt, std::optional<std::string>(lower));
+    bounds.emplace_back(std::optional<std::string>(lower),
+                        std::optional<std::string>(upper));
+    bounds.emplace_back(std::optional<std::string>(lower + "\x01"),
+                        std::nullopt);
+    bounds.emplace_back(std::nullopt,
+                        std::optional<std::string>(lower + "\x01"));
+    bounds.emplace_back(std::optional<std::string>(lower),
+                        std::optional<std::string>(lower + "\x01"));
+  }
+  for (const Bound& bound : bounds) {
+    const Slice lower_slice = bound.first ? Slice(*bound.first) : Slice();
+    const Slice upper_slice = bound.second ? Slice(*bound.second) : Slice();
+    ReadOptions bounded = ro;
+    if (bound.first) bounded.iterate_lower_bound = &lower_slice;
+    if (bound.second) bounded.iterate_upper_bound = &upper_slice;
+    const auto expected = ModelRange(
+        model, cmp, bound.first ? &*bound.first : nullptr,
+        bound.second ? &*bound.second : nullptr);
+    {
+      std::unique_ptr<Iterator> it(db->NewIterator(bounded, cf));
+      size_t i = 0;
+      for (it->SeekToFirst(); it->Valid(); it->Next(), ++i) {
+        ASSERT_LT(i, expected.size());
+        EXPECT_EQ(it->key().ToString(), expected[i].first);
+        EXPECT_EQ(it->value().ToString(), expected[i].second);
+      }
+      ASSERT_OK(it->status());
+      EXPECT_EQ(i, expected.size());
+    }
+    const auto expected_reverse = ModelRange(
+        model, cmp, bound.first ? &*bound.first : nullptr, nullptr);
+    ReadOptions reverse_bounded = ro;
+    if (bound.first) reverse_bounded.iterate_lower_bound = &lower_slice;
+    {
+      std::unique_ptr<Iterator> it(db->NewIterator(reverse_bounded, cf));
+      size_t i = 0;
+      for (it->SeekToLast(); it->Valid(); it->Prev(), ++i) {
+        ASSERT_LT(i, expected_reverse.size());
+        const auto& expected_entry = expected_reverse[expected_reverse.size() - 1 - i];
+        EXPECT_EQ(it->key().ToString(), expected_entry.first);
+        EXPECT_EQ(it->value().ToString(), expected_entry.second);
+      }
+      ASSERT_OK(it->status());
+      EXPECT_EQ(i, expected_reverse.size());
+    }
+  }
+
+  // Seek / SeekForPrev against the model, then step both directions.
+  for (size_t i = 0; i < keys.size(); i += 29) {
+    const std::string target = keys[i];
+    {
+      std::unique_ptr<Iterator> it(db->NewIterator(ro, cf));
+      it->Seek(target);
+      const auto ge = ModelRange(model, cmp, &target, nullptr);
+      if (ge.empty()) {
+        EXPECT_FALSE(it->Valid()) << "seek " << target;
+      } else {
+        ASSERT_TRUE(it->Valid()) << "seek " << target;
+        EXPECT_EQ(it->key().ToString(), ge[0].first) << "seek " << target;
+        for (size_t n = 1; n <= 3 && n < ge.size(); ++n) {
+          it->Next();
+          ASSERT_TRUE(it->Valid()) << "seek-next " << target;
+          EXPECT_EQ(it->key().ToString(), ge[n].first) << "seek-next " << target;
+        }
+      }
+      ASSERT_OK(it->status());
+    }
+    {
+      std::unique_ptr<Iterator> it(db->NewIterator(ro, cf));
+      it->SeekForPrev(target);
+      bool has_prev = false;
+      const std::string* last = nullptr;
+      for (const auto& entry : model) {
+        if (cmp->Compare(entry.first, target) <= 0) {
+          last = &entry.first;
+          has_prev = true;
+        } else {
+          break;
+        }
+      }
+      if (!has_prev) {
+        EXPECT_FALSE(it->Valid()) << "seekforprev " << target;
+      } else {
+        ASSERT_TRUE(it->Valid()) << "seekforprev " << target;
+        EXPECT_EQ(it->key().ToString(), *last) << "seekforprev " << target;
+        it->Prev();
+        (void)it->Valid();
+      }
+      ASSERT_OK(it->status());
+    }
+  }
+
+  // Point reads and MultiGet.
+  for (const std::string& key : keys) {
+    std::string value;
+    const Status s = db->Get(ro, cf, key, &value);
+    const auto entry = model.find(key);
+    if (entry == model.end()) {
+      EXPECT_TRUE(s.IsNotFound()) << "get " << key;
+    } else {
+      ASSERT_OK(s) << "get " << key;
+      EXPECT_EQ(value, entry->second) << "get " << key;
+    }
+  }
+  {
+    std::vector<Slice> slices;
+    slices.reserve(keys.size());
+    for (const std::string& key : keys) slices.emplace_back(key);
+    std::vector<std::string> values(keys.size());
+    const std::vector<ColumnFamilyHandle*> cfs(keys.size(), cf);
+    const std::vector<Status> statuses =
+        db->MultiGet(ro, cfs, slices, &values);
+    ASSERT_EQ(statuses.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto entry = model.find(keys[i]);
+      if (entry == model.end()) {
+        EXPECT_TRUE(statuses[i].IsNotFound()) << "multiget " << keys[i];
+      } else {
+        ASSERT_OK(statuses[i]) << "multiget " << keys[i];
+        EXPECT_EQ(values[i], entry->second) << "multiget " << keys[i];
+      }
+    }
+  }
+}
+
+void ApplyRandomRangeOps(DB* db, ColumnFamilyHandle* cf,
+                         epoch::EpochEngine* engine,
+                         const Comparator* cmp, RangeModel* model,
+                         const std::vector<std::string>& keys,
+                         const std::vector<std::string>& range_candidates,
+                         std::mt19937* rng, int steps, const char* tag) {
+  SCOPED_TRACE(std::string(tag));
+  for (int step = 0; step < steps; ++step) {
+    const uint32_t op = (*rng)() % 100;
+    if (op < 50) {
+      const std::string& key = keys[(*rng)() % keys.size()];
+      const std::string value = "v-" + std::to_string(step);
+      ASSERT_OK(db->Put(WriteOptions(), cf, key, value));
+      (*model)[key] = value;
+    } else if (op < 65) {
+      const std::string& key = keys[(*rng)() % keys.size()];
+      ASSERT_OK(db->Delete(WriteOptions(), cf, key));
+      model->erase(key);
+    } else if (op < 88) {
+      std::string lower =
+          range_candidates[(*rng)() % range_candidates.size()];
+      std::string upper =
+          range_candidates[(*rng)() % range_candidates.size()];
+      if (cmp->Compare(lower, upper) > 0) std::swap(lower, upper);
+      if (cmp->Compare(lower, upper) == 0) continue;
+      ASSERT_OK(db->DeleteRange(WriteOptions(), cf, lower, upper));
+      auto begin = model->lower_bound(lower);
+      while (begin != model->end() && cmp->Compare(begin->first, upper) < 0) {
+        begin = model->erase(begin);
+      }
+    } else {
+      ASSERT_OK(db->Flush(FlushOptions(), cf));
+    }
+    if (step % 41 == 40) {
+      ASSERT_OK(db->Flush(FlushOptions(), cf));
+    }
+    if (step % 311 == 310 && engine != nullptr) {
+      ASSERT_OK(engine->WaitForCompactionDrain(30000));
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), cf));
+  if (engine != nullptr) {
+    ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  }
+}
+
+// Randomized Put/Delete/DeleteRange/Flush on a real on-disk DB, checking
+// every read surface after each phase including a snapshot pinned before the
+// tombstones were written.
+TEST(EpochNewPathTest, RealDbRangeReadDifferentialWithTombstones) {
+  const std::string path = TestPath("range_read_differential");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 32 << 10;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  const Comparator* cmp = BytewiseComparator();
+
+  std::vector<std::string> keys;
+  for (int i = 0; i < 256; ++i) {
+    keys.push_back(std::string(1, static_cast<char>(i)) + "-key");
+  }
+  RangeModel model((RangeModelCmp{cmp}));
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i % 2 == 0) {
+      const std::string value = "seed-" + std::to_string(i);
+      ASSERT_OK(db->Put(WriteOptions(), keys[i], value));
+      model[keys[i]] = value;
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+
+  const Snapshot* snap = db->GetSnapshot();
+  const RangeModel snap_model = model;
+
+  std::mt19937 rng(0x5eed);
+  ApplyRandomRangeOps(db.get(), db->DefaultColumnFamily(), engine, cmp, &model,
+                      keys, keys, &rng, 1500, "random phase 1");
+  VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp, model, keys,
+                          ReadOptions(), "phase 1 current");
+  {
+    ReadOptions snap_ro;
+    snap_ro.snapshot = snap;
+    VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp,
+                            snap_model, keys, snap_ro, "phase 1 snapshot");
+  }
+  db->ReleaseSnapshot(snap);
+
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp, model, keys,
+                          ReadOptions(), "after reopen");
+  ApplyRandomRangeOps(db.get(), db->DefaultColumnFamily(), engine, cmp, &model,
+                      keys, keys, &rng, 1200, "random phase 2");
+  VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp, model, keys,
+                          ReadOptions(), "phase 2 current");
+
+  db.reset();
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp, model, keys,
+                          ReadOptions(), "final reopen");
+}
+
+// Same differential on the GaussDB gate (structured comparator + router):
+// range tombstones, iterators and range queries must stay correct and no
+// synthetic route boundary may ever reach the packed-key comparator.
+TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
+  const std::string path = TestPath("gaussdb_strict_range_differential");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  const Comparator* cmp = IndexTupleLikeComparator::Get();
+  IndexTupleLikeComparator::ResetViolations();
+
+  const uint32_t db_ids[] = {0, 17, 63, 64, 127, 128, 191, 192, 255};
+  std::vector<std::string> keys;
+  for (uint32_t db_id : db_ids) {
+    for (uint32_t table_id : {7u, 8u}) {
+      for (int row = 0; row < 6; ++row) {
+        keys.push_back(
+            GaussdbIndexKey(db_id, table_id, "row-" + std::to_string(row)));
+      }
+    }
+  }
+  std::vector<std::string> range_candidates = keys;
+  for (uint32_t db_id : db_ids) {
+    range_candidates.push_back(GaussdbIndexKey(db_id, 0, ""));
+    range_candidates.push_back(GaussdbIndexKey(db_id, 7, ""));
+    range_candidates.push_back(GaussdbIndexKey(db_id + 1, 0, ""));
+  }
+  RangeModel model((RangeModelCmp{cmp}));
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i % 3 != 2) {
+      const std::string value = "seed-" + std::to_string(i);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], keys[i], value));
+      model[keys[i]] = value;
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+
+  std::mt19937 rng(0x6a55);
+  ApplyRandomRangeOps(db.get(), handles[1], engine, cmp, &model, keys,
+                      range_candidates, &rng, 1500, "strict phase 1");
+  VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
+                          "strict phase 1");
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
+                          "strict after reopen");
+  ApplyRandomRangeOps(db.get(), handles[1], engine, cmp, &model, keys,
+                      range_candidates, &rng, 1000, "strict phase 2");
+  VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
+                          "strict phase 2");
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
 }
 
 }  // namespace

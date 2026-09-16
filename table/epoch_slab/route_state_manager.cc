@@ -5,22 +5,6 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
-uint64_t RouteStateManager::RequiredCapacityFor(uint64_t unique_keys,
-                                                uint32_t load_factor_pct) {
-  if (load_factor_pct == 0) load_factor_pct = 90;
-  return (unique_keys * 100 + load_factor_pct - 1) / load_factor_pct;
-}
-
-uint64_t RouteStateManager::RoundUpCapacity(uint64_t required) const {
-  uint64_t tier = env_.initial_capacity == 0 ? 65536 : env_.initial_capacity;
-  const uint64_t factor = env_.growth_factor == 0 ? 2 : env_.growth_factor;
-  while (tier < required) {
-    if (tier > (1ull << 62) / factor) return tier;
-    tier *= factor;
-  }
-  return tier;
-}
-
 uint64_t RouteStateManager::NextGrowCapacity(uint64_t current_capacity) const {
   const uint64_t factor = env_.growth_factor == 0 ? 2 : env_.growth_factor;
   if (current_capacity == 0) {
@@ -28,11 +12,6 @@ uint64_t RouteStateManager::NextGrowCapacity(uint64_t current_capacity) const {
   }
   if (current_capacity > (1ull << 62) / factor) return current_capacity;
   return current_capacity * factor;
-}
-
-uint64_t RouteStateManager::BuildCapacityFor(uint64_t unique_keys) const {
-  return RoundUpCapacity(
-      RequiredCapacityFor(unique_keys, env_.target_load_factor_pct));
 }
 
 uint64_t RouteStateManager::ShrinkTargetCapacity(uint64_t current_capacity,
@@ -51,33 +30,6 @@ uint64_t RouteStateManager::ShrinkTargetCapacity(uint64_t current_capacity,
   }
   const uint64_t target = std::max<uint64_t>(c0, current_capacity / 2);
   return target < current_capacity ? target : 0;
-}
-
-RouteStateStats RouteStateManager::EstimateStats(
-    const std::vector<std::shared_ptr<const RouteState>>& states) const {
-  RouteStateStats stats;
-  stats.routes = states.size();
-  for (const auto& state : states) {
-    if (state == nullptr) continue;
-    const RouteProjection* projection = state->projection.get();
-    if (projection == nullptr) continue;
-    if (projection->cuckoo != nullptr) {
-      stats.entries += projection->cuckoo->NumEntries();
-      stats.cuckoo_slot_bytes += projection->cuckoo->SlotBytes();
-      stats.resident_capacity += projection->capacity;
-    }
-    if (projection->dirty_buckets != nullptr) {
-      stats.dirty_buckets += projection->dirty_buckets->PopCount();
-    }
-    switch (projection->trust) {
-      case RouteTrustState::kAvailable: ++stats.routes_available; break;
-      case RouteTrustState::kPartiallyUntrusted:
-        ++stats.routes_partially_untrusted;
-        break;
-      case RouteTrustState::kUntrusted: ++stats.routes_untrusted; break;
-    }
-  }
-  return stats;
 }
 
 }  // namespace epoch

@@ -499,7 +499,7 @@ Status BuildTableMulti(
     const std::vector<bool>* lane_emit_route_side_block,
     const std::vector<size_t>* lane_rollover,
     CompactionRangeDelAggregator* seeded_range_del_agg,
-    BuildTableMultiPhases* phases) {
+    BuildTableMultiPhases* phases, const Compaction* compaction) {
   const auto temp_now = [] { return std::chrono::steady_clock::now(); };
   const auto temp_ns = [](const auto& a, const auto& b) {
     return static_cast<uint64_t>(
@@ -563,12 +563,20 @@ Status BuildTableMulti(
   const std::atomic<bool> canceled{false};
   const auto temp_seek_begin = temp_now();
   iter->SeekToFirst();
+  // preserve_time_min_seqno is pinned to 0 so a bottommost epoch merge never
+  // rewrites a record's sequence number to 0. Seqno zeroing is a native
+  // space optimization; the epoch route evidence (locator generations, range
+  // plane watermarks, bottom key ranges) assumes sequences stay monotone,
+  // and a zeroed record is indistinguishable from "no sequence" during
+  // snapshot arbitration (observed as snapshot reads dropping the only
+  // snapshot-visible version).
   CompactionIterator c_iter(
       iter, ucmp, &merge, kMaxSequenceNumber, &snapshots,
       earliest_write_conflict_snapshot, job_snapshot, snapshot_checker,
       db_options.env, false, true, range_del_agg, nullptr,
       ioptions.allow_data_in_errors, ioptions.enforce_single_del_contracts,
-      canceled, nullptr, nullptr, nullptr, db_options.info_log, nullptr);
+      canceled, compaction, nullptr, nullptr, db_options.info_log, nullptr,
+      /*preserve_time_min_seqno=*/0);
   c_iter.SeekToFirst();
   const auto temp_loop_begin = temp_now();
   uint64_t temp_records = 0;

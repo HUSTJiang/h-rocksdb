@@ -580,11 +580,11 @@ Status MemTableList::TryInstallMemtableFlushResults(
         bool epoch_finalized = false;
         Status finalize_status;
         if (epoch_finalize_hook_ != nullptr) {
-          // Final epoch install transaction for this batch: enter the writer
-          // gate, finalize every attached flush delta in memtable commit
-          // order against the latest committed snapshot and encode the
-          // Manifest records into the edits (docs/
-          // epoch_publication_consistency.md section 6.4).
+          // Validation-only epoch preflight for this batch: every attached
+          // flush delta is checked against the latest committed snapshot
+          // before the MANIFEST write. The snapshot mutation itself happens
+          // inside LogAndApply through the native install hook (docs/
+          // epoch_simple_unified_design.md section 8).
           finalize_status = epoch_finalize_hook_(edit_list);
           epoch_finalized = true;
         }
@@ -606,9 +606,15 @@ Status MemTableList::TryInstallMemtableFlushResults(
                                         log_buffer, to_delete, mu);
         }
         if (epoch_finalized) {
-          // Publish once on success, drop the private candidate on failure,
-          // and always exit the writer gate.
-          epoch_after_commit_hook_(finalize_status.ok() ? s : finalize_status);
+          // The native install hook applies/commits the epoch deltas inside
+          // LogAndApply. The outcome hook tells us whether a failure was
+          // produced and rolled back by the epoch hook: such a failure is not
+          // a fatal background error (the memtables were restored and the
+          // retry was queued), exactly like the historical finalize contract.
+          const Status outcome = finalize_status.ok() ? s : finalize_status;
+          if (epoch_after_commit_hook_(outcome)) {
+            s = Status::OK();
+          }
         }
       } else {
         // If write_edit is false (e.g: successful mempurge),

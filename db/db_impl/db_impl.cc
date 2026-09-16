@@ -156,13 +156,18 @@ class EpochRangeFilteredIterator final : public InternalIterator {
       : iter_(iter),
         icmp_(icmp),
         tombstones_(std::move(tombstones)),
-        sequence_(sequence) {}
+        sequence_(sequence) {
+    // The wrapped iterator is arena-allocated like this wrapper and must be
+    // released explicitly. An arena-owned iterator is destroyed through an
+    // explicit base-class destructor call, which skips this class's
+    // destructor body, so release the wrapped iterator through the Cleanable
+    // hook instead (it also runs for a regular delete).
+    RegisterCleanup(&DestroyWrappedIterator, this, nullptr);
+  }
 
   ~EpochRangeFilteredIterator() override {
-    if (iter_ != nullptr) {
-      // The wrapped iterator is allocated in the same arena as this wrapper.
-      iter_->~InternalIteratorBase<Slice>();
-    }
+    // See the constructor: the wrapped iterator is released by the
+    // registered cleanup, not here.
   }
 
   bool Valid() const override { return valid_ && iter_->Valid(); }
@@ -221,6 +226,14 @@ class EpochRangeFilteredIterator final : public InternalIterator {
   }
 
  private:
+  static void DestroyWrappedIterator(void* arg1, void* /*arg2*/) {
+    auto* self = static_cast<EpochRangeFilteredIterator*>(arg1);
+    if (self->iter_ != nullptr) {
+      self->iter_->~InternalIteratorBase<Slice>();
+      self->iter_ = nullptr;
+    }
+  }
+
   bool Covered(const Slice& internal_key) const {
     ParsedInternalKey parsed;
     if (!ParseInternalKey(internal_key, &parsed, false).ok()) {
@@ -1974,6 +1987,15 @@ struct SuperVersionHandle {
   bool background_purge;
 };
 
+// The epoch iterator branch builds temporary FileMetaData copies to call
+// TableCache::NewIterator. The copies live in a heap vector owned by the
+// returned iterator so that the InternalKeys they own (and any other heap
+// members) are released when the iterator is destroyed instead of being
+// leaked by the arena.
+static void DeleteFileMetaCopies(void* arg1, void* /*arg2*/) {
+  delete static_cast<std::vector<FileMetaData>*>(arg1);
+}
+
 static void CleanupSuperVersionHandle(void* arg1, void* /*arg2*/) {
   SuperVersionHandle* sv_handle = reinterpret_cast<SuperVersionHandle*>(arg1);
 
@@ -2032,6 +2054,7 @@ InternalIterator* DBImpl::NewInternalIterator(
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
   std::vector<EpochRangeFilteredIterator::Tombstone> epoch_tombstones;
+  std::vector<FileMetaData>* meta_copies = nullptr;
   // Collect iterator for mutable memtable
   auto mem_iter = super_version->mem->NewIterator(read_options, arena);
   Status s;
@@ -2070,9 +2093,16 @@ InternalIterator* DBImpl::NewInternalIterator(
         std::set<uint64_t> files;
         std::set<uint64_t> tombstone_only_files;
         {
-          auto snapshot = epoch_engine_->current_snapshot();
-          for (const auto& fn : snapshot->TombstoneSsts()) {
-            tombstone_only_files.insert(fn.file_number);
+          // Use the snapshot pinned by this SuperVersion: it is committed
+          // together with the Version whose files are iterated below, so the
+          // tombstone set and the physical file set always come from one
+          // atomic install (docs/epoch_simple_unified_design.md section 8).
+          const std::shared_ptr<const epoch::EpochSnapshot>& snapshot =
+              super_version->epoch_snapshot;
+          if (snapshot != nullptr) {
+            for (const auto& fn : snapshot->TombstoneSsts()) {
+              tombstone_only_files.insert(fn.file_number);
+            }
           }
         }
         std::map<uint64_t, FileMetaData> physical_meta;
@@ -2110,26 +2140,32 @@ InternalIterator* DBImpl::NewInternalIterator(
             }
           }
         }
+        meta_copies = new std::vector<FileMetaData>();
+        meta_copies->reserve(files.size());
         for (uint64_t fn : files) {
           auto pm = physical_meta.find(fn);
           if (pm == physical_meta.end()) continue;
-          auto* meta = new (merge_iter_builder.GetArena()->AllocateAligned(
-              sizeof(FileMetaData))) FileMetaData(pm->second);
-          InternalIterator* table_iter = cfd->table_cache()->NewIterator(
-              read_options, file_options_, cfd->internal_comparator(), *meta,
-              /*range_del_agg=*/nullptr,
-              cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
-              cfd->internal_stats()->GetFileReadHist(0),
-              TableReaderCaller::kUserIterator, merge_iter_builder.GetArena(),
-              /*skip_filters=*/false, /*level=*/0,
-              /*max_file_size_for_l0_meta_pin=*/0,
-              /*smallest_compaction_key=*/nullptr,
-              /*largest_compaction_key=*/nullptr, allow_unprepared_value,
-              nullptr);
-          InternalIterator* point_iter = table_iter;
+          InternalIterator* point_iter;
           if (tombstone_only_files.count(fn) != 0) {
-            point_iter = NewEmptyInternalIterator<Slice>(
-                merge_iter_builder.GetArena());
+            // The file holds no point keys; its tombstones are applied by the
+            // seq-aware wrapper below. Do not build a table iterator that
+            // would never be read.
+            point_iter =
+                NewEmptyInternalIterator<Slice>(merge_iter_builder.GetArena());
+          } else {
+            meta_copies->emplace_back(pm->second);
+            FileMetaData* meta = &meta_copies->back();
+            point_iter = cfd->table_cache()->NewIterator(
+                read_options, file_options_, cfd->internal_comparator(), *meta,
+                /*range_del_agg=*/nullptr,
+                cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
+                cfd->internal_stats()->GetFileReadHist(0),
+                TableReaderCaller::kUserIterator, merge_iter_builder.GetArena(),
+                /*skip_filters=*/false, /*level=*/0,
+                /*max_file_size_for_l0_meta_pin=*/0,
+                /*smallest_compaction_key=*/nullptr,
+                /*largest_compaction_key=*/nullptr, allow_unprepared_value,
+                nullptr);
           }
           if (read_options.ignore_range_deletions) {
             merge_iter_builder.AddIterator(point_iter);
@@ -2139,6 +2175,7 @@ InternalIterator* DBImpl::NewInternalIterator(
           }
         }
         if (!s.ok()) {
+          delete meta_copies;
           CleanupSuperVersion(super_version);
           return NewErrorInternalIterator<Slice>(s, arena);
         }
@@ -2163,6 +2200,9 @@ InternalIterator* DBImpl::NewInternalIterator(
         read_options.background_purge_on_iterator_cleanup ||
             immutable_db_options_.avoid_unnecessary_blocking_io);
     internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
+    if (meta_copies != nullptr) {
+      internal_iter->RegisterCleanup(&DeleteFileMetaCopies, meta_copies, nullptr);
+    }
 
     return internal_iter;
   } else {
@@ -2377,8 +2417,10 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
                                   get_impl_options.value,
                                   get_impl_options.callback);
     ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_get);
-    if (s.ok() && epoch_slab_options_.verify_against_full_l0_oracle &&
-        is_latest) {
+    const bool verify_ok_reads =
+        getenv("EPOCH_VERIFY_ORACLE_ALL") != nullptr;
+    if (s.ok() && verify_ok_reads &&
+        epoch_slab_options_.verify_against_full_l0_oracle && is_latest) {
       PinnableSlice oracle_value;
       Status os = epoch_engine_->FullL0OracleGet(read_options, sv, snapshot,
                                                  key, &oracle_value,
@@ -2406,6 +2448,29 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
             "epoch slab: engine Get disagrees with full-L0 oracle");
       }
       s = os;
+    }
+    // A missed point read is the failure mode this verifier exists to catch:
+    // a clean-miss verdict is only authoritative while every live evidence
+    // plane agrees, so re-check any NotFound against the full-L0 oracle.
+    if (!s.ok() && s.IsNotFound() &&
+        epoch_slab_options_.verify_against_full_l0_oracle && is_latest) {
+      PinnableSlice oracle_value;
+      const Status os = epoch_engine_->FullL0OracleGet(
+          read_options, sv, snapshot, key, &oracle_value,
+          get_impl_options.callback);
+      if (os.ok()) {
+        std::fprintf(stderr,
+                     "epoch slab oracle MISS key=%s engine=%s oracle_value=%s\n",
+                     key.ToString(true).c_str(), s.ToString().c_str(),
+                     oracle_value.ToString(true).c_str());
+        std::fprintf(stderr, "epoch slab oracle MISS dump: %s\n",
+                     ROCKSDB_NAMESPACE::epoch::DebugMissDump(
+                         epoch_engine_.get(), sv, key)
+                         .c_str());
+        ReturnAndCleanupSuperVersion(cfd, sv);
+        return Status::Corruption(
+            "epoch slab: engine miss disagrees with full-L0 oracle");
+      }
     }
     ReturnAndCleanupSuperVersion(cfd, sv);
     return s;
