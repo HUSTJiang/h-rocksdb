@@ -32,7 +32,7 @@
 namespace ROCKSDB_NAMESPACE {
 
 namespace epoch {
-struct FlushEpochDelta;
+class EpochDelta;
 }  // namespace epoch
 
 // Tag numbers for serialized VersionEdit.  These numbers are written to
@@ -529,18 +529,17 @@ class VersionEdit {
     return route_capacity_;
   }
 
-  // ---- Epoch flush delta (process-internal attachment only) ----
-  // The immutable FlushEpochDelta produced by
-  // EpochFlushContext::BuildAndStage() rides on the flush's memtable edit
-  // until the committing thread finalizes it inside the epoch writer gate
-  // (docs/epoch_publication_consistency.md sections 6.4 and 6.5). It is
-  // deliberately NOT a Manifest-encoded field.
-  void SetEpochFlushDelta(
-      std::shared_ptr<epoch::FlushEpochDelta> delta) {
-    epoch_flush_delta_ = std::move(delta);
+  // ---- Epoch delta (process-internal attachment only) ----
+  // The immutable delta produced by the epoch worker (flush, compaction,
+  // route reset, rebuild) rides on the transaction's VersionEdit until the
+  // native install hook applies it inside VersionSet::ProcessManifestWrites
+  // (docs/epoch_simple_unified_design.md section 8). It is deliberately NOT a
+  // Manifest-encoded field.
+  void SetEpochDelta(std::shared_ptr<epoch::EpochDelta> delta) {
+    epoch_delta_ = std::move(delta);
   }
-  const std::shared_ptr<epoch::FlushEpochDelta>& GetEpochFlushDelta() const {
-    return epoch_flush_delta_;
+  const std::shared_ptr<epoch::EpochDelta>& GetEpochDelta() const {
+    return epoch_delta_;
   }
 
   // Delete the specified table file from the specified level.
@@ -883,7 +882,7 @@ class VersionEdit {
   std::string epoch_config_;
   bool has_route_capacity_ = false;
   epoch::RouteCapacityMap route_capacity_;
-  std::shared_ptr<epoch::FlushEpochDelta> epoch_flush_delta_;
+  std::shared_ptr<epoch::EpochDelta> epoch_delta_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

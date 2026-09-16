@@ -75,7 +75,6 @@ class CapacityToken {
   CapacityToken& operator=(const CapacityToken&) = delete;
 
   uint64_t capacity() const { return capacity_; }
-  uint64_t route() const { return route_; }
   CapacityAccount account() const {
     return account_.load(std::memory_order_relaxed);
   }
@@ -180,7 +179,6 @@ class CapacityCoordinator
     std::lock_guard<std::mutex> lock(mu_);
     return resident_ + build_ + retired_;
   }
-  const CapacityWatermarks& watermarks() const { return watermarks_; }
 
   // Watermark predicates (docs section 7.4). Watermark events only wake a
   // monitor; they never mutate route state by themselves.
@@ -193,14 +191,6 @@ class CapacityCoordinator
     std::lock_guard<std::mutex> lock(mu_);
     return resident_ + build_ + retired_ <
            LimitAtPercent(watermarks_.eviction_target_pct);
-  }
-  // True when a proactive build of `capacity` would keep the accounted total
-  // within the rebuild limit (docs section 7.4).
-  bool WithinRebuildLimit(uint64_t capacity) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    const uint64_t accounted = resident_ + build_ + retired_;
-    const uint64_t bound = LimitAtPercent(watermarks_.rebuild_limit_pct);
-    return accounted <= bound && capacity <= bound - accounted;
   }
 
  private:

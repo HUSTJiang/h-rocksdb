@@ -99,12 +99,7 @@ inline SlabKeyHash SlabHash(const Slice& cfid_user_key, uint64_t seed) {
   return SlabKeyHash{h, m};
 }
 
-// Tag derivation modes.
-enum class SlabTagMode {
-  kAligned16,  // tag spans the full aligned 16-bit field
-};
-
-inline uint16_t TagFromHigh64(uint64_t high64, SlabTagMode /*mode*/) {
+inline uint16_t TagFromHigh64(uint64_t high64) {
   // Top 16 bits of the XXH3-128 hash: uniform over the whole aligned
   // 16-bit field. Zero is folded away by the caller (empty-slot marker).
   return static_cast<uint16_t>(high64 >> 48);
@@ -114,7 +109,7 @@ inline uint16_t TagFromHigh64(uint64_t high64, SlabTagMode /*mode*/) {
 // (G3-1): the tag with zero folded to one, so the all-zero slot keeps
 // meaning "empty" and every stored fingerprint is a valid placement input.
 inline uint16_t HandleFingerprint(uint64_t high64) {
-  const uint16_t fp = TagFromHigh64(high64, SlabTagMode::kAligned16);
+  const uint16_t fp = TagFromHigh64(high64);
   return fp == 0 ? 1 : fp;
 }
 

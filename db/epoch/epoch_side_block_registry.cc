@@ -61,16 +61,16 @@ Status EpochSideBlockRegistry::FinalizeSections(
     if (is_flush_output) {
       const Handle h = ClaimHandleLocked(
           file_number, static_cast<uint16_t>(section.route));
+      // Handle retirement on file death (docs section 9) makes exhaustion
+      // structurally impossible: active handles equal live point SSTs, far
+      // below the 8-bit namespace. The assert is the debug-build safety net;
+      // a release build still fails the build rather than publishing an
+      // unowned point image.
       if (h == kHandleNull) {
-        // Flush is the sole lifecycle-enter boundary. A missing claim is a
-        // capacity/frozen-route failure, not dirty evidence: publishing an
-        // SST without its point handles would make recovery unable to adopt
-        // the enter operation. Abort the build so the caller can retry after
-        // capacity/rebase progress, while leaving the old projection intact.
-        return Status::Aborted("route side: flush handle claim failed");
-      } else {
-        for (auto& r : section.points) r.handle_code = EncodeHandleCode(h);
+        assert(false && "flush handle namespace exhausted");
+        return Status::Corruption("route side: flush handle exhausted");
       }
+      for (auto& r : section.points) r.handle_code = EncodeHandleCode(h);
     } else {
       auto& dirty = dirty_by_route[section.route];
       std::vector<RouteSidePointRecord> resolved;
@@ -109,13 +109,13 @@ Status EpochSideBlockRegistry::FinalizeSections(
       if (probe_witness != kHandleNull) {
         section_handle = ClaimHandleLocked(
             file_number, static_cast<uint16_t>(section.route));
-        if (section_handle == kHandleNull) {
-          // Namespace exhaustion: keep the sealed evidence publishable with
-          // the probed witness instead of dropping the point section. The
-          // registry reserves the exclusive image again after the next
-          // rebase/GC; this degraded path never changes read correctness.
-          section_handle = probe_witness;
-        }
+        // Namespace exhaustion: emit the sealed evidence as dirty/omitted
+        // records instead of borrowing the probed witness handle. Reusing a
+        // live file's handle would make two live SSTs share it, and a later
+        // sink retiring the handle would clear resident entries of keys whose
+        // newest records live in the other file (authoritative false miss).
+        // The registry reserves an exclusive image again after the next
+        // rebase/GC; dirty records stay correct through the fallback path.
       }
       for (auto& record : section.points) {
         if (section_handle != kHandleNull) {
@@ -165,48 +165,52 @@ Status EpochSideBlockRegistry::SplitRange(
     return Status::Corruption("route side: partition map unavailable");
   }
   const PartitionMap& map = *deps_.partition_map;
+  // Route boundaries are synthetic prefix-domain strings, not stored CF keys.
+  // Compare them bytewise against the route keys of the tombstone endpoints
+  // (the same domain AssignBottom routes in); handing them to the user
+  // comparator is invalid for structured comparators (for example GaussDB's
+  // packed-key comparator asserts on short keys).
+  const std::string begin_route = map.RouteKeyFor(begin).ToString();
+  const std::string end_route = map.RouteKeyFor(end).ToString();
+  auto le = [](const Slice& a, const std::string& b) {
+    return a.compare(Slice(b)) <= 0;
+  };
+  auto ge = [](const Slice& a, const std::string& b) {
+    return a.compare(Slice(b)) >= 0;
+  };
   for (uint64_t route = 0; route < map.BottomRangeCount(); ++route) {
     const KeyRange& kr = map.BottomRange(route);
-    const Comparator* cmp = deps_.user_comparator;
     // The route is entirely at/after the tombstone end only when it has a
     // lower bound to compare against; the route is entirely before the
     // tombstone begin only when it has an upper bound. Guarding these with
     // the opposite flag reads the empty placeholder of an open-ended range
     // (last route has no largest, first route has no smallest) and wrongly
     // drops the route: an open-ended last route must never be skipped.
-    const bool before =
-        kr.has_smallest && cmp->Compare(end, Slice(kr.smallest)) <= 0;
+    const bool before = kr.has_smallest && le(Slice(end_route), kr.smallest);
     const bool after =
-        kr.has_largest && cmp->Compare(begin, Slice(kr.largest_exclusive)) >= 0;
+        kr.has_largest && ge(Slice(begin_route), kr.largest_exclusive);
     if (before || after) continue;
-    std::string start = begin.ToString();
-    std::string finish = end.ToString();
-    if (kr.has_smallest && cmp->Compare(Slice(start), Slice(kr.smallest)) < 0)
-      start = kr.smallest;
-    if (kr.has_largest &&
-        cmp->Compare(Slice(finish), Slice(kr.largest_exclusive)) > 0)
-      finish = kr.largest_exclusive;
-    if (cmp->Compare(Slice(start), Slice(finish)) >= 0) continue;
+    const bool at_left = kr.has_smallest && le(Slice(begin_route), kr.smallest);
+    const bool at_right =
+        kr.has_largest && ge(Slice(end_route), kr.largest_exclusive);
+    // Only real tombstone endpoints are persisted: when a side is clipped by
+    // the route boundary the shape records that fact, and the synthetic
+    // boundary itself never enters a stored fragment.
     RouteSideRangeRecord f;
     f.route = route;
     f.sequence = sequence;
-    const bool at_left = kr.has_smallest &&
-                         cmp->Compare(Slice(start), Slice(kr.smallest)) == 0;
-    const bool at_right =
-        kr.has_largest &&
-        cmp->Compare(Slice(finish), Slice(kr.largest_exclusive)) == 0;
     if (at_left && at_right) {
       f.shape = RouteSideRangeShape::kFullRoute;
     } else if (at_left) {
       f.shape = RouteSideRangeShape::kPrefix;
-      f.end = finish;
+      f.end = end.ToString();
     } else if (at_right) {
       f.shape = RouteSideRangeShape::kSuffix;
-      f.start = start;
+      f.start = begin.ToString();
     } else {
       f.shape = RouteSideRangeShape::kInterior;
-      f.start = start;
-      f.end = finish;
+      f.start = begin.ToString();
+      f.end = end.ToString();
     }
     fragments->push_back(std::move(f));
   }
@@ -260,27 +264,10 @@ Handle EpochSideBlockRegistry::ClaimHandleLocked(uint64_t file_number,
     }
     ++cursor;
   }
-  // Namespace exhaustion: no handle can be issued. The caller omits the
-  // route's live entries (+ dirty + counters); the install then allocates
-  // while recovery rebuilds omitted keys from live SST evidence.
+  // Namespace exhaustion: no handle can be issued. The caller publishes the
+  // route's evidence in the dirty/omitted form (or refuses a flush output and
+  // lets the caller degrade it) while a later rebase restores the namespace.
   return kHandleNull;
-}
-
-void EpochSideBlockRegistry::PeekAdoption(
-    uint64_t route, const std::vector<uint64_t>& files,
-    std::map<uint64_t, Handle>* preclaimed, std::set<Handle>* reserved) {
-  preclaimed->clear();
-  reserved->clear();
-  std::lock_guard<std::mutex> l(mu_);
-  const auto oit = outstanding_.find(route);
-  if (oit != outstanding_.end()) *reserved = oit->second;
-  for (uint64_t file_number : files) {
-    const auto fit = claims_.find(file_number);
-    if (fit == claims_.end()) continue;
-    const auto rit = fit->second.find(static_cast<uint16_t>(route));
-    if (rit == fit->second.end()) continue;
-    (*preclaimed)[file_number] = rit->second;
-  }
 }
 
 void EpochSideBlockRegistry::ConsumeClaims(
@@ -294,7 +281,6 @@ void EpochSideBlockRegistry::ConsumeClaims(
     const auto rit = fit->second.find(r);
     if (rit == fit->second.end()) continue;
     if (oit != outstanding_.end()) oit->second.erase(rit->second);
-    ++counters_.consumed_claims;
     fit->second.erase(rit);
     if (fit->second.empty()) claims_.erase(fit);
   }
@@ -303,13 +289,8 @@ void EpochSideBlockRegistry::ConsumeClaims(
   }
 }
 
-bool EpochSideBlockRegistry::HasOutstandingClaims(uint64_t route) {
+void EpochSideBlockRegistry::ReleaseFile(uint64_t file_number) {
   std::lock_guard<std::mutex> l(mu_);
-  const auto oit = outstanding_.find(route);
-  return oit != outstanding_.end() && !oit->second.empty();
-}
-
-void EpochSideBlockRegistry::ReleaseFile(uint64_t file_number) {  std::lock_guard<std::mutex> l(mu_);
   const auto fit = claims_.find(file_number);
   if (fit == claims_.end()) return;
   for (const auto& rc : fit->second) {
@@ -320,7 +301,6 @@ void EpochSideBlockRegistry::ReleaseFile(uint64_t file_number) {  std::lock_guar
     }
   }
   claims_.erase(fit);
-  ++counters_.released_files;
 }
 
 void EpochSideBlockRegistry::NoteAdopted(uint64_t route, Handle handle) {
@@ -328,11 +308,6 @@ void EpochSideBlockRegistry::NoteAdopted(uint64_t route, Handle handle) {
   std::lock_guard<std::mutex> l(mu_);
   uint64_t& floor = floor_[route];
   floor = std::max(floor, static_cast<uint64_t>(handle) + 1);
-}
-
-EpochSideBlockRegistry::Counters EpochSideBlockRegistry::counters() const {
-  std::lock_guard<std::mutex> l(mu_);
-  return counters_;
 }
 
 }  // namespace epoch

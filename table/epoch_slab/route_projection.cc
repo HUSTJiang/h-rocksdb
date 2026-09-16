@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <unordered_set>
@@ -310,8 +311,27 @@ Status FreshRouteProjectionBuilder::Build(
       return Status::Corruption("route projection: invalid selected location");
     }
     auto inserted = current.emplace(handle, std::make_pair(selected.order, file));
-    if (!inserted.second && selected.order < inserted.first->second.first) {
-      inserted.first->second = std::make_pair(selected.order, file);
+    if (!inserted.second) {
+      // Two live files of one route must never carry the same handle: a later
+      // sink retires the (shared) handle from the locator and can then clear
+      // the resident entry of a key whose newest record lives in the other
+      // live file, producing a false authoritative miss. Diagnostic only
+      // (env-gated, off in production), retained to catch a regression of the
+      // claim lifetime contract.
+      if (inserted.first->second.second != file &&
+          getenv("EPOCH_VERIFY_HANDLE_EXCLUSIVE") != nullptr) {
+        std::fprintf(
+            stderr,
+            "epoch handle exclusivity violation: route=%llu handle=%u "
+            "files=%llu,%llu\n",
+            static_cast<unsigned long long>(route),
+            static_cast<unsigned>(handle),
+            static_cast<unsigned long long>(inserted.first->second.second),
+            static_cast<unsigned long long>(file));
+      }
+      if (selected.order < inserted.first->second.first) {
+        inserted.first->second = std::make_pair(selected.order, file);
+      }
     }
     max_handle = std::max(max_handle, handle);
     increments.push_back(handle);

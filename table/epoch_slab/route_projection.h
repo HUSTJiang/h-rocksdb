@@ -32,23 +32,10 @@ struct RouteRangeEvidence {
     uint64_t sequence = 0;
   };
   std::vector<Fragment> fragments;
-  // Lookup order is a derived, immutable view. It is kept separate from
-  // `fragments` so the latter remains the exact SST evidence ordering while
-  // latest-read queries can seek by predecessor instead of scanning every
-  // route fragment.
-  std::vector<Fragment> lookup_fragments;
   bool complete = true;
 
   uint64_t CoveringSequence(const Slice& key, const Comparator& ucmp,
                             uint64_t snapshot) const;
-};
-
-struct RoutePointOperation {
-  uint16_t fingerprint = 0;
-  uint16_t aux = 0;
-  Handle handle = kHandleNull;
-  uint64_t file_number = 0;
-  bool point_tombstone = false;
 };
 
 // Immutable location plane paired with the route-local Cuckoo evidence. It
@@ -56,9 +43,6 @@ struct RoutePointOperation {
 struct RouteLocationPlane {
   std::shared_ptr<const LocatorDirectory> locator;
   std::shared_ptr<const HandleRefTable> refs;
-  // Handles whose latest physical state is retired. This is bounded by the
-  // 8-bit handle namespace and is not a per-key structure.
-  std::vector<Handle> retired;
   bool complete = true;
 };
 
@@ -155,15 +139,12 @@ class RouteProjectionBuilder {
 
 class FreshRouteProjectionBuilder final : public RouteProjectionBuilder {
  public:
-  FreshRouteProjectionBuilder(uint32_t cf_id, uint64_t hash_seed,
+  FreshRouteProjectionBuilder(uint64_t hash_seed,
                               const Comparator* user_comparator)
-      : cf_id_(cf_id),
-        hash_seed_(hash_seed),
-        user_comparator_(user_comparator) {}
+      : hash_seed_(hash_seed), user_comparator_(user_comparator) {}
   Status Build(const std::vector<RouteProjectionInput>& inputs,
                std::shared_ptr<const RouteProjection>* output) override;
  private:
-  uint32_t cf_id_;
   uint64_t hash_seed_;
   const Comparator* user_comparator_ = nullptr;
 };
@@ -173,12 +154,11 @@ class FreshRouteProjectionBuilder final : public RouteProjectionBuilder {
 // ambiguous compact groups are marked dirty for sparse fresh repair.
 class DeltaRouteProjectionBuilder final : public RouteProjectionBuilder {
  public:
-  DeltaRouteProjectionBuilder(uint32_t cf_id, uint64_t hash_seed,
+  DeltaRouteProjectionBuilder(uint64_t hash_seed,
                               const Comparator* user_comparator,
                               std::shared_ptr<const RouteProjection> base,
                               uint64_t generation)
-      : cf_id_(cf_id),
-        hash_seed_(hash_seed),
+      : hash_seed_(hash_seed),
         user_comparator_(user_comparator),
         base_(std::move(base)),
         generation_(generation) {}
@@ -187,7 +167,6 @@ class DeltaRouteProjectionBuilder final : public RouteProjectionBuilder {
                std::shared_ptr<const RouteProjection>* output) override;
 
  private:
-  uint32_t cf_id_;
   uint64_t hash_seed_;
   const Comparator* user_comparator_ = nullptr;
   std::shared_ptr<const RouteProjection> base_;

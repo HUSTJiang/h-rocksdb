@@ -3,8 +3,8 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 //
-// Route-level handle -> physical file directory (docs/handle_locator_design.md
-// sections 4.2, 4.3 and 13.2).
+// Route-level handle -> physical file directory
+// (docs/epoch_simple_unified_design.md sections 1 and 9).
 //
 // The locator is a route-level map, not a per-key map:
 //   route locator[handle] = {file_number, locator_generation, state}
@@ -117,14 +117,6 @@ class LocatorDirectory {
     return chunk < kMaxChunks ? chunks_[chunk].get() : nullptr;
   }
 
-  uint64_t EstimatedBytes() const {
-    uint64_t bytes = sizeof(*this);
-    for (const auto& c : chunks_) {
-      if (c) bytes += sizeof(HandleLocatorEntry) * kChunkEntries;
-    }
-    return bytes;
-  }
-
   static const HandleLocatorEntry& kInvalidEntry() {
     static const HandleLocatorEntry invalid;
     return invalid;
@@ -168,11 +160,6 @@ class HandleRefTable {
                     const std::vector<Handle>& dec, HandleRefTable* out) const;
   Status ReleaseHandles(uint32_t new_size, const std::vector<Handle>& handles,
                         HandleRefTable* out) const;
-
-  uint64_t EstimatedBytes() const {
-    return sizeof(*this) +
-           (counts_ != nullptr ? counts_->size() * sizeof(uint32_t) : 0);
-  }
 
  private:
   // Index 0 is unused (handle 0 is null); counts_[h] is handle h's refs.

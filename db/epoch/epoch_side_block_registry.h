@@ -93,24 +93,9 @@ class EpochSideBlockRegistry : public RouteSideCollectorResolver {
 
   // ---- install-gate coordination (writer gate held) ----
 
-  // Copies this route's claims for `files` (file -> handle) plus the route's
-  // full outstanding-claim set (allocation exclusion) in one atomic
-  // snapshot. Borrow semantics: successful installs must ConsumeClaims;
-  // fallbacks and aborts leave the registry untouched.
-  void PeekAdoption(uint64_t route, const std::vector<uint64_t>& files,
-                    std::map<uint64_t, Handle>* preclaimed,
-                    std::set<Handle>* reserved);
   // Erases this route's claims for `files` after a successful install and
   // unmarks their handles as outstanding.
   void ConsumeClaims(uint64_t route, const std::vector<uint64_t>& files);
-  // True when `route` has at least one sealed-but-uninstalled claim.
-  // Namespace reassignments (rebase) must not run while this holds: sealed
-  // side-block bytes name the claimed handles, so a rebase would fork the
-  // online image from recovery replay (which validates recorded handles
-  // against the rebased cursor). The engine defers the rebase instead; the
-  // flush aborts through the existing retry machinery and succeeds once
-  // in-flight builds install.
-  bool HasOutstandingClaims(uint64_t route);
   // Erases every claim of `file` (abandoned build output). Cursor floors
   // stay monotonic.
   void ReleaseFile(uint64_t file_number);
@@ -118,17 +103,6 @@ class EpochSideBlockRegistry : public RouteSideCollectorResolver {
   // replay has no live claims; the floor keeps post-recovery fresh claims
   // above every adopted handle).
   void NoteAdopted(uint64_t route, Handle handle);
-
-  struct Counters {
-    uint64_t sealed_files = 0;
-    uint64_t claimed_handles = 0;
-    uint64_t probe_hits = 0;
-    uint64_t omitted_entries = 0;
-    uint64_t poisoned_files = 0;
-    uint64_t consumed_claims = 0;
-    uint64_t released_files = 0;
-  };
-  Counters counters() const;
 
  private:
   // Claims the lowest free handle for a file/route pair above the route's
@@ -142,7 +116,6 @@ class EpochSideBlockRegistry : public RouteSideCollectorResolver {
   std::map<uint64_t, std::set<Handle>> outstanding_;
   // Per-route recovery floor (max handle adopted from live SST side blocks + 1).
   std::map<uint64_t, uint64_t> floor_;
-  Counters counters_;
 };
 
 }  // namespace epoch

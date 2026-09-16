@@ -585,6 +585,16 @@ DEFINE_bool(epoch_gaussdb_route, false,
             "Epoch Slab: route keys by the GaussDB index-key metadata prefix "
             "(first 8 bytes = db_id + table_id, 4 bytes each).");
 
+DEFINE_int32(epoch_non_bottom_stages, 3,
+             "Epoch Slab: number of non-bottom stages H (stage0..stage H-1); "
+             "bottom route count = fanout^(H-1).");
+
+DEFINE_int32(epoch_compaction_leaf_group, 1,
+             "Epoch Slab: adjacent final leaves per leaf job (1 = one leaf "
+             "per job; 0 or 1 = engine default). Larger groups shrink the "
+             "conservative input span each job re-reads when inputs span "
+             "several leaves.");
+
 DEFINE_int32(cache_numshardbits, -1,
              "Number of shards for the block cache"
              " is 2 ** cache_numshardbits. Negative means use default settings."
@@ -4270,8 +4280,8 @@ class Benchmark {
                   wm.install_apply_scatter_ns / 1e6,
                   wm.install_apply_sink_ns / 1e6);
           fprintf(stdout,
-                  "epoch write install sink split resolve_ms=%.1f sinkloop_ms=%.1f\n",
-                  wm.install_resolve_ns / 1e6, wm.install_sinkloop_ns / 1e6);
+                  "epoch write install sink split sinkloop_ms=%.1f\n",
+                  wm.install_sinkloop_ns / 1e6);
           fprintf(stdout,
                   "epoch write cow levels=%llu pdirs=%llu plists=%llu "
                   "bottom=%llu route=%llu tomb=%llu evict=%llu "
@@ -5174,9 +5184,11 @@ class Benchmark {
       opts->epoch_slab_options.enable_epoch_system = true;
       opts->epoch_slab_options.enable_epoch_slab = true;
       opts->epoch_slab_options.fanout = 4;
-      // Benchmark topology: fanout=4 with three non-bottom stages
-      // (stage partitions 1-4-16, 16 bottom routes).
-      opts->epoch_slab_options.non_bottom_stages = 3;
+      // Benchmark topology: fanout=4 with FLAGS_epoch_non_bottom_stages
+      // non-bottom stages (stage partitions 1-4-16...; bottom route count =
+      // 4^(H-1)).
+      opts->epoch_slab_options.non_bottom_stages =
+          static_cast<uint32_t>(FLAGS_epoch_non_bottom_stages);
       // Benchmark the compaction implementation without an artificial pending
       // group throttle; L0 and epoch-window limits are handled by the compaction
       // scheduler itself and must not turn into writer stalls here.
@@ -5201,6 +5213,10 @@ class Benchmark {
       // output-size limit follows the same flag so compaction and flush
       // outputs stay aligned.
       opts->epoch_slab_options.target_file_size = FLAGS_target_file_size_base;
+      if (FLAGS_epoch_compaction_leaf_group > 0) {
+        opts->epoch_slab_options.epoch_compaction_leaf_group =
+            static_cast<uint32_t>(FLAGS_epoch_compaction_leaf_group);
+      }
       // Use the full 16-bit tag within the fixed 4 B/key retrieval budget.
       // The packed-12 layout creates avoidable false-positive direct hits,
       // which then pay the correctness fallback path on multi-layer reads.
@@ -5208,6 +5224,9 @@ class Benchmark {
       // Optional custom route sharder (docs 7.5.9).
       opts->epoch_slab_options.enable_gaussdb_route_router =
           FLAGS_epoch_gaussdb_route;
+      if (getenv("EPOCH_VERIFY_ORACLE") != nullptr) {
+        opts->epoch_slab_options.verify_against_full_l0_oracle = true;
+      }
     } else {
       opts->epoch_slab_options.enable_epoch_system = false;
       opts->epoch_slab_options.enable_epoch_slab = false;
@@ -5946,7 +5965,13 @@ class Benchmark {
             GenerateKeyFromInt(begin_num, FLAGS_num, &begin_key);
             GenerateKeyFromInt(begin_num + range_tombstone_width_, FLAGS_num,
                                &end_key);
-            if (use_blob_db_) {
+            // --reverse_key_bytes changes the bytewise key order relative to
+            // the numeric order, so the generated endpoints can come out
+            // inverted and the DB rejects such a range. Skip it
+            // deterministically for a given seed instead of failing the run.
+            if (begin_key.compare(end_key) >= 0) {
+              num_range_deletions--;
+            } else if (use_blob_db_) {
               // Stacked BlobDB
               s = db_with_cfh->db->DeleteRange(
                   write_options_, SelectColumnFamily(db_with_cfh, rand_num),
@@ -7580,7 +7605,9 @@ class Benchmark {
           GenerateKeyFromInt(begin_num, FLAGS_num, &begin_key);
           GenerateKeyFromInt(begin_num + range_tombstone_width_, FLAGS_num,
                              &end_key);
-          if (!db->DeleteRange(write_options_, GaussdbIndexOrDefault(db),
+          // See DoWrite: reverse key bytes can invert the bytewise order.
+          if (begin_key.compare(end_key) < 0 &&
+              !db->DeleteRange(write_options_, GaussdbIndexOrDefault(db),
                                begin_key, end_key)
                    .ok()) {
             fprintf(stderr, "deleterange error: %s\n", s.ToString().c_str());

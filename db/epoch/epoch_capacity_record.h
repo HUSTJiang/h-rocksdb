@@ -38,15 +38,5 @@ struct RouteCapacityRecord {
 // Last committed record per route, keyed by route id.
 using RouteCapacityMap = std::map<uint64_t, RouteCapacityRecord>;
 
-// Folds records in Version order into the last-record-per-route map. A later
-// record always replaces an earlier one for the same route; nothing merges.
-inline void MergeRouteCapacityRecords(
-    const std::vector<RouteCapacityRecord>& records,
-    RouteCapacityMap* out) {
-  for (const auto& record : records) {
-    (*out)[record.route] = record;
-  }
-}
-
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

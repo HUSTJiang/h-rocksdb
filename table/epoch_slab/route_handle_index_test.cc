@@ -38,21 +38,7 @@ SlabKeyHash HashOf(const std::string& slab_key) {
   return SlabHash(slab_key, kSeed);
 }
 
-TEST(HandleBudgetTest, DocTableFitsEightBits) {
-  // docs/handle_locator_design.md section 3.1 budget table (c_rebase = 2).
-  EXPECT_OK(ValidateHandleBudget(4, 2, 2, 1));
-  EXPECT_OK(ValidateHandleBudget(4, 2, 2, 2));
-  EXPECT_OK(ValidateHandleBudget(4, 4, 2, 1));
-  EXPECT_OK(ValidateHandleBudget(4, 4, 2, 2));
-  EXPECT_OK(ValidateHandleBudget(8, 6, 2, 1));
-  EXPECT_OK(ValidateHandleBudget(8, 6, 2, 2));
-  EXPECT_OK(ValidateHandleBudget(4, 8, 2, 1));
-  EXPECT_OK(ValidateHandleBudget(4, 8, 2, 2));
-  // Over-budget topologies must fail loudly, never truncate silently.
-  EXPECT_OK(ValidateHandleBudget(8, 8, 2, 2));
-  EXPECT_TRUE(ValidateHandleBudget(16, 8, 2, 2).IsInvalidArgument());
-  EXPECT_TRUE(ValidateHandleBudget(64, 8, 2, 2).IsInvalidArgument());
-  EXPECT_TRUE(ValidateHandleBudget(0, 2, 2, 1).IsInvalidArgument());
+TEST(HandleCodeTest, WireCodeRoundTrip) {
   // Wire code is handle + 1: handle 0 is null (code 1 is the tombstone
   // marker, never a stored handle), code 0 is the empty slot, so 254 is the
   // largest allocatable handle.
@@ -67,7 +53,6 @@ TEST(HandleBudgetTest, DocTableFitsEightBits) {
 TEST(HandlePackTest, PackUnpackRoundTrip) {
   EXPECT_EQ(HandleCuckooTraits::Pack(0xABCD, 7), (0xABCDu << 8) | 7u);
   EXPECT_EQ(HandleCuckooTraits::HintOf((0x1234u << 8) | 42u), 0x1234u);
-  EXPECT_EQ(HandleCuckooTraits::FingerprintOf((0x1234u << 8) | 42u), 0x1234u);
   EXPECT_EQ(HandleCuckooTraits::CodeOf((0x1234u << 8) | 42u), 42u);
   // The largest entry still fits 24 bits.
   EXPECT_LT(HandleCuckooTraits::Pack(0xFFFF, 255), 1u << 24);
@@ -364,6 +349,7 @@ TEST(HandleIndexTest, RemoveCompactHandlesRemovesOnlyMatchingEntries) {
                       RouteHandleIndex::Change{keys[1], 6, false},
                       RouteHandleIndex::Change{keys[2], 7, false}}));
   EXPECT_EQ(w->NumEntries(), 3u);
+  EXPECT_EQ(w->MarkerSlots(), 0u);
   auto change_for = [](const std::string& k, Handle h) {
     const SlabKeyHash hash = HashOf(k);
     return RouteHandleIndex::CompactChange{
@@ -374,29 +360,81 @@ TEST(HandleIndexTest, RemoveCompactHandlesRemovesOnlyMatchingEntries) {
   // sealed witness names another handle.
   EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[0], 6)}, {6u}), 0u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 5u);
-  // The identity's resident entry carries a retired handle: it is removed and
-  // the probe becomes an authoritative clean miss; unrelated entries keep
-  // serving.
+  // The identity's resident entry carries a retired handle: the bucket slot is
+  // sealed with a marker instead of zeroed, because the slot may also serve
+  // fingerprint-aliased identities whose newest records live elsewhere. Every
+  // probe of the class therefore falls back; zeroing would have produced an
+  // authoritative clean miss for such an alias (the fixed false negative).
   EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[1], 6)}, {6u}), 1u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[1])).kind,
-            HandleProbe::Kind::kCleanMiss);
+            HandleProbe::Kind::kUntrusted);
+  EXPECT_EQ(w->MarkerSlots(), 1u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 5u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).handle, 7u);
-  EXPECT_EQ(w->NumEntries(), 2u);
-  // The witness handle stored in the side block is ignored: removal keys off
-  // the resident entry's handle against the retired set. Absent handles and
-  // invalid/null records remove nothing.
+  EXPECT_EQ(w->NumEntries(), 3u);
+  // The witness handle stored in the side block is ignored: retirement keys
+  // off the resident entry's handle against the retired set. Absent handles
+  // and invalid/null records retire nothing.
   EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[2], 123)}, {9u, 255u}),
             0u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).handle, 7u);
   EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[2], 123)}, {7u}), 1u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).kind,
-            HandleProbe::Kind::kCleanMiss);
-  // An empty retired set removes nothing, and removing an already-absent
-  // compact identity is a no-op.
+            HandleProbe::Kind::kUntrusted);
+  EXPECT_EQ(w->MarkerSlots(), 2u);
+  // An empty retired set retires nothing, and retiring an already-sealed
+  // class is a no-op.
   EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[0], 5)}, {}), 0u);
   EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 5u);
   EXPECT_EQ(w->RemoveCompactHandles({change_for(keys[1], 6)}, {6u}), 0u);
+  // A later record of a sealed class resurrects the slot (markers are
+  // cuckoo-level tombstones, not structural removals).
+  ASSERT_OK(w->Apply({RouteHandleIndex::Change{keys[1], 9, false}}));
+  EXPECT_EQ(w->MarkerSlots(), 1u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[1])).handle, 9u);
+}
+
+TEST(HandleIndexTest, RemapCompactHandlesRewritesOnlyConsumedResidents) {
+  // Handle retire on file death (docs section 9): a scatter output rewrites
+  // exactly the resident entries that still name a consumed file; entries
+  // already re-homed by a concurrent writer (handle not consumed) and absent
+  // identities are skipped without insert or dirty marking.
+  std::vector<std::string> keys;
+  std::set<uint16_t> seen_fp;
+  for (int i = 0; static_cast<int>(keys.size()) < 3; ++i) {
+    const std::string k = SlabKey("compact-remap-" + std::to_string(i));
+    if (seen_fp.insert(HandleFingerprint(HashOf(k).high64)).second) {
+      keys.push_back(k);
+    }
+  }
+  ASSERT_EQ(keys.size(), 3u);
+  RouteHandleIndex index(kSeed, 64);
+  auto w = index.Clone();
+  ASSERT_OK(w->Apply({RouteHandleIndex::Change{keys[0], 5, false},
+                      RouteHandleIndex::Change{keys[1], 6, false},
+                      RouteHandleIndex::Change{keys[2], 7, false}}));
+  auto remap_for = [](const std::string& k, Handle h) {
+    const SlabKeyHash hash = HashOf(k);
+    return RouteHandleIndex::CompactChange{
+        HandleFingerprint(hash.high64), HandleAuxBits(hash.high64), h};
+  };
+  // keys[0] is consumed -> rewritten to the output handle 9; keys[1] was
+  // re-homed by a concurrent flush (resident 6 not consumed) -> untouched.
+  EXPECT_EQ(w->RemapCompactHandles({remap_for(keys[0], 9), remap_for(keys[1], 9)},
+                                   {5u}),
+            1u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[0])).handle, 9u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[1])).handle, 6u);
+  EXPECT_EQ(w->NumEntries(), 3u);
+  // Absent identities and null/out-of-range replacement handles are no-ops.
+  const std::string absent = SlabKey("compact-remap-absent");
+  EXPECT_EQ(w->RemapCompactHandles({remap_for(absent, 9)}, {7u}), 0u);
+  EXPECT_EQ(w->RemapCompactHandles({remap_for(keys[2], kHandleNull)}, {7u}), 0u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).handle, 7u);
+  // An empty consumed set (or empty records) rewrites nothing.
+  EXPECT_EQ(w->RemapCompactHandles({remap_for(keys[2], 9)}, {}), 0u);
+  EXPECT_EQ(w->RemapCompactHandles({}, {7u}), 0u);
+  EXPECT_EQ(w->ProbeHandle(HashOf(keys[2])).handle, 7u);
 }
 
 TEST(LocatorDirectoryTest, ExtendRemapAndGet) {

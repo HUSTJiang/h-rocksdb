@@ -818,6 +818,11 @@ class ObsoleteBlobFileInfo {
   std::string path_;
 };
 
+namespace epoch {
+class EpochSnapshot;
+class EpochInstallHook;
+}  // namespace epoch
+
 using MultiGetRange = MultiGetContext::Range;
 // A column family's version consists of the table and blob files owned by
 // the column family at a certain point in time.
@@ -997,6 +1002,18 @@ class Version {
       const ReadOptions& read_options, MergeIteratorBuilder* merge_iter_builder,
       int level, bool allow_unprepared_value);
 
+  // The committed EpochSnapshot that is paired with this Version
+  // (docs/epoch_simple_unified_design.md section 8). A Version inherits the
+  // snapshot of the version it was built from; the install hook replaces it
+  // when the batch carries epoch deltas. Readers that pin the Version (via a
+  // SuperVersion) get the exact snapshot of the same commit.
+  const std::shared_ptr<const epoch::EpochSnapshot>& epoch_snapshot() const {
+    return epoch_snapshot_;
+  }
+  void SetEpochSnapshot(std::shared_ptr<const epoch::EpochSnapshot> snapshot) {
+    epoch_snapshot_ = std::move(snapshot);
+  }
+
  private:
   Env* env_;
   SystemClock* clock_;
@@ -1080,6 +1097,8 @@ class Version {
   uint64_t version_number_;
   std::shared_ptr<IOTracer> io_tracer_;
   bool use_async_io_;
+  // Epoch metadata paired with this Version; null for non-epoch CFs.
+  std::shared_ptr<const epoch::EpochSnapshot> epoch_snapshot_;
 
   Version(ColumnFamilyData* cfd, VersionSet* vset, const FileOptions& file_opt,
           MutableCFOptions mutable_cf_options,
@@ -1142,6 +1161,13 @@ class VersionSet {
   const std::map<uint32_t, epoch::RouteCapacityMap>& GetRouteCapacities()
       const {
     return route_capacities_;
+  }
+
+  // Installs the process-internal epoch delta hook (one epoch-managed CF per
+  // DB). The hook is invoked by ProcessManifestWrites while the MANIFEST
+  // writer slot is owned; the engine clears it in its destructor.
+  void SetEpochInstallHook(epoch::EpochInstallHook* hook) {
+    epoch_install_hook_ = hook;
   }
 
   Status LogAndApplyToDefaultColumnFamily(
@@ -1648,6 +1674,9 @@ class VersionSet {
   // Committed route capacity tier per route, per column family. A route that
   // never committed a record is absent and is treated as brand new on reopen.
   std::map<uint32_t, epoch::RouteCapacityMap> route_capacities_;
+
+  // Epoch install hook (see SetEpochInstallHook); null on native-only DBs.
+  epoch::EpochInstallHook* epoch_install_hook_ = nullptr;
 
   std::vector<ObsoleteFileInfo> obsolete_files_;
   std::vector<ObsoleteBlobFileInfo> obsolete_blob_files_;

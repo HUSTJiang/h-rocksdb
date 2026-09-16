@@ -150,18 +150,6 @@ const std::vector<SstRef>& EpochSnapshot::PartitionFiles(
   return slot == nullptr ? kEmptyFileList : *slot;
 }
 
-const SstRef* EpochSnapshot::SstAt(uint32_t level, uint64_t partition,
-                                   uint64_t position) const {
-  assert(level < num_levels_ && partition < PartitionCount(level));
-  const auto& slot = (*(*levels_)[level])[partition];
-  if (slot == nullptr) return nullptr;
-  const FileList& files = *slot;
-  if (position >= files.size()) return nullptr;
-  const SstRef& logical = files[position];
-  if (logical.file_number == 0) return nullptr;
-  return &logical;
-}
-
 uint64_t EpochSnapshot::BottomCount(uint64_t route) const {
   if (route >= route_count_) return 0;
   const auto& entry = (*(*bottom_)[ChunkIndex(route)])[ChunkOffset(route)];
@@ -172,21 +160,6 @@ const std::vector<SstRef>& EpochSnapshot::BottomFiles(uint64_t route) const {
   assert(route < route_count_);
   const auto& entry = (*(*bottom_)[ChunkIndex(route)])[ChunkOffset(route)];
   return entry == nullptr ? kEmptyFileList : *entry;
-}
-
-const void* EpochSnapshot::BottomChunkIdentity(uint64_t route) const {
-  assert(route < route_count_);
-  return (*bottom_)[ChunkIndex(route)].get();
-}
-
-const void* EpochSnapshot::RouteChunkIdentity(uint64_t route) const {
-  assert(route < route_count_);
-  return (*routes_)[ChunkIndex(route)].get();
-}
-
-const void* EpochSnapshot::LevelDirectoryIdentity(uint32_t level) const {
-  assert(level < num_levels_);
-  return (*levels_)[level].get();
 }
 
 const SstRef* EpochSnapshot::FindBottomFile(uint64_t route,
@@ -342,17 +315,6 @@ void EpochSnapshot::AppendTombstoneSst(const SstRef& ref) {
   tombstone_ssts_ = std::move(mutable_copy);
 }
 
-void EpochSnapshot::RemoveTombstoneSsts(const std::vector<SstRef>& refs) {
-  if (refs.empty()) return;
-  std::set<uint64_t> ids;
-  for (const auto& ref : refs) ids.insert(ref.file_number);
-  auto kept = std::make_shared<FileList>();
-  for (const auto& ref : *tombstone_ssts_) {
-    if (ids.count(ref.file_number) == 0) kept->push_back(ref);
-  }
-  tombstone_ssts_ = std::move(kept);
-}
-
 const SstRef* EpochSnapshot::FindFile(uint64_t file_number) const {
   if (file_number == 0) return nullptr;
   auto* index = file_index_.load(std::memory_order_acquire);
@@ -463,11 +425,6 @@ void EpochSnapshot::EnsureRoutesUnique() {
     routes_ = std::make_shared<
         std::vector<std::shared_ptr<RouteChunk>>>(*routes_);
   }
-}
-
-ScatterPlan PickScatter(const EpochSnapshot& snapshot) {
-  const std::set<std::pair<uint32_t, uint64_t>> no_skip;
-  return PickScatter(snapshot, no_skip);
 }
 
 ScatterPlan PickScatter(

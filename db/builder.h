@@ -90,7 +90,12 @@ Status BuildTableMulti(
     // file the leaf's range filter skipped. When null a fresh (empty)
     // aggregator is created, preserving the single-pass fallback behavior.
     CompactionRangeDelAggregator* seeded_range_del_agg = nullptr,
-    BuildTableMultiPhases* phases = nullptr);
+    BuildTableMultiPhases* phases = nullptr,
+    // Optional owning native Compaction. When present, its bottommost flag
+    // decides whether the merge may drop point tombstones (and the versions
+    // they cover); a null pointer keeps the conservative non-bottommost
+    // semantics.
+    const Compaction* compaction = nullptr);
 
 // Convenience function for NewTableBuilder on the embedded table_factory.
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,

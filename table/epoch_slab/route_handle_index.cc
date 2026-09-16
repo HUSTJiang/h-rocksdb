@@ -140,11 +140,6 @@ bool RouteHandleIndex::FindPayloadBuckets(const SlabKeyHash& hash,
                            slot_index, in_stash);
 }
 
-RouteHandleIndex::GroupProbe RouteHandleIndex::Lookup(
-    const Slice& /*key*/, const SlabKeyHash& hash) const {
-  return Probe(hash);
-}
-
 HandleProbe RouteHandleIndex::ProbeHandle(const SlabKeyHash& hash) const {
   uint64_t b1 = 0;
   uint64_t b2 = 0;
@@ -185,7 +180,6 @@ RouteHandleIndex::GroupProbe RouteHandleIndex::Probe(
     const SlabKeyHash& hash, uint64_t b1, uint64_t b2) const {
   const uint16_t fingerprint = Fingerprint(hash.high64);
   GroupProbe probe;
-  probe.kind = GroupProbe::Kind::kPhysical;
   uint64_t index = 0;
   bool in_stash = false;
   if (!FindPayloadBuckets(hash, fingerprint, b1, b2, &index, &in_stash)) {
@@ -284,13 +278,64 @@ Status RouteHandleIndex::ApplyCompact(
       return Status::Incomplete(
           "route handle cuckoo: compact insert capacity exhausted");
     }
-    SlabKeyHash synthetic{0,
-                          (static_cast<uint64_t>(change.fingerprint) << 48) |
-                              change.aux};
-    ctx->failures->push_back(
-        InsertFailure{synthetic, fail_first, fail_second});
+    ctx->failures->push_back(InsertFailure{fail_first, fail_second});
   }
   return Status::OK();
+}
+
+uint64_t RouteHandleIndex::RemapCompactHandles(
+    const std::vector<CompactChange>& records,
+    const std::set<Handle>& consumed) {
+  if (records.empty() || consumed.empty() || core_.bucket_count() == 0) {
+    return 0;
+  }
+  core_.BeginMutation();
+  struct MutationGuard {
+    Core* core;
+    ~MutationGuard() { core->EndMutation(); }
+  } mutation_guard{&core_};
+  std::unordered_set<uint32_t> seen;
+  seen.reserve(records.size() * 2 + 1);
+  uint64_t rewritten = 0;
+  for (const auto& record : records) {
+    if (record.fingerprint == 0 || record.handle == kHandleNull ||
+        record.handle > kHandleMax) {
+      continue;
+    }
+    const uint32_t identity =
+        (static_cast<uint32_t>(record.fingerprint) << 16) | record.aux;
+    if (!seen.insert(identity).second) continue;
+    const uint32_t signature =
+        CompactSignature(record.fingerprint, record.aux);
+    uint64_t b1 = 0;
+    uint64_t b2 = 0;
+    CandidateBucketsFor(core_.bucket_count(), record.fingerprint, record.aux,
+                        &b1, &b2);
+    uint64_t slot = 0;
+    bool in_stash = false;
+    if (!core_.FindBuckets(FingerprintMatchBits(record.fingerprint),
+                           kFingerprintMatchMask, signature, b1, b2, &slot,
+                           &in_stash)) {
+      continue;
+    }
+    const uint32_t payload =
+        in_stash
+            ? static_cast<uint32_t>(core_.LoadStash(static_cast<uint32_t>(slot)))
+            : core_.LoadSlot(slot);
+    const Handle resident = UnpackHandle(payload);
+    if (resident == kHandleNull || consumed.count(resident) == 0) {
+      continue;
+    }
+    const uint32_t replacement = Pack(record.fingerprint, record.handle);
+    if (in_stash) {
+      core_.StoreStash(static_cast<uint32_t>(slot),
+                       (static_cast<uint64_t>(signature) << 32) | replacement);
+    } else {
+      core_.StoreSlot(slot, replacement);
+    }
+    ++rewritten;
+  }
+  return rewritten;
 }
 
 Status RouteHandleIndex::Apply(const std::vector<Change>& changes,
@@ -414,18 +459,13 @@ Status RouteHandleIndex::Apply(const std::vector<Change>& changes,
       // cannot represent it, so both buckets are reported for dirty marking.
       // Later changes of the batch still apply, so the missing-key set is
       // exactly the failure set.
-      ctx->failures->push_back(InsertFailure{hash, fail_first, fail_second});
+      ctx->failures->push_back(InsertFailure{fail_first, fail_second});
     } else {
       return Status::Incomplete(
           "route handle cuckoo: insert failed, capacity exhausted");
     }
   }
   return Status::OK();
-}
-
-uint64_t RouteHandleIndex::EstimatedBytes() const {
-  if (core_.bucket_count() == 0) return sizeof(*this);
-  return sizeof(*this) + core_.EstimatedBytes();
 }
 
 uint64_t RouteHandleIndex::RemoveCompactHandles(
@@ -479,8 +519,18 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
           retired.count(UnpackHandle(entry)) == 0) {
         continue;
       }
-      core_.StoreSlot(slot, 0);
-      core_.RemoveEntry();
+      // Seal the class slot with a D-003 tombstone instead of zeroing it.
+      // Bucket slots match on the 16-bit fingerprint only, so one slot can
+      // serve several distinct identity classes; a probe of an aliased
+      // identity lands on this same slot. The stored handle proves that the
+      // slot's newest writer was re-homed to bottom, but it does not prove
+      // that the identity being sealed was that writer. Zeroing would turn
+      // an aliased identity's probe into an authoritative clean miss while its
+      // newest record still lives in a non-bottom file. The marker makes every
+      // probe of the class fall back to the route walk: correct for the
+      // re-homed identity (bottom serves it) and for every alias.
+      core_.StoreSlot(slot, MarkerPayload(change.fingerprint));
+      ++marker_slots_;
       ++removed;
     }
   }

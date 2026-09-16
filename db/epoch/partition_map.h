@@ -45,21 +45,13 @@ class PartitionMap {
   // base-256 boundaries for f^H ranges.
   static Status Create(const EpochSlabOptions& options, PartitionMap* out);
 
-  uint32_t fanout() const { return fanout_; }
-  uint32_t non_bottom_stages() const { return non_bottom_stages_; }
   PathAssignmentMode mode() const { return mode_; }
-  uint64_t version() const { return version_; }
-  uint32_t ordered_prefix_bytes() const { return ordered_prefix_bytes_; }
-  uint64_t path_hash_seed() const { return path_hash_seed_; }
 
   // Custom route sharder (docs 7.5.9). nullptr => the default leading-prefix
   // rule. When set, the route key it produces drives AssignBottom(), the
   // stage ranges and the hash-mode stage partitions.
   const EpochRouteRouter* route_router() const { return route_router_.get(); }
   const std::string& route_router_name() const { return route_router_name_; }
-  const std::string& route_router_config() const {
-    return route_router_config_;
-  }
 
   // Number of bottom ranges = f^H.
   uint64_t BottomRangeCount() const { return fanout_pow_h_; }
@@ -71,6 +63,15 @@ class PartitionMap {
   // the final bottom partition the key belongs to (slab_enhance.md section 2.1).
   uint64_t AssignStableRoute(const Slice& user_key) const {
     return AssignBottom(user_key);
+  }
+
+  // Route key of `user_key` (docs 7.5.9): the routed prefix that the synthetic
+  // bottom/stage boundaries are expressed in. Boundary comparisons must stay
+  // in this bytewise domain and never reach the CF comparators. The returned
+  // slice points into thread-local scratch storage and must be copied before
+  // the next RouteKeyFor call on this thread.
+  Slice RouteKeyFor(const Slice& user_key) const {
+    return ExtractPrefix(user_key);
   }
 
   // Stage-local path of a stable route (slab_enhance.md section 2.1):the
@@ -85,9 +86,6 @@ class PartitionMap {
   // Non-bottom stage partitions.
   uint64_t StagePartitionCount(uint32_t stage) const;
 
-  // Path assignment for non-bottom stages. stage 0 is always partition 0.
-  uint64_t AssignForStage(const Slice& user_key, uint32_t stage) const;
-
   // Contiguous range of an ordered-prefix stage partition. Undefined (empty)
   // in hash mode.
   const KeyRange& StageRange(uint32_t stage, uint64_t partition) const {
@@ -96,19 +94,9 @@ class PartitionMap {
     return stage_ranges_[stage][partition];
   }
 
-  // Bottom range covered by an ordered-prefix stage-H-1 partition's f-way
-  // split: bottom child index in [0, f).
-  uint64_t BottomChildIndex(uint32_t stage, uint64_t partition,
-                            uint32_t child) const;
-
   // Serialize / deserialize for the Manifest config record.
   void Encode(std::string* out) const;
   static Status Decode(const Slice& in, PartitionMap* out);
-
-  // Compatibility check against persisted config (docs section 5.4).
-  Status ValidateAgainst(const PartitionMap& persisted) const;
-
-  std::string DebugString() const;
 
  private:
   uint32_t fanout_ = 0;
@@ -144,12 +132,6 @@ class PathAllocator {
  public:
   explicit PathAllocator(const PartitionMap* map) : map_(map) {
     assert(map_ != nullptr);
-  }
-  uint64_t AssignForStage(const Slice& user_key, uint32_t stage) const {
-    return map_->AssignForStage(user_key, stage);
-  }
-  uint64_t AssignBottom(const Slice& user_key) const {
-    return map_->AssignBottom(user_key);
   }
   Status ValidateComparator(const ROCKSDB_NAMESPACE::Comparator& comparator) const;
 

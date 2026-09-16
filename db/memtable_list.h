@@ -286,26 +286,29 @@ class MemTableList {
       std::list<std::unique_ptr<FlushJobInfo>>* committed_flush_jobs_info,
       bool write_edits = true);
 
-  // ---- Epoch final install hooks (docs/
-  // epoch_publication_consistency.md sections 6.1 and 6.4) ----
-  // Set only for the epoch-managed column family. The finalize hook runs
+  // ---- Epoch flush install hooks (docs/epoch_simple_unified_design.md
+  // section 8) ----
+  // Set only for the epoch-managed column family. The preflight hook runs
   // under the db mutex immediately before each batch's LogAndApply: it
-  // enters the epoch writer gate, finalizes the flush deltas attached to
-  // `edit_list` in memtable commit order and encodes the Manifest records.
-  // The completion hook runs under the db mutex right after (with the
-  // batch's status): it publishes the batch snapshot once on success,
-  // drops the private candidate on failure, and always exits the gate.
+  // validates the flush deltas attached to `edit_list` (stale patch / route
+  // rebase / logical sequence) and preserves the historical failure contract
+  // (a failure aborts the attempt before the MANIFEST write; memtables are
+  // restored and the attempt is reported as successful so the retry can make
+  // progress). The outcome hook runs under the db mutex right after the
+  // batch's native LogAndApply with its status; it returns true when the
+  // failure was produced and rolled back by the epoch install hook and must
+  // therefore not surface as a fatal background error.
   //
-  // Contract: whenever the finalize hook returns (ok or not), the completion
+  // Contract: whenever the preflight hook returns (ok or not), the outcome
   // hook is invoked exactly once with the resulting status. When the
-  // finalize hook is absent, the completion hook is never invoked.
-  using EpochFinalizeHook =
+  // preflight hook is absent, the outcome hook is never invoked.
+  using EpochFlushPreflightHook =
       std::function<Status(const autovector<VersionEdit*>& edit_list)>;
-  using EpochCommitHook = std::function<void(const Status& s)>;
-  void SetEpochCommitHooks(EpochFinalizeHook finalize,
-                           EpochCommitHook after_commit) {
-    epoch_finalize_hook_ = std::move(finalize);
-    epoch_after_commit_hook_ = std::move(after_commit);
+  using EpochFlushOutcomeHook = std::function<bool(const Status& s)>;
+  void SetEpochCommitHooks(EpochFlushPreflightHook preflight,
+                           EpochFlushOutcomeHook outcome) {
+    epoch_finalize_hook_ = std::move(preflight);
+    epoch_after_commit_hook_ = std::move(outcome);
   }
 
   // New memtables are inserted at the front of the list.
@@ -474,8 +477,8 @@ class MemTableList {
   std::atomic<bool> current_has_history_;
 
   // Epoch final install hooks; empty by default (non-epoch column families).
-  EpochFinalizeHook epoch_finalize_hook_;
-  EpochCommitHook epoch_after_commit_hook_;
+  EpochFlushPreflightHook epoch_finalize_hook_;
+  EpochFlushOutcomeHook epoch_after_commit_hook_;
 };
 
 // Installs memtable atomic flush results.

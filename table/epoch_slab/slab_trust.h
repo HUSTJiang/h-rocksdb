@@ -5,8 +5,7 @@
 //
 // Route trust states and the dirty-bucket bitset shared by the route Cuckoo
 // table and the handle-locator route table
-// (docs/epoch_get_and_cuckoo_capacity_design.md section 6,
-// docs/handle_locator_design.md section 5.2).
+// (docs/epoch_simple_unified_design.md sections 1 and 3).
 //
 // Lives in table/epoch_slab (dependency-free) so both the route Cuckoo index
 // and the handle-locator index can use it without pulling in db/epoch types:
@@ -53,8 +52,6 @@ class DirtyBucketBitset {
   explicit DirtyBucketBitset(uint64_t bucket_count)
       : words_((bucket_count + 63) / 64, 0), bucket_count_(bucket_count) {}
 
-  uint64_t bucket_count() const { return bucket_count_; }
-
   // Marks both buckets of one failed candidate pair and records the pair.
   // Repeated marks of the same pair count once.
   void MarkPair(uint64_t b1, uint64_t b2) {
@@ -82,12 +79,6 @@ class DirtyBucketBitset {
     return count;
   }
 
-  // DirtyRatio = popcount / bucket_count, in percent.
-  uint64_t DirtyRatioPct() const {
-    if (bucket_count_ == 0) return 0;
-    return PopCount() * 100 / bucket_count_;
-  }
-
   // Distinct failed candidate pairs. Never derived from PopCount().
   uint64_t FailedPairCount() const {
     return static_cast<uint64_t>(failed_pairs_.size());
@@ -108,8 +99,6 @@ class DirtyBucketBitset {
     if (total == 0) return false;
     return FailedPairCount() * 100 >= total * threshold_pct;
   }
-
-  const std::vector<uint64_t>& words() const { return words_; }
 
  private:
   void Mark(uint64_t bucket) {

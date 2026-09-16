@@ -1310,12 +1310,13 @@ void ColumnFamilyData::InstallSuperVersion(
   SuperVersion* new_superversion = sv_context->new_superversion.release();
   new_superversion->mutable_cf_options = mutable_cf_options;
   new_superversion->Init(this, mem_, imm_.current(), current_);
-  // Pair the SuperVersion with the committed EpochSnapshot. Under the db
-  // mutex, current_ and epoch_snapshot_ are updated by the epoch engine in
-  // the same install transaction, so this copies a consistent physical /
-  // logical view pair (docs/epoch_publication_consistency.md section 7.1).
-  // Non-epoch column families keep a null snapshot.
-  new_superversion->epoch_snapshot = epoch_snapshot_;
+  // Pair the SuperVersion with the committed EpochSnapshot of the exact
+  // Version it pins (docs/epoch_simple_unified_design.md section 8). The
+  // snapshot is a Version member installed together with the Version, so this
+  // is always a consistent physical / logical view pair. Non-epoch column
+  // families carry a null snapshot.
+  new_superversion->epoch_snapshot =
+      current_ != nullptr ? current_->epoch_snapshot() : nullptr;
   SuperVersion* old_superversion = super_version_;
   super_version_ = new_superversion;
   ++super_version_number_;

@@ -9,8 +9,7 @@
 //   * the flush builder that materializes one SST per touched L0 partition;
 //   * the scatter/sink compaction executor with its serial background loop;
 //   * the Get path (route -> Cuckoo -> handle -> locator -> SST Get) with the
-//     route-local FIFO fallback and an optional full-L0 oracle double read;
-//   * write backpressure through the WriteController.
+//     route-local FIFO fallback and an optional full-L0 oracle double read.
 //
 // Invariant: an engine snapshot is published atomically; a reader pins
 // (snapshot, SuperVersion) pairs that always stay mutually readable because
@@ -35,6 +34,8 @@
 #include <vector>
 
 #include "db/epoch/capacity_coordinator.h"
+#include "db/epoch/epoch_delta.h"
+#include "db/epoch/epoch_install_hook.h"
 #include "db/epoch/epoch_partition_index.h"
 #include "db/epoch/epoch_side_block_registry.h"
 #include "db/range_del_aggregator.h"
@@ -66,7 +67,6 @@ class ReadCallback;
 class SnapshotChecker;
 class SuperVersion;
 class VersionEdit;
-class WriteControllerToken;
 struct FileMetaData;
 struct FileOptions;
 struct MutableCFOptions;
@@ -99,6 +99,14 @@ inline void EpochGetProfTotal(uint64_t /*t0*/) {}
 #endif
 std::string EpochGetProfReport();
 
+class EpochEngine;
+
+// Temporary miss diagnostics (EPOCH_VERIFY_ORACLE): dumps the logical and
+// physical state for a key whose engine Get returned NotFound while the
+// full-L0 oracle found a value.
+std::string DebugMissDump(EpochEngine* engine, SuperVersion* sv,
+                          const Slice& key);
+
 // Observability (docs/epoch_get_and_cuckoo_capacity_design.md section 14).
 // Get-branch counters are sampled on the hot path; the sampling shift can be
 // forced to zero for exact test assertions.
@@ -119,15 +127,9 @@ struct EpochEngineMetrics {
   uint64_t get_fallback_sst_probes = 0;
   uint64_t get_bottom_sst_probes = 0;
   // ---- route state ----
-  uint64_t routes_available = 0;
-  uint64_t routes_partially_untrusted = 0;
-  uint64_t routes_untrusted = 0;
-  uint64_t dirty_bucket_count = 0;
   uint64_t trust_loss_insert_failure = 0;
   uint64_t trust_loss_dirty_threshold = 0;
-  uint64_t trust_loss_eviction = 0;
   // ---- capacity ----
-  uint64_t capacity_limit_q = 0;
   uint64_t resident_capacity = 0;
   uint64_t build_reservation = 0;
   uint64_t retired_capacity = 0;
@@ -135,34 +137,18 @@ struct EpochEngineMetrics {
   uint64_t eviction_count = 0;
   uint64_t capacity_admission_failure = 0;
   // ---- rebuild ----
-  uint64_t preflight_count = 0;
   uint64_t rebuild_success = 0;
   uint64_t rebuild_failure = 0;
-  uint64_t catchup_overflow = 0;
   uint64_t grow_success = 0;
-  uint64_t rebuild_inflight = 0;
-  // ---- sink shrink (docs/route_cuckoo_shrink_design.md) ----
-  uint64_t shrink_hint_count = 0;
-  uint64_t shrink_success = 0;
-  uint64_t shrink_failure = 0;
-  uint64_t shrink_cancelled = 0;
   // ---- compaction coordinator (docs/compaction_optimization_design.md
   // section 12) ----
   uint64_t plan_count = 0;
-  uint64_t reservation_success = 0;
   uint64_t reservation_failure = 0;
-  uint64_t active_jobs = 0;
-  uint64_t install_queue_depth = 0;
   uint64_t stale_plan_retry = 0;
-  uint64_t compaction_job_count = 0;
-  uint64_t job_input_sst_count = 0;
   uint64_t job_input_sst_bytes = 0;
-  uint64_t job_output_sst_count = 0;
   uint64_t job_output_sst_bytes = 0;
   uint64_t job_run_time_ns = 0;
-  uint64_t worker_count = 0;
   uint64_t worker_utilization_ns = 0;
-  uint64_t jobs_in_flight = 0;
   // ---- parallel leaf jobs (docs 7.5.8) ----
   uint64_t leaf_job_count = 0;
   uint64_t leaf_job_run_ns = 0;
@@ -188,7 +174,6 @@ struct EpochEngineMetrics {
   uint64_t install_apply_ns = 0;
   uint64_t install_apply_scatter_ns = 0;
   uint64_t install_apply_sink_ns = 0;
-  uint64_t install_resolve_ns = 0;
   uint64_t install_sinkloop_ns = 0;
   uint64_t install_logapply_ns = 0;
   uint64_t cow_levels_copied = 0;
@@ -214,14 +199,8 @@ struct EpochEngineMetrics {
   uint64_t sink_job_ns = 0;
   // ---- file-level delta acceptance (docs/file_level_delta_metadata_design.md
   // E1; A4/A7 pins) ----
-  // Sealed side-block bytes (C4; wired when seal sites report sizes).
-  uint64_t side_block_bytes = 0;
   // Number of live SST side-block property reads performed by repair/recovery.
   uint64_t side_block_read_count = 0;
-  // Derived: rebuild_success + rebuild_failure.
-  uint64_t rebuild_count = 0;
-  // Derived: shrink_success.
-  uint64_t shrink_count = 0;
 };
 
 // One capacity transfer recorded inside a publication transaction. Applied
@@ -249,13 +228,6 @@ struct FileFact {
   std::string largest_internal_key;
 };
 
-struct RelocateDescriptor {
-  uint64_t route = 0;
-  Handle handle = kHandleNull;
-  uint64_t expected_file = 0;  // current locator target (stale-plan guard)
-  uint64_t output_file = 0;    // physical SST that now serves the handle
-};
-
 // Stage 3 removed the key-level sink exit channel (ExitDescriptor /
 // logical_exit): sink publications retire file→handle segments, and stale
 // per-key residue is treated as absent through retired-handle validation
@@ -273,7 +245,6 @@ struct MetadataPatch {
   std::map<uint64_t, uint64_t> base_route_epoch;
   std::vector<FileFact> files_add;
   std::vector<FileFact> files_remove;
-  std::vector<RelocateDescriptor> physical_relocate;
   std::set<uint64_t> trust_loss_routes;
   // Worker-produced side-block evidence keyed by output file. This is a
   // transient publication input; it is never encoded into the Manifest.
@@ -341,11 +312,26 @@ struct CompactionTask {
   bool native_registered = false;
   bool native_scheduled = false;
   Status run_status;  // CompactionJob::Run() outcome / extraction failure
-  uint64_t job_run_ns = 0;
 
   // Section 11.2/11.3: precomputed final leaf ranges and immutable physical
-  // metadata facts, all produced outside the writer gate.
+  // metadata facts, all produced outside the install critical section.
   std::vector<std::pair<Leaf, KeyRange>> ordered_leaves;
+  // Conservative real user-key bounds parallel to `ordered_leaves` (empty =
+  // no such key). `leaf_lower_user_key[i]` is the smallest input key among
+  // the inputs that overlap leaf i, so it is <= every key of leaf i;
+  // `leaf_next_user_key[i]` is the smallest input key among the inputs that
+  // begin after leaf i, so it is > every key of leaf i. Native input-iterator
+  // clipping, range-del seeding and CompactionJob separators must be real CF
+  // keys: route boundaries are synthetic prefix strings and must never be
+  // compared by the CF comparators.
+  std::vector<std::string> leaf_lower_user_key;
+  std::vector<std::string> leaf_next_user_key;
+  // `leaf_incoming[i]` is set when some input overlapping leaf i starts in an
+  // earlier leaf; `leaf_outgoing[i]` when one ends in a later leaf. A single
+  // leaf whose bounds have neither is exactly the leaf's key span, so the
+  // build may route every in-range key to that leaf without a route lookup.
+  std::vector<uint8_t> leaf_incoming;
+  std::vector<uint8_t> leaf_outgoing;
   std::vector<std::string> subcompaction_boundaries;
   // One shared merge stream is dispatched to one builder per final leaf.
   // File numbers are reserved during PreparePhysicalTask and consumed by
@@ -391,17 +377,17 @@ struct CompactionTask {
 // epoch_publication_consistency.md section 6.4, docs/
 // write_path_sst_lifecycle_refactor_design.md section 11). It carries
 // everything the final install transaction needs. Handle allocation and the
-// per-key index work are prebuilt here, outside the writer gate, against the
-// pinned reader snapshot; the gate installs those results verbatim when the
-// route generation still matches. Other older flushes or compactions may
-// commit first, and then the gate falls back to applying the carried
-// descriptors against the evolved state (the prebuilt result is dropped and
-// its capacity reservation released).
+// per-key index work are prebuilt here, against the pinned reader snapshot;
+// the native install hook (docs/epoch_simple_unified_design.md section 8)
+// installs those results verbatim when the route generation still matches.
+// Other older flushes or compactions may commit first, and then the hook
+// falls back to applying the carried descriptors against the evolved state
+// (the prebuilt result is dropped and its capacity reservation released).
 //
 // The delta travels as a process-internal attachment on the flush's
-// memtable VersionEdit (VersionEdit::SetEpochFlushDelta). It is never
-// encoded into the Manifest.
-struct FlushEpochDelta {
+// memtable VersionEdit (VersionEdit::SetEpochDelta). It is never encoded
+// into the Manifest.
+struct FlushEpochDelta : public EpochDelta {
   // Keeps every physical output protected from obsolete-file cleanup until
   // the memtable edit is durably committed (or its rollback destroys this
   // delta). This mirrors native FlushJob ownership while allowing multiple
@@ -415,6 +401,44 @@ struct FlushEpochDelta {
   // Route tombstones clipped to each affected route's bottom range.
   std::map<uint64_t, std::vector<RouteTombstone>> route_tombstones;
 
+  EpochDeltaKind kind() const override { return EpochDeltaKind::kFlush; }
+};
+
+// One scatter/sink install transaction's epoch payload: the completed
+// physical tasks (worker-owned, kept alive by the engine until the batch
+// outcome is known). Validation, projection deltas and the derived Manifest
+// records are produced at apply time by the install hook against the exact
+// base snapshot of the batch; the tasks themselves are immutable once
+// complete.
+struct CompactionEpochDelta : public EpochDelta {
+  std::vector<CompactionTask*> tasks;
+  EpochDeltaKind kind() const override { return EpochDeltaKind::kCompaction; }
+};
+
+// Wholesale per-route reset (eviction, rebuild admission): replaces the
+// route image with Untrusted/empty and, when `capacity_record` is set,
+// commits capacity 0 in the same edit. The expected generation is a fence:
+// a mismatch aborts the batch (the caller retries on the next monitor pass).
+struct RouteResetEpochDelta : public EpochDelta {
+  uint64_t route = 0;
+  uint64_t expected_generation = 0;
+  bool release_token = true;
+  EpochDeltaKind kind() const override { return EpochDeltaKind::kRouteReset; }
+};
+
+// A successful route suite rebuild/grow/shrink candidate. The candidate was
+// built outside the DB mutex against `expected_generation`; the hook only
+// installs it when that generation is still current, so a racing flush can
+// never be silently overwritten.
+struct RebuildEpochDelta : public EpochDelta {
+  uint64_t route = 0;
+  uint64_t expected_generation = 0;
+  uint64_t build_capacity = 0;
+  std::shared_ptr<const RouteProjection> projection;
+  // The engine-owned build reservation that becomes the route's resident
+  // token on success. Reset by the hook after a successful commit.
+  std::shared_ptr<CapacityToken> reservation;
+  EpochDeltaKind kind() const override { return EpochDeltaKind::kRebuild; }
 };
 
 // Per-flush context handed to FlushJob. Life cycle (docs/
@@ -429,10 +453,10 @@ struct FlushEpochDelta {
 //   3. The delta is attached to the flush's memtable edit. The actual commit
 //      thread (which may not be this flush's thread: TryInstallMemtableFlushResults
 //      supports commit_in_progress_ and multi-flush batches) finalizes all
-//      attached deltas inside the epoch writer gate, in memtable commit
-//      order, applies them to the latest committed EpochSnapshot, and commits
-//      the file-level VersionEdits with one LogAndApply. On success the batch's
-//      final snapshot is published once.
+//      attached deltas inside the native install hook, in memtable commit
+//      order, applies them to the exact commit base, and derives the
+//      file-level VersionEdit facts that ride the same LogAndApply. On
+//      success the batch's final snapshot is visible with the new Version.
 class EpochFlushContext {
  public:
   ~EpochFlushContext();
@@ -442,8 +466,7 @@ class EpochFlushContext {
                        const std::vector<MemTable*>& mems,
                        const std::vector<SequenceNumber>& existing_snapshots,
                        SequenceNumber job_snapshot,
-                       SnapshotChecker* snapshot_checker,
-                       const std::vector<size_t>& mem_ids = {});
+                       SnapshotChecker* snapshot_checker);
 
   // The immutable delta produced by BuildAndStage(); nullptr when nothing
   // was built (empty flush). Ownership moves to the caller, which attaches
@@ -482,10 +505,6 @@ class SampledCounter {
   uint64_t load(std::memory_order mo = std::memory_order_seq_cst) const {
     return value_->load(mo);
   }
-  void store(uint64_t v,
-             std::memory_order mo = std::memory_order_seq_cst) const {
-    value_->store(v, mo);
-  }
   uint64_t fetch_add(uint64_t v,
                      std::memory_order mo = std::memory_order_seq_cst) const {
     return value_->fetch_add(v, mo);
@@ -495,10 +514,19 @@ class SampledCounter {
   std::shared_ptr<std::atomic<uint64_t>> value_;
 };
 
-class EpochEngine {
+class EpochEngine : public EpochInstallHook {
  public:
   EpochEngine(DBImpl* db, ColumnFamilyData* cfd, EpochSlabOptions options);
-  ~EpochEngine();
+  ~EpochEngine() override;
+
+  // ---- native install hook (docs/epoch_simple_unified_design.md section 8) ----
+  Status ApplyEpochDeltas(
+      ColumnFamilyData* cfd, const std::shared_ptr<const EpochSnapshot>& base,
+      const autovector<VersionEdit*>& edits, VersionEdit* derived_facts,
+      std::shared_ptr<const EpochSnapshot>* next) override;
+  void EpochInstallCommitted() override;
+  void EpochInstallRolledBack() override;
+  void EpochVersionsPublished() override;
 
   EpochEngine(const EpochEngine&) = delete;
   EpochEngine& operator=(const EpochEngine&) = delete;
@@ -516,7 +544,15 @@ class EpochEngine {
   RouteStateManager* route_states() { return route_states_.get(); }
 
   std::shared_ptr<const EpochSnapshot> current_snapshot() const {
-    return std::atomic_load(&published_);
+    // The current Version is the single authority for the committed epoch
+    // state (docs/epoch_simple_unified_design.md section 8): the install hook
+    // attaches every snapshot to the Version it belongs to, and the
+    // SuperVersion built from that Version pins the very same object. This
+    // accessor reads cfd_->current() under the same contract as the other
+    // background readers in the engine (Versions are reference-counted and
+    // immutable after publication).
+    Version* v = cfd_ != nullptr ? cfd_->current() : nullptr;
+    return v != nullptr ? v->epoch_snapshot() : nullptr;
   }
   uint64_t compaction_count() const {
     return compaction_count_.load(std::memory_order_relaxed);
@@ -530,17 +566,11 @@ class EpochEngine {
 
   // ---- write path (db mutex held) ----
 
-  // Releases the flush context after the batch's commit path finished.
-  // Returns true when the batch committed; false when it aborted inside the
-  // writer gate (a stale worker patch). On false the memtables were restored
-  // by MemTableList and a retry flush is already queued, so the caller must
-  // not install a SuperVersion or notify a flush for this attempt.
-  bool FlushInstallDoneLocked(EpochFlushContext* ctx);
   std::unique_ptr<EpochFlushContext> PrepareFlushLocked(
       const std::vector<MemTable*>& mems, uint64_t first_file_number = 0);
 
-  // Shared per-delta application used by both the flush writer gate and the
-  // recovery-flush install: tombstone lane, stage-0 outputs, per-route
+  // Shared per-delta application used by both the native install hook and
+  // the recovery-flush install: tombstone lane, stage-0 outputs, per-route
   // handle allocations for stage sources. Appends
   // Version AddFile/DeleteFile entries to `edit` and epoch records to
   // `records`; route-capacity transitions are returned through the out
@@ -550,6 +580,38 @@ class EpochEngine {
   // from next_record_seq_ in true commit order.
   Status ApplyOneFlushDeltaLocked(
       VersionEdit* edit, FlushEpochDelta* delta, const EpochSnapshot& current,
+      std::shared_ptr<EpochSnapshot>* next_io,
+      std::vector<RouteCapacityTransition>* transitions);
+
+  // Native compaction delta application (docs/epoch_simple_unified_design.md
+  // section 8): validates every task against the commit base, applies the
+  // accepted ones into the candidate snapshot, emits their physical file
+  // facts and capacity records into `edit` (the derived-facts VersionEdit of
+  // the ongoing MANIFEST batch), and stages the accepted tasks for the
+  // commit-time publication work (claims, metrics, shrink hints). Rejected
+  // tasks carry their per-task status in `run_status`.
+  Status ApplyOneCompactionDeltaLocked(
+      CompactionEpochDelta* delta,
+      const std::shared_ptr<const EpochSnapshot>& base, VersionEdit* edit,
+      std::shared_ptr<EpochSnapshot>* next_io,
+      std::vector<RouteCapacityTransition>* transitions);
+
+  // Native route-reset delta (eviction, untrusted admission): replaces the
+  // route image with the precomputed untrusted state when the generation
+  // fence still matches. No MANIFEST facts are emitted (the reset is a pure
+  // in-memory publication; the committed capacity tier is not touched).
+  Status ApplyOneRouteResetDeltaLocked(
+      RouteResetEpochDelta* delta,
+      const std::shared_ptr<const EpochSnapshot>& base,
+      std::shared_ptr<EpochSnapshot>* next_io,
+      std::vector<RouteCapacityTransition>* transitions);
+
+  // Native rebuild/grow/shrink delta: installs the candidate projection only
+  // when `expected_generation` is still current and commits the new capacity
+  // tier in the same VersionEdit.
+  Status ApplyOneRebuildDeltaLocked(
+      RebuildEpochDelta* delta,
+      const std::shared_ptr<const EpochSnapshot>& base, VersionEdit* edit,
       std::shared_ptr<EpochSnapshot>* next_io,
       std::vector<RouteCapacityTransition>* transitions);
 
@@ -569,38 +631,26 @@ class EpochEngine {
   // ---- final install transaction (db mutex held; docs/
   // epoch_publication_consistency.md sections 6.1 and 6.4) ----
 
-  // Writer-only gate: only final install transactions take it. Waiting for
-  // the gate releases the DB mutex; readers never touch it.
-  void BeginEpochInstallLocked();
-  void EndEpochInstallLocked();
-
-  // Called by MemTableList right before the batch's LogAndApply, with the db
-  // mutex held. Enters the writer gate, loads the latest committed
-  // EpochSnapshot, finalizes the flush deltas attached to `edit_list` in
-  // memtable commit order (accurate handle/locator/record_seq), applies them to
-  // a private candidate snapshot. On success it stays private until
-  // CompleteFlushBatchLocked() publishes it after the LogAndApply commits.
-  Status FinalizeFlushBatchLocked(const autovector<VersionEdit*>& edit_list);
+  // Validation-only preflight of a flush batch, called by MemTableList right
+  // before the batch's LogAndApply with the DB mutex held. It keeps the
+  // historical failure contract (a stale patch aborts the attempt before the
+  // MANIFEST write; memtables are restored and the caller reports success)
+  // while the actual snapshot mutation happens in ApplyEpochDeltas.
+  Status PrepareFlushBatchLocked(const autovector<VersionEdit*>& edit_list);
 
   // Deletes worker-built SSTs that never became visible because their batch
   // aborted before LogAndApply (docs/write_path_sst_lifecycle_refactor_design
   // .md section 6: Building -> failure must delete the pending output, never
   // publish it). Only patch outputs are collected; consumed inputs stay
   // untouched. Best-effort: failures are logged and ignored.
-  void DeleteAbandonedFlushOutputs(const FlushEpochDelta& delta);
   void DeleteAbandonedFiles(const std::vector<uint64_t>& files);
 
-  // Called by MemTableList right after the batch's LogAndApply (or after a
-  // failed finalize), with the db mutex held. Publishes the finalized batch
-  // snapshot exactly once on success; on failure it simply destroys the
-  // private candidate (no old snapshot is ever restored). Always exits the
-  // writer gate.
-  void CompleteFlushBatchLocked(const Status& s);
-
-  // Publishes `next` as the committed snapshot: updates the column family's
-  // SuperVersion-bound view and the writer-visible latest pointer in one
-  // step (db mutex held).
-  void PublishSnapshotLocked(std::shared_ptr<const EpochSnapshot> next);
+  // Called by MemTableList right after the batch's LogAndApply with the batch
+  // status. Returns true when the failure was produced by the epoch install
+  // hook and has already been rolled back (the caller must then treat the
+  // attempt as a non-fatal retry, exactly like the historical finalize
+  // contract). Always false on success.
+  bool FlushBatchOutcomeLocked(const Status& s);
 
   // ---- read path (no db mutex) ----
 
@@ -619,10 +669,6 @@ class EpochEngine {
   // false when nothing is ready or the coordinator is busy. Every task runs
   // as a physical merge on the same pipeline.
   bool RunOneCompaction();
-
-  // Number of physical CompactionJob workers the coordinator may run
-  // concurrently (design section 3.2).
-  uint32_t compaction_worker_count() const { return num_workers_; }
 
   // True when no task is planned, running, or waiting for install and no
   // reservation is held (design section 5: the drain barrier).
@@ -649,15 +695,8 @@ class EpochEngine {
   // Explicitly exercises the normal whole-route trust-loss transaction so
   // tests can verify resident capacity is released before repair admission.
   Status TEST_EvictRouteOnce(uint64_t route) { return EvictRouteOnce(route); }
-  bool TEST_PreflightCandidate(uint64_t route, bool is_grow);
   const RouteState* TEST_RouteState(uint64_t route) const {
     return current_snapshot()->route_state(route);
-  }
-  // Test hook: number of routes currently holding an unconsumed sink
-  // shrink hint (docs/route_cuckoo_shrink_design.md section 7).
-  uint64_t TEST_PendingShrinkHints() const {
-    std::lock_guard<std::mutex> cl(capacity_mu_);
-    return shrink_hints_.size();
   }
   // Test hook: reserve build capacity directly to simulate external budget
   // pressure (shrink admission tests). The caller owns the token.
@@ -669,37 +708,13 @@ class EpochEngine {
                                             BuildAdmission::kForeground);
   }
 
-  // Test hooks for the transient physical-SST reservation boundary.
-  bool TEST_TryReserveCompactionFiles(const std::vector<SstRef>& files) {
-    CompactionReservation r;
-    for (const auto& file : files) {
-      if (file.file_number != 0) r.physical_files.push_back(file.file_number);
-    }
-    return TryReserve(r);
-  }
-  void TEST_ReleaseCompactionFiles(const std::vector<SstRef>& files) {
-    CompactionReservation r;
-    for (const auto& file : files) {
-      if (file.file_number != 0) r.physical_files.push_back(file.file_number);
-    }
-    ReleaseReservation(r);
-  }
-
   // Test hooks for the full four-domain reservation surface (design
   // section 4).
-  bool TEST_TryReserve(const CompactionReservation& r) { return TryReserve(r); }
   void TEST_Release(const CompactionReservation& r) { ReleaseReservation(r); }
 
   // Test hooks: plan one task (holding its reservation) and validate any
   // plan against an arbitrary snapshot (design sections 5 and 13.1).
   std::unique_ptr<CompactionTask> TEST_PlanNextTask(bool allow_background_sink);
-  // Stress hooks: plan a task over a caller-synthesized (still
-  // prefix-consistent) scatter tree and publish it through the normal
-  // install path (design section 13.1 scatter-trivial coverage: natural
-  // cascades fuse closing children, so a standalone flat [e,e,e,p] root
-  // is otherwise unreachable by external writes).
-  std::unique_ptr<CompactionTask> TEST_StressPlanScatter(
-      const CompactionTreePlan& plan);
   Status TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task);
   Status TEST_ValidateTask(const CompactionTask& task,
                            const EpochSnapshot& current) const {
@@ -714,16 +729,10 @@ class EpochEngine {
   struct RouteRebuildJob {
     enum class Kind : uint8_t { kRebuild = 0, kGrow = 1, kShrink = 2 };
     uint64_t route = 0;
-    uint64_t source_generation = 0;
     uint64_t build_capacity = 0;
     Kind kind = Kind::kRebuild;
-    // Shrink only: the source generation's capacity tier, against which the
-    // 35% re-validation runs (docs/route_cuckoo_shrink_design.md
-    // section 9).
-    uint64_t source_capacity = 0;
     std::shared_ptr<CapacityToken> reservation;  // kBuild account
     uint64_t captured_generation = 0;
-    bool is_grow() const { return kind == Kind::kGrow; }
   };
 
   // ---- compaction coordinator pipeline (design sections 3-8) ----
@@ -782,9 +791,10 @@ class EpochEngine {
   void CompleteTaskLocked(CompactionTask* task);
   // Effective leaf span per job (docs 7.5.8 scaling knob).
   uint32_t LeafGroupSize() const;
-  // One DB-mutex + writer-gate transaction. Trivial tasks are batched into
-  // a single publication (section 11.1); tasks that fail validation are
-  // discarded without affecting the others (section 10.1).
+  // One native install transaction (a CompactionEpochDelta through
+  // LogAndApply). Trivial tasks are batched into a single publication
+  // (section 11.1); tasks that fail validation are discarded without
+  // affecting the others (section 10.1).
   Status InstallTaskBatch(const std::vector<CompactionTask*>& tasks);
   // Optimistic-concurrency check of one plan against the latest committed
   // snapshot (design section 5 step 10): consumed prefixes, child removals
@@ -814,10 +824,6 @@ class EpochEngine {
   bool TryReserveTask(CompactionTask* task);
   void ReleaseReservation(const CompactionReservation& r);
 
-  // Per-publication COW counters of the flush finalize path (design
-  // section 12); staged here by FinalizeFlushBatchLocked and folded into
-  // cmetrics_ by CompleteFlushBatchLocked on commit.
-  CowSnapshotStats flush_cow_staging_;
 
   void CompactionLoop();
   void WorkerLoop();
@@ -829,8 +835,8 @@ class EpochEngine {
   void NotifyCompaction();
   void AttachPendingReclaimsToEdit(VersionEdit* edit);
 
-  // Applies the recorded capacity transitions of one publication (writer
-  // gate / DB mutex held): promote fresh reservations to resident and move
+  // Applies the recorded capacity transitions of one publication (DB mutex
+  // held, commit time): promote fresh reservations to resident and move
   // replaced generations to retired (docs sections 6.5 and 7.3).
   void ApplyCapacityTransitions(
       const std::vector<RouteCapacityTransition>& transitions);
@@ -839,7 +845,6 @@ class EpochEngine {
   struct PreflightResult {
     uint64_t route = 0;
     uint64_t captured_generation = 0;
-    uint64_t unique_keys = 0;
     uint64_t build_capacity = 0;
     bool is_grow = false;
   };
@@ -918,7 +923,7 @@ class EpochEngine {
   // failure, generation gap) - the reservation is released and the route
   // stays Untrusted (docs section 10.4). Handles all three job kinds; a
   // shrink additionally re-validates the 35%/90% capacity conditions inside
-  // the publication gate and persists the committed tier
+  // the install hook and persists the committed tier
   // (docs/route_cuckoo_shrink_design.md sections 8 and 9).
   bool BuildAndPublishRebuildJob(RouteRebuildJob* job);
   // Consumes at most one sink-created shrink hint per pass: validates the
@@ -949,9 +954,15 @@ class EpochEngine {
                                   uint64_t capacity, uint64_t generation);
   void CommitStagedRouteCapacities();
   void ClearStagedRouteCapacities();
+  // Claim lifetime (docs/epoch_simple_unified_design.md section 9): stage the
+  // sealed output claims of an applied batch for consumption after the batch's
+  // Version has become current, and drain claims staged by the previous batch.
+  void DeferClaimConsumption(uint64_t route,
+                             const std::vector<uint64_t>& files);
+  void ConsumeDeferredClaims();
   // Last committed tier known to this process (route -> capacity; an absent
   // entry means "no committed record yet", i.e. the configured C0). Guarded
-  // by the writer gate: written only from publication paths.
+  // by the DB mutex: written only from publication paths.
   std::map<uint64_t, uint64_t> committed_route_capacity_;
   std::vector<std::pair<uint64_t, uint64_t>> staged_route_capacity_;
 
@@ -959,16 +970,16 @@ class EpochEngine {
   // 75% target (docs sections 7.4 and 9.2).
   void EvictToTarget(const std::shared_ptr<const EpochSnapshot>& snapshot);
   // One eviction transaction: publish Untrusted/nullptr for the victim and
-  // retire its generation, all inside the writer gate (docs section 6.5).
+  // retire its generation, all inside the native install hook (docs
+  // section 6.5 / epoch_simple_unified_design.md section 8).
   Status EvictRouteOnce(uint64_t route);
-  void RecordTrustLossMetrics(const RouteApplyInfo& info);
 
   // Hotness sampling (docs sections 5.6 and 9.1): thread-local sampled,
   // shard-free per-route counters drained by the monitor for scoring.
   void RecordRouteFallbackCost(uint64_t route, uint64_t probes);
   uint64_t DrainRouteHeat(uint64_t route);
 
-  // Installs a validated scatter inside the writer gate: stage-0 partition
+  // Installs a validated scatter inside the install hook: stage-0 partition
   // appends + per-route handle moves (key -> new L0 handle) + drained-handle
   // retire + window-slot consumption in one publication. When
   // Custom SST builder shared by flush/scatter/sink.
@@ -999,29 +1010,54 @@ class EpochEngine {
   // partition_map_ (whose stable address it borrows) so it is destroyed
   // first. Collectors must not outlive the engine.
   std::shared_ptr<EpochSideBlockRegistry> sideblock_registry_;
-  std::shared_ptr<const EpochSnapshot> published_;
-  // Private candidate of the flush batch currently being finalized inside
-  // the writer gate. Non-null only between FinalizeFlushBatchLocked() and
-  // CompleteFlushBatchLocked().
-  std::shared_ptr<const EpochSnapshot> flush_batch_candidate_;
-  // Set when the current flush batch aborted before its Manifest write (the
-  // candidate was never published). Consumed by FlushInstallDoneLocked; only
-  // meaningful on the flush commit thread, under the DB mutex.
-  bool last_flush_batch_aborted_ = false;
-  // Worker-built output files of the flush batch currently being finalized.
-  // Deleted by CompleteFlushBatchLocked when the batch aborts before its
-  // VersionEdits become durable (section 6); cleared on success.
-  std::vector<uint64_t> batch_flush_outputs_;
-  // Matching pending-output guards are released only after the batch's
-  // LogAndApply outcome is known, including flushes that finished while
-  // another thread held commit_in_progress_.
-  std::vector<std::shared_ptr<FlushPendingOutputGuard>> batch_flush_guards_;
-  // Writer-only install gate state; guarded by the DB mutex. The cond var
-  // is created lazily against the DB mutex because some unit tests build a
-  // bare engine without a DBImpl.
-  std::unique_ptr<InstrumentedCondVar> install_cv_;
-  bool epoch_install_in_progress_ = false;
+  // Set by EpochInstallRolledBack() when the rolled-back batch was aborted
+  // by a flush delta; consumed by FlushBatchOutcomeLocked() exactly once.
+  bool last_hook_failure_swallowable_ = false;
 
+  // ---- native install-batch staging (ProcessManifestWrites hook) ----
+  // State accumulated by ApplyEpochDeltas() and consumed by
+  // EpochInstallCommitted()/EpochInstallRolledBack(). Guarded by the DB
+  // mutex; a batch spans exactly one ProcessManifestWrites invocation.
+  bool install_batch_active_ = false;
+  bool install_batch_recovering_ = false;
+  // Flush outputs/guards of every applied flush delta, for rollback cleanup
+  // and post-commit guard release.
+  std::vector<uint64_t> install_batch_flush_outputs_;
+  std::vector<std::shared_ptr<FlushPendingOutputGuard>>
+      install_batch_flush_guards_;
+  // Completed physical tasks accepted by the batch (compaction delta).
+  std::vector<CompactionTask*> install_batch_tasks_;
+  // Capacity transitions staged by the applied deltas.
+  std::vector<RouteCapacityTransition> install_batch_transitions_;
+  // Deferred native-L0 reclaims consumed from pending_l0_reclaim_ by this
+  // batch; restored on abort.
+  std::vector<uint64_t> install_batch_deferred_reclaim_;
+  // Transient (Incomplete/Busy) hook failure: a retry flush must be queued
+  // when the batch is rolled back so synchronous waiters make progress.
+  bool install_batch_retry_flush_ = false;
+  // COW accounting of the batch's snapshot construction (folded into
+  // cmetrics_ on commit).
+  CowSnapshotStats install_batch_cow_;
+  // The batch's next snapshot, staged so commit-time bookkeeping (shrink
+  // hints) can inspect the exact image that is being published. The Version
+  // remains the single authority; this is not a second visibility path.
+  std::shared_ptr<const EpochSnapshot> install_batch_next_;
+  // Rebuild/grow/shrink candidate of this batch, staged for commit (the
+  // reservation token becomes the route's resident token on success).
+  std::shared_ptr<RebuildEpochDelta> install_batch_rebuild_;
+  // Sealed output handle claims may only be recycled after the Version that
+  // publishes their output is current. Consuming a claim any earlier (in the
+  // hook, or after the MANIFEST write but before AppendVersion) leaves the
+  // handle neither outstanding nor visible in the published locator, so a
+  // concurrent build can claim it again and two live SSTs end up sharing one
+  // handle; a later sink then retires that shared handle and removes the
+  // resident entry of a key whose newest record lives in the other file.
+  // Consumption is therefore deferred by exactly one install batch:
+  // `route -> output file numbers` is staged while the batch applies and
+  // drained at the next hook invocation, when the previous batch's snapshot is
+  // visible through cfd_->current(). Map/vector entries are tiny and bounded
+  // by the outputs of one batch.
+  std::map<uint64_t, std::vector<uint64_t>> deferred_claim_consumption_;
   std::thread compaction_thread_;
   std::condition_variable compaction_cv_;
   std::mutex compaction_mu_;
@@ -1030,7 +1066,6 @@ class EpochEngine {
   // only (design section 3.3). Physical jobs and installs never hold it.
   std::mutex compaction_exec_mu_;
   std::condition_variable worker_cv_;
-  std::condition_variable coordinator_cv_;
   std::vector<std::thread> workers_;
   // Parallel leaf jobs waiting for the dedicated epoch_compaction pool
   // (docs 7.5.8). Every job names its owning task; the last finished job of a
@@ -1076,29 +1111,13 @@ class EpochEngine {
   std::vector<uint64_t> pending_l0_reclaim_;
   // WAL recovery accumulates every recovery flush into ONE combined
   // VersionEdit, but VersionBuilder applies a single edit's deletes before
-  // its adds. A recovery scatter must therefore not DeleteFile a slot that
-  // was AddFile'd by an earlier recovery flush of the same combined edit.
-  // Such deletes go to recovery_deferred_ instead, which is drained ONLY by
-  // FinalizeRecovery into the first post-recovery edit (background
-  // compactions demonstrably install between recovery commit and Adopt, so
-  // the shared pending_l0_reclaim_ channel cannot provide exactly-once
-  // ownership here). recovery_added_l0_ tracks exactly the in-combined-edit
-  // additions. Guarded by the DB mutex (WAL recovery runs single-threaded
-  // under it); recovery_deferred_ additionally uses pending_mu_ because
-  // Adopt inspects it.
+  // its adds. Such deletes go to recovery_deferred_ instead, which is drained
+  // ONLY by FinalizeRecovery into the first post-recovery edit. Guarded by
+  // the DB mutex (WAL recovery runs single-threaded under it);
+  // recovery_deferred_ additionally uses pending_mu_ because Adopt inspects
+  // it.
   bool in_recovery_install_ = false;
-  std::set<uint64_t> recovery_added_l0_;
   std::vector<uint64_t> recovery_deferred_;
-  // Recovery-time side-block health. A degraded file is conservative: routes
-  // are published Untrusted rather than risking a false Cuckoo miss.
-  std::vector<uint64_t> pending_l0_delete_;  // physical deletions
-  // Deferred records/reclaims consumed by the CURRENT flush batch's finalize
-  // (writer gate). Restored to the pending lists when that batch aborts so
-  // an aborted batch can never lose the Manifest config record.
-  std::vector<uint64_t> batch_deferred_reclaim_;
-  // Restores the deferred records/reclaims consumed by the current batch
-  // (writer gate held).
-  void RestoreDeferredOnAbortLocked();
 
   // ---- capacity / trust management state ----
   // Shared with every capacity token: route states pinned by old
@@ -1116,8 +1135,6 @@ class EpochEngine {
   // route_cuckoo_shrink_design.md section 7), merged by route
   // (the newest hint replaces older ones). Guarded by capacity_mu_.
   std::map<uint64_t, ShrinkHint> shrink_hints_;
-  // Transitions of the flush batch currently being finalized (writer gate).
-  std::vector<RouteCapacityTransition> batch_transitions_;
   // Per-route sampled fallback heat (docs section 9.1).
   std::vector<std::atomic<uint64_t>> route_heat_;
   // Metrics (relaxed atomics; sampled on the Get hot path).
@@ -1136,18 +1153,11 @@ class EpochEngine {
     SampledCounter get_bottom_sst_probes;
     std::atomic<uint64_t> trust_loss_insert_failure{0};
     std::atomic<uint64_t> trust_loss_dirty_threshold{0};
-    std::atomic<uint64_t> trust_loss_eviction{0};
     std::atomic<uint64_t> eviction_count{0};
     std::atomic<uint64_t> capacity_admission_failure{0};
-    std::atomic<uint64_t> preflight_count{0};
     std::atomic<uint64_t> rebuild_success{0};
     std::atomic<uint64_t> rebuild_failure{0};
-    std::atomic<uint64_t> catchup_overflow{0};
     std::atomic<uint64_t> grow_success{0};
-    std::atomic<uint64_t> shrink_hint_count{0};
-    std::atomic<uint64_t> shrink_success{0};
-    std::atomic<uint64_t> shrink_failure{0};
-    std::atomic<uint64_t> shrink_cancelled{0};
     // ---- flush/install segments (write-path only) ----
     std::atomic<uint64_t> flush_count{0};
     std::atomic<uint64_t> flush_snapshot_clone_ns{0};
@@ -1161,13 +1171,9 @@ class EpochEngine {
   // Compaction coordinator counters (design section 12).
   struct CompactionMetrics {
     std::atomic<uint64_t> plan_count{0};
-    std::atomic<uint64_t> reservation_success{0};
     std::atomic<uint64_t> reservation_failure{0};
     std::atomic<uint64_t> stale_plan_retry{0};
-    std::atomic<uint64_t> compaction_job_count{0};
-    std::atomic<uint64_t> job_input_sst_count{0};
     std::atomic<uint64_t> job_input_sst_bytes{0};
-    std::atomic<uint64_t> job_output_sst_count{0};
     std::atomic<uint64_t> job_output_sst_bytes{0};
     std::atomic<uint64_t> job_run_time_ns{0};
     std::atomic<uint64_t> scatter_job_count{0};
@@ -1198,11 +1204,9 @@ class EpochEngine {
     std::atomic<uint64_t> install_apply_ns{0};
     std::atomic<uint64_t> install_apply_scatter_ns{0};
     std::atomic<uint64_t> install_apply_sink_ns{0};
-    std::atomic<uint64_t> install_resolve_ns{0};
     std::atomic<uint64_t> install_sinkloop_ns{0};
     std::atomic<uint64_t> install_logapply_ns{0};
     // ---- file-level delta acceptance (E1; see EpochEngineMetrics) ----
-    std::atomic<uint64_t> side_block_bytes{0};
     std::atomic<uint64_t> side_block_read_count{0};
     std::atomic<uint64_t> cow_levels_copied{0};
     std::atomic<uint64_t> cow_partition_directories_copied{0};
@@ -1213,26 +1217,5 @@ class EpochEngine {
   };
   CompactionMetrics cmetrics_;
 };
-
-// RAII guard for the writer-only epoch install gate (docs/
-// epoch_publication_consistency.md section 6.1). The gate serializes the
-// final install transactions of flush batches and scatter/sink compactions.
-// It is guarded by the DB mutex; waiting for the gate releases the DB mutex
-// through the condition variable, which is what makes it safe to hold the
-// gate across LogAndApply (no second mutex exists to create a lock-order
-// cycle with).
-class EpochInstallGuard {
- public:
-  explicit EpochInstallGuard(EpochEngine* engine) : engine_(engine) {
-    engine_->BeginEpochInstallLocked();
-  }
-  ~EpochInstallGuard() { engine_->EndEpochInstallLocked(); }
-  EpochInstallGuard(const EpochInstallGuard&) = delete;
-  EpochInstallGuard& operator=(const EpochInstallGuard&) = delete;
-
- private:
-  EpochEngine* engine_;
-};
-
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE
