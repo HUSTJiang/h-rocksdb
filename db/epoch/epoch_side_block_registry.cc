@@ -93,7 +93,18 @@ Status EpochSideBlockRegistry::FinalizeSections(
         const RouteState* state = snapshot->route_state(section.route);
         if (state != nullptr && state->projection != nullptr &&
             state->projection->cuckoo != nullptr) {
+          const RouteOverlay* overlay = state->projection->overlay.get();
           for (const auto& candidate : section.points) {
+            // Pending flush identities shadow the Cuckoo core and are valid
+            // residency witnesses exactly like a core hit.
+            if (overlay != nullptr) {
+              const RouteOverlay::Entry* hit = overlay->Find(
+                  candidate.fingerprint, candidate.aux);
+              if (hit != nullptr && hit->handle != kHandleNull) {
+                probe_witness = hit->handle;
+                break;
+              }
+            }
             const HandleProbe probe = state->projection->cuckoo->ProbeHandle(
                 candidate.hash);
             if ((probe.kind == HandleProbe::Kind::kExactHit ||

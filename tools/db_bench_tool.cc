@@ -4160,15 +4160,13 @@ class Benchmark {
           fprintf(stdout,
                   "epoch engine=%p snapshots_files=%llu bottom_files=%llu "
                   "max_partition_count=%llu compactions=%llu sinks=%llu "
-                  "background_sinks=%llu lookup_file_calls=%llu fallback=%llu\n",
+                  "lookup_file_calls=%llu fallback=%llu\n",
                   static_cast<void*>(engine),
                   static_cast<unsigned long long>(index_files),
                   static_cast<unsigned long long>(bottom_files),
                   static_cast<unsigned long long>(deepest),
                   static_cast<unsigned long long>(engine->compaction_count()),
                   static_cast<unsigned long long>(engine->sink_count()),
-                  static_cast<unsigned long long>(
-                      engine->background_sink_count()),
                   static_cast<unsigned long long>(epoch::EpochLookupFileCalls()),
                   static_cast<unsigned long long>(epoch::EpochFallbackGets()));
           {
@@ -4253,21 +4251,16 @@ class Benchmark {
                   static_cast<unsigned long long>(wm.active_leaf_jobs),
                   static_cast<unsigned long long>(wm.leaf_job_open_count));
           fprintf(stdout,
-                  "epoch write leafjobs phases seed_ms=%.1f iter_ms=%.1f "
-                  "build_ms=%.1f\n",
-                  wm.leaf_job_seed_ns / 1e6, wm.leaf_job_iter_ns / 1e6,
-                  wm.leaf_job_build_ns / 1e6);
-          fprintf(stdout,
-                  "epoch write leafjobs build split seek_ms=%.1f loop_ms=%.1f "
-                  "finish_ms=%.1f\n",
-                  wm.leaf_build_seek_ns / 1e6, wm.leaf_build_loop_ns / 1e6,
-                  wm.leaf_build_finish_ns / 1e6);
-          fprintf(stdout, "epoch write leafjobs records=%llu\n",
-                  static_cast<unsigned long long>(wm.leaf_build_records));
-          fprintf(stdout,
                   "epoch write install split apply_ms=%.1f logapply_ms=%.1f\n",
                   wm.install_apply_ns / 1e6,
                   wm.install_logapply_ns / 1e6);
+          fprintf(stdout,
+                  "epoch write install batch count=%llu commit_ms=%.1f "
+                  "publish_ms=%.1f hookpre_ms=%.1f refresh_ms=%.1f\n",
+                  static_cast<unsigned long long>(wm.install_batch_count),
+                  wm.install_commit_ns / 1e6, wm.install_publish_ns / 1e6,
+                  wm.install_hook_pre_ns / 1e6,
+                  wm.install_refresh_views_ns / 1e6);
           fprintf(stdout,
                   "epoch write plan count=%llu resfail=%llu overlap=%llu "
                   "stale=%llu\n",
@@ -4285,7 +4278,7 @@ class Benchmark {
           fprintf(stdout,
                   "epoch write cow levels=%llu pdirs=%llu plists=%llu "
                   "bottom=%llu route=%llu tomb=%llu evict=%llu "
-                  "rebuild_ok=%llu grow=%llu sinks=%llu bgsinks=%llu\n",
+                  "rebuild_ok=%llu grow=%llu sinks=%llu\n",
                   static_cast<unsigned long long>(wm.cow_levels_copied),
                   static_cast<unsigned long long>(
                       wm.cow_partition_directories_copied),
@@ -4297,9 +4290,7 @@ class Benchmark {
                   static_cast<unsigned long long>(wm.eviction_count),
                   static_cast<unsigned long long>(wm.rebuild_success),
                   static_cast<unsigned long long>(wm.grow_success),
-                  static_cast<unsigned long long>(engine->sink_count()),
-                  static_cast<unsigned long long>(
-                      engine->background_sink_count()));
+                  static_cast<unsigned long long>(engine->sink_count()));
         }
       }
     }

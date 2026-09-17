@@ -96,14 +96,10 @@ inline bool EpochFileNewerThan(const SstRef& a, const SstRef& b) {
 // contains the derived Cuckoo and evidence planes.
 struct RouteState {
   // New-protocol immutable read projection: the single reader-visible image
-  // of this route (Cuckoo, locator and range evidence).
+  // of this route (Cuckoo, locator and range evidence). It is also the sole
+  // carrier of the trust state, the dirty bucket map and the declared
+  // capacity: clones of a state never diverge from their projection.
   std::shared_ptr<const RouteProjection> projection;
-  RouteTrustState trust_state = RouteTrustState::kAvailable;
-  // Non-null iff trust_state == kPartiallyUntrusted.
-  std::shared_ptr<const DirtyBucketBitset> dirty_buckets;
-  // Declared logical entry capacity of the current Cuckoo generation
-  // (0 when cuckoo == nullptr). Equal to the CapacityToken's capacity.
-  uint64_t cuckoo_capacity = 0;
   // Monotonic per-route publication counter; the rebuild request dedup and
   // the catch-up chain are both expressed in generations.
   uint64_t generation = 0;

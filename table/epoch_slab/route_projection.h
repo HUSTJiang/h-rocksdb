@@ -46,12 +46,39 @@ struct RouteLocationPlane {
   bool complete = true;
 };
 
+// Append log for flush-produced identities. A flush output carries one handle
+// per (file, route), so its point evidence can be published without cloning
+// the route Cuckoo core: reads probe the overlay first and fall back to the
+// Cuckoo on a miss. Compaction (scatter/sink) and the entry threshold
+// materialize the overlay back into the core. Entries are always live handles
+// (a flush tombstone names its output file exactly like a value record); the
+// SST-level full-key check arbitrates every overlay hit.
+struct RouteOverlay {
+  struct Entry {
+    uint16_t fingerprint = 0;
+    uint16_t aux = 0;
+    Handle handle = kHandleNull;
+  };
+  // Insertion-ordered unique identities; a repeated identity updates the
+  // existing entry in place (newest wins).
+  std::vector<Entry> entries;
+  // Open-addressed index: slots[i] holds an entry index + 1, 0 = empty.
+  // Power-of-two sized; rebuilt on every extension.
+  std::vector<uint32_t> slots;
+  uint32_t mask = 0;
+
+  size_t size() const { return entries.size(); }
+  const Entry* Find(uint16_t fingerprint, uint16_t aux) const;
+};
+
 struct RouteProjection {
   RouteTrustState trust = RouteTrustState::kAvailable;
   std::shared_ptr<const RouteHandleIndex> cuckoo;
   std::shared_ptr<const RouteRangeEvidence> range;
   std::shared_ptr<const DirtyBucketBitset> dirty_buckets;
   std::shared_ptr<const RouteLocationPlane> location;
+  // Newest flush evidence not yet folded into `cuckoo` (nullptr when empty).
+  std::shared_ptr<const RouteOverlay> overlay;
   uint64_t generation = 0;
   uint64_t capacity = 0;
 
@@ -64,6 +91,18 @@ struct RouteProjection {
   bool location_complete() const {
     return location != nullptr && location->complete &&
            location->locator != nullptr && location->refs != nullptr;
+  }
+  // Live point identities carried by this projection: resident Cuckoo entries
+  // (markers are damage seals, not identities) plus pending overlay entries.
+  uint64_t live_point_entries() const {
+    uint64_t live = 0;
+    if (cuckoo != nullptr) {
+      const uint64_t entries = cuckoo->NumEntries();
+      const uint64_t markers = cuckoo->MarkerSlots();
+      live = entries >= markers ? entries - markers : 0;
+    }
+    if (overlay != nullptr) live += overlay->size();
+    return live;
   }
 };
 
@@ -154,14 +193,20 @@ class FreshRouteProjectionBuilder final : public RouteProjectionBuilder {
 // ambiguous compact groups are marked dirty for sparse fresh repair.
 class DeltaRouteProjectionBuilder final : public RouteProjectionBuilder {
  public:
+  // `reuse_base_core` mutates the base route's Cuckoo core in place instead
+  // of cloning it. It is only legal when the base projection is private to
+  // the current install batch (never published, no other reader), which the
+  // caller proves by tracking batch-private routes; it removes the full-table
+  // copy a clone would pay on every delta of the same batch.
   DeltaRouteProjectionBuilder(uint64_t hash_seed,
                               const Comparator* user_comparator,
                               std::shared_ptr<const RouteProjection> base,
-                              uint64_t generation)
+                              uint64_t generation, bool reuse_base_core = false)
       : hash_seed_(hash_seed),
         user_comparator_(user_comparator),
         base_(std::move(base)),
-        generation_(generation) {}
+        generation_(generation),
+        reuse_base_core_(reuse_base_core) {}
 
   Status Build(const std::vector<RouteProjectionInput>& inputs,
                std::shared_ptr<const RouteProjection>* output) override;
@@ -171,7 +216,35 @@ class DeltaRouteProjectionBuilder final : public RouteProjectionBuilder {
   const Comparator* user_comparator_ = nullptr;
   std::shared_ptr<const RouteProjection> base_;
   uint64_t generation_ = 0;
+  bool reuse_base_core_ = false;
 };
+
+// Overlay materialization threshold: a route keeps at most this many pending
+// flush identities before the next publication folds them into the Cuckoo.
+// At the observed flush cadence (one delta per route per flush) this
+// amortizes one core clone over many flushes while bounding overlay size.
+constexpr uint64_t kRouteOverlayMaterializeEntries = 4096;
+// Routes below this capacity keep the plain delta builder: the core is small
+// enough that an overlay would only add indirection.
+constexpr uint64_t kRouteOverlayMinCapacity = 4096;
+
+// Folds `base.overlay` into a Cuckoo core and drops the overlay. `reuse_core`
+// has the same contract as DeltaRouteProjectionBuilder's flag. The location
+// plane is shared unchanged (overlay handles are already in the locator).
+Status MaterializeRouteOverlay(const RouteProjection& base, bool reuse_core,
+                               uint64_t generation,
+                               std::shared_ptr<const RouteProjection>* output);
+
+// Appends one flush delta's point sections to `base`'s overlay without
+// touching the Cuckoo core. Preconditions: `base` has a complete location
+// plane and the input carries no kRouteSideDirtyIdentity section (dirty
+// identities must be arbitrated against the core; the caller materializes
+// first). Range fragments are folded exactly like the delta builder does.
+Status AppendRouteOverlay(const RouteProjection& base,
+                          const RouteProjectionInput& input,
+                          const Comparator* user_comparator,
+                          uint64_t generation,
+                          std::shared_ptr<const RouteProjection>* output);
 
 }  // namespace epoch
 }  // namespace ROCKSDB_NAMESPACE

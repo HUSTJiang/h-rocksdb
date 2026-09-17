@@ -30,6 +30,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -158,15 +159,7 @@ struct EpochEngineMetrics {
   uint64_t leaf_job_peak_in_flight = 0;
   uint64_t leaf_jobs_queued = 0;
   uint64_t active_leaf_jobs = 0;
-  // Phase split of leaf_job_run_ns.
-  uint64_t leaf_job_iter_ns = 0;
-  uint64_t leaf_job_seed_ns = 0;
-  uint64_t leaf_job_build_ns = 0;
   // Sub-phases of leaf_job_build_ns and processed records.
-  uint64_t leaf_build_seek_ns = 0;
-  uint64_t leaf_build_loop_ns = 0;
-  uint64_t leaf_build_finish_ns = 0;
-  uint64_t leaf_build_records = 0;
   uint64_t overlap_rejection_count = 0;
   uint64_t output_backpressure_ns = 0;
   uint64_t install_count = 0;
@@ -176,6 +169,11 @@ struct EpochEngineMetrics {
   uint64_t install_apply_sink_ns = 0;
   uint64_t install_sinkloop_ns = 0;
   uint64_t install_logapply_ns = 0;
+  uint64_t install_commit_ns = 0;
+  uint64_t install_publish_ns = 0;
+  uint64_t install_hook_pre_ns = 0;
+  uint64_t install_refresh_views_ns = 0;
+  uint64_t install_batch_count = 0;
   uint64_t cow_levels_copied = 0;
   uint64_t cow_partition_directories_copied = 0;
   uint64_t cow_partition_lists_copied = 0;
@@ -286,10 +284,8 @@ struct CompactionTask {
   uint64_t source_record_seq = 0;
   CompactionReservation reservation;
   bool has_sink = false;
-  // Standalone PickSink task (not a tree with sink leaves); background ==
-  // opportunistic low-load sink (metrics routing).
+  // Standalone PickSink task (not a tree with sink leaves).
   bool standalone_sink = false;
-  bool background_sink = false;
   std::set<uint64_t> sink_routes;
   std::set<Leaf> leaves;
   std::vector<SstRef> merge_inputs;
@@ -560,9 +556,6 @@ class EpochEngine : public EpochInstallHook {
   uint64_t sink_count() const {
     return sink_count_.load(std::memory_order_relaxed);
   }
-  uint64_t background_sink_count() const {
-    return background_sink_count_.load(std::memory_order_relaxed);
-  }
 
   // ---- write path (db mutex held) ----
 
@@ -578,10 +571,15 @@ class EpochEngine : public EpochInstallHook {
   // `current` on first use and mutated in place afterwards.
   // Record sequence numbers are NOT stamped here; the caller stamps them
   // from next_record_seq_ in true commit order.
+  // `batch_private_routes`, when non-null, collects the routes whose state in
+  // `*next_io` was created by this install batch and is therefore invisible
+  // to readers: a later delta of the same batch may then mutate that route's
+  // Cuckoo core in place instead of cloning the whole table.
   Status ApplyOneFlushDeltaLocked(
       VersionEdit* edit, FlushEpochDelta* delta, const EpochSnapshot& current,
       std::shared_ptr<EpochSnapshot>* next_io,
-      std::vector<RouteCapacityTransition>* transitions);
+      std::vector<RouteCapacityTransition>* transitions,
+      std::unordered_set<uint64_t>* batch_private_routes = nullptr);
 
   // Native compaction delta application (docs/epoch_simple_unified_design.md
   // section 8): validates every task against the commit base, applies the
@@ -714,7 +712,7 @@ class EpochEngine : public EpochInstallHook {
 
   // Test hooks: plan one task (holding its reservation) and validate any
   // plan against an arbitrary snapshot (design sections 5 and 13.1).
-  std::unique_ptr<CompactionTask> TEST_PlanNextTask(bool allow_background_sink);
+  std::unique_ptr<CompactionTask> TEST_PlanNextTask();
   Status TEST_StressExecuteTask(std::unique_ptr<CompactionTask> task);
   Status TEST_ValidateTask(const CompactionTask& task,
                            const EpochSnapshot& current) const {
@@ -742,7 +740,7 @@ class EpochEngine : public EpochInstallHook {
   // Plan one independent task from the latest snapshot, or nullptr when no
   // unreserved work exists. Metadata-only: never opens an SST, never takes
   // the DB mutex (section 11.7).
-  std::unique_ptr<CompactionTask> PlanNextTask(bool allow_background_sink);
+  std::unique_ptr<CompactionTask> PlanNextTask();
   // Plan one scatter task from a caller-supplied tree (shared by the
   // planner loop and the stress hook; sections 6 and 4).
   std::unique_ptr<CompactionTask> PlanScatterTask(
@@ -762,6 +760,7 @@ class EpochEngine : public EpochInstallHook {
     CompactionTask* task = nullptr;
     uint32_t first_leaf = 0;  // index into task->ordered_leaves
     uint32_t last_leaf = 0;   // inclusive
+    EpochEngine* owner = nullptr;  // set for native-pool jobs
   };
   // Dedicated epoch_compaction pool worker body: pop one leaf job, execute it
   // and finalize the task when it was the last leaf job.
@@ -825,13 +824,37 @@ class EpochEngine : public EpochInstallHook {
   void ReleaseReservation(const CompactionReservation& r);
 
 
-  void CompactionLoop();
-  void WorkerLoop();
-  // Publishes completed physical jobs (done_jobs_) through InstallTaskBatch.
-  void InstallerLoop();
+  // Scheduler entry points (all run on the native LOW pool).
+  static void PlannerThunk(void* arg);
+  static void LeafJobThunk(void* arg);
+  static void InstallThunk(void* arg);
+  static void CapacityThunk(void* arg);
+  void RunPlannerPass();
+  void RunLeafJobTask(const LeafJob& job);
+  // Schedules one leaf span as a native LOW job and bumps the outstanding
+  // counter. Caller holds compaction_exec_mu_.
+  void ScheduleLeafLocked(CompactionTask* task, uint32_t first, uint32_t last);
+  // Schedules queued leaf jobs while the native pool has room below the
+  // engine's share (pool_cap_ - 1). Caller holds compaction_exec_mu_.
+  void PumpLeafJobsLocked();
+  void RunInstallPass();
+  void RunCapacityPass();
+  // Increments scheduled_jobs_ and enqueues one LOW-priority native job.
+  void ScheduleJob(void (*fn)(void*), void* arg);
+  static void ParallelBuildThunk(void* arg);
+  // Runs fn(i) for i in [0, count) on spare background threads plus the
+  // calling thread. Deadlock-free under the install slot: helpers only run
+  // the same pure body and the caller always works instead of idling.
+  void ParallelForRoutes(size_t count, const std::function<void(size_t)>& fn);
+  void OnScheduledJobDone();
+  void MaybeSchedulePlanner();
+  void MaybeScheduleInstaller();
+  void MaybeScheduleCapacity();
+  // Native LOW pool parallelism this engine may use (max_background_compactions
+  // resolved the same way DBImpl::GetBGJobLimits does).
+  uint32_t ResolvePoolWorkers() const;
   void InstallBatchOnInstaller(
       std::vector<std::unique_ptr<CompactionTask>>& batch);
-  void CapacityLoop();
   void NotifyCompaction();
   void AttachPendingReclaimsToEdit(VersionEdit* edit);
 
@@ -1010,6 +1033,11 @@ class EpochEngine : public EpochInstallHook {
   // partition_map_ (whose stable address it borrows) so it is destroyed
   // first. Collectors must not outlive the engine.
   std::shared_ptr<EpochSideBlockRegistry> sideblock_registry_;
+  // In-memory handoff of finalized flush side sections: the flush delta is
+  // published from the same call that built the SST, so it consumes the
+  // collector's sections directly instead of decoding the table property it
+  // just encoded. Bounded by explicit arming per output file number.
+  std::shared_ptr<epoch::RouteSideSectionSink> side_section_sink_;
   // Set by EpochInstallRolledBack() when the rolled-back batch was aborted
   // by a flush delta; consumed by FlushBatchOutcomeLocked() exactly once.
   bool last_hook_failure_swallowable_ = false;
@@ -1058,38 +1086,52 @@ class EpochEngine : public EpochInstallHook {
   // visible through cfd_->current(). Map/vector entries are tiny and bounded
   // by the outputs of one batch.
   std::map<uint64_t, std::vector<uint64_t>> deferred_claim_consumption_;
-  std::thread compaction_thread_;
-  std::condition_variable compaction_cv_;
+  // Guards `deferred_claim_consumption_`. Staging happens inside publication
+  // (the DB mutex may be released there) and consumption runs after the
+  // batch's Versions are current, off the DB mutex, so claim bookkeeping has
+  // its own lock instead of relying on the DB mutex.
+  std::mutex claim_mu_;
+
+ public:
+
+ private:
+  // ---- native background-pool scheduler ----
+  // Every epoch background unit (planner pass, leaf job, install pass,
+  // capacity pass) is one Env::LOW job on the native thread pool sized by
+  // max_background_compactions; the engine owns no threads of its own. The
+  // pool is shared with native flush/compaction work, so starvation is
+  // avoided by capping concurrent epoch leaf jobs below the pool size.
   std::mutex compaction_mu_;
+  std::condition_variable compaction_cv_;
   bool stop_compaction_ = false;
   // Scheduling lock: task queues, reservations and active-task bookkeeping
   // only (design section 3.3). Physical jobs and installs never hold it.
   std::mutex compaction_exec_mu_;
-  std::condition_variable worker_cv_;
-  std::vector<std::thread> workers_;
-  // Parallel leaf jobs waiting for the dedicated epoch_compaction pool
-  // (docs 7.5.8). Every job names its owning task; the last finished job of a
-  // task finalizes it into done_jobs_.
-  std::deque<LeafJob> leaf_jobs_;
   // Tasks whose physical inputs are reserved and whose leaf jobs are queued
   // or running. Owns every task until it completes (or teardown discards it).
   std::deque<std::unique_ptr<CompactionTask>> tasks_in_flight_;
   std::deque<std::unique_ptr<CompactionTask>> done_jobs_;
-  uint64_t leaf_jobs_in_flight_ = 0;
+  // Leaf jobs scheduled on the native pool but not yet finished.
+  std::atomic<uint32_t> leaf_jobs_outstanding_{0};
+  // Leaf jobs waiting for a free slot in the engine's share of the pool
+  // (guarded by compaction_exec_mu_). Bounds queue flooding: the engine
+  // never has more than pool_cap_ - 1 leaf jobs scheduled or running.
+  std::deque<LeafJob> pending_leaf_jobs_;
   uint64_t leaf_jobs_peak_ = 0;
-  bool stop_workers_ = false;
-  bool workers_started_ = false;
-  uint32_t num_workers_ = 0;
-  // Dedicated install executor (docs 7.5.6 point 2): completed physical jobs
-  // are published on this thread so the coordinator can keep planning and
-  // launching while an install waits on the DB mutex, LogAndApply and the
-  // SuperVersion swap. Installs stay serialized (one executor); only the
-  // planning/execution overlap with publication is new.
-  std::thread installer_thread_;
-  std::mutex installer_mu_;
-  std::condition_variable installer_cv_;
-  bool stop_installer_ = false;
-  // Tasks completed by workers but not yet published. Guarded by
+  // Single-flight flags for the scheduled passes.
+  std::atomic<bool> planner_scheduled_{false};
+  std::atomic<bool> installer_scheduled_{false};
+  std::atomic<bool> capacity_scheduled_{false};
+  // Scheduled-but-not-finished native jobs (all kinds); teardown waits on it.
+  std::atomic<uint32_t> scheduled_jobs_{0};
+  std::mutex jobs_mu_;
+  std::condition_variable jobs_cv_;
+  // Async scheduling is enabled by StartCompactionThread; tests disable it to
+  // drive the pipeline deterministically.
+  std::atomic<bool> async_scheduling_{false};
+  // Resolved LOW-pool parallelism (max_background_compactions) at Start.
+  uint32_t pool_cap_ = 1;
+  // Tasks completed by leaf jobs but not yet published. Guarded by
   // compaction_exec_mu_ (same lock as done_jobs_); used as backpressure and
   // as the drain barrier.
   uint64_t pending_installs_ = 0;
@@ -1101,7 +1143,6 @@ class EpochEngine : public EpochInstallHook {
   std::atomic<bool> notify_compaction_requested_{false};
   std::atomic<uint64_t> compaction_count_{0};
   std::atomic<uint64_t> sink_count_{0};
-  std::atomic<uint64_t> background_sink_count_{0};
   std::atomic<uint64_t> next_record_seq_{1};
 
   // Deferred file reclamation during WAL recovery.
@@ -1123,11 +1164,8 @@ class EpochEngine : public EpochInstallHook {
   // Shared with every capacity token: route states pinned by old
   // snapshots can outlive the engine (see CapacityToken).
   std::shared_ptr<CapacityCoordinator> capacity_;
-  std::thread capacity_thread_;
-  std::condition_variable capacity_cv_;
   mutable std::mutex capacity_mu_;
   std::mutex capacity_exec_mu_;
-  bool stop_capacity_ = false;
   std::atomic<bool> capacity_notify_{false};
   std::map<uint64_t, RouteRebuildJob> rebuild_jobs_;
   std::map<uint64_t, std::chrono::steady_clock::time_point> candidate_since_;
@@ -1186,17 +1224,8 @@ class EpochEngine : public EpochInstallHook {
     std::atomic<uint64_t> leaf_job_count{0};
     std::atomic<uint64_t> leaf_job_run_ns{0};
     std::atomic<uint64_t> leaf_job_open_count{0};
-    // Phase split of leaf_job_run_ns (observability for the per-leaf cost):
     // merge-iterator construction, tombstone seeding, table build.
-    std::atomic<uint64_t> leaf_job_iter_ns{0};
-    std::atomic<uint64_t> leaf_job_seed_ns{0};
-    std::atomic<uint64_t> leaf_job_build_ns{0};
-    // Sub-phases of leaf_job_build_ns (seek/loop/finish) and the number of
     // compacted records fed to the lane builders.
-    std::atomic<uint64_t> leaf_build_seek_ns{0};
-    std::atomic<uint64_t> leaf_build_loop_ns{0};
-    std::atomic<uint64_t> leaf_build_finish_ns{0};
-    std::atomic<uint64_t> leaf_build_records{0};
     std::atomic<uint64_t> overlap_rejection_count{0};
     std::atomic<uint64_t> output_backpressure_ns{0};
     std::atomic<uint64_t> install_count{0};
@@ -1206,6 +1235,11 @@ class EpochEngine : public EpochInstallHook {
     std::atomic<uint64_t> install_apply_sink_ns{0};
     std::atomic<uint64_t> install_sinkloop_ns{0};
     std::atomic<uint64_t> install_logapply_ns{0};
+    std::atomic<uint64_t> install_commit_ns{0};
+    std::atomic<uint64_t> install_publish_ns{0};
+    std::atomic<uint64_t> install_hook_pre_ns{0};
+    std::atomic<uint64_t> install_refresh_views_ns{0};
+    std::atomic<uint64_t> install_batch_count{0};
     // ---- file-level delta acceptance (E1; see EpochEngineMetrics) ----
     std::atomic<uint64_t> side_block_read_count{0};
     std::atomic<uint64_t> cow_levels_copied{0};

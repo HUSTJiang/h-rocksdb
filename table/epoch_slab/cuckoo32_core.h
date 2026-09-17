@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -64,6 +65,37 @@ class Cuckoo32Core {
   static constexpr uint32_t kStashSlots = 1024;
   static constexpr uint32_t kMaxRelocationBuckets = 512;
 
+  // ---- chunked copy-on-write storage ----
+  // A chunk is the unit of structural sharing. The previous flat design
+  // copied slot_count_ * kEntryBytes on the first write of every touched
+  // route: at C0 = 1M that is ~3.5 MiB per route, so a single flush
+  // duplicated ~900 MiB across the route set and install time starved flush
+  // publication. Chunk-level detach prices a publication by what it writes.
+  // 1024 slots (3 KiB at 3-byte entries): the directory-copy cost is
+  // proportional to the chunk count (one shared_ptr refcount operation per
+  // chunk) while the detach cost is proportional to chunk bytes. At ~150
+  // touched chunks per route this size sits near the optimum; smaller chunks
+  // pay more directory refcount churn than they save in memcpy.
+  static constexpr uint64_t kChunkSlots = 16384;  // multiple of kSlotsPerBucket
+  static constexpr uint64_t kChunkBytes = kChunkSlots * kEntryBytes;
+  static_assert(kChunkSlots % kSlotsPerBucket == 0,
+                "a bucket must not straddle a chunk boundary");
+  struct SlotChunk {
+    // Writer that most recently copied this chunk. A chunk may be written in
+    // place only by its owner; any other writer (a clone of the owning core)
+    // detaches a private copy first. Slot bytes are zero-initialized so a
+    // freshly allocated chunk reads as empty slots; the copy constructor
+    // copies them without a redundant memset.
+    uint64_t owner = 0;
+    std::array<uint8_t, kChunkBytes> bytes{};
+  };
+  using SlotChunkPtr = std::shared_ptr<const SlotChunk>;
+
+  static uint64_t NextCoreId() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+
   explicit Cuckoo32Core(uint64_t reserve_entries) {
     if (reserve_entries == 0) return;
     // Target load factor 0.90: buckets = C / (4 * 0.90).
@@ -76,11 +108,11 @@ class Cuckoo32Core {
   void CopyStateFrom(const Cuckoo32Core& other) {
     bucket_count_ = other.bucket_count_;
     slot_count_ = other.slot_count_;
-    slots_ = other.slots_;
+    pages_ = other.pages_;
     stash_ = other.stash_;
     entry_count_ = other.entry_count_;
     stash_entries_ = other.stash_entries_;
-    mutable_slots_.clear();
+    core_id_ = NextCoreId();
     mutable_stash_.clear();
     mutating_ = false;
   }
@@ -188,10 +220,8 @@ class Cuckoo32Core {
   // updates and stash tombstones) ----
 
   uint32_t LoadSlot(uint64_t index) const {
-    if (index >= slot_count_) return 0;
-    const uint8_t* base = SlotBytesBase();
-    if (base == nullptr) return 0;
-    const uint8_t* p = base + index * kEntryBytes;
+    const uint8_t* p = SlotBytesAt(index);
+    if (p == nullptr) return 0;
     uint32_t entry = 0;
     for (uint32_t i = 0; i < kEntryBytes; ++i) {
       entry |= static_cast<uint32_t>(p[i]) << (8 * i);
@@ -201,7 +231,7 @@ class Cuckoo32Core {
 
   uint64_t LoadStash(uint32_t index) const {
     if (index >= kStashSlots) return 0;
-    if (mutating_) {
+    if (mutating_ && !mutable_stash_.empty()) {
       return index < mutable_stash_.size() ? mutable_stash_[index] : 0;
     }
     return stash_ != nullptr && index < stash_->size() ? (*stash_)[index] : 0;
@@ -209,8 +239,8 @@ class Cuckoo32Core {
 
   void StoreSlot(uint64_t index, uint32_t value) {
     if (index >= slot_count_) return;
-    if (!mutating_) BeginMutation();
-    uint8_t* p = mutable_slots_.data() + index * kEntryBytes;
+    uint8_t* p = DetachChunkForWrite(index / kChunkSlots) +
+                 (index % kChunkSlots) * kEntryBytes;
     for (uint32_t i = 0; i < kEntryBytes; ++i) {
       p[i] = static_cast<uint8_t>(value >> (8 * i));
     }
@@ -219,44 +249,74 @@ class Cuckoo32Core {
   void StoreStash(uint32_t index, uint64_t value) {
     if (index >= kStashSlots) return;
     if (!mutating_) BeginMutation();
+    if (mutable_stash_.empty()) {
+      // First stash write of this mutation: detach the published stash.
+      mutable_stash_.assign(kStashSlots, 0);
+      if (stash_ != nullptr && !stash_->empty()) {
+        std::memcpy(mutable_stash_.data(), stash_->data(),
+                    std::min(static_cast<size_t>(kStashSlots), stash_->size()) *
+                        sizeof(uint64_t));
+      }
+    }
     mutable_stash_[index] = value;
   }
 
-  // Starts a writer-private replica of the whole flat table. The published
-  // shared tables are never mutated; EndMutation moves the replica into a new
-  // immutable generation. One allocation + one sequential memcpy per touched
-  // route per delta replaces per-chunk shared_ptr churn.
+  // Starts a mutation of this core. The chunk directory is not copied: a
+  // chunk is detached lazily by DetachChunkForWrite on first write, keyed by
+  // the owning core id, so a small delta (flush: ~160 new handles per route;
+  // scatter/sink: a few hundred) pays only for the chunks it actually
+  // touches and never pays a second full-directory copy. Only the writer's
+  // own private copy of the directory is touched, so readers of previously
+  // published generations are unaffected. A core is writer-private until it
+  // is published; it must not be mutated afterwards.
   void BeginMutation() {
     if (mutating_) return;
-    const size_t slot_bytes = static_cast<size_t>(slot_count_) * kEntryBytes;
-    mutable_slots_.resize(slot_bytes);
-    if (slot_bytes != 0 && slots_ != nullptr && !slots_->empty()) {
-      std::memcpy(mutable_slots_.data(), slots_->data(),
-                  std::min(slot_bytes, slots_->size()));
-    }
-    mutable_stash_.resize(kStashSlots, 0);
-    if (stash_ != nullptr && !stash_->empty()) {
-      std::memcpy(mutable_stash_.data(), stash_->data(),
-                  std::min(static_cast<size_t>(kStashSlots), stash_->size()) *
-                      sizeof(uint64_t));
-    }
+    // The stash is detached lazily by StoreStash; most mutations never touch
+    // it and must not pay an 8KB copy plus allocation per build.
+    mutable_stash_.clear();
     mutating_ = true;
   }
 
   void EndMutation() {
     if (!mutating_) return;
-    slots_ = std::make_shared<const std::vector<uint8_t>>(
-        std::move(mutable_slots_));
-    stash_ = std::make_shared<const std::vector<uint64_t>>(
-        std::move(mutable_stash_));
+    if (!mutable_stash_.empty()) {
+      stash_ = std::make_shared<const std::vector<uint64_t>>(
+          std::move(mutable_stash_));
+    }
     mutating_ = false;
   }
 
-  private:
-  // Flat immutable storage shared by every clone until a writer mutates.
-  const uint8_t* SlotBytesBase() const {
-    if (mutating_) return mutable_slots_.data();
-    return slots_ != nullptr ? slots_->data() : nullptr;
+  // Detaches `chunk` for writing and returns its writable base pointer.
+  // A chunk is copied only when it is still owned by another core (i.e.
+  // shared with a base generation or a sibling clone); chunks this core
+  // already owns are written in place.
+  uint8_t* DetachChunkForWrite(uint64_t chunk) {
+    if (!mutating_) BeginMutation();
+    if (chunk >= pages_.size()) pages_.resize(chunk + 1);
+    SlotChunkPtr& slot = pages_[chunk];
+    if (slot == nullptr) {
+      auto fresh = std::make_shared<SlotChunk>();
+      fresh->owner = core_id_;
+      slot = std::move(fresh);
+    } else if (slot->owner != core_id_) {
+      auto copy = std::make_shared<SlotChunk>(*slot);
+      copy->owner = core_id_;
+      slot = std::move(copy);
+    }
+    return const_cast<uint8_t*>(slot->bytes.data());
+  }
+
+  // Resolves the chunk containing `index`. The directory is shared between
+  // readers and the (single) writer until EndMutation publishes.
+  const SlotChunk* ResolveChunk(uint64_t chunk) const {
+    return chunk < pages_.size() ? pages_[chunk].get() : nullptr;
+  }
+
+  const uint8_t* SlotBytesAt(uint64_t index) const {
+    if (index >= slot_count_) return nullptr;
+    const SlotChunk* chunk = ResolveChunk(index / kChunkSlots);
+    if (chunk == nullptr) return nullptr;
+    return chunk->bytes.data() + (index % kChunkSlots) * kEntryBytes;
   }
 
   bool InsertIntoBuckets(uint64_t first, uint64_t second, uint32_t payload) {
@@ -282,7 +342,10 @@ class Cuckoo32Core {
       int32_t parent;
       uint64_t parent_slot;
     };
-    std::array<SearchNode, kMaxRelocationBuckets> queue{};
+    // Every entry is written before it is read (tail guards the prefix), so
+    // the 12KB zero-initialization of a value-initialized array is pure
+    // overhead on the relocation path.
+    std::array<SearchNode, kMaxRelocationBuckets> queue;
     uint32_t head = 0;
     uint32_t tail = 0;
     queue[tail++] = SearchNode{first, -1, 0};
@@ -402,30 +465,26 @@ class Cuckoo32Core {
   // Resolves one bucket's packed slot bytes with a single directory walk
   // (the shared_ptr chase is the read path's dominant cost; four per-bucket
   // slot probes must not pay it four times). A bucket's four slots are
-  // contiguous, so the returned span is exactly kSlotsPerBucket * kEntryBytes
-  // bytes. Returns nullptr when the bucket is out of range or its directory
-  // path is missing (same empty-table semantics as LoadSlot).
+  // contiguous (kChunkSlots is a multiple of kSlotsPerBucket), so the
+  // returned span is exactly kSlotsPerBucket * kEntryBytes bytes. Returns
+  // nullptr when the bucket is out of range or its chunk is missing (same
+  // empty-table semantics as LoadSlot).
   const uint8_t* LoadBucketBytes(uint64_t bucket) const {
-    const uint64_t index = bucket * kSlotsPerBucket;
-    if (index >= slot_count_) return nullptr;
-    const uint8_t* base = SlotBytesBase();
-    if (base == nullptr) return nullptr;
-    return base + index * kEntryBytes;
+    return SlotBytesAt(bucket * kSlotsPerBucket);
   }
 
   uint64_t bucket_count_ = 0;
   uint64_t slot_count_ = 0;
-  // Flat immutable slot/stash generations. A writer copies the whole table
-  // once (BeginMutation) and mutates the private replica in place;
-  // EndMutation publishes it with a shared_ptr swap. Readers only ever see
-  // immutable tables, so no partially written chunk is observable.
-  std::shared_ptr<const std::vector<uint8_t>> slots_;
+  // Chunk directory: immutable once published, writer-private while this
+  // core is being built; each chunk is detached by its writer on first
+  // write via the owner tag, so clones share chunks without copying them.
+  std::vector<SlotChunkPtr> pages_;
   std::shared_ptr<const std::vector<uint64_t>> stash_;
   uint64_t entry_count_ = 0;
   uint64_t stash_entries_ = 0;
+  uint64_t core_id_ = NextCoreId();
 
-  // Writer-only replica; non-empty only while mutating_.
-  std::vector<uint8_t> mutable_slots_;
+  // Writer-only stash replica; non-empty only while mutating_.
   std::vector<uint64_t> mutable_stash_;
   bool mutating_ = false;
 };

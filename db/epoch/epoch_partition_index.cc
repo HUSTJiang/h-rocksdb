@@ -371,13 +371,24 @@ void EpochSnapshot::RefreshReadViews() const {
   read_views_.resize(route_count_);
   for (uint64_t route = 0; route < route_count_; ++route) {
     RouteReadView& view = read_views_[route];
+    // Resident-candidate shortcut, precomputed once per publication instead
+    // of once per Get. The bottom plane is stored separately from the level
+    // partitions, so an empty non-bottom set makes the bottom probe the
+    // complete answer.
+    for (uint32_t level = 0; level < num_levels_; level++) {
+      if (!PartitionFiles(level, PathPartition(route, level)).empty()) {
+        view.has_resident_files = true;
+        break;
+      }
+    }
     const RouteState* state = route_state(route);
     if (state == nullptr) continue;
     view.route_present = true;
     const RouteProjection* projection = state->projection.get();
     if (projection == nullptr) {
-      view.trust = static_cast<uint8_t>(state->trust_state);
-      view.dirty = state->dirty_buckets.get();
+      // No projection: no point evidence. `point_fast_path` stays false, so
+      // the read path serves the route-local fallback.
+      view.trust = static_cast<uint8_t>(RouteTrustState::kUntrusted);
       continue;
     }
     view.cuckoo = projection->cuckoo.get();
@@ -386,6 +397,9 @@ void EpochSnapshot::RefreshReadViews() const {
                        : nullptr;
     view.dirty = projection->dirty_buckets.get();
     view.range = projection->range.get();
+    view.overlay = projection->overlay.get();
+    // Pending overlay entries always name a live non-bottom file.
+    if (view.overlay != nullptr) view.has_resident_files = true;
     view.trust = static_cast<uint8_t>(projection->trust);
     view.point_fast_path = projection->point_fast_path();
     view.location_complete = projection->location_complete();
@@ -498,48 +512,30 @@ CompactionTreePlan BuildCompactionTree(
   return plan;
 }
 
-SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background) {
+SinkPlan PickSink(const EpochSnapshot& snapshot) {
   const std::set<uint64_t> no_skip;
-  return PickSink(snapshot, allow_background, no_skip);
+  return PickSink(snapshot, no_skip);
 }
 
-SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
+SinkPlan PickSink(const EpochSnapshot& snapshot,
                   const std::set<uint64_t>& skip_routes) {
   const uint32_t level = snapshot.num_levels() - 1;
   SinkPlan mandatory;
-  SinkPlan background;
-  size_t background_queue_size = std::numeric_limits<size_t>::max();
   for (uint64_t route = 0; route < snapshot.route_count(); route++) {
     if (!skip_routes.empty() && skip_routes.count(route) != 0) continue;
     const auto& files = snapshot.PartitionFiles(level, route);
-    if (files.empty()) continue;
-    if (files.size() >= snapshot.fanout()) {
-      if (mandatory.inputs.empty()) {
-        mandatory.route = route;
-        mandatory.background = false;
-        // A mandatory sink consumes exactly one closure: the oldest `fanout`
-        // real SSTs. Consuming a whole closure keeps the surviving files'
-        // FIFO positions closure-aligned, so the sink output stays
-        // consistent with the route's remaining stage slots. Files queued
-        // beyond the closure stay for the next closure-aligned sink.
-        mandatory.inputs.assign(
-            files.begin(),
-            files.begin() + static_cast<long>(snapshot.fanout()));
-      }
-    } else if (background.inputs.empty() ||
-               files.size() < background_queue_size) {
-      background.route = route;
-      background.background = true;
-      // An idle H-1 sink may consume any non-empty oldest prefix. Consume the
-      // complete sub-fanout queue in one native job to amortize bottom
-      // overlap I/O; every real SST is retired independently.
-      background.inputs.assign(files.begin(), files.end());
-      background_queue_size = files.size();
-    }
+    if (files.size() < snapshot.fanout()) continue;
+    // A sink consumes exactly one closure: the oldest `fanout` real SSTs.
+    // Consuming a whole closure keeps the surviving files' FIFO positions
+    // closure-aligned, so the sink output stays consistent with the route's
+    // remaining stage slots. Files queued beyond the closure stay for the
+    // next closure-aligned sink.
+    mandatory.route = route;
+    mandatory.inputs.assign(
+        files.begin(), files.begin() + static_cast<long>(snapshot.fanout()));
+    break;
   }
-  if (!mandatory.inputs.empty()) return mandatory;
-  if (allow_background && !background.inputs.empty()) return background;
-  return SinkPlan();
+  return mandatory;
 }
 
 
