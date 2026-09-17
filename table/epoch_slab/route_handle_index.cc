@@ -200,15 +200,18 @@ Status RouteHandleIndex::Apply(const std::vector<Change>& changes) {
 }
 
 Status RouteHandleIndex::ApplyCompact(
-    const std::vector<CompactChange>& changes, ApplyContext* ctx) {
+    const std::vector<CompactChange>& changes, ApplyContext* ctx,
+    size_t limit) {
   ApplyContext local_ctx;
   if (ctx == nullptr) ctx = &local_ctx;
-  if (changes.empty()) return Status::OK();
+  if (changes.empty() || limit == 0) return Status::OK();
   if (core_.bucket_count() == 0) {
     return Status::InvalidArgument(
         "route handle index: zero-capacity compact update");
   }
-  for (const auto& change : changes) {
+  const size_t count = std::min(limit, changes.size());
+  for (size_t i = 0; i < count; ++i) {
+    const auto& change = changes[i];
     if (change.fingerprint == 0 || change.handle == kHandleNull ||
         change.handle > kHandleMax) {
       return Status::InvalidArgument(
@@ -231,9 +234,10 @@ Status RouteHandleIndex::ApplyCompact(
   const bool dedup_identities = ctx == nullptr || !ctx->identities_unique;
   std::unordered_map<uint32_t, bool> seen;
   if (dedup_identities) {
-    seen.reserve(changes.size() * 2 + 1);
+    seen.reserve(count * 2 + 1);
   }
-  for (const auto& change : changes) {
+  for (size_t change_index = 0; change_index < count; ++change_index) {
+    const auto& change = changes[change_index];
     if (dedup_identities) {
       const uint32_t identity =
           (static_cast<uint32_t>(change.fingerprint) << 16) | change.aux;
@@ -294,6 +298,15 @@ uint64_t RouteHandleIndex::RemapCompactHandles(
     Core* core;
     ~MutationGuard() { core->EndMutation(); }
   } mutation_guard{&core_};
+  // The retired set is an 8-bit handle namespace; a 256-bit membership map
+  // answers the per-record test with one shift instead of a tree lookup on
+  // the install hot path.
+  std::array<uint64_t, 4> consumed_bits{};
+  for (Handle h : consumed) {
+    if (h <= kHandleMax) {
+      consumed_bits[h >> 6] |= (1ull << (h & 63));
+    }
+  }
   std::unordered_set<uint32_t> seen;
   seen.reserve(records.size() * 2 + 1);
   uint64_t rewritten = 0;
@@ -323,7 +336,8 @@ uint64_t RouteHandleIndex::RemapCompactHandles(
             ? static_cast<uint32_t>(core_.LoadStash(static_cast<uint32_t>(slot)))
             : core_.LoadSlot(slot);
     const Handle resident = UnpackHandle(payload);
-    if (resident == kHandleNull || consumed.count(resident) == 0) {
+    if (resident == kHandleNull ||
+        (consumed_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
       continue;
     }
     const uint32_t replacement = Pack(record.fingerprint, record.handle);
@@ -472,6 +486,15 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
     const std::vector<CompactChange>& handles,
     const std::set<Handle>& retired) {
   if (handles.empty() || retired.empty() || core_.bucket_count() == 0) return 0;
+  // 256-bit membership map for the 8-bit handle namespace (see
+  // RemapCompactHandles); the per-record tree lookup dominated the sink
+  // retire loop.
+  std::array<uint64_t, 4> retired_bits{};
+  for (Handle h : retired) {
+    if (h <= kHandleMax) {
+      retired_bits[h >> 6] |= (1ull << (h & 63));
+    }
+  }
   core_.BeginMutation();
   struct MutationGuard {
     Core* core;
@@ -503,8 +526,9 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
     if (in_stash) {
       const uint64_t value = core_.LoadStash(static_cast<uint32_t>(slot));
       const uint32_t entry = static_cast<uint32_t>(value);
+      const Handle resident = UnpackHandle(entry);
       if (entry == 0 || IsMarkerPayload(entry) ||
-          retired.count(UnpackHandle(entry)) == 0) {
+          (retired_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
         continue;
       }
       // Keep a non-zero tombstone in the open-addressed stash chain; the
@@ -515,8 +539,9 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
       ++removed;
     } else {
       const uint32_t entry = core_.LoadSlot(slot);
+      const Handle resident = UnpackHandle(entry);
       if (entry == 0 || IsMarkerPayload(entry) ||
-          retired.count(UnpackHandle(entry)) == 0) {
+          (retired_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
         continue;
       }
       // Seal the class slot with a D-003 tombstone instead of zeroing it.

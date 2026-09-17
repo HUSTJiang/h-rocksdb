@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,11 +31,49 @@ class RouteSideCollectorResolver {
                                   std::vector<RouteSideSection>* sections) = 0;
 };
 
+// Optional in-memory handoff for finalized side sections. A flush publishes
+// its delta immediately after the SST build, so decoding the encoded table
+// property back into sections is pure overhead; the collector moves its
+// already-finalized sections here instead. Only file numbers explicitly
+// armed by the caller are retained, and Take erases both the arm and the
+// payload, so a build that is abandoned (or a lane that publishes nothing)
+// cannot accumulate entries.
+class RouteSideSectionSink {
+ public:
+  void Arm(uint64_t file_number) {
+    std::lock_guard<std::mutex> l(mu_);
+    armed_.insert(file_number);
+  }
+  void Publish(uint64_t file_number, std::vector<RouteSideSection> sections) {
+    std::lock_guard<std::mutex> l(mu_);
+    if (armed_.count(file_number) == 0) return;
+    ready_[file_number] = std::move(sections);
+  }
+  bool Take(uint64_t file_number, std::vector<RouteSideSection>* out) {
+    std::lock_guard<std::mutex> l(mu_);
+    armed_.erase(file_number);
+    auto it = ready_.find(file_number);
+    if (it == ready_.end()) return false;
+    if (out != nullptr) *out = std::move(it->second);
+    ready_.erase(it);
+    return true;
+  }
+
+ private:
+  std::mutex mu_;
+  std::set<uint64_t> armed_;
+  std::map<uint64_t, std::vector<RouteSideSection>> ready_;
+};
+
 class RouteSideBlockCollector final : public IntTblPropCollector {
  public:
   RouteSideBlockCollector(std::shared_ptr<RouteSideCollectorResolver> resolver,
-                          uint32_t cf_id, uint64_t file_number)
-      : resolver_(std::move(resolver)), cf_id_(cf_id), file_number_(file_number) {}
+                          uint32_t cf_id, uint64_t file_number,
+                          std::shared_ptr<RouteSideSectionSink> sink = nullptr)
+      : resolver_(std::move(resolver)),
+        section_sink_(std::move(sink)),
+        cf_id_(cf_id),
+        file_number_(file_number) {}
   void SetOutputFileNumber(uint64_t file_number) { file_number_ = file_number; }
   void SetIsFlushOutput(bool is_flush_output) { is_flush_output_ = is_flush_output; }
   void SetEmitPointSections(bool emit) { emit_point_sections_ = emit; }
@@ -46,6 +87,7 @@ class RouteSideBlockCollector final : public IntTblPropCollector {
 
  private:
   std::shared_ptr<RouteSideCollectorResolver> resolver_;
+  std::shared_ptr<RouteSideSectionSink> section_sink_;
   uint32_t cf_id_ = 0;
   uint64_t file_number_ = 0;
   bool is_flush_output_ = false;
@@ -57,6 +99,10 @@ class RouteSideBlockCollector final : public IntTblPropCollector {
   bool have_last_user_key_ = false;
   std::string last_user_key_;
   std::vector<RouteSideSection> sections_;
+  // Set when a finished collector moved its sections into the sink; the
+  // readable-properties diagnostic then reports this instead of the (now
+  // empty) member vector.
+  size_t finalized_section_count_ = 0;
   // Section lookup is on the flush/compaction hot path (one call per point).
   // Keep route/kind -> vector index so collecting a large SST stays linear in
   // the number of records rather than multiplying by the number of routes.
@@ -69,12 +115,17 @@ class RouteSideBlockCollectorFactory final : public IntTblPropCollectorFactory {
   RouteSideBlockCollectorFactory(std::shared_ptr<RouteSideCollectorResolver> resolver,
                                  uint64_t file_number = 0)
       : resolver_(std::move(resolver)), file_number_(file_number) {}
+  void SetSectionSink(std::shared_ptr<RouteSideSectionSink> sink) {
+    section_sink_ = std::move(sink);
+  }
   IntTblPropCollector* CreateIntTblPropCollector(uint32_t cf_id, int) override {
-    return new RouteSideBlockCollector(resolver_, cf_id, file_number_);
+    return new RouteSideBlockCollector(resolver_, cf_id, file_number_,
+                                       section_sink_);
   }
   const char* Name() const override { return "RouteSideBlockCollector"; }
  private:
   std::shared_ptr<RouteSideCollectorResolver> resolver_;
+  std::shared_ptr<RouteSideSectionSink> section_sink_;
   uint64_t file_number_ = 0;
 };
 

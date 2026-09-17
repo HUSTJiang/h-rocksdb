@@ -186,14 +186,14 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
     ASSERT_OK(db->Flush(FlushOptions()));
     verify();
     for (int step = 0; step < 16; ++step) {
-      auto task = engine->TEST_PlanNextTask(false);
+      auto task = engine->TEST_PlanNextTask();
       if (task == nullptr) break;
       ASSERT_OK(engine->TEST_StressExecuteTask(std::move(task)));
       verify();
     }
   }
   for (int step = 0; step < 64; ++step) {
-    auto task = engine->TEST_PlanNextTask(true);
+    auto task = engine->TEST_PlanNextTask();
     if (task == nullptr) break;
     ASSERT_OK(engine->TEST_StressExecuteTask(std::move(task)));
     verify();
@@ -409,11 +409,11 @@ TEST(EpochNewPathTest, MultipleStageWindowsBuildAndPublishInOrder) {
                       "v" + std::to_string(i)));
     ASSERT_OK(db->Flush(FlushOptions()));
   }
-  auto first = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  auto first = engine->TEST_PlanNextTask();
   ASSERT_NE(first, nullptr);
   ASSERT_EQ(first->merge_inputs.size(), 4U);
   ASSERT_OK(engine->TEST_StressExecuteTask(std::move(first)));
-  auto second = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  auto second = engine->TEST_PlanNextTask();
   ASSERT_NE(second, nullptr);
   ASSERT_EQ(second->merge_inputs.size(), 4U);
   ASSERT_OK(engine->TEST_StressExecuteTask(std::move(second)));
@@ -572,13 +572,16 @@ TEST(EpochNewPathTest, CompactionPublicationFailureIsRetryable) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, &raw));
   std::unique_ptr<DB> db(raw);
+  auto* impl = static_cast<DBImpl*>(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  // Disable async scheduling before generating work: the scheduled native
+  // passes are eager, so a later StopCompactionThread could find the work
+  // already drained. The test drives the pipeline inline on purpose.
+  impl->epoch_engine()->StopCompactionThread();
   for (int i = 0; i < 5; ++i) {
     ASSERT_OK(db->Put(WriteOptions(), "same-route", "v" + std::to_string(i)));
     ASSERT_OK(db->Flush(FlushOptions()));
   }
-  auto* impl = static_cast<DBImpl*>(db.get());
-  ASSERT_NE(impl->epoch_engine(), nullptr);
-  impl->epoch_engine()->StopCompactionThread();
   bool inject = true;
   auto* sync = SyncPoint::GetInstance();
   sync->SetCallBack("EpochEngine::CompactionInstall:InjectLogAndApplyFailure",
@@ -709,7 +712,7 @@ TEST(EpochNewPathTest, CompactionPlanGenerationStaleIsRejected) {
     ASSERT_OK(db->Flush(FlushOptions()));
   }
   std::unique_ptr<epoch::CompactionTask> task =
-      engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+      engine->TEST_PlanNextTask();
   ASSERT_NE(task, nullptr);
   const auto before = engine->current_snapshot();
   ASSERT_NE(before, nullptr);
@@ -721,7 +724,7 @@ TEST(EpochNewPathTest, CompactionPlanGenerationStaleIsRejected) {
   engine->TEST_Release(task->reservation);
   task->reservation = epoch::CompactionReservation();
   std::unique_ptr<epoch::CompactionTask> replacement =
-      engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+      engine->TEST_PlanNextTask();
   ASSERT_NE(replacement, nullptr);
   ASSERT_OK(engine->TEST_StressExecuteTask(std::move(replacement)));
   const auto after = engine->current_snapshot();
@@ -1284,7 +1287,10 @@ TEST(EpochNewPathTest, GrowNewGeometryCollisionUsesLiveSideBlockFallback) {
   ASSERT_NE(before, nullptr);
   ASSERT_NE(before->projection, nullptr);
   ASSERT_EQ(before->projection->capacity, 32768U);
-  ASSERT_GE(before->projection->cuckoo->NumEntries(), 18000U);
+  // Flush evidence may be pending in the route overlay (small deltas publish
+  // there without cloning the Cuckoo core); the live identity count is the
+  // contract, not the core's entry count.
+  ASSERT_GE(before->projection->live_point_entries(), 18000U);
   const auto metrics_before = engine->GetMetrics();
   engine->RunCapacityMonitorOnce();
   engine->WaitForCapacityMonitorIdle();
@@ -1379,7 +1385,7 @@ TEST(EpochNewPathTest, DirtySourceLeavesThroughSinkBeforeFreshRebuild) {
   EXPECT_EQ(engine->TEST_RouteState(route)->projection->dirty_buckets, nullptr);
   EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
 
-  auto planned = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+  auto planned = engine->TEST_PlanNextTask();
   ASSERT_NE(planned, nullptr);
   ASSERT_OK(engine->TEST_ValidateTask(*planned, *engine->current_snapshot()));
   std::set<uint64_t> consumed_sources;
@@ -1404,7 +1410,7 @@ TEST(EpochNewPathTest, DirtySourceLeavesThroughSinkBeforeFreshRebuild) {
   }
   EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
   for (int step = 0; step < 32; ++step) {
-    auto next = engine->TEST_PlanNextTask(/*allow_background_sink=*/false);
+    auto next = engine->TEST_PlanNextTask();
     if (next == nullptr) break;
     ASSERT_OK(engine->TEST_ValidateTask(*next, *engine->current_snapshot()));
     ASSERT_OK(engine->TEST_StressExecuteTask(std::move(next)));
@@ -1603,6 +1609,9 @@ TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
 TEST(EpochNewPathTest, ParallelLeafJobsSplitMultiLeafScatter) {
   const std::string path = TestPath("parallel_leaf_jobs");
   Options options = EpochOptions();
+  options.max_background_jobs = 8;
+  options.max_background_compactions = 8;
+  options.max_background_flushes = 4;
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
   options.epoch_slab_options.target_file_size = 64 << 10;
@@ -2446,6 +2455,9 @@ TEST(EpochNewPathTest, CustomComparatorWithoutRouterSupported) {
 TEST(EpochNewPathTest, DeleteRangeAcrossLeavesWithParallelCompaction) {
   const std::string path = TestPath("range_parallel_leaves");
   Options options = EpochOptions();
+  options.max_background_jobs = 8;
+  options.max_background_compactions = 8;
+  options.max_background_flushes = 4;
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
   options.epoch_slab_options.target_file_size = 64 << 10;

@@ -101,19 +101,6 @@ struct EpochSlabOptions {
   // of pending groups exceeds this the scheduler reports backpressure.
   uint32_t max_pending_groups = 2;
 
-  // Testing only: suppress opportunistic low-load H-1 sinks so a workload
-  // can force recursive compaction trees to close directly into bottom.
-  // Mandatory sink/compaction work is unaffected. Production default: false.
-  bool disable_background_sink_for_testing = false;
-
-  // ---- epoch compaction optimization (docs/compaction_optimization_design.md)
-  //
-  // Size of the dedicated `epoch_compaction` thread pool that executes the
-  // parallel leaf jobs of one physical compaction task (docs section 7.5.8).
-  // 0 selects the documented default of 8. This pool is separate from every
-  // RocksDB background pool and from the coordinator/installer threads; the
-  // coordinator itself always stays single-threaded.
-  uint32_t epoch_compaction_workers = 0;
 
   // Number of adjacent final leaves handled by one leaf job (docs 7.5.8
   // "规模扩展"). 1 = one job per leaf, i.e. maximum parallelism. Larger

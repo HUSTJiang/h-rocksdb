@@ -499,12 +499,7 @@ Status BuildTableMulti(
     const std::vector<bool>* lane_emit_route_side_block,
     const std::vector<size_t>* lane_rollover,
     CompactionRangeDelAggregator* seeded_range_del_agg,
-    BuildTableMultiPhases* phases, const Compaction* compaction) {
-  const auto temp_now = [] { return std::chrono::steady_clock::now(); };
-  const auto temp_ns = [](const auto& a, const auto& b) {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
-  };
+    const Compaction* compaction) {
   if (file_numbers.empty() || !metas || !properties || !side_blocks ||
       file_numbers.size() != metas->size() || metas->size() != properties->size() ||
       properties->size() != side_blocks->size() || !lane_selector) {
@@ -561,7 +556,6 @@ Status BuildTableMulti(
     range_del_agg = owned_range_del_agg.get();
   }
   const std::atomic<bool> canceled{false};
-  const auto temp_seek_begin = temp_now();
   iter->SeekToFirst();
   // preserve_time_min_seqno is pinned to 0 so a bottommost epoch merge never
   // rewrites a record's sequence number to 0. Seqno zeroing is a native
@@ -578,10 +572,7 @@ Status BuildTableMulti(
       canceled, compaction, nullptr, nullptr, db_options.info_log, nullptr,
       /*preserve_time_min_seqno=*/0);
   c_iter.SeekToFirst();
-  const auto temp_loop_begin = temp_now();
-  uint64_t temp_records = 0;
   for (; c_iter.Valid(); c_iter.Next()) {
-    ++temp_records;
     const size_t lane = lane_selector(c_iter.ikey(), c_iter.key(),
                                       c_iter.IsDeleteRangeSentinelKey());
     if (lane == kBuildTableDropLane) continue;
@@ -623,7 +614,6 @@ Status BuildTableMulti(
     if (!s.ok()) break;
   }
   if (s.ok() && !c_iter.status().ok()) s = c_iter.status();
-  const auto temp_finish_begin = temp_now();
   for (size_t i = 0; i < builders.size(); ++i) {
     if (builders[i] == nullptr) continue;
     if (!s.ok() || !nonempty[i]) {
@@ -654,12 +644,6 @@ Status BuildTableMulti(
         s = ios;
       }
     }
-  }
-  if (phases != nullptr) {
-    phases->seek_ns = temp_ns(temp_seek_begin, temp_loop_begin);
-    phases->loop_ns = temp_ns(temp_loop_begin, temp_finish_begin);
-    phases->finish_ns = temp_ns(temp_finish_begin, temp_now());
-    phases->records = temp_records;
   }
   if (!s.ok()) {
     for (const auto& n : names) if (!n.empty()) fs->DeleteFile(n, IOOptions(), nullptr).PermitUncheckedError();

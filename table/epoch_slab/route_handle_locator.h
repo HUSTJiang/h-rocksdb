@@ -140,6 +140,20 @@ class LocatorDirectory {
 // a sink that truly removes a key decrements its handle; an ordinary scatter
 // never touches the counts. Immutable after publication; a batch copies the
 // (at most 256-word) vector once.
+//
+// P4 evaluation (refs vs. the side-block claim registry): production reads
+// never consult a count. Handle lifetime safety is owned by two other
+// planes - the immutable LocatorDirectory answers "which file does handle H
+// name" for reads/retire/remap, and EpochSideBlockRegistry's claims keep an
+// uninstalled output from reusing a handle that a live side block still
+// names. A merge is therefore *possible*: drop the counts and keep the
+// locator as the only per-handle truth. It was rejected because the
+// maintenance cost is already O(#handles) with a <=255-word vector (one
+// allocation per route publication, measured in the noise of the projection
+// build), while the ref contract is documented and directly asserted by the
+// projection/refs tests; deleting it would rewrite that contract for a gain
+// far below any measurable threshold. The class is kept as the documented
+// per-handle occupancy record.
 class HandleRefTable {
  public:
   HandleRefTable() = default;

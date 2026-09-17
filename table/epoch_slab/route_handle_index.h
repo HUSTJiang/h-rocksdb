@@ -124,8 +124,12 @@ class RouteHandleIndex {
   HandleProbe ProbeHandle(const SlabKeyHash& hash, uint64_t b1,
                           uint64_t b2) const;
   Status Apply(const std::vector<Change>& changes);
+  // Applies the first `limit` changes only (the builder admits what the free
+  // tier can hold and marks the remainder dirty itself), so callers never
+  // copy a prefix into a scratch vector.
   Status ApplyCompact(const std::vector<CompactChange>& changes,
-                      ApplyContext* ctx = nullptr);
+                      ApplyContext* ctx = nullptr,
+                      size_t limit = static_cast<size_t>(-1));
   // Full-featured batch application; see ApplyContext. Upserts and removes
   // may share one batch: upserts of the same key collapse to the last
   // version, removes are applied in order, and an upsert-then-remove of the

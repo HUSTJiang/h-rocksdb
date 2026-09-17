@@ -142,13 +142,23 @@ Status RouteSideBlockCollector::Finish(UserCollectedProperties* properties) {
   }
   finished_bytes_ = std::move(bytes);
   finished_ = true;
+  finalized_section_count_ = sections_.size();
+  if (section_sink_ != nullptr) {
+    // Hand the in-memory sections to an armed consumer instead of making it
+    // decode the just-encoded property. Not armed: the encoded property
+    // stays the sole (on-disk) source, exactly as before.
+    section_sink_->Publish(file_number_, std::move(sections_));
+    sections_.clear();
+  }
   properties->insert({kRouteSideBlockPropertyName, finished_bytes_});
   return Status::OK();
 }
 
 UserCollectedProperties RouteSideBlockCollector::GetReadableProperties() const {
   return {{kRouteSideBlockPropertyName,
-            "sections=" + std::to_string(sections_.size()) +
+            "sections=" +
+                std::to_string(finished_ ? finalized_section_count_
+                                         : sections_.size()) +
                 (poisoned_ ? " POISONED" : "")}};
 }
 

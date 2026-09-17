@@ -53,15 +53,6 @@ constexpr size_t kBuildTableDropLane = std::numeric_limits<size_t>::max();
 using BuildTableLaneSelector = std::function<size_t(
     const ParsedInternalKey&, const Slice&, bool is_range_del)>;
 
-// Sub-phase wall times and processed-record count of one BuildTableMulti
-// call (epoch leaf-job observability; docs 7.5.8).
-struct BuildTableMultiPhases {
-  uint64_t seek_ns = 0;
-  uint64_t loop_ns = 0;
-  uint64_t finish_ns = 0;
-  uint64_t records = 0;
-};
-
 Status BuildTableMulti(
     const std::string& dbname, VersionSet* versions,
     const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
@@ -90,7 +81,6 @@ Status BuildTableMulti(
     // file the leaf's range filter skipped. When null a fresh (empty)
     // aggregator is created, preserving the single-pass fallback behavior.
     CompactionRangeDelAggregator* seeded_range_del_agg = nullptr,
-    BuildTableMultiPhases* phases = nullptr,
     // Optional owning native Compaction. When present, its bottommost flag
     // decides whether the merge may drop point tombstones (and the versions
     // they cover); a null pointer keeps the conservative non-bottommost

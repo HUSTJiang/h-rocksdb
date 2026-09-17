@@ -143,12 +143,18 @@ class EpochSnapshot {
     const LocatorDirectory* locator = nullptr;
     const DirtyBucketBitset* dirty = nullptr;
     const RouteRangeEvidence* range = nullptr;
+    const RouteOverlay* overlay = nullptr;
     uint8_t trust = 0;  // RouteTrustState
     bool route_present = false;
     bool point_fast_path = false;
     bool location_complete = false;
     bool range_complete = false;
     bool has_range_fragments = false;
+    // True when any non-bottom partition of this route holds a file (or the
+    // route carries pending overlay evidence). Precomputed here so Get never
+    // walks the level directories: a false value makes the bottom probe the
+    // complete answer.
+    bool has_resident_files = false;
   };
   void RefreshReadViews() const;
   const RouteReadView& read_view(uint64_t route) const {
@@ -240,8 +246,7 @@ struct CompactionTreePlan {
 
 struct SinkPlan {
   uint64_t route = 0;
-  bool background = false;  // count < fanout when picked
-  std::vector<SstRef> inputs;          // all SSTs of (H-1, route)
+  std::vector<SstRef> inputs;  // the consumed oldest prefix of (H-1, route)
 };
 
 // First (level, partition) in scan order with count >= fanout, scanning
@@ -260,12 +265,13 @@ CompactionTreePlan BuildCompactionTree(
     const EpochSnapshot& snapshot,
     const std::set<std::pair<uint32_t, uint64_t>>& skip);
 
-// A route at level H-1 with count >= fanout is a mandatory closure sink. When
-// `allow_background` is set and no mandatory work exists, pick the route
-// with the fewest (>= 1) real SSTs and consume its oldest prefix for an
-// incremental background sink. Routes in `skip_routes` are reserved.
-SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background);
-SinkPlan PickSink(const EpochSnapshot& snapshot, bool allow_background,
+// A route at level H-1 with count >= fanout is a mandatory closure sink: pick
+// the first such route (or the one with the shortest closure queue) and
+// consume exactly one closure. Routes in `skip_routes` are reserved. There is
+// no opportunistic/background variant: a partial queue is stable topology
+// until enough siblings arrive to form the next closure.
+SinkPlan PickSink(const EpochSnapshot& snapshot);
+SinkPlan PickSink(const EpochSnapshot& snapshot,
                   const std::set<uint64_t>& skip_routes);
 
 // Physical reservation surface of a tree: the partitions whose real SST
