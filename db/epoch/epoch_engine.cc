@@ -223,6 +223,19 @@ constexpr bool kEpochGetProfEnabled = true;
 constexpr bool kEpochGetProfEnabled = false;
 #endif
 
+// Physical high-water mark of a route Cuckoo table, in percent of its
+// physical slots (live entries plus D-003 markers). The historical grow
+// trigger compared live identities against the committed entry capacity,
+// which made marker occupancy invisible: a sink-heavy route could sit at
+// ~87% physical occupancy while the monitor still reported ~51% load, so
+// insertions started failing and degenerated into dirty-rebuild churn (and
+// `Incomplete` on the write path). At or above this mark the monitor either
+// grows the route (the live set alone needs the room) or rebuilds it at the
+// same tier (the live set fits below the mark; the rebuild drops markers,
+// exactly like an LSM compaction drops tombstones). 75% leaves the bounded
+// relocation search room before the observed failure region (>= ~85%).
+constexpr uint64_t kRoutePhysicalHighWaterPct = 75;
+
 // Get fast-path rdtsc stage profiler (EPOCH_GET_PROF=1). Pure diagnostics:
 // every mark/add pair compiles to a single branch when the env var is unset.
 struct EpochGetStageProf {
@@ -1437,6 +1450,22 @@ Status EpochEngine::ApplyEpochDeltas(
   std::unordered_set<uint64_t> batch_private_routes;
   uint64_t last_record_seq = base != nullptr ? base->record_seq() : 0;
   const bool record_flush_metrics = !install_batch_recovering_;
+  // MANIFEST writes are grouped (VersionSet::LogAndApply coalesces every
+  // queued writer), so this batch can carry a flush of this CF together with
+  // an opportunistic background rebuild/reset/compaction delta from another
+  // caller, in either queue order. Whether the batch carries a flush must
+  // therefore be known before the first delta is applied: only flush deltas
+  // get a restore-and-retry outcome, and a stale internal delta must never
+  // turn a flush batch into a background error just because it happened to
+  // sort first.
+  bool batch_has_flush = false;
+  for (VersionEdit* edit : edits) {
+    const std::shared_ptr<EpochDelta>& delta = edit->GetEpochDelta();
+    if (delta != nullptr && delta->kind() == EpochDeltaKind::kFlush) {
+      batch_has_flush = true;
+      break;
+    }
+  }
   bool saw_flush = false;
   {
     FlushCowCollectorScope cow_scope(&install_batch_cow_);
@@ -1480,8 +1509,8 @@ Status EpochEngine::ApplyEpochDeltas(
               static_cast<RouteResetEpochDelta*>(delta.get()), base,
               &mutable_next, &install_batch_transitions_);
           if (!rs.ok()) {
-            install_batch_retry_flush_ = saw_flush;
-            last_hook_failure_swallowable_ = saw_flush;
+            install_batch_retry_flush_ = batch_has_flush;
+            last_hook_failure_swallowable_ = batch_has_flush;
             EpochInstallRolledBack();
             return rs;
           }
@@ -1492,8 +1521,8 @@ Status EpochEngine::ApplyEpochDeltas(
               static_cast<RebuildEpochDelta*>(delta.get()), base,
               derived_facts, &mutable_next, &install_batch_transitions_);
           if (!rs.ok()) {
-            install_batch_retry_flush_ = saw_flush;
-            last_hook_failure_swallowable_ = saw_flush;
+            install_batch_retry_flush_ = batch_has_flush;
+            last_hook_failure_swallowable_ = batch_has_flush;
             EpochInstallRolledBack();
             return rs;
           }
@@ -1510,8 +1539,8 @@ Status EpochEngine::ApplyEpochDeltas(
             // A flush delta earlier in this batch already mutated
             // `mutable_next`; its VersionEdit cannot commit either, so the
             // flush memtables must be restored and retried by MemTableList.
-            install_batch_retry_flush_ = saw_flush;
-            last_hook_failure_swallowable_ = saw_flush;
+            install_batch_retry_flush_ = batch_has_flush;
+            last_hook_failure_swallowable_ = batch_has_flush;
             EpochInstallRolledBack();
             return cs;
           }
@@ -2583,7 +2612,8 @@ void EpochEngine::RunLeafJobTask(const LeafJob& job) {
 
 namespace {
 void DebugTraceLive(size_t batch, size_t in_flight, size_t done,
-                    size_t distinct_sources) {
+                    size_t distinct_sources,
+                    const std::shared_ptr<const EpochSnapshot>& snap) {
   if (std::getenv("EPOCH_LIVE_DEBUG") == nullptr) return;
   static std::atomic<uint64_t> ticks{0};
   if (ticks.fetch_add(1, std::memory_order_relaxed) % 8 != 0) return;
@@ -2593,8 +2623,12 @@ void DebugTraceLive(size_t batch, size_t in_flight, size_t done,
   size_t pool_released = 0;
   size_t pool_live = 0;
   size_t pool_peak_live = 0;
+  size_t pool_hot = 0;
+  size_t pool_cold = 0;
+  size_t pool_madvised = 0;
   ChunkBlockPool::Stats(&pool_free, &pool_block, &pool_misses, &pool_released);
   ChunkBlockPool::LiveStats(&pool_live, &pool_peak_live);
+  ChunkBlockPool::RetainedStats(&pool_hot, &pool_cold, &pool_madvised);
   std::vector<uint64_t> ids;
   EpochSnapshot::DebugSnapshotIds(&ids);
   std::fprintf(stderr,
@@ -2608,12 +2642,59 @@ void DebugTraceLive(size_t batch, size_t in_flight, size_t done,
   std::fprintf(stderr, "]\n");
   std::fprintf(stderr,
                "EPOCH_LIVE idx=%llu snaps=%llu srcs=%zu batch=%zu inflight=%zu "
-               "done=%zu pool_live=%zu peak=%zu free=%zu(%zuMB) misses=%zu\n",
+               "done=%zu pool_live=%zu peak=%zu free=%zu(%zuMB) hot=%zu "
+               "cold=%zu madvised=%zu misses=%zu\n",
                (unsigned long long)RouteHandleIndex::DebugLiveInstances(),
                (unsigned long long)EpochSnapshot::DebugLiveSnapshots(),
                distinct_sources, batch, in_flight, done, pool_live,
                pool_peak_live, pool_free, pool_free * pool_block / (1u << 20),
-               pool_misses);
+               pool_hot, pool_cold, pool_madvised, pool_misses);
+  if (snap == nullptr) return;
+  uint64_t entries = 0;
+  uint64_t capacity = 0;
+  uint64_t slots = 0;
+  uint64_t markers = 0;
+  uint64_t partial = 0;
+  uint64_t untrusted = 0;
+  uint64_t no_projection = 0;
+  for (uint64_t route = 0; route < snap->route_count(); ++route) {
+    const RouteState* st = snap->route_state(route);
+    if (st == nullptr || st->projection == nullptr) {
+      ++no_projection;
+      continue;
+    }
+    const RouteProjection& p = *st->projection;
+    if (p.trust == RouteTrustState::kPartiallyUntrusted) {
+      ++partial;
+    } else if (p.trust == RouteTrustState::kUntrusted) {
+      ++untrusted;
+    }
+    entries += p.live_point_entries();
+    capacity += p.capacity;
+    if (p.cuckoo != nullptr) {
+      markers += p.cuckoo->MarkerSlots();
+      slots += p.cuckoo->SlotCount();
+    }
+  }
+  uint64_t stage_files = 0;
+  for (uint32_t level = 0; level < snap->num_levels(); ++level) {
+    const uint64_t partitions = snap->PartitionCount(level);
+    for (uint64_t partition = 0; partition < partitions; ++partition) {
+      stage_files += snap->PartitionFiles(level, partition).size();
+    }
+  }
+  std::fprintf(stderr,
+               "EPOCH_ROUTES partial=%llu untrusted=%llu no_proj=%llu "
+               "entries=%llu cap=%llu slots=%llu markers=%llu stage_files=%llu "
+               "cap_per_route=%llu\n",
+               (unsigned long long)partial, (unsigned long long)untrusted,
+               (unsigned long long)no_projection,
+               (unsigned long long)entries, (unsigned long long)capacity,
+               (unsigned long long)slots, (unsigned long long)markers,
+               (unsigned long long)stage_files,
+               (unsigned long long)(snap->route_count() == 0
+                                        ? 0
+                                        : capacity / snap->route_count()));
 }
 }  // namespace
 
@@ -2677,7 +2758,7 @@ void EpochEngine::RunInstallPass() {
         distinct_sources.insert(j.task->source.get());
       }
       DebugTraceLive(batch.size(), tasks_in_flight_.size(), done_jobs_.size(),
-                     distinct_sources.size());
+                     distinct_sources.size(), current_snapshot());
     }
     InstallBatchOnInstaller(batch);
   }
@@ -2862,8 +2943,25 @@ std::unique_ptr<EpochFlushContext> EpochEngine::PrepareFlushLocked(
   // lane may add one output.
   auto pending_guard = std::make_shared<FlushPendingOutputGuard>();
   pending_guard->db = db_;
+  // The first physical lane reuses the native flush number, which FlushJob
+  // allocated before calling this function. Capture that explicit number as
+  // the watermark: capturing current_next_file_number() here would leave the
+  // first output unprotected, and DeleteObsoleteFiles could delete it while
+  // the memtable commit that names it is still queued behind other writers.
+  // The first physical lane reuses the native flush number, which FlushJob
+  // allocated before calling this function. Capture that explicit number as
+  // the watermark: capturing current_next_file_number() here would leave the
+  // first output unprotected, and DeleteObsoleteFiles could delete it while
+  // the memtable commit that names it is still queued behind other writers.
+  // The first physical lane reuses the native flush number, which FlushJob
+  // allocated before calling this function. Capture that explicit number as
+  // the watermark: capturing current_next_file_number() here would leave the
+  // first output unprotected, and DeleteObsoleteFiles could delete it while
+  // the memtable commit that names it is still queued behind other writers.
   pending_guard->marker = std::make_unique<std::list<uint64_t>::iterator>(
-      db_->CaptureCurrentFileNumberInPendingOutputs());
+      db_->CaptureFileNumberInPendingOutputs(
+          first_file_number != 0 ? first_file_number
+                                 : db_->versions_->current_next_file_number()));
   // Flush always targets the shared stage0 partition. A tombstone lane may
   // add one additional physical file.
   const size_t output_count =
@@ -3626,11 +3724,28 @@ void EpochEngine::RunCapacityMonitorOnce() {
         break;
       case RouteTrustState::kAvailable:
         if (st->projection != nullptr && st->projection->cuckoo != nullptr) {
-          const uint64_t live = st->projection->live_point_entries();
-          is_grow = live * 100 >= st->projection->capacity *
-                                      env.target_load_factor_pct;
+          const auto& p = *st->projection;
+          const uint64_t live = p.live_point_entries();
+          // Physical occupancy includes the D-003 markers left by sink
+          // retires, so it is the only honest pressure signal: markers hold
+          // slots but are not identities (NumEntries() == live entries +
+          // markers). Grow when the live set itself has reached the mark;
+          // otherwise the candidate is a same-tier rebuild whose fresh image
+          // contains no markers and drops occupancy back below it.
+          const uint64_t pending =
+              p.overlay != nullptr ? p.overlay->size() : 0;
+          const uint64_t used = p.cuckoo->NumEntries() + pending;
+          const uint64_t slots = p.cuckoo->SlotCount();
+          const bool live_needs_room =
+              live * 100 >=
+              p.capacity * env.target_load_factor_pct;
+          const bool physical_pressure =
+              slots != 0 && used * 100 >= slots * kRoutePhysicalHighWaterPct;
+          const bool live_at_physical_mark =
+              slots != 0 && live * 100 >= slots * kRoutePhysicalHighWaterPct;
+          is_grow = live_needs_room || live_at_physical_mark;
+          is_candidate = physical_pressure || live_needs_room;
         }
-        is_candidate = is_grow;
         break;
     }
     if (!is_candidate) {

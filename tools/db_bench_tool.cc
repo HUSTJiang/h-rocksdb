@@ -5188,12 +5188,30 @@ class Benchmark {
       // evaluation; eviction/secondary-cache policy is a separate phase.
       opts->epoch_slab_options.slab_memory_capacity_bytes = 0;
       opts->epoch_slab_options.route_capacity_limit = 0;
-      // Benchmark-requested route Cuckoo initial capacity C0.  The 8M/8
-      // workload uses 16 routes (about 500K keys/route); C0 = 1M keeps the
-      // read-path footprint small (docs section 7.3 A/B: same throughput and
-      // fewer page faults than 4M) while staying above the per-route key
-      // count, so the capacity monitor never grows during the benchmark.
-      opts->epoch_slab_options.route_initial_capacity = 1 << 20;
+      // Benchmark-requested route Cuckoo initial capacity C0.  Derive it from
+      // the benchmark's own topology and key cardinality instead of a fixed
+      // 1<<20: reverse_key_bytes below spreads the active key space uniformly
+      // over fanout^(H-1) bottom routes, so C0 needs only ~25% headroom over
+      // the expected per-route key count for the capacity monitor to never
+      // grow mid-benchmark.  The fixed value targeted a 16-route workload
+      // (~500K keys/route); at H=4 (64 routes, ~167K keys/route for the MV
+      // workload at num=14.25M) it over-provisioned every route 6x, and since
+      // C0 is also the shrink floor, that ~650 MiB could never be reclaimed.
+      const uint32_t bottom_stages =
+          std::max<uint32_t>(FLAGS_epoch_non_bottom_stages, 1);
+      const uint64_t route_count = uint64_t{1} << (2 * (bottom_stages - 1));
+      const uint64_t active_keys =
+          static_cast<uint64_t>(FLAGS_num) *
+          static_cast<uint64_t>(
+              std::min(std::max(FLAGS_epoch_mv_active_percent, 1), 100)) /
+          100;
+      const uint64_t per_route = std::max<uint64_t>(
+          1, (active_keys + route_count - 1) / route_count);
+      uint64_t initial_capacity = 65536;
+      while (initial_capacity < per_route + per_route / 4) {
+        initial_capacity <<= 1;
+      }
+      opts->epoch_slab_options.route_initial_capacity = initial_capacity;
       opts->epoch_slab_options.route_target_load_factor_pct = 90;
       // Uniform load: reverse the 8-byte integer prefix so the varying low
       // bytes become the leading bytes that PartitionMap (ordered, uniform

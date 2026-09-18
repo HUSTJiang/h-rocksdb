@@ -2045,6 +2045,13 @@ class DBImpl : public DB {
   // pending_outputs_. This will prevent any background process to delete any
   // file created after this point.
   std::list<uint64_t>::iterator CaptureCurrentFileNumberInPendingOutputs();
+  // Same as CaptureCurrentFileNumberInPendingOutputs(), but records an
+  // explicit watermark. Epoch flushes allocate their first physical output
+  // number before the engine installs the guard, so they must protect that
+  // already-allocated number too (CaptureCurrentFileNumberInPendingOutputs()
+  // would store next_file_number and leave it unprotected).
+  std::list<uint64_t>::iterator CaptureFileNumberInPendingOutputs(
+      uint64_t file_number);
   // This function should be called with the result of
   // CaptureCurrentFileNumberInPendingOutputs(). It then marks that any file
   // created between the calls CaptureCurrentFileNumberInPendingOutputs() and

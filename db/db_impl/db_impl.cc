@@ -4667,10 +4667,16 @@ Status DBImpl::GetApproximateSizes(const SizeApproximationOptions& options,
 
 std::list<uint64_t>::iterator
 DBImpl::CaptureCurrentFileNumberInPendingOutputs() {
+  return CaptureFileNumberInPendingOutputs(
+      versions_->current_next_file_number());
+}
+
+std::list<uint64_t>::iterator DBImpl::CaptureFileNumberInPendingOutputs(
+    uint64_t file_number) {
   // We need to remember the iterator of our insert, because after the
   // background job is done, we need to remove that element from
   // pending_outputs_.
-  pending_outputs_.push_back(versions_->current_next_file_number());
+  pending_outputs_.push_back(file_number);
   auto pending_outputs_inserted_elem = pending_outputs_.end();
   --pending_outputs_inserted_elem;
   return pending_outputs_inserted_elem;

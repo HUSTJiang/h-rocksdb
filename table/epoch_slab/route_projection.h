@@ -223,7 +223,7 @@ class DeltaRouteProjectionBuilder final : public RouteProjectionBuilder {
 // flush identities before the next publication folds them into the Cuckoo.
 // At the observed flush cadence (one delta per route per flush) this
 // amortizes one core clone over many flushes while bounding overlay size.
-constexpr uint64_t kRouteOverlayMaterializeEntries = 4096;
+constexpr uint64_t kRouteOverlayMaterializeEntries = 32768;
 // Routes below this capacity keep the plain delta builder: the core is small
 // enough that an overlay would only add indirection.
 constexpr uint64_t kRouteOverlayMinCapacity = 4096;
