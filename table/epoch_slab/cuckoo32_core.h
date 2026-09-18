@@ -32,6 +32,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +54,109 @@ inline uint64_t CuckooMixHint(uint16_t hint) {
   x ^= x >> 27;
   x *= 0x94d049bb133111ebull;
   return x ^ (x >> 31);
+}
+
+// Recycles the fixed-size block that holds one SlotChunk together with its
+// shared_ptr control block. Chunk COW detach is the dominant allocator churn
+// on the write path, and the freeing thread is routinely not the allocating
+// one (build/compaction workers detach, install/snapshot-retirement releases),
+// so glibc arenas both retain the freed blocks and never hand them to the
+// next worker. Blocks are recycled through a process-wide free list; the
+// retained set is the run's high-water of concurrently referenced chunks (the
+// per-install COW spike), not run history. State is intentionally leaked so
+// late frees during static destruction stay valid.
+class ChunkBlockPool {
+ public:
+  static void* Allocate(size_t bytes) {
+    std::lock_guard<std::mutex> g(Mutex());
+    State& st = StateRef();
+    if (bytes == st.block_bytes && !st.free.empty()) {
+      void* p = st.free.back();
+      st.free.pop_back();
+      ++st.live;
+      st.peak_live = std::max(st.peak_live, st.live);
+      return p;
+    }
+    if (st.block_bytes == 0) st.block_bytes = bytes;
+    ++st.misses;
+    ++st.live;
+    st.peak_live = std::max(st.peak_live, st.live);
+    return ::operator new(bytes);
+  }
+  static void Deallocate(void* p, size_t bytes) {
+    std::lock_guard<std::mutex> g(Mutex());
+    State& st = StateRef();
+    if (bytes == st.block_bytes && st.free.size() < kMaxCached) {
+      st.free.push_back(p);
+      --st.live;
+      return;
+    }
+    ++st.released;
+    --st.live;
+    ::operator delete(p);
+  }
+  static void Stats(size_t* free_blocks, size_t* block_bytes, size_t* misses,
+                    size_t* released) {
+    std::lock_guard<std::mutex> g(Mutex());
+    State& st = StateRef();
+    *free_blocks = st.free.size();
+    *block_bytes = st.block_bytes;
+    *misses = st.misses;
+    *released = st.released;
+  }
+  static void LiveStats(size_t* live, size_t* peak_live) {
+    std::lock_guard<std::mutex> g(Mutex());
+    State& st = StateRef();
+    *live = st.live;
+    *peak_live = st.peak_live;
+  }
+
+ private:
+  static constexpr size_t kMaxCached = 65536;
+  struct State {
+    size_t block_bytes = 0;
+    size_t misses = 0;
+    size_t released = 0;
+    size_t live = 0;
+    size_t peak_live = 0;
+    std::vector<void*> free;
+  };
+  static State& StateRef() {
+    static State* state = new State();
+    return *state;
+  }
+  static std::mutex& Mutex() {
+    static std::mutex* mutex = new std::mutex();
+    return *mutex;
+  }
+};
+
+template <class T>
+class ChunkPoolAllocator {
+ public:
+  using value_type = T;
+  ChunkPoolAllocator() = default;
+  template <class U>
+  ChunkPoolAllocator(const ChunkPoolAllocator<U>&) {}  // NOLINT
+  T* allocate(size_t n) {
+    return static_cast<T*>(ChunkBlockPool::Allocate(n * sizeof(T)));
+  }
+  void deallocate(T* p, size_t n) {
+    ChunkBlockPool::Deallocate(p, n * sizeof(T));
+  }
+  template <class U>
+  struct rebind {
+    using other = ChunkPoolAllocator<U>;
+  };
+};
+
+template <class T, class U>
+bool operator==(const ChunkPoolAllocator<T>&, const ChunkPoolAllocator<U>&) {
+  return true;
+}
+template <class T, class U>
+bool operator!=(const ChunkPoolAllocator<T>&, const ChunkPoolAllocator<U>&) {
+  return false;
 }
 
 template <class Traits, uint32_t kEntryBytes = 4>
@@ -167,13 +272,14 @@ class Cuckoo32Core {
   // FastRange64/MixHint recomputation here would be pure overhead.
   bool FindBuckets(uint32_t match_bits, uint32_t match_mask,
                    uint32_t signature, uint64_t first, uint64_t second,
-                   uint64_t* index, bool* in_stash) const {
+                   uint64_t* index, bool* in_stash,
+                   uint32_t* matched_entry = nullptr) const {
     if (bucket_count_ == 0) return false;
     if (stash_entries_ != 0 && StashFind(signature, index, in_stash)) {
       return true;
     }
     return FindInBuckets(match_bits, match_mask, first, second, index,
-                         in_stash);
+                         in_stash, matched_entry);
   }
 
   // Inserts with bounded relocation. Returns false when both buckets and the
@@ -295,11 +401,13 @@ class Cuckoo32Core {
     if (chunk >= pages_.size()) pages_.resize(chunk + 1);
     SlotChunkPtr& slot = pages_[chunk];
     if (slot == nullptr) {
-      auto fresh = std::make_shared<SlotChunk>();
+      auto fresh = std::allocate_shared<SlotChunk>(
+          ChunkPoolAllocator<SlotChunk>());
       fresh->owner = core_id_;
       slot = std::move(fresh);
     } else if (slot->owner != core_id_) {
-      auto copy = std::make_shared<SlotChunk>(*slot);
+      auto copy = std::allocate_shared<SlotChunk>(
+          ChunkPoolAllocator<SlotChunk>(), *slot);
       copy->owner = core_id_;
       slot = std::move(copy);
     }
@@ -404,25 +512,30 @@ class Cuckoo32Core {
   }
 
   bool FindInBuckets(uint32_t match_bits, uint32_t match_mask, uint64_t first,
-                     uint64_t second, uint64_t* index, bool* in_stash) const {
+                     uint64_t second, uint64_t* index, bool* in_stash,
+                     uint32_t* matched_entry = nullptr) const {
     const uint8_t* first_bytes = LoadBucketBytes(first);
+    const uint8_t* second_bytes =
+        second != first ? LoadBucketBytes(second) : nullptr;
+    if (second_bytes != nullptr) {
+      __builtin_prefetch(second_bytes, 0, 1);
+    }
     if (MatchBucketBytes(first_bytes, first, match_bits, match_mask, index,
-                         in_stash)) {
+                         in_stash, matched_entry)) {
       return true;
     }
-    if (second != first) {
-      const uint8_t* second_bytes = LoadBucketBytes(second);
-      if (MatchBucketBytes(second_bytes, second, match_bits, match_mask, index,
-                           in_stash)) {
-        return true;
-      }
+    if (second_bytes != nullptr &&
+        MatchBucketBytes(second_bytes, second, match_bits, match_mask, index,
+                         in_stash, matched_entry)) {
+      return true;
     }
     return false;
   }
 
   bool MatchBucketBytes(const uint8_t* p, uint64_t bucket,
                         uint32_t match_bits, uint32_t match_mask,
-                        uint64_t* index, bool* in_stash) const {
+                        uint64_t* index, bool* in_stash,
+                        uint32_t* matched_entry) const {
     if (p == nullptr) return false;
     if (kEntryBytes == 3) {
       // A 12-byte bucket is two in-bounds unaligned loads (offset <= 180,
@@ -442,6 +555,7 @@ class Cuckoo32Core {
         if (entry != 0 && (entry & match_mask) == match_bits) {
           *index = SlotIndex(bucket, i);
           *in_stash = false;
+          if (matched_entry != nullptr) *matched_entry = entry;
           return true;
         }
       }
@@ -456,6 +570,7 @@ class Cuckoo32Core {
       if (entry != 0 && (entry & match_mask) == match_bits) {
         *index = SlotIndex(bucket, i);
         *in_stash = false;
+        if (matched_entry != nullptr) *matched_entry = entry;
         return true;
       }
     }

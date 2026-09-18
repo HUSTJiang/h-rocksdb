@@ -3,13 +3,41 @@
 #include "table/epoch_slab/route_handle_index.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <unordered_set>
 
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
+
+// Debug aid for chunk-pool memory accounting; inert unless the env var is set.
+__attribute__((destructor)) void DumpChunkPoolStats() {
+  if (std::getenv("EPOCH_CHUNK_POOL_DEBUG") == nullptr) return;
+  size_t free_blocks = 0;
+  size_t block_bytes = 0;
+  size_t misses = 0;
+  size_t released = 0;
+  ChunkBlockPool::Stats(&free_blocks, &block_bytes, &misses, &released);
+  std::fprintf(stderr,
+               "CHUNK_POOL free_blocks=%zu free_bytes=%zu block_bytes=%zu "
+               "misses=%zu released=%zu\n",
+               free_blocks, free_blocks * block_bytes, block_bytes, misses,
+               released);
+}
+
+namespace {
+std::atomic<uint64_t>& LiveInstancesCounter() {
+  static std::atomic<uint64_t> counter{0};
+  return counter;
+}
+}  // namespace
+
+uint64_t RouteHandleIndex::DebugLiveInstances() {
+  return LiveInstancesCounter().load(std::memory_order_relaxed);
+}
 
 namespace {
 std::string HashKeyOf(const SlabKeyHash& hash) {
@@ -20,26 +48,44 @@ std::string HashKeyOf(const SlabKeyHash& hash) {
   return key;
 }
 
-// Fingerprint match of a 24-bit entry: bits [23:8].
-uint32_t FingerprintMatchBits(uint16_t fingerprint) {
-  return static_cast<uint32_t>(fingerprint) << 8;
-}
-constexpr uint32_t kFingerprintMatchMask = 0xffff00u;
 
-// D-001: the first-bucket input derives from the aux bits alone, never from
-// the fingerprint or hash.low64. The bucket position therefore carries
-// identity (index-beta structure): identity is 32 bits (fp16 + aux16) while
-// the slot keeps only the 16-bit tag, and a 5B side block (fp + aux + code)
-// rebuilds placement under any bucket count. b2 keeps the
-// fingerprint-driven alternate reflection. The salt keeps the b1 stream
-// independent of the alternate-bucket pivot stream (which mixes the bare
-// fingerprint); without it pivot == b1 and every pair would degenerate to
-// (b1, 0). It must differ from any salt mixed with the bare fingerprint so
-// the two streams stay decorrelated.
-constexpr uint64_t kRouteBucketAuxSalt = 0x9E3779B97F4A7C15ULL;
-inline uint64_t BucketInputFromAux(uint16_t aux) {
-  return CuckooMixHint(static_cast<uint64_t>(aux) + kRouteBucketAuxSalt);
-}
+
+// Insertion-order identity dedup for the sink retire/remap loops. These sets
+// are rebuilt per (task, route) and hold a few hundred entries; the
+// node-based unordered_set's per-insert allocation and hashing showed up as
+// >1% of the fill profile. Linear probing over a reused thread-local buffer
+// keeps the same first-wins semantics with no per-call allocation. Identities
+// are never 0 (callers filter fingerprint == 0), so 0 marks an empty slot.
+class IdentityDedup {
+ public:
+  explicit IdentityDedup(size_t expected) {
+    size_t cap = 16;
+    while (cap < expected * 2) cap <<= 1;
+    std::vector<uint32_t>& table = Scratch();
+    table.assign(cap, 0);
+    mask_ = cap - 1;
+  }
+  bool Insert(uint32_t identity) {
+    std::vector<uint32_t>& table = Scratch();
+    uint32_t h = identity ^ (identity >> 16);
+    h *= 0x9E3779B1u;
+    size_t i = h & mask_;
+    while (table[i] != 0) {
+      if (table[i] == identity) return false;
+      i = (i + 1) & mask_;
+    }
+    table[i] = identity;
+    return true;
+  }
+
+ private:
+  static std::vector<uint32_t>& Scratch() {
+    static thread_local std::vector<uint32_t> scratch;
+    return scratch;
+  }
+  size_t mask_ = 0;
+};
+
 // Minimum bucket count (D-001 identity floor): identity strength is
 // 16 + log2(B) bits, so B >= 8192 locks a 29-bit floor that no later change
 // may silently lower (buckets only grow with load from here).
@@ -53,7 +99,17 @@ RouteHandleIndex::RouteHandleIndex(uint64_t hash_seed,
     : hash_seed_(hash_seed),
       capacity_(std::max<uint64_t>(reserve_entries,
                                    kRouteReserveForBucketFloor)),
-      core_(capacity_) {}
+      core_(capacity_) {
+  LiveInstancesCounter().fetch_add(1, std::memory_order_relaxed);
+}
+
+RouteHandleIndex::RouteHandleIndex() {
+  LiveInstancesCounter().fetch_add(1, std::memory_order_relaxed);
+}
+
+RouteHandleIndex::~RouteHandleIndex() {
+  LiveInstancesCounter().fetch_sub(1, std::memory_order_relaxed);
+}
 
 std::shared_ptr<RouteHandleIndex> RouteHandleIndex::Clone() const {
   auto result = std::make_shared<RouteHandleIndex>();
@@ -62,13 +118,6 @@ std::shared_ptr<RouteHandleIndex> RouteHandleIndex::Clone() const {
   result->marker_slots_ = marker_slots_;
   result->core_.CopyStateFrom(core_);
   return result;
-}
-
-void RouteHandleIndex::CandidateBuckets(const SlabKeyHash& hash, uint64_t* b1,
-                                         uint64_t* b2) const {
-  const uint16_t fp = Fingerprint(hash.high64);
-  const uint16_t aux = HandleAuxBits(hash.high64);
-  core_.CandidateBuckets(BucketInputFromAux(aux), fp, b1, b2);
 }
 
 // Static twin of CandidateBuckets for seal/recovery paths without a resident
@@ -90,32 +139,6 @@ void RouteHandleIndex::CandidateBucketsFor(uint64_t bucket_count,
   *b2 = pivot >= first ? pivot - first : pivot + bucket_count - first;
 }
 
-uint16_t RouteHandleIndex::Fingerprint(uint64_t high64) const {
-  // Zero represents an empty slot. Folding it to one retains a full aligned
-  // 16-bit field while avoiding a separate occupancy bitmap.
-  return HandleFingerprint(high64);
-}
-
-uint32_t RouteHandleIndex::Signature(const SlabKeyHash& hash) {
-  return CompactSignature(HandleFingerprint(hash.high64),
-                          HandleAuxBits(hash.high64));
-}
-
-uint32_t RouteHandleIndex::CompactSignature(uint16_t fingerprint,
-                                            uint16_t aux) {
-  // The stash is part of the persisted Cuckoo evidence and therefore may
-  // not depend on hash bits absent from Point5B. Mix the complete compact
-  // identity into a non-zero signature used consistently by online probes,
-  // fresh builds, and resident re-layout.
-  uint32_t x = (static_cast<uint32_t>(fingerprint) << 16) | aux;
-  x ^= x >> 16;
-  x *= 0x7feb352du;
-  x ^= x >> 15;
-  x *= 0x846ca68bu;
-  x ^= x >> 16;
-  return x == 0 ? 1 : x;
-}
-
 bool RouteHandleIndex::FindPayload(const SlabKeyHash& hash,
                                    uint16_t fingerprint, uint64_t* slot_index,
                                    bool* in_stash) const {
@@ -129,43 +152,11 @@ bool RouteHandleIndex::FindPayload(const SlabKeyHash& hash,
                     in_stash);
 }
 
-bool RouteHandleIndex::FindPayloadBuckets(const SlabKeyHash& hash,
-                                          uint16_t fingerprint, uint64_t b1,
-                                          uint64_t b2, uint64_t* slot_index,
-                                          bool* in_stash) const {
-  const uint32_t signature =
-      core_.StashEntries() != 0 ? Signature(hash) : 0;
-  return core_.FindBuckets(FingerprintMatchBits(fingerprint),
-                           kFingerprintMatchMask, signature, b1, b2,
-                           slot_index, in_stash);
-}
-
 HandleProbe RouteHandleIndex::ProbeHandle(const SlabKeyHash& hash) const {
   uint64_t b1 = 0;
   uint64_t b2 = 0;
   CandidateBuckets(hash, &b1, &b2);
   return ProbeHandle(hash, b1, b2);
-}
-
-HandleProbe RouteHandleIndex::ProbeHandle(const SlabKeyHash& hash, uint64_t b1,
-                                          uint64_t b2) const {
-  const GroupProbe probe = Probe(hash, b1, b2);
-  HandleProbe out;
-  if (!probe.found) {
-    out.kind = HandleProbe::Kind::kCleanMiss;
-    return out;
-  }
-  if (probe.handle == kHandleNull) {
-    // Tombstone marker (D-003): the slot is sealed deleted. The SST-level
-    // full-key check arbitrates the delete, so the caller must fall back.
-    out.kind = HandleProbe::Kind::kUntrusted;
-    return out;
-  }
-  // A bare fingerprint hit without group authority: the SST-level
-  // full-key check decides (design section 13.1).
-  out.kind = HandleProbe::Kind::kCandidate;
-  out.handle = probe.handle;
-  return out;
 }
 
 RouteHandleIndex::GroupProbe RouteHandleIndex::Probe(
@@ -174,24 +165,6 @@ RouteHandleIndex::GroupProbe RouteHandleIndex::Probe(
   uint64_t b2 = 0;
   CandidateBuckets(hash, &b1, &b2);
   return Probe(hash, b1, b2);
-}
-
-RouteHandleIndex::GroupProbe RouteHandleIndex::Probe(
-    const SlabKeyHash& hash, uint64_t b1, uint64_t b2) const {
-  const uint16_t fingerprint = Fingerprint(hash.high64);
-  GroupProbe probe;
-  uint64_t index = 0;
-  bool in_stash = false;
-  if (!FindPayloadBuckets(hash, fingerprint, b1, b2, &index, &in_stash)) {
-    return probe;
-  }
-  const uint32_t payload =
-      in_stash
-          ? static_cast<uint32_t>(core_.LoadStash(static_cast<uint32_t>(index)))
-          : core_.LoadSlot(index);
-  probe.found = true;
-  probe.handle = UnpackHandle(payload);
-  return probe;
 }
 
 Status RouteHandleIndex::Apply(const std::vector<Change>& changes) {
@@ -244,8 +217,11 @@ Status RouteHandleIndex::ApplyCompact(
       if (!seen.emplace(identity, true).second) continue;
     }
 
+    // Probe-only path: see RemapCompactHandles.
     const uint32_t signature =
-        CompactSignature(change.fingerprint, change.aux);
+        core_.StashEntries() != 0
+            ? CompactSignature(change.fingerprint, change.aux)
+            : 0;
     uint64_t b1 = 0;
     uint64_t b2 = 0;
     CandidateBucketsFor(core_.bucket_count(), change.fingerprint, change.aux,
@@ -307,8 +283,7 @@ uint64_t RouteHandleIndex::RemapCompactHandles(
       consumed_bits[h >> 6] |= (1ull << (h & 63));
     }
   }
-  std::unordered_set<uint32_t> seen;
-  seen.reserve(records.size() * 2 + 1);
+  IdentityDedup seen(records.size());
   uint64_t rewritten = 0;
   for (const auto& record : records) {
     if (record.fingerprint == 0 || record.handle == kHandleNull ||
@@ -317,24 +292,29 @@ uint64_t RouteHandleIndex::RemapCompactHandles(
     }
     const uint32_t identity =
         (static_cast<uint32_t>(record.fingerprint) << 16) | record.aux;
-    if (!seen.insert(identity).second) continue;
+    if (!seen.Insert(identity)) continue;
+    // Probe-only path: the signature is consumed only by the (bounded) stash
+    // probe, so skip the mix on the common empty-stash table.
     const uint32_t signature =
-        CompactSignature(record.fingerprint, record.aux);
+        core_.StashEntries() != 0
+            ? CompactSignature(record.fingerprint, record.aux)
+            : 0;
     uint64_t b1 = 0;
     uint64_t b2 = 0;
     CandidateBucketsFor(core_.bucket_count(), record.fingerprint, record.aux,
                         &b1, &b2);
     uint64_t slot = 0;
     bool in_stash = false;
+    uint32_t payload = 0;
     if (!core_.FindBuckets(FingerprintMatchBits(record.fingerprint),
                            kFingerprintMatchMask, signature, b1, b2, &slot,
-                           &in_stash)) {
+                           &in_stash, &payload)) {
       continue;
     }
-    const uint32_t payload =
-        in_stash
-            ? static_cast<uint32_t>(core_.LoadStash(static_cast<uint32_t>(slot)))
-            : core_.LoadSlot(slot);
+    if (in_stash) {
+      payload = static_cast<uint32_t>(
+          core_.LoadStash(static_cast<uint32_t>(slot)));
+    }
     const Handle resident = UnpackHandle(payload);
     if (resident == kHandleNull ||
         (consumed_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
@@ -500,8 +480,7 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
     Core* core;
     ~MutationGuard() { core->EndMutation(); }
   } mutation_guard{&core_};
-  std::unordered_set<uint32_t> seen;
-  seen.reserve(handles.size() * 2 + 1);
+  IdentityDedup seen(handles.size());
   uint64_t removed = 0;
   for (const auto& change : handles) {
     if (change.fingerprint == 0 || change.handle == kHandleNull ||
@@ -510,27 +489,30 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
     }
     const uint32_t identity =
         (static_cast<uint32_t>(change.fingerprint) << 16) | change.aux;
-    if (!seen.insert(identity).second) continue;
+    if (!seen.Insert(identity)) continue;
     uint64_t b1 = 0;
     uint64_t b2 = 0;
     CandidateBucketsFor(core_.bucket_count(), change.fingerprint, change.aux,
                         &b1, &b2);
     uint64_t slot = 0;
     bool in_stash = false;
+    uint32_t entry = 0;
     if (!core_.FindBuckets(FingerprintMatchBits(change.fingerprint),
                            kFingerprintMatchMask,
                            CompactSignature(change.fingerprint, change.aux),
-                           b1, b2, &slot, &in_stash)) {
+                           b1, b2, &slot, &in_stash, &entry)) {
       continue;
     }
     if (in_stash) {
-      const uint64_t value = core_.LoadStash(static_cast<uint32_t>(slot));
-      const uint32_t entry = static_cast<uint32_t>(value);
-      const Handle resident = UnpackHandle(entry);
-      if (entry == 0 || IsMarkerPayload(entry) ||
-          (retired_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
-        continue;
-      }
+      entry = static_cast<uint32_t>(
+          core_.LoadStash(static_cast<uint32_t>(slot)));
+    }
+    const Handle resident = UnpackHandle(entry);
+    if (entry == 0 || IsMarkerPayload(entry) ||
+        (retired_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
+      continue;
+    }
+    if (in_stash) {
       // Keep a non-zero tombstone in the open-addressed stash chain; the
       // core treats a zero signature as reusable and continues probing.
       core_.StoreStash(static_cast<uint32_t>(slot), 1);
@@ -538,12 +520,6 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
       core_.RemoveStashEntry();
       ++removed;
     } else {
-      const uint32_t entry = core_.LoadSlot(slot);
-      const Handle resident = UnpackHandle(entry);
-      if (entry == 0 || IsMarkerPayload(entry) ||
-          (retired_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
-        continue;
-      }
       // Seal the class slot with a D-003 tombstone instead of zeroing it.
       // Bucket slots match on the 16-bit fingerprint only, so one slot can
       // serve several distinct identity classes; a probe of an aliased

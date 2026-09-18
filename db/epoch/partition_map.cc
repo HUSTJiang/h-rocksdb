@@ -168,10 +168,10 @@ uint64_t PartitionMap::AssignBottom(const Slice& user_key) const {
     // Map the complete prefix domain uniformly onto f^H ranges.  Clamping
     // every value above f^H to the final route would overload that route (for
     // example, 8-bit prefixes with 64 routes put 75% of keys in one bucket).
-    const uint64_t domain = uint64_t{1} << (8 * uniform_split_bytes_);
+    // domain is 2^(8*uniform_split_bytes_); the division is an exact shift.
     return static_cast<uint64_t>((static_cast<unsigned __int128>(value) *
-                                  fanout_pow_h_) /
-                                 domain);
+                                  fanout_pow_h_) >>
+                                 (8 * uniform_split_bytes_));
   }
   // idx = number of splits <= prefix.
   auto it = std::upper_bound(

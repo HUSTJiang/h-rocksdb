@@ -856,7 +856,6 @@ class EpochEngine : public EpochInstallHook {
   void InstallBatchOnInstaller(
       std::vector<std::unique_ptr<CompactionTask>>& batch);
   void NotifyCompaction();
-  void AttachPendingReclaimsToEdit(VersionEdit* edit);
 
   // Applies the recorded capacity transitions of one publication (DB mutex
   // held, commit time): promote fresh reservations to resident and move
@@ -1057,9 +1056,6 @@ class EpochEngine : public EpochInstallHook {
   std::vector<CompactionTask*> install_batch_tasks_;
   // Capacity transitions staged by the applied deltas.
   std::vector<RouteCapacityTransition> install_batch_transitions_;
-  // Deferred native-L0 reclaims consumed from pending_l0_reclaim_ by this
-  // batch; restored on abort.
-  std::vector<uint64_t> install_batch_deferred_reclaim_;
   // Transient (Incomplete/Busy) hook failure: a retry flush must be queued
   // when the batch is rolled back so synchronous waiters make progress.
   bool install_batch_retry_flush_ = false;
@@ -1145,20 +1141,10 @@ class EpochEngine : public EpochInstallHook {
   std::atomic<uint64_t> sink_count_{0};
   std::atomic<uint64_t> next_record_seq_{1};
 
-  // Deferred file reclamation during WAL recovery.
-  std::mutex pending_mu_;
-  // L0 files that the rebuilt index proves unreachable; reclaimed via the
-  // first post-recovery edit.
-  std::vector<uint64_t> pending_l0_reclaim_;
   // WAL recovery accumulates every recovery flush into ONE combined
-  // VersionEdit, but VersionBuilder applies a single edit's deletes before
-  // its adds. Such deletes go to recovery_deferred_ instead, which is drained
-  // ONLY by FinalizeRecovery into the first post-recovery edit. Guarded by
-  // the DB mutex (WAL recovery runs single-threaded under it);
-  // recovery_deferred_ additionally uses pending_mu_ because Adopt inspects
-  // it.
+  // VersionEdit; this flag marks that install window for the hook. Guarded by
+  // the DB mutex (WAL recovery runs single-threaded under it).
   bool in_recovery_install_ = false;
-  std::vector<uint64_t> recovery_deferred_;
 
   // ---- capacity / trust management state ----
   // Shared with every capacity token: route states pinned by old

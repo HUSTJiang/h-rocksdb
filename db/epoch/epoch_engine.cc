@@ -1175,7 +1175,19 @@ Status EpochEngine::ApplyOneCompactionDeltaLocked(
   Status status;
   const uint64_t record_seq = next_record_seq_.fetch_add(1);
   next->set_record_seq(record_seq);
-  AttachPendingReclaimsToEdit(edit);
+  // FinalizeInstallBatch shares one VersionEdit across every delta of the
+  // batch. A flush/rebuild delta that precedes this compaction has already
+  // appended its own file facts to `edit`; snapshot them so the consistency
+  // check below compares exactly this compaction's contribution.
+  std::set<uint64_t> pre_add;
+  std::set<uint64_t> pre_remove;
+  for (const auto& file : edit->GetNewFiles()) {
+    const uint64_t fn = file.second.fd.GetNumber();
+    if (fn != 0) pre_add.insert(fn);
+  }
+  for (const auto& file : edit->GetDeletedFiles()) {
+    if (file.second != 0) pre_remove.insert(file.second);
+  }
   MutableCFOptions moptions = *cfd_->GetLatestMutableCFOptions();
   for (CompactionTask* task : accepted) {
     if (task->job != nullptr) {
@@ -1250,6 +1262,8 @@ Status EpochEngine::ApplyOneCompactionDeltaLocked(
       for (const auto& file : edit->GetDeletedFiles()) {
         if (file.second != 0) actual_remove.insert(file.second);
       }
+      for (uint64_t fn : pre_add) actual_add.erase(fn);
+      for (uint64_t fn : pre_remove) actual_remove.erase(fn);
       if (actual_add != expected_add || actual_remove != expected_remove) {
         status = Status::Corruption(
             "epoch compaction install: VersionEdit/file-fact mismatch");
@@ -1410,7 +1424,6 @@ Status EpochEngine::ApplyEpochDeltas(
   install_batch_flush_guards_.clear();
   install_batch_tasks_.clear();
   install_batch_transitions_.clear();
-  install_batch_deferred_reclaim_.clear();
   install_batch_retry_flush_ = false;
   install_batch_cow_ = CowSnapshotStats();
   install_batch_next_.reset();
@@ -1440,18 +1453,6 @@ Status EpochEngine::ApplyEpochDeltas(
           if (flush_delta->pending_output_guard != nullptr) {
             install_batch_flush_guards_.push_back(
                 flush_delta->pending_output_guard);
-          }
-          // Deferred native-L0 reclamation rides the first applied edit of
-          // the batch (post-recovery reclaims; docs section 8).
-          if (!pending_l0_reclaim_.empty()) {
-            std::lock_guard<std::mutex> g(pending_mu_);
-            install_batch_deferred_reclaim_.insert(
-                install_batch_deferred_reclaim_.end(),
-                pending_l0_reclaim_.begin(), pending_l0_reclaim_.end());
-            for (uint64_t fn : install_batch_deferred_reclaim_) {
-              derived_facts->DeleteFile(0, fn);
-            }
-            pending_l0_reclaim_.clear();
           }
           if (base == nullptr) {
             install_batch_retry_flush_ = false;
@@ -1525,12 +1526,6 @@ Status EpochEngine::ApplyEpochDeltas(
         }
       }
     }
-  }
-  if (!install_batch_deferred_reclaim_.empty()) {
-    ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                   "epoch engine: flush batch reclaims %zu unreachable L0 "
-                   "SSTs",
-                   install_batch_deferred_reclaim_.size());
   }
   cmetrics_.install_hook_pre_ns.fetch_add(
       static_cast<uint64_t>(
@@ -1658,10 +1653,6 @@ void EpochEngine::EpochInstallCommitted() {
       db_->ReleaseFileNumberFromPendingOutputs(guard->marker);
     }
   }
-  {
-    std::lock_guard<std::mutex> g(pending_mu_);
-    install_batch_deferred_reclaim_.clear();
-  }
   install_batch_active_ = false;
   install_batch_flush_outputs_.clear();
   install_batch_flush_guards_.clear();
@@ -1682,16 +1673,6 @@ void EpochEngine::EpochInstallCommitted() {
 void EpochEngine::EpochInstallRolledBack() {
   db_->mutex_.AssertHeld();
   ClearStagedRouteCapacities();
-  {
-    // Deferred file reclamation consumed by the aborted batch is restored for
-    // a later retry.
-    std::lock_guard<std::mutex> g(pending_mu_);
-    pending_l0_reclaim_.insert(
-        pending_l0_reclaim_.end(),
-        std::make_move_iterator(install_batch_deferred_reclaim_.begin()),
-        std::make_move_iterator(install_batch_deferred_reclaim_.end()));
-    install_batch_deferred_reclaim_.clear();
-  }
   if (!install_batch_flush_outputs_.empty()) {
     DeleteAbandonedFiles(install_batch_flush_outputs_);
   }
@@ -2246,7 +2227,6 @@ Status EpochEngine::InstallRecoveryFlushDelta(
   // runs single-threaded before the DB serves, so apply order is exactly the
   // edit order of the combined batch.
   in_recovery_install_ = true;
-  AttachPendingReclaimsToEdit(edit);
   edit->SetEpochDelta(std::move(delta));
   return Status::OK();
 }
@@ -2262,50 +2242,6 @@ Status EpochEngine::FinalizeRecovery(VersionEdit* edit) {
   // tiers staged by the recovery deltas were committed by the install hook in
   // the same VersionEdit that persisted them (docs "Reopen").
   in_recovery_install_ = false;
-  auto current = current_snapshot();
-  // Every file number the epoch view references (stage lists, tombstone lane,
-  // and bottom lists).
-  std::set<uint64_t> referenced;
-  for (uint32_t level = 0; level < current->num_levels(); ++level) {
-    for (uint64_t p = 0; p < current->PartitionCount(level); ++p) {
-      for (const auto& ref : current->PartitionFiles(level, p)) {
-        if (ref.file_number != 0) referenced.insert(ref.file_number);
-      }
-    }
-  }
-  for (const auto& ref : current->TombstoneSsts()) {
-    if (ref.file_number != 0) referenced.insert(ref.file_number);
-  }
-  for (uint64_t r = 0; r < current->route_count(); ++r) {
-    for (const auto& ref : current->BottomFiles(r)) {
-      if (ref.file_number != 0) referenced.insert(ref.file_number);
-    }
-  }
-  // Drain deletes deferred because WAL recovery combined several flushes in
-  // one VersionEdit. Files still referenced by the final snapshot stay live.
-  {
-    std::lock_guard<std::mutex> g(pending_mu_);
-    // A recovery-scatter input can be reintroduced by a later WAL flush in
-    // the same open. Never delete a file that the reconstructed snapshot
-    // still references, even if it was recorded in the deferred duplicate
-    // list earlier in recovery.
-    size_t deleted_deferred = 0;
-    for (uint64_t fn : recovery_deferred_) {
-      if (referenced.count(fn) != 0) {
-        continue;
-      } else {
-        edit->DeleteFile(0, fn);
-        ++deleted_deferred;
-      }
-    }
-    if (deleted_deferred != 0) {
-      ROCKS_LOG_INFO(db_->immutable_db_options_.info_log,
-                     "epoch engine: post-recovery edit reclaims %zu deferred "
-                     "L0 SSTs",
-                     deleted_deferred);
-    }
-    recovery_deferred_.clear();
-  }
   return Status::OK();
 }
 
@@ -2645,6 +2581,42 @@ void EpochEngine::RunLeafJobTask(const LeafJob& job) {
   }
 }
 
+namespace {
+void DebugTraceLive(size_t batch, size_t in_flight, size_t done,
+                    size_t distinct_sources) {
+  if (std::getenv("EPOCH_LIVE_DEBUG") == nullptr) return;
+  static std::atomic<uint64_t> ticks{0};
+  if (ticks.fetch_add(1, std::memory_order_relaxed) % 8 != 0) return;
+  size_t pool_free = 0;
+  size_t pool_block = 0;
+  size_t pool_misses = 0;
+  size_t pool_released = 0;
+  size_t pool_live = 0;
+  size_t pool_peak_live = 0;
+  ChunkBlockPool::Stats(&pool_free, &pool_block, &pool_misses, &pool_released);
+  ChunkBlockPool::LiveStats(&pool_live, &pool_peak_live);
+  std::vector<uint64_t> ids;
+  EpochSnapshot::DebugSnapshotIds(&ids);
+  std::fprintf(stderr,
+               "EPOCH_IDS n=%zu first=%llu last=%llu ids=[",
+               ids.size(),
+               (unsigned long long)(ids.empty() ? 0 : ids.front()),
+               (unsigned long long)(ids.empty() ? 0 : ids.back()));
+  for (size_t i = 0; i < ids.size() && i < 12; ++i) {
+    std::fprintf(stderr, "%llu,", (unsigned long long)ids[i]);
+  }
+  std::fprintf(stderr, "]\n");
+  std::fprintf(stderr,
+               "EPOCH_LIVE idx=%llu snaps=%llu srcs=%zu batch=%zu inflight=%zu "
+               "done=%zu pool_live=%zu peak=%zu free=%zu(%zuMB) misses=%zu\n",
+               (unsigned long long)RouteHandleIndex::DebugLiveInstances(),
+               (unsigned long long)EpochSnapshot::DebugLiveSnapshots(),
+               distinct_sources, batch, in_flight, done, pool_live,
+               pool_peak_live, pool_free, pool_free * pool_block / (1u << 20),
+               pool_misses);
+}
+}  // namespace
+
 void EpochEngine::InstallBatchOnInstaller(
     std::vector<std::unique_ptr<CompactionTask>>& batch) {
   std::vector<CompactionTask*> installable;
@@ -2697,6 +2669,15 @@ void EpochEngine::RunInstallPass() {
       }
       if (batch.empty()) break;
       pending_installs_ -= batch.size();
+      std::set<const void*> distinct_sources;
+      for (const auto& t : tasks_in_flight_) {
+        distinct_sources.insert(t->source.get());
+      }
+      for (const auto& j : pending_leaf_jobs_) {
+        distinct_sources.insert(j.task->source.get());
+      }
+      DebugTraceLive(batch.size(), tasks_in_flight_.size(), done_jobs_.size(),
+                     distinct_sources.size());
     }
     InstallBatchOnInstaller(batch);
   }
@@ -4409,14 +4390,6 @@ Status EpochEngine::BuildSstFromEntries(
 // ---------------------------------------------------------------------
 // Snapshot helpers
 // ---------------------------------------------------------------------
-
-void EpochEngine::AttachPendingReclaimsToEdit(VersionEdit* edit) {
-  std::lock_guard<std::mutex> g(pending_mu_);
-  for (uint64_t fn : pending_l0_reclaim_) {
-    edit->DeleteFile(0, fn);
-  }
-  pending_l0_reclaim_.clear();
-}
 
 // ---------------------------------------------------------------------
 // Compaction execution
@@ -6499,14 +6472,18 @@ Status EpochEngine::ApplyTaskDelta(
       //    are rewritten in place to the output handle. Entries with no
       //    resident slot, or naming a live (not consumed) file, are skipped.
       if (projection->cuckoo != nullptr && !consumed_handles.empty()) {
-        std::vector<RouteHandleIndex::CompactChange> records;
+        // Output files partition the key range, so one identity can live in
+        // at most one output: remap each output's records directly instead of
+        // concatenating them (the per-call dedup already covers the repeated
+        // versions inside one file's side block).
+        auto index = projection->cuckoo->Clone();
+        bool any = false;
         for (const auto& out : job.outputs) {
-          records.insert(records.end(), out.records.begin(),
-                         out.records.end());
+          if (out.records.empty()) continue;
+          index->RemapCompactHandles(out.records, consumed_handles);
+          any = true;
         }
-        if (!records.empty()) {
-          auto index = projection->cuckoo->Clone();
-          index->RemapCompactHandles(records, consumed_handles);
+        if (any) {
           projection->cuckoo = std::move(index);
         }
       }
