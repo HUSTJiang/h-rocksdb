@@ -1,79 +1,414 @@
-(gdb) bt
-#0  0x00007f774aefa387 in raise () from /lib64/libc.so.6
-#1  0x00007f774aefba78 in abort () from /lib64/libc.so.6
-#2  0x000000000174c4f0 in ExceptionalCondition (conditionName=0x6892700 "!(b.size() >= IndexMetaBinpacker::META_SIZE)", errorType=0x6892649 "FailedAssertion", 
-    fileName=0x6892638 "kvcomparator.cpp", lineNumber=65) at /ssd2/wx1485003/projects/gaussdb/Code/src/common/assert/assert.cpp:25
-#3  0x0000000001e3c036 in KVPack::KeyComparator::Compare (this=0x950cf00 <KVPack::KeyComparator::GetInstance()::comparator>, a=..., b=...)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/rocksdb/kvpack/kvcomparator.cpp:65
-#4  0x00007f774cb1fa28 in rocksdb::epoch::EpochSideBlockRegistry::SplitRange (this=0x7f76e5a86510, begin=..., end=..., sequence=36, fragments=0x7f76bab14390)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_side_block_registry.cc:180
-#5  0x00007f774ce99348 in rocksdb::epoch::RouteSideBlockCollector::InternalAdd (this=0x7f7704089000, key=..., value=...)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/table/epoch_slab/route_side_collector.cc:20
-#6  0x00007f774ceceeaa in rocksdb::NotifyCollectTableCollectorsOnAdd (key=..., value=..., file_size=0, collectors=..., info_log=0x7f76e5e4e000)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/table/meta_blocks.cc:186
-#7  0x00007f774cdf5731 in rocksdb::BlockBasedTableBuilder::Add (this=0x7f76d58133c0, key=..., value=...)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/table/block_based/block_based_table_builder.cc:1041
-#8  0x00007f774c87eff7 in rocksdb::BuildTable (dbname=..., versions=0x7f76e5e55380, db_options=..., tboptions=..., file_options=..., table_cache=0x7f76f8a680c0, 
-    iter=0x7f76d580d000, range_del_iters=..., meta=0x7f76bab161a0, blob_file_additions=0x7f76bab15d60, snapshots=..., earliest_write_conflict_snapshot=0, 
-    job_snapshot=1, snapshot_checker=0x7f76d6487320, paranoid_file_checks=false, internal_stats=0x7f76e5e0d800, io_status=0x7f76bab15d50, io_tracer=..., 
-    blob_creation_reason=rocksdb::BlobFileCreationReason::kCompaction, seqno_to_time_mapping=..., event_logger=0x0, job_id=0, io_priority=rocksdb::Env::IO_LOW, 
-    table_properties=0x7f76bab15aa0, write_hint=rocksdb::Env::WLTH_NOT_SET, full_history_ts_low=0x0, blob_callback=0x0, version=0x0, num_input_entries=0x0, 
-    memtable_payload_bytes=0x0, memtable_garbage_bytes=0x0, write_range_tombstones=true, preserve_range_tombstones=true)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/builder.cc:280
-#9  0x00007f774ca8cb4b in rocksdb::epoch::EpochEngine::BuildSstFromEntries (this=0x7f76e5e1d800, moptions=..., fopts=..., point_iter=0x7f76d580d000, 
-    range_del_iters=..., write_range_tombstones=true, file_number=63752090, meta=0x7f76bab161a0, snapshots=..., job_snapshot=1, snapshot_checker=0x7f76d6487320, 
-    preserve_range_tombstones=true, route_side_block=0x0, flush_output=true) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_engine.cc:3554
-#10 0x00007f774ca79c1d in rocksdb::epoch::EpochFlushContext::Impl::BuildAndStage (this=0x7f77040e9cb0, cfd=0x7f76e5e1b400, moptions=..., fopts=..., mems=..., 
-    existing_snapshots=..., job_snapshot=1, snapshot_checker=0x7f76d6487320) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_engine.cc:710
-#11 0x00007f774ca78192 in rocksdb::epoch::EpochFlushContext::BuildAndStage (this=0x7f770404b110, cfd=0x7f76e5e1b400, moptions=..., fopts=..., mems=..., 
-    existing_snapshots=..., job_snapshot=1, snapshot_checker=0x7f76d6487320, mem_ids=...) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_engine.cc:497
-#12 0x00007f774cb60565 in rocksdb::FlushJob::WriteLevel0Table (this=0x7f76bab18f70) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/flush_job.cc:907
-#13 0x00007f774cb5d064 in rocksdb::FlushJob::Run (this=0x7f76bab18f70, prep_tracker=0x7f76e5e440e8, file_meta=0x7f76bab18e30, switched_to_mempurge=0x7f76bab18e1f)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/flush_job.cc:295
-#14 0x00007f774c9f3930 in rocksdb::DBImpl::FlushMemTableToOutputFile (this=0x7f76e5e42800, cfd=0x7f76e5e1b400, mutable_cf_options=..., made_progress=0x7f76bab1abff, 
-    job_context=0x7f76bab1aa00, flush_reason=rocksdb::FlushReason::kShutDown, superversion_context=0x7f77040f0f00, snapshot_seqs=..., 
-    earliest_write_conflict_snapshot=72057594037927935, snapshot_checker=0x7f76d6487320, log_buffer=0x7f76bab1a090, thread_pri=rocksdb::Env::HIGH)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:286
-#15 0x00007f774c9f430f in rocksdb::DBImpl::FlushMemTablesToOutputFiles (this=0x7f76e5e42800, bg_flush_args=..., made_progress=0x7f76bab1abff, 
-    job_context=0x7f76bab1aa00, log_buffer=0x7f76bab1a090, thread_pri=rocksdb::Env::HIGH)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:420
-#16 0x00007f774ca03286 in rocksdb::DBImpl::BackgroundFlush (this=0x7f76e5e42800, made_progress=0x7f76bab1abff, job_context=0x7f76bab1aa00, log_buffer=0x7f76bab1a090, 
-    reason=0x7f76bab1a07c, thread_pri=rocksdb::Env::HIGH) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:2995
-#17 0x00007f774ca0385f in rocksdb::DBImpl::BackgroundCallFlush (this=0x7f76e5e42800, thread_pri=rocksdb::Env::HIGH)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:3040
---Type <RET> for more, q to quit, c to continue without paging--c
-#18 0x00007f774ca02880 in rocksdb::DBImpl::BGWorkFlush (arg=0x7f76f8a6b400) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:2849
-#19 0x00007f774cf8e1c8 in std::__invoke_impl<void, void (*&)(void*), void*&> (__f=@0x7f76d39609f0: 0x7f774ca02802 <rocksdb::DBImpl::BGWorkFlush(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:61
-#20 0x00007f774cf8e079 in std::__invoke<void (*&)(void*), void*&> (__fn=@0x7f76d39609f0: 0x7f774ca02802 <rocksdb::DBImpl::BGWorkFlush(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:96
-#21 0x00007f774cf8db98 in std::_Bind<void (*(void*))(void*)>::__call<void, , 0ul>(std::tuple<>&&, std::_Index_tuple<0ul>) (this=0x7f76d39609f0, __args=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/functional:506
-#22 0x00007f774cf8d3d8 in std::_Bind<void (*(void*))(void*)>::operator()<, void>() (this=0x7f76d39609f0)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/functional:591
-#23 0x00007f774cf8cd0f in std::__invoke_impl<void, std::_Bind<void (*(void*))(void*)>&>(std::__invoke_other, std::_Bind<void (*(void*))(void*)>&) (__f=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:61
-#24 0x00007f774cf8c33a in std::__invoke_r<void, std::_Bind<void (*(void*))(void*)>&>(std::_Bind<void (*(void*))(void*)>&) (__fn=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:111
-#25 0x00007f774cf8b4ae in std::_Function_handler<void (), std::_Bind<void (*(void*))(void*)> >::_M_invoke(std::_Any_data const&) (__functor=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_function.h:290
-#26 0x0000000001dd8818 in std::function<void ()>::operator()() const (this=0x7f76bab1ae00)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_function.h:591
-#27 0x00007f774cf87a9e in rocksdb::ThreadPoolImpl::Impl::BGThread (this=0x7f7747891000, thread_id=0)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/util/threadpool_imp.cc:313
-#28 0x00007f774cf87c83 in rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper (arg=0x7f77040b9100) at /ssd2/wx1485003/projects/gaussdb/rocksdb/util/threadpool_imp.cc:356
-#29 0x00007f774cf8e6f5 in std::__invoke_impl<void, void (*)(void*), rocksdb::BGThreadMetadata*> (
-    __f=@0x7f77040d0a90: 0x7f774cf87b52 <rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:61
-#30 0x00007f774cf8e686 in std::__invoke<void (*)(void*), rocksdb::BGThreadMetadata*> (
-    __fn=@0x7f77040d0a90: 0x7f774cf87b52 <rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:96
-#31 0x00007f774cf8e5f9 in std::thread::_Invoker<std::tuple<void (*)(void*), rocksdb::BGThreadMetadata*> >::_M_invoke<0ul, 1ul> (this=0x7f77040d0a88)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_thread.h:292
-#32 0x00007f774cf8e5b2 in std::thread::_Invoker<std::tuple<void (*)(void*), rocksdb::BGThreadMetadata*> >::operator() (this=0x7f77040d0a88)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_thread.h:299
-#33 0x00007f774cf8e596 in std::thread::_State_impl<std::thread::_Invoker<std::tuple<void (*)(void*), rocksdb::BGThreadMetadata*> > >::_M_run (this=0x7f77040d0a80)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_thread.h:244
-#34 0x00007f774dda03ff in ?? () from /ssd2/wx1485003/projects/build/regress/tmp_check/install/mppdb_temp_install/bin/../lib/libstdc++.so.6
-#35 0x00007f774b299ea5 in start_thread () from /lib64/libpthread.so.0
-#36 0x00007f774afc2b0d in clone () from /lib64/libc.so.6
+2026-09-18 16:48:32.543779 +000026 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:32.552382 +008603 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_index oid 2610 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:32.552405 +000023 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:32.554101 +001696 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_type oid 1247 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:32.554117 +000016 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:32.555993 +001876 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:32.556013 +000020 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:32.560351 +004338 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_partition oid 9016 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:32.560371 +000020 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:32.562089 +001718 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:32.562105 +000016 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:32.635582 +073477 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-18 16:48:32.635601 +000019 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30506 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:33.141030 +000000 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30584 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-18 16:48:33.141056 +000026 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30584 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-18 16:48:33.141504 +000448 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30584 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-18 16:48:33.141523 +000019 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30584 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-18 16:48:33.535972 +000000 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:30626 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-18 16:48:33.536004 +000032 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:30626 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:33.610331 +074327 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30626 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-18 16:48:33.610359 +000028 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30626 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:33.657860 +000000 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:30633 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-18 16:48:33.657886 +000026 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:30633 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:33.658536 +000650 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:30633 QUERYID:0 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-18 16:48:33.658551 +000015 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:30633 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:33.659112 +000561 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:30633 QUERYID:0 [BACKEND] LOG:  00000: statement: select gs_wlm_slow_readjust_relfilenode_size_table();
+2026-09-18 16:48:33.659139 +000027 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:30633 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:33.682988 +000000 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:30634 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-18 16:48:33.683015 +000027 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:30634 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:33.683630 +000615 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:30634 QUERYID:0 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-18 16:48:33.683647 +000017 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:30634 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:33.684184 +000537 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:30634 QUERYID:0 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-18 16:48:33.684203 +000019 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:30634 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:34.241084 +000000 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30736 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-18 16:48:34.241114 +000030 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30736 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:34.316086 +074972 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30736 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-18 16:48:34.316117 +000031 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30736 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:34.637547 +000000 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:30775 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-18 16:48:34.637574 +000027 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:30775 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-18 16:48:34.638030 +000456 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30775 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-18 16:48:34.638048 +000018 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30775 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-18 16:48:35.339584 +000000 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30874 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-18 16:48:35.339632 +000048 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30874 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:35.412361 +072729 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30874 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-18 16:48:35.412393 +000032 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30874 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:35.736633 +000000 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-18 16:48:35.736663 +000030 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:35.742768 +006105 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_attribute oid 1249 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:35.742797 +000029 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:35.751324 +008527 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_index oid 2610 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:35.751346 +000022 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:35.753002 +001656 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_type oid 1247 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:35.753019 +000017 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:35.754832 +001813 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:35.754855 +000023 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:35.759236 +004381 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_partition oid 9016 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:35.759256 +000020 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:35.761037 +001781 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9442, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:35.761059 +000022 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:35.853040 +091981 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-18 16:48:35.853061 +000021 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:30913 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:36.038678 +5012262 wx1485003 postgres ::1 TID:140650216915152/140649275856640 LWP:53895 QUERYID:72339069014638606 [BACKEND] LOG:  00000: statement: select * FROM pgxc_lock_wait_status();
+2026-09-18 16:48:36.038693 +000015 wx1485003 postgres ::1 TID:140650216915152/140649275856640 LWP:53895 QUERYID:72339069014638606 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.168111 +5018449 wx1485003 postgres ::1 TID:140650216918848/140648833357568 LWP:9301 QUERYID:72339069014638945 [BACKEND] LOG:  00000: statement: SELECT pgxc_node_str() as node_name, count(1) from pg_set_bucket_map('dst_resize_group',3,10406::text::xid, false,true,16)
+2026-09-18 16:48:36.168149 +000038 wx1485003 postgres ::1 TID:140650216918848/140648833357568 LWP:9301 QUERYID:72339069014638945 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.168808 +000659 wx1485003 postgres ::1 TID:140650216918848/140648833357568 LWP:9301 QUERYID:72339069014638945 [BACKEND] LOG:  00000: bucket info set successfully, group name dst_resize_group, first bucketno 2, node Nbucket 16, node count 3, redis 1.
+2026-09-18 16:48:36.168833 +000025 wx1485003 postgres ::1 TID:140650216918848/140648833357568 LWP:9301 QUERYID:72339069014638945 [BACKEND] LOCATION:  pg_set_bucket_map, locator.cpp:3339
+2026-09-18 16:48:36.440705 +000000 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30998 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-18 16:48:36.440736 +000031 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:30998 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-18 16:48:36.441175 +000439 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30998 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-18 16:48:36.441194 +000019 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:30998 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-18 16:48:36.696907 +000000 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:31071 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-18 16:48:36.696936 +000029 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:31071 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.697733 +000797 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:31071 QUERYID:0 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-18 16:48:36.697750 +000017 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:31071 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.698345 +000595 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:31071 QUERYID:0 [BACKEND] LOG:  00000: statement: select gs_wlm_slow_readjust_relfilenode_size_table();
+2026-09-18 16:48:36.698360 +000015 wx1485003 regression [local] TID:140650216920080/140648866928384 LWP:31071 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.711021 +000000 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:31072 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-18 16:48:36.711049 +000028 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:31072 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.711706 +000657 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:31072 QUERYID:0 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-18 16:48:36.711724 +000018 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:31072 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.712289 +000565 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:31072 QUERYID:0 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-18 16:48:36.712303 +000014 wx1485003 regression [local] TID:140650216922544/140648940336896 LWP:31072 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.806745 +15286394 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: SET SESSION AUTHORIZATION DEFAULT;RESET ALL;
+2026-09-18 16:48:36.806777 +000032 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.808942 +002165 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm';set max_query_retry_times = 0;
+2026-09-18 16:48:36.808959 +000017 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.814466 +005507 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: START TRANSACTION ISOLATION LEVEL read committed READ WRITE
+2026-09-18 16:48:36.814481 +000015 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.815260 +000779 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639276 [BACKEND] LOG:  00000: statement: select gs_wlm_rebuild_one_database_schema_hash('regression');
+2026-09-18 16:48:36.815269 +000009 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639276 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.816851 +001582 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: PREPARE TRANSACTION 'T10450_coordinator1'
+2026-09-18 16:48:36.816861 +000010 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.818368 +001507 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: COMMIT PREPARED 'T10450_coordinator1'
+2026-09-18 16:48:36.818378 +000010 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.832694 +15288592 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOG:  00000: statement: SET SESSION AUTHORIZATION DEFAULT;RESET ALL;
+2026-09-18 16:48:36.832725 +000031 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.833810 +001085 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm';set max_query_retry_times = 0;
+2026-09-18 16:48:36.833832 +000022 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.835128 +000000 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:31087 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-18 16:48:36.835155 +000027 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:31087 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:36.839425 +005593 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOG:  00000: statement: START TRANSACTION ISOLATION LEVEL read committed READ WRITE
+2026-09-18 16:48:36.839448 +000023 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.840041 +000593 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:72339069014639279 [BACKEND] LOG:  00000: statement: select gs_wlm_rebuild_one_database_schema_hash('postgres');
+2026-09-18 16:48:36.840060 +000019 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:72339069014639279 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.841400 +001340 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOG:  00000: statement: PREPARE TRANSACTION 'T10451_coordinator1'
+2026-09-18 16:48:36.841425 +000025 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.843034 +001609 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOG:  00000: statement: COMMIT PREPARED 'T10451_coordinator1'
+2026-09-18 16:48:36.843058 +000024 wx1485003 postgres ::1 TID:140650216914536/140649256982272 LWP:53828 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:36.914111 +078956 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:31087 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-18 16:48:36.914159 +000048 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:31087 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:37.145557 +5348653 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/CURRENT in local.
+2026-09-18 16:48:37.145587 +000030 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.160600 +5326413 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/CURRENT in local.
+2026-09-18 16:48:37.160628 +000028 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.163666 +5360782 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/CURRENT in local.
+2026-09-18 16:48:37.163684 +000018 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.184734 +5362303 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/CURRENT in local.
+2026-09-18 16:48:37.184768 +000034 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.225298 +079711 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/IDENTITY in local.
+2026-09-18 16:48:37.225330 +000032 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.238169 +077541 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/IDENTITY in local.
+2026-09-18 16:48:37.238195 +000026 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.247081 +083397 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/IDENTITY in local.
+2026-09-18 16:48:37.247117 +000036 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.269382 +084614 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/IDENTITY in local.
+2026-09-18 16:48:37.269400 +000018 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.305961 +080631 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/MANIFEST-000004 in local.
+2026-09-18 16:48:37.305988 +000027 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.316277 +078082 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/MANIFEST-000004 in local.
+2026-09-18 16:48:37.316310 +000033 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.327341 +080224 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/MANIFEST-000004 in local.
+2026-09-18 16:48:37.327381 +000040 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.350045 +080645 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/MANIFEST-000004 in local.
+2026-09-18 16:48:37.350065 +000020 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.388051 +082063 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/MANIFEST-63264560 in local.
+2026-09-18 16:48:37.388078 +000027 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.393816 +077506 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/MANIFEST-63310216 in local.
+2026-09-18 16:48:37.393841 +000025 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.407363 +079982 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/MANIFEST-63266696 in local.
+2026-09-18 16:48:37.407386 +000023 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.430135 +080070 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/MANIFEST-63264064 in local.
+2026-09-18 16:48:37.430159 +000024 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.468473 +080395 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/MANIFEST-63264561 in local.
+2026-09-18 16:48:37.468500 +000027 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.468540 +000040 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: get metadata of bucket 14 from obs succeed
+2026-09-18 16:48:37.468551 +000011 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  SingleKvMetaOpration, kv_checkpointer.cpp:339
+2026-09-18 16:48:37.468573 +000022 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOG:  00000: kv_meta_download_worker work success.
+2026-09-18 16:48:37.468582 +000009 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:29476 QUERYID:0 [KVSTORE] LOCATION:  KvStoreWorkerMain, kv_checkpointer.cpp:638
+2026-09-18 16:48:37.471624 +077783 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/MANIFEST-63310217 in local.
+2026-09-18 16:48:37.471653 +000029 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.471680 +000027 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: get metadata of bucket 5 from obs succeed
+2026-09-18 16:48:37.471687 +000007 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  SingleKvMetaOpration, kv_checkpointer.cpp:339
+2026-09-18 16:48:37.471702 +000015 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOG:  00000: kv_meta_download_worker work success.
+2026-09-18 16:48:37.471710 +000008 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:29471 QUERYID:0 [KVSTORE] LOCATION:  KvStoreWorkerMain, kv_checkpointer.cpp:638
+2026-09-18 16:48:37.489523 +082137 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/MANIFEST-63266697 in local.
+2026-09-18 16:48:37.489548 +000025 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.489575 +000027 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: get metadata of bucket 8 from obs succeed
+2026-09-18 16:48:37.489586 +000011 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  SingleKvMetaOpration, kv_checkpointer.cpp:339
+2026-09-18 16:48:37.489607 +000021 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOG:  00000: kv_meta_download_worker work success.
+2026-09-18 16:48:37.489614 +000007 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:29472 QUERYID:0 [KVSTORE] LOCATION:  KvStoreWorkerMain, kv_checkpointer.cpp:638
+2026-09-18 16:48:37.511007 +080848 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: succeed to write file /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/MANIFEST-63264065 in local.
+2026-09-18 16:48:37.511021 +000014 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  GetFileFromObsAndWriteToLocal, kv_meta_mgr.cpp:363
+2026-09-18 16:48:37.511052 +000031 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: get metadata of bucket 2 from obs succeed
+2026-09-18 16:48:37.511058 +000006 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  SingleKvMetaOpration, kv_checkpointer.cpp:339
+2026-09-18 16:48:37.511074 +000016 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOG:  00000: kv_meta_download_worker work success.
+2026-09-18 16:48:37.511078 +000004 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:29470 QUERYID:0 [KVSTORE] LOCATION:  KvStoreWorkerMain, kv_checkpointer.cpp:638
+2026-09-18 16:48:37.520537 +11517753 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639249 [KVSTORE] LOG:  00000: all kvstore upload/download metadata is done, thread count=5.
+2026-09-18 16:48:37.520559 +000022 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639249 [KVSTORE] CONTEXT:  referenced column: get_kvstore_meta_from_obs
+2026-09-18 16:48:37.520562 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639249 [KVSTORE] LOCATION:  KVMetaOprParallel, kv_store.cpp:1478
+2026-09-18 16:48:37.520591 +000029 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639249 [KVSTORE] LOG:  00000: get metadata of vgroupid 856152201798926336 from obs succeed.
+2026-09-18 16:48:37.520595 +000004 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639249 [KVSTORE] CONTEXT:  referenced column: get_kvstore_meta_from_obs
+2026-09-18 16:48:37.520600 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639249 [KVSTORE] LOCATION:  get_kvstore_meta_from_obs, clsmelastic.cpp:837
+2026-09-18 16:48:37.527352 +006752 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOG:  00000: statement: RESET distribute_test_param;
+2026-09-18 16:48:37.527366 +000014 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:37.540648 +000000 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31242 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-18 16:48:37.540663 +000015 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31242 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:37.614450 +073787 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:31242 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-18 16:48:37.614470 +000020 wx1485003 regression localhost TID:140650216922544/140648940336896 LWP:31242 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:37.836336 +000000 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:31262 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "postgres"
+2026-09-18 16:48:37.836363 +000027 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:31262 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-18 16:48:37.836825 +000462 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:31262 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "postgres" complete
+2026-09-18 16:48:37.836839 +000014 wx1485003 postgres localhost TID:140650216920080/140648866928384 LWP:31262 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-18 16:48:38.174317 +646951 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOG:  00000: statement: SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;
+2026-09-18 16:48:38.174334 +000017 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.177061 +002727 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOG:  00000: statement: SET xc_maintenance_mode=on;
+2026-09-18 16:48:38.177075 +000014 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.185762 +008687 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOG:  00000: statement: SET xc_maintenance_mode=off;
+2026-09-18 16:48:38.185775 +000013 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.189463 +003688 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOG:  00000: statement: select startup_kvstore('dst_resize_group', 856152201798926336)
+2026-09-18 16:48:38.189473 +000010 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.199240 +009767 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOG:  00000: connect to coordinator 127.0.0.1 port 48666 success
+2026-09-18 16:48:38.199254 +000014 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.199258 +000004 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOCATION:  GetCnConn, pgxc_bucket_dispatcher.cpp:1117
+2026-09-18 16:48:38.199273 +000015 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: get g_dn_kvstore_obs_tbs_meta success, spacename: cu_obs_tbs spaceid: 2147485072
+2026-09-18 16:48:38.199277 +000004 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.199280 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  GetKvstoreMetaDataFromCoordinator, pgxc_bucket_dispatcher.cpp:1145
+2026-09-18 16:48:38.201269 +001989 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOG:  L1000: DN(datanode4) get pgxc group info from coordinator 127.0.0.1 success, group name:dst_resize_group,first bucket:2, group node count:3, group id:856152201798926336, group bucket count:16
+2026-09-18 16:48:38.201283 +000014 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.201287 +000004 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOCATION:  GetKvstoreBucketInfoFromCoordinator, pgxc_bucket_dispatcher.cpp:1089
+2026-09-18 16:48:38.201306 +000019 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: get g_kvstore_dn_bucket_info success, g_kvstore_dn_bucket_info_num is 1
+2026-09-18 16:48:38.201311 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.201313 +000002 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  GetKvstoreMetaDataFromCoordinator, pgxc_bucket_dispatcher.cpp:1158
+2026-09-18 16:48:38.201319 +000006 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: g_kvstore_dn_bucket_info group name:dst_resize_group, node_total_count:3, node_bucket_count:5, group id:856152201798926336,group bucket count:16
+2026-09-18 16:48:38.201324 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.201326 +000002 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  GetKvstoreMetaDataFromCoordinator, pgxc_bucket_dispatcher.cpp:1161
+2026-09-18 16:48:38.337637 +136311 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] LOG:  XX000: INFO:Kv fsm transit from state=not_start to state=init
+2026-09-18 16:48:38.337653 +000016 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.337656 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] LOCATION:  TransitNoLock, fsm.cpp:82
+2026-09-18 16:48:38.486546 +148890 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: A new kvstore threadId=140650216923776 is started to open RocksDB bucketId=2, dbPath=/ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338
+2026-09-18 16:48:38.486566 +000020 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.486569 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  OpenDBParallel, kv_store.cpp:584
+2026-09-18 16:48:38.487587 +001018 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: A new kvstore threadId=140650216923160 is started to open RocksDB bucketId=5, dbPath=/ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341
+2026-09-18 16:48:38.487598 +000011 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.487601 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  OpenDBParallel, kv_store.cpp:584
+2026-09-18 16:48:38.488416 +000815 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: A new kvstore threadId=140650216920696 is started to open RocksDB bucketId=8, dbPath=/ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344
+2026-09-18 16:48:38.488425 +000009 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.488428 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  OpenDBParallel, kv_store.cpp:584
+2026-09-18 16:48:38.489035 +000000 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker started.
+2026-09-18 16:48:38.489060 +000025 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:281
+2026-09-18 16:48:38.489356 +000928 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: A new kvstore threadId=140650216921312 is started to open RocksDB bucketId=11, dbPath=/ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926347
+2026-09-18 16:48:38.489370 +000014 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.489374 +000004 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  OpenDBParallel, kv_store.cpp:584
+2026-09-18 16:48:38.490086 +000000 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker started.
+2026-09-18 16:48:38.490107 +000021 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:281
+2026-09-18 16:48:38.490535 +000000 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker started.
+2026-09-18 16:48:38.490557 +000022 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:281
+2026-09-18 16:48:38.490597 +001223 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: A new kvstore threadId=140650216922544 is started to open RocksDB bucketId=14, dbPath=/ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350
+2026-09-18 16:48:38.490610 +000013 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.490613 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  OpenDBParallel, kv_store.cpp:584
+2026-09-18 16:48:38.490641 +000028 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] LOG:  XX000: INFO:Kv fsm transit from state=init to state=recovery
+2026-09-18 16:48:38.490646 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.490649 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] LOCATION:  TransitNoLock, fsm.cpp:82
+2026-09-18 16:48:38.490654 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] LOG:  XX000: INFO:Kv fsm transit from state=recovery to state=run
+2026-09-18 16:48:38.490659 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.490662 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [CUDESC_KVCACHE] LOCATION:  TransitNoLock, fsm.cpp:82
+2026-09-18 16:48:38.490672 +000010 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: kvstore insert success vgroupId:856152201798926336 tblSpcOid:2147485072
+2026-09-18 16:48:38.490677 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.490679 +000002 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  InsertKVStore, kv_store_mgr.cpp:1048
+2026-09-18 16:48:38.490699 +000020 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOG:  00000: start up kvstore success, group name:dst_resize_group, group id:856152201798926336, node count:16, node bucket count:5, first bucket:2
+2026-09-18 16:48:38.490704 +000005 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.490706 +000002 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  StartMultipleKVStore, kv_store_mgr.cpp:209
+2026-09-18 16:48:38.491686 +000000 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker started.
+2026-09-18 16:48:38.491706 +000020 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:281
+2026-09-18 16:48:38.493452 +000000 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker started.
+2026-09-18 16:48:38.493466 +000014 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:281
+2026-09-18 16:48:38.493830 +003273 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/wal
+2026-09-18 16:48:38.493858 +000028 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.493832 +004772 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/wal
+2026-09-18 16:48:38.493859 +000027 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.494330 +004223 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/wal
+2026-09-18 16:48:38.494352 +000022 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.494735 +000877 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926344/wal
+2026-09-18 16:48:38.494756 +000021 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.494739 +000880 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926338/wal
+2026-09-18 16:48:38.494762 +000023 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.494943 +000591 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926341/wal
+2026-09-18 16:48:38.494965 +000022 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.495917 +004211 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926347/wal
+2026-09-18 16:48:38.495940 +000023 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.496507 +000567 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926347/wal
+2026-09-18 16:48:38.496525 +000018 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.498794 +005328 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/wal
+2026-09-18 16:48:38.498808 +000014 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.499550 +000742 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [KVSTORE] LOG:  00000: WARNING: [ObsFileSystem] GetChildren: no files exist in this local dir /ssd2/wx1485003/projects/build/regress/tmp_check/datanode4/pg_tblspc/2147485072/PG_9.2_201611171_datanode4/kvstore/856152201798926350/wal
+2026-09-18 16:48:38.499559 +000009 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [KVSTORE] LOCATION:  GetChildren, obs_file_system.cpp:207
+2026-09-18 16:48:38.529745 +000000 [unknown] [unknown] localhost TID:140650216946568/140645097780992 LWP:31424 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.529782 +000037 [unknown] [unknown] localhost TID:140650216946568/140645097780992 LWP:31424 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.530032 +000000 [unknown] [unknown] localhost TID:140650216947184/140645156529920 LWP:31437 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.530053 +000021 [unknown] [unknown] localhost TID:140650216947184/140645156529920 LWP:31437 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.530275 +000000 [unknown] [unknown] localhost TID:140650216947800/140645198493440 LWP:31438 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.530301 +000026 [unknown] [unknown] localhost TID:140650216947800/140645198493440 LWP:31438 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.530939 +000000 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31444 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.530963 +000024 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31444 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.537824 +000000 [unknown] [unknown] localhost TID:140650216949032/140645416703744 LWP:31478 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.537837 +000013 [unknown] [unknown] localhost TID:140650216949032/140645416703744 LWP:31478 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.578805 +049023 [unknown] [unknown] localhost TID:140650216946568/140645097780992 LWP:31424 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.578821 +000016 [unknown] [unknown] localhost TID:140650216946568/140645097780992 LWP:31424 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.578806 +048753 [unknown] [unknown] localhost TID:140650216947184/140645156529920 LWP:31437 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.578827 +000021 [unknown] [unknown] localhost TID:140650216947184/140645156529920 LWP:31437 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.578807 +048506 [unknown] [unknown] localhost TID:140650216947800/140645198493440 LWP:31438 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.578862 +000055 [unknown] [unknown] localhost TID:140650216947800/140645198493440 LWP:31438 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.578807 +047844 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31444 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.578862 +000055 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31444 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.583458 +045621 [unknown] [unknown] localhost TID:140650216949032/140645416703744 LWP:31478 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.583576 +000118 [unknown] [unknown] localhost TID:140650216949032/140645416703744 LWP:31478 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.592152 +000000 [unknown] [unknown] localhost TID:140650216947800/140645223671552 LWP:31695 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.592167 +000015 [unknown] [unknown] localhost TID:140650216947800/140645223671552 LWP:31695 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.592469 +000000 [unknown] [unknown] localhost TID:140650216947184/140644997068544 LWP:31693 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.592502 +000033 [unknown] [unknown] localhost TID:140650216947184/140644997068544 LWP:31693 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.592471 +000000 [unknown] [unknown] localhost TID:140650216948416/140645005461248 LWP:31694 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.592552 +000081 [unknown] [unknown] localhost TID:140650216948416/140645005461248 LWP:31694 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.592624 +000000 [unknown] [unknown] localhost TID:140650216946568/140645584557824 LWP:31697 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.592649 +000025 [unknown] [unknown] localhost TID:140650216946568/140645584557824 LWP:31697 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.593123 +000000 [unknown] [unknown] localhost TID:140650216949032/140646905018112 LWP:31699 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.593194 +000071 [unknown] [unknown] localhost TID:140650216949032/140646905018112 LWP:31699 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.635806 +043639 [unknown] [unknown] localhost TID:140650216947800/140645223671552 LWP:31695 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.635822 +000016 [unknown] [unknown] localhost TID:140650216947800/140645223671552 LWP:31695 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.637540 +044891 [unknown] [unknown] localhost TID:140650216946568/140645584557824 LWP:31697 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.637595 +000055 [unknown] [unknown] localhost TID:140650216946568/140645584557824 LWP:31697 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.637834 +045332 [unknown] [unknown] localhost TID:140650216947184/140644997068544 LWP:31693 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.637846 +000012 [unknown] [unknown] localhost TID:140650216947184/140644997068544 LWP:31693 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.638289 +045737 [unknown] [unknown] localhost TID:140650216948416/140645005461248 LWP:31694 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.638383 +000094 [unknown] [unknown] localhost TID:140650216948416/140645005461248 LWP:31694 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.639306 +046112 [unknown] [unknown] localhost TID:140650216949032/140646905018112 LWP:31699 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.639357 +000051 [unknown] [unknown] localhost TID:140650216949032/140646905018112 LWP:31699 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.645670 +000000 [unknown] [unknown] localhost TID:140650216947800/140645030639360 LWP:31849 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.645683 +000013 [unknown] [unknown] localhost TID:140650216947800/140645030639360 LWP:31849 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.646093 +000000 [unknown] [unknown] localhost TID:140650216946568/140645055817472 LWP:31859 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.646119 +000026 [unknown] [unknown] localhost TID:140650216946568/140645055817472 LWP:31859 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.647510 +000000 [unknown] [unknown] localhost TID:140650216947184/140645022246656 LWP:31866 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.647546 +000036 [unknown] [unknown] localhost TID:140650216947184/140645022246656 LWP:31866 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.648869 +000000 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:31831 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-18 16:48:38.648883 +000014 [unknown] [unknown] localhost TID:140650216920080/140648866928384 LWP:31831 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:38.648925 +000000 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31867 QUERYID:0 [BACKEND] LOG:  00000: init kvstore bkg thread context ok
+2026-09-18 16:48:38.648952 +000027 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31867 QUERYID:0 [BACKEND] LOCATION:  InitKVStoreThreadContext, kv_thread.cpp:71
+2026-09-18 16:48:38.661729 +165204 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [KVSTORE] WARNING:  01000: ERROR: Open rocksdb failed, error msg=Corruption: epoch recovery: live SST lacks Epoch placement fact, bucketId=11
+2026-09-18 16:48:38.661754 +000025 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [KVSTORE] LOCATION:  OpenDBInstance, kv_store.cpp:624
+2026-09-18 16:48:38.661773 +000019 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker failed to Open a RocksDB instance
+2026-09-18 16:48:38.661785 +000012 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:31348 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:354
+2026-09-18 16:48:38.691212 +045093 [unknown] [unknown] localhost TID:140650216946568/140645055817472 LWP:31859 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.691244 +000032 [unknown] [unknown] localhost TID:140650216946568/140645055817472 LWP:31859 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.691443 +045760 [unknown] [unknown] localhost TID:140650216947800/140645030639360 LWP:31849 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.691458 +000015 [unknown] [unknown] localhost TID:140650216947800/140645030639360 LWP:31849 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.694921 +045969 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31867 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.695017 +000096 [unknown] [unknown] localhost TID:140650216948416/140646905018112 LWP:31867 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.697924 +198365 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [KVSTORE] WARNING:  01000: ERROR: Open rocksdb failed, error msg=Corruption: epoch recovery: live SST lacks Epoch placement fact, bucketId=14
+2026-09-18 16:48:38.697939 +000015 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [KVSTORE] LOCATION:  OpenDBInstance, kv_store.cpp:624
+2026-09-18 16:48:38.697957 +000018 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker failed to Open a RocksDB instance
+2026-09-18 16:48:38.697961 +000004 [unknown] [unknown] localhost TID:140650216922544/140648940336896 LWP:31349 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:354
+2026-09-18 16:48:38.699205 +204240 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [KVSTORE] WARNING:  01000: ERROR: Open rocksdb failed, error msg=Corruption: epoch recovery: live SST lacks Epoch placement fact, bucketId=5
+2026-09-18 16:48:38.699243 +000038 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [KVSTORE] LOCATION:  OpenDBInstance, kv_store.cpp:624
+2026-09-18 16:48:38.699281 +000038 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker failed to Open a RocksDB instance
+2026-09-18 16:48:38.699297 +000016 [unknown] [unknown] localhost TID:140650216923160/140648959211264 LWP:31346 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:354
+2026-09-18 16:48:38.701117 +206355 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [KVSTORE] WARNING:  01000: ERROR: Open rocksdb failed, error msg=Corruption: epoch recovery: live SST lacks Epoch placement fact, bucketId=2
+2026-09-18 16:48:38.701161 +000044 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [KVSTORE] LOCATION:  OpenDBInstance, kv_store.cpp:624
+2026-09-18 16:48:38.701201 +000040 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker failed to Open a RocksDB instance
+2026-09-18 16:48:38.701218 +000017 [unknown] [unknown] localhost TID:140650216923776/140646945912576 LWP:31345 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:354
+2026-09-18 16:48:38.704435 +056889 [unknown] [unknown] localhost TID:140650216947184/140645022246656 LWP:31866 QUERYID:0 [BACKEND] LOG:  00000: clean kvstore bkg thread context
+2026-09-18 16:48:38.704448 +000013 [unknown] [unknown] localhost TID:140650216947184/140645022246656 LWP:31866 QUERYID:0 [BACKEND] LOCATION:  CleanKVStoreThreadContext, kv_thread.cpp:113
+2026-09-18 16:48:38.710214 +215458 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [KVSTORE] WARNING:  01000: ERROR: Open rocksdb failed, error msg=Corruption: epoch recovery: live SST lacks Epoch placement fact, bucketId=8
+2026-09-18 16:48:38.710228 +000014 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [KVSTORE] LOCATION:  OpenDBInstance, kv_store.cpp:624
+2026-09-18 16:48:38.710247 +000019 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [BACKEND] LOG:  00000: kvstore starter worker failed to Open a RocksDB instance
+2026-09-18 16:48:38.710251 +000004 [unknown] [unknown] localhost TID:140650216920696/140648883713792 LWP:31347 QUERYID:0 [BACKEND] LOCATION:  KVStoreStarterWorkerMain, kv_starter_worker.cpp:354
+2026-09-18 16:48:38.712474 +221768 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] ERROR:  42809: Some kvstore starter worker failed.
+2026-09-18 16:48:38.712494 +000020 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] CONTEXT:  referenced column: startup_kvstore
+2026-09-18 16:48:38.712497 +000003 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] LOCATION:  WaitAllRedoWorkersFinish, kv_store.cpp:183
+2026-09-18 16:48:38.712524 +000027 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [KVSTORE] STATEMENT:  select startup_kvstore('dst_resize_group', 856152201798926336)
+2026-09-18 16:48:38.712730 +000206 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOG:  00000: AbortTransaction
+2026-09-18 16:48:38.712743 +000013 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:72339069014639287 [BACKEND] LOCATION:  AbortTransaction, xact_internal.cpp:2173
+2026-09-18 16:48:38.714685 +1896307 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: SET SESSION AUTHORIZATION DEFAULT;RESET ALL;
+2026-09-18 16:48:38.714706 +000021 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.716439 +001733 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: 
+2026-09-18 16:48:38.716449 +000010 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.719957 +003508 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [SIGNAL] LOG:  00000: recv cancel request for thread 140650216919464, thread index is 1016, cancel key is 1615265796, cancel query id is 72339069014639287.
+2026-09-18 16:48:38.719974 +000017 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [SIGNAL] LOCATION:  PostgresMain, postgres.cpp:9199
+2026-09-18 16:48:38.719985 +000011 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [SIGNAL] LOG:  00000: send cancel signal, send SIGINT to thread 140650216919464
+2026-09-18 16:48:38.719989 +000004 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [SIGNAL] LOCATION:  SendCancelSignal, postmaster.cpp:961
+2026-09-18 16:48:38.720017 +007274 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [SIGNAL] LOG:  00000: check statement cancel siginfo, check type is 4, cancel query id is 72339069014639287
+2026-09-18 16:48:38.720038 +000021 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [SIGNAL] LOCATION:  IsStatementCancelSignalValid, postgres.cpp:5206
+2026-09-18 16:48:38.722745 +073862 wx1485003 regression localhost TID:140650216920080/140648866928384 LWP:31831 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-18 16:48:38.722758 +000013 wx1485003 regression localhost TID:140650216920080/140648866928384 LWP:31831 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:38.735555 +015517 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [KVSTORE] LOG:  00000: lsm dilatation lock is released, gKvstoreLockHeld set false
+2026-09-18 16:48:38.735572 +000017 wx1485003 regression ::1 TID:140650216919464/140648850142976 LWP:6696 QUERYID:0 [KVSTORE] LOCATION:  ResetKvstoreLockFlag, clsmelastic_lock.cpp:31
+2026-09-18 16:48:38.784793 +064804 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: SET SESSION AUTHORIZATION DEFAULT;RESET ALL;
+2026-09-18 16:48:38.784820 +000027 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.786425 +001605 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: SET connection_info = '{"driver_name":"gsql","driver_version":"(GaussDB 9.1.2 build 70d2da22) compiled at 2026-09-18 15:20:18 commit 13854 last mr 30797 debug","driver_path":"/ssd2/wx1485003/projects/build/regress/tmp_check/install/mppdb_temp_install/bin/gsql","os_user":"wx1485003"}';set enable_light_proxy = false;;set enable_fast_query_shipping = off;;set enable_roundrobin_random_start = false;;set max_query_retry_times = 0;;SET current_schema = clsm_redis_readonly;;set enable_cluster_resize = off;;set session_timeout = '10min';set enable_seqscan=on;;SET xc_maintenance_mode=off;;SET distribute_test_param=0,CSTORE_LSM_KVSTORE_NO_LOCK,ERROR;;
+2026-09-18 16:48:38.786449 +000024 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.800358 +013909 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639298 [BACKEND] LOG:  00000: statement: SELECT pg_lsm_elastic_modify_pgxcclass('write_group', 'dst_resize_group', '{888802358,-905831925,-1307323892}')
+2026-09-18 16:48:38.800386 +000028 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639298 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.808844 +008458 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639300 [BACKEND] LOG:  00000: statement: select gs_clean_lsm_invalid_info()
+2026-09-18 16:48:38.808868 +000024 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639300 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.811730 +002862 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639300 [COLUMN_VACUUM] LOG:  00000: cstore vacuum g_colVacuumClearCache is cleared and needs to be rebuilt
+2026-09-18 16:48:38.811748 +000018 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639300 [COLUMN_VACUUM] CONTEXT:  referenced column: gs_clean_lsm_invalid_info
+2026-09-18 16:48:38.811753 +000005 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639300 [COLUMN_VACUUM] LOCATION:  ResetClearCache, cstore_vacuum_clear.cpp:723
+2026-09-18 16:48:38.845589 +033836 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOG:  00000: statement: RESET distribute_test_param;
+2026-09-18 16:48:38.845622 +000033 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:38.851798 +006176 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639304 [BACKEND] LOG:  00000: Initialize or refresh VW node definition for vwOid=0
+2026-09-18 16:48:38.851819 +000021 wx1485003 regression ::1 TID:140650216916384/140648759949056 LWP:54951 QUERYID:72339069014639304 [BACKEND] LOCATION:  InitVWNodeDefinition, postgres.cpp:7093
+TRAP: FailedAssertion("!(false)", File: "kv_scan.cpp", Line: 57)
+2026-09-18 16:48:38.934681 +000000 [unknown] [unknown] localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-18 16:48:38.934695 +000014 [unknown] [unknown] localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:38.941547 +006852 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_attribute oid 1249 freeze 5000000000 OldestXmin 9447, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:38.941558 +000011 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:38.950876 +009318 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_index oid 2610 freeze 5000000000 OldestXmin 9447, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:38.950893 +000017 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:38.952634 +001741 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_type oid 1247 freeze 5000000000 OldestXmin 9447, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:38.952645 +000011 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:38.954694 +002049 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_class oid 1259 freeze 5000000000 OldestXmin 9447, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:38.954704 +000010 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:38.959661 +004957 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_partition oid 9016 freeze 5000000000 OldestXmin 9447, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:38.959673 +000012 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:38.961782 +002109 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: vacuum rel pg_object oid 9025 freeze 5000000000 OldestXmin 9447, tabLevelCsn 0, FreezeLimit 3 freezeTableLimit 3
+2026-09-18 16:48:38.961796 +000014 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  lazy_vacuum_rel, vacuumlazy.cpp:1024
+2026-09-18 16:48:39.036445 +074649 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-18 16:48:39.036465 +000020 wx1485003 postgres localhost TID:140650216949032/140646166525696 LWP:32068 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:39.741284 +000000 [unknown] [unknown] localhost TID:140650216947800/140646128776960 LWP:32188 QUERYID:0 [BACKEND] LOG:  00000: start automerge on database "regression"
+2026-09-18 16:48:39.741311 +000027 [unknown] [unknown] localhost TID:140650216947800/140646128776960 LWP:32188 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:429
+2026-09-18 16:48:39.741736 +000425 wx1485003 regression localhost TID:140650216947800/140646128776960 LWP:32188 QUERYID:0 [BACKEND] LOG:  00000: automerge on database "regression" complete
+2026-09-18 16:48:39.741755 +000019 wx1485003 regression localhost TID:140650216947800/140646128776960 LWP:32188 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:486
+2026-09-18 16:48:39.744091 +000000 wx1485003 regression [local] TID:140650216946568/140646091028224 LWP:32189 QUERYID:0 [BACKEND] LOG:  00000: statement: set application_name = 'wlm'
+2026-09-18 16:48:39.744106 +000015 wx1485003 regression [local] TID:140650216946568/140646091028224 LWP:32189 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:39.745007 +000901 wx1485003 regression [local] TID:140650216946568/140646091028224 LWP:32189 QUERYID:0 [BACKEND] LOG:  00000: statement: set max_query_retry_times = 0
+2026-09-18 16:48:39.745017 +000010 wx1485003 regression [local] TID:140650216946568/140646091028224 LWP:32189 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:39.745647 +000630 wx1485003 regression [local] TID:140650216946568/140646091028224 LWP:32189 QUERYID:0 [BACKEND] LOG:  00000: statement: select gs_wlm_apply_space_update_info();
+2026-09-18 16:48:39.745656 +000009 wx1485003 regression [local] TID:140650216946568/140646091028224 LWP:32189 QUERYID:0 [BACKEND] LOCATION:  exec_simple_query, postgres.cpp:2401
+2026-09-18 16:48:40.036147 +000000 [unknown] [unknown] localhost TID:140650216948416/140646147651328 LWP:32227 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "postgres"
+2026-09-18 16:48:40.036166 +000019 [unknown] [unknown] localhost TID:140650216948416/140646147651328 LWP:32227 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:40.114811 +078645 wx1485003 postgres localhost TID:140650216948416/140646147651328 LWP:32227 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "postgres" complete
+2026-09-18 16:48:40.114828 +000017 wx1485003 postgres localhost TID:140650216948416/140646147651328 LWP:32227 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
+2026-09-18 16:48:40.740784 +000000 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:32298 QUERYID:0 [BACKEND] LOG:  00000: start autovacuum on database "regression"
+2026-09-18 16:48:40.740807 +000023 [unknown] [unknown] localhost TID:140650216921312/140648902588160 LWP:32298 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:431
+2026-09-18 16:48:40.813961 +073154 wx1485003 regression localhost TID:140650216921312/140648902588160 LWP:32298 QUERYID:0 [BACKEND] LOG:  00000: autovacuum on database "regression" complete
+2026-09-18 16:48:40.813995 +000034 wx1485003 regression localhost TID:140650216921312/140648902588160 LWP:32298 QUERYID:0 [BACKEND] LOCATION:  AutoVacWorkerMain, autovacuum.cpp:489
