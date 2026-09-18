@@ -403,6 +403,16 @@ ColumnFamilyData* DBImpl::FindEpochManagedColumnFamily() const {
   return versions_->GetColumnFamilySet()->GetDefault();
 }
 
+bool DBImpl::IsEpochManagedColumnFamily(ColumnFamilyData* cfd) const {
+  if (epoch_engine_ != nullptr && cfd == epoch_engine_->column_family()) {
+    return true;
+  }
+  // The persisted config is the authority: the CF keeps epoch format even when
+  // this process runs without the engine (enable_epoch_system=false), and a
+  // native file installed then would break the next epoch recovery.
+  return versions_->GetEpochConfigs().count(cfd->GetID()) > 0;
+}
+
 namespace {
 bool EpochColumnFamilyHasFiles(ColumnFamilyData* cfd) {
   const VersionStorageInfo* vstorage = cfd->current()->storage_info();
