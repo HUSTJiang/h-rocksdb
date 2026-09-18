@@ -2332,6 +2332,62 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfCompactsAndReopens) {
   db.reset();
 }
 
+// Native manual compaction on the epoch-managed "index" CF would install
+// files without Epoch placement facts and break the next recovery. The manual
+// entry points must reject it, while other CFs in the same DB stay native.
+TEST(EpochNewPathTest, GaussdbGateManualCompactionIsNotSupported) {
+  const std::string path = TestPath("gaussdb_gate_manual_compact_rejected");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.target_file_size = 4 << 10;
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_NE(static_cast<DBImpl*>(db.get())->epoch_engine(), nullptr);
+
+  for (int i = 0; i < 200; ++i) {
+    const std::string key = "key-" + std::to_string(i) + std::string(32, '0');
+    ASSERT_OK(
+        db->Put(WriteOptions(), handles[1], key, "value-" + std::to_string(i)));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+
+  Status s =
+      db->CompactRange(CompactRangeOptions(), handles[1], nullptr, nullptr);
+  EXPECT_TRUE(s.IsNotSupported()) << s.ToString();
+
+  std::vector<std::string> out_names;
+  CompactionJobInfo job_info;
+  s = db->CompactFiles(CompactionOptions(), handles[1], {}, 0, 0, &out_names,
+                       &job_info);
+  EXPECT_TRUE(s.IsNotSupported()) << s.ToString();
+
+  // The default CF is not epoch-managed and stays fully native.
+  ASSERT_OK(db->CompactRange(CompactRangeOptions(), handles[0], nullptr,
+                             nullptr));
+
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
 // Data safety: if the "index" CF already holds natively laid out files but has
 // no persisted epoch config, the gate refuses to take it over.
 TEST(EpochNewPathTest, GaussdbGateNonEmptyIndexCfWithoutConfigFails) {

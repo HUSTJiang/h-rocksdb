@@ -5726,6 +5726,16 @@ Status DBImpl::IngestExternalFiles(
         return Status::InvalidArgument(
             "ingestion args have duplicate column families");
       }
+      auto* cfd =
+          static_cast_with_check<ColumnFamilyHandleImpl>(arg.column_family)
+              ->cfd();
+      // Ingested files carry no Epoch placement facts (no route side blocks),
+      // so they can never be adopted by the epoch-managed CF.
+      if (IsEpochManagedColumnFamily(cfd)) {
+        return Status::NotSupported(
+            "epoch engine: external SST ingestion is not supported on the "
+            "epoch-managed column family");
+      }
       unique_cfhs.insert(arg.column_family);
     }
   }

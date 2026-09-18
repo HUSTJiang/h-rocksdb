@@ -3009,6 +3009,11 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // gate is enabled (nullptr when it does not exist yet), the default CF
   // otherwise.
   ColumnFamilyData* FindEpochManagedColumnFamily() const;
+  // True for the CF whose files carry Epoch placement facts in the Version.
+  // The persisted epoch config is the authority, so this also holds when the
+  // engine is not running in this process (e.g. enable_epoch_system=false);
+  // native writers must never add files to such a CF.
+  bool IsEpochManagedColumnFamily(ColumnFamilyData* cfd) const;
   // Creates and starts the engine on `cfd`. Persists a fresh epoch config
   // when none exists and the CF is still empty; otherwise validates the
   // persisted config. `run_finalize_recovery` is false for the engine created

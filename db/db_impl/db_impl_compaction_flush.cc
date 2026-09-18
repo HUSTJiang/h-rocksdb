@@ -1019,6 +1019,15 @@ Status DBImpl::CompactRangeInternal(const CompactRangeOptions& options,
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
 
+  // Native compaction would install files without Epoch placement facts,
+  // permanently corrupting the epoch-managed CF (epoch recovery rejects such
+  // files on the next open). The engine is the sole compaction owner.
+  if (IsEpochManagedColumnFamily(cfd)) {
+    return Status::NotSupported(
+        "epoch engine: manual compaction is not supported on the "
+        "epoch-managed column family");
+  }
+
   if (options.target_path_id >= cfd->ioptions()->cf_paths.size()) {
     return Status::InvalidArgument("Invalid target path ID");
   }
@@ -1295,6 +1304,12 @@ Status DBImpl::CompactFiles(const CompactionOptions& compact_options,
   auto cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   assert(cfd);
+
+  if (IsEpochManagedColumnFamily(cfd)) {
+    return Status::NotSupported(
+        "epoch engine: CompactFiles is not supported on the epoch-managed "
+        "column family");
+  }
 
   Status s;
   JobContext job_context(next_job_id_.fetch_add(1), true);
