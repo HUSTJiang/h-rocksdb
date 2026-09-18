@@ -1,78 +1,56 @@
-#0  0x00007f6e0e41e387 in raise () from /lib64/libc.so.6
-#1  0x00007f6e0e41fa78 in abort () from /lib64/libc.so.6
-#2  0x000000000174c4f0 in ExceptionalCondition (conditionName=0x6892700 "!(b.size() >= IndexMetaBinpacker::META_SIZE)", errorType=0x6892649 "FailedAssertion", 
-    fileName=0x6892638 "kvcomparator.cpp", lineNumber=65) at /ssd2/wx1485003/projects/gaussdb/Code/src/common/assert/assert.cpp:25
-#3  0x0000000001e3c036 in KVPack::KeyComparator::Compare (this=0x950cf00 <KVPack::KeyComparator::GetInstance()::comparator>, a=..., b=...)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/rocksdb/kvpack/kvcomparator.cpp:65
-#4  0x00007f6e10043a28 in rocksdb::epoch::EpochSideBlockRegistry::SplitRange (this=0x7f6dab065850, begin=..., end=..., sequence=1, fragments=0x7f6d7f812390)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_side_block_registry.cc:180
-#5  0x00007f6e103bd348 in rocksdb::epoch::RouteSideBlockCollector::InternalAdd (this=0x7f6d90629100, key=..., value=...)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/table/epoch_slab/route_side_collector.cc:20
-#6  0x00007f6e103f2eaa in rocksdb::NotifyCollectTableCollectorsOnAdd (key=..., value=..., file_size=0, collectors=..., info_log=0x7f6d7541dd00)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/table/meta_blocks.cc:186
-#7  0x00007f6e10319731 in rocksdb::BlockBasedTableBuilder::Add (this=0x7f6d885ae180, key=..., value=...)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/table/block_based/block_based_table_builder.cc:1041
-#8  0x00007f6e0fda2ff7 in rocksdb::BuildTable (dbname=..., versions=0x7f6d911cd280, db_options=..., tboptions=..., file_options=..., table_cache=0x7f6dadb297c0, 
-    iter=0x7f6dcd4f3d50, range_del_iters=..., meta=0x7f6d7f8141a0, blob_file_additions=0x7f6d7f813d60, snapshots=..., earliest_write_conflict_snapshot=0, 
+(gdb) bt
+#0  0x00007fc5f640d387 in raise () from /lib64/libc.so.6
+#1  0x00007fc5f640ea78 in abort () from /lib64/libc.so.6
+#2  0x000000000174c4f0 in ExceptionalCondition (conditionName=0x67d97c8 "!(m_dbInfos.size() == 1 && m_cfHandles.size() == 1 && txnInfoVec.size() == 1)", 
+    errorType=0x67d96f8 "FailedAssertion", fileName=0x67d972e "kv_delta.cpp", lineNumber=47) at /ssd2/wx1485003/projects/gaussdb/Code/src/common/assert/assert.cpp:25
+#3  0x0000000001c86fb5 in KVDelta::GetAllVersionDeltaData (this=0x7fc550b89cf0, bucketId=3, rOpt=...)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/kvstore/kv_delta.cpp:47
+#4  0x00000000041acd3d in GetAllVersionBucketDeltaScanIter (rel=0x7fc5778f3060, deltaRel=0x7fc577a51b40, bucketId=3, scanDesc=0x7fc590766060)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:214
+#5  0x00000000041af717 in DeltaAllVersionScanGetNext (scanDesc=0x7fc590766060) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:513
+#6  0x00000000041b09c1 in DeltaScanGetNext (scanDesc=0x7fc590766060) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:749
+#7  0x0000000001984344 in HtapBufferSeqMgr::RecoverFromDelta (rel=0x7fc5778f3060, deltaRel=0x7fc577a51b40)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_buffer_seqmgr.cpp:128
+#8  0x00000000019843fc in HtapBufferSeqMgr::RecoverRel (rel=0x7fc5778f3060, deltaRel=0x7fc577a51b40)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_buffer_seqmgr.cpp:162
+#9  0x0000000001948c82 in HtapAccess::BaseInit (this=0x7fc5a5538870, rel=0x7fc5778f3060, oprType=HTAP_SCAN, snapshot=0x7fc506579c80, initType=INIT_CSTORE_SCAN_TYPE)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_am.cpp:175
+#10 0x000000000195de12 in HtapScanDeltaOpt::Init (this=0x7fc5a5538870, rel=0x7fc5778f3060, proj=0x7fc57cbe58b0, snapshot=0x7fc506579c80, cstorePtr=0x7fc57caa6f30, 
+    turboPlan=true) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_am_opt.cpp:319
+#11 0x00000000018a0afc in CStore::InitScanObj (this=0x7fc57caa6f30, state=0x7fc590a91060)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am_opt.cpp:253
 --Type <RET> for more, q to quit, c to continue without paging--c
-    job_snapshot=1, snapshot_checker=0x7f6d633d08a0, paranoid_file_checks=false, internal_stats=0x7f6d73704800, io_status=0x7f6d7f813d50, io_tracer=..., 
-    blob_creation_reason=rocksdb::BlobFileCreationReason::kCompaction, seqno_to_time_mapping=..., event_logger=0x0, job_id=0, io_priority=rocksdb::Env::IO_LOW, 
-    table_properties=0x7f6d7f813aa0, write_hint=rocksdb::Env::WLTH_NOT_SET, full_history_ts_low=0x0, blob_callback=0x0, version=0x0, num_input_entries=0x0, 
-    memtable_payload_bytes=0x0, memtable_garbage_bytes=0x0, write_range_tombstones=true, preserve_range_tombstones=true)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/builder.cc:280
-#9  0x00007f6e0ffb0b4b in rocksdb::epoch::EpochEngine::BuildSstFromEntries (this=0x7f6d735cc400, moptions=..., fopts=..., point_iter=0x7f6dcd4f3d50, 
-    range_del_iters=..., write_range_tombstones=true, file_number=65261754, meta=0x7f6d7f8141a0, snapshots=..., job_snapshot=1, snapshot_checker=0x7f6d633d08a0, 
-    preserve_range_tombstones=true, route_side_block=0x0, flush_output=true) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_engine.cc:3554
-#10 0x00007f6e0ff9dc1d in rocksdb::epoch::EpochFlushContext::Impl::BuildAndStage (this=0x7f6daba729b0, cfd=0x7f6d735dc000, moptions=..., fopts=..., mems=..., 
-    existing_snapshots=..., job_snapshot=1, snapshot_checker=0x7f6d633d08a0) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_engine.cc:710
-#11 0x00007f6e0ff9c192 in rocksdb::epoch::EpochFlushContext::BuildAndStage (this=0x7f6daba233d8, cfd=0x7f6d735dc000, moptions=..., fopts=..., mems=..., 
-    existing_snapshots=..., job_snapshot=1, snapshot_checker=0x7f6d633d08a0, mem_ids=...) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/epoch/epoch_engine.cc:497
-#12 0x00007f6e10084565 in rocksdb::FlushJob::WriteLevel0Table (this=0x7f6d7f816f70) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/flush_job.cc:907
-#13 0x00007f6e10081064 in rocksdb::FlushJob::Run (this=0x7f6d7f816f70, prep_tracker=0x7f6d73485768, file_meta=0x7f6d7f816e30, switched_to_mempurge=0x7f6d7f816e1f)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/flush_job.cc:295
-#14 0x00007f6e0ff17930 in rocksdb::DBImpl::FlushMemTableToOutputFile (this=0x7f6d73483e80, cfd=0x7f6d735dc000, mutable_cf_options=..., made_progress=0x7f6d7f818bff, 
-    job_context=0x7f6d7f818a00, flush_reason=rocksdb::FlushReason::kManualFlush, superversion_context=0x7f6d8914d000, snapshot_seqs=..., 
-    earliest_write_conflict_snapshot=72057594037927935, snapshot_checker=0x7f6d633d08a0, log_buffer=0x7f6d7f818090, thread_pri=rocksdb::Env::HIGH)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:286
-#15 0x00007f6e0ff1830f in rocksdb::DBImpl::FlushMemTablesToOutputFiles (this=0x7f6d73483e80, bg_flush_args=..., made_progress=0x7f6d7f818bff, 
-    job_context=0x7f6d7f818a00, log_buffer=0x7f6d7f818090, thread_pri=rocksdb::Env::HIGH)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:420
-#16 0x00007f6e0ff27286 in rocksdb::DBImpl::BackgroundFlush (this=0x7f6d73483e80, made_progress=0x7f6d7f818bff, job_context=0x7f6d7f818a00, log_buffer=0x7f6d7f818090, 
-    reason=0x7f6d7f81807c, thread_pri=rocksdb::Env::HIGH) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:2995
-#17 0x00007f6e0ff2785f in rocksdb::DBImpl::BackgroundCallFlush (this=0x7f6d73483e80, thread_pri=rocksdb::Env::HIGH)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:3040
-#18 0x00007f6e0ff26880 in rocksdb::DBImpl::BGWorkFlush (arg=0x7f6dbdb28f00) at /ssd2/wx1485003/projects/gaussdb/rocksdb/db/db_impl/db_impl_compaction_flush.cc:2849
-#19 0x00007f6e104b21c8 in std::__invoke_impl<void, void (*&)(void*), void*&> (__f=@0x7f6ce0b22120: 0x7f6e0ff26802 <rocksdb::DBImpl::BGWorkFlush(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:61
-#20 0x00007f6e104b2079 in std::__invoke<void (*&)(void*), void*&> (__fn=@0x7f6ce0b22120: 0x7f6e0ff26802 <rocksdb::DBImpl::BGWorkFlush(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:96
-#21 0x00007f6e104b1b98 in std::_Bind<void (*(void*))(void*)>::__call<void, , 0ul>(std::tuple<>&&, std::_Index_tuple<0ul>) (this=0x7f6ce0b22120, __args=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/functional:506
-#22 0x00007f6e104b13d8 in std::_Bind<void (*(void*))(void*)>::operator()<, void>() (this=0x7f6ce0b22120)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/functional:591
-#23 0x00007f6e104b0d0f in std::__invoke_impl<void, std::_Bind<void (*(void*))(void*)>&>(std::__invoke_other, std::_Bind<void (*(void*))(void*)>&) (__f=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:61
-#24 0x00007f6e104b033a in std::__invoke_r<void, std::_Bind<void (*(void*))(void*)>&>(std::_Bind<void (*(void*))(void*)>&) (__fn=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:111
-#25 0x00007f6e104af4ae in std::_Function_handler<void (), std::_Bind<void (*(void*))(void*)> >::_M_invoke(std::_Any_data const&) (__functor=...)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_function.h:290
-#26 0x0000000001dd8818 in std::function<void ()>::operator()() const (this=0x7f6d7f818e00)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_function.h:591
-#27 0x00007f6e104aba9e in rocksdb::ThreadPoolImpl::Impl::BGThread (this=0x7f6e0ae91000, thread_id=2)
-    at /ssd2/wx1485003/projects/gaussdb/rocksdb/util/threadpool_imp.cc:313
-#28 0x00007f6e104abc83 in rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper (arg=0x7f6dbdb28130) at /ssd2/wx1485003/projects/gaussdb/rocksdb/util/threadpool_imp.cc:356
-#29 0x00007f6e104b26f5 in std::__invoke_impl<void, void (*)(void*), rocksdb::BGThreadMetadata*> (
-    __f=@0x7f6d9a6bf310: 0x7f6e104abb52 <rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:61
-#30 0x00007f6e104b2686 in std::__invoke<void (*)(void*), rocksdb::BGThreadMetadata*> (
-    __fn=@0x7f6d9a6bf310: 0x7f6e104abb52 <rocksdb::ThreadPoolImpl::Impl::BGThreadWrapper(void*)>)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/invoke.h:96
-#31 0x00007f6e104b25f9 in std::thread::_Invoker<std::tuple<void (*)(void*), rocksdb::BGThreadMetadata*> >::_M_invoke<0ul, 1ul> (this=0x7f6d9a6bf308)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_thread.h:292
-#32 0x00007f6e104b25b2 in std::thread::_Invoker<std::tuple<void (*)(void*), rocksdb::BGThreadMetadata*> >::operator() (this=0x7f6d9a6bf308)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_thread.h:299
-#33 0x00007f6e104b2596 in std::thread::_State_impl<std::thread::_Invoker<std::tuple<void (*)(void*), rocksdb::BGThreadMetadata*> > >::_M_run (this=0x7f6d9a6bf300)
-    at /data3/w00870088/projects/3rd/gs_tools/gcc-13.2.0/include/c++/13.2.0/bits/std_thread.h:244
-#34 0x00007f6e112c43ff in ?? () from /ssd2/wx1485003/projects/build/regress/tmp_check/install/mppdb_temp_install/bin/../lib/libstdc++.so.6
-#35 0x00007f6e0e7bdea5 in start_thread () from /lib64/libpthread.so.0
-#36 0x00007f6e0e4e6b0d in clone () from /lib64/libc.so.6
+#12 0x00000000018a0078 in CStore::InitScan4StorageOpt (this=0x7fc57caa6f30, state=0x7fc590a91060)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am_opt.cpp:115
+#13 0x000000000178fa4c in CStore::InitCStoreScanInner (this=0x7fc57caa6f30, state=0x7fc590a91060, isIndex=false, snapshot=0x7fc5063e2330)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am.cpp:936
+#14 0x0000000001790e38 in CStore::InitScan (this=0x7fc57caa6f30, pState=0x7fc590a91060, isIndex=false, scanDelta=true, scanType=CSTORE_SCAN_NORMAL, 
+    initType=INIT_CSTORE_SCAN_TYPE, snapshot=0x7fc5063e2330) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am.cpp:1078
+#15 0x0000000002cdcd1b in ExecInitCStoreScan (node=0x7fc5062a1100, parentHeapRel=0x0, estate=0x7fc506290060, eflags=16, isIndexScan=false, indexFlag=false, 
+    codegenInUplevel=false) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/vecexecutor/vecnode/scan/veccstore.cpp:1468
+#16 0x0000000002a06fe4 in ExecInitNode (node=0x7fc5062a1100, estate=0x7fc506290060, eflags=16)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/execProcnode.cpp:1443
+#17 0x0000000002d2329d in ExecInitVecSort (node=0x7fc506299060, estate=0x7fc506290060, eflags=16)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/vecexecutor/vecnode/vecsort.cpp:482
+#18 0x0000000002a07185 in ExecInitNode (node=0x7fc506299060, estate=0x7fc506290060, eflags=16)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/execProcnode.cpp:1485
+#19 0x0000000002a7c59c in InitPlan (queryDesc=0x7fc5ccaa9060, eflags=16)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:628
+#20 0x0000000002a7b15f in standard_ExecutorStart (queryDesc=0x7fc5ccaa9060, eflags=16)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:248
+#21 0x0000000002a7ad15 in ExecutorStart (queryDesc=0x7fc5ccaa9060, eflags=0)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:105
+#22 0x0000000002405269 in PortalStart (portal=0x7fc57789b060, params=0x0, eflags=0, snapshot=0x0)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/pquery.cpp:741
+#23 0x00000000032218b6 in ExecOneSimplePlan (plan=0x7fc50616b060)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/distributed_framework/stream/streamMain.cpp:352
+#24 0x0000000003221ba2 in ExecSimplePlan (plan=0x7fc50616b060)
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/distributed_framework/stream/streamMain.cpp:487
+#25 0x00000000023fd331 in PostgresMain (argc=1, argv=0x7fc5966a1160, dbname=0x7fc5986555f0 "regression", username=0x7fc598655550 "wx1485003")
+    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/postgres.cpp:8601
+#26 0x0000000003893044 in BackendRun (port=0x7fc550b8add0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6474
+#27 0x0000000003893f83 in SubPostmasterMain (args=0x7fc5d9f233c0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6837
+#28 0x00000000038935ac in MainStarterThreadFunc (args=0x7fc5d9f233c0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6571
+#29 0x0000000003fec13e in ThreadStarterFunc (arg=0x7fc5d9f23180) at /ssd2/wx1485003/projects/gaussdb/Code/src/port/gs_thread.cpp:188
+#30 0x00007fc5f67acea5 in start_thread () from /lib64/libpthread.so.0
+#31 0x00007fc5f64d5b0d in clone () from /lib64/libc.so.6
