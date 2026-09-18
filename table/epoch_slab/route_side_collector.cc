@@ -52,18 +52,27 @@ Status RouteSideBlockCollector::InternalAdd(const Slice& key,
     poisoned_ = true;
     return Status::OK();
   }
-  auto index = point_section_index_.find(route);
-  if (index == point_section_index_.end()) {
-    RouteSideSection section;
-    section.route = route;
-    section.kind = kRouteSidePoint5B;
-    section.complete = true;
-    sections_.push_back(std::move(section));
-    const size_t new_index = sections_.size() - 1;
-    point_section_index_.emplace(route, new_index);
-    index = point_section_index_.find(route);
+  size_t section_index = 0;
+  if (have_last_point_section_ && last_point_section_route_ == route) {
+    section_index = last_point_section_index_;
+  } else {
+    auto index = point_section_index_.find(route);
+    if (index == point_section_index_.end()) {
+      RouteSideSection section;
+      section.route = route;
+      section.kind = kRouteSidePoint5B;
+      section.complete = true;
+      sections_.push_back(std::move(section));
+      section_index = sections_.size() - 1;
+      point_section_index_.emplace(route, section_index);
+    } else {
+      section_index = index->second;
+    }
+    have_last_point_section_ = true;
+    last_point_section_route_ = route;
+    last_point_section_index_ = section_index;
   }
-  sections_[index->second].points.push_back(record);
+  sections_[section_index].points.push_back(record);
   return Status::OK();
 }
 

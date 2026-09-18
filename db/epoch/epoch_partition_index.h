@@ -69,6 +69,10 @@ class EpochSnapshot {
   EpochSnapshot(uint32_t fanout, uint32_t num_levels, uint64_t route_count);
   ~EpochSnapshot();
 
+  // Debug-only live-object counter (env-gated memory attribution).
+  static uint64_t DebugLiveSnapshots();
+  static void DebugSnapshotIds(std::vector<uint64_t>* out);
+
   uint32_t fanout() const { return fanout_; }
   uint32_t num_levels() const { return num_levels_; }
   uint64_t route_count() const { return route_count_; }
@@ -81,9 +85,28 @@ class EpochSnapshot {
     newest_flush_sequence_ = seq;
   }
 
-  // Partition id of `route` at `level`: route / f^(H-1-level).
-  uint64_t PathPartition(uint64_t route, uint32_t level) const;
-  uint64_t PartitionCount(uint32_t level) const;
+  // Partition id of `route` at `level`: route / f^(H-1-level). Both helpers
+  // live in the header because the flush/compaction/read paths call them per
+  // route and per level; a power-of-two fanout (the configured case) turns
+  // the 64-bit division into a shift.
+  uint64_t PathPartition(uint64_t route, uint32_t level) const {
+    if (fanout_pow2_) {
+      const uint32_t steps = level < num_levels_ ? num_levels_ - 1 - level : 0;
+      return route >> (fanout_shift_ * steps);
+    }
+    uint64_t divisor = 1;
+    for (uint32_t i = level + 1; i < num_levels_; i++) divisor *= fanout_;
+    return route / divisor;
+  }
+  uint64_t PartitionCount(uint32_t level) const {
+    // stage0 is the shared root: stage s has f^s partitions.
+    if (fanout_pow2_) {
+      return uint64_t{1} << (fanout_shift_ * level);
+    }
+    uint64_t count = 1;
+    for (uint32_t i = 0; i < level; i++) count *= fanout_;
+    return count;
+  }
 
   const std::vector<SstRef>& PartitionFiles(uint32_t level,
                                             uint64_t partition) const;
@@ -199,8 +222,11 @@ class EpochSnapshot {
   uint32_t fanout_;
   uint32_t num_levels_;
   uint64_t route_count_;
+  bool fanout_pow2_ = false;
+  uint32_t fanout_shift_ = 0;
   uint64_t record_seq_ = 0;
   uint64_t newest_flush_sequence_ = 0;
+  uint64_t debug_id_ = 0;
 
   std::shared_ptr<LevelsDirectory> levels_;
   std::shared_ptr<std::vector<std::shared_ptr<BottomChunk>>> bottom_;

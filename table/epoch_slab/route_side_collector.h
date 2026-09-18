@@ -108,6 +108,12 @@ class RouteSideBlockCollector final : public IntTblPropCollector {
   // the number of records rather than multiplying by the number of routes.
   std::unordered_map<uint64_t, size_t> point_section_index_;
   std::unordered_map<uint64_t, size_t> range_section_index_;
+  // One-entry route -> point-section cache: output keys are route-ordered, so
+  // consecutive records normally land in the same section and skip the map
+  // lookup.
+  bool have_last_point_section_ = false;
+  uint64_t last_point_section_route_ = 0;
+  size_t last_point_section_index_ = 0;
 };
 
 class RouteSideBlockCollectorFactory final : public IntTblPropCollectorFactory {

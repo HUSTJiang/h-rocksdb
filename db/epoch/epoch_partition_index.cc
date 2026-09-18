@@ -5,6 +5,9 @@
 
 #include "db/epoch/epoch_partition_index.h"
 
+#include <cstdlib>
+#include <set>
+
 #include <algorithm>
 #include <limits>
 
@@ -41,9 +44,53 @@ inline void RecordCowCopy(uint64_t CowSnapshotStats::*field) {
 }
 }  // namespace
 
+namespace {
+std::atomic<uint64_t>& LiveSnapshotsCounter() {
+  static std::atomic<uint64_t> counter{0};
+  return counter;
+}
+std::atomic<uint64_t>& SnapshotIdCounter() {
+  static std::atomic<uint64_t> counter{1};
+  return counter;
+}
+std::mutex& SnapshotRegistryMutex() {
+  static std::mutex* mu = new std::mutex();
+  return *mu;
+}
+std::set<uint64_t>& SnapshotRegistry() {
+  static std::set<uint64_t>* ids = new std::set<uint64_t>();
+  return *ids;
+}
+bool LiveDebugEnabled() {
+  static const bool on = std::getenv("EPOCH_LIVE_DEBUG") != nullptr;
+  return on;
+}
+}  // namespace
+
+uint64_t EpochSnapshot::DebugLiveSnapshots() {
+  return LiveSnapshotsCounter().load(std::memory_order_relaxed);
+}
+
+void EpochSnapshot::DebugSnapshotIds(std::vector<uint64_t>* out) {
+  std::lock_guard<std::mutex> g(SnapshotRegistryMutex());
+  out->assign(SnapshotRegistry().begin(), SnapshotRegistry().end());
+}
+
 EpochSnapshot::EpochSnapshot(uint32_t fanout, uint32_t num_levels,
                              uint64_t route_count)
   : fanout_(fanout), num_levels_(num_levels), route_count_(route_count) {
+  LiveSnapshotsCounter().fetch_add(1, std::memory_order_relaxed);
+  debug_id_ = SnapshotIdCounter().fetch_add(1, std::memory_order_relaxed);
+  if (LiveDebugEnabled()) {
+    std::lock_guard<std::mutex> g(SnapshotRegistryMutex());
+    SnapshotRegistry().insert(debug_id_);
+  }
+  if (fanout_ != 0 && (fanout_ & (fanout_ - 1)) == 0) {
+    fanout_pow2_ = true;
+    for (uint32_t f = fanout_; (f & 1u) == 0; f >>= 1) {
+      ++fanout_shift_;
+    }
+  }
   auto levels = std::make_shared<LevelsDirectory>(num_levels_);
   for (uint32_t level = 0; level < num_levels_; level++) {
     (*levels)[level] = std::make_shared<PartitionDirectory>(
@@ -66,6 +113,11 @@ EpochSnapshot::EpochSnapshot(uint32_t fanout, uint32_t num_levels,
 }
 
 EpochSnapshot::~EpochSnapshot() {
+  LiveSnapshotsCounter().fetch_sub(1, std::memory_order_relaxed);
+  if (debug_id_ != 0) {
+    std::lock_guard<std::mutex> g(SnapshotRegistryMutex());
+    SnapshotRegistry().erase(debug_id_);
+  }
   delete bottom_prefixes_.load(std::memory_order_acquire);
   delete file_index_.load(std::memory_order_acquire);
 }
@@ -128,19 +180,6 @@ EpochSnapshot::EnsureBottomPrefixes() const {
   table->usable = usable;
   bottom_prefixes_.store(table, std::memory_order_release);
   return table;
-}
-
-uint64_t EpochSnapshot::PartitionCount(uint32_t level) const {
-  // stage0 is the shared root: stage s has f^s partitions.
-  uint64_t count = 1;
-  for (uint32_t i = 0; i < level; i++) count *= fanout_;
-  return count;
-}
-
-uint64_t EpochSnapshot::PathPartition(uint64_t route, uint32_t level) const {
-  uint64_t divisor = 1;
-  for (uint32_t i = level + 1; i < num_levels_; i++) divisor *= fanout_;
-  return route / divisor;
 }
 
 const std::vector<SstRef>& EpochSnapshot::PartitionFiles(
