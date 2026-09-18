@@ -37,6 +37,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -61,21 +66,39 @@ inline uint64_t CuckooMixHint(uint16_t hint) {
 // on the write path, and the freeing thread is routinely not the allocating
 // one (build/compaction workers detach, install/snapshot-retirement releases),
 // so glibc arenas both retain the freed blocks and never hand them to the
-// next worker. Blocks are recycled through a process-wide free list; the
-// retained set is the run's high-water of concurrently referenced chunks (the
-// per-install COW spike), not run history. State is intentionally leaked so
-// late frees during static destruction stay valid.
+// next worker. Blocks are recycled through a process-wide free list.
+//
+// The list is split by warmness so idle capacity is actually returned to the
+// OS instead of being pinned by the pool until process exit:
+//   * `hot` keeps the most recently freed blocks for fault-free immediate
+//     reuse (the per-install COW spike reuses its own predecessors).
+//   * blocks beyond the hot set are MADV_DONTNEED'ed and parked in `cold`.
+//     They stay in the pool (no glibc arena round-trip, no cross-thread
+//     handoff) but hold no resident pages; a later allocation faults them
+//     back in as zero pages, which a fresh chunk needs anyway.
+// The retained pointer set is still bounded by kMaxCached; beyond it blocks
+// are released with ::operator delete. State is intentionally leaked so late
+// frees during static destruction stay valid.
 class ChunkBlockPool {
  public:
   static void* Allocate(size_t bytes) {
     std::lock_guard<std::mutex> g(Mutex());
     State& st = StateRef();
-    if (bytes == st.block_bytes && !st.free.empty()) {
-      void* p = st.free.back();
-      st.free.pop_back();
-      ++st.live;
-      st.peak_live = std::max(st.peak_live, st.live);
-      return p;
+    if (bytes == st.block_bytes) {
+      if (!st.hot.empty()) {
+        void* p = st.hot.back();
+        st.hot.pop_back();
+        ++st.live;
+        st.peak_live = std::max(st.peak_live, st.live);
+        return p;
+      }
+      if (!st.cold.empty()) {
+        void* p = st.cold.back();
+        st.cold.pop_back();
+        ++st.live;
+        st.peak_live = std::max(st.peak_live, st.live);
+        return p;
+      }
     }
     if (st.block_bytes == 0) st.block_bytes = bytes;
     ++st.misses;
@@ -86,8 +109,16 @@ class ChunkBlockPool {
   static void Deallocate(void* p, size_t bytes) {
     std::lock_guard<std::mutex> g(Mutex());
     State& st = StateRef();
-    if (bytes == st.block_bytes && st.free.size() < kMaxCached) {
-      st.free.push_back(p);
+    if (bytes == st.block_bytes && st.hot.size() < kHotCached) {
+      st.hot.push_back(p);
+      --st.live;
+      return;
+    }
+    if (bytes == st.block_bytes && st.cold.size() + st.hot.size() <
+                                       kMaxCached) {
+      MadviseAway(p, bytes);
+      ++st.madvised;
+      st.cold.push_back(p);
       --st.live;
       return;
     }
@@ -99,10 +130,19 @@ class ChunkBlockPool {
                     size_t* released) {
     std::lock_guard<std::mutex> g(Mutex());
     State& st = StateRef();
-    *free_blocks = st.free.size();
+    *free_blocks = st.hot.size() + st.cold.size();
     *block_bytes = st.block_bytes;
     *misses = st.misses;
     *released = st.released;
+  }
+  // Split of the retained set: `hot` still owns resident pages, `cold` has
+  // been madvised away and is only a pointer cache.
+  static void RetainedStats(size_t* hot, size_t* cold, size_t* madvised) {
+    std::lock_guard<std::mutex> g(Mutex());
+    State& st = StateRef();
+    *hot = st.hot.size();
+    *cold = st.cold.size();
+    *madvised = st.madvised;
   }
   static void LiveStats(size_t* live, size_t* peak_live) {
     std::lock_guard<std::mutex> g(Mutex());
@@ -112,14 +152,39 @@ class ChunkBlockPool {
   }
 
  private:
+  // Returns a block to the OS while keeping it in the pool's cold list. Only
+  // whole pages are dropped; the block's head/tail partial pages stay mapped.
+  static void MadviseAway(void* p, size_t bytes) {
+#if defined(MADV_DONTNEED)
+    static const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (page == 0) return;
+    const uintptr_t begin =
+        (reinterpret_cast<uintptr_t>(p) + page - 1) & ~(page - 1);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(p) + bytes) & ~(page - 1);
+    if (end > begin) {
+      ::madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED);
+    }
+#else
+    (void)p;
+    (void)bytes;
+#endif
+  }
+  // Blocks kept fault-hot. The COW reuse distance of an install burst is
+  // several route-table generations (workers detach a copy before the
+  // replaced chunks are released), so the hot set must cover the run's
+  // concurrently referenced high-water, not just one table. Blocks beyond it
+  // are madvised away but stay in the pool for pointer reuse.
+  static constexpr size_t kHotCached = 8192;
   static constexpr size_t kMaxCached = 65536;
   struct State {
     size_t block_bytes = 0;
     size_t misses = 0;
     size_t released = 0;
+    size_t madvised = 0;
     size_t live = 0;
     size_t peak_live = 0;
-    std::vector<void*> free;
+    std::vector<void*> hot;
+    std::vector<void*> cold;
   };
   static State& StateRef() {
     static State* state = new State();

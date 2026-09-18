@@ -20,12 +20,17 @@ __attribute__((destructor)) void DumpChunkPoolStats() {
   size_t block_bytes = 0;
   size_t misses = 0;
   size_t released = 0;
+  size_t hot_blocks = 0;
+  size_t cold_blocks = 0;
+  size_t madvised = 0;
   ChunkBlockPool::Stats(&free_blocks, &block_bytes, &misses, &released);
+  ChunkBlockPool::RetainedStats(&hot_blocks, &cold_blocks, &madvised);
   std::fprintf(stderr,
                "CHUNK_POOL free_blocks=%zu free_bytes=%zu block_bytes=%zu "
-               "misses=%zu released=%zu\n",
+               "misses=%zu released=%zu hot_blocks=%zu cold_blocks=%zu "
+               "madvised=%zu\n",
                free_blocks, free_blocks * block_bytes, block_bytes, misses,
-               released);
+               released, hot_blocks, cold_blocks, madvised);
 }
 
 namespace {
