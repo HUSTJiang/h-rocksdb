@@ -54,6 +54,7 @@
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/epoch_route_router.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
@@ -88,6 +89,7 @@
 #include "util/stderr_logger.h"
 #include "util/string_util.h"
 #include "util/xxhash.h"
+#include "util/coding.h"
 #include "utilities/blob_db/blob_db.h"
 #include "utilities/counted_fs.h"
 #include "utilities/merge_operators.h"
@@ -584,6 +586,27 @@ DEFINE_bool(epoch_slab, false,
 DEFINE_bool(epoch_gaussdb_route, false,
             "Epoch Slab: route keys by the GaussDB index-key metadata prefix "
             "(first 8 bytes = db_id + table_id, 4 bytes each).");
+
+DEFINE_bool(epoch_gaussdb_route_hash, false,
+            "Epoch Slab GaussDB route: assign route = hash((db_id, table_id)) "
+            "%% route_count so tables spread evenly and each table stays on "
+            "one route. Requires --epoch_gaussdb_route.");
+
+DEFINE_int32(gaussdb_db_id, 1,
+             "GaussDB key layout: fixed32 db id in the metadata prefix.");
+
+DEFINE_int32(gaussdb_num_tables, 0,
+             "GaussDB key layout: when > 0 every key carries an 8-byte "
+             "fixed32(db_id)+fixed32(table_id) prefix with table_id = "
+             "key_index %% gaussdb_num_tables; 0 keeps the legacy layout.");
+
+DEFINE_int32(gaussdb_read_table, -1,
+             "Read/seek benchmarks only: when >= 0 the generated read/seek "
+             "key and its iterate bounds are forced into this table id of "
+             "the GaussDB 8-byte metadata prefix. Lets a multi-table DB be "
+             "scanned as single-table ranges (route-local scan benchmark) "
+             "without changing the fill layout. Requires "
+             "--epoch_gaussdb_route and --gaussdb_num_tables > 0.");
 
 DEFINE_int32(epoch_non_bottom_stages, 3,
              "Epoch Slab: number of non-bottom stages H (stage0..stage H-1); "
@@ -3243,6 +3266,33 @@ class Benchmark {
     }
     char* start = const_cast<char*>(key->data());
     char* pos = start;
+    // GaussDB index-key layout (docs/epoch_gaussdb_single_table_read_design.md
+    // section 8.2): the 8-byte metadata prefix carries fixed32(db_id) +
+    // fixed32(table_id) and the varying counter follows, so routing, range
+    // scans and seeks exercise the production key shape.
+    if (FLAGS_epoch_gaussdb_route && FLAGS_gaussdb_num_tables > 0) {
+      assert(key_size_ >= 12);
+      EncodeFixed32(pos, static_cast<uint32_t>(FLAGS_gaussdb_db_id));
+      EncodeFixed32(pos + 4, static_cast<uint32_t>(v %
+                            static_cast<uint64_t>(FLAGS_gaussdb_num_tables)));
+      pos += 8;
+      int bytes_to_fill =
+          std::min(key_size_ - static_cast<int>(pos - start), 8);
+      if (FLAGS_reverse_key_bytes) {
+        for (int i = 0; i < bytes_to_fill; ++i) {
+          pos[i] = (v >> (i << 3)) & 0xFF;
+        }
+      } else {
+        for (int i = 0; i < bytes_to_fill; ++i) {
+          pos[i] = (v >> ((bytes_to_fill - i - 1) << 3)) & 0xFF;
+        }
+      }
+      pos += bytes_to_fill;
+      if (key_size_ > pos - start) {
+        memset(pos, '0', key_size_ - (pos - start));
+      }
+      return;
+    }
     if (keys_per_prefix_ > 0) {
       int64_t num_prefix = num_keys / keys_per_prefix_;
       int64_t prefix = v % num_prefix;
@@ -3288,6 +3338,19 @@ class Benchmark {
       // Putting a '1' will create a non-existing prefix.
       key_ptr[8] = '1';
     }
+  }
+
+  // Read/seek-only GaussDB table override (route-local scan benchmark): the
+  // 8-byte metadata prefix is fixed32(db_id)+fixed32(table_id), so rewriting
+  // the second word keeps the counter bytes (and therefore the seek/scan
+  // shape) untouched while moving the operation into one table's route.
+  static void ForceGaussdbTable(Slice* key) {
+    if (FLAGS_gaussdb_read_table < 0 || !FLAGS_epoch_gaussdb_route ||
+        key->size() < 8) {
+      return;
+    }
+    char* p = const_cast<char*>(key->data());
+    EncodeFixed32(p + 4, static_cast<uint32_t>(FLAGS_gaussdb_read_table));
   }
 
   std::string GetPathForMultiple(std::string base_name, size_t id) {
@@ -4133,7 +4196,8 @@ class Benchmark {
     }
     merge_stats.Report(name);
     if (name == Slice("epochreadrandom") ||
-        (name == Slice("readrandom") && FLAGS_epoch_slab)) {
+        ((name == Slice("readrandom") || name == Slice("seekrandom")) &&
+         FLAGS_epoch_slab)) {
       const bool epoch_workload = name == Slice("epochreadrandom");
       if (!epoch_workload) {
         fprintf(stdout, "readrandom epoch diagnostics (epoch workload counters not applicable)\n");
@@ -4183,16 +4247,21 @@ class Benchmark {
             fprintf(stdout,
                     "epoch get_branches full_key_miss=%llu untrusted_fb=%llu "
                     "partial_dirty_fb=%llu partial_clean=%llu "
-                    "fallback_sst_probes=%llu bottom_sst_probes=%llu\n",
+                    "fallback_sst_probes=%llu bottom_sst_probes=%llu "
+                    "route_local_iter=%llu route_local_pruned_files=%llu\n",
                     static_cast<unsigned long long>(
                         gm.get_direct_probe_full_key_miss),
                     static_cast<unsigned long long>(gm.get_untrusted_fallback),
                     static_cast<unsigned long long>(
                         gm.get_partial_dirty_fallback),
-                    static_cast<unsigned long long>(gm.get_partial_clean_lookup),
+                    static_cast<unsigned long long>(
+                        gm.get_partial_clean_lookup),
                     static_cast<unsigned long long>(
                         gm.get_fallback_sst_probes),
-                    static_cast<unsigned long long>(gm.get_bottom_sst_probes));
+                    static_cast<unsigned long long>(gm.get_bottom_sst_probes),
+                    static_cast<unsigned long long>(gm.route_local_iter),
+                    static_cast<unsigned long long>(
+                        gm.route_local_pruned_files));
           }
           if (epoch::EpochGetProfEnabled()) {
             fprintf(stdout, "%s\n", epoch::EpochGetProfReport().c_str());
@@ -5216,8 +5285,15 @@ class Benchmark {
       // Uniform load: reverse the 8-byte integer prefix so the varying low
       // bytes become the leading bytes that PartitionMap (ordered, uniform
       // 1B split) uses. Without this all 4M sequential keys have leading
-      // 0x00 and collapse to route 0.
-      FLAGS_reverse_key_bytes = true;
+      // 0x00 and collapse to route 0. The GaussDB index layout must NOT be
+      // reversed: its route key is the (db_id, table_id) prefix, which is
+      // already spread by table_id (ordered) or hashed (table-hash), while
+      // reversing the trailing counter would put the low keyspace bits first
+      // and turn a narrow bounded scan into a widow spanning most of the
+      // route (the counter is encoded in comparator order otherwise).
+      if (!(FLAGS_epoch_gaussdb_route && FLAGS_gaussdb_num_tables > 0)) {
+        FLAGS_reverse_key_bytes = true;
+      }
       // The benchmark fixes target_file_size_base = 4 MiB; the epoch
       // output-size limit follows the same flag so compaction and flush
       // outputs stay aligned.
@@ -5233,6 +5309,14 @@ class Benchmark {
       // Optional custom route sharder (docs 7.5.9).
       opts->epoch_slab_options.enable_gaussdb_route_router =
           FLAGS_epoch_gaussdb_route;
+      if (FLAGS_epoch_gaussdb_route && FLAGS_epoch_gaussdb_route_hash) {
+        GaussdbRouteRouterOptions router_options;
+        router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
+        opts->epoch_slab_options.route_router =
+            NewGaussdbRouteRouter(router_options);
+        opts->epoch_slab_options.path_assignment_mode =
+            PathAssignmentMode::kHash;
+      }
       if (getenv("EPOCH_VERIFY_ORACLE") != nullptr) {
         opts->epoch_slab_options.verify_against_full_l0_oracle = true;
       }
@@ -6753,7 +6837,15 @@ class Benchmark {
         options.timestamp = &ts;
       }
       if (!FLAGS_multiread_batched) {
-        std::vector<Status> statuses = db->MultiGet(options, keys, &values);
+        // In GaussDB route mode the data lives in the "index" CF, not the
+        // default CF: the per-CF vector overload keeps the non-batched
+        // multireadrandom on the same column family as every other read
+        // benchmark (`db->MultiGet(options, keys, &values)` would silently
+        // read the empty default CF and report 0 found).
+        std::vector<ColumnFamilyHandle*> cfhs(
+            entries_per_batch_, GaussdbIndexOrDefault(db));
+        std::vector<Status> statuses = db->MultiGet(options, cfhs, keys,
+                                                    &values);
         assert(static_cast<int64_t>(statuses.size()) == entries_per_batch_);
 
         read += entries_per_batch_;
@@ -7328,18 +7420,29 @@ class Benchmark {
       int64_t seek_pos = thread->rand.Next() % FLAGS_num;
       GenerateKeyFromIntForSeek(static_cast<uint64_t>(seek_pos), FLAGS_num,
                                 &key);
+      ForceGaussdbTable(&key);
       if (FLAGS_max_scan_distance != 0) {
         if (FLAGS_reverse_iterator) {
           GenerateKeyFromInt(
               static_cast<uint64_t>(std::max(
                   static_cast<int64_t>(0), seek_pos - FLAGS_max_scan_distance)),
               FLAGS_num, &lower_bound);
+          ForceGaussdbTable(&lower_bound);
           options.iterate_lower_bound = &lower_bound;
         } else {
+          // Bound both ends of the forward scan: the seek target is exactly
+          // the scan's lower bound, so a single-route (GaussDB table) scan
+          // can take the T1 route-local merge instead of merging every
+          // route's physical files.
+          GenerateKeyFromIntForSeek(static_cast<uint64_t>(seek_pos), FLAGS_num,
+                                    &lower_bound);
+          ForceGaussdbTable(&lower_bound);
+          options.iterate_lower_bound = &lower_bound;
           auto min_num =
               std::min(FLAGS_num, seek_pos + FLAGS_max_scan_distance);
           GenerateKeyFromInt(static_cast<uint64_t>(min_num), FLAGS_num,
                              &upper_bound);
+          ForceGaussdbTable(&upper_bound);
           options.iterate_upper_bound = &upper_bound;
         }
       } else if (FLAGS_auto_prefix_mode && prefix_extractor_ &&
@@ -8756,8 +8859,11 @@ class Benchmark {
   void WaitForCompactionHelper(DBWithColumnFamilies& db) {
     // Epoch's mandatory closure criterion is metadata-driven. Ensure every
     // non-bottom partition is below fanout before joining the ordinary
-    // RocksDB flush/running-job wait below. Partial H-1 queues are left for
-    // the opportunistic low-load sink scheduler.
+    // RocksDB flush/running-job wait below. Below-fanout (partial) stage
+    // queues are stable topology by design (epoch_partition_index.h PickSink),
+    // so this wait does not drive the tree to bottom-only and a scan may still
+    // merge stage generations afterwards (docs
+    // epoch_gaussdb_single_table_read_design.md section 11.8/11.9).
     bool epoch_drained = false;
     if (FLAGS_epoch_slab) {
       auto* impl = static_cast<DBImpl*>(db.db);

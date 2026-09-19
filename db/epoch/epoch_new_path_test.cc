@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -3062,6 +3063,29 @@ void VerifyRangeReadSurfaces(DB* db, ColumnFamilyHandle* cf,
       }
     }
   }
+  {
+    // Batched MultiGet API. The engine must serve every key through the
+    // batch's pinned SuperVersion instead of re-entering the thread-local
+    // SuperVersion cache (P1 regression: debug kSVInUse abort / release
+    // sentinel dereference).
+    std::vector<Slice> slices;
+    slices.reserve(keys.size());
+    for (const std::string& key : keys) slices.emplace_back(key);
+    std::vector<PinnableSlice> values(keys.size());
+    std::vector<Status> statuses(keys.size());
+    db->MultiGet(ro, cf, keys.size(), slices.data(), values.data(),
+                 statuses.data());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const auto entry = model.find(keys[i]);
+      if (entry == model.end()) {
+        EXPECT_TRUE(statuses[i].IsNotFound()) << "batched multiget " << keys[i];
+      } else {
+        ASSERT_OK(statuses[i]) << "batched multiget " << keys[i];
+        EXPECT_EQ(values[i].ToString(), entry->second)
+            << "batched multiget " << keys[i];
+      }
+    }
+  }
 }
 
 void ApplyRandomRangeOps(DB* db, ColumnFamilyHandle* cf,
@@ -3217,11 +3241,13 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
       }
     }
   }
-  std::vector<std::string> range_candidates = keys;
-  for (uint32_t db_id : db_ids) {
-    range_candidates.push_back(GaussdbIndexKey(db_id, 0, ""));
-    range_candidates.push_back(GaussdbIndexKey(db_id, 7, ""));
-    range_candidates.push_back(GaussdbIndexKey(db_id + 1, 0, ""));
+  // Ranges stay inside one table: the GaussDB contract never crosses a
+  // (db_id, table_id) boundary, and the engine rejects such ranges now (O1).
+  std::vector<std::string> range_candidates;
+  range_candidates.push_back(GaussdbIndexKey(17, 7, ""));
+  for (int row = 0; row <= 6; ++row) {
+    range_candidates.push_back(
+        GaussdbIndexKey(17, 7, "row-" + std::to_string(row)));
   }
   RangeModel model((RangeModelCmp{cmp}));
   for (size_t i = 0; i < keys.size(); ++i) {
@@ -3239,6 +3265,16 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
                       range_candidates, &rng, 1500, "strict phase 1");
   VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
                           "strict phase 1");
+  // T1: same-table bounded scans above must have taken the route-local
+  // merge at least once, and the model diff proves the pruned result is
+  // identical to the full merge.
+  EXPECT_GT(engine->GetMetrics().route_local_iter, 0U);
+  // P4: the bounded scans above are narrow windows inside one table while
+  // their route owns files for other keys, so bound pruning must have
+  // dropped at least one physical file; VerifyRangeReadSurfaces proves the
+  // dropped files were irrelevant to the in-window result.
+  EXPECT_GT(engine->GetMetrics().route_local_pruned_files, 0U)
+      << "route-local bound pruning never dropped a file";
   for (auto* handle : handles) delete handle;
   handles.clear();
   db.reset();
@@ -3254,6 +3290,270 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
                       range_candidates, &rng, 1000, "strict phase 2");
   VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
                           "strict phase 2");
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// Table-hash routing (docs/epoch_gaussdb_single_table_read_design.md
+// section 4): every key of a table maps to one route, tables spread across
+// the routes, and the persisted config keeps the legacy ordered mode
+// byte-identical.
+TEST(EpochNewPathTest, RouteRouterGaussdbTableHashSpreadsTables) {
+  GaussdbRouteRouterOptions hash_opts;
+  hash_opts.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
+  auto hash_router = NewGaussdbRouteRouter(hash_opts);
+  ASSERT_NE(hash_router, nullptr);
+  EXPECT_TRUE(hash_router->overrides_route_assignment());
+  EXPECT_TRUE(hash_router->range_ops_are_single_route());
+
+  const uint64_t kRoutes = 64;
+  const uint32_t kTables = 1024;
+  std::vector<uint64_t> per_route(kRoutes, 0);
+  for (uint32_t t = 0; t < kTables; ++t) {
+    const std::string key_a = GaussdbIndexKey(3, t, "row-a");
+    const std::string key_b = GaussdbIndexKey(3, t, "row-b");
+    const uint64_t route_a =
+        hash_router->AssignRoute(Slice(key_a), kRoutes);
+    const uint64_t route_b =
+        hash_router->AssignRoute(Slice(key_b), kRoutes);
+    EXPECT_EQ(route_a, route_b) << "table " << t << " scattered";
+    EXPECT_LT(route_a, kRoutes);
+    per_route[route_a]++;
+  }
+  const double mean = static_cast<double>(kTables) / kRoutes;
+  const uint64_t used =
+      std::count_if(per_route.begin(), per_route.end(),
+                    [](uint64_t c) { return c > 0; });
+  EXPECT_GT(used, kRoutes - 8);  // virtually every route serves tables
+  for (uint64_t count : per_route) {
+    EXPECT_LT(count, mean * 3.0);  // no route gets a cluster of tables
+  }
+
+  auto ordered_router = NewGaussdbRouteRouter();
+  ASSERT_NE(ordered_router, nullptr);
+  EXPECT_FALSE(ordered_router->overrides_route_assignment());
+  EXPECT_EQ(ordered_router->AssignRoute(Slice(GaussdbIndexKey(0, 0, "x")),
+                                        kRoutes),
+            EpochRouteRouter::kNoRouteOverride);
+  std::string hash_config;
+  std::string ordered_config;
+  hash_router->EncodeConfig(&hash_config);
+  ordered_router->EncodeConfig(&ordered_config);
+  EXPECT_NE(hash_config, ordered_config);
+}
+
+// End-to-end table-hash route mode on the GaussDB index-CF gate: writes and
+// reads work, range operations inside one table succeed, cross-table range
+// operations are rejected (O1), route sets survive reopen, and switching the
+// router mode fails the persisted-config validation.
+TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
+  const std::string path = TestPath("gaussdb_table_hash_gate");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 3;  // 16 bottom routes
+  options.epoch_slab_options.path_assignment_mode = PathAssignmentMode::kHash;
+  GaussdbRouteRouterOptions router_options;
+  router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
+  options.epoch_slab_options.route_router =
+      NewGaussdbRouteRouter(router_options);
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  EXPECT_TRUE(engine->partition_map().route_assignment_overridden());
+
+  std::map<std::string, std::string> expected;
+  std::set<uint64_t> table_routes;
+  for (uint32_t d = 0; d < 8; ++d) {
+    for (uint32_t t = 0; t < 2; ++t) {
+      uint64_t table_route = 0;
+      for (uint32_t row = 0; row < 8; ++row) {
+        const std::string key =
+            GaussdbIndexKey(d, t, "row-" + std::to_string(row));
+        const std::string value =
+            "v-" + std::to_string(d) + "-" + std::to_string(t) + "-" +
+            std::to_string(row);
+        ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+        expected[key] = value;
+        const uint64_t route =
+            engine->partition_map().AssignStableRoute(Slice(key));
+        if (row == 0) {
+          table_route = route;
+        } else {
+          ASSERT_EQ(route, table_route)
+              << "table (" << d << "," << t << ") scattered";
+        }
+      }
+      table_routes.insert(table_route);
+    }
+  }
+  EXPECT_GT(table_routes.size(), 5U);
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  EXPECT_TRUE(engine->TEST_CoordinatorIdle());
+  for (const auto& entry : expected) {
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &value));
+    EXPECT_EQ(value, entry.second);
+  }
+
+  // Same-table range delete is accepted and applied.
+  ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1],
+                            GaussdbIndexKey(3, 1, "row-2"),
+                            GaussdbIndexKey(3, 1, "row-5")));
+  // Cross-table range delete violates the GaussDB contract and is rejected.
+  const Status cross =
+      db->DeleteRange(WriteOptions(), handles[1], GaussdbIndexKey(3, 0, "row-0"),
+                      GaussdbIndexKey(3, 1, "row-5"));
+  EXPECT_TRUE(cross.IsInvalidArgument()) << cross.ToString();
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  for (uint32_t row = 2; row < 5; ++row) {
+    const std::string deleted_key =
+        GaussdbIndexKey(3, 1, "row-" + std::to_string(row));
+    std::string value;
+    EXPECT_TRUE(
+        db->Get(ReadOptions(), handles[1], deleted_key, &value).IsNotFound());
+    expected.erase(deleted_key);
+  }
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], GaussdbIndexKey(3, 1, "row-5"),
+                    &value));
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  // Same router identity reopens and keeps the route assignment.
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_TRUE(engine->partition_map().route_assignment_overridden());
+  std::set<uint64_t> reopened_routes;
+  for (uint32_t d = 0; d < 8; ++d) {
+    for (uint32_t t = 0; t < 2; ++t) {
+      const std::string key = GaussdbIndexKey(d, t, "row-0");
+      reopened_routes.insert(
+          engine->partition_map().AssignStableRoute(Slice(key)));
+    }
+  }
+  EXPECT_EQ(reopened_routes, table_routes);
+  for (const auto& entry : expected) {
+    std::string v;
+    ASSERT_OK(db->Get(ReadOptions(), handles[1], entry.first, &v));
+    EXPECT_EQ(v, entry.second);
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  // Changing the router mode changes the persisted identity: reopen fails.
+  Options other = options;
+  other.epoch_slab_options.route_router = NewGaussdbRouteRouter();
+  std::vector<ColumnFamilyHandle*> bad_handles;
+  DB* bad_raw = nullptr;
+  ASSERT_NOK(DB::Open(other, path, cf_descs, &bad_handles, &bad_raw));
+}
+
+// Differential read correctness for the table-hash route mode: randomized
+// Put/Delete/DeleteRange/Flush on many tables (ranges stay inside one table,
+// as GaussDB guarantees) with all read surfaces checked against the model,
+// including after reopen. The strict GaussDB comparator records any
+// comparison against a non-packed operand.
+TEST(EpochNewPathTest, GaussdbTableHashRangeReadDifferential) {
+  const std::string path = TestPath("gaussdb_table_hash_differential");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;  // 4 bottom routes
+  options.epoch_slab_options.path_assignment_mode = PathAssignmentMode::kHash;
+  GaussdbRouteRouterOptions router_options;
+  router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
+  options.epoch_slab_options.route_router =
+      NewGaussdbRouteRouter(router_options);
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  const Comparator* cmp = IndexTupleLikeComparator::Get();
+  IndexTupleLikeComparator::ResetViolations();
+
+  const uint32_t db_ids[] = {0, 17, 64, 128, 255};
+  std::vector<std::string> keys;
+  for (uint32_t db_id : db_ids) {
+    for (uint32_t table_id : {7u, 8u}) {
+      for (int row = 0; row < 8; ++row) {
+        keys.push_back(
+            GaussdbIndexKey(db_id, table_id, "row-" + std::to_string(row)));
+      }
+    }
+  }
+  // Range candidates stay inside table (17, 7): the GaussDB contract never
+  // crosses a (db_id, table_id) boundary.
+  std::vector<std::string> range_candidates;
+  for (int row = 0; row < 8; ++row) {
+    range_candidates.push_back(
+        GaussdbIndexKey(17, 7, "row-" + std::to_string(row)));
+  }
+  range_candidates.push_back(GaussdbIndexKey(17, 7, ""));
+  RangeModel model((RangeModelCmp{cmp}));
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i % 3 != 2) {
+      const std::string value = "seed-" + std::to_string(i);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], keys[i], value));
+      model[keys[i]] = value;
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+
+  std::mt19937 rng(0x7ab1);
+  ApplyRandomRangeOps(db.get(), handles[1], engine, cmp, &model, keys,
+                      range_candidates, &rng, 1200, "hash phase 1");
+  VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
+                          "hash phase 1");
+  // T1 on the table-hash router: same-table bounds resolve to one route and
+  // take the route-local merge; the model diff proves the result is exact.
+  EXPECT_GT(engine->GetMetrics().route_local_iter, 0U);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
+                          "hash after reopen");
+  ApplyRandomRangeOps(db.get(), handles[1], engine, cmp, &model, keys,
+                      range_candidates, &rng, 800, "hash phase 2");
+  VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
+                          "hash phase 2");
   EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
   for (auto* handle : handles) delete handle;
   handles.clear();

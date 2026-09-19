@@ -79,6 +79,18 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
     out->route_router_name_.clear();
     out->route_router_config_.clear();
   }
+  // A router that takes over route assignment (GaussDB table hash) has no
+  // key-range semantics to preserve, so it requires the hash execution mode
+  // (single-pass compaction fallback, docs/epoch_gaussdb_single_table_read_design.md
+  // sections 4.2/4.3). Ordered range-based planning would misinterpret the
+  // route ids.
+  if (out->route_router_ != nullptr &&
+      out->route_router_->overrides_route_assignment() &&
+      out->mode_ != PathAssignmentMode::kHash) {
+    return Status::InvalidArgument(
+        "epoch slab: route-assignment-overriding router requires "
+        "PathAssignmentMode::kHash");
+  }
   uint64_t fh = 0;
   // H includes stage0, which is the single shared root.
   s = CheckedPow(options.fanout, options.non_bottom_stages - 1, &fh);
@@ -157,6 +169,16 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
 }
 
 uint64_t PartitionMap::AssignBottom(const Slice& user_key) const {
+  // Routers that own route assignment (GaussDB table hash) bypass the
+  // ordered route-key mapping entirely; the id domain is the router's.
+  if (route_router_ != nullptr &&
+      route_router_->overrides_route_assignment()) {
+    const uint64_t route =
+        route_router_->AssignRoute(user_key, fanout_pow_h_);
+    if (route != EpochRouteRouter::kNoRouteOverride) {
+      return route < fanout_pow_h_ ? route : fanout_pow_h_ - 1;
+    }
+  }
   const Slice p = ExtractPrefix(user_key);
   if (mode_ == PathAssignmentMode::kOrderedPrefix &&
       uniform_split_bytes_ != 0 && p.size() >= uniform_split_bytes_ &&
@@ -178,6 +200,22 @@ uint64_t PartitionMap::AssignBottom(const Slice& user_key) const {
       bottom_splits_.begin(), bottom_splits_.end(), p,
       [](const Slice& a, const std::string& b) { return a.compare(b) < 0; });
   return static_cast<uint64_t>(it - bottom_splits_.begin());
+}
+
+bool PartitionMap::SingleRouteRange(const Slice& begin, const Slice& end,
+                                    uint64_t* route) const {
+  if (route_router_ == nullptr ||
+      !route_router_->range_ops_are_single_route()) {
+    return false;
+  }
+  // RouteKeyFor() returns thread-local scratch; copy before the second call.
+  const std::string begin_route = RouteKeyFor(begin).ToString();
+  const std::string end_route = RouteKeyFor(end).ToString();
+  if (begin_route != end_route) {
+    return false;
+  }
+  *route = AssignBottom(begin);
+  return true;
 }
 
 uint64_t PartitionMap::StagePartitionCount(uint32_t stage) const {

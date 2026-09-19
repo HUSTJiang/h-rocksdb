@@ -61,14 +61,25 @@ Status EpochSideBlockRegistry::FinalizeSections(
     if (is_flush_output) {
       const Handle h = ClaimHandleLocked(
           file_number, static_cast<uint16_t>(section.route));
-      // Handle retirement on file death (docs section 9) makes exhaustion
-      // structurally impossible: active handles equal live point SSTs, far
-      // below the 8-bit namespace. The assert is the debug-build safety net;
-      // a release build still fails the build rather than publishing an
-      // unowned point image.
       if (h == kHandleNull) {
+        // Handle retirement on file death (docs section 9) keeps active
+        // handles equal to live point SSTs, but a single route under
+        // concentrated write pressure (GaussDB single-table: every table
+        // hashes or orders onto one route) can still exceed the 8-bit
+        // namespace before compaction retires files. That is a capacity
+        // condition, not corruption: degrade the whole section to dirty
+        // identities exactly like the compaction branch, so reads take the
+        // route-local fallback and the capacity monitor's rebuild can
+        // reclaim the records once the namespace frees up. Failing the SST
+        // here would poison the DB ("table properties collector failed").
         assert(false && "flush handle namespace exhausted");
-        return Status::Corruption("route side: flush handle exhausted");
+        if (!section.points.empty()) {
+          auto& dirty = dirty_by_route[section.route];
+          dirty.insert(dirty.end(), section.points.begin(),
+                       section.points.end());
+          section.points.clear();
+        }
+        continue;
       }
       for (auto& r : section.points) r.handle_code = EncodeHandleCode(h);
     } else {
@@ -189,6 +200,80 @@ Status EpochSideBlockRegistry::SplitRange(
   auto ge = [](const Slice& a, const std::string& b) {
     return a.compare(Slice(b)) >= 0;
   };
+  // GaussDB no-cross-table contract: when both endpoints carry the same route
+  // key only one route can contribute fragments. Ordered routers keep the
+  // boundary clipping; route-assignment-overriding (table-hash) routers have
+  // no key-range boundaries, so the endpoints themselves are the whole
+  // coverage. The generic loop below remains the fallback for non-GaussDB
+  // routers and for contract violations.
+  // docs/epoch_gaussdb_single_table_read_design.md section 5 (O2).
+  uint64_t single_route = 0;
+  if (map.SingleRouteRange(begin, end, &single_route)) {
+    RouteSideRangeRecord f;
+    f.route = single_route;
+    f.sequence = sequence;
+    if (map.mode() == PathAssignmentMode::kOrderedPrefix) {
+      const KeyRange& kr = map.BottomRange(single_route);
+      const bool at_left =
+          kr.has_smallest && le(Slice(begin_route), kr.smallest);
+      const bool at_right =
+          kr.has_largest && ge(Slice(end_route), kr.largest_exclusive);
+      if (at_left && at_right) {
+        f.shape = RouteSideRangeShape::kFullRoute;
+      } else if (at_left) {
+        f.shape = RouteSideRangeShape::kPrefix;
+        f.end = end.ToString();
+      } else if (at_right) {
+        f.shape = RouteSideRangeShape::kSuffix;
+        f.start = begin.ToString();
+      } else {
+        f.shape = RouteSideRangeShape::kInterior;
+        f.start = begin.ToString();
+        f.end = end.ToString();
+      }
+    } else if (begin.empty() && end.empty()) {
+      f.shape = RouteSideRangeShape::kFullRoute;
+    } else if (begin.empty()) {
+      f.shape = RouteSideRangeShape::kPrefix;
+      f.end = end.ToString();
+    } else if (end.empty()) {
+      f.shape = RouteSideRangeShape::kSuffix;
+      f.start = begin.ToString();
+    } else {
+      f.shape = RouteSideRangeShape::kInterior;
+      f.start = begin.ToString();
+      f.end = end.ToString();
+    }
+    fragments->push_back(std::move(f));
+    return Status::OK();
+  }
+  if (map.route_assignment_overridden()) {
+    // Table-hash routes have no key-range boundaries, so the generic
+    // boundary loop below cannot decide route membership. A contract
+    // violation (cross-table range) falls back to an unclipped fragment on
+    // every route: DeleteRange removes every key in [begin,end) regardless
+    // of table, so this is the correct conservative answer.
+    for (uint64_t route = 0; route < map.BottomRangeCount(); ++route) {
+      RouteSideRangeRecord f;
+      f.route = route;
+      f.sequence = sequence;
+      if (begin.empty() && end.empty()) {
+        f.shape = RouteSideRangeShape::kFullRoute;
+      } else if (begin.empty()) {
+        f.shape = RouteSideRangeShape::kPrefix;
+        f.end = end.ToString();
+      } else if (end.empty()) {
+        f.shape = RouteSideRangeShape::kSuffix;
+        f.start = begin.ToString();
+      } else {
+        f.shape = RouteSideRangeShape::kInterior;
+        f.start = begin.ToString();
+        f.end = end.ToString();
+      }
+      fragments->push_back(std::move(f));
+    }
+    return Status::OK();
+  }
   for (uint64_t route = 0; route < map.BottomRangeCount(); ++route) {
     const KeyRange& kr = map.BottomRange(route);
     // The route is entirely at/after the tombstone end only when it has a
@@ -319,6 +404,13 @@ void EpochSideBlockRegistry::NoteAdopted(uint64_t route, Handle handle) {
   std::lock_guard<std::mutex> l(mu_);
   uint64_t& floor = floor_[route];
   floor = std::max(floor, static_cast<uint64_t>(handle) + 1);
+}
+
+Handle EpochSideBlockRegistry::ClaimHandleForRebuild(uint64_t file_number,
+                                                     uint64_t route) {
+  if (file_number == 0 || route > 0xffff) return kHandleNull;
+  std::lock_guard<std::mutex> l(mu_);
+  return ClaimHandleLocked(file_number, static_cast<uint16_t>(route));
 }
 
 }  // namespace epoch

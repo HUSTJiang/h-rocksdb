@@ -11,9 +11,18 @@
 #include <cstdint>
 
 #include "util/coding.h"
+#include "util/xxhash.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
+
+// Fixed seed for the GaussDB table-hash mode. Changing this constant changes
+// every route assignment; the mode and seed are persisted through
+// EncodeConfig(), so a reopened database with a different constant is
+// rejected by the existing byte-for-byte config validation.
+constexpr uint64_t kGaussdbTableHashSeed = 0x9e3779b97f4a7c15ull;
+// Trailing extension marker of the kTableHash router config block.
+constexpr uint32_t kTableHashConfigMagic = 0x48545247;  // "GRTH"
 
 class GaussdbRouteRouter final : public EpochRouteRouter {
  public:
@@ -27,6 +36,14 @@ class GaussdbRouteRouter final : public EpochRouteRouter {
     PutFixed32(out, options_.db_id_offset);
     PutFixed32(out, options_.table_id_offset);
     PutFixed32(out, options_.id_bytes);
+    // The ordered mode keeps the historical 12-byte config byte-identical so
+    // databases created before table hashing reopen unchanged. Only the hash
+    // mode appends the extension.
+    if (options_.mode == GaussdbRouteRouterOptions::Mode::kTableHash) {
+      PutFixed32(out, kTableHashConfigMagic);
+      PutFixed32(out, static_cast<uint32_t>(options_.mode));
+      PutFixed64(out, kGaussdbTableHashSeed);
+    }
   }
 
   void RouteKey(const Slice& user_key, std::string* out) const override {
@@ -46,6 +63,24 @@ class GaussdbRouteRouter final : public EpochRouteRouter {
       out->push_back(i < user_key.size() ? user_key[i] : '\0');
     }
   }
+
+  uint64_t AssignRoute(const Slice& user_key,
+                       uint64_t route_count) const override {
+    if (options_.mode != GaussdbRouteRouterOptions::Mode::kTableHash) {
+      return kNoRouteOverride;
+    }
+    std::string route_key;
+    RouteKey(user_key, &route_key);
+    const uint64_t h = XXH3_64bits_withSeed(
+        route_key.data(), route_key.size(), kGaussdbTableHashSeed);
+    return route_count == 0 ? 0 : h % route_count;
+  }
+
+  bool overrides_route_assignment() const override {
+    return options_.mode == GaussdbRouteRouterOptions::Mode::kTableHash;
+  }
+
+  bool range_ops_are_single_route() const override { return true; }
 
  private:
   GaussdbRouteRouterOptions options_;

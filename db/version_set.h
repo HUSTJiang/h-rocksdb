@@ -844,6 +844,22 @@ class Version {
                             MergeIteratorBuilder* merger_iter_builder,
                             int level, bool allow_unprepared_value);
 
+  // Epoch route-local scan fast path (docs/epoch_gaussdb_single_table_read_
+  // design.md section 11.7): add one lazy, concatenating iterator over an
+  // externally supplied file subset. The caller guarantees the subset is
+  // sorted by smallest key and pairwise non-overlapping in user-key order
+  // (the Epoch bottom lane invariant), and that the FileMetaData objects
+  // outlive the merge builder. Opens one file at a time on seek/next, exactly
+  // like the level>0 iterator built by AddIteratorsForLevel. Range tombstones
+  // are not tracked here: the epoch wrapper applies them from its own set.
+  // @param read_options Must outlive any iterator built by
+  // `merger_iter_builder`.
+  void AddLazyLevelIterator(const ReadOptions& read_options,
+                            const FileOptions& soptions,
+                            MergeIteratorBuilder* merger_iter_builder,
+                            const std::vector<FileMetaData*>& files,
+                            int level, bool allow_unprepared_value);
+
   Status OverlapWithLevelIterator(const ReadOptions&, const FileOptions&,
                                   const Slice& smallest_user_key,
                                   const Slice& largest_user_key, int level,

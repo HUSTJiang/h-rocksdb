@@ -127,6 +127,13 @@ struct EpochEngineMetrics {
   uint64_t get_direct_probe_full_key_miss = 0;
   uint64_t get_fallback_sst_probes = 0;
   uint64_t get_bottom_sst_probes = 0;
+  // Bounded range scans served by the route-local iterator (T1): the merge
+  // was restricted to one route's physical files.
+  uint64_t route_local_iter = 0;
+  // Physical files dropped by the route-local iterator's [lower, upper)
+  // overlap test, summed over all served scans. Evidence that bound pruning
+  // (P4) is active; correctness is covered by the differential tests.
+  uint64_t route_local_pruned_files = 0;
   // ---- route state ----
   uint64_t trust_loss_insert_failure = 0;
   uint64_t trust_loss_dirty_threshold = 0;
@@ -539,6 +546,23 @@ class EpochEngine : public EpochInstallHook {
   const PartitionMap& partition_map() const { return partition_map_; }
   RouteStateManager* route_states() { return route_states_.get(); }
 
+  // T1 trigger: resolves the single route of a bounded range read. True only
+  // when the router declares the no-cross-route contract, both iterate
+  // bounds are present, and their route keys are byte-identical; the caller
+  // additionally requires the route's range evidence to be complete before
+  // it restricts the iterator's file set (route-local scan fast path).
+  bool ResolveSingleRouteRange(const ReadOptions& read_options,
+                               uint64_t* route) const;
+  void CountRouteLocalIter() {
+    metrics_.route_local_iter.fetch_add(1, std::memory_order_relaxed);
+  }
+  void CountRouteLocalPrunedFiles(uint64_t n) {
+    if (n != 0) {
+      metrics_.route_local_pruned_files.fetch_add(n,
+                                                   std::memory_order_relaxed);
+    }
+  }
+
   std::shared_ptr<const EpochSnapshot> current_snapshot() const {
     // The current Version is the single authority for the committed epoch
     // state (docs/epoch_simple_unified_design.md section 8): the install hook
@@ -910,6 +934,12 @@ class EpochEngine : public EpochInstallHook {
     // lane. The returned projection carries `range->complete = false` so a
     // Cuckoo miss is never read as an authoritative miss.
     bool range_gap = false;
+    // Files whose `kRouteSideDirtyIdentity` sections were reclaimed as point
+    // evidence with a fresh handle at build time. The caller consumes these
+    // claims after publishing (or releasing) the candidate, so a concurrent
+    // writer can never claim the same handle before the public locator owns
+    // it.
+    std::vector<uint64_t> reclaimed_files;
   };
 
   struct RouteSuiteRequest {
@@ -1155,6 +1185,16 @@ class EpochEngine : public EpochInstallHook {
   std::atomic<bool> capacity_notify_{false};
   std::map<uint64_t, RouteRebuildJob> rebuild_jobs_;
   std::map<uint64_t, std::chrono::steady_clock::time_point> candidate_since_;
+  // P0 no-progress guard for the repair loop: a route whose repair could not
+  // reduce its failed-pair population (dirty sections that could not be
+  // reclaimed) must not be rebuilt again until its evidence generation
+  // changes; otherwise the capacity monitor livelocks. Written and read only
+  // by the serialized monitor pass.
+  struct RepairProgress {
+    uint64_t generation = 0;
+    bool exhausted = false;
+  };
+  std::map<uint64_t, RepairProgress> repair_progress_;
   // Sink-created shrink opportunities (docs
   // route_cuckoo_shrink_design.md section 7), merged by route
   // (the newest hint replaces older ones). Guarded by capacity_mu_.
@@ -1175,6 +1215,8 @@ class EpochEngine : public EpochInstallHook {
     SampledCounter get_direct_probe_full_key_miss;
     SampledCounter get_fallback_sst_probes;
     SampledCounter get_bottom_sst_probes;
+    std::atomic<uint64_t> route_local_iter{0};
+    std::atomic<uint64_t> route_local_pruned_files{0};
     std::atomic<uint64_t> trust_loss_insert_failure{0};
     std::atomic<uint64_t> trust_loss_dirty_threshold{0};
     std::atomic<uint64_t> eviction_count{0};

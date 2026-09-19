@@ -237,6 +237,12 @@ class DBImpl : public DB {
                      ColumnFamilyHandle* column_family, const Slice& begin_key,
                      const Slice& end_key, const Slice& ts) override;
 
+  // GaussDB table-route modes reject range operations that cross a
+  // (db_id, table_id) boundary (docs/epoch_gaussdb_single_table_read_design.md
+  // section 5, O1). No-op for every other configuration.
+  Status ValidateEpochGaussdbRange(uint32_t cf_id, const Slice& begin_key,
+                                   const Slice& end_key) const;
+
   using DB::Write;
   virtual Status Write(const WriteOptions& options,
                        WriteBatch* updates) override;

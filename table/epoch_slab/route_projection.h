@@ -81,6 +81,12 @@ struct RouteProjection {
   std::shared_ptr<const RouteOverlay> overlay;
   uint64_t generation = 0;
   uint64_t capacity = 0;
+  // Distinct point identities carried by the live source files at build
+  // time (identity insertions attempted, before capacity admission). The
+  // capacity monitor uses it to size a repair above a tier that cannot hold
+  // the route's live evidence instead of republishing the same overflow; 0
+  // for projections built before this field existed.
+  uint64_t evidence_identities = 0;
 
   bool point_fast_path() const {
     return trust != RouteTrustState::kUntrusted && cuckoo != nullptr;
