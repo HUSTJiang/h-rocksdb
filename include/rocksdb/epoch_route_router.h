@@ -53,6 +53,10 @@ class Comparator;
 //     scratch storage (the caller does not retain the slice).
 class EpochRouteRouter {
  public:
+  // Sentinel returned by AssignRoute() when the router keeps the default
+  // ordered route-key mapping.
+  static constexpr uint64_t kNoRouteOverride = ~uint64_t{0};
+
   virtual ~EpochRouteRouter() = default;
 
   virtual const char* Name() const = 0;
@@ -68,6 +72,26 @@ class EpochRouteRouter {
   virtual Status ValidateComparator(const Comparator& /*comparator*/) const {
     return Status::OK();
   }
+
+  // Optional route override (GaussDB table-hash routing). When a router
+  // returns a value other than kNoRouteOverride, that value is the key's
+  // bottom route and the ordered route-key mapping is bypassed entirely.
+  // `route_count` is the persisted f^(H-1). Implementations must be pure,
+  // deterministic, thread-safe and stable for the life of the database.
+  virtual uint64_t AssignRoute(const Slice& /*user_key*/,
+                               uint64_t /*route_count*/) const {
+    return kNoRouteOverride;
+  }
+
+  // True when the router takes over route assignment (AssignRoute()).
+  virtual bool overrides_route_assignment() const { return false; }
+
+  // Contract capability (docs/epoch_gaussdb_route_design.md section 3):
+  // every range/batch operation stays inside one (db_id, table_id), so a
+  // DeleteRange / bounded scan covers exactly one route. Enables the
+  // single-route fast paths; violating the contract degrades to the generic
+  // (correct) fallbacks because callers verify route-key equality first.
+  virtual bool range_ops_are_single_route() const { return false; }
 };
 
 // Built-in GaussDB index-key router.
@@ -85,6 +109,21 @@ struct GaussdbRouteRouterOptions {
   uint32_t table_id_offset = 4;
   // Width of each id in bytes (1..8). 4 matches the GaussDB index key.
   uint32_t id_bytes = 4;
+  // Route assignment mode.
+  //
+  //   * kOrderedMetadataPrefix: the route key (db_id+table_id prefix) is
+  //     ordered and mapped onto the uniform bottom boundaries. Keeps every
+  //     key of one table on one route, but table distribution follows the
+  //     byte order of the metadata prefix (default; byte-compatible with
+  //     databases created before table hashing existed).
+  //   * kTableHash: route = hash(route key) % route_count, so tables spread
+  //     uniformly across the routes while each table stays on exactly one
+  //     route. Requires PathAssignmentMode::kHash (validated at Create).
+  enum class Mode : uint8_t {
+    kOrderedMetadataPrefix = 0,
+    kTableHash = 1,
+  };
+  Mode mode = Mode::kOrderedMetadataPrefix;
 };
 
 // Returns nullptr when the options are invalid (id_bytes outside 1..8).

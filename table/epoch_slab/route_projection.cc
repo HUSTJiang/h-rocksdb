@@ -257,6 +257,12 @@ Status FreshRouteProjectionBuilder::Build(
     }
   }
 
+  // Live evidence witness for the capacity monitor: the number of distinct
+  // identities this build tried to admit, independent of the tier it was
+  // built at. A repair whose evidence exceeds its tier must grow instead of
+  // re-deriving the same overflow forever (P0: single-route concentration).
+  projection->evidence_identities = changes.size();
+
   RouteHandleIndex::ApplyContext ctx;
   ctx.failures = &failures;
   ctx.identities_unique = true;

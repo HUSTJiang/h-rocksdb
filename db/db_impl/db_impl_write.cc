@@ -111,12 +111,45 @@ Status DBImpl::SingleDelete(const WriteOptions& write_options,
   return DB::SingleDelete(write_options, column_family, key, ts);
 }
 
+Status DBImpl::ValidateEpochGaussdbRange(uint32_t cf_id,
+                                         const Slice& begin_key,
+                                         const Slice& end_key) const {
+  auto* engine = epoch_engine_.get();
+  if (engine == nullptr || engine->column_family() == nullptr ||
+      engine->column_family()->GetID() != cf_id) {
+    return Status::OK();
+  }
+  const epoch::PartitionMap& map = engine->partition_map();
+  const EpochRouteRouter* router = map.route_router();
+  if (router == nullptr || !router->range_ops_are_single_route()) {
+    return Status::OK();
+  }
+  // begin/end must share one route key (same (db_id, table_id)). A router
+  // that overrides route assignment makes the check self-contained; for the
+  // ordered GaussDB router the route key is the metadata prefix.
+  uint64_t route = 0;
+  if (!map.SingleRouteRange(begin_key, end_key, &route)) {
+    return Status::InvalidArgument(
+        "epoch gaussdb: range op crosses (db_id, table_id)");
+  }
+  return Status::OK();
+}
+
 Status DBImpl::DeleteRange(const WriteOptions& write_options,
                            ColumnFamilyHandle* column_family,
                            const Slice& begin_key, const Slice& end_key) {
   const Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
+  }
+  {
+    const uint32_t cf_id = column_family != nullptr
+                               ? column_family->GetID()
+                               : DefaultColumnFamily()->GetID();
+    const Status vs = ValidateEpochGaussdbRange(cf_id, begin_key, end_key);
+    if (!vs.ok()) {
+      return vs;
+    }
   }
   return DB::DeleteRange(write_options, column_family, begin_key, end_key);
 }
@@ -128,6 +161,15 @@ Status DBImpl::DeleteRange(const WriteOptions& write_options,
   const Status s = FailIfTsMismatchCf(column_family, ts, /*ts_for_read=*/false);
   if (!s.ok()) {
     return s;
+  }
+  {
+    const uint32_t cf_id = column_family != nullptr
+                               ? column_family->GetID()
+                               : DefaultColumnFamily()->GetID();
+    const Status vs = ValidateEpochGaussdbRange(cf_id, begin_key, end_key);
+    if (!vs.ok()) {
+      return vs;
+    }
   }
   return DB::DeleteRange(write_options, column_family, begin_key, end_key, ts);
 }
@@ -252,6 +294,74 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
   // Otherwise IsLatestPersistentState optimization does not make sense
   assert(!WriteBatchInternal::IsLatestPersistentState(my_batch) ||
          disable_memtable);
+
+  // Fail-fast for range operations that cross a (db_id, table_id) boundary on
+  // a GaussDB-managed CF (docs/epoch_gaussdb_single_table_read_design.md
+  // section 5, O1). The single-route fast paths stay correct without this
+  // check (they fall back to the conservative all-route handling), so a
+  // violation here would only cost performance; rejecting it keeps the
+  // contract checked.
+  if (epoch_engine_ != nullptr && my_batch->HasDeleteRange()) {
+    class EpochGaussdbRangeGuard : public WriteBatch::Handler {
+     public:
+      explicit EpochGaussdbRangeGuard(DBImpl* db) : db_(db) {}
+      Status DeleteRangeCF(uint32_t cf, const Slice& begin,
+                           const Slice& end) override {
+        return db_->ValidateEpochGaussdbRange(cf, begin, end);
+      }
+      Status PutCF(uint32_t, const Slice&, const Slice&) override {
+        return Status::OK();
+      }
+      Status PutEntityCF(uint32_t, const Slice&, const Slice&) override {
+        return Status::OK();
+      }
+      Status DeleteCF(uint32_t, const Slice&) override {
+        return Status::OK();
+      }
+      Status SingleDeleteCF(uint32_t, const Slice&) override {
+        return Status::OK();
+      }
+      Status MergeCF(uint32_t, const Slice&, const Slice&) override {
+        return Status::OK();
+      }
+      Status PutBlobIndexCF(uint32_t, const Slice&, const Slice&) override {
+        return Status::OK();
+      }
+      Status MarkBeginPrepare(bool) override { return Status::OK(); }
+      Status MarkEndPrepare(const Slice&) override { return Status::OK(); }
+      Status MarkNoop(bool) override { return Status::OK(); }
+      Status MarkRollback(const Slice&) override { return Status::OK(); }
+      Status MarkCommit(const Slice&) override { return Status::OK(); }
+      Status MarkCommitWithTimestamp(const Slice&, const Slice&) override {
+        return Status::OK();
+      }
+      Status MarkEndPrepareXIDAndLSN(
+          const Slice&, const std::map<SequenceNumber, size_t>&) override {
+        return Status::OK();
+      }
+      Status MarkCommitXIDAndCSNAndLSN(
+          const Slice&, CommitSequenceNumber,
+          const std::map<SequenceNumber, size_t>&) override {
+        return Status::OK();
+      }
+      Status MarkRollbackXIDAndLSN(
+          const Slice&, const std::map<SequenceNumber, size_t>&) override {
+        return Status::OK();
+      }
+      Status MarkRollbackToSavePointXIDAndLSN(
+          const Slice&, const std::map<SequenceNumber, size_t>&) override {
+        return Status::OK();
+      }
+
+     private:
+      DBImpl* db_;
+    };
+    EpochGaussdbRangeGuard guard(this);
+    Status vs = my_batch->Iterate(&guard);
+    if (!vs.ok()) {
+      return vs;
+    }
+  }
 
   if (write_options.low_pri) {
     Status s = ThrottleLowPriWritesIfNeeded(write_options, my_batch);

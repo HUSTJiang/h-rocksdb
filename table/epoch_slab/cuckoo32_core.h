@@ -521,8 +521,40 @@ class Cuckoo32Core {
     std::array<SearchNode, kMaxRelocationBuckets> queue;
     uint32_t head = 0;
     uint32_t tail = 0;
+    // Bucket-membership filter for the relocation BFS. The previous version
+    // linear-scanned the queue for every slot of every node (up to
+    // 4 * 512 * 512 comparisons for one failed insertion), which turned a
+    // high-load rebuild into an O(n * K^2) walk and dominated the
+    // single-route GaussDB fill (P0). An open-addressed table keeps the test
+    // O(1) with a bounded stack footprint.
+    constexpr uint32_t kVisitedSlots = 2 * kMaxRelocationBuckets;
+    static_assert((kVisitedSlots & (kVisitedSlots - 1)) == 0,
+                  "visited table must be a power of two");
+    std::array<uint64_t, kVisitedSlots> visited_keys;  // bucket + 1; 0 empty
+    visited_keys.fill(0);
+    auto mark_visited = [&visited_keys](uint64_t bucket) {
+      uint32_t pos =
+          static_cast<uint32_t>(bucket) & (kVisitedSlots - 1);
+      while (visited_keys[pos] != 0 && visited_keys[pos] != bucket + 1) {
+        pos = (pos + 1) & (kVisitedSlots - 1);
+      }
+      visited_keys[pos] = bucket + 1;
+    };
+    auto is_visited = [&visited_keys](uint64_t bucket) {
+      uint32_t pos =
+          static_cast<uint32_t>(bucket) & (kVisitedSlots - 1);
+      while (visited_keys[pos] != 0) {
+        if (visited_keys[pos] == bucket + 1) return true;
+        pos = (pos + 1) & (kVisitedSlots - 1);
+      }
+      return false;
+    };
     queue[tail++] = SearchNode{first, -1, 0};
-    if (second != first) queue[tail++] = SearchNode{second, -1, 0};
+    mark_visited(first);
+    if (second != first) {
+      queue[tail++] = SearchNode{second, -1, 0};
+      mark_visited(second);
+    }
 
     while (head < tail) {
       const uint32_t node_index = head++;
@@ -532,14 +564,8 @@ class Cuckoo32Core {
         const uint32_t occupied = LoadSlot(source);
         const uint64_t alternate =
             AlternateBucket(bucket, Traits::HintOf(occupied));
-        bool visited = false;
-        for (uint32_t n = 0; n < tail; ++n) {
-          if (queue[n].bucket == alternate) {
-            visited = true;
-            break;
-          }
-        }
-        if (visited || tail == queue.size()) continue;
+        if (is_visited(alternate) || tail == queue.size()) continue;
+        mark_visited(alternate);
         const uint32_t child = tail;
         queue[tail++] = SearchNode{alternate, static_cast<int32_t>(node_index),
                                    source};

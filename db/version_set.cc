@@ -1907,6 +1907,40 @@ void Version::AddIterators(const ReadOptions& read_options,
   }
 }
 
+void Version::AddLazyLevelIterator(
+    const ReadOptions& read_options, const FileOptions& soptions,
+    MergeIteratorBuilder* merge_iter_builder,
+    const std::vector<FileMetaData*>& files, int level,
+    bool allow_unprepared_value) {
+  if (files.empty()) {
+    return;
+  }
+  auto* arena = merge_iter_builder->GetArena();
+  // LevelFilesBrief + FdWithKeyRange array on the merge builder arena: both
+  // must outlive the LevelIterator, which reads the brief on every seek.
+  void* mem = arena->AllocateAligned(sizeof(LevelFilesBrief) +
+                                     files.size() * sizeof(FdWithKeyRange));
+  auto* brief = new (mem) LevelFilesBrief();
+  brief->num_files = files.size();
+  brief->files = reinterpret_cast<FdWithKeyRange*>(
+      static_cast<char*>(mem) + sizeof(LevelFilesBrief));
+  for (size_t i = 0; i < files.size(); i++) {
+    new (&brief->files[i]) FdWithKeyRange(
+        files[i]->fd, files[i]->smallest.Encode(), files[i]->largest.Encode(),
+        files[i]);
+  }
+  auto* mem2 = arena->AllocateAligned(sizeof(LevelIterator));
+  auto* level_iter = new (mem2) LevelIterator(
+      cfd_->table_cache(), read_options, soptions,
+      cfd_->internal_comparator(), brief,
+      mutable_cf_options_.prefix_extractor, should_sample_file_read(),
+      cfd_->internal_stats()->GetFileReadHist(level),
+      TableReaderCaller::kUserIterator, IsFilterSkipped(level), level,
+      /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
+      allow_unprepared_value, /*range_tombstone_iter_ptr_=*/nullptr);
+  merge_iter_builder->AddIterator(level_iter);
+}
+
 void Version::AddIteratorsForLevel(const ReadOptions& read_options,
                                    const FileOptions& soptions,
                                    MergeIteratorBuilder* merge_iter_builder,

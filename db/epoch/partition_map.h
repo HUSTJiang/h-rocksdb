@@ -51,6 +51,15 @@ class PartitionMap {
   // rule. When set, the route key it produces drives AssignBottom(), the
   // stage ranges and the hash-mode stage partitions.
   const EpochRouteRouter* route_router() const { return route_router_.get(); }
+
+  // True when the router takes over route assignment (table hash): route ids
+  // are no longer key-ordered, so interval/span inference is unsound and
+  // callers must use single-route probes or conservative all-route handling
+  // (docs/epoch_gaussdb_single_table_read_design.md sections 4.3/5).
+  bool route_assignment_overridden() const {
+    return route_router_ != nullptr &&
+           route_router_->overrides_route_assignment();
+  }
   const std::string& route_router_name() const { return route_router_name_; }
 
   // Number of bottom ranges = f^H.
@@ -77,6 +86,15 @@ class PartitionMap {
   // Stage-local path of a stable route (slab_enhance.md section 2.1):the
   // stage-s partition containing route_id (both modes: route_id / f^(H-s)).
   uint64_t PathForRoute(uint64_t route_id, uint32_t stage) const;
+
+  // Single-route range probe for the GaussDB no-cross-table contract
+  // (docs/epoch_gaussdb_single_table_read_design.md section 5). Returns true
+  // and writes the unique route when the router declares
+  // range_ops_are_single_route() and both endpoints carry byte-identical
+  // route keys (same (db_id, table_id)). Callers treat false as "use the
+  // generic cross-route fallback".
+  bool SingleRouteRange(const Slice& begin, const Slice& end,
+                        uint64_t* route) const;
 
   const KeyRange& BottomRange(uint64_t id) const {
     assert(id < BottomRangeCount());

@@ -21,6 +21,8 @@
 #include "db/epoch/epoch_engine.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -789,6 +791,54 @@ Status EpochFlushContext::Impl::BuildAndStage(
   // appear here.
   std::map<uint64_t, std::vector<RouteTombstone>> route_tombs;
   for (const auto& raw : raw_tombs) {
+    // GaussDB no-cross-table contract: both endpoints carry the same route
+    // key, so the tombstone clips to exactly one route. Ordered routers keep
+    // the boundary clipping; table-hash routers have no key-range boundaries
+    // and keep the real endpoints. The generic span loop below remains the
+    // fallback for non-GaussDB routers, unbounded tombstones and contract
+    // violations. docs/epoch_gaussdb_single_table_read_design.md section 5
+    // (O3).
+    if (!raw.start.empty() && !raw.end.empty()) {
+      uint64_t single_route = 0;
+      if (map_copy.SingleRouteRange(Slice(raw.start), Slice(raw.end),
+                                    &single_route)) {
+        RouteTombstone tomb;
+        if (map_copy.mode() == PathAssignmentMode::kOrderedPrefix) {
+          const KeyRange& kr = map_copy.BottomRange(single_route);
+          const std::string start_route =
+              map_copy.RouteKeyFor(Slice(raw.start)).ToString();
+          const std::string end_route =
+              map_copy.RouteKeyFor(Slice(raw.end)).ToString();
+          const bool left_open =
+              kr.has_smallest &&
+              Slice(start_route).compare(Slice(kr.smallest)) <= 0;
+          const bool right_open =
+              kr.has_largest &&
+              Slice(end_route).compare(Slice(kr.largest_exclusive)) >= 0;
+          if (!left_open) tomb.start = raw.start;
+          if (!right_open) tomb.end = raw.end;
+        } else {
+          tomb.start = raw.start;
+          tomb.end = raw.end;
+        }
+        tomb.seqno = raw.seq;
+        route_tombs[single_route].push_back(std::move(tomb));
+        continue;
+      }
+    }
+    if (map_copy.route_assignment_overridden()) {
+      // Table-hash fallback for a contract violation (cross-table range):
+      // store the unclipped tombstone on every route. DeleteRange removes
+      // every key in [begin,end) regardless of table, so this is correct.
+      RouteTombstone tomb;
+      if (!raw.start.empty()) tomb.start = raw.start;
+      if (!raw.end.empty()) tomb.end = raw.end;
+      tomb.seqno = raw.seq;
+      for (uint64_t r = 0; r < route_count; ++r) {
+        route_tombs[r].push_back(tomb);
+      }
+      continue;
+    }
     uint64_t first = 0;
     uint64_t last = route_count;
     if (!raw.start.empty()) {
@@ -3103,6 +3153,16 @@ Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
   };
   epoch::LiveSstSideBlocks source(std::move(cached));
 
+  // Releases reclaim claims of candidates that will never be published.
+  auto release_reclaimed = [&](std::vector<RouteSuiteCandidate>* list) {
+    if (sideblock_registry_ == nullptr || list == nullptr) return;
+    for (const auto& item : *list) {
+      if (!item.reclaimed_files.empty()) {
+        sideblock_registry_->ConsumeClaims(item.route, item.reclaimed_files);
+      }
+    }
+  };
+
   for (const auto& entry : request.sources) {
     const uint64_t route = entry.first;
     RouteSuiteCandidate candidate;
@@ -3121,7 +3181,10 @@ Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
     // reported, never guessed around.
     Status ls = source.LoadRoute(route, entry.second, request.range_only_files,
                                  &collected);
-    if (!ls.ok()) return ls;
+    if (!ls.ok()) {
+      release_reclaimed(out);
+      return ls;
+    }
     if (collected.point_evidence_lost) {
       // Unusable point evidence. The caller keeps the old projection (or the
       // route-local fallback) and must not publish a guessed owner image.
@@ -3129,6 +3192,70 @@ Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
       continue;
     }
     candidate.range_gap = candidate.range_gap || collected.range_gap;
+    // Step 2b (capacity monitor recovery): a dirty identity section is point
+    // evidence that a previous build could not seal with a handle (namespace
+    // exhaustion) or a compaction output with no resident witness. A fresh
+    // rebuild is exactly the moment to reclaim it: if the route's namespace
+    // now has a free handle for this file, the records re-enter the build as
+    // ordinary point evidence. Files that still cannot claim stay dirty and
+    // the route keeps serving them through the route-local fallback.
+    if (sideblock_registry_ != nullptr) {
+      for (auto& input : collected.inputs) {
+        bool has_dirty = false;
+        for (const auto& section : input.side_sections) {
+          if (section.kind == kRouteSideDirtyIdentity &&
+              !section.dirty.empty()) {
+            has_dirty = true;
+            break;
+          }
+        }
+        if (!has_dirty) continue;
+        // Reclaimed records become point evidence of the same file, so they
+        // must merge into that file's single point section; the builder
+        // rejects duplicate side section kinds (and a compaction output may
+        // legitimately carry a resolved point section plus a dirty one).
+        std::vector<RouteSideSection> merged;
+        merged.reserve(input.side_sections.size());
+        size_t point_index = input.side_sections.size();  // "none yet"
+        for (auto& section : input.side_sections) {
+          if (section.kind == kRouteSidePoint5B &&
+              point_index == input.side_sections.size()) {
+            merged.push_back(std::move(section));
+            point_index = merged.size() - 1;
+            continue;
+          }
+          if (section.kind != kRouteSideDirtyIdentity ||
+              section.dirty.empty()) {
+            merged.push_back(std::move(section));
+            continue;
+          }
+          const Handle h = sideblock_registry_->ClaimHandleForRebuild(
+              input.file_number, route);
+          if (h == kHandleNull) {
+            // Namespace still exhausted: keep the section dirty verbatim.
+            merged.push_back(std::move(section));
+            continue;
+          }
+          if (point_index == input.side_sections.size()) {
+            RouteSideSection point;
+            point.route = route;
+            point.kind = kRouteSidePoint5B;
+            point.complete = true;
+            merged.push_back(std::move(point));
+            point_index = merged.size() - 1;
+          }
+          RouteSideSection& target = merged[point_index];
+          target.points.reserve(target.points.size() + section.dirty.size());
+          for (const auto& record : section.dirty) {
+            RouteSidePointRecord point = record;
+            point.handle_code = EncodeHandleCode(h);
+            target.points.push_back(std::move(point));
+          }
+          candidate.reclaimed_files.push_back(input.file_number);
+        }
+        input.side_sections = std::move(merged);
+      }
+    }
     for (auto& input : collected.inputs) {
       input.capacity = candidate.required_capacity;
     }
@@ -3143,6 +3270,10 @@ Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
                                         cfd_->user_comparator());
     Status bs = builder.Build(collected.inputs, &projection);
     if (!bs.ok() || projection == nullptr) {
+      if (!candidate.reclaimed_files.empty()) {
+        sideblock_registry_->ConsumeClaims(route, candidate.reclaimed_files);
+        candidate.reclaimed_files.clear();
+      }
       out->push_back(std::move(candidate));
       continue;
     }
@@ -3167,6 +3298,26 @@ Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
   }
   return Status::OK();
 }
+
+namespace {
+// Live point evidence witness of a projection: the number of distinct point
+// identities its live source files carried at build time. `evidence_identities`
+// is exact for projections built after the field was introduced; for older
+// images, resident entries plus distinct failed pairs is a conservative lower
+// bound (two identities can share one failed pair), which is enough to keep
+// the capacity monitor growing a route whose tier is smaller than its
+// evidence.
+uint64_t ProjectionEvidence(const RouteProjection& projection) {
+  if (projection.evidence_identities != 0) {
+    return projection.evidence_identities;
+  }
+  uint64_t estimate = projection.live_point_entries();
+  if (projection.dirty_buckets != nullptr) {
+    estimate += projection.dirty_buckets->FailedPairCount();
+  }
+  return estimate;
+}
+}  // namespace
 
 bool EpochEngine::PreflightCandidate(
     const std::shared_ptr<const EpochSnapshot>& snapshot, uint64_t route,
@@ -3193,14 +3344,40 @@ bool EpochEngine::PreflightCandidate(
   // route whose current tier is 0 (evicted or fully untrusted) has no tier to
   // keep and falls back to the configured C0, exactly like a brand-new route.
   const uint64_t resident_capacity = st->projection->capacity;
+  const uint64_t c0 = route_states_->env().initial_capacity == 0
+                          ? 65536
+                          : route_states_->env().initial_capacity;
   if (is_grow) {
     out->build_capacity = route_states_->NextGrowCapacity(resident_capacity);
     if (out->build_capacity <= resident_capacity) return false;
-  } else {
-    const uint64_t c0 = route_states_->env().initial_capacity == 0
-                            ? 65536
-                            : route_states_->env().initial_capacity;
-    out->build_capacity = resident_capacity != 0 ? resident_capacity : c0;
+    return true;
+  }
+  out->build_capacity = resident_capacity != 0 ? resident_capacity : c0;
+  // Evidence-driven grow (P0: GaussDB single-route concentration). A
+  // partial/untrusted route whose live point evidence exceeds its committed
+  // tier cannot be repaired *at* that tier: the fresh builder would admit at
+  // most `capacity` identities and re-derive the same overflow on every
+  // pass, which is the capacity-monitor livelock. Grow one strict tier
+  // instead; the builder reclaims dirty sections while rebuilding, so each
+  // pass makes the evidence insertable, and the next monitor pass repeats
+  // until the evidence fits. Unlike a resident grow this is sourced entirely
+  // from live SST side blocks, so it does not require the source route to be
+  // point-fast or location-complete.
+  const uint64_t evidence = ProjectionEvidence(*st->projection);
+  if (evidence > out->build_capacity) {
+    out->is_grow = true;
+    // Jump straight to the smallest capacity tier that can hold the
+    // evidence. Each intermediate doubling pays a full multi-million-entry
+    // rebuild (the capacity monitor only re-plans after a publication), and
+    // the whole ladder dominated the single-route fill wall (P0).
+    uint64_t target = std::max(resident_capacity, c0);
+    while (target < evidence) {
+      const uint64_t next = route_states_->NextGrowCapacity(target);
+      if (next <= target) break;
+      target = next;
+    }
+    out->build_capacity = target;
+    if (out->build_capacity <= std::max(resident_capacity, c0)) return false;
   }
   return true;
 }
@@ -3381,6 +3558,11 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
       // Stale generation or failed Manifest write: the candidate is never
       // published and the build reservation is released here (the hook never
       // promotes it to resident on a rolled-back batch).
+      if (sideblock_registry_ != nullptr &&
+          !candidates.front().reclaimed_files.empty()) {
+        sideblock_registry_->ConsumeClaims(
+            job->route, candidates.front().reclaimed_files);
+      }
       if (job->reservation != nullptr && capacity_ != nullptr &&
           job->reservation->account() == CapacityAccount::kBuild) {
         capacity_->ReleaseBuild(job->reservation.get());
@@ -3390,6 +3572,14 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
       return false;
     }
     job->reservation.reset();
+    // The public locator now owns every reclaimed handle: the outstanding
+    // claim has done its job (it kept concurrent writers off these handles
+    // until the rebuilt projection installed).
+    if (sideblock_registry_ != nullptr &&
+        !candidates.front().reclaimed_files.empty()) {
+      sideblock_registry_->ConsumeClaims(job->route,
+                                         candidates.front().reclaimed_files);
+    }
     SuperVersionContext sv_context(/*create_superversion=*/true);
     db_->InstallSuperVersionAndScheduleWork(cfd_, &sv_context, moptions);
     sv_context.Clean();
@@ -3401,6 +3591,14 @@ bool EpochEngine::BuildAndPublishRebuildJob(RouteRebuildJob* job) {
     return true;
   }
 
+  if (sideblock_registry_ != nullptr) {
+    for (const auto& candidate : candidates) {
+      if (!candidate.reclaimed_files.empty()) {
+        sideblock_registry_->ConsumeClaims(candidate.route,
+                                           candidate.reclaimed_files);
+      }
+    }
+  }
   if (job->reservation != nullptr && capacity_ != nullptr &&
       job->reservation->account() == CapacityAccount::kBuild) {
     capacity_->ReleaseBuild(job->reservation.get());
@@ -3520,7 +3718,12 @@ void EpochEngine::ProcessShrinkHints(
         continue;
       }
     }
-    const uint64_t live = st->projection->live_point_entries();
+    // Every live-evidence witness participates in the shrink trigger: a
+    // projection whose build-time evidence exceeded its tier must never be
+    // halved merely because the resident count was capped by that tier (P0).
+    const uint64_t live =
+        std::max(st->projection->live_point_entries(),
+                 ProjectionEvidence(*st->projection));
     const uint64_t current_capacity = st->projection->capacity;
     const uint64_t c0 = route_states_->env().initial_capacity;
     if (current_capacity <= c0 || live * 100 >= current_capacity * 35) {
@@ -3751,6 +3954,18 @@ void EpochEngine::RunCapacityMonitorOnce() {
     if (!is_candidate) {
       continue;  // candidate bookkeeping only tracks real candidates
     }
+    if (trust != RouteTrustState::kAvailable) {
+      // P0 no-progress guard: a repair that could not reduce the failed-pair
+      // population on this exact evidence generation must not be retried
+      // until new files or patches move the generation. Otherwise a route
+      // whose dirty sections cannot be reclaimed (namespace still exhausted)
+      // would keep the capacity monitor rebuilding forever.
+      const auto pg = repair_progress_.find(route);
+      if (pg != repair_progress_.end() && pg->second.exhausted &&
+          pg->second.generation == st->generation) {
+        continue;
+      }
+    }
     still_candidates.push_back(route);
     {
       std::lock_guard<std::mutex> cl(capacity_mu_);
@@ -3838,7 +4053,45 @@ void EpochEngine::RunCapacityMonitorOnce() {
     job_copy = std::move(it->second);
     rebuild_jobs_.erase(it);
   }
-  BuildAndPublishRebuildJob(&job_copy);
+  const bool published = BuildAndPublishRebuildJob(&job_copy);
+  // P0 no-progress verdict. The fresh builder is deterministic for an
+  // unchanged route generation and target tier, so once a published build
+  // has admitted every identity it can insert at its tier, a same-tier
+  // repair reproduces the same image; residual failed pairs only clear when
+  // compaction rewrites the sources (which moves the generation). Mark such
+  // a route exhausted so the capacity monitor cannot livelock on it.
+  // Deliberately *not* exhausted:
+  //   - overflow still pending (evidence above the tier): the next pass must
+  //     keep growing;
+  //   - a build that admitted no evidence at all: the published locator may
+  //     have just freed the handle namespace, so an immediate rebuild can
+  //     reclaim what this one could not.
+  // Shrinks move the tier, so any earlier verdict is stale.
+  if (job_copy.kind != RouteRebuildJob::Kind::kShrink) {
+    auto after = current_snapshot();
+    const RouteState* after_state =
+        after != nullptr ? after->route_state(best_route) : nullptr;
+    if (published && after_state != nullptr &&
+        after_state->projection != nullptr) {
+      uint64_t post_failed_pairs = 0;
+      if (after_state->projection->dirty_buckets != nullptr) {
+        post_failed_pairs =
+            after_state->projection->dirty_buckets->FailedPairCount();
+      }
+      const bool overflow_pending =
+          ProjectionEvidence(*after_state->projection) >
+          after_state->projection->capacity;
+      const bool no_insertable_evidence =
+          after_state->projection->evidence_identities == 0 &&
+          after_state->projection->live_point_entries() == 0;
+      RepairProgress& progress = repair_progress_[best_route];
+      progress.generation = after_state->generation;
+      progress.exhausted = !overflow_pending && !no_insertable_evidence &&
+                           post_failed_pairs > 0;
+    }
+  } else {
+    repair_progress_.erase(best_route);
+  }
 }
 
 EpochEngineMetrics EpochEngine::GetMetrics() const {
@@ -3869,6 +4122,10 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       metrics_.get_fallback_sst_probes.load(std::memory_order_relaxed);
   out.get_bottom_sst_probes =
       metrics_.get_bottom_sst_probes.load(std::memory_order_relaxed);
+  out.route_local_iter =
+      metrics_.route_local_iter.load(std::memory_order_relaxed);
+  out.route_local_pruned_files =
+      metrics_.route_local_pruned_files.load(std::memory_order_relaxed);
   out.trust_loss_insert_failure =
       metrics_.trust_loss_insert_failure.load(std::memory_order_relaxed);
   out.trust_loss_dirty_threshold =
@@ -3974,6 +4231,25 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
 // ---------------------------------------------------------------------
 // Read path
 // ---------------------------------------------------------------------
+
+bool EpochEngine::ResolveSingleRouteRange(const ReadOptions& read_options,
+                                          uint64_t* route) const {
+  if (route == nullptr || partition_map_.BottomRangeCount() == 0) {
+    return false;
+  }
+  static const bool disabled = getenv("EPOCH_DISABLE_ROUTE_LOCAL_ITER") != nullptr;
+  if (disabled) return false;  // A/B measurement knob for the T1 fast path
+  const Slice* lower = read_options.iterate_lower_bound;
+  const Slice* upper = read_options.iterate_upper_bound;
+  if (lower == nullptr || upper == nullptr || lower->empty() ||
+      upper->empty()) {
+    // A one-sided bound cannot prove the scan stays inside one route: the
+    // open side may cross route boundaries (ordered mode) or span tables
+    // (table-hash mode). The full merge stays the correct fallback.
+    return false;
+  }
+  return partition_map_.SingleRouteRange(*lower, *upper, route);
+}
 
 Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
                         SequenceNumber snapshot, bool is_latest,
@@ -5868,9 +6144,19 @@ void EpochEngine::FinalizeTaskRun(CompactionTask* task) {
     ref.largest_seqno = meta->fd.largest_seqno;
     ref.smallest_internal_key = meta->smallest.Encode().ToString();
     ref.largest_internal_key = meta->largest.Encode().ToString();
-    ref.epoch_number = task->single_pass
-                           ? task->single_pass_epoch_number
-                           : meta->epoch_number;
+    if (task->single_pass) {
+      // Table-hash routes are not key-ordered, so outputs of one task may
+      // overlap in user-key space. The Version consistency check requires
+      // same-epoch L0 files to be disjoint; give every hash-mode output its
+      // own epoch (each key still lands in exactly one output, so the
+      // relative order of the outputs is immaterial).
+      ref.epoch_number =
+          partition_map_.route_assignment_overridden()
+              ? cfd_->NewEpochNumber()
+              : task->single_pass_epoch_number;
+    } else {
+      ref.epoch_number = meta->epoch_number;
+    }
     ref.logical_level = leaf.first;
     ref.logical_partition = leaf.second;
     meta->epoch_logical_level = leaf.first;
@@ -6955,10 +7241,28 @@ Status EpochEngine::Recover() {
     if (ref.smallest_internal_key.empty() || ref.largest_internal_key.empty()) {
       return true;
     }
-    const uint64_t lo = partition_map_.AssignBottom(
-        ExtractUserKey(Slice(ref.smallest_internal_key)));
-    const uint64_t hi = partition_map_.AssignBottom(
-        ExtractUserKey(Slice(ref.largest_internal_key)));
+    const Slice smallest_user =
+        ExtractUserKey(Slice(ref.smallest_internal_key));
+    const Slice largest_user =
+        ExtractUserKey(Slice(ref.largest_internal_key));
+    // GaussDB no-cross-table contract: same route key on both bounds means
+    // the file covers exactly one route. docs/epoch_gaussdb_single_table_read_design.md
+    // section 5 (O4).
+    uint64_t single_route = 0;
+    if (partition_map_.SingleRouteRange(smallest_user, largest_user,
+                                        &single_route)) {
+      *first = single_route;
+      *last = single_route;
+      return true;
+    }
+    // A route-assignment-overriding (table-hash) router is not key-ordered:
+    // the id interval between the two bounds says nothing about coverage, so
+    // the only sound span is "every route" (conservative).
+    if (partition_map_.route_assignment_overridden()) {
+      return true;
+    }
+    const uint64_t lo = partition_map_.AssignBottom(smallest_user);
+    const uint64_t hi = partition_map_.AssignBottom(largest_user);
     *first = std::min(lo, hi);
     *last = std::min(std::max(lo, hi), route_count - 1);
     return true;

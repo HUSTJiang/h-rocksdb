@@ -104,6 +104,17 @@ class EpochSideBlockRegistry : public RouteSideCollectorResolver {
   // above every adopted handle).
   void NoteAdopted(uint64_t route, Handle handle);
 
+  // ---- rebuild-time reclaim (capacity monitor recovery) ----
+
+  // Claims (or returns the already held) exclusive handle of a live file at
+  // fresh-rebuild time, so a `kRouteSideDirtyIdentity` section sealed under
+  // namespace exhaustion can be re-admitted as point evidence. Returns
+  // kHandleNull when the route namespace is still exhausted; the caller
+  // keeps those records dirty. The claim stays outstanding (excluding the
+  // handle from concurrent writers) until the caller consumes it after
+  // publishing the rebuilt projection, or releases it after a failed build.
+  Handle ClaimHandleForRebuild(uint64_t file_number, uint64_t route);
+
  private:
   // Claims the lowest free handle for a file/route pair above the route's
   // recovery floor.

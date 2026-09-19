@@ -1987,15 +1987,6 @@ struct SuperVersionHandle {
   bool background_purge;
 };
 
-// The epoch iterator branch builds temporary FileMetaData copies to call
-// TableCache::NewIterator. The copies live in a heap vector owned by the
-// returned iterator so that the InternalKeys they own (and any other heap
-// members) are released when the iterator is destroyed instead of being
-// leaked by the arena.
-static void DeleteFileMetaCopies(void* arg1, void* /*arg2*/) {
-  delete static_cast<std::vector<FileMetaData>*>(arg1);
-}
-
 static void CleanupSuperVersionHandle(void* arg1, void* /*arg2*/) {
   SuperVersionHandle* sv_handle = reinterpret_cast<SuperVersionHandle*>(arg1);
 
@@ -2054,7 +2045,6 @@ InternalIterator* DBImpl::NewInternalIterator(
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
   std::vector<EpochRangeFilteredIterator::Tombstone> epoch_tombstones;
-  std::vector<FileMetaData>* meta_copies = nullptr;
   // Collect iterator for mutable memtable
   auto mem_iter = super_version->mem->NewIterator(read_options, arena);
   Status s;
@@ -2090,40 +2080,108 @@ InternalIterator* DBImpl::NewInternalIterator(
         // The full physical history is merged here; the seq-aware wrapper
         // below applies Epoch tombstones, which preserves snapshot
         // correctness across scatter/sink rewrites.
-        std::set<uint64_t> files;
         std::set<uint64_t> tombstone_only_files;
-        {
-          // Use the snapshot pinned by this SuperVersion: it is committed
-          // together with the Version whose files are iterated below, so the
-          // tombstone set and the physical file set always come from one
-          // atomic install (docs/epoch_simple_unified_design.md section 8).
-          const std::shared_ptr<const epoch::EpochSnapshot>& snapshot =
-              super_version->epoch_snapshot;
-          if (snapshot != nullptr) {
-            for (const auto& fn : snapshot->TombstoneSsts()) {
-              tombstone_only_files.insert(fn.file_number);
+        // Use the snapshot pinned by this SuperVersion: it is committed
+        // together with the Version whose files are iterated below, so the
+        // tombstone set and the physical file set always come from one
+        // atomic install (docs/epoch_simple_unified_design.md section 8).
+        const std::shared_ptr<const epoch::EpochSnapshot>& snapshot =
+            super_version->epoch_snapshot;
+        // T1 route-local scan fast path: when both iterate bounds resolve to
+        // exactly one route and that route's range evidence is complete, the
+        // merge only needs that route's physical files (GaussDB single-table
+        // scans). Every other case keeps the full-history merge.
+        bool route_local = false;
+        uint64_t route_local_id = 0;
+        if (snapshot != nullptr &&
+            epoch_engine_->ResolveSingleRouteRange(read_options,
+                                                   &route_local_id) &&
+            snapshot->read_view(route_local_id).range_complete) {
+          route_local = true;
+          // Files without epoch lane metadata (legacy/native SSTs) cannot be
+          // attributed to a route: any one of them forces the full merge.
+          for (int level = 0;
+               level < super_version->current->storage_info()->num_levels() &&
+               route_local;
+               ++level) {
+            for (const auto* f :
+                 super_version->current->storage_info()->LevelFiles(level)) {
+              if (f->epoch_logical_level == INT32_MIN) {
+                route_local = false;
+                break;
+              }
             }
           }
         }
-        std::map<uint64_t, FileMetaData> physical_meta;
+        if (snapshot != nullptr) {
+          for (const auto& fn : snapshot->TombstoneSsts()) {
+            tombstone_only_files.insert(fn.file_number);
+          }
+        }
+        // Kept files are referenced, not copied: the SuperVersion pinned for
+        // this iterator's lifetime keeps the Version (and its immutable
+        // FileMetaData) alive, exactly like Version::AddIterators relies on.
+        std::vector<FileMetaData*> kept_files;
+        const uint32_t route_local_levels =
+            snapshot != nullptr ? snapshot->num_levels() : 0;
+        // P4 bound pruning: the route-local scan serves keys inside
+        // [lower, upper) only (DBIter clamps seek targets to the bounds and
+        // stops at them, and this fast path requires both bounds). A file
+        // whose key span does not intersect that window can contribute no
+        // key, point or range tombstone, so it is skipped before any table
+        // reader or range-tombstone block is touched. This is what keeps a
+        // single-route scan from eagerly merging every route file.
+        const bool prune_by_bounds = route_local;
+        const Slice prune_lower =
+            prune_by_bounds ? *read_options.iterate_lower_bound : Slice();
+        const Slice prune_upper =
+            prune_by_bounds ? *read_options.iterate_upper_bound : Slice();
+        const Comparator* prune_ucmp = cfd->user_comparator();
+        uint64_t pruned_files = 0;
         for (int level = 0;
              level < super_version->current->storage_info()->num_levels();
              ++level) {
           for (const auto* f :
                super_version->current->storage_info()->LevelFiles(level)) {
-            physical_meta.emplace(f->fd.GetNumber(), *f);
-            files.insert(f->fd.GetNumber());
-          }
-        }
-        if (!read_options.ignore_range_deletions) {
-          for (uint64_t fn : files) {
-            auto pm = physical_meta.find(fn);
-            if (pm == physical_meta.end()) {
+            if (route_local && !tombstone_only_files.count(f->fd.GetNumber())) {
+              const int32_t logical = f->epoch_logical_level;
+              // The precondition pass above proved lane metadata exists.
+              assert(logical != INT32_MIN);
+              if (static_cast<uint32_t>(logical) < route_local_levels) {
+                // Stage file: its build-time lane is the route's ancestor at
+                // this logical level.
+                if (f->epoch_logical_partition !=
+                    epoch_engine_->partition_map().PathForRoute(
+                        route_local_id, static_cast<uint32_t>(logical))) {
+                  continue;
+                }
+              } else if (f->epoch_logical_partition != route_local_id) {
+                // Bottom file: the lane is the route itself.
+                continue;
+              }
+            }
+            const Slice file_smallest = f->smallest.Encode();
+            const Slice file_largest = f->largest.Encode();
+            if (prune_by_bounds && !file_smallest.empty() &&
+                !file_largest.empty() &&
+                (prune_ucmp->Compare(ExtractUserKey(file_largest),
+                                     prune_lower) < 0 ||
+                 prune_ucmp->Compare(ExtractUserKey(file_smallest),
+                                     prune_upper) >= 0)) {
+              ++pruned_files;
               continue;
             }
+            kept_files.push_back(const_cast<FileMetaData*>(f));
+          }
+        }
+        if (route_local) {
+          epoch_engine_->CountRouteLocalIter();
+        }
+        if (!read_options.ignore_range_deletions) {
+          for (FileMetaData* meta : kept_files) {
             std::unique_ptr<FragmentedRangeTombstoneIterator> rit;
             Status rs = cfd->table_cache()->GetRangeTombstoneIterator(
-                read_options, cfd->internal_comparator(), pm->second, &rit);
+                read_options, cfd->internal_comparator(), *meta, &rit);
             if (!rs.ok()) {
               s = rs;
               break;
@@ -2140,42 +2198,91 @@ InternalIterator* DBImpl::NewInternalIterator(
             }
           }
         }
-        meta_copies = new std::vector<FileMetaData>();
-        meta_copies->reserve(files.size());
-        for (uint64_t fn : files) {
-          auto pm = physical_meta.find(fn);
-          if (pm == physical_meta.end()) continue;
-          InternalIterator* point_iter;
-          if (tombstone_only_files.count(fn) != 0) {
-            // The file holds no point keys; its tombstones are applied by the
-            // seq-aware wrapper below. Do not build a table iterator that
-            // would never be read.
-            point_iter =
-                NewEmptyInternalIterator<Slice>(merge_iter_builder.GetArena());
-          } else {
-            meta_copies->emplace_back(pm->second);
-            FileMetaData* meta = &meta_copies->back();
-            point_iter = cfd->table_cache()->NewIterator(
-                read_options, file_options_, cfd->internal_comparator(), *meta,
-                /*range_del_agg=*/nullptr,
-                cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
-                cfd->internal_stats()->GetFileReadHist(0),
-                TableReaderCaller::kUserIterator, merge_iter_builder.GetArena(),
-                /*skip_filters=*/false, /*level=*/0,
-                /*max_file_size_for_l0_meta_pin=*/0,
-                /*smallest_compaction_key=*/nullptr,
-                /*largest_compaction_key=*/nullptr, allow_unprepared_value,
-                nullptr);
-          }
+        auto add_eager_point_iter = [&](FileMetaData* meta) {
+          InternalIterator* point_iter = cfd->table_cache()->NewIterator(
+              read_options, file_options_, cfd->internal_comparator(), *meta,
+              /*range_del_agg=*/nullptr,
+              cfd->GetLatestMutableCFOptions()->prefix_extractor, nullptr,
+              cfd->internal_stats()->GetFileReadHist(0),
+              TableReaderCaller::kUserIterator, merge_iter_builder.GetArena(),
+              /*skip_filters=*/false, /*level=*/0,
+              /*max_file_size_for_l0_meta_pin=*/0,
+              /*smallest_compaction_key=*/nullptr,
+              /*largest_compaction_key=*/nullptr, allow_unprepared_value,
+              nullptr);
           if (read_options.ignore_range_deletions) {
             merge_iter_builder.AddIterator(point_iter);
           } else {
             merge_iter_builder.AddPointAndTombstoneIterator(point_iter,
                                                              nullptr);
           }
+        };
+        // P4b lazy bottom lane (docs section 11.7): a route's bottom files are
+        // sorted and pairwise disjoint, so they can be served by one lazy
+        // concatenating iterator that opens a single table per seek instead of
+        // eagerly opening every file that intersects [lower, upper). Stage
+        // lanes (files of the route's ancestors, possibly several overlapping
+        // files per logical level) keep the eager merge.
+        std::vector<FileMetaData*> route_bottom_files;
+        for (FileMetaData* meta : kept_files) {
+          const uint64_t fn = meta->fd.GetNumber();
+          if (tombstone_only_files.count(fn) != 0) {
+            // The file holds no point keys; its tombstones are applied by the
+            // seq-aware wrapper below. Do not build a table iterator that
+            // would never be read.
+            InternalIterator* point_iter =
+                NewEmptyInternalIterator<Slice>(merge_iter_builder.GetArena());
+            if (read_options.ignore_range_deletions) {
+              merge_iter_builder.AddIterator(point_iter);
+            } else {
+              merge_iter_builder.AddPointAndTombstoneIterator(point_iter,
+                                                               nullptr);
+            }
+            continue;
+          }
+          if (route_local &&
+              static_cast<uint32_t>(meta->epoch_logical_level) >=
+                  route_local_levels) {
+            route_bottom_files.push_back(meta);
+            continue;
+          }
+          add_eager_point_iter(meta);
+        }
+        if (route_local && !route_bottom_files.empty()) {
+          bool lazy_bottom = route_bottom_files.size() >= 2;
+          if (lazy_bottom) {
+            const InternalKeyComparator& icmp = cfd->internal_comparator();
+            std::sort(route_bottom_files.begin(), route_bottom_files.end(),
+                      [&icmp](const FileMetaData* a, const FileMetaData* b) {
+                        return icmp.Compare(a->smallest, b->smallest) < 0;
+                      });
+            // The concatenating iterator is only correct for a sorted,
+            // non-overlapping file list. User-key equality counts as an
+            // overlap: a shared boundary may still hide keys from either side.
+            for (size_t i = 1; i < route_bottom_files.size(); i++) {
+              if (prune_ucmp->Compare(
+                      ExtractUserKey(route_bottom_files[i]->smallest.Encode()),
+                      ExtractUserKey(
+                          route_bottom_files[i - 1]->largest.Encode())) <= 0) {
+                lazy_bottom = false;
+                break;
+              }
+            }
+          }
+          if (lazy_bottom) {
+            super_version->current->AddLazyLevelIterator(
+                read_options, file_options_, &merge_iter_builder,
+                route_bottom_files, /*level=*/0, allow_unprepared_value);
+          } else {
+            for (FileMetaData* meta : route_bottom_files) {
+              add_eager_point_iter(meta);
+            }
+          }
+        }
+        if (route_local) {
+          epoch_engine_->CountRouteLocalPrunedFiles(pruned_files);
         }
         if (!s.ok()) {
-          delete meta_copies;
           CleanupSuperVersion(super_version);
           return NewErrorInternalIterator<Slice>(s, arena);
         }
@@ -2200,9 +2307,6 @@ InternalIterator* DBImpl::NewInternalIterator(
         read_options.background_purge_on_iterator_cleanup ||
             immutable_db_options_.avoid_unnecessary_blocking_io);
     internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
-    if (meta_copies != nullptr) {
-      internal_iter->RegisterCleanup(&DeleteFileMetaCopies, meta_copies, nullptr);
-    }
 
     return internal_iter;
   } else {
@@ -3360,19 +3464,43 @@ Status DBImpl::MultiGetImpl(
     }
   }
 
-  // The epoch engine routes point reads through its own Get; the batched
-  // MultiGet shortcuts bypass it, so fall back to per-key GetImpl. GetImpl
-  // routes each key to the epoch engine or the standard path per CF.
-  if (epoch_engine_ != nullptr) {
+  // Epoch-Slab engine route: point reads of the managed column family go
+  // through the engine with the batch's pinned SuperVersion, mirroring
+  // DBImpl::MultiGet's per-key epoch route. Calling GetImpl here would
+  // re-enter the thread-local SuperVersion cache while this batch already
+  // holds its pin: debug builds abort on the kSVInUse assertion and release
+  // builds read a sentinel as a SuperVersion (P1: batched MultiGet
+  // segfault). Keys of other column families keep the standard batched path
+  // below.
+  if (epoch_engine_ != nullptr && num_keys != 0) {
+    bool all_epoch_cf = true;
     for (size_t i = start_key; i < start_key + num_keys; i++) {
-      KeyContext* kctx = (*sorted_keys)[i];
-      GetImplOptions get_impl_options;
-      get_impl_options.column_family = kctx->column_family;
-      get_impl_options.get_value = true;
-      get_impl_options.value = kctx->value;
-      *kctx->s = GetImpl(read_options, *(kctx->key), get_impl_options);
+      ColumnFamilyHandleImpl* cfh =
+          static_cast_with_check<ColumnFamilyHandleImpl>(
+              (*sorted_keys)[i]->column_family);
+      if (cfh->cfd() != epoch_engine_->column_family()) {
+        all_epoch_cf = false;
+        break;
+      }
     }
-    return Status::OK();
+    if (all_epoch_cf) {
+      const bool is_latest = read_options.snapshot == nullptr;
+      for (size_t i = start_key; i < start_key + num_keys; i++) {
+        KeyContext* kctx = (*sorted_keys)[i];
+        if (kctx->value == nullptr || kctx->columns != nullptr) {
+          *kctx->s = Status::NotSupported(
+              "epoch slab: wide columns are not supported");
+          continue;
+        }
+        const uint64_t t_epoch_mget =
+            ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
+        *kctx->s = epoch_engine_->Get(read_options, super_version, snapshot,
+                                      is_latest, *(kctx->key), kctx->value,
+                                      callback);
+        ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_mget);
+      }
+      return Status::OK();
+    }
   }
 
   // For each of the given keys, apply the entire "get" process as follows:

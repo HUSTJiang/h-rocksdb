@@ -24,6 +24,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -53,17 +54,16 @@ class DirtyBucketBitset {
       : words_((bucket_count + 63) / 64, 0), bucket_count_(bucket_count) {}
 
   // Marks both buckets of one failed candidate pair and records the pair.
-  // Repeated marks of the same pair count once.
+  // Repeated marks of the same pair count once. The distinct-pair bookkeeping
+  // is O(log n) per mark: a route under sustained capacity pressure can
+  // produce hundreds of thousands of failed pairs in one rebuild, and the
+  // previous linear dedupe made that rebuild O(n^2) (P0 livelock).
   void MarkPair(uint64_t b1, uint64_t b2) {
     Mark(b1);
     Mark(b2);
     const uint64_t low = b1 <= b2 ? b1 : b2;
     const uint64_t high = b1 <= b2 ? b2 : b1;
-    const std::pair<uint64_t, uint64_t> pair{low, high};
-    for (const auto& seen : failed_pairs_) {
-      if (seen == pair) return;
-    }
-    failed_pairs_.push_back(pair);
+    failed_pairs_.insert(std::pair<uint64_t, uint64_t>(low, high));
   }
 
   bool Test(uint64_t bucket) const {
@@ -107,8 +107,10 @@ class DirtyBucketBitset {
   }
 
   std::vector<uint64_t> words_;
-  // Bounded by the number of failed insertions, not by the key count.
-  std::vector<std::pair<uint64_t, uint64_t>> failed_pairs_;
+  // Bounded by the number of distinct failed insertion pairs, not by the key
+  // count. Ordered so repeated marks are O(log n) and pair iteration stays
+  // deterministic.
+  std::set<std::pair<uint64_t, uint64_t>> failed_pairs_;
   uint64_t bucket_count_;
 };
 
