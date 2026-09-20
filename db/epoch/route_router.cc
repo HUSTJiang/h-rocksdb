@@ -9,6 +9,7 @@
 #include "rocksdb/epoch_route_router.h"
 
 #include <cstdint>
+#include <cstring>
 
 #include "util/coding.h"
 #include "util/xxhash.h"
@@ -57,10 +58,10 @@ class GaussdbRouteRouter final : public EpochRouteRouter {
     const uint32_t table_end =
         options_.table_id_offset + options_.id_bytes;
     const uint32_t end = db_end > table_end ? db_end : table_end;
-    out->clear();
-    out->reserve(end);
-    for (uint32_t i = 0; i < end; i++) {
-      out->push_back(i < user_key.size() ? user_key[i] : '\0');
+    const size_t n = user_key.size() < end ? user_key.size() : end;
+    out->assign(end, '\0');
+    if (n != 0) {
+      memcpy(&(*out)[0], user_key.data(), n);
     }
   }
 

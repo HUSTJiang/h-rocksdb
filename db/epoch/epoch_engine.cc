@@ -320,11 +320,8 @@ struct GetState {
         icmp(&cfd->internal_comparator()),
         table_cache(cfd->table_cache()),
         prefix_extractor(&cfd->GetLatestMutableCFOptions()->prefix_extractor),
-        ro(read_opts),
-        snapshot(snapshot_seq),
-        key(user_key),
+        ro(&read_opts),
         value(value_slice),
-        callback(read_cb),
         lkey(user_key, snapshot_seq) {
     get_context.emplace(ucmp, /*merge_operator=*/nullptr, info_log, statistics,
                         GetContext::kNotFound, user_key, value_slice,
@@ -348,11 +345,11 @@ struct GetState {
   const InternalKeyComparator* icmp;
   TableCache* table_cache;
   const std::shared_ptr<const SliceTransform>* prefix_extractor;
-  ReadOptions ro;
-  SequenceNumber snapshot;
-  Slice key;
+  // The caller's ReadOptions outlives every GetState (it is a parameter of
+  // the Get/MultiGet entry points), so the hot path stores a pointer instead
+  // of copying the whole struct per Get. Nothing writes through it.
+  const ReadOptions* ro;
   PinnableSlice* value;
-  ReadCallback* callback;
   LookupKey lkey;
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
@@ -364,7 +361,7 @@ struct GetState {
     }
     const uint64_t t_sg = EpochGetProfMark();
     Status res = table_cache->Get(
-        ro, *icmp, f, lkey.internal_key(), &*get_context, *prefix_extractor,
+        *ro, *icmp, f, lkey.internal_key(), &*get_context, *prefix_extractor,
         /*file_read_hist=*/nullptr, skip_filters,
         /*level=*/0,
         /*max_file_size_for_l0_meta_pin=*/0);
@@ -572,7 +569,7 @@ std::string DebugMissDump(EpochEngine* engine, SuperVersion* sv,
     out += " cuckoo_handle=" + std::to_string(probe.handle);
     out += " cuckoo_n=" + std::to_string(rv.cuckoo->NumEntries());
     if (probe.handle != kHandleNull && rv.locator != nullptr &&
-        probe.handle < rv.locator->size()) {
+        probe.handle <= rv.locator->size()) {
       const HandleLocatorEntry& loc = rv.locator->Get(probe.handle);
       out += " loc_state=" + std::to_string(static_cast<int>(loc.state));
       out += " loc_file=" + std::to_string(loc.file_number);
@@ -615,11 +612,142 @@ std::string DebugMissDump(EpochEngine* engine, SuperVersion* sv,
         out += " live=" + std::to_string(f->fd.GetNumber()) + "(nl" +
                std::to_string(lvl) + ",el" +
                std::to_string(f->epoch_logical_level) + ",ep" +
-               std::to_string(f->epoch_logical_partition) + ")";
+               std::to_string(f->epoch_logical_partition) + ",epo" +
+               std::to_string(f->epoch_number) + ",seq" +
+               std::to_string(f->fd.smallest_seqno) + "-" +
+               std::to_string(f->fd.largest_seqno) + ")";
       }
     }
   }
   out += " trace:" + DumpRouteTrace(route);
+  return out;
+}
+
+std::string EpochEngine::DebugKeyState(SuperVersion* sv, const Slice& key) {
+  std::string out = DebugMissDump(this, sv, key);
+  if (sv == nullptr || sv->current == nullptr) return out;
+  const uint64_t dbg_route = partition_map_.AssignStableRoute(key);
+  uint16_t dbg_fp = 0;
+  uint16_t dbg_aux = 0;
+  {
+    SlabLookupKeyScratch scratch;
+    const Slice slab = scratch.Make(cfd_->GetID(), key);
+    const SlabKeyHash h = SlabHash(slab, options_.slab_hash_seed);
+    dbg_fp = HandleFingerprint(h.high64);
+    dbg_aux = HandleAuxBits(h.high64);
+    char buf[64];
+    snprintf(buf, sizeof(buf), " id=%04x/%04x key=", dbg_fp, dbg_aux);
+    out += buf;
+    out += key.ToString(true);
+  }
+  {
+    VersionStorageInfo* vstorage = sv->current->storage_info();
+    for (int lvl = 0; lvl < vstorage->num_levels(); ++lvl) {
+      for (FileMetaData* f : vstorage->LevelFiles(lvl)) {
+        if (f == nullptr) continue;
+        std::shared_ptr<const TableProperties> props;
+        Status ps = sv->current->GetTableProperties(&props, f);
+        if (!ps.ok() || props == nullptr) continue;
+        const auto pit =
+            props->user_collected_properties.find(kRouteSideBlockPropertyName);
+        if (pit == props->user_collected_properties.end()) {
+          out += " sb:f" + std::to_string(f->fd.GetNumber()) + "/none";
+          continue;
+        }
+        std::vector<RouteSideSection> sections;
+        ps = DecodeRouteSideBlock(Slice(pit->second), cfd_->GetID(),
+                                  f->fd.GetNumber(), *cfd_->user_comparator(),
+                                  &sections);
+        if (!ps.ok()) {
+          out += " sb:f" + std::to_string(f->fd.GetNumber()) + "/err";
+          continue;
+        }
+        std::string kinds;
+        bool found = false;
+        for (const auto& section : sections) {
+          if (section.route != dbg_route) continue;
+          if (section.kind == kRouteSidePoint5B) {
+            kinds += "P" + std::to_string(section.points.size());
+            for (const auto& rec : section.points) {
+              if (rec.fingerprint == dbg_fp && rec.aux == dbg_aux) {
+                out += " sb:f" + std::to_string(f->fd.GetNumber()) + "/h" +
+                       std::to_string(DecodeHandleCode(rec.handle_code));
+                found = true;
+              }
+            }
+          } else if (section.kind == kRouteSideRangeFragment) {
+            kinds += "R" + std::to_string(section.ranges.size());
+          } else if (section.kind == kRouteSideDirtyIdentity) {
+            kinds += "D" + std::to_string(section.dirty.size());
+            for (const auto& rec : section.dirty) {
+              if (rec.fingerprint == dbg_fp && rec.aux == dbg_aux) {
+                out += " sb:f" + std::to_string(f->fd.GetNumber()) + "/dirty";
+                found = true;
+              }
+            }
+          }
+        }
+        if (!found) {
+          out += " sb:f" + std::to_string(f->fd.GetNumber()) + "/-" + kinds;
+        }
+      }
+    }
+  }
+  {
+    const EpochSnapshot* snap = sv->epoch_snapshot.get();
+    if (snap != nullptr) {
+      const uint64_t route = partition_map_.AssignStableRoute(key);
+      const EpochSnapshot::RouteReadView& rv = snap->read_view(route);
+      if (rv.locator != nullptr) {
+        out += " locator:";
+        for (Handle h = 1; h <= rv.locator->size(); ++h) {
+          const HandleLocatorEntry& loc = rv.locator->Get(h);
+          out += " h" + std::to_string(h) + "->" +
+                 (loc.state == HandleLocatorState::kFile
+                      ? std::to_string(loc.file_number)
+                      : (loc.state == HandleLocatorState::kRetired ? "ret"
+                                                                   : "inv"));
+        }
+      }
+    }
+  }
+  VersionStorageInfo* vstorage = sv->current->storage_info();
+  const InternalKeyComparator& icmp = cfd_->internal_comparator();
+  const Comparator* ucmp = cfd_->user_comparator();
+  Arena arena;
+  ReadOptions ro;
+  ro.total_order_seek = true;
+  ro.fill_cache = false;
+  const LookupKey lkey(key, kMaxSequenceNumber);
+  for (int lvl = 0; lvl < vstorage->num_levels(); ++lvl) {
+    for (FileMetaData* f : vstorage->LevelFiles(lvl)) {
+      if (f == nullptr) continue;
+      const Slice smallest = ExtractUserKey(f->smallest.Encode());
+      const Slice largest = ExtractUserKey(f->largest.Encode());
+      if (ucmp->Compare(key, smallest) < 0 || ucmp->Compare(key, largest) > 0) {
+        continue;
+      }
+      ScopedArenaIterator it(cfd_->table_cache()->NewIterator(
+          ro, db_->file_options_for_compaction_, icmp, *f, nullptr, nullptr,
+          nullptr, nullptr, TableReaderCaller::kUserIterator, &arena, false, 0,
+          0, nullptr, nullptr, false));
+      it->Seek(lkey.internal_key());
+      while (it->Valid() &&
+             ucmp->Compare(ExtractUserKey(it->key()), key) == 0) {
+        ParsedInternalKey parsed;
+        if (ParseInternalKey(it->key(), &parsed, false).ok()) {
+          out += " ver:f" + std::to_string(f->fd.GetNumber()) + "/l" +
+                 std::to_string(lvl) + "/el" +
+                 std::to_string(f->epoch_logical_level) + "/ep" +
+                 std::to_string(f->epoch_logical_partition) + "/seq" +
+                 std::to_string(parsed.sequence) + "/t" +
+                 std::to_string(static_cast<int>(parsed.type)) + "/val=" +
+                 it->value().ToString(true);
+        }
+        it->Next();
+      }
+    }
+  }
   return out;
 }
 
@@ -3071,8 +3199,7 @@ void EpochEngine::WaitForCapacityMonitorIdle() {
   }
 }
 
-void EpochEngine::RecordRouteFallbackCost(uint64_t route, uint64_t probes) {
-  (void)probes;
+void EpochEngine::RecordRouteFallbackCost(uint64_t route) {
   if (route < route_heat_.size()) {
     SampledAddImmediate(&route_heat_[route]);
   }
@@ -3247,6 +3374,8 @@ Status EpochEngine::RebuildRouteSuites(const RouteSuiteRequest& request,
           RouteSideSection& target = merged[point_index];
           target.points.reserve(target.points.size() + section.dirty.size());
           for (const auto& record : section.dirty) {
+            TraceIdentityEvent("reclaim", record.fingerprint, record.aux,
+                               input.file_number, h);
             RouteSidePointRecord point = record;
             point.handle_code = EncodeHandleCode(h);
             target.points.push_back(std::move(point));
@@ -4258,6 +4387,35 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   if (!is_latest || callback != nullptr || !options_.enable_epoch_slab) {
     return FullL0OracleGet(read_options, sv, snapshot, key, value, callback);
   }
+  // The SuperVersion pins the exact EpochSnapshot committed together with
+  // this Version: one pin fixes the physical and the logical view at once
+  // (docs/epoch_publication_consistency.md sections 4.5 and 7.1). Get never
+  // loads the current Version's snapshot separately.
+  // `sv` is pinned for the entire Get, so copying the shared_ptr here would
+  // add an atomic refcount increment/decrement to every read. Keep a raw
+  // pointer instead; the SuperVersion owns the immutable snapshot until the
+  // caller releases its pin.
+  const EpochSnapshot* snap = sv->epoch_snapshot.get();
+  if (snap == nullptr) {
+    // A SuperVersion installed before the engine published anything (or a
+    // non-epoch SuperVersion): the oracle is the correctness path.
+    return FullL0OracleGet(read_options, sv, snapshot, key, value, callback);
+  }
+  const uint64_t route = partition_map_.AssignStableRoute(key);
+  return GetWithRoute(read_options, sv, snapshot, key, route, snap,
+                      snap->read_view(route), value, callback);
+}
+
+// Single-key point read with the route context resolved by the caller: `Get`
+// resolves one route per key, `MultiGet` resolves one route per same-route run
+// and shares the read view across the run. The body below is the historical
+// single Get body (memtables -> route evidence -> Cuckoo probe -> route-local
+// fallback -> bottom) and is per-key identical for both callers.
+Status EpochEngine::GetWithRoute(
+    const ReadOptions& read_options, SuperVersion* sv, SequenceNumber snapshot,
+    const Slice& key, uint64_t route, const EpochSnapshot* snap,
+    const EpochSnapshot::RouteReadView& route_view, PinnableSlice* value,
+    ReadCallback* callback) {
   const uint64_t t_ctor = EpochGetProfMark();
   GetState st(cfd_, db_->immutable_db_options_.info_log.get(), db_->stats_,
               db_->immutable_db_options_.clock, read_options, snapshot, key,
@@ -4285,23 +4443,7 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   if (!s.ok() && !s.IsMergeInProgress()) return s;
   EpochGetProfAdd(2, t_mem);
 
-  // The SuperVersion pins the exact EpochSnapshot committed together with
-  // this Version: one pin fixes the physical and the logical view at once
-  // (docs/epoch_publication_consistency.md sections 4.5 and 7.1). Get never
-  // loads the current Version's snapshot separately.
-  // `sv` is pinned for the entire Get, so copying the shared_ptr here would
-  // add an atomic refcount increment/decrement to every read. Keep a raw
-  // pointer instead; the SuperVersion owns the immutable snapshot until the
-  // caller releases its pin.
-  const EpochSnapshot* snap = sv->epoch_snapshot.get();
-  if (snap == nullptr) {
-    // A SuperVersion installed before the engine published anything (or a
-    // non-epoch SuperVersion): the oracle is the correctness path.
-    return FullL0OracleGet(read_options, sv, snapshot, key, value, callback);
-  }
   const uint64_t t_assign = EpochGetProfMark();
-  const uint64_t route = partition_map_.AssignStableRoute(key);
-  const EpochSnapshot::RouteReadView& route_view = snap->read_view(route);
 
   // Heap-free slab lookup key: built once for the Get. The slab key hash is
   // memoized per seed; the route table hash seed is fixed for the DB.
@@ -4371,7 +4513,10 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
       return Status::OK();
     }
     *probed = true;
-    return probe_ref(*ref, skip_filters);
+    // `resolve_resident` above already missed for this number, so building the
+    // metadata from the snapshot reference directly avoids the duplicate
+    // Version lookup that `probe_ref` would perform.
+    return st.LookupFile(MakeFileMeta(*ref, nullptr), skip_filters);
   };
   auto probe_bottom = [&]() -> Status {
     const uint64_t t_fb = EpochGetProfMark();
@@ -4514,6 +4659,9 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
               return FinishGet(&st);
             }
             const HandleLocatorEntry& loc = locator->Get(selected_handle);
+            TraceIdentityEvent("read-probe", HandleFingerprint(hash.high64),
+                               HandleAuxBits(hash.high64), loc.file_number,
+                               selected_handle);
             if (__builtin_expect(loc.state == HandleLocatorState::kFile &&
                                      loc.file_number != 0,
                                  1)) {
@@ -4597,8 +4745,12 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   // 3.5. Route-local fallback (docs section 5.5): only the files of this
   // key's route, newest to oldest across stage0..stage(H-1).
   if (need_fallback) {
-    g_epoch_fallback_gets.fetch_add(1, std::memory_order_relaxed);
-    RecordRouteFallbackCost(route, /*probes=*/1);
+    // Sampled like every other Get-path counter: an unconditional shared
+    // atomic RMW per fallback Get measurably degrades multi-thread scaling
+    // (cache-line ping-pong). The counter is diagnostic; `EpochFallbackGets`
+    // is an estimate unless tests force the sampling shift to zero.
+    SampledAddImmediate(&g_epoch_fallback_gets);
+    RecordRouteFallbackCost(route);
     for (uint32_t level = 0; level < snap->num_levels(); level++) {
       const uint64_t partition = snap->PathPartition(route, level);
       const auto& files = snap->PartitionFiles(level, partition);
@@ -4618,18 +4770,63 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
   // 4. Bottom: direct key-range lookup (SSTs don't overlap at bottom).
   // Only scan bottom if we haven't already checked it in step 3.
   if (!checked_bottom) {
-    const SstRef* ref = snap->FindBottomFile(route, *st.ucmp, key);
-    if (ref != nullptr) {
-      // Sampled like every other Get-path counter: an unconditional shared
-      // atomic RMW per Get measurably degrades multi-thread scaling
-      // (cache-line ping-pong).
-      SampledAdd(metrics_.get_bottom_sst_probes);
-      s = probe_ref(*ref);
-      if (!s.ok() && !s.IsNotFound()) return s;
-    }
+    s = probe_bottom();
+    if (!s.ok() && !s.IsNotFound()) return s;
   }
 
   return FinishGet(&st);
+}
+
+Status EpochEngine::MultiGet(const ReadOptions& read_options, SuperVersion* sv,
+                             SequenceNumber snapshot, bool is_latest,
+                             const std::vector<Slice>& keys,
+                             const std::vector<PinnableSlice*>& values,
+                             std::vector<Status>* statuses,
+                             ReadCallback* callback) {
+  const size_t n = keys.size();
+  statuses->assign(n, Status::OK());
+  if (n == 0) return Status::OK();
+  if (!is_latest || callback != nullptr || !options_.enable_epoch_slab) {
+    for (size_t i = 0; i < n; ++i) {
+      (*statuses)[i] = Get(read_options, sv, snapshot, is_latest, keys[i],
+                           values[i], callback);
+    }
+    return Status::OK();
+  }
+  const EpochSnapshot* snap = sv->epoch_snapshot.get();
+  if (snap == nullptr) {
+    for (size_t i = 0; i < n; ++i) {
+      (*statuses)[i] = FullL0OracleGet(read_options, sv, snapshot, keys[i],
+                                       values[i], callback);
+    }
+    return Status::OK();
+  }
+  static const bool grouping_disabled =
+      getenv("EPOCH_DISABLE_MULTIGET_GROUP") != nullptr;
+  if (grouping_disabled) {
+    // A/B measurement knob: per-key Get without sharing the route read view.
+    for (size_t i = 0; i < n; ++i) {
+      (*statuses)[i] = Get(read_options, sv, snapshot, is_latest, keys[i],
+                           values[i], callback);
+    }
+    return Status::OK();
+  }
+  // The batch is sorted by user key (DBImpl::MultiGetImpl guarantee), so keys
+  // of one route form a contiguous run for every built-in router. Resolve the
+  // route once per run and share its read view for the whole run; each key's
+  // probe/fallback semantics stay exactly those of the single-key path.
+  uint64_t route = 0;
+  const EpochSnapshot::RouteReadView* route_view = nullptr;
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t key_route = partition_map_.AssignStableRoute(keys[i]);
+    if (route_view == nullptr || key_route != route) {
+      route = key_route;
+      route_view = &snap->read_view(route);
+    }
+    (*statuses)[i] = GetWithRoute(read_options, sv, snapshot, keys[i], route,
+                                  snap, *route_view, values[i], callback);
+  }
+  return Status::OK();
 }
 
 Status EpochEngine::FullL0OracleGet(const ReadOptions& read_options,

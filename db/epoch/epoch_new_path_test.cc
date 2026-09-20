@@ -3469,6 +3469,132 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   ASSERT_NOK(DB::Open(other, path, cf_descs, &bad_handles, &bad_raw));
 }
 
+// Differential coverage for the batched point-read route grouping
+// (EpochEngine::MultiGet): same-route runs share one resolved route read view
+// while every key keeps the single-key semantics. Keys span several ordered
+// routes, present/absent/deleted keys are mixed, batches cross the DBImpl
+// batch-split boundary, and a snapshot forces the per-key oracle path.
+TEST(EpochNewPathTest, GaussdbMultiGetRouteGroupingDifferential) {
+  const std::string path = TestPath("gaussdb_multiget_route_grouping");
+  Options options = EpochOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 4;  // 64 bottom routes
+  options.epoch_slab_options.route_router = NewGaussdbRouteRouter();
+  options.epoch_slab_options.enable_gaussdb_route_router = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+
+  std::map<std::string, std::string> model;
+  std::set<uint64_t> routes;
+  for (uint32_t db_id = 0; db_id < 64; db_id += 4) {
+    for (uint32_t row = 0; row < 8; ++row) {
+      const std::string key = GaussdbIndexKey(db_id, /*table_id=*/7,
+                                              "row-" + std::to_string(row));
+      const std::string value =
+          "v-" + std::to_string(db_id) + "-" + std::to_string(row);
+      ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+      model[key] = value;
+    }
+    routes.insert(engine->partition_map().AssignStableRoute(
+        Slice(GaussdbIndexKey(db_id, 7, "row-0"))));
+  }
+  EXPECT_GT(routes.size(), 8U);
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+
+  std::vector<std::string> keys;
+  for (const auto& entry : model) keys.push_back(entry.first);
+  // Absent keys interleaved across routes.
+  for (uint32_t db_id = 0; db_id < 64; db_id += 4) {
+    keys.push_back(GaussdbIndexKey(db_id, 7, "row-100"));
+  }
+
+  auto check_batch = [&](const ReadOptions& ro, size_t batch,
+                         const std::map<std::string, std::string>& expect) {
+    std::vector<PinnableSlice> values(batch);
+    std::vector<Status> statuses(batch);
+    std::vector<Slice> slices(batch);
+    for (size_t start = 0; start < keys.size(); start += batch) {
+      const size_t n = std::min(batch, keys.size() - start);
+      for (size_t i = 0; i < n; ++i) slices[i] = Slice(keys[start + i]);
+      db->MultiGet(ro, handles[1], n, slices.data(), values.data(),
+                   statuses.data());
+      for (size_t i = 0; i < n; ++i) {
+        const std::string& key = keys[start + i];
+        const auto entry = expect.find(key);
+        if (entry == expect.end()) {
+          EXPECT_TRUE(statuses[i].IsNotFound())
+              << "batch " << batch << " " << key;
+        } else {
+          ASSERT_OK(statuses[i]) << "batch " << batch << " " << key;
+          EXPECT_EQ(values[i].ToString(), entry->second)
+              << "batch " << batch << " " << key;
+        }
+        values[i].Reset();
+      }
+    }
+  };
+
+  for (size_t batch : {size_t{1}, size_t{2}, size_t{3}, size_t{7}, size_t{16},
+                       size_t{32}, size_t{64}, size_t{128}}) {
+    check_batch(ReadOptions(), batch, model);
+  }
+
+  // Snapshot read: every key goes through the per-key oracle path
+  // (is_latest=false), still sharing the batch's route grouping.
+  const Snapshot* snap = db->GetSnapshot();
+  for (auto& entry : model) {
+    const std::string updated = "new-" + entry.second;
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], entry.first, updated));
+    entry.second = updated;
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  {
+    ReadOptions ro;
+    ro.snapshot = snap;
+    std::map<std::string, std::string> old;
+    for (const auto& entry : model) {
+      old[entry.first] = entry.second.substr(4);  // strip "new-"
+    }
+    for (size_t batch : {size_t{3}, size_t{16}, size_t{32}}) {
+      check_batch(ro, batch, old);
+    }
+  }
+  for (size_t batch : {size_t{16}, size_t{32}}) {
+    check_batch(ReadOptions(), batch, model);
+  }
+  db->ReleaseSnapshot(snap);
+
+  // Deletes are visible as NotFound through the grouped batch.
+  std::map<std::string, std::string> after_delete = model;
+  for (uint32_t db_id = 0; db_id < 64; db_id += 8) {
+    const std::string key = GaussdbIndexKey(db_id, 7, "row-0");
+    ASSERT_OK(db->Delete(WriteOptions(), handles[1], key));
+    after_delete.erase(key);
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  for (size_t batch : {size_t{7}, size_t{32}, size_t{128}}) {
+    check_batch(ReadOptions(), batch, after_delete);
+  }
+
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
 // Differential read correctness for the table-hash route mode: randomized
 // Put/Delete/DeleteRange/Flush on many tables (ranges stay inside one table,
 // as GaussDB guarantees) with all read surfaces checked against the model,
