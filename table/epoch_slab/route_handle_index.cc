@@ -126,7 +126,7 @@ std::shared_ptr<RouteHandleIndex> RouteHandleIndex::Clone() const {
 }
 
 // Static twin of CandidateBuckets for seal/recovery paths without a resident
-// table: the formulas mirror Cuckoo32Core::FirstBucket/AlternateBucket
+// table: the formulas mirror Cuckoo32Core::CandidateFirst/AlternateBucket
 // exactly (route_handle_index_test locks the equivalence).
 void RouteHandleIndex::CandidateBucketsFor(uint64_t bucket_count,
                                            uint16_t fingerprint, uint16_t aux,
@@ -136,10 +136,17 @@ void RouteHandleIndex::CandidateBucketsFor(uint64_t bucket_count,
     *b2 = 0;
     return;
   }
-  const uint64_t first =
-      CuckooFastRange64(BucketInputFromAux(aux), bucket_count);
-  const uint64_t pivot =
-      CuckooFastRange64(CuckooMixHint(fingerprint), bucket_count);
+  const uint64_t half = bucket_count / 2;
+  if (half == 0) {
+    *b1 = 0;
+    *b2 = 0;
+    return;
+  }
+  const uint64_t pivot_half = CuckooFastRange64(
+      CuckooMixHint(static_cast<uint16_t>(fingerprint ^ kCuckooPairHintSalt)),
+      half);
+  const uint64_t first = pivot_half + (BucketInputFromAux(aux) % half) + 1;
+  const uint64_t pivot = 2 * pivot_half;
   *b1 = first;
   *b2 = pivot >= first ? pivot - first : pivot + bucket_count - first;
 }
@@ -218,7 +225,8 @@ Status RouteHandleIndex::ApplyCompact(
     const auto& change = changes[change_index];
     if (dedup_identities) {
       const uint32_t identity =
-          (static_cast<uint32_t>(change.fingerprint) << 16) | change.aux;
+          CompactClassKey(core_.bucket_count(), change.fingerprint,
+                          change.aux);
       if (!seen.emplace(identity, true).second) continue;
     }
 
@@ -238,6 +246,26 @@ Status RouteHandleIndex::ApplyCompact(
         signature, b1, b2, &slot, &in_stash);
     const uint32_t payload = Pack(change.fingerprint, change.handle);
     if (found) {
+      const uint32_t prior =
+          in_stash
+              ? static_cast<uint32_t>(
+                    core_.LoadStash(static_cast<uint32_t>(slot)))
+              : core_.LoadSlot(slot);
+      if (IdentityTraced(change.fingerprint, change.aux)) {
+        std::fprintf(stderr,
+                     "[idtrace] core-replace-slots fp=%04x aux=%04x b1=%llu "
+                     "b2=%llu slot=%llu in_stash=%d prior=%u\n",
+                     static_cast<unsigned>(change.fingerprint),
+                     static_cast<unsigned>(change.aux),
+                     static_cast<unsigned long long>(b1),
+                     static_cast<unsigned long long>(b2),
+                     static_cast<unsigned long long>(slot),
+                     in_stash ? 1 : 0,
+                     static_cast<unsigned>(UnpackHandle(prior)));
+      }
+      TraceIdentityEvent("core-replace", change.fingerprint, change.aux,
+                         slot | (in_stash ? (1ull << 40) : 0),
+                         UnpackHandle(prior));
       if (in_stash) {
         const uint32_t old =
             static_cast<uint32_t>(core_.LoadStash(static_cast<uint32_t>(slot)));
@@ -256,6 +284,27 @@ Status RouteHandleIndex::ApplyCompact(
     if (core_.InsertPayload(BucketInputFromAux(change.aux),
                             change.fingerprint, payload, signature,
                             &fail_first, &fail_second)) {
+      if (IdentityTraced(change.fingerprint, change.aux)) {
+        uint64_t loc_slot = 0;
+        bool loc_stash = false;
+        uint32_t loc_entry = 0;
+        core_.FindBuckets(FingerprintMatchBits(change.fingerprint),
+                          kFingerprintMatchMask, signature, b1, b2, &loc_slot,
+                          &loc_stash, &loc_entry);
+        std::fprintf(stderr,
+                     "[idtrace] core-insert-slots fp=%04x aux=%04x b1=%llu "
+                     "b2=%llu slot=%llu in_stash=%d handle=%u\n",
+                     static_cast<unsigned>(change.fingerprint),
+                     static_cast<unsigned>(change.aux),
+                     static_cast<unsigned long long>(b1),
+                     static_cast<unsigned long long>(b2),
+                     static_cast<unsigned long long>(loc_slot),
+                     loc_stash ? 1 : 0,
+                     static_cast<unsigned>(UnpackHandle(loc_entry)));
+        TraceIdentityEvent("core-insert", change.fingerprint, change.aux,
+                           loc_slot | (loc_stash ? (1ull << 40) : 0),
+                           UnpackHandle(loc_entry));
+      }
       core_.AddEntry();
       continue;
     }
@@ -325,6 +374,8 @@ uint64_t RouteHandleIndex::RemapCompactHandles(
         (consumed_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
       continue;
     }
+    TraceIdentityEvent("scatter-remap", record.fingerprint, record.aux, 0,
+                       record.handle);
     const uint32_t replacement = Pack(record.fingerprint, record.handle);
     if (in_stash) {
       core_.StoreStash(static_cast<uint32_t>(slot),
@@ -429,11 +480,11 @@ Status RouteHandleIndex::Apply(const std::vector<Change>& changes,
     const uint32_t payload = Pack(fingerprint, change.handle);
     if (found) {
       // Blind newest-wins replace (D-004, index-beta UpsertUniqueExact
-      // shape): the fingerprint-matching entry belongs to this key in the
-      // common case; on a true 2^-30 (fp, pair) collision it belongs to
-      // another key and is still overwritten - the SST-level full-key check
-      // keeps the loser correct via fallback. Overwriting a marker
-      // resurrects the slot (marker lifecycle is automatic).
+      // shape): under D-001' placement the fingerprint-matching entry in the
+      // pair is this compact identity's own representative (or a benign
+      // same-class duplicate), never another identity's, so the replace is an
+      // upsert. Overwriting a marker resurrects the slot (marker lifecycle is
+      // automatic).
       if (in_stash) {
         const uint32_t signature = Signature(hash);
         const uint32_t old = static_cast<uint32_t>(
@@ -517,6 +568,8 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
         (retired_bits[resident >> 6] & (1ull << (resident & 63))) == 0) {
       continue;
     }
+    TraceIdentityEvent("sink-remove", change.fingerprint, change.aux, 0,
+                       resident);
     if (in_stash) {
       // Keep a non-zero tombstone in the open-addressed stash chain; the
       // core treats a zero signature as reusable and continues probing.
@@ -526,15 +579,13 @@ uint64_t RouteHandleIndex::RemoveCompactHandles(
       ++removed;
     } else {
       // Seal the class slot with a D-003 tombstone instead of zeroing it.
-      // Bucket slots match on the 16-bit fingerprint only, so one slot can
-      // serve several distinct identity classes; a probe of an aliased
-      // identity lands on this same slot. The stored handle proves that the
-      // slot's newest writer was re-homed to bottom, but it does not prove
-      // that the identity being sealed was that writer. Zeroing would turn
-      // an aliased identity's probe into an authoritative clean miss while its
-      // newest record still lives in a non-bottom file. The marker makes every
-      // probe of the class fall back to the route walk: correct for the
-      // re-homed identity (bottom serves it) and for every alias.
+      // Under D-001' placement the slot is only reachable by its own compact
+      // identity class. The stored handle proves that the class's newest
+      // writer was re-homed to bottom, but a later record of the same class
+      // may still live in a non-bottom file. Zeroing would turn that class's
+      // probe into an authoritative clean miss. The marker makes every probe
+      // of the class fall back to the route walk: correct for the re-homed
+      // identity (bottom serves it).
       core_.StoreSlot(slot, MarkerPayload(change.fingerprint));
       ++marker_slots_;
       ++removed;

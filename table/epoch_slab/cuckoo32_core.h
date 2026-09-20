@@ -3,8 +3,9 @@
 // Generic route-local Cuckoo core with opaque slot storage.
 // storage of kEntryBytes per entry (4 for legacy generic tables, 3 for the
 // 24-bit handle-locator entries: 16-bit fingerprint + 8-bit handle code),
-// 4-slot buckets with two-bucket probing, involutive alternate-bucket
-// reflection, bounded relocation search, bounded open-addressed stash,
+// 4-slot buckets with two-bucket probing, identity-derived reflection orbits
+// (D-001': one fingerprint fixes the pivot, distinct aux select disjoint
+// orbits), bounded relocation search, bounded open-addressed stash,
 // chunk-level copy-on-write publication, and attributable insertion-failure
 // bucket reporting.
 //
@@ -60,6 +61,11 @@ inline uint64_t CuckooMixHint(uint16_t hint) {
   x *= 0x94d049bb133111ebull;
   return x ^ (x >> 31);
 }
+
+// D-001': separates the fingerprint-derived reflection-pivot stream from the
+// aux-derived canonical-bucket stream. Both feed the same pair, so the two
+// mixes must not be correlated.
+inline constexpr uint16_t kCuckooPairHintSalt = 0x5bd1u;
 
 // Recycles the fixed-size block that holds one SlotChunk together with its
 // shared_ptr control block. Chunk COW detach is the dominant allocator churn
@@ -268,8 +274,11 @@ class Cuckoo32Core {
 
   explicit Cuckoo32Core(uint64_t reserve_entries) {
     if (reserve_entries == 0) return;
-    // Target load factor 0.90: buckets = C / (4 * 0.90).
-    bucket_count_ = std::max<uint64_t>(2, (reserve_entries * 10 + 35) / 36);
+    // Target load factor 0.90: buckets = C / (4 * 0.90). The pair geometry
+    // requires an even count (each candidate pair is a reflection orbit).
+    const uint64_t buckets =
+        std::max<uint64_t>(2, (reserve_entries * 10 + 35) / 36);
+    bucket_count_ = buckets + (buckets & 1);
     slot_count_ = bucket_count_ * kSlotsPerBucket;
   }
 
@@ -300,21 +309,41 @@ class Cuckoo32Core {
   void RemoveEntry() { --entry_count_; }
   void RemoveStashEntry() { --stash_entries_; }
 
-  uint64_t FirstBucket(uint64_t hash_low64) const {
-    return CuckooFastRange64(hash_low64, bucket_count_);
+  // D-001': identity is (fingerprint, aux) while the slot keeps only the
+  // 16-bit fingerprint. The candidate pair is the reflection orbit of an
+  // identity-derived canonical bucket about an even fingerprint-derived
+  // pivot:
+  //   h = FastRange(MixHint(fp ^ salt), B/2)
+  //   e = hash_low64 mod (B/2)        (hash_low64 is the raw aux)
+  //   b1 = h + e + 1, b2 = (2h - b1) mod B
+  // One fingerprint fixes h, so distinct e (distinct aux whenever B/2 exceeds
+  // 65535) select disjoint reflection orbits: two identities sharing a tag
+  // can never share a bucket pair (the cross-identity alias that stale reads
+  // came from). Distinct fingerprints get distinct pivots, so the union of
+  // per-tag matchings stays dense for the relocation BFS.
+  uint64_t PairPivotHalf(uint16_t hint) const {
+    return CuckooFastRange64(
+        CuckooMixHint(static_cast<uint16_t>(hint ^ kCuckooPairHintSalt)),
+        bucket_count_ / 2);
+  }
+  uint64_t CandidateFirst(uint64_t hash_low64, uint16_t hint) const {
+    const uint64_t half = bucket_count_ / 2;
+    if (half == 0) return 0;
+    return PairPivotHalf(hint) + (hash_low64 % half) + 1;
   }
   // Involution for arbitrary bucket_count_: reflecting twice returns the
-  // original bucket.
+  // original bucket. The pivot is even by construction so that the canonical
+  // bucket formula above and this reflection describe the same orbit.
   uint64_t AlternateBucket(uint64_t bucket, uint16_t hint) const {
-    const uint64_t pivot =
-        CuckooFastRange64(CuckooMixHint(hint), bucket_count_);
+    const uint64_t half = bucket_count_ / 2;
+    if (half == 0) return 0;
+    const uint64_t pivot = 2 * PairPivotHalf(hint);
     return pivot >= bucket ? pivot - bucket : pivot + bucket_count_ - bucket;
   }
   void CandidateBuckets(uint64_t hash_low64, uint16_t hint, uint64_t* b1,
                         uint64_t* b2) const {
-    const uint64_t first = FirstBucket(hash_low64);
-    *b1 = first;
-    *b2 = AlternateBucket(first, hint);
+    *b1 = CandidateFirst(hash_low64, hint);
+    *b2 = AlternateBucket(*b1, hint);
   }
 
   // Probes the stash by 32-bit signature first, then both candidate buckets
@@ -326,7 +355,7 @@ class Cuckoo32Core {
     if (stash_entries_ != 0 && StashFind(signature, index, in_stash)) {
       return true;
     }
-    const uint64_t first = FirstBucket(hash_low64);
+    const uint64_t first = CandidateFirst(hash_low64, hint);
     const uint64_t second = AlternateBucket(first, hint);
     return FindInBuckets(match_bits, match_mask, first, second, index,
                          in_stash);
@@ -347,13 +376,56 @@ class Cuckoo32Core {
                          in_stash, matched_entry);
   }
 
+  // FindBuckets() restricted to unambiguous answers: the stash is probed by
+  // its full 32-bit signature first, and the two candidate buckets are
+  // accepted only when exactly one slot carries the masked tag. Two slots of
+  // one tag group (two records of one placement class, or a duplicate of one
+  // identity) cannot be told apart from the 24-bit payload, so a single
+  // answer would be an arbitrary owner: the caller must treat it as untrusted
+  // and fall back instead of resolving the read through the wrong file. A
+  // stash hit is never ambiguous (its signature is the full compact
+  // identity).
+  bool FindUniqueInBuckets(uint32_t match_bits, uint32_t match_mask,
+                           uint32_t signature, uint64_t first, uint64_t second,
+                           uint64_t* index, bool* in_stash,
+                           uint32_t* matched_entry, bool* ambiguous) const {
+    *ambiguous = false;
+    if (bucket_count_ == 0) return false;
+    if (stash_entries_ != 0 && StashFind(signature, index, in_stash)) {
+      return true;
+    }
+    const uint8_t* first_bytes = LoadBucketBytes(first);
+    const uint8_t* second_bytes =
+        second != first ? LoadBucketBytes(second) : nullptr;
+    uint64_t found_index = 0;
+    uint32_t found_entry = 0;
+    bool have_found = false;
+    uint32_t matches = CountBucketMatches(first_bytes, first, match_bits,
+                                          match_mask, &found_index,
+                                          &found_entry, &have_found);
+    if (second_bytes != nullptr) {
+      matches += CountBucketMatches(second_bytes, second, match_bits,
+                                    match_mask, &found_index, &found_entry,
+                                    &have_found);
+    }
+    if (matches == 0) return false;
+    if (matches > 1) {
+      *ambiguous = true;
+      return false;
+    }
+    *index = found_index;
+    *in_stash = false;
+    if (matched_entry != nullptr) *matched_entry = found_entry;
+    return true;
+  }
+
   // Inserts with bounded relocation. Returns false when both buckets and the
   // stash are exhausted; the candidate bucket pair is reported for dirty
   // marking (attributable failure).
   bool InsertPayload(uint64_t hash_low64, uint16_t hint, uint32_t payload,
                      uint32_t signature, uint64_t* out_first,
                      uint64_t* out_second) {
-    const uint64_t first = FirstBucket(hash_low64);
+    const uint64_t first = CandidateFirst(hash_low64, hint);
     const uint64_t second = AlternateBucket(first, hint);
     *out_first = first;
     *out_second = second;
@@ -621,6 +693,58 @@ class Cuckoo32Core {
       return true;
     }
     return false;
+  }
+
+  // Counts the masked-tag matches in one bucket and records the first one.
+  // Mirrors MatchBucketBytes' peeled 24-bit decode so a unique hit costs no
+  // extra memory reads; the count is what the unique probe needs.
+  uint32_t CountBucketMatches(const uint8_t* p, uint64_t bucket,
+                              uint32_t match_bits, uint32_t match_mask,
+                              uint64_t* first_index, uint32_t* first_entry,
+                              bool* have_first) const {
+    if (p == nullptr) return 0;
+    uint32_t count = 0;
+    if (kEntryBytes == 3) {
+      uint64_t lo = 0;
+      uint32_t hi = 0;
+      std::memcpy(&lo, p, sizeof(lo));
+      std::memcpy(&hi, p + sizeof(lo), sizeof(hi));
+      const uint32_t entries[kSlotsPerBucket] = {
+          static_cast<uint32_t>(lo & 0xffffffu),
+          static_cast<uint32_t>((lo >> 24) & 0xffffffu),
+          static_cast<uint32_t>(((lo >> 48) |
+                                 (static_cast<uint64_t>(hi) << 16)) &
+                                0xffffffu),
+          static_cast<uint32_t>(hi >> 8)};
+      for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
+        const uint32_t entry = entries[i];
+        if (entry != 0 && (entry & match_mask) == match_bits) {
+          if (count == 0) {
+            *first_index = SlotIndex(bucket, i);
+            *first_entry = entry;
+            *have_first = true;
+          }
+          ++count;
+        }
+      }
+      return count;
+    }
+    for (uint32_t i = 0; i < kSlotsPerBucket; ++i) {
+      const uint8_t* q = p + i * kEntryBytes;
+      uint32_t entry = 0;
+      for (uint32_t b = 0; b < kEntryBytes; ++b) {
+        entry |= static_cast<uint32_t>(q[b]) << (8 * b);
+      }
+      if (entry != 0 && (entry & match_mask) == match_bits) {
+        if (count == 0) {
+          *first_index = SlotIndex(bucket, i);
+          *first_entry = entry;
+          *have_first = true;
+        }
+        ++count;
+      }
+    }
+    return count;
   }
 
   bool MatchBucketBytes(const uint8_t* p, uint64_t bucket,

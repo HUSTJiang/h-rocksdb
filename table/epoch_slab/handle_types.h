@@ -17,6 +17,8 @@
 #include "rocksdb/rocksdb_namespace.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #include "table/epoch_slab/slab_types.h"
 
@@ -61,6 +63,35 @@ struct HandleCuckooTraits {
     return (static_cast<uint32_t>(fingerprint) << 8) | code;
   }
 };
+
+// Debug-only identity tracing: EPOCH_TRACE_IDENTITY=<fp><aux> (hex). Off by
+// default; used to follow one compact identity through every projection
+// mutation (rebuild pick, overlay, core put, scatter remap, sink retire).
+inline uint32_t IdentityTraceFilter() {
+  static const uint32_t filter = [] {
+    const char* s = getenv("EPOCH_TRACE_IDENTITY");
+    return s == nullptr ? 0u : static_cast<uint32_t>(strtoul(s, nullptr, 16));
+  }();
+  return filter;
+}
+inline bool IdentityTraced(uint16_t fingerprint, uint16_t aux) {
+  const uint32_t filter = IdentityTraceFilter();
+  if (filter == 0) return false;
+  // A 4-hex-digit filter selects the whole 16-bit tag group; 8 hex digits
+  // select one compact identity.
+  if (filter <= 0xffffu) return filter == fingerprint;
+  return filter == ((static_cast<uint32_t>(fingerprint) << 16) | aux);
+}
+inline void TraceIdentityEvent(const char* where, uint16_t fingerprint,
+                               uint16_t aux, uint64_t file_number,
+                               Handle handle) {
+  if (!IdentityTraced(fingerprint, aux)) return;
+  std::fprintf(stderr,
+               "[idtrace] %s fp=%04x aux=%04x file=%llu handle=%u\n", where,
+               static_cast<unsigned>(fingerprint), static_cast<unsigned>(aux),
+               static_cast<unsigned long long>(file_number),
+               static_cast<unsigned>(handle));
+}
 
 // Spec API (docs section 13.1): the probe verdict of key -> handle.
 struct HandleProbe {

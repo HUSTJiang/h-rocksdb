@@ -649,9 +649,12 @@ TEST(HandleIndexTest, PlacementDependsOnFingerprintAndAux) {
   index.CandidateBuckets(h0, &b1, &b2);
   EXPECT_EQ(a1, b1);
   EXPECT_EQ(a2, b2);
-  // Same fingerprint with different aux spreads across buckets (D-001: the
-  // bucket position carries aux identity). Collect same-fp keys and require
-  // wide spread; a same-pair coincidence among them is a 1/B event each.
+  // Same fingerprint with different aux selects disjoint reflection orbits
+  // (D-001'): one fingerprint fixes the pivot, the aux stream selects the
+  // orbit ordinal, and distinct ordinals cannot share a bucket. Collect
+  // same-fp keys and require wide spread; the only same-pair coincidence is an
+  // orbit collision (same ordinal), which is a benign full-key collision
+  // class.
   const uint16_t want = HandleFingerprint(HashOf(SlabKey("placement-anchor")).high64);
   std::vector<std::string> same_fp;
   for (uint64_t i = 0; i < 1000000 && same_fp.size() < 15; ++i) {
@@ -661,12 +664,23 @@ TEST(HandleIndexTest, PlacementDependsOnFingerprintAndAux) {
   }
   ASSERT_GE(same_fp.size(), 12u);
   std::set<uint64_t> same_fp_b1;
+  std::vector<std::pair<uint64_t, uint64_t>> same_fp_pairs;
   for (const auto& k : same_fp) {
     uint64_t x1 = 0, x2 = 0;
     index.CandidateBuckets(HashOf(k), &x1, &x2);
     same_fp_b1.insert(x1);
+    for (const auto& prior : same_fp_pairs) {
+      const bool identical = (prior.first == x1 && prior.second == x2) ||
+                             (prior.first == x2 && prior.second == x1);
+      if (identical) continue;
+      EXPECT_NE(prior.first, x1);
+      EXPECT_NE(prior.first, x2);
+      EXPECT_NE(prior.second, x1);
+      EXPECT_NE(prior.second, x2);
+    }
+    same_fp_pairs.push_back({x1, x2});
   }
-  // 15 balls into 8192+ bins: fewer than 12 distinct bins is ~3e-8 likely.
+  // 15 balls into 569+ bins: fewer than 12 distinct bins is ~3e-8 likely.
   EXPECT_GE(same_fp_b1.size(), 12u);
   // Distinct fingerprints spread across buckets (b1 == b2 is legal for a
   // single key; the core skips the duplicate probe).

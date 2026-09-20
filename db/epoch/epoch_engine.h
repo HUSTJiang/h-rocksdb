@@ -680,6 +680,22 @@ class EpochEngine : public EpochInstallHook {
              SequenceNumber snapshot, bool is_latest, const Slice& key,
              PinnableSlice* value, ReadCallback* callback);
 
+  // Batched point read for the managed column family. `keys` must be sorted by
+  // user key (DBImpl::MultiGetImpl guarantees it); same-route runs share one
+  // resolved route read view. Per-key semantics (memtable, Cuckoo arbitration,
+  // route-local fallback, bottom probe) are identical to Get.
+  Status MultiGet(const ReadOptions& read_options, SuperVersion* sv,
+                  SequenceNumber snapshot, bool is_latest,
+                  const std::vector<Slice>& keys,
+                  const std::vector<PinnableSlice*>& values,
+                  std::vector<Status>* statuses, ReadCallback* callback);
+
+  // Diagnostics for EPOCH_VERIFY_ORACLE value/miss mismatches: the
+  // DebugMissDump route state plus every version of `key` found in the pinned
+  // Version's live files (file number, physical/logical level, seq, type,
+  // value). Never used on the hot path.
+  std::string DebugKeyState(SuperVersion* sv, const Slice& key);
+
   Status FullL0OracleGet(const ReadOptions& read_options, SuperVersion* sv,
                          SequenceNumber snapshot, const Slice& key,
                          PinnableSlice* value, ReadCallback* callback);
@@ -745,6 +761,14 @@ class EpochEngine : public EpochInstallHook {
 
  private:
   friend class EpochFlushContext::Impl;
+
+  // Single-key point read with the route context already resolved by the
+  // caller (Get: one key; MultiGet: one route read view per same-route run).
+  Status GetWithRoute(const ReadOptions& read_options, SuperVersion* sv,
+                      SequenceNumber snapshot, const Slice& key, uint64_t route,
+                      const EpochSnapshot* snap,
+                      const EpochSnapshot::RouteReadView& route_view,
+                      PinnableSlice* value, ReadCallback* callback);
 
   // Formal rebuild/grow/shrink job: at most one per route (rebuild_inflight
   // dedup, docs section 10.3). Guarded by capacity_mu_.
@@ -1028,7 +1052,7 @@ class EpochEngine : public EpochInstallHook {
 
   // Hotness sampling (docs sections 5.6 and 9.1): thread-local sampled,
   // shard-free per-route counters drained by the monitor for scoring.
-  void RecordRouteFallbackCost(uint64_t route, uint64_t probes);
+  void RecordRouteFallbackCost(uint64_t route);
   uint64_t DrainRouteHeat(uint64_t route);
 
   // Installs a validated scatter inside the install hook: stage-0 partition

@@ -529,26 +529,20 @@ TEST(RouteProjectionTest, FreshRebuildAtNewTierPreservesEvidence) {
             11U);
 }
 
-TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
-  struct Geometry {
-    uint16_t fingerprint;
-    uint64_t low;
-    uint64_t high;
-    bool operator<(const Geometry& other) const {
-      return std::tie(fingerprint, low, high) <
-             std::tie(other.fingerprint, other.low, other.high);
-    }
-  };
+TEST(RouteProjectionTest, SameTagIdentitiesGetDisjointCandidatePairs) {
   struct Identity {
     uint16_t fingerprint;
     uint16_t aux;
-    uint64_t low;
-    uint64_t high;
+    uint64_t base_low;
+    uint64_t base_high;
+    uint64_t grown_low;
+    uint64_t grown_high;
   };
-  // Find two distinct compact identities whose *ground-tier* candidate pairs
-  // differ but whose *grown-tier* pairs coincide. This is the geometry that
-  // used to require a resident collision table.
-  std::map<Geometry, Identity> seen;
+  // D-001': one fingerprint fixes the reflection pivot and the aux stream
+  // selects the orbit, so two identities sharing a tag either collide in the
+  // same orbit (a benign full-key collision class) or get disjoint candidate
+  // pairs. The old cross-identity alias geometry - distinct aux sharing one
+  // candidate pair with different representatives - no longer exists.
   const uint64_t base_capacity = 32768;
   const uint64_t grown_capacity = 65536;
   const uint64_t base_buckets =
@@ -557,8 +551,9 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
       RouteHandleIndex(kSeed, grown_capacity).bucket_count();
   Identity first{};
   Identity second{};
+  std::map<uint16_t, Identity> seen;
   for (uint64_t i = 0; i < 2000000 && second.fingerprint == 0; ++i) {
-    const std::string key = "grow-witness-" + std::to_string(i);
+    const std::string key = "disjoint-witness-" + std::to_string(i);
     const SlabKeyHash hash =
         SlabHash(Slice(MakeSlabLookupKey(1, Slice(key))), kSeed);
     const uint16_t fp = HandleFingerprint(hash.high64);
@@ -573,18 +568,32 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
                                           &high16);
     if (high8 < low8) std::swap(low8, high8);
     if (high16 < low16) std::swap(low16, high16);
-    const Geometry grown{fp, low16, high16};
-    const Identity current{fp, aux, low8, high8};
-    auto prior = seen.find(grown);
-    if (prior != seen.end() &&
-        (prior->second.low != low8 || prior->second.high != high8)) {
-      first = prior->second;
-      second = current;
-      break;
+    const Identity current{fp, aux, low8, high8, low16, high16};
+    auto prior = seen.find(fp);
+    if (prior == seen.end()) {
+      seen.emplace(fp, current);
+      continue;
     }
-    seen.emplace(grown, current);
+    if (prior->second.aux == aux) continue;
+    // Same tag, distinct aux: identical grown pairs are only an orbit
+    // collision (same ordinal); otherwise the pairs must be disjoint.
+    if (prior->second.grown_low == low16 &&
+        prior->second.grown_high == high16) {
+      continue;
+    }
+    EXPECT_NE(prior->second.grown_low, low16);
+    EXPECT_NE(prior->second.grown_high, high16);
+    EXPECT_NE(prior->second.grown_low, high16);
+    EXPECT_NE(prior->second.grown_high, low16);
+    if (prior->second.base_low == low8 &&
+        prior->second.base_high == high8) {
+      continue;
+    }
+    first = prior->second;
+    second = current;
   }
   ASSERT_NE(second.fingerprint, 0);
+  EXPECT_EQ(first.fingerprint, second.fingerprint);
 
   RouteProjectionInput input;
   input.route = 1;
@@ -601,12 +610,9 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
   ASSERT_TRUE(base->point_fast_path());
   EXPECT_EQ(base->cuckoo->NumEntries(), 2U);
 
-  // A resize rebuilds from live side evidence at the new tier. These two
-  // identities share the same tag *and* the same grown-tier candidate pair,
-  // so tag-only matching cannot hold both: one slot, exactly one resident
-  // representative, and no collision side table. The route stays Available -
-  // an alias is not damage - and the non-representative key is separated by
-  // the SST-level full-key check, which turns its probe into a fallback.
+  // A resize rebuilds from live side evidence at the new tier. Disjoint
+  // candidate pairs let both identities stay resident: no collision side
+  // table and no silent single-representative downgrade.
   FreshRouteProjectionBuilder fresh(kSeed, BytewiseComparator());
   input.capacity = grown_capacity;
   std::shared_ptr<const RouteProjection> rebuilt;
@@ -615,11 +621,8 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
   EXPECT_TRUE(rebuilt->point_fast_path());
   EXPECT_EQ(rebuilt->trust, RouteTrustState::kAvailable);
   EXPECT_EQ(rebuilt->dirty_buckets, nullptr);
-  EXPECT_EQ(rebuilt->cuckoo->NumEntries(), 1U);
+  EXPECT_EQ(rebuilt->cuckoo->NumEntries(), 2U);
 
-  // Both physical handles remain locatable. Whichever one the shared slot
-  // names resolves to a real file; the other key is caught by the full-key
-  // check at that file and takes the route-local fallback.
   EXPECT_TRUE(rebuilt->location_complete());
   EXPECT_EQ(rebuilt->location->locator->Get(2).file_number, 101U);
   EXPECT_EQ(rebuilt->location->locator->Get(3).file_number, 101U);
@@ -634,8 +637,8 @@ TEST(RouteProjectionTest, AliasedCandidatePairKeepsBothIdentitiesResident) {
   const HandleProbe second_probe = rebuilt->cuckoo->ProbeHandle(second_hash);
   EXPECT_EQ(first_probe.kind, HandleProbe::Kind::kCandidate);
   EXPECT_EQ(second_probe.kind, HandleProbe::Kind::kCandidate);
-  EXPECT_EQ(first_probe.handle, second_probe.handle);
-  EXPECT_TRUE(first_probe.handle == 2U || first_probe.handle == 3U);
+  EXPECT_EQ(first_probe.handle, 2U);
+  EXPECT_EQ(second_probe.handle, 3U);
 }
 
 TEST(RouteProjectionTest, FreshRebuildDropsHandlesAbsentFromLiveEvidence) {

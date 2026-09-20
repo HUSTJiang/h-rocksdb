@@ -211,11 +211,16 @@ Status FreshRouteProjectionBuilder::Build(
         for (const auto& record : section.points) {
           if (record.handle_code <= kHandleCodeMarker)
             return Status::Corruption("route projection: invalid point code");
-          const uint32_t identity =
-              (static_cast<uint32_t>(record.fingerprint) << 16) | record.aux;
+          const uint32_t identity = CompactClassKey(
+              index->bucket_count(), record.fingerprint, record.aux);
           if (!seen_identities.insert(identity).second) {
+            TraceIdentityEvent("fresh-lose", record.fingerprint, record.aux,
+                               input.file_number, kHandleNull);
             continue;
           }
+          TraceIdentityEvent("fresh-pick", record.fingerprint, record.aux,
+                             input.file_number,
+                             DecodeHandleCode(record.handle_code));
           changes.push_back(RouteHandleIndex::CompactChange{
               record.fingerprint, record.aux,
               DecodeHandleCode(record.handle_code)});
@@ -237,6 +242,8 @@ Status FreshRouteProjectionBuilder::Build(
               index->bucket_count(), identity.fingerprint, identity.aux,
               &b1, &b2);
           if (index->bucket_count() != 0) {
+            TraceIdentityEvent("fresh-dirty", identity.fingerprint,
+                               identity.aux, input.file_number, kHandleNull);
             dirty->MarkPair(b1, b2);
             have_dirty = true;
           }
@@ -473,14 +480,22 @@ Status DeltaRouteProjectionBuilder::Build(
           RouteHandleIndex::CompactChange change{point.fingerprint, point.aux,
                                                  handle};
           const uint32_t identity =
-              (static_cast<uint32_t>(point.fingerprint) << 16) | point.aux;
+              index != nullptr
+                  ? CompactClassKey(index->bucket_count(), point.fingerprint,
+                                    point.aux)
+                  : ((static_cast<uint32_t>(point.fingerprint) << 16) |
+                     point.aux);
           if (!seen_identities.insert(identity).second) {
             // A repeated identity is expected when an update supersedes an
             // older live SST. The first (newest) record remains the sole
             // representative; do not mark the pair dirty or retain a
             // collision side structure.
+            TraceIdentityEvent("delta-lose", point.fingerprint, point.aux,
+                               input.file_number, handle);
             continue;
           }
+          TraceIdentityEvent("delta-change", point.fingerprint, point.aux,
+                             input.file_number, handle);
           changes.push_back(change);
           remaps.push_back(HandleRemap{handle, input.file_number});
           increments.push_back(handle);
@@ -674,6 +689,8 @@ std::shared_ptr<const RouteOverlay> ExtendOverlay(
     if (!seen.insert(OverlayIdentity(point.fingerprint, point.aux)).second) {
       continue;
     }
+    TraceIdentityEvent("overlay-append", point.fingerprint, point.aux, 0,
+                       DecodeHandleCode(point.handle_code));
     insert(point.fingerprint, point.aux, DecodeHandleCode(point.handle_code));
   }
   return overlay;
@@ -721,6 +738,8 @@ Status MaterializeRouteOverlay(const RouteProjection& base, bool reuse_core,
     changes.reserve(base.overlay->entries.size());
     for (const auto& entry : base.overlay->entries) {
       if (entry.handle == kHandleNull) continue;
+      TraceIdentityEvent("overlay-mat", entry.fingerprint, entry.aux, 0,
+                         entry.handle);
       changes.push_back(
           RouteHandleIndex::CompactChange{entry.fingerprint, entry.aux,
                                           entry.handle});

@@ -2080,7 +2080,6 @@ InternalIterator* DBImpl::NewInternalIterator(
         // The full physical history is merged here; the seq-aware wrapper
         // below applies Epoch tombstones, which preserves snapshot
         // correctness across scatter/sink rewrites.
-        std::set<uint64_t> tombstone_only_files;
         // Use the snapshot pinned by this SuperVersion: it is committed
         // together with the Version whose files are iterated below, so the
         // tombstone set and the physical file set always come from one
@@ -2098,26 +2097,22 @@ InternalIterator* DBImpl::NewInternalIterator(
                                                    &route_local_id) &&
             snapshot->read_view(route_local_id).range_complete) {
           route_local = true;
-          // Files without epoch lane metadata (legacy/native SSTs) cannot be
-          // attributed to a route: any one of them forces the full merge.
-          for (int level = 0;
-               level < super_version->current->storage_info()->num_levels() &&
-               route_local;
-               ++level) {
-            for (const auto* f :
-                 super_version->current->storage_info()->LevelFiles(level)) {
-              if (f->epoch_logical_level == INT32_MIN) {
-                route_local = false;
-                break;
-              }
-            }
-          }
         }
+        // Tombstone-only files contribute no point keys (the selection below
+        // gives them an empty point iterator) and are never attributed to a
+        // route, so they do not force the full merge even without lane
+        // metadata. A flat sorted vector serves the two membership tests.
+        std::vector<uint64_t> tombstone_only_files;
         if (snapshot != nullptr) {
           for (const auto& fn : snapshot->TombstoneSsts()) {
-            tombstone_only_files.insert(fn.file_number);
+            tombstone_only_files.push_back(fn.file_number);
           }
         }
+        std::sort(tombstone_only_files.begin(), tombstone_only_files.end());
+        auto is_tombstone_only = [&tombstone_only_files](uint64_t file_number) {
+          return std::binary_search(tombstone_only_files.begin(),
+                                    tombstone_only_files.end(), file_number);
+        };
         // Kept files are referenced, not copied: the SuperVersion pinned for
         // this iterator's lifetime keeps the Version (and its immutable
         // FileMetaData) alive, exactly like Version::AddIterators relies on.
@@ -2131,48 +2126,62 @@ InternalIterator* DBImpl::NewInternalIterator(
         // key, point or range tombstone, so it is skipped before any table
         // reader or range-tombstone block is touched. This is what keeps a
         // single-route scan from eagerly merging every route file.
-        const bool prune_by_bounds = route_local;
-        const Slice prune_lower =
-            prune_by_bounds ? *read_options.iterate_lower_bound : Slice();
-        const Slice prune_upper =
-            prune_by_bounds ? *read_options.iterate_upper_bound : Slice();
         const Comparator* prune_ucmp = cfd->user_comparator();
         uint64_t pruned_files = 0;
-        for (int level = 0;
-             level < super_version->current->storage_info()->num_levels();
-             ++level) {
-          for (const auto* f :
-               super_version->current->storage_info()->LevelFiles(level)) {
-            if (route_local && !tombstone_only_files.count(f->fd.GetNumber())) {
-              const int32_t logical = f->epoch_logical_level;
-              // The precondition pass above proved lane metadata exists.
-              assert(logical != INT32_MIN);
-              if (static_cast<uint32_t>(logical) < route_local_levels) {
-                // Stage file: its build-time lane is the route's ancestor at
-                // this logical level.
-                if (f->epoch_logical_partition !=
-                    epoch_engine_->partition_map().PathForRoute(
-                        route_local_id, static_cast<uint32_t>(logical))) {
+        // One pass over the Version's files selects the merge set. Files
+        // without epoch lane metadata (legacy/native SSTs) cannot be
+        // attributed to a route: the route restriction is dropped and the
+        // selection is redone once without it (the historical full merge).
+        for (;;) {
+          kept_files.clear();
+          pruned_files = 0;
+          bool saw_unlaned = false;
+          const bool prune_by_bounds = route_local;
+          const Slice prune_lower =
+              prune_by_bounds ? *read_options.iterate_lower_bound : Slice();
+          const Slice prune_upper =
+              prune_by_bounds ? *read_options.iterate_upper_bound : Slice();
+          for (int level = 0;
+               level < super_version->current->storage_info()->num_levels();
+               ++level) {
+            for (const auto* f :
+                 super_version->current->storage_info()->LevelFiles(level)) {
+              if (route_local && !is_tombstone_only(f->fd.GetNumber())) {
+                const int32_t logical = f->epoch_logical_level;
+                if (logical == INT32_MIN) {
+                  saw_unlaned = true;
+                  break;
+                }
+                if (static_cast<uint32_t>(logical) < route_local_levels) {
+                  // Stage file: its build-time lane is the route's ancestor
+                  // at this logical level.
+                  if (f->epoch_logical_partition !=
+                      epoch_engine_->partition_map().PathForRoute(
+                          route_local_id, static_cast<uint32_t>(logical))) {
+                    continue;
+                  }
+                } else if (f->epoch_logical_partition != route_local_id) {
+                  // Bottom file: the lane is the route itself.
                   continue;
                 }
-              } else if (f->epoch_logical_partition != route_local_id) {
-                // Bottom file: the lane is the route itself.
+              }
+              const Slice file_smallest = f->smallest.Encode();
+              const Slice file_largest = f->largest.Encode();
+              if (prune_by_bounds && !file_smallest.empty() &&
+                  !file_largest.empty() &&
+                  (prune_ucmp->Compare(ExtractUserKey(file_largest),
+                                       prune_lower) < 0 ||
+                   prune_ucmp->Compare(ExtractUserKey(file_smallest),
+                                       prune_upper) >= 0)) {
+                ++pruned_files;
                 continue;
               }
+              kept_files.push_back(const_cast<FileMetaData*>(f));
             }
-            const Slice file_smallest = f->smallest.Encode();
-            const Slice file_largest = f->largest.Encode();
-            if (prune_by_bounds && !file_smallest.empty() &&
-                !file_largest.empty() &&
-                (prune_ucmp->Compare(ExtractUserKey(file_largest),
-                                     prune_lower) < 0 ||
-                 prune_ucmp->Compare(ExtractUserKey(file_smallest),
-                                     prune_upper) >= 0)) {
-              ++pruned_files;
-              continue;
-            }
-            kept_files.push_back(const_cast<FileMetaData*>(f));
+            if (saw_unlaned) break;
           }
+          if (!saw_unlaned) break;
+          route_local = false;
         }
         if (route_local) {
           epoch_engine_->CountRouteLocalIter();
@@ -2226,7 +2235,7 @@ InternalIterator* DBImpl::NewInternalIterator(
         std::vector<FileMetaData*> route_bottom_files;
         for (FileMetaData* meta : kept_files) {
           const uint64_t fn = meta->fd.GetNumber();
-          if (tombstone_only_files.count(fn) != 0) {
+          if (is_tombstone_only(fn)) {
             // The file holds no point keys; its tombstones are applied by the
             // seq-aware wrapper below. Do not build a table iterator that
             // would never be read.
@@ -2547,6 +2556,8 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
                        get_impl_options.value->ToString().c_str(),
                        oracle_value.ToString().c_str());
         }
+        std::fprintf(stderr, "epoch slab oracle value dump: %s\n",
+                     epoch_engine_->DebugKeyState(sv, key).c_str());
         ReturnAndCleanupSuperVersion(cfd, sv);
         return Status::Corruption(
             "epoch slab: engine Get disagrees with full-L0 oracle");
@@ -3485,6 +3496,17 @@ Status DBImpl::MultiGetImpl(
     }
     if (all_epoch_cf) {
       const bool is_latest = read_options.snapshot == nullptr;
+      // Same-route keys are contiguous in the sorted batch; the engine
+      // resolves one route read view per run and serves the whole run with
+      // the single-key semantics. Keys without a readable value (wide
+      // columns) keep the per-key rejection.
+      std::vector<Slice> mget_keys;
+      std::vector<PinnableSlice*> mget_values;
+      std::vector<size_t> mget_index;
+      std::vector<Status> mget_statuses;
+      mget_keys.reserve(num_keys);
+      mget_values.reserve(num_keys);
+      mget_index.reserve(num_keys);
       for (size_t i = start_key; i < start_key + num_keys; i++) {
         KeyContext* kctx = (*sorted_keys)[i];
         if (kctx->value == nullptr || kctx->columns != nullptr) {
@@ -3492,12 +3514,21 @@ Status DBImpl::MultiGetImpl(
               "epoch slab: wide columns are not supported");
           continue;
         }
-        const uint64_t t_epoch_mget =
-            ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
-        *kctx->s = epoch_engine_->Get(read_options, super_version, snapshot,
-                                      is_latest, *(kctx->key), kctx->value,
-                                      callback);
-        ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_mget);
+        mget_keys.push_back(*(kctx->key));
+        mget_values.push_back(kctx->value);
+        mget_index.push_back(i);
+      }
+      const uint64_t t_epoch_mget =
+          ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
+      Status ms = epoch_engine_->MultiGet(read_options, super_version, snapshot,
+                                          is_latest, mget_keys, mget_values,
+                                          &mget_statuses, callback);
+      ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_mget);
+      if (!ms.ok()) {
+        return ms;
+      }
+      for (size_t t = 0; t < mget_index.size(); t++) {
+        *(*sorted_keys)[mget_index[t]]->s = mget_statuses[t];
       }
       return Status::OK();
     }
