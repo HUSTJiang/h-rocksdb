@@ -583,14 +583,10 @@ DEFINE_int64(cache_size, 8 << 20,  // 8MB
 DEFINE_bool(epoch_slab, false,
             "Enable Epoch Slab mode (mutually exclusive with leveling).");
 
-DEFINE_bool(epoch_gaussdb_route, false,
-            "Epoch Slab: route keys by the GaussDB index-key metadata prefix "
-            "(first 8 bytes = db_id + table_id, 4 bytes each).");
-
 DEFINE_bool(epoch_gaussdb_route_hash, false,
             "Epoch Slab GaussDB route: assign route = hash((db_id, table_id)) "
             "%% route_count so tables spread evenly and each table stays on "
-            "one route. Requires --epoch_gaussdb_route.");
+            "one route.");
 
 DEFINE_int32(gaussdb_db_id, 1,
              "GaussDB key layout: fixed32 db id in the metadata prefix.");
@@ -606,7 +602,7 @@ DEFINE_int32(gaussdb_read_table, -1,
              "the GaussDB 8-byte metadata prefix. Lets a multi-table DB be "
              "scanned as single-table ranges (route-local scan benchmark) "
              "without changing the fill layout. Requires "
-             "--epoch_gaussdb_route and --gaussdb_num_tables > 0.");
+             "--gaussdb_num_tables > 0.");
 
 DEFINE_int32(epoch_non_bottom_stages, 3,
              "Epoch Slab: number of non-bottom stages H (stage0..stage H-1); "
@@ -3270,7 +3266,7 @@ class Benchmark {
     // section 8.2): the 8-byte metadata prefix carries fixed32(db_id) +
     // fixed32(table_id) and the varying counter follows, so routing, range
     // scans and seeks exercise the production key shape.
-    if (FLAGS_epoch_gaussdb_route && FLAGS_gaussdb_num_tables > 0) {
+    if (FLAGS_gaussdb_num_tables > 0) {
       assert(key_size_ >= 12);
       EncodeFixed32(pos, static_cast<uint32_t>(FLAGS_gaussdb_db_id));
       EncodeFixed32(pos + 4, static_cast<uint32_t>(v %
@@ -3345,8 +3341,7 @@ class Benchmark {
   // the second word keeps the counter bytes (and therefore the seek/scan
   // shape) untouched while moving the operation into one table's route.
   static void ForceGaussdbTable(Slice* key) {
-    if (FLAGS_gaussdb_read_table < 0 || !FLAGS_epoch_gaussdb_route ||
-        key->size() < 8) {
+    if (FLAGS_gaussdb_read_table < 0 || key->size() < 8) {
       return;
     }
     char* p = const_cast<char*>(key->data());
@@ -3514,7 +3509,7 @@ class Benchmark {
   }
 
   void VerifyDBFromDB(std::string& truth_db_name) {
-    if (FLAGS_epoch_gaussdb_route) {
+    if (FLAGS_epoch_slab) {
       VerifyGaussdbIndexFromDB(truth_db_name);
       return;
     }
@@ -5291,7 +5286,7 @@ class Benchmark {
       // reversing the trailing counter would put the low keyspace bits first
       // and turn a narrow bounded scan into a widow spanning most of the
       // route (the counter is encoded in comparator order otherwise).
-      if (!(FLAGS_epoch_gaussdb_route && FLAGS_gaussdb_num_tables > 0)) {
+      if (FLAGS_gaussdb_num_tables <= 0) {
         FLAGS_reverse_key_bytes = true;
       }
       // The benchmark fixes target_file_size_base = 4 MiB; the epoch
@@ -5306,10 +5301,9 @@ class Benchmark {
       // The packed-12 layout creates avoidable false-positive direct hits,
       // which then pay the correctness fallback path on multi-layer reads.
       opts->epoch_slab_options.slab_align_tags = true;
-      // Optional custom route sharder (docs 7.5.9).
-      opts->epoch_slab_options.enable_gaussdb_route_router =
-          FLAGS_epoch_gaussdb_route;
-      if (FLAGS_epoch_gaussdb_route && FLAGS_epoch_gaussdb_route_hash) {
+      // Optional custom route sharder (docs 7.5.9); the built-in GaussDB
+      // router is always installed when none is set.
+      if (FLAGS_epoch_gaussdb_route_hash) {
         GaussdbRouteRouterOptions router_options;
         router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
         opts->epoch_slab_options.route_router =
@@ -5331,7 +5325,7 @@ class Benchmark {
               DBWithColumnFamilies* db) {
     uint64_t open_start = FLAGS_report_open_timing ? FLAGS_env->NowNanos() : 0;
     Status s;
-    if (FLAGS_epoch_gaussdb_route && FLAGS_num_column_families <= 1 &&
+    if (FLAGS_epoch_slab && FLAGS_num_column_families <= 1 &&
         !FLAGS_readonly && !FLAGS_optimistic_transaction_db &&
         !FLAGS_transaction_db && !FLAGS_use_blob_db) {
       // The GaussDB route gate activates the epoch engine only on the CF
@@ -5680,12 +5674,12 @@ class Benchmark {
     }
   }
 
-  // GaussDB route mode keeps every benchmark key in the CF named "index"
+  // Epoch mode keeps every benchmark key in the CF named "index"
   // (docs/epoch_gaussdb_route_design.md); other modes keep the legacy
   // default-CF / num_column_families behavior.
   ColumnFamilyHandle* SelectColumnFamily(DBWithColumnFamilies* db_with_cfh,
                                          int64_t key_seed) {
-    if (FLAGS_epoch_gaussdb_route && !db_with_cfh->cfh.empty()) {
+    if (FLAGS_epoch_slab && !db_with_cfh->cfh.empty()) {
       return db_with_cfh->cfh[0];
     }
     if (FLAGS_num_column_families <= 1) {
@@ -5695,16 +5689,16 @@ class Benchmark {
   }
 
   Iterator* NewBenchIterator(DB* db, const ReadOptions& options) {
-    if (FLAGS_epoch_gaussdb_route && db == db_.db && !db_.cfh.empty()) {
+    if (FLAGS_epoch_slab && db == db_.db && !db_.cfh.empty()) {
       return db->NewIterator(options, db_.cfh[0]);
     }
     return db->NewIterator(options);
   }
 
-  // For the single-DB paths that only hold a `DB*`: in GaussDB route mode the
-  // data lives in the "index" CF, otherwise the default CF is used.
+  // For the single-DB paths that only hold a `DB*`: in epoch mode the data
+  // lives in the "index" CF, otherwise the default CF is used.
   ColumnFamilyHandle* GaussdbIndexOrDefault(DB* db) {
-    if (FLAGS_epoch_gaussdb_route && db == db_.db && !db_.cfh.empty()) {
+    if (FLAGS_epoch_slab && db == db_.db && !db_.cfh.empty()) {
       return db_.cfh[0];
     }
     return db->DefaultColumnFamily();

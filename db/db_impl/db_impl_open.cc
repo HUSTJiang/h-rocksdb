@@ -395,13 +395,11 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames,
 }
 
 ColumnFamilyData* DBImpl::FindEpochManagedColumnFamily() const {
-  if (epoch_slab_options_.enable_gaussdb_route_router) {
-    // GaussDB route gate: only the column family named "index" carries epoch
-    // behavior; every other CF (including the default one) stays on native
-    // leveling (docs/epoch_gaussdb_route_design.md).
-    return versions_->GetColumnFamilySet()->GetColumnFamily("index");
-  }
-  return versions_->GetColumnFamilySet()->GetDefault();
+  // The epoch path is scoped to the column family named "index"; every other
+  // CF (including the default one) stays on native leveling
+  // (docs/epoch_gaussdb_route_design.md). A database without that CF stays
+  // fully native.
+  return versions_->GetColumnFamilySet()->GetColumnFamily("index");
 }
 
 bool DBImpl::IsEpochManagedColumnFamily(ColumnFamilyData* cfd) const {
@@ -453,8 +451,6 @@ Status DBImpl::InitEpochEngine(ColumnFamilyData* cfd,
     if (!s.ok()) {
       return s;
     }
-  } else if (!epoch_slab_options_.enable_gaussdb_route_router) {
-    return Status::Corruption("epoch config is missing from Manifest");
   } else if (EpochColumnFamilyHasFiles(cfd)) {
     // First activation of the "index" CF: a CF that already holds files was
     // laid out by native leveling and cannot be taken over by the engine.
@@ -529,13 +525,12 @@ Status DBImpl::PersistEpochConfig(ColumnFamilyData* cfd) {
 }
 
 Status DBImpl::MaybeInitEpochEngineAfterColumnFamilyCreation() {
-  if (epoch_engine_ != nullptr || !epoch_slab_options_.enable_epoch_system ||
-      !epoch_slab_options_.enable_gaussdb_route_router) {
+  if (epoch_engine_ != nullptr || !epoch_slab_options_.enable_epoch_system) {
     return Status::OK();
   }
   ColumnFamilyData* cfd = FindEpochManagedColumnFamily();
   if (cfd == nullptr) {
-    // No "index" CF in this database: the gate silently stays fully native.
+    // No "index" CF in this database: the epoch path stays fully native.
     return Status::OK();
   }
   return InitEpochEngine(cfd, /*run_finalize_recovery=*/true);
@@ -647,26 +642,12 @@ Status DBImpl::Recover(
     }
     if (s.IsNotFound()) {
       if (immutable_db_options_.create_if_missing) {
-        std::string epoch_config;
-        const std::string* epoch_config_ptr = nullptr;
-        // With the GaussDB route gate the engine manages the "index" column
-        // family, so the brand-new default CF must stay byte-for-byte native
-        // (docs/epoch_gaussdb_route_design.md). Its config is generated and
-        // persisted when the CF is first activated in InitEpochEngine.
-        if (epoch_slab_options_.enable_epoch_system &&
-            !epoch_slab_options_.enable_gaussdb_route_router) {
-          if (column_families.empty() ||
-              column_families.front().options.comparator == nullptr) {
-            return Status::InvalidArgument(
-                "epoch config requires the default column family");
-          }
-          s = epoch::EncodeEpochConfig(
-              0, epoch_slab_options_,
-              *column_families.front().options.comparator, &epoch_config);
-          if (!s.ok()) return s;
-          epoch_config_ptr = &epoch_config;
-        }
-        s = NewDB(&files_in_dbname, epoch_config_ptr);
+        // The engine manages the "index" column family, so a brand-new
+        // default CF must stay byte-for-byte native
+        // (docs/epoch_gaussdb_route_design.md). The index CF's config is
+        // generated and persisted when that CF is first activated in
+        // InitEpochEngine.
+        s = NewDB(&files_in_dbname, nullptr);
         is_new_db = true;
         if (!s.ok()) {
           return s;

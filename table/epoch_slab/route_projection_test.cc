@@ -23,6 +23,20 @@ namespace {
 
 constexpr uint64_t kSeed = 0x12345678ULL;
 
+// PartitionMap::Create() installs the built-in GaussDB router when no router
+// is configured, whose route key is the padded (db_id, table_id) prefix.
+// These split-boundary tests use short generic keys and rely on the legacy
+// full-user-key route rule, so they configure an explicit router that
+// reproduces it.
+class FullKeyRouteRouter final : public EpochRouteRouter {
+ public:
+  const char* Name() const override { return "test.FullKeyRouteRouter.v1"; }
+  void EncodeConfig(std::string* out) const override { out->clear(); }
+  void RouteKey(const Slice& user_key, std::string* out) const override {
+    out->assign(user_key.data(), user_key.size());
+  }
+};
+
 TEST(RouteCapacityTest, GrowAndShrinkUseConfiguredTiers) {
   RouteCapacityEnv env;
   env.initial_capacity = 8;
@@ -944,6 +958,7 @@ TEST(RouteRangeSplitTest, OpenEndedLastRouteIsNeverSkipped) {
   options.path_assignment_mode = PathAssignmentMode::kOrderedPrefix;
   options.fanout = 4;
   options.non_bottom_stages = 2;
+  options.route_router = std::make_shared<const FullKeyRouteRouter>();
   PartitionMap map;
   ASSERT_OK(PartitionMap::Create(options, &map));
   ASSERT_EQ(map.BottomRangeCount(), 4U);

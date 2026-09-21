@@ -10,15 +10,16 @@ index-beta 的 index tuple comparator 对前 8 字节 memcmp、属性数值比�
 `db/compaction/hash_compaction_integration_test.cc` 的 `KVPackLikeComparator`）。
 epoch 默认路由只有 ordered 前缀 / hash 整键两种规则，无法表达"整表共置"。
 
-为此新增 `EpochSlabOptions::enable_gaussdb_route_router`：内建
-`NewGaussdbRouteRouter()`（db/table 偏移 0/4、宽度 4），`RouteKey` 返回 key 头到
-table-id 字段末尾的原始字节前缀（默认前 8 字节，短键补零）。由此：
+为此内建 `NewGaussdbRouteRouter()`（db/table 偏移 0/4、宽度 4），`RouteKey` 返回
+key 头到 table-id 字段末尾的原始字节前缀（默认前 8 字节，短键补零）。
+`PartitionMap::Create` 在 `route_router` 为空时恒装该内建 router（无开关）；显式
+配置自定义 router 时以显式配置为准。由此：
 
 - 同一张表的所有 key 路由键相同 → 永远落在同一条 bottom route；
 - ordered 模式按原始 8 字节前缀序分流；hash 模式哈希该元组 → 整表共置且表间哈希
   均匀；
 - 路由身份（`Name()` + `EncodeConfig()`）随 partition map 持久化，换 router /
-  改配置 / 去掉开关 reopen 一律 `InvalidArgument`。
+  改配置 reopen 一律 `InvalidArgument`。
 
 自定义 comparator 与 `gaussdb_router` **相互独立**：任何不带 user timestamp 的
 comparator 都可以直接使用（无论是否配置 router）。GaussDB 的 index tuple
@@ -28,8 +29,8 @@ comparator 即属此类。
 
 - 接口：`include/rocksdb/epoch_route_router.h`
   `EpochRouteRouter{Name(), EncodeConfig(), RouteKey(user_key, out),
-  ValidateComparator()}`；`EpochSlabOptions::route_router`（默认 null = 原前缀
-  规则）与 `enable_gaussdb_route_router`（两者同时设置时以 `route_router` 为准）。
+  ValidateComparator()}`；`EpochSlabOptions::route_router`（默认 null = 恒装
+  内建 GaussDB router；显式设置时以显式配置为准）。
 - 路由键语义：`RouteKey` 必须是 user key 的**前缀字节**且字节序与 user comparator
   对前导字节的排序一致（route 边界会作为 user-key 边界参与
   `SstOverlapsLeafSpan`、ClippingIterator、leaf 连续性检查）。GaussDB router 只做
@@ -37,10 +38,11 @@ comparator 即属此类。
 - 接入点：`PartitionMap::ExtractPrefix`（`db/epoch/partition_map.cc`）——ordered
   模式的 `AssignBottom`/stage ranges 与 hash 模式的 stage 哈希输入统一走 route key；
   `ordered_prefix_bytes` 在有 router 时忽略。
-- db_bench：`--epoch_gaussdb_route=1`。
+- db_bench：router 恒开（无开关）；可选 `--epoch_gaussdb_route_hash=1` 切到表哈希
+  模式（需配合 `--gaussdb_num_tables > 0`）。
 - 验收：`epoch_new_path_test` 新增 3 例（`RouteRouterGaussdbKeyEncoding`、
   `RouteRouterGaussdbColocatesTables`、`RouteRouterGaussdbWithCustomComparator`），
-  release/debug/ASan 全绿；canonical + 该开关 wall 17.17/16.64s（噪声带内）。
+  release/debug/ASan 全绿；canonical 与表哈希模式 wall 17.17/16.64s（噪声带内）。
 
 ## 3. 范围操作不变量
 
@@ -139,9 +141,9 @@ range 语义互不牵制），范围扫描也可在表边界剪枝。当前 bott
 
 - 新增 `EpochRouteRouter::range_ops_are_single_route()`（虚函数，默认 `false`；
   GaussDB router 返回 `true`）。不改变既有自定义 router 的语义。
-- 复用 `EpochSlabOptions::enable_gaussdb_route_router`，不新增开关；O1 校验与
-  O2–O5 快路径仅在该 router 生效时启用。
-- 关闭开关时所有路径走原通用逻辑，行为与性能不变。
+- router 恒开、不新增开关；O1 校验与 O2–O5 快路径在内建/自定义 router 声明
+  `range_ops_are_single_route()` 时启用。
+- 未声明该能力的自定义 router 走原通用逻辑，行为与性能不变。
 
 ## 6. 正确性论证
 
@@ -172,8 +174,7 @@ range 语义互不牵制），范围扫描也可在表边界剪枝。当前 bott
 ## 8. index CF 门禁（已落地）
 
 GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列族上。当
-`enable_gaussdb_route_router` 与 `enable_epoch_system`/`enable_epoch_slab` 同时
-打开时：
+`enable_epoch_system`/`enable_epoch_slab` 打开时（router 恒开）：
 
 - 引擎托管**名为 `index` 的 CF**（无论它是不是 default CF）：只有该 CF 挂
   epoch flush hooks、走 epoch 点查/范围读、持久化与校验 epoch 配置；
@@ -181,13 +182,13 @@ GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列�
   epoch 配置，flush/compaction/读全走原生路径；
 - 库中没有 `index` CF 时**静默不启用**：打开成功、全库原生、MANIFEST 中不写入
   任何 epoch 配置；
-- 关闭 `enable_gaussdb_route_router`（epoch 仍开）时维持现状：引擎托管 default
-  CF，所有 CF 行为与门禁引入前一致。
+- 单一总开关是"是否为 index CF 开启 epoch 路径"：不再有独立的 router 开关，
+  引擎托管 CF 恒为 `index`。
 
 ### 8.1 选择与激活流程
 
-- `DBImpl::FindEpochManagedColumnFamily()`：router 开 → 按名取 `index`（不存在
-  返回 nullptr）；router 关 → 取 default。
+- `DBImpl::FindEpochManagedColumnFamily()`：恒按名取 `index`（不存在返回
+  nullptr，此时 epoch 静默不启用、全库原生）。
 - `DBImpl::Recover` 阶段：找到托管 CF 就调用 `InitEpochEngine`，使引擎在 WAL
   replay 前就绪（恢复重放产生的 flush 仍走 epoch 控制）；找不到则跳过，保持原生。
 - `DBImpl::Open` 在缺失 CF 创建循环与 SuperVersion 安装之后调用
@@ -201,7 +202,8 @@ GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列�
 
 ### 8.2 配置持久化约束
 
-- 新库创建（`NewDB`）在 router 打开时**不写** default CF 的 epoch 配置。
+- 新库创建（`NewDB`）**不写** default CF 的 epoch 配置（epoch 只属于 `index`
+  CF，default CF 没有 `index` CF 时也不生成配置）。
 - 首次为 `index` 生成配置时不能在 `Recover` 内写 MANIFEST：该阶段在
   `LogAndApplyForRecovery` 之前禁止使用 manifest writer（debug 断言
   `descriptor_log_ == nullptr`）。因此 Recover 内的激活只置
@@ -219,7 +221,7 @@ GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列�
   以 `cfd == epoch_engine_->column_family()` 判断，门禁接入后自动隔离，无需改动。
 - 托管 CF 必须设置 `disable_auto_compactions=true`（engine Recover 校验）；
   `index` CF 由使用方提供该选项。
-- `tools/db_bench_tool.cc` 的 `--epoch_gaussdb_route` 打开 default + `index` 两个
+- `tools/db_bench_tool.cc` 的 `--epoch_slab` 打开 default + `index` 两个
   CF 并只压测 `index`，使基准仍覆盖 epoch 路由路径。
 
 ### 8.4 验证
@@ -231,19 +233,22 @@ GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列�
     时激活并持久化配置，再次重开校验；
   - `GaussdbGateNonEmptyIndexCfWithoutConfigFails`：带数据的 `index` CF 无配置时
     拒绝激活；
-  - `EpochWithoutGaussdbGateManagesDefaultCf`：router 关闭时引擎仍托管 default；
+  - `NativeDbWithoutIndexCfStaysNative`：无 `index` CF 时保持原生（always-on 后
+    不再存在"缺配置即 Corruption"的拒绝路径）；
   - `GaussdbGateIndexCfCompactsAndReopens`：`index` CF 上完成 scatter/compaction
     安装后重开成功（回归引擎 edit 缺少 column family id 的 corruption）；
   - `RouteRouterGaussdbColocatesTables` / `RouteRouterGaussdbWithCustomComparator`：
     带 `index` CF 的完整读写、路由共置、重开校验，且配置只落在 `index` CF。
-- 门禁：release/debug/ASan 三套全绿（`epoch_new_path_test` 71 用例、
-  `route_projection_test` 30、`route_handle_index_test` 17）。
+- 门禁：release/debug 两套全绿（`epoch_new_path_test` 78 用例、
+  `route_projection_test` 30、`route_handle_index_test` 18、delta 侧
+  `delta_cuid_collector_test` 6 / `global_delete_count_table_test` 11 /
+  `gdct_txn_test` 79）。
 
 ### 8.5 db_bench verify 验证（已通过）
 
 `tools/db_bench_tool.cc` 按 index-beta 的 index-CF aware 思路改造：
 
-- `--epoch_gaussdb_route` 时 `OpenDb` 打开 default + `index` 两个 CF，新增
+- `--epoch_slab` 时 `OpenDb` 打开 default + `index` 两个 CF，新增
   `SelectColumnFamily`/`NewBenchIterator`/`GaussdbIndexOrDefault`，让 fillrandom、
   readrandom、readseq/seekrandom、multiread、merge 等读写路径全部落在 `index` CF
   （此前 db_bench 的写入实际落在 default CF，基准没有压到 epoch 路径）；
@@ -264,12 +269,12 @@ C="--num=200000 --threads=1 --key_size=72 --value_size=24 \
    --reverse_key_bytes=true --disable_wal=1 --compression_type=none \
    --target_file_size_base=4194304 --write_buffer_size=4194304 --seed=7 \
    --bloom_bits=10 --cache_index_and_filter_blocks=0 --cache_size=0"
-$B --benchmarks=filluniquerandom,waitforcompaction $C --epoch_gaussdb_route=1 \
+$B --benchmarks=filluniquerandom,waitforcompaction $C \
    --db=/tmp/uq_truth                       # native truth（index CF，epoch 关）
 $B --benchmarks=filluniquerandom,waitforcompaction $C --epoch_slab=1 \
-   --epoch_gaussdb_route=1 --db=/tmp/uq_main # epoch 主库（门禁 + epoch）
+   --db=/tmp/uq_main                        # epoch 主库（index CF + epoch）
 $B --benchmarks=verify --use_existing_db=1 $C --epoch_slab=1 \
-   --epoch_gaussdb_route=1 --db=/tmp/uq_main --truth_db=/tmp/uq_truth
+   --db=/tmp/uq_main --truth_db=/tmp/uq_truth
 ```
 
 实测（`--num=200000` 与 `--num=1000000` 两轮）：

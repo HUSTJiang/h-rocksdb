@@ -289,15 +289,14 @@ live 与 consumed（历史）文件都参与，保证 MVCC 快照语义（与现
 
 ### 8.2 db_bench 场景与 leveling 对比
 
-新增 GaussDB key 布局开关（仅 `--epoch_gaussdb_route=1` 时生效）：
+新增 GaussDB key 布局开关（epoch 开启即生效，router 恒开）：
 
 - `--gaussdb_key_layout=1`：key = `fixed32(db_id)+fixed32(table_id)+` 计数器
   （`--gaussdb_num_tables` 决定表数，热点表 id 由 `--gaussdb_hot_table` 指定）；
   计数器在 meta 之后按 comparator 有序编码，保证 seek/scan 可用。
 - 单表场景（表数=1）与多表热点场景（表数=N，写集中在 1 张）。
 
-基准（`--epoch_slab=1 --epoch_gaussdb_route=1` vs `--epoch_slab=0
---epoch_gaussdb_route=1`，其余 flags 相同）：
+基准（`--epoch_slab=1` vs `--epoch_slab=0`，其余 flags 相同）：
 
 | 场景 | benchmark | 说明 |
 | --- | --- | --- |
@@ -617,8 +616,8 @@ multireadrandom 23,560,794/24M）。
   不可变 FileMetaData（生命周期由 iterator 持有的 SuperVersion 保证）。
   perf 显示原拷贝占 route-local 分支 ~24–30%。
 - **db_bench 保真修正**（`tools/db_bench_tool.cc`）：仅当**非** GaussDB
-  layout（`!(FLAGS_epoch_gaussdb_route && FLAGS_gaussdb_num_tables > 0)`）
-  才强制 `FLAGS_reverse_key_bytes = true`。GaussDB 索引键按字段逻辑序比较，
+  layout（`FLAGS_gaussdb_num_tables <= 0`）才强制
+  `FLAGS_reverse_key_bytes = true`。GaussDB 索引键按字段逻辑序比较，
   counter 应与 comparator 同序（§11.6）。该 flag 反转的是 key 前 8 字节
   （route key 区），除窗口放大外还会把 `gaussdb_num_tables=1` 的"单 route
   集中"变成 64 route 散列（原设计目的），因此修正前的 `e_gate_1t` 并非真正
