@@ -67,10 +67,6 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
   out->route_router_ = options.route_router;
   if (out->route_router_ == nullptr) {
     out->route_router_ = NewGaussdbRouteRouter();
-    if (out->route_router_ == nullptr) {
-      return Status::InvalidArgument(
-          "epoch slab: invalid GaussDB route router options");
-    }
   }
   if (out->route_router_ != nullptr) {
     out->route_router_name_ = out->route_router_->Name();

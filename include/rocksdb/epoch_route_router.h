@@ -7,13 +7,10 @@
 // docs/epoch_simple_unified_design.md section 7.5).
 //
 // The epoch layer partitions the key space into f^(H-1) ordered bottom routes
-// and derives every non-bottom stage range from the same boundaries. By
-// default a key's route is decided by the leading
-// EpochSlabOptions::ordered_prefix_bytes bytes of the user key compared
-// bytewise against the persisted boundaries. A route router replaces that
-// "leading bytes" rule with a deterministic, user-defined mapping, for
-// example routing GaussDB index keys by their (db_id, table_id) metadata
-// prefix.
+// and derives every non-bottom stage range from the same boundaries. A route
+// router replaces the default route-key rule with a deterministic mapping; the
+// built-in GaussDB router uses the first 8 bytes of the user key, and a custom
+// router may implement any other deterministic rule.
 
 #pragma once
 
@@ -73,9 +70,9 @@ class EpochRouteRouter {
     return Status::OK();
   }
 
-  // Optional route override (GaussDB table-hash routing). When a router
-  // returns a value other than kNoRouteOverride, that value is the key's
-  // bottom route and the ordered route-key mapping is bypassed entirely.
+  // Optional route override. When a router returns a value other than
+  // kNoRouteOverride, that value is the key's bottom route and the ordered
+  // route-key mapping is bypassed entirely.
   // `route_count` is the persisted f^(H-1). Implementations must be pure,
   // deterministic, thread-safe and stable for the life of the database.
   virtual uint64_t AssignRoute(const Slice& /*user_key*/,
@@ -96,38 +93,9 @@ class EpochRouteRouter {
 
 // Built-in GaussDB index-key router.
 //
-// GaussDB index keys carry an 8-byte metadata prefix: a 4-byte database id
-// followed by a 4-byte table id (fixed32, little-endian on disk). The router
-// returns the leading metadata prefix through the end of the table-id field,
-// so every key of one table shares a route while different tables spread
-// across the route boundaries. Raw bytewise order is what index comparators
-// that memcmp the metadata prefix order by; if the ids are stored big-endian,
-// raw bytewise order is also numeric order.
-struct GaussdbRouteRouterOptions {
-  // Byte offsets of the two ids inside the user key.
-  uint32_t db_id_offset = 0;
-  uint32_t table_id_offset = 4;
-  // Width of each id in bytes (1..8). 4 matches the GaussDB index key.
-  uint32_t id_bytes = 4;
-  // Route assignment mode.
-  //
-  //   * kOrderedMetadataPrefix: the route key (db_id+table_id prefix) is
-  //     ordered and mapped onto the uniform bottom boundaries. Keeps every
-  //     key of one table on one route, but table distribution follows the
-  //     byte order of the metadata prefix (default; byte-compatible with
-  //     databases created before table hashing existed).
-  //   * kTableHash: route = hash(route key) % route_count, so tables spread
-  //     uniformly across the routes while each table stays on exactly one
-  //     route. Requires PathAssignmentMode::kHash (validated at Create).
-  enum class Mode : uint8_t {
-    kOrderedMetadataPrefix = 0,
-    kTableHash = 1,
-  };
-  Mode mode = Mode::kOrderedMetadataPrefix;
-};
-
-// Returns nullptr when the options are invalid (id_bytes outside 1..8).
-std::shared_ptr<const EpochRouteRouter> NewGaussdbRouteRouter(
-    const GaussdbRouteRouterOptions& options = GaussdbRouteRouterOptions());
+// The route key is the first 8 bytes of the user key, zero padded when the
+// key is shorter. There are no offsets, widths, modes or validation: every
+// key routes deterministically from those bytes alone.
+std::shared_ptr<const EpochRouteRouter> NewGaussdbRouteRouter();
 
 }  // namespace ROCKSDB_NAMESPACE
