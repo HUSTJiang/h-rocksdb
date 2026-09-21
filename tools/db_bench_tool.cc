@@ -583,11 +583,6 @@ DEFINE_int64(cache_size, 8 << 20,  // 8MB
 DEFINE_bool(epoch_slab, false,
             "Enable Epoch Slab mode (mutually exclusive with leveling).");
 
-DEFINE_bool(epoch_gaussdb_route_hash, false,
-            "Epoch Slab GaussDB route: assign route = hash((db_id, table_id)) "
-            "%% route_count so tables spread evenly and each table stays on "
-            "one route.");
-
 DEFINE_int32(gaussdb_db_id, 1,
              "GaussDB key layout: fixed32 db id in the metadata prefix.");
 
@@ -5301,16 +5296,6 @@ class Benchmark {
       // The packed-12 layout creates avoidable false-positive direct hits,
       // which then pay the correctness fallback path on multi-layer reads.
       opts->epoch_slab_options.slab_align_tags = true;
-      // Optional custom route sharder (docs 7.5.9); the built-in GaussDB
-      // router is always installed when none is set.
-      if (FLAGS_epoch_gaussdb_route_hash) {
-        GaussdbRouteRouterOptions router_options;
-        router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
-        opts->epoch_slab_options.route_router =
-            NewGaussdbRouteRouter(router_options);
-        opts->epoch_slab_options.path_assignment_mode =
-            PathAssignmentMode::kHash;
-      }
       if (getenv("EPOCH_VERIFY_ORACLE") != nullptr) {
         opts->epoch_slab_options.verify_against_full_l0_oracle = true;
       }

@@ -146,6 +146,35 @@ class FullKeyRouteRouter final : public EpochRouteRouter {
   }
 };
 
+// Test-only route-assignment-overriding router (the former built-in
+// table-hash mode): every key of one table shares a route, tables spread
+// across the routes, and the identity is distinct from the built-in router.
+class TableHashRouteRouter final : public EpochRouteRouter {
+ public:
+  const char* Name() const override { return "test.TableHashRouteRouter.v1"; }
+  void EncodeConfig(std::string* out) const override { out->assign(1, 'H'); }
+  void RouteKey(const Slice& user_key, std::string* out) const override {
+    const size_t n = user_key.size() < 8 ? user_key.size() : 8;
+    out->assign(8, '\0');
+    if (n != 0) {
+      memcpy(&(*out)[0], user_key.data(), n);
+    }
+  }
+  uint64_t AssignRoute(const Slice& user_key,
+                       uint64_t route_count) const override {
+    std::string route_key;
+    RouteKey(user_key, &route_key);
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a 64
+    for (unsigned char c : route_key) {
+      h ^= c;
+      h *= 0x100000001b3ull;
+    }
+    return route_count == 0 ? 0 : h % route_count;
+  }
+  bool overrides_route_assignment() const override { return true; }
+  bool range_ops_are_single_route() const override { return true; }
+};
+
 std::vector<ColumnFamilyDescriptor> EpochCfDescs(const Options& options) {
   return {ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                                  ColumnFamilyOptions(options)),
@@ -1953,26 +1982,16 @@ TEST(EpochNewPathTest, RouteRouterGaussdbKeyEncoding) {
       GaussdbIndexKey(0x01020304u, 0x05060708u, "row");
   std::string route_key;
   raw->RouteKey(Slice(key), &route_key);
+  // The route key is exactly the first 8 bytes of the user key.
   EXPECT_EQ(route_key,
             std::string("\x04\x03\x02\x01\x08\x07\x06\x05", 8));
-  // Short keys are zero padded; the result stays a leading byte prefix.
+  // Short keys are zero padded; the route key is always 8 bytes.
   raw->RouteKey(Slice("ab"), &route_key);
   EXPECT_EQ(route_key, std::string("ab\0\0\0\0\0\0", 8));
-  // Non-default offsets extend the prefix through the table-id field.
-  GaussdbRouteRouterOptions offset_options;
-  offset_options.db_id_offset = 0;
-  offset_options.table_id_offset = 8;
-  auto offset_router = NewGaussdbRouteRouter(offset_options);
-  ASSERT_NE(offset_router, nullptr);
-  offset_router->RouteKey(Slice(key), &route_key);
-  // 12-byte metadata span; the 11-byte key is zero padded on the last byte.
-  EXPECT_EQ(route_key, key + std::string(1, '\0'));
-  // Invalid widths are rejected by the factory.
-  GaussdbRouteRouterOptions bad;
-  bad.id_bytes = 0;
-  EXPECT_EQ(NewGaussdbRouteRouter(bad), nullptr);
-  bad.id_bytes = 9;
-  EXPECT_EQ(NewGaussdbRouteRouter(bad), nullptr);
+  // The built-in router keeps the ordered mapping: no route override.
+  EXPECT_FALSE(raw->overrides_route_assignment());
+  EXPECT_EQ(raw->AssignRoute(Slice(key), 4),
+            EpochRouteRouter::kNoRouteOverride);
 }
 
 // The GaussDB router co-locates every key of one table on a single route and
@@ -3391,9 +3410,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
 // the routes, and the persisted config keeps the legacy ordered mode
 // byte-identical.
 TEST(EpochNewPathTest, RouteRouterGaussdbTableHashSpreadsTables) {
-  GaussdbRouteRouterOptions hash_opts;
-  hash_opts.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
-  auto hash_router = NewGaussdbRouteRouter(hash_opts);
+  auto hash_router = std::make_shared<const TableHashRouteRouter>();
   ASSERT_NE(hash_router, nullptr);
   EXPECT_TRUE(hash_router->overrides_route_assignment());
   EXPECT_TRUE(hash_router->range_ops_are_single_route());
@@ -3444,10 +3461,8 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 3;  // 16 bottom routes
   options.epoch_slab_options.path_assignment_mode = PathAssignmentMode::kHash;
-  GaussdbRouteRouterOptions router_options;
-  router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
   options.epoch_slab_options.route_router =
-      NewGaussdbRouteRouter(router_options);
+      std::make_shared<const TableHashRouteRouter>();
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -3695,10 +3710,8 @@ TEST(EpochNewPathTest, GaussdbTableHashRangeReadDifferential) {
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;  // 4 bottom routes
   options.epoch_slab_options.path_assignment_mode = PathAssignmentMode::kHash;
-  GaussdbRouteRouterOptions router_options;
-  router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
   options.epoch_slab_options.route_router =
-      NewGaussdbRouteRouter(router_options);
+      std::make_shared<const TableHashRouteRouter>();
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
