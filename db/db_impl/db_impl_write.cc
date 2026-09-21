@@ -2332,7 +2332,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
       // doesn't need that particular log to stay alive, so we just
       // advance the log number. no need to persist this in the manifest
       if (cf->IsEmpty()) {
-        if (creating_new_log) {
+        if (creating_new_log || IsWalWriteToXlog()) {
           cf->SetLogNumber(logfile_number_);
         }
         cf->mem()->SetCreationSeq(versions_->LastSequence());

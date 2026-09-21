@@ -986,7 +986,8 @@ set(SOURCES
         utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
         utilities/transactions/gaussdb/backup/backup_manifest_applyer.cc
         utilities/transactions/gaussdb/backup/backup_manifest_handler.cc
-        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc)
+        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+        utilities/transactions/gaussdb/gaussdb_ldb_helper.cc)
 
 list(APPEND SOURCES
   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc

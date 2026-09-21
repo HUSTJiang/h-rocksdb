@@ -5,7 +5,7 @@
 namespace ROCKSDB_NAMESPACE {
 
 GaussdbTxnReadCallback::GaussdbTxnReadCallback(
-    GaussdbTxnDB* db, SequenceNumber snapshot, CommitSequenceNumber csn,
+    GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
     SequenceNumber oldest_lsn,
     const std::map<SequenceNumber, size_t>& unprep_seqs)
     // Pass our last uncommitted seq as the snapshot to the parent class to
@@ -16,6 +16,7 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
       gaussdb_(db),
       unprep_seqs_(unprep_seqs),
       snapshot_(snapshot),
+      command_seq_(command_seq),
       csn_(csn),
       oldest_lsn_(oldest_lsn) {}
 
@@ -25,6 +26,9 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   // the prepare_batch_cnt seq nums after it.
   //
   if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
+    if (command_seq_ < seq) {
+      return false;
+    }
     return true;
   }
 

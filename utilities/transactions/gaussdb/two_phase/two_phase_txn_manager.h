@@ -93,6 +93,8 @@ class TwoPhaseTxnManager {
   Status Recover();
 
   static std::string TwoPhaseFileName(Xid xid);
+  static std::string TempTwoPhaseFileName(Xid xid);
+  static bool IsTempTwoPhaseFileName(const std::string &filename);
   static std::string TwoPhaseDir(const std::string &db_dir);
   static std::string TwoPhaseFilePath(const std::string &db_dir,
                                       const std::string &filename);
@@ -120,6 +122,9 @@ class TwoPhaseTxnManager {
   Status DeleteTwoPhaseTxnFile(Xid xid);
 
   bool HasDelayCkptTxn(XlogLsn checkpoint_redo);
+
+  // Delete leftover .tmp files from interrupted checkpoints.
+  Status CleanupTmpFiles();
 
   static Xid ParseTwoPhaseFileName(const std::string &filename);
 

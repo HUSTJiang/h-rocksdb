@@ -445,10 +445,10 @@ bool GaussdbTxnDB::DestructTransactionInvariantCheck(bool derived_txn,
 
 // Struct to hold ownership of snapshot and read callback for iterator cleanup.
 struct GaussdbTxnDB::IteratorState {
-  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
+  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence, SequenceNumber command_seq,
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                 GaussdbTxn* txn)
-      : callback(txn_db, sequence, csn, oldest_lsn,
+      : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
                  txn->GetUnpreparedSequenceNumbers()) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
@@ -565,14 +565,15 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   }
   snapshot_csn = options_cpy.snapshot_csn;
   snapshot_seq = db_->GetLatestSequenceNumber();
+  SequenceNumber command_seq = snapshot_seq;
   if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
-    snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
+    command_seq = txn->GetSnapshot()->GetSequenceNumber();
   }
 
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   auto* state =
-      new IteratorState(this, snapshot_seq, snapshot_csn, oldest_lsn, txn);
+      new IteratorState(this, snapshot_seq, command_seq, snapshot_csn, oldest_lsn, txn);
   auto* db_iter = db_impl_->NewIteratorImpl(
       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
       expose_blob_index, allow_refresh);
@@ -886,7 +887,10 @@ Status GaussdbTxnDB::GetSortedCsnLogFiles(
 }
 
 SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber(bool calc) {
-  SequenceNumber lastSeq = db_impl_->versions_->LastSequence();
+  SequenceNumber lastSeq = 0;
+  if (db_impl_->versions_ != NULL) {
+    lastSeq = db_impl_->versions_->LastSequence();
+  }
   if (lastSeq == 0) {
     return kMinUnCommittedSeq;
   } else {

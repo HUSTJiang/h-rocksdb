@@ -12,6 +12,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/periodic_task_scheduler.h"
+#include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
@@ -1448,6 +1449,9 @@ Status DBImpl::ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *
     return status;
   }
   if (status.ok()) {
+    SequenceNumber batch_seq = WriteBatchInternal::Sequence(&batch);
+    ROCKS_LOG_INFO(immutable_db_options_.info_log, "ReplayRecord: lsn=%" PRIu64 " batch_seq=%" PRIu64 "next_seqeunce=%" PRIu64,
+      lsn, batch_seq, next_sequence);
     bool has_valid_writes = false;
     status =
         WriteBatchInternal::InsertInto(
@@ -1560,6 +1564,7 @@ Status DBImpl::RecoverFromStream(Stream* stream) {
           versions_->SetLastPublishedSequence(last_sequence);
           versions_->SetLastSequence(last_sequence);
         }
+        versions_->SetFileNumber(lastLsn);
         ROCKS_LOG_INFO(immutable_db_options_.info_log,
                     "Recovering from XLOG, last_sequence: %lu, first lsn: %lu, last lsn: %lu.",
                     versions_->LastSequence(), firstLsn, lastLsn);

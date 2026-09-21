@@ -46,6 +46,7 @@
 #include "util/string_util.h"
 #include "utilities/blob_db/blob_dump_tool.h"
 #include "utilities/merge_operators.h"
+#include "utilities/transactions/gaussdb/gaussdb_ldb_helper.h"
 #include "utilities/transactions/gaussdb/gaussdb_utils.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
 #include "utilities/ttl/db_ttl_impl.h"
@@ -4221,7 +4222,10 @@ UnsafeRemoveSstFileCommand::UnsafeRemoveSstFileCommand(
 }
 
 void UnsafeRemoveSstFileCommand::DoCommand() {
+  RegisterKVPackComparator();
+  try_load_options_ = true;
   PrepareOptions();
+  PrepareLDBOptionsForGaussdb(options_);
 
   OfflineManifestWriter w(options_, db_path_);
   if (column_families_.empty()) {

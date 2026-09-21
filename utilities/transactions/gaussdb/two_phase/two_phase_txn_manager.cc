@@ -1,8 +1,10 @@
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
 
+#include <cstdlib>
 #include <sstream>
 
 #include "db/dbformat.h"
+#include "file/filename.h"
 #include "logging/logging.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
@@ -261,7 +263,7 @@ Status TwoPhaseTxnManager::GetTwoPhaseTxnState(TwoPhaseTxnHandle *handle,
     state = TwoPhaseTxnState::Committed;
   } else if (CSNIsCommitting(csn)) {
     state = TwoPhaseTxnState::Prepared;
-  } else if (CSNIsAborted(csn)) {
+  } else if (CSNIsAborted(csn) || csn == kInvalidCsn) {
     state = TwoPhaseTxnState::Rollbacked;
   } else if (CSNIsInprogress(csn)) {
     state = TwoPhaseTxnState::Preparing;
@@ -316,6 +318,18 @@ Status TwoPhaseTxnManager::Recover() {
   if (s.ok()) {
     ROCKS_LOG_INFO(logger_.get(), "Two phase txn dir %s exists",
                    two_phase_dir_.c_str());
+    // Clean up leftover .dbtmp files from interrupted checkpoints.
+    // A .tmp file means a previous CreateTwoPhaseTxnFile was interrupted.
+    // Since the checkpoint did not complete, the xlog was
+    // not truncated and the prepared txn can be recovered from xlog
+    // replay, so the .tmp file can be safely deleted.
+    Status cleanup_s = CleanupTmpFiles();
+    if (!cleanup_s.ok()) {
+      ROCKS_LOG_WARN(logger_.get(),
+                     "Cleanup two phase tmp files failed, error = %s, "
+                     "continuing recovery",
+                     cleanup_s.ToString().c_str());
+    }
     return ForEachTwoPhaseFile(&TwoPhaseTxnManager::RecoverOneTwoPhaseFile);
   } else if (s.IsNotFound()) {
     s = fs_->CreateDir(two_phase_dir_, default_io_opts_, nullptr);
@@ -331,6 +345,19 @@ Status TwoPhaseTxnManager::Recover() {
 
 std::string TwoPhaseTxnManager::TwoPhaseFileName(Xid xid) {
   return std::to_string(xid);
+}
+
+std::string TwoPhaseTxnManager::TempTwoPhaseFileName(Xid xid) {
+  return TwoPhaseFileName(xid) + "." + kTempFileNameSuffix;
+}
+
+bool TwoPhaseTxnManager::IsTempTwoPhaseFileName(const std::string &filename) {
+  const std::string suffix = "." + kTempFileNameSuffix;
+  const size_t suffix_len = suffix.size();
+  if (filename.size() <= suffix_len) {
+    return false;
+  }
+  return filename.compare(filename.size() - suffix_len, suffix_len, suffix) == 0;
 }
 
 std::string TwoPhaseTxnManager::TwoPhaseDir(const std::string &db_dir) {
@@ -381,6 +408,7 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
   PutFixed32(&buf, crc);
 
   std::string two_phase_file_path = TwoPhaseFilePath(handle->xid);
+  std::string tmp_file_path = TwoPhaseFilePath(TempTwoPhaseFileName(handle->xid));
 #ifndef NDEBUG
   IOStatus debug_io_s =
       fs_->FileExists(two_phase_file_path, default_io_opts_, nullptr);
@@ -388,11 +416,22 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
 #endif
 
   IOStatus io_s = WriteStringToFile(fs_.get(), Slice(buf.data(), buf.size()),
-                                    two_phase_file_path, true);
+                                    tmp_file_path, true);
   if (!io_s.ok()) {
     ROCKS_LOG_ERROR(logger_.get(),
-                    "Create two phase file %s failed, error = %s",
+                    "Create tmp two phase file %s failed, error = %s",
                     two_phase_file_path.c_str(), io_s.ToString().c_str());
+    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
+    return io_s;
+  }
+
+  io_s = fs_->RenameFile(tmp_file_path, two_phase_file_path,
+                         default_io_opts_, nullptr);
+  if (!io_s.ok()) {
+    ROCKS_LOG_ERROR(logger_.get(),
+                    "Create two phase file %s failed at rename, error = %s",
+                    two_phase_file_path.c_str(), io_s.ToString().c_str());
+    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
     return io_s;
   }
 
@@ -601,6 +640,34 @@ Status TwoPhaseTxnManager::GetTwoPhaseTxnFiles(
     ROCKS_LOG_ERROR(logger_.get(), "Get two phase txn files failed, from %s",
                     two_phase_dir_.c_str());
     return io_s;
+  }
+
+  return Status::OK();
+}
+
+Status TwoPhaseTxnManager::CleanupTmpFiles() {
+  std::vector<std::string> files;
+  IOStatus io_s =
+      fs_->GetChildren(two_phase_dir_, default_io_opts_, &files, nullptr);
+  if (!io_s.ok()) {
+    return io_s;
+  }
+
+  for (const auto &filename : files) {
+    if (!IsTempTwoPhaseFileName(filename)) {
+      continue;
+    }
+    std::string tmp_path = TwoPhaseFilePath(filename);
+    IOStatus del_s = fs_->DeleteFile(tmp_path, default_io_opts_, nullptr);
+    if (del_s.ok()) {
+      ROCKS_LOG_INFO(logger_.get(),
+                     "Cleanup leftover two phase tmp file %s",
+                     tmp_path.c_str());
+    } else {
+      ROCKS_LOG_WARN(logger_.get(),
+                     "Cleanup two phase tmp file %s failed, error = %s",
+                     tmp_path.c_str(), del_s.ToString().c_str());
+    }
   }
 
   return Status::OK();
