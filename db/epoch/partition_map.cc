@@ -65,7 +65,7 @@ Status PartitionMap::Create(const EpochSlabOptions& options, PartitionMap* out) 
   out->path_hash_seed_ = options.path_hash_seed;
   out->version_ = 1;
   out->route_router_ = options.route_router;
-  if (out->route_router_ == nullptr && options.enable_gaussdb_route_router) {
+  if (out->route_router_ == nullptr) {
     out->route_router_ = NewGaussdbRouteRouter();
     if (out->route_router_ == nullptr) {
       return Status::InvalidArgument(

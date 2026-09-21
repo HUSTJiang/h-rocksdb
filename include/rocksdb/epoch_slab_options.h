@@ -62,23 +62,19 @@ struct EpochSlabOptions {
 
   // Ordered-prefix mode: number of leading user-key bytes used by the
   // prefix path extractor. 0 => full user key. Ignored when `route_router`
-  // is set (or `enable_gaussdb_route_router` is true).
+  // is set.
   uint32_t ordered_prefix_bytes = 0;
 
   // ---- custom route sharder (docs/epoch_simple_unified_design.md 7.5.9)
   //
-  // Replaces the default "leading ordered_prefix_bytes bytes" route rule
-  // with a deterministic, user-defined mapping. nullptr => default prefix
-  // rule. The router must stay alive for the lifetime of the database and
-  // its identity (Name + EncodeConfig) is persisted with the partition map,
-  // so reopening with a different router is rejected.
+  // Replaces the built-in GaussDB index-key route rule with a deterministic,
+  // user-defined mapping. nullptr => built-in GaussDB router: the first 8
+  // bytes of the index key are a 4-byte db_id followed by a 4-byte table_id,
+  // and every key of one table shares a route. The router must stay alive for
+  // the lifetime of the database and its identity (Name + EncodeConfig) is
+  // persisted with the partition map, so reopening with a different router is
+  // rejected.
   std::shared_ptr<const EpochRouteRouter> route_router;
-
-  // Convenience switch: use the built-in GaussDB index-key router (the first
-  // 8 bytes of the index key are a 4-byte db_id followed by a 4-byte
-  // table_id; every key of one table shares a route). Ignored when
-  // `route_router` is set.
-  bool enable_gaussdb_route_router = false;
 
   // Stable seeds. 0 means "generate randomly at database creation and
   // persist"; existing databases must reopen with the persisted seed.

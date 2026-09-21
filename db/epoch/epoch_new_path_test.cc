@@ -17,6 +17,7 @@
 
 #include "rocksdb/db.h"
 #include "rocksdb/epoch_route_router.h"
+#include "rocksdb/utilities/stackable_db.h"
 #include "rocksdb/options.h"
 #include "db/db_impl/db_impl.h"
 #include "db/epoch/epoch_engine.h"
@@ -56,11 +57,138 @@ std::string TestPath(const char* name) {
          std::to_string(static_cast<unsigned long long>(getpid()));
 }
 
+// mix-final: the epoch path is scoped to the column family named "index", so
+// every epoch test opens that CF next to the default one and routes the
+// no-handle DB operations to it. This wrapper keeps the test bodies unchanged
+// while the epoch engine works on the "index" CF only.
+std::set<DB*>& EpochWrappedDbs() {
+  static std::set<DB*> dbs;
+  return dbs;
+}
+
+class EpochTestDB : public StackableDB {
+ public:
+  EpochTestDB(DB* db, std::vector<ColumnFamilyHandle*> handles,
+              ColumnFamilyHandle* index)
+      : StackableDB(db), handles_(std::move(handles)), index_(index) {
+    EpochWrappedDbs().insert(this);
+  }
+  ~EpochTestDB() override {
+    EpochWrappedDbs().erase(this);
+    for (auto* handle : handles_) {
+      delete handle;
+    }
+  }
+
+  using StackableDB::Delete;
+  using StackableDB::Flush;
+  using StackableDB::Get;
+  using StackableDB::Merge;
+  using StackableDB::MultiGet;
+  using StackableDB::NewIterator;
+  using StackableDB::Put;
+  using StackableDB::SingleDelete;
+  using StackableDB::Write;
+
+  ColumnFamilyHandle* DefaultColumnFamily() const override { return index_; }
+
+  Status Put(const WriteOptions& options, const Slice& key,
+             const Slice& value) override {
+    return db_->Put(options, index_, key, value);
+  }
+  Status Delete(const WriteOptions& options, const Slice& key) override {
+    return db_->Delete(options, index_, key);
+  }
+  Status SingleDelete(const WriteOptions& options, const Slice& key) override {
+    return db_->SingleDelete(options, index_, key);
+  }
+  Status Merge(const WriteOptions& options, const Slice& key,
+               const Slice& value) override {
+    return db_->Merge(options, index_, key, value);
+  }
+  Status Get(const ReadOptions& options, const Slice& key,
+             std::string* value) override {
+    return db_->Get(options, index_, key, value);
+  }
+  std::vector<Status> MultiGet(const ReadOptions& options,
+                               const std::vector<Slice>& keys,
+                               std::vector<std::string>* values) override {
+    return db_->MultiGet(options,
+                         std::vector<ColumnFamilyHandle*>(keys.size(), index_),
+                         keys, values);
+  }
+  Status Flush(const FlushOptions& options) override {
+    return db_->Flush(options, index_);
+  }
+  Iterator* NewIterator(const ReadOptions& options) override {
+    return db_->NewIterator(options, index_);
+  }
+  Status Write(const WriteOptions& options, WriteBatch* updates) override {
+    return db_->Write(options, updates);
+  }
+
+ private:
+  std::vector<ColumnFamilyHandle*> handles_;
+  ColumnFamilyHandle* index_;
+};
+
+// Engine-internal tests use generic keys and cross-table range tombstones,
+// which the built-in GaussDB router rejects by design. They run with an
+// explicit custom router that reproduces the legacy full-user-key route rule;
+// the GaussDB-router tests open their own DBs with the default (built-in)
+// router.
+class FullKeyRouteRouter final : public EpochRouteRouter {
+ public:
+  const char* Name() const override { return "test.FullKeyRouteRouter.v1"; }
+  void EncodeConfig(std::string* out) const override { out->clear(); }
+  void RouteKey(const Slice& user_key, std::string* out) const override {
+    out->assign(user_key.data(), user_key.size());
+  }
+};
+
+std::vector<ColumnFamilyDescriptor> EpochCfDescs(const Options& options) {
+  return {ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                                 ColumnFamilyOptions(options)),
+          ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+}
+
+// Opens `path` with {default, index} and wraps the result so the no-handle DB
+// operations target the epoch-managed "index" CF.
+Status OpenEpochDB(const Options& in_options, const std::string& path,
+                   DB** raw) {
+  Options options = in_options;
+  if (options.epoch_slab_options.route_router == nullptr) {
+    options.epoch_slab_options.route_router =
+        std::make_shared<const FullKeyRouteRouter>();
+  }
+  options.create_missing_column_families = true;
+  std::vector<ColumnFamilyDescriptor> cf_descs = EpochCfDescs(options);
+  std::vector<ColumnFamilyHandle*> handles;
+  Status s = DB::Open(options, path, cf_descs, &handles, raw);
+  if (!s.ok()) {
+    for (auto* handle : handles) {
+      delete handle;
+    }
+    return s;
+  }
+  ColumnFamilyHandle* index = handles[1];
+  *raw = new EpochTestDB(*raw, std::move(handles), index);
+  return s;
+}
+
+// Unwraps the test wrapper (if any) to reach DBImpl internals.
+DBImpl* EpochImpl(DB* db) {
+  if (EpochWrappedDbs().count(db) > 0) {
+    return static_cast<DBImpl*>(static_cast<StackableDB*>(db)->GetBaseDB());
+  }
+  return static_cast<DBImpl*>(db);
+}
+
 void OpenFresh(const std::string& path, std::unique_ptr<DB>* db) {
   Options options = EpochOptions();
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db->reset(raw);
 }
 
@@ -78,9 +206,9 @@ TEST(EpochNewPathTest, FlushAndReopenUsesVersionSideBlocks) {
   Options options = EpochOptions();
   options.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   ASSERT_NE(impl->epoch_engine(), nullptr);
   const auto* capacity = impl->epoch_engine()->capacity_coordinator();
   ASSERT_NE(capacity, nullptr);
@@ -97,7 +225,7 @@ TEST(EpochNewPathTest, ManifestRolloverPreservesPlacementAcrossRepeatedOpen) {
   ASSERT_OK(DestroyDB(path, options));
   for (int pass = 0; pass < 4; ++pass) {
     DB* raw = nullptr;
-    ASSERT_OK(DB::Open(options, path, &raw));
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
     std::unique_ptr<DB> db(raw);
     for (int key = 0; key < pass; ++key) {
       std::string value;
@@ -119,9 +247,9 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
   options.write_buffer_size = 4 << 20;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   engine->StopCompactionThread();
   struct SamplingGuard {
     SamplingGuard() { epoch::SetEpochGetStatsSamplingShift(0); }
@@ -202,9 +330,9 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
   ASSERT_GT(engine->compaction_count(), 0U);
   ASSERT_GT(engine->sink_count(), 0U);
   db.reset();
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   engine->StopCompactionThread();
   reopened = true;
   verify();
@@ -242,7 +370,7 @@ TEST(EpochNewPathTest, DeleteRangeKeepsUncoveredPointVisible) {
   ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a",
                             "c"));
   ASSERT_OK(db->Flush(FlushOptions()));
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   bool covered_a = false;
   bool covered_b = false;
   for (uint64_t route = 0; route < 256; ++route) {
@@ -280,7 +408,7 @@ TEST(EpochNewPathTest, MultiRouteBatchFlushesAndReopens) {
   Options options = EpochOptions();
   options.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   for (int i = 0; i < 64; ++i) {
     std::string value;
@@ -309,7 +437,10 @@ TEST(EpochNewPathTest, EmptyValueRoundTrips) {
 
 TEST(EpochNewPathTest, BatchAtomicValuesVisible) {
   std::unique_ptr<DB> db; OpenFresh(TestPath("batch"), &db);
-  WriteBatch b; b.Put("a", "1"); b.Put("b", "2"); b.Delete("a");
+  WriteBatch b;
+  b.Put(db->DefaultColumnFamily(), "a", "1");
+  b.Put(db->DefaultColumnFamily(), "b", "2");
+  b.Delete(db->DefaultColumnFamily(), "a");
   ASSERT_OK(db->Write(WriteOptions(), &b));
   ASSERT_OK(db->Flush(FlushOptions()));
   std::string v; EXPECT_TRUE(db->Get(ReadOptions(), "a", &v).IsNotFound());
@@ -355,7 +486,7 @@ TEST(EpochNewPathTest, PointAndRangeDeleteInSameFlushUseNewestOperation) {
   Options reopen = EpochOptions();
   reopen.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
   EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
@@ -380,7 +511,7 @@ TEST(EpochNewPathTest, FullStageWindowScattersWithoutNextFlush) {
     ASSERT_OK(db->Put(WriteOptions(), "scatter-" + std::to_string(i), "v"));
     ASSERT_OK(db->Flush(FlushOptions()));
   }
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   ASSERT_NE(impl->epoch_engine(), nullptr);
   ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(5000));
   EXPECT_TRUE(impl->epoch_engine()->TEST_CoordinatorIdle());
@@ -399,9 +530,9 @@ TEST(EpochNewPathTest, MultipleStageWindowsBuildAndPublishInOrder) {
   options.epoch_slab_options.non_bottom_stages = 2;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
 
@@ -435,9 +566,9 @@ TEST(EpochNewPathTest, ScatterBuildFailureKeepsWindowRetryable) {
   options.epoch_slab_options.non_bottom_stages = 2;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   for (int i = 0; i < 2; ++i) {
@@ -474,7 +605,7 @@ TEST(EpochNewPathTest, ScatterBuildFailureKeepsWindowRetryable) {
   Options reopen = options;
   reopen.create_if_missing = false;
   raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   std::string reopened_value;
   ASSERT_OK(db->Get(ReadOptions(), "scatter-fail-0", &reopened_value));
@@ -493,9 +624,9 @@ TEST(EpochNewPathTest, FanoutBoundaryWindowsScatterImmediately) {
     std::unique_ptr<DB> db;
     ASSERT_OK(DestroyDB(path, options));
     DB* raw = nullptr;
-    ASSERT_OK(DB::Open(options, path, &raw));
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
     db.reset(raw);
-    auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+    auto* engine = EpochImpl(db.get())->epoch_engine();
     ASSERT_NE(engine, nullptr);
     for (uint32_t i = 0; i < fanout; ++i) {
       ASSERT_OK(db->Put(WriteOptions(),
@@ -556,7 +687,7 @@ TEST(EpochNewPathTest, RandomOperationDifferentialAcrossReopen) {
   Options reopen = EpochOptions();
   reopen.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   for (const auto& item : expected) {
     std::string value;
@@ -571,9 +702,9 @@ TEST(EpochNewPathTest, CompactionPublicationFailureIsRetryable) {
   Options options = EpochOptions();
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   ASSERT_NE(impl->epoch_engine(), nullptr);
   // Disable async scheduling before generating work: the scheduled native
   // passes are eager, so a later StopCompactionThread could find the work
@@ -646,7 +777,7 @@ TEST(EpochNewPathTest, FlushPublicationFailurePreservesStateAndRetries) {
   Options reopen = EpochOptions();
   reopen.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
   EXPECT_EQ(value, "after");
@@ -661,9 +792,9 @@ TEST(EpochNewPathTest, GrowAdmissionFailureKeepsProjectionAndBudgetAtomic) {
   options.epoch_slab_options.route_target_load_factor_pct = 50;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   for (int i = 0; i < 8; ++i) {
@@ -703,9 +834,9 @@ TEST(EpochNewPathTest, CompactionPlanGenerationStaleIsRejected) {
   options.epoch_slab_options.non_bottom_stages = 1;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   for (int i = 0; i < 3; ++i) {
@@ -740,9 +871,9 @@ TEST(EpochNewPathTest, CompactionCarriesRouteRangeEvidence) {
   options.epoch_slab_options.non_bottom_stages = 1;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   ASSERT_OK(db->Put(WriteOptions(), "a", "A"));
@@ -762,7 +893,7 @@ TEST(EpochNewPathTest, CompactionCarriesRouteRangeEvidence) {
   db.reset();
   options.create_if_missing = false;
   raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
   EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
@@ -780,7 +911,7 @@ TEST(EpochNewPathTest, RecoveredFullStageWindowSchedulesScatter) {
   const std::string path = TestPath("recovered_full_stage");
   std::unique_ptr<DB> db;
   OpenFresh(path, &db);
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   ASSERT_NE(impl->epoch_engine(), nullptr);
   impl->epoch_engine()->StopCompactionThread();
   for (int i = 0; i < 4; ++i) {
@@ -792,9 +923,9 @@ TEST(EpochNewPathTest, RecoveredFullStageWindowSchedulesScatter) {
   Options reopen = EpochOptions();
   reopen.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
-  impl = static_cast<DBImpl*>(db.get());
+  impl = EpochImpl(db.get());
   ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(5000));
   EXPECT_TRUE(impl->epoch_engine()->TEST_CoordinatorIdle());
   for (int i = 0; i < 4; ++i) {
@@ -836,7 +967,7 @@ TEST(EpochNewPathTest, SnapshotReadsOldPointAcrossScatter) {
                                                  std::to_string(i)));
     ASSERT_OK(db->Flush(FlushOptions()));
   }
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_OK(engine->WaitForCompactionDrain(10000));
   ReadOptions ro;
@@ -865,7 +996,7 @@ TEST(EpochNewPathTest, FlushWithoutWritesIsStable) {
 TEST(EpochNewPathTest, WalRecoveryReplaysUnflushedWrite) {
   const std::string path = TestPath("wal_recovery"); std::unique_ptr<DB> db; OpenFresh(path, &db);
   ASSERT_OK(db->Put(WriteOptions(), "durable", "yes")); db.reset();
-  Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(DB::Open(o, path, &raw)); db.reset(raw);
+  Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(OpenEpochDB(o, path, &raw)); db.reset(raw);
   std::string v; ASSERT_OK(db->Get(ReadOptions(), "durable", &v)); EXPECT_EQ(v, "yes");
 }
 
@@ -873,7 +1004,7 @@ TEST(EpochNewPathTest, ReopenAfterDeleteRange) {
   const std::string path = TestPath("reopen_range"); std::unique_ptr<DB> db; OpenFresh(path, &db);
   ASSERT_OK(db->Put(WriteOptions(), "a", "1")); ASSERT_OK(db->Put(WriteOptions(), "z", "2")); ASSERT_OK(db->Flush(FlushOptions()));
   ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a", "z")); ASSERT_OK(db->Flush(FlushOptions())); db.reset();
-  Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(DB::Open(o, path, &raw)); db.reset(raw);
+  Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(OpenEpochDB(o, path, &raw)); db.reset(raw);
   std::string v; EXPECT_TRUE(db->Get(ReadOptions(), "a", &v).IsNotFound()); ASSERT_OK(db->Get(ReadOptions(), "z", &v));
 }
 
@@ -895,7 +1026,7 @@ TEST(EpochNewPathTest, CrossRouteRangeEvidenceIsClippedAfterRecovery) {
   Options reopen = EpochOptions();
   reopen.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   std::string value;
   for (const char* key : {"aa", "hm", "mz"}) {
@@ -908,7 +1039,7 @@ TEST(EpochNewPathTest, CrossRouteRangeEvidenceIsClippedAfterRecovery) {
 TEST(EpochNewPathTest, ManyRoutesRemainReadableAfterReopen) {
   const std::string path = TestPath("many_routes"); std::unique_ptr<DB> db; OpenFresh(path, &db);
   for (int i = 0; i < 512; ++i) ASSERT_OK(db->Put(WriteOptions(), "route/" + std::to_string(i), "x"));
-  ASSERT_OK(db->Flush(FlushOptions())); db.reset(); Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(DB::Open(o, path, &raw)); db.reset(raw);
+  ASSERT_OK(db->Flush(FlushOptions())); db.reset(); Options o = EpochOptions(); o.create_if_missing = false; DB* raw = nullptr; ASSERT_OK(OpenEpochDB(o, path, &raw)); db.reset(raw);
   for (int i : {0, 17, 255, 511}) { std::string v; ASSERT_OK(db->Get(ReadOptions(), "route/" + std::to_string(i), &v)); EXPECT_EQ(v, "x"); }
 }
 
@@ -980,7 +1111,7 @@ TEST(EpochNewPathTest, ConcurrentWritersAndRepeatedFlushDrain) {
   }
   for (auto& writer : writers) writer.join();
   ASSERT_OK(db->Flush(FlushOptions()));
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_OK(engine->WaitForCompactionDrain(15000));
   std::string value;
@@ -1003,9 +1134,9 @@ TEST(EpochNewPathTest, ScatterCompactionAndCapacityMonitorInterleave) {
   options.epoch_slab_options.route_capacity_limit = 8192;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   std::atomic<bool> start{false};
   std::thread writer([&] {
@@ -1079,7 +1210,7 @@ TEST(EpochNewPathTest, CollisionCandidateKeysRemainReadableAfterRecovery) {
   ASSERT_OK(db->Get(ReadOptions(), second, &value)); EXPECT_EQ(value, "second");
   db.reset();
   Options reopen = EpochOptions(); reopen.create_if_missing = false;
-  DB* raw = nullptr; ASSERT_OK(DB::Open(reopen, path, &raw)); db.reset(raw);
+  DB* raw = nullptr; ASSERT_OK(OpenEpochDB(reopen, path, &raw)); db.reset(raw);
   ASSERT_OK(db->Get(ReadOptions(), first, &value)); EXPECT_EQ(value, "first");
   ASSERT_OK(db->Get(ReadOptions(), second, &value)); EXPECT_EQ(value, "second");
 }
@@ -1096,12 +1227,14 @@ TEST(EpochNewPathTest, ReopenRejectsChangedEpochConfig) {
   changed.create_if_missing = false;
   ++changed.epoch_slab_options.slab_hash_seed;
   DB* raw = nullptr;
-  Status s = DB::Open(changed, path, &raw);
+  Status s = OpenEpochDB(changed, path, &raw);
   EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
   delete raw;
 }
 
-TEST(EpochNewPathTest, ReopenRejectsMissingEpochConfig) {
+// A database without an "index" CF stays fully native even when the epoch
+// master switch is on: the epoch path is scoped to that CF only.
+TEST(EpochNewPathTest, NativeDbWithoutIndexCfStaysNative) {
   const std::string path = TestPath("config_missing");
   Options plain;
   plain.create_if_missing = true;
@@ -1113,9 +1246,16 @@ TEST(EpochNewPathTest, ReopenRejectsMissingEpochConfig) {
   Options epoch = EpochOptions();
   epoch.create_if_missing = false;
   raw = nullptr;
-  Status s = DB::Open(epoch, path, &raw);
-  EXPECT_TRUE(s.IsCorruption()) << s.ToString();
-  delete raw;
+  ASSERT_OK(DB::Open(epoch, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = EpochImpl(db.get());
+  EXPECT_EQ(impl->epoch_engine(), nullptr);
+  EXPECT_TRUE(impl->TEST_EpochConfigs().empty());
+  ASSERT_OK(db->Put(WriteOptions(), "native", "v"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "native", &value));
+  EXPECT_EQ(value, "v");
 }
 
 TEST(EpochNewPathTest, VersionOnlyRecoveryContinuesWriting) {
@@ -1131,7 +1271,7 @@ TEST(EpochNewPathTest, VersionOnlyRecoveryContinuesWriting) {
   Options reopen = EpochOptions();
   reopen.create_if_missing = false;
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   for (int i = 0; i < 6; ++i) {
     ASSERT_OK(db->Put(WriteOptions(), "new-" + std::to_string(i), "n"));
@@ -1160,9 +1300,9 @@ TEST(EpochNewPathTest, CapacityMonitorGrowsResidentRouteWithoutSstRead) {
   options.epoch_slab_options.route_capacity_limit = 64;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   for (int i = 0; i < 4; ++i) {
@@ -1209,9 +1349,9 @@ TEST(EpochNewPathTest, GrowNewGeometryCollisionUsesLiveSideBlockFallback) {
   options.epoch_slab_options.route_capacity_limit = 131072;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   auto* engine = impl->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
@@ -1312,7 +1452,7 @@ TEST(EpochNewPathTest, GrowNewGeometryCollisionUsesLiveSideBlockFallback) {
   Options reopen = options;
   reopen.create_if_missing = false;
   raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   ASSERT_OK(db->Get(ReadOptions(), first, &value));
   EXPECT_EQ(value, "v");
@@ -1329,9 +1469,9 @@ TEST(EpochNewPathTest, DirtySourceLeavesThroughSinkBeforeFreshRebuild) {
   options.epoch_slab_options.route_capacity_limit = 131072;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   const epoch::RouteHandleIndex index(
@@ -1438,7 +1578,7 @@ TEST(EpochNewPathTest, DirtySourceLeavesThroughSinkBeforeFreshRebuild) {
   Options reopen = options;
   reopen.create_if_missing = false;
   raw = nullptr;
-  ASSERT_OK(DB::Open(reopen, path, &raw));
+  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
   db.reset(raw);
   ASSERT_OK(db->Get(ReadOptions(), first, &value));
   EXPECT_EQ(value, "first-3");
@@ -1455,9 +1595,9 @@ TEST(EpochNewPathTest, CapacityEvictionReleasesCuckooAndRebuilds) {
   options.epoch_slab_options.route_capacity_limit = 24;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   ASSERT_OK(db->Put(WriteOptions(), "a-key", "a"));
@@ -1511,9 +1651,9 @@ TEST(EpochNewPathTest, SideBlockRepairFailurePreservesUntrustedStateAndRetries) 
   options.epoch_slab_options.route_capacity_limit = 24;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   ASSERT_OK(db->Put(WriteOptions(), "repair-key", "value"));
@@ -1571,9 +1711,9 @@ TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
   options.epoch_slab_options.route_initial_capacity = 32;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   engine->StopCompactionThread();
   for (int i = 0; i < 64; ++i) {
@@ -1618,9 +1758,9 @@ TEST(EpochNewPathTest, ParallelLeafJobsSplitMultiLeafScatter) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   std::map<std::string, std::string> expected;
   for (int batch = 0; batch < 12; ++batch) {
@@ -1651,7 +1791,7 @@ TEST(EpochNewPathTest, ParallelLeafJobsSplitMultiLeafScatter) {
   }
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   for (const auto& entry : expected) {
     std::string value;
@@ -1671,9 +1811,9 @@ TEST(EpochNewPathTest, LeafGroupJobsAmortizeOpens) {
   options.epoch_slab_options.epoch_compaction_leaf_group = 2;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   std::map<std::string, std::string> expected;
   for (int batch = 0; batch < 8; ++batch) {
@@ -1711,9 +1851,9 @@ TEST(EpochNewPathTest, HashRoutingFallsBackToSinglePass) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   std::map<std::string, std::string> expected;
   for (int batch = 0; batch < 8; ++batch) {
@@ -1738,7 +1878,7 @@ TEST(EpochNewPathTest, HashRoutingFallsBackToSinglePass) {
   }
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   for (const auto& entry : expected) {
     std::string value;
@@ -1843,7 +1983,6 @@ TEST(EpochNewPathTest, RouteRouterGaussdbColocatesTables) {
   Options options = EpochOptions();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;  // 4 bottom routes
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   // The GaussDB route gate restricts the engine to the CF named "index".
@@ -1855,12 +1994,12 @@ TEST(EpochNewPathTest, RouteRouterGaussdbColocatesTables) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   EXPECT_EQ(engine->column_family()->GetName(), "index");
   EXPECT_EQ(engine->column_family()->GetID(), handles[1]->GetID());
   const auto& gate_configs =
-      static_cast<DBImpl*>(db.get())->TEST_EpochConfigs();
+      EpochImpl(db.get())->TEST_EpochConfigs();
   EXPECT_EQ(gate_configs.count(handles[1]->GetID()), 1U);
   EXPECT_EQ(gate_configs.count(handles[0]->GetID()), 0U);
   ASSERT_NE(engine->partition_map().route_router(), nullptr);
@@ -1906,7 +2045,7 @@ TEST(EpochNewPathTest, RouteRouterGaussdbColocatesTables) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   EXPECT_EQ(engine->column_family()->GetID(), handles[1]->GetID());
   std::set<uint64_t> reopened_routes;
@@ -1928,12 +2067,6 @@ TEST(EpochNewPathTest, RouteRouterGaussdbColocatesTables) {
   for (auto* handle : handles) delete handle;
   handles.clear();
   db.reset();
-
-  // Disabling the switch changes the persisted config: reopen must fail.
-  raw = nullptr;
-  Options disabled = options;
-  disabled.epoch_slab_options.enable_gaussdb_route_router = false;
-  ASSERT_NOK(DB::Open(disabled, path, &raw));
 }
 
 // A custom router is identified by Name() + EncodeConfig(); the identity is
@@ -1978,9 +2111,9 @@ TEST(EpochNewPathTest, RouteRouterIdentityIsPersistedAndValidated) {
   options.epoch_slab_options.route_router = router_a;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   EXPECT_EQ(engine->partition_map().route_router_name(),
             "test.identity.router.A");
@@ -1991,22 +2124,22 @@ TEST(EpochNewPathTest, RouteRouterIdentityIsPersistedAndValidated) {
   // Same identity reopens.
   options.create_if_missing = false;
   raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
 
   // A different name, a different config, and no router all fail.
   raw = nullptr;
   Options other = options;
   other.epoch_slab_options.route_router = router_b;
-  ASSERT_NOK(DB::Open(other, path, &raw));
+  ASSERT_NOK(OpenEpochDB(other, path, &raw));
   raw = nullptr;
   other = options;
   other.epoch_slab_options.route_router = router_a2;
-  ASSERT_NOK(DB::Open(other, path, &raw));
+  ASSERT_NOK(OpenEpochDB(other, path, &raw));
   raw = nullptr;
   other = options;
   other.epoch_slab_options.route_router = nullptr;
-  ASSERT_NOK(DB::Open(other, path, &raw));
+  ASSERT_NOK(OpenEpochDB(other, path, &raw));
 }
 
 // A router lets the engine accept a non-bytewise user comparator (the router
@@ -2018,7 +2151,6 @@ TEST(EpochNewPathTest, RouteRouterGaussdbWithCustomComparator) {
   options.comparator = IndexTupleLikeComparator::Get();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -2029,7 +2161,7 @@ TEST(EpochNewPathTest, RouteRouterGaussdbWithCustomComparator) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   EXPECT_EQ(engine->column_family()->GetName(), "index");
 
@@ -2087,7 +2219,6 @@ TEST(EpochNewPathTest, GaussdbGateStrictComparatorRangeDelete) {
   options.comparator = IndexTupleLikeComparator::Get();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;  // 4 bottom routes
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -2098,7 +2229,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictComparatorRangeDelete) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_EQ(engine->column_family()->GetName(), "index");
 
@@ -2151,7 +2282,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictComparatorRangeDelete) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
   for (const auto& entry : expected) {
@@ -2177,12 +2308,11 @@ TEST(EpochNewPathTest, GaussdbGateWithoutIndexCfStaysNative) {
   Options options = EpochOptions();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   EXPECT_EQ(impl->epoch_engine(), nullptr);
   EXPECT_TRUE(impl->TEST_EpochConfigs().empty());
 
@@ -2205,7 +2335,7 @@ TEST(EpochNewPathTest, GaussdbGateWithoutIndexCfStaysNative) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, &raw));
   db.reset(raw);
-  impl = static_cast<DBImpl*>(db.get());
+  impl = EpochImpl(db.get());
   EXPECT_EQ(impl->epoch_engine(), nullptr);
   EXPECT_TRUE(impl->TEST_EpochConfigs().empty());
   for (const auto& entry : expected) {
@@ -2223,12 +2353,11 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
   Options options = EpochOptions();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  ASSERT_EQ(static_cast<DBImpl*>(db.get())->epoch_engine(), nullptr);
+  ASSERT_EQ(EpochImpl(db.get())->epoch_engine(), nullptr);
   ColumnFamilyHandle* index_handle = nullptr;
   ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
                                    &index_handle));
@@ -2245,7 +2374,7 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  auto* impl = static_cast<DBImpl*>(db.get());
+  auto* impl = EpochImpl(db.get());
   ASSERT_NE(impl->epoch_engine(), nullptr);
   EXPECT_EQ(impl->epoch_engine()->column_family()->GetName(), "index");
   EXPECT_EQ(impl->TEST_EpochConfigs().count(handles[1]->GetID()), 1U);
@@ -2264,7 +2393,7 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  ASSERT_NE(static_cast<DBImpl*>(db.get())->epoch_engine(), nullptr);
+  ASSERT_NE(EpochImpl(db.get())->epoch_engine(), nullptr);
   ASSERT_OK(db->Get(ReadOptions(), handles[1], "gated-key", &value));
   EXPECT_EQ(value, "gated-value");
   for (auto* handle : handles) delete handle;
@@ -2282,7 +2411,6 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfCompactsAndReopens) {
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
   options.epoch_slab_options.target_file_size = 4 << 10;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -2293,7 +2421,7 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfCompactsAndReopens) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
 
   std::map<std::string, std::string> expected;
@@ -2320,7 +2448,7 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfCompactsAndReopens) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_EQ(engine->column_family()->GetName(), "index");
   for (const auto& entry : expected) {
@@ -2342,7 +2470,6 @@ TEST(EpochNewPathTest, GaussdbGateManualCompactionIsNotSupported) {
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
   options.epoch_slab_options.target_file_size = 4 << 10;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -2353,7 +2480,7 @@ TEST(EpochNewPathTest, GaussdbGateManualCompactionIsNotSupported) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  ASSERT_NE(static_cast<DBImpl*>(db.get())->epoch_engine(), nullptr);
+  ASSERT_NE(EpochImpl(db.get())->epoch_engine(), nullptr);
 
   for (int i = 0; i < 200; ++i) {
     const std::string key = "key-" + std::to_string(i) + std::string(32, '0');
@@ -2396,7 +2523,6 @@ TEST(EpochNewPathTest, GaussdbGateNonEmptyIndexCfWithoutConfigFails) {
   Options options = EpochOptions();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, &raw));
@@ -2420,60 +2546,25 @@ TEST(EpochNewPathTest, GaussdbGateNonEmptyIndexCfWithoutConfigFails) {
   ASSERT_NOK(DB::Open(options, path, cf_descs, &handles, &raw));
 }
 
-// Without the GaussDB gate an "index" CF is just a normal CF: the engine still
-// manages the default column family (status quo).
-TEST(EpochNewPathTest, EpochWithoutGaussdbGateManagesDefaultCf) {
-  const std::string path = TestPath("epoch_no_gate_with_index");
-  Options options = EpochOptions();
-  options.epoch_slab_options.fanout = 4;
-  options.epoch_slab_options.non_bottom_stages = 2;
-  options.create_missing_column_families = true;
-  ASSERT_OK(DestroyDB(path, options));
-  std::vector<ColumnFamilyDescriptor> cf_descs = {
-      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
-                             ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
-  std::vector<ColumnFamilyHandle*> handles;
-  DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* impl = static_cast<DBImpl*>(db.get());
-  ASSERT_NE(impl->epoch_engine(), nullptr);
-  EXPECT_EQ(impl->epoch_engine()->column_family()->GetName(), "default");
-  EXPECT_EQ(impl->TEST_EpochConfigs().count(handles[0]->GetID()), 1U);
-  EXPECT_EQ(impl->TEST_EpochConfigs().count(handles[1]->GetID()), 0U);
-  ASSERT_OK(db->Put(WriteOptions(), handles[0], "managed", "m"));
-  ASSERT_OK(db->Put(WriteOptions(), handles[1], "native", "n"));
-  ASSERT_OK(db->Flush(FlushOptions(), handles[0]));
-  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
-  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(20000));
-  std::string value;
-  ASSERT_OK(db->Get(ReadOptions(), handles[0], "managed", &value));
-  EXPECT_EQ(value, "m");
-  ASSERT_OK(db->Get(ReadOptions(), handles[1], "native", &value));
-  EXPECT_EQ(value, "n");
-  for (auto* handle : handles) delete handle;
-  handles.clear();
-  db.reset();
-}
-
-// Custom comparators are supported on the default prefix routing as well: the
-// index tuple comparator (metadata memcmp, numeric attribute, bytewise
-// fallback) orders user keys consistently with the leading-byte route
-// boundaries, so routing and compaction stay correct without a router.
-TEST(EpochNewPathTest, CustomComparatorWithoutRouterSupported) {
+// Custom comparators are supported together with the built-in GaussDB route
+// rule: the index tuple comparator (metadata memcmp, numeric attribute,
+// bytewise fallback) orders user keys consistently with the leading-byte
+// route boundaries, so routing and compaction stay correct.
+TEST(EpochNewPathTest, CustomComparatorWithGaussdbRouterSupported) {
   const std::string path = TestPath("custom_comparator_default_route");
   Options options = EpochOptions();
   options.comparator = IndexTupleLikeComparator::Get();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
+  options.epoch_slab_options.route_router = NewGaussdbRouteRouter();
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
-  EXPECT_EQ(engine->partition_map().route_router(), nullptr);
+  EXPECT_EQ(engine->partition_map().route_router_name(),
+            "rocksdb.GaussdbRouteRouter.v1");
   std::map<std::string, std::string> expected;
   for (uint32_t t = 0; t < 4; ++t) {
     const uint32_t db_id = t * 64;
@@ -2497,7 +2588,7 @@ TEST(EpochNewPathTest, CustomComparatorWithoutRouterSupported) {
   db.reset();
   options.create_if_missing = false;
   raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   for (const auto& entry : expected) {
     std::string value;
@@ -2520,9 +2611,9 @@ TEST(EpochNewPathTest, DeleteRangeAcrossLeavesWithParallelCompaction) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   for (int i = 0; i < 4; ++i) {
     ASSERT_OK(db->Put(WriteOptions(),
@@ -2558,7 +2649,7 @@ TEST(EpochNewPathTest, DeleteRangeAcrossLeavesWithParallelCompaction) {
   EXPECT_EQ(value, "late");
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   for (int i = 0; i < 4; ++i) {
     EXPECT_TRUE(db->Get(ReadOptions(),
@@ -2587,9 +2678,9 @@ TEST(EpochNewPathTest, WideCrossRouteTombstoneSurvivesCompactionAndReopen) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   for (int i = 0; i < 4; ++i) {
     ASSERT_OK(db->Put(WriteOptions(),
@@ -2628,7 +2719,7 @@ TEST(EpochNewPathTest, WideCrossRouteTombstoneSurvivesCompactionAndReopen) {
   verify("in-memory after parallel compaction");
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   verify("after reopen");
 }
@@ -2644,9 +2735,9 @@ TEST(EpochNewPathTest, TombstoneCoveringOpenEndedLastRouteSurvivesReopen) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   for (int i = 0; i < 4; ++i) {
     ASSERT_OK(db->Put(WriteOptions(),
@@ -2666,7 +2757,7 @@ TEST(EpochNewPathTest, TombstoneCoveringOpenEndedLastRouteSurvivesReopen) {
   ASSERT_OK(engine->WaitForCompactionDrain(20000));
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   std::string value;
   for (int i = 0; i < 4; ++i) {
@@ -2689,9 +2780,9 @@ TEST(EpochNewPathTest, TombstoneCoveringOpenLowerFirstRouteSurvivesReopen) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   for (int i = 0; i < 4; ++i) {
     ASSERT_OK(db->Put(WriteOptions(),
@@ -2710,7 +2801,7 @@ TEST(EpochNewPathTest, TombstoneCoveringOpenLowerFirstRouteSurvivesReopen) {
   ASSERT_OK(engine->WaitForCompactionDrain(20000));
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   std::string value;
   for (int i : {0, 1}) {
@@ -2737,9 +2828,9 @@ TEST(EpochNewPathTest, MultipleRangeTombstonesAcrossRoutesSurviveReopen) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   for (int i = 0; i < 4; ++i) {
     ASSERT_OK(db->Put(WriteOptions(),
@@ -2763,7 +2854,7 @@ TEST(EpochNewPathTest, MultipleRangeTombstonesAcrossRoutesSurviveReopen) {
   ASSERT_OK(engine->WaitForCompactionDrain(20000));
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   std::string value;
   EXPECT_TRUE(db->Get(ReadOptions(), std::string("\x01", 1) + "cov", &value).IsNotFound());
@@ -2784,9 +2875,9 @@ TEST(EpochNewPathTest, SingleRouteTombstoneSurvivesReopen) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_OK(db->Put(WriteOptions(), std::string("\x41", 1) + "a", "1"));
   ASSERT_OK(db->Put(WriteOptions(), std::string("\x41", 1) + "z", "2"));
@@ -2804,7 +2895,7 @@ TEST(EpochNewPathTest, SingleRouteTombstoneSurvivesReopen) {
   ASSERT_OK(engine->WaitForCompactionDrain(20000));
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
   std::string value;
   ASSERT_OK(db->Get(ReadOptions(), std::string("\x41", 1) + "a", &value));
@@ -2826,7 +2917,7 @@ TEST(EpochNewPathTest, RangeTombstoneIdempotentAcrossRepeatedReopen) {
   options.epoch_slab_options.target_file_size = 64 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
   for (int i = 0; i < 4; ++i) {
     ASSERT_OK(db->Put(WriteOptions(),
@@ -2840,9 +2931,9 @@ TEST(EpochNewPathTest, RangeTombstoneIdempotentAcrossRepeatedReopen) {
   for (int cycle = 0; cycle < 2; ++cycle) {
     db.reset();
     options.create_if_missing = false;
-    ASSERT_OK(DB::Open(options, path, &raw));
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
     db.reset(raw);
-    auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+    auto* engine = EpochImpl(db.get())->epoch_engine();
     ASSERT_NE(engine, nullptr);
     std::string value;
     for (int i = 0; i < 4; ++i) {
@@ -3145,9 +3236,9 @@ TEST(EpochNewPathTest, RealDbRangeReadDifferentialWithTombstones) {
   options.epoch_slab_options.target_file_size = 32 << 10;
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   const Comparator* cmp = BytewiseComparator();
 
@@ -3184,9 +3275,9 @@ TEST(EpochNewPathTest, RealDbRangeReadDifferentialWithTombstones) {
 
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp, model, keys,
                           ReadOptions(), "after reopen");
@@ -3197,9 +3288,9 @@ TEST(EpochNewPathTest, RealDbRangeReadDifferentialWithTombstones) {
 
   db.reset();
   options.create_if_missing = false;
-  ASSERT_OK(DB::Open(options, path, &raw));
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   VerifyRangeReadSurfaces(db.get(), db->DefaultColumnFamily(), cmp, model, keys,
                           ReadOptions(), "final reopen");
@@ -3214,7 +3305,6 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
   options.comparator = IndexTupleLikeComparator::Get();
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 2;
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -3225,7 +3315,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_EQ(engine->column_family()->GetName(), "index");
   const Comparator* cmp = IndexTupleLikeComparator::Get();
@@ -3282,7 +3372,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
   options.create_if_missing = false;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
                           "strict after reopen");
@@ -3358,7 +3448,6 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
   options.epoch_slab_options.route_router =
       NewGaussdbRouteRouter(router_options);
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -3369,7 +3458,7 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_EQ(engine->column_family()->GetName(), "index");
   EXPECT_TRUE(engine->partition_map().route_assignment_overridden());
@@ -3440,7 +3529,7 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   EXPECT_TRUE(engine->partition_map().route_assignment_overridden());
   std::set<uint64_t> reopened_routes;
@@ -3480,7 +3569,6 @@ TEST(EpochNewPathTest, GaussdbMultiGetRouteGroupingDifferential) {
   options.epoch_slab_options.fanout = 4;
   options.epoch_slab_options.non_bottom_stages = 4;  // 64 bottom routes
   options.epoch_slab_options.route_router = NewGaussdbRouteRouter();
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -3491,7 +3579,7 @@ TEST(EpochNewPathTest, GaussdbMultiGetRouteGroupingDifferential) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
 
   std::map<std::string, std::string> model;
@@ -3611,7 +3699,6 @@ TEST(EpochNewPathTest, GaussdbTableHashRangeReadDifferential) {
   router_options.mode = GaussdbRouteRouterOptions::Mode::kTableHash;
   options.epoch_slab_options.route_router =
       NewGaussdbRouteRouter(router_options);
-  options.epoch_slab_options.enable_gaussdb_route_router = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
@@ -3622,7 +3709,7 @@ TEST(EpochNewPathTest, GaussdbTableHashRangeReadDifferential) {
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   std::unique_ptr<DB> db(raw);
-  auto* engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  auto* engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   ASSERT_EQ(engine->column_family()->GetName(), "index");
   const Comparator* cmp = IndexTupleLikeComparator::Get();
@@ -3672,7 +3759,7 @@ TEST(EpochNewPathTest, GaussdbTableHashRangeReadDifferential) {
   options.create_if_missing = false;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
   db.reset(raw);
-  engine = static_cast<DBImpl*>(db.get())->epoch_engine();
+  engine = EpochImpl(db.get())->epoch_engine();
   ASSERT_NE(engine, nullptr);
   VerifyRangeReadSurfaces(db.get(), handles[1], cmp, model, keys, ReadOptions(),
                           "hash after reopen");
