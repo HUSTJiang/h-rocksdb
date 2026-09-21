@@ -5409,7 +5409,7 @@ Status VersionSet::ProcessManifestWrites(
             manifest_io_status = io_s;
             break;
           }
-          manifest_write_to_xlog_success = true;
+          manifest_write_to_xlog_success = IsManifestWriteToXlog();
         } else {
           io_s = AppendXlogLsnIfNeeded(*e, record);
         }
