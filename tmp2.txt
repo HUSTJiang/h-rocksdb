@@ -1,473 +1,160 @@
-#ifndef GAUSSDB_KVCOMPARATOR_H
-#define GAUSSDB_KVCOMPARATOR_H
-
-#include "rocksdb/comparator.h"
-#include "cbb/rtl.h"
-#include "utils/pg_locale.h"
-#include "mb/pg_wchar.h"
-
-namespace KVPack {
-    class IndexBinpackingView;
-}
-
-namespace KVPack {
-    class KeyComparator : public rocksdb::Comparator {
-    public:
-        static const rocksdb::Comparator* GetInstance();
-        static const char *kClassName() { return "KVPack Comparator"; }
-
-    private:
-        static int32_t MemCmp(const uint8_t* a, uint32_t alen, const uint8_t* b, uint32_t blen)
-        {
-            auto result = memcmp(a, b, std::min(alen, blen));
-            if (likely(result != 0)) {
-                return result;
-            } else {
-                return (int32_t)alen - (int32_t)blen;
-            }
-        }
-
-        static pg_enc GetDatabaseEncoding(Oid dbid);
-        static int32_t CompareNull(uint32_t aflag, uint32_t bflag);
-        static void UpdateResultForCompareSuccessor(uint32_t aflag, uint32_t bflag, __inout int32_t& result);
-
-    public:
-        KeyComparator() = default;
-        virtual ~KeyComparator() override = default;
-
-        int Compare(const rocksdb::Slice& a, const rocksdb::Slice& b) const override;
-        int32_t Compare(const uint8_t* dbid_buf, const KVPack::IndexBinpackingView& a, const KVPack::IndexBinpackingView& b) const;
-
-        const char* Name() const override
-        {
-            return kClassName();
-        }
-
-        /*
-         * Compares two slices for equality. The following invariant should always
-         * hold (and is the default implementation):
-         *   Equal(a, b) iff Compare(a, b) == 0
-         * Overwrite only if equality comparisons can be done more efficiently than
-         * three-way comparisons.
-         */
-        bool Equal(const rocksdb::Slice& a, const rocksdb::Slice& b) const override
-        {
-            return ((a.size() == b.size()) &&
-                    (memcmp(a.data(), b.data(), a.size()) == 0));
-        }
-
-        /*
-         * Advanced functions: these are used to reduce the space requirements
-         * for internal data structures like index blocks.
-         *
-         * If *start < limit, changes *start to a short string in [start,limit).
-         * Simple comparator implementations may return with *start unchanged,
-         * i.e., an implementation of this method that does nothing is correct.
-         */
-        void FindShortestSeparator(std::string* start, const rocksdb::Slice& limit) const override
-        {
-            /* do nothing */
-        }
-
-        /*
-         * Changes *key to a short string >= *key
-         * Simple comparator implementations may return with *key unchanged,
-         * i.e., an implementation of this method that does nothing is correct.
-         */
-        void FindShortSuccessor(std::string* key) const override
-        {
-            /* do nothing */
-        }
-
-        // given two keys, determine if t is the successor of s
-        // BUG: only return true if no other keys starting with `t` are ordered
-        // before `t`. Otherwise, the auto_prefix_mode can omit entries within
-        // iterator bounds that have same prefix as upper bound but different
-        // prefix from seek key.
-        bool IsSameLengthImmediateSuccessor(const rocksdb::Slice& s, const rocksdb::Slice& t) const override
-        {
-             return false;
-        }
-
-        // return true if two keys with different byte sequences can be regarded
-        // as equal by this comparator.
-        // The major use case is to determine if DataBlockHashIndex is compatible
-        // with the customized comparator.
-        bool CanKeysWithDifferentByteContentsBeEqual() const override
-        {
-            return false;
-        }
-
-    private:
-        int32_t CompareVarStr(Oid dbid, bool isTdRtrim, __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const;
-        int32_t ICaseVarStrCmp(Oid dbid, const char *str1, int len1, const char *str2, int len2) const;
-        int32_t CompareRawVarStr(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
-                                 __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const;
-        int32_t CompareBpChar(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
-                              __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const;
-    };
-
-    class KeyComparatorRegister {
-    public:
-        static void Register();
-
-        ~KeyComparatorRegister() = default;
-
-    private:
-        KeyComparatorRegister();
-    };
-}
-
-#endif //GAUSSDB_KVCOMPARATOR_H
-
-
-
-#include "access/rocksdb/kvpack/kvcomparator.h"
-#include "access/rocksdb/kvpack/kvpack.h"
-#include "access/rocksdb/kvstore/kv_thread.h"
-#include "rocksdb/utilities/object_registry.h"
-#include "utils/syscache.h"
-#include "catalog/pg_database.h"
-
-namespace KVPack {
-
-const rocksdb::Comparator* KeyComparator::GetInstance()
-{
-    static KeyComparator comparator;
-    KeyComparatorRegister::Register();
-    return &comparator;
-}
-
-int32_t KeyComparator::CompareNull(uint32_t aflag, uint32_t bflag)
-{
-    Assert((aflag | bflag) & KVPack::PackingTag::NULL_FLAG);
-
-    if ((aflag & bflag) & KVPack::PackingTag::NULL_FLAG) {
-        if ((aflag & bflag) & KVPack::PackingTag::DESC_FLAG) {
-            return 0;
-        } else {
-            /* e.g. compare with padding */
-            return (aflag & KVPack::PackingTag::DESC_FLAG) ? -1 : 1;
-        }
-    } else {
-        if (aflag & KVPack::PackingTag::NULL_FLAG) {
-            return (aflag & KVPack::PackingTag::DESC_FLAG) ? -1 : 1;
-        } else {
-            return (bflag & KVPack::PackingTag::DESC_FLAG) ? 1 : -1;
-        }
-    }
-}
-
-void KeyComparator::UpdateResultForCompareSuccessor(uint32_t aflag, uint32_t bflag, __inout int32_t& result)
-{
-    Assert((aflag | bflag) & KVPack::PackingTag::SUCCESSOR_FLAG);
-
-    if (unlikely((aflag & bflag) & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        PASS;
-    } else if (unlikely(bflag & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        if (result == 0) {
-            result = -1; // a == b, means a < b.next(). return -1: if b is upper-bound, a <= b is satisfied; if b is lower-bound, a > b is not satisfied
-        }
-        /* else if (result < 0) result = -1; // if b is upper-bound, a <= b is satisfied; if b is lower-bound, a > b is not satisfied */
-        /* else if (result > 0) result = 1; // if b is upper-bound, a <= b is not satisfied; if b is lower-bound, a > b is satisfied */
-    } else if (unlikely(aflag & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        if (result == 0) {
-            result = 1; // a == b, means a.next() > b. return 1: if a is upper-bound, b <= a is satisfied; if a is lower-bound, b > a is not satisfied
-        }
-        /* else if (result < 0) result = -1; // if a is upper-bound, b <= a is not satisfied; if a is lower-bound, b > a is satisfied */
-        /* else if (result > 0) result = 1; // if a is upper-bound, b <= a is satisfied; if a is lower-bound, b > a is not satisfied */
-    } else {
-        PASS;
-    }
-}
-
-int KeyComparator::Compare(const rocksdb::Slice& a, const rocksdb::Slice& b) const
-{
-    InitKVStoreThreadContext();
-
-    Assert(a.size() >= IndexMetaBinpacker::META_SIZE);
-    Assert(b.size() >= IndexMetaBinpacker::META_SIZE);
-
-    int result = memcmp(a.data(), b.data(), IndexMetaBinpacker::META_SIZE);
-    if (result != 0) {
-        return result;
-    }
-
-    if ((a.size() <= IndexMetaBinpacker::META_SIZE) or (b.size() <= IndexMetaBinpacker::META_SIZE)) {
-        return (int32_t)a.size() - (int32_t)b.size();
-    }
-
-    return Compare((uint8_t *)a.data(), IndexBinpackingView{a.data() + IndexMetaBinpacker::META_SIZE, (uint32_t)(a.size() - IndexMetaBinpacker::META_SIZE)},
-                   IndexBinpackingView{b.data() + IndexMetaBinpacker::META_SIZE, (uint32_t)(b.size() - IndexMetaBinpacker::META_SIZE)});
-}
-
-int32_t KeyComparator::Compare(const uint8_t* dbid_buf, const KVPack::IndexBinpackingView& a, const KVPack::IndexBinpackingView& b) const
-{
-    const uint8_t* end_a = (uint8_t *)a.data() + a.size();
-    const uint8_t* end_b = (uint8_t *)b.data() + b.size();
-
-    auto [tagtype_a, taglen_a] = a.GetFirstTag();
-    auto [tagtype_b, taglen_b] = b.GetFirstTag();
-    const uint8_t* from_a = (uint8_t *)a.data();
-    const uint8_t* from_b = (uint8_t *)b.data();
-
-    do {
-        Assert(tagtype_a == tagtype_b);
-
-        int32_t result = 0;
-        switch (tagtype_a) {
-            case ALL_BYTEWISE :
-                return MemCmp(from_a, end_a - from_a, from_b, end_b - from_b);
-            case VARSIZE_BYTEWISE :
-                taglen_a += GetVarsizedBinpackingSizeAnyDir(from_a + taglen_a);
-                taglen_b += GetVarsizedBinpackingSizeAnyDir(from_b + taglen_b);
-                [[fallthrough]];
-            case FIXSIZE_BYTEWISE :
-                result = MemCmp(from_a, taglen_a, from_b, taglen_b);
-                from_a += taglen_a;
-                from_b += taglen_b;
-                break;
-            case RAW_VARSTR :
-                result = CompareRawVarStr(dbid_buf, taglen_a, taglen_b, from_a, from_b);
-                Assert(from_a <= end_a);
-                Assert(from_b <= end_b);
-                break;
-            case RAW_BPCHAR :
-                result = CompareBpChar((uint8_t *)a.data(), taglen_a, taglen_b, from_a, from_b);
-                Assert(from_a <= end_a);
-                Assert(from_b <= end_b);
-                break;
-            default:
-                Assert(false);
-                break;
-        }
-
-        if (likely(result != 0)) {
-            return result;
-        }
-
-        if ((from_a >= end_a) or (from_b >= end_b)) {
-            return (from_b >= end_b) - (from_a >= end_a);
-        }
-
-        std::tie(tagtype_a, taglen_a) = UnBinpackTag(from_a);
-        std::tie(tagtype_b, taglen_b) = UnBinpackTag(from_b);
-    } while (true);
-
-    return 0;
-}
-
-pg_enc KeyComparator::GetDatabaseEncoding(Oid dbid)
-{
-    /* Fetch our pg_database row normally, via syscache */
-    HeapTuple tup = SearchSysCache1(DATABASEOID, dbid);
-
-    if (!HeapTupleIsValid(tup))
-        ereport("GS_309170010", ERROR,(errcode(ERRCODE_UNDEFINED_OBJECT),
-            errmsg("cache lookup failed for database %u", dbid)));
-
-    Form_pg_database dbform = (Form_pg_database) GETSTRUCT(tup);
-
-    pg_enc encoding = (pg_enc)dbform->encoding;
-
-    ReleaseSysCache(tup);
-    return encoding;
-}
-
-int32_t KeyComparator::CompareVarStr(Oid dbid, bool isTdRtrim, __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    Oid collid;
-    UnBinpackUint<sizeof(Oid), ASC, Oid>(from_a, collid);
-    Assert(OidIsValid(collid));
-    from_a += sizeof(Oid);
-    from_b += sizeof(Oid);
-
-    const char* astr = (const char *)from_a;
-    const char* bstr = (const char *)from_b;
-    uint32_t alen = strlen(astr);
-    uint32_t blen = strlen(bstr);
-    from_a += alen + sizeof('\0');
-    from_b += blen + sizeof('\0');
-
-    if (collid == ICASE_COLLATION_OID) {
-        return ICaseVarStrCmp(dbid, astr, alen, bstr, blen);
-    }
-
-    if (isTdRtrim) {
-        alen = bpchartruelen(astr, alen);
-        blen = bpchartruelen(bstr, blen);
-    }
-
-    /*
-     * Unfortunately, there is no strncoll(), so in the non-C locale case we
-     * have to do some memory copying.	This turns out to be significantly
-     * slower, so we optimize the case where LC_COLLATE is C.  We also try to
-     * optimize relatively-short strings by avoiding palloc/pfree overhead.
-     */
-    int result = memcmp(astr, bstr, Min(alen, blen));
-    if (result == 0) {
-        return (alen == blen) ? 0 : ((alen < blen) ? -1 : 1);
-    } else if (lc_collate_is_c(collid)) {
-        return result;
-    }
-
-    /*
-     * memcmp() can't tell us which of two unequal strings sorts first, but
-     * it's a cheap way to tell if they're equal.  Testing shows that
-     * memcmp() followed by strcoll() is only trivially slower than
-     * strcoll() by itself, so we don't lose much if this doesn't work out
-     * very often, and if it does - for example, because there are many
-     * equal strings in the input - then we win big by avoiding expensive
-     * collation-aware comparisons.
-     */
-
-    pg_locale_t mylocale = 0;
-    if (collid != DEFAULT_COLLATION_OID) {
-        mylocale = pg_newlocale_from_collation(collid);
-        Assert(mylocale->provider != COLLPROVIDER_ICU);
-    }
-#ifdef HAVE_LOCALE_T
-    if (mylocale) {
-        result = strcoll_l(astr, bstr, mylocale->info.lt);
-    } else
-#endif
-        result = strcoll(astr, bstr);
-
-    /*
-     * In some locales strcoll() can claim that nonidentical strings are
-     * equal.  Believing that would be bad news for a number of reasons,
-     * so we follow Perl's lead and sort "equal" strings according to
-     * strcmp().
-     */
-    if (result == 0) {
-        result = strcmp(astr, bstr);
-    }
-    return result;
-}
-
-int32_t KeyComparator::ICaseVarStrCmp(Oid dbid, const char *str1, int len1, const char *str2, int len2) const
-{
-    int32_t result = 0;
-    pg_enc encoding = GetDatabaseEncoding(dbid);
-    if (encoding == PG_SQL_ASCII) {
-        result = pg_ascii_strncasecmp(str1, str2, Min(len1, len2));
-        if (result == 0) {
-            result = (len1 == len2) ? 0 : ((len1 < len2) ? -1 : 1);
-        }
-        return result;
-    }
-
-    /*
-     * Unfortunately, there is no strncoll(), so in the non-C locale case we
-     * have to do some memory copying.	This turns out to be significantly
-     * slower, so we optimize the case where LC_COLLATE is C.  We also try to
-     * optimize relatively-short strings by avoiding palloc/pfree overhead.
-     */
-    result = memcmp(str1, str2, Min(len1, len2));
-    if (result == 0) {
-        return (len1 == len2) ? 0 : ((len1 < len2) ? -1 : 1);
-    }
-
-    pg_locale_t mylocale = pg_newlocale_from_collation(ICASE_COLLATION_OID);
-    Assert(mylocale && mylocale->provider == COLLPROVIDER_ICU);
-
-    if (encoding == PG_UTF8) {
-        UErrorCode status = U_ZERO_ERROR;
-
-        result = ucol_strcollUTF8(mylocale->info.icu.ucol, str1, len1, str2, len2, &status);
-
-        if (U_FAILURE(status)) {
-            ereport("GS_216200027", ERROR, (errmsg("collation failed: %s", u_errorName(status))));
-        }
-    } else {
-        UChar *uchar1 = NULL, *uchar2 = NULL;
-        int32_t ulen1 = ICUToUChar(&uchar1, str1, len1);
-        int32_t ulen2 = ICUToUChar(&uchar2, str2, len2);
-
-        result = ucol_strcoll(mylocale->info.icu.ucol, uchar1, ulen1, uchar2, ulen2);
-
-        pfree(uchar1);
-        pfree(uchar2);
-    }
-
-    return result;
-}
-
-int32_t KeyComparator::CompareRawVarStr(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
-                                        __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    int32_t result = 0;
-    if (likely((taglen_a | taglen_b) & KVPack::PackingTag::NULL_FLAG) == 0) {
-        Oid dbid;
-        if (likely(dbid_buf != nullptr)) {
-            UnBinpackUint<sizeof(Oid), ASC, Oid>(dbid_buf, dbid);
-        } else {
-            dbid = MyDatabaseId;
-        }
-
-        result = CompareVarStr(dbid, taglen_a & KVPack::PackingTag::IS_TD_RTRIM_FLAG, from_a, from_b);
-        if (unlikely(taglen_a & KVPack::PackingTag::DESC_FLAG)) {
-            Assert(taglen_b & KVPack::PackingTag::DESC_FLAG);
-            result = -result;
-        }
-    } else {
-        /* compare with NULL */
-        result = CompareNull(taglen_a, taglen_b);
-    }
-
-    if (unlikely((taglen_a | taglen_b) & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        UpdateResultForCompareSuccessor(taglen_a, taglen_b, result);
-    }
-    return result;
-}
-
-int32_t KeyComparator::CompareBpChar(const uint8_t* dbid_buf, uint32_t taglen_a, uint32_t taglen_b,
-                                     __inout const uint8_t* &from_a, __inout const uint8_t* &from_b) const
-{
-    int32_t result = 0;
-    // Notice: compare bpchar should exclude blank padding, so we do not need to compare maxlen
-    if (likely((taglen_a | taglen_b) & KVPack::PackingTag::NULL_FLAG) == 0) {
-        from_a += sizeof(uint32_t); // skip maxlen
-        from_b += sizeof(uint32_t);
-        if (taglen_a & KVPack::PackingTag::IS_C_COLLATION) {
-            Assert(taglen_b & KVPack::PackingTag::IS_C_COLLATION);
-            result = strcmp((char *)from_a, (char *)from_b);
-            from_a += strlen((char *)from_a);
-            from_b += strlen((char *)from_b);
-        } else {
-            Oid dbid;
-            UnBinpackUint<sizeof(Oid), ASC, Oid>(dbid_buf, dbid);
-
-            result = CompareVarStr(dbid, taglen_a & KVPack::PackingTag::IS_TD_RTRIM_FLAG, from_a, from_b);
-        }
-
-        if (unlikely(taglen_a & KVPack::PackingTag::DESC_FLAG)) {
-            Assert(taglen_b & KVPack::PackingTag::DESC_FLAG);
-            result = -result;
-        }
-    } else {
-        /* compare with NULL */
-        result = CompareNull(taglen_a, taglen_b);
-    }
-
-    if (unlikely((taglen_a | taglen_b) & KVPack::PackingTag::SUCCESSOR_FLAG)) {
-        UpdateResultForCompareSuccessor(taglen_a, taglen_b, result);
-    }
-    return result;
-}
-
-void KeyComparatorRegister::Register()
-{
-    static KeyComparatorRegister dummy;
-    return;
-}
-
-KeyComparatorRegister::KeyComparatorRegister()
-{
-    rocksdb::ObjectLibrary::Default()->AddFactory<const rocksdb::Comparator>(
-        KeyComparator::kClassName(),
-        [](const std::string& /*uri*/,
-           std::unique_ptr<const rocksdb::Comparator>* /*guard */,
-           std::string* /* errmsg */) { return KeyComparator::GetInstance(); });
-}
-}
+SELECT public.change_user('write_user');
+ change_user 
+-------------
+ 
+(1 row)
+
+CREATE TABLE test(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=PK, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  Invalid string for "CLSM_MODE" option
+DETAIL:  Valid strings are "off", "all".
+CREATE TABLE test(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test_pkey" for table "test"
+INSERT INTO test VALUES(1, 1);
+SELECT /*+ indexscan(test test_pkey)*/ * FROM test WHERE a = 1;
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+
+INSERT INTO test VALUES(2, 2);
+SELECT /*+ indexscan(test test_pkey)*/ * FROM test WHERE a = 2;
+ a | b 
+---+---
+ 2 | 2
+(1 row)
+
+-- BUG2025052033574
+ALTER CLUSTER ENCRYPTION KEY ROTATION;
+create table test0(a int PRIMARY KEY) with (ORIENTATION=COLUMN, colversion=3.0, clsm_mode=all, encrypt_option=column) DISTRIBUTE BY hash(a) TO GROUP write_group;
+ERROR:  LSM engine does not support encrypted table.
+create table test1(a int PRIMARY KEY) with (ORIENTATION=COLUMN, colversion=3.0, clsm_mode=all) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test1_pkey" for table "test1"
+create table test2(a int PRIMARY KEY) with (ORIENTATION=COLUMN, colversion=3.0, clsm_mode=all) DISTRIBUTE BY hash(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test2_pkey" for table "test2"
+insert into test1 values(1);
+select test1.a from test2, test1 where (test1.a) is not null;
+ a 
+---
+(0 rows)
+
+-- BUG2025090407756
+create global temporary table test3(a int PRIMARY KEY) with (ORIENTATION=COLUMN, colversion=3.0, clsm_mode=all) distribute by hash(a);
+ERROR:  Un-support feature
+DETAIL:  Forbid to set option "clsm_mode" for temporary tables
+create local temporary table test3(a int PRIMARY KEY) with (ORIENTATION=COLUMN, colversion=3.0, clsm_mode=all) distribute by hash(a);
+ERROR:  Un-support feature
+DETAIL:  Forbid to set option "clsm_mode" for temporary tables
+DROP TABLE test;
+DROP TABLE test1;
+DROP TABLE test2;
+show enable_fast_query_shipping;
+ enable_fast_query_shipping 
+----------------------------
+ on
+(1 row)
+
+set enable_fast_query_shipping = off;
+CREATE TABLE test4(a int, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO test4 VALUES(1, 1);
+explain (verbose on) SELECT * FROM test4 where a = 1;
+WARNING:  Statistics in some tables or columns(write_user.test4(a)) are not collected.
+HINT:  Do analyze for them in order to generate optimized plan.
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Row Adapter  (cost=38.11..38.11 rows=1 width=8)
+   Output: a, b
+   Exec Nodes: datanode1, datanode2 (write_group, bucket:16)
+   ->  Vector Streaming (type: GATHER)  (cost=0.06..38.11 rows=1 width=8)
+         Output: a, b
+         Node/s: datanode1, datanode2 (write_group, bucket:16)
+         ->  CStore Scan on write_user.test4  (cost=0.00..32.11 rows=1 width=8)
+               Output: a, b
+               Distribute Key: a
+               Exec Nodes: datanode1, datanode2 (write_group, bucket:16)
+               CU Predicate Filter: (test4.a = 1)
+               Pushdown Predicate Filter: (test4.a = 1)
+(12 rows)
+
+INSERT INTO test4 VALUES(1, 1);
+alter table test4 add primary key(a);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test4_pkey" for table "test4"
+ERROR:  could not create unique index "test4_pkey"
+DETAIL:  Key (a)=(1) is duplicated.
+DELETE FROM test4;
+alter table test4 add primary key(a);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test4_pkey" for table "test4"
+alter table test4 add primary key(a);
+ERROR:  LSM table only supports one index and it must be primary index.
+INSERT INTO test4 VALUES(1, 1);
+INSERT INTO test4 VALUES(1, 1);
+ERROR:  duplicate key value violates unique constraint "test4_pkey"
+DETAIL:  Key (a)=(1) already exists.
+INSERT INTO test4 VALUES(2, 2);
+explain (verbose on) SELECT /*+ indexscan(test4 test4_pkey)*/ * FROM test4 where a = 1;
+WARNING:  Statistics in some tables or columns(write_user.test4(a)) are not collected.
+HINT:  Do analyze for them in order to generate optimized plan.
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Row Adapter  (cost=75.97..75.97 rows=1 width=8)
+   Output: a, b
+   Exec Nodes: datanode1 (GenGroup, bucket:16)
+   ->  Vector Streaming (type: GATHER)  (cost=0.06..75.97 rows=1 width=8)
+         Output: a, b
+         Node/s: datanode1 (GenGroup, bucket:16)
+         ->  CStore Index Scan using test4_pkey on write_user.test4  (cost=0.00..71.97 rows=1 width=8)
+               Output: a, b
+               Distribute Key: a
+               Exec Nodes: datanode1 (write_group, bucket:16)
+               Index Cond: (test4.a = 1)
+(11 rows)
+
+alter table test4 drop constraint test4_pkey;
+INSERT INTO test4 VALUES(1, 1);
+alter table test4 add constraint pkey_test4 primary key(a);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "pkey_test4" for table "test4"
+ERROR:  could not create unique index "pkey_test4"
+DETAIL:  Key (a)=(1) is duplicated.
+DELETE FROM test4;
+alter table test4 add constraint pkey_test4 primary key(a);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "pkey_test4" for table "test4"
+INSERT INTO test4 VALUES(3, 3);
+alter table test4 drop constraint pkey_test4;
+drop table test4;
+-- BUG2025110717186
+create table full_join_3 (a int, b float, c text, d date, e varchar)with(orientation=column, colversion=2.0);
+NOTICE:  The 'DISTRIBUTE BY' clause is not specified. Using 'a' as the distribution column by default.
+HINT:  Please use 'DISTRIBUTE BY' clause to specify suitable data distribution column.
+create temp table full_join_3 (like full_join_3 including all);
+-- test pgxc_get_cstore_dirty_ratio on LSM table
+create table lsm_dirty_ratio_test(a int primary key, b int)
+with (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "lsm_dirty_ratio_test_pkey" for table "lsm_dirty_ratio_test"
+-- empty table
+SELECT node_name,database_name,rel_name,partition_name,cu_dirty_ratio,cu_size,delta_size,cudesc_dirty_ratio,cudesc_size,toast_size,index_size FROM pgxc_get_cstore_dirty_ratio('lsm_dirty_ratio_test') order by node_name;
+ node_name | database_name |            rel_name             | partition_name | cu_dirty_ratio | cu_size | delta_size | cudesc_dirty_ratio | cudesc_size | toast_size | index_size 
+-----------+---------------+---------------------------------+----------------+----------------+---------+------------+--------------------+-------------+------------+------------
+ datanode1 | regression    | write_user.lsm_dirty_ratio_test |                |              0 |       0 |      16384 |                  0 |       24576 |          0 |          0
+ datanode2 | regression    | write_user.lsm_dirty_ratio_test |                |              0 |       0 |      16384 |                  0 |       24576 |          0 |          0
+(2 rows)
+
+-- insert data
+INSERT INTO lsm_dirty_ratio_test VALUES(1, 1);
+INSERT INTO lsm_dirty_ratio_test VALUES(2, 2);
+INSERT INTO lsm_dirty_ratio_test VALUES(3, 3);
+-- with data
+SELECT node_name,database_name,rel_name,partition_name,cu_dirty_ratio,cu_size,delta_size,cudesc_dirty_ratio,cudesc_size,toast_size,index_size FROM pgxc_get_cstore_dirty_ratio('lsm_dirty_ratio_test') order by node_name;
+ node_name | database_name |            rel_name             | partition_name | cu_dirty_ratio | cu_size | delta_size | cudesc_dirty_ratio | cudesc_size | toast_size | index_size 
+-----------+---------------+---------------------------------+----------------+----------------+---------+------------+--------------------+-------------+------------+------------
+ datanode1 | regression    | write_user.lsm_dirty_ratio_test |                |              0 |       0 |      16384 |                  0 |       24576 |          0 |         29
+ datanode2 | regression    | write_user.lsm_dirty_ratio_test |                |              0 |       0 |      16384 |                  0 |       24576 |          0 |        120
+(2 rows)
+
+drop table lsm_dirty_ratio_test;
+set enable_fast_query_shipping = on;
