@@ -1,56 +1,960 @@
-(gdb) bt
-#0  0x00007fc5f640d387 in raise () from /lib64/libc.so.6
-#1  0x00007fc5f640ea78 in abort () from /lib64/libc.so.6
-#2  0x000000000174c4f0 in ExceptionalCondition (conditionName=0x67d97c8 "!(m_dbInfos.size() == 1 && m_cfHandles.size() == 1 && txnInfoVec.size() == 1)", 
-    errorType=0x67d96f8 "FailedAssertion", fileName=0x67d972e "kv_delta.cpp", lineNumber=47) at /ssd2/wx1485003/projects/gaussdb/Code/src/common/assert/assert.cpp:25
-#3  0x0000000001c86fb5 in KVDelta::GetAllVersionDeltaData (this=0x7fc550b89cf0, bucketId=3, rOpt=...)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/kvstore/kv_delta.cpp:47
-#4  0x00000000041acd3d in GetAllVersionBucketDeltaScanIter (rel=0x7fc5778f3060, deltaRel=0x7fc577a51b40, bucketId=3, scanDesc=0x7fc590766060)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:214
-#5  0x00000000041af717 in DeltaAllVersionScanGetNext (scanDesc=0x7fc590766060) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:513
-#6  0x00000000041b09c1 in DeltaScanGetNext (scanDesc=0x7fc590766060) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/clsm/clsmdelta.cpp:749
-#7  0x0000000001984344 in HtapBufferSeqMgr::RecoverFromDelta (rel=0x7fc5778f3060, deltaRel=0x7fc577a51b40)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_buffer_seqmgr.cpp:128
-#8  0x00000000019843fc in HtapBufferSeqMgr::RecoverRel (rel=0x7fc5778f3060, deltaRel=0x7fc577a51b40)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_buffer_seqmgr.cpp:162
-#9  0x0000000001948c82 in HtapAccess::BaseInit (this=0x7fc5a5538870, rel=0x7fc5778f3060, oprType=HTAP_SCAN, snapshot=0x7fc506579c80, initType=INIT_CSTORE_SCAN_TYPE)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_am.cpp:175
-#10 0x000000000195de12 in HtapScanDeltaOpt::Init (this=0x7fc5a5538870, rel=0x7fc5778f3060, proj=0x7fc57cbe58b0, snapshot=0x7fc506579c80, cstorePtr=0x7fc57caa6f30, 
-    turboPlan=true) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_htap_am_opt.cpp:319
-#11 0x00000000018a0afc in CStore::InitScanObj (this=0x7fc57caa6f30, state=0x7fc590a91060)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am_opt.cpp:253
---Type <RET> for more, q to quit, c to continue without paging--c
-#12 0x00000000018a0078 in CStore::InitScan4StorageOpt (this=0x7fc57caa6f30, state=0x7fc590a91060)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am_opt.cpp:115
-#13 0x000000000178fa4c in CStore::InitCStoreScanInner (this=0x7fc57caa6f30, state=0x7fc590a91060, isIndex=false, snapshot=0x7fc5063e2330)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am.cpp:936
-#14 0x0000000001790e38 in CStore::InitScan (this=0x7fc57caa6f30, pState=0x7fc590a91060, isIndex=false, scanDelta=true, scanType=CSTORE_SCAN_NORMAL, 
-    initType=INIT_CSTORE_SCAN_TYPE, snapshot=0x7fc5063e2330) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/access/cstore/cstore_am.cpp:1078
-#15 0x0000000002cdcd1b in ExecInitCStoreScan (node=0x7fc5062a1100, parentHeapRel=0x0, estate=0x7fc506290060, eflags=16, isIndexScan=false, indexFlag=false, 
-    codegenInUplevel=false) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/vecexecutor/vecnode/scan/veccstore.cpp:1468
-#16 0x0000000002a06fe4 in ExecInitNode (node=0x7fc5062a1100, estate=0x7fc506290060, eflags=16)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/execProcnode.cpp:1443
-#17 0x0000000002d2329d in ExecInitVecSort (node=0x7fc506299060, estate=0x7fc506290060, eflags=16)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/vecexecutor/vecnode/vecsort.cpp:482
-#18 0x0000000002a07185 in ExecInitNode (node=0x7fc506299060, estate=0x7fc506290060, eflags=16)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/execProcnode.cpp:1485
-#19 0x0000000002a7c59c in InitPlan (queryDesc=0x7fc5ccaa9060, eflags=16)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:628
-#20 0x0000000002a7b15f in standard_ExecutorStart (queryDesc=0x7fc5ccaa9060, eflags=16)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:248
-#21 0x0000000002a7ad15 in ExecutorStart (queryDesc=0x7fc5ccaa9060, eflags=0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/rowexecutor/exec_main_start.cpp:105
-#22 0x0000000002405269 in PortalStart (portal=0x7fc57789b060, params=0x0, eflags=0, snapshot=0x0)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/pquery.cpp:741
-#23 0x00000000032218b6 in ExecOneSimplePlan (plan=0x7fc50616b060)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/distributed_framework/stream/streamMain.cpp:352
-#24 0x0000000003221ba2 in ExecSimplePlan (plan=0x7fc50616b060)
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/executor/distributed_framework/stream/streamMain.cpp:487
-#25 0x00000000023fd331 in PostgresMain (argc=1, argv=0x7fc5966a1160, dbname=0x7fc5986555f0 "regression", username=0x7fc598655550 "wx1485003")
-    at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/tcop/postgres.cpp:8601
-#26 0x0000000003893044 in BackendRun (port=0x7fc550b8add0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6474
-#27 0x0000000003893f83 in SubPostmasterMain (args=0x7fc5d9f233c0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6837
-#28 0x00000000038935ac in MainStarterThreadFunc (args=0x7fc5d9f233c0) at /ssd2/wx1485003/projects/gaussdb/Code/src/backend/postmaster/postmaster.cpp:6571
-#29 0x0000000003fec13e in ThreadStarterFunc (arg=0x7fc5d9f23180) at /ssd2/wx1485003/projects/gaussdb/Code/src/port/gs_thread.cpp:188
-#30 0x00007fc5f67acea5 in start_thread () from /lib64/libpthread.so.0
-#31 0x00007fc5f64d5b0d in clone () from /lib64/libc.so.6
+#include <chrono>
+#include <thread>
+
+#include "access/cstore/cstore_cudesc_common.h"
+#include "access/obs/obs_am.h"
+#include "access/rocksdb/cfmetaset/cfmeta_set_with_bucket_view.h"
+#include "access/rocksdb/clsm.h"
+#include "access/rocksdb/cursor_impl.h"
+#include "access/rocksdb/diagnose/statistics.h"
+#include "access/rocksdb/kvstore/kv_cursor_impl.h"
+#include "access/rocksdb/kvstore/kv_dbmgr.h"
+#include "access/rocksdb/kvstore/kv_event_listener.h"
+#include "access/rocksdb/kvstore/kv_starter.h"
+#include "access/rocksdb/kvstore/kv_store.h"
+#include "access/rocksdb/kvstore/kv_thread.h"
+#include "access/rocksdb/obsfilesystem/obs_file_system.h"
+#include "access/xact.h"
+#include "miscadmin.h"
+#include "pgstat_report.h"
+#include "postmaster/bgwriter.h"
+#include "postmaster/kv_checkpointer.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/gaussdb/xlog.h"
+#include "rocksdb/gaussdb/thread_cleanup.h"
+#include "rocksdb/utilities/transaction.h"
+#include "utils/snapmgr.h"
+#include "storage/pmsignal.h"
+
+std::unordered_map<ThreadId, KvStoreRedoWorkerInfo> kvstore_redo_workers_map;
+std::atomic_uint16_t kvstore_redo_total_workers(0);
+std::atomic_uint16_t kvstore_redo_prepared_workers(0);
+std::atomic_uint16_t kvstore_redo_finished_workers(0);
+std::atomic_bool kvstore_redo_worker_failed(false);
+volatile bool kvstore_redo_failed = false;
+
+std::vector<KvWorkerInfo*> g_kvCheckpointWorkerInfos;
+std::atomic_uint16_t g_kvCheckpointTotalWorkers(0);
+std::atomic_uint16_t g_kvCheckpointPreparedWorkers(0);
+std::atomic_uint16_t g_kvCheckpointFinishedWorkers(0);
+
+std::vector<KvWorkerInfo*> g_kvMetaOprWorkerInfos;
+std::atomic_uint16_t g_kvMetaOprTotalWorkers(0);
+std::atomic_uint16_t g_kvMetaOprPreparedWorkers(0);
+std::atomic_uint16_t g_kvMetaOprFinishedWorkers(0);
+
+std::vector<KvWorkerInfo*> g_kvCompactionWorkerInfos;
+std::atomic_uint16_t g_kvCompactionTotalWorkers(0);
+std::atomic_uint16_t g_kvCompactionPreparedWorkers(0);
+std::atomic_uint16_t g_kvCompactionFinishedWorkers(0);
+
+static ThreadId CreateKVStoreRedoWorkerThread(void)
+{
+    if (IS_PGXC_DATANODE) {
+        return PostmasterCreateThread(BR_KV_STARTER_WORKER);
+    }
+    return InvalidTid;
+}
+
+/**
+ * Make workinfos and create kv checkpointer workers parallelly.
+ */
+static void ParallelCreateKvCheckpointWorkers(const int ckpThdNums, const vector_mc<KVDBInfo *>* dbInfos, const XLogRecPtr checkPointRedo)
+{
+    if (IS_PGXC_COORDINATOR) {
+        return;
+    }
+
+    ThreadId tid = InvalidTid;
+    
+    for (const auto &dbInfo : *dbInfos) {
+        KvCheckpointWorkerInfo* singleWorkerInfo = new KvCheckpointWorkerInfo(dbInfo, checkPointRedo);
+        g_kvCheckpointWorkerInfos.push_back(singleWorkerInfo);
+    }
+
+    // start all threads
+    for (int i=0 ; i < ckpThdNums ; i++) {
+        tid = PostmasterCreateThread(BR_KV_CHECKPOINTER);
+        assert(tid != InvalidTid);
+        KVThreadManager::Add(tid);
+
+        ereport("GS_180200590", LOG, (errmodule(MOD_KV_STORE),
+                errmsg("kvcheckpoint worker is started, threadId=%lu", tid)));
+
+        g_kvCheckpointPreparedWorkers++;
+    }
+}
+
+/*
+ * Make workinfos and create kv meta_upload workers parallelly.
+ */
+static void ParallelCreateKvMetaOprWorkers(const BackendRole tRole, const int threadNums, KVMetaMgr *kvMetaMgr,
+    const std::vector<std::string> &cleanFiles)
+{
+    if (IS_PGXC_COORDINATOR) {
+        return;
+    }
+
+    KvMetaOprWorkerInfo* singleWorkerInfo = NULL;
+    if (tRole == BR_KV_METACLEAN) {
+        for (const auto &file : cleanFiles) {
+            KVMetaMgr *workKvMetaMgr = New(CurrentMemoryContext) KVMetaMgr(kvMetaMgr->GetGroupId(), kvMetaMgr->GetUsage());
+            singleWorkerInfo = new KvMetaOprWorkerInfo(workKvMetaMgr, 0, file);
+            g_kvMetaOprWorkerInfos.push_back(singleWorkerInfo);
+        }
+    } else {
+        for (auto const &bucket : kvMetaMgr->GetBuckets()) {
+            KVMetaMgr *workKvMetaMgr = New(CurrentMemoryContext) KVMetaMgr(kvMetaMgr->GetGroupId(), kvMetaMgr->GetUsage());
+            singleWorkerInfo = new KvMetaOprWorkerInfo(workKvMetaMgr, bucket, "");
+            g_kvMetaOprWorkerInfos.push_back(singleWorkerInfo);
+        }
+    }
+
+    ThreadId tid = InvalidTid;
+    char* threadName = GetKvWorkerThreadName(tRole);
+
+    /* start all threads */
+    for (int i = 0; i < threadNums; i++) {
+        tid = PostmasterCreateThread(tRole);
+        assert(tid != InvalidTid);
+        KVThreadManager::Add(tid);
+
+        ereport("GS_190205093", LOG, (errmodule(MOD_KV_STORE),
+                errmsg("kv %s worker is started, threadId=%lu", threadName, tid)));
+
+        g_kvMetaOprPreparedWorkers++;
+    }
+}
+
+static void ParallelCreateKvCompactionWorkers(
+    const int threadNum, const vector_mc<KVDBInfo *>* dbInfos, KVType type,
+    const rocksdb::Slice &start, const rocksdb::Slice &end)
+{
+    if (IS_PGXC_COORDINATOR) {
+        return;
+    }
+
+    ThreadId tid = InvalidTid;
+    
+    for (const auto &dbInfo : *dbInfos) {
+        KvCompactionWorkerInfo* singleWorkerInfo = new KvCompactionWorkerInfo(dbInfo, type, start, end);
+        g_kvCompactionWorkerInfos.push_back(singleWorkerInfo);
+    }
+
+    // start all threads
+    for (int i=0 ; i < threadNum ; i++) {
+        tid = PostmasterCreateThread(BR_KV_COMPACTION);
+        assert(tid != InvalidTid);
+        KVThreadManager::Add(tid);
+
+        ereport("GS_190205182", LOG, (errmodule(MOD_KV_STORE),
+                errmsg("kvcompaction worker is started, threadId=%lu", tid)));
+
+        g_kvCompactionPreparedWorkers++;
+    }
+}
+
+void InitKVStoreWorkers(uint16 threadNum)
+{
+    kvstore_redo_total_workers.store(threadNum);
+    kvstore_redo_finished_workers.store(0);
+    kvstore_redo_prepared_workers.store(0);
+}
+
+void ResetAllKVStoreWorkers()
+{
+    kvstore_redo_total_workers.store(0);
+    kvstore_redo_finished_workers.store(0);
+    kvstore_redo_prepared_workers.store(0);
+}
+
+void WaitAllRedoWorkersFinish()
+{
+    while (kvstore_redo_finished_workers < kvstore_redo_total_workers) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(STARTER_SLEEP_DURATION_MS));
+    }
+    assert(kvstore_redo_finished_workers == kvstore_redo_total_workers);
+    kvstore_redo_workers_map.clear();
+    if(kvstore_redo_worker_failed) {
+        // reset for next try
+        kvstore_redo_failed = true;
+        // KVStartWorker redo failed
+        ereport("GS_190200275", ERROR, (errmodule(MOD_KV_STORE),
+                errmsg("Some kvstore starter worker failed.")));
+    } else {
+        rocksdb::recovery_streams = nullptr;
+    }
+}
+
+KVStore::KVStore()
+    : m_isCvwKVStore(false)
+{
+    m_fsm.Init();
+    m_fsm.Transit(KvState::INIT);
+}
+
+ErrorCode KVStore::Init(const KVStartOption &startOption, int16_t bucketId)
+{
+    AutoContextSwitch contextSwitcher(m_memcnxt);
+    if (!Utils::CreateDir(startOption.path)) {
+        ereport("GS_190200102", LOG, (errmodule(MOD_KV_STORE), errcode(ERRCODE_INTERNAL_ERROR), errmsg(
+                "ERROR:Init failed, fail to create db dir %s", startOption.path)));
+        return ErrorCode::INIT_FAILED;
+    }
+
+    /* DURING phase: preserve existing KVDBManager (with src group bucket handles)
+     * and only append dst-only buckets via OpenDBNormal/Parallel. */
+    ErrorCode ecode = ErrorCode::OK;
+    if (!startOption.isDestKvstore) {
+        ecode = InitOptions(startOption);
+        if (ecode != ErrorCode::OK) {
+            return ecode;
+        }
+        if (startOption.isSecondaryDB) {
+            m_isCvwKVStore = true;
+        }
+        m_vgroupId = startOption.vgroup_cf_start;
+    }
+
+    if (g_lsm_first_pass_recovery) {
+        ereport("GS_190205205", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore init g_lsm_first_pass_recovery")));
+        bool kvEnableXlog = KVConfManager::GetInstance().GetDWSOptions().kvEnableXlog;
+        if (!kvEnableXlog) {
+            return ErrorCode::OK;
+        }
+        return OpenXlogApplyer(startOption, bucketId);
+    }
+    // set cleanup func for threads started by rocksdb itself
+    rocksdb::SetThreadCleanupFunc(CleanKVStoreThreadContext);
+
+    if (IsKVStarterProcess() || AmStartupProcess() || m_parallelState == CAN_PARALLEL) {
+        ecode = OpenDBParallel(startOption);
+    } else {
+        ecode = OpenDBNormal(startOption);
+    }
+
+    if (ecode != ErrorCode::OK) {
+        return ecode;
+    }
+
+    return ErrorCode::OK;
+}
+
+void KVStore::Destroy()
+{
+    m_fsm.DeInit();
+    DELETE_EX(m_kvDBMgr);
+}
+
+ErrorCode KVStore::Shutdown()
+{
+    std::lock_guard<std::mutex> lock(m_ckptMutex);
+    if (m_kvDBMgr) {
+        return m_kvDBMgr->Shutdown() ? ErrorCode::OK : ErrorCode::SHUTDOWN_FAILED;
+    }
+
+    return ErrorCode::OK;
+}
+
+ErrorCode KVStore::ShutdownBucket(const int bucket)
+{
+    std::lock_guard<std::mutex> lock(m_ckptMutex);
+    if (m_kvDBMgr) {
+        return m_kvDBMgr->ShutdownBucket(bucket) ? ErrorCode::OK : ErrorCode::SHUTDOWN_FAILED;
+    }
+
+    return ErrorCode::OK;
+}
+
+bool KVStore::IsRunning()
+{
+    return m_fsm.GetState() == KvState::RUN;
+}
+
+/*
+ * Init kv checkpoint/compaction/meta operation worker counter.
+ */
+static void InitKvTotalWorkers(const int total, std::atomic_uint16_t &totalWokers,
+                                std::atomic_uint16_t &preparedWorkers,  std::atomic_uint16_t &finishedWorkers)
+{
+    totalWokers.store(total);
+    preparedWorkers.store(0);
+    finishedWorkers.store(0);
+}
+
+static inline void ClearWorkerInfos(std::vector<KvWorkerInfo *> &items)
+{
+    for (KvWorkerInfo* item: items) {
+        delete item;
+    }
+    items.clear();
+}
+
+static bool WaitAllKvCompactionWorkersFinish()
+{
+    Assert(g_kvCompactionPreparedWorkers == g_kvCompactionTotalWorkers);
+    auto clearGuard = GS::MakeScopeGuard([&]() {
+        ClearWorkerInfos(g_kvCompactionWorkerInfos);
+    });
+
+    /* Prevent interrupts while cleaning up */
+    HOLD_INTERRUPTS();
+    bool hasInterrupt = false;
+    while (g_kvCompactionFinishedWorkers < g_kvCompactionTotalWorkers) {
+        CHECK_FOR_INTERRUPTS();
+        // only interrupt once
+        if (!hasInterrupt && (QueryCancelPending || ProcDiePending)) {
+            hasInterrupt = true;
+            ereport("GS_190205217", LOG, (errmodule(MOD_KV_STORE), errmsg("canceling kv compaction work")));
+            for (auto *info : g_kvCompactionWorkerInfos) {
+                static_cast<KvCompactionWorkerInfo*>(info)->canceled.store(true, std::memory_order_release);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(STARTER_SLEEP_DURATION_MS));
+    }
+
+    Assert(g_kvCompactionFinishedWorkers == g_kvCompactionTotalWorkers);
+    /* Now we can allow interrupts again */
+    RESUME_INTERRUPTS();
+    if (hasInterrupt) {
+        ereport("GS_190205212", LOG, (errmodule(MOD_KV_STORE),
+                errmsg("%s work was interrupted", "kv compaction")));
+        ProcessInterrupts();
+    }
+
+    for (auto* item : g_kvCompactionWorkerInfos) {
+        if (item->status != KvWorkerIsDone) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template rocksdb::ColumnFamilyHandle* KVStore::GetCFHandle<KVType::KV_INDEX>(unsigned long const&) const;
+template rocksdb::ColumnFamilyHandle* KVStore::GetCFHandle<KVType::KV_DELTA>(unsigned long const&) const;
+template rocksdb::ColumnFamilyHandle* KVStore::GetCFHandle<KVType::KV_CUDESC>(unsigned long const&) const;
+
+template <KVType T>
+rocksdb::ColumnFamilyHandle *KVStore::GetCFHandle(const KVDBID &dbID) const
+{
+    return m_kvDBMgr->GetCFHandle<T>(dbID);
+}
+
+bool KVStore::CheckReady(OperatorSpace::Operator op)
+{
+    return IsRunning() && m_fsm.CheckAllow(op);
+}
+
+void KVStore::SetContext(MemoryContext memcnxt)
+{
+    m_memcnxt = memcnxt;
+}
+
+ErrorCode KVStore::InitOptions(const KVStartOption &startOption)
+{
+    m_kvDBMgr = New(CurrentMemoryContext) KVDBManager(startOption);
+
+    if (!m_kvDBMgr) {
+        ereport("GS_190200057", LOG, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: Alloc KVDBManager failed, size=%lu", sizeof(KVDBManager))));
+        return ErrorCode::ALLOC_FAILED;
+    }
+
+    m_localRootPath = startOption.path;
+    ErrorCode ecode = KVConfManager::GetInstance().Init();
+    if (ecode != ErrorCode::OK) {
+        ereport("GS_190200056", LOG, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: Start config manager failed")));
+        return ecode;
+    }
+
+    m_sync = KVConfManager::GetInstance().GetWriteOptions().sync;
+    m_disableWal = KVConfManager::GetInstance().GetWriteOptions().disableWAL;
+
+    return ErrorCode::OK;
+}
+
+bool KVStore::PrepareObsEnv(ObsOptions *obs_options, rocksdb::DBOptions &dbOptions)
+{
+    if (!obs_options) {
+        return true;
+    }
+
+    /* DURING phase dest kvstore: reuse existing env to avoid freeing the old one,
+     * which would leave src group DBs with a dangling env pointer. */
+    if (m_obsEnv) {
+        dbOptions.env = m_obsEnv.get();
+        return true;
+    }
+
+    rocksdb::ObsFileSystemImpl *obs_fs = nullptr;
+    PG_TRY();
+    {
+        NO_PRINT_ERROR_LOG();
+        obs_fs = New(CurrentMemoryContext)
+            rocksdb::ObsFileSystemImpl(CurrentMemoryContext, obs_options, rocksdb::FileSystem::Default());
+    }
+    PG_CATCH();
+    {
+        return false;
+    }
+    PG_END_TRY();
+
+    std::shared_ptr<rocksdb::ObsFileSystemImpl> obs_fs_sptr(obs_fs);
+    m_obsEnv = rocksdb::NewCompositeEnv(obs_fs_sptr);
+    dbOptions.env = m_obsEnv.get();
+
+    return true;
+}
+
+/**
+ * Set kvstore bg thread count when started.
+ * Make low level and high level bg thread to work parallelly.
+ * 1. max_background_jobs: the maximum number of concurrent background jobs (compactions and flushes) 
+ * that can be running. Watching memory usage and I/O pressure.
+ * 2. Env::SetBackgroundThreads: the number of background threads of a shared env.
+ */
+void KVStore::UpdateDbOptionThdCnt(rocksdb::DBOptions &dbOptions) const
+{
+    rocksdb::Env* baseEnv = dbOptions.env;
+
+    const int estimatedBucketCountPerDn = (g_kvstore_dn_bucket_info[0].node_bucket_count == 0) ? 10 : g_kvstore_dn_bucket_info[0].node_bucket_count;
+    const int kvBGThreadCount = dbOptions.max_background_jobs * estimatedBucketCountPerDn / 2;
+
+    baseEnv->SetBackgroundThreads(kvBGThreadCount, rocksdb::Env::LOW);
+    baseEnv->SetBackgroundThreads(kvBGThreadCount, rocksdb::Env::HIGH);
+}
+
+ErrorCode KVStore::PrepareOpenOptions(const KVStartOption &startOption, rocksdb::DBOptions &dbOptions,
+                                      rocksdb::TransactionDBOptions &txnDBOptions,
+                                      std::unordered_map<KVType, rocksdb::ColumnFamilyOptions> &cfOptionsMap)
+{
+    txnDBOptions = KVConfManager::GetInstance().GetTransactionDBOptions();
+
+    dbOptions = KVConfManager::GetInstance().GetDBOptions();
+    dbOptions.create_if_missing = true;
+    dbOptions.create_missing_column_families = true;
+    dbOptions.allow_2pc = true;
+    dbOptions.txndb_keep_min_log_policy = rocksdb::TxnDBKeepMinLogPolicy::kDoNotKeepLog;
+    dbOptions.statistics = rocksdb::CreateDBStatistics();
+    if (!PrepareObsEnv(startOption.obs_options, dbOptions)) {
+        return ErrorCode::OPEN_FAILED;
+    }
+
+    UpdateDbOptionThdCnt(dbOptions);
+
+    cfOptionsMap = KVConfManager::GetInstance().GetCFOptionsMap();
+
+    if (IsKVStarterProcess() || AmStartupProcess() || m_parallelState == CAN_PARALLEL) {
+        dbOptions.avoid_manifest_update_during_recovery = true;
+        for (auto &cfOpts : cfOptionsMap) {
+            cfOpts.second.disable_auto_compactions = true;
+        }
+    }
+
+    Oid tablespaceOid = startOption.tablespace_oid;
+    Oid databaseOid = startOption.database_oid;
+    ObsOptions *obsOptions = GetKVStoreObsOption();
+    auto listener = std::make_shared<KvStoreEventListener>(tablespaceOid, databaseOid, obsOptions, m_kvDBMgr);
+    dbOptions.listeners.emplace_back(listener);
+
+    return ErrorCode::OK;
+}
+
+void KVStore::SetupInfoLogPath(const KVStartOption &startOption,
+                                    rocksdb::DBOptions &dbOptions,
+                                    uint2 bucketId, const string_mc &dbPath)
+{
+    string_mc infoLogPath = m_kvDBMgr->GetInfoLogPath(bucketId, startOption.info_log_prefix);
+    if (infoLogPath != "") {
+        bool ret = Utils::CreateDir(infoLogPath.c_str());
+        if (!ret) {
+            ereport("GS_190205069", WARNING, (errmodule(MOD_KV_STORE), 
+                    errmsg("Fail to create db log dir %s, info logs will be written to %s", infoLogPath.c_str(), dbPath.c_str())));
+            infoLogPath.clear();
+        }
+    }
+    dbOptions.db_log_dir = infoLogPath.c_str();
+    return;
+}
+
+ErrorCode KVStore::OpenDBNormal(const KVStartOption &startOption)
+{
+    InitTemplate1ForKVStore();
+
+    rocksdb::DBOptions dbOptions;
+    rocksdb::TransactionDBOptions txnDBOptions;
+    std::unordered_map<KVType, rocksdb::ColumnFamilyOptions> cfOptionsMap;
+    ErrorCode ec = PrepareOpenOptions(startOption, dbOptions, txnDBOptions, cfOptionsMap);
+    if (ec != ErrorCode::OK) {
+        return ec;
+    }
+
+    std::vector<uint2> startBucketIds(startOption.bktids, startOption.bktids + startOption.bktids_len);
+    for (const uint2 &bucketId : startBucketIds) {
+        /* wal path for each db is different */
+        dbOptions.wal_dir = m_kvDBMgr->GetWalPath(bucketId).c_str();
+
+        string_mc dbPath = m_kvDBMgr->GetDBPath(bucketId);
+
+        SetupInfoLogPath(startOption, dbOptions, bucketId, dbPath);
+
+        std::vector<rocksdb::ColumnFamilyDescriptor> columnFamilies;
+        m_kvDBMgr->GetColumnFamilies(dbPath, cfOptionsMap, columnFamilies);
+        std::vector<rocksdb::ColumnFamilyHandle *> startCfHandles;
+
+        dbOptions.xlog_db_id = m_kvDBMgr->GetDBID(bucketId);
+        dbOptions.xlog_bucket_id = bucketId;
+
+        if (startOption.isSecondaryDB) {
+            bool ret = Utils::CreateDir(dbOptions.wal_dir.c_str());
+            if (!ret) {
+                ereport("GS_190205131", WARNING,
+                    (errmodule(MOD_KV_STORE), errmsg("Fail to create cvw wal dir %s.", dbOptions.wal_dir.c_str())));
+            }
+
+            rocksdb::DB *secondaryDB = nullptr;
+            rocksdb::Status s = rocksdb::DB::OpenAsSecondary(
+                dbOptions, dbPath.c_str(), dbOptions.db_log_dir, columnFamilies, &startCfHandles, &secondaryDB);
+            if (!s.ok()) {
+                ereport("GS_190205132", WARNING, (errmodule(MOD_KV_STORE),
+                        errmsg("ERROR: Open secondary rocksdb failed, error msg=%s, bucketId=%d", s.ToString().c_str(), bucketId)));
+                return ErrorCode::OPEN_FAILED;
+            }
+
+            m_kvDBMgr->InsertDBAndCFHandle(bucketId, secondaryDB, startCfHandles, true);
+        } else {
+            rocksdb::TransactionDB *txnDb = nullptr;
+            rocksdb::Status s = rocksdb::TransactionDB::Open(dbOptions, txnDBOptions, dbPath.c_str(), columnFamilies, &startCfHandles, &txnDb);
+            if (!s.ok()) {
+                ereport("GS_190200058", WARNING, (errmodule(MOD_KV_STORE),
+                    errmsg("ERROR: Open rocksdb failed, error msg=%s, bucketId=%d", s.ToString().c_str(), bucketId)));
+                return ErrorCode::OPEN_FAILED;
+            }
+            m_kvDBMgr->InsertDBAndCFHandle(bucketId, txnDb, startCfHandles);
+            if (g_fileDeletionDelayMin > 0) {
+                txnDb->DisableFileDeletions();
+            }
+        }
+    }
+    return ErrorCode::OK;
+}
+
+/*
+ * open rocksdb by multiple worker threads parallel at datanode startup.
+ * 1, fault startup, kvstart thread begin second recovery
+ * 2, normal startup, startup thread open db
+ */
+ErrorCode KVStore::OpenDBParallel(const KVStartOption &startOption)
+{
+    rocksdb::DBOptions dbOptions;
+    rocksdb::TransactionDBOptions txnDBOptions;
+    std::unordered_map<KVType, rocksdb::ColumnFamilyOptions> cfOptionsMap;
+    ErrorCode ec = PrepareOpenOptions(startOption, dbOptions, txnDBOptions, cfOptionsMap);
+    if (ec != ErrorCode::OK) {
+        return ec;
+    }
+
+    /* Start kvstore in parallel and set its status to PARALLEL_STARTED. */
+    m_parallelState = PARALLEL_STARTED;
+
+    std::vector<uint2> startBucketIds(startOption.bktids, startOption.bktids + startOption.bktids_len);
+    for (const uint2 &bucketId : startBucketIds) {
+        // 2. create the info needed for a thread
+        /* wal path for each db is different */
+        dbOptions.wal_dir = m_kvDBMgr->GetWalPath(bucketId).c_str();
+        dbOptions.xlog_db_id = m_kvDBMgr->GetDBID(bucketId);
+        dbOptions.xlog_bucket_id = bucketId;
+        string_mc dbPath = m_kvDBMgr->GetDBPath(bucketId);
+
+        SetupInfoLogPath(startOption, dbOptions, bucketId, dbPath);
+
+        std::vector<rocksdb::ColumnFamilyDescriptor> columnFamilies;
+        m_kvDBMgr->GetColumnFamilies(dbPath, cfOptionsMap, columnFamilies);
+        KvStoreRedoWorkerInfo worker_info{dbOptions, txnDBOptions, dbPath, columnFamilies, bucketId, this, startOption.isSecondaryDB};
+
+        // 3. start the thread
+        ThreadId tid = CreateKVStoreRedoWorkerThread();
+        assert(tid != InvalidTid);
+        KVThreadManager::Add(tid);
+        assert(kvstore_redo_workers_map.find(tid) == kvstore_redo_workers_map.end());
+        // 4. put the (thread_id,info) pair in the map
+        kvstore_redo_workers_map[tid] = worker_info;
+        ereport("GS_180200589", LOG, (errmodule(MOD_KV_STORE),
+            errmsg("A new kvstore threadId=%lu is started to open RocksDB bucketId=%d, dbPath=%s", tid, bucketId, dbPath.c_str())));
+        // 5. increment the kvstore_redo_prepared_workers
+        // (no one will access the map before kvstore_redo_prepared_workers == kvstore_redo_total_workers)
+        kvstore_redo_prepared_workers++;
+    }
+
+    return ErrorCode::OK;
+}
+
+ErrorCode KVStore::OpenDBInstance(const uint2 &bucketId,
+                             rocksdb::DBOptions &dbOptions,
+                             rocksdb::TransactionDBOptions &TransactionDBOptions,
+                             const string_mc &dbPath,
+                             const std::vector<rocksdb::ColumnFamilyDescriptor> &cfds, bool isSecondaryDB)
+{
+    AutoContextSwitch contextSwitcher(m_memcnxt);
+    std::vector<rocksdb::ColumnFamilyHandle *> startCfHandles;
+
+    if (isSecondaryDB) {
+        bool ret = Utils::CreateDir(dbOptions.wal_dir.c_str());
+        if (!ret) {
+            ereport("GS_190205131", WARNING,
+                (errmodule(MOD_KV_STORE), errmsg("Fail to create cvw wal dir %s.", dbOptions.wal_dir.c_str())));
+        }
+
+        rocksdb::DB *secondaryDB = nullptr;
+        rocksdb::Status s = rocksdb::DB::OpenAsSecondary(
+            dbOptions, dbPath.c_str(), dbOptions.db_log_dir, cfds, &startCfHandles, &secondaryDB);
+        if (!s.ok()) {
+            ereport("GS_190205132", WARNING, (errmodule(MOD_KV_STORE),
+                    errmsg("ERROR: Open secondary rocksdb failed, error msg=%s, bucketId=%d", s.ToString().c_str(), bucketId)));
+            return ErrorCode::OPEN_FAILED;
+        }
+
+        m_kvDBMgr->InsertDBAndCFHandle(bucketId, secondaryDB, startCfHandles, true);
+    } else {
+        rocksdb::TransactionDB *txnDb = nullptr;
+        rocksdb::Status s = rocksdb::TransactionDB::Open(dbOptions, TransactionDBOptions, dbPath.c_str(), cfds, &startCfHandles, &txnDb);
+        if (!s.ok()) {
+            ereport("GS_190200058", WARNING, (errmodule(MOD_KV_STORE),
+                errmsg("ERROR: Open rocksdb failed, error msg=%s, bucketId=%d", s.ToString().c_str(), bucketId)));
+            return ErrorCode::OPEN_FAILED;
+        }
+
+        m_kvDBMgr->InsertDBAndCFHandle(bucketId, txnDb, startCfHandles);
+        if (g_fileDeletionDelayMin > 0) {
+            txnDb->DisableFileDeletions();
+        }
+    }
+    return ErrorCode::OK;
+}
+
+rocksdb::Transaction *KVStore::BeginTransaction(const KVDBID &dbID)
+{
+    rocksdb::WriteOptions wOpt;
+    wOpt.sync = m_sync;
+    wOpt.disableWAL = m_disableWal;
+    wOpt.protection_bytes_per_key = 8;
+
+    rocksdb::TransactionOptions txn_options;
+    txn_options.lock_timeout = LockWaitUpdateTimeout;
+    txn_options.deadlock_detect = true;
+
+    rocksdb::TransactionDB *txnDB = dynamic_cast<rocksdb::TransactionDB *>(m_kvDBMgr->GetDB(dbID));
+    if (txnDB != nullptr) {
+        rocksdb::Transaction* txn = txnDB->BeginTransaction(wOpt, txn_options);
+        if (txn != NULL) {
+            txn->SetSnapshot();
+            txn->DisableIndexing();
+        }
+        return txn;
+    }
+    return nullptr;
+}
+
+ErrorCode KVStore::TxnPut(rocksdb::ColumnFamilyHandle *cfHandle, KVDBTxnInfo *txnInfo, const char *key,
+                          size_t keyLen, const char *value, size_t valueLen, bool needFlush)
+{
+    if (!key || !keyLen || (!value && valueLen > 0)) {
+        ereport("GS_190200059", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Insert invalid key/value, key=%p, keylen=%lu, value=%p, valuelen=%lu",
+                key, keyLen, value, valueLen)));
+        return ErrorCode::PARAM_INVALID;
+    }
+    Assert(valueLen != 0);
+
+    AutoContextSwitch contextSwitch(TopTransactionContext);
+
+    rocksdb::Slice keySlice(key, keyLen);
+    rocksdb::Slice valueSlice(value, valueLen);
+    rocksdb::Status s;
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_PUT);
+    s = txnInfo->dbTxn->PutUnlock(cfHandle, keySlice, valueSlice);
+    pgstat_report_waitevent(WAIT_EVENT_END);
+
+    if (s.IsCancelRequest()) {
+        ProcessInterrupts();
+    }
+
+    if (!s.ok()) {
+        ereport("GS_190200062", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Insert failed, dbid=%ld, bucketid=%d, key=%s, keylen=%lu, value=%s, valuelen=%lu, error msg=%s",
+                           txnInfo->dbID, txnInfo->bucketID, Utils::ToHexStr(key, keyLen).c_str(), keyLen, Utils::ToHexStr(value, valueLen).c_str(), 
+                           valueLen, s.ToString().c_str())));
+        return ErrorCode::WRITE_FAILED;
+    }
+
+    return needFlush ? TxnFlushBufferToDB(txnInfo) : ErrorCode::OK;
+}
+
+ErrorCode KVStore::PointQuery4Secondary(const vector_mc<rocksdb::ColumnFamilyHandle *> &cfHandles,
+        const vector_mc<KVDBInfo *> &dbInfos, const char *key, size_t keyLen, __inout KVBuf &value)
+{
+    if (!key || !keyLen) {
+        ereport("GS_190200069", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Read invalid key/value, key=%p, keylen=%lu", key, keyLen)));
+        return ErrorCode::PARAM_INVALID;
+    }
+
+    value.clear();
+    rocksdb::ReadOptions rOpt;
+
+    rocksdb::Slice keySlice(key, keyLen);
+    std::string valueSlice;
+
+    int pos = 0;
+    for (const auto &dbInfo : dbInfos) {
+        rocksdb::ColumnFamilyHandle *cfHandle = cfHandles[pos++];
+
+        pgstat_report_waitevent(WAIT_EVENT_LSM_GET);
+        rocksdb::Status s = dbInfo->db->Get(rOpt, cfHandle, keySlice, &valueSlice);
+        pgstat_report_waitevent(WAIT_EVENT_END);
+        CheckKvStoreTrxSyncTimeout();
+        if (s.ok()) {
+            value.assign(valueSlice.data(), valueSlice.size());
+            return ErrorCode::OK;
+        } else if (s.IsNotFound()) {
+            continue;
+        } else {
+            ereport("GS_190205137", ERROR,
+                    (errmodule(MOD_KV_STORE),
+                     errmsg("Get failed, dbId=%ld, bucketID=%d, key=%s, keylen=%lu, error msg=%s",
+                            dbInfo->dbID, dbInfo->bucketID, Utils::ToHexStr(key, keyLen).c_str(), keyLen,
+                            s.ToString().c_str())));
+        }
+    }
+    return ErrorCode::NOT_FOUND;
+}
+
+ErrorCode KVStore::TxnGet(const vector_mc<rocksdb::ColumnFamilyHandle *> &cfHandles, const vector_mc<KVDBTxnInfo *> &txnInfos, const char *key,
+                          size_t keyLen, __inout KVBuf& value, Snapshot snapshot)
+{
+    if (!key || !keyLen) {
+        ereport("GS_190200069", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Read invalid key/value, key=%p, keylen=%lu", key, keyLen)));
+        return ErrorCode::PARAM_INVALID;
+    }
+
+    value.clear();
+
+    AutoContextSwitch contextSwitcher(TopTransactionContext);
+    Assert(snapshot);
+
+    rocksdb::Slice keySlice(key, keyLen);
+    std::string valueSlice;
+
+    int pos = 0;
+    for (const auto &txnInfo : txnInfos) {
+        rocksdb::ColumnFamilyHandle *cfHandle = cfHandles[pos];
+        rocksdb::ReadOptions rOpt;
+        rOpt.snapshot_csn = snapshot->snapshotcsn;
+        rOpt.xmin = snapshot->xmin;
+        pos++;
+
+        pgstat_report_waitevent(WAIT_EVENT_LSM_GET);
+        rocksdb::Status s = txnInfo->dbTxn->Get(rOpt, cfHandle, keySlice, &valueSlice);
+        pgstat_report_waitevent(WAIT_EVENT_END);
+
+        CheckKvStoreTrxSyncTimeout();
+        if (s.ok()) {
+            value.assign(valueSlice.data(), valueSlice.size());
+            return ErrorCode::OK;
+        } else if (s.IsNotFound()) {
+            continue;
+        } else {
+            ereport("GS_190200060", ERROR,
+                    (errmodule(MOD_KV_STORE),
+                     errmsg("Get failed, dbId=%ld, bucketID=%d, key=%s, keylen=%lu, error msg=%s",
+                            txnInfo->dbID, txnInfo->bucketID, Utils::ToHexStr(key, keyLen).c_str(), keyLen,
+                            s.ToString().c_str())));
+        }
+    }
+    return ErrorCode::NOT_FOUND;
+}
+
+ErrorCode KVStore::TxnGetForUpdate(rocksdb::ColumnFamilyHandle *cfHandle, const KVDBTxnInfo *txnInfo, const char *key,
+                                   size_t keyLen, Snapshot snapshot, bool *is_unique, ItemPointer conflictTid)
+{
+    if (!key || !keyLen) {
+        ereport("GS_190200064", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("GetForUpdate invalid key, key=%p, keylen=%lu", key, keyLen)));
+        return ErrorCode::PARAM_INVALID;
+    }
+
+    AutoContextSwitch contextSwitcher(TopTransactionContext);
+
+    rocksdb::ReadOptions rOpt;
+    rOpt.snapshot_csn = snapshot->snapshotcsn;
+    rOpt.xmin = snapshot->xmin;
+
+    rocksdb::Slice keySlice(key, keyLen);
+    std::string valueSlice;
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_GET_FOR_UPDATE);
+    rocksdb::Status s = txnInfo->dbTxn->Get(rOpt, cfHandle, keySlice, &valueSlice);
+    pgstat_report_waitevent(WAIT_EVENT_END);
+    CheckKvStoreTrxSyncTimeout();
+    if (s.ok()) {
+        *is_unique = false;
+        if (conflictTid) {
+            *conflictTid = *(ItemPointer)valueSlice.c_str();
+        }
+        return ErrorCode::OK;
+    }
+
+    if (s.IsNotFound()) {
+        *is_unique = true;
+        return ErrorCode::OK;
+    }
+
+    if (s.IsCancelRequest()) {
+        ProcessInterrupts();
+    }
+    ereport("GS_190200066", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("GetForUpdate failed, dbId=%ld, bucketID=%d, key=%s, keylen=%lu, error msg=%s",
+                       txnInfo->dbID, txnInfo->bucketID, Utils::ToHexStr(key, keyLen).c_str(), keyLen, s.ToString().c_str())));
+    return ErrorCode::GET_FOR_UPDATE_FAILED;
+}
+
+ErrorCode KVStore::TxnFlushBufferToDB(KVDBTxnInfo *txnInfo)
+{
+    rocksdb::Status s = txnInfo->dbTxn->FlushWriteBufferToDB();
+    if (!s.ok()) {
+        ereport("GS_190205215", ERROR, (errmodule(MOD_KV_STORE),
+               errmsg("TxnFlushBufferToDB failed, dbId=%ld, bucketID=%d, error msg=%s",
+                        txnInfo->dbID, txnInfo->bucketID, s.ToString().c_str())));
+        return ErrorCode::FLUSH_MEM_ERR;
+    }
+
+    if (s.IsCancelRequest()) {
+        ProcessInterrupts();
+    }
+
+    (void)GetCurrentCommandId(true);
+    return ErrorCode::OK;
+}
+
+CursorImpl *KVStore::OpenCursor4Secondary(const vector_mc<rocksdb::ColumnFamilyHandle *> &cfHandles,
+        const vector_mc<KVDBInfo *> &dbInfos, const char *key, size_t keyLen,
+        const char *upperKey, size_t upperKeyLen, CursorDirection direction)
+{
+    map_mc<KVDBInfo *, rocksdb::ColumnFamilyHandle *> dbInfosMap;
+    int pos = 0;
+    for (const auto &dbInfo : dbInfos) {
+        rocksdb::ColumnFamilyHandle *cfHandle = cfHandles[pos++];
+        dbInfosMap.insert({dbInfo, cfHandle});
+    }
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_OPEN_CURSOR);
+    CursorImpl *csrImpl = nullptr;
+    if (upperKeyLen == 0) {
+        // prefix mode
+        csrImpl = New(CurrentMemoryContext)
+            MultiDBCursor(dbInfosMap, nullptr, (KVType)cfHandles[0]->GetID(), key, keyLen, direction, 0);
+    } else {
+        // range mode
+        csrImpl = New(CurrentMemoryContext)
+            MultiDBCursor(dbInfosMap, nullptr, (KVType)cfHandles[0]->GetID(), key, keyLen, upperKey, upperKeyLen, direction, 0);
+    }
+    pgstat_report_waitevent(WAIT_EVENT_END);
+    if (!csrImpl) {
+        ereport("GS_190205138", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Alloc multi db cursor failed, size=%lu", sizeof(MultiDBCursor))));
+        return nullptr;
+    }
+
+    if (!csrImpl->m_status.ok()) {
+        ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Cursor scan failed, error msg=%s", csrImpl->m_status.ToString().c_str())));
+        return nullptr;
+    }
+
+    return csrImpl;
+}
+
+CursorImpl *KVStore::OpenTxnCursor(const vector_mc<rocksdb::ColumnFamilyHandle *> &cfHandles, const vector_mc<KVDBTxnInfo *> &txnVec, const char *lowerKey, size_t lowerKeyLen,
+        const char *upperKey, size_t upperKeyLen, CursorDirection direction, bool needGetMaxCsn, int readAheadSize, Snapshot snapshot)
+{
+    
+    AutoContextSwitch contextSwitcher(TopTransactionContext);
+
+    map_mc<KVDBTxnInfo *, rocksdb::ColumnFamilyHandle *> txnInfos;
+    int pos = 0;
+    for (const auto &txnInfo : txnVec) {
+        rocksdb::ColumnFamilyHandle *cfHandle = cfHandles[pos++];
+        txnInfos.insert({txnInfo, cfHandle});
+    }
+
+    Assert(snapshot);
+    if (!IsMVCCSnapshot(snapshot)) {
+        /* SnapshotAny or SnapshotDirty */
+        snapshot->xmin = MaxTransactionId;
+        snapshot->snapshotcsn = MaxCommitSeqNo;
+    }
+    if (needGetMaxCsn) {
+        snapshot->snapshotcsn = MaxCommitSeqNo;
+    }
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_OPEN_CURSOR);
+    CursorImpl *csrImpl = New(CurrentMemoryContext) MultiDBCursor(txnInfos, snapshot, (KVType)cfHandles[0]->GetID(), lowerKey, lowerKeyLen, upperKey, upperKeyLen, direction, readAheadSize);
+    pgstat_report_waitevent(WAIT_EVENT_END);
+    if (!csrImpl) {
+        ereport("GS_190200068", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Alloc multi db cursor failed, size=%lu", sizeof(MultiDBCursor))));
+        return nullptr;
+    }
+
+    if (!csrImpl->m_status.ok()) {
+        ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Cursor scan failed, error msg=%s", csrImpl->m_status.ToString().c_str())));
+        return nullptr;
+    }
+
+    return csrImpl;
+}
+
+CursorImpl *KVStore::OpenTxnCursor(const vector_mc<rocksdb::ColumnFamilyHandle *> &cfHandles, const vector_mc<KVDBTxnInfo *> &txnVec, const char *prefixKey,
+        size_t prefixKeyLen, CursorDirection direction, bool needGetMaxCsn, int readAheadSize, Snapshot snapshot)
+{
+    AutoContextSwitch contextSwitcher(TopTransactionContext);
+
+    map_mc<KVDBTxnInfo *, rocksdb::ColumnFamilyHandle *> txnInfos;
+    int pos = 0;
+    for (const auto &txnInfo : txnVec) {
+        rocksdb::ColumnFamilyHandle *cfHandle = cfHandles[pos++];
+        txnInfos.insert({txnInfo, cfHandle});
+    }
+
+    Assert(snapshot);
+    if (!IsMVCCSnapshot(snapshot)) {
+        /* SnapshotAny or SnapshotDirty */
+        snapshot->xmin = MaxTransactionId;
+        snapshot->snapshotcsn = MaxCommitSeqNo;
+    }
+    if (needGetMaxCsn) {
+        snapshot->snapshotcsn = MaxCommitSeqNo;
+    }
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_OPEN_CURSOR);
+    CursorImpl *csrImpl = New(CurrentMemoryContext) MultiDBCursor(txnInfos, snapshot, (KVType)cfHandles[0]->GetID(), prefixKey, prefixKeyLen, direction, readAheadSize);
+    pgstat_report_waitevent(WAIT_EVENT_END);
+    if (!csrImpl) {
+        ereport("GS_190200068", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Alloc multi db cursor failed, size=%lu", sizeof(MultiDBCursor))));
+        return nullptr;
+    }
+
+    if (!csrImpl->m_status.ok()) {
+        ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Cursor scan failed, error msg=%s", csrImpl->m_status.ToString().c_str())));
+        return nullptr;
+    }
+
+    return csrImpl;
+}
