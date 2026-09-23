@@ -73,7 +73,7 @@ void DumpFailedKey(DB* db, const std::string& key) {
     const HandleProbe probe = projection.cuckoo->ProbeHandle(hash);
     fprintf(stderr, "  handle probe_kind=%d handle=%u trust=%d\n",
             static_cast<int>(probe.kind), static_cast<unsigned>(probe.handle),
-            state->trust_state == RouteTrustState::kAvailable ? 1 : 0);
+            projection.trust == RouteTrustState::kAvailable ? 1 : 0);
 
     if (probe.kind == HandleProbe::Kind::kExactHit ||
         probe.kind == HandleProbe::Kind::kCandidate) {
