@@ -113,11 +113,20 @@ Status DBImpl::SingleDelete(const WriteOptions& write_options,
 
 Status DBImpl::ValidateEpochGaussdbRange(uint32_t cf_id,
                                          const Slice& begin_key,
-                                         const Slice& end_key) const {
+                                         const Slice& end_key,
+                                         bool count_violation) const {
   auto* engine = epoch_engine_.get();
   if (engine == nullptr || engine->column_family() == nullptr ||
       engine->column_family()->GetID() != cf_id) {
     return Status::OK();
+  }
+  // Degenerate bounds are rejected before anything can order them: the
+  // managed CF's comparator (GaussDB's packed index comparator) is undefined
+  // for keys shorter than its routed metadata prefix, and WriteBatch's range
+  // handling hands the bounds to that comparator unconditionally.
+  if (begin_key.empty() || end_key.empty()) {
+    return Status::InvalidArgument(
+        "epoch gaussdb: range op bound must not be empty");
   }
   const epoch::PartitionMap& map = engine->partition_map();
   const EpochRouteRouter* router = map.route_router();
@@ -129,6 +138,31 @@ Status DBImpl::ValidateEpochGaussdbRange(uint32_t cf_id,
   // ordered GaussDB router the route key is the metadata prefix.
   uint64_t route = 0;
   if (!map.SingleRouteRange(begin_key, end_key, &route)) {
+    // The single-route fast paths verify the same condition themselves, so a
+    // range that fails this check is still served correctly by the generic
+    // cross-route handling (docs/epoch_gaussdb_route_design.md section 6).
+    // Whole relation ([P(rel), P(rel+1))) and whole database
+    // ([P(db,0), P(db+1,0))) ranges are legitimate GaussDB operations, so the
+    // default only counts the fallback; deployments that want the invariant
+    // enforced fail fast instead.
+    const bool reject = epoch_slab_options_.strict_gaussdb_range_contract;
+    // Every attempt is counted exactly once: the pre-write probe in
+    // DBImpl::DeleteRange leaves the counting to the batch funnel below, but a
+    // strict rejection never reaches that funnel, so it counts here.
+    if (count_violation || reject) {
+      engine->CountRangeContractFallback();
+    }
+    if (!reject) {
+      if (!range_contract_fallback_logged_.exchange(true)) {
+        ROCKS_LOG_WARN(
+            immutable_db_options_.info_log,
+            "epoch gaussdb: range op crosses (db_id, table_id); served by the "
+            "generic cross-route fallback. Set "
+            "EpochSlabOptions::strict_gaussdb_range_contract to reject such "
+            "writes instead.");
+      }
+      return Status::OK();
+    }
     return Status::InvalidArgument(
         "epoch gaussdb: range op crosses (db_id, table_id)");
   }
@@ -146,7 +180,8 @@ Status DBImpl::DeleteRange(const WriteOptions& write_options,
     const uint32_t cf_id = column_family != nullptr
                                ? column_family->GetID()
                                : DefaultColumnFamily()->GetID();
-    const Status vs = ValidateEpochGaussdbRange(cf_id, begin_key, end_key);
+    const Status vs = ValidateEpochGaussdbRange(
+        cf_id, begin_key, end_key, /*count_violation=*/false);
     if (!vs.ok()) {
       return vs;
     }
@@ -166,7 +201,8 @@ Status DBImpl::DeleteRange(const WriteOptions& write_options,
     const uint32_t cf_id = column_family != nullptr
                                ? column_family->GetID()
                                : DefaultColumnFamily()->GetID();
-    const Status vs = ValidateEpochGaussdbRange(cf_id, begin_key, end_key);
+    const Status vs = ValidateEpochGaussdbRange(
+        cf_id, begin_key, end_key, /*count_violation=*/false);
     if (!vs.ok()) {
       return vs;
     }
@@ -295,12 +331,14 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
   assert(!WriteBatchInternal::IsLatestPersistentState(my_batch) ||
          disable_memtable);
 
-  // Fail-fast for range operations that cross a (db_id, table_id) boundary on
-  // a GaussDB-managed CF (docs/epoch_gaussdb_single_table_read_design.md
-  // section 5, O1). The single-route fast paths stay correct without this
-  // check (they fall back to the conservative all-route handling), so a
-  // violation here would only cost performance; rejecting it keeps the
-  // contract checked.
+  // Range-op contract check for a GaussDB-managed CF
+  // (docs/epoch_gaussdb_single_table_read_design.md section 5, O1). This is
+  // the funnel that also covers ranges that reach the DB through a WriteBatch
+  // instead of DB::DeleteRange. Cross-route ranges are counted and served by
+  // the engine's generic fallback, which is correct for any range; only a
+  // deployment that opts into EpochSlabOptions::strict_gaussdb_range_contract
+  // gets a hard rejection. Empty bounds are always rejected, before the CF
+  // comparator (which is not defined for them) can see them.
   if (epoch_engine_ != nullptr && my_batch->HasDeleteRange()) {
     class EpochGaussdbRangeGuard : public WriteBatch::Handler {
      public:

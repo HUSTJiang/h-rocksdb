@@ -145,16 +145,25 @@ subcompaction"、leaf 不做 key-range 排序（`HashRoutingFallsBackToSinglePas
 
 对齐 `docs/epoch_gaussdb_route_design.md` §4 的 O1–O5，在其基础上补 hash 模式语义：
 
-### O1 写侧不变量校验（fail fast）
+### O1 写侧契约检查（默认回退，可选 fail fast）
 
-- `DBImpl::DeleteRange`（db/db_impl/db_impl_write.cc:114/124）与 `DB::DeleteRange`
-  （同文件 2492）在 epoch 引擎存在、`range_ops_are_single_route()` 为 true、且
-  作用 CF 是托管 CF 时：校验 `begin < end` 且 `RouteKeyFor(begin)` 与
-  `RouteKeyFor(end)` 的字节相等（同一表，含短键补零语义）；否则返回
-  `InvalidArgument("epoch gaussdb: range op crosses (db_id, table_id)")`。
-- `WriteBatch` 路径（`WriteImpl` 中扫描 `kTypeRangeDeletion`）同样校验（O(batch)，
-  仅 GaussDB 模式）。
-- 收益：把 C1 变成受检契约，S1 快路径的保守回退在正常路径上永不触发。
+- `DBImpl::ValidateEpochGaussdbRange`（db/db_impl/db_impl_write.cc）在 epoch 引擎
+  存在、`range_ops_are_single_route()` 为 true、且作用 CF 是托管 CF 时，校验
+  `RouteKeyFor(begin)` 与 `RouteKeyFor(end)` 的字节相等（同一表，含短键补零
+  语义）。调用点：`DBImpl::DeleteRange` 两个重载（入口预检）与 `WriteImpl` 的
+  batch 扫描（覆盖直接构造 `kTypeRangeDeletion` 的 `WriteBatch`）。
+- 不满足时**默认不拒绝**：计数 `EpochEngineMetrics::range_contract_fallback` +
+  告警一次，然后由 S1 的保守回退路径服务该范围。整表 `[P(rel),P(rel+1))` 与整库
+  `[P(db,0),P(db+1,0))` 这两类 DWS 正常操作必然落在这一支
+  （`docs/epoch_gaussdb_route_design.md` §12 记录了把它们误判为违约导致 DWS
+  check 失败的现场）。
+- `EpochSlabOptions::strict_gaussdb_range_contract=true` 恢复 fail fast：
+  返回 `InvalidArgument("epoch gaussdb: range op crosses (db_id, table_id)")`。
+- 空边界（`begin`/`end` 为空）在两种模式下都返回
+  `InvalidArgument("epoch gaussdb: range op bound must not be empty")`：GaussDB 的
+  packed comparator 对短于 8 字节的 key 未定义，不能让它进入 CF comparator。
+- 收益：C1 变成**可观测**契约（counter + 可选硬校验），S1 快路径的保守回退在
+  正常路径上仍是安全网，而不是把合法范围操作变成失败。
 
 ### O2 `SplitRange` O(1)（epoch_side_block_registry.cc:165）
 
@@ -277,8 +286,12 @@ live 与 consumed（历史）文件都参与，保证 MVCC 快照语义（与现
 - R1：`GaussdbTableHashRouterSpreadsTables`（固定 f/H，构造多表，统计各 route
   表数在期望范围内，且同表共 route）；配置持久化 + reopen；mode 变更 reopen 失败。
 - S1：单 route 快路径与通用循环逐字节对拍（SplitRange/flush 裁剪/审计，覆盖
-  kFullRoute/kPrefix/kSuffix/kInterior 与开放边）；跨表 DeleteRange 在 GaussDB
-  模式被拒（O1），关闭 router 仍允许且正确。
+  kFullRoute/kPrefix/kSuffix/kInterior 与开放边）；整表/整库/跨表 DeleteRange
+  默认走通用回退且只影响目标 key 空间（flush/compaction/reopen 后一致），
+  `strict_gaussdb_range_contract=true` 时被拒（O1），关闭 router 仍允许且正确；
+  见 `GaussdbPackedRangeBoundariesFallBackNotReject`、
+  `GaussdbRangeContractStrictModeRejectsCrossRoute`、
+  `GaussdbTableHashCrossTableRangeFallbackIsExact`。
 - P1：MultiGet 差分（memtable/SST/混合、缺失键、删除、快照、同一文件多 key、
   bottom fallback），与逐 key Get 结果一致；`RunCapacityMonitorOnce` 等回归不变。
 - T1：多表随机 Put/Delete/DeleteRange/Flush/Compaction + 有界正/反向扫描/
@@ -744,3 +757,19 @@ scatter/sink 会触及 FIFO 对齐、预约与 locator retire 不变式），将
 - 与 §11.5（修正前）相比，epoch 点读从 1.81M–2.02M 变为 1.59M–1.95M，
   原因是修正后单表数据真正集中到单 route（projection 容量压力变大、
   fallback 变多）；这正是生产形态，故以此矩阵为准。
+
+### 11.10 O1 默认语义调整：DWS 整表范围操作（2026-09-23）
+
+- 现场：DWS 在 index CF 上删除整个 relfilenode（`DeleteRange([P(rel), P(rel+1))`，
+  两端 len=8）被 O1 判为跨表违约，重试 5 次后 PANIC
+  （`Invalid argument: epoch gaussdb: range op crosses (db_id, table_id)`）。
+- 结论：**校验过严**，不是 DWS 违约。ordered 路由按前缀的前
+  `uniform_split_bytes_`（`256^n >= f^H`，≤4）字节数值分桶，相邻 rel id 通常同
+  route；整表/整库范围是 DWS 的正常 DDL/truncate 形态。
+- 处置：O1 默认降级为计数 + 告警一次 + 通用回退（新增
+  `EpochEngineMetrics::range_contract_fallback`），`EpochSlabOptions::
+  strict_gaussdb_range_contract` 可恢复 fail fast；空边界前置拒绝，且
+  `EpochSideBlockRegistry::SplitRange` 不再把空端点交给 CF comparator。
+- 验证：真实 DWS 键布局探针修复前失败、修复后通过（仅目标 rel 被删、短键
+  comparator 调用为 0）；3 个新 gtest 在未修复代码上 FAILED、修复后 PASSED；
+  全量既有套件保持全绿。详见 `docs/epoch_gaussdb_route_design.md` §12。

@@ -4255,6 +4255,8 @@ EpochEngineMetrics EpochEngine::GetMetrics() const {
       metrics_.route_local_iter.load(std::memory_order_relaxed);
   out.route_local_pruned_files =
       metrics_.route_local_pruned_files.load(std::memory_order_relaxed);
+  out.range_contract_fallback =
+      metrics_.range_contract_fallback.load(std::memory_order_relaxed);
   out.trust_loss_insert_failure =
       metrics_.trust_loss_insert_failure.load(std::memory_order_relaxed);
   out.trust_loss_dirty_threshold =

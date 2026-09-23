@@ -238,11 +238,24 @@ class DBImpl : public DB {
                      ColumnFamilyHandle* column_family, const Slice& begin_key,
                      const Slice& end_key, const Slice& ts) override;
 
-  // GaussDB table-route modes reject range operations that cross a
-  // (db_id, table_id) boundary (docs/epoch_gaussdb_single_table_read_design.md
-  // section 5, O1). No-op for every other configuration.
+  // GaussDB range-op contract check (docs/epoch_gaussdb_route_design.md
+  // section 4 O1, docs/epoch_gaussdb_single_table_read_design.md section 5).
+  // No-op for every non-epoch column family.
+  //
+  // An empty bound is always rejected: the managed CF comparator (GaussDB's
+  // packed index comparator) is undefined for keys shorter than its routed
+  // metadata prefix, and the CF comparator orders the bounds further down the
+  // write path. A range whose endpoints do not share one route key is either
+  // counted and served by the engine's generic cross-route fallback (default)
+  // or rejected, depending on
+  // EpochSlabOptions::strict_gaussdb_range_contract. Every attempt is counted
+  // in EpochEngineMetrics::range_contract_fallback exactly once:
+  // `count_violation` is false for the pre-write probe in DBImpl::DeleteRange
+  // (the batch funnel counts the same write), except for a strict rejection,
+  // which is counted where it is refused.
   Status ValidateEpochGaussdbRange(uint32_t cf_id, const Slice& begin_key,
-                                   const Slice& end_key) const;
+                                   const Slice& end_key,
+                                   bool count_violation = true) const;
 
   using DB::Write;
   virtual Status Write(const WriteOptions& options,
@@ -3068,7 +3081,9 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // Non-null iff the engine is active. With the GaussDB route gate enabled it
   // manages the CF named "index"; without the gate the default CF.
   EpochSlabOptions epoch_slab_options_;
-  // Set when the gate generated an epoch config during Recover; DBImpl::Open
+  // One-shot latch for the O1 range-contract fallback warning.
+  mutable std::atomic<bool> range_contract_fallback_logged_{false};
+  // Set when the engine generated an epoch config during Recover; DBImpl::Open
   // persists it right after the recovery manifest write.
   bool epoch_config_needs_persist_ = false;
   std::unique_ptr<ROCKSDB_NAMESPACE::epoch::EpochEngine> epoch_engine_;
