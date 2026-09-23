@@ -3760,6 +3760,69 @@ TEST_F(GDCTTxnTest, DeltaL0ReopenRestoresDirectoryState) {
             delta_stats.at("old_parent_l0_file_count"));
 }
 
+// 回归（DWS upsert/update 写路径）：TxnPut 走 PutUnlock（不取锁、不校验），
+// needsFlush 时 FlushWriteBufferToDB 会把本事务的写落库并分配 sequence，
+// 随后同一事务再 Delete 同一个 key（upsert 重试/覆盖写都会这样）。
+// 这种“本事务自己的、已落库的写”不能被 Delete 的快照校验判成写写冲突：
+// 修复前这里返回裸 Status::Busy，DWS 侧表现为
+//   Delete failed, dbid=..., error msg=Resource busy:
+TEST_F(GDCTTxnTest, DeleteAfterUnlockedPutAndFlushOnDeltaCf) {
+  const std::string key = MakeDeltaKey(1, 1, 9001, 5, 1);
+  constexpr Xid kXid = 203;
+
+  ASSERT_NE(GetHotspotManager(), nullptr);
+  const auto stats_before = GetHotspotManager()->GetRuntimeStats();
+
+  Transaction* txn = BeginNamedTxn(kXid);
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(TxnSetSnapshot(txn));
+  SimulateMergeScanBarrier(txn);  // 打开 GDCT 删除快路径
+
+  ASSERT_OK(txn->PutUnlock(delta_cf_, key, "unlocked-value"));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+
+  const Status s = txn->Delete(delta_cf_, key);
+  EXPECT_FALSE(s.IsBusy()) << s.ToString();
+  EXPECT_OK(s) << s.ToString();
+
+  // 确认删除走的是 GDCT 快路径，而不是回退到 TransactionBaseImpl::Delete。
+  const auto stats_after = GetHotspotManager()->GetRuntimeStats();
+  EXPECT_EQ(stats_after.gdct_delete_fast_path_rows,
+            stats_before.gdct_delete_fast_path_rows + 1);
+
+  ASSERT_OK(txn->Rollback());
+  delete txn;
+}
+
+// 同上，但落在非 delta CF 上（回退到 TransactionBaseImpl::Delete 的路径），
+// DWS 在 index CF 上删除时走的就是这一条。
+TEST_F(GDCTTxnTest, DeleteAfterUnlockedPutAndFlushOnFallbackPath) {
+  const std::string key = "dws-upsert-fallback-key";
+  constexpr Xid kXid = 204;
+
+  ASSERT_NE(GetHotspotManager(), nullptr);
+  const auto stats_before = GetHotspotManager()->GetRuntimeStats();
+
+  Transaction* txn = BeginNamedTxn(kXid);
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(TxnSetSnapshot(txn));
+
+  ASSERT_OK(txn->PutUnlock(handles_[0], key, "unlocked-value"));
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+
+  const Status s = txn->Delete(handles_[0], key);
+  EXPECT_FALSE(s.IsBusy()) << s.ToString();
+  EXPECT_OK(s) << s.ToString();
+
+  // 非 delta CF 不应走 GDCT 快路径。
+  const auto stats_after = GetHotspotManager()->GetRuntimeStats();
+  EXPECT_EQ(stats_after.gdct_delete_fast_path_rows,
+            stats_before.gdct_delete_fast_path_rows);
+
+  ASSERT_OK(txn->Rollback());
+  delete txn;
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
