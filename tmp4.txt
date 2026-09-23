@@ -1,847 +1,483 @@
-
-template ErrorCode KVStore::GetDBSize<KVType::KV_DELTA>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template ErrorCode KVStore::GetDBSize<KVType::KV_CUDESC>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template ErrorCode KVStore::GetDBSize<KVType::KV_INDEX>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-
-template <KVType T>
-ErrorCode KVStore::GetDBSize(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize)
-{
-    if (!start || !startLen || !end || !endLen) {
-        ereport("GS_190200070", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Invalid index key, start=%p, startLen=%lu end=%p, endLen=%lu",
-            start, startLen, end, endLen)));
-        return ErrorCode::PARAM_INVALID;
-    }
-
-    AutoContextSwitch contextSwitcher(TopTransactionContext);
-
-    uint64 size = 0;
-    rocksdb::Slice startSlice(start, startLen);
-    rocksdb::Slice endSlice(end, endLen);
-
-    rocksdb::Range range(startSlice, endSlice);
-    rocksdb::SizeApproximationOptions size_approx_options;
-    size_approx_options.include_memtables = true;
-    size_approx_options.include_files = true;
-
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::ColumnFamilyHandle *cfHandle = m_kvDBMgr->GetCFHandle<T>(dbInfo->dbID);
-        if (cfHandle == nullptr) {
-            ereport("GS_190200118", ERROR,
-                    (errmodule(MOD_KV_STORE),
-                     errmsg("cf not exists, dbid=%ld, bucketid=%d", dbInfo->dbID, dbInfo->bucketID)));
-            return ErrorCode::BUCKET_NOT_EXIST;
-        }
-
-        pgstat_report_waitevent(WAIT_EVENT_LSM_GET_APPROXIMATE_SIZE);
-        dbInfo->db->GetApproximateSizes(size_approx_options, cfHandle, &range, 1, &size);
-        pgstat_report_waitevent(WAIT_EVENT_END);
-        *dbSize += size;
-    }
-
-    return ErrorCode::OK;
-}
-
-template ErrorCode KVStore::GetTableSize<KVType::KV_DELTA>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *tableSize);
-template ErrorCode KVStore::GetTableSize<KVType::KV_CUDESC>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *tableSize);
-template ErrorCode KVStore::GetTableSize<KVType::KV_INDEX>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *tableSize);
-
-template <KVType T>
-ErrorCode KVStore::GetTableSize(const char *start, size_t startLen, char *end, size_t endLen, uint64 *tableSize)
-{
-    if (!start || !startLen || !end || !endLen) {
-        ereport("GS_190200070", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Invalid index key, start=%p, startLen=%lu end=%p, endLen=%lu",
-            start, startLen, end, endLen)));
-        return ErrorCode::PARAM_INVALID;
-    }
-
-    AutoContextSwitch contextSwitcher(TopTransactionContext);
-
-    uint64 size = 0;
-    rocksdb::Slice startSlice(start, startLen);
-    rocksdb::Slice endSlice(end, endLen);
-
-    rocksdb::Range range(startSlice, endSlice);
-    rocksdb::SizeApproximationOptions size_approx_options;
-    size_approx_options.include_memtables = true;
-    size_approx_options.include_files = true;
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::ColumnFamilyHandle *cfHandle = m_kvDBMgr->GetCFHandle<T>(dbInfo->dbID);
-        if (cfHandle == nullptr) {
-            ereport("GS_190200118", ERROR,
-                    (errmodule(MOD_KV_STORE),
-                     errmsg("cf not exists, dbid=%ld, bucketid=%d", dbInfo->dbID, dbInfo->bucketID)));
-            return ErrorCode::BUCKET_NOT_EXIST;
-        }
-
-        pgstat_report_waitevent(WAIT_EVENT_LSM_GET_APPROXIMATE_SIZE);
-        dbInfo->db->GetApproximateSizes(size_approx_options, cfHandle, &range, 1, &size);
-        pgstat_report_waitevent(WAIT_EVENT_END);
-        *tableSize += size;
-    }
-
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::TxnDelete(rocksdb::ColumnFamilyHandle * cfHandle, KVDBTxnInfo *txnInfo, const char *key, size_t keyLen)
-{
-    if (!key || !keyLen) {
-        ereport("GS_190200076", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Delete invalid key, key=%p, keylen=%lu", key, keyLen)));
-        return ErrorCode::PARAM_INVALID;
-    }
-
-    AutoContextSwitch contextSwitcher(TopTransactionContext);
-
-    rocksdb::Slice keySlice(key, keyLen);
-
-    pgstat_report_waitevent(WAIT_EVENT_LSM_DELETE);
-    rocksdb::Status s = txnInfo->dbTxn->Delete(cfHandle, keySlice);
-    pgstat_report_waitevent(WAIT_EVENT_END);
-
-    if (s.IsCancelRequest()) {
-        ProcessInterrupts();
-    }
-
-    if (!s.ok()) {
-        ereport("GS_190200072", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Delete failed, dbid=%ld, bucketid=%d, key=%s, keylen=%lu, error msg=%s",
-                           txnInfo->dbID, txnInfo->bucketID, Utils::ToHexStr(key, keyLen).c_str(), keyLen, s.ToString().c_str())));
-        return ErrorCode::WRITE_FAILED;
-    }
-
-    (void)GetCurrentCommandId(true);
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::DoWriteBatchWithRetry(
-        KVDBInfo *dbInfo,
-        rocksdb::WriteBatch *writeBatch,
-        int maxRetries,
-        int retryIntervalMs)
-{
-    /* Don't need to write WAL as it's in commit log's pending delete list. */
-    rocksdb::WriteOptions writeOptions;
-    writeOptions.sync = false;
-    writeOptions.disableWAL = true;
-
-    rocksdb::TransactionDBWriteOptimizations writeOptimize;
-    writeOptimize.skip_concurrency_control = true;
-    writeOptimize.skip_duplicate_key_check = true;
-
-    /* Reduce failure scenarios through retries. */
-    for (int retry = 0; retry < maxRetries; ++retry) {
-        rocksdb::Status s = dynamic_cast<rocksdb::TransactionDB *>(dbInfo->db)->Write(writeOptions, writeOptimize, writeBatch);
-        if (s.ok()) {
-            return ErrorCode::OK;
-        }
-        ereport("GS_190200276", WARNING, (errmodule(MOD_KV_STORE),
-                errmsg("Delete range failed retries %d times, dbid=%ld, bucketid=%d, error msg=%s",
-                       retry, dbInfo->dbID, dbInfo->bucketID,
-                       s.ToString().c_str())));
-        if (retry < maxRetries - 1) {
-            pg_usleep(retryIntervalMs);
-        }
-    }
-
-    (void)GetCurrentCommandId(true);
-    return ErrorCode::WRITE_FAILED;
-}
-
-
-template ErrorCode KVStore::TxnDeleteRange<KVType::KV_DELTA>(const char *start, size_t startLen, const char *end, size_t endLen);
-template ErrorCode KVStore::TxnDeleteRange<KVType::KV_CUDESC>(const char *start, size_t startLen, const char *end, size_t endLen);
-template ErrorCode KVStore::TxnDeleteRange<KVType::KV_INDEX>(const char *start, size_t startLen, const char *end, size_t endLen);
-
-template <KVType T>
-ErrorCode KVStore::TxnDeleteRange(const char *start, size_t startLen, const char *end, size_t endLen)
-{
-    if (!start || !startLen || !end || !endLen) {
-        ereport("GS_190200071", ERROR, (errmodule(MOD_KV_STORE), errmsg("Delete range invalid key, start=%p, startLen=%lu end=%p, endLen=%lu",
-               start, startLen, end, endLen)));
-        return ErrorCode::PARAM_INVALID;
-    }
-
-    constexpr int maxRetries = MAX_RETRIES;
-    constexpr int retryIntervalMs = 1000000;
-
-    MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
-
-    rocksdb::Slice startSlice(start, startLen);
-    rocksdb::Slice endSlice(end, endLen);
-
-    rocksdb::Status s;
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-
-    MemoryContextSwitchTo(oldContext);
-
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::ColumnFamilyHandle *cfHandle = m_kvDBMgr->GetCFHandle<T>(dbInfo->dbID);
-        if (cfHandle == nullptr) {
-            ereport("GS_190200112", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("Delete cf not exists, dbid=%ld, bucketid=%d ", dbInfo->dbID, dbInfo->bucketID)));
-            return ErrorCode::BUCKET_NOT_EXIST;
-        }
-
-        rocksdb::WriteBatch writeBatch;
-
-        /* No retry needed when creating a WriteBatch. */
-        pgstat_report_waitevent(WAIT_EVENT_LSM_DELETE_RANGE);
-        s = writeBatch.DeleteRange(cfHandle, startSlice, endSlice);
-        pgstat_report_waitevent(WAIT_EVENT_END);
-        if (!s.ok()) {
-            ereport("GS_190200172", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("write batch delete range failed, dbid=%ld, bucketid=%d, start=%s, startLen=%lu, end=%s, endLen=%lu, error msg=%s",
-                        dbInfo->dbID, dbInfo->bucketID, Utils::ToHexStr(start, startLen).c_str(), startLen, Utils::ToHexStr(end, endLen).c_str(), endLen,
-                        s.ToString().c_str())));
-            return ErrorCode::WRITE_FAILED;
-        }
-
-        /* retry batch write */
-        ErrorCode code = DoWriteBatchWithRetry(dbInfo, &writeBatch, maxRetries, retryIntervalMs);
-        if (code == ErrorCode::WRITE_FAILED) {
-            ereport("GS_190200277", ERROR, (errmodule(MOD_KV_STORE),
-                    errmsg("Delete range failed after retries %d times, dbid=%ld, bucketid=%d, start=%s, startLen=%lu, end=%s, endLen=%lu, error msg=%s",
-                           maxRetries, dbInfo->dbID, dbInfo->bucketID,
-                           Utils::ToHexStr(start, startLen).c_str(), startLen,
-                           Utils::ToHexStr(end, endLen).c_str(), endLen,
-                           s.ToString().c_str())));
-        }
-    }
-
-    (void)GetCurrentCommandId(true);
-    return ErrorCode::OK;
-}
-
-template ErrorCode KVStore::TxnCompactionRange<KVType::KV_DELTA>(
-    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel, const std::vector<uint2> *bucketids);
-template ErrorCode KVStore::TxnCompactionRange<KVType::KV_CUDESC>(
-    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel, const std::vector<uint2> *bucketids);
-template ErrorCode KVStore::TxnCompactionRange<KVType::KV_INDEX>(
-    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel, const std::vector<uint2> *bucketids);
-
-template <KVType T>
-ErrorCode KVStore::TxnCompactionRange(const char *start, size_t startLen, char *end, size_t endLen, bool runParallel,
-    const std::vector<uint2> *bucketids)
-{
-    if (!start || !startLen || !end || !endLen) {
-        ereport("GS_190200178", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Compaction range invalid key, start is %s, startLen=%lu, end is %s, endLen=%lu",
-            start ? "not null" : "null", startLen, end ? "not null" : "null", endLen)));
-        return ErrorCode::PARAM_INVALID;
-    }
-
-    MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
-
-    const rocksdb::Slice startSlice(start, startLen);
-    const rocksdb::Slice endSlice(end, endLen);
-
-    vector_mc<KVDBInfo *> dbInfos;
-    if (bucketids) {
-        m_kvDBMgr->GetDBInfos(bucketids, dbInfos);
-    } else {
-        m_kvDBMgr->GetDBInfos(-1, dbInfos);
-    }
-
-    MemoryContextSwitchTo(oldContext);
-
-    int threadNum = Min((size_t)g_kvCompactionMaxWorkers, dbInfos.size());
-    AssertEreport(threadNum >= 1, MOD_KV_STORE,
-                  "no kvstore db found for compaction, bucketids count=%zu",
-                  bucketids ? bucketids->size() : 0);
-    if (!runParallel) {
-        threadNum = 1;
-    }
-
-    ereport("GS_190205179", LOG, (errmodule(MOD_KV_STORE),
-            errmsg("start to do kvstore compaction, thread count=%d", threadNum)));
-    
-    std::lock_guard<std::mutex> lock(m_compactionMutex);
-    InitKvTotalWorkers(threadNum, g_kvCompactionTotalWorkers, g_kvCompactionPreparedWorkers, g_kvCompactionFinishedWorkers);
-    ParallelCreateKvCompactionWorkers(threadNum, &dbInfos, T, startSlice, endSlice);
-    if (!WaitAllKvCompactionWorkersFinish()) {
-        ereport("GS_190205223", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("kvstore compaction job failed, thread count=%d.", threadNum)));
-        return ErrorCode::TXNDB_COMPACTION_FAILED;
-    }
-
-    ereport("GS_190205180", LOG, (errmodule(MOD_KV_STORE),
-            errmsg("all kvstore compaction is done, thread count=%d.", threadNum)));
-
-    return ErrorCode::OK;
-}
-
-uint64 KVStore::GetVGroupId()
-{
-    return m_vgroupId;
-}
-
-int KVStore::GetNumAllRecoveredPreparedTransactions()
-{
-    int count = 0;
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::TransactionDB *txnDB = dynamic_cast<rocksdb::TransactionDB *>(dbInfo->db);
-        std::vector<rocksdb::Transaction *> preparedTxn = txnDB->GetAllRecoveredPreparedTransactions();
-
-        count += preparedTxn.size();
-    }
-
-    return count;
-}
-
-
-int KVStore::GetAllRecoveredPreparedTransactions(BucketTransaction *trxs)
-{
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-
-    std::lock_guard<std::mutex> lock(m_mutex);
-
-    int idx = 0;
-
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::TransactionDB *txnDB = dynamic_cast<rocksdb::TransactionDB *>(dbInfo->db);
-        std::vector<rocksdb::Transaction *> preparedTxn = txnDB->GetAllRecoveredPreparedTransactions();
-
-        for (const auto &txn : preparedTxn) {
-            trxs[idx].bucketID = dbInfo->bucketID;
-            trxs[idx++].xid = strtoull(txn->GetName().c_str(), NULL, 10);
-        }
-    }
-
-    return idx;
-}
-
-void KVStore::CleanRecoveredPreparedTransactions(StringInfo str)
-{
-    if (IsCvwKVStore()) {
-        return;
-    }
-    
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::TransactionDB *txnDB = dynamic_cast<rocksdb::TransactionDB *>(dbInfo->db);
-        std::vector<rocksdb::Transaction *> preparedTxn = txnDB->GetAllRecoveredPreparedTransactions();
-
-        for (auto trx = preparedTxn.begin(); trx != preparedTxn.end();) {
-            TransactionId xid = strtoull((*trx)->GetName().c_str(), NULL, 10);
-            CommitSeqNo csn = TransactionIdGetCommitSeqNo(xid, false, true, false);
-
-            if (COMMITSEQNO_IS_COMMITTED(csn)) {
-                elog(LOG, "rocksdb[%u] commit xid %lu csn %lu", dbInfo->bucketID, xid, csn);
-                appendStringInfo(str, "[bucket %u xid %lu commit with csn %lu]", dbInfo->bucketID, xid, csn);
-                (*trx)->CommitWithCsn(csn);
-                delete *trx;
-                trx = preparedTxn.erase(trx);
-            } else if (COMMITSEQNO_IS_ABORTED(csn) || COMMITSEQNO_IS_INPROGRESS(csn)) {
-                elog(LOG, "rocksdb[%u] rollback xid %lu", dbInfo->bucketID, xid);
-                appendStringInfo(str, "[bucket %u xid %lu rollback]", dbInfo->bucketID, xid);
-                (*trx)->Rollback();
-                delete *trx;
-                trx = preparedTxn.erase(trx);
-            } else {
-                trx++;
-                Assert(COMMITSEQNO_IS_COMMITTING(csn));
-            }
-        }
-    }
-
-    XLogFlush(XactLastRecEnd);
-}
-
-KVDBTxnInfo *KVStore::GetReadTxn(KVDBTxnInfo *baseTxnInfo)
-{
-    rocksdb::TransactionDB *txnDB = dynamic_cast<rocksdb::TransactionDB *>(m_kvDBMgr->GetDB(baseTxnInfo->dbID));
-    rocksdb::Transaction *baseTxn = baseTxnInfo->dbTxn;
-
-    if (txnDB && baseTxn) {
-
-        rocksdb::TransactionOptions txnOpt;
-        txnOpt.lock_timeout = LockWaitUpdateTimeout;
-        txnOpt.deadlock_detect = true;
-        rocksdb::Transaction *readTxn = txnDB->BeginReadOnlyDerivedTransaction(txnOpt, baseTxn);
-        
-        KVDBTxnInfo *txnInfo = PallocNew<KVDBTxnInfo>();
-        txnInfo->dbTxn = readTxn;
-        txnInfo->dbID = baseTxnInfo->dbID;
-        txnInfo->bucketID = baseTxnInfo->bucketID;
-        txnInfo->dbTxnReadOnly = true;
-        return txnInfo;
-    }
-    return nullptr;
-}
-
-void KVStore::GetDBInfos(const int &bucketId, vector_mc<KVDBInfo *> &dbInfos, KvStoreType kvstoreType)
-{
-    m_kvDBMgr->GetDBInfos(bucketId, dbInfos, kvstoreType);
-}
-
-const KVStartOption &KVStore::GetStartOption() const
-{
-    return m_kvDBMgr->GetStartOption();
-}
-
-bool KVStore::GetKVEnableXlog()
-{
-    return KVConfManager::GetInstance().GetDWSOptions().kvEnableXlog;
-}
-
-ErrorCode KVStore::XlogApplyerCheckpoint(XLogRecPtr checkPointRedo)
-{
-    const XlogApplyerMap &xlogApplyerMap = m_kvDBMgr->GetAllXlogApplyers();
-
-    for (const auto &iter : xlogApplyerMap) {
-        rocksdb::Status s = iter.second->Checkpoint(&checkPointRedo);
-        if (!s.ok()) {
-            ereport("GS_190200135", ERROR,
-                    (errmodule(MOD_KV_STORE), errmsg("kvstore xlog applyer checkpoint failed, dbid=%ld, error msg=%s",
-                                                     iter.first, s.ToString().c_str())));
-            return ErrorCode::XLOG_APPLYER_CKPT_FAILED;
-        }
-        ereport("GS_190200136", LOG,
-                (errmodule(MOD_KV_STORE), errmsg("kvstore xlog applyer checkpoint ok, dbid=%ld", iter.first)));
-    }
-
-    ereport("GS_190200137", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore xlog applyer checkpoint ok")));
-
-    return ErrorCode::OK;
-}
-
-/*
- * Waiting all kv checkpoint workers finish.
- */
-static bool WaitAllKvCheckpointWorkersFinish()
-{
-    auto clearGuard = GS::MakeScopeGuard([&]() {
-        ClearWorkerInfos(g_kvCheckpointWorkerInfos);
-    });
-    Assert(g_kvCheckpointPreparedWorkers == g_kvCheckpointTotalWorkers);
-
-    /* Prevent interrupts while cleaning up */
-    HOLD_INTERRUPTS();
-    bool hasInterrupt = false;
-    while (g_kvCheckpointFinishedWorkers < g_kvCheckpointTotalWorkers) {
-        CHECK_FOR_INTERRUPTS();
-        if (QueryCancelPending || ProcDiePending) {
-            hasInterrupt = true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(STARTER_SLEEP_DURATION_MS));
-    }
-
-    Assert(g_kvCheckpointFinishedWorkers == g_kvCheckpointTotalWorkers);
-    /* Now we can allow interrupts again */
-    RESUME_INTERRUPTS();
-    if (hasInterrupt) {
-        ereport("GS_190205212", LOG, (errmodule(MOD_KV_STORE),
-                errmsg("%s work was interrupted", "kv checkpoint")));
-        ProcessInterrupts();
-    }
-
-    for (auto* item : g_kvCheckpointWorkerInfos) {
-        if (item->status != KvWorkerIsDone) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/*
- * Waiting all kv metaupload/metadownload/metaclean workers finish.
- */
-static bool WaitAllKvMetaOprtWorkersFinish()
-{
-    auto clearGuard = GS::MakeScopeGuard([&]() {
-        ClearWorkerInfos(g_kvMetaOprWorkerInfos);
-    });
-    Assert(g_kvMetaOprPreparedWorkers == g_kvMetaOprTotalWorkers);
-
-    /* Prevent interrupts while cleaning up */
-    HOLD_INTERRUPTS();
-    bool hasInterrupt = false;
-    while (g_kvMetaOprFinishedWorkers < g_kvMetaOprTotalWorkers) {
-        CHECK_FOR_INTERRUPTS();
-        if (QueryCancelPending || ProcDiePending) {
-            hasInterrupt = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(STARTER_SLEEP_DURATION_MS));
-    }
-
-    /* Workers may not all finish if interrupted; only assert when no interrupt */
-    if (!hasInterrupt) {
-        Assert(g_kvMetaOprFinishedWorkers == g_kvMetaOprTotalWorkers);
-    }
-
-    /* Now we can allow interrupts again */
-    RESUME_INTERRUPTS();
-    if (hasInterrupt) {
-        ereport("GS_190205212", LOG, (errmodule(MOD_KV_STORE),
-                errmsg("%s work was interrupted", "kv meta operation")));
-        ProcessInterrupts();
-    }
-
-    for (auto* item : g_kvMetaOprWorkerInfos) {
-        if (item->status != KvWorkerIsDone) {
-            return false;
-        }
-    }
-    return true;
-}
-
-ErrorCode KVMetaOprParallel(const BackendRole tRole, const int threadNums, KVMetaMgr *kvMetaMgr,
-    const std::vector<std::string> &cleanFiles)
-{
-    ereport("GS_190205085", LOG, (errmodule(MOD_KV_STORE),
-        errmsg("start to do kvstore upload/download metadata, thread count=%d", threadNums)));
-
-    InitKvTotalWorkers(threadNums, g_kvMetaOprTotalWorkers, g_kvMetaOprPreparedWorkers, g_kvMetaOprFinishedWorkers);
-    ParallelCreateKvMetaOprWorkers(tRole, threadNums, kvMetaMgr, cleanFiles);
-    if (!WaitAllKvMetaOprtWorkersFinish()) {
-        ereport("GS_190205224", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("kvstore upload/download metadata failed, thread count=%d.", threadNums)));
-        return ErrorCode::META_OPERATION_FAILED;
-    }
-
-    ereport("GS_190205086", LOG, (errmodule(MOD_KV_STORE),
-            errmsg("all kvstore upload/download metadata is done, thread count=%d.", threadNums)));
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::DoCatchUp4Secondary()
-{
-    if (!IsCvwKVStore()) {
-        return ErrorCode::NOT_CVW_KVSTORE;
-    }
-
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos); 
-
-    for (const auto &dbInfo : dbInfos) {
-        rocksdb::Status s = dbInfo->db->TryCatchUpWithPrimary();
-        if (!s.ok()) {
-            ereport("GS_190205142",
-                ERROR,
-                (errmodule(MOD_KV_STORE),
-                    errmsg("cvw kvstore TryCatchUpWithPrimary failed, dbid=%ld, bucketid=%d", dbInfo->dbID, dbInfo->bucketID)));
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-/**
- * Kvstore checkpoint interface.
- */
-ErrorCode KVStore::Checkpoint(XLogRecPtr checkPointRedo)
-{
-    if (g_lsm_first_pass_recovery) {
-        return XlogApplyerCheckpoint(checkPointRedo);
-    }
-
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-
-    std::lock_guard<std::mutex> lock(m_ckptMutex);
-    
-    int paraCkpThdNums = Min((size_t)g_kvCheckpointerMaxWorkers, dbInfos.size());
-    
-    ereport("GS_180200591", LOG, (errmodule(MOD_KV_STORE), errmsg("start to do kvstore checkpoint, thread count=%d", paraCkpThdNums)));
-
-    if (paraCkpThdNums == 1) {
-        for (const auto &dbInfo: dbInfos) {
-            KvCheckpointWorkerInfo workerInfo(dbInfo, checkPointRedo, KvWorkerInit);
-            if (SingleDBCheckpoint(&workerInfo) != ErrorCode::OK) {
-                ereport("GS_190205225", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore checkpoint failed, thread count=%d.", paraCkpThdNums)));
-                return ErrorCode::TXNDB_CKPT_FAILED;
-            }
-        }
-    } else {
-        InitKvTotalWorkers(paraCkpThdNums, g_kvCheckpointTotalWorkers, g_kvCheckpointPreparedWorkers, g_kvCheckpointFinishedWorkers);
-        ParallelCreateKvCheckpointWorkers(paraCkpThdNums, &dbInfos, checkPointRedo);
-        if (!WaitAllKvCheckpointWorkersFinish()) {
-            ereport("GS_190205225", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore checkpoint failed, thread count=%d.", paraCkpThdNums)));
-            return ErrorCode::TXNDB_CKPT_FAILED;
-        }
-    }
-    ereport("GS_180200604", LOG, (errmodule(MOD_KV_STORE), errmsg("all kvstore checkpoint is done, thread count=%d.", paraCkpThdNums)));
-
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::OpenXlogApplyer(const KVStartOption &startOption, int16_t  bucketId)
-{
-    rocksdb::DBOptions dbOptions = KVConfManager::GetInstance().GetDBOptions();
-    dbOptions.create_if_missing = true;
-    dbOptions.create_missing_column_families = true;
-    dbOptions.allow_2pc = true;
-
-    if (bucketId != -1) {
-        dbOptions.db_log_dir = m_kvDBMgr->GetInfoLogPath(bucketId, startOption.info_log_prefix).c_str();
-        InitXlogApplyer(dbOptions, bucketId);
-    } else {
-        for (uint2 i = 0; i < startOption.bktids_len; i++) {
-            bucketId = startOption.bktids[i];
-            dbOptions.db_log_dir = m_kvDBMgr->GetInfoLogPath(bucketId, startOption.info_log_prefix).c_str();
-            InitXlogApplyer(dbOptions, bucketId);
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::InitXlogApplyer(rocksdb::DBOptions &dbOptions, uint16_t bucketId)
-{
-    dbOptions.xlog_db_id = m_kvDBMgr->GetDBID(bucketId);
-    
-    string_mc dbPath = m_kvDBMgr->GetDBPath(bucketId);
-    string_mc infoLogPath;
-    infoLogPath.assign(dbOptions.db_log_dir.c_str());
-    if (infoLogPath != "" && !Utils::PathExists(infoLogPath)) {
-        bool ret = Utils::CreateDir(infoLogPath);
-        if (!ret) {
-            ereport("GS_190205069", WARNING, (errmodule(MOD_KV_STORE), errmsg(
-                    "Fail to create db log dir %s, info logs will be written to %s", infoLogPath.c_str(), dbPath.c_str())));
-            // Use default info log path if create failed
-            dbOptions.db_log_dir.clear();
-        }
-    }
-
-    rocksdb::XlogApplyer *xlogApplyer = nullptr;
-    rocksdb::Status s = rocksdb::XlogApplyer::Open(dbOptions, dbPath.c_str(), &xlogApplyer);
-    if (!s.ok()) {
-        ereport("GS_190200113", WARNING, (errmodule(MOD_KV_STORE),
-                errmsg("ERROR: Open rocksdb xlog applyer failed, error msg=%s, xlog_db_id=%lu, bucketId=%u", s.ToString().c_str(), 
-                dbOptions.xlog_db_id, bucketId)));
-        return ErrorCode::OPEN_XLOG_APPLYER_FAILED;
-    }
-
-    m_kvDBMgr->InsertDBAndXlogApplyer(bucketId, xlogApplyer);
-    return ErrorCode::OK;
-}
-
-rocksdb::XlogApplyer *KVStore::GetXlogApplyer(const KVDBID &dbID) const
-{
-    return m_kvDBMgr->GetXlogApplyer(dbID);
-}
-
-template<KVType T>
-ErrorCode KVStore::SetCFAutoCompaction(KVDBInfo *dbInfo, bool enable)
-{
-    rocksdb::ColumnFamilyHandle *cfHandle = m_kvDBMgr->GetCFHandle<T>(dbInfo->dbID);
-    if (cfHandle == nullptr) {
-        ereport("GS_190200118", ERROR,
-                (errmodule(MOD_KV_STORE),
-                 errmsg("cf not exists, dbid=%ld, bucketid=%d", dbInfo->dbID, dbInfo->bucketID)));
-        return ErrorCode::BUCKET_NOT_EXIST;
-    }
-    // if current cfHandle has already disabled auto compaction
-    bool isCurrentlyDisabled = dbInfo->db->GetOptions(cfHandle).disable_auto_compactions;
-
-    if (enable && isCurrentlyDisabled) {
-        rocksdb::Status s;
-        if (AmStartupProcess()) {
-            // for starup process, call special inf to avoid write manifest xlog
-            s = dynamic_cast<rocksdb::TransactionDB *>(dbInfo->db)->EnableAutoCompactionBatched({cfHandle});
-        } else {
-            s = dbInfo->db->EnableAutoCompaction({cfHandle});
-        }
-        if (!s.ok()) {
-            ereport("GS_190200119", LOG,
-                    (errmodule(MOD_KV_STORE),
-                    errmsg("ERROR: enable auto compaction for cf failed, dbid=%ld, bucketid=%d, error msg=%s",
-                            dbInfo->dbID, dbInfo->bucketID, s.ToString().c_str())));
-            return ErrorCode::ENABLE_AUTO_COMPACTION_FAILED;
-        }
-    }
-    
-    if (!enable && !isCurrentlyDisabled) {
-        static const std::unordered_map<std::string, std::string> options = {{"disable_auto_compactions", "true"}};
-        rocksdb::Status s = dbInfo->db->SetOptions(cfHandle, options);
-        if (!s.ok()) {
-            ereport("GS_190200120", LOG,
-                    (errmodule(MOD_KV_STORE),
-                    errmsg("ERROR: disable auto compaction for cf failed, dbid=%ld, bucketid=%d, error msg=%s",
-                            dbInfo->dbID, dbInfo->bucketID, s.ToString().c_str())));
-            return ErrorCode::DISABLE_AUTO_COMPACTION_FAILED;
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::SetAutoCompaction(bool enable)
-{
-    return SetAutoCompaction(enable, nullptr);
-}
-
-ErrorCode KVStore::SetAutoCompaction(bool enable, const std::vector<uint2>* residualBucketIds)
-{
-    ErrorCode ret = ErrorCode::OK;
-    vector_mc<KVDBInfo *> dbInfos;
-    if (residualBucketIds != nullptr) {
-        m_kvDBMgr->GetDBInfos(residualBucketIds, dbInfos);
-    } else {
-        m_kvDBMgr->GetDBInfos(-1, dbInfos);
-    }
-
-    for (const auto &dbInfo : dbInfos) {
-        ret = SetCFAutoCompaction<KVType::KV_INDEX>(dbInfo, enable);
-        if (ret != ErrorCode::OK) {
-            return ret;
-        }
-
-        ret = SetCFAutoCompaction<KVType::KV_DELTA>(dbInfo, enable);
-        if (ret != ErrorCode::OK) {
-            return ret;
-        }
-
-        ret = SetCFAutoCompaction<KVType::KV_CUDESC>(dbInfo, enable);
-        if (ret != ErrorCode::OK) {
-            return ret;
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::SetBkgWork(bool pause)
-{
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-    for (const auto &dbInfo : dbInfos) {
-        if (pause) {
-            rocksdb::Status s = dbInfo->db->PauseBackgroundWork();
-            if (!s.ok()) {
-                ereport("GS_190200121", ERROR,
-                        (errmodule(MOD_KV_STORE), errmsg("pause background work failed, dbid=%ld, error msg=%s",
-                                                         dbInfo->dbID, s.ToString().c_str())));
-                return ErrorCode::PAUSE_BKG_WORK_FAILED;
-            }
-        } else {
-            rocksdb::Status s = dbInfo->db->ContinueBackgroundWork();
-            if (!s.ok()) {
-                ereport("GS_190200122", ERROR,
-                        (errmodule(MOD_KV_STORE),
-                         errmsg("continue background work failed, dbid=%ld, error msg=%s", dbInfo->dbID,
-                                s.ToString().c_str())));
-                return ErrorCode::CONTINUE_BKG_WORK_FAILED;
-            }
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-ErrorCode KVStore::DestroyDB()
-{
-    AutoContextSwitch contextSwitcher(m_memcnxt);
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(CudescKvCacheConst::ALL_BUCKETS, dbInfos);
-    bool destroy_all_ok = true;
-    for (const auto &dbInfo : dbInfos) {
-        string_mc dbPath = m_kvDBMgr->GetDBPath(dbInfo->bucketID);
-        rocksdb::Status s = rocksdb::DestroyDB(dbPath.c_str(), GetDefaultOptions());
-        if (!s.ok()) {
-            destroy_all_ok = false;
-            ereport("GS_190200124", WARNING,
-                    (errmodule(MOD_KV_STORE), errmsg("DestroyDB failed, dbid=%ld, bucketid=%d, error msg=%s",
-                                                     dbInfo->dbID, dbInfo->bucketID, s.ToString().c_str())));
-        } else {
-            ereport("GS_190200177", LOG,
-                    (errmodule(MOD_KV_STORE), errmsg("DestroyDB success, dbPath=%s, dbid=%ld, bucketid=%d",
-                                                     dbPath.c_str(), dbInfo->dbID, dbInfo->bucketID)));
-        }
-    }
-
-    return destroy_all_ok ? ErrorCode::OK : ErrorCode::DESTROY_DB_FAILED;
-}
-
-const std::string_view KVStore::GetLocalRootAbsolutePath() const
-{
-    return {m_localRootPath.c_str(), m_localRootPath.length()};
-}
-
-const std::string_view KVStore::GetObsRootAbsolutePath() const
-{
-    return static_cast<const rocksdb::ObsFileSystemImpl *>(m_obsEnv->GetFileSystem().get())->GetObjectPath();
-}
-
-rocksdb::Env& KVStore::GetEnv() const
-{
-    return *m_obsEnv;
-}
-
-const rocksdb::Options KVStore::GetDefaultOptions() const
-{
-    return KVConfManager::GetInstance().GetOptions();
-}
-
-bool KVStore::IsCvwKVStore() const
-{
-    return m_isCvwKVStore;
-}
-
-void KVStore::GetStats(vec_all_stats& stats)
-{
-    m_stats.GetStats(m_kvDBMgr, stats);
-}
-
-void KVStore::GetKVStoreCompStats(vec_stats& stats)
-{
-    m_stats.GetCompDBStats(m_kvDBMgr, stats);
-}
-
-void KVStore::GetKVStoreGeneralStatsDetail(vec_general_stats_detail& stats)
-{
-    m_stats.GetGeneralDBStatsDetail(m_kvDBMgr, stats);
-}
-
-void KVStore::GetKVLocks(vec_kvLock_status &status)
-{
-    m_stats.GetKVLocks(m_kvDBMgr, status);
-}
-
-uint64_t KVStore::GetMaxXlogLSNForAdvance() const
-{
-    vector_mc<KVDBInfo *> dbInfos;
-    m_kvDBMgr->GetDBInfos(-1, dbInfos);
-
-    uint64_t maxXlogLSN = InvalidXLogRecPtr;
-    for (const auto &dbInfo : dbInfos) {
-        uint64_t dbMaxXlogLSN = maxXlogLSN;
-        rocksdb::TransactionDB *txnDB = dynamic_cast<rocksdb::TransactionDB *>(dbInfo->db);
-        if (txnDB != nullptr) {
-            dbMaxXlogLSN = txnDB->GetLastXlogLsn();
-        }
-
-        ereport("GS_190205219", LOG, (errcode(MOD_KV_STORE),
-                errmsg("Get last xlog lsn when starting kvstore: db id %ld bucket id %d xlog lsn = %lu",
-                dbInfo->dbID, dbInfo->bucketID, dbMaxXlogLSN)));
-
-        for (size_t i = 0; i < dbInfo->cfHandles.size(); ++i) {
-            rocksdb::ColumnFamilyHandle *cf = dbInfo->cfHandles[i];
-            const uint32_t cfID = cf->GetID();
-            const uint64_t logNumber = cf->GetLogNumber();
-            dbMaxXlogLSN = std::max(dbMaxXlogLSN, logNumber);
-            ereport("GS_190205203", LOG,
-                    (errcode(MOD_KV_STORE),
-                     errmsg("Get column family max log number when starting kvstore: db id %ld bucket id %d column family id %u log number %lu.",
-                            dbInfo->dbID, dbInfo->bucketID, cfID, logNumber)));
-        }
-        maxXlogLSN = std::max(maxXlogLSN, dbMaxXlogLSN);
-    }
-    return maxXlogLSN;
-}
+---------------------
+-- TestCase Name  : clsm_dml_basic
+-- TestCase No    : 
+-- TestCase Level : L1
+-- TestCase Tag   : InDep
+-- Description    : DML test for clsm index
+-- Modified By    : r00564008, 2024/05/18
+----------------------
+CREATE SCHEMA clsm_index_dml;
+SET CURRENT_SCHEMA = clsm_index_dml;
+-- 1. multi index
+DROP TABLE IF EXISTS col_tbl1;
+NOTICE:  table "col_tbl1" does not exist, skipping
+CREATE TABLE col_tbl1(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
+CREATE INDEX on col_tbl1 using cbtree(a);
+ERROR:  LSM table only supports one index and it must be primary index.
+CREATE INDEX on col_tbl1 using psort(b);
+ERROR:  LSM table only supports one index and it must be primary index.
+DROP TABLE IF EXISTS col_tbl2;
+NOTICE:  table "col_tbl2" does not exist, skipping
+CREATE TABLE col_tbl2(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl2_pkey" for table "col_tbl2"
+DROP TABLE IF EXISTS col_tbl3;
+NOTICE:  table "col_tbl3" does not exist, skipping
+CREATE TABLE col_tbl3(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl3_pkey" for table "col_tbl3"
+-- 1.1.insert
+INSERT INTO col_tbl1 VALUES(1, 10), (2, 20), (3, 30);
+INSERT INTO col_tbl2 SELECT * FROM col_tbl1;
+-- 1.2.update
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+-- 1.3.select 
+SET enable_seqscan = on;
+set enable_indexscan = off;
+SELECT a FROM col_tbl1 ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+SET enable_seqscan = off;
+set enable_indexscan = on;
+SELECT a FROM col_tbl1 WHERE a = 1;
+ a 
+---
+ 1
+(1 row)
+
+SELECT * FROM col_tbl1 WHERE a = 1;
+ a |  b  
+---+-----
+ 1 | 100
+(1 row)
+
+SELECT * FROM col_tbl2 WHERE a = 1;
+ a | b  
+---+----
+ 1 | 10
+(1 row)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a FROM col_tbl1 WHERE a = 1;
+ a 
+---
+ 1
+(1 row)
+
+SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 1;
+ a |  b  
+---+-----
+ 1 | 100
+(1 row)
+
+-- 1.4.delete
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+SELECT /*+ indexscan(col_tbl1 col_tbl1_pkey)*/ * FROM col_tbl1 WHERE a = 1; 
+ a | b 
+---+---
+(0 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a FROM col_tbl1 WHERE a = 20; 
+ a 
+---
+(0 rows)
+
+-- 1.5.copy
+\COPY col_tbl1 TO 'clsm.data' WITH (format 'csv');
+\COPY col_tbl3 FROM 'clsm.data' WITH (format 'csv');
+SELECT /*+ indexonlyscan(col_tbl3 col_tbl3_pkey)*/ a FROM col_tbl3 WHERE a = 3;
+ a 
+---
+ 3
+(1 row)
+
+\! rm -f clsm.data
+-- 1.7 upsert
+INSERT INTO col_tbl1 VALUES(4, 40);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400);
+INSERT INTO col_tbl1 VALUES(4, 400) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+INSERT INTO col_tbl1 VALUES(7, 70);
+INSERT INTO col_tbl1 VALUES(7, 7000) ON DUPLICATE KEY UPDATE b = b / 10;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by a;
+ a 
+---
+ 3
+ 4
+ 7
+(3 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by a;
+ a 
+---
+ 3
+ 4
+ 7
+(3 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by b;
+ b  
+----
+  4
+  7
+ 30
+(3 rows)
+
+select * from col_tbl1 order by 1,2;
+ a | b  
+---+----
+ 3 | 30
+ 4 |  4
+ 7 |  7
+(3 rows)
+
+-- 3.filter
+DROP TABLE IF EXISTS col_tbl10;
+NOTICE:  table "col_tbl10" does not exist, skipping
+CREATE TABLE col_tbl10(a INT PRIMARY KEY, b INT)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "col_tbl10_pkey" for table "col_tbl10"
+\parallel on 6
+INSERT INTO col_tbl10 VALUES(1, 10),(2, 20);
+INSERT INTO col_tbl10 VALUES(3, 30),(4, 40);
+INSERT INTO col_tbl10 VALUES(5, 50),(6, 60);
+INSERT INTO col_tbl10 VALUES(7, 70),(8, 80);
+INSERT INTO col_tbl10 VALUES(9, 90),(10, 100);
+INSERT INTO col_tbl10 SELECT i, i * 10 FROM generate_series(11, 20) i;
+\parallel off
+SELECT a FROM col_tbl10 WHERE a = 10 ORDER BY a;
+ a  
+----
+ 10
+(1 row)
+
+SELECT a FROM col_tbl10 WHERE a > 18 ORDER BY a;
+ a  
+----
+ 19
+ 20
+(2 rows)
+
+SELECT a FROM col_tbl10 WHERE a >= 17 ORDER BY a;
+ a  
+----
+ 17
+ 18
+ 19
+ 20
+(4 rows)
+
+SELECT a FROM col_tbl10 WHERE a < 3 ORDER BY a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 3 ORDER BY a;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 10 AND  a >= 8 ORDER BY a;
+ a  
+----
+  8
+  9
+ 10
+(3 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 2 AND  a >= -2 ORDER BY a;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+SELECT a FROM col_tbl10 WHERE a <= 22 AND  a >= 19 ORDER BY a;
+ a  
+----
+ 19
+ 20
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a = 10 ORDER BY a;
+ a  |  b  
+----+-----
+ 10 | 100
+(1 row)
+
+SELECT * FROM col_tbl10 WHERE a > 18 ORDER BY a;
+ a  |  b  
+----+-----
+ 19 | 190
+ 20 | 200
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a >= 17 ORDER BY a;
+ a  |  b  
+----+-----
+ 17 | 170
+ 18 | 180
+ 19 | 190
+ 20 | 200
+(4 rows)
+
+SELECT * FROM col_tbl10 WHERE a < 3 ORDER BY a;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 3 ORDER BY a;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+ 3 | 30
+(3 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 10 AND  a >= 8 ORDER BY a;
+ a  |  b  
+----+-----
+  8 |  80
+  9 |  90
+ 10 | 100
+(3 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 2 AND  a >= -2 ORDER BY a;
+ a | b  
+---+----
+ 1 | 10
+ 2 | 20
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 22 AND  a >= 19 ORDER BY a;
+ a  |  b  
+----+-----
+ 19 | 190
+ 20 | 200
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a <= 12 AND b > 100 ORDER BY a;
+ a  |  b  
+----+-----
+ 11 | 110
+ 12 | 120
+(2 rows)
+
+SELECT * FROM col_tbl10 WHERE a > 15 AND b < 190 ORDER BY a;
+ a  |  b  
+----+-----
+ 16 | 160
+ 17 | 170
+ 18 | 180
+(3 rows)
+
+SELECT * FROM col_tbl10 WHERE a = 1 AND b = 20;
+ a | b 
+---+---
+(0 rows)
+
+-- add pk
+CREATE TABLE col_tbl11(a BIGINT, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+INSERT INTO col_tbl11 SELECT i, i * 10 FROM generate_series(1, 500) i;
+ALTER TABLE col_tbl11 ADD CONSTRAINT col_tbl11_pk PRIMARY KEY(a);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl11_pk" for table "col_tbl11"
+update col_tbl11 set b = 110 where a = 1;
+delete from col_tbl11 where a = 500;
+SELECT * FROM col_tbl11 where a = 1 or a = 500;
+ a |  b  
+---+-----
+ 1 | 110
+(1 row)
+
+DROP TABLE IF EXISTS col_tbl1;
+CREATE TABLE col_tbl1(a BIGINT, b int, c int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+CREATE INDEX on col_tbl1 using cbtree(a);
+ERROR:  LSM table only supports one index and it must be primary index.
+CREATE INDEX on col_tbl1 using psort(b);
+ERROR:  LSM table only supports one index and it must be primary index.
+INSERT IGNORE INTO col_tbl1 VALUES(5, 500, 50);
+ALTER TABLE col_tbl1 ADD CONSTRAINT col_tbl1_pkey PRIMARY KEY(a, b);
+NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "col_tbl1_pkey" for table "col_tbl1"
+INSERT INTO col_tbl1 VALUES(5,500,500) ON CONFLICT(a, b) DO NOTHING;
+INSERT INTO col_tbl1 VALUES(1, 10, 11), (2, 20, 22), (3, 30, 33), (3, 300, 33);
+UPDATE col_tbl1 SET b = 100 WHERE a = 1;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+UPDATE col_tbl1 SET c = 200 WHERE a = 2;
+UPDATE col_tbl1 SET b = 300 WHERE b = 30;
+ERROR:  duplicate key value violates unique constraint "col_tbl1_pkey"
+DETAIL:  Key (a, b)=(3, 300) already exists.
+DELETE FROM col_tbl1 WHERE a = 1;
+DELETE FROM col_tbl1 WHERE b = 20;
+INSERT INTO col_tbl1 VALUES(1, 10, 11);
+INSERT INTO col_tbl1 VALUES(4, 40, 44);
+INSERT IGNORE INTO col_tbl1 VALUES(4, 400, 44),(4, 40, 44);
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT ON CONSTRAINT col_tbl1_pkey DO UPDATE SET b = b / 10;
+ERROR:  Delete failed, dbid=856157992046776325, bucketid=5, key=0x8000000680000E437FFFFFFFFFFFFBFA800000027FFFFFFFFFFFFFFE, keylen=28, error msg=Resource busy: 
+INSERT INTO col_tbl1 VALUES(4, 400, 440) ON CONFLICT(a,b) DO UPDATE SET b = b / 100;
+INSERT INTO col_tbl1 VALUES(4, 400, 440);
+INSERT INTO col_tbl1 VALUES(7, 70, 77);
+INSERT INTO col_tbl1 VALUES(5, 500, 550) ON DUPLICATE KEY UPDATE c = c / 10;
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_pkey)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+ a 
+---
+ 1
+ 3
+ 3
+ 4
+ 4
+ 4
+ 5
+ 7
+(8 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_a_idx)*/ a  FROM col_tbl1 WHERE a > 0 order by 1;
+ a 
+---
+ 1
+ 3
+ 3
+ 4
+ 4
+ 4
+ 5
+ 7
+(8 rows)
+
+SELECT /*+ indexonlyscan(col_tbl1 col_tbl1_b_idx)*/ b  FROM col_tbl1 WHERE b > 0 order by 1;
+  b  
+-----
+   4
+  10
+  30
+  40
+  70
+ 300
+ 400
+ 500
+(8 rows)
+
+select * from col_tbl1 order by 1,2;
+ a |  b  |  c  
+---+-----+-----
+ 1 |  10 |  11
+ 3 |  30 |  33
+ 3 | 300 |  33
+ 4 |   4 |  44
+ 4 |  40 |  44
+ 4 | 400 | 440
+ 5 | 500 |   5
+ 7 |  70 |  77
+(8 rows)
+
+SET enable_seqscan = on;
+select count(*) from col_tbl1;
+ count 
+-------
+     8
+(1 row)
+
+SET enable_seqscan = off;
+select count(*) from col_tbl1;
+ count 
+-------
+     8
+(1 row)
+
+-- merge
+CREATE TABLE products
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "products_pkey" for table "products"
+INSERT INTO products VALUES (1501, 'vivitar 35mm', 'electrncs'), (1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys'), (1601, 'lamaze', 'toys'), (1666, 'harry potter', 'dvd');
+CREATE TABLE newproducts
+(
+product_id INTEGER,
+product_name VARCHAR2(60),
+category VARCHAR2(60),
+PRIMARY KEY(product_id, product_name)
+) WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)
+DISTRIBUTE BY HASH(product_id) TO GROUP write_group;
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "newproducts_pkey" for table "newproducts"
+INSERT INTO newproducts VALUES (1502, 'olympus camera', 'electrncs'), (1601, 'lamaze', 'toys');
+INSERT INTO newproducts VALUES (1666, 'harry potter', 'toys'), (1700, 'wait interface', 'books');
+MERGE INTO products p   
+USING newproducts np   
+ON (p.product_id = np.product_id)   
+WHEN MATCHED THEN  
+  UPDATE SET p.product_name = np.product_name, p.category = np.category WHERE p.product_name != 'play gym'  
+WHEN NOT MATCHED THEN  
+  INSERT VALUES (np.product_id, np.product_name, np.category) WHERE np.category = 'books';
+INSERT INTO products VALUES(1502, 'olympus is50', 'electrncs');
+INSERT INTO products VALUES (1600, 'play gym', 'toys');
+ERROR:  duplicate key value violates unique constraint "products_pkey"
+DETAIL:  Key (product_id, product_name)=(1600, play gym) already exists.
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+ product_id |  product_name  | category  
+------------+----------------+-----------
+       1501 | vivitar 35mm   | electrncs
+       1502 | olympus camera | electrncs
+       1502 | olympus is50   | electrncs
+       1600 | play gym       | toys
+       1601 | lamaze         | toys
+       1666 | harry potter   | toys
+       1700 | wait interface | books
+(7 rows)
+
+INSERT INTO products VALUES(1502,'olympusis50','electrncs');
+SELECT /*+ indexscan(products products_pkey)*/ * FROM products where product_id > 1000 ORDER BY 1,2;
+ product_id |  product_name  | category  
+------------+----------------+-----------
+       1501 | vivitar 35mm   | electrncs
+       1502 | olympus camera | electrncs
+       1502 | olympusis50    | electrncs
+       1502 | olympus is50   | electrncs
+       1600 | play gym       | toys
+       1601 | lamaze         | toys
+       1666 | harry potter   | toys
+       1700 | wait interface | books
+(8 rows)
+
+create table collatetest(a int, b text collate "de_DE", c int, PRIMARY KEY(a, b))
+WITH (ORIENTATION=COLUMN, ENABLE_HSTORE_OPT=TRUE, ENABLE_DELTA=FALSE, CLSM_MODE=all, COLVERSION=3.0)DISTRIBUTE BY HASH(a);
+NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "collatetest_pkey" for table "collatetest"
+insert into collatetest values(1, 'olympusis50', 1);
+insert into collatetest values(1, 'olympus is50', 2);
+checkpoint;
+-- clean
+DROP SCHEMA clsm_index_dml cascade;
+NOTICE:  drop cascades to 8 other objects
+DETAIL:  drop cascades to table col_tbl2
+drop cascades to table col_tbl3
+drop cascades to table col_tbl10
+drop cascades to table col_tbl11
+drop cascades to table col_tbl1
+drop cascades to table products
+drop cascades to table newproducts
+drop cascades to table collatetest
