@@ -278,18 +278,20 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
       }
       const bool skipped_lock =
           marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
-      if (!skipped_lock) {
-        Status s = TryLock(column_family, key, false /* read_only */,
-                           true /* exclusive */, !assume_tracked,
-                           assume_tracked);
-        if (!s.ok()) {
-          return s;
-        }
-      }
+      // Keep the same semantics as main's GaussdbTxn::Delete: write the delete
+      // straight to the write batch, without taking key locks or validating
+      // against the RocksDB snapshot. The GAUSSDB write policy resolves
+      // write-write conflicts by CSN (validation_csn_ / merge scan barrier),
+      // so snapshot validation here reports this transaction's own already
+      // flushed PutUnlock writes as a false conflict (bare Status::Busy).
       return RecordGDCTDeleteFastPathMarker(column_family, key, gdct_key,
                                             marker_exists, skipped_lock);
     }
-    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
+    }
+    return s;
   });
 }
 
@@ -325,20 +327,18 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
         }
         const bool skipped_lock =
             marker_exists && ShouldSkipDuplicateGDCTDeleteFastPathLocks();
-        if (!skipped_lock) {
-          Status s = TryLock(column_family, key_slice, false /* read_only */,
-                             true /* exclusive */, !assume_tracked,
-                             assume_tracked);
-          if (!s.ok()) {
-            return s;
-          }
-        }
+        // Same semantics as main's GaussdbTxn::Delete: no key lock and no
+        // snapshot validation; conflicts are resolved by CSN.
         return RecordGDCTDeleteFastPathMarker(column_family, key_slice,
                                               gdct_key, marker_exists,
                                               skipped_lock);
       }
     }
-    return TransactionBaseImpl::Delete(column_family, key, assume_tracked);
+    Status s = GetBatchForWrite()->Delete(column_family, key);
+    if (s.ok()) {
+      num_deletes_++;
+    }
+    return s;
   });
 }
 
