@@ -134,6 +134,13 @@ struct EpochEngineMetrics {
   // overlap test, summed over all served scans. Evidence that bound pruning
   // (P4) is active; correctness is covered by the differential tests.
   uint64_t route_local_pruned_files = 0;
+  // Range ops (DeleteRange / kTypeRangeDeletion records) on the epoch CF whose
+  // endpoints did not carry byte-identical GaussDB route keys, i.e. whole
+  // relation and whole database ranges as well as genuine contract
+  // violations. They are served by the generic cross-route fallback (O1), so
+  // this counter measures how often the single-route fast paths were skipped.
+  // See EpochSlabOptions::strict_gaussdb_range_contract.
+  uint64_t range_contract_fallback = 0;
   // ---- route state ----
   uint64_t trust_loss_insert_failure = 0;
   uint64_t trust_loss_dirty_threshold = 0;
@@ -561,6 +568,12 @@ class EpochEngine : public EpochInstallHook {
       metrics_.route_local_pruned_files.fetch_add(n,
                                                    std::memory_order_relaxed);
     }
+  }
+  // O1: a range op was admitted (or considered) although its endpoints did not
+  // share one route key, so the engine serves it with the generic cross-route
+  // fallback.
+  void CountRangeContractFallback() {
+    metrics_.range_contract_fallback.fetch_add(1, std::memory_order_relaxed);
   }
 
   std::shared_ptr<const EpochSnapshot> current_snapshot() const {
@@ -1241,6 +1254,7 @@ class EpochEngine : public EpochInstallHook {
     SampledCounter get_bottom_sst_probes;
     std::atomic<uint64_t> route_local_iter{0};
     std::atomic<uint64_t> route_local_pruned_files{0};
+    std::atomic<uint64_t> range_contract_fallback{0};
     std::atomic<uint64_t> trust_loss_insert_failure{0};
     std::atomic<uint64_t> trust_loss_dirty_threshold{0};
     std::atomic<uint64_t> eviction_count{0};

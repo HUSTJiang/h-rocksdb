@@ -76,6 +76,26 @@ struct EpochSlabOptions {
   // rejected.
   std::shared_ptr<const EpochRouteRouter> route_router;
 
+  // GaussDB range-op contract enforcement (docs/epoch_gaussdb_route_design.md
+  // section 4, O1; docs/epoch_gaussdb_single_table_read_design.md section 5).
+  //
+  // The contract says every range op on the epoch CF stays inside one
+  // (db_id, table_id). Violating it is always *correct* -- the engine's
+  // single-route fast paths verify route-key equality themselves and fall back
+  // to the generic cross-route handling -- it only costs performance. Whole
+  // relation ([P(rel), P(rel+1))) and whole database ([P(db,0), P(db+1,0)))
+  // ranges are legitimate DWS operations that violate the strict letter of the
+  // contract, so the default counts them
+  // (EpochEngineMetrics::range_contract_fallback) and warns once. Set to true
+  // to fail such a write with InvalidArgument instead.
+  //
+  // Independent of this switch, an empty range bound is always rejected on the
+  // epoch CF: the managed CF comparator (GaussDB's packed index comparator) is
+  // undefined for keys shorter than its routed metadata prefix, and the write
+  // path orders the bounds with that comparator before the engine can see
+  // them.
+  bool strict_gaussdb_range_contract = false;
+
   // Stable seeds. 0 means "generate randomly at database creation and
   // persist"; existing databases must reopen with the persisted seed.
   uint64_t path_hash_seed = 0;

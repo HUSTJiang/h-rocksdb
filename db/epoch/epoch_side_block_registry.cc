@@ -178,7 +178,22 @@ Status EpochSideBlockRegistry::FinalizeSections(
 Status EpochSideBlockRegistry::SplitRange(
     uint32_t /*cf_id*/, const Slice& begin, const Slice& end,
     uint64_t sequence, std::vector<RouteSideRangeRecord>* fragments) {
-  if (fragments == nullptr || deps_.user_comparator == nullptr ||
+  if (fragments == nullptr || deps_.user_comparator == nullptr) {
+    return Status::InvalidArgument("route side: invalid range tombstone");
+  }
+  // An empty endpoint denotes an open side and is ordered in the route-key
+  // domain (bytewise) instead of by the CF comparator: the managed CF's
+  // comparator is GaussDB's packed index comparator, which is undefined for
+  // keys shorter than its metadata prefix (it asserts / reads past the end).
+  // The empty slice is the smallest possible bound, so the decision below
+  // stays exact for the open-side convention while no short key ever reaches
+  // the comparator. Tombstones with empty endpoints can still show up in SSTs
+  // ingested from other engines, so this stays reachable even though the write
+  // path rejects empty bounds.
+  if (begin.empty() && end.empty()) {
+    return Status::InvalidArgument("route side: invalid range tombstone");
+  }
+  if (!begin.empty() && !end.empty() &&
       deps_.user_comparator->Compare(begin, end) >= 0) {
     return Status::InvalidArgument("route side: invalid range tombstone");
   }

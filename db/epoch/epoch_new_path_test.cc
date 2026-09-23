@@ -132,11 +132,11 @@ class EpochTestDB : public StackableDB {
   ColumnFamilyHandle* index_;
 };
 
-// Engine-internal tests use generic keys and cross-table range tombstones,
-// which the built-in GaussDB router rejects by design. They run with an
-// explicit custom router that reproduces the legacy full-user-key route rule;
-// the GaussDB-router tests open their own DBs with the default (built-in)
-// router.
+// Engine-internal tests use generic keys and cross-table range tombstones.
+// They run with an explicit custom router that reproduces the legacy
+// full-user-key route rule and does not claim the GaussDB no-cross-route
+// contract, so the O1 check stays inert for them; the GaussDB-router tests
+// open their own DBs with the default (built-in) router.
 class FullKeyRouteRouter final : public EpochRouteRouter {
  public:
   const char* Name() const override { return "test.FullKeyRouteRouter.v1"; }
@@ -3405,6 +3405,215 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
   db.reset();
 }
 
+// ---------------------------------------------------------------------------
+// O1 range-op contract on the GaussDB gate (docs/epoch_gaussdb_route_design.md
+// section 4). DWS expresses a range over the packed [db_id][rel_id] metadata
+// prefix, so its legal ranges rarely carry byte-identical route keys:
+//   * [P(rel), P(rel+1))    deletes one whole relation (DDL / truncate),
+//   * [P(db,0), P(db+1,0))  deletes every relation of one database.
+// Both are accepted (the contract is advisory by default), served by the
+// generic cross-route fallback, and must touch exactly the target key space.
+// Empty bounds are rejected before the CF comparator (GaussDB's packed index
+// comparator is undefined for keys shorter than its metadata prefix) can see
+// them.
+TEST(EpochNewPathTest, GaussdbPackedRangeBoundariesFallBackNotReject) {
+  const std::string path = TestPath("gaussdb_packed_range_fallback");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 5;  // 256 bottom routes
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  IndexTupleLikeComparator::ResetViolations();
+  const epoch::PartitionMap& map = engine->partition_map();
+
+  // Tails behind the 8-byte metadata prefix, including the meta-only key (no
+  // attribute tail at all) and a maximum-byte payload; a tail must never be
+  // able to overturn the metadata order.
+  const std::vector<std::string> tails = {
+      std::string(), std::string("\x00", 1) + "row-0",
+      std::string("\x01", 1) + std::string(24, '\xff'),
+      std::string("\x02", 1)};
+  const uint32_t kDb = 3;
+  const uint32_t kRelA = 9, kRelB = 10, kRelC = 11;
+  const int kPerRelation = static_cast<int>(tails.size());
+  auto LiveCount = [&](uint32_t db_id, uint32_t rel_id) {
+    int live = 0;
+    for (const auto& tail : tails) {
+      const std::string key = GaussdbIndexKey(db_id, rel_id, tail);
+      std::string value;
+      if (db->Get(ReadOptions(), handles[1], key, &value).ok()) {
+        ++live;
+      }
+    }
+    return live;
+  };
+  for (uint32_t rel : {kRelA, kRelB, kRelC}) {
+    for (size_t t = 0; t < tails.size(); ++t) {
+      ASSERT_OK(db->Put(WriteOptions(), handles[1],
+                        GaussdbIndexKey(kDb, rel, tails[t]),
+                        "v-" + std::to_string(rel) + "-" + std::to_string(t)));
+    }
+  }
+  for (size_t t = 0; t < tails.size(); ++t) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1],
+                      GaussdbIndexKey(kDb + 1, kRelA, tails[t]),
+                      "w-" + std::to_string(t)));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  ASSERT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+  EXPECT_EQ(LiveCount(kDb, kRelA), kPerRelation);
+  EXPECT_EQ(LiveCount(kDb + 1, kRelA), kPerRelation);
+
+  // Whole relation: one runtime route, but the route keys differ, so O1
+  // degrades to the fallback instead of rejecting the write.
+  const std::string rel_begin = GaussdbIndexKey(kDb, kRelA, "");
+  const std::string rel_end = GaussdbIndexKey(kDb, kRelB, "");
+  ASSERT_EQ(map.AssignBottom(Slice(rel_begin)),
+            map.AssignBottom(Slice(rel_end)))
+      << "whole-relation range is expected to stay inside one route";
+  const Status rel_status =
+      db->DeleteRange(WriteOptions(), handles[1], rel_begin, rel_end);
+  EXPECT_OK(rel_status) << rel_status.ToString();
+  EXPECT_EQ(LiveCount(kDb, kRelA), 0);
+  EXPECT_EQ(LiveCount(kDb, kRelB), kPerRelation);
+  EXPECT_EQ(LiveCount(kDb, kRelC), kPerRelation);
+  EXPECT_EQ(LiveCount(kDb + 1, kRelA), kPerRelation);
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 1U);
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  EXPECT_EQ(LiveCount(kDb, kRelA), 0);
+  EXPECT_EQ(LiveCount(kDb, kRelB), kPerRelation);
+
+  // Whole database: this one really spans routes, so it also exercises the
+  // generic multi-route path end to end.
+  const std::string db_begin = GaussdbIndexKey(kDb, 0, "");
+  const std::string db_end = GaussdbIndexKey(kDb + 1, 0, "");
+  ASSERT_NE(map.AssignBottom(Slice(db_begin)), map.AssignBottom(Slice(db_end)))
+      << "whole-database range is expected to span routes";
+  const Status db_status =
+      db->DeleteRange(WriteOptions(), handles[1], db_begin, db_end);
+  EXPECT_OK(db_status) << db_status.ToString();
+  EXPECT_EQ(LiveCount(kDb, kRelA), 0);
+  EXPECT_EQ(LiveCount(kDb, kRelB), 0);
+  EXPECT_EQ(LiveCount(kDb, kRelC), 0);
+  EXPECT_EQ(LiveCount(kDb + 1, kRelA), kPerRelation);  // other db untouched
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 2U);
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  EXPECT_EQ(LiveCount(kDb + 1, kRelA), kPerRelation);
+
+  // Degenerate bounds are rejected comparator free and are not counted as
+  // contract fallbacks.
+  const uint64_t violations = IndexTupleLikeComparator::Violations().load();
+  const Status empty_begin =
+      db->DeleteRange(WriteOptions(), handles[1], Slice(), db_end);
+  EXPECT_TRUE(empty_begin.IsInvalidArgument()) << empty_begin.ToString();
+  const Status empty_end =
+      db->DeleteRange(WriteOptions(), handles[1], db_begin, Slice());
+  EXPECT_TRUE(empty_end.IsInvalidArgument()) << empty_end.ToString();
+  const Status empty_both =
+      db->DeleteRange(WriteOptions(), handles[1], Slice(), Slice());
+  EXPECT_TRUE(empty_both.IsInvalidArgument()) << empty_both.ToString();
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), violations);
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 2U);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  // The range tombstones survive flush, compaction and reopen.
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(LiveCount(kDb, kRelA), 0);
+  EXPECT_EQ(LiveCount(kDb, kRelB), 0);
+  EXPECT_EQ(LiveCount(kDb, kRelC), 0);
+  EXPECT_EQ(LiveCount(kDb + 1, kRelA), kPerRelation);
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 0U)
+      << "the counter is per open instance";
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), violations);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
+// The contract stays available as an opt-in fail-fast switch: the ranges the
+// default serves through the fallback are rejected once
+// EpochSlabOptions::strict_gaussdb_range_contract is set, while ranges whose
+// endpoints share the metadata prefix keep working. Both the DB::DeleteRange
+// funnel and the WriteBatch funnel are covered, and a strict rejection is
+// still counted so a refused write is observable.
+TEST(EpochNewPathTest, GaussdbRangeContractStrictModeRejectsCrossRoute) {
+  const std::string path = TestPath("gaussdb_strict_range_contract");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 5;
+  options.epoch_slab_options.strict_gaussdb_range_contract = true;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  IndexTupleLikeComparator::ResetViolations();
+
+  // Same metadata prefix: still a single-route range.
+  ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1],
+                            GaussdbIndexKey(5, 1, "row-2"),
+                            GaussdbIndexKey(5, 1, "row-5")));
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+
+  const std::string rel_begin = GaussdbIndexKey(5, 1, "");
+  const std::string rel_end = GaussdbIndexKey(5, 2, "");
+  const Status rel_status =
+      db->DeleteRange(WriteOptions(), handles[1], rel_begin, rel_end);
+  EXPECT_TRUE(rel_status.IsInvalidArgument()) << rel_status.ToString();
+  EXPECT_NE(rel_status.ToString().find("range op crosses"),
+            std::string::npos);
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 1U);
+
+  // The batch funnel rejects the same record and counts it exactly once.
+  WriteBatch batch;
+  ASSERT_OK(batch.DeleteRange(handles[1], rel_begin, rel_end));
+  const Status batch_status = db->Write(WriteOptions(), &batch);
+  EXPECT_TRUE(batch_status.IsInvalidArgument()) << batch_status.ToString();
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 2U);
+
+  // Empty bounds are rejected regardless of the switch and never counted.
+  const uint64_t violations = IndexTupleLikeComparator::Violations().load();
+  const Status empty_bounds =
+      db->DeleteRange(WriteOptions(), handles[1], Slice(),
+                      GaussdbIndexKey(5, 1, "row-9"));
+  EXPECT_TRUE(empty_bounds.IsInvalidArgument()) << empty_bounds.ToString();
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 2U);
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), violations);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
 // Table-hash routing (docs/epoch_gaussdb_single_table_read_design.md
 // section 4): every key of a table maps to one route, tables spread across
 // the routes, and the persisted config keeps the legacy ordered mode
@@ -3451,10 +3660,115 @@ TEST(EpochNewPathTest, RouteRouterGaussdbTableHashSpreadsTables) {
   EXPECT_NE(hash_config, ordered_config);
 }
 
+// Table-hash routing (docs/epoch_gaussdb_single_table_read_design.md
+// section 4.2): a cross-table range is no longer rejected either; the hash
+// fallback stores the unclipped tombstone on every route, and the delete must
+// still remove exactly the keys inside [begin, end).
+TEST(EpochNewPathTest, GaussdbTableHashCrossTableRangeFallbackIsExact) {
+  const std::string path = TestPath("gaussdb_table_hash_range_fallback");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 3;  // 16 bottom routes
+  options.epoch_slab_options.path_assignment_mode = PathAssignmentMode::kHash;
+  options.epoch_slab_options.route_router =
+      std::make_shared<const TableHashRouteRouter>();
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  const Comparator* cmp = IndexTupleLikeComparator::Get();
+  IndexTupleLikeComparator::ResetViolations();
+
+  std::vector<std::string> keys;
+  for (uint32_t db_id : {0u, 1u}) {
+    for (uint32_t table_id : {0u, 1u}) {
+      for (int row = 0; row < 8; ++row) {
+        keys.push_back(
+            GaussdbIndexKey(db_id, table_id, "row-" + std::to_string(row)));
+      }
+    }
+  }
+  for (const auto& key : keys) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], key, "v-" + key));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  ASSERT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+
+  // The range crosses a (db_id, table_id) boundary: exactly the keys the
+  // comparator places in [begin, end) must disappear.
+  const std::string begin = GaussdbIndexKey(0, 0, "row-2");
+  const std::string end = GaussdbIndexKey(0, 1, "row-5");
+  std::set<std::string> expected_deleted;
+  for (const auto& key : keys) {
+    if (cmp->Compare(key, begin) >= 0 && cmp->Compare(key, end) < 0) {
+      expected_deleted.insert(key);
+    }
+  }
+  EXPECT_FALSE(expected_deleted.empty());
+  const Status status = db->DeleteRange(WriteOptions(), handles[1], begin, end);
+  EXPECT_OK(status) << status.ToString();
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 1U);
+  for (const auto& key : keys) {
+    std::string value;
+    const Status get = db->Get(ReadOptions(), handles[1], key, &value);
+    if (expected_deleted.count(key) != 0) {
+      EXPECT_TRUE(get.IsNotFound()) << key << ": " << get.ToString();
+    } else {
+      EXPECT_OK(get) << key << ": " << get.ToString();
+    }
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  for (const auto& key : keys) {
+    std::string value;
+    const Status get = db->Get(ReadOptions(), handles[1], key, &value);
+    if (expected_deleted.count(key) != 0) {
+      EXPECT_TRUE(get.IsNotFound()) << key << ": " << get.ToString();
+    } else {
+      EXPECT_OK(get) << key << ": " << get.ToString();
+    }
+  }
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  for (const auto& key : keys) {
+    std::string value;
+    const Status get = db->Get(ReadOptions(), handles[1], key, &value);
+    if (expected_deleted.count(key) != 0) {
+      EXPECT_TRUE(get.IsNotFound()) << key << ": " << get.ToString();
+    } else {
+      EXPECT_OK(get) << key << ": " << get.ToString();
+    }
+  }
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
 // End-to-end table-hash route mode on the GaussDB index-CF gate: writes and
 // reads work, range operations inside one table succeed, cross-table range
-// operations are rejected (O1), route sets survive reopen, and switching the
-// router mode fails the persisted-config validation.
+// operations are rejected when the deployment opts into the strict contract
+// (O1; the default serves them through the cross-route fallback, see
+// GaussdbTableHashCrossTableRangeFallbackIsExact), route sets survive reopen,
+// and switching the router mode fails the persisted-config validation.
 TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   const std::string path = TestPath("gaussdb_table_hash_gate");
   Options options = EpochOptions();
@@ -3463,6 +3777,9 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   options.epoch_slab_options.path_assignment_mode = PathAssignmentMode::kHash;
   options.epoch_slab_options.route_router =
       std::make_shared<const TableHashRouteRouter>();
+  // Fail-fast mode: a cross-table range must be refused here instead of being
+  // served by the generic fallback.
+  options.epoch_slab_options.strict_gaussdb_range_contract = true;
   options.create_missing_column_families = true;
   ASSERT_OK(DestroyDB(path, options));
   std::vector<ColumnFamilyDescriptor> cf_descs = {
