@@ -779,6 +779,12 @@ Status DBImpl::Recover(
     }
   }
 
+  if (s.ok() && !read_only) {
+    // Install the Delta runtime before WAL/XLOG replay so GDCT recovery log
+    // records are handled by the same component used at runtime.
+    InitializeHotspotManager();
+  }
+
   if (IsWalWriteToXlog() && recovery_ctx->stream_ != nullptr) {
     return RecoverFromXLOG(recovery_ctx);
   }
@@ -2131,6 +2137,7 @@ IOStatus DBImpl::CreateWAL(uint64_t log_file_num, uint64_t recycle_log_number,
     std::unique_ptr<WritableFileWriter> file_writer = nullptr;
     *new_log = new log::Writer(std::move(file_writer), log_file_num,
                                immutable_db_options_.recycle_log_file_num > 0,
+                               /*file_offset=*/0,
                                immutable_db_options_.manual_wal_flush,
                                immutable_db_options_.wal_compression);
     return IOStatus::OK();
@@ -2169,6 +2176,7 @@ IOStatus DBImpl::CreateWAL(uint64_t log_file_num, uint64_t recycle_log_number,
         tmp_set.Contains(FileType::kWalFile)));
     *new_log = new log::Writer(std::move(file_writer), log_file_num,
                                immutable_db_options_.recycle_log_file_num > 0,
+                               /*file_offset=*/0,
                                immutable_db_options_.manual_wal_flush,
                                immutable_db_options_.wal_compression);
     io_s = (*new_log)->AddCompressionTypeRecord();

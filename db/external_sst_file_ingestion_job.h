@@ -116,6 +116,8 @@ class ExternalSstFileIngestionJob {
   Status Prepare(const std::vector<std::string>& external_files_paths,
                  const std::vector<std::string>& files_checksums,
                  const std::vector<std::string>& files_checksum_func_names,
+                 const std::vector<uint64_t>& expected_file_sizes,
+                 const std::vector<uint32_t>& expected_file_crc32c,
                  const Temperature& file_temperature, uint64_t next_file_number,
                  SuperVersion* sv);
 
@@ -147,12 +149,20 @@ class ExternalSstFileIngestionJob {
   void UpdateStats();
 
   // Cleanup after successful/failed job
-  void Cleanup(const Status& status);
+  // When MANIFEST commit outcome is uncertain, keep DB-local files in place
+  // until reopen can determine whether the edit became durable.
+  void Cleanup(const Status& status,
+               bool preserve_internal_files_for_recovery = false);
 
   VersionEdit* edit() { return &edit_; }
 
   const autovector<IngestedFileInfo>& files_to_ingest() const {
     return files_to_ingest_;
+  }
+
+  const std::vector<std::pair<uint64_t, std::string>>&
+  gdct_file_ref_properties() const {
+    return gdct_file_ref_properties_;
   }
 
   // How many sequence numbers did we consume as part of the ingest job?
@@ -164,7 +174,8 @@ class ExternalSstFileIngestionJob {
   Status GetIngestedFileInfo(const std::string& external_file,
                              uint64_t new_file_number,
                              IngestedFileInfo* file_to_ingest,
-                             SuperVersion* sv);
+                             SuperVersion* sv,
+                             bool verify_plain_sequence_zero_entries = false);
 
   // Assign `file_to_ingest` the appropriate sequence number and the lowest
   // possible level that it can be ingested to according to compaction_style.
@@ -224,6 +235,11 @@ class ExternalSstFileIngestionJob {
   // file_checksum_gen_factory is set, DB will generate checksum each file.
   bool need_generate_file_checksum_{true};
   std::shared_ptr<IOTracer> io_tracer_;
+
+  // Populated only for strict, GDCT-aware ingestion. These blobs are also
+  // represented as file-ref records in edit_ and are used to update the
+  // runtime HotspotManager after the MANIFEST group commits.
+  std::vector<std::pair<uint64_t, std::string>> gdct_file_ref_properties_;
 
   // Below are variables used in (un)registering range for this ingestion job
   //

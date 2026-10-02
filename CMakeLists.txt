@@ -759,6 +759,10 @@ set(SOURCES
         db/write_controller.cc
         db/write_stall_stats.cc
         db/write_thread.cc
+        delta/diag_log.cc
+        delta/hotspot_manager.cc
+        delta/delta_cuid_collector.cc
+        delta/global_delete_count_table.cc
         env/composite_env.cc
         env/env.cc
         env/env_chroot.cc
@@ -929,6 +933,7 @@ set(SOURCES
         utilities/cassandra/format.cc
         utilities/cassandra/merge_operator.cc
         utilities/checkpoint/checkpoint_impl.cc
+        utilities/table_backup/table_backup.cc
         utilities/compaction_filters.cc
         utilities/compaction_filters/remove_emptyvalue_compactionfilter.cc
         utilities/counted_fs.cc
@@ -1512,6 +1517,7 @@ if(WITH_TESTS)
         utilities/cassandra/cassandra_row_merge_test.cc
         utilities/cassandra/cassandra_serialize_test.cc
         utilities/checkpoint/checkpoint_test.cc
+        utilities/table_backup/table_backup_test.cc
         utilities/env_timed_test.cc
         utilities/memory/memory_test.cc
         utilities/merge_operators/string_append/stringappend_test.cc
@@ -1525,6 +1531,9 @@ if(WITH_TESTS)
         utilities/table_properties_collectors/compact_on_deletion_collector_test.cc
         utilities/transactions/optimistic_transaction_test.cc
         utilities/transactions/transaction_test.cc
+        delta/delta_cuid_collector_test.cc
+        delta/global_delete_count_table_test.cc
+        delta/gdct_txn_test.cc
         utilities/transactions/lock/point/point_lock_manager_test.cc
         utilities/transactions/write_committed_transaction_ts_test.cc
         utilities/transactions/write_prepared_transaction_test.cc
@@ -1602,6 +1611,11 @@ if(WITH_BENCHMARK_TOOLS)
     tools/db_bench.cc
     tools/db_bench_tool.cc)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    tools/gdct_simulation_bench.cc)
+  target_link_libraries(gdct_simulation_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}

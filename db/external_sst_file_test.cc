@@ -8,18 +8,74 @@
 
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
+#include "db/table_properties_collector.h"
 #include "file/filename.h"
+#include "file/writable_file_writer.h"
+#include "options/cf_options.h"
 #include "options/options_helper.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/sst_file_reader.h"
 #include "rocksdb/sst_file_writer.h"
+#include "table/sst_file_writer_collectors.h"
+#include "table/table_builder.h"
 #include "test_util/testutil.h"
+#include "util/coding.h"
+#include "util/crc32c.h"
 #include "util/random.h"
 #include "util/thread_guard.h"
 #include "utilities/fault_injection_env.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+class FixedPropertiesCollector : public IntTblPropCollector {
+ public:
+  explicit FixedPropertiesCollector(UserCollectedProperties properties)
+      : properties_(std::move(properties)) {}
+
+  Status InternalAdd(const Slice& /*key*/, const Slice& /*value*/,
+                     uint64_t /*file_size*/) override {
+    return Status::OK();
+  }
+
+  void BlockAdd(uint64_t /*block_uncomp_bytes*/,
+                uint64_t /*block_compressed_bytes_fast*/,
+                uint64_t /*block_compressed_bytes_slow*/) override {}
+
+  Status Finish(UserCollectedProperties* properties) override {
+    properties->insert(properties_.begin(), properties_.end());
+    return Status::OK();
+  }
+
+  const char* Name() const override { return "FixedPropertiesCollector"; }
+
+  UserCollectedProperties GetReadableProperties() const override { return {}; }
+
+ private:
+  UserCollectedProperties properties_;
+};
+
+class FixedPropertiesCollectorFactory : public IntTblPropCollectorFactory {
+ public:
+  explicit FixedPropertiesCollectorFactory(UserCollectedProperties properties)
+      : properties_(std::move(properties)) {}
+
+  IntTblPropCollector* CreateIntTblPropCollector(
+      uint32_t /*column_family_id*/, int /*level_at_creation*/) override {
+    return new FixedPropertiesCollector(properties_);
+  }
+
+  const char* Name() const override {
+    return "FixedPropertiesCollectorFactory";
+  }
+
+ private:
+  UserCollectedProperties properties_;
+};
+
+}  // namespace
 
 // A test environment that can be configured to fail the Link operation.
 class ExternalSSTTestFS : public FileSystemWrapper {
@@ -141,6 +197,49 @@ class ExternalSSTFileTest
       }
     }
     return s;
+  }
+
+  Status GenerateExternalFileWithProperties(
+      const Options& options, const std::string& file_path,
+      UserCollectedProperties properties) {
+    const ImmutableOptions ioptions(options);
+    const MutableCFOptions moptions(options);
+    const InternalKeyComparator internal_comparator(options.comparator);
+
+    const FileOptions file_options{EnvOptions(options)};
+    std::unique_ptr<WritableFileWriter> file_writer;
+    Status status =
+        WritableFileWriter::Create(options.env->GetFileSystem(), file_path,
+                                   file_options, &file_writer, nullptr);
+    if (!status.ok()) {
+      return status;
+    }
+
+    IntTblPropCollectorFactories factories;
+    factories.emplace_back(
+        new FixedPropertiesCollectorFactory(std::move(properties)));
+    std::unique_ptr<TableBuilder> builder(
+        options.table_factory->NewTableBuilder(
+            TableBuilderOptions(
+                ioptions, moptions, internal_comparator, &factories,
+                options.compression, options.compression_opts,
+                TablePropertiesCollectorFactory::Context::kUnknownColumnFamily,
+                /*column_family_name=*/"", /*level=*/-1),
+            file_writer.get()));
+
+    InternalKey key("key", /*sequence=*/0, kTypeValue);
+    builder->Add(key.Encode(), "value");
+    status = builder->status();
+    if (status.ok()) {
+      status = builder->Finish();
+    }
+    if (status.ok()) {
+      status = file_writer->Sync(options.use_fsync);
+    }
+    if (status.ok()) {
+      status = file_writer->Close();
+    }
+    return status;
   }
 
   Status GenerateAndAddExternalFile(
@@ -2838,6 +2937,90 @@ TEST_P(ExternalSSTFileTest,
   delete iter;
 }
 
+TEST_P(ExternalSSTFileTest,
+       PlainSequenceZeroValidationRejectsMiddleNonValuePointRecord) {
+  Options options = CurrentOptions();
+  DestroyAndReopen(options);
+
+  const std::string file_path = sst_files_dir_ + "non_value_middle.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put("a", "value-a"));
+  ASSERT_OK(writer.Delete("b"));
+  ASSERT_OK(writer.Put("c", "value-c"));
+  ASSERT_OK(writer.Finish());
+
+  std::string file_contents;
+  ASSERT_OK(ReadFileToString(env_, file_path, &file_contents));
+
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files.push_back(file_path);
+  arg.options.allow_global_seqno = false;
+  arg.options.allow_blocking_flush = false;
+  arg.options.require_plain_sequence_zero_entries = true;
+  arg.expected_file_sizes.push_back(file_contents.size());
+  arg.expected_file_crc32c.push_back(
+      crc32c::Value(file_contents.data(), file_contents.size()));
+
+  Status status = db_->IngestExternalFiles({arg});
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  ASSERT_TRUE(status.ToString().find("non-value raw point record") !=
+              std::string::npos)
+      << status.ToString();
+
+  // The expected size/CRC binds bytes only. Generic callers that do not opt
+  // into the stricter raw-record contract retain support for sequence-zero
+  // deletes and merges.
+  arg.options.require_plain_sequence_zero_entries = false;
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  ASSERT_EQ("value-a", Get("a"));
+  ASSERT_EQ("NOT_FOUND", Get("b"));
+  ASSERT_EQ("value-c", Get("c"));
+}
+
+TEST_P(ExternalSSTFileTest, RejectsMalformedReservedPropertyLengths) {
+  Options options = CurrentOptions();
+  DestroyAndReopen(options);
+
+  const std::string malformed_version_path =
+      sst_files_dir_ + "malformed_version.sst";
+  std::string version_two;
+  PutFixed32(&version_two, 2);
+  UserCollectedProperties malformed_version_properties{
+      {ExternalSstFilePropertyNames::kVersion, std::string(3, '\0')},
+      {ExternalSstFilePropertyNames::kGlobalSeqno, std::string(8, '\0')},
+  };
+  ASSERT_OK(GenerateExternalFileWithProperties(
+      options, malformed_version_path,
+      std::move(malformed_version_properties)));
+
+  Status status = db_->IngestExternalFile({malformed_version_path},
+                                          IngestExternalFileOptions());
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  ASSERT_TRUE(status.ToString().find("version property has invalid length") !=
+              std::string::npos)
+      << status.ToString();
+
+  const std::string malformed_global_seqno_path =
+      sst_files_dir_ + "malformed_global_seqno.sst";
+  UserCollectedProperties malformed_global_seqno_properties{
+      {ExternalSstFilePropertyNames::kVersion, version_two},
+      {ExternalSstFilePropertyNames::kGlobalSeqno, std::string(7, '\0')},
+  };
+  ASSERT_OK(GenerateExternalFileWithProperties(
+      options, malformed_global_seqno_path,
+      std::move(malformed_global_seqno_properties)));
+
+  status = db_->IngestExternalFile({malformed_global_seqno_path},
+                                   IngestExternalFileOptions());
+  ASSERT_TRUE(status.IsCorruption()) << status.ToString();
+  ASSERT_TRUE(
+      status.ToString().find("global seqno property has invalid length") !=
+      std::string::npos)
+      << status.ToString();
+}
+
 INSTANTIATE_TEST_CASE_P(ExternalSSTFileTest, ExternalSSTFileTest,
                         testing::Values(std::make_tuple(false, false),
                                         std::make_tuple(false, true),
@@ -2857,4 +3040,3 @@ int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
-

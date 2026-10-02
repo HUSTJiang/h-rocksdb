@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "db/builder.h"
+#include "db/delta_l0.h"
+#include "delta/delta_cuid_collector.h"
+#include "delta/hotspot_manager.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
 #include "db/epoch/epoch_engine.h"
@@ -50,6 +53,141 @@
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+// Presents one Delta L0 partition at a time to BuildTable. When the wrapped
+// iterator reaches another partition, it becomes temporarily invalid so the
+// caller can finish the current SST and start the next one.
+class DeltaPartitionedFlushIterator : public InternalIterator {
+ public:
+  DeltaPartitionedFlushIterator(InternalIterator* base_iter,
+                                DeltaL0PartitionDirectory* directory)
+      : base_iter_(base_iter), directory_(directory) {}
+
+  bool Valid() const override { return status_.ok() && valid_; }
+
+  void SeekToFirst() override {
+    status_ = Status::OK();
+    valid_ = false;
+    if (!initialized_) {
+      base_iter_->SeekToFirst();
+      initialized_ = true;
+    }
+    if (!base_iter_->status().ok()) {
+      status_ = base_iter_->status();
+      return;
+    }
+    PrepareCurrentPartition();
+  }
+
+  void SeekToLast() override { SetUnsupported("SeekToLast"); }
+  void Seek(const Slice& /* target */) override { SetUnsupported("Seek"); }
+  void SeekForPrev(const Slice& /* target */) override {
+    SetUnsupported("SeekForPrev");
+  }
+
+  void Next() override {
+    assert(valid_);
+    base_iter_->Next();
+    AdvanceWithinPartition();
+  }
+
+  void Prev() override { SetUnsupported("Prev"); }
+
+  Slice key() const override {
+    assert(valid_);
+    return base_iter_->key();
+  }
+
+  Slice value() const override {
+    assert(valid_);
+    return base_iter_->value();
+  }
+
+  Status status() const override {
+    return status_.ok() ? base_iter_->status() : status_;
+  }
+
+  bool PrepareValue() override { return base_iter_->PrepareValue(); }
+
+  const DeltaL0Partition& current_partition() const {
+    return current_partition_;
+  }
+
+  bool HasPendingData() const {
+    return status_.ok() && base_iter_->Valid();
+  }
+
+ private:
+  void SetUnsupported(const char* operation) {
+    status_ = Status::NotSupported(
+        "DeltaPartitionedFlushIterator", operation);
+    valid_ = false;
+  }
+
+  bool ParseCurrentTableId(uint64_t* tableid) {
+    if (!TryParseDeltaTableIdFromUserKey(ExtractUserKey(base_iter_->key()),
+                                         tableid)) {
+      status_ = Status::InvalidArgument("Invalid Delta user key during flush");
+      valid_ = false;
+      return false;
+    }
+    return true;
+  }
+
+  void PrepareCurrentPartition() {
+    if (!base_iter_->Valid()) {
+      valid_ = false;
+      return;
+    }
+
+    uint64_t tableid = 0;
+    if (!ParseCurrentTableId(&tableid)) {
+      return;
+    }
+    current_partition_ = directory_->LookupAndRegister(tableid);
+    last_tableid_ = tableid;
+    valid_ = true;
+  }
+
+  void AdvanceWithinPartition() {
+    if (!base_iter_->status().ok()) {
+      status_ = base_iter_->status();
+      valid_ = false;
+      return;
+    }
+    if (!base_iter_->Valid()) {
+      valid_ = false;
+      return;
+    }
+
+    uint64_t tableid = 0;
+    if (!ParseCurrentTableId(&tableid)) {
+      return;
+    }
+    if (tableid == last_tableid_) {
+      valid_ = true;
+      return;
+    }
+
+    const DeltaL0Partition key_partition =
+        directory_->LookupAndRegister(tableid);
+    last_tableid_ = tableid;
+    valid_ = key_partition.partition_id == current_partition_.partition_id &&
+             key_partition.generation == current_partition_.generation;
+  }
+
+  InternalIterator* base_iter_;
+  DeltaL0PartitionDirectory* directory_;
+  DeltaL0Partition current_partition_;
+  Status status_;
+  bool initialized_ = false;
+  bool valid_ = false;
+  uint64_t last_tableid_ = 0;
+};
+
+}  // namespace
 
 const char* GetFlushReasonString(FlushReason flush_reason) {
   switch (flush_reason) {
@@ -303,6 +441,8 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     s = Status::ShutdownInProgress("Database shutdown");
   }
 
+  TEST_SYNC_POINT_CALLBACK("FlushJob::GDCT:BeforeInstallResults", &s);
+
   if (!s.ok()) {
     // This failure happened before the memtable commit path could take the
     // epoch delta, so no engine hook will run for it. Reclaim the worker
@@ -329,6 +469,17 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
         !(mempurge_s.ok()) /* write_edit : true if no mempurge happened (or if aborted),
                               but 'false' if mempurge successful: no new min log number
                               or new level 0 file path to write to manifest. */);
+  }
+
+  if (s.ok() && write_manifest_ && meta_.fd.GetFileSize() > 0 &&
+      db_options_.hotspot_manager != nullptr &&
+      db_options_.hotspot_manager->IsDeltaColumnFamily(cfd_->GetName())) {
+    const auto it = table_properties_.user_collected_properties.find(
+        kGDCTCUIDsPropertyKey);
+    if (it != table_properties_.user_collected_properties.end()) {
+      db_options_.hotspot_manager->ApplyNewSSTToGDCT(meta_.fd.GetNumber(),
+                                                      it->second);
+    }
   }
 
   if (s.ok() && file_meta != nullptr) {
@@ -851,6 +1002,8 @@ Status FlushJob::WriteLevel0Table() {
   }
 
   std::vector<BlobFileAddition> blob_file_additions;
+  std::vector<FileMetaData> output_metas;
+  std::vector<std::pair<uint64_t, std::string>> gdct_file_ref_properties;
 
   {
     auto write_hint = cfd_->CalculateSSTWriteHint(0);
@@ -986,36 +1139,135 @@ Status FlushJob::WriteLevel0Table() {
 
       const std::string* const full_history_ts_low =
           (full_history_ts_low_.empty()) ? nullptr : &full_history_ts_low_;
-      TableBuilderOptions tboptions(
-          *cfd_->ioptions(), mutable_cf_options_, cfd_->internal_comparator(),
-          cfd_->int_tbl_prop_collector_factories(), output_compression_,
-          mutable_cf_options_.compression_opts, cfd_->GetID(), cfd_->GetName(),
-          0 /* level */, false /* is_bottommost */,
-          TableFileCreationReason::kFlush, oldest_key_time, current_time,
-          db_id_, db_session_id_, 0 /* target_file_size */,
-          meta_.fd.GetNumber());
       const SequenceNumber job_snapshot_seq =
           job_context_->GetJobSnapshotSequence();
-      s = BuildTable(
-          dbname_, versions_, db_options_, tboptions, file_options_,
-          cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
-          &blob_file_additions, existing_snapshots_,
-          earliest_write_conflict_snapshot_, job_snapshot_seq,
-          snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
-          cfd_->internal_stats(), &io_s, io_tracer_,
-          BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
-          job_context_->job_id, io_priority, &table_properties_, write_hint,
-          full_history_ts_low, blob_callback_, base_, &num_input_entries,
-          &memtable_payload_bytes, &memtable_garbage_bytes,
-          /*write_range_tombstones=*/epoch_ctx_ == nullptr);
-      // TODO: Cleanup io_status in BuildTable and table builders
-      assert(!s.ok() || io_s.ok());
-      io_s.PermitUncheckedError();
-      // With the epoch system the memtable's range tombstones are flushed to
-      // a separate lane SST below; the entry-count verification moves after
-      // that build and adds the lane's entries.
-      if (epoch_ctx_ == nullptr &&
-          num_input_entries != total_num_entries && s.ok()) {
+      const auto record_gdct_file_refs =
+          [&](const FileMetaData& file_meta,
+              const TableProperties& file_table_properties) {
+            if (!cfd_->IsGDCTEnabled()) {
+              return;
+            }
+            const auto it =
+                file_table_properties.user_collected_properties.find(
+                    kGDCTCUIDsPropertyKey);
+            if (it != file_table_properties.user_collected_properties.end()) {
+              gdct_file_ref_properties.emplace_back(file_meta.fd.GetNumber(),
+                                                     it->second);
+            }
+          };
+
+      const bool use_delta_partitioned_flush =
+          cfd_->IsDeltaL0PartitionEnabled() &&
+          cfd_->delta_l0_partition_directory() != nullptr &&
+          range_del_iters.empty();
+      if (use_delta_partitioned_flush) {
+        DeltaPartitionedFlushIterator partitioned_iter(
+            iter.get(), cfd_->delta_l0_partition_directory());
+        uint64_t total_input_entries = 0;
+        uint64_t total_payload_bytes = 0;
+        uint64_t total_garbage_bytes = 0;
+        bool first_output = true;
+
+        while (s.ok()) {
+          FileMetaData file_meta;
+          if (first_output) {
+            file_meta = meta_;
+          } else {
+            file_meta.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
+            file_meta.epoch_number = cfd_->NewEpochNumber();
+          }
+          file_meta.oldest_ancester_time = oldest_ancester_time;
+          file_meta.file_creation_time = current_time;
+
+          TableProperties file_table_properties;
+          uint64_t file_input_entries = 0;
+          uint64_t file_payload_bytes = 0;
+          uint64_t file_garbage_bytes = 0;
+          TableBuilderOptions tboptions(
+              *cfd_->ioptions(), mutable_cf_options_,
+              cfd_->internal_comparator(),
+              cfd_->int_tbl_prop_collector_factories(), output_compression_,
+              mutable_cf_options_.compression_opts, cfd_->GetID(),
+              cfd_->GetName(), 0 /* level */, false /* is_bottommost */,
+              TableFileCreationReason::kFlush, oldest_key_time, current_time,
+              db_id_, db_session_id_, 0 /* target_file_size */,
+              file_meta.fd.GetNumber());
+          s = BuildTable(
+              dbname_, versions_, db_options_, tboptions, file_options_,
+              cfd_->table_cache(), &partitioned_iter,
+              {} /* range_del_iters */, &file_meta, &blob_file_additions,
+              existing_snapshots_, earliest_write_conflict_snapshot_,
+              job_snapshot_seq, snapshot_checker_,
+              mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
+              &io_s, io_tracer_, BlobFileCreationReason::kFlush,
+              seqno_to_time_mapping_, event_logger_, job_context_->job_id,
+              io_priority, &file_table_properties, write_hint,
+              full_history_ts_low, blob_callback_, base_, &file_input_entries,
+              &file_payload_bytes, &file_garbage_bytes);
+          assert(!s.ok() || io_s.ok());
+          io_s.PermitUncheckedError();
+          if (!s.ok()) {
+            break;
+          }
+
+          total_input_entries += file_input_entries;
+          total_payload_bytes += file_payload_bytes;
+          total_garbage_bytes += file_garbage_bytes;
+          if (file_meta.fd.GetFileSize() > 0) {
+            MaybePopulateDeltaL0FileMeta(cfd_->GetName(), 0,
+                                         /* enable_delta_l0_partition */ true,
+                                         &file_meta);
+            if (file_meta.delta_l0_meta.valid) {
+              file_meta.delta_l0_meta.partition_id =
+                  partitioned_iter.current_partition().partition_id;
+              file_meta.delta_l0_meta.partition_generation =
+                  partitioned_iter.current_partition().generation;
+            }
+            record_gdct_file_refs(file_meta, file_table_properties);
+            output_metas.emplace_back(file_meta);
+            if (first_output) {
+              meta_ = file_meta;
+              table_properties_ = file_table_properties;
+            }
+            first_output = false;
+          }
+
+          if (!partitioned_iter.HasPendingData()) {
+            break;
+          }
+        }
+        num_input_entries = total_input_entries;
+        memtable_payload_bytes = total_payload_bytes;
+        memtable_garbage_bytes = total_garbage_bytes;
+      } else {
+        TableBuilderOptions tboptions(
+            *cfd_->ioptions(), mutable_cf_options_,
+            cfd_->internal_comparator(), cfd_->int_tbl_prop_collector_factories(),
+            output_compression_, mutable_cf_options_.compression_opts,
+            cfd_->GetID(), cfd_->GetName(), 0 /* level */,
+            false /* is_bottommost */, TableFileCreationReason::kFlush,
+            oldest_key_time, current_time, db_id_, db_session_id_,
+            0 /* target_file_size */, meta_.fd.GetNumber());
+        s = BuildTable(
+            dbname_, versions_, db_options_, tboptions, file_options_,
+            cfd_->table_cache(), iter.get(), std::move(range_del_iters),
+            &meta_, &blob_file_additions, existing_snapshots_,
+            earliest_write_conflict_snapshot_, job_snapshot_seq,
+            snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+            cfd_->internal_stats(), &io_s, io_tracer_,
+            BlobFileCreationReason::kFlush, seqno_to_time_mapping_,
+            event_logger_, job_context_->job_id, io_priority,
+            &table_properties_, write_hint, full_history_ts_low, blob_callback_,
+            base_, &num_input_entries, &memtable_payload_bytes,
+            &memtable_garbage_bytes);
+        assert(!s.ok() || io_s.ok());
+        io_s.PermitUncheckedError();
+        if (s.ok() && meta_.fd.GetFileSize() > 0) {
+          record_gdct_file_refs(meta_, table_properties_);
+          output_metas.emplace_back(meta_);
+        }
+      }
+      if (num_input_entries != total_num_entries && s.ok()) {
         std::string msg = "Expected " + std::to_string(total_num_entries) +
                           " entries in memtables, but read " +
                           std::to_string(num_input_entries);
@@ -1026,7 +1278,7 @@ Status FlushJob::WriteLevel0Table() {
           s = Status::Corruption(msg);
         }
       }
-      if (tboptions.reason == TableFileCreationReason::kFlush) {
+      if (s.ok()) {
         TEST_SYNC_POINT("DBImpl::FlushJob:Flush");
         RecordTick(stats_, MEMTABLE_PAYLOAD_BYTES_AT_FLUSH,
                    memtable_payload_bytes);
@@ -1062,27 +1314,34 @@ Status FlushJob::WriteLevel0Table() {
   }
   base_->Unref();
 
-  // Note that if file_size is zero, the file has been deleted and
-  // should not be added to the manifest.
-  const bool has_output = meta_.fd.GetFileSize() > 0;
+  const bool has_output = !output_metas.empty();
 
   if (s.ok() && has_output && epoch_ctx_ == nullptr) {
     TEST_SYNC_POINT("DBImpl::FlushJob:SSTFileCreated");
-    // if we have more than 1 background thread, then we cannot
-    // insert files directly into higher levels because some other
-    // threads could be concurrently producing compacted files for
-    // that key range.
-    // Add file to L0
-    edit_->AddFile(0 /* level */, meta_.fd.GetNumber(), meta_.fd.GetPathId(),
-                   meta_.fd.GetFileSize(), meta_.smallest, meta_.largest,
-                   meta_.fd.smallest_seqno, meta_.fd.largest_seqno,
-                   meta_.fd.non_zero_smallest_seqno,
-                   meta_.marked_for_compaction, meta_.temperature,
-                   meta_.oldest_blob_file_number, meta_.oldest_ancester_time,
-                   meta_.file_creation_time, meta_.epoch_number,
-                   meta_.file_checksum, meta_.file_checksum_func_name,
-                   meta_.unique_id, meta_.compensated_range_deletion_size);
+    for (const FileMetaData& output_meta : output_metas) {
+      edit_->AddFile(0 /* level */, output_meta);
+    }
     edit_->SetBlobFileAdditions(std::move(blob_file_additions));
+    DeltaL0PartitionDirectory* const directory =
+        cfd_->delta_l0_partition_directory();
+    const VersionStorageInfo* const vstorage =
+        cfd_->current() == nullptr ? nullptr : cfd_->current()->storage_info();
+    Slice persisted_snapshot;
+    if (vstorage != nullptr && vstorage->HasDeltaL0PartitionSnapshot()) {
+      persisted_snapshot = Slice(vstorage->GetDeltaL0PartitionSnapshot());
+    }
+    if (directory != nullptr && directory->NeedsSnapshotPersist(
+                                  persisted_snapshot)) {
+      edit_->SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
+    }
+    for (const auto& [file_number, property] : gdct_file_ref_properties) {
+      std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
+      for (const auto& ref : DeserializeGDCTSSTFileRefs(property)) {
+        cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
+      }
+      edit_->AddGDCTFileRefDelta(file_number, GDCTFileRefDeltaOp::kAdd,
+                                 std::move(cuid_min_seqs));
+    }
   }
   // Piggyback FlushJobInfo on the first first flushed memtable.
   mems_[0]->SetFlushJobInfo(GetFlushJobInfo());

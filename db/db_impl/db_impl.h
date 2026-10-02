@@ -77,6 +77,7 @@ class ArenaWrappedDBIter;
 class InMemoryStatsHistoryIterator;
 class MemTable;
 class PersistentStatsHistoryIterator;
+class HotspotManager;
 class TableCache;
 
 namespace epoch {
@@ -634,6 +635,11 @@ class DBImpl : public DB {
 
   // ---- End of implementations of the DB interface ----
   SystemClock* GetSystemClock() const;
+
+  HotspotManager* GetHotspotManager() const {
+    return hotspot_manager_.get();
+  }
+  Status ApplyGDCTManifestEdit(ColumnFamilyData* cfd, VersionEdit* edit);
 
   struct GetImplOptions {
     ColumnFamilyHandle* column_family = nullptr;
@@ -1507,6 +1513,7 @@ class DBImpl : public DB {
   Env* const env_;
   std::shared_ptr<IOTracer> io_tracer_;
   const ImmutableDBOptions immutable_db_options_;
+  std::shared_ptr<HotspotManager> hotspot_manager_;
   FileSystemPtr fs_;
   MutableDBOptions mutable_db_options_;
   Statistics* stats_;
@@ -1905,12 +1912,18 @@ class DBImpl : public DB {
   struct PurgeFileInfo {
     std::string fname;
     std::string dir_to_sync;
+    std::string gdct_cuid_blob;
     FileType type;
     uint64_t number;
     int job_id;
-    PurgeFileInfo(std::string fn, std::string d, FileType t, uint64_t num,
-                  int jid)
-        : fname(fn), dir_to_sync(d), type(t), number(num), job_id(jid) {}
+    PurgeFileInfo(std::string fn, std::string d, std::string gdct_blob,
+                  FileType t, uint64_t num, int jid)
+        : fname(std::move(fn)),
+          dir_to_sync(std::move(d)),
+          gdct_cuid_blob(std::move(gdct_blob)),
+          type(t),
+          number(num),
+          job_id(jid) {}
   };
 
   // Argument required by background flush thread.
@@ -2035,9 +2048,9 @@ class DBImpl : public DB {
   // Delete any unneeded files and stale in-memory entries.
   void DeleteObsoleteFiles();
   // Delete obsolete files and log status and information of file deletion
-  void DeleteObsoleteFileImpl(int job_id, const std::string& fname,
-                              const std::string& path_to_sync, FileType type,
-                              uint64_t number);
+  Status DeleteObsoleteFileImpl(int job_id, const std::string& fname,
+                                const std::string& path_to_sync,
+                                FileType type, uint64_t number);
 
   // Background process needs to call
   //     auto x = CaptureCurrentFileNumberInPendingOutputs()
@@ -2336,8 +2349,16 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   void ScheduleFlushRetry(ColumnFamilyData* cfd);
 
   void SchedulePendingCompaction(ColumnFamilyData* cfd);
+  void InitializeHotspotManager();
+  static void BGWorkDelta(void* arg);
+  static void BGWorkDeltaRequest(void* arg);
+  void BackgroundDeltaWork();
+  void BackgroundDeltaRequest();
+  void RequestDeltaWork();
+  void MaybeScheduleDeltaWork();
   void SchedulePendingPurge(std::string fname, std::string dir_to_sync,
-                            FileType type, uint64_t number, int job_id);
+                            FileType type, uint64_t number, int job_id,
+                            std::string gdct_cuid_blob = std::string());
   static void BGWorkCompaction(void* arg);
   // Runs a pre-chosen universal compaction involving bottom level in a
   // separate, bottom-pri thread pool.
@@ -2804,6 +2825,9 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // invariant(column family present in compaction_queue_ <==>
   // ColumnFamilyData::pending_compaction_ == true)
   std::deque<ColumnFamilyData*> compaction_queue_;
+
+  int bg_delta_scheduled_ = 0;
+  std::atomic<bool> bg_delta_request_scheduled_{false};
 
   // A map to store file numbers and filenames of the files to be purged
   std::unordered_map<uint64_t, PurgeFileInfo> purge_files_;

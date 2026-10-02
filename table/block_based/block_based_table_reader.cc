@@ -446,16 +446,19 @@ Status GetGlobalSequenceNumber(const TableProperties& table_properties,
     return Status::OK();
   }
 
+  if (version_pos->second.size() != sizeof(uint32_t)) {
+    return Status::Corruption(
+        "External sst file version property has invalid length");
+  }
   uint32_t version = DecodeFixed32(version_pos->second.c_str());
   if (version < 2) {
-    if (seqno_pos != props.end() || version != 1) {
-      std::array<char, 200> msg_buf;
-      // This is a v1 external sst file, global_seqno is not supported.
-      snprintf(msg_buf.data(), msg_buf.max_size(),
-               "An external sst file with version %u have global seqno "
-               "property with value %s",
-               version, seqno_pos->second.c_str());
-      return Status::Corruption(msg_buf.data());
+    if (version != 1) {
+      return Status::Corruption(
+          "External sst file version property is invalid");
+    }
+    if (seqno_pos != props.end()) {
+      return Status::Corruption(
+          "External sst file version 1 has a global seqno property");
     }
     return Status::OK();
   }
@@ -465,6 +468,10 @@ Status GetGlobalSequenceNumber(const TableProperties& table_properties,
   // SST is external.
   SequenceNumber global_seqno(0);
   if (seqno_pos != props.end()) {
+    if (seqno_pos->second.size() != sizeof(uint64_t)) {
+      return Status::Corruption(
+          "External sst file global seqno property has invalid length");
+    }
     global_seqno = DecodeFixed64(seqno_pos->second.c_str());
   }
   // SstTableReader open table reader with kMaxSequenceNumber as largest_seqno

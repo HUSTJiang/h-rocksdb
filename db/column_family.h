@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
+#include "delta/global_delete_count_table.h"
 #include "db/memtable_list.h"
 #include "db/table_cache.h"
 #include "db/table_properties_collector.h"
@@ -48,6 +49,8 @@ class InstrumentedMutexLock;
 struct SuperVersionContext;
 class BlobFileCache;
 class BlobSource;
+class VersionEdit;
+class DeltaL0PartitionDirectory;
 
 namespace epoch {
 class EpochSnapshot;
@@ -559,6 +562,27 @@ class ColumnFamilyData {
 
   SequenceNumber GetFirstMemtableSequenceNumber() const;
 
+  bool IsDeltaColumnFamily() const;
+  bool IsDeltaL0PartitionEnabled() const;
+  bool IsGDCTEnabled() const;
+  DeltaL0PartitionDirectory* delta_l0_partition_directory() {
+    return delta_l0_partition_directory_.get();
+  }
+  const DeltaL0PartitionDirectory* delta_l0_partition_directory() const {
+    return delta_l0_partition_directory_.get();
+  }
+  void RecoverDeltaL0PartitionDirectory();
+
+  // GDCT state belongs to the delta column family so MANIFEST replay can
+  // rebuild it before delta runtime services start.
+  GlobalDeleteCountTable* gdct_manifest_table() {
+    return gdct_manifest_table_.get();
+  }
+  const GlobalDeleteCountTable* gdct_manifest_table() const {
+    return gdct_manifest_table_.get();
+  }
+  Status ApplyGDCTManifestRecords(const VersionEdit& edit);
+
   static const uint32_t kDummyColumnFamilyDataId;
 
   // Keep track of whether the mempurge feature was ever used.
@@ -685,6 +709,9 @@ class ColumnFamilyData {
   bool mempurge_used_;
 
   std::atomic<uint64_t> next_epoch_number_;
+
+  std::unique_ptr<DeltaL0PartitionDirectory> delta_l0_partition_directory_;
+  std::unique_ptr<GlobalDeleteCountTable> gdct_manifest_table_;
 };
 
 // ColumnFamilySet has interesting thread-safety requirements

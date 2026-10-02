@@ -123,6 +123,17 @@ struct RangePtr {
 // empty (no checksum information is provided for ingestion). Otherwise,
 // their sizes should be the same as external_files. The file order should
 // be the same in three vectors and guaranteed by the caller.
+//
+// expected_file_sizes and expected_file_crc32c provide an optional integrity
+// binding for callers that validated external files before ingestion. They
+// must either both be empty or both match external_files in size. RocksDB
+// verifies them against the private copy inside the DB, closing the gap in
+// which an external path could change between caller validation and copying.
+// This verification is incompatible with move_files because a linked file is
+// not an immutable private copy. CRC32C detects accidental replacement; it is
+// not a cryptographic authenticity check. Expected integrity does not impose
+// point-record content semantics; use
+// IngestExternalFileOptions::require_plain_sequence_zero_entries for that.
 // Note that, we assume the temperatures of this batch of files to be
 // ingested are the same.
 struct IngestExternalFileArg {
@@ -132,6 +143,8 @@ struct IngestExternalFileArg {
   std::vector<std::string> files_checksums;
   std::vector<std::string> files_checksum_func_names;
   Temperature file_temperature = Temperature::kUnknown;
+  std::vector<uint64_t> expected_file_sizes;
+  std::vector<uint32_t> expected_file_crc32c;
 };
 
 struct GetMergeOperandsOptions {
@@ -957,6 +970,10 @@ class DB {
     //  "rocksdb.cf-file-histogram" - print out how many file reads to every
     //      level, as well as the histogram of latency of single requests.
     static const std::string kCFFileHistogram;
+
+    // "rocksdb.delta-l0-stats" - returns Delta column-family specific L0
+    // partition observability as a multi-line string or a map property.
+    static const std::string kDeltaL0Stats;
 
     // "rocksdb.cf-write-stall-stats" - returns a multi-line string or
     //      map with statistics on CF-scope write stalls for a given CF

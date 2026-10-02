@@ -13,6 +13,7 @@
 #include <limits>
 #include <string>
 
+#include "delta/hotspot_manager.h"
 #include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
@@ -93,6 +94,17 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
   status_.PermitUncheckedError();
   assert(timestamp_size_ ==
          user_comparator_.user_comparator()->timestamp_size());
+  if (db_impl_ != nullptr && cfd_ != nullptr) {
+    hotspot_manager_ = db_impl_->GetHotspotManager();
+    if (hotspot_manager_ != nullptr &&
+        hotspot_manager_->IsDeltaColumnFamily(cfd_->GetName())) {
+      delta_visibility_enabled_ = true;
+      delta_snap_csn_ =
+          read_options.snapshot_csn == kInvalidCsn
+              ? 0
+              : static_cast<uint64_t>(read_options.snapshot_csn);
+    }
+  }
 }
 
 Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
@@ -326,7 +338,8 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
                                          ikey_.user_key, timestamp_size_)
                                    : Slice();
     bool more_recent = false;
-    if (IsVisible(ikey_.sequence, ts, &more_recent)) {
+    if (IsVisible(StripTimestampFromUserKey(ikey_.user_key, timestamp_size_),
+                  ikey_.sequence, ts, &more_recent)) {
       // If the previous entry is of seqnum 0, the current entry will not
       // possibly be skipped. This condition can potentially be relaxed to
       // prev_key.seq <= ikey_.sequence. We are cautious because it will be more
@@ -852,7 +865,9 @@ bool DBIter::FindValueForCurrentKey() {
                  timestamp_size_);
     }
 
-    bool visible = IsVisible(ikey.sequence, ts);
+    bool visible =
+        IsVisible(StripTimestampFromUserKey(ikey.user_key, timestamp_size_),
+                  ikey.sequence, ts);
     if (!visible &&
         (timestamp_lb_ == nullptr ||
          user_comparator_.CompareTimestamp(ts, *timestamp_ub_) > 0)) {
@@ -1107,7 +1122,8 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
       return true;
     }
 
-    if (IsVisible(ikey.sequence, ts)) {
+    if (IsVisible(StripTimestampFromUserKey(ikey.user_key, timestamp_size_),
+                  ikey.sequence, ts)) {
       break;
     }
 
@@ -1330,7 +1346,8 @@ bool DBIter::FindUserKeyBeforeSavedKey() {
       ts = Slice(ikey.user_key.data() + ikey.user_key.size() - timestamp_size_,
                  timestamp_size_);
     }
-    if (!IsVisible(ikey.sequence, ts)) {
+    if (!IsVisible(StripTimestampFromUserKey(ikey.user_key, timestamp_size_),
+                   ikey.sequence, ts)) {
       PERF_COUNTER_ADD(internal_recent_skipped_count, 1);
     } else {
       PERF_COUNTER_ADD(internal_key_skipped_count, 1);
@@ -1381,7 +1398,15 @@ bool DBIter::TooManyInternalKeysSkipped(bool increment) {
   return false;
 }
 
-bool DBIter::IsVisible(SequenceNumber sequence, const Slice& ts,
+bool DBIter::IsDeltaVisible(const Slice& user_key_without_ts,
+                            SequenceNumber sequence) const {
+  return !delta_visibility_enabled_ || hotspot_manager_ == nullptr ||
+         !hotspot_manager_->ShouldHideForRead(user_key_without_ts, sequence,
+                                              delta_snap_csn_);
+}
+
+bool DBIter::IsVisible(const Slice& user_key_without_ts,
+                       SequenceNumber sequence, const Slice& ts,
                        bool* more_recent) {
   // Remember that comparator orders preceding timestamp as larger.
   // TODO(yanqin): support timestamp in read_callback_.
@@ -1398,7 +1423,8 @@ bool DBIter::IsVisible(SequenceNumber sequence, const Slice& ts,
   if (more_recent) {
     *more_recent = !visible_by_seq;
   }
-  return visible_by_seq && visible_by_ts;
+  return visible_by_seq && visible_by_ts &&
+         IsDeltaVisible(user_key_without_ts, sequence);
 }
 
 void DBIter::SetSavedKeyToSeekTarget(const Slice& target) {
