@@ -591,8 +591,8 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
     if (!cfd->IsDeltaColumnFamily()) {
       snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
+      command_seq = txn->GetSnapshot()->GetSequenceNumber();
     }
-    command_seq = txn->GetSnapshot()->GetSequenceNumber();
   }
 
   auto* state =

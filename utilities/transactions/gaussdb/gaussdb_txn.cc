@@ -1216,7 +1216,9 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   SequenceNumber command_seq = snap_seq;
-  if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+  auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  if (!cfd->IsDeltaColumnFamily() && GetSnapshot() != NULL &&
+      options.snapshot_csn != COMMITSEQNO_INVALID) {
     command_seq = snapshot_->GetSequenceNumber();
   }
 
@@ -1251,7 +1253,9 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
   SequenceNumber command_seq = snap_seq;
-  if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+  auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  if (!cfd->IsDeltaColumnFamily() && GetSnapshot() != NULL &&
+      options.snapshot_csn != COMMITSEQNO_INVALID) {
     command_seq = snapshot_->GetSequenceNumber();
   }
 

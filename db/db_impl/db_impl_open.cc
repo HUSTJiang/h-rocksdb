@@ -743,6 +743,12 @@ Status DBImpl::Recover(
     }
   }
 
+  if (s.ok() && !read_only) {
+    // Install the Delta runtime before WAL/XLOG replay so GDCT recovery log
+    // records are handled by the same component used at runtime.
+    InitializeHotspotManager();
+  }
+
   // Epoch-Slab engine (docs/hash_slab.md): created before WAL recovery so
   // replayed memtables flush under epoch control. Without the GaussDB route
   // gate the engine manages the default column family. With the gate it
@@ -758,12 +764,6 @@ Status DBImpl::Recover(
         return s;
       }
     }
-  }
-
-  if (s.ok() && !read_only) {
-    // Install the Delta runtime before WAL/XLOG replay so GDCT recovery log
-    // records are handled by the same component used at runtime.
-    InitializeHotspotManager();
   }
 
   if (IsWalWriteToXlog() && recovery_ctx->stream_ != nullptr) {
