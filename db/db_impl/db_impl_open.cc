@@ -1624,8 +1624,11 @@ Status DBImpl::ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *
   }
   if (status.ok()) {
     SequenceNumber batch_seq = WriteBatchInternal::Sequence(&batch);
-    ROCKS_LOG_INFO(immutable_db_options_.info_log, "ReplayRecord: lsn=%" PRIu64 " batch_seq=%" PRIu64 "next_seqeunce=%" PRIu64,
-      lsn, batch_seq, next_sequence);
+    ROCKS_LOG_INFO(
+        immutable_db_options_.info_log,
+        "ReplayRecord: lsn=%" PRIu64 " batch_seq=%" PRIu64
+        " next_sequence=%" PRIu64,
+        lsn, batch_seq, next_sequence == nullptr ? 0 : *next_sequence);
     bool has_valid_writes = false;
     status =
         WriteBatchInternal::InsertInto(

@@ -137,7 +137,8 @@ enum NewFileCustomTag : uint32_t {
   kEpochNumber = 13,
   kCompensatedRangeDeletionSize = 14,
   kEpochLogicalLevel = 15,
-  kEpochLogicalPartition = 16,
+  // 16-19 are used by the Delta L0 partition tags below.
+  kEpochLogicalPartition = 20,
   kDeltaL0PartitionId = 16,
   kDeltaL0PartitionGeneration = 17,
   kDeltaL0TableIdMin = 18,

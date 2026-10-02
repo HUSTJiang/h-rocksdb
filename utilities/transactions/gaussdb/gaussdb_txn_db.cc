@@ -460,7 +460,7 @@ struct GaussdbTxnDB::IteratorState {
                  txn->GetUnpreparedSequenceNumbers()) {}
   IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn)
-      : callback(txn_db, sequence, csn, oldest_lsn,
+      : callback(txn_db, sequence, sequence, csn, oldest_lsn,
                  EmptyUnpreparedSeqs()) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
