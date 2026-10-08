@@ -34,6 +34,37 @@ Slice PrefixOf(const Slice& key, uint32_t n) {
 
 // Trailing extension marker of the optional route-router identity block.
 constexpr uint32_t kRouteRouterExtensionMagic = 0x52525045;  // "EPRR"
+
+// Immediate bytewise successor of `begin`: the smallest byte string strictly
+// greater than every key that starts with `begin`. It increments the last byte
+// that is not 0xFF and drops the cleared 0xFF tail. Both the truncated form
+// and the same-length zero-padded form are accepted: DWS produces the
+// whole-relation upper bound with KVPack's `Successor` (see
+// IndexMetaBinpacker::PackRange(RelFileNode) -> IndexBinpacking::operator++),
+// whose carry representation is not observable here for keys that fit the
+// packed metadata prefix.
+bool IsImmediateSuccessor(const Slice& begin, const Slice& end) {
+  if (begin.empty() || end.empty()) {
+    return false;
+  }
+  size_t keep = begin.size();
+  while (keep > 0 &&
+         static_cast<unsigned char>(begin[keep - 1]) == 0xFF) {
+    --keep;
+  }
+  if (keep == 0) {
+    return false;  // all 0xFF: no bytewise successor exists
+  }
+  std::string truncated(begin.data(), keep);
+  truncated[keep - 1] = static_cast<char>(
+      static_cast<unsigned char>(truncated[keep - 1]) + 1);
+  if (end == Slice(truncated)) {
+    return true;
+  }
+  std::string padded = truncated;
+  padded.append(begin.size() - keep, '\0');
+  return end == Slice(padded);
+}
 }  // namespace
 
 Slice PartitionMap::ExtractPrefix(const Slice& user_key) const {
@@ -207,11 +238,27 @@ bool PartitionMap::SingleRouteRange(const Slice& begin, const Slice& end,
   // RouteKeyFor() returns thread-local scratch; copy before the second call.
   const std::string begin_route = RouteKeyFor(begin).ToString();
   const std::string end_route = RouteKeyFor(end).ToString();
-  if (begin_route != end_route) {
-    return false;
+  if (begin_route == end_route) {
+    *route = AssignBottom(begin);
+    return true;
   }
-  *route = AssignBottom(begin);
-  return true;
+  // Whole-relation packed range [P, P+1): DWS packs the relation's metadata
+  // prefix as the lower bound and its immediate bytewise successor as the
+  // exclusive upper bound (KVPack / IndexMetaBinpacker::PackRange; the
+  // 2026-09-23 truncate incident used start=...05DB end=...05DC, both 8
+  // bytes). `begin == begin_route` proves the lower bound is exactly the
+  // router's route key, so every key of [P, P+1) starts with P (shorter keys
+  // sort below it), carries the same route key and therefore routes to
+  // AssignBottom(P): one route, no cross-route fallback. The whole-database
+  // PackRange(Oid) advances only the db field (P(db,0) -> P(db+1,0)), which
+  // is not the immediate successor of the 8-byte prefix, so it keeps the
+  // conservative multi-route handling.
+  if (begin.size() == begin_route.size() && begin == Slice(begin_route) &&
+      IsImmediateSuccessor(begin, end)) {
+    *route = AssignBottom(begin);
+    return true;
+  }
+  return false;
 }
 
 uint64_t PartitionMap::StagePartitionCount(uint32_t stage) const {

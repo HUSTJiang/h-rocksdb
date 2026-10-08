@@ -90,9 +90,11 @@ class PartitionMap {
   // Single-route range probe for the GaussDB no-cross-table contract
   // (docs/epoch_gaussdb_single_table_read_design.md section 5). Returns true
   // and writes the unique route when the router declares
-  // range_ops_are_single_route() and both endpoints carry byte-identical
-  // route keys (same (db_id, table_id)). Callers treat false as "use the
-  // generic cross-route fallback".
+  // range_ops_are_single_route() and the range is covered by one route key:
+  // either both endpoints carry byte-identical route keys (same
+  // (db_id, table_id)), or the range is the packed whole-relation shape
+  // [P, P+1) where P is exactly the lower endpoint's route key. Callers treat
+  // false as "use the generic cross-route fallback".
   bool SingleRouteRange(const Slice& begin, const Slice& end,
                         uint64_t* route) const;
 

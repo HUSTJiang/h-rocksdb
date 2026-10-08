@@ -150,13 +150,16 @@ subcompaction"、leaf 不做 key-range 排序（`HashRoutingFallsBackToSinglePas
 - `DBImpl::ValidateEpochGaussdbRange`（db/db_impl/db_impl_write.cc）在 epoch 引擎
   存在、`range_ops_are_single_route()` 为 true、且作用 CF 是托管 CF 时，校验
   `RouteKeyFor(begin)` 与 `RouteKeyFor(end)` 的字节相等（同一表，含短键补零
-  语义）。调用点：`DBImpl::DeleteRange` 两个重载（入口预检）与 `WriteImpl` 的
-  batch 扫描（覆盖直接构造 `kTypeRangeDeletion` 的 `WriteBatch`）。
+  语义），或整表打包形态 `[P(rel), P(rel)+1)`（下界恰为 route key、上界为其
+  直接字节后继；`PartitionMap::SingleRouteRange`）。调用点：`DBImpl::DeleteRange`
+  两个重载（入口预检）与 `WriteImpl` 的 batch 扫描（覆盖直接构造
+  `kTypeRangeDeletion` 的 `WriteBatch`）。
 - 不满足时**默认不拒绝**：计数 `EpochEngineMetrics::range_contract_fallback` +
-  告警一次，然后由 S1 的保守回退路径服务该范围。整表 `[P(rel),P(rel+1))` 与整库
-  `[P(db,0),P(db+1,0))` 这两类 DWS 正常操作必然落在这一支
+  告警一次，然后由 S1 的保守回退路径服务该范围。整表 `[P(rel),P(rel+1))`
+  已按单 route 快路径处理；真正落在这一支的是整库
+  `[P(db,0),P(db+1,0))` 与其它跨表范围
   （`docs/epoch_gaussdb_route_design.md` §12 记录了把它们误判为违约导致 DWS
-  check 失败的现场）。
+  check 失败的现场，后续又把整表形态收敛进单 route 快路径）。
 - `EpochSlabOptions::strict_gaussdb_range_contract=true` 恢复 fail fast：
   返回 `InvalidArgument("epoch gaussdb: range op crosses (db_id, table_id)")`。
 - 空边界（`begin`/`end` 为空）在两种模式下都返回

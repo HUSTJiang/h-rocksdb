@@ -1311,6 +1311,14 @@ class DBImpl : public DB {
                            ColumnFamilyHandle* column_family = nullptr,
                            bool disallow_trivial_move = false);
 
+  // Test wrapper for the GaussDB startup auto-compaction enable path
+  // (DBImpl::EnableAutoCompactionBatched is private; only GaussdbTxnDB calls
+  // it in production).
+  Status TEST_EnableAutoCompactionBatched(
+      const std::vector<ColumnFamilyHandle*>& column_family_handles) {
+    return EnableAutoCompactionBatched(column_family_handles);
+  }
+
   Status TEST_SwitchWAL();
 
   bool TEST_UnableToReleaseOldestLog() { return unable_to_release_oldest_log_; }

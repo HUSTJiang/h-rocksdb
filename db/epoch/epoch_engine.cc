@@ -919,13 +919,13 @@ Status EpochFlushContext::Impl::BuildAndStage(
   // appear here.
   std::map<uint64_t, std::vector<RouteTombstone>> route_tombs;
   for (const auto& raw : raw_tombs) {
-    // GaussDB no-cross-table contract: both endpoints carry the same route
-    // key, so the tombstone clips to exactly one route. Ordered routers keep
-    // the boundary clipping; table-hash routers have no key-range boundaries
-    // and keep the real endpoints. The generic span loop below remains the
-    // fallback for non-GaussDB routers, unbounded tombstones and contract
-    // violations. docs/epoch_gaussdb_single_table_read_design.md section 5
-    // (O3).
+    // GaussDB no-cross-table contract: same route key on both endpoints (or
+    // the packed whole-relation shape [P, P+1)) clips to exactly one route.
+    // Ordered routers keep the boundary clipping; table-hash routers have no
+    // key-range boundaries and keep the real endpoints. The generic span loop
+    // below remains the fallback for non-GaussDB routers, unbounded tombstones
+    // and genuine contract violations (for example whole-database ranges).
+    // docs/epoch_gaussdb_single_table_read_design.md section 5 (O3).
     if (!raw.start.empty() && !raw.end.empty()) {
       uint64_t single_route = 0;
       if (map_copy.SingleRouteRange(Slice(raw.start), Slice(raw.end),
@@ -4386,7 +4386,16 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
                         SequenceNumber snapshot, bool is_latest,
                         const Slice& key, PinnableSlice* value,
                         ReadCallback* callback) {
-  if (!is_latest || callback != nullptr || !options_.enable_epoch_slab) {
+  // Callback reads (GaussDB transactions: unprepared/rolled-back/CSN
+  // visibility) take the route fast path as well. GetState wires the callback
+  // into every GetContext, which filters records per sequence with
+  // "invisible -> continue to the older version" semantics
+  // (GetContext::CheckCallback), and every probe that cannot conclude falls
+  // back to the route-local newest->oldest walk. A hidden newer record can
+  // only turn a terminal probe into that walk, never produce a wrong value.
+  // Only an explicit RocksDB snapshot needs historical-version resolution
+  // across the full L0 history, so it keeps the oracle.
+  if (!is_latest || !options_.enable_epoch_slab) {
     return FullL0OracleGet(read_options, sv, snapshot, key, value, callback);
   }
   // The SuperVersion pins the exact EpochSnapshot committed together with
@@ -4788,7 +4797,10 @@ Status EpochEngine::MultiGet(const ReadOptions& read_options, SuperVersion* sv,
   const size_t n = keys.size();
   statuses->assign(n, Status::OK());
   if (n == 0) return Status::OK();
-  if (!is_latest || callback != nullptr || !options_.enable_epoch_slab) {
+  // Callback reads share the same fast path and grouping as snapshot-free
+  // reads (see EpochEngine::Get); only explicit RocksDB snapshots or a
+  // disabled engine fall back to the per-key full-L0 oracle.
+  if (!is_latest || !options_.enable_epoch_slab) {
     for (size_t i = 0; i < n; ++i) {
       (*statuses)[i] = Get(read_options, sv, snapshot, is_latest, keys[i],
                            values[i], callback);
@@ -7349,11 +7361,11 @@ Status EpochEngine::Recover() {
     return Status::InvalidArgument(
         "epoch engine: merge_operator must be nullptr");
   }
-  if (!cfd_->GetLatestMutableCFOptions()->disable_auto_compactions) {
-    return Status::InvalidArgument(
-        "epoch engine: disable_auto_compactions must be true (the epoch "
-        "compaction engine replaces background compaction)");
-  }
+  // disable_auto_compactions is force-set to true by the route gate
+  // (DBImpl::MaybeForceEpochIndexCfTableOptions at open / CF creation, and
+  // DBImpl::SetOptions / DBImpl::EnableAutoCompactionBatched at runtime), so
+  // there is nothing to validate: the epoch compaction engine replaces
+  // background compaction for this CF.
   if (cfd_->user_comparator()->timestamp_size() > 0) {
     return Status::InvalidArgument(
         "epoch engine: user-defined timestamps are not supported");
