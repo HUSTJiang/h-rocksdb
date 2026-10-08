@@ -3078,6 +3078,16 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // GaussDB route gate found the "index" CF absent during Recover. No-op
   // otherwise.
   Status MaybeInitEpochEngineAfterColumnFamilyCreation();
+  // The epoch engine owns the CF named "index": its table cache layout is
+  // forced regardless of the caller's options. `no_block_cache` disables the
+  // block cache and `cache_index_and_filter_blocks=false` makes every table
+  // reader pre-load its index/filter blocks into TableReader memory. Also
+  // clears the options that are invalid together with `no_block_cache`
+  // (`pin_l0_filter_and_index_blocks_in_cache` and cache-usage charging), so
+  // the forced layout always validates. No-op for other CFs and when
+  // epoch_slab_options_.enable_epoch_system is false.
+  void MaybeForceEpochIndexCfTableOptions(
+      const std::string& cf_name, ColumnFamilyOptions* cf_options) const;
   // Non-null iff the engine is active. With the GaussDB route gate enabled it
   // manages the CF named "index"; without the gate the default CF.
   EpochSlabOptions epoch_slab_options_;

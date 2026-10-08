@@ -412,6 +412,46 @@ bool DBImpl::IsEpochManagedColumnFamily(ColumnFamilyData* cfd) const {
   return versions_->GetEpochConfigs().count(cfd->GetID()) > 0;
 }
 
+void DBImpl::MaybeForceEpochIndexCfTableOptions(
+    const std::string& cf_name, ColumnFamilyOptions* cf_options) const {
+  if (cf_options == nullptr || cf_name != "index" ||
+      !epoch_slab_options_.enable_epoch_system) {
+    return;
+  }
+  // Only the block-based table exposes the block cache and the index/filter
+  // placement options; other table formats (and wrappers such as
+  // AdaptiveTableFactory) are left untouched.
+  const BlockBasedTableOptions* current = nullptr;
+  if (cf_options->table_factory != nullptr) {
+    if (std::string(cf_options->table_factory->Name()) !=
+        TableFactory::kBlockBasedTableName()) {
+      return;
+    }
+    current = cf_options->table_factory->GetOptions<BlockBasedTableOptions>();
+    if (current == nullptr) {
+      return;
+    }
+  }
+  BlockBasedTableOptions table_options =
+      current != nullptr ? *current : BlockBasedTableOptions();
+  // The index CF never uses a block cache; each table reader owns its
+  // index/filter blocks (BlockBasedTable::Open pre-loads them when
+  // cache_index_and_filter_blocks is false).
+  table_options.no_block_cache = true;
+  table_options.cache_index_and_filter_blocks = false;
+  // `no_block_cache` makes these options invalid; clear them so that the
+  // forced layout always passes BlockBasedTableFactory::ValidateOptions.
+  table_options.pin_l0_filter_and_index_blocks_in_cache = false;
+  table_options.cache_usage_options.options.charged =
+      CacheEntryRoleOptions::Decision::kDisabled;
+  for (auto& role_options :
+       table_options.cache_usage_options.options_overrides) {
+    role_options.second.charged = CacheEntryRoleOptions::Decision::kDisabled;
+  }
+  cf_options->table_factory =
+      std::shared_ptr<TableFactory>(NewBlockBasedTableFactory(table_options));
+}
+
 namespace {
 bool EpochColumnFamilyHasFiles(ColumnFamilyData* cfd) {
   const VersionStorageInfo* vstorage = cfd->current()->storage_info();
@@ -591,6 +631,17 @@ Status DBImpl::Recover(
     uint64_t* recovered_seq, RecoveryContext* recovery_ctx) {
   mutex_.AssertHeld();
 
+  // The epoch engine owns the CF named "index": force its table cache layout
+  // (no block cache, index/filter held by the table readers) regardless of
+  // the caller's options. Sanitized descriptors are used to open the
+  // existing column families; a missing "index" CF is forced at creation
+  // time instead (DBImpl::CreateColumnFamilyImpl).
+  std::vector<ColumnFamilyDescriptor> sanitized_column_families =
+      column_families;
+  for (auto& cf : sanitized_column_families) {
+    MaybeForceEpochIndexCfTableOptions(cf.name, &cf.options);
+  }
+
   bool is_new_db = false;
   assert(db_lock_ == nullptr);
   std::vector<std::string> files_in_dbname;
@@ -707,10 +758,11 @@ Status DBImpl::Recover(
   Status s;
   bool missing_table_file = false;
   if (!immutable_db_options_.best_efforts_recovery) {
-    s = versions_->Recover(column_families, read_only, &db_id_);
+    s = versions_->Recover(sanitized_column_families, read_only, &db_id_);
   } else {
     assert(!files_in_dbname.empty());
-    s = versions_->TryRecover(column_families, read_only, files_in_dbname,
+    s = versions_->TryRecover(sanitized_column_families, read_only,
+                              files_in_dbname,
                               &db_id_, &missing_table_file);
     if (s.ok()) {
       // TryRecover may delete previous column_family_set_.
