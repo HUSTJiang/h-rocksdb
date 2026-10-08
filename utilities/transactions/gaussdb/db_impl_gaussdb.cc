@@ -150,6 +150,19 @@ Status DBImpl::EnableAutoCompactionBatched(
   for (auto cfh : column_family_handles) {
     auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cfh)->cfd();
 
+    // The epoch engine replaces background compaction for its managed CF; the
+    // option is force-disabled at open/create and corrected on every
+    // SetOptions. This startup-time enable request must not flip or persist a
+    // conflicting value (GaussDB SetAutoCompaction(true) reaches here via
+    // GaussdbTxnDB::EnableAutoCompactionBatched).
+    if (IsEpochManagedColumnFamily(cfd)) {
+      ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                     "[%s] auto compaction stays disabled: the epoch engine "
+                     "owns compaction",
+                     cfd->GetName().c_str());
+      continue;
+    }
+
     Status s = cfd->SetOptions(db_options, options_map);
     if (!s.ok()) {
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,

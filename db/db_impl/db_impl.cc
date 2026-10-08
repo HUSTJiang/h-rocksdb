@@ -1469,6 +1469,20 @@ Status DBImpl::SetOptions(
     return Status::InvalidArgument("empty input");
   }
 
+  // The epoch engine owns background compaction for the managed CF: force
+  // `disable_auto_compactions` back to true instead of failing the request.
+  // Upper-layer maintenance flows (for example GaussDB SetAutoCompaction(true)
+  // -> DB::EnableAutoCompaction / EnableAutoCompactionBatched) then succeed
+  // without persisting a value that the next open would have to overwrite.
+  std::unordered_map<std::string, std::string> sanitized_options = options_map;
+  if (IsEpochManagedColumnFamily(cfd)) {
+    auto auto_compaction =
+        sanitized_options.find("disable_auto_compactions");
+    if (auto_compaction != sanitized_options.end()) {
+      auto_compaction->second = "true";
+    }
+  }
+
   MutableCFOptions new_options;
   Status s;
   Status persist_options_status;
@@ -1476,7 +1490,7 @@ Status DBImpl::SetOptions(
   {
     auto db_options = GetDBOptions();
     InstrumentedMutexLock l(&mutex_);
-    s = cfd->SetOptions(db_options, options_map);
+    s = cfd->SetOptions(db_options, sanitized_options);
     if (s.ok()) {
       new_options = *cfd->GetLatestMutableCFOptions();
       // Append new version to recompute compaction score.
@@ -1498,7 +1512,7 @@ Status DBImpl::SetOptions(
   ROCKS_LOG_INFO(
       immutable_db_options_.info_log,
       "SetOptions() on column family [%s], inputs:", cfd->GetName().c_str());
-  for (const auto& o : options_map) {
+  for (const auto& o : sanitized_options) {
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "%s: %s\n", o.first.c_str(),
                    o.second.c_str());
   }

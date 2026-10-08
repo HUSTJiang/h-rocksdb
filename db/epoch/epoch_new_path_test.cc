@@ -26,9 +26,11 @@
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/epoch/epoch_engine.h"
+#include "db/read_callback.h"
 #include "db/table_cache.h"
 #include "table/epoch_slab/route_handle_index.h"
 #include "table/epoch_slab/slab_types.h"
+#include "table/multiget_context.h"
 #include "test_util/testharness.h"
 #include "test_util/sync_point.h"
 #include "util/coding.h"
@@ -180,6 +182,41 @@ class TableHashRouteRouter final : public EpochRouteRouter {
   bool overrides_route_assignment() const override { return true; }
   bool range_ops_are_single_route() const override { return true; }
 };
+
+// Transaction-style visibility filter used by the callback fast-path tests:
+// hides one sequence range (like an unprepared or rolled-back GaussDB
+// transaction record) while every other version stays visible. This mirrors
+// GaussdbTxnReadCallback::IsVisibleFullCheck without pulling in the transaction
+// stack.
+class HidingReadCallback : public ReadCallback {
+ public:
+  HidingReadCallback(SequenceNumber hidden_begin, SequenceNumber hidden_end)
+      : ReadCallback(kMaxSequenceNumber),
+        hidden_begin_(hidden_begin),
+        hidden_end_(hidden_end) {}
+  bool IsVisibleFullCheck(SequenceNumber seq) override {
+    return seq < hidden_begin_ || seq > hidden_end_;
+  }
+
+ private:
+  SequenceNumber hidden_begin_;
+  SequenceNumber hidden_end_;
+};
+
+// Immediate bytewise successor with carry: the upper bound DWS produces for a
+// packed whole-relation range (KVPack / IndexMetaBinpacker::PackRange).
+std::string ImmediateSuccessor(const std::string& key) {
+  std::string out = key;
+  for (size_t i = out.size(); i > 0; --i) {
+    unsigned char* byte = reinterpret_cast<unsigned char*>(&out[i - 1]);
+    if (*byte != 0xFF) {
+      ++(*byte);
+      out.resize(i);
+      return out;
+    }
+  }
+  return std::string();
+}
 
 std::vector<ColumnFamilyDescriptor> EpochCfDescs(const Options& options) {
   return {ColumnFamilyDescriptor(kDefaultColumnFamilyName,
@@ -1779,6 +1816,93 @@ TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
   epoch::SetEpochGetStatsSamplingShift(10);
 }
 
+// GaussDB transaction point reads (TxnGet / TxnGetForUpdate -> GaussdbTxn::Get
+// -> WriteBatchWithIndex::GetFromBatchAndDB) always carry a ReadCallback for
+// unprepared/rolled-back/CSN visibility. The route fast path must serve them:
+// GetContext applies the callback per record and skips hidden versions to the
+// older one, and the Cuckoo/route-local probes stay in charge. This test hides
+// the newest version's sequence behind a synthetic callback and requires the
+// fast-path counters to move while the older value is returned.
+TEST(EpochNewPathTest, CallbackReadsUseCuckooFastPath) {
+  const std::string path = TestPath("callback_fast_path");
+  Options options = EpochOptions();
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = EpochCfDescs(options);
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = EpochImpl(db.get());
+  auto* engine = impl->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  engine->StopCompactionThread();
+
+  const Slice key("callback-key");
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], key, "v1"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  const SequenceNumber v1_seq = impl->GetLastPublishedSequence();
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], key, "v2"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  const SequenceNumber v2_seq = impl->GetLastPublishedSequence();
+  ASSERT_GT(v2_seq, v1_seq);
+
+  auto fast_path_delta = [](const epoch::EpochEngineMetrics& a,
+                            const epoch::EpochEngineMetrics& b) {
+    return (a.get_cuckoo_hit - b.get_cuckoo_hit) +
+           (a.get_authoritative_miss - b.get_authoritative_miss) +
+           (a.get_bottom_sst_probes - b.get_bottom_sst_probes) +
+           (a.get_fallback_sst_probes - b.get_fallback_sst_probes) +
+           (a.get_direct_probe_full_key_miss -
+            b.get_direct_probe_full_key_miss);
+  };
+
+  epoch::SetEpochGetStatsSamplingShift(0);
+  HidingReadCallback cb(v1_seq + 1, v2_seq);
+  ReadOptions ro;
+  {
+    const epoch::EpochEngineMetrics before = engine->GetMetrics();
+    PinnableSlice value;
+    DBImpl::GetImplOptions get_options;
+    get_options.column_family = handles[1];
+    get_options.value = &value;
+    get_options.callback = &cb;
+    const Status s = impl->GetImpl(ro, key, get_options);
+    ASSERT_OK(s) << s.ToString();
+    EXPECT_EQ(value.ToString(), "v1");
+    EXPECT_GT(fast_path_delta(engine->GetMetrics(), before), 0U)
+        << "callback Get must take the Cuckoo/route fast path";
+  }
+  {
+    // The transaction MultiGet funnel (TxnMultiGet) must stay on the fast path
+    // as well.
+    const epoch::EpochEngineMetrics before = engine->GetMetrics();
+    PinnableSlice mg_value;
+    Status mg_status;
+    KeyContext key_context(handles[1], key, &mg_value, nullptr, nullptr,
+                           &mg_status);
+    autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> sorted_keys;
+    sorted_keys.push_back(&key_context);
+    impl->MultiGetWithCallback(ro, handles[1], &cb, &sorted_keys);
+    ASSERT_OK(mg_status) << mg_status.ToString();
+    EXPECT_EQ(mg_value.ToString(), "v1");
+    EXPECT_GT(fast_path_delta(engine->GetMetrics(), before), 0U)
+        << "callback MultiGet must take the Cuckoo/route fast path";
+  }
+  // Without the callback the newest version is visible again: the hidden
+  // sequence only exists in the synthetic filter.
+  {
+    std::string value;
+    ASSERT_OK(db->Get(ro, handles[1], key, &value));
+    EXPECT_EQ(value, "v2");
+  }
+  epoch::SetEpochGetStatsSamplingShift(10);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
 // Parallel leaf execution (docs 7.5.8): one ordered-prefix task expands into
 // one independent job per final leaf; the dedicated pool runs them
 // concurrently and the task finalizes only after all of them finished.
@@ -2559,6 +2683,81 @@ TEST(EpochNewPathTest, GaussdbGateForcesIndexCfNoBlockCache) {
   ExpectForcedEpochIndexTableOptions(db->GetOptions(handles[1]));
   ASSERT_OK(db->Get(ReadOptions(), handles[1], "forced-key", &value));
   EXPECT_EQ(value, "forced-value");
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+}
+
+// The epoch engine owns compaction for the "index" CF, so the route gate
+// force-sets disable_auto_compactions=true instead of validating the caller's
+// value: opening cannot be blocked by a caller that enables auto compaction,
+// and runtime enable requests (DB::SetOptions / DB::EnableAutoCompaction and
+// the GaussDB startup GaussdbTxnDB::EnableAutoCompactionBatched reached via
+// KVStore::SetAutoCompaction(true)) are forced back off instead of persisting
+// a conflicting value.
+TEST(EpochNewPathTest, GaussdbGateForcesAutoCompactionOff) {
+  const std::string path = TestPath("gaussdb_gate_force_auto_compaction_off");
+  Options options = EpochOptions();
+  options.disable_auto_compactions = false;  // the caller tries to enable it
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = EpochImpl(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  // The managed CF was forced off despite the caller's false; the default CF
+  // keeps the caller's value.
+  EXPECT_TRUE(db->GetOptions(handles[1]).disable_auto_compactions);
+  EXPECT_FALSE(db->GetOptions(handles[0]).disable_auto_compactions);
+
+  // Runtime enable requests on the managed CF are forced back to disabled
+  // instead of failing or persisting a conflicting value.
+  ASSERT_OK(
+      db->SetOptions(handles[1], {{"disable_auto_compactions", "false"}}));
+  EXPECT_TRUE(db->GetOptions(handles[1]).disable_auto_compactions);
+  ASSERT_OK(db->EnableAutoCompaction({handles[1]}));
+  EXPECT_TRUE(db->GetOptions(handles[1]).disable_auto_compactions);
+  // GaussDB startup path: GaussdbTxnDB::EnableAutoCompactionBatched. The
+  // production entry is private; the TEST_ wrapper exists only in debug
+  // builds, so this sub-check is debug-only (Release still covers the
+  // DB::EnableAutoCompaction / SetOptions funnel above).
+#ifndef NDEBUG
+  ASSERT_OK(impl->TEST_EnableAutoCompactionBatched({handles[1]}));
+  EXPECT_TRUE(db->GetOptions(handles[1]).disable_auto_compactions);
+#endif
+
+  // The managed CF stays fully functional after the forced writes.
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], "auto-compaction-key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(20000));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "auto-compaction-key", &value));
+  EXPECT_EQ(value, "value");
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+
+  // Reopen with the caller still asking for auto compactions: the option is
+  // forced off again and the open succeeds (no "must be true" rejection).
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  ASSERT_NE(EpochImpl(db.get())->epoch_engine(), nullptr);
+  EXPECT_TRUE(db->GetOptions(handles[1]).disable_auto_compactions);
+  EXPECT_FALSE(db->GetOptions(handles[0]).disable_auto_compactions);
   for (auto* handle : handles) {
     delete handle;
   }
@@ -4127,6 +4326,128 @@ TEST(EpochNewPathTest, GaussdbPackedRangeBoundariesFallBackNotReject) {
   db.reset();
 }
 
+// The packed whole-relation shape DWS sends for truncate / DDL
+// (KVStore::TxnDeleteRange<KV_INDEX> with IndexMetaBinpacker::PackRange(
+// RelFileNode): [P(rel), P(rel)+1), upper = immediate bytewise successor of
+// the 8-byte metadata prefix, the 2026-09-23 field bounds were ...05DB/...05DC)
+// must stay single-route: no contract fallback, route-local bounded scan, and
+// the tombstone attributed to exactly one route across flush and reopen.
+TEST(EpochNewPathTest, GaussdbWholeRelationPackedRangeStaysSingleRoute) {
+  const std::string path = TestPath("gaussdb_whole_relation_successor");
+  Options options = EpochOptions();
+  options.comparator = IndexTupleLikeComparator::Get();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 5;  // 256 bottom routes
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  ASSERT_EQ(engine->column_family()->GetName(), "index");
+  IndexTupleLikeComparator::ResetViolations();
+  const epoch::PartitionMap& map = engine->partition_map();
+
+  const uint32_t kDb = 3;
+  const uint32_t kRel = 9;
+  const std::vector<std::string> tails = {
+      std::string(), "row-0", "row-1", std::string("\xff\xff", 2)};
+  auto Key = [&](uint32_t db_id, uint32_t rel_id, const std::string& tail) {
+    return GaussdbIndexKey(db_id, rel_id, tail);
+  };
+  auto LiveCount = [&](uint32_t db_id, uint32_t rel_id) {
+    int live = 0;
+    for (const auto& tail : tails) {
+      std::string value;
+      if (db->Get(ReadOptions(), handles[1], Key(db_id, rel_id, tail), &value)
+              .ok()) {
+        ++live;
+      }
+    }
+    return live;
+  };
+  for (const auto& tail : tails) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], Key(kDb, kRel, tail),
+                      "v-" + tail));
+  }
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], Key(kDb, kRel + 1, "row-0"),
+                    "next-relation"));
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], Key(kDb + 1, kRel, "row-0"),
+                    "next-db"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  ASSERT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+
+  const std::string begin = Key(kDb, kRel, "");
+  const std::string end = ImmediateSuccessor(begin);
+  ASSERT_EQ(begin.size(), 8U);
+  ASSERT_EQ(end.size(), 8U);
+  uint64_t route = 0;
+  ASSERT_TRUE(map.SingleRouteRange(Slice(begin), Slice(end), &route));
+  EXPECT_EQ(route, map.AssignBottom(Slice(begin)));
+
+  // A bounded scan over [P, P+1) must use the route-local merge instead of
+  // the full-history fallback (range evidence stays complete because O2/O3
+  // attribute the packed range to the same single route).
+  const epoch::EpochEngineMetrics before_scan = engine->GetMetrics();
+  size_t scanned = 0;
+  {
+    const Slice begin_slice(begin);
+    const Slice end_slice(end);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &begin_slice;
+    ro.iterate_upper_bound = &end_slice;
+    std::unique_ptr<Iterator> it(db->NewIterator(ro, handles[1]));
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      EXPECT_GE(it->key().compare(Slice(begin)), 0);
+      EXPECT_LT(it->key().compare(Slice(end)), 0);
+      ++scanned;
+    }
+    ASSERT_TRUE(it->status().ok()) << it->status().ToString();
+  }
+  EXPECT_EQ(scanned, tails.size());
+  EXPECT_GT(engine->GetMetrics().route_local_iter - before_scan.route_local_iter,
+            0U)
+      << "whole-relation scan must stay single-route";
+
+  // Truncate: served as one route, not as a contract fallback.
+  ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1], begin, end));
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+  EXPECT_EQ(LiveCount(kDb, kRel), 0);
+  EXPECT_EQ(LiveCount(kDb, kRel + 1), 1);
+  EXPECT_EQ(LiveCount(kDb + 1, kRel), 1);
+
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(engine->WaitForCompactionDrain(30000));
+  EXPECT_EQ(LiveCount(kDb, kRel), 0);
+  EXPECT_EQ(LiveCount(kDb, kRel + 1), 1);
+  EXPECT_EQ(LiveCount(kDb + 1, kRel), 1);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+
+  // The single-route tombstone survives reopen with range evidence intact.
+  options.create_if_missing = false;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(engine, nullptr);
+  EXPECT_EQ(LiveCount(kDb, kRel), 0);
+  EXPECT_EQ(LiveCount(kDb, kRel + 1), 1);
+  EXPECT_EQ(LiveCount(kDb + 1, kRel), 1);
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+  EXPECT_EQ(IndexTupleLikeComparator::Violations().load(), 0U);
+  for (auto* handle : handles) delete handle;
+  handles.clear();
+  db.reset();
+}
+
 // The contract stays available as an opt-in fail-fast switch: the ranges the
 // default serves through the fallback are rejected once
 // EpochSlabOptions::strict_gaussdb_range_contract is set, while ranges whose
@@ -4159,6 +4480,15 @@ TEST(EpochNewPathTest, GaussdbRangeContractStrictModeRejectsCrossRoute) {
   ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1],
                             GaussdbIndexKey(5, 1, "row-2"),
                             GaussdbIndexKey(5, 1, "row-5")));
+  EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
+
+  // The packed whole-relation shape [P, P+1) (DWS KVPack::PackRange) is
+  // single-route by construction: accepted even under the strict contract.
+  const std::string whole_begin = GaussdbIndexKey(5, 1, "");
+  const std::string whole_end = ImmediateSuccessor(whole_begin);
+  ASSERT_EQ(whole_end.size(), 8U);
+  ASSERT_OK(
+      db->DeleteRange(WriteOptions(), handles[1], whole_begin, whole_end));
   EXPECT_EQ(engine->GetMetrics().range_contract_fallback, 0U);
 
   const std::string rel_begin = GaussdbIndexKey(5, 1, "");

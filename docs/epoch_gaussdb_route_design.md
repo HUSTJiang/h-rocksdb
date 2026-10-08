@@ -78,16 +78,24 @@ GaussDB 保证：**范围操作（DeleteRange、范围扫描边界）不跨不�
   `WriteBatch`）共同调用；作用于非 epoch CF 时恒为 no-op。
 - 校验内容：epoch 引擎存在、router 声明 `range_ops_are_single_route()` 时，要求
   `RouteKeyFor(begin)` 与 `RouteKeyFor(end)` 字节相等（同一 (db_id, table_id)，
-  短键补零语义），即 §3 的 R1。
+  短键补零语义），即 §3 的 R1；**或**范围是打包的整表形态
+  `[P(rel), P(rel)+1)`（`P` 恰为下界的 route key、上界为其直接字节后继，
+  与 DWS `IndexMetaBinpacker::PackRange(RelFileNode)` 一致，2026-09-23 现场
+  截断的 `...05DB`/`...05DC` 即此形态），此时整个 `[P, P+1)` 的 key 都带
+  同一 route key，单 route 服务（`PartitionMap::SingleRouteRange`）。
 - **默认（`EpochSlabOptions::strict_gaussdb_range_contract = false`）**：不满足时
   **不拒绝写入**，仅把 `EpochEngineMetrics::range_contract_fallback` 计数 +1，
   并对本 DB 实例告警一次（`ROCKS_LOG_WARN`），随后由引擎的通用跨 route 路径
   正确处理。理由是"跨 route key"本身就是合法 DWS 操作：
   - 整表删除 `[P(rel), P(rel+1))`：DWS `KVPack::PackRange(RelFileNode)` /
-    `KVStore::TxnDeleteRange<KV_INDEX>`（DDL / truncate 路径）；
-  - 整库删除 `[P(db,0), P(db+1,0))`：`IndexMetaBinpacker::PackRange(Oid dbId)`。
-  两者端点 8 字节 meta 必然不同；单 route 快路径自身也会复核 route key 相等性
-  （`PartitionMap::SingleRouteRange`），不满足即回退通用路径，结果正确（§6）。
+    `KVStore::TxnDeleteRange<KV_INDEX>`（DDL / truncate 路径）——上界是下界的
+    直接字节后继，现已按单 route 快路径处理，不再计数；
+  - 整库删除 `[P(db,0), P(db+1,0))`：`IndexMetaBinpacker::PackRange(Oid dbId)`
+    ——上界只前进 db 字段，不是 8 字节前缀的直接后继，真正跨 route，仍走
+    回退路径。
+  其余端点 8 字节 meta 不同的范围同样回退；单 route 快路径自身也会复核
+  route key 相等或整表形态（`PartitionMap::SingleRouteRange`），不满足即回退
+  通用路径，结果正确（§6）。
   历史问题：O1 初版把这种合法范围当成违约一律 `InvalidArgument`，DWS 的
   check/truncate 测试因此报 `epoch gaussdb: range op crosses (db_id, table_id)`
   （2026-09-23 现场，见 §12）。
@@ -249,8 +257,17 @@ GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列�
   default CF）。
 - 所有 epoch 使用点（点查、MultiGet、flush 上下文、后台 compaction 调度等）本就
   以 `cfd == epoch_engine_->column_family()` 判断，门禁接入后自动隔离，无需改动。
-- 托管 CF 必须设置 `disable_auto_compactions=true`（engine Recover 校验）；
-  `index` CF 由使用方提供该选项。
+- 托管 CF 的 `disable_auto_compactions` 由门禁**强制为 true**（不再要求使用方
+  配置、也不在 engine Recover 校验）：
+  - 打开与 CF 创建时由 `DBImpl::MaybeForceEpochIndexCfTableOptions` 覆盖调用方
+    取值（与非 block-based table 无关，先于任何 table factory 分支生效）；
+  - 运行时 `DBImpl::SetOptions` 把托管 CF 的 `disable_auto_compactions=false`
+    回写为 `true`（不报错），`DBImpl::EnableAutoCompactionBatched`（GaussDB
+    启动路径 `KVStore::SetAutoCompaction(true)` 走
+    `GaussdbTxnDB::EnableAutoCompactionBatched`）对托管 CF 直接跳过；
+    两条路径都不会持久化冲突值。原生 compaction 调度本就有
+    `SchedulePendingCompaction`/`PickCompactionFromQueue` 的托管 CF 排除，强制
+    配置只是让不变量在配置层同样成立。
 - `tools/db_bench_tool.cc` 的 `--epoch_slab` 打开 default + `index` 两个
   CF 并只压测 `index`，使基准仍覆盖 epoch 路由路径。
 
@@ -263,13 +280,17 @@ GaussDB 集成中 epoch 的额外行为只允许出现在名为 `index` 的列�
     时激活并持久化配置，再次重开校验；
   - `GaussdbGateNonEmptyIndexCfWithoutConfigFails`：带数据的 `index` CF 无配置时
     拒绝激活；
+  - `GaussdbGateForcesAutoCompactionOff`：调用方在 `index` CF 上开启自动压缩时，
+    打开/创建/运行时 `SetOptions`、`EnableAutoCompaction`（以及 GaussDB 启动的
+    `EnableAutoCompactionBatched`）都被门禁强制回
+    `disable_auto_compactions=true`，重开后仍成立；
   - `NativeDbWithoutIndexCfStaysNative`：无 `index` CF 时保持原生（always-on 后
     不再存在"缺配置即 Corruption"的拒绝路径）；
   - `GaussdbGateIndexCfCompactsAndReopens`：`index` CF 上完成 scatter/compaction
     安装后重开成功（回归引擎 edit 缺少 column family id 的 corruption）；
   - `RouteRouterGaussdbColocatesTables` / `RouteRouterGaussdbWithCustomComparator`：
     带 `index` CF 的完整读写、路由共置、重开校验，且配置只落在 `index` CF。
-- 门禁：release/debug 两套全绿（`epoch_new_path_test` 78 用例、
+- 门禁：release/debug 两套全绿（`epoch_new_path_test` 89 用例、
   `route_projection_test` 30、`route_handle_index_test` 18、delta 侧
   `delta_cuid_collector_test` 6 / `global_delete_count_table_test` 11 /
   `gdct_txn_test` 79）。

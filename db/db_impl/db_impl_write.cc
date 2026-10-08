@@ -133,18 +133,19 @@ Status DBImpl::ValidateEpochGaussdbRange(uint32_t cf_id,
   if (router == nullptr || !router->range_ops_are_single_route()) {
     return Status::OK();
   }
-  // begin/end must share one route key (same (db_id, table_id)). A router
-  // that overrides route assignment makes the check self-contained; for the
-  // ordered GaussDB router the route key is the metadata prefix.
+  // begin/end must share one route key (same (db_id, table_id)), or be the
+  // packed whole-relation shape [P(rel), P(rel)+1) whose lower bound is
+  // exactly the relation's route key. A router that overrides route
+  // assignment makes the check self-contained; for the ordered GaussDB router
+  // the route key is the metadata prefix.
   uint64_t route = 0;
   if (!map.SingleRouteRange(begin_key, end_key, &route)) {
     // The single-route fast paths verify the same condition themselves, so a
     // range that fails this check is still served correctly by the generic
     // cross-route handling (docs/epoch_gaussdb_route_design.md section 6).
-    // Whole relation ([P(rel), P(rel+1))) and whole database
-    // ([P(db,0), P(db+1,0))) ranges are legitimate GaussDB operations, so the
-    // default only counts the fallback; deployments that want the invariant
-    // enforced fail fast instead.
+    // Whole-database ([P(db,0), P(db+1,0))) ranges are legitimate GaussDB
+    // operations, so the default only counts the fallback; deployments that
+    // want the invariant enforced fail fast instead.
     const bool reject = epoch_slab_options_.strict_gaussdb_range_contract;
     // Every attempt is counted exactly once: the pre-write probe in
     // DBImpl::DeleteRange leaves the counting to the batch funnel below, but a

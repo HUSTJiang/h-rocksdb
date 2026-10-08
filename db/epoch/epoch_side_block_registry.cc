@@ -215,13 +215,14 @@ Status EpochSideBlockRegistry::SplitRange(
   auto ge = [](const Slice& a, const std::string& b) {
     return a.compare(Slice(b)) >= 0;
   };
-  // GaussDB no-cross-table contract: when both endpoints carry the same route
-  // key only one route can contribute fragments. Ordered routers keep the
+  // GaussDB no-cross-table contract: same route keys (or the packed
+  // whole-relation shape [P, P+1) handled by SingleRouteRange) mean only one
+  // route can contribute fragments. Ordered routers keep the
   // boundary clipping; route-assignment-overriding (table-hash) routers have
   // no key-range boundaries, so the endpoints themselves are the whole
   // coverage. The generic loop below remains the fallback for non-GaussDB
-  // routers and for contract violations.
-  // docs/epoch_gaussdb_single_table_read_design.md section 5 (O2).
+  // routers and for genuine contract violations (for example whole-database
+  // ranges). docs/epoch_gaussdb_single_table_read_design.md section 5 (O2).
   uint64_t single_route = 0;
   if (map.SingleRouteRange(begin, end, &single_route)) {
     RouteSideRangeRecord f;

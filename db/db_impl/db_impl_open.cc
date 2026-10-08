@@ -418,6 +418,14 @@ void DBImpl::MaybeForceEpochIndexCfTableOptions(
       !epoch_slab_options_.enable_epoch_system) {
     return;
   }
+  // The epoch engine replaces background compaction, so the managed CF must
+  // never have auto compactions enabled. The route gate is authoritative:
+  // force the option here (open + runtime CF creation) instead of validating
+  // the caller's value at engine recovery, so a caller that enables auto
+  // compaction can neither prevent the DB from opening nor hand the CF to the
+  // native picker. Runtime writes of this option are forced again in
+  // DBImpl::SetOptions and DBImpl::EnableAutoCompactionBatched.
+  cf_options->disable_auto_compactions = true;
   // Only the block-based table exposes the block cache and the index/filter
   // placement options; other table formats (and wrappers such as
   // AdaptiveTableFactory) are left untouched.
@@ -631,11 +639,12 @@ Status DBImpl::Recover(
     uint64_t* recovered_seq, RecoveryContext* recovery_ctx) {
   mutex_.AssertHeld();
 
-  // The epoch engine owns the CF named "index": force its table cache layout
-  // (no block cache, index/filter held by the table readers) regardless of
-  // the caller's options. Sanitized descriptors are used to open the
-  // existing column families; a missing "index" CF is forced at creation
-  // time instead (DBImpl::CreateColumnFamilyImpl).
+  // The epoch engine owns the CF named "index": force its layout constraints
+  // (no block cache, index/filter held by the table readers, background
+  // compactions disabled) regardless of the caller's options. Sanitized
+  // descriptors are used to open the existing column families; a missing
+  // "index" CF is forced at creation time instead
+  // (DBImpl::CreateColumnFamilyImpl).
   std::vector<ColumnFamilyDescriptor> sanitized_column_families =
       column_families;
   for (auto& cf : sanitized_column_families) {
