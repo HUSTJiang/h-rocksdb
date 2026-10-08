@@ -3722,11 +3722,18 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
   Status s;
   *handle = nullptr;
 
+  // The epoch engine owns the CF named "index": force its table cache layout
+  // regardless of the caller's options (see
+  // DBImpl::MaybeForceEpochIndexCfTableOptions).
+  ColumnFamilyOptions adjusted_cf_options = cf_options;
+  MaybeForceEpochIndexCfTableOptions(column_family_name, &adjusted_cf_options);
+  const ColumnFamilyOptions& cf_opts = adjusted_cf_options;
+
   DBOptions db_options =
       BuildDBOptions(immutable_db_options_, mutable_db_options_);
-  s = ColumnFamilyData::ValidateOptions(db_options, cf_options);
+  s = ColumnFamilyData::ValidateOptions(db_options, cf_opts);
   if (s.ok()) {
-    for (auto& cf_path : cf_options.cf_paths) {
+    for (auto& cf_path : cf_opts.cf_paths) {
       s = env_->CreateDirIfMissing(cf_path.path);
       if (!s.ok()) {
         break;
@@ -3750,7 +3757,7 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
     uint32_t new_id = versions_->GetColumnFamilySet()->GetNextColumnFamilyID();
     edit.SetColumnFamily(new_id);
     edit.SetLogNumber(logfile_number_);
-    edit.SetComparatorName(cf_options.comparator->Name());
+    edit.SetComparatorName(cf_opts.comparator->Name());
 
     // LogAndApply will both write the creation in MANIFEST and create
     // ColumnFamilyData object
@@ -3759,9 +3766,9 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
       write_thread_.EnterUnbatched(&w, &mutex_);
       // LogAndApply will both write the creation in MANIFEST and create
       // ColumnFamilyData object
-      s = versions_->LogAndApply(nullptr, MutableCFOptions(cf_options), &edit,
+      s = versions_->LogAndApply(nullptr, MutableCFOptions(cf_opts), &edit,
                                  &mutex_, directories_.GetDbDir(), false,
-                                 &cf_options);
+                                 &cf_opts);
       write_thread_.ExitUnbatched(&w);
     }
     if (s.ok()) {
@@ -3795,8 +3802,8 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
     }
   }  // InstrumentedMutexLock l(&mutex_)
 
-  if (cf_options.preserve_internal_time_seconds > 0 ||
-      cf_options.preclude_last_level_data_seconds > 0) {
+  if (cf_opts.preserve_internal_time_seconds > 0 ||
+      cf_opts.preclude_last_level_data_seconds > 0) {
     s = RegisterRecordSeqnoTimeWorker();
   }
   sv_context.Clean();

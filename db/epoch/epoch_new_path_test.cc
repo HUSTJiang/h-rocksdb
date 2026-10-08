@@ -17,10 +17,16 @@
 
 #include "rocksdb/db.h"
 #include "rocksdb/epoch_route_router.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/utilities/stackable_db.h"
 #include "rocksdb/options.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/epoch/epoch_engine.h"
+#include "db/table_cache.h"
 #include "table/epoch_slab/route_handle_index.h"
 #include "table/epoch_slab/slab_types.h"
 #include "test_util/testharness.h"
@@ -2417,6 +2423,576 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
   EXPECT_EQ(value, "gated-value");
   for (auto* handle : handles) delete handle;
   handles.clear();
+  db.reset();
+}
+
+namespace {
+void ExpectForcedEpochIndexTableOptions(const Options& options) {
+  const auto* table_options =
+      options.table_factory->GetOptions<BlockBasedTableOptions>();
+  ASSERT_NE(table_options, nullptr);
+  EXPECT_TRUE(table_options->no_block_cache);
+  EXPECT_FALSE(table_options->cache_index_and_filter_blocks);
+  EXPECT_FALSE(table_options->pin_l0_filter_and_index_blocks_in_cache);
+  // Charging options are invalid together with no_block_cache; the forced
+  // layout must clear them all.
+  EXPECT_EQ(table_options->cache_usage_options.options.charged,
+            CacheEntryRoleOptions::Decision::kDisabled);
+  for (const auto& role_options :
+       table_options->cache_usage_options.options_overrides) {
+    EXPECT_EQ(role_options.second.charged,
+              CacheEntryRoleOptions::Decision::kDisabled);
+  }
+}
+
+void ExpectCallerTableOptions(const Options& options) {
+  const auto* table_options =
+      options.table_factory->GetOptions<BlockBasedTableOptions>();
+  ASSERT_NE(table_options, nullptr);
+  EXPECT_FALSE(table_options->no_block_cache);
+  EXPECT_TRUE(table_options->cache_index_and_filter_blocks);
+  EXPECT_TRUE(table_options->pin_l0_filter_and_index_blocks_in_cache);
+  auto role_options =
+      table_options->cache_usage_options.options_overrides.find(
+          CacheEntryRole::kBlockBasedTableReader);
+  ASSERT_NE(role_options,
+            table_options->cache_usage_options.options_overrides.end());
+  EXPECT_EQ(role_options->second.charged,
+            CacheEntryRoleOptions::Decision::kEnabled);
+}
+
+// Caller options that would keep index/filter blocks in the block cache. The
+// epoch engine must override them on the "index" CF only.
+Options EpochCacheOptions(const std::shared_ptr<Cache>& block_cache = nullptr,
+                          bool pin_l0 = true) {
+  Options options = EpochOptions();
+  BlockBasedTableOptions table_options;
+  table_options.block_cache =
+      block_cache != nullptr ? block_cache : NewLRUCache(8 << 20);
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.pin_l0_filter_and_index_blocks_in_cache = pin_l0;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  table_options.cache_usage_options.options_overrides.insert(
+      {CacheEntryRole::kBlockBasedTableReader,
+       CacheEntryRoleOptions{CacheEntryRoleOptions::Decision::kEnabled}});
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  return options;
+}
+
+struct CfReaderMemory {
+  size_t files = 0;
+  size_t reader_mem = 0;
+  size_t index_size = 0;
+  size_t filter_size = 0;
+};
+
+// Loads every live file of `cfd` through the column family's own TableCache
+// (and therefore its own table options) and sums the TableReader memory usage
+// reported by the reader plus the index/filter sizes recorded in the file
+// properties. `TableCache::GetMemoryUsageByTableReader` returns the reader's
+// `ApproximateMemoryUsage`, which counts an index/filter block only when the
+// reader owns it (CachableEntry::GetOwnValue, i.e. not in a block cache).
+void AddCfReaderMemory(ColumnFamilyData* cfd, CfReaderMemory* out) {
+  TableCache* table_cache = cfd->table_cache();
+  const VersionStorageInfo* vstorage = cfd->current()->storage_info();
+  for (int level = 0; level < vstorage->num_levels(); ++level) {
+    for (const FileMetaData* file : vstorage->LevelFiles(level)) {
+      std::shared_ptr<const TableProperties> properties;
+      Status s = table_cache->GetTableProperties(
+          FileOptions(), cfd->internal_comparator(), *file, &properties);
+      if (!s.ok() || properties == nullptr) {
+        continue;
+      }
+      out->index_size += properties->index_size;
+      out->filter_size += properties->filter_size;
+      out->reader_mem += table_cache->GetMemoryUsageByTableReader(
+          FileOptions(), cfd->internal_comparator(), *file);
+      ++out->files;
+    }
+  }
+}
+}  // namespace
+
+// The epoch engine owns the "index" CF: opening it forces no_block_cache and
+// cache_index_and_filter_blocks=false regardless of the caller's options, so
+// index/filter blocks live in TableReader memory. Other CFs keep the caller's
+// table options.
+TEST(EpochNewPathTest, GaussdbGateForcesIndexCfNoBlockCache) {
+  const std::string path = TestPath("gaussdb_gate_force_cache");
+  Options options = EpochCacheOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.create_missing_column_families = true;
+  ASSERT_OK(DestroyDB(path, options));
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_NE(EpochImpl(db.get())->epoch_engine(), nullptr);
+  ExpectCallerTableOptions(db->GetOptions(handles[0]));
+  ExpectForcedEpochIndexTableOptions(db->GetOptions(handles[1]));
+
+  // The forced layout is fully functional for the epoch write/read path.
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], "forced-key", "forced-value"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(EpochImpl(db.get())->epoch_engine()->WaitForCompactionDrain(20000));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "forced-key", &value));
+  EXPECT_EQ(value, "forced-value");
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+
+  // Reopen validates the persisted epoch config and re-forces the layout.
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  db.reset(raw);
+  ASSERT_NE(EpochImpl(db.get())->epoch_engine(), nullptr);
+  ExpectCallerTableOptions(db->GetOptions(handles[0]));
+  ExpectForcedEpochIndexTableOptions(db->GetOptions(handles[1]));
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "forced-key", &value));
+  EXPECT_EQ(value, "forced-value");
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+}
+
+// Physical proof of the forced layout. `BlockBasedTable::ApproximateMemoryUsage`
+// counts an index/filter block only while the TableReader owns it (a cached
+// block is counted by the block cache instead), and the block cache records
+// BLOCK_CACHE_INDEX_ADD/BLOCK_CACHE_FILTER_ADD per metadata insertion. So,
+// after opening every live reader of both column families through their own
+// TableCaches:
+//   * epoch "index" CF (forced: no_block_cache, cache_index_and_filter_blocks
+//     = false): reader memory covers the files' index+filter bytes, and the
+//     block cache saw nothing at all (not even from the flush-path readers);
+//   * native default CF (caller options: cache_index_and_filter_blocks=true,
+//     same cache): reader memory does NOT cover the metadata, and the cache
+//     received it (flush self-verification, L0 metadata prefetch), so cache
+//     usage and add counters moved since open.
+TEST(EpochNewPathTest, GaussdbGateIndexCfMetadataResidentInReader) {
+  const std::string path = TestPath("gaussdb_gate_reader_resident");
+  std::shared_ptr<Cache> caller_cache = NewLRUCache(16 << 20);
+  Options options = EpochCacheOptions(caller_cache, /*pin_l0=*/false);
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.create_missing_column_families = true;
+  options.statistics = CreateDBStatistics();
+  // One memtable-sized file per CF keeps the index/filter bytes large relative
+  // to the per-reader fixed overhead the memory usage also counts.
+  options.write_buffer_size = 1 << 20;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DestroyDB(path, options));
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = EpochImpl(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+
+  const int kKeys = 20000;
+  // Snapshot right after open: the flush path will later route the default
+  // CF's own new files through the caller cache (BuildTable's post-build
+  // reader open plus VersionBuilder's L0 metadata prefetch), both using the
+  // native options.
+  const size_t usage_after_open = caller_cache->GetUsage();
+  const uint64_t index_add_after_open =
+      options.statistics->getTickerCount(BLOCK_CACHE_INDEX_ADD);
+  const uint64_t filter_add_after_open =
+      options.statistics->getTickerCount(BLOCK_CACHE_FILTER_ADD);
+  for (int i = 0; i < kKeys; ++i) {
+    const std::string key = "resident-" + std::to_string(i * 7);
+    const std::string value(64, 'v');
+    ASSERT_OK(db->Put(WriteOptions(), handles[0], key, value));
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], key, value));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[0]));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(60000));
+
+  auto* index_cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(handles[1])->cfd();
+  auto* default_cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(handles[0])->cfd();
+
+  // ---- Native default CF with the same caller options. ----
+  // The workload above already made the default CF's own files go through
+  // the caller cache (flush self-verification and L0 metadata prefetch), so
+  // cache usage and metadata counters moved since open.
+  const size_t usage_before_default = caller_cache->GetUsage();
+  const uint64_t index_add_before_default =
+      options.statistics->getTickerCount(BLOCK_CACHE_INDEX_ADD);
+  const uint64_t filter_add_before_default =
+      options.statistics->getTickerCount(BLOCK_CACHE_FILTER_ADD);
+  CfReaderMemory default_mem;
+  AddCfReaderMemory(default_cfd, &default_mem);
+  ASSERT_GT(default_mem.files, 0U);
+  ASSERT_GT(default_mem.index_size, 0U);
+  ASSERT_GT(default_mem.filter_size, 0U);
+  // cache_index_and_filter_blocks=true: the metadata lives in the block
+  // cache, not in the reader, so the reader's own usage stays below the
+  // metadata size, while the cache and its counters moved.
+  EXPECT_LT(default_mem.reader_mem,
+            default_mem.index_size + default_mem.filter_size);
+  EXPECT_GT(usage_before_default, usage_after_open);
+  EXPECT_GT(index_add_before_default, index_add_after_open);
+  EXPECT_GT(filter_add_before_default, filter_add_after_open);
+
+  // ---- Forced "index" CF: metadata owned by the TableReaders. ----
+  const size_t usage_before_index = caller_cache->GetUsage();
+  const uint64_t index_add_before_index =
+      options.statistics->getTickerCount(BLOCK_CACHE_INDEX_ADD);
+  const uint64_t filter_add_before_index =
+      options.statistics->getTickerCount(BLOCK_CACHE_FILTER_ADD);
+  CfReaderMemory index_mem;
+  AddCfReaderMemory(index_cfd, &index_mem);
+  ASSERT_GT(index_mem.files, 0U);
+  ASSERT_GT(index_mem.index_size, 0U);
+  ASSERT_GT(index_mem.filter_size, 0U);
+  // The reader's own accounting covers the files' index+filter bytes...
+  EXPECT_GE(index_mem.reader_mem, index_mem.index_size + index_mem.filter_size);
+  // ...and none of it reached the block cache. The epoch CF's writes,
+  // flushes, compaction reads and reader opens all ran with the forced
+  // no_block_cache layout, so even the flush self-verification readers never
+  // touched the caller cache.
+  EXPECT_EQ(caller_cache->GetUsage(), usage_before_index);
+  EXPECT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_INDEX_ADD),
+            index_add_before_index);
+  EXPECT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_FILTER_ADD),
+            filter_add_before_index);
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+}
+
+// The forced "index" CF must leave the block cache completely untouched for
+// the whole workload: writes, epoch flushes/compaction, point reads,
+// iteration, MultiGet and range tombstones must not move the caller cache
+// usage nor any block-cache ticker (adds, bytes, hits, misses). The same
+// workload on the native default CF through the same cache proves the
+// instrumentation is live.
+TEST(EpochNewPathTest, GaussdbGateIndexCfNoBlockCacheTraffic) {
+  const std::string path = TestPath("gaussdb_gate_zero_cache_traffic");
+  std::shared_ptr<Cache> caller_cache = NewLRUCache(16 << 20);
+  Options options = EpochCacheOptions(caller_cache, /*pin_l0=*/false);
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.create_missing_column_families = true;
+  options.statistics = CreateDBStatistics();
+  options.write_buffer_size = 1 << 20;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DestroyDB(path, options));
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = EpochImpl(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  Statistics* stats = options.statistics.get();
+
+  struct Traffic {
+    size_t usage;
+    uint64_t add, index_add, filter_add, data_add, bytes_write, hit, miss;
+  };
+  auto snap = [&]() {
+    Traffic t;
+    t.usage = caller_cache->GetUsage();
+    t.add = stats->getTickerCount(BLOCK_CACHE_ADD);
+    t.index_add = stats->getTickerCount(BLOCK_CACHE_INDEX_ADD);
+    t.filter_add = stats->getTickerCount(BLOCK_CACHE_FILTER_ADD);
+    t.data_add = stats->getTickerCount(BLOCK_CACHE_DATA_ADD);
+    t.bytes_write = stats->getTickerCount(BLOCK_CACHE_BYTES_WRITE);
+    t.hit = stats->getTickerCount(BLOCK_CACHE_HIT);
+    t.miss = stats->getTickerCount(BLOCK_CACHE_MISS);
+    return t;
+  };
+  const auto make_key = [](int i) {
+    return "resident-" + std::to_string(i * 7);
+  };
+  const std::string value(64, 'v');
+
+  // ---- Epoch "index" CF workload. ----
+  const Traffic before_index = snap();
+  // Wave 1: fill, range tombstone, flush, drain (epoch compaction reads the
+  // CF's own files through the forced table options).
+  for (int i = 0; i < 10000; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], make_key(i), value));
+  }
+  ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1], "resident-05000",
+                            "resident-15000"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(60000));
+
+  // Point reads (filter + index + data block).
+  std::string got;
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "resident-0", &got));
+  EXPECT_EQ(got, value);
+  ASSERT_TRUE(
+      db->Get(ReadOptions(), handles[1], "resident-1400", &got).IsNotFound());
+  // Iteration over index, data blocks and range tombstones.
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions(), handles[1]));
+    size_t n = 0;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      ++n;
+    }
+    ASSERT_GT(n, 0U);
+    it->Seek("resident-7000");
+    ASSERT_TRUE(it->Valid());
+  }
+  // MultiGet.
+  {
+    std::vector<std::string> key_strs;
+    key_strs.reserve(32);
+    std::vector<Slice> keys;
+    keys.reserve(32);
+    for (int i = 0; i < 32; ++i) {
+      key_strs.push_back(make_key(i));
+      keys.emplace_back(key_strs.back());
+    }
+    std::vector<std::string> values;
+    std::vector<Status> statuses = db->MultiGet(
+        ReadOptions(),
+        std::vector<ColumnFamilyHandle*>(keys.size(), handles[1]), keys,
+        &values);
+    ASSERT_EQ(statuses.size(), keys.size());
+  }
+  // Wave 2: more writes force epoch compaction over wave 1's files.
+  for (int i = 10000; i < 20000; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], make_key(i), value));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(60000));
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], make_key(15000), &got));
+  EXPECT_EQ(got, value);
+
+  const Traffic after_index = snap();
+  EXPECT_EQ(after_index.usage, before_index.usage);
+  EXPECT_EQ(after_index.add, before_index.add);
+  EXPECT_EQ(after_index.index_add, before_index.index_add);
+  EXPECT_EQ(after_index.filter_add, before_index.filter_add);
+  EXPECT_EQ(after_index.data_add, before_index.data_add);
+  EXPECT_EQ(after_index.bytes_write, before_index.bytes_write);
+  EXPECT_EQ(after_index.hit, before_index.hit);
+  EXPECT_EQ(after_index.miss, before_index.miss);
+
+  // ---- Control: the same cache sees the native default CF's traffic. ----
+  const Traffic before_default = snap();
+  for (int i = 0; i < 2000; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[0], make_key(i), value));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[0]));
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions(), handles[0]));
+    size_t n = 0;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      ++n;
+    }
+    ASSERT_GT(n, 0U);
+  }
+  const Traffic after_default = snap();
+  EXPECT_GT(after_default.usage, before_default.usage);
+  EXPECT_GT(after_default.add, before_default.add);
+  EXPECT_GT(after_default.index_add + after_default.filter_add,
+            before_default.index_add + before_default.filter_add);
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+}
+
+// A caller layout that explicitly asks for partitioned metadata
+// (kTwoLevelIndexSearch + partition_filters, whose partitions normally live
+// in the block cache) still gets the forced no_block_cache layout on the
+// "index" CF and still leaves the caller cache completely untouched. The
+// partitioning options themselves are intentionally preserved, not forced:
+// partition blocks are then read on demand instead of being resident.
+TEST(EpochNewPathTest, GaussdbGateIndexCfPartitionedCallerNoBlockCacheTraffic) {
+  const std::string path = TestPath("gaussdb_gate_zero_cache_traffic_part");
+  std::shared_ptr<Cache> caller_cache = NewLRUCache(16 << 20);
+  Options options = EpochOptions();
+  BlockBasedTableOptions caller_table_options;
+  caller_table_options.block_cache = caller_cache;
+  caller_table_options.cache_index_and_filter_blocks = true;
+  caller_table_options.pin_l0_filter_and_index_blocks_in_cache = false;
+  caller_table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  caller_table_options.index_type =
+      BlockBasedTableOptions::kTwoLevelIndexSearch;
+  caller_table_options.partition_filters = true;
+  // Small metadata blocks keep many index/filter partitions per file so the
+  // partitioned read paths are actually exercised.
+  caller_table_options.metadata_block_size = 256;
+  caller_table_options.cache_usage_options.options_overrides.insert(
+      {CacheEntryRole::kBlockBasedTableReader,
+       CacheEntryRoleOptions{CacheEntryRoleOptions::Decision::kEnabled}});
+  options.table_factory.reset(NewBlockBasedTableFactory(caller_table_options));
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.create_missing_column_families = true;
+  options.statistics = CreateDBStatistics();
+  options.write_buffer_size = 1 << 20;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                             ColumnFamilyOptions(options)),
+      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  std::vector<ColumnFamilyHandle*> handles;
+  DB* raw = nullptr;
+  ASSERT_OK(DestroyDB(path, options));
+  ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* impl = EpochImpl(db.get());
+  ASSERT_NE(impl->epoch_engine(), nullptr);
+  Statistics* stats = options.statistics.get();
+
+  // The forced layout applies, while the caller's partitioning choice is
+  // preserved as-is.
+  const auto* forced_options =
+      db->GetOptions(handles[1])
+          .table_factory->GetOptions<BlockBasedTableOptions>();
+  ASSERT_NE(forced_options, nullptr);
+  EXPECT_TRUE(forced_options->no_block_cache);
+  EXPECT_FALSE(forced_options->cache_index_and_filter_blocks);
+  EXPECT_EQ(forced_options->index_type,
+            BlockBasedTableOptions::kTwoLevelIndexSearch);
+  EXPECT_TRUE(forced_options->partition_filters);
+
+  struct Traffic {
+    size_t usage;
+    uint64_t add, index_add, filter_add, data_add, bytes_write, hit, miss;
+  };
+  auto snap = [&]() {
+    Traffic t;
+    t.usage = caller_cache->GetUsage();
+    t.add = stats->getTickerCount(BLOCK_CACHE_ADD);
+    t.index_add = stats->getTickerCount(BLOCK_CACHE_INDEX_ADD);
+    t.filter_add = stats->getTickerCount(BLOCK_CACHE_FILTER_ADD);
+    t.data_add = stats->getTickerCount(BLOCK_CACHE_DATA_ADD);
+    t.bytes_write = stats->getTickerCount(BLOCK_CACHE_BYTES_WRITE);
+    t.hit = stats->getTickerCount(BLOCK_CACHE_HIT);
+    t.miss = stats->getTickerCount(BLOCK_CACHE_MISS);
+    return t;
+  };
+  const auto make_key = [](int i) {
+    return "part-" + std::to_string(i * 7);
+  };
+  const std::string value(64, 'v');
+
+  const Traffic before_index = snap();
+  for (int i = 0; i < 8000; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], make_key(i), value));
+  }
+  ASSERT_OK(db->DeleteRange(WriteOptions(), handles[1], "part-05000",
+                            "part-15000"));
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(60000));
+  std::string got;
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "part-0", &got));
+  EXPECT_EQ(got, value);
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions(), handles[1]));
+    size_t n = 0;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      ++n;
+    }
+    ASSERT_GT(n, 0U);
+    it->Seek("part-7000");
+    ASSERT_TRUE(it->Valid());
+  }
+  {
+    std::vector<std::string> key_strs;
+    key_strs.reserve(32);
+    std::vector<Slice> keys;
+    keys.reserve(32);
+    for (int i = 0; i < 32; ++i) {
+      key_strs.push_back(make_key(i));
+      keys.emplace_back(key_strs.back());
+    }
+    std::vector<std::string> values;
+    std::vector<Status> statuses = db->MultiGet(
+        ReadOptions(),
+        std::vector<ColumnFamilyHandle*>(keys.size(), handles[1]), keys,
+        &values);
+    ASSERT_EQ(statuses.size(), keys.size());
+  }
+  // Second wave forces epoch compaction over the first wave's partitioned
+  // files.
+  for (int i = 8000; i < 16000; ++i) {
+    ASSERT_OK(db->Put(WriteOptions(), handles[1], make_key(i), value));
+  }
+  ASSERT_OK(db->Flush(FlushOptions(), handles[1]));
+  ASSERT_OK(impl->epoch_engine()->WaitForCompactionDrain(60000));
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions(), handles[1]));
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    }
+  }
+
+  const Traffic after_index = snap();
+  EXPECT_EQ(after_index.usage, before_index.usage);
+  EXPECT_EQ(after_index.add, before_index.add);
+  EXPECT_EQ(after_index.index_add, before_index.index_add);
+  EXPECT_EQ(after_index.filter_add, before_index.filter_add);
+  EXPECT_EQ(after_index.data_add, before_index.data_add);
+  EXPECT_EQ(after_index.bytes_write, before_index.bytes_write);
+  EXPECT_EQ(after_index.hit, before_index.hit);
+  EXPECT_EQ(after_index.miss, before_index.miss);
+
+  // Guard against a silently degenerate test: the live files must actually
+  // contain multiple index partitions.
+  TablePropertiesCollection table_props;
+  ASSERT_OK(db->GetPropertiesOfAllTables(handles[1], &table_props));
+  ASSERT_GT(table_props.size(), 0U);
+  uint64_t index_partitions = 0;
+  for (const auto& entry : table_props) {
+    index_partitions += entry.second->index_partitions;
+  }
+  EXPECT_GT(index_partitions, table_props.size());
+
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  handles.clear();
+  db.reset();
+}
+
+// Creating the "index" CF after the DB is already open takes the same forced
+// path as opening it from the descriptor list.
+TEST(EpochNewPathTest, GaussdbGateForcesLateIndexCfNoBlockCache) {
+  const std::string path = TestPath("gaussdb_gate_force_cache_late");
+  Options options = EpochCacheOptions();
+  options.epoch_slab_options.fanout = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ExpectCallerTableOptions(db->GetOptions(db->DefaultColumnFamily()));
+
+  ColumnFamilyHandle* index_handle = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+                                   &index_handle));
+  ExpectForcedEpochIndexTableOptions(db->GetOptions(index_handle));
+  delete index_handle;
   db.reset();
 }
 
