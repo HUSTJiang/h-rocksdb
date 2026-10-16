@@ -2046,8 +2046,9 @@ Status EpochEngine::Get(const ReadOptions& read_options, SuperVersion* sv,
                         const Slice& key, PinnableSlice* value,
                         ReadCallback* callback) {
   // Callback reads (GaussDB transactions: unprepared/rolled-back/CSN
-  // visibility) take the route fast path as well. GetState wires the callback
-  // into every GetContext, which filters records per sequence with
+  // visibility) take the route fast path as well. GetLatestPoint checks the
+  // candidate callback before returning a value or deletion. An invisible head
+  // declines to GetState's GetContext, which filters records per sequence with
   // "invisible -> continue to the older version" semantics
   // (GetContext::CheckCallback), and every probe that cannot conclude falls
   // back to the route-local newest->oldest walk. A hidden newer record can
@@ -2115,16 +2116,14 @@ Status EpochEngine::GetWithRoute(
       TableReader* reader = resident.fd.table_reader;
       if (reader && !reader->MayContainLatestPoint(key, &*st.route_query))
         return Status::OK();
-      if (proven && reader && !st.get_context &&
-          !callback && !read_options.snapshot &&
-          read_options.read_tier == kReadAllTier &&
-          !read_options.timestamp && !st.table_cache->HasRowCache() &&
+      if (proven && reader && !st.get_context && !read_options.snapshot &&
+          read_options.read_tier == kReadAllTier && !read_options.timestamp &&
+          !st.table_cache->HasRowCache() &&
           st.max_covering_tombstone_seq == 0 &&
           st.merge_context.GetNumOperands() == 0) {
-
-        Status direct = reader->GetLatestPoint(
-            read_options, key, snapshot, &*st.route_query, value,
-            &st.latest_result);
+        Status direct = reader->GetLatestPoint(read_options, key, snapshot,
+                                               &*st.route_query, value,
+                                               &st.latest_result, callback);
         if (!direct.ok() || st.latest_result !=
                                TableReader::LatestPointResult::kNeedsFullReader) {
           if (kCollectLookupFileStats)
@@ -2211,15 +2210,15 @@ Status EpochEngine::GetWithRoute(
             "Route bottom file absent from pinned Version");
       }
       TableReader* reader = resident->fd.table_reader;
-      if (reader && !st.get_context && !callback && !read_options.snapshot &&
-          read_options.read_tier == kReadAllTier &&
-          !read_options.timestamp && !st.table_cache->HasRowCache() &&
+      if (reader && !st.get_context && !read_options.snapshot &&
+          read_options.read_tier == kReadAllTier && !read_options.timestamp &&
+          !st.table_cache->HasRowCache() &&
           st.max_covering_tombstone_seq == 0 &&
           st.merge_context.GetNumOperands() == 0) {
         TableReader::LatestPointResult result =
             TableReader::LatestPointResult::kNeedsFullReader;
         s = reader->GetLatestPoint(read_options, key, snapshot,
-                                   &*st.route_query, value, &result);
+                                   &*st.route_query, value, &result, callback);
         if (!s.ok() || result !=
                            TableReader::LatestPointResult::kNeedsFullReader) {
           if (kCollectLookupFileStats)

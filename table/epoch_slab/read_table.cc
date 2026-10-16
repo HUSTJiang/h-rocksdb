@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "db/pinned_iterators_manager.h"
+#include "db/read_callback.h"
 #include "file/random_access_file_reader.h"
 #include "memory/arena.h"
 #include "monitoring/perf_context_imp.h"
@@ -28,14 +29,22 @@
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
-Status FindReadTablePoint(const Slice& block, const Slice& target,
-                          IterKey* key, Slice* value, uint64_t* tag,
-                          bool* matched) {
+template <bool kBytewise>
+static Status FindReadTablePointImpl(const Slice& block, const Slice& target,
+                                     IterKey* key, Slice* value, uint64_t* tag,
+                                     bool* matched,
+                                     const Comparator* comparator) {
   PERF_TIMER_GUARD(block_seek_nanos);
   *matched = false;
   *value = Slice();
   *tag = 0;
   key->Clear();
+  const auto compare_user = [&](const Slice& stored) {
+    if constexpr (kBytewise)
+      return stored.compare(target);
+    else
+      return comparator->Compare(stored, target);
+  };
   if (block.size() < 8 || block.size() > UINT32_MAX)
     return Status::Corruption("Route point block footer");
   const uint32_t count = DecodeFixed32(block.data() + block.size() - 4);
@@ -79,7 +88,8 @@ Status FindReadTablePoint(const Slice& block, const Slice& target,
     if (!p || shared != 0 || suffix < 8)
       return Status::Corruption("Route point restart entry");
     PERF_COUNTER_ADD(user_key_comparison_count, 1);
-    if (Slice(p, suffix - 8).compare(target) < 0) left = mid;
+    if (compare_user(Slice(p, suffix - 8)) < 0)
+      left = mid;
     else right = mid - 1;
   }
   uint32_t offset = restart(left < 0 ? 0 : static_cast<uint32_t>(left));
@@ -95,9 +105,16 @@ Status FindReadTablePoint(const Slice& block, const Slice& target,
     // The initial anchor was already proven smaller by its full user key.
     if (!first || left < 0) {
       PERF_COUNTER_ADD(user_key_comparison_count, 1);
-      const int compare = key->GetUserKey().compare(target);
+      const int compare = compare_user(key->GetUserKey());
       if (compare >= 0) {
         if (compare == 0) {
+          // The Route hash/AMQ protocol requires byte-exact key identity.
+          // A comparator that declares no aliases must honour that contract.
+          if constexpr (!kBytewise) {
+            if (key->GetUserKey() != target)
+              return Status::Corruption(
+                  "Route comparator key identity mismatch");
+          }
           *tag = DecodeFixed64(key->GetKey().data() + key->Size() - 8);
           if (!IsExtendedValueType(static_cast<ValueType>(*tag & 255)))
             return Status::Corruption("Route point internal key type");
@@ -111,6 +128,16 @@ Status FindReadTablePoint(const Slice& block, const Slice& target,
     offset = static_cast<uint32_t>(p + suffix + length - block.data());
   }
   return Status::OK();
+}
+
+Status FindReadTablePoint(const Slice& block, const Slice& target, IterKey* key,
+                          Slice* value, uint64_t* tag, bool* matched,
+                          const Comparator* comparator) {
+  if (comparator == BytewiseComparator())
+    return FindReadTablePointImpl<true>(block, target, key, value, tag, matched,
+                                        comparator);
+  return FindReadTablePointImpl<false>(block, target, key, value, tag, matched,
+                                       comparator);
 }
 
 namespace {
@@ -1137,11 +1164,14 @@ class RouteReader final : public TableReader {
   }
   Status GetLatestPoint(const ReadOptions& ro, const Slice& key,
                         SequenceNumber sequence, ReadLookupContext* query,
-                        PinnableSlice* value, LatestPointResult* result) override {
+                        PinnableSlice* value, LatestPointResult* result,
+                        ReadCallback* callback = nullptr) override {
     *result = LatestPointResult::kNeedsFullReader;
-    if (comparator_.user_comparator() != BytewiseComparator() ||
-        range_extent_.size != 0 || ro.snapshot || ro.timestamp ||
-        ro.read_tier != kReadAllTier) return Status::OK();
+    const Comparator* comparator = comparator_.user_comparator();
+    // Timestamp-free, byte-exact comparator identity was checked at open.
+    if (range_extent_.size != 0 || ro.snapshot || ro.timestamp ||
+        ro.read_tier != kReadAllTier)
+      return Status::OK();
     *result = LatestPointResult::kAbsent;
     if (!AmqMatches(key, query) || directory_.block_count() == 0)
       return Status::OK();
@@ -1159,14 +1189,18 @@ class RouteReader final : public TableReader {
     Slice found_value;
     uint64_t tag;
     bool matched;
-    s = FindReadTablePoint(contents.data, key, &decoded, &found_value, &tag, &matched);
+    s = FindReadTablePoint(contents.data, key, &decoded, &found_value, &tag,
+                           &matched, comparator);
     if (!s.ok() || !matched) return s;
     const ValueType type = static_cast<ValueType>(tag & 255);
     if ((tag >> 8) > sequence ||
-        (type != kTypeValue && type != kTypeDeletion && type != kTypeSingleDeletion)) {
+        (type != kTypeValue && type != kTypeDeletion &&
+         type != kTypeSingleDeletion) ||
+        (callback && !callback->IsVisible(tag >> 8))) {
       *result = LatestPointResult::kNeedsFullReader;
       return Status::OK();
     }
+    TEST_SYNC_POINT_CALLBACK("RouteReadTable::GetLatestPoint:Visible", &tag);
     if (type == kTypeValue) {
       value->PinSelf(found_value);
       *result = LatestPointResult::kValue;

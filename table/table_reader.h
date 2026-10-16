@@ -31,6 +31,7 @@ struct ReadOptions;
 struct TableProperties;
 class GetContext;
 class MultiGetContext;
+class ReadCallback;
 namespace epoch {
 struct ReadLookupContext;
 struct ReadCapsuleBinding;
@@ -119,14 +120,18 @@ class TableReader {
 
   enum class LatestPointResult : uint8_t { kNeedsFullReader, kAbsent, kValue, kDeleted };
   // Only after the caller has pinned this reader's Version, proved the source
-  // order, and excluded callbacks, snapshots, merges, row cache and covering
-  // range tombstones. Query and key are borrowed for this call only. A value
+  // order, and excluded explicit snapshots, merges, row cache and covering
+  // range tombstones. A supplied callback must accept the candidate sequence
+  // before either a value or deletion can be returned; an invisible head must
+  // decline to the full reader, never report absence. Query, key and callback
+  // are borrowed for this synchronous call only. A value
   // is copied into the caller's PinnableSlice before temporary data expires.
   // A reader can decline before or after I/O; the full new-reader path then
   // handles complex semantics. This result never proves source authority.
   virtual Status GetLatestPoint(const ReadOptions&, const Slice&,
                                 SequenceNumber, epoch::ReadLookupContext*,
-                                PinnableSlice*, LatestPointResult* result) {
+                                PinnableSlice*, LatestPointResult* result,
+                                ReadCallback* = nullptr) {
     *result = LatestPointResult::kNeedsFullReader;
     return Status::OK();
   }

@@ -11,12 +11,14 @@ namespace ROCKSDB_NAMESPACE {
 namespace epoch {
 
 constexpr uint64_t kRouteReadTableMagic = 0x3154535352545252ULL;
-// Bytewise chain-head lookup within an already selected, checksum-verified
-// Route data block. Key reconstruction borrows request scratch through key;
-// returned value borrows block. Neither can escape the owning Get frame.
+// Comparator-ordered chain-head lookup in an already selected,
+// checksum-verified Route data block. Key reconstruction borrows request
+// scratch through key; returned value borrows block. Neither can escape the
+// owning Get frame.
 Status FindReadTablePoint(const Slice& block, const Slice& user_key,
                           IterKey* key, Slice* value, uint64_t* tag,
-                          bool* matched);
+                          bool* matched,
+                          const Comparator* comparator = BytewiseComparator());
 // Supplied by the output planner, independently of the native physical level.
 // The callback sees the already computed I32; routing need not hash again.
 // Placement/lineage is the immutable creation fact, which a later Version

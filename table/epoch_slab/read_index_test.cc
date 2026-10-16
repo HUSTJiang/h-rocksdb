@@ -14,15 +14,16 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/pinned_iterators_manager.h"
+#include "db/read_callback.h"
 #include "db/version_edit.h"
 #include "file/random_access_file_reader.h"
 #include "file/writable_file_writer.h"
 #include "monitoring/histogram.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
 #include "rocksdb/iostats_context.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/rate_limiter.h"
-#include "rocksdb/convenience.h"
-#include "rocksdb/db.h"
 #include "rocksdb/route_read_table.h"
 #include "rocksdb/utilities/backup_engine.h"
 #include "table/block_based/block.h"
@@ -1252,6 +1253,49 @@ TEST(ReadTableTest, DirectPointBlockRejectsMalformedLengthsOffsetsAndTypes) {
   }
 }
 
+TEST(ReadTableTest, DirectPointBlockUsesCustomOrderAcrossRestartVersionChains) {
+  const Comparator* cmp = ReverseBytewiseComparator();
+  for (unsigned interval : {1U, 4U, 16U}) {
+    std::vector<std::string> users;
+    for (unsigned i = 0; i < 260; ++i)
+      users.push_back(std::string(8, 'm') + Key(i) + std::string(i % 400, 'x'));
+    std::sort(users.begin(), users.end(), [cmp](const auto& a, const auto& b) {
+      return cmp->Compare(a, b) < 0;
+    });
+    BlockBuilder builder(interval);
+    for (const auto& user : users) {
+      for (unsigned v = 0; v < 33; ++v)
+        builder.Add(
+            InternalKey(user, 100 - v, v == 0 ? kTypeDeletion : kTypeValue)
+                .Encode(),
+            "version-" + std::to_string(v));
+    }
+    const std::string encoded = builder.Finish().ToString();
+    Block block{BlockContents{Slice(encoded)}};
+    std::unique_ptr<DataBlockIter> full(
+        block.NewDataIterator(cmp, kDisableGlobalSequenceNumber));
+    std::vector<std::string> queries = users;
+    for (const auto& user : users) queries.push_back(user + '\0');
+    for (const auto& user : queries) {
+      IterKey decoded;
+      Slice value;
+      uint64_t tag;
+      bool matched;
+      ASSERT_OK(FindReadTablePoint(encoded, user, &decoded, &value, &tag,
+                                   &matched, cmp));
+      full->SeekToUserKeyHead(user);
+      ASSERT_OK(full->status());
+      const bool expected =
+          full->Valid() && ExtractUserKey(full->key()) == Slice(user);
+      ASSERT_EQ(expected, matched);
+      if (matched) {
+        ASSERT_EQ(full->key(), decoded.GetInternalKey());
+        ASSERT_EQ(full->value(), value);
+      }
+    }
+  }
+}
+
 TEST(ReadTableTest, LogicalOutputScopedEvidenceBottomRoleAndDamageIsolation) {
   const std::string path = test::PerThreadDBPath("route-read-output-context");
   Options options;
@@ -1603,6 +1647,16 @@ TEST(ReadTableTest, RequestAdmissionSurvivesReaderReleaseAndDifferentFile) {
   ASSERT_OK(reader->GetLatestPoint(ReadOptions(), user, 100, &query, &saved, &result));
   ASSERT_EQ(TableReader::LatestPointResult::kValue, result);
   ASSERT_EQ("second", saved.ToString());
+  class RejectHead : public ReadCallback {
+   public:
+    RejectHead() : ReadCallback(100) {}
+    bool IsVisibleFullCheck(SequenceNumber) override { return false; }
+  } reject;
+  value.Reset();
+  ASSERT_OK(reader->GetLatestPoint(ReadOptions(), user, 100, &query, &value,
+                                   &result, &reject));
+  EXPECT_EQ(TableReader::LatestPointResult::kNeedsFullReader, result);
+  EXPECT_TRUE(value.empty());
   value.Reset();
   ASSERT_OK(reader->GetLatestPoint(ReadOptions(), user, 99, &query, &value, &result));
   EXPECT_EQ(TableReader::LatestPointResult::kNeedsFullReader, result);
