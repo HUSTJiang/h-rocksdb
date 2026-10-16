@@ -31,6 +31,7 @@
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_builder.h"
 #include "table/format.h"
+#include "table/epoch_slab/read_table.h"
 #include "table/meta_blocks.h"
 #include "table/plain/plain_table_factory.h"
 #include "table/table_reader.h"
@@ -89,6 +90,7 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
   if (s.ok()) {
     s = fs->GetFileSize(file_path, IOOptions(), &file_size, nullptr);
   }
+  if (!s.ok()) return s;
 
   // check empty file
   // if true, skip further processing of this file
@@ -98,10 +100,21 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
 
   file_.reset(new RandomAccessFileReader(std::move(file), file_path));
 
+  char magic_bytes[8];
+  Slice magic;
+  if (file_size < sizeof(magic_bytes))
+    return Status::Corruption("SST footer too short");
+  s = file_->Read(IOOptions(), file_size - sizeof(magic_bytes),
+                   sizeof(magic_bytes), &magic, magic_bytes, nullptr, Env::IO_TOTAL);
+  if (!s.ok()) return s;
+  if (magic.size() != sizeof(magic_bytes))
+    return Status::Corruption("SST truncated magic");
+  magic_number = DecodeFixed64(magic.data());
+
   FilePrefetchBuffer prefetch_buffer(
       0 /* readahead_size */, 0 /* max_readahead_size */, true /* enable */,
       false /* track_min_offset */);
-  if (s.ok()) {
+  if (s.ok() && magic_number != epoch::kRouteReadTableMagic) {
     const uint64_t kSstDumpTailPrefetchSize = 512 * 1024;
     uint64_t prefetch_size = (file_size > kSstDumpTailPrefetchSize)
                                  ? kSstDumpTailPrefetchSize
@@ -115,7 +128,7 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
     s = ReadFooterFromFile(opts, file_.get(), *fs, &prefetch_buffer, file_size,
                            &footer);
   }
-  if (s.ok()) {
+  if (s.ok() && magic_number != epoch::kRouteReadTableMagic) {
     magic_number = footer.table_magic_number();
   }
 
@@ -129,11 +142,10 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
     }
 
     // For old sst format, ReadTableProperties might fail but file can be read
-    if (ReadTableProperties(magic_number, file_.get(), file_size,
-                            (magic_number == kBlockBasedTableMagicNumber)
-                                ? &prefetch_buffer
-                                : nullptr)
-            .ok()) {
+    Status properties_status = ReadTableProperties(
+        magic_number, file_.get(), file_size,
+        (magic_number == kBlockBasedTableMagicNumber) ? &prefetch_buffer : nullptr);
+    if (properties_status.ok()) {
       s = SetTableOptionsByMagicNumber(magic_number);
       if (s.ok()) {
         if (table_properties_ && !table_properties_->comparator_name.empty()) {
@@ -151,6 +163,7 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
         }
       }
     } else {
+      if (magic_number == epoch::kRouteReadTableMagic) return properties_status;
       s = SetOldTableOptions();
     }
     options_.comparator = internal_comparator_.user_comparator();
@@ -412,6 +425,17 @@ Status SstFileDumper::SetTableOptionsByMagicNumber(
     if (!silent_) {
       fprintf(stdout, "Sst file format: plain table\n");
     }
+  } else if (table_magic_number == epoch::kRouteReadTableMagic) {
+    uint64_t file_size;
+    Status s = options_.env->GetFileSystem()->GetFileSize(
+        file_name_, IOOptions(), &file_size, nullptr);
+    if (!s.ok()) return s;
+    RouteReadTableOptions route_options;
+    s = epoch::ReadRouteTableMetadata(file_.get(), file_size, &table_properties_,
+                                      &route_options);
+    if (!s.ok()) return s;
+    options_.table_factory.reset(NewRouteReadTableFactory(route_options));
+    if (!silent_) fprintf(stdout, "Sst file format: route read table\n");
   } else {
     char error_msg_buffer[80];
     snprintf(error_msg_buffer, sizeof(error_msg_buffer) - 1,

@@ -53,6 +53,8 @@ class TableCache {
   // Process-wide diagnostic count of point-SST Get calls. This is deliberately
   // below EpochEngine so leveling and all fallback paths are comparable.
   static uint64_t GetPointSstGetCount();
+  static void RecordPointSstGet();
+  bool HasRowCache() const { return ioptions_.row_cache != nullptr; }
   static void ResetPointSstGetCount();
   static uint64_t GetRangeSstGetCount();
   static void ResetRangeSstGetCount();
@@ -61,7 +63,9 @@ class TableCache {
              const FileOptions* storage_options, Cache* cache,
              BlockCacheTracer* const block_cache_tracer,
              const std::shared_ptr<IOTracer>& io_tracer,
-             const std::string& db_session_id);
+             const std::string& db_session_id,
+             uint32_t column_family_id =
+                 TablePropertiesCollectorFactory::Context::kUnknownColumnFamily);
   ~TableCache();
 
   // Cache interface for table cache
@@ -235,6 +239,12 @@ class TableCache {
   }
 
  private:
+  // Shared point-read semantics for resident and cache-acquired readers.
+  static Status GetFromTable(const ReadOptions& options, TableReader* table,
+                             const Slice& key, GetContext* get_context,
+                             const SliceTransform* prefix_extractor,
+                             bool skip_filters, std::string* replay_log);
+
   // Build a table reader
   Status GetTableReader(
       const ReadOptions& ro, const FileOptions& file_options,
@@ -275,6 +285,7 @@ class TableCache {
   Striped<port::Mutex, Slice> loader_mutex_;
   std::shared_ptr<IOTracer> io_tracer_;
   std::string db_session_id_;
+  const uint32_t column_family_id_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

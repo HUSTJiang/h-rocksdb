@@ -17,6 +17,7 @@
 #include "db/version_edit.h"
 #include "logging/logging.h"
 #include "monitoring/persistent_stats_history.h"
+#include "table/epoch_slab/read_table.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -198,6 +199,12 @@ Status VersionEditHandler::Initialize() {
 Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
                                             ColumnFamilyData** cfd) {
   Status s;
+  if (edit.HasReadProtocolConfig()) {
+    auto inserted = read_protocol_configs_.emplace(edit.column_family_,
+                                                  edit.GetReadProtocolConfig());
+    if (!inserted.second && inserted.first->second != edit.GetReadProtocolConfig())
+      return Status::Corruption("Route read protocol changed within Manifest");
+  }
   if (edit.HasEpochConfig()) {
     auto inserted = epoch_configs_.emplace(edit.column_family_,
                                            edit.GetEpochConfig());
@@ -205,14 +212,7 @@ Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
       return Status::Corruption("epoch config changed within Manifest");
     }
   }
-  if (edit.HasRouteCapacity()) {
-    // Version order: a later record for the same route replaces the earlier
-    // one, so replay ends with the last committed tier of every route.
-    epoch::RouteCapacityMap& committed = route_capacities_[edit.column_family_];
-    for (const auto& item : edit.GetRouteCapacity()) {
-      committed[item.first] = item.second;
-    }
-  }
+
   if (edit.is_column_family_add_) {
     s = OnColumnFamilyAdd(edit, cfd);
   } else if (edit.is_column_family_drop_) {
@@ -226,6 +226,17 @@ Status VersionEditHandler::ApplyVersionEdit(VersionEdit& edit,
   }
   if (s.ok()) {
     assert(cfd != nullptr);
+    const auto protocol = read_protocol_configs_.find(edit.column_family_);
+    if (*cfd && protocol == read_protocol_configs_.end() &&
+        !edit.GetNewFiles().empty() &&
+        (*cfd)->ioptions()->table_factory->GetOptions<RouteReadTableOptions>())
+      return Status::Corruption("Route read SST lacks committed CF protocol");
+    if (*cfd && protocol != read_protocol_configs_.end()) {
+      s = epoch::ValidateReadProtocolConfig(
+          protocol->second, (*cfd)->GetID(),
+          *(*cfd)->ioptions()->table_factory, *(*cfd)->user_comparator());
+      if (!s.ok()) return s;
+    }
     s = ExtractInfoFromVersionEdit(*cfd, edit);
   }
   return s;
@@ -286,6 +297,7 @@ Status VersionEditHandler::OnColumnFamilyDrop(VersionEdit& edit,
   } else {
     s = Status::Corruption("MANIFEST - dropping non-existing column family");
   }
+  if (s.ok()) read_protocol_configs_.erase(edit.column_family_);
   *cfd = tmp_cfd;
   return s;
 }

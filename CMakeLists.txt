@@ -48,6 +48,14 @@ if(POLICY CMP0042)
   cmake_policy(SET CMP0042 NEW)
 endif()
 
+# Accept the build-type spelling used by existing deployment scripts.
+if(DEFINED Cmake_build_type)
+  if(CMAKE_BUILD_TYPE AND NOT CMAKE_BUILD_TYPE STREQUAL Cmake_build_type)
+    message(FATAL_ERROR "Conflicting CMAKE_BUILD_TYPE and Cmake_build_type")
+  endif()
+  set(CMAKE_BUILD_TYPE "${Cmake_build_type}" CACHE STRING "Build type" FORCE)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE)
   if(EXISTS "${CMAKE_SOURCE_DIR}/.git")
     set(default_build_type "Debug")
@@ -706,12 +714,10 @@ set(SOURCES
         db/db_impl/db_impl_experimental.cc
         db/db_impl/db_impl_readonly.cc
         db/db_impl/db_impl_secondary.cc
-        db/epoch/capacity_coordinator.cc
         db/epoch/epoch_algebra.cc
         db/epoch/epoch_engine.cc
         db/epoch/epoch_config.cc
         db/epoch/epoch_partition_index.cc
-        db/epoch/epoch_side_block_registry.cc
         db/epoch/partition_map.cc
         db/epoch/route_router.cc
         db/db_info_dumper.cc
@@ -852,12 +858,12 @@ set(SOURCES
         table/cuckoo/cuckoo_table_builder.cc
         table/cuckoo/cuckoo_table_factory.cc
         table/cuckoo/cuckoo_table_reader.cc
-        table/epoch_slab/route_side_block.cc
-        table/epoch_slab/route_side_collector.cc
-        table/epoch_slab/route_projection.cc
-        table/epoch_slab/route_handle_index.cc
-        table/epoch_slab/route_handle_locator.cc
-        table/epoch_slab/route_state_manager.cc
+        table/epoch_slab/read_hash_protocol.cc
+        table/epoch_slab/read_amq.cc
+        table/epoch_slab/read_head_directory.cc
+        table/epoch_slab/read_capsule.cc
+        table/epoch_slab/read_source_projection.cc
+        table/epoch_slab/read_table.cc
         table/format.cc
         table/get_context.cc
         table/iterator.cc
@@ -1610,8 +1616,10 @@ if(WITH_BENCHMARK_TOOLS)
     tools/simulated_hybrid_file_system.cc
     tools/db_bench.cc
     tools/db_bench_tool.cc)
+  # Keep benchmark linkage consistent with the historical Release baseline,
+  # independently of whether the shared library is also being built.
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
-    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+    ${ROCKSDB_STATIC_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
     tools/gdct_simulation_bench.cc)
@@ -1651,19 +1659,12 @@ if(WITH_BENCHMARK_TOOLS)
 endif()
 
 if(WITH_BENCHMARK_TOOLS)
-  add_executable(route_handle_index_test${ARTIFACT_SUFFIX}
-    table/epoch_slab/route_handle_index_test.cc)
-  target_link_libraries(route_handle_index_test${ARTIFACT_SUFFIX}
+  enable_testing()
+  add_executable(route_read_index_test${ARTIFACT_SUFFIX}
+    table/epoch_slab/read_index_test.cc)
+  target_link_libraries(route_read_index_test${ARTIFACT_SUFFIX}
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(route_handle_index_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME route_handle_index_test)
-
-  add_executable(route_projection_test${ARTIFACT_SUFFIX}
-    table/epoch_slab/route_projection_test.cc)
-  target_link_libraries(route_projection_test${ARTIFACT_SUFFIX}
-    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
-  set_target_properties(route_projection_test${ARTIFACT_SUFFIX}
-    PROPERTIES OUTPUT_NAME route_projection_test)
+  add_test(NAME route_read_index_test COMMAND route_read_index_test${ARTIFACT_SUFFIX})
 
   add_executable(epoch_new_path_test${ARTIFACT_SUFFIX}
     db/epoch/epoch_new_path_test.cc)
@@ -1671,7 +1672,32 @@ if(WITH_BENCHMARK_TOOLS)
     testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
   set_target_properties(epoch_new_path_test${ARTIFACT_SUFFIX}
     PROPERTIES OUTPUT_NAME epoch_new_path_test)
+  add_test(NAME epoch_new_path_test COMMAND epoch_new_path_test${ARTIFACT_SUFFIX})
 
+endif()
+
+# Release checks for the combined delta + Route implementation. The Debug
+# suite already defines the upstream/delta targets below.
+if(WITH_BENCHMARK_TOOLS)
+  add_executable(epoch_delta_integration_test${ARTIFACT_SUFFIX}
+    db/epoch/epoch_delta_integration_test.cc)
+  target_link_libraries(epoch_delta_integration_test${ARTIFACT_SUFFIX}
+    testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+  add_test(NAME epoch_delta_integration_test
+    COMMAND epoch_delta_integration_test${ARTIFACT_SUFFIX})
+  if(NOT WITH_TESTS)
+    foreach(source IN ITEMS
+        delta/delta_cuid_collector_test.cc
+        delta/global_delete_count_table_test.cc
+        db/dbformat_test.cc
+        util/crc32c_test.cc)
+      get_filename_component(name ${source} NAME_WE)
+      add_executable(${name}${ARTIFACT_SUFFIX} ${source})
+      target_link_libraries(${name}${ARTIFACT_SUFFIX}
+        testharness gtest ${THIRDPARTY_LIBS} ${ROCKSDB_LIB})
+      add_test(NAME ${name} COMMAND ${name}${ARTIFACT_SUFFIX})
+    endforeach()
+  endif()
 endif()
 
 option(WITH_TRACE_TOOLS "build with trace tools" ON)

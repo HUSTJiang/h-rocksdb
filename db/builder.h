@@ -60,7 +60,6 @@ Status BuildTableMulti(
     InternalIterator* iter, const std::vector<uint64_t>& file_numbers,
     const BuildTableLaneSelector& lane_selector,
     std::vector<FileMetaData>* metas, std::vector<TableProperties>* properties,
-    std::vector<std::string>* side_blocks,
     std::vector<SequenceNumber> snapshots,
     SequenceNumber earliest_write_conflict_snapshot,
     SequenceNumber job_snapshot, SnapshotChecker* snapshot_checker,
@@ -68,7 +67,6 @@ Status BuildTableMulti(
     IOStatus* io_status, const std::shared_ptr<IOTracer>& io_tracer,
     const SeqnoToTimeMapping& seqno_to_time_mapping,
     Env::IOPriority io_priority = Env::IO_LOW,
-    const std::vector<bool>* lane_emit_route_side_block = nullptr,
     // Optional physical-lane rollover links. When present, the selector
     // returns the first lane of a logical output and a finished lane follows
     // this chain after it reaches its target size. A self-link disables
@@ -85,7 +83,11 @@ Status BuildTableMulti(
     // decides whether the merge may drop point tombstones (and the versions
     // they cover); a null pointer keeps the conservative non-bottommost
     // semantics.
-    const Compaction* compaction = nullptr);
+    const Compaction* compaction = nullptr,
+    // Per physical lane, including rollover lanes. New-format builders need
+    // logical placement even though all epoch files occupy native L0.
+    const std::vector<std::shared_ptr<const epoch::ReadTableBuildContext>>*
+        lane_read_contexts = nullptr);
 
 // Convenience function for NewTableBuilder on the embedded table_factory.
 TableBuilder* NewTableBuilder(const TableBuilderOptions& tboptions,

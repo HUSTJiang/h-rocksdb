@@ -17,6 +17,7 @@
 #include "table/block_based/block.h"
 #include "table/block_based/reader_common.h"
 #include "table/format.h"
+#include "table/epoch_slab/read_table.h"
 #include "table/internal_iterator.h"
 #include "table/persistent_cache_helper.h"
 #include "table/sst_file_writer_collectors.h"
@@ -415,6 +416,8 @@ Status ReadTableProperties(RandomAccessFileReader* file, uint64_t file_size,
                            std::unique_ptr<TableProperties>* properties,
                            MemoryAllocator* memory_allocator,
                            FilePrefetchBuffer* prefetch_buffer) {
+  if (table_magic_number == epoch::kRouteReadTableMagic)
+    return epoch::ReadRouteTableProperties(file, file_size, properties);
   BlockHandle block_handle;
   Footer footer;
   Status s = FindMetaBlockInFile(file, file_size, table_magic_number, ioptions,

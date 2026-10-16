@@ -58,12 +58,10 @@ LIB_SOURCES =                                                   \
   db/db_iter.cc                                                 \
   db/dbformat.cc                                                \
   db/error_handler.cc                                           \
-  db/epoch/capacity_coordinator.cc                              \
   db/epoch/epoch_algebra.cc                                     \
   db/epoch/epoch_config.cc                                      \
   db/epoch/epoch_engine.cc                                      \
   db/epoch/epoch_partition_index.cc                             \
-  db/epoch/epoch_side_block_registry.cc                         \
   db/epoch/partition_map.cc                                     \
   db/epoch/route_router.cc                                      \
   db/event_helpers.cc                                           \
@@ -208,12 +206,12 @@ LIB_SOURCES =                                                   \
   table/cuckoo/cuckoo_table_reader.cc                           \
   table/format.cc                                               \
   table/get_context.cc                                          \
-  table/epoch_slab/route_state_manager.cc                       \
-  table/epoch_slab/route_handle_index.cc                        \
-  table/epoch_slab/route_handle_locator.cc                      \
-  table/epoch_slab/route_side_block.cc                            \
-  table/epoch_slab/route_side_collector.cc                        \
-  table/epoch_slab/route_projection.cc                              \
+  table/epoch_slab/read_hash_protocol.cc                           \
+  table/epoch_slab/read_amq.cc                                     \
+  table/epoch_slab/read_head_directory.cc                          \
+  table/epoch_slab/read_capsule.cc \
+  table/epoch_slab/read_source_projection.cc \
+  table/epoch_slab/read_table.cc                                 \
   table/iterator.cc                                             \
   table/merging_iterator.cc                                     \
   table/compaction_merging_iterator.cc                          \
@@ -610,8 +608,6 @@ TEST_MAIN_SOURCES =                                                     \
   table/sst_file_reader_test.cc                                         \
   table/table_test.cc                                                   \
   table/block_fetcher_test.cc                                           \
-  table/epoch_slab/route_handle_index_test.cc                           \
-  table/epoch_slab/route_projection_test.cc                              \
   db/epoch/epoch_new_path_test.cc                                       \
   test_util/testutil_test.cc                                            \
   tools/block_cache_analyzer/block_cache_trace_analyzer_test.cc         \

@@ -130,14 +130,14 @@ class VersionEditHandler : public VersionEditHandlerBase {
   const std::map<uint32_t, std::string>& GetEpochConfigs() const {
     return epoch_configs_;
   }
+  const std::map<uint32_t, std::string>& GetReadProtocolConfigs() const {
+    return read_protocol_configs_;
+  }
 
   // Last committed route capacity record per route id, folded in Version
   // order across the whole Manifest replay, per column family. Constant-size
   // tuples only (docs/epoch_simple_unified_design.md "Reopen").
-  const std::map<uint32_t, epoch::RouteCapacityMap>& GetRouteCapacities()
-      const {
-    return route_capacities_;
-  }
+
 
   bool HasMissingFiles() const;
 
@@ -211,8 +211,8 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   EpochNumberRequirement epoch_number_requirement_;
   std::map<uint32_t, std::string> epoch_configs_;
+  std::map<uint32_t, std::string> read_protocol_configs_;
   // Committed route capacity records per column family, last record wins.
-  std::map<uint32_t, epoch::RouteCapacityMap> route_capacities_;
 
  private:
   Status ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,

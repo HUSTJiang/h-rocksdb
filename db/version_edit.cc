@@ -187,8 +187,8 @@ void VersionEdit::Clear() {
   xlog_lsn_ = 0;
   has_epoch_config_ = false;
   epoch_config_.clear();
-  has_route_capacity_ = false;
-  route_capacity_.clear();
+  has_read_protocol_config_ = false;
+  read_protocol_config_.clear();
   epoch_delta_.reset();
 }
 
@@ -406,18 +406,12 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint32(dst, kEpochConfig);
     PutLengthPrefixedSlice(dst, epoch_config_);
   }
-
-  if (has_route_capacity_) {
-    // Constant-size triplets in ascending route order; never a per-key body.
-    std::string encoded;
-    for (const auto& item : route_capacity_) {
-      PutVarint64(&encoded, item.second.route);
-      PutVarint64(&encoded, item.second.capacity);
-      PutVarint64(&encoded, item.second.generation);
-    }
-    PutVarint32(dst, kEpochRouteCapacity);
-    PutLengthPrefixedSlice(dst, encoded);
+  if (has_read_protocol_config_) {
+    PutVarint32(dst, kRouteReadProtocolConfig);
+    PutLengthPrefixedSlice(dst, read_protocol_config_);
   }
+
+
 
   // 0 is default and does not need to be explicitly written
   if (column_family_ != 0) {
@@ -1250,29 +1244,21 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         }
         break;
       }
-
-      case kEpochRouteCapacity: {
+      case kRouteReadProtocolConfig: {
         Slice blob;
-        if (!GetLengthPrefixedSlice(&input, &blob)) {
-          msg = "epoch route capacity";
-          break;
-        }
-        has_route_capacity_ = true;
-        while (!blob.empty()) {
-          uint64_t route = 0;
-          uint64_t capacity = 0;
-          uint64_t generation = 0;
-          if (!GetVarint64(&blob, &route) || !GetVarint64(&blob, &capacity) ||
-              !GetVarint64(&blob, &generation)) {
-            msg = "epoch route capacity record";
-            break;
-          }
-          // Last record for a route wins (Version order).
-          route_capacity_[route] =
-              epoch::RouteCapacityRecord{route, capacity, generation};
+        if (!GetLengthPrefixedSlice(&input, &blob) ||
+            (has_read_protocol_config_ && blob != Slice(read_protocol_config_))) {
+          msg = "route read protocol config";
+        } else {
+          read_protocol_config_.assign(blob.data(), blob.size());
+          has_read_protocol_config_ = true;
         }
         break;
       }
+
+      case kLegacyEpochRouteCapacity:
+        return Status::NotSupported("legacy Route capacity metadata has been removed");
+
 
       default:
         if (tag & kTagSafeIgnoreMask) {

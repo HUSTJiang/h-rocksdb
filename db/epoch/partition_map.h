@@ -77,8 +77,8 @@ class PartitionMap {
   // Route key of `user_key` (docs 7.5.9): the routed prefix that the synthetic
   // bottom/stage boundaries are expressed in. Boundary comparisons must stay
   // in this bytewise domain and never reach the CF comparators. The returned
-  // slice points into thread-local scratch storage and must be copied before
-  // the next RouteKeyFor call on this thread.
+  // slice borrows user_key or thread-local scratch storage. Consume it before
+  // user_key is modified/destroyed or the next RouteKeyFor call on this thread.
   Slice RouteKeyFor(const Slice& user_key) const {
     return ExtractPrefix(user_key);
   }

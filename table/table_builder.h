@@ -29,6 +29,9 @@ namespace ROCKSDB_NAMESPACE {
 
 class Slice;
 class Status;
+namespace epoch {
+struct ReadTableBuildContext;
+}
 
 struct TableReaderOptions {
   // @param skip_filters Disables loading/accessing the filter block
@@ -86,6 +89,10 @@ struct TableReaderOptions {
 
   // Known unique_id or {}, kNullUniqueId64x2 means unknown
   UniqueId64x2 unique_id;
+  // Unknown for standalone tools. DB table caches bind their owning CF so
+  // custom readers can reject a file from another hash namespace at open.
+  uint32_t column_family_id =
+      TablePropertiesCollectorFactory::Context::kUnknownColumnFamily;
 };
 
 struct TableBuilderOptions {
@@ -145,7 +152,9 @@ struct TableBuilderOptions {
   bool skip_filters = false;
   // Epoch compaction sets this per output leaf. Bottom sink outputs do not
   // carry route side blocks because their keys leave the fast-path suite.
-  bool epoch_emit_route_side_block = true;
+  // Immutable logical output role and routing scope. Physical L0 does not
+  // distinguish upper and bottom outputs in the epoch engine.
+  std::shared_ptr<const epoch::ReadTableBuildContext> route_read_context;
   const uint64_t cur_file_num;
 };
 

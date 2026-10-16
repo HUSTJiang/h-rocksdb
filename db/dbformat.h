@@ -442,12 +442,25 @@ class IterKey {
         key_(buf_),
         key_size_(0),
         buf_size_(sizeof(space_)),
-        is_user_key_(true) {}
+        is_user_key_(true),
+        buf_owned_(false) {}
   // No copying allowed
   IterKey(const IterKey&) = delete;
   void operator=(const IterKey&) = delete;
 
   ~IterKey() { ResetBuffer(); }
+
+  // Caller-owned scratch for a bounded lifetime, not a pinned returned key.
+  // Only switch buffers while empty. EnlargeBuffer still owns oversized keys.
+  void UseScratchBuffer(char* scratch, size_t size) {
+    assert(key_size_ == 0);
+    ResetBuffer();
+    if (scratch != nullptr && size >= sizeof(space_)) {
+      buf_ = scratch;
+      buf_size_ = size;
+    }
+    key_ = buf_;
+  }
 
   // The bool will be picked up by the next calls to SetKey
   void SetIsUserKey(bool is_user_key) { is_user_key_ = is_user_key; }
@@ -495,12 +508,13 @@ class IterKey {
       char* p = new char[total_size];
       memcpy(p, key_, shared_len);
 
-      if (buf_ != space_) {
+      if (buf_owned_) {
         delete[] buf_;
       }
 
       buf_ = p;
       buf_size_ = total_size;
+      buf_owned_ = true;
     }
 
     memcpy(buf_ + shared_len, non_shared_data, non_shared_len);
@@ -626,6 +640,9 @@ class IterKey {
   size_t buf_size_;
   char space_[32];  // Avoid allocation for short keys
   bool is_user_key_;
+  // Uses existing padding on the measured x86-64 layout; no larger inline
+  // key buffer is imposed on resident iterators or other users of IterKey.
+  bool buf_owned_;
 
   Slice SetKeyImpl(const Slice& key, bool copy) {
     size_t size = key.size();
@@ -643,10 +660,11 @@ class IterKey {
   }
 
   void ResetBuffer() {
-    if (buf_ != space_) {
+    if (buf_owned_) {
       delete[] buf_;
-      buf_ = space_;
     }
+    buf_ = space_;
+    buf_owned_ = false;
     buf_size_ = sizeof(space_);
     key_size_ = 0;
   }

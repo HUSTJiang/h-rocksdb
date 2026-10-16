@@ -73,8 +73,7 @@ Slice PartitionMap::ExtractPrefix(const Slice& user_key) const {
     // from many threads, and the returned slice is consumed before the next
     // call on the same thread.
     static thread_local std::string route_key;
-    route_router_->RouteKey(user_key, &route_key);
-    return Slice(route_key);
+    return route_router_->RouteKeyView(user_key, &route_key);
   }
   return PrefixOf(user_key, ordered_prefix_bytes_);
 }

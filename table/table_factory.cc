@@ -7,6 +7,7 @@
 
 #include "rocksdb/convenience.h"
 #include "rocksdb/table.h"
+#include "rocksdb/route_read_table.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "table/block_based/block_based_table_factory.h"
@@ -19,6 +20,12 @@ static void RegisterTableFactories(const std::string& /*arg*/) {
   static std::once_flag loaded;
   std::call_once(loaded, []() {
     auto library = ObjectLibrary::Default();
+    library->AddFactory<TableFactory>(
+        "RouteReadTable",
+        [](const std::string&, std::unique_ptr<TableFactory>* guard, std::string*) {
+          guard->reset(NewRouteReadTableFactory(RouteReadTableOptions()));
+          return guard->get();
+        });
     library->AddFactory<TableFactory>(
         TableFactory::kBlockBasedTableName(),
         [](const std::string& /*uri*/, std::unique_ptr<TableFactory>* guard,

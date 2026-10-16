@@ -20,6 +20,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef ROCKSDB_MALLOC_USABLE_SIZE
+#include <malloc.h>
+#endif
+
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_file_reader.h"
@@ -41,6 +45,7 @@
 #include "db/version_builder.h"
 #include "db/version_edit_handler.h"
 #include "table/compaction_merging_iterator.h"
+#include "table/epoch_slab/read_table.h"
 
 #if USE_COROUTINES
 #include "folly/experimental/coro/BlockingWait.h"
@@ -4273,24 +4278,56 @@ void VersionStorageInfo::GenerateBottommostFiles() {
 
 void VersionStorageInfo::GenerateFileLocationIndex() {
   size_t num_files = 0;
+  uint64_t smallest = std::numeric_limits<uint64_t>::max(), largest = 0;
 
   for (int level = 0; level < num_levels_; ++level) {
     num_files += files_[level].size();
-  }
-
-  file_locations_.reserve(num_files);
-
-  for (int level = 0; level < num_levels_; ++level) {
-    for (size_t pos = 0; pos < files_[level].size(); ++pos) {
-      const FileMetaData* const meta = files_[level][pos];
-      assert(meta);
-
-      const uint64_t file_number = meta->fd.GetNumber();
-
-      assert(file_locations_.find(file_number) == file_locations_.end());
-      file_locations_.emplace(file_number, FileLocation(level, pos));
+    for (const auto* meta : files_[level]) {
+      smallest = std::min(smallest, meta->fd.GetNumber());
+      largest = std::max(largest, meta->fd.GetNumber());
     }
   }
+  // A dense bounded file-number window removes hashing and the subsequent
+  // level/vector resolution from point reads. Build only after collecting
+  // the complete Version file set. Its pointers borrow this Version's own
+  // FileMetaData refs and are never changed by a later publication.
+  std::vector<DenseFileEntry>().swap(dense_file_metadata_);
+  FileLocations().swap(file_locations_);
+  dense_file_metadata_base_ = smallest;
+  if (num_files != 0 && num_files <= 4096 && largest - smallest < 4096 &&
+      largest - smallest + 1 <= num_files + num_files / 3) {
+    // <=32 payload bytes/file, compared with at least a key+FileLocation+
+    // link in each std::unordered_map node, before bucket/allocator overhead.
+    dense_file_metadata_.resize(static_cast<size_t>(largest - smallest + 1));
+    for (int level = 0; level < num_levels_; ++level) {
+      for (size_t pos = 0; pos < files_[level].size(); ++pos) {
+        auto* meta = files_[level][pos];
+        auto& entry = dense_file_metadata_[meta->fd.GetNumber() - smallest];
+        assert(entry.metadata == nullptr);
+        entry.metadata = meta;
+        entry.location = FileLocation(level, pos);
+      }
+    }
+  } else {
+    file_locations_.reserve(num_files);
+    for (int level = 0; level < num_levels_; ++level) {
+      for (size_t pos = 0; pos < files_[level].size(); ++pos) {
+        const auto number = files_[level][pos]->fd.GetNumber();
+        assert(file_locations_.find(number) == file_locations_.end());
+        file_locations_.emplace(number, FileLocation(level, pos));
+      }
+    }
+  }
+}
+
+size_t VersionStorageInfo::DenseFileMetadataAllocatedBytes() const {
+  if (dense_file_metadata_.empty()) return 0;
+#ifdef ROCKSDB_MALLOC_USABLE_SIZE
+  return malloc_usable_size(
+      const_cast<DenseFileEntry*>(dense_file_metadata_.data()));
+#else
+  return dense_file_metadata_.capacity() * sizeof(DenseFileEntry);
+#endif
 }
 
 void VersionStorageInfo::UpdateOldestSnapshot(SequenceNumber seqnum) {
@@ -5285,6 +5322,15 @@ Status VersionSet::ProcessManifestWrites(
   SequenceNumber max_last_sequence = descriptor_last_sequence_;
 
   if (first_writer.edit_list.front()->IsColumnFamilyManipulation()) {
+    VersionEdit* edit = first_writer.edit_list.front();
+    if (edit->is_column_family_add_ && new_cf_options &&
+        new_cf_options->table_factory->GetOptions<RouteReadTableOptions>()) {
+      std::string encoded;
+      Status s = epoch::EncodeReadProtocolConfig(edit->column_family_,
+          *new_cf_options->table_factory, *new_cf_options->comparator, &encoded);
+      if (!s.ok()) { cleanupFn(s); return s; }
+      edit->SetReadProtocolConfig(encoded);
+    }
     // No group commits for column family add or drop
     LogAndApplyCFHelper(first_writer.edit_list.front(), &max_last_sequence);
     batch_edits.push_back(first_writer.edit_list.front());
@@ -5438,8 +5484,7 @@ Status VersionSet::ProcessManifestWrites(
           versions[vi]->SetEpochSnapshot(std::move(next_snapshot));
         }
         if (epoch_facts->GetNewFiles().empty() &&
-            epoch_facts->GetDeletedFiles().empty() &&
-            !epoch_facts->HasRouteCapacity()) {
+            epoch_facts->GetDeletedFiles().empty()) {
           continue;
         }
         Status fs = LogAndApplyHelper(hook_cfd,
@@ -5553,6 +5598,7 @@ Status VersionSet::ProcessManifestWrites(
   Status s;
   IOStatus io_s;
   IOStatus manifest_io_status;
+  bool manifest_record_attempted = false;
   {
     FileOptions opt_file_opts = fs_->OptimizeForManifestWrite(file_options_);
     mu->Unlock();
@@ -5663,6 +5709,7 @@ Status VersionSet::ProcessManifestWrites(
           io_s = AppendXlogLsnIfNeeded(*e, record);
         }
 
+        manifest_record_attempted = true;
         io_s = descriptor_log_->AddRecord(record);
         if (!io_s.ok()) {
           s = io_s;
@@ -5757,18 +5804,14 @@ Status VersionSet::ProcessManifestWrites(
 
   if (s.ok()) {
     for (auto* e : batch_edits) {
+      if (e->HasReadProtocolConfig())
+        read_protocol_configs_[e->column_family_] = e->GetReadProtocolConfig();
+      if (e->is_column_family_drop_)
+        read_protocol_configs_.erase(e->column_family_);
       if (e->HasEpochConfig()) {
         epoch_configs_[e->column_family_] = e->GetEpochConfig();
       }
-      if (e->HasRouteCapacity()) {
-        // Version order: a later record for the same route replaces the
-        // earlier one, so this map always holds the last committed tier.
-        epoch::RouteCapacityMap& committed =
-            route_capacities_[e->column_family_];
-        for (const auto& item : e->GetRouteCapacity()) {
-          committed[item.first] = item.second;
-        }
-      }
+
     }
     if (epoch_batch_applied) {
       // The batch's VersionEdits are durable: commit the staged epoch state
@@ -5848,15 +5891,44 @@ Status VersionSet::ProcessManifestWrites(
     // The new Versions (and with them the epoch locators) are current, so the
     // install hook may now release the handle reservations that protected this
     // batch's adopted handles (see EpochInstallHook::EpochVersionsPublished).
-    if (epoch_install_hook_ != nullptr) {
-      epoch_install_hook_->EpochVersionsPublished();
-    }
+
     assert(max_last_sequence >= descriptor_last_sequence_);
     descriptor_last_sequence_ = max_last_sequence;
     manifest_file_number_ = pending_manifest_file_number_;
     manifest_file_size_ = new_manifest_file_size;
     prev_log_number_ = first_writer.edit_list.front()->prev_log_number_;
+    if (new_descriptor_log) {
+      // CURRENT now durably names a complete snapshot of the installed
+      // Version. Earlier failed records cannot be replayed through CURRENT.
+      std::vector<uint64_t>().swap(uncertain_manifest_ssts_);
+      std::vector<uint64_t>().swap(uncertain_manifest_blobs_);
+    }
   } else {
+    if (manifest_record_attempted &&
+        (!new_descriptor_log || manifest_io_status.ok())) {
+      // Append/Sync may have taken effect despite returning an error. A
+      // failed CURRENT rename may also have taken effect on a remote FS.
+      // Protect every output in this batch BEFORE rollback and obsolete-file
+      // cleanup. An uninstalled new MANIFEST with failed writes cannot have
+      // reached CURRENT, so it needs no additional retention.
+      for (const auto* edit : batch_edits) {
+        for (const auto& file : edit->GetNewFiles()) {
+          const uint64_t number = file.second.fd.GetNumber();
+          uncertain_manifest_ssts_.push_back(number);
+          // The physical bytes are required for recovery, the candidate
+          // reader/FD pool is not. Drop its cache membership immediately.
+          TableCache::Evict(table_cache_, number);
+        }
+        for (const auto& file : edit->GetBlobFileAdditions())
+          uncertain_manifest_blobs_.push_back(file.GetBlobFileNumber());
+      }
+      auto seal = [](std::vector<uint64_t>* files) {
+        std::sort(files->begin(), files->end());
+        files->erase(std::unique(files->begin(), files->end()), files->end());
+      };
+      seal(&uncertain_manifest_ssts_);
+      seal(&uncertain_manifest_blobs_);
+    }
     std::string version_edits;
     for (auto& e : batch_edits) {
       version_edits += ("\n" + e->DebugString(true));
@@ -5865,18 +5937,19 @@ Status VersionSet::ProcessManifestWrites(
                     "Error in committing version edit to MANIFEST: %s",
                     version_edits.c_str());
     if (epoch_batch_applied) {
-      // The batch never became durable: drop the staged epoch state and
-      // reclaim worker outputs that were never installed.
+      // The runtime batch did not commit. Drop staged state; physical outputs
+      // covered by an uncertain MANIFEST remain protected for recovery.
       epoch_install_hook_->EpochInstallRolledBack();
       epoch_batch_applied = false;
     }
     for (auto v : versions) {
       delete v;
     }
-    if (manifest_io_status.ok()) {
-      manifest_file_number_ = pending_manifest_file_number_;
-      manifest_file_size_ = new_manifest_file_size;
-    }
+    // Keep the last acknowledged MANIFEST number/size. CURRENT's rename can
+    // fail before taking effect or report failure after taking effect. Moving
+    // the obsolete-file cutoff to the candidate would unlink the old MANIFEST
+    // while CURRENT may still name it. The old cutoff conservatively retains
+    // both incarnations; only a successful CURRENT replacement advances it.
     // If manifest append failed for whatever reason, the file could be
     // corrupted. So we need to force the next version update to start a
     // new manifest file.
@@ -6064,6 +6137,23 @@ Status VersionSet::LogAndApplyHelper(ColumnFamilyData* cfd,
   assert(!edit->IsColumnFamilyManipulation());
   assert(max_last_sequence != nullptr);
 
+  const auto protocol = read_protocol_configs_.find(cfd->GetID());
+  const TableFactory& factory = *cfd->ioptions()->table_factory;
+  if (factory.GetOptions<RouteReadTableOptions>()) {
+    std::string encoded;
+    Status s = epoch::EncodeReadProtocolConfig(cfd->GetID(), factory,
+                                               *cfd->user_comparator(), &encoded);
+    if (!s.ok()) return s;
+    if (protocol != read_protocol_configs_.end()) {
+      if (protocol->second != encoded)
+        return Status::InvalidArgument("Route read protocol changed before Version commit");
+    } else {
+      edit->SetReadProtocolConfig(encoded);
+    }
+  } else if (protocol != read_protocol_configs_.end()) {
+    return Status::InvalidArgument("Committed Route read CF requires its reader");
+  }
+
   if (edit->has_log_number_) {
     assert(edit->log_number_ >= cfd->GetLogNumber());
     assert(edit->log_number_ < next_file_number_.load());
@@ -6165,7 +6255,8 @@ Status VersionSet::Recover(
       assert(current_manifest_file_size != 0);
       handler.GetDbId(db_id);
       epoch_configs_ = handler.GetEpochConfigs();
-      route_capacities_ = handler.GetRouteCapacities();
+      read_protocol_configs_ = handler.GetReadProtocolConfigs();
+
     }
     if (s.ok()) {
       RecoverEpochNumbers();
@@ -6499,8 +6590,8 @@ Status VersionSet::ReduceNumberOfLevels(const std::string& dbname,
 
       const uint64_t file_number = meta->fd.GetNumber();
 
-      vstorage->file_locations_[file_number] =
-          VersionStorageInfo::FileLocation(new_levels - 1, i);
+      vstorage->UpdateFileLocation(
+          file_number, VersionStorageInfo::FileLocation(new_levels - 1, i));
     }
   }
 
@@ -6790,16 +6881,9 @@ Status VersionSet::WriteCurrentStateToManifest(
       if (epoch_it != epoch_configs_.end()) {
         edit.SetEpochConfig(epoch_it->second);
       }
-
-      // Rollover must carry every committed route capacity tier forward; the
-      // records are the only persistent form of the routes' capacities.
-      const auto capacity_it = route_capacities_.find(cfd->GetID());
-      if (capacity_it != route_capacities_.end()) {
-        for (const auto& item : capacity_it->second) {
-          edit.SetRouteCapacity(item.second.route, item.second.capacity,
-                                item.second.generation);
-        }
-      }
+      const auto read_it = read_protocol_configs_.find(cfd->GetID());
+      if (read_it != read_protocol_configs_.end())
+        edit.SetReadProtocolConfig(read_it->second);
 
       io_s = WriteVersionEditToManifest(edit, log);
       if (!io_s.ok()) {
@@ -7030,6 +7114,17 @@ uint64_t VersionSet::ApproximateSize(Version* v, const FdWithKeyRange& f,
 void VersionSet::RemoveLiveFiles(
     std::vector<ObsoleteFileInfo>& sst_delete_candidates,
     std::vector<ObsoleteBlobFileInfo>& blob_delete_candidates) const {
+  for (auto& file : sst_delete_candidates)
+    if (IsSstInUncertainManifest(file.metadata->fd.GetNumber()))
+      file.only_delete_metadata = true;
+  blob_delete_candidates.erase(
+      std::remove_if(blob_delete_candidates.begin(), blob_delete_candidates.end(),
+                    [this](const ObsoleteBlobFileInfo& file) {
+                      return std::binary_search(uncertain_manifest_blobs_.begin(),
+                                                uncertain_manifest_blobs_.end(),
+                                                file.GetBlobFileNumber());
+                    }),
+      blob_delete_candidates.end());
   assert(column_family_set_);
   for (auto cfd : *column_family_set_) {
     assert(cfd);
@@ -7063,6 +7158,10 @@ void VersionSet::AddLiveFiles(std::vector<uint64_t>* live_table_files,
                               std::vector<uint64_t>* live_blob_files) const {
   assert(live_table_files);
   assert(live_blob_files);
+  live_table_files->insert(live_table_files->end(), uncertain_manifest_ssts_.begin(),
+                          uncertain_manifest_ssts_.end());
+  live_blob_files->insert(live_blob_files->end(), uncertain_manifest_blobs_.begin(),
+                         uncertain_manifest_blobs_.end());
 
   // pre-calculate space requirement
   size_t total_table_files = 0;

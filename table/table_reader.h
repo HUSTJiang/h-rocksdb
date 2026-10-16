@@ -31,6 +31,10 @@ struct ReadOptions;
 struct TableProperties;
 class GetContext;
 class MultiGetContext;
+namespace epoch {
+struct ReadLookupContext;
+struct ReadCapsuleBinding;
+}
 
 // A Table (also referred to as SST) is a sorted map from strings to strings.
 // Tables are immutable and persistent.  A Table may be safely accessed from
@@ -106,6 +110,32 @@ class TableReader {
   virtual void SetupForCompaction() = 0;
 
   virtual std::shared_ptr<const TableProperties> GetTableProperties() const = 0;
+
+  // A resident new-format reader may exclude a point candidate before table
+  // cache/range setup. Returning false must also exclude range evidence.
+  virtual bool MayContainLatestPoint(const Slice&, epoch::ReadLookupContext*) const {
+    return true;
+  }
+
+  enum class LatestPointResult : uint8_t { kNeedsFullReader, kAbsent, kValue, kDeleted };
+  // Only after the caller has pinned this reader's Version, proved the source
+  // order, and excluded callbacks, snapshots, merges, row cache and covering
+  // range tombstones. Query and key are borrowed for this call only. A value
+  // is copied into the caller's PinnableSlice before temporary data expires.
+  // A reader can decline before or after I/O; the full new-reader path then
+  // handles complex semantics. This result never proves source authority.
+  virtual Status GetLatestPoint(const ReadOptions&, const Slice&,
+                                SequenceNumber, epoch::ReadLookupContext*,
+                                PinnableSlice*, LatestPointResult* result) {
+    *result = LatestPointResult::kNeedsFullReader;
+    return Status::OK();
+  }
+
+  // Optional recovery/source-projection evidence, read only on maintenance
+  // paths. Ordinary Get never loads or retains this payload.
+  virtual Status ReadRouteCapsule(epoch::ReadCapsuleBinding*, std::string*) {
+    return Status::NotSupported("Table format has no route capsule");
+  }
 
   // Prepare work that can be done before the real Get()
   virtual void Prepare(const Slice& /*target*/) {}

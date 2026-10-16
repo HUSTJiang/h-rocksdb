@@ -4,10 +4,12 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <optional>
 #include <string>
 
 #include "db/read_callback.h"
 #include "rocksdb/types.h"
+#include "table/epoch_slab/read_hash_protocol.h"
 
 namespace ROCKSDB_NAMESPACE {
 class BlobFetcher;
@@ -79,6 +81,16 @@ class GetContext {
   };
   GetContextStats get_context_stats_;
 
+  // Borrowed only for the lifetime of this Get and the same immutable key.
+  // Standalone/oracle readers lazily own their query context instead.
+  void SetRouteReadQuery(epoch::ReadLookupContext* query) {
+    route_read_query_ = query;
+  }
+  epoch::ReadLookupContext* RouteReadQuery() {
+    if (route_read_query_) return route_read_query_;
+    if (!route_read_local_query_) route_read_local_query_.emplace();
+    return &*route_read_local_query_;
+  }
   // Constructor
   // @param value Holds the value corresponding to user_key. If its nullptr
   //              then return all merge operands corresponding to user_key
@@ -204,6 +216,8 @@ class GetContext {
 
   GetState state_;
   Slice user_key_;
+  std::optional<epoch::ReadLookupContext> route_read_local_query_;
+  epoch::ReadLookupContext* route_read_query_ = nullptr;
   // When a blob index is found with the user key containing timestamp,
   // this copies the corresponding user key on record in the sst file
   // and is later used for blob verification.

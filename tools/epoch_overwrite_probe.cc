@@ -1,5 +1,7 @@
+#include "tools/epoch_tool_db.h"
+#include "rocksdb/route_read_table.h"
 // Probe: overwrite one key with a marker, flush, read back. Tests whether
-// the flush-overwrite path heals a stale handle.
+// the new source projection and reader return the committed latest value.
 // Usage: epoch_overwrite_probe <epoch_db> <hexkey> <marker>
 #include <cstdio>
 #include <cstdlib>
@@ -32,16 +34,16 @@ Options EpochOptions() {
   o.write_buffer_size = 4194304;
   o.target_file_size_base = 4194304;
   o.epoch_slab_options.enable_epoch_system = true;
-  o.epoch_slab_options.enable_epoch_slab = true;
+  RouteReadTableOptions table;
+  table.hash_keys = {{13, 29, 47, 71}};
+  o.table_factory.reset(NewRouteReadTableFactory(table));
+
   o.epoch_slab_options.fanout = 4;
   o.epoch_slab_options.non_bottom_stages = 2;
   o.epoch_slab_options.max_pending_groups = 400000000;
-  o.epoch_slab_options.slab_memory_capacity_bytes = 0;
-  o.epoch_slab_options.route_capacity_limit = 0;
-  o.epoch_slab_options.route_initial_capacity = 524288;
-  o.epoch_slab_options.route_target_load_factor_pct = 90;
+
   o.epoch_slab_options.target_file_size = 4194304;
-  o.epoch_slab_options.slab_align_tags = true;
+
   return o;
 }
 void PrintGet(DB* db, const std::string& key, const char* tag) {
@@ -61,7 +63,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   DB* raw = nullptr;
-  Status s = DB::Open(EpochOptions(), argv[1], &raw);
+  Status s = epoch_tools::Open(EpochOptions(), argv[1], &raw);
   if (!s.ok()) {
     fprintf(stderr, "open failed: %s\n", s.ToString().c_str());
     return 1;

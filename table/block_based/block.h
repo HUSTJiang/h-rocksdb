@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -360,7 +361,9 @@ class BlockIter : public InternalIteratorBase<TValue> {
   Cache::Handle* cache_handle() { return cache_handle_; }
 
  protected:
-  std::unique_ptr<InternalKeyComparator> icmp_;
+  // A comparator is a small value owned by this iterator. Constructing it
+  // inline avoids one allocation/deallocation for every uncached point Get.
+  std::optional<InternalKeyComparator> icmp_;
   const char* data_;       // underlying block contents
   uint32_t num_restarts_;  // Number of uint32_t entries in restart array
 
@@ -401,7 +404,7 @@ class BlockIter : public InternalIteratorBase<TValue> {
     assert(data_ == nullptr);  // Ensure it is called only once
     assert(num_restarts > 0);  // Ensure the param is valid
 
-    icmp_ = std::make_unique<InternalKeyComparator>(raw_ucmp);
+    icmp_.emplace(raw_ucmp);
     data_ = data;
     restarts_ = restarts;
     num_restarts_ = num_restarts;
@@ -492,6 +495,11 @@ class BlockIter : public InternalIteratorBase<TValue> {
 
 class DataBlockIter final : public BlockIter<Slice> {
  public:
+  // Only before the first seek. Scratch must outlive this iterator; oversized
+  // decoded keys retain the usual owned allocation and complete validation.
+  void SetKeyScratchBuffer(char* scratch, size_t size) {
+    raw_key_.UseScratchBuffer(scratch, size);
+  }
   DataBlockIter()
       : BlockIter(), read_amp_bitmap_(nullptr), last_bitmap_offset_(0) {}
   DataBlockIter(const Comparator* raw_ucmp, const char* data, uint32_t restarts,
@@ -525,6 +533,14 @@ class DataBlockIter final : public BlockIter<Slice> {
       last_bitmap_offset_ = current_;
     }
     return value_;
+  }
+
+  // Position at the first internal version of a complete user key. Sequence
+  // visibility is still handled by the caller after the chain head is found.
+  // Unlike Seek(), target has no internal footer and no global seqno override.
+  void SeekToUserKeyHead(const Slice& target) {
+    SeekToUserKeyHeadImpl(target);
+    UpdateKey();
   }
 
   inline bool SeekForGet(const Slice& target) {
@@ -587,6 +603,7 @@ class DataBlockIter final : public BlockIter<Slice> {
 
   DataBlockHashIndex* data_block_hash_index_;
 
+  void SeekToUserKeyHeadImpl(const Slice& target);
   bool SeekForGetImpl(const Slice& target);
 };
 

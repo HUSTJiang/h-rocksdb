@@ -867,6 +867,17 @@ class FSRandomAccessFile {
 
   enum AccessPattern { kNormal, kRandom, kSequential, kWillNeed, kWontNeed };
 
+  // Optional preparation before this object is published to readers. A
+  // successful implementation may use bounded, independently opened handles
+  // to the same file for synchronous Read, preserving bytes and error semantics.
+  // Handles belong to this object, never to a thread. Failure leaves Read usable.
+  virtual IOStatus PrepareIndependentReads(AccessPattern /*pattern*/) {
+    return IOStatus::NotSupported("Independent reads");
+  }
+  // Additional user-space ownership; excludes OS handles and allocator arenas.
+  // Implementations may report payload size when allocation size is unavailable.
+  virtual size_t IndependentReadsMemoryUsage() const { return 0; }
+
   virtual void Hint(AccessPattern /*pattern*/) {}
 
   // Indicates the upper layers if the current RandomAccessFile implementation
@@ -1605,6 +1616,12 @@ class FSRandomAccessFileWrapper : public FSRandomAccessFile {
     return target_->GetUniqueId(id, max_size);
   };
   void Hint(AccessPattern pattern) override { target_->Hint(pattern); }
+  IOStatus PrepareIndependentReads(AccessPattern pattern) override {
+    return target_->PrepareIndependentReads(pattern);
+  }
+  size_t IndependentReadsMemoryUsage() const override {
+    return target_->IndependentReadsMemoryUsage();
+  }
   bool use_direct_io() const override { return target_->use_direct_io(); }
   size_t GetRequiredBufferAlignment() const override {
     return target_->GetRequiredBufferAlignment();

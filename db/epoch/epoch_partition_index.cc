@@ -422,29 +422,8 @@ void EpochSnapshot::RefreshReadViews() const {
     }
     const RouteState* state = route_state(route);
     if (state == nullptr) continue;
-    view.route_present = true;
-    const RouteProjection* projection = state->projection.get();
-    if (projection == nullptr) {
-      // No projection: no point evidence. `point_fast_path` stays false, so
-      // the read path serves the route-local fallback.
-      view.trust = static_cast<uint8_t>(RouteTrustState::kUntrusted);
-      continue;
-    }
-    view.cuckoo = projection->cuckoo.get();
-    view.locator = projection->location != nullptr
-                       ? projection->location->locator.get()
-                       : nullptr;
-    view.dirty = projection->dirty_buckets.get();
-    view.range = projection->range.get();
-    view.overlay = projection->overlay.get();
-    // Pending overlay entries always name a live non-bottom file.
-    if (view.overlay != nullptr) view.has_resident_files = true;
-    view.trust = static_cast<uint8_t>(projection->trust);
-    view.point_fast_path = projection->point_fast_path();
-    view.location_complete = projection->location_complete();
-    view.range_complete = projection->range_complete();
-    view.has_range_fragments =
-        projection->range != nullptr && !projection->range->fragments.empty();
+    view.read_source = state->read_source.get();
+
   }
 }
 

@@ -15,11 +15,13 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <array>
 #include <functional>
 #include <map>
 #include <string>
 
 #include "port/port.h"
+#include "port/malloc.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/io_status.h"
@@ -284,6 +286,14 @@ class PosixRandomAccessFile : public FSRandomAccessFile {
   int fd_;
   bool use_direct_io_;
   size_t logical_sector_size_;
+  struct ReadStreams {
+    std::array<int, 7> fds;
+    bool owns_budget = false;
+    ReadStreams() { fds.fill(-1); }
+    ~ReadStreams();
+  };
+  // Written only before publication, freed with the original open file.
+  std::unique_ptr<ReadStreams> read_streams_;
 #if defined(ROCKSDB_IOURING_PRESENT)
   ThreadLocalPtr* thread_local_io_urings_;
 #endif
@@ -313,6 +323,15 @@ class PosixRandomAccessFile : public FSRandomAccessFile {
   virtual size_t GetUniqueId(char* id, size_t max_size) const override;
 #endif
   virtual void Hint(AccessPattern pattern) override;
+  IOStatus PrepareIndependentReads(AccessPattern pattern) override;
+  size_t IndependentReadsMemoryUsage() const override {
+    if (!read_streams_) return sizeof(read_streams_);
+#ifdef ROCKSDB_MALLOC_USABLE_SIZE
+    return sizeof(read_streams_) + malloc_usable_size(read_streams_.get());
+#else
+    return sizeof(read_streams_) + sizeof(ReadStreams);
+#endif
+  }
   virtual IOStatus InvalidateCache(size_t offset, size_t length) override;
   virtual bool use_direct_io() const override { return use_direct_io_; }
   virtual size_t GetRequiredBufferAlignment() const override {

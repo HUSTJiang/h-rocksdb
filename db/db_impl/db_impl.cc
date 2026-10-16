@@ -2247,8 +2247,7 @@ InternalIterator* DBImpl::NewInternalIterator(
         uint64_t route_local_id = 0;
         if (snapshot != nullptr &&
             epoch_engine_->ResolveSingleRouteRange(read_options,
-                                                   &route_local_id) &&
-            snapshot->read_view(route_local_id).range_complete) {
+                                                   &route_local_id)) {
           route_local = true;
         }
         // Tombstone-only files contribute no point keys (the selection below
@@ -2680,69 +2679,9 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
           "epoch slab: merge operands / wide columns are not supported");
     }
     const bool is_latest = read_options.snapshot == nullptr;
-    const uint64_t t_epoch_get =
-        ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
     Status s = epoch_engine_->Get(read_options, sv, snapshot, is_latest, key,
                                   get_impl_options.value,
                                   get_impl_options.callback);
-    ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_get);
-    static const bool verify_ok_reads =
-        getenv("EPOCH_VERIFY_ORACLE_ALL") != nullptr;
-    if (s.ok() && verify_ok_reads &&
-        epoch_slab_options_.verify_against_full_l0_oracle && is_latest) {
-      PinnableSlice oracle_value;
-      Status os = epoch_engine_->FullL0OracleGet(read_options, sv, snapshot,
-                                                 key, &oracle_value,
-                                                 get_impl_options.callback);
-      if (!os.ok()) {
-        ReturnAndCleanupSuperVersion(cfd, sv);
-        return os;
-      }
-      const bool mismatch =
-          s.ok() != os.ok() ||
-          (s.ok() &&
-           get_impl_options.value->compare(oracle_value) != 0);
-      if (mismatch) {
-        std::fprintf(stderr,
-                     "epoch slab oracle mismatch key=%s engine=%s oracle=%s\n",
-                     key.ToString(true).c_str(), s.ToString().c_str(),
-                     os.ToString().c_str());
-        if (s.ok() && os.ok()) {
-          std::fprintf(stderr, "epoch slab oracle values engine=%s oracle=%s\n",
-                       get_impl_options.value->ToString().c_str(),
-                       oracle_value.ToString().c_str());
-        }
-        std::fprintf(stderr, "epoch slab oracle value dump: %s\n",
-                     epoch_engine_->DebugKeyState(sv, key).c_str());
-        ReturnAndCleanupSuperVersion(cfd, sv);
-        return Status::Corruption(
-            "epoch slab: engine Get disagrees with full-L0 oracle");
-      }
-      s = os;
-    }
-    // A missed point read is the failure mode this verifier exists to catch:
-    // a clean-miss verdict is only authoritative while every live evidence
-    // plane agrees, so re-check any NotFound against the full-L0 oracle.
-    if (!s.ok() && s.IsNotFound() &&
-        epoch_slab_options_.verify_against_full_l0_oracle && is_latest) {
-      PinnableSlice oracle_value;
-      const Status os = epoch_engine_->FullL0OracleGet(
-          read_options, sv, snapshot, key, &oracle_value,
-          get_impl_options.callback);
-      if (os.ok()) {
-        std::fprintf(stderr,
-                     "epoch slab oracle MISS key=%s engine=%s oracle_value=%s\n",
-                     key.ToString(true).c_str(), s.ToString().c_str(),
-                     oracle_value.ToString(true).c_str());
-        std::fprintf(stderr, "epoch slab oracle MISS dump: %s\n",
-                     ROCKSDB_NAMESPACE::epoch::DebugMissDump(
-                         epoch_engine_.get(), sv, key)
-                         .c_str());
-        ReturnAndCleanupSuperVersion(cfd, sv);
-        return Status::Corruption(
-            "epoch slab: engine miss disagrees with full-L0 oracle");
-      }
-    }
     ReturnAndCleanupSuperVersion(cfd, sv);
     return s;
   }
@@ -3103,12 +3042,9 @@ std::vector<Status> DBImpl::MultiGet(
         cfh->GetComparator()->timestamp_size() == 0) {
       const bool mg_is_latest = read_options.snapshot == nullptr;
       PinnableSlice mg_value;
-      const uint64_t t_epoch_mget =
-          ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
       s = mg_epoch_engine->Get(read_options, super_version, consistent_seqnum,
                                mg_is_latest, keys[keys_read], &mg_value,
                                read_callback);
-      ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_mget);
       if (s.ok()) {
         value->assign(mg_value.data(), mg_value.size());
       }
@@ -3706,12 +3642,9 @@ Status DBImpl::MultiGetImpl(
         mget_values.push_back(kctx->value);
         mget_index.push_back(i);
       }
-      const uint64_t t_epoch_mget =
-          ROCKSDB_NAMESPACE::epoch::EpochGetProfStart();
       Status ms = epoch_engine_->MultiGet(read_options, super_version, snapshot,
                                           is_latest, mget_keys, mget_values,
                                           &mget_statuses, callback);
-      ROCKSDB_NAMESPACE::epoch::EpochGetProfTotal(t_epoch_mget);
       if (!ms.ok()) {
         return ms;
       }
@@ -4697,9 +4630,7 @@ Options DBImpl::GetOptions(ColumnFamilyHandle* column_family) const {
                  cfh->cfd()->GetLatestCFOptions());
 }
 
-ROCKSDB_NAMESPACE::epoch::RouteStateManager* DBImpl::epoch_route_states() const {
-  return epoch_engine_ ? epoch_engine_->route_states() : nullptr;
-}
+
 
 DBOptions DBImpl::GetDBOptions() const {
   InstrumentedMutexLock l(&mutex_);

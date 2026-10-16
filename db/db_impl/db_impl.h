@@ -82,7 +82,6 @@ class TableCache;
 
 namespace epoch {
 class EpochEngine;
-class RouteStateManager;
 class EpochFlushContext;
 struct FlushPendingOutputGuard;
 }  // namespace epoch
@@ -459,7 +458,6 @@ class DBImpl : public DB {
   using DB::GetOptions;
   virtual Options GetOptions(ColumnFamilyHandle* column_family) const override;
   // Internal observability for Epoch-engine validation tools.
-  ROCKSDB_NAMESPACE::epoch::RouteStateManager* epoch_route_states() const;
   ROCKSDB_NAMESPACE::epoch::EpochEngine* epoch_engine() const {
     return epoch_engine_.get();
   }

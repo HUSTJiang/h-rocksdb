@@ -1,3 +1,5 @@
+#include "tools/epoch_tool_db.h"
+#include "rocksdb/route_read_table.h"
 // Epoch-Slab insertion stress test.
 // Usage: epoch_insert_stress [key_count] [threads] [db_path]
 
@@ -20,8 +22,6 @@
 #include "db/dbformat.h"
 #include "db/epoch/epoch_engine.h"
 #include "table/scoped_arena_iterator.h"
-#include "table/epoch_slab/slab_types.h"
-#include "table/scoped_arena_iterator.h"
 #include "util/cast_util.h"
 
 using namespace ROCKSDB_NAMESPACE;  // NOLINT
@@ -35,7 +35,7 @@ constexpr size_t kFieldBytes = 64;
 constexpr uint64_t kFlushEvery = 100000;
 
 void DumpFailedKey(DB* db, const std::string& key) {
-  auto* impl = static_cast<DBImpl*>(db);
+  auto* impl = static_cast<DBImpl*>(db->GetRootDB());
   auto* engine = impl == nullptr ? nullptr : impl->epoch_engine();
   if (engine == nullptr) return;
   auto snapshot = engine->current_snapshot();
@@ -59,39 +59,12 @@ void DumpFailedKey(DB* db, const std::string& key) {
     fprintf(stderr, "%llu,", static_cast<unsigned long long>(ref.file_number));
   }
   fprintf(stderr, "\n");
-  if (state == nullptr || state->projection == nullptr) {
-    fprintf(stderr, "  projection=null\n");
-    return;
+  if (state && state->read_source) {
+    const auto files = state->read_source->CanonicalFiles();
+    fprintf(stderr, "  source_files=%zu generation=%llu\n", files.size(),
+            (unsigned long long)state->generation);
   }
-  const std::string lookup_key =
-      MakeSlabLookupKey(db->DefaultColumnFamily()->GetID(), key);
-  const SlabKeyHash hash =
-      SlabHash(lookup_key, engine->options().slab_hash_seed);
-
-  const RouteProjection& projection = *state->projection;
-  if (projection.cuckoo != nullptr) {
-    const HandleProbe probe = projection.cuckoo->ProbeHandle(hash);
-    fprintf(stderr, "  handle probe_kind=%d handle=%u trust=%d\n",
-            static_cast<int>(probe.kind), static_cast<unsigned>(probe.handle),
-            projection.trust == RouteTrustState::kAvailable ? 1 : 0);
-
-    if (probe.kind == HandleProbe::Kind::kExactHit ||
-        probe.kind == HandleProbe::Kind::kCandidate) {
-      if (projection.location != nullptr &&
-          projection.location->locator != nullptr) {
-        const HandleLocatorEntry& loc =
-            projection.location->locator->Get(probe.handle);
-        fprintf(stderr, "  locator file=%llu state=%d generation=%llu\n",
-                static_cast<unsigned long long>(loc.file_number),
-                static_cast<int>(loc.state),
-                static_cast<unsigned long long>(loc.locator_generation));
-      }
-    }
-  } else {
-    fprintf(stderr, "  projection cuckoo=null (untrusted or deferred)\n");
-  }
-  // Where does the full-L0 oracle find the key (if anywhere)? Distinguishes
-  // a wrong route/handle location from genuinely missing data.
+  // Compare with the complete new-reader source path.
   {
     ColumnFamilyData* cfd =
         static_cast_with_check<ColumnFamilyHandleImpl>(
@@ -100,7 +73,7 @@ void DumpFailedKey(DB* db, const std::string& key) {
     SuperVersion* sv = impl->GetAndRefSuperVersion(cfd);
     ReadOptions ro;
     PinnableSlice oracle_value;
-    Status os = engine->FullL0OracleGet(ro, sv, kMaxSequenceNumber, key,
+    Status os = engine->GetFromOrderedSources(ro, sv, kMaxSequenceNumber, key,
                                         &oracle_value, nullptr);
     fprintf(stderr, "  oracle status=%s value_len=%zu\n",
             os.ToString().c_str(), oracle_value.size());
@@ -160,19 +133,14 @@ Options MakeOptions(const std::string& /*path*/) {
   o.target_file_size_base = 4 << 20;
   o.target_file_size_multiplier = 1;
   o.epoch_slab_options.enable_epoch_system = true;
-  o.epoch_slab_options.enable_epoch_slab = true;
+  RouteReadTableOptions table;
+  table.hash_keys = {{13, 29, 47, 71}};
+  o.table_factory.reset(NewRouteReadTableFactory(table));
+
   o.epoch_slab_options.fanout = 4;
   o.epoch_slab_options.non_bottom_stages = 2;
   o.epoch_slab_options.max_pending_groups = 128;
   o.epoch_slab_options.target_file_size = 4 << 20;
-  // The full-L0 oracle re-reads every key through a merging iterator over all
-  // physical L0 files, which is O(L0) per Get. It is a correctness oracle for
-  // small runs (the diff driver keeps it always on); enable it here explicitly
-  // with EPOCH_STRESS_ORACLE=1 when debugging the engine itself.
-  if (const char* oracle = getenv("EPOCH_STRESS_ORACLE");
-      oracle != nullptr && std::string(oracle) == "1") {
-    o.epoch_slab_options.verify_against_full_l0_oracle = true;
-  }
   return o;
 }
 
@@ -213,8 +181,6 @@ bool CheckExpected(DB* db, const std::string& key, const std::string& want,
 
 bool VerifyAllFinal(DB* db, const std::vector<std::string>& expected,
                     const std::vector<char>& alive) {
-  // Epoch Handle-Locator publishes route-local point indexes; iterator
-  // materialization is intentionally outside this stress test's contract.
   // Validate the committed image through the same point-read path used by
   // production callers.
   for (uint64_t i = 0; i < expected.size(); ++i) {
@@ -226,68 +192,14 @@ bool VerifyAllFinal(DB* db, const std::vector<std::string>& expected,
   return true;
 }
 
-void PrintSlabStats(DB* db, const char* phase) {
-  auto* impl = static_cast<DBImpl*>(db);
-  auto* states = impl ? impl->epoch_route_states() : nullptr;
-  if (!states) {
-    fprintf(stderr, "route stats phase=%s unavailable (engine disabled)\n",
-            phase);
-    return;
-  }
-  fprintf(stderr, "route stats phase=%s manifest_only=1\n", phase);
-  auto* engine = impl->epoch_engine();
-  if (engine != nullptr) {
-    const auto m = engine->GetMetrics();
-    fprintf(stderr,
-            "lookup stats phase=%s clean=%llu dirty_fallback=%llu "
-            "untrusted_fallback=%llu fallback_sst_probes=%llu "
-            "cuckoo_hit=%llu clean_miss=%llu authoritative_miss=%llu trust_insert=%llu "
-            "trust_dirty=%llu admission=%llu rebuild=%llu\n",
-            phase,
-            static_cast<unsigned long long>(m.get_partial_clean_lookup),
-            static_cast<unsigned long long>(m.get_partial_dirty_fallback),
-            static_cast<unsigned long long>(m.get_untrusted_fallback),
-            static_cast<unsigned long long>(m.get_fallback_sst_probes),
-            static_cast<unsigned long long>(m.get_cuckoo_hit),
-            static_cast<unsigned long long>(m.get_probe_clean_miss),
-            static_cast<unsigned long long>(m.get_authoritative_miss),
-            static_cast<unsigned long long>(m.trust_loss_insert_failure),
-            static_cast<unsigned long long>(m.trust_loss_dirty_threshold),
-            static_cast<unsigned long long>(m.capacity_admission_failure),
-            static_cast<unsigned long long>(m.rebuild_success));
-    auto snap = engine->current_snapshot();
-    uint64_t available = 0, partial = 0, untrusted = 0, cuckoo = 0,
-             loc_complete = 0, range_complete = 0, dirty = 0,
-             dirty_pairs = 0, entries = 0, buckets = 0;
-    for (uint64_t route = 0; route < snap->route_count(); ++route) {
-      const RouteState* rs = snap->route_state(route);
-      if (rs == nullptr || rs->projection == nullptr) { ++untrusted; continue; }
-      if (rs->projection->cuckoo != nullptr) ++cuckoo;
-      if (rs->projection->dirty_buckets != nullptr) {
-        dirty += rs->projection->dirty_buckets->PopCount();
-        dirty_pairs += rs->projection->dirty_buckets->FailedPairCount();
-      }
-      entries += rs->projection->cuckoo != nullptr
-                     ? rs->projection->cuckoo->NumEntries()
-                     : 0;
-      buckets += rs->projection->cuckoo != nullptr
-                     ? rs->projection->cuckoo->bucket_count()
-                     : 0;
-      if (rs->projection->location_complete()) ++loc_complete;
-      if (rs->projection->range_complete()) ++range_complete;
-      switch (rs->projection->trust) {
-        case RouteTrustState::kAvailable: ++available; break;
-        case RouteTrustState::kPartiallyUntrusted: ++partial; break;
-        case RouteTrustState::kUntrusted: ++untrusted; break;
-      }
-    }
-    fprintf(stderr, "route trust phase=%s available=%llu partial=%llu untrusted=%llu cuckoo=%llu loc=%llu range=%llu dirty=%llu dirty_pairs=%llu entries=%llu buckets=%llu\n",
-            phase, (unsigned long long)available, (unsigned long long)partial,
-            (unsigned long long)untrusted, (unsigned long long)cuckoo,
-            (unsigned long long)loc_complete, (unsigned long long)range_complete,
-            (unsigned long long)dirty, (unsigned long long)dirty_pairs,
-            (unsigned long long)entries, (unsigned long long)buckets);
-  }
+void PrintReadStats(DB* db, const char* phase) {
+  auto* engine = static_cast<DBImpl*>(db->GetRootDB())->epoch_engine();
+  if (!engine) return;
+  const auto memory = engine->GetReadSourceMemoryUsage();
+  fprintf(stderr, "route sources phase=%s scopes=%llu singleton=%llu live_bytes=%llu\n",
+      phase, (unsigned long long)memory.scopes,
+      (unsigned long long)memory.singleton_scopes,
+      (unsigned long long)memory.arena_live_bytes);
 }
 
 bool ProbeAll(DB* db, const std::vector<std::string>& expected,
@@ -341,7 +253,7 @@ bool ProbeMissing(DB* db, uint64_t count, const char* phase) {
 bool OverwriteAll(DB* db, std::vector<std::string>& expected, uint64_t key_count,
                   int thread_count, uint64_t value_base, const char* phase,
                   bool immediate_verify) {
-  // Rewrite every key with a NEW value (multi-version bait for stale-locator
+  // Rewrite every key with a NEW value (multi-version bait for stale-source
   // reads: afterwards only the latest version may be returned).
   std::atomic<uint64_t> completed{0};
   std::atomic<bool> failed{false};
@@ -454,7 +366,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> expected(key_count);
   std::vector<char> alive(key_count, 1);
   DB* raw = nullptr;
-  s = DB::Open(options, path, &raw);
+  s = epoch_tools::Open(options, path, &raw);
   if (!s.ok()) {
     fprintf(stderr, "open failed: %s\n", s.ToString().c_str());
     return 1;
@@ -518,9 +430,9 @@ int main(int argc, char** argv) {
     fprintf(stderr, "FAIL final flush: %s\n", s.ToString().c_str());
     return 1;
   }
-  PrintSlabStats(db.get(), "post_flush_immediate");
+  PrintReadStats(db.get(), "post_flush_immediate");
   if (!ProbeAll(db.get(), expected, alive, "post_flush_scan")) return 1;
-  PrintSlabStats(db.get(), "post_flush_after_reads");
+  PrintReadStats(db.get(), "post_flush_after_reads");
   for (int i = 0; i < 60; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
   }
@@ -537,7 +449,7 @@ int main(int argc, char** argv) {
   if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
   if (!ProbeAll(db.get(), expected, alive, "overwrite2_scan")) return 1;
   // Overwrite round 3 without immediate checks, then flush: versions scatter
-  // across memtable/L0 files and compactions, baiting stale-locator reads.
+  // across memtable/L0 files and compactions, baiting stale-source reads.
   if (!OverwriteAll(db.get(), expected, key_count, thread_count,
                     2 * key_count, "overwrite3", false)) {
     fprintf(stderr, "FAIL overwrite round 3\n");
@@ -550,17 +462,17 @@ int main(int argc, char** argv) {
   }
   if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
   if (!ProbeAll(db.get(), expected, alive, "overwrite3_scan")) return 1;
-  PrintSlabStats(db.get(), "pre_drain");
+  PrintReadStats(db.get(), "pre_drain");
   // Drain epoch carries before closing so the reopened DB starts from a
   // settled bottom state instead of a giant physical L0.
   {
-    auto* impl = static_cast<DBImpl*>(db.get());
+    auto* impl = static_cast<DBImpl*>(db->GetRootDB());
     if (impl != nullptr && impl->epoch_engine() != nullptr) {
       Status ds = impl->epoch_engine()->WaitForCompactionDrain(300000);
       fprintf(stderr, "pre-close drain: %s\n", ds.ToString().c_str());
     }
   }
-  PrintSlabStats(db.get(), "before_close");
+  PrintReadStats(db.get(), "before_close");
   s = db->Close();
   if (!s.ok()) {
     fprintf(stderr, "FAIL close: %s\n", s.ToString().c_str());
@@ -568,14 +480,14 @@ int main(int argc, char** argv) {
   }
   db.reset();
 
-  s = DB::Open(options, path, &raw);
+  s = epoch_tools::Open(options, path, &raw);
   if (!s.ok()) {
     fprintf(stderr, "FAIL reopen: %s\n", s.ToString().c_str());
     return 1;
   }
   db.reset(raw);
   {
-    auto* impl = static_cast<DBImpl*>(db.get());
+    auto* impl = static_cast<DBImpl*>(db->GetRootDB());
     if (impl != nullptr && impl->epoch_engine() != nullptr) {
       impl->epoch_engine()->WaitForCompactionDrain(300000).PermitUncheckedError();
     }
@@ -596,21 +508,21 @@ int main(int argc, char** argv) {
     fprintf(stderr, "FAIL post-delete flush: %s\n", s.ToString().c_str());
     return 1;
   }
-  PrintSlabStats(db.get(), "after_delete");
+  PrintReadStats(db.get(), "after_delete");
   s = db->Close();
   if (!s.ok()) {
     fprintf(stderr, "FAIL post-delete close: %s\n", s.ToString().c_str());
     return 1;
   }
   db.reset();
-  s = DB::Open(options, path, &raw);
+  s = epoch_tools::Open(options, path, &raw);
   if (!s.ok()) {
     fprintf(stderr, "FAIL post-delete reopen: %s\n", s.ToString().c_str());
     return 1;
   }
   db.reset(raw);
   {
-    auto* impl = static_cast<DBImpl*>(db.get());
+    auto* impl = static_cast<DBImpl*>(db->GetRootDB());
     if (impl != nullptr && impl->epoch_engine() != nullptr) {
       impl->epoch_engine()->WaitForCompactionDrain(300000).PermitUncheckedError();
     }
@@ -618,7 +530,7 @@ int main(int argc, char** argv) {
   if (!VerifyAllFinal(db.get(), expected, alive)) return 1;
   if (!ProbeAll(db.get(), expected, alive, "reopened_delete_scan")) return 1;
   if (!ProbeMissing(db.get(), 100000, "reopened_delete_scan")) return 1;
-  PrintSlabStats(db.get(), "after_reopen");
+  PrintReadStats(db.get(), "after_reopen");
   fprintf(stderr, "PASS: %llu inserts, %llu final keys, %d threads\n",
           static_cast<unsigned long long>(key_count),
           static_cast<unsigned long long>(key_count), thread_count);

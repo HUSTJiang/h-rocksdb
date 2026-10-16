@@ -24,6 +24,7 @@
 #include "monitoring/persistent_stats_history.h"
 #include "options/options_helper.h"
 #include "rocksdb/table.h"
+#include "table/epoch_slab/read_table.h"
 #include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
 #include "util/rate_limiter.h"
@@ -414,50 +415,9 @@ bool DBImpl::IsEpochManagedColumnFamily(ColumnFamilyData* cfd) const {
 
 void DBImpl::MaybeForceEpochIndexCfTableOptions(
     const std::string& cf_name, ColumnFamilyOptions* cf_options) const {
-  if (cf_options == nullptr || cf_name != "index" ||
-      !epoch_slab_options_.enable_epoch_system) {
-    return;
-  }
-  // The epoch engine replaces background compaction, so the managed CF must
-  // never have auto compactions enabled. The route gate is authoritative:
-  // force the option here (open + runtime CF creation) instead of validating
-  // the caller's value at engine recovery, so a caller that enables auto
-  // compaction can neither prevent the DB from opening nor hand the CF to the
-  // native picker. Runtime writes of this option are forced again in
-  // DBImpl::SetOptions and DBImpl::EnableAutoCompactionBatched.
-  cf_options->disable_auto_compactions = true;
-  // Only the block-based table exposes the block cache and the index/filter
-  // placement options; other table formats (and wrappers such as
-  // AdaptiveTableFactory) are left untouched.
-  const BlockBasedTableOptions* current = nullptr;
-  if (cf_options->table_factory != nullptr) {
-    if (std::string(cf_options->table_factory->Name()) !=
-        TableFactory::kBlockBasedTableName()) {
-      return;
-    }
-    current = cf_options->table_factory->GetOptions<BlockBasedTableOptions>();
-    if (current == nullptr) {
-      return;
-    }
-  }
-  BlockBasedTableOptions table_options =
-      current != nullptr ? *current : BlockBasedTableOptions();
-  // The index CF never uses a block cache; each table reader owns its
-  // index/filter blocks (BlockBasedTable::Open pre-loads them when
-  // cache_index_and_filter_blocks is false).
-  table_options.no_block_cache = true;
-  table_options.cache_index_and_filter_blocks = false;
-  // `no_block_cache` makes these options invalid; clear them so that the
-  // forced layout always passes BlockBasedTableFactory::ValidateOptions.
-  table_options.pin_l0_filter_and_index_blocks_in_cache = false;
-  table_options.cache_usage_options.options.charged =
-      CacheEntryRoleOptions::Decision::kDisabled;
-  for (auto& role_options :
-       table_options.cache_usage_options.options_overrides) {
-    role_options.second.charged = CacheEntryRoleOptions::Decision::kDisabled;
-  }
-  cf_options->table_factory =
-      std::shared_ptr<TableFactory>(NewBlockBasedTableFactory(table_options));
+  if (cf_options != nullptr && cf_name == "index" &&
+      epoch_slab_options_.enable_epoch_system)
+    cf_options->disable_auto_compactions = true;
 }
 
 namespace {
@@ -475,12 +435,7 @@ bool EpochColumnFamilyHasFiles(ColumnFamilyData* cfd) {
 Status DBImpl::InitEpochEngine(ColumnFamilyData* cfd,
                                bool run_finalize_recovery) {
   mutex_.AssertHeld();
-  // Phase 1 validation: reject secondary cache before it's implemented
-  if (epoch_slab_options_.enable_slab_secondary_cache) {
-    return Status::NotSupported(
-        "enable_slab_secondary_cache requires Phase 2 implementation; "
-        "only kFullyResident mode is available in Phase 1");
-  }
+
   // The epoch writer publishes through the flush commit hooks wired into
   // MemTableList::TryInstallMemtableFlushResults. Atomic flush installs
   // through a separate path (InstallMemtableAtomicFlushResults) that
@@ -490,6 +445,9 @@ Status DBImpl::InitEpochEngine(ColumnFamilyData* cfd,
     return Status::InvalidArgument(
         "atomic_flush is not supported by the epoch-slab engine");
   }
+
+  if (!cfd->ioptions()->table_factory->GetOptions<RouteReadTableOptions>())
+    return Status::NotSupported("Route-LSM requires RouteReadTable; legacy SST reader removed");
 
   const auto config_it = versions_->GetEpochConfigs().find(cfd->GetID());
   if (config_it != versions_->GetEpochConfigs().end()) {
@@ -640,8 +598,8 @@ Status DBImpl::Recover(
   mutex_.AssertHeld();
 
   // The epoch engine owns the CF named "index": force its layout constraints
-  // (no block cache, index/filter held by the table readers, background
-  // compactions disabled) regardless of the caller's options. Sanitized
+  // (background compactions disabled). RouteReadTable independently forces
+  // DATA cache and native filter/index off regardless of caller options. Sanitized
   // descriptors are used to open the existing column families; a missing
   // "index" CF is forced at creation time instead
   // (DBImpl::CreateColumnFamilyImpl).
@@ -1726,7 +1684,7 @@ Status DBImpl::RecoverFromXLOG(RecoveryContext* recovery_ctx) {
   default_cf_handle_ = new ColumnFamilyHandleImpl(
       versions_->GetColumnFamilySet()->GetDefault(), this, &mutex_);
   default_cf_internal_stats_ = default_cf_handle_->cfd()->internal_stats();
-  
+
   if (AvoidManifestUpdateDuringRecovery()) {
     return s;
   }
@@ -2424,6 +2382,19 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   if (s.ok()) {
     SuperVersionContext sv_context(/* create_superversion */ true);
     for (auto cfd : *impl->versions_->GetColumnFamilySet()) {
+      if (cfd->ioptions()->table_factory->GetOptions<RouteReadTableOptions>() &&
+          !impl->versions_->GetReadProtocolConfigs().count(cfd->GetID())) {
+        std::string encoded;
+        s = epoch::EncodeReadProtocolConfig(cfd->GetID(),
+            *cfd->ioptions()->table_factory, *cfd->user_comparator(), &encoded);
+        if (!s.ok()) break;
+        VersionEdit config_edit;
+        config_edit.SetColumnFamily(cfd->GetID());
+        config_edit.SetReadProtocolConfig(encoded);
+        s = impl->versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(),
+            &config_edit, &impl->mutex_, impl->directories_.GetDbDir());
+        if (!s.ok()) break;
+      }
       impl->InstallSuperVersionAndScheduleWork(
           cfd, &sv_context, *cfd->GetLatestMutableCFOptions());
     }
