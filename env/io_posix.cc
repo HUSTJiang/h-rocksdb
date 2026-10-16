@@ -27,6 +27,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #ifdef OS_LINUX
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
@@ -562,6 +563,72 @@ PosixRandomAccessFile::PosixRandomAccessFile(
 
 PosixRandomAccessFile::~PosixRandomAccessFile() { close(fd_); }
 
+namespace {
+// Covers every live owner, including readers pinned by an old Version. No
+// reservation of file data or of kernel memory. No wait for a budget grant.
+std::atomic<unsigned> independent_read_fds{0};
+unsigned IndependentReadSlot() {
+  static std::atomic<unsigned> next{0};
+  static thread_local const unsigned slot =
+      next.fetch_add(1, std::memory_order_relaxed) & 7;
+  return slot;
+}
+}  // namespace
+
+PosixRandomAccessFile::ReadStreams::~ReadStreams() {
+  for (int fd : fds) {
+    if (fd >= 0) close(fd);
+  }
+  if (owns_budget) independent_read_fds.fetch_sub(7, std::memory_order_relaxed);
+}
+
+IOStatus PosixRandomAccessFile::PrepareIndependentReads(AccessPattern pattern) {
+#if defined(OS_LINUX)
+  if (read_streams_) return IOStatus::OK();
+  if (pattern != kNormal && pattern != kRandom)
+    return IOStatus::NotSupported("Independent read access pattern");
+  if (use_direct_io_) return IOStatus::NotSupported("Direct independent reads");
+  struct stat original;
+  if (fstat(fd_, &original) != 0) return IOError("fstat", filename_, errno);
+  if (!S_ISREG(original.st_mode))
+    return IOStatus::NotSupported("Nonregular independent reads");
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
+    return IOError("getrlimit", filename_, errno);
+  const unsigned cap = static_cast<unsigned>(
+      std::min<rlim_t>(256, limit.rlim_cur / 8));
+  auto prepared = std::make_unique<ReadStreams>();
+  unsigned used = independent_read_fds.load(std::memory_order_relaxed);
+  do {
+    if (cap < 7 || used > cap - 7)
+      return IOStatus::NotSupported("Independent read handle budget");
+  } while (!independent_read_fds.compare_exchange_weak(
+      used, used + 7, std::memory_order_relaxed));
+  prepared->owns_budget = true;
+  for (int& fd : prepared->fds) {
+    // Opening the pathname avoids retaining /proc dentries. Verify against the
+    // still-open inode: rename/replacement cannot redirect this reader.
+    fd = open(filename_.c_str(), O_RDONLY | O_CLOEXEC);
+    TEST_SYNC_POINT_CALLBACK("PosixRandomAccessFile::IndependentOpen", &fd);
+    if (fd < 0) return IOError("independent open", filename_, errno);
+    struct stat copy;
+    if (fstat(fd, &copy) != 0)
+      return IOError("independent fstat", filename_, errno);
+    if (copy.st_dev != original.st_dev || copy.st_ino != original.st_ino)
+      return IOStatus::Corruption("Independent read file identity changed");
+    const int advice = pattern == kRandom ? POSIX_FADV_RANDOM : POSIX_FADV_NORMAL;
+    const int err = posix_fadvise(fd, 0, 0, advice);
+    if (err) return IOError("independent advice", filename_, err);
+  }
+  TEST_SYNC_POINT_CALLBACK("PosixRandomAccessFile::IndependentMemory", prepared.get());
+  read_streams_ = std::move(prepared);
+  return IOStatus::OK();
+#else
+  (void)pattern;
+  return IOStatus::NotSupported("Independent reads require Linux");
+#endif
+}
+
 IOStatus PosixRandomAccessFile::Read(uint64_t offset, size_t n,
                                      const IOOptions& /*opts*/, Slice* result,
                                      char* scratch,
@@ -575,8 +642,10 @@ IOStatus PosixRandomAccessFile::Read(uint64_t offset, size_t n,
   ssize_t r = -1;
   size_t left = n;
   char* ptr = scratch;
+  const unsigned stream = read_streams_ ? IndependentReadSlot() : 0;
+  const int read_fd = stream ? read_streams_->fds[stream - 1] : fd_;
   while (left > 0) {
-    r = pread(fd_, ptr, left, static_cast<off_t>(offset));
+    r = pread(read_fd, ptr, left, static_cast<off_t>(offset));
     if (r <= 0) {
       if (r == -1 && errno == EINTR) {
         continue;
@@ -810,26 +879,30 @@ void PosixRandomAccessFile::Hint(AccessPattern pattern) {
   if (use_direct_io()) {
     return;
   }
+  int advice = POSIX_FADV_NORMAL;
   switch (pattern) {
     case kNormal:
-      Fadvise(fd_, 0, 0, POSIX_FADV_NORMAL);
+      advice = POSIX_FADV_NORMAL;
       break;
     case kRandom:
-      Fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+      advice = POSIX_FADV_RANDOM;
       break;
     case kSequential:
-      Fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
+      advice = POSIX_FADV_SEQUENTIAL;
       break;
     case kWillNeed:
-      Fadvise(fd_, 0, 0, POSIX_FADV_WILLNEED);
+      advice = POSIX_FADV_WILLNEED;
       break;
     case kWontNeed:
-      Fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+      advice = POSIX_FADV_DONTNEED;
       break;
     default:
       assert(false);
       break;
   }
+  Fadvise(fd_, 0, 0, advice);
+  if (read_streams_)
+    for (int fd : read_streams_->fds) Fadvise(fd, 0, 0, advice);
 }
 
 IOStatus PosixRandomAccessFile::InvalidateCache(size_t offset, size_t length) {

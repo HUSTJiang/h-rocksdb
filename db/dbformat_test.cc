@@ -74,6 +74,40 @@ TEST_F(FormatTest, InternalKey_EncodeDecode) {
   }
 }
 
+TEST_F(FormatTest, MalformedInternalKeysPreserveFieldsAndRedactDiagnostics) {
+  for (size_t size = 0; size < kNumInternalBytes; ++size) {
+    ParsedInternalKey parsed("unchanged", 123, kTypeValue);
+    const std::string bytes(size, 'x');
+    const Status status = ParseInternalKey(bytes, &parsed, false);
+    ASSERT_TRUE(status.IsCorruption());
+    ASSERT_EQ("unchanged", parsed.user_key.ToString());
+    ASSERT_EQ(123U, parsed.sequence);
+    ASSERT_EQ(kTypeValue, parsed.type);
+    ASSERT_NE(std::string::npos, status.ToString().find("Size=" +
+                                                     std::to_string(size)));
+  }
+  const std::string user_key = "sensitive-key";
+  // Log-data records belong in WALs, not in the internal-key data format.
+  std::string encoded = IKey(user_key, 55, kTypeValue);
+  encoded[user_key.size()] = static_cast<char>(kTypeLogData);
+  for (bool log_key : {false, true}) {
+    ParsedInternalKey parsed;
+    const Status status = ParseInternalKey(encoded, &parsed, log_key);
+    ASSERT_TRUE(status.IsCorruption());
+    ASSERT_EQ(user_key, parsed.user_key.ToString());
+    ASSERT_EQ(55U, parsed.sequence);
+    ASSERT_EQ(kTypeLogData, parsed.type);
+    const auto message = status.ToString();
+    if (log_key) {
+      ASSERT_EQ(std::string::npos, message.find("<redacted>"));
+      ASSERT_NE(std::string::npos, message.find(Slice(user_key).ToString(true)));
+    } else {
+      ASSERT_NE(std::string::npos, message.find("<redacted>"));
+      ASSERT_EQ(std::string::npos, message.find(Slice(user_key).ToString(true)));
+    }
+  }
+}
+
 TEST_F(FormatTest, InternalKeyShortSeparator) {
   // When user keys are same
   ASSERT_EQ(IKey("foo", 100, kTypeValue),
@@ -176,6 +210,32 @@ TEST_F(FormatTest, IterKeyOperation) {
   ASSERT_EQ(std::string(k.GetUserKey().data(), k.GetUserKey().size()),
             std::string("abcdefghijklmnopqrstuvwxyz0"
                         "abcdefghijklmnopqrstuvwxyz"));
+}
+
+TEST_F(FormatTest, IterKeyBorrowedScratchAndOwnedGrowth) {
+  char scratch[96];
+  const std::string first(80, 'a'), suffix(160, 'b'), pinned(400, 'p');
+  IterKey key;
+  key.UseScratchBuffer(scratch, sizeof(scratch));
+  key.SetUserKey(first);
+  ASSERT_EQ(scratch, key.GetUserKey().data());
+  ASSERT_EQ(first, key.GetUserKey().ToString());
+  // Owned expansion preserves the prefix without releasing caller memory.
+  key.TrimAppend(70, suffix.data(), suffix.size());
+  ASSERT_NE(scratch, key.GetUserKey().data());
+  ASSERT_EQ(first.substr(0, 70) + suffix, key.GetUserKey().ToString());
+  key.Clear();
+  key.UseScratchBuffer(scratch, sizeof(scratch));
+  key.SetUserKey(pinned, false);
+  // Growing from a pinned restart key keeps the original external key alive.
+  key.TrimAppend(350, suffix.data(), 10);
+  ASSERT_EQ(pinned.substr(0, 350) + suffix.substr(0, 10),
+            key.GetUserKey().ToString());
+  key.Clear();
+  key.UseScratchBuffer(scratch, sizeof(scratch));
+  key.SetUserKey(first);
+  ASSERT_EQ(scratch, key.GetUserKey().data());
+  // Destruction after the final borrowed use must not delete scratch.
 }
 
 TEST_F(FormatTest, UpdateInternalKey) {

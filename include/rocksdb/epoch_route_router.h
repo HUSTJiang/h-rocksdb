@@ -64,6 +64,16 @@ class EpochRouteRouter {
   // Writes the ordered routing key of `user_key` into `out`.
   virtual void RouteKey(const Slice& user_key, std::string* out) const = 0;
 
+  // An optional borrowed representation with exactly the same bytes as
+  // RouteKey(). The result may reference user_key or caller-owned scratch;
+  // consume it before either is modified or destroyed. Existing routers
+  // retain their materialized implementation through this default.
+  virtual Slice RouteKeyView(const Slice& user_key,
+                             std::string* scratch) const {
+    RouteKey(user_key, scratch);
+    return Slice(*scratch);
+  }
+
   // Optional hook: reject a user comparator that cannot be reconciled with
   // this router. Called once at open time (not on the hot path).
   virtual Status ValidateComparator(const Comparator& /*comparator*/) const {

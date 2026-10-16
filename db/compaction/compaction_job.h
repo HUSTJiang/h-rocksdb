@@ -192,7 +192,7 @@ class CompactionJob {
   // Epoch compaction marks bottom sink subcompactions so their output table
   // builders omit route side blocks. The vector is parallel to the prepared
   // subcompaction states.
-  void SetEpochRouteSideBlockOutputs(const std::vector<bool>& emit);
+
   size_t GetSubcompactionCount() const;
   // Epoch compaction may retain consumed input files in the physical Version
   // until Slab retirement. Give its replacement outputs a distinct epoch so

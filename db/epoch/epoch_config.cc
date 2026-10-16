@@ -3,7 +3,6 @@
 #include "db/epoch/partition_map.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/epoch_slab_options.h"
-#include "table/epoch_slab/route_side_block.h"
 #include "util/coding.h"
 #include "util/crc32c.h"
 
@@ -18,7 +17,7 @@ Status EncodeEpochConfig(uint32_t cf_id, const EpochSlabOptions& options,
   if (!s.ok()) return s;
   output->clear();
   PutFixed16(output, kEpochConfigSchema);
-  PutFixed16(output, kRouteSideBlockSchema);
+  PutFixed16(output, 1);  // Reserved creation-config marker.
   PutFixed32(output, cf_id);
   PutFixed64(output, options.slab_hash_seed);
   PutFixed32(output, options.fanout);

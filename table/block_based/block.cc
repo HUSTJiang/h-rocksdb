@@ -287,6 +287,59 @@ void DataBlockIter::SeekImpl(const Slice& target) {
   FindKeyAfterBinarySeek(seek_key, index, skip_linear_scan);
 }
 
+void DataBlockIter::SeekToUserKeyHeadImpl(const Slice& target) {
+  PERF_TIMER_GUARD(block_seek_nanos);
+  assert(global_seqno_ == kDisableGlobalSequenceNumber);
+  if (data_ == nullptr || restarts_ == 0) return;
+
+  // Find the last restart strictly before this user key. Equal restart keys
+  // may be older versions: starting at an equal restart can skip the head in
+  // the preceding interval. No footer loads or temporary internal key needed.
+  int64_t left = -1, right = num_restarts_ - 1;
+  while (left != right) {
+    const int64_t mid = left + (right - left + 1) / 2;
+    const uint32_t offset = GetRestartPoint(static_cast<uint32_t>(mid));
+    if (offset >= restarts_) {
+      CorruptionError();
+      return;
+    }
+    uint32_t shared, non_shared;
+    const char* ptr = DecodeKey()(data_ + offset, data_ + restarts_,
+                                 &shared, &non_shared);
+    if (ptr == nullptr || shared != 0 || non_shared < kNumInternalBytes) {
+      CorruptionError();
+      return;
+    }
+    const Slice user_key(ptr, non_shared - kNumInternalBytes);
+    if (icmp_->user_comparator()->Compare(user_key, target) < 0)
+      left = mid;
+    else
+      right = mid - 1;
+  }
+  const uint32_t index = left < 0 ? 0 : static_cast<uint32_t>(left);
+  SeekToRestartPoint(index);
+  NextImpl();
+  if (Valid() && raw_key_.Size() < kNumInternalBytes) {
+    CorruptionError();
+    return;
+  }
+  if (left < 0) return;  // The first key already satisfies the user bound.
+  const uint32_t end = index + 1 < num_restarts_
+                           ? GetRestartPoint(index + 1)
+                           : std::numeric_limits<uint32_t>::max();
+  for (;;) {
+    NextImpl();
+    if (!Valid()) return;
+    if (raw_key_.Size() < kNumInternalBytes) {
+      CorruptionError();
+      return;
+    }
+    if (current_ == end ||
+        icmp_->user_comparator()->Compare(raw_key_.GetUserKey(), target) >= 0)
+      return;
+  }
+}
+
 void MetaBlockIter::SeekImpl(const Slice& target) {
   Slice seek_key = target;
   PERF_TIMER_GUARD(block_seek_nanos);

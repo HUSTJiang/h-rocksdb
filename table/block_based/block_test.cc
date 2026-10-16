@@ -72,6 +72,144 @@ void GenerateRandomKVs(std::vector<std::string> *keys,
 class BlockTest : public testing::Test {};
 
 // block test
+TEST_F(BlockTest, UserKeyHeadMatchesInternalSeekAcrossVersionRestarts) {
+  for (const Comparator* user_comparator :
+       {BytewiseComparator(), ReverseBytewiseComparator()}) {
+    const InternalKeyComparator comparator(user_comparator);
+    const std::vector<std::string> user_keys = {
+        "", "a", "aa", "ab", "b", std::string(600, 'c'),
+        std::string(600, 'c') + "x", std::string(600, 'c') + "z"};
+    std::vector<std::pair<std::string, std::string>> records;
+    for (const auto& user_key : user_keys) {
+      for (SequenceNumber seq = 40; seq != 0; --seq) {
+        const InternalKey key(user_key, seq,
+                              seq % 3 == 0 ? kTypeDeletion : kTypeValue);
+        records.emplace_back(key.Encode().ToString(), std::to_string(seq));
+      }
+    }
+    std::sort(records.begin(), records.end(), [&](const auto& a, const auto& b) {
+      return comparator.Compare(a.first, b.first) < 0;
+    });
+    for (int restart_interval : {1, 2, 16, 64}) {
+      BlockBuilder builder(restart_interval);
+      for (const auto& record : records) builder.Add(record.first, record.second);
+      BlockContents contents;
+      contents.data = builder.Finish();
+      Block block(std::move(contents));
+      DataBlockIter head;
+      block.NewDataIterator(user_comparator, kDisableGlobalSequenceNumber, &head);
+      std::unique_ptr<InternalIterator> oracle(block.NewDataIterator(
+          user_comparator, kDisableGlobalSequenceNumber));
+      auto targets = user_keys;
+      for (const auto& user_key : user_keys) {
+        targets.push_back(user_key + std::string(1, '\0'));
+      }
+      targets.push_back("0");
+      targets.push_back("aaa");
+      targets.push_back("zzzz");
+      for (const auto& target : targets) {
+        const InternalKey latest(target, kMaxSequenceNumber, kValueTypeForSeek);
+        oracle->Seek(latest.Encode());
+        head.SeekToUserKeyHead(target);
+        ASSERT_OK(head.status());
+        ASSERT_EQ(oracle->Valid(), head.Valid());
+        if (head.Valid()) {
+          ASSERT_EQ(oracle->key(), head.key());
+          ASSERT_EQ(oracle->value(), head.value());
+          oracle->Next();
+          head.Next();
+          ASSERT_EQ(oracle->Valid(), head.Valid());
+          if (head.Valid()) {
+            ASSERT_EQ(oracle->key(), head.key());
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(BlockTest, UserKeyHeadMatchesVariablePrefixOracle) {
+  const InternalKeyComparator comparator(BytewiseComparator());
+  for (uint32_t seed : {17, 39, 83, 127}) {
+    Random rnd(seed);
+    std::vector<std::string> users = {"", std::string(600, 'a')};
+    const size_t lengths[] = {1, 3, 7, 72, 255, 256, 600, 1024};
+    for (int i = 0; i != 200; ++i) {
+      std::string key = users[rnd.Uniform(static_cast<int>(users.size()))];
+      key.resize(rnd.Uniform(static_cast<int>(key.size()) + 1));
+      key += rnd.RandomString(lengths[rnd.Uniform(8)]);
+      users.push_back(std::move(key));
+    }
+    std::sort(users.begin(), users.end());
+    users.erase(std::unique(users.begin(), users.end()), users.end());
+    std::vector<std::pair<std::string, std::string>> records;
+    for (const auto &user : users) {
+      for (SequenceNumber seq = 1 + rnd.Uniform(40); seq != 0; --seq) {
+        InternalKey key(user, seq, seq % 3 == 0 ? kTypeDeletion : kTypeValue);
+        records.emplace_back(key.Encode().ToString(), std::to_string(seq));
+      }
+    }
+    std::sort(records.begin(), records.end(),
+              [&](const auto &a, const auto &b) {
+                return comparator.Compare(a.first, b.first) < 0;
+              });
+    for (int interval : {1, 2, 16, 64}) {
+      BlockBuilder builder(interval);
+      for (const auto &entry : records) builder.Add(entry.first, entry.second);
+      BlockContents contents;
+      contents.data = builder.Finish();
+      Block block(std::move(contents));
+      DataBlockIter head;
+      char scratch[256];
+      head.SetKeyScratchBuffer(scratch, sizeof(scratch));
+      block.NewDataIterator(BytewiseComparator(), kDisableGlobalSequenceNumber,
+                            &head);
+      std::unique_ptr<InternalIterator> oracle(block.NewDataIterator(
+          BytewiseComparator(), kDisableGlobalSequenceNumber));
+      for (const auto &user : users) {
+        for (const auto &tail : {std::string(), std::string(1, '\0'),
+                                 std::string(1, static_cast<char>(0xff))}) {
+          const std::string target = user + tail;
+          const InternalKey latest(target, kMaxSequenceNumber,
+                                   kValueTypeForSeek);
+          oracle->Seek(latest.Encode());
+          head.SeekToUserKeyHead(target);
+          ASSERT_OK(head.status());
+          for (int next = 0; next != 3; ++next) {
+            ASSERT_EQ(oracle->Valid(), head.Valid());
+            if (!head.Valid()) break;
+            ASSERT_EQ(oracle->key(), head.key());
+            ASSERT_EQ(oracle->value(), head.value());
+            oracle->Next();
+            head.Next();
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(BlockTest, UserKeyHeadRejectsMalformedInternalKeyAndRestart) {
+  for (bool bad_restart : {false, true}) {
+    BlockBuilder builder(16);
+    const InternalKey valid("key", 1, kTypeValue);
+    builder.Add(bad_restart ? valid.Encode() : Slice("bad"), "value");
+    std::string bytes = builder.Finish().ToString();
+    if (bad_restart) {
+      EncodeFixed32(&bytes[bytes.size() - 8], UINT32_MAX);
+    }
+    BlockContents contents;
+    contents.data = Slice(bytes);
+    Block block(std::move(contents));
+    DataBlockIter iter;
+    block.NewDataIterator(BytewiseComparator(), kDisableGlobalSequenceNumber,
+                          &iter);
+    iter.SeekToUserKeyHead("key");
+    ASSERT_FALSE(iter.Valid());
+    ASSERT_TRUE(iter.status().IsCorruption());
+  }
+}
+
 TEST_F(BlockTest, SimpleTest) {
   Random rnd(301);
   Options options = Options();

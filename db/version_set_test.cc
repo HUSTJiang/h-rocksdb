@@ -541,6 +541,54 @@ TEST_F(VersionStorageInfoTest, FileLocationAndMetaDataByNumber) {
 
   ASSERT_FALSE(vstorage_.GetFileLocation(999U).IsValid());
   ASSERT_EQ(vstorage_.GetFileMetaDataByNumber(999U), nullptr);
+  ASSERT_EQ(vstorage_.DenseFileMetadataAllocatedBytes(), 0U);
+  ASSERT_EQ(vstorage_.GetFileMetaDataByNumber(0U), nullptr);
+  ASSERT_EQ(vstorage_.GetFileMetaDataByNumber(6U), nullptr);
+  ASSERT_EQ(vstorage_.GetFileMetaDataByNumber(8U), nullptr);
+  ASSERT_EQ(vstorage_.GetFileMetaDataByNumber(13U), nullptr);
+  ASSERT_EQ(vstorage_.GetFileMetaDataByNumber(UINT64_MAX), nullptr);
+}
+
+TEST_F(VersionStorageInfoTest, SparseFileMetadataUsesLocationMap) {
+  Add(0, 11U, "1", "2", 5000U);
+  Add(2, 1000000U, "3", "4", 8000U);
+  UpdateVersionStorageInfo();
+  ASSERT_EQ(0U, vstorage_.DenseFileMetadataAllocatedBytes());
+  ASSERT_EQ(11U, vstorage_.GetFileMetaDataByNumber(11U)->fd.GetNumber());
+  ASSERT_EQ(1000000U,
+            vstorage_.GetFileMetaDataByNumber(1000000U)->fd.GetNumber());
+  ASSERT_EQ(nullptr, vstorage_.GetFileMetaDataByNumber(12U));
+}
+
+TEST_F(VersionStorageInfoTest, DenseFileMetadataIncludesLocationsAndHoles) {
+  Add(0, 1U, "1", "2", 5000U);
+  Add(0, 2U, "1", "2", 5000U);
+  Add(0, 4U, "1", "2", 5000U);
+  UpdateVersionStorageInfo();
+  ASSERT_GT(vstorage_.DenseFileMetadataAllocatedBytes(), 0U);
+  ASSERT_EQ(vstorage_.GetFileLocation(4U),
+            VersionStorageInfo::FileLocation(0, 2));
+  ASSERT_EQ(4U, vstorage_.GetFileMetaDataByNumber(4U)->fd.GetNumber());
+  ASSERT_EQ(nullptr, vstorage_.GetFileMetaDataByNumber(3U));
+  ASSERT_FALSE(vstorage_.GetFileLocation(3U).IsValid());
+}
+
+TEST_F(VersionStorageInfoTest, DenseFileMetadataAtHighestValidFileNumbers) {
+  Add(0, 1U, "1", "2", 5000U);
+  Add(2, 2U, "3", "4", 8000U);
+  vstorage_.LevelFiles(0)[0]->fd =
+      FileDescriptor(kFileNumberMask - 1, 0, 5000U, 0, 0);
+  vstorage_.LevelFiles(2)[0]->fd =
+      FileDescriptor(kFileNumberMask, 0, 8000U, 0, 0);
+  UpdateVersionStorageInfo();
+  ASSERT_GT(vstorage_.DenseFileMetadataAllocatedBytes(), 0U);
+  ASSERT_EQ(kFileNumberMask - 1,
+            vstorage_.GetFileMetaDataByNumber(kFileNumberMask - 1)->fd.GetNumber());
+  ASSERT_EQ(kFileNumberMask,
+            vstorage_.GetFileMetaDataByNumber(kFileNumberMask)->fd.GetNumber());
+  ASSERT_EQ(nullptr, vstorage_.GetFileMetaDataByNumber(0U));
+  ASSERT_EQ(nullptr, vstorage_.GetFileMetaDataByNumber(kFileNumberMask - 2));
+  ASSERT_EQ(nullptr, vstorage_.GetFileMetaDataByNumber(UINT64_MAX));
 }
 
 TEST_F(VersionStorageInfoTest, ForcedBlobGCEmpty) {

@@ -18,7 +18,6 @@
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_garbage.h"
 #include "db/dbformat.h"
-#include "db/epoch/epoch_capacity_record.h"
 #include "db/wal_edit.h"
 #include "memory/arena.h"
 #include "port/malloc.h"
@@ -86,7 +85,8 @@ enum Tag : uint32_t {
   // VersionEdit that successfully publishes the routes' projections
   // (docs/epoch_simple_unified_design.md "Reopen" / "扩缩容"). Constant-size
   // (route, capacity, generation) triplets; never a per-key body.
-  kEpochRouteCapacity = 951,
+  kLegacyEpochRouteCapacity = 951,  // Recognized only to reject obsolete metadata.
+  kRouteReadProtocolConfig = 952,
 };
 
 enum NewFileCustomTag : uint32_t {
@@ -510,6 +510,12 @@ class VersionEdit {
   }
   bool HasEpochConfig() const { return has_epoch_config_; }
   const std::string& GetEpochConfig() const { return epoch_config_; }
+  void SetReadProtocolConfig(const std::string& config) {
+    has_read_protocol_config_ = true;
+    read_protocol_config_ = config;
+  }
+  bool HasReadProtocolConfig() const { return has_read_protocol_config_; }
+  const std::string& GetReadProtocolConfig() const { return read_protocol_config_; }
 
   // ---- route-level committed capacity records ----
   // A constant-size (route, capacity, generation) tuple set. It is emitted
@@ -518,16 +524,9 @@ class VersionEdit {
   // are the same commit fact (docs/epoch_simple_unified_design.md "Reopen").
   // At most one record per route is carried; later records replace earlier
   // ones during Manifest replay.
-  void SetRouteCapacity(uint64_t route, uint64_t capacity,
-                        uint64_t generation) {
-    has_route_capacity_ = true;
-    route_capacity_[route] = epoch::RouteCapacityRecord{route, capacity,
-                                                        generation};
-  }
-  bool HasRouteCapacity() const { return has_route_capacity_; }
-  const epoch::RouteCapacityMap& GetRouteCapacity() const {
-    return route_capacity_;
-  }
+
+
+
 
   // ---- Epoch delta (process-internal attachment only) ----
   // The immutable delta produced by the epoch worker (flush, compaction,
@@ -880,8 +879,8 @@ class VersionEdit {
 
   bool has_epoch_config_ = false;
   std::string epoch_config_;
-  bool has_route_capacity_ = false;
-  epoch::RouteCapacityMap route_capacity_;
+  bool has_read_protocol_config_ = false;
+  std::string read_protocol_config_;
   std::shared_ptr<epoch::EpochDelta> epoch_delta_;
 };
 

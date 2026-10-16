@@ -1346,10 +1346,7 @@ epoch_overwrite_probe: $(OBJ_DIR)/tools/epoch_overwrite_probe.o $(TOOLS_LIBRARY)
 epoch_reopen_probe: $(OBJ_DIR)/tools/epoch_reopen_probe.o $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
-route_handle_index_test: $(OBJ_DIR)/table/epoch_slab/route_handle_index_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
-route_projection_test: $(OBJ_DIR)/table/epoch_slab/route_projection_test.o $(TEST_LIBRARY) $(LIBRARY)
+route_read_index_test: $(OBJ_DIR)/table/epoch_slab/read_index_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 epoch_new_path_test: $(OBJ_DIR)/db/epoch/epoch_new_path_test.o $(TEST_LIBRARY) $(LIBRARY)

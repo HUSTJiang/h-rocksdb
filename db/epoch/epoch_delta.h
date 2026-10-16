@@ -24,8 +24,6 @@ namespace epoch {
 enum class EpochDeltaKind : uint8_t {
   kFlush = 0,
   kCompaction = 1,
-  kRouteReset = 2,
-  kRebuild = 3,
 };
 
 // Base payload. The derived structs live next to the engine that produces

@@ -106,3 +106,4 @@ build-*
 build/
 clsm_*
 *.log
+docs/bench*

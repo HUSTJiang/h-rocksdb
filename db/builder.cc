@@ -38,7 +38,6 @@
 #include "table/format.h"
 #include "table/internal_iterator.h"
 #include "table/unique_id_impl.h"
-#include "table/epoch_slab/route_side_block.h"
 #include "test_util/sync_point.h"
 #include "util/stop_watch.h"
 
@@ -488,7 +487,6 @@ Status BuildTableMulti(
     InternalIterator* iter, const std::vector<uint64_t>& file_numbers,
     const BuildTableLaneSelector& lane_selector,
     std::vector<FileMetaData>* metas, std::vector<TableProperties>* properties,
-    std::vector<std::string>* side_blocks,
     std::vector<SequenceNumber> snapshots,
     SequenceNumber earliest_write_conflict_snapshot,
     SequenceNumber job_snapshot, SnapshotChecker* snapshot_checker,
@@ -496,20 +494,21 @@ Status BuildTableMulti(
     IOStatus* io_status, const std::shared_ptr<IOTracer>& io_tracer,
     const SeqnoToTimeMapping& seqno_to_time_mapping,
     Env::IOPriority io_priority,
-    const std::vector<bool>* lane_emit_route_side_block,
     const std::vector<size_t>* lane_rollover,
     CompactionRangeDelAggregator* seeded_range_del_agg,
-    const Compaction* compaction) {
-  if (file_numbers.empty() || !metas || !properties || !side_blocks ||
+    const Compaction* compaction,
+    const std::vector<std::shared_ptr<const epoch::ReadTableBuildContext>>*
+        lane_read_contexts) {
+  if (file_numbers.empty() || !metas || !properties ||
       file_numbers.size() != metas->size() || metas->size() != properties->size() ||
-      properties->size() != side_blocks->size() || !lane_selector) {
+      !lane_selector ||
+      (lane_read_contexts && lane_read_contexts->size() != file_numbers.size())) {
     return Status::InvalidArgument("invalid multi-table build arguments");
   }
   auto& ioptions = tboptions.ioptions;
   auto& moptions = tboptions.moptions;
   metas->assign(file_numbers.size(), FileMetaData());
   properties->assign(file_numbers.size(), TableProperties());
-  side_blocks->assign(file_numbers.size(), std::string());
   std::vector<std::unique_ptr<WritableFileWriter>> writers(file_numbers.size());
   std::vector<TableBuilder*> builders(file_numbers.size(), nullptr);
   std::vector<bool> nonempty(file_numbers.size(), false);
@@ -536,11 +535,10 @@ Status BuildTableMulti(
         tboptions.is_bottommost, tboptions.reason, tboptions.oldest_key_time,
         tboptions.file_creation_time, tboptions.db_id, tboptions.db_session_id,
         tboptions.target_file_size, file_numbers[i]);
-    if (lane_emit_route_side_block != nullptr &&
-        i < lane_emit_route_side_block->size()) {
-      lane_opts.epoch_emit_route_side_block =
-          (*lane_emit_route_side_block)[i];
-    }
+
+    lane_opts.route_read_context = lane_read_contexts
+                                      ? (*lane_read_contexts)[i]
+                                      : tboptions.route_read_context;
     builders[i] = NewTableBuilder(lane_opts, writers[i].get());
     return Status::OK();
   };
@@ -630,8 +628,6 @@ Status BuildTableMulti(
     (*metas)[i].fd.file_size = builders[i]->FileSize();
     (*metas)[i].marked_for_compaction = builders[i]->NeedCompact();
     (*properties)[i] = builders[i]->GetTableProperties();
-    auto it = (*properties)[i].user_collected_properties.find(epoch::kRouteSideBlockPropertyName);
-    if (it != (*properties)[i].user_collected_properties.end()) (*side_blocks)[i] = it->second;
   }
   for (size_t i = 0; i < builders.size(); ++i) {
     if (builders[i] == nullptr) continue;

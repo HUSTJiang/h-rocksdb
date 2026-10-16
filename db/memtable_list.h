@@ -122,6 +122,10 @@ class MemTableListVersion {
 
   uint64_t GetTotalNumEntries() const;
 
+  // Same live list as Get(), excluding flushed transaction history. The
+  // caller must pin this immutable list Version, as it does for Get().
+  bool IsEmpty() const { return memlist_.empty(); }
+
   uint64_t GetTotalNumDeletes() const;
 
   MemTable::MemTableStats ApproximateStats(const Slice& start_ikey,

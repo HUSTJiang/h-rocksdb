@@ -209,5 +209,6 @@ void IterKey::EnlargeBuffer(size_t key_size) {
   ResetBuffer();
   buf_ = new char[key_size];
   buf_size_ = key_size;
+  buf_owned_ = true;
 }
 }  // namespace ROCKSDB_NAMESPACE

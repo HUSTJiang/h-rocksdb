@@ -33,6 +33,14 @@ class GaussdbRouteRouter final : public EpochRouteRouter {
     }
   }
 
+  Slice RouteKeyView(const Slice& user_key,
+                     std::string* scratch) const override {
+    if (user_key.size() >= kRouteKeyBytes)
+      return Slice(user_key.data(), kRouteKeyBytes);
+    RouteKey(user_key, scratch);
+    return Slice(*scratch);
+  }
+
   bool range_ops_are_single_route() const override { return true; }
 };
 

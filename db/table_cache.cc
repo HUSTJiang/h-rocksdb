@@ -60,6 +60,11 @@ uint64_t TableCache::GetPointSstGetCount() {
   return g_point_sst_get_count.load(std::memory_order_relaxed);
 }
 
+void TableCache::RecordPointSstGet() {
+  if (kCollectSstGetStats)
+    g_point_sst_get_count.fetch_add(1, std::memory_order_relaxed);
+}
+
 uint64_t TableCache::GetRangeSstGetCount() {
   return g_range_sst_get_count.load(std::memory_order_relaxed);
 }
@@ -94,7 +99,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
                        const FileOptions* file_options, Cache* const cache,
                        BlockCacheTracer* const block_cache_tracer,
                        const std::shared_ptr<IOTracer>& io_tracer,
-                       const std::string& db_session_id)
+                       const std::string& db_session_id,
+                       uint32_t column_family_id)
     : ioptions_(ioptions),
       file_options_(*file_options),
       cache_(cache),
@@ -102,7 +108,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
       block_cache_tracer_(block_cache_tracer),
       loader_mutex_(kLoadConcurency, kGetSliceNPHash64UnseededFnPtr),
       io_tracer_(io_tracer),
-      db_session_id_(db_session_id) {
+      db_session_id_(db_session_id),
+      column_family_id_(column_family_id) {
   if (ioptions_.row_cache) {
     // If the same cache is shared by multiple instances, we need to
     // disambiguate its entries.
@@ -162,14 +169,15 @@ Status TableCache::GetTableReader(
     } else {
       expected_unique_id = kNullUniqueId64x2;  // null ID == no verification
     }
-    s = ioptions_.table_factory->NewTableReader(
-        ro,
-        TableReaderOptions(ioptions_, prefix_extractor, file_options,
+    TableReaderOptions reader_options(ioptions_, prefix_extractor, file_options,
                            internal_comparator, skip_filters, immortal_tables_,
                            false /* force_direct_prefetch */, level,
                            block_cache_tracer_, max_file_size_for_l0_meta_pin,
                            db_session_id_, file_meta.fd.GetNumber(),
-                           expected_unique_id, file_meta.fd.largest_seqno),
+                           expected_unique_id, file_meta.fd.largest_seqno);
+    reader_options.column_family_id = column_family_id_;
+    s = ioptions_.table_factory->NewTableReader(
+        ro, reader_options,
         std::move(file_reader), file_meta.fd.GetFileSize(), table_reader,
         prefetch_index_and_filter_in_cache);
     TEST_SYNC_POINT("TableCache::GetTableReader:0");
@@ -427,6 +435,34 @@ bool TableCache::GetFromRowCache(const Slice& user_key, IterKey& row_cache_key,
   return found;
 }
 
+Status TableCache::GetFromTable(const ReadOptions& options, TableReader* table,
+                                const Slice& key, GetContext* get_context,
+                                const SliceTransform* prefix_extractor,
+                                bool skip_filters, std::string* replay_log) {
+  SequenceNumber* max_covering_tombstone_seq =
+      get_context->max_covering_tombstone_seq();
+  if (max_covering_tombstone_seq != nullptr &&
+      !options.ignore_range_deletions) {
+    std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+        table->NewRangeTombstoneIterator(options));
+    if (range_del_iter != nullptr) {
+      SequenceNumber seq =
+          range_del_iter->MaxCoveringTombstoneSeqnum(ExtractUserKey(key));
+      if (seq > *max_covering_tombstone_seq) {
+        *max_covering_tombstone_seq = seq;
+        if (get_context->NeedTimestamp()) {
+          get_context->SetTimestampFromRangeTombstone(range_del_iter->timestamp());
+        }
+      }
+    }
+  }
+  get_context->SetReplayLog(replay_log);
+  Status status = table->Get(options, key, get_context, prefix_extractor,
+                             skip_filters);
+  get_context->SetReplayLog(nullptr);
+  return status;
+}
+
 Status TableCache::Get(
     const ReadOptions& options,
     const InternalKeyComparator& internal_comparator,
@@ -438,6 +474,13 @@ Status TableCache::Get(
     g_point_sst_get_count.fetch_add(1, std::memory_order_relaxed);
   }
   auto& fd = file_meta.fd;
+  // The Version already owns this reader. Avoid constructing row-cache keys
+  // and replay storage when row-cache lookup is unavailable for this request.
+  if (fd.table_reader != nullptr &&
+      (!ioptions_.row_cache || get_context->NeedToReadSequence())) {
+    return GetFromTable(options, fd.table_reader, k, get_context,
+                        prefix_extractor.get(), skip_filters, nullptr);
+  }
   std::string* row_cache_entry = nullptr;
   bool done = false;
   IterKey row_cache_key;
@@ -470,28 +513,9 @@ Status TableCache::Get(
         t = cache_.Value(handle);
       }
     }
-    SequenceNumber* max_covering_tombstone_seq =
-        get_context->max_covering_tombstone_seq();
-    if (s.ok() && max_covering_tombstone_seq != nullptr &&
-        !options.ignore_range_deletions) {
-      std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
-          t->NewRangeTombstoneIterator(options));
-      if (range_del_iter != nullptr) {
-        SequenceNumber seq =
-            range_del_iter->MaxCoveringTombstoneSeqnum(ExtractUserKey(k));
-        if (seq > *max_covering_tombstone_seq) {
-          *max_covering_tombstone_seq = seq;
-          if (get_context->NeedTimestamp()) {
-            get_context->SetTimestampFromRangeTombstone(
-                range_del_iter->timestamp());
-          }
-        }
-      }
-    }
     if (s.ok()) {
-      get_context->SetReplayLog(row_cache_entry);  // nullptr if no cache.
-      s = t->Get(options, k, get_context, prefix_extractor.get(), skip_filters);
-      get_context->SetReplayLog(nullptr);
+      s = GetFromTable(options, t, k, get_context, prefix_extractor.get(),
+                       skip_filters, row_cache_entry);
     } else if (options.read_tier == kBlockCacheTier && s.IsIncomplete()) {
       // Couldn't find Table in cache but treat as kFound if no_io set
       get_context->MarkKeyMayExist();

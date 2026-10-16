@@ -357,15 +357,7 @@ void CompactionJob::Prepare() {
   }
 }
 
-void CompactionJob::SetEpochRouteSideBlockOutputs(
-    const std::vector<bool>& emit) {
-  if (compact_ == nullptr || emit.size() != compact_->sub_compact_states.size()) {
-    return;
-  }
-  for (size_t i = 0; i < emit.size(); ++i) {
-    compact_->sub_compact_states[i].epoch_emit_route_side_block = emit[i];
-  }
-}
+
 
 size_t CompactionJob::GetSubcompactionCount() const {
   return compact_ == nullptr ? 0 : compact_->sub_compact_states.size();
@@ -1975,8 +1967,6 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
            ? sub_compact->max_output_file_size_override
            : sub_compact->compaction->max_output_file_size()),
       file_number);
-  tboptions.epoch_emit_route_side_block =
-      sub_compact->epoch_emit_route_side_block;
 
   outputs.NewBuilder(tboptions);
 

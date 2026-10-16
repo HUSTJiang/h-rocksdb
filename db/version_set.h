@@ -19,6 +19,7 @@
 // synchronization on all accesses.
 
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <limits>
@@ -364,6 +365,12 @@ class VersionStorageInfo {
 
   // REQUIRES: PrepareForVersionAppend has been called
   FileLocation GetFileLocation(uint64_t file_number) const {
+    if (!dense_file_metadata_.empty()) {
+      const uint64_t offset = file_number - dense_file_metadata_base_;
+      return offset < dense_file_metadata_.size()
+                 ? dense_file_metadata_[static_cast<size_t>(offset)].location
+                 : FileLocation::Invalid();
+    }
     const auto it = file_locations_.find(file_number);
 
     if (it == file_locations_.end()) {
@@ -381,6 +388,12 @@ class VersionStorageInfo {
 
   // REQUIRES: PrepareForVersionAppend has been called
   FileMetaData* GetFileMetaDataByNumber(uint64_t file_number) const {
+    if (!dense_file_metadata_.empty()) {
+      const uint64_t offset = file_number - dense_file_metadata_base_;
+      return offset < dense_file_metadata_.size()
+                 ? dense_file_metadata_[static_cast<size_t>(offset)].metadata
+                 : nullptr;
+    }
     auto location = GetFileLocation(file_number);
 
     if (!location.IsValid()) {
@@ -388,6 +401,20 @@ class VersionStorageInfo {
     }
 
     return files_[location.GetLevel()][location.GetPosition()];
+  }
+
+  // Includes allocator-rounded storage; the vector object/base are part of
+  // sizeof(VersionStorageInfo). One immutable array per pinned Version.
+  size_t DenseFileMetadataAllocatedBytes() const;
+  void UpdateFileLocation(uint64_t file_number, FileLocation location) {
+    if (!dense_file_metadata_.empty()) {
+      const auto offset = file_number - dense_file_metadata_base_;
+      assert(offset < dense_file_metadata_.size());
+      assert(dense_file_metadata_[offset].metadata != nullptr);
+      dense_file_metadata_[offset].location = location;
+    } else {
+      file_locations_[file_number] = location;
+    }
   }
 
   // REQUIRES: This version has been saved (see VersionBuilder::SaveTo)
@@ -643,6 +670,14 @@ class VersionStorageInfo {
   // level).
   using FileLocations = UnorderedMap<uint64_t, FileLocation>;
   FileLocations file_locations_;
+  // An alternative complete file-level index, never a per-key table. Dense
+  // sets do not retain the sparse hash map as a second representation.
+  struct DenseFileEntry {
+    FileMetaData* metadata = nullptr;
+    FileLocation location;
+  };
+  uint64_t dense_file_metadata_base_ = 0;
+  std::vector<DenseFileEntry> dense_file_metadata_;
 
   // Vector of blob files in version sorted by blob file number.
   BlobFiles blob_files_;
@@ -951,6 +986,8 @@ class Version {
       std::vector<ObsoleteFileInfo>& sst_delete_candidates,
       std::vector<ObsoleteBlobFileInfo>& blob_delete_candidates) const;
 
+
+
   // Return a human readable string that describes this version's contents.
   std::string DebugString(bool hex = false, bool print_stats = false) const;
 
@@ -1171,13 +1208,13 @@ class VersionSet {
   const std::map<uint32_t, std::string>& GetEpochConfigs() const {
     return epoch_configs_;
   }
+  const std::map<uint32_t, std::string>& GetReadProtocolConfigs() const {
+    return read_protocol_configs_;
+  }
 
   // Last committed route capacity record per route id, per column family.
   // Constant-size tuples only (see epoch::RouteCapacityRecord).
-  const std::map<uint32_t, epoch::RouteCapacityMap>& GetRouteCapacities()
-      const {
-    return route_capacities_;
-  }
+
 
   // Installs the process-internal epoch delta hook (one epoch-managed CF per
   // DB). The hook is invoked by ProcessManifestWrites while the MANIFEST
@@ -1482,6 +1519,17 @@ class VersionSet {
       std::vector<ObsoleteFileInfo>& sst_delete_candidates,
       std::vector<ObsoleteBlobFileInfo>& blob_delete_candidates) const;
 
+  // Requires the DB mutex. A failed MANIFEST operation can have persisted a
+  // record; these physical outputs must survive until a durable CURRENT
+  // replacement proves which Version is authoritative. No Version is pinned.
+  bool IsSstInUncertainManifest(uint64_t number) const {
+    return std::binary_search(uncertain_manifest_ssts_.begin(),
+                              uncertain_manifest_ssts_.end(), number);
+  }
+  size_t UncertainManifestSstCount() const {
+    return uncertain_manifest_ssts_.size();
+  }
+
   // Return the approximate size of data to be scanned for range [start, end)
   // in levels [start_level, end_level). If end_level == -1 it will search
   // through all non-empty levels
@@ -1685,11 +1733,14 @@ class VersionSet {
   // Current size of manifest file
   uint64_t manifest_file_size_;
 
+  std::vector<uint64_t> uncertain_manifest_ssts_;
+  std::vector<uint64_t> uncertain_manifest_blobs_;
+
   std::map<uint32_t, std::string> epoch_configs_;
+  std::map<uint32_t, std::string> read_protocol_configs_;
 
   // Committed route capacity tier per route, per column family. A route that
   // never committed a record is absent and is treated as brand new on reopen.
-  std::map<uint32_t, epoch::RouteCapacityMap> route_capacities_;
 
   // Epoch install hook (see SetEpochInstallHook); null on native-only DBs.
   epoch::EpochInstallHook* epoch_install_hook_ = nullptr;

@@ -18,6 +18,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/types.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#if __GLIBC_PREREQ(2, 33)
+#define ROUTE_BENCH_HAVE_MALLINFO2 1
+#endif
+#endif
 #ifdef __APPLE__
 #include <mach/host_info.h>
 #include <mach/mach_host.h>
@@ -86,6 +92,7 @@
 #include "util/gflags_compat.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
+#include "rocksdb/route_read_table.h"
 #include "util/stderr_logger.h"
 #include "util/string_util.h"
 #include "util/xxhash.h"
@@ -251,6 +258,7 @@ DEFINE_string(
     "\tflush - flush the memtable\n"
     "\tstats       -- Print DB stats\n"
     "\tresetstats  -- Reset DB stats\n"
+    "\tresetstatistics  -- Reset Statistics tickers and histograms\n"
     "\tlevelstats  -- Print the number of files and bytes per level\n"
     "\tmemstats  -- Print memtable stats\n"
     "\tsstables    -- Print sstable info\n"
@@ -317,6 +325,9 @@ DEFINE_int64(seed, 0,
              "Seed base for random number generators. "
              "When 0 it is derived from the current time.");
 static int64_t seed_base;
+DEFINE_int64(paper_read_seed, -1,
+             "Optional query RNG seed for readrandom/readmissing, independent "
+             "of the persisted protocol seed in --seed.");
 
 DEFINE_int32(threads, 1, "Number of concurrent threads to run.");
 
@@ -582,6 +593,13 @@ DEFINE_int64(cache_size, 8 << 20,  // 8MB
 
 DEFINE_bool(epoch_slab, false,
             "Enable Epoch Slab mode (mutually exclusive with leveling).");
+DEFINE_bool(route_read_table, false,
+            "Use the candidate custom RouteReadTable SST format, including "
+            "Route ordered fallback. Scoped source projection publication "
+            "is not enabled yet.");
+DEFINE_bool(preload_table_readers, false,
+            "Open every live TableReader before measured read benchmarks; "
+            "data blocks remain uncached.");
 
 DEFINE_int32(gaussdb_db_id, 1,
              "GaussDB key layout: fixed32 db id in the metadata prefix.");
@@ -2709,6 +2727,7 @@ class Duration {
 
 class Benchmark {
  private:
+  std::shared_ptr<RouteReadTableCounters> route_read_counters_;
   std::shared_ptr<Cache> cache_;
   std::shared_ptr<Cache> compressed_cache_;
   std::shared_ptr<const SliceTransform> prefix_extractor_;
@@ -3072,7 +3091,7 @@ class Benchmark {
   }
 
   static std::shared_ptr<Cache> NewCache(int64_t capacity) {
-    if (capacity <= 0) {
+    if (FLAGS_route_read_table || FLAGS_epoch_slab || capacity <= 0) {
       return nullptr;
     }
     if (FLAGS_cache_type == "clock_cache") {
@@ -3217,6 +3236,7 @@ class Benchmark {
   }
 
   ~Benchmark() {
+
     DeleteDBs();
     if (cache_.get() != nullptr) {
       // Clear cache reference first
@@ -3827,6 +3847,21 @@ class Benchmark {
         PrintStats("rocksdb.stats");
       } else if (name == "resetstats") {
         ResetStats();
+      } else if (name == "resetstatistics") {
+        if (dbstats == nullptr) {
+          fprintf(stderr,
+                  "resetstatistics requires --statistics=true or "
+                  "--statistics_string\n");
+          ErrorExit();
+        }
+        Status s = dbstats->Reset();
+        if (!s.ok()) {
+          fprintf(stderr, "Statistics reset failed: %s\n",
+                  s.ToString().c_str());
+          ErrorExit();
+        }
+        fprintf(stdout,
+                "resetstatistics: Statistics tickers and histograms reset\n");
       } else if (name == "verify") {
         VerifyDBFromDB(FLAGS_truth_db);
       } else if (name == "levelstats") {
@@ -3981,6 +4016,41 @@ class Benchmark {
         }
 
         CombinedStats combined_stats;
+        if (FLAGS_preload_table_readers && name.find("read") != std::string::npos) {
+          size_t files = 0;
+          const auto prepare_started = std::chrono::steady_clock::now();
+
+          auto preload_db = [&](DBWithColumnFamilies& db) {
+            // Opening a Version can resume mandatory Route work. Join the
+            // same drain barrier before measuring a static read workload;
+            // retain the preparation time rather than count its I/O as Get.
+            auto* impl = static_cast<DBImpl*>(db.db);
+            if (FLAGS_epoch_slab && impl->epoch_engine()) {
+              Status drain = impl->epoch_engine()->WaitForCompactionDrain(10 * 60 * 1000);
+              if (!drain.ok()) {
+                fprintf(stderr, "TableReader preparation drain failed: %s\n", drain.ToString().c_str());
+                ErrorExit();
+              }
+            }
+            const std::vector<ColumnFamilyHandle*> targets =
+                FLAGS_num_column_families > 1 ? db.cfh :
+                std::vector<ColumnFamilyHandle*>{SelectColumnFamily(&db, 0)};
+            for (auto* target : targets) {
+              TablePropertiesCollection properties;
+              Status preload = db.db->GetPropertiesOfAllTables(target, &properties);
+              if (!preload.ok()) {
+                fprintf(stderr, "TableReader preload failed: %s\n", preload.ToString().c_str());
+                ErrorExit();
+              }
+              files += properties.size();
+            }
+          };
+          if (db_.db) preload_db(db_);
+          else for (auto& db : multi_dbs_) preload_db(db);
+          fprintf(stdout, "TableReader preload=%zu files preparation_seconds=%.6f\n",
+                  files, std::chrono::duration<double>(
+                      std::chrono::steady_clock::now() - prepare_started).count());
+        }
         for (int i = 0; i < num_repeat; i++) {
           if (name == "epochreadrandom" ||
               (name == "readrandom" && FLAGS_epoch_slab)) {
@@ -3989,12 +4059,28 @@ class Benchmark {
             TableCache::ResetPointSstGetCount();
             TableCache::ResetRangeSstGetCount();
           }
+          if (route_read_counters_) {
+            route_read_counters_->data_block_requests.store(0);
+            route_read_counters_->range_block_requests = 0;
+            route_read_counters_->metadata_bytes_read = 0;
+          }
           Stats stats = RunBenchmark(num_threads, name, method);
           combined_stats.AddStats(stats);
           if (FLAGS_confidence_interval_only) {
             combined_stats.ReportWithConfidenceIntervals(name);
           } else {
             combined_stats.Report(name);
+          }
+          if (route_read_counters_) {
+            fprintf(stdout, "route_read_table data_block_requests=%" PRIu64
+                    " range_block_requests=%" PRIu64 " metadata_bytes_read=%" PRIu64 "\n",
+                    route_read_counters_->data_block_requests.load(),
+                    route_read_counters_->range_block_requests.load(),
+                    route_read_counters_->metadata_bytes_read.load());
+            fprintf(stdout,
+                    "route_read_table data_cache_capacity_bytes=0 "
+                    "data_cache_usage_bytes=0 native_index_filter=disabled "
+                    "cache_policy=forced_off\n");
           }
         }
         if (name == "epochfillrandomversions") {
@@ -4116,6 +4202,7 @@ class Benchmark {
 
   Stats RunBenchmark(int n, Slice name,
                      void (Benchmark::*method)(ThreadState*)) {
+
     SharedState shared;
     shared.total = n;
     shared.num_initialized = 0;
@@ -4161,7 +4248,12 @@ class Benchmark {
       arg[i].method = method;
       arg[i].shared = &shared;
       total_thread_count_++;
-      arg[i].thread = new ThreadState(i, total_thread_count_);
+      int64_t thread_seed = total_thread_count_;
+      if (method == &Benchmark::ReadRandom && FLAGS_paper_read_seed >= 0) {
+        thread_seed = static_cast<int64_t>(i) + FLAGS_paper_read_seed -
+                      seed_base;
+      }
+      arg[i].thread = new ThreadState(i, static_cast<int>(thread_seed));
       arg[i].thread->stats.SetReporterAgent(reporter_agent.get());
       arg[i].thread->shared = &shared;
       FLAGS_env->StartThread(ThreadBody, &arg[i]);
@@ -4185,6 +4277,7 @@ class Benchmark {
       merge_stats.Merge(arg[i].thread->stats);
     }
     merge_stats.Report(name);
+    ReportReadSourceMemory(db_.db);
     if (name == Slice("epochreadrandom") ||
         ((name == Slice("readrandom") || name == Slice("seekrandom")) &&
          FLAGS_epoch_slab)) {
@@ -4195,7 +4288,7 @@ class Benchmark {
       if (db_.db != nullptr) {
         auto* epoch_impl = static_cast<DBImpl*>(db_.db);
         auto* engine = epoch_impl->epoch_engine();
-        if (engine != nullptr && engine->options().enable_epoch_slab) {
+        if (engine != nullptr) {
           auto snapshot = engine->current_snapshot();
           uint64_t index_files = 0;
           uint64_t bottom_files = 0;
@@ -4225,37 +4318,13 @@ class Benchmark {
                   static_cast<unsigned long long>(epoch::EpochFallbackGets()));
           {
             const epoch::EpochEngineMetrics gm = engine->GetMetrics();
-            fprintf(stdout,
-                    "epoch probe_kinds exact=%llu candidate=%llu clean_miss=%llu "
-                    "untrusted=%llu cuckoo_hit=%llu auth_miss=%llu\n",
-                    static_cast<unsigned long long>(gm.get_probe_exact_hit),
-                    static_cast<unsigned long long>(gm.get_probe_candidate),
-                    static_cast<unsigned long long>(gm.get_probe_clean_miss),
-                    static_cast<unsigned long long>(gm.get_probe_untrusted),
-                    static_cast<unsigned long long>(gm.get_cuckoo_hit),
-                    static_cast<unsigned long long>(gm.get_authoritative_miss));
-            fprintf(stdout,
-                    "epoch get_branches full_key_miss=%llu untrusted_fb=%llu "
-                    "partial_dirty_fb=%llu partial_clean=%llu "
-                    "fallback_sst_probes=%llu bottom_sst_probes=%llu "
-                    "route_local_iter=%llu route_local_pruned_files=%llu\n",
-                    static_cast<unsigned long long>(
-                        gm.get_direct_probe_full_key_miss),
-                    static_cast<unsigned long long>(gm.get_untrusted_fallback),
-                    static_cast<unsigned long long>(
-                        gm.get_partial_dirty_fallback),
-                    static_cast<unsigned long long>(
-                        gm.get_partial_clean_lookup),
-                    static_cast<unsigned long long>(
-                        gm.get_fallback_sst_probes),
-                    static_cast<unsigned long long>(gm.get_bottom_sst_probes),
-                    static_cast<unsigned long long>(gm.route_local_iter),
-                    static_cast<unsigned long long>(
-                        gm.route_local_pruned_files));
+            fprintf(stdout, "epoch source_clean_miss=%llu fallback_probes=%llu bottom_probes=%llu route_local_iter=%llu\n",
+                (unsigned long long)gm.get_probe_clean_miss,
+                (unsigned long long)gm.get_fallback_sst_probes,
+                (unsigned long long)gm.get_bottom_sst_probes,
+                (unsigned long long)gm.route_local_iter);
           }
-          if (epoch::EpochGetProfEnabled()) {
-            fprintf(stdout, "%s\n", epoch::EpochGetProfReport().c_str());
-          }
+
         }
       }
     }
@@ -4265,7 +4334,7 @@ class Benchmark {
       if (db_.db != nullptr) {
         auto* epoch_impl = static_cast<DBImpl*>(db_.db);
         auto* engine = epoch_impl->epoch_engine();
-        if (engine != nullptr && engine->options().enable_epoch_slab) {
+        if (engine != nullptr) {
           // Drain epoch workers before sampling metrics. Scatter is an
           // asynchronous file build; sampling while it is still running
           // under-reports both its count and elapsed time.
@@ -4281,10 +4350,9 @@ class Benchmark {
                   wm.flush_snapshot_clone_ns / 1e6,
                   wm.flush_route_apply_ns / 1e6);
           fprintf(stdout,
-                  "epoch write flush_build=%llu abort=%llu stale_image=%llu\n",
+                  "epoch write flush_build=%llu abort=%llu\n",
                   static_cast<unsigned long long>(wm.flush_build_count),
-                  static_cast<unsigned long long>(wm.flush_abort_count),
-                  static_cast<unsigned long long>(wm.flush_abort_stale_image));
+                  static_cast<unsigned long long>(wm.flush_abort_count));
           fprintf(stdout,
                   "epoch write jobs scatter=%llu/%.1fms sink=%llu/%.1fms "
                   "run_ms=%.1f install=%llu/%.1fms in=%.1fMB out=%.1fMB "
@@ -4334,22 +4402,13 @@ class Benchmark {
           fprintf(stdout,
                   "epoch write install sink split sinkloop_ms=%.1f\n",
                   wm.install_sinkloop_ns / 1e6);
-          fprintf(stdout,
-                  "epoch write cow levels=%llu pdirs=%llu plists=%llu "
-                  "bottom=%llu route=%llu tomb=%llu evict=%llu "
-                  "rebuild_ok=%llu grow=%llu sinks=%llu\n",
-                  static_cast<unsigned long long>(wm.cow_levels_copied),
-                  static_cast<unsigned long long>(
-                      wm.cow_partition_directories_copied),
-                  static_cast<unsigned long long>(
-                      wm.cow_partition_lists_copied),
-                  static_cast<unsigned long long>(wm.bottom_chunks_copied),
-                  static_cast<unsigned long long>(wm.route_chunks_copied),
-                  static_cast<unsigned long long>(wm.tombstone_list_copied),
-                  static_cast<unsigned long long>(wm.eviction_count),
-                  static_cast<unsigned long long>(wm.rebuild_success),
-                  static_cast<unsigned long long>(wm.grow_success),
-                  static_cast<unsigned long long>(engine->sink_count()));
+          fprintf(stdout, "epoch write cow levels=%llu partitions=%llu lists=%llu bottom=%llu routes=%llu tombstones=%llu\n",
+              (unsigned long long)wm.cow_levels_copied,
+              (unsigned long long)wm.cow_partition_directories_copied,
+              (unsigned long long)wm.cow_partition_lists_copied,
+              (unsigned long long)wm.bottom_chunks_copied,
+              (unsigned long long)wm.route_chunks_copied,
+              (unsigned long long)wm.tombstone_list_copied);
         }
       }
     }
@@ -4648,7 +4707,9 @@ class Benchmark {
               "HashLinkedList memtablerep is used\n");
       exit(1);
     }
-    if (FLAGS_use_plain_table) {
+    if (FLAGS_route_read_table || FLAGS_epoch_slab) {
+      // Open() installs the Route factory with the persisted protocol keys.
+    } else if (FLAGS_use_plain_table) {
       if (!options.memtable_factory->IsInstanceOf("prefix_hash") &&
           !options.memtable_factory->IsInstanceOf("hash_linkedlist")) {
         fprintf(stderr, "Warning: plain table is used with %s\n",
@@ -5179,15 +5240,23 @@ class Benchmark {
     }
 
     if (FLAGS_use_existing_keys) {
+
       // Only work on single database
       assert(db_.db != nullptr);
       ReadOptions read_opts;  // before read_options_ initialized
       read_opts.total_order_seek = true;
-      Iterator* iter = db_.db->NewIterator(read_opts);
+      Iterator* iter = NewBenchIterator(db_.db, read_opts);
       for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
         keys_.emplace_back(iter->key().ToString());
       }
+      const Status key_status = iter->status();
       delete iter;
+      if (!key_status.ok() || keys_.empty()) {
+        fprintf(stderr, "Cannot load existing benchmark keys: %s\n",
+                key_status.ok() ? "selected column family is empty" :
+                                  key_status.ToString().c_str());
+        ErrorExit();
+      }
       FLAGS_num = keys_.size();
     }
   }
@@ -5195,6 +5264,19 @@ class Benchmark {
   void Open(Options* opts) {
     if (!InitializeOptionsFromFile(opts)) {
       InitializeOptionsFromFlags(opts);
+    }
+    if (FLAGS_route_read_table || FLAGS_epoch_slab) {
+      // Route always uses its own AMQ/directory and uncached DATA reader,
+      // regardless of native/cache flags or options loaded from a file.
+      cache_.reset();
+      compressed_cache_.reset();
+      RouteReadTableOptions table_options;
+      table_options.block_size = FLAGS_block_size;
+      std::mt19937_64 random_hash_keys(static_cast<uint64_t>(FLAGS_seed));
+      for (auto& key : table_options.hash_keys) key = random_hash_keys();
+      route_read_counters_ = std::make_shared<RouteReadTableCounters>();
+      table_options.counters = route_read_counters_;
+      opts->table_factory.reset(NewRouteReadTableFactory(table_options));
     }
 
     // Configure Epoch-Slab before InitializeOptionsGeneral().  That helper
@@ -5232,7 +5314,7 @@ class Benchmark {
       opts->disable_auto_compactions = true;
       FLAGS_disable_auto_compactions = true;
       opts->epoch_slab_options.enable_epoch_system = true;
-      opts->epoch_slab_options.enable_epoch_slab = true;
+
       opts->epoch_slab_options.fanout = 4;
       // Benchmark topology: fanout=4 with FLAGS_epoch_non_bottom_stages
       // non-bottom stages (stage partitions 1-4-16...; bottom route count =
@@ -5245,8 +5327,7 @@ class Benchmark {
       opts->epoch_slab_options.max_pending_groups = 400000000;
       // Capacity is intentionally unlimited for the current performance
       // evaluation; eviction/secondary-cache policy is a separate phase.
-      opts->epoch_slab_options.slab_memory_capacity_bytes = 0;
-      opts->epoch_slab_options.route_capacity_limit = 0;
+
       // Benchmark-requested route Cuckoo initial capacity C0.  Derive it from
       // the benchmark's own topology and key cardinality instead of a fixed
       // 1<<20: reverse_key_bytes below spreads the active key space uniformly
@@ -5270,8 +5351,7 @@ class Benchmark {
       while (initial_capacity < per_route + per_route / 4) {
         initial_capacity <<= 1;
       }
-      opts->epoch_slab_options.route_initial_capacity = initial_capacity;
-      opts->epoch_slab_options.route_target_load_factor_pct = 90;
+
       // Uniform load: reverse the 8-byte integer prefix so the varying low
       // bytes become the leading bytes that PartitionMap (ordered, uniform
       // 1B split) uses. Without this all 4M sequential keys have leading
@@ -5292,22 +5372,16 @@ class Benchmark {
         opts->epoch_slab_options.epoch_compaction_leaf_group =
             static_cast<uint32_t>(FLAGS_epoch_compaction_leaf_group);
       }
-      // Use the full 16-bit tag within the fixed 4 B/key retrieval budget.
-      // The packed-12 layout creates avoidable false-positive direct hits,
-      // which then pay the correctness fallback path on multi-layer reads.
-      opts->epoch_slab_options.slab_align_tags = true;
-      if (getenv("EPOCH_VERIFY_ORACLE") != nullptr) {
-        opts->epoch_slab_options.verify_against_full_l0_oracle = true;
-      }
     } else {
       opts->epoch_slab_options.enable_epoch_system = false;
-      opts->epoch_slab_options.enable_epoch_slab = false;
+
     }
     InitializeOptionsGeneral(opts);
   }
 
   void OpenDb(Options options, const std::string& db_name,
               DBWithColumnFamilies* db) {
+
     uint64_t open_start = FLAGS_report_open_timing ? FLAGS_env->NowNanos() : 0;
     Status s;
     if (FLAGS_epoch_slab && FLAGS_num_column_families <= 1 &&
@@ -6662,6 +6736,8 @@ class Benchmark {
     int64_t bytes = 0;
     int num_keys = 0;
     int64_t key_rand = 0;
+    uint64_t hit_blocks[3] = {}, miss_blocks[3] = {};
+    uint64_t logical_requests = 0;
     ReadOptions options = read_options_;
     std::unique_ptr<const char[]> key_guard;
     Slice key = AllocateKey(&key_guard);
@@ -6679,6 +6755,7 @@ class Benchmark {
     }
 
     Duration duration(FLAGS_duration, reads_);
+
     while (!duration.Done(1)) {
       DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
       // We use same key_rand as seed for key and column family so that we can
@@ -6708,6 +6785,8 @@ class Benchmark {
         ts_ptr = &ts_ret;
       }
       Status s;
+      const uint64_t data_before = route_read_counters_
+          ? RouteReadDataBlockCounter::ThreadRequests() : 0;
       pinnable_val.Reset();
       for (size_t i = 0; i < pinnable_vals.size(); ++i) {
         pinnable_vals[i].Reset();
@@ -6738,6 +6817,14 @@ class Benchmark {
         s = db_with_cfh->db->Get(options, cfh, key, &pinnable_val, ts_ptr);
       }
 
+      if (route_read_counters_) {
+        const uint64_t requests =
+            RouteReadDataBlockCounter::ThreadRequests() - data_before;
+        logical_requests += requests;
+        if (s.ok()) ++hit_blocks[std::min<uint64_t>(requests, 2)];
+        else if (s.IsNotFound()) ++miss_blocks[std::min<uint64_t>(requests, 2)];
+      }
+
       if (s.ok()) {
         found++;
         bytes += key.size() + pinnable_val.size() + user_timestamp_size_;
@@ -6765,6 +6852,13 @@ class Benchmark {
 
     thread->stats.AddBytes(bytes);
     thread->stats.AddMessage(msg);
+    if (route_read_counters_)
+      fprintf(stdout, "route_read_request_distribution thread=%d "
+              "hit_zero=%" PRIu64 " hit_one=%" PRIu64 " hit_multi=%" PRIu64
+              " miss_zero=%" PRIu64 " miss_one=%" PRIu64 " miss_multi=%" PRIu64
+              " logical_requests=%" PRIu64 "\n", thread->tid,
+              hit_blocks[0], hit_blocks[1], hit_blocks[2], miss_blocks[0],
+              miss_blocks[1], miss_blocks[2], logical_requests);
   }
 
   // Calls MultiGet over a list of keys from a random distribution.
@@ -8835,6 +8929,96 @@ class Benchmark {
     }
   }
 
+  // Also sample after mandatory drain: producer-only statistics miss late
+  // flush/compaction migrations and the final published/pinned footprint.
+  void ReportReadSourceMemory(DB* database) {
+    if (FLAGS_epoch_slab && FLAGS_route_read_table && database != nullptr) {
+      auto* engine = static_cast<DBImpl*>(database)->epoch_engine();
+      if (engine != nullptr) {
+        const auto memory = engine->GetReadSourceMemoryUsage();
+        fprintf(stdout,
+                "epoch read_source_memory scopes=%llu classes=%llu slots=%llu "
+                "catalog_slots=%llu dirty_scopes=%llu untrusted_scopes=%llu "
+                "current_referenced_bytes=%llu arena_live_bytes=%llu arena_peak_bytes=%llu "
+                "singleton_scopes=%llu empty_scopes=%llu multi_source_scopes=%llu "
+                "migration_count=%llu migration_entries=%llu migration_input_bytes=%llu "
+                "migration_output_bytes=%llu migration_nanoseconds=%llu "
+                "current_file_lookup_bytes=%llu live_version_file_lookup_bytes=%llu "
+                "file_lookup_object_bytes_per_version=%llu "
+                "memory_version_number=%llu current_resident_readers=%llu "
+                "missing_resident_reader_files=%llu current_reader_partial_bytes=%llu "
+                "physical_point_members=%llu unique_upper_keys=%llu "
+                "unique_upper_keys_proven=%u\n",
+                static_cast<unsigned long long>(memory.scopes),
+                static_cast<unsigned long long>(memory.classes),
+                static_cast<unsigned long long>(memory.slots),
+                static_cast<unsigned long long>(memory.catalog_slots),
+                static_cast<unsigned long long>(memory.dirty_scopes),
+                static_cast<unsigned long long>(memory.untrusted_scopes),
+                static_cast<unsigned long long>(memory.current_referenced_bytes),
+                static_cast<unsigned long long>(memory.arena_live_bytes),
+                static_cast<unsigned long long>(memory.arena_peak_bytes),
+                static_cast<unsigned long long>(memory.singleton_scopes),
+                static_cast<unsigned long long>(memory.empty_scopes),
+                static_cast<unsigned long long>(memory.multi_source_scopes),
+                static_cast<unsigned long long>(memory.migrations.count),
+                static_cast<unsigned long long>(memory.migrations.entries),
+                static_cast<unsigned long long>(memory.migrations.input_bytes),
+                static_cast<unsigned long long>(memory.migrations.output_bytes),
+                static_cast<unsigned long long>(memory.migrations.nanoseconds),
+                static_cast<unsigned long long>(memory.current_file_lookup_bytes),
+                static_cast<unsigned long long>(memory.live_version_file_lookup_bytes),
+                static_cast<unsigned long long>(memory.file_lookup_object_bytes_per_version),
+                static_cast<unsigned long long>(memory.memory_version_number),
+                static_cast<unsigned long long>(memory.current_resident_readers),
+                static_cast<unsigned long long>(memory.missing_resident_reader_files),
+                static_cast<unsigned long long>(memory.current_reader_partial_bytes),
+                static_cast<unsigned long long>(memory.physical_point_members),
+                static_cast<unsigned long long>(memory.unique_upper_keys),
+                static_cast<unsigned>(memory.unique_upper_keys_proven));
+#ifdef ROUTE_BENCH_HAVE_MALLINFO2
+        const auto heap = mallinfo2();
+        const uint64_t live = heap.uordblks + heap.hblkhd;
+        const char* preload = std::getenv("LD_PRELOAD");
+#if defined(ROCKSDB_JEMALLOC) || defined(__SANITIZE_ADDRESS__)
+        const bool allocator_covered = false;
+        (void)preload;
+#else
+        const bool allocator_covered = !(preload && *preload) &&
+            !FLAGS_mmap_read && !FLAGS_use_cache_jemalloc_no_dump_allocator;
+#endif
+        const bool known = allocator_covered && keys_.empty() &&
+            memory.unique_upper_keys_proven && memory.unique_upper_keys != 0;
+        // This is a conservative envelope, not an incomplete component sum:
+        // charge ALL live process malloc/mmap allocations to read metadata.
+        // It includes allocator framing, protocol/counters, catalog, old
+        // Versions and all unclassified allocations. Static and request-stack
+        // material remain separate. Never subtract an unexplained residual or
+        // divide duplicated physical members as if they were unique keys.
+        fprintf(stdout,
+                "route_read_heap_envelope live_allocated_bytes=%llu "
+                "arena_bytes=%llu arena_free_bytes=%llu mmapped_bytes=%llu "
+                "query_fixture_keys=%llu allocator_model_covered=%u normalization_known=%u "
+                "upper_bound_bits_per_key=%.6f upper_heap_bound_within_32=%u\n",
+                static_cast<unsigned long long>(live),
+                static_cast<unsigned long long>(heap.arena),
+                static_cast<unsigned long long>(heap.fordblks),
+                static_cast<unsigned long long>(heap.hblkhd),
+                static_cast<unsigned long long>(keys_.size()),
+                static_cast<unsigned>(allocator_covered),
+                static_cast<unsigned>(known),
+                known ? 8.0 * live / memory.unique_upper_keys : -1.0,
+                static_cast<unsigned>(known &&
+                    static_cast<long double>(live) * 8 <=
+                    static_cast<long double>(memory.unique_upper_keys) * 32));
+#else
+        fprintf(stdout, "route_read_heap_envelope unavailable=1 "
+                        "normalization_known=0\n");
+#endif
+      }
+    }
+  }
+
   void WaitForCompactionHelper(DBWithColumnFamilies& db) {
     // Epoch's mandatory closure criterion is metadata-driven. Ensure every
     // non-bottom partition is below fanout before joining the ordinary
@@ -8897,6 +9081,7 @@ class Benchmark {
       if (!retry) {
         fprintf(stdout, "waitforcompaction(%s): finished\n",
                 db.db->GetName().c_str());
+        ReportReadSourceMemory(db.db);
         return;
       }
     }
@@ -9008,7 +9193,7 @@ class Benchmark {
       if (FLAGS_num_column_families > 1) {
         s = db_.db->Flush(flush_opt, db_.cfh);
       } else {
-        s = db_.db->Flush(flush_opt, db_.db->DefaultColumnFamily());
+        s = db_.db->Flush(flush_opt, SelectColumnFamily(&db_, 0));
       }
 
       if (!s.ok()) {
@@ -9016,13 +9201,13 @@ class Benchmark {
         exit(1);
       }
     } else {
-      for (const auto& db_with_cfh : multi_dbs_) {
+      for (auto& db_with_cfh : multi_dbs_) {
         Status s;
         if (FLAGS_num_column_families > 1) {
           s = db_with_cfh.db->Flush(flush_opt, db_with_cfh.cfh);
         } else {
           s = db_with_cfh.db->Flush(flush_opt,
-                                    db_with_cfh.db->DefaultColumnFamily());
+                                    SelectColumnFamily(&db_with_cfh, 0));
         }
 
         if (!s.ok()) {

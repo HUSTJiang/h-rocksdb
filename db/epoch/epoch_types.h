@@ -3,25 +3,9 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 //
-// Core types of the Epoch-Slab LSM (docs/epoch_simple_unified_design.md).
-//
-// The design has exactly four structures:
-//   * per-route Cuckoo hash (key -> route-local 8-bit handle),
-//   * per-route Range Tombstones,
-//   * a global partition-organized SST index (EpochSnapshot below).
-// Every partition FIFO entry is a real live SST; an empty scatter output
-// appends no record.
-//
-// Route trust is the three-state machine of docs/epoch_simple_unified_design.md
-// section 1:
-//   Available           - clean bitset; hit and miss are both authoritative
-//   PartiallyUntrusted  - damage bounded to the dirty bucket bitset; a query
-//                         whose two candidate buckets are both clean still
-//                         uses the fast path
-//   Untrusted           - cuckoo == nullptr; every query takes the
-//                         route-local fallback
-// `Evicted`, `Rebuilding`, `Corrupt` and `EmptyTrusted` do not exist; they
-// are actions or metadata, never reader-visible states.
+// Immutable Route-LSM file facts and source images. The native Version owns
+// the physical files; its matching EpochSnapshot owns the routing directory
+// and capsule-derived source authority.
 
 #pragma once
 
@@ -34,14 +18,10 @@
 #include <string>
 #include <vector>
 
-#include "db/epoch/capacity_coordinator.h"
-#include "table/epoch_slab/route_handle_locator.h"
-#include "table/epoch_slab/route_projection.h"
-#include "table/epoch_slab/slab_trust.h"
-#include "table/epoch_slab/slab_types.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {
+class ReadSourceProjection;
 
 // Index entry for one physical SST. Order inside a partition list is
 // oldest-first; position == index in that list.
@@ -56,18 +36,6 @@ struct SstRef {
   uint64_t logical_partition = 0;
   std::string smallest_internal_key;
   std::string largest_internal_key;
-};
-
-// Per-route range tombstone. `start` inclusive, `end` exclusive.
-struct RouteTombstone {
-  // Clipped to one bottom route. An empty `start` means the tombstone covers
-  // the route's lower end (open on the left); an empty `end` means it covers
-  // the route's upper end. Synthetic route boundaries are never stored: a
-  // fragment clipped by the route boundary stays open on that side, and only
-  // real CF keys appear here.
-  std::string start;
-  std::string end;
-  uint64_t seqno = 0;
 };
 
 // Canonical recency order of two live Epoch files (docs
@@ -92,28 +60,11 @@ inline bool EpochFileNewerThan(const SstRef& a, const SstRef& b) {
 // ---- immutable per-route lookup state -----------------------------------
 
 // Immutable per-route lookup state published through the engine snapshot.
-// Version/live SST side blocks are the sole persistent input; projection
-// contains the derived Cuckoo and evidence planes.
+// The same Version live-file set and verified capsules are the persistent
+// input. The sealed source image is shared by readers of this snapshot.
 struct RouteState {
-  // New-protocol immutable read projection: the single reader-visible image
-  // of this route (Cuckoo, locator and range evidence). It is also the sole
-  // carrier of the trust state, the dirty bucket map and the declared
-  // capacity: clones of a state never diverge from their projection.
-  std::shared_ptr<const RouteProjection> projection;
-  // Monotonic per-route publication counter; the rebuild request dedup and
-  // the catch-up chain are both expressed in generations.
+  std::shared_ptr<const ReadSourceProjection> read_source;
   uint64_t generation = 0;
-  // Monotonic *whole-image replacement* counter (trust-loss reset, eviction,
-  // recovery/rebuild install). Ordinary delta publications (flush / scatter /
-  // sink) never bump it. In-flight deltas pin this value and abort only when a
-  // wholesale rebuild actually replaced the route image, so concurrent
-  // ordinary flushes cannot invalidate each other
-  // (docs/epoch_simple_unified_design.md 7.5.7).
-  uint64_t rebase_generation = 0;
-  // Capacity token of the current Cuckoo generation (null iff cuckoo ==
-  // nullptr or the table is unmanaged). Shared by every clone of this
-  // generation; its destructor returns the capacity to the coordinator.
-  std::shared_ptr<CapacityToken> cuckoo_token;
 };
 
 // Manifest pseudo-level for tombstone-only SSTs. They never belong to a

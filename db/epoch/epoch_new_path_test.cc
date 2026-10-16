@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <limits>
 #include <map>
 #include <optional>
@@ -14,13 +18,21 @@
 #include <tuple>
 #include <vector>
 #include <unistd.h>
+#ifndef NDEBUG
+#include <spawn.h>
+#include <sys/wait.h>
+#include "file/writable_file_writer.h"
+#endif
 
 #include "rocksdb/db.h"
 #include "rocksdb/epoch_route_router.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/utilities/stackable_db.h"
+#include "rocksdb/utilities/backup_engine.h"
 #include "rocksdb/options.h"
+#include "rocksdb/route_read_table.h"
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
 #include "db/column_family.h"
@@ -28,8 +40,7 @@
 #include "db/epoch/epoch_engine.h"
 #include "db/read_callback.h"
 #include "db/table_cache.h"
-#include "table/epoch_slab/route_handle_index.h"
-#include "table/epoch_slab/slab_types.h"
+#include "table/epoch_slab/read_capsule.h"
 #include "table/multiget_context.h"
 #include "test_util/testharness.h"
 #include "test_util/sync_point.h"
@@ -40,7 +51,7 @@ namespace {
 
 // Failure-injection tests use the SyncPoint runtime, which only exists in
 // Debug builds (NDEBUG compiles it away); their Release bodies are empty.
-Options EpochOptions() {
+Options EpochOptions(bool data_cache = false) {
   Options o;
   o.create_if_missing = true;
   o.disable_auto_compactions = true;
@@ -50,13 +61,17 @@ Options EpochOptions() {
   o.level0_slowdown_writes_trigger = 1 << 20;
   o.level0_stop_writes_trigger = 1 << 20;
   o.epoch_slab_options.enable_epoch_system = true;
-  o.epoch_slab_options.enable_epoch_slab = true;
+
   o.epoch_slab_options.fanout = 4;
   o.epoch_slab_options.non_bottom_stages = 1;
   o.epoch_slab_options.max_pending_groups = 128;
-  o.epoch_slab_options.route_initial_capacity = 131072;
-  o.epoch_slab_options.route_target_load_factor_pct = 90;
+
   o.epoch_slab_options.target_file_size = 32 << 10;
+  RouteReadTableOptions table;
+  table.hash_keys = {{13, 29, 47, 71}};
+  table.block_size = 4096;
+  if (data_cache) table.block_cache = NewLRUCache(4U << 20);
+  o.table_factory.reset(NewRouteReadTableFactory(table));
   return o;
 }
 
@@ -218,10 +233,23 @@ std::string ImmediateSuccessor(const std::string& key) {
   return std::string();
 }
 
+ColumnFamilyOptions ReadIndexCfOptions(const Options& options) {
+  ColumnFamilyOptions result(options);
+  if (!result.table_factory->GetOptions<RouteReadTableOptions>()) {
+    RouteReadTableOptions table;
+    table.hash_keys = {{13, 29, 47, 71}};
+    if (const auto* native = result.table_factory->GetOptions<BlockBasedTableOptions>())
+      table.block_size = std::max<size_t>(1024, native->block_size);
+    result.table_factory.reset(NewRouteReadTableFactory(table));
+  }
+  return result;
+}
+
 std::vector<ColumnFamilyDescriptor> EpochCfDescs(const Options& options) {
-  return {ColumnFamilyDescriptor(kDefaultColumnFamilyName,
-                                 ColumnFamilyOptions(options)),
-          ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+  ColumnFamilyOptions ordinary(options);
+  ordinary.table_factory.reset(NewBlockBasedTableFactory());
+  return {ColumnFamilyDescriptor(kDefaultColumnFamilyName, ordinary),
+          ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
 }
 
 // Opens `path` with {default, index} and wraps the result so the no-handle DB
@@ -264,7 +292,1207 @@ void OpenFresh(const std::string& path, std::unique_ptr<DB>* db) {
   db->reset(raw);
 }
 
-TEST(EpochNewPathTest, FlushAndReopenUsesVersionSideBlocks) {
+// Inject at the filesystem interface actually used by the MANIFEST writer,
+// rather than changing a VersionSet/preflight Status. SST/WAL writes delegate.
+class ManifestFaultFS : public FileSystemWrapper {
+ public:
+  enum class Fault {
+    kNone, kAppend, kSync, kSyncedButError,
+    kCurrentRename, kCurrentRenamedButError
+  };
+  ManifestFaultFS() : FileSystemWrapper(FileSystem::Default()) {}
+  const char* Name() const override { return "ManifestFaultFS"; }
+  void Arm(Fault fault, std::function<void()> observer) {
+    observer_ = std::move(observer);
+    fault_.store(fault);
+  }
+  unsigned failures() const { return failures_.load(); }
+  uint64_t attempted_bytes() const { return attempted_bytes_.load(); }
+  uint64_t completed_bytes() const { return completed_bytes_.load(); }
+  IOStatus RenameFile(const std::string& from, const std::string& to,
+                      const IOOptions& options, IODebugContext* dbg) override {
+    const auto slash = to.find_last_of('/');
+    const bool current = to.substr(slash == std::string::npos ? 0 : slash + 1) == "CURRENT";
+    if (current && Consume(Fault::kCurrentRename))
+      return IOStatus::IOError("CURRENT rename filesystem fault");
+    IOStatus status = target()->RenameFile(from, to, options, dbg);
+    if (current && status.ok() && Consume(Fault::kCurrentRenamedButError))
+      return IOStatus::IOError("CURRENT renamed but filesystem returned error");
+    return status;
+  }
+  IOStatus NewWritableFile(const std::string& path, const FileOptions& options,
+                          std::unique_ptr<FSWritableFile>* result,
+                          IODebugContext* dbg) override {
+    IOStatus status = target()->NewWritableFile(path, options, result, dbg);
+    const auto slash = path.find_last_of('/');
+    if (status.ok() && path.compare(slash == std::string::npos ? 0 : slash + 1,
+                                   9, "MANIFEST-") == 0)
+      result->reset(new File(std::move(*result), this));
+    return status;
+  }
+
+ private:
+  class File : public FSWritableFileOwnerWrapper {
+   public:
+    File(std::unique_ptr<FSWritableFile>&& file, ManifestFaultFS* fs)
+        : FSWritableFileOwnerWrapper(std::move(file)), fs_(fs) {}
+    IOStatus Append(const Slice& data, const IOOptions& options,
+                    IODebugContext* dbg) override {
+      fs_->attempted_bytes_.fetch_add(data.size());
+      if (fs_->Consume(Fault::kAppend)) return Error();
+      IOStatus status = target()->Append(data, options, dbg);
+      if (status.ok()) fs_->completed_bytes_.fetch_add(data.size());
+      return status;
+    }
+    IOStatus Append(const Slice& data, const IOOptions& options,
+                    const DataVerificationInfo&, IODebugContext* dbg) override {
+      return Append(data, options, dbg);
+    }
+    IOStatus Sync(const IOOptions& options, IODebugContext* dbg) override {
+      return SyncImpl(options, dbg, false);
+    }
+    IOStatus Fsync(const IOOptions& options, IODebugContext* dbg) override {
+      return SyncImpl(options, dbg, true);
+    }
+
+   private:
+    static IOStatus Error() { return IOStatus::IOError("MANIFEST filesystem fault"); }
+    IOStatus SyncImpl(const IOOptions& options, IODebugContext* dbg, bool full) {
+      if (fs_->Consume(Fault::kSync)) return Error();
+      IOStatus status = full ? target()->Fsync(options, dbg)
+                            : target()->Sync(options, dbg);
+      if (status.ok() && fs_->Consume(Fault::kSyncedButError)) return Error();
+      return status;
+    }
+    ManifestFaultFS* fs_;
+  };
+  bool Consume(Fault expected) {
+    if (!fault_.compare_exchange_strong(expected, Fault::kNone)) return false;
+    if (observer_) observer_();
+    ++failures_;
+    return true;
+  }
+  std::atomic<Fault> fault_{Fault::kNone};
+  std::function<void()> observer_;
+  std::atomic<unsigned> failures_{0};
+  std::atomic<uint64_t> attempted_bytes_{0}, completed_bytes_{0};
+};
+
+TEST(EpochNewPathTest, CustomManifestIoFailureKeepsSourcesAndCompactionRetry) {
+  for (auto fault : {ManifestFaultFS::Fault::kAppend, ManifestFaultFS::Fault::kSync,
+                     ManifestFaultFS::Fault::kSyncedButError}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    auto fs = std::make_shared<ManifestFaultFS>();
+    auto env = NewCompositeEnv(fs);
+    Options options = EpochOptions();
+    options.env = env.get();
+    options.write_buffer_size = 1 << 20;
+    RouteReadTableOptions table;
+    table.hash_keys = {{349, 353, 359, 367}};
+    table.source_class_bits = 0;
+    options.table_factory.reset(NewRouteReadTableFactory(table));
+    const auto path = TestPath("custom_manifest_io_retry") +
+                      std::to_string(static_cast<int>(fault));
+    ASSERT_OK(DestroyDB(path, options));
+    DB* raw = nullptr;
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    std::unique_ptr<DB> db(raw);
+    auto* engine = EpochImpl(db.get())->epoch_engine();
+    engine->StopCompactionThread();
+    WriteOptions write;
+    write.sync = true;
+    for (unsigned i = 0; i < 5; ++i) {
+      ASSERT_OK(db->Put(write, "same-route", "value-" + std::to_string(i)));
+      ASSERT_OK(db->Put(write, "kept", "kept-value"));
+      if (i == 0) {
+        ASSERT_OK(db->Put(write, "old-only", "old-only-value"));
+      }
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    const auto pinned = engine->current_snapshot();
+    const auto image = pinned->route_state(0)->read_source;
+    const auto files = image->CanonicalFiles();
+    const Snapshot* history = db->GetSnapshot();
+    bool unchanged_during_io = false;
+    fs->Arm(fault, [&] {
+      unchanged_during_io = engine->current_snapshot()->route_state(0)->read_source == image;
+    });
+    EXPECT_FALSE(engine->RunOneCompaction());
+    ASSERT_EQ(1U, fs->failures());
+    ASSERT_TRUE(unchanged_during_io);
+    EXPECT_GT(EpochImpl(db.get())->GetVersionSet()->UncertainManifestSstCount(), 0U);
+    EXPECT_EQ(image, engine->current_snapshot()->route_state(0)->read_source);
+    EXPECT_EQ(files, image->CanonicalFiles());
+    std::string value;
+    ReadOptions old;
+    old.snapshot = history;
+    ASSERT_OK(db->Get(old, "same-route", &value));
+    EXPECT_EQ("value-4", value);
+    ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+    EXPECT_EQ("value-4", value);
+    EXPECT_TRUE(engine->RunOneCompaction());
+    EXPECT_EQ(0U, EpochImpl(db.get())->GetVersionSet()->UncertainManifestSstCount());
+    EXPECT_EQ(files, image->CanonicalFiles());
+    db->ReleaseSnapshot(history);
+    fprintf(stderr, "manifest_io_retry fault=%u attempted=%llu completed=%llu\n",
+            static_cast<unsigned>(fault),
+            static_cast<unsigned long long>(fs->attempted_bytes()),
+            static_cast<unsigned long long>(fs->completed_bytes()));
+    db.reset();
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    db.reset(raw);
+    ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+    EXPECT_EQ("value-4", value);
+    ASSERT_OK(db->Get(ReadOptions(), "kept", &value));
+    EXPECT_EQ("kept-value", value);
+    db.reset();
+    ASSERT_OK(DestroyDB(path, options));
+  }
+}
+
+TEST(EpochNewPathTest, CustomManifestIoUncertainCommitRecoversBeforeRetry) {
+  auto fs = std::make_shared<ManifestFaultFS>();
+  auto env = NewCompositeEnv(fs);
+  Options options = EpochOptions();
+  options.env = env.get();
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  table.hash_keys = {{373, 379, 383, 389}};
+  table.source_class_bits = 0;
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_manifest_io_uncertain_reopen");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  WriteOptions write;
+  write.sync = true;
+  for (unsigned i = 0; i < 5; ++i) {
+    ASSERT_OK(db->Put(write, "same-route", "value-" + std::to_string(i)));
+    ASSERT_OK(db->Put(write, "kept", "kept-value"));
+    if (i == 0) {
+        ASSERT_OK(db->Put(write, "old-only", "old-only-value"));
+      }
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  const auto pinned = engine->current_snapshot();
+  const auto image = pinned->route_state(0)->read_source;
+  fs->Arm(ManifestFaultFS::Fault::kSyncedButError, [] {});
+  ASSERT_FALSE(engine->RunOneCompaction());
+  ASSERT_EQ(1U, fs->failures());
+  ASSERT_EQ(image, engine->current_snapshot()->route_state(0)->read_source);
+  // The device may have persisted bytes despite an error. Do not rely on a
+  // successful second commit to replace CURRENT and hide an unsafe first one.
+  db.reset();
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+  EXPECT_EQ("value-4", value);
+  ASSERT_OK(db->Get(ReadOptions(), "kept", &value));
+  EXPECT_EQ("kept-value", value);
+  ASSERT_OK(db->Get(ReadOptions(), "old-only", &value));
+  EXPECT_EQ("old-only-value", value);
+  ASSERT_TRUE(db->Get(ReadOptions(), "missing", &value).IsNotFound());
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST(EpochNewPathTest, CustomManifestFlushIoFailureRecoversSyncedWritesAndDeletes) {
+  for (auto fault : {ManifestFaultFS::Fault::kAppend,
+                     ManifestFaultFS::Fault::kSyncedButError}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    auto fs = std::make_shared<ManifestFaultFS>();
+    auto env = NewCompositeEnv(fs);
+    Options options = EpochOptions();
+    options.env = env.get();
+    options.write_buffer_size = 1 << 20;
+    options.avoid_flush_during_shutdown = true;
+    RouteReadTableOptions table;
+    table.hash_keys = {{397, 401, 409, 419}};
+    table.source_class_bits = 0;
+    options.table_factory.reset(NewRouteReadTableFactory(table));
+    const auto path = TestPath("custom_manifest_flush_io") +
+                      std::to_string(static_cast<int>(fault));
+    ASSERT_OK(DestroyDB(path, options));
+    DB* raw = nullptr;
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    std::unique_ptr<DB> db(raw);
+    auto* engine = EpochImpl(db.get())->epoch_engine();
+    engine->StopCompactionThread();
+    WriteOptions write;
+    write.sync = true;
+    for (const auto& key : {"updated", "victim", "range-key", "kept"})
+      ASSERT_OK(db->Put(write, key, "before"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    const auto pinned = engine->current_snapshot();
+    const auto image = pinned->route_state(0)->read_source;
+    const auto files = image->CanonicalFiles();
+    const Snapshot* snapshot = db->GetSnapshot();
+    ASSERT_OK(db->Put(write, "updated", "after"));
+    ASSERT_OK(db->Delete(write, "victim"));
+    ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), "range", "range~"));
+    bool unchanged_during_io = false;
+    fs->Arm(fault, [&] {
+      unchanged_during_io = engine->current_snapshot()->route_state(0)->read_source == image;
+    });
+    const Status flushed = db->Flush(FlushOptions());
+    ASSERT_TRUE(flushed.IsIOError()) << flushed.ToString();
+    ASSERT_EQ(1U, fs->failures());
+    ASSERT_TRUE(unchanged_during_io);
+    ASSERT_EQ(image, engine->current_snapshot()->route_state(0)->read_source);
+    ASSERT_EQ(files, image->CanonicalFiles());
+    std::string value;
+    ReadOptions history;
+    history.snapshot = snapshot;
+    ASSERT_OK(db->Get(history, "updated", &value));
+    EXPECT_EQ("before", value);
+    ASSERT_OK(db->Get(ReadOptions(), "updated", &value));
+    EXPECT_EQ("after", value);
+    EXPECT_TRUE(db->Get(ReadOptions(), "victim", &value).IsNotFound());
+    EXPECT_TRUE(db->Get(ReadOptions(), "range-key", &value).IsNotFound());
+    db->ReleaseSnapshot(snapshot);
+    db.reset();
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    db.reset(raw);
+    ASSERT_OK(db->Get(ReadOptions(), "updated", &value));
+    EXPECT_EQ("after", value);
+    ASSERT_OK(db->Get(ReadOptions(), "kept", &value));
+    EXPECT_EQ("before", value);
+    EXPECT_TRUE(db->Get(ReadOptions(), "victim", &value).IsNotFound());
+    EXPECT_TRUE(db->Get(ReadOptions(), "range-key", &value).IsNotFound());
+    EXPECT_TRUE(db->Get(ReadOptions(), "missing", &value).IsNotFound());
+    TablePropertiesCollection properties;
+    ASSERT_OK(db->GetPropertiesOfAllTables(&properties));
+    for (const auto& file : properties) {
+      EXPECT_EQ(0U, file.second->filter_size);
+      EXPECT_EQ(0U, file.second->index_size);
+      EXPECT_EQ(0U, file.second->user_collected_properties.count("epoch.route_side.v1"));
+    }
+    db.reset();
+    ASSERT_OK(DestroyDB(path, options));
+  }
+}
+
+TEST(EpochNewPathTest, CustomCurrentRenameIoUncertaintyRecoversBeforeRetry) {
+  for (auto fault : {ManifestFaultFS::Fault::kCurrentRename,
+                     ManifestFaultFS::Fault::kCurrentRenamedButError}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    auto fs = std::make_shared<ManifestFaultFS>();
+    auto env = NewCompositeEnv(fs);
+    Options options = EpochOptions();
+    options.env = env.get();
+    options.write_buffer_size = 1 << 20;
+    options.max_manifest_file_size = 1;  // force the actual CURRENT switch
+    RouteReadTableOptions table;
+    table.hash_keys = {{421, 431, 433, 439}};
+    table.source_class_bits = 0;
+    options.table_factory.reset(NewRouteReadTableFactory(table));
+    const auto path = TestPath("custom_current_rename_io") +
+                      std::to_string(static_cast<int>(fault));
+    ASSERT_OK(DestroyDB(path, options));
+    DB* raw = nullptr;
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    std::unique_ptr<DB> db(raw);
+    auto* engine = EpochImpl(db.get())->epoch_engine();
+    engine->StopCompactionThread();
+    WriteOptions write;
+    write.sync = true;
+    for (unsigned i = 0; i < 5; ++i) {
+      ASSERT_OK(db->Put(write, "same-route", "value-" + std::to_string(i)));
+      if (i == 0) { ASSERT_OK(db->Put(write, "old-only", "old-only-value")); }
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    const auto pinned = engine->current_snapshot();
+    const auto image = pinned->route_state(0)->read_source;
+    bool unchanged_during_io = false;
+    fs->Arm(fault, [&] {
+      unchanged_during_io = engine->current_snapshot()->route_state(0)->read_source == image;
+    });
+    ASSERT_FALSE(engine->RunOneCompaction());
+    ASSERT_EQ(1U, fs->failures());
+    ASSERT_TRUE(unchanged_during_io);
+    ASSERT_EQ(image, engine->current_snapshot()->route_state(0)->read_source);
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+    EXPECT_EQ("value-4", value);
+    // Snapshot backup must describe the acknowledged in-memory Version even
+    // if CURRENT on disk may already name the unacknowledged candidate.
+    const std::string backup_path = path + "-backup";
+    const std::string restore_path = path + "-restored";
+    ASSERT_OK(DestroyDB(restore_path, options));
+    BackupEngineOptions backup_options(backup_path);
+    backup_options.destroy_old_data = true;
+    BackupEngine* raw_backup = nullptr;
+    ASSERT_OK(BackupEngine::Open(env.get(), backup_options, &raw_backup));
+    std::unique_ptr<BackupEngine> backup(raw_backup);
+    ASSERT_OK(backup->CreateNewBackup(db.get(), false));
+    ASSERT_OK(backup->VerifyBackup(1, true));
+    ASSERT_OK(backup->RestoreDBFromLatestBackup(restore_path, restore_path));
+    DB* restored_raw = nullptr;
+    ASSERT_OK(OpenEpochDB(options, restore_path, &restored_raw));
+    std::unique_ptr<DB> restored(restored_raw);
+    ASSERT_OK(restored->Get(ReadOptions(), "same-route", &value));
+    EXPECT_EQ("value-4", value);
+    ASSERT_OK(restored->Get(ReadOptions(), "old-only", &value));
+    EXPECT_EQ("old-only-value", value);
+    restored.reset();
+    backup.reset();
+    ASSERT_OK(DestroyDB(restore_path, options));
+    db.reset();
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    db.reset(raw);
+    ASSERT_OK(db->Get(ReadOptions(), "same-route", &value));
+    EXPECT_EQ("value-4", value);
+    ASSERT_OK(db->Get(ReadOptions(), "old-only", &value));
+    EXPECT_EQ("old-only-value", value);
+    db.reset();
+    ASSERT_OK(DestroyDB(path, options));
+  }
+}
+
+class EpochDataCacheTest : public ::testing::TestWithParam<bool> {};
+INSTANTIATE_TEST_CASE_P(CacheOffAndDataOnly, EpochDataCacheTest,
+                        ::testing::Values(false, true));
+
+TEST_P(EpochDataCacheTest, CustomReaderRouteFallbackRangesHistoryAndReopen) {
+  Options options = EpochOptions(GetParam());
+  options.epoch_slab_options.non_bottom_stages = 2;
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  if (GetParam()) table.block_cache = NewLRUCache(4U << 20);
+  table.hash_keys = {{37, 41, 43, 47}};
+  table.counters = std::make_shared<RouteReadTableCounters>();
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_reader_fallback");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  ASSERT_NE(nullptr, engine);
+  engine->StopCompactionThread();
+  {
+    // Publication checks the worker evidence against this CF's output facts,
+    // not merely against the capsule's own self-consistent header.
+    epoch::ReadCapsuleBinding binding;
+    binding.cf_id = db->DefaultColumnFamily()->GetID();
+    binding.file_number = binding.fifo_lineage = 900;
+    binding.format_generation = 2;
+    binding.hash_protocol_generation = table.hash_generation;
+    binding.projection_scopes = binding.coverage_count = 4;
+    epoch::ReadCapsuleBuilder capsule(4);
+    ASSERT_OK(capsule.Add(0, 0));
+    std::string bytes;
+    ASSERT_OK(capsule.Finish(binding, &bytes));
+    epoch::MetadataPatch patch;
+    patch.output_capsules = std::make_shared<epoch::ReadCapsuleOutputs>();
+    ASSERT_OK(patch.output_capsules->Record(binding, bytes));
+    epoch::FileFact fact;
+    fact.file_number = 900;
+    patch.files_add.push_back(fact);
+    ASSERT_OK(engine->TEST_ValidateReadOutputCapsules(patch));
+    patch.files_add[0].file_number = 901;
+    EXPECT_TRUE(engine->TEST_ValidateReadOutputCapsules(patch).IsCorruption());
+    patch.files_add[0] = fact;
+    patch.files_add[0].partition = 1;
+    EXPECT_TRUE(engine->TEST_ValidateReadOutputCapsules(patch).IsCorruption());
+    patch.files_add.clear();
+    EXPECT_TRUE(engine->TEST_ValidateReadOutputCapsules(patch).IsCorruption());
+    patch.files_add.push_back(fact);
+    ++binding.hash_protocol_generation;
+    epoch::ReadCapsuleBuilder other(4);
+    ASSERT_OK(other.Finish(binding, &bytes));
+    patch.output_capsules = std::make_shared<epoch::ReadCapsuleOutputs>();
+    ASSERT_OK(patch.output_capsules->Record(binding, bytes));
+    EXPECT_TRUE(engine->TEST_ValidateReadOutputCapsules(patch).IsCorruption());
+  }
+  const WriteOptions write;
+  ASSERT_OK(db->Put(write, "a", "old-a"));
+  ASSERT_OK(db->Put(write, "b", "old-b"));
+  ASSERT_OK(db->Put(write, "d", "old-d"));
+  ASSERT_OK(db->Put(write, "x", "old-x"));
+  ASSERT_OK(db->Put(write, "z", "old-z"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const Snapshot* before = db->GetSnapshot();
+  ASSERT_OK(db->Put(write, "a", "new-a"));
+  ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), "a", "c"));
+  ASSERT_OK(db->Delete(write, "d"));
+  ASSERT_OK(db->Put(write, "z", "new-z"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  auto check = [&] {
+    std::string value;
+    EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
+    EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
+    EXPECT_TRUE(db->Get(ReadOptions(), "d", &value).IsNotFound());
+    const auto count = table.counters->data_block_requests.load();
+    EXPECT_OK(db->Get(ReadOptions(), "z", &value));
+    EXPECT_EQ("new-z", value);
+    EXPECT_EQ(count + 1, table.counters->data_block_requests.load());
+    const auto old_count = table.counters->data_block_requests.load();
+    EXPECT_OK(db->Get(ReadOptions(), "x", &value));
+    EXPECT_EQ("old-x", value);
+    EXPECT_EQ(old_count + 1, table.counters->data_block_requests.load());
+    std::vector<std::string> values;
+    const auto statuses =
+        db->MultiGet(ReadOptions(), {Slice("a"), Slice("z")}, &values);
+    ASSERT_EQ(2U, statuses.size());
+    EXPECT_TRUE(statuses[0].IsNotFound());
+    EXPECT_OK(statuses[1]);
+    EXPECT_EQ("new-z", values[1]);
+    epoch::ReadHashProtocol hash;
+    hash.cf_id = db->DefaultColumnFamily()->GetID();
+    hash.normalization_id = table.normalization_id;
+    hash.SetKeys(table.hash_keys);
+    const uint64_t route = engine->partition_map().AssignStableRoute("z");
+    const auto* state = engine->TEST_RouteState(route);
+    ASSERT_NE(nullptr, state);
+    ASSERT_NE(nullptr, state->read_source);
+    const auto probe = state->read_source->LookupIdentity(hash.Hash("z").identity());
+    EXPECT_TRUE(probe.branch == epoch::ReadSourceProjection::Branch::kProven ||
+                probe.branch == epoch::ReadSourceProjection::Branch::kHint);
+  };
+  check();
+  TablePropertiesCollection properties;
+  ASSERT_OK(
+      db->GetPropertiesOfAllTables(db->DefaultColumnFamily(), &properties));
+  ASSERT_GE(properties.size(), 3U);
+  for (const auto& file : properties) {
+    EXPECT_EQ(2U, file.second->format_version);
+    EXPECT_EQ(0U, file.second->filter_size);
+    EXPECT_EQ(0U, file.second->index_size);
+    EXPECT_EQ(0U, file.second->user_collected_properties.count(
+                      "epoch.route_side.v1"));
+  }
+  ReadOptions history;
+  history.snapshot = before;
+  std::string value;
+  ASSERT_OK(db->Get(history, "a", &value));
+  EXPECT_EQ("old-a", value);
+  ASSERT_OK(db->Get(history, "z", &value));
+  EXPECT_EQ("old-z", value);
+  // Exercise the actual Route compaction output planner and Version install;
+  // the snapshot remains pinned while its input files are consumed.
+  for (unsigned i = 0; i < 2; ++i) {
+    ASSERT_OK(db->Put(write, "z", "new-z"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+  }
+  auto task = engine->TEST_PlanNextTask();
+  ASSERT_NE(nullptr, task);
+  const auto pinned_source_snapshot = engine->current_snapshot();
+  const uint64_t zroute = engine->partition_map().AssignStableRoute("z");
+  const auto pinned_source_image = pinned_source_snapshot->route_state(zroute)->read_source;
+  const auto pinned_files = pinned_source_image->CanonicalFiles();
+  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(task)));
+  EXPECT_EQ(pinned_files, pinned_source_image->CanonicalFiles());
+  check();
+  ASSERT_OK(db->Get(history, "a", &value));
+  EXPECT_EQ("old-a", value);
+  db->ReleaseSnapshot(before);
+  db.reset();
+  options.create_if_missing = false;
+  raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  check();
+  std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ("x", iter->key().ToString());
+  EXPECT_EQ("old-x", iter->value().ToString());
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ("z", iter->key().ToString());
+  EXPECT_EQ("new-z", iter->value().ToString());
+  iter->Next();
+  EXPECT_FALSE(iter->Valid());
+  EXPECT_OK(iter->status());
+  iter->SeekToLast();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ("z", iter->key().ToString());
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ("x", iter->key().ToString());
+  iter->Prev();
+  EXPECT_FALSE(iter->Valid());
+  EXPECT_OK(iter->status());
+}
+
+TEST_P(EpochDataCacheTest,
+       CustomLatestPointCopiesValuesAndDefersVisibilityToFullReader) {
+  Options options = EpochOptions(GetParam());
+  RouteReadTableOptions table;
+  if (GetParam()) table.block_cache = NewLRUCache(4U << 20);
+  table.hash_keys = {{619, 631, 641, 643}};
+  table.counters = std::make_shared<RouteReadTableCounters>();
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_latest_ownership_visibility");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_OK(db->Put(WriteOptions(), "point", "v1"));
+  ASSERT_OK(db->Put(WriteOptions(), "deleted", "before-delete"));
+  const Snapshot* snapshot = db->GetSnapshot();
+  const auto old_sequence = db->GetLatestSequenceNumber();
+  ASSERT_OK(db->Put(WriteOptions(), "point", "v2"));
+  ASSERT_OK(db->Delete(WriteOptions(), "deleted"));
+  const std::string long_key(600, 'x'), long_value(11000, 'v');
+  ASSERT_OK(db->Put(WriteOptions(), long_key, long_value));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  PinnableSlice saved;
+  const auto before = table.counters->data_block_requests.load();
+  ASSERT_OK(db->Get(ReadOptions(), db->DefaultColumnFamily(), long_key, &saved));
+  ASSERT_EQ(before + 1, table.counters->data_block_requests.load());
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "point", &value));
+  ASSERT_EQ("v2", value);
+  ASSERT_TRUE(db->Get(ReadOptions(), "deleted", &value).IsNotFound());
+  ReadOptions history;
+  history.snapshot = snapshot;
+  ASSERT_OK(db->Get(history, "point", &value));
+  ASSERT_EQ("v1", value);
+  ASSERT_OK(db->Get(history, "deleted", &value));
+  ASSERT_EQ("before-delete", value);
+  HidingReadCallback callback(old_sequence + 1, db->GetLatestSequenceNumber());
+  PinnableSlice filtered;
+  DBImpl::GetImplOptions get;
+  get.column_family = db->DefaultColumnFamily();
+  get.value = &filtered;
+  get.callback = &callback;
+  ASSERT_OK(EpochImpl(db.get())->GetImpl(ReadOptions(), "point", get));
+  ASSERT_EQ("v1", filtered.ToString());
+  filtered.Reset();
+  ASSERT_OK(EpochImpl(db.get())->GetImpl(ReadOptions(), "deleted", get));
+  ASSERT_EQ("before-delete", filtered.ToString());
+  PinnableSlice batched;
+  Status batched_status;
+  const Slice callback_key("point");
+  KeyContext key_context(db->DefaultColumnFamily(), callback_key, &batched,
+                         nullptr, nullptr, &batched_status);
+  autovector<KeyContext*, MultiGetContext::MAX_BATCH_SIZE> keys;
+  keys.push_back(&key_context);
+  EpochImpl(db.get())->MultiGetWithCallback(ReadOptions(), db->DefaultColumnFamily(),
+                                          &callback, &keys);
+  ASSERT_OK(batched_status);
+  ASSERT_EQ("v1", batched.ToString());
+  db->ReleaseSnapshot(snapshot);
+  db.reset();
+  ASSERT_EQ(long_value, saved.ToString());
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST(EpochNewPathTest, CustomSourceClassAliasesMarkerAndColdRebuild) {
+  Options options = EpochOptions();
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  table.hash_keys = {{101, 103, 107, 109}};
+  table.source_class_bits = 0;  // Every identity deliberately shares C.
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("source_class_marker");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  ASSERT_OK(db->Put(WriteOptions(), "victim", "old"));
+  ASSERT_OK(db->Put(WriteOptions(), "live", "one"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const auto singleton_image = engine->current_snapshot()->route_state(0)->read_source;
+  ASSERT_TRUE(singleton_image->singleton());
+  ASSERT_EQ(0U, singleton_image->classes().entries());
+  ASSERT_EQ(0U, singleton_image->classes().options().half_buckets);
+  std::string first_value;
+  ASSERT_OK(db->Get(ReadOptions(), "victim", &first_value));
+  ASSERT_EQ("old", first_value);
+  ASSERT_TRUE(db->Get(ReadOptions(), "absent", &first_value).IsNotFound());
+  ASSERT_OK(db->Delete(WriteOptions(), "victim"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_FALSE(engine->current_snapshot()->route_state(0)->read_source->singleton());
+  ASSERT_TRUE(singleton_image->singleton());
+  ASSERT_EQ(epoch::ReadSourceProjection::Branch::kProven,
+            singleton_image->LookupIdentity(0).branch);
+  ASSERT_OK(db->Put(WriteOptions(), "live", "two"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(WriteOptions(), "other", "three"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const auto old_image = engine->current_snapshot()->route_state(0)->read_source;
+  ASSERT_NE(nullptr, old_image);
+  EXPECT_EQ(epoch::ReadSourceProjection::Branch::kProven,
+            old_image->LookupIdentity(0).branch);
+  const auto source_memory = engine->GetReadSourceMemoryUsage();
+  ASSERT_GT(source_memory.scopes, 0U);
+  // Empty/singleton scopes deliberately allocate no class slots. The actual
+  // flush/compaction timing can leave either representation here.
+  if (source_memory.multi_source_scopes && !source_memory.untrusted_scopes) {
+    ASSERT_GT(source_memory.classes, 0U);
+  }
+  ASSERT_GE(source_memory.slots, source_memory.classes);
+  ASSERT_GT(source_memory.current_referenced_bytes, 0U);
+  ASSERT_GT(source_memory.arena_live_bytes, 0U);
+  ASSERT_GE(source_memory.arena_peak_bytes, source_memory.arena_live_bytes);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "live", &value));
+  EXPECT_EQ("two", value);
+  EXPECT_TRUE(db->Get(ReadOptions(), "victim", &value).IsNotFound());
+  auto task = engine->TEST_PlanNextTask();
+  ASSERT_NE(nullptr, task);
+  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(task)));
+  const auto image = engine->current_snapshot()->route_state(0)->read_source;
+  ASSERT_NE(nullptr, image);
+  EXPECT_EQ(image->CanonicalFiles().empty() ?
+                epoch::ReadSourceProjection::Branch::kCleanMiss :
+                epoch::ReadSourceProjection::Branch::kRetired,
+            image->LookupIdentity(0).branch);
+  EXPECT_EQ(epoch::ReadSourceProjection::Branch::kProven,
+            old_image->LookupIdentity(0).branch);
+  ASSERT_OK(db->Get(ReadOptions(), "live", &value));
+  EXPECT_EQ("two", value);
+  EXPECT_TRUE(db->Get(ReadOptions(), "victim", &value).IsNotFound());
+  db.reset();
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  EXPECT_EQ(epoch::ReadSourceProjection::Branch::kCleanMiss,
+            engine->current_snapshot()->route_state(0)->read_source->LookupIdentity(0).branch);
+  ASSERT_OK(db->Get(ReadOptions(), "live", &value));
+  EXPECT_EQ("two", value);
+  ASSERT_OK(db->Get(ReadOptions(), "other", &value));
+  EXPECT_EQ("three", value);
+  EXPECT_TRUE(db->Get(ReadOptions(), "victim", &value).IsNotFound());
+  db.reset();
+  table.source_class_bits = 1;
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  raw = nullptr;
+  EXPECT_TRUE(OpenEpochDB(options, path, &raw).IsInvalidArgument());
+  EXPECT_EQ(nullptr, raw);
+}
+
+TEST(EpochNewPathTest, CustomMemoryNormalizationRejectsRepeatedPhysicalKeys) {
+  Options options = EpochOptions();
+  options.max_open_files = -1;
+  RouteReadTableOptions table;
+  table.hash_keys = {{331, 337, 347, 349}};
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_memory_normalization");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_OK(db->Put(WriteOptions(), "same", "one"));
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "base"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  auto memory = engine->GetReadSourceMemoryUsage();
+  ASSERT_EQ(0U, memory.missing_resident_reader_files);
+  ASSERT_TRUE(memory.unique_upper_keys_proven);
+  ASSERT_EQ(2U, memory.unique_upper_keys);
+  ASSERT_GT(memory.current_reader_partial_bytes, 0U);
+  ASSERT_OK(db->Put(WriteOptions(), "same", "two"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  memory = engine->GetReadSourceMemoryUsage();
+  ASSERT_EQ(0U, memory.missing_resident_reader_files);
+  ASSERT_EQ(3U, memory.physical_point_members);
+  ASSERT_FALSE(memory.unique_upper_keys_proven);
+  ASSERT_EQ(0U, memory.unique_upper_keys);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST_P(EpochDataCacheTest, CustomSourceConcurrentFlushAndPinnedHistory) {
+  Options options = EpochOptions(GetParam());
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  if (GetParam()) table.block_cache = NewLRUCache(4U << 20);
+  table.hash_keys = {{211, 223, 227, 229}};
+  table.source_class_bits = 0;
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_source_concurrent");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_OK(db->Put(WriteOptions(), "changing", "v0"));
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "stable-value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  const auto pinned = engine->current_snapshot();
+  const auto pinned_image = pinned->route_state(0)->read_source;
+  const auto pinned_files = pinned_image->CanonicalFiles();
+  const auto pinned_probe = pinned_image->LookupIdentity(0);
+  const Snapshot* snapshot = db->GetSnapshot();
+  ReadOptions history;
+  history.snapshot = snapshot;
+  auto* impl = EpochImpl(db.get());
+  auto* cfd = static_cast<ColumnFamilyHandleImpl*>(db->DefaultColumnFamily())->cfd();
+  const auto release_version = [impl, cfd](SuperVersion* sv) {
+    impl->ReturnAndCleanupSuperVersion(cfd, sv);
+  };
+  std::unique_ptr<SuperVersion, decltype(release_version)> pinned_version(
+      impl->GetAndRefSuperVersion(cfd), release_version);
+  const auto* pinned_storage = pinned_version->current->storage_info();
+  ASSERT_FALSE(pinned_files.empty());
+  const auto* pinned_meta =
+      pinned_storage->GetFileMetaDataByNumber(pinned_files.front());
+  ASSERT_NE(nullptr, pinned_meta);
+  const auto pinned_lookup_bytes =
+      pinned_storage->DenseFileMetadataAllocatedBytes();
+  ASSERT_GT(pinned_lookup_bytes, 0U);
+  std::atomic<bool> done{false};
+  std::atomic<unsigned> failures{0};
+  std::atomic<uint64_t> reads{0};
+  std::array<std::atomic<unsigned>, 4> observed{};
+  for (auto& seen : observed) seen.store(0, std::memory_order_relaxed);
+  std::atomic<unsigned> published{0};
+  std::vector<std::thread> readers;
+  for (unsigned t = 0; t < observed.size(); ++t) {
+    readers.emplace_back([&, t] {
+      do {
+        const unsigned generation = published.load(std::memory_order_acquire);
+        std::string value;
+        PinnableSlice pinned_value;
+        if (!engine->Get(ReadOptions(), pinned_version.get(),
+                         snapshot->GetSequenceNumber(), true, "changing",
+                         &pinned_value, nullptr).ok() || pinned_value.ToString() != "v0")
+          ++failures;
+        if (!db->Get(history, "changing", &value).ok() || value != "v0") ++failures;
+        if (!db->Get(ReadOptions(), "stable", &value).ok() || value != "stable-value")
+          ++failures;
+        if (!db->Get(ReadOptions(), "changing", &value).ok() ||
+            value.empty() || value[0] != 'v') ++failures;
+        if (!db->Get(ReadOptions(), "missing", &value).IsNotFound()) ++failures;
+        ++reads;
+        observed[t].store(generation, std::memory_order_release);
+      } while (!done.load(std::memory_order_acquire));
+    });
+  }
+  Status write_status;
+  for (unsigned version = 1; version <= 12; ++version) {
+    write_status = db->Put(WriteOptions(), "changing", "v" + std::to_string(version));
+    if (write_status.ok()) write_status = db->Flush(FlushOptions());
+    if (!write_status.ok()) break;
+    published.store(version, std::memory_order_release);
+    // Every reader must observe each committed publication, while continuing
+    // old-snapshot reads. This is actual threaded publication, not an editor
+    // remap model or repeated reads of a single frozen generation.
+    for (auto& seen : observed)
+      while (seen.load(std::memory_order_acquire) < version) std::this_thread::yield();
+  }
+  done.store(true, std::memory_order_release);
+  for (auto& reader : readers) reader.join();
+  ASSERT_EQ(pinned_meta,
+            pinned_storage->GetFileMetaDataByNumber(pinned_files.front()));
+  ASSERT_EQ(pinned_lookup_bytes,
+            pinned_storage->DenseFileMetadataAllocatedBytes());
+  const auto lookup_memory = engine->GetReadSourceMemoryUsage();
+  ASSERT_GE(lookup_memory.live_version_file_lookup_bytes,
+            lookup_memory.current_file_lookup_bytes + pinned_lookup_bytes +
+                2 * lookup_memory.file_lookup_object_bytes_per_version);
+  pinned_version.reset();
+  db->ReleaseSnapshot(snapshot);
+  ASSERT_OK(write_status);
+  ASSERT_EQ(0U, failures.load());
+  ASSERT_GE(reads.load(), 48U);
+  EXPECT_EQ(pinned_files, pinned_image->CanonicalFiles());
+  EXPECT_EQ(pinned_probe.branch, pinned_image->LookupIdentity(0).branch);
+  EXPECT_EQ(pinned_probe.file_number, pinned_image->LookupIdentity(0).file_number);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "changing", &value));
+  ASSERT_EQ("v12", value);
+  db.reset();
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  ASSERT_OK(db->Get(ReadOptions(), "changing", &value));
+  ASSERT_EQ("v12", value);
+  ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
+  ASSERT_EQ("stable-value", value);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+#ifndef NDEBUG
+TEST_P(EpochDataCacheTest,
+       CustomSstReadKeepsCapturedSequenceAcrossConcurrentMemtableWrites) {
+  Options options = EpochOptions(GetParam());
+  RouteReadTableOptions table;
+  if (GetParam()) table.block_cache = NewLRUCache(4U << 20);
+  table.hash_keys = {{647, 653, 659, 661}};
+  table.counters = std::make_shared<RouteReadTableCounters>();
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  for (bool range : {false, true}) {
+    const auto path = TestPath(range ? "custom_latest_empty_range" : "custom_latest_empty_point");
+    ASSERT_OK(DestroyDB(path, options));
+    DB* raw = nullptr;
+    ASSERT_OK(OpenEpochDB(options, path, &raw));
+    std::unique_ptr<DB> db(raw);
+    ASSERT_OK(db->Put(WriteOptions(), "point", "sst"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    auto* impl = EpochImpl(db.get());
+    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(db->DefaultColumnFamily())->cfd();
+    SuperVersion* pinned = impl->GetAndRefSuperVersion(cfd);
+    const bool empty = pinned->mem->IsEmpty() && pinned->imm->IsEmpty();
+    impl->ReturnAndCleanupSuperVersion(cfd, pinned);
+    ASSERT_TRUE(empty);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool checked = false, written = false, entered = false, timed_out = false;
+    Status write_status;
+    auto* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("EpochEngine::SstRead:AfterMemtables", [&](void*) {
+      std::unique_lock<std::mutex> lock(mu);
+      entered = checked = true;
+      cv.notify_all();
+      if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return written; }))
+        timed_out = true;
+    });
+    sync->EnableProcessing();
+    std::thread writer([&] {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return checked; })) {
+          timed_out = true;
+          return;
+        }
+      }
+      write_status = range
+          ? db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "p", "q")
+          : db->Put(WriteOptions(), "point", "memtable");
+      std::lock_guard<std::mutex> lock(mu);
+      written = true;
+      cv.notify_all();
+    });
+    PinnableSlice saved;
+    const auto before = table.counters->data_block_requests.load();
+    const Status read = db->Get(ReadOptions(), db->DefaultColumnFamily(), "point", &saved);
+    writer.join();
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+    ASSERT_FALSE(timed_out);
+    ASSERT_TRUE(entered);
+    ASSERT_OK(write_status);
+    ASSERT_OK(read);
+    EXPECT_EQ("sst", saved.ToString());  // write happened after this read's seq
+    EXPECT_EQ(before + 1, table.counters->data_block_requests.load());
+    std::string current;
+    if (range) {
+      EXPECT_TRUE(db->Get(ReadOptions(), "point", &current).IsNotFound());
+    } else {
+      ASSERT_OK(db->Get(ReadOptions(), "point", &current));
+      EXPECT_EQ("memtable", current);  // active memtable must disable shortcut
+      EXPECT_EQ(before + 1, table.counters->data_block_requests.load());
+    }
+    db.reset();
+    EXPECT_EQ("sst", saved.ToString());
+    ASSERT_OK(DestroyDB(path, options));
+  }
+}
+
+TEST_P(EpochDataCacheTest,
+       CustomNegativeDefersGetContextAndRangeStillDeletesPoint) {
+  Options options = EpochOptions(GetParam());
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  if (GetParam()) table.block_cache = NewLRUCache(4U << 20);
+  table.hash_keys = {{337, 347, 349, 353}};
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_deferred_context");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "before"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const Snapshot* snapshot = db->GetSnapshot();
+  std::atomic<unsigned> contexts{0};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::GetContext:Create", [&](void*) { ++contexts; });
+  sync->EnableProcessing();
+  bool fully_rejected = false;
+  std::string value;
+  for (unsigned i = 0; i < 16 && !fully_rejected; ++i) {
+    contexts.store(0);
+    EXPECT_TRUE(db->Get(ReadOptions(), "missing-" + std::to_string(i), &value).IsNotFound());
+    fully_rejected = contexts.load() == 0;
+  }
+  EXPECT_TRUE(fully_rejected);
+  contexts.store(0);
+  EXPECT_OK(db->Get(ReadOptions(), "stable", &value));
+  EXPECT_EQ("before", value);
+  EXPECT_EQ(0U, contexts.load());  // proven ordinary hit owns its copied value
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "a", "z"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  contexts.store(0);
+  sync->SetCallBack("EpochEngine::GetContext:Create", [&](void*) { ++contexts; });
+  sync->EnableProcessing();
+  const auto deleted = db->Get(ReadOptions(), "stable", &value);
+  const auto missing = db->Get(ReadOptions(), "range-missing", &value);
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_TRUE(deleted.IsNotFound());
+  ASSERT_TRUE(missing.IsNotFound());
+  ASSERT_EQ(2U, contexts.load());  // range evidence forces one context per Get
+  ReadOptions history;
+  history.snapshot = snapshot;
+  ASSERT_OK(db->Get(history, "stable", &value));
+  ASSERT_EQ("before", value);
+  db->ReleaseSnapshot(snapshot);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
+TEST(EpochNewPathTest, CustomSourceParallelScopesKeepPinnedPublicationAndReopen) {
+  Options options = EpochOptions();
+  options.write_buffer_size = 16 << 20;
+  options.max_background_jobs = 8;
+  options.max_background_compactions = 4;
+  options.max_background_flushes = 4;
+  options.epoch_slab_options.non_bottom_stages = 2;
+  RouteReadTableOptions table;
+  table.hash_keys = {{311, 313, 317, 331}};
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_source_parallel_scopes");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  std::vector<std::string> keys;
+  for (unsigned scope = 0; scope < 4; ++scope)
+    for (unsigned i = 0; i < 64; ++i) {
+      keys.push_back(std::string(1, static_cast<char>(16 + scope * 64)) +
+                     "key-" + std::to_string(i));
+      ASSERT_OK(db->Put(WriteOptions(), keys.back(), "before"));
+    }
+  ASSERT_OK(db->Flush(FlushOptions()));
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  auto pinned = engine->current_snapshot();
+  ASSERT_EQ(4U, pinned->route_count());
+  std::vector<std::vector<uint64_t>> pinned_files;
+  for (uint32_t scope = 0; scope < 4; ++scope) {
+    ASSERT_NE(nullptr, pinned->route_state(scope)->read_source);
+    pinned_files.push_back(pinned->route_state(scope)->read_source->CanonicalFiles());
+  }
+  const Snapshot* snapshot = db->GetSnapshot();
+  for (const auto& key : keys) ASSERT_OK(db->Put(WriteOptions(), key, "after"));
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::set<std::thread::id> threads;
+  std::set<uint32_t> scopes;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::ReadSourceFlush:BuildScope", [&](void* scope) {
+    std::unique_lock<std::mutex> lock(mutex);
+    threads.insert(std::this_thread::get_id());
+    scopes.insert(*static_cast<uint32_t*>(scope));
+    cv.notify_all();
+    // An actual helper must enter while the first editor is paused. Bound
+    // the wait so a regression to serial execution fails instead of hanging.
+    cv.wait_for(lock, std::chrono::seconds(2), [&] { return threads.size() >= 2; });
+  });
+  sync->EnableProcessing();
+  const auto status = db->Flush(FlushOptions());
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_OK(status);
+  ASSERT_GE(threads.size(), 2U);
+  ASSERT_EQ(4U, scopes.size());
+  ReadOptions history;
+  history.snapshot = snapshot;
+  std::string value;
+  for (const auto& key : keys) {
+    ASSERT_OK(db->Get(ReadOptions(), key, &value));
+    ASSERT_EQ("after", value);
+    ASSERT_OK(db->Get(history, key, &value));
+    ASSERT_EQ("before", value);
+  }
+  for (uint32_t scope = 0; scope < 4; ++scope)
+    ASSERT_EQ(pinned_files[scope], pinned->route_state(scope)->read_source->CanonicalFiles());
+  db->ReleaseSnapshot(snapshot);
+  pinned.reset();
+  db.reset();
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  for (const auto& key : keys) {
+    ASSERT_OK(db->Get(ReadOptions(), key, &value));
+    ASSERT_EQ("after", value);
+  }
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+#endif
+
+#ifndef NDEBUG
+Options CrashReadTableOptions() {
+  Options options = EpochOptions();
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  table.hash_keys = {{271, 277, 281, 283}};
+  table.source_class_bits = 0;
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  return options;
+}
+
+// Fresh exec avoids inheriting Env/background-thread locks across a fork.
+// This helper is only invoked by the explicit crash parent, not Custom* runs.
+TEST(EpochNewPathTest, ReadSourceCrashWorker) {
+  const char* directory = getenv("ROUTE_READ_CRASH_DB");
+  const char* cut = getenv("ROUTE_READ_CRASH_POINT");
+  if (!directory || !cut) return;
+  Options options = CrashReadTableOptions();
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, directory, &raw));
+  std::unique_ptr<DB> db(raw);
+  EpochImpl(db.get())->epoch_engine()->StopCompactionThread();
+  WriteOptions write;
+  write.sync = true;
+  ASSERT_OK(db->Put(write, "updated", "before"));
+  ASSERT_OK(db->Put(write, "kept", "kept-value"));
+  ASSERT_OK(db->Put(write, "victim", "before"));
+  ASSERT_OK(db->Put(write, "range-key", "before"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_OK(db->Put(write, "updated", "after"));
+  ASSERT_OK(db->Delete(write, "victim"));
+  ASSERT_OK(db->DeleteRange(write, db->DefaultColumnFamily(), "range", "range~"));
+  auto* sync = SyncPoint::GetInstance();
+  const std::string point(cut);
+  sync->SetCallBack(point, [point](void* argument) {
+    if (argument && point.find("RouteReadTableBuilder::") == 0) {
+      // Materialize the partial/complete SST bytes in the OS before process
+      // death. This is a test-only flush, with no production extra sync.
+      auto status = static_cast<WritableFileWriter*>(argument)->Flush();
+      if (!status.ok()) _exit(87);
+    }
+    _exit(86);
+  });
+  sync->EnableProcessing();
+  const Status flushed = db->Flush(FlushOptions());
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_OK(flushed);
+  FAIL() << "Crash cut was not reached: " << point;
+}
+
+TEST(EpochNewPathTest, CustomSourceCrashCutsRecoverManifestAndSyncedWal) {
+  const std::vector<std::string> cuts = {
+      "RouteReadTableBuilder::BeforeFooter",
+      "RouteReadTableBuilder::AfterFooter",
+      "EpochEngine::FlushBatchFinalize:InjectFailure",
+      "VersionSet::LogAndApply:WriteManifestStart",
+      "VersionSet::LogAndApply:WriteManifestDone"};
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    SCOPED_TRACE(cuts[i]);
+    const auto directory = TestPath("custom_source_crash") + "-" + std::to_string(i);
+    Options options = CrashReadTableOptions();
+    ASSERT_OK(DestroyDB(directory, options));
+    std::vector<std::string> environment;
+    for (char** variable = ::environ; *variable; ++variable) {
+      const std::string entry(*variable);
+      if (entry.find("ROUTE_READ_CRASH_DB=") != 0 &&
+          entry.find("ROUTE_READ_CRASH_POINT=") != 0)
+        environment.push_back(entry);
+    }
+    environment.push_back("ROUTE_READ_CRASH_DB=" + directory);
+    environment.push_back("ROUTE_READ_CRASH_POINT=" + cuts[i]);
+    std::vector<char*> envp;
+    for (auto& entry : environment) envp.push_back(entry.data());
+    envp.push_back(nullptr);
+    char executable[] = "/proc/self/exe";
+    char filter[] = "--gtest_filter=EpochNewPathTest.ReadSourceCrashWorker";
+    char* argv[] = {executable, filter, nullptr};
+    pid_t child = 0;
+    ASSERT_EQ(0, posix_spawn(&child, executable, nullptr, nullptr, argv, envp.data()));
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(86, WEXITSTATUS(status));
+    options.create_if_missing = false;
+    DB* raw = nullptr;
+    ASSERT_OK(OpenEpochDB(options, directory, &raw));
+    std::unique_ptr<DB> db(raw);
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "updated", &value));
+    ASSERT_EQ("after", value);
+    ASSERT_OK(db->Get(ReadOptions(), "kept", &value));
+    ASSERT_EQ("kept-value", value);
+    ASSERT_TRUE(db->Get(ReadOptions(), "victim", &value).IsNotFound());
+    ASSERT_TRUE(db->Get(ReadOptions(), "range-key", &value).IsNotFound());
+    ASSERT_TRUE(db->Get(ReadOptions(), "missing", &value).IsNotFound());
+    TablePropertiesCollection properties;
+    ASSERT_OK(db->GetPropertiesOfAllTables(&properties));
+    for (const auto& file : properties) {
+      ASSERT_EQ(0U, file.second->filter_size);
+      ASSERT_EQ(0U, file.second->index_size);
+      ASSERT_EQ(0U, file.second->user_collected_properties.count("epoch.route_side.v1"));
+    }
+    db.reset();
+    ASSERT_OK(DestroyDB(directory, options));
+  }
+}
+
+TEST(EpochNewPathTest, CustomSourceFlushFailureKeepsPinnedImageAndRetries) {
+  Options options = EpochOptions();
+  options.write_buffer_size = 1 << 20;
+  RouteReadTableOptions table;
+  table.hash_keys = {{233, 239, 241, 251}};
+  table.source_class_bits = 0;
+  options.table_factory.reset(NewRouteReadTableFactory(table));
+  const auto path = TestPath("custom_source_flush_retry");
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  auto* engine = EpochImpl(db.get())->epoch_engine();
+  engine->StopCompactionThread();
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "before"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const auto base = engine->current_snapshot();
+  const auto base_image = base->route_state(0)->read_source;
+  const auto base_files = base_image->CanonicalFiles();
+  const Snapshot* snapshot = db->GetSnapshot();
+  ASSERT_OK(db->Put(WriteOptions(), "stable", "after"));
+  std::atomic<unsigned> injections{0};
+  std::atomic<bool> changed_before_commit{false};
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("EpochEngine::FlushBatchFinalize:InjectFailure", [&](void* arg) {
+    if (injections.fetch_add(1) == 0) {
+      changed_before_commit = engine->current_snapshot()->route_state(0)->read_source != base_image;
+      *static_cast<Status*>(arg) = Status::IOError("custom source publication failure");
+    }
+  });
+  sync->EnableProcessing();
+  const Status flushed = db->Flush(FlushOptions());
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_OK(flushed);
+  ASSERT_GE(injections.load(), 1U);
+  ASSERT_FALSE(changed_before_commit.load());
+  ASSERT_EQ(base_files, base_image->CanonicalFiles());
+  ASSERT_EQ(epoch::ReadSourceProjection::Branch::kProven, base_image->LookupIdentity(0).branch);
+  std::string value;
+  ReadOptions history;
+  history.snapshot = snapshot;
+  ASSERT_OK(db->Get(history, "stable", &value));
+  ASSERT_EQ("before", value);
+  ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
+  ASSERT_EQ("after", value);
+  db->ReleaseSnapshot(snapshot);
+  db.reset();
+  ASSERT_OK(OpenEpochDB(options, path, &raw));
+  db.reset(raw);
+  ASSERT_OK(db->Get(ReadOptions(), "stable", &value));
+  ASSERT_EQ("after", value);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+#endif
+
+TEST(EpochNewPathTest, FlushAndReopenUsesReadCapsules) {
   const std::string path = TestPath("reopen");
   std::unique_ptr<DB> db;
   OpenFresh(path, &db);
@@ -282,10 +1510,9 @@ TEST(EpochNewPathTest, FlushAndReopenUsesVersionSideBlocks) {
   db.reset(raw);
   auto* impl = EpochImpl(db.get());
   ASSERT_NE(impl->epoch_engine(), nullptr);
-  const auto* capacity = impl->epoch_engine()->capacity_coordinator();
-  ASSERT_NE(capacity, nullptr);
-  EXPECT_GT(capacity->resident_capacity(), 0U);
-  EXPECT_EQ(capacity->build_reservation(), 0U);
+  const auto source = impl->epoch_engine()->GetReadSourceMemoryUsage();
+  EXPECT_GT(source.scopes, 0U);
+  EXPECT_GT(source.arena_live_bytes, 0U);
   ASSERT_OK(db->Get(ReadOptions(), "beta", &value));
   EXPECT_EQ(value, "two");
 }
@@ -341,11 +1568,11 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
     for (uint64_t route : routes) {
       const auto* state = engine->TEST_RouteState(route);
       ASSERT_NE(state, nullptr);
-      ASSERT_NE(state->projection, nullptr);
-      EXPECT_EQ(state->projection->trust, epoch::RouteTrustState::kAvailable);
-      EXPECT_EQ(state->projection->dirty_buckets, nullptr);
-      EXPECT_TRUE(state->projection->location_complete());
+      ASSERT_NE(state->read_source, nullptr);
+      EXPECT_EQ(state->read_source->singleton(),
+                state->read_source->CanonicalFiles().size() == 1);
     }
+    epoch::SetEpochGetStatsSamplingShift(0);
     const auto before = engine->GetMetrics();
     const auto fallback = epoch::EpochFallbackGets();
     for (const auto& entry : expected) {
@@ -360,21 +1587,13 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
       // files (the in-process markers do not survive recovery).
       EXPECT_LE((epoch::EpochFallbackGets() - fallback) * 100,
                 expected.size());
-      EXPECT_GE((after.get_cuckoo_hit - before.get_cuckoo_hit +
+      EXPECT_GE((after.get_source_proven - before.get_source_proven +
+                 after.get_probe_clean_miss - before.get_probe_clean_miss +
+                 after.get_bottom_sst_probes - before.get_bottom_sst_probes +
                  after.get_authoritative_miss - before.get_authoritative_miss) * 100,
                 expected.size() * 99);
-    } else {
-      // A sink seals the retired fingerprint classes with D-003 markers,
-      // because a bucket slot can serve several 16-bit-fingerprint-aliased
-      // identities and zeroing it would authorize a clean miss for an alias
-      // whose newest record is still live (the fixed false negative, see
-      // RouteHandleIndex::RemoveCompactHandles). Sealed classes legitimately
-      // take the route-local fallback until the follow-up shrink rebuild (or
-      // reopen) drops the markers; values and the per-route trust image above
-      // are still fully validated, and route-level untrusted fallback must
-      // never appear.
     }
-    EXPECT_EQ(after.get_untrusted_fallback, before.get_untrusted_fallback);
+    EXPECT_EQ(after.get_source_ordered_fallback, before.get_source_ordered_fallback);
   };
   for (int batch = 0; batch < 16; ++batch) {
     for (int i = 0; i < 256; ++i) {
@@ -408,6 +1627,61 @@ void VerifyFastPhysicalLifecycle(bool overwrite) {
   engine->StopCompactionThread();
   reopened = true;
   verify();
+
+  if (!overwrite) {
+    // A key whose current-version file range is in bottom and is not covered
+    // by any upper file must use the bottom latest-point entry point. Its
+    // owned value can return without constructing the generic GetContext.
+    auto snapshot = engine->current_snapshot();
+    const Comparator* ucmp = BytewiseComparator();
+    auto covers = [&](const epoch::SstRef& file, const Slice& user_key) {
+      if (file.smallest_internal_key.empty() ||
+          file.largest_internal_key.empty()) {
+        return false;
+      }
+      const Slice smallest = ExtractUserKey(Slice(file.smallest_internal_key));
+      const Slice largest = ExtractUserKey(Slice(file.largest_internal_key));
+      return ucmp->Compare(user_key, smallest) >= 0 &&
+             ucmp->Compare(user_key, largest) <= 0;
+    };
+    bool checked_bottom_direct = false;
+    for (const auto& entry : expected) {
+      const Slice user_key(entry.first);
+      const uint64_t route = engine->partition_map().AssignStableRoute(user_key);
+      if (snapshot->FindBottomFile(route, *ucmp, user_key) == nullptr) continue;
+      bool upper_range_may_cover = false;
+      for (uint32_t level = 0; level < snapshot->num_levels(); ++level) {
+        const auto& files = snapshot->PartitionFiles(
+            level, snapshot->PathPartition(route, level));
+        for (const auto& file : files) {
+          upper_range_may_cover |= covers(file, user_key);
+        }
+      }
+      if (upper_range_may_cover) continue;
+
+      std::string actual;
+      Status get_status;
+#ifndef NDEBUG
+      std::atomic<unsigned> contexts{0};
+      auto* sync = SyncPoint::GetInstance();
+      sync->SetCallBack("EpochEngine::GetContext:Create",
+                        [&](void*) { ++contexts; });
+      sync->EnableProcessing();
+      get_status = db->Get(ReadOptions(), entry.first, &actual);
+      sync->DisableProcessing();
+      sync->ClearAllCallBacks();
+      EXPECT_EQ(0U, contexts.load());
+#else
+      get_status = db->Get(ReadOptions(), entry.first, &actual);
+#endif
+      ASSERT_OK(get_status);
+      EXPECT_EQ(entry.second, actual);
+      checked_bottom_direct = true;
+      break;
+    }
+    EXPECT_TRUE(checked_bottom_direct)
+        << "test fixture did not expose a latest key in bottom";
+  }
 }
 
 TEST(EpochNewPathTest, FlushedKeysStayFastAcrossScatterSinkAndReopen) {
@@ -443,23 +1717,7 @@ TEST(EpochNewPathTest, DeleteRangeKeepsUncoveredPointVisible) {
                             "c"));
   ASSERT_OK(db->Flush(FlushOptions()));
   auto* engine = EpochImpl(db.get())->epoch_engine();
-  bool covered_a = false;
-  bool covered_b = false;
-  for (uint64_t route = 0; route < 256; ++route) {
-    const epoch::RouteState* state = engine->TEST_RouteState(route);
-    if (state == nullptr || state->projection == nullptr ||
-        state->projection->range == nullptr) {
-      continue;
-    }
-    covered_a |= state->projection->range->CoveringSequence(
-                     Slice("a"), *BytewiseComparator(), kMaxSequenceNumber) !=
-                 0;
-    covered_b |= state->projection->range->CoveringSequence(
-                     Slice("b"), *BytewiseComparator(), kMaxSequenceNumber) !=
-                 0;
-  }
-  EXPECT_TRUE(covered_a);
-  EXPECT_TRUE(covered_b);
+  ASSERT_FALSE(engine->current_snapshot()->TombstoneSsts().empty());
   std::string value;
   EXPECT_TRUE(db->Get(ReadOptions(), "a", &value).IsNotFound());
   EXPECT_TRUE(db->Get(ReadOptions(), "b", &value).IsNotFound());
@@ -856,48 +2114,7 @@ TEST(EpochNewPathTest, FlushPublicationFailurePreservesStateAndRetries) {
 #endif  // NDEBUG
 }
 
-TEST(EpochNewPathTest, GrowAdmissionFailureKeepsProjectionAndBudgetAtomic) {
-  const std::string path = TestPath("grow_admission_failure");
-  Options options = EpochOptions();
-  options.epoch_slab_options.route_initial_capacity = 8;
-  options.epoch_slab_options.route_capacity_limit = 32;
-  options.epoch_slab_options.route_target_load_factor_pct = 50;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* engine = EpochImpl(db.get())->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  engine->StopCompactionThread();
-  for (int i = 0; i < 8; ++i) {
-    ASSERT_OK(db->Put(WriteOptions(), "budget-" + std::to_string(i), "v"));
-  }
-  ASSERT_OK(db->Flush(FlushOptions()));
-  uint64_t route = std::numeric_limits<uint64_t>::max();
-  for (uint64_t r = 0; r < 2; ++r) {
-    const auto* state = engine->TEST_RouteState(r);
-    if (state != nullptr && state->projection != nullptr &&
-        state->projection->cuckoo != nullptr &&
-        state->projection->cuckoo->NumEntries() >= 8) {
-      route = r;
-      break;
-    }
-  }
-  ASSERT_NE(route, std::numeric_limits<uint64_t>::max());
-  const auto* before = engine->TEST_RouteState(route);
-  ASSERT_NE(before, nullptr);
-  ASSERT_NE(before->projection, nullptr);
-  const uint64_t generation = before->generation;
-  const uint64_t capacity = before->projection->capacity;
-  auto blocker = engine->TEST_ReserveBuild(route, 64);
-  EXPECT_EQ(blocker, nullptr);
-  const auto* after = engine->TEST_RouteState(route);
-  ASSERT_NE(after, nullptr);
-  ASSERT_NE(after->projection, nullptr);
-  EXPECT_EQ(after->generation, generation);
-  EXPECT_EQ(after->projection->capacity, capacity);
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-}
+
 
 TEST(EpochNewPathTest, CompactionPlanGenerationStaleIsRejected) {
   const std::string path = TestPath("compaction_stale_plan");
@@ -1198,74 +2415,24 @@ TEST(EpochNewPathTest, ConcurrentWritersAndRepeatedFlushDrain) {
   }
 }
 
-TEST(EpochNewPathTest, ScatterCompactionAndCapacityMonitorInterleave) {
-  const std::string path = TestPath("scatter_capacity_interleave");
-  Options options = EpochOptions();
-  options.epoch_slab_options.fanout = 2;
-  options.epoch_slab_options.route_initial_capacity = 8;
-  options.epoch_slab_options.route_capacity_limit = 8192;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* engine = EpochImpl(db.get())->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  std::atomic<bool> start{false};
-  std::thread writer([&] {
-    while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
-    for (int i = 0; i < 160; ++i) {
-      ASSERT_OK(db->Put(WriteOptions(), "interleave-" + std::to_string(i),
-                        "value-" + std::to_string(i)));
-    }
-  });
-  start.store(true, std::memory_order_release);
-  for (int i = 0; i < 24; ++i) {
-    ASSERT_OK(db->Flush(FlushOptions()));
-    engine->RunCapacityMonitorOnce();
-  }
-  writer.join();
-  ASSERT_OK(db->Flush(FlushOptions()));
-  ASSERT_OK(engine->WaitForCompactionDrain(15000));
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  for (int i : {0, 31, 79, 159}) {
-    std::string value;
-    ASSERT_OK(db->Get(ReadOptions(), "interleave-" + std::to_string(i),
-                      &value));
-    EXPECT_EQ(value, "value-" + std::to_string(i));
-  }
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-}
 
-TEST(EpochNewPathTest, CollisionCandidateKeysRemainReadableAfterRecovery) {
+
+TEST(EpochNewPathTest, FoldedClassCollisionsRemainReadableAfterRecovery) {
   const std::string path = TestPath("collision_rebuild");
   std::unique_ptr<DB> db;
   OpenFresh(path, &db);
   const Options options = EpochOptions();
-  struct Group {
-    uint16_t fp;
-    uint64_t low;
-    uint64_t high;
-    bool operator<(const Group& rhs) const {
-      return std::tie(fp, low, high) < std::tie(rhs.fp, rhs.low, rhs.high);
-    }
-  };
-  std::map<Group, std::string> seen;
-  std::string first;
-  std::string second;
+  epoch::ReadHashProtocol protocol;
+  protocol.cf_id = db->DefaultColumnFamily()->GetID();
+  const auto* table = options.table_factory->GetOptions<RouteReadTableOptions>();
+  protocol.SetKeys(table->hash_keys);
+  const epoch::ReadClassSpec spec{static_cast<uint32_t>(table->hash_keys[2] ^ table->hash_keys[3]),
+                                   table->source_class_bits};
+  std::map<uint32_t, std::string> seen;
+  std::string first, second;
   for (uint64_t i = 0; i < 500000 && second.empty(); ++i) {
     const std::string key = "collision-key-" + std::to_string(i);
-    const epoch::SlabKeyHash hash = epoch::SlabHash(
-        Slice(epoch::MakeSlabLookupKey(0, Slice(key))),
-        options.epoch_slab_options.slab_hash_seed);
-    uint64_t b1 = 0;
-    uint64_t b2 = 0;
-    const uint16_t fp = epoch::HandleFingerprint(hash.high64);
-    epoch::RouteHandleIndex::CandidateBucketsFor(
-        16, fp,
-        epoch::HandleAuxBits(hash.high64), &b1, &b2);
-    if (b2 < b1) std::swap(b1, b2);
-    Group group{fp, b1, b2};
+    const auto group = spec.ClassOf(protocol.Hash(key).identity());
     auto inserted = seen.emplace(group, key);
     if (!inserted.second && inserted.first->second != key) {
       first = inserted.first->second;
@@ -1362,425 +2529,21 @@ TEST(EpochNewPathTest, VersionOnlyRecoveryContinuesWriting) {
   }
 }
 
-TEST(EpochNewPathTest, CapacityMonitorGrowsResidentRouteWithoutSstRead) {
-  const std::string path = TestPath("capacity_grow");
-  Options options = EpochOptions();
-  options.epoch_slab_options.fanout = 2;
-  options.epoch_slab_options.non_bottom_stages = 1;
-  options.epoch_slab_options.route_initial_capacity = 8;
-  options.epoch_slab_options.route_target_load_factor_pct = 50;
-  options.epoch_slab_options.route_capacity_limit = 64;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* engine = EpochImpl(db.get())->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  engine->StopCompactionThread();
-  for (int i = 0; i < 4; ++i) {
-    ASSERT_OK(db->Put(WriteOptions(), "grow-" + std::to_string(i), "v"));
-  }
-  ASSERT_OK(db->Flush(FlushOptions()));
-  for (int i = 4; i < 8; ++i) {
-    ASSERT_OK(db->Put(WriteOptions(), "grow-" + std::to_string(i), "v"));
-  }
-  ASSERT_OK(db->Flush(FlushOptions()));
-  uint64_t route = std::numeric_limits<uint64_t>::max();
-  for (uint64_t r = 0; r < 2; ++r) {
-    const epoch::RouteState* state = engine->TEST_RouteState(r);
-    if (state != nullptr && state->projection != nullptr &&
-        state->projection->cuckoo != nullptr &&
-        state->projection->cuckoo->NumEntries() >= 8) {
-      route = r;
-      EXPECT_EQ(state->projection->capacity, 8U);
-    }
-  }
-  ASSERT_NE(route, std::numeric_limits<uint64_t>::max());
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  const epoch::RouteState* grown = engine->TEST_RouteState(route);
-  ASSERT_NE(grown, nullptr);
-  ASSERT_NE(grown->projection, nullptr);
-  EXPECT_EQ(grown->projection->trust, epoch::RouteTrustState::kAvailable);
-  EXPECT_EQ(grown->projection->capacity, 16U);
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-  for (int i = 0; i < 8; ++i) {
-    std::string value;
-    ASSERT_OK(db->Get(ReadOptions(), "grow-" + std::to_string(i), &value));
-    EXPECT_EQ(value, "v");
-  }
-}
 
-TEST(EpochNewPathTest, GrowNewGeometryCollisionUsesLiveSideBlockFallback) {
-  const std::string path = TestPath("grow_geometry_collision");
-  Options options = EpochOptions();
-  options.epoch_slab_options.fanout = 2;
-  options.epoch_slab_options.non_bottom_stages = 1;
-  options.epoch_slab_options.route_initial_capacity = 32768;
-  options.epoch_slab_options.route_target_load_factor_pct = 50;
-  options.epoch_slab_options.route_capacity_limit = 131072;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* impl = EpochImpl(db.get());
-  auto* engine = impl->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  engine->StopCompactionThread();
 
-  const epoch::RouteHandleIndex base_index(
-      options.epoch_slab_options.slab_hash_seed, 32768);
-  const epoch::RouteHandleIndex grown_index(
-      options.epoch_slab_options.slab_hash_seed, 65536);
-  struct Geometry {
-    uint16_t fp;
-    uint64_t low;
-    uint64_t high;
-    bool operator<(const Geometry& other) const {
-      return std::tie(fp, low, high) <
-             std::tie(other.fp, other.low, other.high);
-    }
-  };
-  std::map<Geometry, std::pair<std::string, Geometry>> seen;
-  std::string first;
-  std::string second;
-  for (uint64_t i = 0; i < 2000000 && second.empty(); ++i) {
-    const std::string key = "grow-db-witness-" + std::to_string(i);
-    const auto hash = epoch::SlabHash(
-        Slice(epoch::MakeSlabLookupKey(0, Slice(key))),
-        options.epoch_slab_options.slab_hash_seed);
-    const uint16_t fp = epoch::HandleFingerprint(hash.high64);
-    const uint16_t aux = epoch::HandleAuxBits(hash.high64);
-    uint64_t low_base = 0;
-    uint64_t high_base = 0;
-    uint64_t low_grown = 0;
-    uint64_t high_grown = 0;
-    epoch::RouteHandleIndex::CandidateBucketsFor(
-        base_index.bucket_count(), fp, aux, &low_base, &high_base);
-    epoch::RouteHandleIndex::CandidateBucketsFor(
-        grown_index.bucket_count(), fp, aux, &low_grown, &high_grown);
-    if (high_base < low_base) std::swap(low_base, high_base);
-    if (high_grown < low_grown) std::swap(low_grown, high_grown);
-    const Geometry grown{fp, low_grown, high_grown};
-    const Geometry base{fp, low_base, high_base};
-    auto prior = seen.find(grown);
-    if (prior != seen.end() &&
-        (prior->second.second.fp != base.fp ||
-         prior->second.second.low != base.low ||
-         prior->second.second.high != base.high)) {
-      first = prior->second.first;
-      second = key;
-      break;
-    }
-    seen.emplace(grown, std::make_pair(key, base));
-  }
-  ASSERT_FALSE(second.empty());
-  const uint64_t target_route = engine->partition_map().AssignStableRoute(
-      Slice(first));
-  ASSERT_EQ(engine->partition_map().AssignStableRoute(Slice(second)),
-            target_route);
 
-  std::vector<std::string> keys;
-  keys.reserve(18002);
-  keys.push_back(first);
-  keys.push_back(second);
-  for (uint64_t i = 0; keys.size() < 18002 && i < 1000000; ++i) {
-    const std::string key = "grow-db-key-" + std::to_string(i);
-    if (key == first || key == second ||
-        engine->partition_map().AssignStableRoute(Slice(key)) != target_route) {
-      continue;
-    }
-    keys.push_back(key);
-  }
-  ASSERT_EQ(keys.size(), 18002U);
-  for (const auto& key : keys) ASSERT_OK(db->Put(WriteOptions(), key, "v"));
-  ASSERT_OK(db->Flush(FlushOptions()));
 
-  const auto before = engine->TEST_RouteState(target_route);
-  ASSERT_NE(before, nullptr);
-  ASSERT_NE(before->projection, nullptr);
-  ASSERT_EQ(before->projection->capacity, 32768U);
-  // Flush evidence may be pending in the route overlay (small deltas publish
-  // there without cloning the Cuckoo core); the live identity count is the
-  // contract, not the core's entry count.
-  ASSERT_GE(before->projection->live_point_entries(), 18000U);
-  const auto metrics_before = engine->GetMetrics();
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  const auto after = engine->TEST_RouteState(target_route);
-  ASSERT_NE(after, nullptr);
-  ASSERT_NE(after->projection, nullptr);
-  EXPECT_EQ(after->projection->capacity, 65536U);
-  EXPECT_EQ(after->projection->trust, epoch::RouteTrustState::kAvailable);
-  ASSERT_NE(after->projection->cuckoo, nullptr);
-  EXPECT_GT(engine->GetMetrics().grow_success, metrics_before.grow_success);
-  std::string value;
-  ASSERT_OK(db->Get(ReadOptions(), first, &value));
-  EXPECT_EQ(value, "v");
-  ASSERT_OK(db->Get(ReadOptions(), second, &value));
-  EXPECT_EQ(value, "v");
 
-  db.reset();
-  Options reopen = options;
-  reopen.create_if_missing = false;
-  raw = nullptr;
-  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
-  db.reset(raw);
-  ASSERT_OK(db->Get(ReadOptions(), first, &value));
-  EXPECT_EQ(value, "v");
-  ASSERT_OK(db->Get(ReadOptions(), second, &value));
-  EXPECT_EQ(value, "v");
-}
 
-TEST(EpochNewPathTest, DirtySourceLeavesThroughSinkBeforeFreshRebuild) {
-  const std::string path = TestPath("dirty_source_sink_rebuild");
-  Options options = EpochOptions();
-  options.epoch_slab_options.fanout = 2;
-  options.epoch_slab_options.non_bottom_stages = 2;
-  options.epoch_slab_options.route_initial_capacity = 32768;
-  options.epoch_slab_options.route_capacity_limit = 131072;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* engine = EpochImpl(db.get())->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  engine->StopCompactionThread();
-  const epoch::RouteHandleIndex index(
-      options.epoch_slab_options.slab_hash_seed, 32768);
-  struct Geometry {
-    uint16_t fp;
-    uint64_t low;
-    uint64_t high;
-    bool operator<(const Geometry& other) const {
-      return std::tie(fp, low, high) <
-             std::tie(other.fp, other.low, other.high);
-    }
-  };
-  std::map<Geometry, std::string> seen;
-  std::string first;
-  std::string second;
-  for (uint64_t i = 0; i < 2000000 && second.empty(); ++i) {
-    const std::string key = "dirty-sink-witness-" + std::to_string(i);
-    const auto hash = epoch::SlabHash(
-        Slice(epoch::MakeSlabLookupKey(0, Slice(key))),
-        options.epoch_slab_options.slab_hash_seed);
-    uint64_t low = 0;
-    uint64_t high = 0;
-    epoch::RouteHandleIndex::CandidateBucketsFor(
-        index.bucket_count(), epoch::HandleFingerprint(hash.high64),
-        epoch::HandleAuxBits(hash.high64), &low, &high);
-    if (high < low) std::swap(low, high);
-    const Geometry geometry{epoch::HandleFingerprint(hash.high64), low, high};
-    auto prior = seen.find(geometry);
-    if (prior != seen.end()) {
-      first = prior->second;
-      second = key;
-      break;
-    }
-    seen.emplace(geometry, key);
-  }
-  ASSERT_FALSE(second.empty());
-  const uint64_t route = engine->partition_map().AssignStableRoute(Slice(first));
-  ASSERT_EQ(engine->partition_map().AssignStableRoute(Slice(second)), route);
-  for (int flush = 0; flush < 4; ++flush) {
-    ASSERT_OK(db->Put(WriteOptions(), first, "first-" + std::to_string(flush)));
-    ASSERT_OK(db->Put(WriteOptions(), second, "second-" + std::to_string(flush)));
-    ASSERT_OK(db->Flush(FlushOptions()));
-  }
-  const auto dirty_before = engine->TEST_RouteState(route);
-  ASSERT_NE(dirty_before, nullptr);
-  ASSERT_NE(dirty_before->projection, nullptr);
-  const auto preflight_metrics = engine->GetMetrics();
-  // Admission inspection is resident-only: it must not re-read side blocks.
-  EXPECT_EQ(engine->GetMetrics().side_block_read_count,
-            preflight_metrics.side_block_read_count);
-  EXPECT_EQ(engine->TEST_RouteState(route)->projection->dirty_buckets, nullptr);
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
 
-  auto planned = engine->TEST_PlanNextTask();
-  ASSERT_NE(planned, nullptr);
-  ASSERT_OK(engine->TEST_ValidateTask(*planned, *engine->current_snapshot()));
-  std::set<uint64_t> consumed_sources;
-  for (const auto& ref : planned->merge_inputs) {
-    if (ref.file_number != 0) consumed_sources.insert(ref.file_number);
-  }
-  ASSERT_OK(engine->TEST_StressExecuteTask(std::move(planned)));
-  const auto after_sink = engine->TEST_RouteState(route);
-  ASSERT_NE(after_sink, nullptr);
-  ASSERT_NE(after_sink->projection, nullptr);
-  // Every handle that named a consumed input must have left the locator: the
-  // sink retires it from the exact file facts instead of leaving a dangling
-  // file reference behind.
-  if (after_sink->projection->location_complete()) {
-    const auto& location = *after_sink->projection->location;
-    for (epoch::Handle h = 1; h <= location.locator->size(); ++h) {
-      const epoch::HandleLocatorEntry& entry = location.locator->Get(h);
-      if (entry.state == epoch::HandleLocatorState::kFile) {
-        EXPECT_EQ(consumed_sources.count(entry.file_number), 0U);
-      }
-    }
-  }
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-  for (int step = 0; step < 32; ++step) {
-    auto next = engine->TEST_PlanNextTask();
-    if (next == nullptr) break;
-    ASSERT_OK(engine->TEST_ValidateTask(*next, *engine->current_snapshot()));
-    ASSERT_OK(engine->TEST_StressExecuteTask(std::move(next)));
-  }
-  EXPECT_GT(engine->sink_count(), 0U);
-  const auto after_drain = engine->TEST_RouteState(route);
-  ASSERT_NE(after_drain, nullptr);
-  ASSERT_NE(after_drain->projection, nullptr);
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  const auto rebuilt = engine->TEST_RouteState(route);
-  ASSERT_NE(rebuilt, nullptr);
-  ASSERT_NE(rebuilt->projection, nullptr);
-  EXPECT_EQ(rebuilt->projection->trust, epoch::RouteTrustState::kAvailable);
-  EXPECT_EQ(rebuilt->projection->dirty_buckets, nullptr);
-  ASSERT_NE(rebuilt->projection->cuckoo, nullptr);
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-  std::string value;
-  ASSERT_OK(db->Get(ReadOptions(), first, &value));
-  EXPECT_EQ(value, "first-3");
-  ASSERT_OK(db->Get(ReadOptions(), second, &value));
-  EXPECT_EQ(value, "second-3");
-  db.reset();
-  Options reopen = options;
-  reopen.create_if_missing = false;
-  raw = nullptr;
-  ASSERT_OK(OpenEpochDB(reopen, path, &raw));
-  db.reset(raw);
-  ASSERT_OK(db->Get(ReadOptions(), first, &value));
-  EXPECT_EQ(value, "first-3");
-  ASSERT_OK(db->Get(ReadOptions(), second, &value));
-  EXPECT_EQ(value, "second-3");
-}
 
-TEST(EpochNewPathTest, CapacityEvictionReleasesCuckooAndRebuilds) {
-  const std::string path = TestPath("capacity_eviction");
-  Options options = EpochOptions();
-  options.epoch_slab_options.fanout = 2;
-  options.epoch_slab_options.non_bottom_stages = 1;
-  options.epoch_slab_options.route_initial_capacity = 8;
-  options.epoch_slab_options.route_capacity_limit = 24;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* engine = EpochImpl(db.get())->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  engine->StopCompactionThread();
-  ASSERT_OK(db->Put(WriteOptions(), "a-key", "a"));
-  const std::string high_key("\xF0-key", 5);
-  ASSERT_OK(db->Put(WriteOptions(), high_key, "z"));
-  ASSERT_OK(db->Flush(FlushOptions()));
-  const uint64_t route_count = engine->partition_map().BottomRangeCount();
-  ASSERT_EQ(route_count, 1U);
-  ASSERT_EQ(engine->capacity_coordinator()->resident_capacity(), 8U);
 
-  uint64_t evicted_route = std::numeric_limits<uint64_t>::max();
-  for (uint64_t r = 0; r < route_count; ++r) {
-    const epoch::RouteState* state = engine->TEST_RouteState(r);
-    if (state != nullptr && state->projection != nullptr &&
-        state->projection->trust == epoch::RouteTrustState::kAvailable) {
-      evicted_route = r;
-      break;
-    }
-  }
-  ASSERT_NE(evicted_route, std::numeric_limits<uint64_t>::max());
-  ASSERT_OK(engine->TEST_EvictRouteOnce(evicted_route));
-  const epoch::RouteState* evicted = engine->TEST_RouteState(evicted_route);
-  ASSERT_NE(evicted, nullptr);
-  EXPECT_EQ(evicted->projection->cuckoo, nullptr);
-  EXPECT_EQ(evicted->projection->capacity, 0U);
-  EXPECT_EQ(evicted->cuckoo_token, nullptr);
-  EXPECT_EQ(engine->capacity_coordinator()->resident_capacity(), 0U);
 
-  // The released capacity makes the same route eligible for a fresh
-  // side-block rebuild in the ordinary monitor pass.
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  const epoch::RouteState* rebuilt = engine->TEST_RouteState(evicted_route);
-  ASSERT_NE(rebuilt, nullptr);
-  ASSERT_NE(rebuilt->projection, nullptr);
-  EXPECT_EQ(rebuilt->projection->trust, epoch::RouteTrustState::kAvailable);
-  EXPECT_NE(rebuilt->projection->cuckoo, nullptr);
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-  std::string value;
-  ASSERT_OK(db->Get(ReadOptions(), "a-key", &value));
-  EXPECT_EQ(value, "a");
-  ASSERT_OK(db->Get(ReadOptions(), high_key, &value));
-  EXPECT_EQ(value, "z");
-}
-
-TEST(EpochNewPathTest, SideBlockRepairFailurePreservesUntrustedStateAndRetries) {
-#ifndef NDEBUG
-  const std::string path = TestPath("side_block_repair_failure");
-  Options options = EpochOptions();
-  options.epoch_slab_options.route_initial_capacity = 8;
-  options.epoch_slab_options.route_capacity_limit = 24;
-  ASSERT_OK(DestroyDB(path, options));
-  DB* raw = nullptr;
-  ASSERT_OK(OpenEpochDB(options, path, &raw));
-  std::unique_ptr<DB> db(raw);
-  auto* engine = EpochImpl(db.get())->epoch_engine();
-  ASSERT_NE(engine, nullptr);
-  engine->StopCompactionThread();
-  ASSERT_OK(db->Put(WriteOptions(), "repair-key", "value"));
-  ASSERT_OK(db->Flush(FlushOptions()));
-  uint64_t route = engine->partition_map().AssignStableRoute(
-      Slice("repair-key"));
-  ASSERT_OK(engine->TEST_EvictRouteOnce(route));
-  const auto* evicted = engine->TEST_RouteState(route);
-  ASSERT_NE(evicted, nullptr);
-  ASSERT_NE(evicted->projection, nullptr);
-  ASSERT_EQ(evicted->projection->trust, epoch::RouteTrustState::kUntrusted);
-  const uint64_t generation = evicted->generation;
-  const auto before = engine->GetMetrics();
-
-  bool inject = true;
-  auto* sync = SyncPoint::GetInstance();
-  sync->SetCallBack("EpochEngine::Rebuild:InjectSideBlockFailure",
-                    [&inject](void* arg) {
-                      if (inject) {
-                        inject = false;
-                        *static_cast<Status*>(arg) =
-                            Status::Corruption("injected side block failure");
-                      }
-                    });
-  sync->EnableProcessing();
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  sync->DisableProcessing();
-  sync->ClearAllCallBacks();
-  const auto* failed = engine->TEST_RouteState(route);
-  ASSERT_NE(failed, nullptr);
-  ASSERT_NE(failed->projection, nullptr);
-  EXPECT_EQ(failed->generation, generation);
-  EXPECT_EQ(failed->projection->trust, epoch::RouteTrustState::kUntrusted);
-  EXPECT_EQ(engine->capacity_coordinator()->build_reservation(), 0U);
-  EXPECT_GT(engine->GetMetrics().rebuild_failure, before.rebuild_failure);
-
-  engine->RunCapacityMonitorOnce();
-  engine->WaitForCapacityMonitorIdle();
-  const auto* rebuilt = engine->TEST_RouteState(route);
-  ASSERT_NE(rebuilt, nullptr);
-  ASSERT_NE(rebuilt->projection, nullptr);
-  EXPECT_EQ(rebuilt->projection->trust, epoch::RouteTrustState::kAvailable);
-  ASSERT_NE(rebuilt->projection->cuckoo, nullptr);
-  std::string value;
-  ASSERT_OK(db->Get(ReadOptions(), "repair-key", &value));
-  EXPECT_EQ(value, "value");
-#endif  // NDEBUG
-}
-
-TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
+TEST(EpochNewPathTest, LatestReadsUseProvenSources) {
   const std::string path = TestPath("fast_path_metrics");
   Options options = EpochOptions();
   options.epoch_slab_options.non_bottom_stages = 1;
-  options.epoch_slab_options.route_initial_capacity = 32;
+
   ASSERT_OK(DestroyDB(path, options));
   DB* raw = nullptr;
   ASSERT_OK(OpenEpochDB(options, path, &raw));
@@ -1806,13 +2569,9 @@ TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
                     .IsNotFound());
   }
   const epoch::EpochEngineMetrics metrics = engine->GetMetrics();
-  EXPECT_GT(metrics.get_cuckoo_hit - before.get_cuckoo_hit, 0U);
+  EXPECT_GT(metrics.get_source_proven - before.get_source_proven, 0U);
   EXPECT_GT(metrics.get_authoritative_miss - before.get_authoritative_miss, 0U);
-  EXPECT_EQ(metrics.get_untrusted_fallback - before.get_untrusted_fallback, 0U);
-  EXPECT_EQ(metrics.get_partial_dirty_fallback - before.get_partial_dirty_fallback,
-            0U);
-  EXPECT_EQ(metrics.rebuild_success - before.rebuild_success, 0U);
-  EXPECT_EQ(metrics.rebuild_failure - before.rebuild_failure, 0U);
+  EXPECT_EQ(metrics.get_source_ordered_fallback - before.get_source_ordered_fallback, 0U);
   epoch::SetEpochGetStatsSamplingShift(10);
 }
 
@@ -1820,10 +2579,10 @@ TEST(EpochNewPathTest, CapacityAvailableReadsUseCuckooFastPath) {
 // -> WriteBatchWithIndex::GetFromBatchAndDB) always carry a ReadCallback for
 // unprepared/rolled-back/CSN visibility. The route fast path must serve them:
 // GetContext applies the callback per record and skips hidden versions to the
-// older one, and the Cuckoo/route-local probes stay in charge. This test hides
+// older one, and the source/route-local probes stay in charge. This test hides
 // the newest version's sequence behind a synthetic callback and requires the
 // fast-path counters to move while the older value is returned.
-TEST(EpochNewPathTest, CallbackReadsUseCuckooFastPath) {
+TEST(EpochNewPathTest, CallbackReadsUseNewReader) {
   const std::string path = TestPath("callback_fast_path");
   Options options = EpochOptions();
   options.create_missing_column_families = true;
@@ -1850,12 +2609,10 @@ TEST(EpochNewPathTest, CallbackReadsUseCuckooFastPath) {
 
   auto fast_path_delta = [](const epoch::EpochEngineMetrics& a,
                             const epoch::EpochEngineMetrics& b) {
-    return (a.get_cuckoo_hit - b.get_cuckoo_hit) +
+    return (a.get_source_proven - b.get_source_proven) +
            (a.get_authoritative_miss - b.get_authoritative_miss) +
            (a.get_bottom_sst_probes - b.get_bottom_sst_probes) +
-           (a.get_fallback_sst_probes - b.get_fallback_sst_probes) +
-           (a.get_direct_probe_full_key_miss -
-            b.get_direct_probe_full_key_miss);
+           (a.get_fallback_sst_probes - b.get_fallback_sst_probes);
   };
 
   epoch::SetEpochGetStatsSamplingShift(0);
@@ -1872,7 +2629,7 @@ TEST(EpochNewPathTest, CallbackReadsUseCuckooFastPath) {
     ASSERT_OK(s) << s.ToString();
     EXPECT_EQ(value.ToString(), "v1");
     EXPECT_GT(fast_path_delta(engine->GetMetrics(), before), 0U)
-        << "callback Get must take the Cuckoo/route fast path";
+        << "callback Get must use the new route source path";
   }
   {
     // The transaction MultiGet funnel (TxnMultiGet) must stay on the fast path
@@ -1888,7 +2645,7 @@ TEST(EpochNewPathTest, CallbackReadsUseCuckooFastPath) {
     ASSERT_OK(mg_status) << mg_status.ToString();
     EXPECT_EQ(mg_value.ToString(), "v1");
     EXPECT_GT(fast_path_delta(engine->GetMetrics(), before), 0U)
-        << "callback MultiGet must take the Cuckoo/route fast path";
+        << "callback MultiGet must use the new route source path";
   }
   // Without the callback the newest version is visible again: the hidden
   // sequence only exists in the synthetic filter.
@@ -2070,6 +2827,8 @@ class IndexTupleLikeComparator final : public Comparator {
     Violations().store(0, std::memory_order_relaxed);
   }
 
+  bool CanKeysWithDifferentByteContentsBeEqual() const override { return false; }
+
   const char* Name() const override {
     return "obs.test.IndexTupleLikeComparator.v1";
   }
@@ -2104,6 +2863,45 @@ std::string GaussdbIndexKey(uint32_t db_id, uint32_t table_id,
   return key;
 }
 
+TEST(EpochNewPathTest, UniformRouteArithmeticMatchesWideReference) {
+  for (uint32_t fanout : {2U, 4U, 8U}) {
+    for (uint32_t stages : {2U, 3U, 4U}) {
+      auto options = EpochOptions().epoch_slab_options;
+      options.fanout = fanout;
+      options.non_bottom_stages = stages;
+      options.path_assignment_mode = PathAssignmentMode::kOrderedPrefix;
+      options.route_router = NewGaussdbRouteRouter();
+      epoch::PartitionMap map;
+      ASSERT_OK(epoch::PartitionMap::Create(options, &map));
+      const uint64_t routes = map.BottomRangeCount();
+      const uint32_t bits = routes <= 256 ? 8 : 16;
+      for (uint32_t high = 0; high != 256; ++high) {
+        for (uint32_t low : {0U, 1U, 127U, 255U}) {
+          std::string key(8, '\0');
+          key[0] = static_cast<char>(high);
+          key[1] = static_cast<char>(low);
+          const uint64_t value = bits == 8 ? high : (high << 8) | low;
+          const uint64_t expected = static_cast<uint64_t>(
+              (static_cast<unsigned __int128>(value) * routes) >> bits);
+          EXPECT_EQ(expected, map.AssignStableRoute(key));
+          key.append(600, 'x');
+          EXPECT_EQ(expected, map.AssignStableRoute(key));
+        }
+      }
+      // The built-in router's short keys are still zero-padded, including
+      // the empty key, rather than reading past their buffers.
+      EXPECT_EQ(0U, map.AssignStableRoute(Slice()));
+      for (uint32_t high = 0; high != 256; ++high) {
+        const std::string key(1, static_cast<char>(high));
+        const uint64_t value = bits == 8 ? high : high << 8;
+        EXPECT_EQ(static_cast<uint64_t>(
+                      (static_cast<unsigned __int128>(value) * routes) >> bits),
+                  map.AssignStableRoute(key));
+      }
+    }
+  }
+}
+
 TEST(EpochNewPathTest, RouteRouterGaussdbKeyEncoding) {
   auto raw = NewGaussdbRouteRouter();
   ASSERT_NE(raw, nullptr);
@@ -2118,6 +2916,23 @@ TEST(EpochNewPathTest, RouteRouterGaussdbKeyEncoding) {
   // Short keys are zero padded; the route key is always 8 bytes.
   raw->RouteKey(Slice("ab"), &route_key);
   EXPECT_EQ(route_key, std::string("ab\0\0\0\0\0\0", 8));
+  for (size_t length = 0; length <= 256; ++length) {
+    std::string member(length, '\0');
+    for (size_t i = 0; i < length; ++i)
+      member[i] = static_cast<char>((i * 131 + length) & 255);
+    std::string expected, scratch = "untouched";
+    raw->RouteKey(member, &expected);
+    const Slice view = raw->RouteKeyView(member, &scratch);
+    ASSERT_EQ(expected, view.ToString());
+    if (length >= 8) {
+      ASSERT_EQ(member.data(), view.data());
+      ASSERT_EQ("untouched", scratch);
+    }
+    FullKeyRouteRouter materialized;
+    ASSERT_EQ(member, materialized.RouteKeyView(member, &scratch).ToString());
+    ASSERT_EQ(scratch.data(),
+              materialized.RouteKeyView(member, &scratch).data());
+  }
   // The built-in router keeps the ordered mapping: no route override.
   EXPECT_FALSE(raw->overrides_route_assignment());
   EXPECT_EQ(raw->AssignRoute(Slice(key), 4),
@@ -2138,7 +2953,7 @@ TEST(EpochNewPathTest, RouteRouterGaussdbColocatesTables) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -2305,7 +3120,7 @@ TEST(EpochNewPathTest, RouteRouterGaussdbWithCustomComparator) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -2373,7 +3188,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictComparatorRangeDelete) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -2508,7 +3323,7 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
   std::unique_ptr<DB> db(raw);
   ASSERT_EQ(EpochImpl(db.get())->epoch_engine(), nullptr);
   ColumnFamilyHandle* index_handle = nullptr;
-  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+  ASSERT_OK(db->CreateColumnFamily(ReadIndexCfOptions(options), "index",
                                    &index_handle));
   delete index_handle;
   index_handle = nullptr;
@@ -2518,7 +3333,7 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -2552,21 +3367,13 @@ TEST(EpochNewPathTest, GaussdbGateEmptyIndexCfActivatesOnReopen) {
 
 namespace {
 void ExpectForcedEpochIndexTableOptions(const Options& options) {
-  const auto* table_options =
-      options.table_factory->GetOptions<BlockBasedTableOptions>();
-  ASSERT_NE(table_options, nullptr);
-  EXPECT_TRUE(table_options->no_block_cache);
-  EXPECT_FALSE(table_options->cache_index_and_filter_blocks);
-  EXPECT_FALSE(table_options->pin_l0_filter_and_index_blocks_in_cache);
-  // Charging options are invalid together with no_block_cache; the forced
-  // layout must clear them all.
-  EXPECT_EQ(table_options->cache_usage_options.options.charged,
-            CacheEntryRoleOptions::Decision::kDisabled);
-  for (const auto& role_options :
-       table_options->cache_usage_options.options_overrides) {
-    EXPECT_EQ(role_options.second.charged,
-              CacheEntryRoleOptions::Decision::kDisabled);
-  }
+  const auto* table = options.table_factory->GetOptions<RouteReadTableOptions>();
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(table->block_cache, nullptr);
+  EXPECT_FALSE(table->cache_index_and_filter_blocks);
+  EXPECT_EQ(table->prepared_columns, 16U);
+  EXPECT_EQ(table->upper_columns, 14U);
+  EXPECT_EQ(table->bottom_columns, 9U);
 }
 
 void ExpectCallerTableOptions(const Options& options) {
@@ -2651,7 +3458,7 @@ TEST(EpochNewPathTest, GaussdbGateForcesIndexCfNoBlockCache) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -2708,7 +3515,7 @@ TEST(EpochNewPathTest, GaussdbGateForcesAutoCompactionOff) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -2792,7 +3599,7 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfMetadataResidentInReader) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DestroyDB(path, options));
@@ -2858,8 +3665,9 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfMetadataResidentInReader) {
   CfReaderMemory index_mem;
   AddCfReaderMemory(index_cfd, &index_mem);
   ASSERT_GT(index_mem.files, 0U);
-  ASSERT_GT(index_mem.index_size, 0U);
-  ASSERT_GT(index_mem.filter_size, 0U);
+  EXPECT_EQ(index_mem.index_size, 0U);
+  EXPECT_EQ(index_mem.filter_size, 0U);
+  EXPECT_GT(index_mem.reader_mem, 0U);
   // The reader's own accounting covers the files' index+filter bytes...
   EXPECT_GE(index_mem.reader_mem, index_mem.index_size + index_mem.filter_size);
   // ...and none of it reached the block cache. The epoch CF's writes,
@@ -2897,7 +3705,7 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfNoBlockCacheTraffic) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DestroyDB(path, options));
@@ -3053,7 +3861,7 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfPartitionedCallerNoBlockCacheTraffic) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DestroyDB(path, options));
@@ -3063,17 +3871,9 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfPartitionedCallerNoBlockCacheTraffic) {
   ASSERT_NE(impl->epoch_engine(), nullptr);
   Statistics* stats = options.statistics.get();
 
-  // The forced layout applies, while the caller's partitioning choice is
-  // preserved as-is.
-  const auto* forced_options =
-      db->GetOptions(handles[1])
-          .table_factory->GetOptions<BlockBasedTableOptions>();
-  ASSERT_NE(forced_options, nullptr);
-  EXPECT_TRUE(forced_options->no_block_cache);
-  EXPECT_FALSE(forced_options->cache_index_and_filter_blocks);
-  EXPECT_EQ(forced_options->index_type,
-            BlockBasedTableOptions::kTwoLevelIndexSearch);
-  EXPECT_TRUE(forced_options->partition_filters);
+  // The managed CF has only the external reader; native partitioned
+  // index/filter settings belong to the ordinary default CF.
+  ExpectForcedEpochIndexTableOptions(db->GetOptions(handles[1]));
 
   struct Traffic {
     size_t usage;
@@ -3156,16 +3956,19 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfPartitionedCallerNoBlockCacheTraffic) {
   EXPECT_EQ(after_index.hit, before_index.hit);
   EXPECT_EQ(after_index.miss, before_index.miss);
 
-  // Guard against a silently degenerate test: the live files must actually
-  // contain multiple index partitions.
+  // Exercise multiple physical data blocks in the new format. Native
+  // index/filter partitions must be absent from every managed SST.
   TablePropertiesCollection table_props;
   ASSERT_OK(db->GetPropertiesOfAllTables(handles[1], &table_props));
   ASSERT_GT(table_props.size(), 0U);
-  uint64_t index_partitions = 0;
+  uint64_t data_blocks = 0;
   for (const auto& entry : table_props) {
-    index_partitions += entry.second->index_partitions;
+    data_blocks += entry.second->num_data_blocks;
+    EXPECT_EQ(0U, entry.second->index_size);
+    EXPECT_EQ(0U, entry.second->filter_size);
+    EXPECT_EQ(0U, entry.second->index_partitions);
   }
-  EXPECT_GT(index_partitions, table_props.size());
+  EXPECT_GT(data_blocks, table_props.size());
 
   for (auto* handle : handles) {
     delete handle;
@@ -3188,7 +3991,7 @@ TEST(EpochNewPathTest, GaussdbGateForcesLateIndexCfNoBlockCache) {
   ExpectCallerTableOptions(db->GetOptions(db->DefaultColumnFamily()));
 
   ColumnFamilyHandle* index_handle = nullptr;
-  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+  ASSERT_OK(db->CreateColumnFamily(ReadIndexCfOptions(options), "index",
                                    &index_handle));
   ExpectForcedEpochIndexTableOptions(db->GetOptions(index_handle));
   delete index_handle;
@@ -3210,7 +4013,7 @@ TEST(EpochNewPathTest, GaussdbGateIndexCfCompactsAndReopens) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -3269,7 +4072,7 @@ TEST(EpochNewPathTest, GaussdbGateManualCompactionIsNotSupported) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -3322,7 +4125,7 @@ TEST(EpochNewPathTest, GaussdbGateNonEmptyIndexCfWithoutConfigFails) {
   ASSERT_OK(DB::Open(options, path, &raw));
   std::unique_ptr<DB> db(raw);
   ColumnFamilyHandle* index_handle = nullptr;
-  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+  ASSERT_OK(db->CreateColumnFamily(ReadIndexCfOptions(options), "index",
                                    &index_handle));
   ASSERT_OK(db->Put(WriteOptions(), index_handle, "native", "v"));
   ASSERT_OK(db->Flush(FlushOptions(), index_handle));
@@ -3334,7 +4137,7 @@ TEST(EpochNewPathTest, GaussdbGateNonEmptyIndexCfWithoutConfigFails) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   raw = nullptr;
   ASSERT_NOK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4104,7 +4907,7 @@ TEST(EpochNewPathTest, GaussdbGateStrictRangeReadDifferential) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4202,7 +5005,7 @@ TEST(EpochNewPathTest, GaussdbPackedRangeBoundariesFallBackNotReject) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4343,7 +5146,7 @@ TEST(EpochNewPathTest, GaussdbWholeRelationPackedRangeStaysSingleRoute) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4466,7 +5269,7 @@ TEST(EpochNewPathTest, GaussdbRangeContractStrictModeRejectsCrossRoute) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4584,7 +5387,7 @@ TEST(EpochNewPathTest, GaussdbTableHashCrossTableRangeFallbackIsExact) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4691,7 +5494,7 @@ TEST(EpochNewPathTest, GaussdbTableHashRouterGateServesAndSpreads) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4812,7 +5615,7 @@ TEST(EpochNewPathTest, GaussdbMultiGetRouteGroupingDifferential) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));
@@ -4940,7 +5743,7 @@ TEST(EpochNewPathTest, GaussdbTableHashRangeReadDifferential) {
   std::vector<ColumnFamilyDescriptor> cf_descs = {
       ColumnFamilyDescriptor(kDefaultColumnFamilyName,
                              ColumnFamilyOptions(options)),
-      ColumnFamilyDescriptor("index", ColumnFamilyOptions(options))};
+      ColumnFamilyDescriptor("index", ReadIndexCfOptions(options))};
   std::vector<ColumnFamilyHandle*> handles;
   DB* raw = nullptr;
   ASSERT_OK(DB::Open(options, path, cf_descs, &handles, &raw));

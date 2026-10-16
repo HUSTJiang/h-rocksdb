@@ -452,26 +452,6 @@ class ColumnFamilyData {
     return &int_tbl_prop_collector_factories_;
   }
 
-  // Epoch side-block collector install/uninstall (docs/
-  // file_level_delta_metadata_design.md G3-2). Called by the epoch engine at
-  // open/close while no table builds run on this column family; builders
-  // read the vector live at build start, so no other synchronization is
-  // needed across the quiescent install window.
-  void InstallTblPropCollectorFactory(
-      std::unique_ptr<IntTblPropCollectorFactory> factory) {
-    int_tbl_prop_collector_factories_.emplace_back(std::move(factory));
-  }
-  void UninstallTblPropCollectorFactory(
-      const IntTblPropCollectorFactory* factory) {
-    for (auto it = int_tbl_prop_collector_factories_.begin();
-         it != int_tbl_prop_collector_factories_.end(); ++it) {
-      if (it->get() == factory) {
-        int_tbl_prop_collector_factories_.erase(it);
-        return;
-      }
-    }
-  }
-
   SuperVersion* GetSuperVersion() { return super_version_; }
   // thread-safe
   // Return a already referenced SuperVersion to be used safely.

@@ -12,7 +12,7 @@
 //                     hash level i (f^(i+1) partitions per level),
 //   * bottom[r]     : ordered SST list of the bottom partition of route r,
 //   * tombstone_ssts: append-only list of tombstone-carrying SSTs,
-//   * routes[r]     : per-route Cuckoo/tombstone state.
+//   * routes[r]     : per-route immutable read-source projection.
 //
 // Every entry is a real, live SST: an empty scatter leaf contributes no
 // record at all, so the FIFO only ever counts physical files. Readers pin one
@@ -156,27 +156,13 @@ class EpochSnapshot {
 
   // Pre-resolved per-route read view: raw pointers into this snapshot's
   // immutable projection objects plus POD flags, so the Get hot path does
-  // not walk RouteState -> RouteProjection -> member shared_ptr chains per
+  // not walk RouteState -> ReadSourceProjection -> member shared_ptr chains per
   // probe. Built exactly once by RefreshReadViews() on the publication gate
   // and immutable afterwards (the pointed-to objects are owned by the route
   // states, so they live as long as this snapshot). A snapshot that was
-  // never refreshed (unpublished candidate) reports route_present=false.
+  // never refreshed (unpublished candidate) has no pre-resolved views.
   struct RouteReadView {
-    const RouteHandleIndex* cuckoo = nullptr;
-    const LocatorDirectory* locator = nullptr;
-    const DirtyBucketBitset* dirty = nullptr;
-    const RouteRangeEvidence* range = nullptr;
-    const RouteOverlay* overlay = nullptr;
-    uint8_t trust = 0;  // RouteTrustState
-    bool route_present = false;
-    bool point_fast_path = false;
-    bool location_complete = false;
-    bool range_complete = false;
-    bool has_range_fragments = false;
-    // True when any non-bottom partition of this route holds a file (or the
-    // route carries pending overlay evidence). Precomputed here so Get never
-    // walks the level directories: a false value makes the bottom probe the
-    // complete answer.
+    const ReadSourceProjection* read_source = nullptr;
     bool has_resident_files = false;
   };
   void RefreshReadViews() const;

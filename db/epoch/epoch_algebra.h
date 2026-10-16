@@ -8,7 +8,7 @@
 //
 // The topology needs no slot arithmetic: stage FIFO position and Version/file
 // bounds already carry the physical order, and non-bottom sources are located
-// through handle/locator facts. These helpers only bound the derived fan-in
+// through committed source evidence. These helpers only bound the derived fan-in
 // so the partition topology is representable.
 
 #pragma once
@@ -18,7 +18,6 @@
 #include "db/epoch/epoch_types.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
-#include "table/epoch_slab/slab_types.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace epoch {

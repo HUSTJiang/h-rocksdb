@@ -111,6 +111,27 @@ TEST(CRC, StandardResults) {
   }
 }
 
+TEST(CRC, CompactTripletsMatchBitwiseOracleAtAllLengthsAndAlignments) {
+  Random rnd(193);
+  const std::string bytes = rnd.RandomBinaryString(6408);
+  // Independent reflected Castagnoli polynomial, including nonzero initial
+  // CRCs. Sweep partial/full 128-triplet groups, residuals and alignment.
+  for (size_t alignment = 0; alignment != 8; ++alignment) {
+    const char* data = bytes.data() + alignment;
+    for (uint32_t seed : {0U, 0x792dbe13U, 0xffffffffU}) {
+      uint32_t reference = seed ^ 0xffffffffU;
+      for (size_t length = 0; length != 6401; ++length) {
+        ASSERT_EQ(reference ^ 0xffffffffU, Extend(seed, data, length));
+        reference ^= static_cast<unsigned char>(data[length]);
+        for (int bit = 0; bit != 8; ++bit) {
+          reference = (reference >> 1) ^
+                      (0x82f63b78U & (0U - (reference & 1U)));
+        }
+      }
+    }
+  }
+}
+
 TEST(CRC, Values) { ASSERT_NE(Value("a", 1), Value("foo", 3)); }
 
 TEST(CRC, Extend) {
