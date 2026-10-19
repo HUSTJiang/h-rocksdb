@@ -100,7 +100,7 @@ struct SimConfig {
   int enable_gdct_barrier_wal_persist_override = -1;
   // Optional runtime backup demo; no snapshot is created by parsing/opening.
   std::string backup_mode = "off";
-  std::string backup_cf;
+  std::string backup_cf = "default";
   std::string backup_tables;
   std::vector<uint32_t> backup_table_ids;
   uint64_t backup_after_ms = 20;
@@ -112,7 +112,7 @@ struct SimConfig {
   uint64_t backup_drain_timeout_ms = 5000;
   // Restore selectors are independent but must be a subset of this backup.
   // "all" below means all backed-up tables, not all source catalog tables.
-  std::string restore_cf;
+  std::string restore_cf = "default";
   std::string restore_tables = "all";
   std::vector<TableBackupTargetIdentity> restore_targets;
 };
@@ -2043,26 +2043,19 @@ Status RunRequestedBackup(SimContext* ctx, const SimConfig& config,
   }
   if (job_dir.empty()) return Status::IOError("cannot reserve backup job path");
 
-  DeltaKeyLayoutTableBackupRuntimeRequest request;
+  DefaultTableBackupRuntimeRequest request;
   request.options.backup_root = job_dir;
   request.options.backup_id = "snapshot";
-  for (const auto cf :
-       {TableBackupColumnFamily::kDefault, TableBackupColumnFamily::kDelta}) {
-    if (config.backup_cf != "both" &&
-        config.backup_cf !=
-            (cf == TableBackupColumnFamily::kDefault ? "default" : "delta"))
-      continue;
-    DeltaKeyLayoutTableBackupScope scope;
-    scope.column_family = cf;
-    scope.mode = config.backup_tables == "all"
-                     ? TableBackupSelectionMode::kAll
-                     : TableBackupSelectionMode::kExplicit;
-    if (scope.mode == TableBackupSelectionMode::kExplicit) {
-      for (const auto id : config.backup_table_ids)
-        scope.tables.push_back({1, id});
-    }
-    request.scopes.push_back(std::move(scope));
+  DefaultTableBackupScope default_scope;
+  default_scope.column_family = TableBackupColumnFamily::kDefault;
+  default_scope.mode = config.backup_tables == "all"
+                           ? TableBackupSelectionMode::kAll
+                           : TableBackupSelectionMode::kExplicit;
+  if (default_scope.mode == TableBackupSelectionMode::kExplicit) {
+    for (const auto id : config.backup_table_ids)
+      default_scope.tables.push_back({1, id});
   }
+  request.scopes.push_back(std::move(default_scope));
 
   const bool local = config.backup_mode == "local";
   // Lock order is EXTERNAL admission drain -> native local publication gate.
@@ -2080,7 +2073,7 @@ Status RunRequestedBackup(SimContext* ctx, const SimConfig& config,
                              : GaussdbTableBackupProtection::kUpstreamManaged;
   options.publication_drain_timeout_ms = config.backup_drain_timeout_ms;
   options.acquire_source =
-      [&](const DeltaKeyLayoutTableBackupRuntimeRequest& r,
+      [&](const DefaultTableBackupRuntimeRequest& r,
           std::unique_ptr<GaussdbTableBackupSourceLease>* out) {
         auto lease = std::make_unique<SimulationBackupSourceLease>(ctx);
         if (local) {
@@ -2114,7 +2107,7 @@ Status RunRequestedBackup(SimContext* ctx, const SimConfig& config,
   Status s = NewGaussdbTableBackupContextProvider(ctx->db, options, &provider);
   if (!s.ok()) return s;
   return RunSimulationTableBackup(
-      ctx->db, ctx->handles.front(), ctx->delta_cf, provider.get(), request,
+      ctx->db, ctx->handles.front(), provider.get(), request,
       config.restore_targets, job_dir + "/restored",
       config.backup_reference_max_bytes, &result->backup);
 }
@@ -2885,14 +2878,12 @@ SimConfig ParseArgs(int argc, char** argv) {
         "backup demo requires delta workload; default historical workload uses "
         "28B keys");
   }
-  if (c.backup_cf != "default" && c.backup_cf != "delta" &&
-      c.backup_cf != "both") {
-    throw std::invalid_argument(
-        "explicit backup_cf=default, delta or both is required");
+  if (!backup_args.count("backup_cudesc")) c.backup_cudesc = true;
+  if (c.backup_cf != "default") {
+    throw std::invalid_argument("backup_cf supports only default");
   }
-  if (c.backup_cf != "delta" && !c.backup_cudesc) {
-    throw std::invalid_argument(
-        "default/both backup requires backup_cudesc=true (synthetic metadata)");
+  if (!c.backup_cudesc) {
+    throw std::invalid_argument("default backup requires backup_cudesc=true");
   }
   if (c.backup_reference_max_bytes == 0 || c.backup_drain_timeout_ms == 0 ||
       c.backup_drain_timeout_ms > 86400000 || c.backup_after_ms > 86400000 ||
@@ -2926,12 +2917,8 @@ SimConfig ParseArgs(int argc, char** argv) {
     c.backup_table_ids.assign(ids.begin(), ids.end());
   }
   if (!backup_args.count("restore_cf")) c.restore_cf = c.backup_cf;
-  if (c.restore_cf != "default" && c.restore_cf != "delta" &&
-      c.restore_cf != "both") {
-    throw std::invalid_argument("restore_cf must be default, delta or both");
-  }
-  if (c.backup_cf != "both" && c.restore_cf != c.backup_cf) {
-    throw std::invalid_argument("restore_cf must be included in backup_cf");
+  if (c.restore_cf != "default") {
+    throw std::invalid_argument("restore_cf supports only default");
   }
   if (c.restore_tables.empty()) {
     throw std::invalid_argument(
@@ -2968,12 +2955,7 @@ SimConfig ParseArgs(int argc, char** argv) {
     restore_ids.assign(ids.begin(), ids.end());
   }
   for (const auto id : restore_ids) {
-    if (c.restore_cf != "delta") {
-      c.restore_targets.push_back({TableBackupColumnFamily::kDefault, {1, id}});
-    }
-    if (c.restore_cf != "default") {
-      c.restore_targets.push_back({TableBackupColumnFamily::kDelta, {1, id}});
-    }
+    c.restore_targets.push_back({TableBackupColumnFamily::kDefault, {1, id}});
   }
   if (backup_args.count("backup_trigger_file")) {
     if (c.backup_trigger_file.empty() || backup_args.count("backup_after_ms") ||

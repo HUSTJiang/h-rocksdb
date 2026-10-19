@@ -1,5 +1,7 @@
 # 单 RocksDB 指定表全量备份与恢复设计
 
+> 当前实现更新：本轮已收口为 default/CUDesc-only，delta/index 不再备份恢复；下文保留此前双列族方案的历史讨论，不能作为现行 API 或已交付范围。现行流程、接口、上层职责和限制请以 [总体方案](table_backup_restore_overview.md) 为准。上层资料第 11.3 节物理版本导出暂不采用，仍为可见 KV 导出。
+
 > 文档状态：Draft v1.6（列族可选 + 运行期双模式保护）
 >
 > 目标分支：`port/delta`

@@ -49,7 +49,7 @@ class AccumulateTime {
 };
 
 // Fixed-size linked blocks avoid vector/string capacity growth exceeding the
-// reference budget. The two CF buffers share one budget. Verification streams
+// reference budget. The default CF buffer uses one budget. Verification streams
 // these bytes without constructing a second copy of the reference.
 class ReferenceBuffer {
  private:
@@ -185,12 +185,11 @@ class MeasuredContext final : public TableBackupRuntimeContext {
     return context_->snapshot_csn();
   }
   Xid xmin() const override { return context_->xmin(); }
-  const std::vector<DeltaKeyLayoutTableBackupTarget>& resolved_targets()
+  const std::vector<DefaultTableBackupTarget>& resolved_targets()
       const override {
     return context_->resolved_targets();
   }
-  const std::vector<DeltaKeyLayoutTableBackupSpec>& resolved_tables()
-      const override {
+  const std::vector<DefaultTableBackupSpec>& resolved_tables() const override {
     return context_->resolved_tables();
   }
   Status NewIterator(ColumnFamilyHandle* cf, const ReadOptions& options,
@@ -226,21 +225,20 @@ ColumnFamilyOptions RestoreColumnFamilyOptions(const Options* source) {
 class ReferenceProvider final : public TableBackupContextProvider {
  public:
   ReferenceProvider(
-      DB* source, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
+      DB* source, ColumnFamilyHandle* default_cf,
       TableBackupContextProvider* provider,
       const std::vector<TableBackupTargetIdentity>& restore_targets,
       uint64_t limit, SimulationBackupVerificationResult* result)
       : source_(source),
-        handles_{{default_cf, delta_cf}},
+        handles_{{default_cf}},
         provider_(provider),
         requested_restore_targets_(restore_targets),
         remaining_(limit),
         result_(result) {
     restore_options_[0] = RestoreColumnFamilyOptions(nullptr);
-    restore_options_[1] = RestoreColumnFamilyOptions(nullptr);
   }
 
-  Status Acquire(const DeltaKeyLayoutTableBackupRuntimeRequest& request,
+  Status Acquire(const DefaultTableBackupRuntimeRequest& request,
                  std::unique_ptr<TableBackupRuntimeContext>* context) override {
     if (context == nullptr || acquired_) {
       return Status::InvalidArgument("reference provider requires one Acquire");
@@ -274,18 +272,15 @@ class ReferenceProvider final : public TableBackupContextProvider {
   uint64_t restore_target_count() const { return restore_targets_.size(); }
 
  private:
-  Status Capture(const DeltaKeyLayoutTableBackupRuntimeRequest& request,
+  Status Capture(const DefaultTableBackupRuntimeRequest& request,
                  TableBackupRuntimeContext* context) {
     Status s = context->Revalidate();
     if (!s.ok()) return s;
-    std::vector<DeltaKeyLayoutTableBackupTarget> targets =
-        context->resolved_targets();
+    std::vector<DefaultTableBackupTarget> targets = context->resolved_targets();
     if (targets.empty()) {
       for (const auto& table : context->resolved_tables()) {
-        for (auto cf : {TableBackupColumnFamily::kDefault,
-                        TableBackupColumnFamily::kDelta}) {
-          targets.push_back({cf, table.table, table.schema_fingerprint});
-        }
+        targets.push_back({TableBackupColumnFamily::kDefault, table.table,
+                           table.schema_fingerprint});
       }
     }
     if (targets.empty()) {
@@ -329,7 +324,7 @@ class ReferenceProvider final : public TableBackupContextProvider {
       if (cf >= handles_.size() || handles_[cf] == nullptr) {
         return Status::InvalidArgument("selected reference CF is unavailable");
       }
-      const char* expected_name = cf == 0 ? "default" : "delta";
+      const char* expected_name = "default";
       if (handles_[cf]->GetName() != expected_name) {
         return Status::InvalidArgument("reference CF handle has wrong name");
       }
@@ -341,8 +336,8 @@ class ReferenceProvider final : public TableBackupContextProvider {
         return Status::NotSupported("reference requires bytewise fixed keys");
       }
       restore_options_[cf] = RestoreColumnFamilyOptions(&options);
-      const TableBackupKeyRange range =
-          MakeDeltaTableBackupRange(target.table.db_id, target.table.table_id);
+      const TableBackupKeyRange range = MakeDefaultTableBackupRange(
+          target.table.db_id, target.table.table_id);
       const Slice lower(range.begin);
       const Slice upper(range.end);
       ReadOptions read;
@@ -368,8 +363,7 @@ class ReferenceProvider final : public TableBackupContextProvider {
             (!first && key.compare(Slice(previous)) <= 0)) {
           return Status::Corruption("reference iterator order/range violation");
         }
-        const bool valid = cf == 0 ? CUDescKeyBelongsToTable(key, target.table)
-                                   : DeltaKeyBelongsToTable(key, target.table);
+        const bool valid = CUDescKeyBelongsToTable(key, target.table);
         if (!valid) return Status::Corruption("invalid reference table key");
         Slice value;
         s = context->GetPlainValue(*iterator, &value);
@@ -403,15 +397,15 @@ class ReferenceProvider final : public TableBackupContextProvider {
   }
 
   DB* source_;
-  std::array<ColumnFamilyHandle*, 2> handles_;
+  std::array<ColumnFamilyHandle*, 1> handles_;
   TableBackupContextProvider* provider_;
   const std::vector<TableBackupTargetIdentity>& requested_restore_targets_;
   std::set<TableBackupTargetIdentity> restore_targets_;
   uint64_t remaining_;
   SimulationBackupVerificationResult* result_;
   bool acquired_ = false;
-  std::array<ReferenceBuffer, 2> references_;
-  std::array<ColumnFamilyOptions, 2> restore_options_;
+  std::array<ReferenceBuffer, 1> references_;
+  std::array<ColumnFamilyOptions, 1> restore_options_;
 };
 
 class RestoreDB {
@@ -434,8 +428,8 @@ class RestoreDB {
 
 Status CompareRestored(RestoreDB* restored,
                        const ReferenceProvider& reference) {
-  if (restored->handles.size() != 2 || restored->db == nullptr) {
-    return Status::Corruption("restore DB is missing default/delta handles");
+  if (restored->handles.size() != 1 || restored->db == nullptr) {
+    return Status::Corruption("restore DB is missing the default handle");
   }
   for (size_t cf = 0; cf < restored->handles.size(); ++cf) {
     ReadOptions read;
@@ -499,9 +493,9 @@ Status ClosePreservingError(RestoreDB* target, Status primary) {
 }  // namespace
 
 Status RunSimulationTableBackup(
-    DB* source, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
+    DB* source, ColumnFamilyHandle* default_cf,
     TableBackupContextProvider* provider,
-    const DeltaKeyLayoutTableBackupRuntimeRequest& request,
+    const DefaultTableBackupRuntimeRequest& request,
     const std::vector<TableBackupTargetIdentity>& restore_targets,
     const std::string& restore_dir, uint64_t reference_max_bytes,
     SimulationBackupVerificationResult* result) {
@@ -516,12 +510,12 @@ Status RunSimulationTableBackup(
   }
   Status s = RequireAbsentRestorePath(restore_dir);
   if (!s.ok()) return s;
-  ReferenceProvider reference(source, default_cf, delta_cf, provider,
-                              restore_targets, reference_max_bytes, result);
+  ReferenceProvider reference(source, default_cf, provider, restore_targets,
+                              reference_max_bytes, result);
   {
     AccumulateTime timer(&result->backup_total_us);
-    s = TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
-        source, default_cf, delta_cf, &reference, request, &result->backup);
+    s = TableBackupEngine::CreateForDefaultTablesAtRuntime(
+        source, default_cf, &reference, request, &result->backup);
   }
   if (!s.ok()) return s;
   if (result->backup.entry_count != result->reference_entries ||
@@ -531,7 +525,7 @@ Status RunSimulationTableBackup(
   }
 
   // Use a plain DB, independent of the source's mock XLOG/transaction Env.
-  // Always create both CFs so verification can also detect unselected data.
+  // Scan the entire default CF to detect any unselected table data.
   DBOptions db_options;
   db_options.env = Env::Default();
   db_options.create_if_missing = true;
@@ -540,7 +534,6 @@ Status RunSimulationTableBackup(
   std::vector<ColumnFamilyDescriptor> descriptors;
   descriptors.emplace_back(kDefaultColumnFamilyName,
                            reference.restore_options(0));
-  descriptors.emplace_back("delta", reference.restore_options(1));
   RestoreDB target;
   {
     AccumulateTime timer(&result->restore_us);
@@ -560,14 +553,13 @@ Status RunSimulationTableBackup(
     s = DB::Open(db_options, restore_dir, descriptors, &target.handles,
                  &target.db);
     if (s.ok()) {
-      if (target.handles.size() != 2 || target.db == nullptr) {
+      if (target.handles.size() != 1 || target.db == nullptr) {
         s = Status::Corruption("restore Open returned incomplete DB handles");
       } else {
         TableRestoreOptions restore;
         restore.backup_dir = result->backup.backup_dir;
         restore.targets = restore_targets;
-        s = TableBackupEngine::Restore(target.db, target.handles[0],
-                                       target.handles[1], restore,
+        s = TableBackupEngine::Restore(target.db, target.handles[0], restore,
                                        &result->restored);
         if (s.ok() &&
             (result->restored.entry_count !=

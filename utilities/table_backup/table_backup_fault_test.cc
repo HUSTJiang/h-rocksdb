@@ -62,8 +62,8 @@ class TableBackupFaultTest : public testing::TestWithParam<BackupIoFault> {
     TableBackupOptions options;
     options.backup_root = root_ + "/backups";
     options.backup_id = id;
-    return TableBackupEngine::CreateForDeltaKeyLayoutTargets(
-        source_, source_->DefaultColumnFamily(), nullptr, view.get(),
+    return TableBackupEngine::CreateForDefaultTargets(
+        source_, source_->DefaultColumnFamily(), view.get(),
         {{TableBackupColumnFamily::kDefault, {1, 11}, "test-schema"}}, options,
         result);
   }
@@ -73,7 +73,7 @@ class TableBackupFaultTest : public testing::TestWithParam<BackupIoFault> {
     TableRestoreOptions options;
     options.backup_dir = backup_path;
     return TableBackupEngine::Restore(target_, target_->DefaultColumnFamily(),
-                                      nullptr, options, result);
+                                      options, result);
   }
 
   Status CaptureTree(const std::string& path,
@@ -133,6 +133,7 @@ TEST_P(TableBackupFaultTest, FailureIsNotSuccessAndNewIdCanRetry) {
   }
   EXPECT_EQ(fs_->hits(), 1U);
   EXPECT_TRUE(result.backup_dir.empty());
+  EXPECT_TRUE(result.files.empty());
   EXPECT_EQ(result.entry_count, 0U);
 
   // Leave the backup fault armed while exercising the source: a backup-disk

@@ -22,9 +22,6 @@
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
-#include "delta/delta_cuid_collector.h"
-#include "delta/delta_key.h"
-#include "delta/hotspot_manager.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -50,10 +47,9 @@ constexpr char kMetaMagic[] = "TRBKUP01";
 constexpr size_t kMetaMagicSize = sizeof(kMetaMagic) - 1;
 constexpr uint32_t kMetaMajorVersion = 2;
 constexpr uint32_t kMetaMinorVersion = 0;
-constexpr uint32_t kLegacyMetaMajorVersion = 1;
 constexpr uint64_t kMaxMetadataSize = 64ULL << 20;
 constexpr uint32_t kMaxTables = 100000;
-constexpr uint32_t kMaxTargets = 2 * kMaxTables;
+constexpr uint32_t kMaxTargets = kMaxTables;
 constexpr uint32_t kMaxRanges = 1000000;
 constexpr uint32_t kMaxFiles = 1000000;
 constexpr size_t kMaxStringSize = 1ULL << 20;
@@ -186,7 +182,7 @@ Status ValidateManifestForEncoding(const BackupManifest& manifest,
   if (manifest.format_major != kMetaMajorVersion ||
       manifest.format_minor != kMetaMinorVersion ||
       manifest.column_families.empty() ||
-      manifest.column_families.size() > 2 || manifest.tables.empty() ||
+      manifest.column_families.size() != 1 || manifest.tables.empty() ||
       manifest.tables.size() > kMaxTargets ||
       manifest.files.size() > kMaxFiles) {
     return Status::InvalidArgument(
@@ -194,11 +190,12 @@ Status ValidateManifestForEncoding(const BackupManifest& manifest,
   }
 
   bool has_default = false;
-  bool has_delta = false;
   for (const auto& column_family : manifest.column_families) {
-    bool* present = column_family.kind == TableBackupColumnFamily::kDefault
-                        ? &has_default
-                        : &has_delta;
+    if (column_family.kind != TableBackupColumnFamily::kDefault ||
+        column_family.name != kDefaultColumnFamilyName) {
+      return Status::InvalidArgument("only the default CF can be backed up");
+    }
+    bool* present = &has_default;
     if (*present) {
       return Status::InvalidArgument(
           "backup manifest contains duplicate column-family descriptors");
@@ -227,10 +224,8 @@ Status ValidateManifestForEncoding(const BackupManifest& manifest,
       return Status::InvalidArgument(
           "backup table has no selected column-family target");
     }
-    if ((table.target.column_family == TableBackupColumnFamily::kDefault &&
-         !has_default) ||
-        (table.target.column_family == TableBackupColumnFamily::kDelta &&
-         !has_delta)) {
+    if (table.target.column_family != TableBackupColumnFamily::kDefault ||
+        !has_default) {
       return Status::InvalidArgument(
           "backup table target is missing its column-family descriptor");
     }
@@ -542,9 +537,12 @@ Status DecodeRootField(Slice input, BackupManifest* manifest) {
 
 Status DecodeColumnFamilyField(Slice input, ColumnFamilyEntry* entry) {
   uint8_t kind = 0;
-  if (!GetByte(&input, &kind) ||
-      kind > static_cast<uint8_t>(TableBackupColumnFamily::kDelta)) {
-    return Status::Corruption("invalid backup column-family kind");
+  if (!GetByte(&input, &kind)) {
+    return Status::Corruption("truncated backup column-family kind");
+  }
+  if (kind != static_cast<uint8_t>(TableBackupColumnFamily::kDefault)) {
+    return Status::NotSupported(
+        "only default-CF backup packages are supported");
   }
   entry->kind = static_cast<TableBackupColumnFamily>(kind);
   Status s = GetString(&input, &entry->name);
@@ -591,7 +589,7 @@ Status DecodeTableFieldV2(Slice input, TableEntry* entry,
   if (!GetFixed32(&input, &entry->target.table.db_id) ||
       !GetFixed32(&input, &entry->target.table.table_id) ||
       !GetByte(&input, &column_family) ||
-      column_family > static_cast<uint8_t>(TableBackupColumnFamily::kDelta)) {
+      column_family > static_cast<uint8_t>(TableBackupColumnFamily::kDefault)) {
     return Status::Corruption("truncated backup table identity");
   }
   entry->target.column_family =
@@ -611,48 +609,6 @@ Status DecodeTableFieldV2(Slice input, TableEntry* entry,
   return Status::OK();
 }
 
-Status DecodeLegacyTableField(Slice input, std::vector<TableEntry>* entries,
-                              uint32_t* total_ranges) {
-  ResolvedTableBackupSpec spec;
-  LogicalStats default_stats;
-  LogicalStats delta_stats;
-  if (!GetFixed32(&input, &spec.table.db_id) ||
-      !GetFixed32(&input, &spec.table.table_id)) {
-    return Status::Corruption("truncated backup table identity");
-  }
-  Status s = GetString(&input, &spec.key_codec_id);
-  if (s.ok()) s = GetString(&input, &spec.schema_fingerprint);
-  if (s.ok()) s = DecodeRanges(&input, &spec.default_ranges, total_ranges);
-  if (s.ok()) s = DecodeRanges(&input, &spec.delta_ranges, total_ranges);
-  if (s.ok()) s = GetStats(&input, &default_stats);
-  if (s.ok()) s = GetStats(&input, &delta_stats);
-  if (!s.ok()) return s;
-  if (!input.empty()) {
-    return Status::Corruption("backup table metadata has trailing bytes");
-  }
-  if (!spec.default_ranges.empty()) {
-    TableEntry entry;
-    entry.target.column_family = TableBackupColumnFamily::kDefault;
-    entry.target.table = spec.table;
-    entry.target.key_codec_id = spec.key_codec_id;
-    entry.target.schema_fingerprint = spec.schema_fingerprint;
-    entry.target.ranges = std::move(spec.default_ranges);
-    entry.stats = default_stats;
-    entries->emplace_back(std::move(entry));
-  }
-  if (!spec.delta_ranges.empty()) {
-    TableEntry entry;
-    entry.target.column_family = TableBackupColumnFamily::kDelta;
-    entry.target.table = spec.table;
-    entry.target.key_codec_id = spec.key_codec_id;
-    entry.target.schema_fingerprint = spec.schema_fingerprint;
-    entry.target.ranges = std::move(spec.delta_ranges);
-    entry.stats = delta_stats;
-    entries->emplace_back(std::move(entry));
-  }
-  return Status::OK();
-}
-
 Status DecodeFileField(Slice input, FileEntry* entry) {
   Status s = GetString(&input, &entry->file_id);
   if (s.ok()) s = GetString(&input, &entry->relative_path);
@@ -663,7 +619,7 @@ Status DecodeFileField(Slice input, FileEntry* entry) {
   if (!GetFixed32(&input, &entry->table.db_id) ||
       !GetFixed32(&input, &entry->table.table_id) ||
       !GetByte(&input, &column_family) ||
-      column_family > static_cast<uint8_t>(TableBackupColumnFamily::kDelta) ||
+      column_family > static_cast<uint8_t>(TableBackupColumnFamily::kDefault) ||
       !GetFixed32(&input, &entry->range_ordinal) ||
       !GetFixed32(&input, &entry->part_ordinal)) {
     return Status::Corruption("invalid backup file identity");
@@ -712,7 +668,7 @@ Status DecodeManifest(const std::string& encoded, BackupManifest* manifest) {
   if (!GetFixed32(&input, &major) || !GetFixed32(&input, &minor)) {
     return Status::Corruption("truncated backup metadata version");
   }
-  if (major != kLegacyMetaMajorVersion && major != kMetaMajorVersion) {
+  if (major != kMetaMajorVersion) {
     return Status::NotSupported("unsupported backup metadata major version");
   }
   manifest->format_major = major;
@@ -739,8 +695,9 @@ Status DecodeManifest(const std::string& encoded, BackupManifest* manifest) {
         s = DecodeRootField(field, manifest);
         break;
       case MetaTag::kColumnFamily: {
-        if (manifest->column_families.size() >= 2) {
-          return Status::Corruption("too many backup column families");
+        if (manifest->column_families.size() >= 1) {
+          return Status::NotSupported(
+              "multi-CF backup packages are not supported");
         }
         ColumnFamilyEntry entry;
         s = DecodeColumnFamilyField(field, &entry);
@@ -751,23 +708,9 @@ Status DecodeManifest(const std::string& encoded, BackupManifest* manifest) {
         if (manifest->tables.size() >= kMaxTargets) {
           return Status::Corruption("too many tables in backup metadata");
         }
-        if (major == kLegacyMetaMajorVersion) {
-          std::vector<TableEntry> entries;
-          s = DecodeLegacyTableField(field, &entries, &total_ranges);
-          if (s.ok() &&
-              entries.size() > kMaxTargets - manifest->tables.size()) {
-            return Status::Corruption("too many targets in backup metadata");
-          }
-          if (s.ok()) {
-            for (auto& entry : entries) {
-              manifest->tables.emplace_back(std::move(entry));
-            }
-          }
-        } else {
-          TableEntry entry;
-          s = DecodeTableFieldV2(field, &entry, &total_ranges);
-          if (s.ok()) manifest->tables.emplace_back(std::move(entry));
-        }
+        TableEntry entry;
+        s = DecodeTableFieldV2(field, &entry, &total_ranges);
+        if (s.ok()) manifest->tables.emplace_back(std::move(entry));
         break;
       }
       case MetaTag::kFile: {
@@ -788,22 +731,15 @@ Status DecodeManifest(const std::string& encoded, BackupManifest* manifest) {
       return s;
     }
   }
-  const bool valid_cf_count =
-      major == kLegacyMetaMajorVersion
-          ? manifest->column_families.size() == 2
-          : !manifest->column_families.empty() &&
-                manifest->column_families.size() <= 2;
+  const bool valid_cf_count = manifest->column_families.size() == 1;
   if (!saw_root || !valid_cf_count) {
     return Status::Corruption(
         "backup metadata is missing root or column-family descriptors");
   }
 
   bool has_default = false;
-  bool has_delta = false;
   for (const auto& column_family : manifest->column_families) {
-    bool* present = column_family.kind == TableBackupColumnFamily::kDefault
-                        ? &has_default
-                        : &has_delta;
+    bool* present = &has_default;
     if (*present) {
       return Status::Corruption(
           "duplicate column-family descriptor in backup metadata");
@@ -818,10 +754,8 @@ Status DecodeManifest(const std::string& encoded, BackupManifest* manifest) {
       return Status::Corruption(
           "backup table has no selected column-family target");
     }
-    if ((table.target.column_family == TableBackupColumnFamily::kDefault &&
-         !has_default) ||
-        (table.target.column_family == TableBackupColumnFamily::kDelta &&
-         !has_delta)) {
+    if (table.target.column_family != TableBackupColumnFamily::kDefault ||
+        !has_default) {
       return Status::Corruption(
           "backup table target has no column-family descriptor");
     }
@@ -917,9 +851,8 @@ bool IsSafeRelativePath(const std::string& path) {
   return true;
 }
 
-const char* ColumnFamilyName(TableBackupColumnFamily column_family) {
-  return column_family == TableBackupColumnFamily::kDefault ? "default"
-                                                            : "delta";
+const char* ColumnFamilyName(TableBackupColumnFamily /*column_family*/) {
+  return kDefaultColumnFamilyName.c_str();
 }
 
 std::string TableDirectoryName(const TableBackupTableIdentity& table) {
@@ -1102,7 +1035,6 @@ bool IsCanonicalSingleRange(const std::vector<TableBackupKeyRange>& ranges,
 }
 
 Status NormalizeTargets(DB* db, ColumnFamilyHandle* default_cf,
-                        ColumnFamilyHandle* delta_cf,
                         const std::vector<ResolvedTableBackupTarget>& input,
                         std::vector<ResolvedTableBackupTarget>* output) {
   if (input.empty()) {
@@ -1114,7 +1046,7 @@ Status NormalizeTargets(DB* db, ColumnFamilyHandle* default_cf,
   size_t total_ranges = 0;
   for (const auto& target : input) {
     if (static_cast<uint8_t>(target.column_family) >
-        static_cast<uint8_t>(TableBackupColumnFamily::kDelta)) {
+        static_cast<uint8_t>(TableBackupColumnFamily::kDefault)) {
       return Status::InvalidArgument("invalid table backup column family");
     }
     if (target.ranges.empty()) {
@@ -1161,25 +1093,10 @@ Status NormalizeTargets(DB* db, ColumnFamilyHandle* default_cf,
     }
   }
 
-  bool has_default = false;
-  bool has_delta = false;
-  for (const auto& target : *output) {
-    has_default = has_default ||
-                  target.column_family == TableBackupColumnFamily::kDefault;
-    has_delta = has_delta ||
-                target.column_family == TableBackupColumnFamily::kDelta;
-  }
-  const Comparator* default_comparator =
-      has_default ? db->GetOptions(default_cf).comparator : nullptr;
-  const Comparator* delta_comparator =
-      has_delta ? db->GetOptions(delta_cf).comparator : nullptr;
+  const Comparator* default_comparator = db->GetOptions(default_cf).comparator;
   for (auto& target : *output) {
-    const Comparator* comparator =
-        target.column_family == TableBackupColumnFamily::kDefault
-            ? default_comparator
-            : delta_comparator;
+    const Comparator* comparator = default_comparator;
     const bool built_in_prefix_codec =
-        target.key_codec_id == kDeltaKeyLayoutTableBackupCodecId ||
         target.key_codec_id == kCUDescKeyLayoutTableBackupCodecId;
     if (built_in_prefix_codec &&
         std::string(comparator->Name()) != BytewiseComparator()->Name()) {
@@ -1189,59 +1106,30 @@ Status NormalizeTargets(DB* db, ColumnFamilyHandle* default_cf,
     }
     Status s = NormalizeRanges(comparator, &target.ranges);
     if (!s.ok()) return s;
-    const TableBackupKeyRange canonical_delta_range =
-        MakeDeltaTableBackupRange(target.table.db_id, target.table.table_id);
-    if (target.column_family == TableBackupColumnFamily::kDelta &&
-        !IsCanonicalSingleRange(target.ranges, canonical_delta_range)) {
-      return Status::InvalidArgument(
-          "each selected delta target requires its complete canonical key "
-          "range");
-    }
+    const TableBackupKeyRange canonical_range =
+        MakeDefaultTableBackupRange(target.table.db_id, target.table.table_id);
+
     if (target.column_family == TableBackupColumnFamily::kDefault &&
         built_in_prefix_codec &&
-        !IsCanonicalSingleRange(target.ranges, canonical_delta_range)) {
+        !IsCanonicalSingleRange(target.ranges, canonical_range)) {
       return Status::InvalidArgument(
           "the built-in default table codec requires its complete canonical "
           "key range");
     }
   }
-  Status s;
-  if (has_default) {
-    s = CheckCrossTableOverlap(default_comparator, *output,
-                               TableBackupColumnFamily::kDefault);
-    if (!s.ok()) return s;
-  }
-  if (has_delta) {
-    s = CheckCrossTableOverlap(delta_comparator, *output,
-                               TableBackupColumnFamily::kDelta);
-    if (!s.ok()) return s;
-  }
-  return Status::OK();
-}
-
-bool TargetsSelectColumnFamily(
-    const std::vector<ResolvedTableBackupTarget>& targets,
-    TableBackupColumnFamily kind) {
-  for (const auto& target : targets) {
-    if (target.column_family == kind) return true;
-  }
-  return false;
+  return CheckCrossTableOverlap(default_comparator, *output,
+                                TableBackupColumnFamily::kDefault);
 }
 
 std::vector<ResolvedTableBackupTarget> ExpandLegacySpecs(
     const std::vector<ResolvedTableBackupSpec>& specs) {
   std::vector<ResolvedTableBackupTarget> targets;
-  targets.reserve(2 * specs.size());
+  targets.reserve(specs.size());
   for (const auto& spec : specs) {
     if (!spec.default_ranges.empty()) {
       targets.push_back({TableBackupColumnFamily::kDefault, spec.table,
                          spec.key_codec_id, spec.schema_fingerprint,
                          spec.default_ranges});
-    }
-    if (!spec.delta_ranges.empty()) {
-      targets.push_back({TableBackupColumnFamily::kDelta, spec.table,
-                         spec.key_codec_id, spec.schema_fingerprint,
-                         spec.delta_ranges});
     }
   }
   return targets;
@@ -1310,22 +1198,11 @@ ColumnFamilyEntry MakeColumnFamilyEntry(DB* db, ColumnFamilyHandle* handle,
   return entry;
 }
 
-Status ValidateColumnFamilyHandles(ColumnFamilyHandle* default_cf,
-                                   ColumnFamilyHandle* delta_cf,
-                                   bool require_default, bool require_delta) {
-  if ((require_default && default_cf == nullptr) ||
-      (require_delta && delta_cf == nullptr)) {
+Status ValidateColumnFamilyHandles(ColumnFamilyHandle* default_cf) {
+  if (default_cf == nullptr ||
+      default_cf->GetName() != kDefaultColumnFamilyName) {
     return Status::InvalidArgument(
-        "every selected column family requires its handle");
-  }
-  if (require_default && require_delta && default_cf == delta_cf) {
-    return Status::InvalidArgument(
-        "default and delta must be different column families");
-  }
-  if ((require_default && default_cf->GetName() != kDefaultColumnFamilyName) ||
-      (require_delta && !IsDeltaColumnFamilyName(delta_cf->GetName()))) {
-    return Status::InvalidArgument(
-        "selected table backup handles must be named default or delta");
+        "table backup/restore requires the default CF");
   }
   return Status::OK();
 }
@@ -1472,8 +1349,6 @@ class GaussdbBackupProtectionLease {
     }
     db_->PinCsnLogForTableBackup();
     csnlog_pinned_ = true;
-    hotspot_ = root_->GetHotspotManager();
-    if (hotspot_ != nullptr) hotspot_->PinHistoryForTableBackup();
     if (publications_paused_) {
       Status s = root_->PauseBackgroundWork();
       if (!s.ok()) return s;
@@ -1485,7 +1360,6 @@ class GaussdbBackupProtectionLease {
   ~GaussdbBackupProtectionLease() {
     if (background_paused_)
       root_->ContinueBackgroundWork().PermitUncheckedError();
-    if (hotspot_ != nullptr) hotspot_->UnpinHistoryForTableBackup();
     if (csnlog_pinned_) db_->UnpinCsnLogForTableBackup();
     if (publications_paused_) db_->ResumePublicationsAfterBackup();
   }
@@ -1493,7 +1367,6 @@ class GaussdbBackupProtectionLease {
  private:
   GaussdbTxnDB* db_;
   DBImpl* root_;
-  HotspotManager* hotspot_ = nullptr;
   bool publications_paused_ = false;
   bool background_paused_ = false;
   bool csnlog_pinned_ = false;
@@ -1522,7 +1395,7 @@ class GuardedGaussdbBackupContext final : public TableBackupRuntimeContext {
     return view_->snapshot_csn();
   }
   Xid xmin() const override { return view_->xmin(); }
-  const std::vector<DeltaKeyLayoutTableBackupTarget>& resolved_targets()
+  const std::vector<DefaultTableBackupTarget>& resolved_targets()
       const override {
     return targets_;
   }
@@ -1567,7 +1440,7 @@ class GuardedGaussdbBackupContext final : public TableBackupRuntimeContext {
   std::unique_ptr<GaussdbTableBackupSourceLease> source_;
   std::unique_ptr<Transaction> txn_;
   std::unique_ptr<TableBackupReadView> view_;
-  std::vector<DeltaKeyLayoutTableBackupTarget> targets_;
+  std::vector<DefaultTableBackupTarget> targets_;
 };
 
 class GuardedGaussdbBackupProvider final : public TableBackupContextProvider {
@@ -1576,7 +1449,7 @@ class GuardedGaussdbBackupProvider final : public TableBackupContextProvider {
                                GaussdbTableBackupProviderOptions options)
       : db_(db), options_(std::move(options)) {}
 
-  Status Acquire(const DeltaKeyLayoutTableBackupRuntimeRequest& request,
+  Status Acquire(const DefaultTableBackupRuntimeRequest& request,
                  std::unique_ptr<TableBackupRuntimeContext>* context) override {
     if (context == nullptr)
       return Status::InvalidArgument("context output is null");
@@ -1632,10 +1505,7 @@ Options MakeWriterOptions(DB* db, ColumnFamilyHandle* column_family,
                           const FileEntry& file) {
   Options options = db->GetOptions(column_family);
   options.table_properties_collector_factories.clear();
-  if (kind == TableBackupColumnFamily::kDelta) {
-    options.table_properties_collector_factories.emplace_back(
-        std::make_shared<DeltaCUIDCollectorFactory>());
-  }
+
   UserCollectedProperties properties;
   properties[kPropertyFormatVersion] =
       std::to_string(manifest.format_major) + "." +
@@ -1737,23 +1607,13 @@ Status OpenActiveSst(DB* db, ColumnFamilyHandle* column_family,
 Status ValidateScannedKey(const TableBackupOptions& options,
                           const ResolvedTableBackupTarget& target,
                           const Slice& key) {
-  if (target.column_family == TableBackupColumnFamily::kDelta &&
-      !DeltaKeyBelongsToTable(key, target.table)) {
-    return Status::Corruption(
-        "delta range returned a key owned by another table");
-  }
   if (target.column_family == TableBackupColumnFamily::kDefault &&
       target.key_codec_id == kCUDescKeyLayoutTableBackupCodecId &&
       !CUDescKeyBelongsToTable(key, target.table)) {
     return Status::Corruption(
         "default range returned a key invalid for the CUDesc codec");
   }
-  if (target.column_family == TableBackupColumnFamily::kDefault &&
-      target.key_codec_id == kDeltaKeyLayoutTableBackupCodecId &&
-      !DeltaKeyBelongsToTable(key, target.table)) {
-    return Status::Corruption(
-        "default range returned a key invalid for the legacy delta codec");
-  }
+
   if (options.validate_key) {
     return options.validate_key(target.table, target.column_family, key);
   }
@@ -2060,28 +1920,6 @@ Status VerifyBackupSst(DB* db, ColumnFamilyHandle* column_family,
     return s.ok() ? Status::Corruption("backup SST CF property mismatch") : s;
   }
 
-  std::vector<GDCTSSTFileRef> expected_delta_refs;
-  if (file.column_family == TableBackupColumnFamily::kDelta) {
-    const auto refs_property =
-        properties->user_collected_properties.find(kGDCTCUIDsPropertyKey);
-    if (refs_property == properties->user_collected_properties.end()) {
-      return Status::Corruption("delta backup SST is missing gdct_cuids");
-    }
-    s = DeserializeGDCTSSTFileRefsStrict(refs_property->second,
-                                         &expected_delta_refs);
-    if (!s.ok()) return s;
-    if (expected_delta_refs.empty()) {
-      return Status::Corruption(
-          "non-empty delta backup SST has no GDCT CUID references");
-    }
-    for (const auto& ref : expected_delta_refs) {
-      if (ref.min_seq != 0) {
-        return Status::Corruption(
-            "delta backup SST has a non-zero GDCT minimum sequence");
-      }
-    }
-  }
-
   const Comparator* comparator = target_options.comparator;
   std::unique_ptr<Iterator> iterator(reader.NewIterator(ReadOptions()));
   if (iterator == nullptr) {
@@ -2091,38 +1929,20 @@ Status VerifyBackupSst(DB* db, ColumnFamilyHandle* column_family,
   std::string smallest;
   std::string largest;
   std::string previous;
-  std::set<uint64_t> actual_delta_cuids;
   bool first = true;
   for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
     const Slice key = iterator->key();
     if (!KeyIsWithinRange(comparator, key, file.requested_range)) {
       return Status::Corruption("backup SST contains a key outside its range");
     }
-    if (file.column_family == TableBackupColumnFamily::kDelta &&
-        !DeltaKeyBelongsToTable(key, file.table)) {
-      return Status::Corruption(
-          "delta backup SST contains a key from another table");
-    }
+
     if (file.column_family == TableBackupColumnFamily::kDefault &&
         table->target.key_codec_id == kCUDescKeyLayoutTableBackupCodecId &&
         !CUDescKeyBelongsToTable(key, file.table)) {
       return Status::Corruption(
           "default backup SST contains a key invalid for the CUDesc codec");
     }
-    if (file.column_family == TableBackupColumnFamily::kDefault &&
-        table->target.key_codec_id == kDeltaKeyLayoutTableBackupCodecId &&
-        !DeltaKeyBelongsToTable(key, file.table)) {
-      return Status::Corruption(
-          "default backup SST contains a key invalid for the legacy delta "
-          "codec");
-    }
-    if (file.column_family == TableBackupColumnFamily::kDelta) {
-      uint64_t cuid = 0;
-      if (!TryParseDeltaBinaryKeyPrefix(key, nullptr, nullptr, &cuid)) {
-        return Status::Corruption("delta backup SST contains an invalid key");
-      }
-      actual_delta_cuids.insert(cuid);
-    }
+
     if (!first && comparator->Compare(Slice(previous), key) >= 0) {
       return Status::Corruption("backup SST keys are not strictly ordered");
     }
@@ -2143,20 +1963,7 @@ Status VerifyBackupSst(DB* db, ColumnFamilyHandle* column_family,
       actual_stats.crc32c != file.stats.crc32c) {
     return Status::Corruption("backup SST bounds or logical checksum mismatch");
   }
-  if (file.column_family == TableBackupColumnFamily::kDelta) {
-    if (actual_delta_cuids.size() != expected_delta_refs.size()) {
-      return Status::Corruption(
-          "delta backup SST gdct_cuids does not match its keys");
-    }
-    auto actual = actual_delta_cuids.begin();
-    for (const auto& expected : expected_delta_refs) {
-      if (actual == actual_delta_cuids.end() || *actual != expected.key.cuid) {
-        return Status::Corruption(
-            "delta backup SST gdct_cuids does not match its keys");
-      }
-      ++actual;
-    }
-  }
+
   return Status::OK();
 }
 
@@ -2207,46 +2014,15 @@ Status CheckColumnFamilyPristine(DB* db, ColumnFamilyHandle* column_family) {
   return Status::OK();
 }
 
-Status CheckRestoreTargetPristine(DB* db, ColumnFamilyHandle* default_cf,
-                                  ColumnFamilyHandle* delta_cf,
-                                  bool require_default, bool require_delta) {
+Status CheckRestoreTargetPristine(DB* db, ColumnFamilyHandle* default_cf) {
   uint64_t snapshots = 0;
   if (!db->GetIntProperty(DB::Properties::kNumSnapshots, &snapshots)) {
-    return Status::NotSupported(
-        "target DB cannot prove that it has no live snapshots");
+    return Status::NotSupported("target DB cannot prove absence of snapshots");
   }
   if (snapshots != 0) {
     return Status::InvalidArgument("restore target DB has live snapshots");
   }
-  Status s;
-  if (require_default) {
-    s = CheckColumnFamilyPristine(db, default_cf);
-    if (!s.ok()) return s;
-  }
-  if (require_delta) {
-    s = CheckColumnFamilyPristine(db, delta_cf);
-    if (!s.ok()) return s;
-  }
-
-  if (require_delta) {
-    auto* delta_cfd =
-        static_cast_with_check<ColumnFamilyHandleImpl>(delta_cf)->cfd();
-    const GlobalDeleteCountTable* manifest_gdct =
-        delta_cfd->gdct_manifest_table();
-    if (manifest_gdct != nullptr && !manifest_gdct->GetAllEntries().empty()) {
-      return Status::InvalidArgument(
-          "restore target delta column family contains GDCT state");
-    }
-
-    auto* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
-    const HotspotManager* hotspot_manager = db_impl->GetHotspotManager();
-    if (hotspot_manager != nullptr &&
-        !hotspot_manager->GetDeleteTable().GetAllEntries().empty()) {
-      return Status::InvalidArgument(
-          "restore target DB contains runtime GDCT state");
-    }
-  }
-  return Status::OK();
+  return CheckColumnFamilyPristine(db, default_cf);
 }
 
 const TableEntry* FindTarget(const BackupManifest& manifest,
@@ -2278,7 +2054,7 @@ Status BuildSelection(const BackupManifest& manifest,
   if (!options.targets.empty()) {
     for (const auto& identity : options.targets) {
       if (static_cast<uint8_t>(identity.column_family) >
-          static_cast<uint8_t>(TableBackupColumnFamily::kDelta)) {
+          static_cast<uint8_t>(TableBackupColumnFamily::kDefault)) {
         return Status::InvalidArgument("invalid restore column family");
       }
       if (!selected->insert(identity).second) {
@@ -2351,7 +2127,6 @@ bool RangeVectorsEqual(const std::vector<TableBackupKeyRange>& lhs,
 }
 
 Status ValidateManifestTableSpecs(DB* db, ColumnFamilyHandle* default_cf,
-                                  ColumnFamilyHandle* delta_cf,
                                   const BackupManifest& manifest,
                                   const std::set<TableBackupTargetIdentity>*
                                       selected = nullptr) {
@@ -2366,8 +2141,7 @@ Status ValidateManifestTableSpecs(DB* db, ColumnFamilyHandle* default_cf,
     encoded_specs.push_back(table.target);
   }
   std::vector<ResolvedTableBackupTarget> normalized_specs;
-  Status s = NormalizeTargets(db, default_cf, delta_cf, encoded_specs,
-                              &normalized_specs);
+  Status s = NormalizeTargets(db, default_cf, encoded_specs, &normalized_specs);
   if (!s.ok()) {
     return Status::Corruption("backup table specs are invalid: ", s.ToString());
   }
@@ -2410,48 +2184,92 @@ Status ValidateFileRangeReference(const BackupManifest& manifest,
   return Status::OK();
 }
 
-Status RequireSupportedComparators(DB* db, ColumnFamilyHandle* default_cf,
-                                   ColumnFamilyHandle* delta_cf,
-                                   bool require_default, bool require_delta) {
-  const Options default_options = require_default ? db->GetOptions(default_cf)
-                                                  : Options();
-  const Options delta_options = require_delta ? db->GetOptions(delta_cf)
-                                              : Options();
-  if ((require_default && default_options.comparator == nullptr) ||
-      (require_delta && delta_options.comparator == nullptr)) {
-    return Status::InvalidArgument("column-family comparator is null");
-  }
-  if ((require_default && default_options.comparator->timestamp_size() != 0) ||
-      (require_delta && delta_options.comparator->timestamp_size() != 0)) {
+Status RequireSupportedComparators(DB* db, ColumnFamilyHandle* default_cf) {
+  const Comparator* comparator = db->GetOptions(default_cf).comparator;
+  if (comparator == nullptr) return Status::InvalidArgument("null comparator");
+  if (comparator->timestamp_size() != 0) {
     return Status::NotSupported(
-        "timestamp-aware comparators are not supported by table backup");
-  }
-  if (require_delta && std::string(delta_options.comparator->Name()) !=
-      BytewiseComparator()->Name()) {
-    return Status::NotSupported(
-        "the built-in delta table codec requires bytewise comparator order");
+        "timestamp-aware table backup is not supported");
   }
   return Status::OK();
 }
 
 }  // namespace
 
-const std::vector<DeltaKeyLayoutTableBackupTarget>&
+const std::vector<DefaultTableBackupTarget>&
 TableBackupRuntimeContext::resolved_targets() const {
-  static const std::vector<DeltaKeyLayoutTableBackupTarget> kEmpty;
+  static const std::vector<DefaultTableBackupTarget> kEmpty;
   return kEmpty;
 }
 
-const std::vector<DeltaKeyLayoutTableBackupSpec>&
+const std::vector<DefaultTableBackupSpec>&
 TableBackupRuntimeContext::resolved_tables() const {
-  static const std::vector<DeltaKeyLayoutTableBackupSpec> kEmpty;
+  static const std::vector<DefaultTableBackupSpec> kEmpty;
   return kEmpty;
 }
 
-Status TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
-    DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
+Status TableBackupEngine::Backup(TransactionDB* db,
+                                 const DefaultTableBackupRequest& request,
+                                 const GaussdbTableBackupContext& context,
+                                 TableBackupResult* result) {
+  if (result != nullptr) *result = TableBackupResult();
+  if (db == nullptr) {
+    return Status::InvalidArgument("source transaction DB is required");
+  }
+  if (request.tables.empty() || request.tables.size() > kMaxTables) {
+    return Status::InvalidArgument(
+        "supply a nonempty physical table list, including for all-tables "
+        "backup");
+  }
+  const std::set<TableBackupTableIdentity> unique_tables(request.tables.begin(),
+                                                         request.tables.end());
+  if (unique_tables.size() != request.tables.size()) {
+    return Status::InvalidArgument("duplicate physical backup table identity");
+  }
+
+  DefaultTableBackupRuntimeRequest runtime;
+  runtime.options.backup_root = request.backup_root;
+  runtime.options.backup_id = request.backup_id;
+  runtime.options.all_tables = request.all_tables;
+  runtime.options.target_sst_size = request.target_sst_size;
+  runtime.options.readahead_size = request.readahead_size;
+  if (!request.all_tables) runtime.tables = request.tables;
+
+  GaussdbTableBackupProviderOptions provider_options;
+  provider_options.protection = GaussdbTableBackupProtection::kUpstreamManaged;
+  provider_options.acquire_source =
+      [context, tables = request.tables](
+          const DefaultTableBackupRuntimeRequest&,
+          std::unique_ptr<GaussdbTableBackupSourceLease>* source) {
+        auto acquired = std::make_unique<GaussdbTableBackupSourceLease>();
+        acquired->read_options.snapshot_csn = context.snapshot_csn;
+        acquired->read_options.xmin = context.xmin;
+        acquired->targets.reserve(tables.size());
+        for (const auto& table : tables) {
+          acquired->targets.push_back(
+              {TableBackupColumnFamily::kDefault, table, ""});
+        }
+        *source = std::move(acquired);
+        return Status::OK();
+      };
+  std::unique_ptr<TableBackupContextProvider> provider;
+  Status s =
+      NewGaussdbTableBackupContextProvider(db, provider_options, &provider);
+  if (!s.ok()) return s;
+  return CreateForDefaultTablesAtRuntime(db, db->DefaultColumnFamily(),
+                                         provider.get(), runtime, result);
+}
+
+Status TableBackupEngine::Restore(DB* db, const TableRestoreOptions& options,
+                                  TableRestoreResult* result) {
+  return Restore(db, db == nullptr ? nullptr : db->DefaultColumnFamily(),
+                 options, result);
+}
+
+Status TableBackupEngine::CreateForDefaultTablesAtRuntime(
+    DB* db, ColumnFamilyHandle* default_cf,
     TableBackupContextProvider* provider,
-    const DeltaKeyLayoutTableBackupRuntimeRequest& request,
+    const DefaultTableBackupRuntimeRequest& request,
     TableBackupResult* result) {
   if (result != nullptr) {
     *result = TableBackupResult();
@@ -2495,20 +2313,18 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
     }
     requested.emplace(TableBackupColumnFamily::kDefault,
                       std::make_pair(mode, tables));
-    requested.emplace(TableBackupColumnFamily::kDelta,
-                      std::make_pair(mode, std::move(tables)));
   } else {
     if (!request.tables.empty()) {
       return Status::InvalidArgument(
           "v2 scopes and legacy runtime tables are mutually exclusive");
     }
-    if (request.scopes.size() > 2) {
+    if (request.scopes.size() > 1) {
       return Status::InvalidArgument(
           "a runtime request has at most one scope per column family");
     }
     for (const auto& scope : request.scopes) {
       if (static_cast<uint8_t>(scope.column_family) >
-              static_cast<uint8_t>(TableBackupColumnFamily::kDelta) ||
+              static_cast<uint8_t>(TableBackupColumnFamily::kDefault) ||
           static_cast<uint8_t>(scope.mode) >
               static_cast<uint8_t>(TableBackupSelectionMode::kAll)) {
         return Status::InvalidArgument("invalid runtime backup scope");
@@ -2538,12 +2354,7 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
     }
   }
 
-  const bool require_default =
-      requested.count(TableBackupColumnFamily::kDefault) != 0;
-  const bool require_delta =
-      requested.count(TableBackupColumnFamily::kDelta) != 0;
-  Status s = ValidateColumnFamilyHandles(default_cf, delta_cf, require_default,
-                                         require_delta);
+  Status s = ValidateColumnFamilyHandles(default_cf);
   if (!s.ok()) return s;
 
   std::unique_ptr<TableBackupRuntimeContext> context;
@@ -2554,7 +2365,7 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
         "table backup context provider returned no context");
   }
 
-  std::vector<DeltaKeyLayoutTableBackupTarget> provided_targets =
+  std::vector<DefaultTableBackupTarget> provided_targets =
       context->resolved_targets();
   if (provided_targets.empty()) {
     const auto& legacy_tables = context->resolved_tables();
@@ -2562,13 +2373,10 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
       return Status::InvalidArgument(
           "a v2 scoped request requires resolved_targets from its provider");
     }
-    provided_targets.reserve(2 * legacy_tables.size());
+    provided_targets.reserve(legacy_tables.size());
     for (const auto& table : legacy_tables) {
       provided_targets.push_back(
           {TableBackupColumnFamily::kDefault, table.table,
-           table.schema_fingerprint});
-      provided_targets.push_back(
-          {TableBackupColumnFamily::kDelta, table.table,
            table.schema_fingerprint});
     }
   }
@@ -2605,26 +2413,24 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTablesAtRuntime(
   }
 
   // Copy the descriptors while the context's catalog guard is live. The
-  // context itself stays alive until CreateForDeltaKeyLayoutTables() has
+  // context itself stays alive until CreateForDefaultTables() has
   // published and fsynced the backup, so its Revalidate() dynamically checks
   // every guard and pin at all data-plane checkpoints.
   TableBackupOptions effective_options = request.options;
   if (!request.scopes.empty()) {
     effective_options.all_tables =
         std::all_of(request.scopes.begin(), request.scopes.end(),
-                    [](const DeltaKeyLayoutTableBackupScope& scope) {
+                    [](const DefaultTableBackupScope& scope) {
                       return scope.mode == TableBackupSelectionMode::kAll;
                     });
   }
-  return CreateForDeltaKeyLayoutTargets(
-      db, default_cf, delta_cf, context.get(), provided_targets,
-      effective_options, result);
+  return CreateForDefaultTargets(db, default_cf, context.get(),
+                                 provided_targets, effective_options, result);
 }
 
-Status TableBackupEngine::CreateForDeltaKeyLayoutTables(
-    DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
-    TableBackupReadView* read_view,
-    const std::vector<DeltaKeyLayoutTableBackupSpec>& tables,
+Status TableBackupEngine::CreateForDefaultTables(
+    DB* db, ColumnFamilyHandle* default_cf, TableBackupReadView* read_view,
+    const std::vector<DefaultTableBackupSpec>& tables,
     const TableBackupOptions& options, TableBackupResult* result) {
   if (result != nullptr) {
     *result = TableBackupResult();
@@ -2633,23 +2439,23 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTables(
     return Status::InvalidArgument("table backup table count exceeds limit");
   }
 
-  std::vector<DeltaKeyLayoutTableBackupTarget> targets;
-  targets.reserve(2 * tables.size());
+  std::vector<DefaultTableBackupTarget> targets;
+  targets.reserve(tables.size());
   for (const auto& table : tables) {
     targets.push_back({TableBackupColumnFamily::kDefault, table.table,
                        table.schema_fingerprint});
-    targets.push_back({TableBackupColumnFamily::kDelta, table.table,
-                       table.schema_fingerprint});
   }
-  return CreateForDeltaKeyLayoutTargets(db, default_cf, delta_cf, read_view,
-                                        targets, options, result);
+  return CreateForDefaultTargets(db, default_cf, read_view, targets, options,
+                                 result);
 }
 
-Status TableBackupEngine::CreateForDeltaKeyLayoutTargets(
-    DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
-    TableBackupReadView* read_view,
-    const std::vector<DeltaKeyLayoutTableBackupTarget>& targets,
+Status TableBackupEngine::CreateForDefaultTargets(
+    DB* db, ColumnFamilyHandle* default_cf, TableBackupReadView* read_view,
+    const std::vector<DefaultTableBackupTarget>& targets,
     const TableBackupOptions& options, TableBackupResult* result) {
+  if (result != nullptr) {
+    *result = TableBackupResult();
+  }
   if (targets.size() > kMaxTargets) {
     return Status::InvalidArgument("table backup target count exceeds limit");
   }
@@ -2659,31 +2465,25 @@ Status TableBackupEngine::CreateForDeltaKeyLayoutTargets(
     ResolvedTableBackupTarget next;
     next.column_family = target.column_family;
     next.table = target.table;
-    next.key_codec_id =
-        target.column_family == TableBackupColumnFamily::kDefault
-            ? kCUDescKeyLayoutTableBackupCodecId
-            : kDeltaKeyLayoutTableBackupCodecId;
+    next.key_codec_id = kCUDescKeyLayoutTableBackupCodecId;
     next.schema_fingerprint = target.schema_fingerprint;
     next.ranges.push_back(
-        MakeDeltaTableBackupRange(target.table.db_id, target.table.table_id));
+        MakeDefaultTableBackupRange(target.table.db_id, target.table.table_id));
     resolved.emplace_back(std::move(next));
   }
-  return CreateTargets(db, default_cf, delta_cf, read_view, resolved, options,
-                       result);
+  return CreateTargets(db, default_cf, read_view, resolved, options, result);
 }
 
 Status TableBackupEngine::Create(
-    DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
-    TableBackupReadView* read_view,
+    DB* db, ColumnFamilyHandle* default_cf, TableBackupReadView* read_view,
     const std::vector<ResolvedTableBackupSpec>& specs,
     const TableBackupOptions& options, TableBackupResult* result) {
-  return CreateTargets(db, default_cf, delta_cf, read_view,
-                       ExpandLegacySpecs(specs), options, result);
+  return CreateTargets(db, default_cf, read_view, ExpandLegacySpecs(specs),
+                       options, result);
 }
 
 Status TableBackupEngine::CreateTargets(
-    DB* db, ColumnFamilyHandle* default_cf, ColumnFamilyHandle* delta_cf,
-    TableBackupReadView* read_view,
+    DB* db, ColumnFamilyHandle* default_cf, TableBackupReadView* read_view,
     const std::vector<ResolvedTableBackupTarget>& targets,
     const TableBackupOptions& options, TableBackupResult* result) {
   if (result != nullptr) {
@@ -2692,15 +2492,9 @@ Status TableBackupEngine::CreateTargets(
   if (db == nullptr || read_view == nullptr) {
     return Status::InvalidArgument("DB and backup read view are required");
   }
-  const bool require_default =
-      TargetsSelectColumnFamily(targets, TableBackupColumnFamily::kDefault);
-  const bool require_delta =
-      TargetsSelectColumnFamily(targets, TableBackupColumnFamily::kDelta);
-  Status s = ValidateColumnFamilyHandles(default_cf, delta_cf, require_default,
-                                         require_delta);
+  Status s = ValidateColumnFamilyHandles(default_cf);
   if (!s.ok()) return s;
-  s = RequireSupportedComparators(db, default_cf, delta_cf, require_default,
-                                  require_delta);
+  s = RequireSupportedComparators(db, default_cf);
   if (!s.ok()) return s;
   if (options.backup_root.empty() ||
       options.backup_id.size() > kMaxStringSize ||
@@ -2712,7 +2506,7 @@ Status TableBackupEngine::CreateTargets(
   if (!s.ok()) return s;
 
   std::vector<ResolvedTableBackupTarget> normalized_targets;
-  s = NormalizeTargets(db, default_cf, delta_cf, targets, &normalized_targets);
+  s = NormalizeTargets(db, default_cf, targets, &normalized_targets);
   if (!s.ok()) return s;
 
   BackupManifest manifest;
@@ -2721,14 +2515,8 @@ Status TableBackupEngine::CreateTargets(
   manifest.snapshot_csn = read_view->snapshot_csn();
   manifest.xmin = read_view->xmin();
   manifest.all_tables = options.all_tables;
-  if (require_default) {
-    manifest.column_families.push_back(MakeColumnFamilyEntry(
-        db, default_cf, TableBackupColumnFamily::kDefault));
-  }
-  if (require_delta) {
-    manifest.column_families.push_back(MakeColumnFamilyEntry(
-        db, delta_cf, TableBackupColumnFamily::kDelta));
-  }
+  manifest.column_families.push_back(
+      MakeColumnFamilyEntry(db, default_cf, TableBackupColumnFamily::kDefault));
   for (auto& target : normalized_targets) {
     TableEntry table;
     table.target = std::move(target);
@@ -2783,8 +2571,7 @@ Status TableBackupEngine::CreateTargets(
 
   for (auto& table : manifest.tables) {
     const TableBackupColumnFamily kind = table.target.column_family;
-    ColumnFamilyHandle* column_family =
-        kind == TableBackupColumnFamily::kDefault ? default_cf : delta_cf;
+    ColumnFamilyHandle* column_family = default_cf;
     const std::string table_relative_dir =
         JoinPath(JoinPath("data", ColumnFamilyName(kind)),
                  TableDirectoryName(table.target.table));
@@ -2840,6 +2627,10 @@ Status TableBackupEngine::CreateTargets(
     result->target_count = manifest.tables.size();
     result->column_family_count = manifest.column_families.size();
     result->file_count = manifest.files.size();
+    result->files.push_back(kBackupMetaFileName);
+    for (const auto& file : manifest.files) {
+      result->files.push_back(file.relative_path);
+    }
     for (const auto& table : manifest.tables) {
       result->entry_count += table.stats.entries;
       result->logical_bytes +=
@@ -2850,7 +2641,6 @@ Status TableBackupEngine::CreateTargets(
 }
 
 Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
-                                  ColumnFamilyHandle* delta_cf,
                                   const TableRestoreOptions& options,
                                   TableRestoreResult* result) {
   if (result != nullptr) {
@@ -2879,40 +2669,19 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
   std::set<TableBackupTargetIdentity> selected;
   s = BuildSelection(manifest, options, &selected);
   if (!s.ok()) return s;
-  bool require_default = false;
-  bool require_delta = false;
-  for (const auto& target : selected) {
-    require_default = require_default ||
-                      target.column_family == TableBackupColumnFamily::kDefault;
-    require_delta = require_delta ||
-                    target.column_family == TableBackupColumnFamily::kDelta;
-  }
-  s = ValidateColumnFamilyHandles(default_cf, delta_cf, require_default,
-                                  require_delta);
+  s = ValidateColumnFamilyHandles(default_cf);
   if (!s.ok()) return s;
-  s = RequireSupportedComparators(db, default_cf, delta_cf, require_default,
-                                  require_delta);
+  s = RequireSupportedComparators(db, default_cf);
   if (!s.ok()) return s;
-  if (require_default) {
-    s = CheckColumnFamilyCompatibility(
-        db, default_cf, TableBackupColumnFamily::kDefault, manifest);
-    if (!s.ok()) return s;
-  }
-  if (require_delta) {
-    s = CheckColumnFamilyCompatibility(
-        db, delta_cf, TableBackupColumnFamily::kDelta, manifest);
-    if (!s.ok()) return s;
-  }
-  s = ValidateManifestTableSpecs(db, default_cf, delta_cf, manifest,
-                                 &selected);
+  s = CheckColumnFamilyCompatibility(
+      db, default_cf, TableBackupColumnFamily::kDefault, manifest);
+  if (!s.ok()) return s;
+  s = ValidateManifestTableSpecs(db, default_cf, manifest, &selected);
   if (!s.ok()) return s;
 
   std::vector<std::string> default_files;
-  std::vector<std::string> delta_files;
   std::vector<uint64_t> default_file_sizes;
-  std::vector<uint64_t> delta_file_sizes;
   std::vector<uint32_t> default_file_crc32c;
-  std::vector<uint32_t> delta_file_crc32c;
   std::map<TableCfKey, LogicalStats> actual_summaries;
   uint64_t selected_entries = 0;
   uint64_t selected_file_count = 0;
@@ -2922,27 +2691,13 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
     }
     s = ValidateFileRangeReference(manifest, file);
     if (!s.ok()) return s;
-    ColumnFamilyHandle* column_family =
-        file.column_family == TableBackupColumnFamily::kDefault ? default_cf
-                                                                : delta_cf;
-    s = VerifyBackupSst(db, column_family, backup_dir, manifest, file);
+    s = VerifyBackupSst(db, default_cf, backup_dir, manifest, file);
     if (!s.ok()) return s;
     CombineStats(file.stats,
                  &actual_summaries[{file.table, file.column_family}]);
-    std::vector<std::string>* files =
-        file.column_family == TableBackupColumnFamily::kDefault ? &default_files
-                                                                : &delta_files;
-    files->push_back(JoinPath(backup_dir, file.relative_path));
-    std::vector<uint64_t>* file_sizes =
-        file.column_family == TableBackupColumnFamily::kDefault
-            ? &default_file_sizes
-            : &delta_file_sizes;
-    std::vector<uint32_t>* file_crc32c =
-        file.column_family == TableBackupColumnFamily::kDefault
-            ? &default_file_crc32c
-            : &delta_file_crc32c;
-    file_sizes->push_back(file.file_size);
-    file_crc32c->push_back(file.file_crc32c);
+    default_files.push_back(JoinPath(backup_dir, file.relative_path));
+    default_file_sizes.push_back(file.file_size);
+    default_file_crc32c.push_back(file.file_crc32c);
     selected_entries += file.stats.entries;
     ++selected_file_count;
   }
@@ -2952,8 +2707,7 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
   // The caller's offline gate is an API prerequisite. This local check is
   // repeated immediately before ingestion so stale/live files and memtable
   // entries fail closed in the phase-1 whole-CF-pristine model.
-  s = CheckRestoreTargetPristine(db, default_cf, delta_cf, require_default,
-                                 require_delta);
+  s = CheckRestoreTargetPristine(db, default_cf);
   if (!s.ok()) return s;
 
   IngestExternalFileOptions ingest_options;
@@ -2977,17 +2731,7 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
     arg.options = ingest_options;
     args.emplace_back(std::move(arg));
   }
-  if (!delta_files.empty()) {
-    IngestExternalFileArg arg;
-    arg.column_family = delta_cf;
-    arg.external_files = std::move(delta_files);
-    arg.expected_file_sizes = std::move(delta_file_sizes);
-    arg.expected_file_crc32c = std::move(delta_file_crc32c);
-    arg.options = ingest_options;
-    arg.options.require_gdct_file_refs =
-        db->GetOptions(delta_cf).delta_options.enable_gdct;
-    args.emplace_back(std::move(arg));
-  }
+
   if (!args.empty()) {
     TEST_SYNC_POINT("TableBackup::Restore:BeforeIngest");
     s = db->IngestExternalFiles(args);
@@ -3083,8 +2827,8 @@ Status NewGaussdbTableBackupReadView(
   return Status::OK();
 }
 
-TableBackupKeyRange MakeDeltaTableBackupRange(uint32_t db_id,
-                                              uint32_t table_id) {
+TableBackupKeyRange MakeDefaultTableBackupRange(uint32_t db_id,
+                                                uint32_t table_id) {
   std::string prefix(2 * sizeof(uint32_t), '\0');
   for (size_t i = 0; i < sizeof(uint32_t); ++i) {
     prefix[i] = static_cast<char>(db_id >> ((sizeof(uint32_t) - i - 1) * 8));
@@ -3107,21 +2851,23 @@ TableBackupKeyRange MakeDeltaTableBackupRange(uint32_t db_id,
   return range;
 }
 
-bool DeltaKeyBelongsToTable(const Slice& key,
-                            const TableBackupTableIdentity& table) {
-  uint32_t db_id = 0;
-  uint32_t table_id = 0;
-  return TryParseDeltaBinaryKeyPrefix(key, &db_id, &table_id, nullptr) &&
-         db_id == table.db_id && table_id == table.table_id;
+namespace {
+uint32_t DecodeBackupBigEndian32(const char* data) {
+  uint32_t value = 0;
+  for (int i = 0; i < 4; ++i) {
+    value = (value << 8) | static_cast<unsigned char>(data[i]);
+  }
+  return value;
 }
+}  // namespace
 
 bool TablePrefixKeyBelongsToTable(
     const Slice& key, const TableBackupTableIdentity& table) {
   constexpr size_t kTablePrefixSize = 2 * sizeof(uint32_t);
   if (key.size() < kTablePrefixSize) return false;
-  const uint32_t db_id = DecodeDeltaBigEndian32(key.data());
+  const uint32_t db_id = DecodeBackupBigEndian32(key.data());
   const uint32_t table_id =
-      DecodeDeltaBigEndian32(key.data() + sizeof(uint32_t));
+      DecodeBackupBigEndian32(key.data() + sizeof(uint32_t));
   return db_id == table.db_id && table_id == table.table_id;
 }
 

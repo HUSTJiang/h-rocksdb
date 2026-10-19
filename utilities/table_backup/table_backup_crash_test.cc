@@ -66,8 +66,7 @@ Status OpenDatabase(const std::string& path, OpenedDb* opened) {
   options.disable_auto_compactions = true;
   options.delta_options.enable_gdct = false;
   const std::vector<ColumnFamilyDescriptor> descriptors{
-      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
-      {"delta", ColumnFamilyOptions(options)}};
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)}};
   return DB::Open(DBOptions(options), path, descriptors, &opened->handles,
                   &opened->db);
 }
@@ -80,7 +79,7 @@ void AppendBigEndian(std::string* key, uint64_t value, int bytes) {
 
 using Records = std::map<std::string, std::string>;
 
-Records ExpectedRecords(size_t cf, bool include_table_b) {
+Records ExpectedRecords(size_t /*cf*/, bool include_table_b) {
   Records records;
   for (const uint32_t table_id : {11U, 22U}) {
     if (table_id == 22 && !include_table_b) continue;
@@ -89,12 +88,9 @@ Records ExpectedRecords(size_t cf, bool include_table_b) {
       AppendBigEndian(&key, 7, 4);
       AppendBigEndian(&key, table_id, 4);
       AppendBigEndian(&key, row, 8);
-      if (cf == 1) {
-        AppendBigEndian(&key, 1, 4);
-        AppendBigEndian(&key, row, 8);
-      }
-      records[key] = std::string(cf == 0 ? "cudesc-" : "delta-") +
-                     std::to_string(table_id) + "-" + std::to_string(row);
+
+      records[key] = std::string("cudesc-") + std::to_string(table_id) + "-" +
+                     std::to_string(row);
     }
   }
   return records;
@@ -102,7 +98,7 @@ Records ExpectedRecords(size_t cf, bool include_table_b) {
 
 Status PopulateSource(OpenedDb* source) {
   WriteBatch batch;
-  for (size_t cf = 0; cf < 2; ++cf) {
+  for (size_t cf = 0; cf < 1; ++cf) {
     for (const auto& entry : ExpectedRecords(cf, true)) {
       Status s = batch.Put(source->handles[cf], entry.first, entry.second);
       if (!s.ok()) return s;
@@ -124,12 +120,10 @@ Status CreateBackup(OpenedDb* source, const std::string& root,
   options.backup_root = root + "/backups";
   options.backup_id = backup_id;
   options.target_sst_size = 1;
-  return TableBackupEngine::CreateForDeltaKeyLayoutTargets(
-      source->db, source->handles[0], source->handles[1], view.get(),
+  return TableBackupEngine::CreateForDefaultTargets(
+      source->db, source->handles[0], view.get(),
       {{TableBackupColumnFamily::kDefault, {7, 11}, "cudesc-11"},
-       {TableBackupColumnFamily::kDefault, {7, 22}, "cudesc-22"},
-       {TableBackupColumnFamily::kDelta, {7, 11}, "delta-11"},
-       {TableBackupColumnFamily::kDelta, {7, 22}, "delta-22"}},
+       {TableBackupColumnFamily::kDefault, {7, 22}, "cudesc-22"}},
       options, result);
 }
 
@@ -138,15 +132,14 @@ TableRestoreOptions RestoreOptions(const std::string& backup_dir,
   TableRestoreOptions options;
   options.backup_dir = backup_dir;
   if (selected_only) {
-    options.targets = {{TableBackupColumnFamily::kDefault, {7, 11}},
-                       {TableBackupColumnFamily::kDelta, {7, 11}}};
+    options.targets = {{TableBackupColumnFamily::kDefault, {7, 11}}};
   }
   return options;
 }
 
 Status CheckDatabase(OpenedDb* target, bool empty,
                      bool include_table_b = false) {
-  for (size_t cf = 0; cf < 2; ++cf) {
+  for (size_t cf = 0; cf < 1; ++cf) {
     const Records expected =
         empty ? Records() : ExpectedRecords(cf, include_table_b);
     auto expected_it = expected.begin();
@@ -157,14 +150,13 @@ Status CheckDatabase(OpenedDb* target, bool empty,
           iterator->key().compare(expected_it->first) != 0 ||
           iterator->value().compare(expected_it->second) != 0) {
         return Status::Corruption("unexpected restored key/value in CF",
-                                  cf == 0 ? "default" : "delta");
+                                  "default");
       }
       ++expected_it;
     }
     if (!iterator->status().ok()) return iterator->status();
     if (expected_it != expected.end()) {
-      return Status::Corruption("missing restored key/value in CF",
-                                cf == 0 ? "default" : "delta");
+      return Status::Corruption("missing restored key/value in CF", "default");
     }
   }
   return Status::OK();
@@ -203,7 +195,7 @@ int RunChild(const std::string& root, const std::string& operation,
     ExitOnError(CreateBackup(&source, root, "interrupted", &result));
   } else {
     ExitOnError(TableBackupEngine::Restore(
-        target.db, target.handles[0], target.handles[1],
+        target.db, target.handles[0],
         RestoreOptions(root + "/backups/interrupted"), nullptr));
   }
   // A release library linked into a debug test, or a misspelled/removed hook,
@@ -289,11 +281,11 @@ class TableBackupCrashTest : public testing::Test {
     ASSERT_OK(OpenDatabase(path, &target));
     TableRestoreResult restored;
     ASSERT_OK(TableBackupEngine::Restore(
-        target.db, target.handles[0], target.handles[1],
-        RestoreOptions(backup_dir, selected_only), &restored));
+        target.db, target.handles[0], RestoreOptions(backup_dir, selected_only),
+        &restored));
     ASSERT_EQ(restored.table_count, selected_only ? 1U : 2U);
-    ASSERT_EQ(restored.column_family_count, 2U);
-    ASSERT_EQ(restored.entry_count, selected_only ? 6U : 12U);
+    ASSERT_EQ(restored.column_family_count, 1U);
+    ASSERT_EQ(restored.entry_count, selected_only ? 3U : 6U);
     ASSERT_OK(CheckDatabase(&target, false, !selected_only));
     target.Close();
     ASSERT_OK(OpenDatabase(path, &target));
@@ -319,7 +311,7 @@ class TableBackupCrashTest : public testing::Test {
     ASSERT_OK(OpenDatabase(root_ + "/rejected-target", &rejected_target));
     const Status restore = TableBackupEngine::Restore(
         rejected_target.db, rejected_target.handles[0],
-        rejected_target.handles[1], RestoreOptions(staging_dir), nullptr);
+        RestoreOptions(staging_dir), nullptr);
     ASSERT_TRUE(restore.IsInvalidArgument()) << restore.ToString();
     ASSERT_OK(CheckDatabase(&rejected_target, true));
     rejected_target.Close();
@@ -364,12 +356,10 @@ class TableBackupCrashTest : public testing::Test {
     const std::string final_dir = root_ + "/backups/interrupted";
     OpenedDb target;
     ASSERT_OK(OpenDatabase(root_ + "/target", &target));
-    // A restored CF must never appear without the other selected CF. Do a
-    // whole-CF comparison, so unselected table B is also proven absent.
+    // Compare the whole default CF; unselected table B must also be absent.
     ASSERT_OK(CheckDatabase(&target, !committed_before_exit));
     const Status retry = TableBackupEngine::Restore(
-        target.db, target.handles[0], target.handles[1],
-        RestoreOptions(final_dir), nullptr);
+        target.db, target.handles[0], RestoreOptions(final_dir), nullptr);
     if (committed_before_exit) {
       // This is intentionally not an idempotent-replay success contract.
       ASSERT_TRUE(retry.IsInvalidArgument()) << retry.ToString();
@@ -407,29 +397,19 @@ TEST_F(TableBackupCrashTest, ExitBeforeIngestReopensEmptyAndCanRetry) {
   CheckInterruptedRestore("TableBackup::Restore:BeforeIngest", false);
 }
 
-TEST_F(TableBackupCrashTest, ExitAfterIngestReopensBothCfsAndRejectsReplay) {
+TEST_F(TableBackupCrashTest, ExitAfterIngestReopensDefaultAndRejectsReplay) {
   // No returned success record is necessary to observe the completed ingest.
   CheckInterruptedRestore("TableBackup::Restore:AfterIngest", true);
 }
 
-TEST_F(TableBackupCrashTest, ExitBetweenCfPrepareJobsReopensEmptyAndCanRetry) {
-  // IngestExternalFiles prepares args[1..n-1] before args[0]. Here the delta
-  // files have been prepared/copied into the DB, but default has not. Neither
-  // CF has entered the MANIFEST group. Uncommitted files must not become data
-  // merely because the process exited before Prepare/Cleanup could finish.
+TEST_F(TableBackupCrashTest, ExitBeforePrepareReopensEmptyAndCanRetry) {
   CheckInterruptedRestore("DBImpl::IngestExternalFiles:BeforeLastJobPrepare:0",
                           false);
 }
 
-TEST_F(TableBackupCrashTest,
-       ExitAfterFirstCfSuperVersionRecoversBothCfsAndRejectsReplay) {
-  // LogAndApply already committed both CF edits as one MANIFEST atomic group.
-  // Only default's in-memory SuperVersion has been installed at this point;
-  // recovery must reconstruct delta from the same committed group as well.
-  // This is a process interruption after a complete MANIFEST commit, not a
-  // simulation of torn MANIFEST writes, filesystem rollback, or power loss.
-  CheckInterruptedRestore("DBImpl::IngestExternalFiles:InstallSVForFirstCF:0",
-                          true);
+TEST_F(TableBackupCrashTest, ExitAfterPreparationReopensEmptyAndCanRetry) {
+  // Private files have been prepared, but no MANIFEST installation ran yet.
+  CheckInterruptedRestore("DBImpl::IngestExternalFiles:BeforeJobsRun:0", false);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

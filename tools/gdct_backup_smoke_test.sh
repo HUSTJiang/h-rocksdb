@@ -83,7 +83,7 @@ common_args=(
 )
 backup_args=(
   --backup_mode=local
-  --backup_cf=delta
+  --backup_cf=default
   --backup_tables=41,43
   --backup_reference_max_bytes=67108864
   --backup_drain_timeout_ms=5000
@@ -155,7 +155,7 @@ check(result.get("backup_cf") == expected_cf, "selected CF mismatch")
 check(result.get("backup_tables") == expected_tables, "selected table IDs mismatch")
 selected_tables = (result["table_count"] if expected_tables == "all"
                    else len(expected_tables.split(",")))
-selected_cfs = 2 if expected_cf == "both" else 1
+selected_cfs = 1
 check(result.get("backup_target_count") == selected_tables * selected_cfs,
       "physical target count differs from the requested table/CF selection")
 check(result.get("backup_restore_cf") == expected_restore_cf,
@@ -164,7 +164,7 @@ check(result.get("backup_restore_tables") == expected_restore_tables,
       "restore table selection mismatch")
 restore_tables = (selected_tables if expected_restore_tables == "all"
                   else len(expected_restore_tables.split(",")))
-restore_cfs = 2 if expected_restore_cf == "both" else 1
+restore_cfs = 1
 check(result.get("backup_restore_target_count") == restore_tables * restore_cfs,
       "restored physical targets differ from the second selection")
 check(result.get("backup_restore_entry_count") == result.get("backup_restore_reference_entries"),
@@ -233,9 +233,9 @@ for flag in ("backup_requested", "backup_triggered", "backup_verified"):
     check(result.get(flag) is True, flag + " must be true")
 check(result.get("backup_status") == "OK", "empty backup/restore failed")
 check(result.get("backup_mode") == expected_mode, "protection mode mismatch")
-check(result.get("backup_cf") == "both", "backup must cover both CFs")
+check(result.get("backup_cf") == "default", "backup must cover default only")
 check(result.get("backup_tables") == expected_tables, "backup selection mismatch")
-check(result.get("backup_restore_cf") == "both", "restore must cover both CFs")
+check(result.get("backup_restore_cf") == "default", "restore must cover default only")
 check(result.get("backup_restore_tables") == "43", "must restore the last table")
 check(result.get("table_count") == result.get("non_empty_table_count") == 3,
       "all three configured tables must receive real business work")
@@ -253,19 +253,19 @@ check(0 < result.get("backup_trigger_inserted_rows", 0) <= 8 * 512,
       "request must follow first-table writes, before table 43 starts")
 for field in ("backup_snapshot_sequence", "backup_snapshot_csn", "backup_snapshot_xmin"):
     check(result.get(field, 0) > 0, field + " must be positive")
-check(result.get("backup_restore_target_count") == 2,
-      "empty table must still record two restored physical targets")
+check(result.get("backup_restore_target_count") == 1,
+      "empty table must still record one restored physical target")
 for field in ("backup_restore_reference_entries", "backup_restore_reference_bytes",
               "backup_restore_entry_count", "backup_restore_file_count"):
     check(result.get(field) == 0, field + " must be zero for empty table 43")
 check(result.get("backup_entry_count") == result.get("backup_reference_entries"),
       "full backup entry count differs from its reference")
 if expected_tables == "all":
-    check(result.get("backup_target_count") == 6, "all backup must record six targets")
+    check(result.get("backup_target_count") == 3, "all backup must record three targets")
     check(result.get("backup_entry_count", 0) > 0 and result.get("backup_file_count", 0) > 0,
           "empty subset must come from an otherwise nonempty backup")
 else:
-    check(result.get("backup_target_count") == 2, "empty backup must record two targets")
+    check(result.get("backup_target_count") == 1, "empty backup must record one target")
     for field in ("backup_entry_count", "backup_reference_entries",
                   "backup_reference_bytes", "backup_file_count"):
         check(result.get(field) == 0, field + " must be zero for an entirely empty backup")
@@ -288,7 +288,7 @@ run_success() {
   local selected_cf=$2
   local selector=$3
   shift 3
-  new_case "${protection}_${selected_cf}_auto"
+  new_case "${protection}_${selected_cf}_${selector//,/_}_auto"
   if ! run_benchmark "${backup_args[@]}" \
       "--backup_mode=$protection" "--backup_cf=$selected_cf" \
       "--backup_tables=$selector" --backup_cudesc=true \
@@ -302,25 +302,22 @@ run_success() {
 # The simulator compares every restored KV with its separately scanned request
 # snapshot, including the absence of unselected tables and column families.
 for protection in local upstream; do
-  run_success "$protection" delta 41,43
   run_success "$protection" default 41,43
-  run_success "$protection" both all
+  run_success "$protection" default all
 done
 
-# Back up A/B/C in both CFs, then independently select only B for restore.
-# A longer workload/delay leaves completed CUIDs with stable late-writer rows,
-# so delta-only subset verification exercises actual SST data, not emptiness.
+# Back up default A/B/C, then independently restore only B.
 for protection in local upstream; do
-  for restore_cf in both default delta; do
+  for restore_cf in default; do
     new_case "${protection}_restore_${restore_cf}_subset"
     if ! run_benchmark "${backup_args[@]}" \
-        "--backup_mode=$protection" --backup_cf=both --backup_tables=all \
+        "--backup_mode=$protection" --backup_cf=default --backup_tables=all \
         --backup_cudesc=true --cuid_count=48 --backup_after_ms=300 \
         --backup_jitter_ms=10 --backup_seed=7 \
         "--restore_cf=$restore_cf" --restore_tables=42; then
       fail_case 'second-stage subset restore failed or timed out'
     fi
-    check_success_json "$protection" both all "$restore_cf" 42 || \
+    check_success_json "$protection" default all "$restore_cf" 42 || \
       fail_case 'invalid subset restore result JSON'
     pass_case
   done
@@ -334,9 +331,9 @@ for protection in local upstream; do
   for selector in all 43; do
     new_case "${protection}_empty_restore_from_${selector}"
     if ! run_benchmark "${backup_args[@]}" \
-        "--backup_mode=$protection" --backup_cf=both "--backup_tables=$selector" \
+        "--backup_mode=$protection" --backup_cf=default "--backup_tables=$selector" \
         --backup_cudesc=true --active_table_count=1 --cuid_count=24 \
-        --backup_after_ms=1 --restore_cf=both --restore_tables=43; then
+        --backup_after_ms=1 --restore_cf=default --restore_tables=43; then
       fail_case 'empty-boundary backup/restore failed or timed out'
     fi
     check_empty_json "$protection" "$selector" || fail_case 'invalid empty-boundary result JSON'
@@ -348,24 +345,24 @@ done
 # force flush/compaction activity. These are correctness checks, not benchmarks
 # of production GaussDB's reader registry or GDCT background pruning.
 for protection in local upstream; do
-  new_case "${protection}_both_scanners"
+  new_case "${protection}_default_scanners"
   if ! run_benchmark "${backup_args[@]}" \
-      "--backup_mode=$protection" --backup_cf=both --backup_tables=all \
+      "--backup_mode=$protection" --backup_cf=default --backup_tables=all \
       --backup_cudesc=true --backup_after_ms=100 --backup_jitter_ms=10 \
       --backup_seed=7 --scan_threads=2 --scans_per_cuid=4 \
       --write_buffer_size=65536 --target_file_size_base=65536; then
     fail_case 'scanner/flush workload failed or timed out'
   fi
-  check_success_json "$protection" both all || fail_case 'invalid scanner result JSON'
+  check_success_json "$protection" default all || fail_case 'invalid scanner result JSON'
   pass_case
 done
 
 # Create the request only after the benchmark has announced that its runtime
 # requester is ready. A larger workload keeps this test independent of startup
 # duration; no startup Snapshot or preexisting request is accepted.
-new_case upstream_both_manual
+new_case upstream_default_manual
 trigger_file="$case_dir/request.backup"
-merge_benchmark_args "${backup_args[@]}" --backup_mode=upstream --backup_cf=both \
+merge_benchmark_args "${backup_args[@]}" --backup_mode=upstream --backup_cf=default \
   --backup_tables=41,43 --backup_cudesc=true --cuid_count=96 \
   "--backup_trigger_file=$trigger_file"
 timeout --signal=TERM --kill-after=5s "${case_timeout}s" \
@@ -385,7 +382,7 @@ if ! wait "$running_pid"; then
   fail_case 'manual request failed or timed out'
 fi
 running_pid=
-check_success_json upstream both 41,43 || fail_case 'invalid manual-request result JSON'
+check_success_json upstream default 41,43 || fail_case 'invalid manual-request result JSON'
 pass_case
 
 new_case backup_off
@@ -443,6 +440,9 @@ run_invalid() {
 
 run_invalid protection --backup_mode=invalid
 run_invalid column_family --backup_cf=invalid
+run_invalid backup_delta --backup_cf=delta
+run_invalid backup_index --backup_cf=index
+run_invalid backup_both --backup_cf=both
 run_invalid missing_column_family --backup_cf=
 run_invalid empty_tables --backup_tables=
 run_invalid duplicate_tables --backup_tables=41,41
@@ -468,7 +468,9 @@ run_invalid conflicting_trigger --backup_after_ms=20 \
   "--backup_trigger_file=$smoke_root/unused-request"
 run_invalid restore_cf --restore_cf=invalid
 run_invalid empty_restore_cf --restore_cf=
-run_invalid unbacked_restore_cf --restore_cf=default
+run_invalid unsupported_restore_delta --restore_cf=delta
+run_invalid unsupported_restore_index --restore_cf=index
+run_invalid unsupported_restore_both --restore_cf=both
 run_invalid empty_restore_tables --restore_tables=
 run_invalid duplicate_restore_tables --restore_tables=41,41
 run_invalid unbacked_restore_table --restore_tables=42

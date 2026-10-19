@@ -777,9 +777,10 @@ Iterator* GaussdbTxnDB::NewBackupIterator(const ReadOptions& options,
   if (!s.ok()) {
     return NewErrorIterator(s);
   }
-  if (column_family == nullptr) {
-    return NewErrorIterator(
-        Status::InvalidArgument("backup column family is null"));
+  if (column_family == nullptr ||
+      column_family->GetName() != kDefaultColumnFamilyName) {
+    return NewErrorIterator(Status::InvalidArgument(
+        "table backup supports only the default column family"));
   }
 
   ReadOptions options_cpy = options;
