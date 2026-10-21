@@ -615,7 +615,7 @@ class DBImpl : public DB {
   SystemClock* GetSystemClock() const;
 
   HotspotManager* GetHotspotManager() const {
-    return hotspot_manager_.get();
+    return hotspot_manager_.load(std::memory_order_acquire);
   }
   Status ApplyGDCTManifestEdit(ColumnFamilyData* cfd, VersionEdit* edit);
 
@@ -1490,7 +1490,8 @@ class DBImpl : public DB {
   Env* const env_;
   std::shared_ptr<IOTracer> io_tracer_;
   const ImmutableDBOptions immutable_db_options_;
-  std::shared_ptr<HotspotManager> hotspot_manager_;
+  // Owned by immutable_db_options_; published once and kept alive until close.
+  std::atomic<HotspotManager*> hotspot_manager_{nullptr};
   FileSystemPtr fs_;
   MutableDBOptions mutable_db_options_;
   Statistics* stats_;

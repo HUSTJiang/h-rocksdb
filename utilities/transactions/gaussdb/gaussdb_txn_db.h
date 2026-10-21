@@ -245,6 +245,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   std::function<Xid()> get_oldest_xid_callback_;
 
  private:
+  void OnColumnFamilyCreated(ColumnFamilyHandle* handle) override;
+
   friend class GaussdbTxnCommitPreReleaseCallback;
   friend class GaussdbTxnWritePreReleaseCallback;
   friend class GaussdbTxnSnapshotChecker;

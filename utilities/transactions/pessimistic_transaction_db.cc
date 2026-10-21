@@ -394,6 +394,7 @@ Status PessimisticTransactionDB::CreateColumnFamily(
   if (s.ok()) {
     lock_manager_->AddColumnFamily(*handle);
     UpdateCFComparatorMap(*handle);
+    OnColumnFamilyCreated(*handle);
   }
 
   return s;
@@ -415,6 +416,7 @@ Status PessimisticTransactionDB::CreateColumnFamilies(
     for (auto* handle : *handles) {
       lock_manager_->AddColumnFamily(handle);
       UpdateCFComparatorMap(handle);
+      OnColumnFamilyCreated(handle);
     }
   }
 
@@ -438,6 +440,7 @@ Status PessimisticTransactionDB::CreateColumnFamilies(
     for (auto* handle : *handles) {
       lock_manager_->AddColumnFamily(handle);
       UpdateCFComparatorMap(handle);
+      OnColumnFamilyCreated(handle);
     }
   }
 

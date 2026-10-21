@@ -296,22 +296,23 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
 
 void DBImpl::InitializeHotspotManager() {
   mutex_.AssertHeld();
-  if (hotspot_manager_ != nullptr) {
+  if (GetHotspotManager() != nullptr) {
     return;
   }
 
   for (auto* cfd : *versions_->GetColumnFamilySet()) {
-    if (!cfd->IsGDCTEnabled()) {
+    if (cfd->IsDropped() || !cfd->IsGDCTEnabled()) {
       continue;
     }
 
     const std::string data_dir = dbname_ + "/hotspot_data";
-    hotspot_manager_ = std::make_shared<HotspotManager>(
+    auto manager = std::make_shared<HotspotManager>(
         immutable_db_options_, cfd->ioptions()->delta_options, data_dir,
         cfd->GetName(), &cfd->internal_comparator());
-    immutable_db_options_.hotspot_manager = hotspot_manager_;
-    hotspot_manager_->SetScheduleDeltaWorkCallback(
-        [this]() { RequestDeltaWork(); });
+    manager->SetScheduleDeltaWorkCallback([this]() { RequestDeltaWork(); });
+    std::atomic_store_explicit(&immutable_db_options_.hotspot_manager, manager,
+                               std::memory_order_release);
+    hotspot_manager_.store(manager.get(), std::memory_order_release);
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Initialized GDCT HotspotManager for column family %s",
                    cfd->GetName().c_str());
@@ -357,9 +358,10 @@ void DBImpl::BGWorkDeltaRequest(void* arg) {
 
 void DBImpl::MaybeScheduleDeltaWork() {
   mutex_.AssertHeld();
+  auto* manager = GetHotspotManager();
   if (shutting_down_.load(std::memory_order_acquire) ||
-      bg_delta_scheduled_ > 0 || hotspot_manager_ == nullptr ||
-      !hotspot_manager_->HasPendingGDCTFlush()) {
+      bg_delta_scheduled_ > 0 || manager == nullptr ||
+      !manager->HasPendingGDCTFlush()) {
     return;
   }
 
@@ -398,9 +400,9 @@ void DBImpl::BackgroundDeltaRequest() {
 
 void DBImpl::BackgroundDeltaWork() {
   TEST_SYNC_POINT("DBImpl::BackgroundDeltaWork:Start");
-  if (!shutting_down_.load(std::memory_order_acquire) &&
-      hotspot_manager_ != nullptr) {
-    hotspot_manager_->PruneObsoleteBarriersIfNeeded();
+  auto* manager = GetHotspotManager();
+  if (!shutting_down_.load(std::memory_order_acquire) && manager != nullptr) {
+    manager->PruneObsoleteBarriersIfNeeded();
   }
 
   InstrumentedMutexLock lock(&mutex_);
@@ -721,9 +723,9 @@ Status DBImpl::CloseHelper() {
     cfd->UnrefAndTryDelete();
   }
 
-  if (hotspot_manager_ != nullptr) {
+  if (auto* manager = GetHotspotManager()) {
     mutex_.Unlock();
-    Status status = hotspot_manager_->CheckpointBarrierStateToManifest(this);
+    Status status = manager->CheckpointBarrierStateToManifest(this);
     mutex_.Lock();
     if (!status.ok() && ret.ok()) {
       ret = status;
@@ -1932,8 +1934,7 @@ void DBImpl::BackgroundCallPurge() {
     Status status =
         DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
     if (status.ok() && type == kTableFile && !gdct_cuid_blob.empty()) {
-      HotspotManager* hotspot_manager =
-          immutable_db_options_.hotspot_manager.get();
+      HotspotManager* hotspot_manager = GetHotspotManager();
       if (hotspot_manager != nullptr) {
         hotspot_manager->RemoveSSTFromGDCT(number, gdct_cuid_blob);
       }
@@ -2193,9 +2194,10 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
       get_impl_options.column_family);
   auto cfd = cfh->cfd();
+  auto* hotspot_manager = GetHotspotManager();
   const bool use_gdct_visibility =
-      get_impl_options.get_value && hotspot_manager_ != nullptr &&
-      hotspot_manager_->IsDeltaColumnFamily(cfd->GetName());
+      get_impl_options.get_value && hotspot_manager != nullptr &&
+      hotspot_manager->IsDeltaColumnFamily(cfd->GetName());
 
   if (tracer_) {
     // TODO: This mutex should be removed later, to improve performance when
@@ -2463,7 +2465,7 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
     // with the barrier's CSN rules before exposing it to the caller.
     if (s.ok() && use_gdct_visibility && lookup_seq != nullptr &&
         *lookup_seq != kMaxSequenceNumber &&
-        hotspot_manager_->ShouldHideForRead(
+        hotspot_manager->ShouldHideForRead(
             key, *lookup_seq,
             static_cast<uint64_t>(read_options.snapshot_csn))) {
       if (get_impl_options.timestamp != nullptr) {
@@ -3413,6 +3415,12 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
       }
 
       cfd->set_initialized();
+
+      // A new delta CF did not exist during Recover(). Install its runtime
+      // before exposing the handle, including create_missing_column_families.
+      if (cfd->IsGDCTEnabled()) {
+        InitializeHotspotManager();
+      }
 
       *handle = new ColumnFamilyHandleImpl(cfd, this, &mutex_);
       ROCKS_LOG_INFO(immutable_db_options_.info_log,

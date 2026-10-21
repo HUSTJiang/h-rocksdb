@@ -181,6 +181,9 @@ class PessimisticTransactionDB : public TransactionDB {
                                      timestamped_snapshots) const override;
 
  protected:
+  // Runs after registering a newly created CF, under column_family_mutex_.
+  virtual void OnColumnFamilyCreated(ColumnFamilyHandle* /*handle*/) {}
+
   DBImpl* db_impl_;
   std::shared_ptr<Logger> info_log_;
   const TransactionDBOptions txn_db_options_;

@@ -445,14 +445,14 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
                               or new level 0 file path to write to manifest. */);
   }
 
+  auto* hotspot_manager = db_options_.GetHotspotManager();
   if (s.ok() && write_manifest_ && meta_.fd.GetFileSize() > 0 &&
-      db_options_.hotspot_manager != nullptr &&
-      db_options_.hotspot_manager->IsDeltaColumnFamily(cfd_->GetName())) {
+      hotspot_manager != nullptr &&
+      hotspot_manager->IsDeltaColumnFamily(cfd_->GetName())) {
     const auto it = table_properties_.user_collected_properties.find(
         kGDCTCUIDsPropertyKey);
     if (it != table_properties_.user_collected_properties.end()) {
-      db_options_.hotspot_manager->ApplyNewSSTToGDCT(meta_.fd.GetNumber(),
-                                                      it->second);
+      hotspot_manager->ApplyNewSSTToGDCT(meta_.fd.GetNumber(), it->second);
     }
   }
 

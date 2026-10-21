@@ -120,41 +120,83 @@ class GDCTTxnTest : public TransactionTestBase {
   }
 
  protected:
-  void ReopenWithDeltaColumnFamily() {
-    for (auto* handle : handles_) {
-      delete handle;
-    }
-    handles_.clear();
+  enum class DeltaCreationMode { kOpen, kSingle, kNames, kDescriptors };
 
-    delete db;
-    db = nullptr;
-    EXPECT_OK(DestroyDB(dbname, options));
+  void ReopenWithDeltaColumnFamily(
+      DeltaCreationMode mode = DeltaCreationMode::kOpen) {
+    CloseDBNoDelete();
+    ASSERT_OK(DestroyDB(dbname, options));
     CleanupHotspotDataDir();
 
-    Options bootstrap_options = options;
-    bootstrap_options.create_missing_column_families = true;
-    ASSERT_OK(TransactionDB::Open(bootstrap_options, txn_db_options, dbname,
-                                  &db));
-
-    ColumnFamilyHandle* created_delta_cf = nullptr;
-    ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "delta",
-                                     &created_delta_cf));
-    delete created_delta_cf;
-
-    delete db;
-    db = nullptr;
-    env->AssertNoOpenFile();
-    env->DropUnsyncedFileData();
-    env->ResetState();
-
+    Options open_options = options;
+    open_options.create_missing_column_families = true;
     std::vector<ColumnFamilyDescriptor> cfs;
     cfs.emplace_back(kDefaultColumnFamilyName, ColumnFamilyOptions(options));
-    cfs.emplace_back("delta", ColumnFamilyOptions(options));
-
-    ASSERT_OK(TransactionDB::Open(options, txn_db_options, dbname, cfs,
+    if (mode == DeltaCreationMode::kOpen) {
+      cfs.emplace_back("delta", ColumnFamilyOptions(options));
+    }
+    ASSERT_OK(TransactionDB::Open(open_options, txn_db_options, dbname, cfs,
                                   &handles_, &db));
+    if (mode != DeltaCreationMode::kOpen) {
+      ASSERT_EQ(GetHotspotManager(), nullptr);
+      std::vector<ColumnFamilyHandle*> created;
+      if (mode == DeltaCreationMode::kSingle) {
+        ColumnFamilyHandle* handle = nullptr;
+        ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "delta",
+                                         &handle));
+        created.push_back(handle);
+      } else if (mode == DeltaCreationMode::kNames) {
+        ASSERT_OK(db->CreateColumnFamilies(ColumnFamilyOptions(options),
+                                           {"delta"}, &created));
+      } else {
+        ASSERT_OK(db->CreateColumnFamilies(
+            {{"delta", ColumnFamilyOptions(options)}}, &created));
+      }
+      handles_.insert(handles_.end(), created.begin(), created.end());
+    }
     ASSERT_EQ(handles_.size(), 2U);
     delta_cf_ = handles_[1];
+  }
+
+  void VerifyFreshDeltaWorkload() {
+    auto* manager = GetHotspotManager();
+    ASSERT_NE(manager, nullptr);
+    ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+    const std::string row1 = MakeDeltaKey(1, 1, 900, 1, 1);
+    const std::string row2 = MakeDeltaKey(1, 1, 900, 2, 1);
+    ASSERT_NE(CommitBaselineValue(row1, "row1", 100), kInvalidCsn);
+    ASSERT_NE(CommitBaselineValue(row2, "row2", 101), kInvalidCsn);
+    FlushDeltaCF();
+    ASSERT_GT(manager->GetDeleteTable().GetRefCount(ExtractGDCTKeyOrDie(row1)),
+              0);
+
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(102));
+    ASSERT_OK(TxnSetSnapshot(txn.get()));
+    SimulateMergeScanBarrier(txn.get());
+    ASSERT_OK(txn->Delete(delta_cf_, row1));
+    ASSERT_OK(txn->Delete(delta_cf_, row2));
+    CommitSequenceNumber merge_csn = kInvalidCsn;
+    ASSERT_OK(TxnCommit(txn.get(), &merge_csn));
+    txn.reset();
+    oldest_xid_getter_.RefreshOldestXid(103);
+
+    const auto stats = manager->GetRuntimeStats();
+    EXPECT_EQ(stats.gdct_delete_fast_path_rows, 2U);
+    EXPECT_EQ(stats.gdct_delete_fast_path_markers, 1U);
+    EXPECT_EQ(stats.gdct_intercepted_delete_records, 1U);
+    EXPECT_EQ(stats.gdct_committed_barriers, 1U);
+    ExpectReadValueAt(merge_csn, row1, "row1");
+    ExpectNotFoundAt(GetCurrentCsn(), row1);
+    ExpectNotFoundAt(GetCurrentCsn(), row2);
+
+    // Creating another CF must not reload or clear the active GDCT state.
+    ColumnFamilyHandle* other = nullptr;
+    ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "other",
+                                     &other));
+    handles_.push_back(other);
+    EXPECT_EQ(GetHotspotManager(), manager);
+    EXPECT_EQ(manager->GetDeleteTable().GetAllCommittedBarriers().size(), 1U);
+    ExpectNotFoundAt(GetCurrentCsn(), row1);
   }
 
   void ReopenWithDeltaColumnFamilyNoDelete(
@@ -760,6 +802,29 @@ TEST(GlobalDeleteCountTableTest, RollbackClearsPendingButKeepsFileRefs) {
 
   table.UntrackFiles(key, {44});
   EXPECT_FALSE(table.IsTracked(key));
+}
+
+TEST_F(GDCTTxnTest, NewDatabaseInitializesDeltaRuntimeWithoutReopen) {
+  VerifyFreshDeltaWorkload();
+}
+
+TEST_F(GDCTTxnTest, CreateDeltaColumnFamilyInitializesRuntimeWithoutReopen) {
+  for (const auto mode : {DeltaCreationMode::kSingle, DeltaCreationMode::kNames,
+                          DeltaCreationMode::kDescriptors}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    ReopenWithDeltaColumnFamily(mode);
+    VerifyFreshDeltaWorkload();
+  }
+}
+
+TEST_F(GDCTTxnTest, NewDatabaseRespectsDisabledGDCT) {
+  options.delta_options.enable_gdct = false;
+  ReopenWithDeltaColumnFamily();
+  ASSERT_EQ(GetHotspotManager(), nullptr);
+  ASSERT_EQ(GetDeltaColumnFamilyData()->gdct_manifest_table(), nullptr);
+  ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+  ASSERT_NE(CommitBaselineValue(MakeDeltaKey(1, 1, 901, 1, 1), "row", 100),
+            kInvalidCsn);
 }
 
 TEST_F(GDCTTxnTest, PendingBarrierDoesNotHideSelfPointReadBeforeCommit) {

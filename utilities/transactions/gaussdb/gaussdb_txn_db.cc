@@ -257,6 +257,15 @@ Status GaussdbTxnDB::RecoverTxnsFromTwoPhaseFiles(
   return s;
 }
 
+void GaussdbTxnDB::OnColumnFamilyCreated(ColumnFamilyHandle* handle) {
+  auto* manager = db_impl_->GetHotspotManager();
+  if (manager != nullptr && manager->IsDeltaColumnFamily(handle->GetName())) {
+    // Initialize() ran before this CF existed. Attach the transaction/CSNLog
+    // context now, before the caller can start using the new delta handle.
+    manager->SetGaussdbTxnDB(this);
+  }
+}
+
 Status GaussdbTxnDB::Initialize(
     const std::vector<size_t>& compaction_enabled_cf_indices,
     const std::vector<ColumnFamilyHandle*>& handles) {
