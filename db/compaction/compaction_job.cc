@@ -1262,7 +1262,7 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   const SequenceNumber job_snapshot_seq =
       job_context_ ? job_context_->GetJobSnapshotSequence()
                    : kMaxSequenceNumber;
-  HotspotManager* hotspot_manager = db_options_.hotspot_manager.get();
+  HotspotManager* hotspot_manager = db_options_.GetHotspotManager();
   const bool enable_gdct_compaction_drop =
       hotspot_manager != nullptr &&
       hotspot_manager->IsDeltaColumnFamily(cfd->GetName());
@@ -1800,7 +1800,7 @@ Status CompactionJob::InstallCompactionResults(
   if (!s.ok()) {
     return s;
   }
-  if (auto* hotspot_manager = db_options_.hotspot_manager.get()) {
+  if (auto* hotspot_manager = db_options_.GetHotspotManager()) {
     if (hotspot_manager->IsDeltaColumnFamily(
             compaction->column_family_data()->GetName())) {
       for (const auto& [file_id, cuid_blob] : gdct_added_ssts) {

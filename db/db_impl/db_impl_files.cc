@@ -694,8 +694,7 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
       Status status =
           DeleteObsoleteFileImpl(state.job_id, fname, dir_to_sync, type, number);
       if (status.ok() && type == kTableFile && !gdct_cuid_blob.empty()) {
-        HotspotManager* hotspot_manager =
-            immutable_db_options_.hotspot_manager.get();
+        HotspotManager* hotspot_manager = GetHotspotManager();
         if (hotspot_manager != nullptr) {
           hotspot_manager->RemoveSSTFromGDCT(number, gdct_cuid_blob);
         }

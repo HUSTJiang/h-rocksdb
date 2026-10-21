@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -116,8 +118,14 @@ struct ImmutableDBOptions {
   bool init_manifest_writer_when_new_db;
   bool skip_delete_obsolete_files_on_db_open;
 
-  // Runtime-only Delta extension, installed by DBImpl after recovery.
+  // Runtime-only Delta extension, installed once before log replay or when
+  // delta is first created. Background jobs can read it during CF creation.
   mutable std::shared_ptr<HotspotManager> hotspot_manager;
+
+  HotspotManager* GetHotspotManager() const {
+    return std::atomic_load_explicit(&hotspot_manager,
+                                     std::memory_order_acquire).get();
+  }
 
   bool IsWalDirSameAsDBPath() const;
   bool IsWalDirSameAsDBPath(const std::string& path) const;

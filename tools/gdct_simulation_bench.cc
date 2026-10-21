@@ -1746,16 +1746,8 @@ void OpenDB(const SimConfig& config, const std::string& mode,
     return;
   }
 
-  RequireOk(TransactionDB::Open(ctx->options, ctx->txn_db_options, db_path,
-                                &ctx->db), "open bootstrap");
-  ColumnFamilyHandle* cf = nullptr;
   ColumnFamilyOptions delta_cf_options =
       DeltaColumnFamilyOptionsForMode(ctx->options, config, mode);
-  RequireOk(ctx->db->CreateColumnFamily(delta_cf_options, cf_name, &cf),
-            "create delta CF");
-  delete cf;
-  delete ctx->db;
-  ctx->db = nullptr;
 
   std::vector<ColumnFamilyDescriptor> cfs;
   cfs.emplace_back(kDefaultColumnFamilyName, ColumnFamilyOptions(ctx->options));
@@ -1768,6 +1760,10 @@ void OpenDB(const SimConfig& config, const std::string& mode,
 
   auto* db_impl = static_cast<DBImpl*>(ctx->db->GetRootDB());
   auto* hotspot_mgr = db_impl == nullptr ? nullptr : db_impl->GetHotspotManager();
+  if (delta_cf_options.delta_options.enable_gdct && hotspot_mgr == nullptr) {
+    RequireOk(Status::Corruption("GDCT runtime missing after opening delta CF"),
+              "initialize delta runtime");
+  }
   if (hotspot_mgr != nullptr) {
     // TODO(delta-bench): Restore production background Delta work once this
     // harness measures the full GDCT/file-ref lifecycle. Keeping the reference
