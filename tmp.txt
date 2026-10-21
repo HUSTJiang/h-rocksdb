@@ -1,650 +1,1155 @@
-diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 58a14de2d3..bc4e870019 100644
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -985,7 +985,8 @@ set(SOURCES
-         utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
-         utilities/transactions/gaussdb/backup/backup_manifest_applyer.cc
-         utilities/transactions/gaussdb/backup/backup_manifest_handler.cc
--        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc)
-+        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
-+        utilities/transactions/gaussdb/gaussdb_ldb_helper.cc)
+#include "pgstat_report.h"
+#include "access/rocksdb/clsm.h"
+#include "access/rocksdb/clsmelastic.h"
+#include "access/rocksdb/kvstore/kv_store_mgr.h"
+#include "pgxc/pgxc.h"
+#include "pgxc/pgxc_bucket_dispatcher.h"
+#include "rocksdb/env.h"
+#include "storage/lwlock.h"
+#include "utils/atomic.h"
+#include "rocksdb/gaussdb/xlog.h"
+#include "rocksdb/gaussdb/thread_cleanup.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+
+KVStoreManager* KVStoreManager::GetInstance(bool needLock)
+{
+    /*
+     * Locks are only acquired when there is a need to modify rocksdb.
+     * Therefore, it is necessary to determine whether to acquire the lock based on the calling context;
+     * by default, no lock is acquired.
+     */
+    if (needLock) {
+        pg_shared_lock_for_lsm_dilatation();
+    }
+
+    if (g_KVStoreContext == NULL) {
+        g_KVStoreContext = AllocSetContextCreate(ProcessMemoryContext, "KVStoreContext", ALLOCSET_DEFAULT_MINSIZE,
+                                                ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE, SHARED_CONTEXT);
+    }
+    AutoContextSwitch contextSwitcher(g_KVStoreContext);
+    static KVStoreManager kvStoreMgr;
+    return &kvStoreMgr;
+}
+
+KVStoreManager::KVStoreManager()
+{
+    InitKvStateMap();
+    if (m_kvStoreMap == nullptr) {
+        m_kvStoreMap = PallocNew<unordered_map_mc<KVStoreID, KVStore *>>();
+        m_kvStoreMap->init(MAX_KVSTORE_NUM);
+    }
+}
+
+KVStoreManager::~KVStoreManager()
+{
+    {
+        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
+        m_kvStoreMap->clear();
+    }
+
+    PFreeDelete(m_kvStoreMap);
+    m_kvStoreMap = nullptr;
+
+    if (g_KVStoreContext != NULL) {
+        MemoryContextDelete(g_KVStoreContext);
+        g_KVStoreContext = NULL;
+    }
+}
+
+ErrorCode KVStoreManager::InitKVStore(const KVStartOption &startOption)
+{
+    KVStartOption opt = startOption;
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = NULL;
+    MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
+    char *path = GetKvPath();
+    opt.path = path;
+    char *infoLogPrefix = GetKvInfoLogPrefix();
+    opt.info_log_prefix = infoLogPrefix;
+    kvStore = opt.isDestKvstore ? GetKVStore(opt.vgroup_cf_start, tblSpcOid) : New(g_KVStoreContext) KVStore();
+
+    MemoryContextSwitchTo(oldContext);
+    if (!kvStore) {
+        ereport("GS_190200049", LOG, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: Alloc KVStore failed, size=%lu", sizeof(KVStore))));
+        return ErrorCode::ALLOC_FAILED;
+    }
+    kvStore->SetContext(g_KVStoreContext);
+    kvStore->SetParallelState(m_parallelState);
+
+    ErrorCode ecode = kvStore->Init(opt);
+
+    m_parallelState = kvStore->GetParallelState();
+    if (ecode != ErrorCode::OK) {
+        if (!opt.isDestKvstore) {
+            kvStore->DestroyDB();
+            DELETE_EX(kvStore);
+        }
+        return ecode;
+    }
+
+    /* Dest kvstore is already in RUN state; skip state transitions. */
+    if (!opt.isDestKvstore) {
+        kvStore->m_fsm.Transit(KvState::RECOVERY);
+        kvStore->m_fsm.Transit(KvState::RUN);
+    }
+
+    InsertKVStore(opt.vgroup_cf_start, tblSpcOid, kvStore);
+
+    return ErrorCode::OK;
+}
+
+bool CheckDBInfosExist(KVStore* kvStore)
+{
+    bool exist = true;
+    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
+    for (int i = 0; i < (int)g_kvstore_dn_bucket_info[1].node_bucket_count; ++i) {
+        vector_mc<KVDBInfo *> dbInfos;
+        uint16 bucketId = (uint16)g_kvstore_dn_bucket_info[1].node_bucket_map[i];
+        kvStore->GetDBInfos(bucketId, dbInfos);
+        if (dbInfos.empty()) {
+            exist = false;
+            break;
+        }
+        dbInfos.clear();
+    }
+    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+    return exist;
+}
+
+/**
+ * Get kvstore status.
+ */
+KvstoreWorkStatus KVStoreManager::GetKvStoreStatus(const uint64 vgroupId, const Oid tblSpcOid)
+{
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+
+    if (kvStore == nullptr) {
+        return KVSTORE_BUILD;
+    }
+    
+    if (kvStore->m_fsm.GetState() == KvState::RUN) {
+        LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
+        /* To enable the KVStore of src group and dest group during lsm rapid scaling operations */
+        if (IS_KVSTORE_DN_BUCKET_REDIS() && g_lsmOfflineElastic == DURING_LSM_OFFLINE_ELASTIC) {
+            if (!CheckDBInfosExist(kvStore)) {
+                LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+                KVSTORE_LOG(LOG, "KVSTORE_DEST_BUILD start");
+                return KVSTORE_DEST_BUILD;
+            }
+        }
+        LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+
+        ereport("GS_190205078", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore already exists and is RUN state,"
+            "vgroupId:%lu tblSpcOid:%u", vgroupId, tblSpcOid)));
+        return KVSTORE_SUCCESS;
+    }
+
+    if (!kvStore->m_fsm.CheckCurrentStateAndTransit(KvState::NOT_START, KvState::INIT)) {
+        ereport("GS_190205079", WARNING, (errmodule(MOD_KV_STORE), errmsg("kvstore already exists but state is incorrect,"
+            "vgroupId:%lu tblSpcOid:%u", vgroupId, tblSpcOid)));
+        return KVSTORE_FAIL;
+    }
+
+    return KVSTORE_BUILD;
+}
+
+/**
+ * Try to lock kvstore.
+ *      retryTimes == 0 means infinite loop.
+ */
+KvstoreWorkStatus KVStoreManager::TryLockKVStore(const uint64 vgroupId, const Oid tblSpcOid, const unsigned int retryTimes)
+{
+    const long lockWaitInterval = 1000000; /* 1s */
+    unsigned int retries = 0;
+    while (retryTimes == 0 || retries <= retryTimes) {
+        CHECK_FOR_INTERRUPTS();
+        if (LockKVStoreId(vgroupId, tblSpcOid)) {
+            return KVSTORE_SUCCESS;
+        } else {
+            pg_usleep(lockWaitInterval);
+            retries++;
+        }
+    }
+
+    ereport("GS_190200089", WARNING, (errmodule(MOD_KV_STORE), errmsg("kvstore unable to obtain the lock %u times,"
+        "vgroupId:%lu tblSpcOid:%u", retries, vgroupId, tblSpcOid)));
+    return KVSTORE_FAIL;
+}
+
+bool KVStoreManager::StartSingleKVStore(KVStartOption &startOption) {
+    vector_mc<KVStartOption> opts;
+    opts.emplace_back(startOption);
+
+    return StartMultipleKVStore(opts);
+}
+
+bool KVStoreManager::StartMultipleKVStore(vector_mc<KVStartOption> &startOptions) {
+    std::lock_guard<std::mutex> startLock(m_startMutex);
+    if (m_parallelState == CAN_PARALLEL) {
+        /* set total number of workers */
+        uint16 threadnum = 0;
+        for (const auto &opt : startOptions) {
+            threadnum += opt.bktids_len;
+        }
+        InitKVStoreWorkers(threadnum);
+    }
+
+    for (auto &opt : startOptions) {
+        bool ret = InternalStartKVStore(opt);
+        if (!ret) {
+            ereport("GS_190205213", ERROR, (errmodule(MOD_KV_STORE),
+                errmsg("start up kvstore failed, group name:%s, group id:%lu, node count:%u, node bucket count:%u, first bucket:%u", 
+                    opt.cluster_name, opt.vgroup_cf_start, opt.vgroup_cf_count, opt.bktids_len, opt.bktids[0])));
+            return false;
+        }
+
+        KVSTORE_LOG(LOG, "start up kvstore success, group name:%s, group id:%lu, node count:%u, node bucket count:%u, first bucket:%u",
+            opt.cluster_name, opt.vgroup_cf_start, opt.vgroup_cf_count, opt.bktids_len, opt.bktids[0]);
+    }
+
+    if (m_parallelState == PARALLEL_STARTED) {
+        /* wait until all workers are finished */
+        WaitAllRedoWorkersFinish();
+    }
+
+    SetParallelState(NOT_PARALLEL);
+
+    return true;
+}
+
+bool KVStoreManager::InternalStartKVStore(KVStartOption &startOption)
+{
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    uint64 vgroupId = startOption.vgroup_cf_start;
+
+    /* check status is normal (init or run) firstly. */
+    KvstoreWorkStatus status = GetKvStoreStatus(vgroupId, tblSpcOid);
+    if (status == KVSTORE_SUCCESS) {
+        return true;
+    } else if (status == KVSTORE_FAIL) {
+        return false;
+    }
+
+    /* lock to make initkvstore serially. */
+    status = TryLockKVStore(vgroupId, tblSpcOid, 0);
+    if (status == KVSTORE_FAIL) {
+        return false;
+    }
+    Assert(status == KVSTORE_SUCCESS);
+
+    auto lockGuard = GS::MakeScopeGuard([=]() { UnLocKVStoreId(vgroupId, tblSpcOid); });
+
+    /* got lock, recheck kvstore status. */
+    status = GetKvStoreStatus(vgroupId, tblSpcOid);
+    if (status != KVSTORE_BUILD && status != KVSTORE_DEST_BUILD) {
+        return (status == KVSTORE_SUCCESS);
+    }
+    Assert(status == KVSTORE_BUILD || status == KVSTORE_DEST_BUILD);
+
+    if (status == KVSTORE_DEST_BUILD) {
+        startOption.isDestKvstore = true;
+    }
+
+    auto cleanupGuard = GS::MakeScopeGuard([=]() { this->CleanForStartup(vgroupId, tblSpcOid); });
+    ErrorCode ecode = ErrorCode::OK;
+    ecode = InitKVStore(startOption);
+
+    if (ecode != ErrorCode::OK) {
+        if (m_parallelState != NOT_PARALLEL) {
+            ResetAllKVStoreWorkers();
+        }
+        return false;
+    }
+
+    cleanupGuard.Dismiss();
+    return true;
+}
+
+rocksdb::XlogApplyer *KVStoreManager::StartupKVStore4XlogApply(rocksdb::XlogDBId xlog_db_id, uint64_t vgroupId, uint16_t bucketId)
+{
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+
+    if (kvStore == nullptr) {
+        KVStartOption startOption;
+
+        ObsOptions *obs_options = GetKVStoreObsOption();
+
+        if (obs_options) {
+            MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+            startOption.obs_options = copyObsOptions(obs_options);
+            MemoryContextSwitchTo(oldcontext);
+        } else {
+            ereport("GS_190200031", WARNING, (errmodule(MOD_KV_STORE), errmsg("No obs option, will use local file system instead.")));
+        }
+
+        startOption.vgroup_cf_start = vgroupId;
+        startOption.node_name = PGXCNodeName;
+        startOption.path = DataDir;
+        /* this value is equal to the bucket num in unorder_map_mc, considering the maximum bucket num in all dn is 1024 */
+        startOption.bktids_len = 10;
+
+        MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
+        char *path = GetKvPath();
+        startOption.path = path;
+        char *infoLogPrefix = GetKvInfoLogPrefix();
+        startOption.info_log_prefix = infoLogPrefix;
+        kvStore = New(g_KVStoreContext) KVStore();
+        MemoryContextSwitchTo(oldContext);
+        if (!kvStore) {
+            ereport("GS_190200049", LOG, (errmodule(MOD_KV_STORE),
+                errmsg("ERROR: Alloc KVStore failed, size=%lu", sizeof(KVStore))));
+            return nullptr;
+        }
+        kvStore->SetContext(g_KVStoreContext);
+        kvStore->Init(startOption, bucketId);
+        kvStore->m_fsm.Transit(KvState::RECOVERY);
+        kvStore->m_fsm.Transit(KvState::RUN);
+        InsertKVStore(vgroupId, tblSpcOid, kvStore);
+    } else {
+        bool kvEnableXlog = kvStore->GetKVEnableXlog();
+        if (!kvEnableXlog) {
+            return nullptr;
+        }
+        kvStore->OpenXlogApplyer(kvStore->GetStartOption(), bucketId);
+    }
+
+    return kvStore->GetXlogApplyer(xlog_db_id);
+}
+
+bool KVStoreManager::ShutDownKVStore(const uint64 vgroupId)
+{
+    if (!g_enableLSMEngine) {
+        return true;
+    }
+
+    if (g_dn_kvstore_obs_tbs_meta == nullptr) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+
+    if (kvStore == nullptr) {
+        return true;
+    }
+
+    if (!kvStore->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
+        return false;
+    }
+
+    if (kvStore != nullptr) {
+        ErrorCode ecode = kvStore->Shutdown();
+        if (ecode != ErrorCode::OK) {
+            return false;
+        }
+        kvStore->m_fsm.DeInit();
+        kvStore = nullptr;
+    }
+
+    DeleteKVStore(vgroupId, tblSpcOid);
+    return true;
+}
+
+bool KVStoreManager::ShutDownBucketKVStore(const uint64 vgroupId, const int bucket)
+{
+    if (!g_enableLSMEngine) {
+        return true;
+    }
+
+    if (g_dn_kvstore_obs_tbs_meta == nullptr) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+
+    if (kvStore == nullptr) {
+        return true;
+    }
+
+    ErrorCode ecode = kvStore->ShutdownBucket(bucket);
+    if (ecode != ErrorCode::OK) {
+        return false;
+    }
+
+    return true;
+}
+
+bool KVStoreManager::DestroyDB()
+{
+    {
+        std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+        for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+            if (!iter->second->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
+                return false;
+            }
+            
+            ErrorCode ecode = iter->second->Shutdown();
+            if (ecode != ErrorCode::OK) {
+                return false;
+            }
+            /* destroydb and remove local data */
+            iter->second->DestroyDB();
+
+            DELETE_EX(iter->second);
+            iter->second = nullptr;
+        }
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
+        m_kvStoreMap->clear();
+    }
+
+    if (g_dn_kvstore_obs_tbs_meta) {
+        TableSpaceMetaDestroy(g_dn_kvstore_obs_tbs_meta);
+        g_dn_kvstore_obs_tbs_meta = nullptr;
+    }
+    InitKVStoreGlobalMeta();
+
+    ereport("GS_190205153", LOG, (errmodule(MOD_KV_STORE), errmsg("KVStoreManager destroydb success")));
+    return true;
+}
+
+bool KVStoreManager::DestroyDB(const uint64 vgroupId)
+{
+    if (!g_enableLSMEngine) {
+        return true;
+    }
  
- list(APPEND SOURCES
-   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc
-diff --git a/db/db_impl/db_impl_open.cc b/db/db_impl/db_impl_open.cc
-index 18c572298f..6b8b0827e4 100644
---- a/db/db_impl/db_impl_open.cc
-+++ b/db/db_impl/db_impl_open.cc
-@@ -12,6 +12,7 @@
- #include "db/db_impl/db_impl.h"
- #include "db/error_handler.h"
- #include "db/periodic_task_scheduler.h"
-+#include "db/write_batch_internal.h"
- #include "env/composite_env_wrapper.h"
- #include "file/filename.h"
- #include "file/read_write_util.h"
-@@ -1448,6 +1449,9 @@ Status DBImpl::ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *
-     return status;
-   }
-   if (status.ok()) {
-+    SequenceNumber batch_seq = WriteBatchInternal::Sequence(&batch);
-+    ROCKS_LOG_INFO(immutable_db_options_.info_log, "ReplayRecord: lsn=%" PRIu64 " batch_seq=%" PRIu64 "next_seqeunce=%" PRIu64,
-+      lsn, batch_seq, next_sequence);
-     bool has_valid_writes = false;
-     status =
-         WriteBatchInternal::InsertInto(
-@@ -1560,6 +1564,7 @@ Status DBImpl::RecoverFromStream(Stream* stream) {
-           versions_->SetLastPublishedSequence(last_sequence);
-           versions_->SetLastSequence(last_sequence);
-         }
-+        versions_->SetFileNumber(lastLsn);
-         ROCKS_LOG_INFO(immutable_db_options_.info_log,
-                     "Recovering from XLOG, last_sequence: %lu, first lsn: %lu, last lsn: %lu.",
-                     versions_->LastSequence(), firstLsn, lastLsn);
-diff --git a/db/db_impl/db_impl_write.cc b/db/db_impl/db_impl_write.cc
-index cddbc3f81f..9c8d23afec 100644
---- a/db/db_impl/db_impl_write.cc
-+++ b/db/db_impl/db_impl_write.cc
-@@ -2332,7 +2332,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context) {
-       // doesn't need that particular log to stay alive, so we just
-       // advance the log number. no need to persist this in the manifest
-       if (cf->IsEmpty()) {
--        if (creating_new_log) {
-+        if (creating_new_log || IsWalWriteToXlog()) {
-           cf->SetLogNumber(logfile_number_);
-         }
-         cf->mem()->SetCreationSeq(versions_->LastSequence());
-diff --git a/db/memtable.cc b/db/memtable.cc
-index da5dccdf58..ffeafa1d3d 100644
---- a/db/memtable.cc
-+++ b/db/memtable.cc
-@@ -769,6 +769,14 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
-     } else {
-       bool res = table->InsertKey(handle);
-       if (UNLIKELY(!res)) {
-+        ParsedInternalKey parsed;
-+        InternalKey ikey(key, s, type);
-+        ParseInternalKey(ikey.Encode(), &parsed, false);
-+        std::string key_str = parsed.DebugString(false, true);
-+        ROCKS_LOG_FATAL(moptions_.info_log,
-+          "MemTable::Add DUPLICATE! mem_id=%" PRIu64 " seq=%" PRIu64
-+          " type=%d key=%s",
-+          GetID(), s, static_cast<int>(type), key_str.c_str());
-         return Status::TryAgain("key+seq exists");
-       }
-     }
-diff --git a/db/write_batch.cc b/db/write_batch.cc
-index 090d986cb2..95670db411 100644
---- a/db/write_batch.cc
-+++ b/db/write_batch.cc
-@@ -2118,11 +2118,11 @@ class MemTableInserter : public WriteBatch::Handler {
-       return false;
-     }
-     if (recovering_log_number_ != 0 &&
--        recovering_log_number_ < cf_mems_->GetLogNumber()) {
-+        recovering_log_number_ <= cf_mems_->GetLogNumber()) {
-       // This is true only in recovery environment (recovering_log_number_ is
-       // always 0 in
-       // non-recovery, regular write code-path)
--      // * If recovering_log_number_ < cf_mems_->GetLogNumber(), this means that
-+      // * If recovering_log_number_ <= cf_mems_->GetLogNumber(), this means that
-       // column family already contains updates from this log. We can't apply
-       // updates twice because of update-in-place or merge workloads -- ignore
-       // the update
-@@ -2167,12 +2167,24 @@ class MemTableInserter : public WriteBatch::Handler {
-       } else if (ret_status.ok()) {
-         MaybeAdvanceSeq(false /* batch_boundary */);
-       }
-+      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
-+        "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
-+        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
-+        cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(), recovering_log_number_);
-       return ret_status;
-     }
-     assert(ret_status.ok());
- 
-     MemTable* mem = cf_mems_->GetMemTable();
-     auto* moptions = mem->GetImmutableMemTableOptions();
-+
-+    if (recovering_log_number_ != 0) {
-+      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
-+        "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
-+        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), mem->GetID(),
-+        cf_mems_->GetLogNumber(), mem->GetNextLogNumber(), recovering_log_number_);
-+    }
-+
-     // inplace_update_support is inconsistent with snapshots, and therefore with
-     // any kind of transactions including the ones that use seq_per_batch
-     assert(!seq_per_batch_ || !moptions->inplace_update_support);
-diff --git a/table/block_based/block_based_table_builder.cc b/table/block_based/block_based_table_builder.cc
-index 2ef4235b15..9977ca6783 100644
---- a/table/block_based/block_based_table_builder.cc
-+++ b/table/block_based/block_based_table_builder.cc
-@@ -926,7 +926,13 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
-   if (IsValueType(value_type)) {
- #ifndef NDEBUG
-     if (r->props.num_entries > r->props.num_range_deletions) {
--      assert(r->internal_comparator.Compare(key, Slice(r->last_key)) > 0);
-+      int cmp_result = r->internal_comparator.Compare(key, Slice(r->last_key));
-+      if (cmp_result <= 0) {
-+        ParsedInternalKey parsed_cur, parsed_last;
-+        ParseInternalKey(key, &parsed_cur, false);
-+        ParseInternalKey(Slice(r->last_key), &parsed_last, false);
-+        abort();
-+      }
-     }
- #endif  // !NDEBUG
- 
-diff --git a/table/block_based/block_based_table_reader.cc b/table/block_based/block_based_table_reader.cc
-index 492aec0c9a..64f956602d 100644
---- a/table/block_based/block_based_table_reader.cc
-+++ b/table/block_based/block_based_table_reader.cc
-@@ -584,6 +584,7 @@ Status BlockBasedTable::Open(
-   ro.rate_limiter_priority = read_options.rate_limiter_priority;
-   ro.verify_checksums = read_options.verify_checksums;
-   ro.ioType = read_options.ioType;
-+  ro.disk_cache_priority = read_options.disk_cache_priority;
- 
-   // prefetch both index and filters, down to all partitions
-   const bool prefetch_all = prefetch_index_and_filter_in_cache || level == 0;
-diff --git a/tools/ldb_cmd.cc b/tools/ldb_cmd.cc
-index 41c5eed05c..d84cc67d1b 100644
---- a/tools/ldb_cmd.cc
-+++ b/tools/ldb_cmd.cc
-@@ -46,6 +46,7 @@
- #include "util/string_util.h"
- #include "utilities/blob_db/blob_dump_tool.h"
- #include "utilities/merge_operators.h"
-+#include "utilities/transactions/gaussdb/gaussdb_ldb_helper.h"
- #include "utilities/transactions/gaussdb/gaussdb_utils.h"
- #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
- #include "utilities/ttl/db_ttl_impl.h"
-@@ -4221,7 +4222,10 @@ UnsafeRemoveSstFileCommand::UnsafeRemoveSstFileCommand(
- }
- 
- void UnsafeRemoveSstFileCommand::DoCommand() {
-+  RegisterKVPackComparator();
-+  try_load_options_ = true;
-   PrepareOptions();
-+  PrepareLDBOptionsForGaussdb(options_);
- 
-   OfflineManifestWriter w(options_, db_path_);
-   if (column_families_.empty()) {
-diff --git a/utilities/transactions/gaussdb/callback.cc b/utilities/transactions/gaussdb/callback.cc
-index b5f77cd6da..f1b960caa3 100644
---- a/utilities/transactions/gaussdb/callback.cc
-+++ b/utilities/transactions/gaussdb/callback.cc
-@@ -5,7 +5,7 @@
- namespace ROCKSDB_NAMESPACE {
- 
- GaussdbTxnReadCallback::GaussdbTxnReadCallback(
--    GaussdbTxnDB* db, SequenceNumber snapshot, CommitSequenceNumber csn,
-+    GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
-     SequenceNumber oldest_lsn,
-     const std::map<SequenceNumber, size_t>& unprep_seqs)
-     // Pass our last uncommitted seq as the snapshot to the parent class to
-@@ -16,6 +16,7 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
-       gaussdb_(db),
-       unprep_seqs_(unprep_seqs),
-       snapshot_(snapshot),
-+      command_seq_(command_seq),
-       csn_(csn),
-       oldest_lsn_(oldest_lsn) {}
- 
-@@ -25,6 +26,9 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
-   // the prepare_batch_cnt seq nums after it.
-   //
-   if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
-+    if (command_seq_ < seq) {
-+      return false;
-+    }
-     return true;
-   }
- 
-diff --git a/utilities/transactions/gaussdb/callback.h b/utilities/transactions/gaussdb/callback.h
-index f230cd4e70..8e7ad71f8c 100644
---- a/utilities/transactions/gaussdb/callback.h
-+++ b/utilities/transactions/gaussdb/callback.h
-@@ -73,7 +73,7 @@ inline bool IsInUnprepareSeqs(
- 
- class GaussdbTxnReadCallback : public ReadCallback {
-  public:
--  GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot,
-+  GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
-                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
-                          const std::map<SequenceNumber, size_t>& unprep_seqs);
- 
-@@ -89,6 +89,7 @@ class GaussdbTxnReadCallback : public ReadCallback {
-   GaussdbTxnDB* gaussdb_;
-   const std::map<SequenceNumber, size_t>& unprep_seqs_;
-   SequenceNumber snapshot_;
-+  SequenceNumber command_seq_;
-   CommitSequenceNumber csn_;
-   SequenceNumber oldest_lsn_;
-   bool snap_released_ = false;
-diff --git a/utilities/transactions/gaussdb/db_impl_gaussdb.cc b/utilities/transactions/gaussdb/db_impl_gaussdb.cc
-index 93f275977f..7d4fd8277d 100644
---- a/utilities/transactions/gaussdb/db_impl_gaussdb.cc
-+++ b/utilities/transactions/gaussdb/db_impl_gaussdb.cc
-@@ -188,17 +188,19 @@ uint16_t VersionSet::GetXlogBucketId() const { return db_options_->xlog_bucket_i
- 
- IOStatus VersionSet::WriteVersionEditToManifest(VersionEdit& edit,
-                                                 log::Writer* log) {
--  // during manifest rewrite, write old manifest's last_xlog_lsn to new version
--  // edit of new manifest
--  if (db_options_->write_manifest_to_xlog) {
--    edit.SetXlogLsn(last_xlog_lsn_);
--  }
-   std::string record;
-   if (!edit.EncodeTo(&record)) {
-     return status_to_io_status(Status::Corruption(
-         "Unable to Encode VersionEdit:" + edit.DebugString(true)));
-   }
- 
-+  // during manifest rewrite, write old manifest's last_xlog_lsn to new version
-+  // edit of new manifest
-+  if (db_options_->write_manifest_to_xlog) {
-+    edit.SetXlogLsn(last_xlog_lsn_);
-+    edit.AppendXlogLsnEncodeTo(&record);
-+  }
-+
-   return log->AddRecord(record);
- }
- 
-diff --git a/utilities/transactions/gaussdb/gaussdb_ldb_helper.cc b/utilities/transactions/gaussdb/gaussdb_ldb_helper.cc
-new file mode 100644
-index 0000000000..d5f77ada2b
---- /dev/null
-+++ b/utilities/transactions/gaussdb/gaussdb_ldb_helper.cc
-@@ -0,0 +1,59 @@
-+#include "utilities/transactions/gaussdb/gaussdb_ldb_helper.h"
-+
-+#include <mutex>
-+
-+#include "rocksdb/comparator.h"
-+#include "rocksdb/gaussdb/xlog.h"
-+#include "rocksdb/utilities/object_registry.h"
-+
-+namespace ROCKSDB_NAMESPACE {
-+
-+namespace {
-+
-+// used to bypass ldb operations that ONLY modifies MANIFEST metadata
-+// (file number, level), e.g. ldb unsafe_remove_sst
-+class DummyKVPackComparator : public Comparator {
-+ public:
-+  const char* Name() const override { return "KVPack Comparator"; }
-+  int Compare(const Slice& /*a*/, const Slice& /*b*/) const override {
-+    return 0;
-+  }
-+  void FindShortestSeparator(std::string* /*start*/,
-+                             const Slice& /*limit*/) const override {}
-+  void FindShortSuccessor(std::string* /*key*/) const override {}
-+};
-+
-+const Comparator* GetDummyComparator() {
-+  static const DummyKVPackComparator instance;
-+  return &instance;
-+}
-+
-+IOStatus DummyWriteToXlogFunc(XlogDBId /*xlog_db_id*/,
-+                              uint16_t /*xlog_bucket_id*/,
-+                              LogDataType /*log_data_type*/,
-+                              const char* /*log_data*/,
-+                              size_t /*log_data_len*/,
-+                              uint64_t* /*start_lsn*/, bool /*flush*/) {
-+  return IOStatus::OK();
-+}
-+
-+}  // namespace
-+
-+void RegisterKVPackComparator() {
-+  static std::once_flag once;
-+  std::call_once(once, []() {
-+    ObjectLibrary::Default()->AddFactory<const Comparator>(
-+        GetDummyComparator()->Name(),
-+        [](const std::string& /*uri*/,
-+           std::unique_ptr<const Comparator>* /*guard*/,
-+           std::string* /*errmsg*/) { return GetDummyComparator(); });
-+  });
-+}
-+
-+void PrepareLDBOptionsForGaussdb(DBOptions& options) {
-+  options.write_manifest_to_xlog = true;
-+  options.write_wal_to_xlog = false;
-+  options.write_to_xlog_func = DummyWriteToXlogFunc;
-+}
-+
-+}  // namespace ROCKSDB_NAMESPACE
-diff --git a/utilities/transactions/gaussdb/gaussdb_ldb_helper.h b/utilities/transactions/gaussdb/gaussdb_ldb_helper.h
-new file mode 100644
-index 0000000000..9185990ee4
---- /dev/null
-+++ b/utilities/transactions/gaussdb/gaussdb_ldb_helper.h
-@@ -0,0 +1,17 @@
-+#pragma once
-+
-+#include "rocksdb/options.h"
-+
-+namespace ROCKSDB_NAMESPACE {
-+
-+// Register a dummy KVPack comparator into ObjectLibrary.  Must be called
-+// BEFORE LDBCommand::PrepareOptions() so that LoadLatestOptions ->
-+// CreateFromString can find the comparator by name.
-+void RegisterKVPackComparator();
-+
-+// Set xlog-related options for offline MANIFEST operations.  Must be called
-+// AFTER LDBCommand::PrepareOptions() because LoadLatestOptions may overwrite
-+// options from the OPTIONS file.
-+void PrepareLDBOptionsForGaussdb(DBOptions& options);
-+
-+}  // namespace ROCKSDB_NAMESPACE
-diff --git a/utilities/transactions/gaussdb/gaussdb_txn.cc b/utilities/transactions/gaussdb/gaussdb_txn.cc
-index 797b8dad92..223076c9ce 100644
---- a/utilities/transactions/gaussdb/gaussdb_txn.cc
-+++ b/utilities/transactions/gaussdb/gaussdb_txn.cc
-@@ -427,6 +427,10 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
-       assert(two_phase_handle_);
-       DeleteTwoPhaseTxn(false);
-     }
-+    if (!prepared) {
-+      const bool kClear = true;
-+      TransactionBaseImpl::InitWriteBatch(kClear);
-+    }
-     return s;
-   }
-   // if ok, no need to set handle committed, because already done in commit
-@@ -968,11 +972,12 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
- 
-   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
-   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
-+  SequenceNumber command_seq = snap_seq;
-   if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
--    snap_seq = snapshot_->GetSequenceNumber();
-+    command_seq = snapshot_->GetSequenceNumber();
-   }
- 
--  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
-+  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
-                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
-                                       keys, values, statuses, sorted_input,
-@@ -1002,11 +1007,12 @@ Status GaussdbTxn::Get(const ReadOptions& options,
- 
-   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
-   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
-+  SequenceNumber command_seq = snap_seq;
-   if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
--    snap_seq = snapshot_->GetSequenceNumber();
-+    command_seq = snapshot_->GetSequenceNumber();
-   }
--  
--  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
-+
-+  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
-                                   oldest_lsn, GetUnpreparedSequenceNumbers());
-   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
-                                             value, &callback);
-diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.cc b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
-index fc7c5cfbb3..5c2b1ede87 100644
---- a/utilities/transactions/gaussdb/gaussdb_txn_db.cc
-+++ b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
-@@ -445,10 +445,10 @@ bool GaussdbTxnDB::DestructTransactionInvariantCheck(bool derived_txn,
- 
- // Struct to hold ownership of snapshot and read callback for iterator cleanup.
- struct GaussdbTxnDB::IteratorState {
--  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
-+  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence, SequenceNumber command_seq,
-                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
-                 GaussdbTxn* txn)
--      : callback(txn_db, sequence, csn, oldest_lsn,
-+      : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
-                  txn->GetUnpreparedSequenceNumbers()) {}
-   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
- 
-@@ -565,14 +565,15 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
-   }
-   snapshot_csn = options_cpy.snapshot_csn;
-   snapshot_seq = db_->GetLatestSequenceNumber();
-+  SequenceNumber command_seq = snapshot_seq;
-   if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
--    snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
-+    command_seq = txn->GetSnapshot()->GetSequenceNumber();
-   }
- 
-   auto* cfd =
-       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
-   auto* state =
--      new IteratorState(this, snapshot_seq, snapshot_csn, oldest_lsn, txn);
-+      new IteratorState(this, snapshot_seq, command_seq, snapshot_csn, oldest_lsn, txn);
-   auto* db_iter = db_impl_->NewIteratorImpl(
-       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
-       expose_blob_index, allow_refresh);
-@@ -886,7 +887,10 @@ Status GaussdbTxnDB::GetSortedCsnLogFiles(
- }
- 
- SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber(bool calc) {
--  SequenceNumber lastSeq = db_impl_->versions_->LastSequence();
-+  SequenceNumber lastSeq = 0;
-+  if (db_impl_->versions_ != NULL) {
-+    lastSeq = db_impl_->versions_->LastSequence();
-+  }
-   if (lastSeq == 0) {
-     return kMinUnCommittedSeq;
-   } else {
-diff --git a/utilities/transactions/gaussdb/gaussdb_utils.cc b/utilities/transactions/gaussdb/gaussdb_utils.cc
-index 9ae1ce4a5d..1933d9a42d 100644
---- a/utilities/transactions/gaussdb/gaussdb_utils.cc
-+++ b/utilities/transactions/gaussdb/gaussdb_utils.cc
-@@ -68,6 +68,7 @@ Status ParseXid(const Slice& xid_str, Xid& xid) {
-   // the bytes right after xid_str.data() + size() belong to the next field (e.g. unprepare_seqs),
-   // not '\0'. Copy into a std::string which appends '\0' automatically.
-   std::string tmp_xid_str(xid_str.data(), xid_str.size());
-+  errno = 0;
-   Xid tmp_xid = std::strtoull(tmp_xid_str.c_str(), nullptr, 10);
-   if (errno == ERANGE || tmp_xid == 0) {
-     return Status::InvalidArgument(
-diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
-index 470be16f0c..1fd45ddba1 100644
---- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
-+++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
-@@ -1,8 +1,10 @@
- #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
- 
-+#include <cstdlib>
- #include <sstream>
- 
- #include "db/dbformat.h"
-+#include "file/filename.h"
- #include "logging/logging.h"
- #include "test_util/sync_point.h"
- #include "util/coding.h"
-@@ -261,7 +263,7 @@ Status TwoPhaseTxnManager::GetTwoPhaseTxnState(TwoPhaseTxnHandle *handle,
-     state = TwoPhaseTxnState::Committed;
-   } else if (CSNIsCommitting(csn)) {
-     state = TwoPhaseTxnState::Prepared;
--  } else if (CSNIsAborted(csn)) {
-+  } else if (CSNIsAborted(csn) || csn == kInvalidCsn) {
-     state = TwoPhaseTxnState::Rollbacked;
-   } else if (CSNIsInprogress(csn)) {
-     state = TwoPhaseTxnState::Preparing;
-@@ -316,6 +318,18 @@ Status TwoPhaseTxnManager::Recover() {
-   if (s.ok()) {
-     ROCKS_LOG_INFO(logger_.get(), "Two phase txn dir %s exists",
-                    two_phase_dir_.c_str());
-+    // Clean up leftover .dbtmp files from interrupted checkpoints.
-+    // A .tmp file means a previous CreateTwoPhaseTxnFile was interrupted.
-+    // Since the checkpoint did not complete, the xlog was
-+    // not truncated and the prepared txn can be recovered from xlog
-+    // replay, so the .tmp file can be safely deleted.
-+    Status cleanup_s = CleanupTmpFiles();
-+    if (!cleanup_s.ok()) {
-+      ROCKS_LOG_WARN(logger_.get(),
-+                     "Cleanup two phase tmp files failed, error = %s, "
-+                     "continuing recovery",
-+                     cleanup_s.ToString().c_str());
-+    }
-     return ForEachTwoPhaseFile(&TwoPhaseTxnManager::RecoverOneTwoPhaseFile);
-   } else if (s.IsNotFound()) {
-     s = fs_->CreateDir(two_phase_dir_, default_io_opts_, nullptr);
-@@ -333,6 +347,19 @@ std::string TwoPhaseTxnManager::TwoPhaseFileName(Xid xid) {
-   return std::to_string(xid);
- }
- 
-+std::string TwoPhaseTxnManager::TempTwoPhaseFileName(Xid xid) {
-+  return TwoPhaseFileName(xid) + "." + kTempFileNameSuffix;
-+}
-+
-+bool TwoPhaseTxnManager::IsTempTwoPhaseFileName(const std::string &filename) {
-+  const std::string suffix = "." + kTempFileNameSuffix;
-+  const size_t suffix_len = suffix.size();
-+  if (filename.size() <= suffix_len) {
-+    return false;
-+  }
-+  return filename.compare(filename.size() - suffix_len, suffix_len, suffix) == 0;
-+}
-+
- std::string TwoPhaseTxnManager::TwoPhaseDir(const std::string &db_dir) {
-   return db_dir + "/" + kTwoPhaseDir;
- }
-@@ -381,6 +408,7 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
-   PutFixed32(&buf, crc);
- 
-   std::string two_phase_file_path = TwoPhaseFilePath(handle->xid);
-+  std::string tmp_file_path = TwoPhaseFilePath(TempTwoPhaseFileName(handle->xid));
- #ifndef NDEBUG
-   IOStatus debug_io_s =
-       fs_->FileExists(two_phase_file_path, default_io_opts_, nullptr);
-@@ -388,11 +416,22 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
- #endif
- 
-   IOStatus io_s = WriteStringToFile(fs_.get(), Slice(buf.data(), buf.size()),
--                                    two_phase_file_path, true);
-+                                    tmp_file_path, true);
-   if (!io_s.ok()) {
-     ROCKS_LOG_ERROR(logger_.get(),
--                    "Create two phase file %s failed, error = %s",
-+                    "Create tmp two phase file %s failed, error = %s",
-                     two_phase_file_path.c_str(), io_s.ToString().c_str());
-+    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
-+    return io_s;
-+  }
-+
-+  io_s = fs_->RenameFile(tmp_file_path, two_phase_file_path,
-+                         default_io_opts_, nullptr);
-+  if (!io_s.ok()) {
-+    ROCKS_LOG_ERROR(logger_.get(),
-+                    "Create two phase file %s failed at rename, error = %s",
-+                    two_phase_file_path.c_str(), io_s.ToString().c_str());
-+    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
-     return io_s;
-   }
- 
-@@ -606,6 +645,34 @@ Status TwoPhaseTxnManager::GetTwoPhaseTxnFiles(
-   return Status::OK();
- }
- 
-+Status TwoPhaseTxnManager::CleanupTmpFiles() {
-+  std::vector<std::string> files;
-+  IOStatus io_s =
-+      fs_->GetChildren(two_phase_dir_, default_io_opts_, &files, nullptr);
-+  if (!io_s.ok()) {
-+    return io_s;
-+  }
-+
-+  for (const auto &filename : files) {
-+    if (!IsTempTwoPhaseFileName(filename)) {
-+      continue;
-+    }
-+    std::string tmp_path = TwoPhaseFilePath(filename);
-+    IOStatus del_s = fs_->DeleteFile(tmp_path, default_io_opts_, nullptr);
-+    if (del_s.ok()) {
-+      ROCKS_LOG_INFO(logger_.get(),
-+                     "Cleanup leftover two phase tmp file %s",
-+                     tmp_path.c_str());
-+    } else {
-+      ROCKS_LOG_WARN(logger_.get(),
-+                     "Cleanup two phase tmp file %s failed, error = %s",
-+                     tmp_path.c_str(), del_s.ToString().c_str());
-+    }
-+  }
-+
-+  return Status::OK();
-+}
-+
- const std::unordered_map<Xid, TwoPhaseTxnHandle *>
-     &TwoPhaseTxnManager::GetTwoPhaseTxns() const {
-   return two_phase_txns_;
-diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
-index ccfc7e98aa..fadbd8c94b 100644
---- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
-+++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
-@@ -93,6 +93,8 @@ class TwoPhaseTxnManager {
-   Status Recover();
- 
-   static std::string TwoPhaseFileName(Xid xid);
-+  static std::string TempTwoPhaseFileName(Xid xid);
-+  static bool IsTempTwoPhaseFileName(const std::string &filename);
-   static std::string TwoPhaseDir(const std::string &db_dir);
-   static std::string TwoPhaseFilePath(const std::string &db_dir,
-                                       const std::string &filename);
-@@ -121,6 +123,9 @@ class TwoPhaseTxnManager {
- 
-   bool HasDelayCkptTxn(XlogLsn checkpoint_redo);
- 
-+  // Delete leftover .tmp files from interrupted checkpoints.
-+  Status CleanupTmpFiles();
-+
-   static Xid ParseTwoPhaseFileName(const std::string &filename);
- 
-   using TwoPhaseFileHandleFunc = std::function<Status(
-diff --git a/utilities/transactions/gaussdb/xlog/manifest_applyer.cc b/utilities/transactions/gaussdb/xlog/manifest_applyer.cc
-index 2123695fde..46e3af09b7 100644
---- a/utilities/transactions/gaussdb/xlog/manifest_applyer.cc
-+++ b/utilities/transactions/gaussdb/xlog/manifest_applyer.cc
-@@ -298,12 +298,12 @@ Status ManifestApplyer::NewManifest(const char* log_data, size_t log_data_len,
-   return s;
- }
- 
--Status ManifestApplyer::CleanOldManifest() {
--  Status ret;
-+void ManifestApplyer::CleanOldManifest() {
-   for (auto iter = manifest_file_numbers_.begin();
-        iter != manifest_file_numbers_.end();) {
-     uint64_t manifest_file_number = *iter;
-     if (manifest_file_number == manifest_file_number_) {
-+      ++iter;
-       continue;
-     }
- 
-@@ -315,7 +315,6 @@ Status ManifestApplyer::CleanOldManifest() {
-                       "Delete old manifest %s failed, error=%s",
-                       old_manifest_path.c_str(), s.ToString().c_str());
-       ++iter;
--      ret = s;
-       continue;
-     }
-     iter = manifest_file_numbers_.erase(iter);
-@@ -323,8 +322,6 @@ Status ManifestApplyer::CleanOldManifest() {
-     ROCKS_LOG_INFO(db_options_->info_log, "Delete old manifest %s",
-                    old_manifest_path.c_str());
-   }
--
--  return Status::OK();
- }
- 
- IOStatus ManifestApplyer::UpdateCurrentFile(
-diff --git a/utilities/transactions/gaussdb/xlog/manifest_applyer.h b/utilities/transactions/gaussdb/xlog/manifest_applyer.h
-index b47e13ae47..8cc2565dc9 100644
---- a/utilities/transactions/gaussdb/xlog/manifest_applyer.h
-+++ b/utilities/transactions/gaussdb/xlog/manifest_applyer.h
-@@ -73,7 +73,7 @@ class ManifestApplyer {
-       size_t new_manifest_log_file_size);
- 
-   Status InitManifestWriter(uint64_t manifest_file_number, uint64_t file_offset);
--  Status CleanOldManifest();
-+  void CleanOldManifest();
- 
-   IOStatus UpdateCurrentFile(uint64_t new_manifest_log_file_number,
-                              FSDirectory* dir_contains_current_file);
+    if (g_dn_kvstore_obs_tbs_meta == nullptr) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (kvStore == nullptr) {
+        ereport("GS_190200147", LOG, (errmodule(MOD_KV_STORE), 
+                errmsg("WARNING: Cannot find the target kvstore of vgroupId=%lu, kvStoreMap has %d kvstore.", 
+                        vgroupId, GetKVStoreNum())));
+        return true;
+    }
+    DeleteKVStore(vgroupId, tblSpcOid);
+    if (!kvStore->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
+        return false;
+    }
+    ErrorCode ecode = kvStore->Shutdown();
+    if (ecode != ErrorCode::OK) {
+        return false;
+    }
+    ecode = kvStore->DestroyDB();
+    DELETE_EX(kvStore);
+    kvStore = nullptr;
+
+    if (ecode != ErrorCode::OK) {
+        return false;
+    }
+
+    InitKVStoreGlobalMeta();
+    GetKvstoreMetaData();
+    return true;
+}
+
+void KVStoreManager::InitKVStoreGlobalMeta()
+{
+    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_EXCLUSIVE);
+    pg_atomic_write_u32(&g_kvstore_dn_bucket_info_num, 0);
+    errno_t rc = memset_s(g_kvstore_dn_bucket_info, sizeof(g_kvstore_dn_bucket_info), 0, sizeof(g_kvstore_dn_bucket_info));
+    securec_check(rc, "\0", "\0");
+    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+}
+
+bool KVStoreManager::IsRunning(const uint64 vgroupId)
+{
+    if (GET_KVSTORE_DN_BUCKET_NUM() == 0) {
+        return false;
+    }
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (!kvStore) {
+        return false;
+    }
+    return kvStore->IsRunning();
+}
+
+bool KVStoreManager::IsRunning()
+{
+    if (GetKVStoreNum() == 0){
+        return false;
+    }
+    bool ret = true;
+
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        ret = ret && iter->second->IsRunning();
+    }
+
+    return ret;
+}
+
+bool KVStoreManager::ShutDownInvalidKVStore()
+{
+    bool hasInvalid = false;
+
+    /* find invalid KVStore and shutdown it */ 
+    KVStoreMap::iterator iter;
+    {
+        std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+        for (iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+            if (CheckInvalidKVStore(iter->first)) {
+                ErrorCode ecode = iter->second->Shutdown();
+                if (ecode != ErrorCode::OK) {
+                    return false;
+                }
+                DELETE_EX(iter->second);
+                hasInvalid = true;
+                break;
+            }
+        }
+    }
+
+    if (hasInvalid) {
+        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
+        m_kvStoreMap->erase(iter->first);
+    }
+
+    return true;
+}
+
+bool KVStoreManager::CheckInvalidKVStore(const KVStoreID kvstoreId)
+{
+    /*
+    * the kvstore is invalid whose obs_tbs_meta_info is not consistent with the global one
+    * and vgroupid is not in g_kvstore_dn_bucket_info
+    */
+    if (kvstoreId.tblSpcOid != g_dn_kvstore_obs_tbs_meta->spcid) {
+        return false;
+    }
+
+    bool flag = true;
+    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
+    for (int i = 0; i < GET_KVSTORE_DN_BUCKET_NUM(); i++) {
+        if (g_kvstore_dn_bucket_info[i].vgroup_cf_start == kvstoreId.vgroup_cf_start) {
+            flag = false;
+            break;
+        }
+    }
+    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+    return flag;
+}
+
+bool KVStoreManager::ShutDownAll()
+{
+    {
+        std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+        for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+            if (!iter->second->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
+                return false;
+            }
+            ErrorCode ecode = iter->second->Shutdown();
+            if (ecode != ErrorCode::OK) {
+                return false;
+            }
+        }
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
+        m_kvStoreMap->clear();
+    }
+
+    return true;
+}
+
+bool KVStoreManager::ShutDownForFirstPassRecovery()
+{
+    return ShutDownAll();
+}
+
+bool KVStoreManager::SetBkgWork(bool pause)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+
+        if (iter->second->SetBkgWork(pause) != ErrorCode::OK) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool KVStoreManager::SetBkgWork(const uint64 vgroupId, bool pause)
+{
+    if (!IsRunning(vgroupId)) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (!kvStore) {
+        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
+    }
+    if (kvStore->SetBkgWork(pause) != ErrorCode::OK) {
+        return false;
+    }
+    return true;
+}
+
+bool KVStoreManager::SetAutoCompaction(bool enable)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            return false;
+        }
+
+        if (iter->second->SetAutoCompaction(enable) != ErrorCode::OK) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool KVStoreManager::SetAutoCompaction(const uint64 vgroupId, bool enable)
+{
+    if (!IsRunning(vgroupId)) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (!kvStore) {
+        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
+    }
+    if (kvStore->SetAutoCompaction(enable) != ErrorCode::OK) {
+        return false;
+    }
+    return true;
+}
+
+KVStore* KVStoreManager::GetKVStore(const uint64 vgroupId, const Oid tblSpcOid) const
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    const KVStoreID kvStoreId(vgroupId, tblSpcOid);
+    auto iter = m_kvStoreMap->find(kvStoreId);
+    if (iter != m_kvStoreMap->end()) {
+        return iter->second;
+    }
+    return nullptr;
+}
+
+int KVStoreManager::GetKVStoreNum()
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    return m_kvStoreMap->size();
+}
+
+ErrorCode KVStoreManager::ApplyXlog(XLogReaderState *record)
+{
+    uint64_t vgroupId = 0;
+    /* parse the xlog record and find the XlogApplyer which the xlog belongs to */
+    rocksdb::LogDataType log_data_type = static_cast<rocksdb::LogDataType>(XLogRecGetInfo(record) & ~XLR_INFO_MASK);
+
+    if (log_data_type == rocksdb::LogDataType::kWal) {
+        g_lsm_recovery_need_redo_data_xlog = true;
+    }
+
+    char *data = XLogRecGetData(record);
+    rocksdb::XlogDBId xlog_db_id = *((rocksdb::XlogDBId *)data);
+    char *maindata = data + sizeof(rocksdb::XlogDBId);
+    uint16 bucket_id = *((uint16 *)maindata);
+    maindata = maindata + sizeof(uint16);
+    uint32 maindata_len = XLogRecGetDataLen(record) - sizeof(xlog_db_id) - sizeof(bucket_id);
+    XLogRecPtr lsn = record->ReadRecPtr;
+
+    /* Search xlogApplyer among all kvstores according xlog_db_id */
+    vgroupId = xlog_db_id - static_cast<uint64>(bucket_id);
+    rocksdb::XlogApplyer *xlogApplyer = nullptr;
+
+    KVStore *kvstore = GetKVStore(vgroupId, g_dn_kvstore_obs_tbs_meta->spcid);
+    if (kvstore!= nullptr && kvstore->IsRunning()) {
+        xlogApplyer = kvstore->GetXlogApplyer(xlog_db_id);
+    }
+
+    if (xlogApplyer == nullptr) {
+        /*
+        *   This is used for xlog applyer for standby dn. Since xlog applying in standby dn is slower than master dn, 
+        * there exists xlog_db_id info in xlog may not consitent with the meta data in master dn, which causes xlogApplyer
+        * can not be found and xlog redo failed in standby dn.
+        *   Thus, here if xlogApplyer is not found, it need to startup a new one for standby dn to apply xlog.
+        */
+        ereport("GS_190200173", LOG,
+            (errmodule(MOD_KV_STORE), errmsg("try to start kvstore for rocksdb xlog applyer, dbid=%ld, bucketid = %u", xlog_db_id, bucket_id)));
+        xlogApplyer = StartupKVStore4XlogApply(xlog_db_id, vgroupId, bucket_id);
+    }
+
+    if (xlogApplyer == nullptr) {
+        ereport("GS_190200114", ERROR,
+            (errmodule(MOD_KV_STORE), errmsg("rocksdb xlog applyer not exists, dbid=%ld", xlog_db_id)));
+        return ErrorCode::XLOG_APPLYER_NOT_EXISTS;
+    }
+
+    rocksdb::Status s = xlogApplyer->ApplyXlog(xlog_db_id, log_data_type, maindata, maindata_len, lsn);
+    if (!s.ok()) {
+        ereport("GS_190200115", ERROR,
+                (errmodule(MOD_KV_STORE), errmsg("rocksdb apply xlog failed, dbid=%ld, lsn=%lu, error msg=%s",
+                                                 xlog_db_id, lsn, s.ToString().c_str())));
+        return ErrorCode::APPLY_XLOG_FAILED;
+    }
+    return ErrorCode::OK;
+}
+
+KVDBTxnInfo *KVStoreManager::GetReadTxnInfo(KVDBTxnInfo *baseTxnInfo)
+{
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    /* Compute the vgroupID of kvstore by baseTxnInfo */
+    uint64 vgroudId = baseTxnInfo->dbID - static_cast<uint64>(baseTxnInfo->bucketID);
+
+    /* find the kvStore which baseTxnInfo belong to */
+    KVStore *kvStore = GetKVStore(vgroudId, tblSpcOid);
+
+    if (unlikely(!kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        return nullptr;
+    }
+
+    return kvStore->GetReadTxn(baseTxnInfo);
+}
+
+bool KVStoreManager::DoCatchUp4Secondary(const uint64 vgroupId)
+{
+    if (!IsRunning(vgroupId)) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (!kvStore) {
+        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
+    }
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_DOCATCHUP);
+    ErrorCode ret = kvStore->DoCatchUp4Secondary();
+    pgstat_report_waitevent(WAIT_EVENT_LSM_DOCATCHUP);
+    
+    return ret == ErrorCode::OK;
+}
+
+bool KVStoreManager::Checkpoint(const uint64 vgroupId, XLogRecPtr checkPointRedo)
+{
+    if (!IsRunning(vgroupId)) {
+        return false;
+    }
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (!kvStore) {
+        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
+    }
+
+    pgstat_report_waitevent(WAIT_EVENT_LSM_CHECKPOINT);
+    ErrorCode ret = kvStore->Checkpoint(checkPointRedo);
+    pgstat_report_waitevent(WAIT_EVENT_END);
+
+    if (ret != ErrorCode::OK) {
+        return false;
+    }
+
+    return true;
+}
+
+bool KVStoreManager::Checkpoint(XLogRecPtr checkPointRedo)
+{
+    if (!IsRunning()) {
+        return false;
+    }
+
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        if (iter->second->Checkpoint(checkPointRedo) != ErrorCode::OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template ErrorCode KVStoreManager::TxnDeleteRange<KVType::KV_DELTA>(const char *start, size_t startLen, const char *end, size_t endLen);
+template ErrorCode KVStoreManager::TxnDeleteRange<KVType::KV_CUDESC>(const char *start, size_t startLen, const char *end, size_t endLen);
+template ErrorCode KVStoreManager::TxnDeleteRange<KVType::KV_INDEX>(const char *start, size_t startLen, const char *end, size_t endLen);
+
+template <KVType T>
+ErrorCode KVStoreManager::TxnDeleteRange(const char *start, size_t startLen, const char *end, size_t endLen)
+{
+    if (!start || !startLen || !end || !endLen) {
+        ereport("GS_190200071", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Delete range invalid key, start=%p, startLen=%lu end=%p, endLen=%lu",
+            start, startLen, end, endLen)));
+        return ErrorCode::PARAM_INVALID;
+    }
+
+    rocksdb::Status s;
+    /* search all kvstores in the map to delete the target */
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        KVStore *kvStore = iter->second;
+        if (!kvStore->IsRunning() || kvStore->IsCvwKVStore()) {
+            continue;
+        }
+
+        pgstat_report_waitevent(WAIT_EVENT_LSM_DELETE_RANGE);
+        ErrorCode ret = kvStore->TxnDeleteRange<T>(start, startLen, end, endLen);
+        pgstat_report_waitevent(WAIT_EVENT_END);
+        if (ret != ErrorCode::OK) {
+            return ret;
+        }
+    }
+
+    return ErrorCode::OK;
+}
+
+template ErrorCode KVStoreManager::TxnCompactionRange<KVType::KV_DELTA>(
+    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel);
+template ErrorCode KVStoreManager::TxnCompactionRange<KVType::KV_CUDESC>(
+    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel);
+template ErrorCode KVStoreManager::TxnCompactionRange<KVType::KV_INDEX>(
+    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel);
+
+template <KVType T>
+ErrorCode KVStoreManager::TxnCompactionRange(const char *start, size_t startLen, char *end, size_t endLen, bool runParallel)
+{
+    /* serach all kvstores in the map to compact the target */
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        KVStore *kvStore = iter->second;
+        if (!kvStore->IsRunning()) {
+            continue;
+        }
+
+        pgstat_report_waitevent(WAIT_EVENT_LSM_COMPACTION_RANGE);
+        ErrorCode ret = kvStore->TxnCompactionRange<T>(start, startLen, end, endLen, runParallel);
+        pgstat_report_waitevent(WAIT_EVENT_END);
+
+        if (ret != ErrorCode::OK) {
+            return ret;
+        }
+    }
+
+    return ErrorCode::OK;
+}
+
+template bool KVStoreManager::GetDBSize<KVType::KV_DELTA>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
+template bool KVStoreManager::GetDBSize<KVType::KV_CUDESC>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
+template bool KVStoreManager::GetDBSize<KVType::KV_INDEX>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
+
+template <KVType T>
+bool KVStoreManager::GetDBSize(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize)
+{
+    if (!IsRunning()) {
+        ereport("GS_190200346",
+            ERROR,
+            (errmodule(MOD_KV_STORE), errmsg("GetDBSize() failed. KVStoreManager is not ready.")));
+        return false;
+    }
+
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        KVStore *kvStore = iter->second;
+        if (!kvStore->IsRunning()) {
+            continue;
+        }
+
+        ErrorCode ecode = kvStore->GetDBSize<T>(start, startLen, end, endLen, dbSize);
+        if (ecode != ErrorCode::OK) {
+            ereport("GS_190200347", ERROR, (errmodule(MOD_KV_STORE), errmsg("GetDBSize() failed. kvstore get db size failed.")));
+        }
+    }
+    
+    return true;
+}
+
+template bool KVStoreManager::GetTableSize<KVType::KV_DELTA>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
+template bool KVStoreManager::GetTableSize<KVType::KV_CUDESC>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
+template bool KVStoreManager::GetTableSize<KVType::KV_INDEX>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
+template <KVType T>
+bool KVStoreManager::GetTableSize(const char *start, size_t startLen, char *end, size_t endLen, uint64 *tableSize)
+{
+    if (!IsRunning()) {
+        ereport("GS_190200348", ERROR, (errmodule(MOD_KV_STORE), errmsg("GetTableSize() failed. KVStoreManager is not ready.")));
+        return false;
+    }
+
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        KVStore *kvStore = iter->second;
+        if (!kvStore->IsRunning()) {
+            continue;
+        }
+
+        ErrorCode ecode = kvStore->GetTableSize<T>(start, startLen, end, endLen, tableSize);
+        if (ecode != ErrorCode::OK) {
+            ereport("GS_190200349", ERROR, (errmodule(MOD_KV_STORE), errmsg("GetTableSize() failed. kvstore get table size failed.")));
+        }
+    }
+    
+    return true;
+}
+
+BucketTransaction *KVStoreManager::GetAllRecoveredPreparedTransactions(int *total)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+
+    int count = 0;
+    /* All PreparedTransactions in all kvstores needs to recovered 
+    * First, serach all kvstores and count the number of these prepared transactions
+    */
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        count += iter->second->GetNumAllRecoveredPreparedTransactions();
+    }
+    /* Allocate space and get all prepared transactions */
+    BucketTransaction *trxs = (BucketTransaction *) palloc0(count * sizeof(BucketTransaction));
+    int realCount = 0;
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        realCount += iter->second->GetAllRecoveredPreparedTransactions(trxs);
+    }
+    Assert(realCount == count);
+    *total = count;
+    return trxs;
+}
+
+void KVStoreManager::DoBeginSubTransaction(TransactionState top, TransactionState current)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+
+    vector_mc<KVDBInfo *> dbInfos;
+    for (KVStoreMap::iterator curKVStoreIter = m_kvStoreMap->begin(); curKVStoreIter != m_kvStoreMap->end(); curKVStoreIter++) {
+        KVStore *kvStore = curKVStoreIter->second;
+        if (!kvStore->IsRunning()) {
+            continue;
+        }
+
+        dbInfos.clear();
+        kvStore->GetDBInfos(-1, dbInfos);
+        for (const auto &dbInfo : dbInfos) {
+            auto iter = top->kvDBTxnInfoMap->find(dbInfo->dbID);
+            KVDBTxnInfo *dbTxnInfo = nullptr;
+            if (iter == top->kvDBTxnInfoMap->end()) {
+                /* Init new transaction */
+                dbTxnInfo = PallocNew<KVDBTxnInfo>();
+                dbTxnInfo->dbTxnReadOnly = true;
+                dbTxnInfo->dbID = dbInfo->dbID;
+                dbTxnInfo->bucketID = dbInfo->bucketID;
+
+                rocksdb::Transaction *txn = kvStore->BeginTransaction(dbInfo->dbID);
+                if (txn == nullptr) {
+                    ereport("GS_190200044", ERROR, (errmodule(MOD_KV_STORE), errmsg("db %lu begin transaction fail", dbInfo->dbID)));
+                }
+
+                /*
+                 * Avoid being the first to acquire snapshot in subtransaction,
+                 * otherwise GetTransactionSnapshot() would fetch a local DN snapshot
+                 * with inflated CSN, polluting visibility for subsequent queries.
+                 */
+                if (IsolationUsesXactSnapshot() && FirstSnapshotSet) {
+                    Snapshot currentSnapshot = GetTransactionSnapshot();
+                    txn->SetCsnForValidation(currentSnapshot->snapshotcsn);
+                }
+
+                dbTxnInfo->dbTxn = txn;
+                top->kvDBTxnInfoMap->insert(dbInfo->dbID, dbTxnInfo);
+            } else {
+                dbTxnInfo = iter->second;
+            }
+
+            /* Start sub transaction for each db */
+            dbTxnInfo->dbTxn->SetSavePoint();
+            current->kvDBTxnInfoMap->insert(dbInfo->dbID, nullptr);
+        }
+    }
+}
+
+void KVStoreManager::BeginSubTransaction()
+{
+    if (!IsRunning()) {
+        return;
+    }
+
+    TransactionState top = &TopTransactionStateData;
+    TransactionState current = CurrentTransactionState;
+    MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
+
+    Assert(current->kvTxnState == KV_TXN_START);
+    if (top->kvDBTxnInfoMap == nullptr) {
+        top->kvDBTxnInfoMap = PallocNew<map_mc<uint64, KVDBTxnInfo *>>();
+    }
+
+    if (current->kvDBTxnInfoMap == nullptr) {
+        current->kvDBTxnInfoMap = PallocNew<map_mc<uint64, KVDBTxnInfo *>>();
+    }
+
+    DoBeginSubTransaction(top, current);
+
+    (void)MemoryContextSwitchTo(oldContext);
+    top->kvTxnState = KV_TXN_INIT;
+    current->kvTxnState = KV_TXN_INIT;
+}
+
+void KVStoreManager::CleanRecoveredPreparedTransactions(StringInfo str)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        iter->second->CleanRecoveredPreparedTransactions(str);
+    }
+}
+
+
+void KVStoreManager::CleanForStartup(const uint64 vgroupId, const Oid tblSpcOid)
+{
+    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
+    if (kvStore) {
+        kvStore->m_fsm.Transit(KvState::NOT_START);
+        ErrorCode ecode = kvStore->Shutdown();
+        if (ecode != ErrorCode::OK) {
+             ereport("GS_190200050", ERROR, (errmodule(MOD_KV_STORE), errmsg("Shutdown kvindex error.")));
+        }
+        DeleteKVStore(vgroupId, tblSpcOid);
+    }
+}
+
+void KVStoreManager::InsertKVStore(const uint64 vgroupId, const Oid tblSpcOid, KVStore *kvStore)
+{
+    AutoContextSwitch contextSwitcher(g_KVStoreContext);
+    KVStoreID kvStoreId(vgroupId, tblSpcOid);
+
+    {
+        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
+        m_kvStoreMap->insert({kvStoreId, kvStore});
+    }
+
+    ereport("GS_190205071", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore insert success vgroupId:%lu tblSpcOid:%u",
+        vgroupId, tblSpcOid)));
+}
+
+void KVStoreManager::DeleteKVStore(const uint64 vgroupId, const Oid tblSpcOid)
+{
+    KVStoreID kvStoreId(vgroupId, tblSpcOid);
+
+    {
+        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
+        m_kvStoreMap->erase(kvStoreId);
+    }
+
+    ereport("GS_190205072", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore delete success vgroupId:%lu tblSpcOid:%u",
+        vgroupId, tblSpcOid)));
+}
+
+KVStore *KVStoreManager::GetDefaultKVStore() const
+{
+    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
+    Assert(GET_KVSTORE_DN_BUCKET_NUM() == 1 || GET_KVSTORE_DN_BUCKET_NUM() == 2);
+    uint64 vgroup_id = g_kvstore_dn_bucket_info[0].vgroup_cf_start;
+    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
+    KVStore *kvstore = GetKVStore(vgroup_id, tblSpcOid);
+    if (kvstore == nullptr) {
+        ereport("GS_190205209", ERROR, (errmodule(MOD_KV_STORE), errmsg("default kvstore get failed for vgroupId %lu", vgroup_id)));
+    }
+    return kvstore;
+}
+
+const rocksdb::Options KVStoreManager::GetDefaultOptions() const
+{
+    return GetDefaultKVStore()->GetDefaultOptions();
+}
+
+const std::string_view KVStoreManager::GetLocalRootAbsolutePath() const
+{
+    return GetDefaultKVStore()->GetLocalRootAbsolutePath();
+}
+
+const std::string_view KVStoreManager::GetObsRootAbsolutePath() const
+{
+    return GetDefaultKVStore()->GetObsRootAbsolutePath();
+}
+
+rocksdb::Env& KVStoreManager::GetEnv() const
+{
+    return GetDefaultKVStore()->GetEnv();
+}
+
+void KVStoreManager::GetStats(vec_all_stats &all_stats)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        iter->second->GetStats(all_stats);
+    }
+}
+
+void KVStoreManager::GetCompDBStats(vec_stats& comp_stats)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        iter->second->GetKVStoreCompStats(comp_stats);
+    }
+}
+
+void KVStoreManager::GetGeneralDBStatsDetail(vec_general_stats_detail& stall_stats)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        iter->second->GetKVStoreGeneralStatsDetail(stall_stats);
+    }
+}
+
+void KVStoreManager::GetKvLockStatus(vec_kvLock_status &kvlockstatus)
+{
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        iter->second->GetKVLocks(kvlockstatus);
+    }
+}
+
+uint64_t KVStoreManager::GetMaxXlogLSNForAdvance() const
+{
+    uint64_t maxLogNumber = 0;
+    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
+    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
+        if (!iter->second->IsRunning()) {
+            continue;
+        }
+        uint64_t logNumber = iter->second->GetMaxXlogLSNForAdvance();
+        maxLogNumber = std::max(maxLogNumber, logNumber);
+    }
+    return maxLogNumber;
+}
