@@ -712,3 +712,523 @@ void HtapEndCleanBuffer(Relation *relArray, Oid parentId)
     }
     pfree(relArray);
 }
+
+
+
+
+
+
+
+
+
+
+
+#include "access/cstore/cstore_htap.h"
+#include "access/cstore/cstore_htap_buffer.h"
+#include "access/hash/hash.inl"
+#include "access/rocksdb/kvstore/kv_handle.h"
+#include "access/rocksdb/kvstore/kv_xact.h"
+#include "access/xact.h"
+#include "commands/vacuum.h"
+#include "pgxc/pgxc.h"
+#include "pgxc/pgxc_bucket_dispatcher.h"
+#include "postmaster/autovacuum.h"
+#include "storage/lmgr.h"
+#include "storage/lwlock.h"
+#include "storage/procarray.h"
+#include "utils/memutils.h"
+#include "utils/snapmgr.h"
+#include "utils/lsyscache.h"
+#include "utils/metacache_nontable.h"
+#include "utils/atomic.h"
+
+KVHandle::KVHandle()
+{
+}
+
+ErrorCode KVHandle::Init(uint64 vgroupId)
+{
+    // direct conn dn, and not in distribution.
+    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
+    int bucketInfoNum = GET_KVSTORE_DN_BUCKET_NUM();
+    if (vgroupId == InvalidVgroupId && bucketInfoNum == 1 && IsConnFromApp()) {
+        vgroupId = g_kvstore_dn_bucket_info[0].vgroup_cf_start;
+    }
+    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
+    Assert(vgroupId != InvalidVgroupId);
+
+    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid; // get oid of table space;
+    KVStoreManager *kvStoreMgr = KVStoreManager::GetInstance();
+
+    m_kvStore = kvStoreMgr->GetKVStore(vgroupId, tblSpcOid);
+
+    if (m_kvStore == nullptr) {
+        if (unlikely(bucketInfoNum == REDIST_KVSTORE_DN_BUCKET_INFO_NUM) || IsAutoVacuumWorkerProcess()) {
+            /* it is normal that m_kvStore may be empty in redistribution phase */
+            ereport("GS_190140007", ERROR, (errmodule(MOD_KV_STORE),
+                errmsg("During the redistribution phase, this is a reasonable error,"
+                    "cannot find the target kvstore of vgroupId=%lu, tblSpcOid=%u, kvStoreMap has %d kvstore.",
+                    vgroupId, tblSpcOid, kvStoreMgr->GetKVStoreNum())));
+        } else {
+            Assert(false);
+            ereport("GS_190140008", ERROR, (errmodule(MOD_KV_STORE),
+                errmsg("Cannot find the target kvstore of vgroupId=%lu, tblSpcOid=%u, kvStoreMap has %d kvstore.",
+                    vgroupId, tblSpcOid, kvStoreMgr->GetKVStoreNum())));
+        }
+        return ErrorCode::KVSTORE_NOT_STARTUP;
+    }
+
+    return ErrorCode::OK;
+}
+
+ErrorCode KVHandle::Init(_in_ KvStoreScanBucketInfo *kv_scan)
+{
+    uint64 vgroupId = kv_scan->vgroup_cf_start;
+    int bucketId = kv_scan->bucket_id;
+
+    if (Init(vgroupId) != ErrorCode::OK) {
+        return ErrorCode::KVSTORE_NOT_STARTUP;
+    }
+    if (GetDBInfo(bucketId) != ErrorCode::OK) {
+        return ErrorCode::BUCKET_NOT_EXIST;
+    }
+    for (auto dbInfo : m_dbInfos) {
+        rocksdb::ColumnFamilyHandle *cfHandle = nullptr;
+        switch (kv_scan->kv_type) {
+            case KVType::KV_INDEX:
+                cfHandle = m_kvStore->GetCFHandle<KVType::KV_INDEX>(dbInfo->dbID);
+                break;
+            case KVType::KV_DELTA:
+                cfHandle = m_kvStore->GetCFHandle<KVType::KV_DELTA>(dbInfo->dbID);
+                break;
+            case KVType::KV_CUDESC:
+                cfHandle = m_kvStore->GetCFHandle<KVType::KV_CUDESC>(dbInfo->dbID);
+                break;
+            default:
+                break;
+        }
+        ereport("GS_190205204", DEBUG1, (errmodule(MOD_KV_STORE),
+            errmsg("KVHandle::Init db id:%lu, group id:%lu, bucket id:%u, kv_scan vgroupId:%lu, bucketId:%d, kv_type:%d ",
+            dbInfo->dbID, dbInfo->vgroup_cf_start, dbInfo->bucketID, kv_scan->vgroup_cf_start, kv_scan->bucket_id, (int)kv_scan->kv_type)));
+
+        if (cfHandle == nullptr) {
+            ereport("GS_190200146", LOG, (errmodule(MOD_KV_STORE), errmsg("ERROR: Cannot find column family handle for db")));
+              return ErrorCode::CF_NOT_FOUND;
+        }
+        m_cfHandles.emplace_back(cfHandle);
+    }
+
+    return ErrorCode::OK;
+}
+
+void KVHandle::Destroy()
+{
+    m_dbInfos.clear();
+    m_cfHandles.clear();
+}
+
+/* 
+* get those db's name, get all db when bucket id is -1 
+*/
+ErrorCode KVHandle::GetDBInfo(int bucketId)
+{
+    Assert(m_kvStore);
+    m_dbInfos.clear();
+    m_kvStore->GetDBInfos(bucketId, m_dbInfos, m_kvstoreType);
+    if(m_dbInfos.empty()) {
+        return ErrorCode::BUCKET_NOT_EXIST;
+    }
+    return ErrorCode::OK;
+}
+
+template ErrorCode KVHandle::InitCFHandle<KVType::KV_INDEX>();
+template ErrorCode KVHandle::InitCFHandle<KVType::KV_DELTA>();
+template ErrorCode KVHandle::InitCFHandle<KVType::KV_CUDESC>();
+
+template <KVType T>
+ErrorCode KVHandle::InitCFHandle()
+{
+    m_cfHandles.clear();
+    for (auto dbInfo : m_dbInfos) {
+        rocksdb::ColumnFamilyHandle *cfHandle = nullptr;
+        cfHandle = m_kvStore->GetCFHandle<T>(dbInfo->dbID);
+        if (cfHandle == nullptr) {
+            ereport("GS_190200118", ERROR,
+                    (errmodule(MOD_KV_STORE),
+                     errmsg("cf not exists, dbid=%ld, bucketid=%d", dbInfo->dbID, dbInfo->bucketID)));
+            return ErrorCode::CF_NOT_FOUND;
+        }
+        m_cfHandles.emplace_back(cfHandle);
+    }
+    return ErrorCode::OK;
+}
+
+vector_mc<KVDBTxnInfo *> KVHandle::InitAndGetTransaction(bool initWithWrite)
+{
+    TransactionState s = &TopTransactionStateData;
+    if (s->kvTxnState != KV_TXN_START && s->kvTxnState != KV_TXN_INIT) {
+        ereport("GS_190200055", ERROR, (errmodule(MOD_KV_STORE), errmsg("KVStore is not ready.")));
+    }
+
+    AutoContextSwitch contextSwitcher(g_KVStoreContext);
+    vector_mc<KVDBTxnInfo *> txnInfoVec;
+    
+    /* init txn map first */
+    if (s->kvDBTxnInfoMap == nullptr) {
+        s->kvDBTxnInfoMap = PallocNew<map_mc<uint64, KVDBTxnInfo *>>();
+        s->VGroupId = m_kvStore->GetVGroupId();
+    }
+
+    /* deal with each db, if it wasn't in kvDBTxnInfoMap, means it wasn't begin transaction yet */
+    for (const auto &dbInfo : m_dbInfos) {
+        auto iter = s->kvDBTxnInfoMap->find(dbInfo->dbID);
+        KVDBTxnInfo *dbTxnInfo = nullptr;
+        if (iter == s->kvDBTxnInfoMap->end()) {
+            /* init a new KVDBTxnInfo to save txn, the readonly should set true */
+            dbTxnInfo = PallocNew<KVDBTxnInfo>();
+            dbTxnInfo->dbTxnReadOnly = true;
+            dbTxnInfo->dbID = dbInfo->dbID;
+            dbTxnInfo->bucketID = dbInfo->bucketID;
+
+            rocksdb::Transaction *txn = this->BeginTransaction(dbInfo->dbID);
+            if (txn == nullptr) {
+                ereport("GS_190200044", ERROR, (errmodule(MOD_KV_STORE), errmsg("db %lu begin transaction fail", dbInfo->dbID)));
+            } else if (initWithWrite) {
+                txn->SetName(std::to_string(GetTopTransactionId()));
+                dbTxnInfo->dbTxnReadOnly = false;
+                s->kvTxnReadOnly = false;
+            }
+
+            if (IsolationUsesXactSnapshot()) {
+                Snapshot currentSnapshot = GetTransactionSnapshot();
+                txn->SetCsnForValidation(currentSnapshot->snapshotcsn);
+            }
+
+            dbTxnInfo->dbTxn = txn;
+            s->kvDBTxnInfoMap->insert(dbInfo->dbID, dbTxnInfo);
+        } else {
+            dbTxnInfo = iter->second;
+
+            if (initWithWrite && iter->second->dbTxnReadOnly) {
+                rocksdb::Transaction *txn = iter->second->dbTxn;
+                txn->SetName(std::to_string(GetTopTransactionId()));
+                iter->second->dbTxnReadOnly = false;
+                s->kvTxnReadOnly = false;
+            }
+        }
+
+        txnInfoVec.emplace_back(dbTxnInfo);
+    }
+
+    s->kvTxnState = KV_TXN_INIT;
+    return txnInfoVec;
+}
+
+void KVHandle::TxnResetSnapshotSeq()
+{
+    TransactionState s = &TopTransactionStateData;
+    if (s->kvTxnState != KV_TXN_START && s->kvTxnState != KV_TXN_INIT) {
+        ereport("GS_190200055", ERROR, (errmodule(MOD_KV_STORE), errmsg("KVStore is not ready.")));
+    }
+    if (s->kvDBTxnInfoMap == nullptr) {
+        return;
+    }
+    /* if KVStore already shutdown, to avoid unexpected core, just clear and return */
+    if (CheckKvStoreAndClearInfoMap(s, true)) {
+        return;
+    }
+
+    for (const auto &iter : *(s->kvDBTxnInfoMap)) {
+        iter.second->dbTxn->FlushWriteBufferToDB();
+        iter.second->dbTxn->SetSnapshot();
+    }
+}
+
+rocksdb::Transaction *KVHandle::BeginTransaction(const KVDBID &dbID)
+{
+    Assert(m_kvStore);
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::WRITE))) {
+        return nullptr;
+    }
+    return m_kvStore->BeginTransaction(dbID);
+}
+
+rocksdb::ReadOptions KVHandle::InitAllversionReadOpt(rocksdb::Slice &keySlice, rocksdb::Slice &upperKeySlice)
+{
+    rocksdb::ReadOptions rOpt;
+    rOpt.xmin = GetOldestXmin(NULL);
+    rOpt.iterate_lower_bound = &keySlice;
+    rOpt.iterate_upper_bound = &upperKeySlice;
+    rOpt.prefix_same_as_start = true;
+    rOpt.auto_prefix_mode = true;
+    return rOpt;
+}
+
+bool KVHandle::TxnPut(const char *key, size_t keyLen, const char *value, size_t valueLen, bool needFlush)
+{
+    Assert(m_kvStore);
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::WRITE))) {
+        ereport("GS_190200339", ERROR, (errmodule(MOD_KV_STORE), errmsg("TxnPut() failed. KVStore is not ready.")));
+        return false;
+    }
+    vector_mc<KVDBTxnInfo *> txnVec = InitAndGetTransaction(true);
+    /* 
+     * one txn associated with one db
+     * one db associated with one bucket,
+     * txn put should point to a specific bucket id 
+     */
+    if (txnVec.size() != 1) {
+        return false;
+    }
+
+    ErrorCode ecode = m_kvStore->TxnPut(m_cfHandles[0], txnVec[0], key, keyLen, value, valueLen, needFlush);
+
+    return ecode == ErrorCode::OK;
+}
+
+LWLockId KVHandle::LockForPK(const Relation colRel, const char *key, size_t keyLen)
+{
+    uint32 hashKey = ((DatumGetUInt32(hash_any((const unsigned char *)key, (int)keyLen))) + colRel->rd_node.relNode) % g_htapBufferCapacity;
+    LWLockId bucketLock = g_htapBufferDesc[hashKey].bucketLock;
+    LWLockAcquire(bucketLock, LW_EXCLUSIVE);
+    return bucketLock;
+}
+
+void KVHandle::CheckUniqueKey(const Relation colRel, rocksdb::AllVersionsIterator *iter, TransactionId& xwait,
+    bool& FoundConflicted, IndexTupleData *confIndexTup)
+{
+    rocksdb::VersionEntry entry = iter->Entry();
+    ItemPointer ctid = (ItemPointer)entry.value.data();
+    new_ereport("GS_103203035", DEBUG1, (errmodule(MOD_HSTORE), errcode(ERRCODE_SUCCESSFUL_COMPLETION), errmsg
+        ("For inconsistency issues(CheckUniqueKey):relation name is %s,relfilenode is %u, conflict ctid:(%d,%d), "
+            "entry.xmin_type: %d, entry.xmin: %lu, entry.xmax_type: %d, entry.xmax: %lu.",
+            colRel->rd_rel->relname.data, colRel->rd_node.relNode,
+            ItemPointerIsValid(ctid) ? ItemPointerGetBlockNumber(ctid) : 0, ItemPointerIsValid(ctid) ? ItemPointerGetOffsetNumber(ctid) : 0,
+            (int)entry.xmin_type, entry.xmin, (int)entry.xmax_type, entry.xmax)));
+    if (!CTID_IS_LATEST_DELETED(ctid, latestDeleteCtid, colRel)) {
+        // found index key which is being inserted
+        if (entry.xmin_type == rocksdb::SequenceType::XID && !TransactionIdIsCurrentTransactionId(entry.xmin)) {
+            xwait = entry.xmin;
+        } else if (entry.xmax_type == rocksdb::SequenceType::XID) { // found index key which is visible and being deleted
+            if (!TransactionIdIsCurrentTransactionId(entry.xmax)) {
+                xwait = entry.xmax;
+            }
+        } else if (entry.xmax_type == rocksdb::SequenceType::UNKNOWN) { // found lived index key
+            if (confIndexTup) {
+                confIndexTup->t_tid = *ctid;
+            }
+            FoundConflicted = true;
+        } // found index key which has been deleted
+    }
+}
+
+ErrorCode KVHandle::TxnPutIfUnique(const Relation colRel, const char *key, size_t keyLen, const char *upperkey, size_t upperkeyLen,
+    const char *value, size_t valueLen, IndexTupleData *confIndexTup)
+{
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::WRITE))) {
+        ereport("GS_190200340", ERROR, (errmodule(MOD_KV_STORE), errmsg("TxnPutIfUnique() failed. KVStore is not ready.")));
+        return ErrorCode::BUCKET_NOT_READY;
+    }
+    vector_mc<KVDBTxnInfo *> txnVec = InitAndGetTransaction(true);
+    Assert(txnVec.size() == 1);
+
+    rocksdb::Slice keySlice(key, keyLen);
+    rocksdb::Slice upperkeySlice(upperkey, upperkeyLen);
+    rocksdb::ReadOptions rOpt = InitAllversionReadOpt(keySlice, upperkeySlice);
+
+recheck:
+    ErrorCode errCode = ErrorCode::OK;
+    TransactionId xwait = InvalidTransactionId;
+    bool FoundConflicted = false;
+    LWLockId lockId = LockForPK(colRel, key, keyLen);
+
+    rocksdb::AllVersionsIterator *iter = dynamic_cast<rocksdb::TransactionDB *>(m_dbInfos[0]->db)->GetAllVersionsForDelta(rOpt, m_cfHandles[0]);
+    txnVec[0]->dbTxn->RegisterAllversionIterator(iter);
+    iter->SeekToFirst();
+    if (iter->Valid()) {
+        CheckUniqueKey(colRel, iter, xwait, FoundConflicted, confIndexTup);
+    }
+    if (!iter->status().ok()) {
+        ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("Cursor scan failed, error msg=%s", iter->status().ToString().c_str())));
+    }
+    delete iter;
+
+    if (TransactionIdIsValid(xwait)) {
+        LWLockRelease(lockId);
+        XactLockTableWait(xwait);
+        goto recheck;
+    }
+
+    if (!FoundConflicted) {
+        errCode = m_kvStore->TxnPut(m_cfHandles[0], txnVec[0], key, keyLen, value, valueLen, true);
+    } else {
+        errCode = ErrorCode::KEY_REPEATED;
+    }
+    LWLockRelease(lockId);
+    return errCode;
+}
+
+bool KVHandle::PointQuery4Secondary(const vector_mc<KVDBInfo *> &dbInfos, const char *key, size_t keyLen, __inout KVBuf& value)
+{
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        ereport("GS_190205133", ERROR, (errmodule(MOD_KV_STORE), errmsg("PointQuery4Secondary() failed. cvw kvstore is not ready.")));
+        return false;
+    }
+
+    ErrorCode ecode = m_kvStore->PointQuery4Secondary(m_cfHandles, dbInfos, key, keyLen, value);
+    return ecode == ErrorCode::OK;
+}
+
+bool KVHandle::TxnGet(const char *key, size_t keyLen, __inout KVBuf& value, Snapshot snapshot)
+{
+    if (m_kvStore->IsCvwKVStore()) {
+        return PointQuery4Secondary(m_dbInfos, key, keyLen, value);
+    }
+
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        ereport("GS_190200343", ERROR, (errmodule(MOD_KV_STORE), errmsg("TxnGet() failed. KVStore is not ready.")));
+        return false;
+    }
+    vector_mc<KVDBTxnInfo *> txnVec = InitAndGetTransaction(false);
+    ErrorCode ecode = m_kvStore->TxnGet(m_cfHandles, txnVec, key, keyLen, value, snapshot);
+    return ecode == ErrorCode::OK;
+}
+
+bool KVHandle::TxnGetForUpdate(const char *key, size_t keyLen, Snapshot snapshot, bool *is_unique, ItemPointer conflictTid)
+{
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        ereport("GS_190200344", ERROR, (errmodule(MOD_KV_STORE), errmsg("TxnGetForUpdate() failed. KVStore is not ready.")));
+        return false;
+    }
+    vector_mc<KVDBTxnInfo *> txnInfoVec = InitAndGetTransaction(false);
+    /* one specific bucket id */
+    if (txnInfoVec.size() != 1) {
+        return false;
+    }
+
+    ErrorCode ecode = m_kvStore->TxnGetForUpdate(m_cfHandles[0], txnInfoVec[0], key, keyLen, snapshot, is_unique, conflictTid);
+    return ecode == ErrorCode::OK;
+}
+
+Cursor *KVHandle::OpenCursor4Secondary(
+    _in_ KvStoreKey *key, _in_ KvStoreKey *upper_key, _in_ ScanDirection direction)
+{
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        ereport("GS_190205134", ERROR, (errmodule(MOD_KV_STORE), errmsg("Open cursor failed as cvw kvstore not ready.")));
+        return nullptr;
+    }
+
+    const char *upperKey = nullptr;
+    size_t upperKeyLen = 0;
+    if (upper_key != nullptr) {
+        upperKey = upper_key->key;
+        upperKeyLen = upper_key->key_len;
+    }
+
+    CursorImpl *csrImpl = m_kvStore->OpenCursor4Secondary(m_cfHandles, m_dbInfos, key->key, key->key_len, upperKey,
+            upperKeyLen, direction == ForwardScanDirection ? CursorDirection::FORWARD : CursorDirection::BACKWARD);
+    if (!csrImpl) {
+        ereport("GS_190205135", ERROR, (errmodule(MOD_KV_STORE), errmsg("ERROR: cvw kvstore open cursor failed.")));
+        return nullptr;
+    }
+
+    Cursor *csr = New(TopTransactionContext) Cursor();
+    if (!csr) {
+        delete csrImpl;
+        ereport("GS_190205136", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: cvw kvstore alloc cursor failed, size=%lu", sizeof(Cursor))));
+        return nullptr;
+    }
+
+    csr->m_impl = csrImpl;
+    return csr;
+}
+
+Cursor *KVHandle::OpenTxnCursor(_in_ KvStoreKey *lower_key, _in_ KvStoreKey *upper_key,
+    _in_ ScanDirection direction, _in_ bool needGetMaxCsn, _in_ int readAheadSize, Snapshot snapshot)
+{
+    if (m_kvStore->IsCvwKVStore()) {
+        return OpenCursor4Secondary(lower_key, upper_key, direction);
+    }
+
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        ereport("GS_190200048", ERROR, (errmodule(MOD_KV_STORE), errmsg("Open cursor failed as kvindex not ready.")));
+        return nullptr;
+    }
+
+    vector_mc<KVDBTxnInfo *> txnInfoVec = InitAndGetTransaction(false);
+
+    CursorImpl *csrImpl = m_kvStore->OpenTxnCursor(m_cfHandles, txnInfoVec, lower_key->key, lower_key->key_len, upper_key->key,
+            upper_key->key_len, direction == ForwardScanDirection ? CursorDirection::FORWARD : CursorDirection::BACKWARD, needGetMaxCsn, readAheadSize, snapshot);
+
+    if (!csrImpl) {
+        ereport("GS_190200051", ERROR, (errmodule(MOD_KV_STORE), errmsg("ERROR: Can not open cursor.")));
+        return nullptr;
+    }
+
+    Cursor *csr = New(TopTransactionContext) Cursor();
+    if (!csr) {
+        delete csrImpl;
+        ereport("GS_190200052", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: Alloc cursor failed, size=%lu", sizeof(Cursor))));
+        return nullptr;
+    }
+
+    csr->m_impl = csrImpl;
+
+    return csr;
+}
+
+Cursor *KVHandle::OpenTxnCursor(_in_ KvStoreKey *prefix_key,
+    _in_ ScanDirection direction, _in_ bool needGetMaxCsn, _in_ int readAheadSize, Snapshot snapshot)
+{
+    if (m_kvStore->IsCvwKVStore()) {
+        return OpenCursor4Secondary(prefix_key, nullptr, direction);
+    }
+
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::READ))) {
+        ereport("GS_190200048", ERROR, (errmodule(MOD_KV_STORE), errmsg("Open cursor failed as kvindex not ready.")));
+        return nullptr;
+    }
+
+    vector_mc<KVDBTxnInfo *> txnInfoVec = InitAndGetTransaction(false);
+
+    CursorImpl *csrImpl = m_kvStore->OpenTxnCursor(m_cfHandles, txnInfoVec, prefix_key->key, prefix_key->key_len,
+            direction == ForwardScanDirection ? CursorDirection::FORWARD : CursorDirection::BACKWARD, needGetMaxCsn, readAheadSize, snapshot);
+
+    if (!csrImpl) {
+        ereport("GS_190200053", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: can not open prefix cursor on old/invalid bucket view, vgroup_cf_start=%lu", 
+                           m_kvStore->GetVGroupId())));
+        return nullptr;
+    }
+
+    Cursor *csr = New(TopTransactionContext) Cursor();
+    if (!csr) {
+        ereport("GS_190200054", ERROR, (errmodule(MOD_KV_STORE),
+            errmsg("ERROR: Alloc cursor failed, size=%lu", sizeof(Cursor))));
+        delete csrImpl;
+        return nullptr;
+    }
+
+    csr->m_impl = csrImpl;
+
+    return csr;
+}
+
+bool KVHandle::TxnDelete(const char *key, size_t keyLen)
+{
+    if (unlikely(!m_kvStore->CheckReady(OperatorSpace::Operator::WRITE))) {
+        ereport("GS_190200345", ERROR, (errmodule(MOD_KV_STORE), errmsg("TxnDelete() failed. KVStore is not ready.")));
+        return false;
+    }
+
+    vector_mc<KVDBTxnInfo *> txnVec = InitAndGetTransaction(true);
+    if (txnVec.size() != 1) {
+        return false;
+    }
+
+    ErrorCode ecode = m_kvStore->TxnDelete(m_cfHandles[0], txnVec[0], key, keyLen);
+    return ecode == ErrorCode::OK;
+}
