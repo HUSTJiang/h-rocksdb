@@ -17,6 +17,7 @@
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/range_tombstone_fragmenter.h"
+#include "delta/gdct_delete_memtable.h"
 #include "rocksdb/env.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
@@ -365,7 +366,9 @@ bool ForwardIterator::ShouldSkipDeltaL0FileForReadBounds(
   if (read_options_.iterate_lower_bound == nullptr ||
       read_options_.iterate_upper_bound == nullptr ||
       cfd_->delta_l0_partition_directory() == nullptr ||
-      !IsDeltaColumnFamilyName(cfd_->GetName())) {
+      !IsDeltaColumnFamilyName(cfd_->GetName()) ||
+      !DeltaL0BoundsShareDatabase(*read_options_.iterate_lower_bound,
+                                  *read_options_.iterate_upper_bound)) {
     return false;
   }
 
@@ -452,6 +455,7 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
     // Delta tableid parsed from the target user key. It is used to skip L0
     // files whose Delta metadata proves they cannot contain that tableid.
     uint64_t delta_l0_target_tableid = 0;
+    uint64_t delta_l0_limit_tableid = 0;
 
     // SeekToFirst has no tableid target, so it must continue to visit every
     // L0 file. Files without valid metadata are always retained.
@@ -462,7 +466,13 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
           cfd_->delta_l0_partition_directory() != nullptr &&
           IsDeltaColumnFamilyName(cfd_->GetName()) &&
           TryParseDeltaTableIdFromUserKey(target_user_key,
-                                          &delta_l0_target_tableid);
+                                          &delta_l0_target_tableid) &&
+          read_options_.iterate_upper_bound != nullptr &&
+          DeltaL0BoundsShareDatabase(target_user_key,
+                                      *read_options_.iterate_upper_bound) &&
+          TryParseDeltaTableIdFromUserKey(*read_options_.iterate_upper_bound,
+                                          &delta_l0_limit_tableid) &&
+          delta_l0_target_tableid == delta_l0_limit_tableid;
     }
     const VersionStorageInfo* vstorage = sv_->current->storage_info();
     const std::vector<FileMetaData*>& l0 = vstorage->LevelFiles(0);
@@ -759,6 +769,11 @@ void ForwardIterator::RebuildIterators(bool refresh_sv) {
                                        kMaxSequenceNumber /* upper_bound */);
   mutable_iter_ = sv_->mem->NewIterator(read_options_, &arena_);
   sv_->imm->AddIterators(read_options_, &imm_iters_, &arena_);
+  if (read_options_.read_tier != kMemtableTier &&
+      cfd_->GetPersistentGDCTDeletes()->NumEntries() != 0) {
+    imm_iters_.push_back(
+        cfd_->GetPersistentGDCTDeletes()->NewIterator(read_options_, &arena_));
+  }
   if (!read_options_.ignore_range_deletions) {
     std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
         sv_->mem->NewRangeTombstoneIterator(
@@ -827,6 +842,11 @@ void ForwardIterator::RenewIterators() {
 
   mutable_iter_ = svnew->mem->NewIterator(read_options_, &arena_);
   svnew->imm->AddIterators(read_options_, &imm_iters_, &arena_);
+  if (read_options_.read_tier != kMemtableTier &&
+      cfd_->GetPersistentGDCTDeletes()->NumEntries() != 0) {
+    imm_iters_.push_back(
+        cfd_->GetPersistentGDCTDeletes()->NewIterator(read_options_, &arena_));
+  }
   ReadRangeDelAggregator range_del_agg(&cfd_->internal_comparator(),
                                        kMaxSequenceNumber /* upper_bound */);
   if (!read_options_.ignore_range_deletions) {

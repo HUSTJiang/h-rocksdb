@@ -12,10 +12,13 @@
 #include <atomic>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
 #include "delta/global_delete_count_table.h"
+#include "delta/gdct_delete_memtable.h"
+#include "delta/delta_cuid_collector.h"
 #include "db/memtable_list.h"
 #include "db/table_cache.h"
 #include "db/table_properties_collector.h"
@@ -539,6 +542,18 @@ class ColumnFamilyData {
     return gdct_manifest_table_.get();
   }
   Status ApplyGDCTManifestRecords(const VersionEdit& edit);
+  // Requires the DB mutex. All live SuperVersions, including obsolete read
+  // views, participate in the proof that logical deletes can be forgotten.
+  void RegisterGDCTSuperVersion(SuperVersion* sv);
+  void UnregisterGDCTSuperVersion(SuperVersion* sv);
+  Status BuildGDCTExactDeleteGCEdit(
+      VersionEdit* edit,
+      const std::function<bool(SequenceNumber)>& sequence_is_obsolete);
+  // Reading existing logical deletions is mandatory even when new-delete
+  // interception is disabled. Keep the shared index alive for old iterators.
+  const std::shared_ptr<GDCTDeleteMemTable>& GetPersistentGDCTDeletes() const {
+    return persistent_gdct_deletes_;
+  }
 
   static const uint32_t kDummyColumnFamilyDataId;
 
@@ -668,6 +683,11 @@ class ColumnFamilyData {
 
   std::unique_ptr<DeltaL0PartitionDirectory> delta_l0_partition_directory_;
   std::unique_ptr<GlobalDeleteCountTable> gdct_manifest_table_;
+  std::shared_ptr<GDCTDeleteMemTable> persistent_gdct_deletes_;
+  std::unordered_set<SuperVersion*> gdct_live_superversions_;
+  // Cache only validated namespace summaries; missing/old properties use the
+  // file's complete key range and minimum sequence as a conservative bound.
+  std::unordered_map<uint64_t, GDCTNamespaceSequences> gdct_file_summaries_;
 };
 
 // ColumnFamilySet has interesting thread-safety requirements

@@ -103,6 +103,35 @@ inline bool TryParseDeltaTableIdFromUserKey(const Slice& user_key,
   return TryParseLegacyDeltaTableIdFromUserKey(user_key, tableid);
 }
 
+// Relids are ordered only inside one database namespace. A scan crossing
+// dbid boundaries can contain any relid between its endpoint keys.
+inline bool DeltaL0BoundsShareDatabase(const Slice& lower, const Slice& upper) {
+  return IsSupportedDeltaBinaryKeyOrPrefixSize(lower.size()) &&
+         IsSupportedDeltaBinaryKeyOrPrefixSize(upper.size()) &&
+         !SliceLooksLikeLegacyDeltaTextKey(lower) &&
+         !SliceLooksLikeLegacyDeltaTextKey(upper) &&
+         DecodeDeltaBigEndian32(lower.data() + kDeltaBinaryKeyDbIdOffset) ==
+             DecodeDeltaBigEndian32(upper.data() + kDeltaBinaryKeyDbIdOffset);
+}
+
+// Revalidate old persisted relid metadata too: older versions inferred a
+// range from only the endpoints even when the file spanned multiple dbids.
+// Non-binary historical synthetic keys retain their existing interpretation.
+inline bool DeltaL0FileHasCrossDatabaseBounds(const FileMetaData& file_meta) {
+  if (!file_meta.smallest.Valid() || !file_meta.largest.Valid()) {
+    return false;
+  }
+  uint32_t smallest_dbid = 0;
+  uint32_t largest_dbid = 0;
+  const bool smallest_binary = TryParseDeltaBinaryKeyPrefix(
+      file_meta.smallest.user_key(), &smallest_dbid, nullptr, nullptr);
+  const bool largest_binary = TryParseDeltaBinaryKeyPrefix(
+      file_meta.largest.user_key(), &largest_dbid, nullptr, nullptr);
+  return (smallest_binary || largest_binary) &&
+         (!smallest_binary || !largest_binary ||
+          smallest_dbid != largest_dbid);
+}
+
 // 根据 SST 文件的 smallest/largest user key 推导 Delta L0 文件元信息。
 // 如果边界 key 无效、无法解析 table id，或解析出的范围非法，则返回 invalid meta。
 inline DeltaL0FileMeta BuildDeltaL0FileMetaFromBounds(
@@ -110,6 +139,7 @@ inline DeltaL0FileMeta BuildDeltaL0FileMetaFromBounds(
   uint64_t tableid_min = 0;
   uint64_t tableid_max = 0;
   if (!file_meta.smallest.Valid() || !file_meta.largest.Valid() ||
+      DeltaL0FileHasCrossDatabaseBounds(file_meta) ||
       !TryParseDeltaTableIdFromUserKey(file_meta.smallest.user_key(),
                                        &tableid_min) ||
       !TryParseDeltaTableIdFromUserKey(file_meta.largest.user_key(),
@@ -143,6 +173,7 @@ inline void MaybePopulateDeltaL0FileMeta(const std::string& cf_name, int level,
 inline bool DeltaL0FileMayContainTableId(const FileMetaData& file_meta,
                                          uint64_t tableid) {
   return !file_meta.delta_l0_meta.valid ||
+         DeltaL0FileHasCrossDatabaseBounds(file_meta) ||
          (file_meta.delta_l0_meta.tableid_min <= tableid &&
           tableid <= file_meta.delta_l0_meta.tableid_max);
 }
@@ -153,6 +184,7 @@ inline bool DeltaL0FileMayOverlapTableIdRange(const FileMetaData& file_meta,
                                               uint64_t tableid_min,
                                               uint64_t tableid_max) {
   return !file_meta.delta_l0_meta.valid ||
+         DeltaL0FileHasCrossDatabaseBounds(file_meta) ||
          !(file_meta.delta_l0_meta.tableid_max < tableid_min ||
            file_meta.delta_l0_meta.tableid_min > tableid_max);
 }
@@ -412,6 +444,7 @@ class DeltaL0PartitionDirectory {
     for (const FileMetaData* file_meta : level0_files) {
       if (file_meta == nullptr ||
           !file_meta->delta_l0_meta.valid ||
+          DeltaL0FileHasCrossDatabaseBounds(*file_meta) ||
           file_meta->delta_l0_meta.partition_id == 0 ||
           file_meta->delta_l0_meta.tableid_min >
               file_meta->delta_l0_meta.tableid_max) {
@@ -734,13 +767,15 @@ class DeltaL0PartitionDirectory {
 // 有效身份要求 delta_l0_meta.valid 为 true 且 partition_id 非 0。
 inline bool DeltaL0FileHasPartitionIdentity(const FileMetaData& file_meta) {
   return file_meta.delta_l0_meta.valid &&
+         !DeltaL0FileHasCrossDatabaseBounds(file_meta) &&
          file_meta.delta_l0_meta.partition_id != 0;
 }
 
 // 判断文件是否属于缺少 Delta L0 元信息的旧格式文件。
 // 这类文件通常需要在读/剪枝路径上保守处理。
 inline bool DeltaL0FileIsLegacyWithoutMeta(const FileMetaData& file_meta) {
-  return !file_meta.delta_l0_meta.valid;
+  return !file_meta.delta_l0_meta.valid ||
+         DeltaL0FileHasCrossDatabaseBounds(file_meta);
 }
 
 // 判断文件是否来自当前分区目录中已经过期的父分区。

@@ -10,6 +10,7 @@
 #include "db/version_edit.h"
 
 #include "db/blob/blob_index.h"
+#include "delta/gdct_delete_memtable.h"
 #include "rocksdb/advanced_options.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
@@ -31,6 +32,75 @@ static void TestEncodeDecode(const VersionEdit& edit) {
 }
 
 class VersionEditTest : public testing::Test {};
+
+TEST_F(VersionEditTest, ExactGDCTPayloadRoundTripAndMandatoryTag) {
+  static_assert((kGDCTExactDeletes & kTagSafeIgnoreMask) == 0,
+                "old readers must reject unknown deletion semantics");
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable deletes(comparator);
+  std::string key(kDeltaBinaryKeySize, '\0');
+  ASSERT_TRUE(deletes.Add(key, 1234));
+  key.back() = 42;
+  ASSERT_TRUE(deletes.Add(key, 5678));
+  std::string payload;
+  deletes.EncodeTo(&payload);
+  VersionEdit edit;
+  edit.SetColumnFamily(17);
+  edit.SetLogNumber(100);
+  edit.AddGDCTExactDeletes(payload);
+  ASSERT_EQ(edit.NumEntries(), 1U);
+  TestEncodeDecode(edit);
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  ASSERT_EQ(decoded.GetGDCTExactDeletes(), (std::vector<std::string>{payload}));
+  ASSERT_EQ(decoded.GetColumnFamily(), 17U);
+  ASSERT_EQ(decoded.GetLogNumber(), 100U);
+  decoded.Clear();
+  ASSERT_TRUE(decoded.GetGDCTExactDeletes().empty());
+  ASSERT_EQ(decoded.NumEntries(), 0U);
+}
+
+TEST_F(VersionEditTest, ExactGDCTRejectsMalformedPayload) {
+  VersionEdit edit;
+  edit.AddGDCTExactDeletes("GDCTEX01garbage");
+  std::string encoded;
+  ASSERT_FALSE(edit.EncodeTo(&encoded));
+  encoded.clear();
+  PutVarint32(&encoded, kGDCTExactDeletes);
+  PutLengthPrefixedSlice(&encoded, Slice("GDCTEX01garbage"));
+  VersionEdit decoded;
+  ASSERT_TRUE(decoded.DecodeFrom(encoded).IsCorruption());
+}
+
+TEST_F(VersionEditTest, ExactGDCTEraseRoundTripAndMandatoryTag) {
+  static_assert((kGDCTExactDeleteErases & kTagSafeIgnoreMask) == 0,
+                "old readers must reject unknown GDCT GC semantics");
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable deletes(comparator);
+  ASSERT_TRUE(deletes.Add(std::string(kDeltaBinaryKeySize, '\0'), 100));
+  std::string payload;
+  deletes.EncodeTo(&payload);
+  VersionEdit edit;
+  edit.SetColumnFamily(7);
+  edit.EraseGDCTExactDeletes(payload);
+  ASSERT_EQ(edit.NumEntries(), 1U);
+  TestEncodeDecode(edit);
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  ASSERT_EQ(decoded.GetGDCTExactDeleteErases(),
+            (std::vector<std::string>{payload}));
+  ASSERT_TRUE(decoded.GetGDCTExactDeletes().empty());
+  decoded.Clear();
+  ASSERT_TRUE(decoded.GetGDCTExactDeleteErases().empty());
+  encoded.clear();
+  PutVarint32(&encoded, kGDCTExactDeleteErases);
+  PutLengthPrefixedSlice(&encoded, Slice("broken"));
+  ASSERT_TRUE(decoded.DecodeFrom(encoded).IsCorruption());
+}
 
 TEST_F(VersionEditTest, EncodeDecode) {
   static const uint64_t kBig = 1ull << 50;

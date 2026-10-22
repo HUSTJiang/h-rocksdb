@@ -72,6 +72,9 @@ enum ValueType : unsigned char {
   kTypeCommitXIDAndCSNAndLSN = 0x19,  // WAL only
   kTypeRollbackXIDAndLSN = 0x1A,  // WAL only
   kTypeRollbackToSavePointXIDAndLSN = 0x1B,  // WAL only
+  // Required WAL record: a lossless set of delta point deletions sharing one
+  // sequence. Older readers must reject this tag, never silently ignore it.
+  kTypeGDCTExactDeleteBatch = 0x1C,  // WAL only
   kTypeMaxValid,    // Should be after the last valid type, only used for
                     // validation
   kMaxValue = 0x7F  // Not used for storing records.

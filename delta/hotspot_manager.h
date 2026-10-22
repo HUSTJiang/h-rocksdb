@@ -182,6 +182,7 @@ class HotspotManager {
 
   bool HasPendingGDCTFlush() const;
   void PruneObsoleteBarriersIfNeeded();
+  void RequestExactDeleteGC() { MarkPruneDirty(); }
   Status CheckpointBarrierStateToManifest(DBImpl* db_impl);
 
   void UpdateCompactionRefCount(

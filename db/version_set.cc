@@ -39,6 +39,7 @@
 #include "db/table_cache.h"
 #include "db/version_builder.h"
 #include "db/version_edit_handler.h"
+#include "delta/gdct_delete_memtable.h"
 #include "table/compaction_merging_iterator.h"
 
 #if USE_COROUTINES
@@ -144,6 +145,8 @@ bool GetDeltaL0IterateTableIdRange(const std::string& cf_name,
   if (!IsDeltaColumnFamilyName(cf_name) ||
       read_options.iterate_lower_bound == nullptr ||
       read_options.iterate_upper_bound == nullptr ||
+      !DeltaL0BoundsShareDatabase(*read_options.iterate_lower_bound,
+                                  *read_options.iterate_upper_bound) ||
       !TryParseDeltaTableIdFromUserKey(*read_options.iterate_lower_bound,
                                        tableid_min) ||
       !TryParseDeltaTableIdFromUserKey(*read_options.iterate_upper_bound,
@@ -2077,6 +2080,7 @@ Status Version::OverlapWithLevelIterator(const ReadOptions& read_options,
     const bool has_delta_l0_range =
         cfd_->delta_l0_partition_directory() != nullptr &&
         IsDeltaColumnFamilyName(cfd_->GetName()) &&
+        DeltaL0BoundsShareDatabase(smallest_user_key, largest_user_key) &&
         TryParseDeltaTableIdFromUserKey(smallest_user_key, &l0_tableid_min) &&
         TryParseDeltaTableIdFromUserKey(largest_user_key, &l0_tableid_max);
     if (has_delta_l0_range && l0_tableid_max < l0_tableid_min) {
@@ -2352,6 +2356,25 @@ void Version::MultiGetBlob(
   }
 }
 
+namespace {
+
+SequenceNumber VisibleExactDeleteSequence(
+    const GDCTDeleteMemTable& deletes, const LookupKey& key,
+    ReadCallback* callback) {
+  if (key.user_key().size() != kDeltaBinaryKeySize) {
+    return 0;
+  }
+  for (SequenceNumber sequence : deletes.GetSequences(
+           key.user_key(), GetInternalKeySeqno(key.internal_key()))) {
+    if (callback == nullptr || callback->IsVisible(sequence)) {
+      return sequence;
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
 void Version::Get(const ReadOptions& read_options, const LookupKey& k,
                   PinnableSlice* value, PinnableWideColumns* columns,
                   std::string* timestamp, Status* status,
@@ -2392,6 +2415,12 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
       max_covering_tombstone_seq, clock_, seq,
       merge_operator_ ? pinned_iters_mgr : nullptr, callback, is_blob_to_use,
       tracing_get_id, &blob_fetcher);
+
+  const auto& exact_deletes = cfd_->GetPersistentGDCTDeletes();
+  if (exact_deletes->NumEntries() != 0) {
+    get_context.SetExactDeleteSequence(
+        VisibleExactDeleteSequence(*exact_deletes, k, callback));
+  }
 
   // Pin blocks that we read to hold merge operands
   if (merge_operator_) {
@@ -2594,6 +2623,8 @@ void Version::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
   // objects, which is expensive
   autovector<GetContext, 16> get_ctx;
   BlobFetcher blob_fetcher(this, read_options);
+  const auto& exact_deletes = cfd_->GetPersistentGDCTDeletes();
+  const bool has_exact_deletes = exact_deletes->NumEntries() != 0;
   for (auto iter = range->begin(); iter != range->end(); ++iter) {
     assert(iter->s->ok() || iter->s->IsMergeInProgress());
     get_ctx.emplace_back(
@@ -2604,6 +2635,12 @@ void Version::MultiGet(const ReadOptions& read_options, MultiGetRange* range,
         &iter->max_covering_tombstone_seq, clock_, nullptr,
         merge_operator_ ? &pinned_iters_mgr : nullptr, callback,
         &iter->is_blob_index, tracing_mget_id, &blob_fetcher);
+    if (has_exact_deletes) {
+      // Set this even for keys with no delete: the batched row cache checks
+      // its first context, and cached rows do not retain sequence numbers.
+      get_ctx.back().SetExactDeleteSequence(
+          VisibleExactDeleteSequence(*exact_deletes, *iter->lkey, callback));
+    }
     // MergeInProgress status, if set, has been transferred to the get_context
     // state, so we set status to ok here. From now on, the iter status will
     // be used for IO errors, and get_context state will be used for any
@@ -6621,6 +6658,19 @@ Status VersionSet::WriteCurrentStateToManifest(
       edit.SetLastSequence(descriptor_last_sequence_);
 
       io_s = WriteVersionEditToManifest(edit, log);
+      if (!io_s.ok()) {
+        return io_s;
+      }
+    }
+
+    const auto& exact_deletes = cfd->GetPersistentGDCTDeletes();
+    if (exact_deletes->NumEntries() != 0) {
+      std::string encoded;
+      exact_deletes->EncodeTo(&encoded);
+      VersionEdit exact_edit;
+      exact_edit.SetColumnFamily(cfd->GetID());
+      exact_edit.AddGDCTExactDeletes(std::move(encoded));
+      io_s = WriteVersionEditToManifest(exact_edit, log);
       if (!io_s.ok()) {
         return io_s;
       }

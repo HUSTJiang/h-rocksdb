@@ -103,22 +103,14 @@ void AllVersionsIteratorForDelta::FindValid() {
       return;
     }
 
-    if (iterate_lower_bound_) {
-      // Compare up to the shorter length to avoid buffer over-read
-      size_t min_len = std::min(ikey.user_key.size(), iterate_lower_bound_->size());
-      int cmp = memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), min_len);
-      if (cmp != 0) {
-        // Prefix differs, definitely out of bound
-        is_out_of_bound_ = true;
-        return;
-      }
-      // Prefix matches up to min_len
-      if (ikey.user_key.size() < iterate_lower_bound_->size()) {
-        // Current key is shorter with matching prefix, e.g. "ab" < "abc"
-        // This should not happen after Seek, but handle it safely
-        is_out_of_bound_ = true;
-        return;
-      }
+    if ((iterate_lower_bound_ &&
+         (ikey.user_key.size() < iterate_lower_bound_->size() ||
+          memcmp(ikey.user_key.data(), iterate_lower_bound_->data(),
+                 iterate_lower_bound_->size()) != 0)) ||
+        (iterate_upper_bound_ &&
+         ucmp_->Compare(ikey.user_key, *iterate_upper_bound_) >= 0)) {
+      is_out_of_bound_ = true;
+      return;
     }
 
     CommitSequenceNumber csn = kInvalidCsn;

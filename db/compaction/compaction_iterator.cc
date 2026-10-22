@@ -9,6 +9,7 @@
 #include <limits>
 
 #include "delta/hotspot_manager.h"
+#include "delta/gdct_delete_memtable.h"
 #include "db/blob/blob_fetcher.h"
 #include "db/column_family.h"
 #include "db/blob/blob_file_builder.h"
@@ -480,15 +481,57 @@ bool CompactionIterator::IsGDCTCompactionDropEnabledForCF() const {
 }
 
 bool CompactionIterator::ShouldDropForGDCTCompaction() const {
-  if (!IsGDCTCompactionDropEnabledForCF()) {
-    return false;
-  }
   if (ikey_.type != kTypeValue && ikey_.type != kTypeBlobIndex &&
       ikey_.type != kTypeWideColumnEntity) {
     return false;
   }
+  const Compaction* compaction =
+      compaction_ == nullptr ? nullptr : compaction_->real_compaction();
+  if (compaction != nullptr &&
+      ikey_.user_key.size() == kDeltaBinaryKeySize) {
+    const auto& deletes =
+        compaction->column_family_data()->GetPersistentGDCTDeletes();
+    if (deletes->NumEntries() != 0) {
+      for (SequenceNumber sequence :
+           deletes->GetSequences(ikey_.user_key, job_snapshot_)) {
+        if (sequence <= ikey_.sequence) {
+          break;
+        }
+        const bool committed =
+            snapshot_checker_ == nullptr ||
+            snapshot_checker_->GetKeyState(sequence, job_snapshot_) ==
+                KeyState::kCommittedAndInJobSnapshot;
+        const bool visible_to_oldest =
+            sequence <= earliest_snapshot_ &&
+            (snapshot_checker_ == nullptr ||
+             snapshot_checker_->CheckInSnapshot(sequence, earliest_snapshot_) ==
+                 SnapshotCheckerResult::kInSnapshot);
+        if (committed && visible_to_oldest) {
+          // The exact deletion remains durably in GDCT. Retain older data
+          // until the deletion is committed and visible to every live reader.
+          return true;
+        }
+      }
+    }
+  }
+  if (!IsGDCTCompactionDropEnabledForCF()) {
+    return false;
+  }
   return hotspot_manager_->ShouldDropDuringCompaction(ikey_.user_key,
                                                       ikey_.sequence);
+}
+
+bool CompactionIterator::MustPreserveGDCTSequences() const {
+  const Compaction* compaction =
+      compaction_ == nullptr ? nullptr : compaction_->real_compaction();
+  if (compaction == nullptr) {
+    return false;
+  }
+  const auto* cfd = compaction->column_family_data();
+  // Also cover the interval before the first GDCT flush is installed. A new
+  // Put must not become sequence zero while an older logical delete survives.
+  return cfd->IsGDCTEnabled() ||
+         cfd->GetPersistentGDCTDeletes()->NumEntries() != 0;
 }
 
 void CompactionIterator::NextFromInput() {
@@ -1322,6 +1365,7 @@ void CompactionIterator::PrepareOutput() {
     // Can we do the same for levels above bottom level as long as
     // KeyNotExistsBeyondOutputLevel() return true?
     if (Valid() && compaction_ != nullptr &&
+        !MustPreserveGDCTSequences() &&
         !compaction_->allow_ingest_behind() && bottommost_level_ &&
         KeyCommitted(ikey_.sequence) &&
         DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&

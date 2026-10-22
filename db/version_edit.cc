@@ -13,6 +13,7 @@
 
 #include "db/blob/blob_index.h"
 #include "db/version_set.h"
+#include "delta/gdct_delete_memtable.h"
 #include "logging/event_logger.h"
 #include "rocksdb/slice.h"
 #include "table/unique_id_impl.h"
@@ -185,6 +186,8 @@ void VersionEdit::Clear() {
   gdct_barrier_adds_.clear();
   gdct_barrier_erases_.clear();
   gdct_file_ref_deltas_.clear();
+  gdct_exact_deletes_.clear();
+  gdct_exact_delete_erases_.clear();
   has_xlog_lsn_ = false;
   xlog_lsn_ = 0;
 }
@@ -448,6 +451,20 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint32(dst, kGDCTFileRefDelta);
     std::string encoded;
     EncodeGDCTFileRefManifestRecord(delta, &encoded);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+  for (const auto& encoded : gdct_exact_deletes_) {
+    if (!GDCTDeleteMemTable::ValidateEncoded(Slice(encoded)).ok()) {
+      return false;
+    }
+    PutVarint32(dst, kGDCTExactDeletes);
+    PutLengthPrefixedSlice(dst, encoded);
+  }
+  for (const auto& encoded : gdct_exact_delete_erases_) {
+    if (!GDCTDeleteMemTable::ValidateEncoded(Slice(encoded)).ok()) {
+      return false;
+    }
+    PutVarint32(dst, kGDCTExactDeleteErases);
     PutLengthPrefixedSlice(dst, encoded);
   }
 
@@ -1187,6 +1204,25 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
           return status;
         }
         gdct_file_ref_deltas_.push_back(std::move(record));
+        break;
+      }
+
+      case kGDCTExactDeletes:
+      case kGDCTExactDeleteErases: {
+        Slice encoded;
+        if (!GetLengthPrefixedSlice(&input, &encoded)) {
+          msg = "gdct_exact_deletes";
+          break;
+        }
+        Status status = GDCTDeleteMemTable::ValidateEncoded(encoded);
+        if (!status.ok()) {
+          return status;
+        }
+        if (tag == kGDCTExactDeletes) {
+          gdct_exact_deletes_.push_back(encoded.ToString());
+        } else {
+          gdct_exact_delete_erases_.push_back(encoded.ToString());
+        }
         break;
       }
 

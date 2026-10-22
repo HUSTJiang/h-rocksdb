@@ -264,6 +264,12 @@ class WriteBatch : public WriteBatchBase {
     // If user-defined timestamp is enabled, then `key` includes timestamp.
     virtual void Delete(const Slice& /*key*/) {}
 
+    // A lossless batch of delta point deletions. The default implementation
+    // expands the encoded set through DeleteCF for generic batch consumers.
+    virtual Status GDCTDeleteBatchCF(uint32_t column_family_id,
+                                     const Slice& encoded,
+                                     uint32_t logical_count);
+
     // If user-defined timestamp is enabled, then `key` includes timestamp.
     virtual Status SingleDeleteCF(uint32_t column_family_id, const Slice& key) {
       if (column_family_id == 0) {

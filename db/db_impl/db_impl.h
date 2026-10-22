@@ -620,6 +620,7 @@ class DBImpl : public DB {
     return hotspot_manager_.load(std::memory_order_acquire);
   }
   Status ApplyGDCTManifestEdit(ColumnFamilyData* cfd, VersionEdit* edit);
+  Status PruneGDCTExactDeletes(ColumnFamilyData* cfd);
 
   struct GetImplOptions {
     ColumnFamilyHandle* column_family = nullptr;

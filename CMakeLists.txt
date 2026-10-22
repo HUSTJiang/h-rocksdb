@@ -755,6 +755,7 @@ set(SOURCES
         delta/hotspot_manager.cc
         delta/delta_cuid_collector.cc
         delta/global_delete_count_table.cc
+        delta/gdct_delete_memtable.cc
         env/composite_env.cc
         env/env.cc
         env/env_chroot.cc
@@ -1386,6 +1387,7 @@ if(WITH_TESTS)
         db/db_statistics_test.cc
         db/db_table_properties_test.cc
         db/db_tailing_iter_test.cc
+        db/delta_l0_test.cc
         db/db_test.cc
         db/db_test2.cc
         db/db_logical_block_size_cache_test.cc
@@ -1518,6 +1520,8 @@ if(WITH_TESTS)
         utilities/transactions/transaction_test.cc
         delta/delta_cuid_collector_test.cc
         delta/global_delete_count_table_test.cc
+        delta/gdct_delete_memtable_test.cc
+        delta/gdct_recovery_test.cc
         delta/gdct_txn_test.cc
         utilities/transactions/lock/point/point_lock_manager_test.cc
         utilities/transactions/write_committed_transaction_ts_test.cc
@@ -1601,6 +1605,11 @@ if(WITH_BENCHMARK_TOOLS)
   add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
     tools/gdct_simulation_bench.cc)
   target_link_libraries(gdct_simulation_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
+  add_executable(gdct_exact_delete_bench${ARTIFACT_SUFFIX}
+    tools/gdct_exact_delete_bench.cc)
+  target_link_libraries(gdct_exact_delete_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}

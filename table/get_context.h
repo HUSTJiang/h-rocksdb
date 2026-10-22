@@ -147,6 +147,14 @@ class GetContext {
     return max_covering_tombstone_seq_;
   }
 
+  // Exact GDCT deletes can be older than data in another SST. Keep their
+  // sequence separate from range tombstones, whose discovery also permits
+  // Version to stop searching older files.
+  void SetExactDeleteSequence(SequenceNumber sequence) {
+    exact_delete_sequence_ = sequence;
+    needs_exact_delete_sequence_ = true;
+  }
+
   bool NeedTimestamp() { return timestamp_ != nullptr; }
 
   void SetTimestampFromRangeTombstone(const Slice& timestamp) {
@@ -163,7 +171,9 @@ class GetContext {
   void SetReplayLog(std::string* replay_log) { replay_log_ = replay_log; }
 
   // Do we need to fetch the SequenceNumber for this key?
-  bool NeedToReadSequence() const { return (seq_ != nullptr); }
+  bool NeedToReadSequence() const {
+    return seq_ != nullptr || needs_exact_delete_sequence_;
+  }
 
   bool sample() const { return sample_; }
 
@@ -215,6 +225,8 @@ class GetContext {
   bool* value_found_;  // Is value set correctly? Used by KeyMayExist
   MergeContext* merge_context_;
   SequenceNumber* max_covering_tombstone_seq_;
+  SequenceNumber exact_delete_sequence_ = 0;
+  bool needs_exact_delete_sequence_ = false;
   SystemClock* clock_;
   // If a key is found, seq_ will be set to the SequenceNumber of most recent
   // write to the key or kMaxSequenceNumber if unknown

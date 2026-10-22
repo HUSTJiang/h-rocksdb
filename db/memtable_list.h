@@ -139,6 +139,7 @@ class MemTableListVersion {
 
  private:
   friend class MemTableList;
+  friend class InternalStats;
 
   friend Status InstallMemtableAtomicFlushResults(
       const autovector<MemTableList*>* imm_lists,

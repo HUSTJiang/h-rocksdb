@@ -62,8 +62,20 @@ class FileSystem;
 // every other column family.
 struct DeltaOptions {
   bool enable_l0_partition = true;
+  // Enable exact delta-key deletion storage. No upper-layer merge scan CSN
+  // is required. Transactions retain native WAL/sequence visibility, while
+  // intercepted deletes persist in GDCT instead of ordinary data SSTs.
   bool enable_gdct = true;
+  // Compress eligible logical deletes by sharing CU identity, event sequence
+  // and delete LSN, with lossless offset-run encoding. Flush checkpoints these
+  // records into GDCT metadata without expanding ordinary SST tombstones.
+  // Unsupported memtable options retain ordinary deletion entries.
   bool enable_gdct_delete_fast_path = true;
+  // Compress eligible transaction deletion batches before WAL insertion.
+  // Disabling this retains exact logical GDCT deletes with per-key WAL records.
+  bool enable_gdct_batch_markers = true;
+  // Legacy range-barrier options retained for configuration compatibility;
+  // exact deletes keep normal locking and WAL behavior regardless of these.
   bool enable_gdct_delete_fast_path_skip_duplicate_locks = true;
   bool enable_gdct_barrier_wal_persist = true;
 
@@ -85,6 +97,7 @@ struct DeltaOptions {
     return enable_l0_partition == other.enable_l0_partition &&
            enable_gdct == other.enable_gdct &&
            enable_gdct_delete_fast_path == other.enable_gdct_delete_fast_path &&
+           enable_gdct_batch_markers == other.enable_gdct_batch_markers &&
            enable_gdct_delete_fast_path_skip_duplicate_locks ==
                other.enable_gdct_delete_fast_path_skip_duplicate_locks &&
            enable_gdct_barrier_wal_persist ==

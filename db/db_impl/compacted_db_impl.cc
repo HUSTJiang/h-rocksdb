@@ -7,6 +7,7 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/version_set.h"
+#include "delta/gdct_delete_memtable.h"
 #include "logging/logging.h"
 #include "table/get_context.h"
 #include "util/cast_util.h"
@@ -192,6 +193,11 @@ Status CompactedDBImpl::Init(const Options& options) {
   sv_context.Clean();
   if (!s.ok()) {
     return s;
+  }
+  if (cfd_->GetPersistentGDCTDeletes()->NumEntries() != 0) {
+    // This shortcut reads table readers directly, bypassing Version's exact
+    // deletion stream. OpenForReadOnly will use its general implementation.
+    return Status::NotSupported("exact GDCT requires general read-only open");
   }
   NewThreadStatusCfInfo(cfd_);
   version_ = cfd_->GetSuperVersion()->current;

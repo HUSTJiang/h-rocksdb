@@ -325,6 +325,7 @@ LIB_SOURCES =                                                   \
   delta/hotspot_manager.cc                                                \
   delta/delta_cuid_collector.cc                                          \
   delta/global_delete_count_table.cc                             \
+  delta/gdct_delete_memtable.cc \
   utilities/transactions/gaussdb/gaussdb_txn_db.cc              \
   utilities/transactions/gaussdb/gaussdb_txn.cc                 \
   utilities/transactions/gaussdb/gaussdb_utils.cc               \
@@ -443,6 +444,7 @@ BENCH_MAIN_SOURCES =                                                    \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
   tools/gdct_simulation_bench.cc                                        \
+  tools/gdct_exact_delete_bench.cc                                      \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \
   utilities/persistent_cache/persistent_cache_bench.cc                  \
@@ -507,6 +509,7 @@ TEST_MAIN_SOURCES =                                                     \
   db/db_statistics_test.cc                                              \
   db/db_table_properties_test.cc                                        \
   db/db_tailing_iter_test.cc                                            \
+  db/delta_l0_test.cc                                                   \
   db/db_test.cc                                                         \
   db/db_test2.cc                                                        \
   db/db_logical_block_size_cache_test.cc                                \
@@ -639,6 +642,8 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/transactions/transaction_test.cc                            \
   delta/delta_cuid_collector_test.cc                                    \
   delta/global_delete_count_table_test.cc                               \
+  delta/gdct_delete_memtable_test.cc \
+  delta/gdct_recovery_test.cc                                           \
   delta/gdct_txn_test.cc                                                 \
   utilities/transactions/lock/point/point_lock_manager_test.cc          \
   utilities/transactions/write_prepared_transaction_test.cc             \

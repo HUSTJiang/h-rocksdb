@@ -96,6 +96,11 @@ class WriteBatchInternal {
   static Status Delete(WriteBatch* batch, uint32_t column_family_id,
                        const Slice& key);
 
+  // The payload is GDCTEX01 with sequence zero for every deletion. Only use
+  // within a seq-per-batch sub-batch proven to have distinct user keys.
+  static Status PutGDCTDeleteBatch(WriteBatch* batch, uint32_t column_family_id,
+                                  const Slice& encoded, uint32_t logical_count);
+
   static Status SingleDelete(WriteBatch* batch, uint32_t column_family_id,
                              const SliceParts& key);
 
@@ -318,6 +323,17 @@ class TimestampUpdater : public WriteBatch::Handler {
 
   Status DeleteCF(uint32_t cf, const Slice& key) override {
     return UpdateTimestamp(cf, key);
+  }
+
+  Status GDCTDeleteBatchCF(uint32_t cf, const Slice&,
+                           uint32_t logical_count) override {
+    // A marker has no user timestamps. Never mutate temporary expanded keys
+    // and report success while leaving its encoded payload unchanged.
+    if (ts_sz_func_(cf) != 0) {
+      return Status::NotSupported("timestamps on exact GDCT WAL marker");
+    }
+    idx_ += logical_count;
+    return Status::OK();
   }
 
   Status SingleDeleteCF(uint32_t cf, const Slice& key) override {

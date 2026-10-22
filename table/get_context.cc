@@ -238,6 +238,7 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
       if (max_covering_tombstone_seq_) {
         *seq_ = std::max(*seq_, *max_covering_tombstone_seq_);
       }
+      *seq_ = std::max(*seq_, exact_delete_sequence_);
     }
 
     size_t ts_sz = ucmp_->timestamp_size();
@@ -273,8 +274,9 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
     if ((type == kTypeValue || type == kTypeMerge || type == kTypeBlobIndex ||
          type == kTypeWideColumnEntity || type == kTypeDeletion ||
          type == kTypeDeletionWithTimestamp || type == kTypeSingleDeletion) &&
-        max_covering_tombstone_seq_ != nullptr &&
-        *max_covering_tombstone_seq_ > parsed_key.sequence) {
+        ((max_covering_tombstone_seq_ != nullptr &&
+          *max_covering_tombstone_seq_ > parsed_key.sequence) ||
+         exact_delete_sequence_ > parsed_key.sequence)) {
       // Note that deletion types are also considered, this is for the case
       // when we need to return timestamp to user. If a range tombstone has a
       // higher seqno than point tombstone, its timestamp should be returned.

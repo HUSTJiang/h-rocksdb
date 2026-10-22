@@ -1,6 +1,7 @@
 #include "utilities/transactions/gaussdb/xlog/manifest_applyer.h"
 
 #include "db/version_set.h"
+#include "delta/gdct_delete_memtable.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
 #include "logging/logging.h"
@@ -470,6 +471,25 @@ void ManifestApplyer::NewManifestToString(const char* log_data,
 }
 
 Status ManifestApplyer::UpdateNonZeroSmallestSeq(const VersionEdit& edit) {
+  if (edit.IsColumnFamilyDrop()) {
+    gdct_exact_deletes_.erase(edit.GetColumnFamily());
+  }
+  if (!edit.GetGDCTExactDeletes().empty() ||
+      !edit.GetGDCTExactDeleteErases().empty()) {
+    auto& deletes = gdct_exact_deletes_[edit.GetColumnFamily()];
+    if (deletes == nullptr) {
+      deletes = std::make_unique<GDCTDeleteMemTable>(
+          InternalKeyComparator(BytewiseComparator()));
+    }
+    for (const auto& encoded : edit.GetGDCTExactDeletes()) {
+      Status s = deletes->ApplyEncoded(Slice(encoded));
+      if (!s.ok()) return s;
+    }
+    for (const auto& encoded : edit.GetGDCTExactDeleteErases()) {
+      Status s = deletes->ApplyErased(Slice(encoded));
+      if (!s.ok()) return s;
+    }
+  }
   for (const auto& deleted_file : edit.GetDeletedFiles()) {
     [[maybe_unused]]size_t erase_cnt = file_non_zero_smallest_seqs_.erase(deleted_file.second);
     assert(erase_cnt == 1);
@@ -529,6 +549,10 @@ SequenceNumber ManifestApplyer::GetGlobalNonZeroSmallestSequenceNumber() const {
     if (iter.second != kMaxSequenceNumber) {
       non_zero_smallest_seqno = std::min(iter.second, non_zero_smallest_seqno);
     }
+  }
+  for (const auto& entry : gdct_exact_deletes_) {
+    non_zero_smallest_seqno = std::min(non_zero_smallest_seqno,
+                                     entry.second->MinSequenceNumber());
   }
   return non_zero_smallest_seqno;
 }

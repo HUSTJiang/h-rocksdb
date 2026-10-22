@@ -1310,6 +1310,9 @@ db_bench: $(OBJ_DIR)/tools/db_bench.o $(BENCH_OBJECTS) $(TESTUTIL) $(LIBRARY)
 gdct_simulation_bench: $(OBJ_DIR)/tools/gdct_simulation_bench.o $(LIBRARY)
 	$(AM_LINK)
 
+gdct_exact_delete_bench: $(OBJ_DIR)/tools/gdct_exact_delete_bench.o $(LIBRARY)
+	$(AM_LINK)
+
 trace_analyzer: $(OBJ_DIR)/tools/trace_analyzer.o $(ANALYZE_OBJECTS) $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
@@ -1538,6 +1541,9 @@ import_column_family_test: $(OBJ_DIR)/db/import_column_family_test.o $(TEST_LIBR
 	$(AM_LINK)
 
 db_tailing_iter_test: $(OBJ_DIR)/db/db_tailing_iter_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+delta_l0_test: $(OBJ_DIR)/db/delta_l0_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 db_iter_test: $(OBJ_DIR)/db/db_iter_test.o $(TEST_LIBRARY) $(LIBRARY)
@@ -1838,6 +1844,12 @@ delta_cuid_collector_test: $(OBJ_DIR)/delta/delta_cuid_collector_test.o $(TEST_L
 	$(AM_LINK)
 
 global_delete_count_table_test: $(OBJ_DIR)/delta/global_delete_count_table_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+gdct_delete_memtable_test: $(OBJ_DIR)/delta/gdct_delete_memtable_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+gdct_recovery_test: $(OBJ_DIR)/delta/gdct_recovery_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 gdct_txn_test: $(OBJ_DIR)/delta/gdct_txn_test.o $(TEST_LIBRARY) $(LIBRARY)
