@@ -5,6 +5,42 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+Status DBImpl::PruneGDCTExactDeletes(ColumnFamilyData* cfd) {
+  if (cfd == nullptr) return Status::InvalidArgument("missing GDCT column family");
+  InstrumentedMutexLock lock(&mutex_);
+  if (cfd->IsDropped() || immutable_db_options_.allow_ingest_behind ||
+      cfd->GetPersistentGDCTDeletes()->NumEntries() == 0) {
+    return Status::OK();
+  }
+  SnapshotChecker* checker = snapshot_checker_.get();
+  if (use_custom_gc_ && checker == nullptr) return Status::OK();
+  SequenceNumber job_snapshot = versions_->LastSequence();
+  if (checker != nullptr && checker->UseCustomJobSnapshot()) {
+    job_snapshot = checker->GetCustomJobSnapshotSequenceNumber();
+  }
+  SequenceNumber conflict_snapshot = kMaxSequenceNumber;
+  const auto snapshots = snapshots_.GetAll(&conflict_snapshot);
+  const SequenceNumber earliest_snapshot =
+      snapshots.empty() ? job_snapshot
+                        : std::min(job_snapshot, snapshots.front());
+  const SequenceNumber obsolete_before =
+      std::min(earliest_snapshot, conflict_snapshot);
+  VersionEdit edit;
+  edit.SetColumnFamily(cfd->GetID());
+  Status status = cfd->BuildGDCTExactDeleteGCEdit(
+      &edit, [&](SequenceNumber sequence) {
+        if (sequence >= obsolete_before) return false;
+        if (checker == nullptr) return true;
+        return checker->GetKeyState(sequence, job_snapshot) ==
+                   KeyState::kCommittedAndInJobSnapshot &&
+               checker->CheckInSnapshot(sequence, earliest_snapshot) ==
+                   SnapshotCheckerResult::kInSnapshot;
+      });
+  if (!status.ok() || edit.GetGDCTExactDeleteErases().empty()) return status;
+  return versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(), &edit,
+                                &mutex_, directories_.GetDbDir());
+}
+
 Status DBImpl::InitCsnlog() {
   std::string csn_log_dir = GetName() + "/" + CSN_LOG_DIR;
   const std::shared_ptr<FileSystem>& fs = GetEnv()->GetFileSystem();
@@ -100,6 +136,12 @@ SequenceNumber DBImpl::ComputeGlobalNonZeroSmallestSequenceNumber() {
       }
     }
 
+    // Exact logical deletes no longer occupy SST records. Their original LSN
+    // remains needed by snapshots and abort/prepare visibility, so checkpoint
+    // must retain the corresponding CSNLOG pages too.
+    non_zero_smallest_seqno_cfd = std::min(
+        non_zero_smallest_seqno_cfd,
+        cfd->GetPersistentGDCTDeletes()->MinSequenceNumber());
     non_zero_smallest_seqno = std::min(non_zero_smallest_seqno, non_zero_smallest_seqno_cfd);
 
     CleanupSuperVersion(sv);

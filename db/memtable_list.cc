@@ -290,7 +290,8 @@ SequenceNumber MemTableListVersion::GetFirstSequenceNumber() const {
   SequenceNumber min_first_seqno = kMaxSequenceNumber;
   // The first memtable in the list might not be the oldest one with mempurge
   for (const auto& m : memlist_) {
-    min_first_seqno = std::min(m->GetFirstSequenceNumber(), min_first_seqno);
+    const auto first = m->GetFirstSequenceNumber();
+    if (first != 0) min_first_seqno = std::min(first, min_first_seqno);
   }
   return min_first_seqno;
 }

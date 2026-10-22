@@ -962,6 +962,26 @@ class DB {
     // partition observability as a multi-line string or a map property.
     static const std::string kDeltaL0Stats;
 
+    // "rocksdb.gdct-delete-stats" - delta CF exact-delete compression stats
+    // as a multi-line string or map. `enabled` indicates whether the current
+    // active memtable supports compression. `delete_count`, `logical_groups`
+    // and `storage_bytes` sum active, unflushed immutable and persistent GDCT
+    // generations. Prefixes `active_`, `immutable_` and `persistent_` give
+    // each part; `unflushed_delete_count` and `unflushed_storage_bytes` exclude
+    // the persistent index. `persistent_min_sequence` is its CSNLOG floor.
+    // A logical group shares a full CU identity, event sequence, delete LSN
+    // and 256-offset bucket. Counts include pending/aborted operations still
+    // in GDCT; flush transfers them into the persistent index without writing
+    // ordinary deletion tombstones to data SSTs. These are not commit counts.
+    // Bytes estimate only the compressed stores, including empty-store
+    // overhead, excluding iterator copies, MANIFEST/WAL/SST storage and other
+    // memory. Measurements are approximate during writes.
+    // `fallback_reason` records the active memtable's creation-time gate:
+    // none, disabled_by_option, non_bytewise_comparator, timestamps,
+    // protection, inplace_update, merge_operator, or mempurge. It does not
+    // describe individual ineligible keys or operations.
+    static const std::string kGDCTDeleteStats;
+
     // "rocksdb.cf-write-stall-stats" - returns a multi-line string or
     //      map with statistics on CF-scope write stalls for a given CF
     // See`WriteStallStatsMapKeys` for structured representation of keys

@@ -22,6 +22,8 @@
 #include "db/range_tombstone_fragmenter.h"
 #include "db/read_callback.h"
 #include "db/wide/wide_column_serialization.h"
+#include "delta/delta_key.h"
+#include "delta/gdct_delete_memtable.h"
 #include "logging/logging.h"
 #include "memory/arena.h"
 #include "memory/memory_usage.h"
@@ -44,6 +46,44 @@
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+const char* GDCTDeleteFallbackReason(
+    bool enabled, const InternalKeyComparator& comparator,
+    const ImmutableMemTableOptions& options,
+    const MutableCFOptions& mutable_options,
+    const ImmutableOptions& immutable_options) {
+  if (!enabled) {
+    return "disabled_by_option";
+  }
+  if (comparator.user_comparator()->timestamp_size() != 0) {
+    return "timestamps";
+  }
+  if (comparator.user_comparator() != BytewiseComparator()) {
+    return "non_bytewise_comparator";
+  }
+  if (options.protection_bytes_per_key != 0) {
+    return "protection";
+  }
+  if (options.inplace_update_support) {
+    return "inplace_update";
+  }
+  if (options.merge_operator != nullptr) {
+    return "merge_operator";
+  }
+  if (immutable_options.table_factory != nullptr &&
+      std::string(immutable_options.table_factory->Name()) ==
+          TableFactory::kCuckooTableName()) {
+    return "cuckoo_table";
+  }
+  if (mutable_options.experimental_mempurge_threshold != 0.0) {
+    return "mempurge";
+  }
+  return nullptr;
+}
+
+}  // namespace
 
 ImmutableMemTableOptions::ImmutableMemTableOptions(
     const ImmutableOptions& ioptions,
@@ -72,7 +112,8 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                    const ImmutableOptions& ioptions,
                    const MutableCFOptions& mutable_cf_options,
                    WriteBufferManager* write_buffer_manager,
-                   SequenceNumber latest_seq, uint32_t column_family_id)
+                   SequenceNumber latest_seq, uint32_t column_family_id,
+                   bool enable_gdct_delete_compression)
     : comparator_(cmp),
       moptions_(ioptions, mutable_cf_options),
       refs_(0),
@@ -92,6 +133,13 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
           comparator_, &arena_, nullptr /* transform */, ioptions.logger,
           column_family_id)),
       is_range_del_table_empty_(true),
+      gdct_fallback_reason_(GDCTDeleteFallbackReason(
+          enable_gdct_delete_compression, cmp, moptions_, mutable_cf_options,
+          ioptions)),
+      gdct_deletes_(gdct_fallback_reason_ == nullptr
+                        ? new GDCTDeleteMemTable(cmp)
+                        : nullptr),
+      has_write_buffer_manager_(write_buffer_manager != nullptr),
       data_size_(0),
       num_entries_(0),
       num_deletes_(0),
@@ -115,6 +163,17 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
       oldest_key_time_(std::numeric_limits<uint64_t>::max()),
       atomic_flush_seqno_(kMaxSequenceNumber),
       approximate_memory_usage_(0) {
+  if (gdct_deletes_ != nullptr) {
+    gdct_accounted_bytes_ = gdct_deletes_->ApproximateMemoryUsage();
+    if (has_write_buffer_manager_) {
+      mem_tracker_.Allocate(gdct_accounted_bytes_);
+    }
+  } else if (enable_gdct_delete_compression) {
+    ROCKS_LOG_INFO(moptions_.info_log,
+                  "GDCT exact-delete compression disabled for memtable "
+                  "cf_id=%u: %s",
+                  column_family_id, GetGDCTDeleteFallbackReason());
+  }
   UpdateFlushState();
   // something went wrong if we need to flush before inserting anything
   assert(!ShouldScheduleFlush());
@@ -150,10 +209,30 @@ MemTable::~MemTable() {
   assert(refs_ == 0);
 }
 
+size_t MemTable::GetGDCTDeleteMemoryUsage() const {
+  return gdct_deletes_ == nullptr ? 0 : gdct_deletes_->ApproximateMemoryUsage();
+}
+
+uint64_t MemTable::GetGDCTDeleteCount() const {
+  return gdct_deletes_ == nullptr ? 0 : gdct_deletes_->NumEntries();
+}
+
+uint64_t MemTable::GetGDCTDeleteGroupCount() const {
+  return gdct_deletes_ == nullptr ? 0 : gdct_deletes_->NumGroups();
+}
+
+void MemTable::EncodeGDCTDeletes(std::string* output) const {
+  output->clear();
+  if (gdct_deletes_ != nullptr && gdct_deletes_->NumEntries() != 0) {
+    gdct_deletes_->EncodeTo(output);
+  }
+}
+
 size_t MemTable::ApproximateMemoryUsage() {
   autovector<size_t> usages = {
       arena_.ApproximateMemoryUsage(), table_->ApproximateMemoryUsage(),
       range_del_table_->ApproximateMemoryUsage(),
+      GetGDCTDeleteMemoryUsage(),
       ROCKSDB_NAMESPACE::ApproximateMemoryUsage(insert_hints_)};
   size_t total_usage = 0;
   for (size_t usage : usages) {
@@ -183,7 +262,8 @@ bool MemTable::ShouldFlushNow() {
   // shouldn't flush.
   auto allocated_memory = table_->ApproximateMemoryUsage() +
                           range_del_table_->ApproximateMemoryUsage() +
-                          arena_.MemoryAllocatedBytes();
+                          arena_.MemoryAllocatedBytes() +
+                          GetGDCTDeleteMemoryUsage();
 
   approximate_memory_usage_.store(allocated_memory, std::memory_order_relaxed);
 
@@ -541,11 +621,132 @@ class MemTableIterator : public InternalIterator {
   }
 };
 
+namespace {
+
+// Native memtable iterators can observe new records ahead of their position.
+// Keep that behavior when one child stores a compressed snapshot, including
+// the case where that child was empty at the last Seek. Snapshot visibility
+// remains the responsibility of the caller's normal sequence/CSN filtering.
+class GDCTLiveMemTableIterator final : public InternalIterator {
+ public:
+  GDCTLiveMemTableIterator(InternalIterator* merged,
+                           const GDCTDeleteMemTable* deletes)
+      : merged_(merged), deletes_(deletes) {}
+
+  ~GDCTLiveMemTableIterator() override { merged_->~InternalIterator(); }
+
+  bool Valid() const override { return merged_->Valid(); }
+
+  void SeekToFirst() override {
+    CaptureGeneration();
+    reverse_ = false;
+    merged_->SeekToFirst();
+  }
+
+  void SeekToLast() override {
+    CaptureGeneration();
+    reverse_ = true;
+    merged_->SeekToLast();
+  }
+
+  void Seek(const Slice& target) override {
+    CaptureGeneration();
+    reverse_ = false;
+    merged_->Seek(target);
+  }
+
+  void SeekForPrev(const Slice& target) override {
+    CaptureGeneration();
+    reverse_ = true;
+    merged_->SeekForPrev(target);
+  }
+
+  void Next() override {
+    assert(Valid());
+    if (RefreshPosition(false)) {
+      merged_->Next();
+    }
+  }
+
+  void Prev() override {
+    assert(Valid());
+    if (RefreshPosition(true)) {
+      merged_->Prev();
+    }
+  }
+
+  Slice key() const override { return merged_->key(); }
+  Slice value() const override { return merged_->value(); }
+  Status status() const override { return merged_->status(); }
+  bool PrepareValue() override { return merged_->PrepareValue(); }
+  bool MayBeOutOfLowerBound() override {
+    return merged_->MayBeOutOfLowerBound();
+  }
+  IterBoundCheck UpperBoundCheckResult() override {
+    return merged_->UpperBoundCheckResult();
+  }
+  void SetPinnedItersMgr(PinnedIteratorsManager* manager) override {
+    merged_->SetPinnedItersMgr(manager);
+  }
+  bool IsKeyPinned() const override { return merged_->IsKeyPinned(); }
+  bool IsValuePinned() const override { return merged_->IsValuePinned(); }
+  Status GetProperty(std::string name, std::string* value) override {
+    return merged_->GetProperty(std::move(name), value);
+  }
+
+ private:
+  void CaptureGeneration() {
+    // Capture before Seek so a concurrent insertion after the compressed
+    // snapshot cannot be mistaken for an insertion already reflected in it.
+    generation_ = deletes_->Generation();
+  }
+
+  bool RefreshPosition(bool reverse) {
+    if (reverse == reverse_) {
+      if (generation_ == deletes_->Generation() ||
+          deletes_->CanSkipRefresh(generation_, merged_->key(), reverse,
+                                    &generation_)) {
+        return true;
+      }
+    }
+    // A previously skipped deletion behind us becomes reachable when the
+    // direction changes, even if no further insertion changed the generation.
+    // The current key may use the synthetic child's mutable scratch buffer.
+    const std::string current = merged_->key().ToString();
+    if (reverse) {
+      SeekForPrev(current);
+    } else {
+      Seek(current);
+    }
+    return merged_->Valid() && merged_->key() == Slice(current);
+  }
+
+  InternalIterator* merged_;
+  const GDCTDeleteMemTable* deletes_;
+  uint64_t generation_ = 0;
+  bool reverse_ = false;
+};
+
+}  // namespace
+
 InternalIterator* MemTable::NewIterator(const ReadOptions& read_options,
-                                        Arena* arena) {
+                                        Arena* arena,
+                                        bool include_gdct_deletes) {
   assert(arena != nullptr);
   auto mem = arena->AllocateAligned(sizeof(MemTableIterator));
-  return new (mem) MemTableIterator(*this, read_options, arena);
+  auto* ordinary = new (mem) MemTableIterator(*this, read_options, arena);
+  if (gdct_deletes_ == nullptr || !include_gdct_deletes) {
+    return ordinary;
+  }
+  // Include an empty delete iterator too: a tailing reader can seek again
+  // after this mutable memtable receives its first compressed delete.
+  InternalIterator* children[] = {
+      ordinary, gdct_deletes_->NewIterator(read_options, arena)};
+  auto* merged = NewMergingIterator(
+      &comparator_.comparator, children, 2, arena,
+      prefix_extractor_ != nullptr && !read_options.total_order_seek);
+  void* wrapper = arena->AllocateAligned(sizeof(GDCTLiveMemTableIterator));
+  return new (wrapper) GDCTLiveMemTableIterator(merged, gdct_deletes_.get());
 }
 
 FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIterator(
@@ -618,6 +819,9 @@ MemTable::MemTableStats MemTable::ApproximateStats(const Slice& start_ikey,
                                                    const Slice& end_ikey) {
   uint64_t entry_count = table_->ApproximateNumEntries(start_ikey, end_ikey);
   entry_count += range_del_table_->ApproximateNumEntries(start_ikey, end_ikey);
+  if (gdct_deletes_ != nullptr) {
+    entry_count += gdct_deletes_->ApproximateNumEntries(start_ikey, end_ikey);
+  }
   if (entry_count == 0) {
     return {0, 0};
   }
@@ -714,6 +918,35 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                      const ProtectionInfoKVOS64* kv_prot_info,
                      bool allow_concurrent,
                      MemTablePostProcessInfo* post_process_info, void** hint) {
+  const bool gdct_key = gdct_deletes_ != nullptr &&
+                        key.size() == kDeltaBinaryKeySize &&
+                        type != kTypeRangeDeletion;
+  const bool compressed_delete =
+      gdct_key && gdct_fallback_reason_ == nullptr &&
+      type == kTypeDeletion && value.empty();
+  // Serialize the check and insert across the two representations. In
+  // seq-per-batch mode a duplicate must request a new sequence, even when
+  // the preceding operation was stored in the other representation.
+  std::unique_lock<std::mutex> gdct_guard(gdct_add_mutex_, std::defer_lock);
+  if (gdct_key) {
+    gdct_guard.lock();
+    if (gdct_deletes_->Contains(key, s)) {
+      return Status::TryAgain("key+seq exists");
+    }
+    if (compressed_delete) {
+      LookupKey lookup(key, s);
+      std::unique_ptr<MemTableRep::Iterator> existing(
+          table_->GetDynamicPrefixIterator());
+      existing->Seek(lookup.internal_key(), lookup.memtable_key().data());
+      if (existing->Valid()) {
+        const Slice internal_key = GetLengthPrefixedSlice(existing->key());
+        if (ExtractUserKey(internal_key) == key &&
+            GetInternalKeySeqno(internal_key) == s) {
+          return Status::TryAgain("key+seq exists");
+        }
+      }
+    }
+  }
   // Format of an entry is concatenation of:
   //  key_size     : varint32 of internal_key.size()
   //  key bytes    : char[internal_key.size()]
@@ -729,7 +962,16 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   char* buf = nullptr;
   std::unique_ptr<MemTableRep>& table =
       type == kTypeRangeDeletion ? range_del_table_ : table_;
-  KeyHandle handle = table->Allocate(encoded_len, &buf);
+  // Retain normal encoded-entry validation, but do not allocate a permanent
+  // full key or skip-list node for an exact delete.
+  char compressed_buf[kDeltaBinaryKeySize + sizeof(uint64_t) + 2];
+  KeyHandle handle = nullptr;
+  if (compressed_delete) {
+    assert(encoded_len == sizeof(compressed_buf));
+    buf = compressed_buf;
+  } else {
+    handle = table->Allocate(encoded_len, &buf);
+  }
 
   char* p = EncodeVarint32(buf, internal_key_size);
   memcpy(p, key.data(), key_size);
@@ -757,9 +999,31 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   size_t ts_sz = GetInternalKeyComparator().user_comparator()->timestamp_size();
   Slice key_without_ts = StripTimestampFromUserKey(key, ts_sz);
 
+  if (compressed_delete) {
+    if (!gdct_deletes_->Add(key, s)) {
+      return Status::TryAgain("key+seq exists");
+    }
+    if (gdct_deletes_->NumEntries() == 1) {
+      ROCKS_LOG_INFO(moptions_.info_log,
+                    "GDCT exact-delete memtable activated: first_delete_seq=%llu",
+                    static_cast<unsigned long long>(s));
+    }
+    const size_t bytes = gdct_deletes_->ApproximateMemoryUsage();
+    if (bytes > gdct_accounted_bytes_) {
+      if (has_write_buffer_manager_) {
+        mem_tracker_.Allocate(bytes - gdct_accounted_bytes_);
+      }
+      // Account a conservative high-water mark until this memtable is freed;
+      // adjacent offset runs can merge and shrink the current representation.
+      gdct_accounted_bytes_ = bytes;
+    }
+  }
+
   if (!allow_concurrent) {
     // Extract prefix for insert with hint.
-    if (insert_with_hint_prefix_extractor_ != nullptr &&
+    if (compressed_delete) {
+      // Already inserted above; retain the shared accounting below.
+    } else if (insert_with_hint_prefix_extractor_ != nullptr &&
         insert_with_hint_prefix_extractor_->InDomain(key_slice)) {
       Slice prefix = insert_with_hint_prefix_extractor_->Transform(key_slice);
       bool res = table->InsertKeyWithHint(handle, &insert_hints_[prefix]);
@@ -807,9 +1071,10 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     assert(post_process_info == nullptr);
     UpdateFlushState();
   } else {
-    bool res = (hint == nullptr)
-                   ? table->InsertKeyConcurrently(handle)
-                   : table->InsertKeyWithHintConcurrently(handle, hint);
+    bool res = compressed_delete ||
+               ((hint == nullptr)
+                    ? table->InsertKeyConcurrently(handle)
+                    : table->InsertKeyWithHintConcurrently(handle, hint));
     if (UNLIKELY(!res)) {
       return Status::TryAgain("key+seq exists");
     }
@@ -872,6 +1137,90 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   UpdateOldestKeyTime();
 
   TEST_SYNC_POINT_CALLBACK("MemTable::Add:BeforeReturn:Encoded", &encoded);
+  return Status::OK();
+}
+
+Status MemTable::AddGDCTDeleteBatch(
+    SequenceNumber seq, const Slice& encoded, uint32_t logical_count,
+    bool allow_concurrent, MemTablePostProcessInfo* post_process_info) {
+  std::lock_guard<std::mutex> guard(gdct_add_mutex_);
+  if (comparator_.comparator.user_comparator() != BytewiseComparator() ||
+      moptions_.inplace_update_support || moptions_.merge_operator != nullptr) {
+    return Status::NotSupported("GDCT WAL marker requires compatible memtable");
+  }
+  if (gdct_deletes_ == nullptr) {
+    // WAL recovery must honor a required marker even when interception of new
+    // writes was disabled on reopen. Recovery has not published this memtable.
+    if (allow_concurrent) {
+      return Status::NotSupported("concurrent GDCT marker in disabled memtable");
+    }
+    gdct_deletes_.reset(new GDCTDeleteMemTable(comparator_.comparator));
+  }
+  Status status = gdct_deletes_->ApplyEncodedAtSequence(encoded, seq,
+                                                        logical_count);
+  if (!status.ok()) return status;
+  const size_t bytes = gdct_deletes_->ApproximateMemoryUsage();
+  if (bytes > gdct_accounted_bytes_) {
+    if (has_write_buffer_manager_) {
+      mem_tracker_.Allocate(bytes - gdct_accounted_bytes_);
+    }
+    gdct_accounted_bytes_ = bytes;
+  }
+  // Bloom filters need exact inserted keys, but all other bookkeeping and
+  // index installation happens once per compressed batch.
+  if (bloom_filter_) {
+    GDCTDeleteMemTable keys(comparator_.comparator);
+    status = keys.ApplyEncoded(encoded);
+    if (!status.ok()) return status;
+    Arena arena;
+    InternalIterator* iter = keys.NewIterator(&arena);
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      Slice key = ExtractUserKey(iter->key());
+      if (prefix_extractor_ && prefix_extractor_->InDomain(key)) {
+        Slice prefix = prefix_extractor_->Transform(key);
+        if (allow_concurrent) bloom_filter_->AddConcurrently(prefix);
+        else bloom_filter_->Add(prefix);
+      }
+      if (moptions_.memtable_whole_key_filtering) {
+        if (allow_concurrent) bloom_filter_->AddConcurrently(key);
+        else bloom_filter_->Add(key);
+      }
+    }
+    status = iter->status();
+    iter->~InternalIterator();
+    if (!status.ok()) return status;
+  }
+  const uint64_t data_size = uint64_t{logical_count} *
+      (kDeltaBinaryKeySize + sizeof(uint64_t) + 2);
+  if (!allow_concurrent) {
+    num_entries_.store(num_entries_.load(std::memory_order_relaxed) + logical_count,
+                       std::memory_order_relaxed);
+    num_deletes_.store(num_deletes_.load(std::memory_order_relaxed) + logical_count,
+                       std::memory_order_relaxed);
+    data_size_.store(data_size_.load(std::memory_order_relaxed) + data_size,
+                     std::memory_order_relaxed);
+    assert(first_seqno_ == 0 || seq >= first_seqno_);
+    if (first_seqno_ == 0) {
+      first_seqno_.store(seq, std::memory_order_relaxed);
+      if (earliest_seqno_ == kMaxSequenceNumber) {
+        earliest_seqno_.store(seq, std::memory_order_relaxed);
+      }
+    }
+    assert(post_process_info == nullptr);
+    UpdateFlushState();
+  } else {
+    assert(post_process_info != nullptr);
+    post_process_info->num_entries += logical_count;
+    post_process_info->num_deletes += logical_count;
+    post_process_info->data_size += data_size;
+    uint64_t old = first_seqno_.load(std::memory_order_relaxed);
+    while ((old == 0 || seq < old) &&
+           !first_seqno_.compare_exchange_weak(old, seq)) {}
+    old = earliest_seqno_.load(std::memory_order_relaxed);
+    while ((old == kMaxSequenceNumber || seq < old) &&
+           !earliest_seqno_.compare_exchange_weak(old, seq)) {}
+  }
+  UpdateOldestKeyTime();
   return Status::OK();
 }
 
@@ -1280,6 +1629,74 @@ static bool SaveValue(void* arg, const char* entry) {
   return false;
 }
 
+namespace {
+
+// Interleave exact deletes with the existing point-lookup stream. SaveValue
+// therefore applies the same snapshot/transaction callback and merge rules as
+// it does for an ordinary memtable tombstone.
+class GDCTGetState {
+ public:
+  GDCTGetState(const LookupKey& key, const MemTable::KeyComparator& comparator,
+               Saver* saver, const std::vector<SequenceNumber>& sequences)
+      : comparator_(comparator), saver_(saver), sequences_(sequences) {
+    assert(key.user_key().size() == kDeltaBinaryKeySize);
+    char* p = EncodeVarint32(entry_.data(), kDeltaBinaryKeySize + 8);
+    memcpy(p, key.user_key().data(), kDeltaBinaryKeySize);
+    p += kDeltaBinaryKeySize;
+    sequence_offset_ = p - entry_.data();
+    EncodeFixed64(p, 0);
+    p += 8;
+    *p = '\0';  // zero-length deletion value
+    UpdateSequence();
+  }
+
+  bool OnEntry(const char* entry) {
+    while (next_ < sequences_.size() &&
+           comparator_(entry_.data(), entry) <= 0) {
+      if (!EmitDelete()) {
+        return false;
+      }
+    }
+    stopped_ = !SaveValue(saver_, entry);
+    return !stopped_;
+  }
+
+  void Finish() {
+    while (!stopped_ && next_ < sequences_.size()) {
+      EmitDelete();
+    }
+  }
+
+ private:
+  void UpdateSequence() {
+    if (next_ < sequences_.size()) {
+      EncodeFixed64(&entry_[sequence_offset_],
+                    PackSequenceAndType(sequences_[next_], kTypeDeletion));
+    }
+  }
+
+  bool EmitDelete() {
+    stopped_ = !SaveValue(saver_, entry_.data());
+    ++next_;
+    UpdateSequence();
+    return !stopped_;
+  }
+
+  const MemTable::KeyComparator& comparator_;
+  Saver* saver_;
+  const std::vector<SequenceNumber>& sequences_;
+  std::array<char, kDeltaBinaryKeySize + sizeof(uint64_t) + 2> entry_;
+  size_t sequence_offset_ = 0;
+  size_t next_ = 0;
+  bool stopped_ = false;
+};
+
+bool SaveValueWithGDCT(void* arg, const char* entry) {
+  return static_cast<GDCTGetState*>(arg)->OnEntry(entry);
+}
+
+}  // namespace
+
 bool MemTable::Get(const LookupKey& key, std::string* value,
                    PinnableWideColumns* columns, std::string* timestamp,
                    Status* s, MergeContext* merge_context,
@@ -1386,7 +1803,20 @@ void MemTable::GetFromTable(const LookupKey& key,
   saver.do_merge = do_merge;
   saver.allow_data_in_errors = moptions_.allow_data_in_errors;
   saver.protection_bytes_per_key = moptions_.protection_bytes_per_key;
-  table_->Get(key, &saver, SaveValue);
+  if (gdct_deletes_ != nullptr &&
+      key.user_key().size() == kDeltaBinaryKeySize) {
+    const auto deletes = gdct_deletes_->GetSequences(
+        key.user_key(), GetInternalKeySeqno(key.internal_key()));
+    if (deletes.empty()) {
+      table_->Get(key, &saver, SaveValue);
+    } else {
+      GDCTGetState state(key, comparator_, &saver, deletes);
+      table_->Get(key, &state, SaveValueWithGDCT);
+      state.Finish();
+    }
+  } else {
+    table_->Get(key, &saver, SaveValue);
+  }
   *seq = saver.seq;
 }
 

@@ -5,6 +5,7 @@
 
 #include "db/log_writer.h"
 #include "db/version_edit_handler.h"
+#include "delta/gdct_delete_memtable.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/gaussdb/xlog.h"
 #include "rocksdb/options.h"
@@ -103,6 +104,9 @@ class ManifestApplyer {
 
   // file number -> file's non zero smallest sequence number
   std::unordered_map<uint64_t, SequenceNumber> file_non_zero_smallest_seqs_;
+  // Logical GDCT records are outside SSTs but still require CSNLOG state.
+  std::unordered_map<uint32_t, std::unique_ptr<GDCTDeleteMemTable>>
+      gdct_exact_deletes_;
 
   // current alive manifest files
   std::set<uint64_t> manifest_file_numbers_;

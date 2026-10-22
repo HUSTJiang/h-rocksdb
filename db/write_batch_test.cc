@@ -13,6 +13,7 @@
 #include "db/db_test_util.h"
 #include "db/memtable.h"
 #include "db/write_batch_internal.h"
+#include "delta/gdct_delete_memtable.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -147,6 +148,130 @@ TEST_F(WriteBatchTest, Empty) {
   ASSERT_EQ("", PrintContents(&batch));
   ASSERT_EQ(0u, WriteBatchInternal::Count(&batch));
   ASSERT_EQ(0u, batch.Count());
+}
+
+namespace {
+std::string GDCTBatchTestKey(uint32_t offset, uint32_t table = 1) {
+  std::string key(kDeltaBinaryKeySize, '\0');
+  key[7] = static_cast<char>(table);
+  key[15] = 7;
+  for (size_t i = 0; i < 4; ++i) {
+    key[16 + i] = static_cast<char>(offset >> (24 - 8 * i));
+  }
+  key[27] = 1;
+  return key;
+}
+
+struct GDCTBatchTestCollector : WriteBatch::Handler {
+  std::vector<std::pair<uint32_t, std::string>> keys;
+  Status DeleteCF(uint32_t cf, const Slice& key) override {
+    keys.emplace_back(cf, key.ToString());
+    return Status::OK();
+  }
+  Status MarkNoop(bool) override { return Status::OK(); }
+};
+}  // namespace
+
+TEST_F(WriteBatchTest, GDCTBatchProtocolAndDefaultExpansion) {
+  GDCTDeleteMemTable deletes{InternalKeyComparator(BytewiseComparator())};
+  for (uint32_t i = 0; i < 1024; ++i) {
+    ASSERT_TRUE(deletes.Add(GDCTBatchTestKey(i), 0));
+  }
+  ASSERT_TRUE(deletes.Add(GDCTBatchTestKey(0, 2), 0));
+  std::string encoded;
+  deletes.EncodeTo(&encoded);
+  WriteBatch batch;
+  ASSERT_OK(WriteBatchInternal::PutGDCTDeleteBatch(&batch, 9, encoded, 1025));
+  ASSERT_EQ(1025u, batch.Count());
+  ASSERT_TRUE(batch.HasDelete());
+  ASSERT_LT(batch.GetDataSize(), 300u);
+  GDCTBatchTestCollector collector;
+  ASSERT_OK(batch.Iterate(&collector));
+  ASSERT_EQ(1025u, collector.keys.size());
+  for (uint32_t i = 0; i < 1024; ++i) {
+    ASSERT_EQ(9u, collector.keys[i].first);
+    ASSERT_EQ(GDCTBatchTestKey(i), collector.keys[i].second);
+  }
+  ASSERT_EQ(GDCTBatchTestKey(0, 2), collector.keys.back().second);
+  ASSERT_OK(WriteBatchInternal::UpdateProtectionInfo(&batch, 8));
+  ASSERT_OK(batch.VerifyChecksum());
+}
+
+TEST_F(WriteBatchTest, GDCTBatchRejectsInvalidCountAndSequence) {
+  GDCTDeleteMemTable deletes{InternalKeyComparator(BytewiseComparator())};
+  ASSERT_TRUE(deletes.Add(GDCTBatchTestKey(5), 0));
+  std::string encoded;
+  deletes.EncodeTo(&encoded);
+  WriteBatch batch;
+  ASSERT_TRUE(WriteBatchInternal::PutGDCTDeleteBatch(&batch, 0, encoded, 2)
+                  .IsCorruption());
+  ASSERT_EQ(0u, batch.Count());
+  encoded.pop_back();
+  ASSERT_TRUE(WriteBatchInternal::PutGDCTDeleteBatch(&batch, 0, encoded, 1)
+                  .IsCorruption());
+  GDCTDeleteMemTable nonzero{InternalKeyComparator(BytewiseComparator())};
+  ASSERT_TRUE(nonzero.Add(GDCTBatchTestKey(5), 100));
+  encoded.clear();
+  nonzero.EncodeTo(&encoded);
+  ASSERT_TRUE(WriteBatchInternal::PutGDCTDeleteBatch(&batch, 0, encoded, 1)
+                  .IsCorruption());
+  ASSERT_EQ(WriteBatchInternal::kHeader, batch.GetDataSize());
+}
+
+TEST_F(WriteBatchTest, GDCTBatchRecoveryWithProtectionAndInterceptionDisabled) {
+  GDCTDeleteMemTable deletes{InternalKeyComparator(BytewiseComparator())};
+  for (uint32_t i = 0; i < 600; ++i) {
+    ASSERT_TRUE(deletes.Add(GDCTBatchTestKey(i), 0));
+  }
+  std::string encoded;
+  deletes.EncodeTo(&encoded);
+  WriteBatch batch;
+  ASSERT_OK(WriteBatchInternal::PutGDCTDeleteBatch(&batch, 0, encoded, 600));
+  ASSERT_OK(WriteBatchInternal::InsertNoop(&batch));
+  WriteBatchInternal::SetSequence(&batch, 100);
+  ASSERT_OK(WriteBatchInternal::UpdateProtectionInfo(&batch, 8));
+
+  Options options;
+  options.memtable_prefix_bloom_size_ratio = 0.1;
+  options.memtable_whole_key_filtering = true;
+  options.memtable_protection_bytes_per_key = 8;
+  ImmutableOptions immutable(options);
+  WriteBufferManager manager(0);
+  InternalKeyComparator comparator(BytewiseComparator());
+  auto* mem = new MemTable(comparator, immutable, MutableCFOptions(options),
+                           &manager, kMaxSequenceNumber, 0, false);
+  mem->Ref();
+  ColumnFamilyMemTablesDefault cf_mems(mem);
+  SequenceNumber next = 0;
+  ASSERT_OK(WriteBatchInternal::InsertInto(
+      &batch, &cf_mems, nullptr, nullptr, false, 0, nullptr, false, &next,
+      nullptr, true));
+  ASSERT_EQ(101u, next);
+  ASSERT_EQ(600u, mem->GetGDCTDeleteCount());
+  ASSERT_EQ(600u, mem->num_entries());
+  ASSERT_EQ(600u, mem->num_deletes());
+  ASSERT_EQ(100u, mem->GetFirstSequenceNumber());
+  {
+    Arena arena;
+    ScopedArenaIterator native(mem->NewIterator(ReadOptions(), &arena, false));
+    native->SeekToFirst();
+    ASSERT_FALSE(native->Valid());
+  }
+  {
+    Arena arena;
+    ScopedArenaIterator all(mem->NewIterator(ReadOptions(), &arena));
+    uint32_t count = 0;
+    for (all->SeekToFirst(); all->Valid(); all->Next()) {
+      ASSERT_EQ(GDCTBatchTestKey(count), ExtractUserKey(all->key()).ToString());
+      ASSERT_EQ(100u, GetInternalKeySeqno(all->key()));
+      ++count;
+    }
+    ASSERT_EQ(600u, count);
+  }
+  // Disabling new interception remains effective after marker recovery.
+  ASSERT_OK(mem->Add(101, kTypeDeletion, GDCTBatchTestKey(601), Slice(), nullptr));
+  ASSERT_EQ(600u, mem->GetGDCTDeleteCount());
+  delete mem->Unref();
 }
 
 TEST_F(WriteBatchTest, Multiple) {

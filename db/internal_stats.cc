@@ -25,6 +25,7 @@
 #include "db/delta_l0.h"
 #include "db/db_impl/db_impl.h"
 #include "db/write_stall_stats.h"
+#include "delta/gdct_delete_memtable.h"
 #include "port/port.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/table.h"
@@ -250,6 +251,7 @@ static const std::string cfstats_no_file_histogram =
     "cfstats-no-file-histogram";
 static const std::string cf_file_histogram = "cf-file-histogram";
 static const std::string delta_l0_stats = "delta-l0-stats";
+static const std::string gdct_delete_stats = "gdct-delete-stats";
 static const std::string cf_write_stall_stats = "cf-write-stall-stats";
 static const std::string dbstats = "dbstats";
 static const std::string db_write_stall_stats = "db-write-stall-stats";
@@ -334,6 +336,8 @@ const std::string DB::Properties::kCFFileHistogram =
     rocksdb_prefix + cf_file_histogram;
 const std::string DB::Properties::kDeltaL0Stats =
     rocksdb_prefix + delta_l0_stats;
+const std::string DB::Properties::kGDCTDeleteStats =
+    rocksdb_prefix + gdct_delete_stats;
 const std::string DB::Properties::kCFWriteStallStats =
     rocksdb_prefix + cf_write_stall_stats;
 const std::string DB::Properties::kDBWriteStallStats =
@@ -468,6 +472,9 @@ const UnorderedMap<std::string, DBPropertyInfo>
         {DB::Properties::kDeltaL0Stats,
          {false, &InternalStats::HandleDeltaL0Stats, nullptr,
           &InternalStats::HandleDeltaL0StatsMap, nullptr}},
+        {DB::Properties::kGDCTDeleteStats,
+         {false, &InternalStats::HandleGDCTDeleteStats, nullptr,
+          &InternalStats::HandleGDCTDeleteStatsMap, nullptr}},
         {DB::Properties::kCFWriteStallStats,
          {false, &InternalStats::HandleCFWriteStallStats, nullptr,
           &InternalStats::HandleCFWriteStallStatsMap, nullptr}},
@@ -1306,6 +1313,72 @@ bool InternalStats::HandleDeltaL0StatsMap(
     return false;
   }
   BuildDeltaL0PropertyMap(snapshot, values);
+  return true;
+}
+
+bool InternalStats::HandleGDCTDeleteStats(std::string* value,
+                                         Slice /*suffix*/) {
+  std::map<std::string, std::string> values;
+  if (!HandleGDCTDeleteStatsMap(&values, Slice())) {
+    return false;
+  }
+  std::ostringstream oss;
+  for (const auto& entry : values) {
+    oss << entry.first << "=" << entry.second << "\n";
+  }
+  *value = oss.str();
+  return true;
+}
+
+bool InternalStats::HandleGDCTDeleteStatsMap(
+    std::map<std::string, std::string>* values, Slice /*suffix*/) {
+  if (cfd_ == nullptr || !cfd_->IsDeltaColumnFamily()) {
+    return false;
+  }
+  // This property is dispatched with the DB mutex held, protecting the
+  // current memtable list. Each compressed store also protects its counters.
+  const auto* active = cfd_->mem();
+  const uint64_t active_bytes = active->GetGDCTDeleteMemoryUsage();
+  const uint64_t active_deletes = active->GetGDCTDeleteCount();
+  const uint64_t active_groups = active->GetGDCTDeleteGroupCount();
+  uint64_t immutable_bytes = 0;
+  uint64_t immutable_deletes = 0;
+  uint64_t immutable_groups = 0;
+  for (const auto* mem : cfd_->imm()->current()->memlist_) {
+    immutable_bytes += mem->GetGDCTDeleteMemoryUsage();
+    immutable_deletes += mem->GetGDCTDeleteCount();
+    immutable_groups += mem->GetGDCTDeleteGroupCount();
+  }
+  const auto& persistent = cfd_->GetPersistentGDCTDeletes();
+  const uint64_t persistent_deletes = persistent->NumEntries();
+  const uint64_t persistent_bytes =
+      persistent_deletes == 0 ? 0 : persistent->ApproximateMemoryUsage();
+  const uint64_t persistent_groups = persistent->NumGroups();
+  values->clear();
+  (*values)["scope"] = "active_immutable_and_persistent_gdct";
+  (*values)["enabled"] = active_bytes != 0 ? "1" : "0";
+  (*values)["fallback_reason"] = active->GetGDCTDeleteFallbackReason();
+  (*values)["active_delete_count"] = std::to_string(active_deletes);
+  (*values)["immutable_delete_count"] = std::to_string(immutable_deletes);
+  (*values)["persistent_delete_count"] = std::to_string(persistent_deletes);
+  (*values)["unflushed_delete_count"] =
+      std::to_string(active_deletes + immutable_deletes);
+  (*values)["delete_count"] =
+      std::to_string(active_deletes + immutable_deletes + persistent_deletes);
+  (*values)["active_storage_bytes"] = std::to_string(active_bytes);
+  (*values)["immutable_storage_bytes"] = std::to_string(immutable_bytes);
+  (*values)["persistent_storage_bytes"] = std::to_string(persistent_bytes);
+  (*values)["unflushed_storage_bytes"] =
+      std::to_string(active_bytes + immutable_bytes);
+  (*values)["storage_bytes"] =
+      std::to_string(active_bytes + immutable_bytes + persistent_bytes);
+  (*values)["active_logical_groups"] = std::to_string(active_groups);
+  (*values)["immutable_logical_groups"] = std::to_string(immutable_groups);
+  (*values)["persistent_logical_groups"] = std::to_string(persistent_groups);
+  (*values)["logical_groups"] =
+      std::to_string(active_groups + immutable_groups + persistent_groups);
+  (*values)["persistent_min_sequence"] =
+      std::to_string(persistent->MinSequenceNumber());
   return true;
 }
 

@@ -103,8 +103,12 @@ void AllVersionsIteratorForDelta::FindValid() {
       return;
     }
 
-    if (iterate_lower_bound_ &&
-        memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), iterate_lower_bound_->size()) != 0) {
+    if ((iterate_lower_bound_ &&
+         (ikey.user_key.size() < iterate_lower_bound_->size() ||
+          memcmp(ikey.user_key.data(), iterate_lower_bound_->data(),
+                 iterate_lower_bound_->size()) != 0)) ||
+        (iterate_upper_bound_ &&
+         ucmp_->Compare(ikey.user_key, *iterate_upper_bound_) >= 0)) {
       is_out_of_bound_ = true;
       return;
     }

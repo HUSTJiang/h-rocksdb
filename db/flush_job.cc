@@ -794,6 +794,14 @@ bool FlushJob::MemPurgeDecider(double threshold) {
   if (!(threshold > 0.0)) {
     return false;
   }
+  // The threshold can be enabled after these memtables were created.
+  // Native mempurge sampling only visits the primary memtable representation,
+  // so use an ordinary SST flush when exact deletes live in the side table.
+  for (const auto* mem : mems_) {
+    if (mem->GetGDCTDeleteCount() != 0) {
+      return false;
+    }
+  }
   if (threshold > (1.0 * mems_.size())) {
     return true;
   }
@@ -978,6 +986,7 @@ Status FlushJob::WriteLevel0Table() {
   std::vector<BlobFileAddition> blob_file_additions;
   std::vector<FileMetaData> output_metas;
   std::vector<std::pair<uint64_t, std::string>> gdct_file_ref_properties;
+  std::vector<std::string> gdct_exact_delete_batches;
 
   {
     auto write_hint = cfd_->CalculateSSTWriteHint(0);
@@ -1010,14 +1019,22 @@ Status FlushJob::WriteLevel0Table() {
           db_options_.info_log,
           "[%s] [JOB %d] Flushing memtable with next log file: %" PRIu64 "\n",
           cfd_->GetName().c_str(), job_context_->job_id, m->GetNextLogNumber());
-      memtables.push_back(m->NewIterator(ro, &arena));
+      // GDCT owns these logical deletions after flush. Only ordinary data is
+      // offered to the SST builder; persist the compressed generation in the
+      // very same VersionEdit before the immutable memtable can be released.
+      memtables.push_back(m->NewIterator(ro, &arena, false));
+      std::string gdct_batch;
+      m->EncodeGDCTDeletes(&gdct_batch);
+      if (!gdct_batch.empty()) {
+        gdct_exact_delete_batches.emplace_back(std::move(gdct_batch));
+      }
       auto* range_del_iter = m->NewRangeTombstoneIterator(
           ro, kMaxSequenceNumber, true /* immutable_memtable */);
       if (range_del_iter != nullptr) {
         range_del_iters.emplace_back(range_del_iter);
       }
-      total_num_entries += m->num_entries();
-      total_num_deletes += m->num_deletes();
+      total_num_entries += m->num_entries() - m->GetGDCTDeleteCount();
+      total_num_deletes += m->num_deletes() - m->GetGDCTDeleteCount();
       total_data_size += m->get_data_size();
       total_memory_usage += m->ApproximateMemoryUsage();
     }
@@ -1242,6 +1259,14 @@ Status FlushJob::WriteLevel0Table() {
   base_->Unref();
 
   const bool has_output = !output_metas.empty();
+
+  // A deletion-only generation intentionally has no data SST. Its edit still
+  // carries GDCT state and the WAL recovery boundary, installed atomically.
+  if (s.ok()) {
+    for (auto& batch : gdct_exact_delete_batches) {
+      edit_->AddGDCTExactDeletes(std::move(batch));
+    }
+  }
 
   if (s.ok() && has_output) {
     TEST_SYNC_POINT("DBImpl::FlushJob:SSTFileCreated");

@@ -54,6 +54,7 @@
 #include "db/write_batch_internal.h"
 #include "db/write_callback.h"
 #include "delta/hotspot_manager.h"
+#include "delta/gdct_delete_memtable.h"
 #include "env/unique_id_gen.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -380,13 +381,10 @@ void DBImpl::RequestDeltaWork() {
           std::memory_order_acquire)) {
     return;
   }
-  if (shutting_down_.load(std::memory_order_acquire)) {
-    bg_delta_request_scheduled_.store(false, std::memory_order_release);
-    InstrumentedMutexLock lock(&mutex_);
-    bg_cv_.SignalAll();
-    return;
-  }
-
+  // Once advertised, always retire this request through the queued callback.
+  // Callers can already hold mutex_ (manifest install or SuperVersion cleanup).
+  // The callback clears the flag and signals shutdown waiters while holding
+  // that mutex; MaybeScheduleDeltaWork then suppresses work during shutdown.
   env_->Schedule(&DBImpl::BGWorkDeltaRequest, this, Env::Priority::LOW,
                  nullptr);
 }
@@ -2061,6 +2059,13 @@ InternalIterator* DBImpl::NewInternalIterator(
   if (s.ok()) {
     // Collect iterators for files in L0 - Ln
     if (read_options.read_tier != kMemtableTier) {
+      const auto& exact_deletes = cfd->GetPersistentGDCTDeletes();
+      if (exact_deletes->NumEntries() != 0) {
+        // Synthetic deletions exist only in the read stream. Their durable
+        // representation is the compact GDCT journal, never SST tombstones.
+        merge_iter_builder.AddIterator(
+            exact_deletes->NewIterator(read_options, arena));
+      }
       super_version->current->AddIterators(read_options, file_options_,
                                            &merge_iter_builder,
                                            allow_unprepared_value);
@@ -3199,6 +3204,7 @@ Status DBImpl::MultiGetImpl(
     bool skip_memtable =
         (read_options.read_tier == kPersistedTier &&
          has_unpersisted_data_.load(std::memory_order_relaxed));
+    lookup_current = skip_memtable;
     if (!skip_memtable) {
       super_version->mem->MultiGet(read_options, &range, callback,
                                    false /* immutable_memtable */);
@@ -5372,6 +5378,25 @@ Status DBImpl::GetLatestSequenceForKey(
   *seq = kMaxSequenceNumber;
   *found_record_for_key = false;
 
+  SequenceNumber exact_delete_seq = 0;
+  const auto& exact_deletes = cfd->GetPersistentGDCTDeletes();
+  if (exact_deletes->NumEntries() != 0 &&
+      key.size() == kDeltaBinaryKeySize) {
+    const auto sequences = exact_deletes->GetSequences(key, current_seq);
+    if (!sequences.empty()) {
+      exact_delete_seq = sequences.front();
+    }
+  }
+  const auto include_exact_delete = [&]() {
+    // Conflict checking needs the record even when no data SST ever held
+    // this key. Like the native tombstone path, it checks raw LSNs here.
+    if (exact_delete_seq != 0 &&
+        (*seq == kMaxSequenceNumber || exact_delete_seq > *seq)) {
+      *seq = exact_delete_seq;
+      *found_record_for_key = true;
+    }
+  };
+
   // Check if there is a record for this key in the latest memtable
   sv->mem->Get(lkey, /*value=*/nullptr, /*columns=*/nullptr, timestamp, &s,
                &merge_context, &max_covering_tombstone_seq, seq, read_options,
@@ -5384,6 +5409,7 @@ Status DBImpl::GetLatestSequenceForKey(
                     "Unexpected status returned from MemTable::Get: %s\n",
                     s.ToString().c_str());
 
+    include_exact_delete();
     return s;
   }
   assert(!ts_sz ||
@@ -5396,6 +5422,7 @@ Status DBImpl::GetLatestSequenceForKey(
   if (*seq != kMaxSequenceNumber) {
     // Found a sequence number, no need to check immutable memtables
     *found_record_for_key = true;
+    include_exact_delete();
     return Status::OK();
   }
 
@@ -5403,6 +5430,7 @@ Status DBImpl::GetLatestSequenceForKey(
   if (lower_bound_in_mem != kMaxSequenceNumber &&
       lower_bound_in_mem < lower_bound_seq) {
     *found_record_for_key = false;
+    include_exact_delete();
     return Status::OK();
   }
 
@@ -5417,6 +5445,7 @@ Status DBImpl::GetLatestSequenceForKey(
                     "Unexpected status returned from MemTableList::Get: %s\n",
                     s.ToString().c_str());
 
+    include_exact_delete();
     return s;
   }
 
@@ -5428,6 +5457,7 @@ Status DBImpl::GetLatestSequenceForKey(
   if (*seq != kMaxSequenceNumber) {
     // Found a sequence number, no need to check memtable history
     *found_record_for_key = true;
+    include_exact_delete();
     return Status::OK();
   }
 
@@ -5435,6 +5465,7 @@ Status DBImpl::GetLatestSequenceForKey(
   if (lower_bound_in_imm != kMaxSequenceNumber &&
       lower_bound_in_imm < lower_bound_seq) {
     *found_record_for_key = false;
+    include_exact_delete();
     return Status::OK();
   }
 
@@ -5451,6 +5482,7 @@ Status DBImpl::GetLatestSequenceForKey(
         "Unexpected status returned from MemTableList::GetFromHistory: %s\n",
         s.ToString().c_str());
 
+    include_exact_delete();
     return s;
   }
 
@@ -5463,6 +5495,7 @@ Status DBImpl::GetLatestSequenceForKey(
     // Found a sequence number, no need to check SST files
     assert(0 == ts_sz || *timestamp != std::string(ts_sz, '\xff'));
     *found_record_for_key = true;
+    include_exact_delete();
     return Status::OK();
   }
 
@@ -5489,6 +5522,7 @@ Status DBImpl::GetLatestSequenceForKey(
     }
   }
 
+  include_exact_delete();
   return s;
 }
 

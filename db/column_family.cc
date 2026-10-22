@@ -28,6 +28,7 @@
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/table_properties_collector.h"
+#include "delta/hotspot_manager.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
@@ -487,6 +488,7 @@ bool SuperVersion::Unref() {
 
 void SuperVersion::Cleanup() {
   assert(refs.load(std::memory_order_relaxed) == 0);
+  cfd->UnregisterGDCTSuperVersion(this);
   // Since this SuperVersion object is being deleted,
   // decrement reference to the immutable MemtableList
   // this SV object was pointing to.
@@ -513,6 +515,7 @@ void SuperVersion::Init(ColumnFamilyData* new_cfd, MemTable* new_mem,
   imm->Ref();
   current->Ref();
   refs.store(1, std::memory_order_relaxed);
+  cfd->RegisterGDCTSuperVersion(this);
 }
 
 namespace {
@@ -596,7 +599,9 @@ ColumnFamilyData::ColumnFamilyData(
           IsDeltaColumnFamilyName(name) && cf_options.delta_options.enable_gdct
               ? new GlobalDeleteCountTable(
                     cf_options.delta_options.sharding_count)
-              : nullptr) {
+              : nullptr),
+      persistent_gdct_deletes_(
+          std::make_shared<GDCTDeleteMemTable>(internal_comparator_)) {
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -1146,7 +1151,9 @@ uint64_t ColumnFamilyData::GetLiveSstFilesSize() const {
 MemTable* ColumnFamilyData::ConstructNewMemtable(
     const MutableCFOptions& mutable_cf_options, SequenceNumber earliest_seq) {
   return new MemTable(internal_comparator_, ioptions_, mutable_cf_options,
-                      write_buffer_manager_, earliest_seq, id_);
+                      write_buffer_manager_, earliest_seq, id_,
+                      IsGDCTEnabled() &&
+                          ioptions_.delta_options.enable_gdct_delete_fast_path);
 }
 
 void ColumnFamilyData::CreateNewMemtable(
@@ -1593,21 +1600,176 @@ bool ColumnFamilyData::IsGDCTEnabled() const {
   return IsDeltaColumnFamily() && ioptions_.delta_options.enable_gdct;
 }
 
+void ColumnFamilyData::RegisterGDCTSuperVersion(SuperVersion* sv) {
+  gdct_live_superversions_.insert(sv);
+}
+
+void ColumnFamilyData::UnregisterGDCTSuperVersion(SuperVersion* sv) {
+  gdct_live_superversions_.erase(sv);
+  if (persistent_gdct_deletes_->NumEntries() != 0 &&
+      column_family_set_ != nullptr) {
+    if (auto* manager = column_family_set_->db_options_->GetHotspotManager()) {
+      manager->RequestExactDeleteGC();
+    }
+  }
+}
+
+Status ColumnFamilyData::BuildGDCTExactDeleteGCEdit(
+    VersionEdit* edit,
+    const std::function<bool(SequenceNumber)>& sequence_is_obsolete) {
+  if (persistent_gdct_deletes_->NumEntries() == 0 || dummy_versions_ == nullptr) {
+    return Status::OK();
+  }
+
+  SequenceNumber min_mem = kMaxSequenceNumber;
+  const auto account_mem = [&min_mem](MemTable* mem) {
+    if (mem != nullptr) {
+      const auto first = mem->GetFirstSequenceNumber();
+      if (first != 0) min_mem = std::min(min_mem, first);
+    }
+  };
+  account_mem(mem_);
+  // Flushed history is consulted only by conflict validation, which searches
+  // it newest first (and retains the corresponding newer Delete before an
+  // older Put). Normal reads never scan history. A reader that still exposes
+  // a flushed table holds it directly as sv->mem or in sv->imm's live list,
+  // so those references below protect the full read lifecycle independently.
+  min_mem = std::min(min_mem, imm_.current()->GetFirstSequenceNumber());
+  for (const auto* sv : gdct_live_superversions_) {
+    account_mem(sv->mem);
+    min_mem = std::min(min_mem, sv->imm->GetFirstSequenceNumber());
+  }
+  if (min_mem <= persistent_gdct_deletes_->MinSequenceNumber()) {
+    return Status::OK();
+  }
+
+  GDCTNamespaceSequences min_files;
+  std::vector<const FileMetaData*> unknown_files;
+  std::unordered_set<uint64_t> live_files;
+  for (Version* version = dummy_versions_->Next(); version != dummy_versions_;
+       version = version->Next()) {
+    const auto* storage = version->storage_info();
+    for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
+      for (const auto* file : storage->LevelFiles(level)) {
+        const uint64_t number = file->fd.GetNumber();
+        if (!live_files.insert(number).second) continue;
+        auto cached = gdct_file_summaries_.find(number);
+        if (cached == gdct_file_summaries_.end()) {
+          std::shared_ptr<const TableProperties> properties;
+          Status s = version->GetTableProperties(&properties, file);
+          if (!s.ok()) return s;
+          auto property = properties->user_collected_properties.find(
+              kGDCTNamespacesPropertyKey);
+          if (property == properties->user_collected_properties.end()) {
+            unknown_files.push_back(file);
+            continue;
+          }
+          GDCTNamespaceSequences summary;
+          s = DecodeGDCTNamespaceSequences(Slice(property->second), &summary);
+          if (!s.ok()) return s;
+          cached = gdct_file_summaries_.emplace(number, std::move(summary)).first;
+        }
+        for (const auto& ns : cached->second) {
+          auto inserted = min_files.emplace(ns.first, ns.second);
+          if (!inserted.second) {
+            inserted.first->second = std::min(inserted.first->second, ns.second);
+          }
+        }
+      }
+    }
+  }
+  for (auto it = gdct_file_summaries_.begin();
+       it != gdct_file_summaries_.end();) {
+    if (live_files.count(it->first) == 0) {
+      it = gdct_file_summaries_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  std::unordered_map<SequenceNumber, bool> obsolete_sequences;
+  std::string encoded;
+  const uint64_t count = persistent_gdct_deletes_->EncodeSelected(
+      [&](const Slice& prefix, SequenceNumber sequence) {
+        if (sequence >= min_mem) return false;
+        const auto ns = min_files.find(prefix.ToString());
+        if (ns != min_files.end() && ns->second <= sequence) return false;
+        std::string lower = prefix.ToString();
+        lower.append(12, '\0');
+        std::string upper = prefix.ToString();
+        upper.append(12, '\xff');
+        for (const auto* file : unknown_files) {
+          if (file->fd.smallest_seqno <= sequence &&
+              file->smallest.user_key().compare(upper) <= 0 &&
+              file->largest.user_key().compare(lower) >= 0) {
+            return false;
+          }
+        }
+        auto cached = obsolete_sequences.find(sequence);
+        if (cached == obsolete_sequences.end()) {
+          cached = obsolete_sequences
+                       .emplace(sequence, sequence_is_obsolete(sequence))
+                       .first;
+        }
+        return cached->second;
+      },
+      &encoded);
+  if (count != 0) edit->EraseGDCTExactDeletes(std::move(encoded));
+  return Status::OK();
+}
+
 Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
+  if (!edit.GetGDCTBarrierAdds().empty() ||
+      !edit.GetGDCTBarrierErases().empty()) {
+    return Status::NotSupported(
+        "legacy GDCT range barriers cannot be reconstructed as exact deletes");
+  }
+  for (const auto& encoded : edit.GetGDCTExactDeleteErases()) {
+    Status s = GDCTDeleteMemTable::ValidateEncoded(Slice(encoded));
+    if (!s.ok()) return s;
+  }
+  if (!edit.GetGDCTExactDeletes().empty()) {
+    if (ioptions_.table_factory != nullptr &&
+        std::string(ioptions_.table_factory->Name()) ==
+            TableFactory::kCuckooTableName()) {
+      return Status::NotSupported(
+          "persistent exact GDCT requires SST readers that preserve record "
+          "sequence numbers; CuckooTable is unsupported");
+    }
+    if (user_comparator() != BytewiseComparator() ||
+        user_comparator()->timestamp_size() != 0 || ioptions_.merge_operator ||
+        ioptions_.inplace_update_support) {
+      return Status::NotSupported(
+          "persistent exact GDCT requires bytewise keys without timestamps, "
+          "merge operator, or inplace updates");
+    }
+    // Memtable protection is mutable and applies only to newly created native
+    // entries. Existing GDCT generations remain independently encoded; they
+    // must still install after SetOptions enables protection for future writes.
+    // Validate every payload before publishing any of this edit. This runs
+    // during recovery too, irrespective of the current interception option.
+    for (const auto& encoded : edit.GetGDCTExactDeletes()) {
+      Status s = GDCTDeleteMemTable::ValidateEncoded(Slice(encoded));
+      if (!s.ok()) return s;
+    }
+    for (const auto& encoded : edit.GetGDCTExactDeletes()) {
+      Status s = persistent_gdct_deletes_->ApplyEncoded(Slice(encoded));
+      if (!s.ok()) return s;
+    }
+    if (column_family_set_ != nullptr) {
+      if (auto* manager = column_family_set_->db_options_->GetHotspotManager()) {
+        manager->RequestExactDeleteGC();
+      }
+    }
+  }
+  for (const auto& encoded : edit.GetGDCTExactDeleteErases()) {
+    Status s = persistent_gdct_deletes_->ApplyErased(Slice(encoded));
+    if (!s.ok()) return s;
+  }
   if (!IsGDCTEnabled() || gdct_manifest_table_ == nullptr) {
     return Status::OK();
   }
 
-  for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
-    gdct_manifest_table_->PublishCommittedRecord(
-        GDCTKey{barrier.cuid}, barrier.scan_min_csn, barrier.publish_csn,
-        barrier.publish_lsn);
-  }
-  for (const auto& barrier : edit.GetGDCTBarrierErases()) {
-    gdct_manifest_table_->EraseCommittedBarrier(
-        GDCTKey{barrier.cuid}, barrier.scan_min_csn, barrier.publish_csn,
-        barrier.publish_lsn);
-  }
   for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
     if (delta.op == GDCTFileRefDeltaOp::kAdd) {
       for (const auto& cuid_and_min_seq : delta.cuid_min_seqs) {

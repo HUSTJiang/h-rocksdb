@@ -12,6 +12,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -39,6 +40,7 @@ class Mutex;
 class MemTableIterator;
 class MergeContext;
 class SystemClock;
+class GDCTDeleteMemTable;
 
 struct ImmutableMemTableOptions {
   explicit ImmutableMemTableOptions(const ImmutableOptions& ioptions,
@@ -108,7 +110,8 @@ class MemTable {
                     const ImmutableOptions& ioptions,
                     const MutableCFOptions& mutable_cf_options,
                     WriteBufferManager* write_buffer_manager,
-                    SequenceNumber earliest_seq, uint32_t column_family_id);
+                    SequenceNumber earliest_seq, uint32_t column_family_id,
+                    bool enable_gdct_delete_compression = false);
   // No copying allowed
   MemTable(const MemTable&) = delete;
   MemTable& operator=(const MemTable&) = delete;
@@ -151,7 +154,17 @@ class MemTable {
   size_t MemoryAllocatedBytes() const {
     return table_->ApproximateMemoryUsage() +
            range_del_table_->ApproximateMemoryUsage() +
-           arena_.MemoryAllocatedBytes();
+           arena_.MemoryAllocatedBytes() + GetGDCTDeleteMemoryUsage();
+  }
+
+  size_t GetGDCTDeleteMemoryUsage() const;
+  uint64_t GetGDCTDeleteCount() const;
+  uint64_t GetGDCTDeleteGroupCount() const;
+  // Serialize this GDCT generation for the same MANIFEST edit that installs
+  // the ordinary data SST. Logical deletes must never enter that SST.
+  void EncodeGDCTDeletes(std::string* output) const;
+  const char* GetGDCTDeleteFallbackReason() const {
+    return gdct_fallback_reason_ == nullptr ? "none" : gdct_fallback_reason_;
   }
 
   // Returns a vector of unique random memtable entries of size 'sample_size'.
@@ -201,7 +214,8 @@ class MemTable {
   // arena: If not null, the arena needs to be used to allocate the Iterator.
   //        Calling ~Iterator of the iterator will destroy all the states but
   //        those allocated in arena.
-  InternalIterator* NewIterator(const ReadOptions& read_options, Arena* arena);
+  InternalIterator* NewIterator(const ReadOptions& read_options, Arena* arena,
+                                bool include_gdct_deletes = true);
 
   // Returns an iterator that yields the range tombstones of the memtable.
   // The caller must ensure that the underlying MemTable remains live
@@ -235,6 +249,12 @@ class MemTable {
              bool allow_concurrent = false,
              MemTablePostProcessInfo* post_process_info = nullptr,
              void** hint = nullptr);
+
+  // Install an exact WAL marker without materializing per-key SST tombstones.
+  // The producer has proved all keys in this seq-per-batch sub-batch unique.
+  Status AddGDCTDeleteBatch(SequenceNumber seq, const Slice& encoded,
+                            uint32_t logical_count, bool allow_concurrent,
+                            MemTablePostProcessInfo* post_process_info);
 
   // Used to Get value associated with key or Get Merge Operands associated
   // with key.
@@ -548,6 +568,13 @@ class MemTable {
   std::unique_ptr<MemTableRep> table_;
   std::unique_ptr<MemTableRep> range_del_table_;
   std::atomic_bool is_range_del_table_empty_;
+  // Exact deletes share their CU prefix and sequence in this representation.
+  // Their normal internal keys are reconstructed for reads and SST flushes.
+  const char* const gdct_fallback_reason_;
+  std::unique_ptr<GDCTDeleteMemTable> gdct_deletes_;
+  std::mutex gdct_add_mutex_;
+  size_t gdct_accounted_bytes_ = 0;
+  const bool has_write_buffer_manager_;
 
   // Total data size of all data inserted
   std::atomic<uint64_t> data_size_;

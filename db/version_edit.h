@@ -60,6 +60,11 @@ enum Tag : uint32_t {
   kBlobFileAddition = 400,
   kBlobFileGarbage,
 
+  // Exact GDCT deletes affect visibility and must never be silently ignored by
+  // older readers. Deliberately outside kTagSafeIgnoreMask.
+  kGDCTExactDeletes = 410,
+  kGDCTExactDeleteErases = 411,
+
   // Mask for an unidentified tag from the future which can be safely ignored.
   kTagSafeIgnoreMask = 1 << 13,
 
@@ -726,7 +731,8 @@ class VersionEdit {
            blob_file_additions_.size() + blob_file_garbages_.size() +
            wal_additions_.size() + !wal_deletion_.IsEmpty() +
            gdct_barrier_adds_.size() + gdct_barrier_erases_.size() +
-           gdct_file_ref_deltas_.size();
+           gdct_file_ref_deltas_.size() + gdct_exact_deletes_.size() +
+           gdct_exact_delete_erases_.size();
   }
 
   void SetColumnFamily(uint32_t column_family_id) {
@@ -814,6 +820,18 @@ class VersionEdit {
   }
   const std::vector<GDCTFileRefManifestRecord>& GetGDCTFileRefDeltas() const {
     return gdct_file_ref_deltas_;
+  }
+  void AddGDCTExactDeletes(std::string encoded) {
+    gdct_exact_deletes_.push_back(std::move(encoded));
+  }
+  const std::vector<std::string>& GetGDCTExactDeletes() const {
+    return gdct_exact_deletes_;
+  }
+  void EraseGDCTExactDeletes(std::string encoded) {
+    gdct_exact_delete_erases_.push_back(std::move(encoded));
+  }
+  const std::vector<std::string>& GetGDCTExactDeleteErases() const {
+    return gdct_exact_delete_erases_;
   }
 
   // return true on success.
@@ -913,6 +931,8 @@ class VersionEdit {
   std::vector<GDCTBarrierManifestRecord> gdct_barrier_adds_;
   std::vector<GDCTBarrierManifestRecord> gdct_barrier_erases_;
   std::vector<GDCTFileRefManifestRecord> gdct_file_ref_deltas_;
+  std::vector<std::string> gdct_exact_deletes_;
+  std::vector<std::string> gdct_exact_delete_erases_;
 
   bool has_xlog_lsn_ = false;
   uint64_t xlog_lsn_ = 0;

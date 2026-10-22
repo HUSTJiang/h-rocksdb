@@ -101,6 +101,31 @@ TEST(DeltaCUIDCollectorTest, DeserializeRejectsMalformedBlobs) {
   EXPECT_TRUE(DeserializeGDCTSSTFileRefs(wrong_count).empty());
 }
 
+TEST(DeltaCUIDCollectorTest, NamespaceSummarySeparatesEqualCuidsAcrossTables) {
+  DeltaCUIDCollector collector;
+  UserCollectedProperties properties;
+  const auto first = MakeDeltaKey(1, 2, 9, 1, 1);
+  const auto second = MakeDeltaKey(1, 3, 9, 1, 1);
+  const auto third = MakeDeltaKey(2, 2, 9, 1, 1);
+  ASSERT_OK(collector.AddUserKey(first, "v", kEntryPut, 80, 0));
+  ASSERT_OK(collector.AddUserKey(first, "v", kEntryPut, 90, 0));
+  ASSERT_OK(collector.AddUserKey(second, "v", kEntryPut, 10, 0));
+  ASSERT_OK(collector.AddUserKey(third, "v", kEntryPut, 30, 0));
+  ASSERT_OK(collector.Finish(&properties));
+  const auto encoded = properties.at(kGDCTNamespacesPropertyKey);
+  GDCTNamespaceSequences namespaces;
+  ASSERT_OK(DecodeGDCTNamespaceSequences(encoded, &namespaces));
+  ASSERT_EQ(namespaces.size(), 3U);
+  EXPECT_EQ(namespaces.at(first.substr(0, 16)), 80U);
+  EXPECT_EQ(namespaces.at(second.substr(0, 16)), 10U);
+  EXPECT_EQ(namespaces.at(third.substr(0, 16)), 30U);
+  EXPECT_TRUE(DecodeGDCTNamespaceSequences(
+                  encoded.substr(0, encoded.size() - 1), &namespaces)
+                  .IsCorruption());
+  EXPECT_TRUE(DecodeGDCTNamespaceSequences(encoded + "x", &namespaces)
+                  .IsCorruption());
+}
+
 TEST(DeltaCUIDCollectorTest, BinaryKeyPrefixUsesFixedFieldLayout) {
   const std::string key = MakeDeltaKey(7, 11, 13, 17, 19);
   uint32_t dbid = 0;

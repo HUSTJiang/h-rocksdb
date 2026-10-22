@@ -1,0 +1,895 @@
+// Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
+// This source code is licensed under both the GPLv2 (found in the
+// COPYING file in the root directory) and Apache 2.0 License
+// (found in the LICENSE.Apache file in the root directory).
+
+#include "delta/gdct_delete_memtable.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "db/dbformat.h"
+#include "memory/arena.h"
+#include "port/stack_trace.h"
+#include "rocksdb/options.h"
+#include "table/scoped_arena_iterator.h"
+#include "test_util/testharness.h"
+
+namespace ROCKSDB_NAMESPACE {
+namespace {
+
+std::string DeltaKey(uint32_t offset, uint64_t eventseq = 1, uint32_t dbid = 1,
+                     uint32_t relid = 2, uint64_t cuid = 3) {
+  std::string key;
+  const auto append_be = [&key](uint64_t value, unsigned bytes) {
+    for (unsigned i = bytes; i > 0; --i) {
+      key.push_back(static_cast<char>(value >> (8 * (i - 1))));
+    }
+  };
+  append_be(dbid, 4);
+  append_be(relid, 4);
+  append_be(cuid, 8);
+  append_be(offset, 4);
+  append_be(eventseq, 8);
+  return key;
+}
+
+std::string InternalKeyFor(const std::string& key, SequenceNumber seq,
+                           ValueType type = kTypeDeletion) {
+  return InternalKey(key, seq, type).Encode().ToString();
+}
+
+void ExpectIteratorRows(InternalIterator* iter,
+                        std::vector<std::string> expected,
+                        const InternalKeyComparator& comparator) {
+  std::sort(expected.begin(), expected.end(),
+            [&](const std::string& lhs, const std::string& rhs) {
+              return comparator.Compare(lhs, rhs) < 0;
+            });
+  iter->SeekToFirst();
+  for (const auto& key : expected) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), key);
+    iter->Next();
+  }
+  EXPECT_FALSE(iter->Valid());
+  iter->SeekToLast();
+  for (auto key = expected.rbegin(); key != expected.rend(); ++key) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), *key);
+    iter->Prev();
+  }
+  EXPECT_FALSE(iter->Valid());
+  for (const auto& key : expected) {
+    iter->Seek(key);
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), key);
+    iter->SeekForPrev(key);
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), key);
+  }
+  ASSERT_OK(iter->status());
+}
+
+TEST(GDCTDeleteMemTableTest, ExplicitCuBoundsPruneOtherTablesAndSeekBothWays) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::vector<std::string> selected;
+  for (uint32_t db : {1U, 2U}) {
+    for (uint32_t rel : {1U, 2U}) {
+      for (uint64_t cuid : {2U, 3U, 4U}) {
+        for (uint32_t offset : {0U, 255U, 256U, UINT32_MAX}) {
+          const auto key = DeltaKey(offset, 1, db, rel, cuid);
+          ASSERT_TRUE(table.Add(key, 10));
+          ASSERT_TRUE(table.Add(key, 20));
+          if (db == 1 && rel == 2 && cuid == 3) {
+            selected.push_back(InternalKeyFor(key, 10));
+            selected.push_back(InternalKeyFor(key, 20));
+          }
+        }
+      }
+    }
+  }
+  const std::string begin = DeltaKey(0, 1, 1, 2, 3).substr(0, 16);
+  const std::string end = DeltaKey(0, 1, 1, 2, 4).substr(0, 16);
+  const Slice lower(begin), upper(end);
+  ReadOptions options;
+  options.iterate_lower_bound = &lower;
+  options.iterate_upper_bound = &upper;
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(options, &arena));
+  ExpectIteratorRows(iter.get(), selected, comparator);
+}
+
+TEST(GDCTDeleteMemTableTest, BoundsInsideKeysKeepBothBoundaryNamespaces) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::vector<std::string> candidates;
+  for (uint64_t cuid : {2U, 3U, 4U, 5U}) {
+    for (uint32_t offset : {0U, 10U, 20U}) {
+      const auto key = DeltaKey(offset, 1, 1, 2, cuid);
+      ASSERT_TRUE(table.Add(key, 40));
+      if (cuid == 3 || cuid == 4) {
+        candidates.push_back(InternalKeyFor(key, 40));
+      }
+    }
+  }
+  const auto begin = DeltaKey(10, 1, 1, 2, 3);
+  const auto end = DeltaKey(10, 1, 1, 2, 4);
+  const Slice lower(begin), upper(end);
+  ReadOptions options;
+  options.iterate_lower_bound = &lower;
+  options.iterate_upper_bound = &upper;
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(options, &arena));
+  // Exact user-key bounds are enforced outside this synthetic iterator.
+  // Keeping offset zero in the upper CU is essential: it lies below `end`.
+  ExpectIteratorRows(iter.get(), candidates, comparator);
+}
+
+TEST(GDCTDeleteMemTableTest, PartialByteBoundsNeverLoseInRangeLogicalDeletes) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::vector<std::string> keys;
+  for (uint32_t db : {0U, 1U, 2U, 0x80000000U, UINT32_MAX}) {
+    for (uint32_t rel : {1U, 2U}) {
+      for (uint64_t cuid : {3U, 4U}) {
+        for (uint32_t offset : {0U, 7U}) {
+          keys.push_back(DeltaKey(offset, 1, db, rel, cuid));
+          ASSERT_TRUE(table.Add(keys.back(), 50));
+        }
+      }
+    }
+  }
+  const auto anchor = DeltaKey(7, 1, 1, 2, 3);
+  std::vector<std::string> bounds = {"", std::string(1, '\x80'),
+                                     std::string(1, '\xff')};
+  for (size_t len : {1U, 4U, 8U, 15U, 16U, 17U, 20U, 28U}) {
+    bounds.push_back(anchor.substr(0, len));
+  }
+  for (const auto& begin : bounds) {
+    for (const auto& end : bounds) {
+      const Slice lower(begin), upper(end);
+      ReadOptions options;
+      options.iterate_lower_bound = &lower;
+      options.iterate_upper_bound = &upper;
+      std::set<std::string> expected, actual;
+      for (const auto& key : keys) {
+        if (Slice(key).compare(lower) >= 0 && Slice(key).compare(upper) < 0) {
+          expected.insert(key);
+        }
+      }
+      Arena arena;
+      ScopedArenaIterator iter(table.NewIterator(options, &arena));
+      for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+        const Slice user_key = ExtractUserKey(iter->key());
+        if (user_key.compare(lower) >= 0 && user_key.compare(upper) < 0) {
+          actual.insert(user_key.ToString());
+        }
+      }
+      ASSERT_OK(iter->status());
+      EXPECT_EQ(actual, expected);
+      actual.clear();
+      for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+        const Slice user_key = ExtractUserKey(iter->key());
+        if (user_key.compare(lower) >= 0 && user_key.compare(upper) < 0) {
+          actual.insert(user_key.ToString());
+        }
+      }
+      ASSERT_OK(iter->status());
+      EXPECT_EQ(actual, expected);
+    }
+  }
+}
+
+TEST(GDCTDeleteMemTableTest, BoundSlicesCanChangeBeforeReseek) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  const auto first = DeltaKey(0, 1, 1, 1, 3);
+  const auto second = DeltaKey(0, 1, 1, 2, 3);
+  const auto later = DeltaKey(7, 1, 1, 2, 3);
+  ASSERT_TRUE(table.Add(first, 1));
+  ASSERT_TRUE(table.Add(second, 2));
+  const auto a = first.substr(0, 16);
+  const auto b = second.substr(0, 16);
+  const auto c = DeltaKey(0, 1, 1, 3, 3).substr(0, 16);
+  Slice lower(a), upper(b);
+  ReadOptions options;
+  options.iterate_lower_bound = &lower;
+  options.iterate_upper_bound = &upper;
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(options, &arena));
+  ExpectIteratorRows(iter.get(), {InternalKeyFor(first, 1)}, comparator);
+  lower = Slice(b);
+  upper = Slice(c);
+  ASSERT_TRUE(table.Add(later, 3));
+  ExpectIteratorRows(iter.get(), {InternalKeyFor(second, 2),
+                                 InternalKeyFor(later, 3)}, comparator);
+}
+
+TEST(GDCTDeleteMemTableTest, OneSidedAndAbsentBoundsKeepAllRequiredNamespaces) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  const auto a = DeltaKey(0, 1, 1, 1, 3);
+  const auto b = DeltaKey(0, 1, 1, 2, 3);
+  const auto c = DeltaKey(0, 1, 1, 3, 3);
+  for (const auto& key : {a, b, c}) {
+    ASSERT_TRUE(table.Add(key, 10));
+  }
+  const auto middle = b.substr(0, 16);
+  const Slice bound(middle);
+  for (int mode = 0; mode < 3; ++mode) {
+    ReadOptions options;
+    options.prefix_same_as_start = true;
+    options.iterate_lower_bound = mode == 1 ? &bound : nullptr;
+    options.iterate_upper_bound = mode == 2 ? &bound : nullptr;
+    std::vector<std::string> expected;
+    for (const auto& key : {a, b, c}) {
+      if ((mode != 1 || key >= middle) && (mode != 2 || key < middle)) {
+        expected.push_back(InternalKeyFor(key, 10));
+      }
+    }
+    Arena arena;
+    ScopedArenaIterator iter(table.NewIterator(options, &arena));
+    ExpectIteratorRows(iter.get(), expected, comparator);
+  }
+}
+
+TEST(GDCTDeleteMemTableTest, OffsetRunsPreserveHolesAndBridgeOutOfOrderAdds) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  for (uint32_t offset : {4U, 2U, 6U}) {
+    ASSERT_TRUE(table.Add(DeltaKey(offset), 50));
+  }
+  EXPECT_EQ(table.NumRuns(), 3U);
+  EXPECT_FALSE(table.Contains(DeltaKey(3), 50));
+  EXPECT_FALSE(table.Contains(DeltaKey(5), 50));
+
+  ASSERT_TRUE(table.Add(DeltaKey(3), 50));
+  EXPECT_EQ(table.NumRuns(), 2U);
+  ASSERT_TRUE(table.Add(DeltaKey(5), 50));
+  EXPECT_EQ(table.NumRuns(), 1U);
+  ASSERT_TRUE(table.Add(DeltaKey(0), 50));
+  EXPECT_EQ(table.NumRuns(), 2U);
+  EXPECT_EQ(table.NumGroups(), 1U);
+  EXPECT_EQ(table.NumEntries(), 6U);
+  for (uint32_t offset : {0U, 2U, 3U, 4U, 5U, 6U}) {
+    EXPECT_TRUE(table.Contains(DeltaKey(offset), 50));
+    EXPECT_FALSE(table.Add(DeltaKey(offset), 50));
+  }
+  EXPECT_FALSE(table.Contains(DeltaKey(1), 50));
+  EXPECT_FALSE(table.Contains(DeltaKey(7), 50));
+  EXPECT_EQ(table.NumEntries(), 6U);
+}
+
+TEST(GDCTDeleteMemTableTest, ScopeEventSequenceAndDeleteHistoryStayDistinct) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  const std::string key = DeltaKey(7);
+  for (SequenceNumber seq : {50U, 10U, 90U}) {
+    ASSERT_TRUE(table.Add(key, seq));
+  }
+  const std::vector<std::string> other_keys = {
+      DeltaKey(7, 2), DeltaKey(7, 1, 9), DeltaKey(7, 1, 1, 9),
+      DeltaKey(7, 1, 1, 2, 9)};
+  for (const auto& other : other_keys) {
+    EXPECT_TRUE(table.GetSequences(other, kMaxSequenceNumber).empty());
+    ASSERT_TRUE(table.Add(other, 70));
+    EXPECT_EQ(table.GetSequences(other, kMaxSequenceNumber),
+              (std::vector<SequenceNumber>{70}));
+    EXPECT_FALSE(table.Contains(other, 50));
+  }
+  EXPECT_EQ(table.GetSequences(key, kMaxSequenceNumber),
+            (std::vector<SequenceNumber>{90, 50, 10}));
+  EXPECT_EQ(table.GetSequences(key, 50), (std::vector<SequenceNumber>{50, 10}));
+  EXPECT_EQ(table.GetSequences(key, 49), (std::vector<SequenceNumber>{10}));
+  EXPECT_TRUE(table.GetSequences(key, 9).empty());
+  EXPECT_FALSE(table.Contains(key, 70));
+  EXPECT_FALSE(table.Add(key, 50));
+  EXPECT_EQ(table.NumEntries(), 7U);
+  EXPECT_EQ(table.NumGroups(), 7U);
+}
+
+TEST(GDCTDeleteMemTableTest, PersistentRunsRoundTripAndReplayIdempotently) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable source(comparator), restored(comparator);
+  std::set<std::pair<std::string, SequenceNumber>> expected;
+  for (uint32_t dbid : {1U, 9U}) {
+    for (uint32_t relid : {2U, 7U}) {
+      for (uint64_t eventseq : {0ULL, 10000000000ULL}) {
+        for (SequenceNumber seq : {7U, 33U}) {
+          for (uint32_t offset : {0U, 1U, 2U, 4U, 255U, 256U,
+                                  std::numeric_limits<uint32_t>::max()}) {
+            const auto key = DeltaKey(offset, eventseq, dbid, relid);
+            ASSERT_TRUE(source.Add(key, seq));
+            expected.emplace(key, seq);
+          }
+        }
+      }
+    }
+  }
+  std::string encoded;
+  source.EncodeTo(&encoded);
+  SequenceNumber minimum;
+  ASSERT_OK(GDCTDeleteMemTable::ValidateEncoded(encoded, &minimum));
+  ASSERT_EQ(minimum, 7U);
+  ASSERT_LT(encoded.size(), expected.size() * (kDeltaBinaryKeySize + 8));
+  for (int replay = 0; replay != 3; ++replay) {
+    ASSERT_OK(restored.ApplyEncoded(encoded));
+    ASSERT_EQ(restored.NumEntries(), expected.size());
+    ASSERT_EQ(restored.NumGroups(), source.NumGroups());
+    ASSERT_EQ(restored.NumRuns(), source.NumRuns());
+    ASSERT_EQ(restored.MinSequenceNumber(), 7U);
+    for (const auto& item : expected) {
+      ASSERT_TRUE(restored.Contains(item.first, item.second));
+    }
+    ASSERT_FALSE(restored.Contains(DeltaKey(3, 0), 7));
+  }
+  std::string reencoded;
+  restored.EncodeTo(&reencoded);
+  ASSERT_EQ(encoded, reencoded);
+}
+
+TEST(GDCTDeleteMemTableTest, PersistentApplyMergesOverlappingRunsWithoutExpansion) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable first(comparator), second(comparator);
+  for (uint32_t offset = 0; offset < 2048; ++offset) {
+    ASSERT_TRUE(first.Add(DeltaKey(offset), 11));
+  }
+  for (uint32_t offset = 1024; offset < 3072; ++offset) {
+    ASSERT_TRUE(second.Add(DeltaKey(offset), 11));
+    ASSERT_TRUE(second.Add(DeltaKey(offset), 22));
+  }
+  std::string encoded;
+  second.EncodeTo(&encoded);
+  ASSERT_OK(first.ApplyEncoded(encoded));
+  ASSERT_EQ(first.NumEntries(), 3072U + 2048U);
+  ASSERT_EQ(first.NumRuns(), 12U + 8U);
+  ASSERT_EQ(first.NumGroups(), 12U + 8U);
+  ASSERT_OK(first.ApplyEncoded(encoded));
+  ASSERT_EQ(first.NumEntries(), 3072U + 2048U);
+  for (uint32_t offset = 0; offset < 4096; ++offset) {
+    ASSERT_EQ(first.Contains(DeltaKey(offset), 11), offset < 3072);
+    ASSERT_EQ(first.Contains(DeltaKey(offset), 22),
+              offset >= 1024 && offset < 3072);
+  }
+}
+
+TEST(GDCTDeleteMemTableTest, PersistentCorruptionDoesNotPublishPartialDeletes) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable source(comparator), restored(comparator);
+  ASSERT_TRUE(source.Add(DeltaKey(10), 90));
+  ASSERT_TRUE(source.Add(DeltaKey(1000, 5, 2), 100));
+  ASSERT_TRUE(restored.Add(DeltaKey(77), 3));
+  std::string encoded;
+  source.EncodeTo(&encoded);
+  for (size_t length = 0; length < encoded.size(); ++length) {
+    ASSERT_TRUE(restored.ApplyEncoded(Slice(encoded.data(), length))
+                    .IsCorruption());
+    ASSERT_EQ(restored.NumEntries(), 1U);
+    ASSERT_EQ(restored.MinSequenceNumber(), 3U);
+    ASSERT_FALSE(restored.Contains(DeltaKey(10), 90));
+  }
+  std::string trailing = encoded + "x";
+  ASSERT_TRUE(restored.ApplyEncoded(trailing).IsCorruption());
+  std::string bad_version = encoded;
+  bad_version[7] = '2';
+  ASSERT_TRUE(restored.ApplyEncoded(bad_version).IsCorruption());
+  ASSERT_EQ(restored.NumEntries(), 1U);
+  ASSERT_OK(restored.ApplyEncoded(encoded));
+  ASSERT_EQ(restored.NumEntries(), 3U);
+}
+
+TEST(GDCTDeleteMemTableTest, OffsetEndpointsDoNotWrapRuns) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  const uint32_t last = std::numeric_limits<uint32_t>::max();
+  for (uint32_t offset : {last, 0U, last - 2, last - 1, 1U}) {
+    ASSERT_TRUE(table.Add(DeltaKey(offset), 100));
+  }
+  EXPECT_EQ(table.NumEntries(), 5U);
+  EXPECT_EQ(table.NumRuns(), 2U);
+  EXPECT_FALSE(table.Contains(DeltaKey(2), 100));
+  EXPECT_FALSE(table.Contains(DeltaKey(last - 3), 100));
+
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  std::vector<uint32_t> offsets = {0, 1, last - 2, last - 1, last};
+  iter->SeekToFirst();
+  for (uint32_t offset : offsets) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(offset), 100));
+    iter->Next();
+  }
+  EXPECT_FALSE(iter->Valid());
+  iter->SeekToLast();
+  for (auto offset = offsets.rbegin(); offset != offsets.rend(); ++offset) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(*offset), 100));
+    iter->Prev();
+  }
+  EXPECT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+TEST(GDCTDeleteMemTableTest, RangeCountPreservesInternalKeyBoundaries) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::vector<std::string> entries;
+  const auto add = [&](const std::string& key, SequenceNumber sequence) {
+    EXPECT_TRUE(table.Add(key, sequence));
+    entries.push_back(InternalKeyFor(key, sequence));
+  };
+  // One dense range crosses the physical 256-offset bucket boundary, with
+  // additional delete versions and an independent event at boundary keys.
+  for (uint32_t offset = 250; offset <= 270; ++offset) {
+    add(DeltaKey(offset), 50);
+  }
+  add(DeltaKey(255), 90);
+  add(DeltaKey(265), 90);
+  add(DeltaKey(258, 2), 60);
+  add(DeltaKey(std::numeric_limits<uint32_t>::max()), 50);
+  add(DeltaKey(255, 1, 9), 70);
+  std::vector<std::string> bounds = {
+      InternalKeyFor("", kMaxSequenceNumber),
+      InternalKeyFor(DeltaKey(0).substr(0, 16), kMaxSequenceNumber),
+      InternalKeyFor(DeltaKey(251), kMaxSequenceNumber),
+      InternalKeyFor(DeltaKey(255), 90, kTypeValue),
+      InternalKeyFor(DeltaKey(255), 90),
+      InternalKeyFor(DeltaKey(255), 60),
+      InternalKeyFor(DeltaKey(255), 50),
+      InternalKeyFor(DeltaKey(255), 49),
+      InternalKeyFor(DeltaKey(258, 2), 60),
+      InternalKeyFor(DeltaKey(265), 50),
+      InternalKeyFor(DeltaKey(std::numeric_limits<uint32_t>::max()), 50),
+      InternalKeyFor(DeltaKey(0, 1, 1, 2, 4).substr(0, 16), kMaxSequenceNumber),
+      InternalKeyFor(DeltaKey(0, 1, 10), kMaxSequenceNumber)};
+  for (const auto& start : bounds) {
+    for (const auto& limit : bounds) {
+      uint64_t expected = 0;
+      for (const auto& entry : entries) {
+        if (comparator.Compare(entry, start) >= 0 &&
+            comparator.Compare(entry, limit) < 0) {
+          ++expected;
+        }
+      }
+      EXPECT_EQ(table.ApproximateNumEntries(start, limit), expected)
+          << "start=" << Slice(start).ToString(true)
+          << " limit=" << Slice(limit).ToString(true);
+    }
+  }
+}
+
+TEST(GDCTDeleteMemTableTest, IteratorMatchesNativeInternalOrderingAndSeeks) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  // Event sequence belongs after offset in user-key order; delete sequence
+  // belongs after the entire user key and sorts in descending order.
+  const std::vector<std::pair<std::string, SequenceNumber>> entries = {
+      {DeltaKey(8), 10},
+      {DeltaKey(2, 9), 40},
+      {DeltaKey(2), 10},
+      {DeltaKey(8, 9), 40},
+      {DeltaKey(2), 90},
+      {DeltaKey(3), 10},
+      {DeltaKey(1, 1, 2), 20},
+      {DeltaKey(1, 1, 1, 3), 20},
+      {DeltaKey(1, 1, 1, 2, 4), 20}};
+  std::vector<std::string> expected;
+  for (const auto& entry : entries) {
+    ASSERT_TRUE(table.Add(entry.first, entry.second));
+    expected.push_back(InternalKeyFor(entry.first, entry.second));
+  }
+  const auto less = [&comparator](const std::string& a, const std::string& b) {
+    return comparator.Compare(a, b) < 0;
+  };
+  std::sort(expected.begin(), expected.end(), less);
+
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  EXPECT_FALSE(iter->Valid());
+  iter->SeekToFirst();
+  for (const auto& key : expected) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), key);
+    EXPECT_TRUE(iter->value().empty());
+    EXPECT_FALSE(iter->IsKeyPinned());
+    ParsedInternalKey parsed;
+    ASSERT_OK(ParseInternalKey(iter->key(), &parsed, false));
+    EXPECT_EQ(parsed.type, kTypeDeletion);
+    iter->Next();
+  }
+  EXPECT_FALSE(iter->Valid());
+  iter->SeekToLast();
+  for (auto key = expected.rbegin(); key != expected.rend(); ++key) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), *key);
+    iter->Prev();
+  }
+  EXPECT_FALSE(iter->Valid());
+
+  std::vector<std::string> targets = expected;
+  targets.push_back(InternalKeyFor(DeltaKey(0), kMaxSequenceNumber));
+  targets.push_back(InternalKeyFor(DeltaKey(2), 50));
+  targets.push_back(InternalKeyFor(DeltaKey(2), 90, kTypeValue));
+  targets.push_back(InternalKeyFor(DeltaKey(5), 10));
+  targets.push_back(InternalKeyFor(DeltaKey(0, 1, 3), 0));
+  for (const auto& target : targets) {
+    const auto next =
+        std::lower_bound(expected.begin(), expected.end(), target, less);
+    iter->Seek(target);
+    ASSERT_EQ(iter->Valid(), next != expected.end());
+    if (next != expected.end()) {
+      EXPECT_EQ(iter->key().ToString(), *next);
+    }
+    auto prev =
+        std::upper_bound(expected.begin(), expected.end(), target, less);
+    iter->SeekForPrev(target);
+    ASSERT_EQ(iter->Valid(), prev != expected.begin());
+    if (prev != expected.begin()) {
+      EXPECT_EQ(iter->key().ToString(), *--prev);
+    }
+    ASSERT_OK(iter->status());
+  }
+
+  iter->Seek(expected[3]);
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), expected[2]);
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), expected[3]);
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), expected[4]);
+  iter->Prev();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), expected[3]);
+}
+
+TEST(GDCTDeleteMemTableTest, RepositionRefreshesCompressedIteratorSnapshot) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  iter->SeekToFirst();
+  EXPECT_FALSE(iter->Valid());
+  iter->SeekToLast();
+  EXPECT_FALSE(iter->Valid());
+  iter->Seek(InternalKeyFor(DeltaKey(2), 50));
+  EXPECT_FALSE(iter->Valid());
+  iter->SeekForPrev(InternalKeyFor(DeltaKey(2), 50));
+  EXPECT_FALSE(iter->Valid());
+
+  ASSERT_TRUE(table.Add(DeltaKey(2), 50));
+  ASSERT_TRUE(table.Add(DeltaKey(4), 50));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(2), 50));
+  ASSERT_TRUE(table.Add(DeltaKey(3), 50));
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(4), 50));
+
+  iter->Seek(InternalKeyFor(DeltaKey(3), 50));
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(3), 50));
+  ASSERT_TRUE(table.Add(DeltaKey(3), 70));
+  iter->SeekForPrev(InternalKeyFor(DeltaKey(3), 60));
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(3), 70));
+  ASSERT_TRUE(table.Add(DeltaKey(0), 50));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(0), 50));
+  ASSERT_TRUE(table.Add(DeltaKey(9), 50));
+  iter->SeekToLast();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(9), 50));
+  ASSERT_OK(iter->status());
+}
+
+TEST(GDCTDeleteMemTableTest, DenseDeleteBatchUsesBoundedMemory) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  constexpr uint32_t kCount = 8192;
+  for (uint32_t offset = 0; offset < kCount; ++offset) {
+    ASSERT_TRUE(table.Add(DeltaKey(offset), 123));
+  }
+  EXPECT_EQ(table.NumEntries(), kCount);
+  EXPECT_LE(table.NumGroups(), kCount / 128);
+  EXPECT_EQ(table.NumRuns(), table.NumGroups());
+  // Less than 1/16 of the uncompressed user keys, without relying on exact
+  // allocator or standard-library node sizes.
+  EXPECT_LT(table.ApproximateMemoryUsage(), kCount * size_t{28} / 16);
+  RecordProperty("compressed_bytes",
+                 std::to_string(table.ApproximateMemoryUsage()));
+  RecordProperty("raw_user_key_bytes", std::to_string(kCount * size_t{28}));
+
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  iter->SeekToFirst();
+  for (uint32_t offset = 0; offset < kCount; ++offset) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(), InternalKeyFor(DeltaKey(offset), 123));
+    iter->Next();
+  }
+  EXPECT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+TEST(GDCTDeleteMemTableTest, UniqueDeleteSequencesStillShareKeyPrefixes) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  constexpr uint32_t kCount = 8192;
+  for (uint32_t offset = 0; offset < kCount; ++offset) {
+    ASSERT_TRUE(table.Add(DeltaKey(offset), 100 + offset));
+  }
+  EXPECT_EQ(table.NumEntries(), kCount);
+  // Native point deletions need different sequence numbers for many workloads.
+  // Prefix sharing must not allocate a tree node per deletion in that case.
+  EXPECT_LT(table.ApproximateMemoryUsage(), kCount * size_t{28});
+  RecordProperty("compressed_bytes",
+                 std::to_string(table.ApproximateMemoryUsage()));
+  RecordProperty("raw_user_key_bytes", std::to_string(kCount * size_t{28}));
+
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  iter->SeekToFirst();
+  for (uint32_t offset = 0; offset < kCount; ++offset) {
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(iter->key().ToString(),
+              InternalKeyFor(DeltaKey(offset), 100 + offset));
+    iter->Next();
+  }
+  EXPECT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+TEST(GDCTDeleteMemTableTest, LiveRefreshCanSkipOnlyOneDeletionBehindPosition) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  const std::string current = InternalKeyFor(DeltaKey(5), 10, kTypeValue);
+  uint64_t generation = 0;
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
+
+  ASSERT_TRUE(table.Add(DeltaKey(3), 20));
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, true, &generation));
+  EXPECT_TRUE(table.CanSkipRefresh(generation, current, false, &generation));
+  EXPECT_EQ(generation, 1U);
+  ASSERT_FALSE(table.Add(DeltaKey(3), 20));
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
+
+  ASSERT_TRUE(table.Add(DeltaKey(7), 21));
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
+  EXPECT_TRUE(table.CanSkipRefresh(generation, current, true, &generation));
+  EXPECT_EQ(generation, 2U);
+
+  ASSERT_TRUE(table.Add(DeltaKey(1), 22));
+  ASSERT_TRUE(table.Add(DeltaKey(2), 22));
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
+  EXPECT_EQ(generation, 2U);
+  generation = table.Generation();
+  ASSERT_TRUE(table.Add(DeltaKey(5), 23));
+  // A new tombstone for the current user key precedes its older value in
+  // internal-key order, so it is behind a forward cursor but ahead in reverse.
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, true, &generation));
+  EXPECT_TRUE(table.CanSkipRefresh(generation, current, false, &generation));
+}
+
+TEST(GDCTDeleteMemTableTest, RandomOperationsMatchIndependentVersionMap) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::map<std::string, std::set<SequenceNumber, std::greater<SequenceNumber>>>
+      reference;
+  std::vector<std::pair<std::string, SequenceNumber>> inserted;
+  std::mt19937_64 random(0x676463745f64656cULL);
+  const auto random_key = [&random]() {
+    const uint32_t offset = static_cast<uint32_t>(random() % 32);
+    const uint64_t eventseq = random() % 8;
+    const uint32_t dbid = 1 + static_cast<uint32_t>(random() % 2);
+    const uint32_t relid = 1 + static_cast<uint32_t>(random() % 2);
+    const uint64_t cuid = 1 + random() % 2;
+    return DeltaKey(offset, eventseq, dbid, relid, cuid);
+  };
+  constexpr size_t kOperations = 2048;
+  for (size_t i = 0; i < kOperations; ++i) {
+    SCOPED_TRACE(i);
+    std::string key = random_key();
+    SequenceNumber seq = (i % 3 == 0) ? i + 1000 : random() % 64;
+    if (!inserted.empty() && i % 7 == 0) {
+      const auto& duplicate = inserted[random() % inserted.size()];
+      key = duplicate.first;
+      seq = duplicate.second;
+    }
+    const bool is_new = reference[key].insert(seq).second;
+    ASSERT_EQ(table.Add(key, seq), is_new);
+    if (is_new) {
+      inserted.emplace_back(key, seq);
+    }
+    ASSERT_EQ(table.NumEntries(), inserted.size());
+    ASSERT_TRUE(table.Contains(key, seq));
+    const std::string query_key = (i % 2 == 0) ? key : random_key();
+    const SequenceNumber query_seq = (i % 4 == 0) ? seq : random() % 4096;
+    const auto found = reference.find(query_key);
+    const bool contains =
+        found != reference.end() && found->second.count(query_seq) != 0;
+    ASSERT_EQ(table.Contains(query_key, query_seq), contains);
+    std::vector<SequenceNumber> expected_sequences;
+    if (found != reference.end()) {
+      for (SequenceNumber version : found->second) {
+        if (version <= query_seq) {
+          expected_sequences.push_back(version);
+        }
+      }
+    }
+    ASSERT_EQ(table.GetSequences(query_key, query_seq), expected_sequences);
+  }
+
+  std::vector<std::string> expected;
+  for (const auto& entry : reference) {
+    for (SequenceNumber seq : entry.second) {
+      expected.push_back(InternalKeyFor(entry.first, seq));
+    }
+  }
+  const auto less = [&comparator](const std::string& a, const std::string& b) {
+    return comparator.Compare(a, b) < 0;
+  };
+  std::sort(expected.begin(), expected.end(), less);
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  iter->SeekToFirst();
+  for (const auto& key : expected) {
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->key().ToString(), key);
+    ASSERT_TRUE(iter->value().empty());
+    iter->Next();
+  }
+  ASSERT_FALSE(iter->Valid());
+  iter->SeekToLast();
+  for (auto key = expected.rbegin(); key != expected.rend(); ++key) {
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->key().ToString(), *key);
+    iter->Prev();
+  }
+  ASSERT_FALSE(iter->Valid());
+
+  for (size_t i = 0; i < 256; ++i) {
+    SCOPED_TRACE(i);
+    const std::string target =
+        (i % 2 == 0)
+            ? expected[random() % expected.size()]
+            : InternalKeyFor(random_key(), random() % 4096, kTypeValue);
+    auto next =
+        std::lower_bound(expected.begin(), expected.end(), target, less);
+    iter->Seek(target);
+    ASSERT_EQ(iter->Valid(), next != expected.end());
+    if (next != expected.end()) {
+      ASSERT_EQ(iter->key().ToString(), *next);
+      if (next != expected.begin()) {
+        iter->Prev();
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key().ToString(), *(next - 1));
+        iter->Next();
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key().ToString(), *next);
+      }
+    }
+    auto prev =
+        std::upper_bound(expected.begin(), expected.end(), target, less);
+    iter->SeekForPrev(target);
+    ASSERT_EQ(iter->Valid(), prev != expected.begin());
+    if (prev != expected.begin()) {
+      --prev;
+      ASSERT_EQ(iter->key().ToString(), *prev);
+      if (prev + 1 != expected.end()) {
+        iter->Next();
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key().ToString(), *(prev + 1));
+        iter->Prev();
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key().ToString(), *prev);
+      }
+    }
+    ASSERT_OK(iter->status());
+  }
+}
+
+TEST(GDCTDeleteMemTableTest, ExactEraseSplitsRunsAndPreservesOtherVersions) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator), erased(comparator);
+  for (uint32_t offset = 0; offset < 10; ++offset) {
+    ASSERT_TRUE(table.Add(DeltaKey(offset), 10));
+    ASSERT_TRUE(table.Add(DeltaKey(offset), 20));
+    ASSERT_TRUE(table.Add(DeltaKey(offset, 1, 1, 9), 10));
+  }
+  for (uint32_t offset : {0U, 2U, 3U, 4U, 9U}) {
+    ASSERT_TRUE(erased.Add(DeltaKey(offset), 10));
+  }
+  ASSERT_TRUE(erased.Add(DeltaKey(std::numeric_limits<uint32_t>::max()), 10));
+  std::string encoded;
+  erased.EncodeTo(&encoded);
+  const auto generation = table.Generation();
+  ASSERT_OK(table.ApplyErased(encoded));
+  EXPECT_GT(table.Generation(), generation);
+  EXPECT_EQ(table.NumEntries(), 25U);
+  EXPECT_EQ(table.MinSequenceNumber(), 10U);
+  for (uint32_t offset = 0; offset < 10; ++offset) {
+    EXPECT_EQ(table.Contains(DeltaKey(offset), 10),
+              offset == 1 || (offset >= 5 && offset <= 8));
+    EXPECT_TRUE(table.Contains(DeltaKey(offset), 20));
+    EXPECT_TRUE(table.Contains(DeltaKey(offset, 1, 1, 9), 10));
+  }
+  ASSERT_OK(table.ApplyErased(encoded));
+  EXPECT_EQ(table.NumEntries(), 25U);
+  std::string selected;
+  const auto prefix = DeltaKey(0).substr(0, 16);
+  const uint64_t selected_count = table.EncodeSelected(
+      [&](const Slice& ns, SequenceNumber seq) {
+        return ns == Slice(prefix) && seq == 10;
+      },
+      &selected);
+  EXPECT_EQ(selected_count, 5U);
+  ASSERT_OK(table.ApplyErased(selected));
+  EXPECT_EQ(table.NumEntries(), 20U);
+  std::string all;
+  const uint64_t all_count = table.EncodeSelected(
+      [](const Slice&, SequenceNumber) { return true; }, &all);
+  EXPECT_EQ(all_count, 20U);
+  ASSERT_OK(table.ApplyErased(all));
+  EXPECT_EQ(table.NumEntries(), 0U);
+  EXPECT_EQ(table.NumGroups(), 0U);
+  EXPECT_EQ(table.NumRuns(), 0U);
+  EXPECT_EQ(table.MinSequenceNumber(), kMaxSequenceNumber);
+}
+
+TEST(GDCTDeleteMemTableTest, EraseAndInsertSameCountChangesIteratorGeneration) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  ASSERT_TRUE(table.Add(DeltaKey(1), 10));
+  const uint64_t before = table.Generation();
+  std::string erased;
+  table.EncodeTo(&erased);
+  ASSERT_OK(table.ApplyErased(erased));
+  ASSERT_TRUE(table.Add(DeltaKey(2), 10));
+  EXPECT_EQ(table.NumEntries(), 1U);
+  EXPECT_GT(table.Generation(), before);
+  uint64_t refreshed = before;
+  EXPECT_FALSE(table.CanSkipRefresh(
+      before, InternalKeyFor(DeltaKey(5), 10), false, &refreshed));
+}
+
+TEST(GDCTDeleteMemTableTest, IteratorSnapshotPinsTransactionStateAfterIndexGC) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  ASSERT_TRUE(table.Add(DeltaKey(1), 10));
+  std::string encoded;
+  table.EncodeTo(&encoded);
+  Arena arena;
+  auto* iterator = table.NewIterator(&arena);
+  iterator->SeekToFirst();
+  ASSERT_TRUE(iterator->Valid());
+  ASSERT_OK(table.ApplyErased(encoded));
+  ASSERT_EQ(table.NumEntries(), 0U);
+  ASSERT_EQ(table.MinSequenceNumber(), 10U);
+  ASSERT_EQ(iterator->key().ToString(), InternalKeyFor(DeltaKey(1), 10));
+  iterator->~InternalIterator();
+  ASSERT_EQ(table.MinSequenceNumber(), kMaxSequenceNumber);
+}
+
+}  // namespace
+}  // namespace ROCKSDB_NAMESPACE
+
+int main(int argc, char** argv) {
+  ROCKSDB_NAMESPACE::port::InstallStackTraceHandler();
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

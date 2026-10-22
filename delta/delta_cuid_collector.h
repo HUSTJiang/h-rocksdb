@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,6 +13,8 @@
 namespace ROCKSDB_NAMESPACE {
 
 static constexpr const char* kGDCTCUIDsPropertyKey = "gdct_cuids";
+static constexpr const char* kGDCTNamespacesPropertyKey = "gdct_namespaces_v1";
+using GDCTNamespaceSequences = std::map<std::string, SequenceNumber>;
 
 struct GDCTSSTFileRef {
   GDCTKey key;
@@ -31,6 +34,7 @@ class DeltaCUIDCollector : public TablePropertiesCollector {
 
  private:
   std::unordered_map<GDCTKey, SequenceNumber, GDCTKeyHash> min_seq_by_key_;
+  GDCTNamespaceSequences min_seq_by_namespace_;
 };
 
 class DeltaCUIDCollectorFactory : public TablePropertiesCollectorFactory {
@@ -44,5 +48,7 @@ class DeltaCUIDCollectorFactory : public TablePropertiesCollectorFactory {
 };
 
 std::vector<GDCTSSTFileRef> DeserializeGDCTSSTFileRefs(const std::string& blob);
+Status DecodeGDCTNamespaceSequences(const Slice& encoded,
+                                   GDCTNamespaceSequences* sequences);
 
 }  // namespace ROCKSDB_NAMESPACE

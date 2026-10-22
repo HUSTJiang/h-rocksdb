@@ -527,6 +527,7 @@ class CompactionIterator {
 
   bool IsGDCTCompactionDropEnabledForCF() const;
   bool ShouldDropForGDCTCompaction() const;
+  bool MustPreserveGDCTSequences() const;
 
   // Stores whether the current compaction iterator output
   // is a range tombstone start key.

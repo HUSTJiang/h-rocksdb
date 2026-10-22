@@ -1204,6 +1204,11 @@ Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
           &trim_history_scheduler_, true, wal_number, this,
           false /* concurrent_memtable_writes */, next_sequence,
           &has_valid_writes, seq_per_batch_, batch_per_txn_);
+      if (status.IsNotSupported()) {
+        // Incompatible logical-delete records must never be skipped as WAL
+        // corruption: doing so can resurrect data deleted by an older format.
+        return status;
+      }
       MaybeIgnoreError(&status);
       if (!status.ok()) {
         // We are treating this as a failure while reading since we read valid
@@ -1465,6 +1470,9 @@ Status DBImpl::ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *
   if (!status.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log, "LSN #%" PRIu64 ": ignoring %s",
                     lsn, status.ToString().c_str());
+    if (status.IsNotSupported()) {
+      return status;
+    }
     if(immutable_db_options_.wal_recovery_mode == WALRecoveryMode::kSkipAnyCorruptedRecords) {
         return Status::OK();
     }
@@ -1672,7 +1680,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   Status s;
   TableProperties table_properties;
   {
-    ScopedArenaIterator iter(mem->NewIterator(ro, &arena));
+    ScopedArenaIterator iter(mem->NewIterator(ro, &arena, false));
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] [WriteLevel0TableForRecovery]"
                     " Level-0 table #%" PRIu64 ": started",
@@ -1756,6 +1764,16 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   // Note that if file_size is zero, the file has been deleted and
   // should not be added to the manifest.
   const bool has_output = meta.fd.GetFileSize() > 0;
+
+  // Recovery can flush a replayed memtable without going through FlushJob.
+  // Keep its logical deletes in GDCT too, including deletion-only flushes.
+  if (s.ok()) {
+    std::string gdct_batch;
+    mem->EncodeGDCTDeletes(&gdct_batch);
+    if (!gdct_batch.empty()) {
+      edit->AddGDCTExactDeletes(std::move(gdct_batch));
+    }
+  }
 
   constexpr int level = 0;
 

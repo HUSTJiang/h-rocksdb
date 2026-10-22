@@ -629,6 +629,7 @@ TEST_F(OptionsTest, DeltaOptionsCanBeParsedAndCopied) {
       config_options, base_options,
       "delta_options={enable_gdct=false;"
       "enable_gdct_delete_fast_path=false;"
+      "enable_gdct_batch_markers=false;"
       "sharding_count=64;"
       "gdct_manifest_group_commit_records=16;"
       "l0_target_tables_per_partition=48;}",
@@ -636,6 +637,7 @@ TEST_F(OptionsTest, DeltaOptionsCanBeParsedAndCopied) {
 
   EXPECT_FALSE(parsed_options.delta_options.enable_gdct);
   EXPECT_FALSE(parsed_options.delta_options.enable_gdct_delete_fast_path);
+  EXPECT_FALSE(parsed_options.delta_options.enable_gdct_batch_markers);
   EXPECT_EQ(parsed_options.delta_options.sharding_count, 64U);
   EXPECT_EQ(parsed_options.delta_options.gdct_manifest_group_commit_records,
             16U);

@@ -35,6 +35,7 @@
 //    kTypeCommitXIDAndCSNAndLSN varstring(xid) unpreapare_seqs varint64(csn)
 //    kTypeRollbackXIDAndLSN varstring(xid) unprepare_seqs
 //    kTypeRollbackToSavePointXIDAndLSN varstring(xid) unprepare_seqs
+//    kTypeGDCTExactDeleteBatch varint32(cf) varint32(count) varstring(GDCTEX01)
 //    kTypeNoop
 // varstring :=
 //    len: varint32
@@ -61,6 +62,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "delta/hotspot_manager.h"
+#include "delta/gdct_delete_memtable.h"
 #include "db/flush_scheduler.h"
 #include "db/kv_checksum.h"
 #include "db/memtable.h"
@@ -117,6 +119,11 @@ struct BatchContentClassifier : public WriteBatch::Handler {
   }
 
   Status DeleteCF(uint32_t, const Slice&) override {
+    content_flags |= ContentFlags::HAS_DELETE;
+    return Status::OK();
+  }
+
+  Status GDCTDeleteBatchCF(uint32_t, const Slice&, uint32_t) override {
     content_flags |= ContentFlags::HAS_DELETE;
     return Status::OK();
   }
@@ -195,6 +202,39 @@ struct BatchContentClassifier : public WriteBatch::Handler {
   }
 };
 
+Status VerifyGDCTBatchProtection(
+    uint32_t column_family_id, const Slice& encoded, uint32_t logical_count,
+    const WriteBatch::ProtectionInfo& protection, size_t* index) {
+  if (*index > protection.entries_.size() ||
+      logical_count > protection.entries_.size() - *index) {
+    return Status::Corruption("GDCT batch protection count mismatch");
+  }
+  GDCTDeleteMemTable keys{InternalKeyComparator(BytewiseComparator())};
+  Status status = keys.ApplyEncoded(encoded);
+  if (!status.ok()) return status;
+  Arena arena;
+  InternalIterator* iter = keys.NewIterator(&arena);
+  uint32_t count = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    if (count >= logical_count) {
+      status = Status::Corruption("GDCT batch protection count mismatch");
+      break;
+    }
+    status = protection.entries_[(*index)++]
+                 .StripC(column_family_id)
+                 .StripKVO(ExtractUserKey(iter->key()), Slice(), kTypeDeletion)
+                 .GetStatus();
+    if (!status.ok()) break;
+    ++count;
+  }
+  if (status.ok()) status = iter->status();
+  iter->~InternalIterator();
+  if (status.ok() && count != logical_count) {
+    status = Status::Corruption("GDCT batch protection count mismatch");
+  }
+  return status;
+}
+
 }  // anonymous namespace
 
 struct SavePoints {
@@ -271,6 +311,25 @@ WriteBatch& WriteBatch::operator=(WriteBatch&& src) {
 WriteBatch::~WriteBatch() {}
 
 WriteBatch::Handler::~Handler() {}
+
+Status WriteBatch::Handler::GDCTDeleteBatchCF(uint32_t column_family_id,
+                                              const Slice& encoded,
+                                              uint32_t logical_count) {
+  Status status = GDCTDeleteMemTable::ValidateBatchEncoded(encoded, logical_count);
+  if (!status.ok()) return status;
+  GDCTDeleteMemTable decoded{InternalKeyComparator(BytewiseComparator())};
+  status = decoded.ApplyEncoded(encoded);
+  if (!status.ok()) return status;
+  Arena arena;
+  InternalIterator* iter = decoded.NewIterator(&arena);
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    status = DeleteCF(column_family_id, ExtractUserKey(iter->key()));
+    if (!status.ok()) break;
+  }
+  if (status.ok()) status = iter->status();
+  iter->~InternalIterator();
+  return status;
+}
 
 void WriteBatch::Handler::LogData(const Slice& /*blob*/) {
   // If the user has not specified something to do with blobs, then we ignore
@@ -420,6 +479,21 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
         return Status::Corruption("bad WriteBatch Delete");
       }
       break;
+    case kTypeGDCTExactDeleteBatch: {
+      if (!GetVarint32(input, column_family)) {
+        return Status::Corruption("bad GDCT batch column family");
+      }
+      Slice count_input = *input;
+      uint32_t logical_count = 0;
+      if (!GetVarint32(input, &logical_count) || logical_count == 0) {
+        return Status::Corruption("bad GDCT batch logical count");
+      }
+      *key = Slice(count_input.data(), count_input.size() - input->size());
+      if (!GetLengthPrefixedSlice(input, value)) {
+        return Status::Corruption("bad GDCT batch payload");
+      }
+      break;
+    }
     case kTypeColumnFamilyRangeDeletion:
       if (!GetVarint32(input, column_family)) {
         return Status::Corruption("bad WriteBatch DeleteRange");
@@ -625,6 +699,20 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
           found++;
         }
         break;
+      case kTypeGDCTExactDeleteBatch: {
+        uint32_t logical_count = 0;
+        Slice count_slice = key;
+        if (!GetVarint32(&count_slice, &logical_count) || !count_slice.empty() ||
+            logical_count > std::numeric_limits<uint32_t>::max() - found) {
+          return Status::Corruption("bad GDCT batch count");
+        }
+        s = handler->GDCTDeleteBatchCF(column_family, value, logical_count);
+        if (s.ok()) {
+          empty_batch = false;
+          found += logical_count;
+        }
+        break;
+      }
       case kTypeColumnFamilyRangeDeletion:
       case kTypeRangeDeletion:
         assert(wb->content_flags_.load(std::memory_order_relaxed) &
@@ -829,6 +917,30 @@ SequenceNumber WriteBatchInternal::Sequence(const WriteBatch* b) {
 
 void WriteBatchInternal::SetSequence(WriteBatch* b, SequenceNumber seq) {
   EncodeFixed64(&b->rep_[0], seq);
+}
+
+Status WriteBatchInternal::PutGDCTDeleteBatch(WriteBatch* batch,
+                                              uint32_t column_family_id,
+                                              const Slice& encoded,
+                                              uint32_t logical_count) {
+  if (batch->prot_info_ != nullptr) {
+    return Status::NotSupported("GDCT WAL batches require unprotected entries");
+  }
+  if (logical_count > std::numeric_limits<uint32_t>::max() - Count(batch) ||
+      encoded.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("GDCT WAL batch too large");
+  }
+  Status status = GDCTDeleteMemTable::ValidateBatchEncoded(encoded, logical_count);
+  if (!status.ok()) return status;
+  LocalSavePoint save(batch);
+  batch->rep_.push_back(static_cast<char>(kTypeGDCTExactDeleteBatch));
+  PutVarint32(&batch->rep_, column_family_id);
+  PutVarint32(&batch->rep_, logical_count);
+  PutLengthPrefixedSlice(&batch->rep_, encoded);
+  SetCount(batch, Count(batch) + logical_count);
+  batch->content_flags_.fetch_or(ContentFlags::HAS_DELETE,
+                                std::memory_order_relaxed);
+  return save.commit();
 }
 
 size_t WriteBatchInternal::GetFirstOffset(WriteBatch* /*b*/) {
@@ -1840,6 +1952,18 @@ Status WriteBatch::VerifyChecksum() const {
       case kTypeDeletion:
         tag = kTypeDeletion;
         break;
+      case kTypeGDCTExactDeleteBatch: {
+        uint32_t logical_count = 0;
+        Slice count_slice = key;
+        if (!GetVarint32(&count_slice, &logical_count) || !count_slice.empty()) {
+          return Status::Corruption("bad GDCT protection count");
+        }
+        s = VerifyGDCTBatchProtection(column_family, value, logical_count,
+                                      *prot_info_, &prot_info_idx);
+        if (!s.ok()) return s;
+        checksum_protected = false;
+        break;
+      }
       case kTypeColumnFamilySingleDeletion:
       case kTypeSingleDeletion:
         tag = kTypeSingleDeletion;
@@ -2092,15 +2216,28 @@ class MemTableInserter : public WriteBatch::Handler {
 
   SequenceNumber sequence() const { return sequence_; }
 
+  Status gdct_log_status_;
+
   void LogData(const Slice& blob) override {
+    if (!gdct_log_status_.ok()) {
+      return;
+    }
+    // A range marker has lost the exact keys that it replaced. Reject it even
+    // with GDCT disabled or before the manager is initialized during recovery.
+    if (blob.starts_with(Slice("GDCTBARR1")) ||
+        blob.starts_with(Slice("GDCTBARR2"))) {
+      gdct_log_status_ = Status::NotSupported(
+          "legacy GDCT range barriers cannot be reconstructed as exact deletes");
+      return;
+    }
     if (recovering_log_number_ == 0 || db_ == nullptr) {
       return;
     }
     if (auto* hotspot_mgr = db_->GetHotspotManager()) {
       const SequenceNumber fallback_publish_lsn =
           sequence_ == 0 ? 0 : sequence_ - 1;
-      hotspot_mgr->ApplyBarrierLogData(db_, blob, fallback_publish_lsn)
-          .PermitUncheckedError();
+      gdct_log_status_ =
+          hotspot_mgr->ApplyBarrierLogData(db_, blob, fallback_publish_lsn);
     }
   }
 
@@ -2400,17 +2537,9 @@ class MemTableInserter : public WriteBatch::Handler {
     }
 
     ColumnFamilyData* cfd = cf_mems_->current();
-    if (db_ != nullptr && cfd != nullptr) {
-      if (auto* hotspot_mgr = db_->GetHotspotManager();
-          hotspot_mgr != nullptr &&
-          hotspot_mgr->IsDeltaColumnFamily(cfd->GetName())) {
-        Status s = hotspot_mgr->InterceptDelete(key);
-        if (s.ok()) {
-          MaybeAdvanceSeq();
-          return Status::OK();
-        }
-      }
-    }
+    // Exact delta deletion compression happens inside MemTable::Add. Keep the
+    // native insertion path, including duplicate-key sequence advancement and
+    // prepared-transaction rebuilding, for every Delete.
     assert(!cfd || cfd->user_comparator());
     const size_t ts_sz = (cfd && cfd->user_comparator())
                              ? cfd->user_comparator()->timestamp_size()
@@ -2442,6 +2571,51 @@ class MemTableInserter : public WriteBatch::Handler {
       DecrementProtectionInfoIdxForTryAgain();
     }
     return ret_status;
+  }
+
+  Status GDCTDeleteBatchCF(uint32_t column_family_id, const Slice& encoded,
+                           uint32_t logical_count) override {
+    if (!seq_per_batch_) {
+      return Status::NotSupported(
+          "GDCT WAL marker requires seq-per-batch writes");
+    }
+    Status status =
+        GDCTDeleteMemTable::ValidateBatchEncoded(encoded, logical_count);
+    if (!status.ok()) return status;
+    if (prot_info_ != nullptr) {
+      status = VerifyGDCTBatchProtection(column_family_id, encoded, logical_count,
+                                         *prot_info_, &prot_info_idx_);
+      if (!status.ok()) return status;
+    }
+    if (!SeekToColumnFamily(column_family_id, &status)) {
+      if (!status.ok()) return status;
+      // Even a flushed CF must retain its marker in a recovered prepared txn.
+      if (rebuilding_trx_ != nullptr) {
+        status = WriteBatchInternal::PutGDCTDeleteBatch(
+            rebuilding_trx_, column_family_id, encoded, logical_count);
+      }
+      if (status.ok()) MaybeAdvanceSeq(false);
+      return status;
+    }
+    const auto* cfd = cf_mems_->current();
+    if (cfd != nullptr && cfd->ioptions()->table_factory != nullptr &&
+        std::string(cfd->ioptions()->table_factory->Name()) ==
+            TableFactory::kCuckooTableName()) {
+      return Status::NotSupported(
+          "GDCT WAL markers require SST sequence numbers; CuckooTable is unsupported");
+    }
+    MemTable* mem = cf_mems_->GetMemTable();
+    status = mem->AddGDCTDeleteBatch(sequence_, encoded, logical_count,
+                                    concurrent_memtable_writes_,
+                                    get_post_process_info(mem));
+    if (!status.ok()) return status;
+    MaybeAdvanceSeq(false);
+    CheckMemtableFull();
+    if (rebuilding_trx_ != nullptr) {
+      status = WriteBatchInternal::PutGDCTDeleteBatch(
+          rebuilding_trx_, column_family_id, encoded, logical_count);
+    }
+    return status;
   }
 
   Status SingleDeleteCF(uint32_t column_family_id, const Slice& key) override {
@@ -3204,6 +3378,9 @@ Status WriteBatchInternal::InsertInto(
     inserter.set_log_number_ref(w->log_ref);
     inserter.set_prot_info(w->batch->prot_info_.get());
     w->status = w->batch->Iterate(&inserter);
+    if (!inserter.gdct_log_status_.ok()) {
+      w->status = inserter.gdct_log_status_;
+    }
     if (!w->status.ok()) {
       return w->status;
     }
@@ -3234,6 +3411,9 @@ Status WriteBatchInternal::InsertInto(
   inserter.set_log_number_ref(writer->log_ref);
   inserter.set_prot_info(writer->batch->prot_info_.get());
   Status s = writer->batch->Iterate(&inserter);
+  if (!inserter.gdct_log_status_.ok()) {
+    s = inserter.gdct_log_status_;
+  }
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
   if (concurrent_memtable_writes) {
@@ -3255,6 +3435,9 @@ Status WriteBatchInternal::InsertInto(
                             concurrent_memtable_writes, batch->prot_info_.get(),
                             has_valid_writes, seq_per_batch, batch_per_txn);
   Status s = batch->Iterate(&inserter);
+  if (!inserter.gdct_log_status_.ok()) {
+    s = inserter.gdct_log_status_;
+  }
   if (next_seq != nullptr) {
     *next_seq = inserter.sequence();
   }

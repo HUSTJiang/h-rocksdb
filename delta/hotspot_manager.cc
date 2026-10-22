@@ -454,6 +454,13 @@ Status HotspotManager::AppendBarrierCommitLogData(
 
 Status HotspotManager::ApplyBarrierLogData(
     DBImpl* db_impl, const Slice& blob, SequenceNumber fallback_publish_lsn) {
+  // Old CU-wide barriers have already discarded individual deleted keys. They
+  // cannot be converted to exact deletion sets without an external migration.
+  if (blob.starts_with(Slice("GDCTBARR1")) ||
+      blob.starts_with(Slice("GDCTBARR2"))) {
+    return Status::NotSupported(
+        "legacy GDCT range barriers cannot be reconstructed as exact deletes");
+  }
   Slice input = blob;
   GDCTBarrierLogDataType type;
   if (!GetGDCTBarrierLogDataHeader(&input, &type)) {
@@ -1064,6 +1071,11 @@ void HotspotManager::PruneObsoleteBarriersIfNeeded() {
           static_cast_with_check<DBImpl>(gaussdb_txn_db_->GetRootDB());
       ColumnFamilyData* cfd = GetDeltaColumnFamilyData(db_impl);
       if (cfd != nullptr) {
+        Status gc_status = db_impl->PruneGDCTExactDeletes(cfd);
+        if (!gc_status.ok()) {
+          ROCKS_LOG_WARN(info_log_, "[GDCT] Exact-delete GC deferred: %s",
+                         gc_status.ToString().c_str());
+        }
         SuperVersion* sv = db_impl->GetAndRefSuperVersion(cfd);
         if (sv != nullptr) {
           min_unflushed_seq =

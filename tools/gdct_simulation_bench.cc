@@ -93,6 +93,7 @@ struct SimConfig {
   int enable_partition_override = -1;
   int enable_gdct_override = -1;
   int enable_gdct_delete_fast_path_override = -1;
+  int enable_gdct_batch_markers_override = -1;
   int enable_gdct_delete_fast_path_skip_duplicate_locks_override = -1;
   int enable_gdct_barrier_wal_persist_override = -1;
 };
@@ -134,6 +135,7 @@ struct SimResult {
   bool enable_partition = false;
   bool enable_gdct = false;
   bool enable_gdct_delete_fast_path = false;
+  bool enable_gdct_batch_markers = false;
   bool enable_gdct_delete_fast_path_skip_duplicate_locks = false;
   bool enable_gdct_barrier_wal_persist = false;
   uint64_t cuid_count = 0;
@@ -948,6 +950,20 @@ MergeScanResult ScanVisibleRowsForCuid(SimContext* ctx, uint32_t table_id,
   raw_iter->SeekToFirst();
   for (; raw_iter->Valid(); raw_iter->Next()) {
     const VersionEntry entry = raw_iter->Entry();
+    // AllVersions deliberately returns historical and pending versions. Match
+    // the merge transaction's snapshot before turning returned keys into
+    // actual Delete calls; otherwise later merges repeatedly delete history.
+    const bool creator_visible =
+        (entry.xmin_type == SequenceType::CSN && entry.xmin < snapshot_csn) ||
+        (reader_xid != kInvalidXid && entry.xmin_type == SequenceType::XID &&
+         entry.xmin == reader_xid);
+    const bool delete_visible =
+        (entry.xmax_type == SequenceType::CSN && entry.xmax < snapshot_csn) ||
+        (reader_xid != kInvalidXid && entry.xmax_type == SequenceType::XID &&
+         entry.xmax == reader_xid);
+    if (!creator_visible || delete_visible) {
+      continue;
+    }
     const std::string key = entry.key.ToString();
     // Delta merge only needs one logical delete per row key. The iterator can
     // return multiple visible versions for the same key, so de-duplicate here.
@@ -1385,8 +1401,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     auto t0 = std::chrono::steady_clock::now();
     Xid merge_xid = kInvalidXid;
     Transaction* txn = BeginTxn(ctx, &merge_xid);
-    // A merge scan has one CSN boundary. Reuse it both for rows selected by
-    // this scan and for the barrier that protects concurrent late commits.
+    // A merge scan has one snapshot boundary for selecting visible rows.
     const CommitSequenceNumber scan_start_csn =
         CurrentReaderSnapshotCsn(ctx);
     // Mainline pessimistic transactions require this before merge deletes.
@@ -1399,10 +1414,6 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     MergeScanResult scan =
         ScanVisibleRowsForCuid(ctx, table_id, cuid, scan_start_csn, merge_xid);
     local->merge_prescan_us.push_back(MicrosSince(prescan_start));
-    if (features.enable_gdct) {
-      auto* gt = static_cast<GaussdbTxn*>(txn);
-      gt->SetDeltaMergeScanBarrier(scan_start_csn);
-    }
     ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
                       "ins merge del");
     result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
@@ -1461,7 +1472,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
       Transaction* txn = BeginTxn(ctx, &merge_xid);
       const CommitSequenceNumber scan_start_csn =
           CurrentReaderSnapshotCsn(ctx);
-      // See the insert-merge path: use one CSN for the scan and barrier.
+      // See the insert-merge path: select rows at one snapshot boundary.
       txn->SetSnapshot();
       if (features.enable_gdct) {
         RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
@@ -1471,10 +1482,6 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
           ScanVisibleRowsForCuid(ctx, table_id, cuid, scan_start_csn,
                                  merge_xid);
       local->merge_prescan_us.push_back(MicrosSince(prescan_start));
-      if (features.enable_gdct) {
-        auto* gt = static_cast<GaussdbTxn*>(txn);
-        gt->SetDeltaMergeScanBarrier(scan_start_csn);
-      }
       Transaction* late_txn = nullptr;
       if (active_cuid && concurrent_rows > 0) {
         late_txn = BeginTxn(ctx);
@@ -1661,6 +1668,10 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
       config.enable_gdct_delete_fast_path_override < 0
           ? true
           : config.enable_gdct_delete_fast_path_override != 0;
+  cf_options.delta_options.enable_gdct_batch_markers =
+      config.enable_gdct_batch_markers_override < 0
+          ? true
+          : config.enable_gdct_batch_markers_override != 0;
   cf_options.delta_options.enable_gdct_delete_fast_path_skip_duplicate_locks =
       config.enable_gdct_delete_fast_path_skip_duplicate_locks_override < 0
           ? true
@@ -1904,6 +1915,10 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
       features.enable_gdct &&
       (config.enable_gdct_delete_fast_path_override < 0 ||
        config.enable_gdct_delete_fast_path_override != 0);
+  result->enable_gdct_batch_markers =
+      result->enable_gdct_delete_fast_path &&
+      (config.enable_gdct_batch_markers_override < 0 ||
+       config.enable_gdct_batch_markers_override != 0);
   result->enable_gdct_delete_fast_path_skip_duplicate_locks =
       result->enable_gdct_delete_fast_path &&
       (config.enable_gdct_delete_fast_path_skip_duplicate_locks_override < 0 ||
@@ -2115,6 +2130,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"enable_gdct\": " << (r.enable_gdct ? "true" : "false") << ",\n"
     << "  \"enable_gdct_delete_fast_path\": "
     << (r.enable_gdct_delete_fast_path ? "true" : "false") << ",\n"
+    << "  \"enable_gdct_batch_markers\": "
+    << (r.enable_gdct_batch_markers ? "true" : "false") << ",\n"
     << "  \"enable_gdct_delete_fast_path_skip_duplicate_locks\": "
     << (r.enable_gdct_delete_fast_path_skip_duplicate_locks ? "true"
                                                             : "false")
@@ -2196,6 +2213,13 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"merge_txn_p50_us\": " << Percentile(&r.merge_txn_us, 0.50) << ",\n"
     << "  \"merge_txn_p95_us\": " << Percentile(&r.merge_txn_us, 0.95) << ",\n"
     << "  \"merge_txn_p99_us\": " << Percentile(&r.merge_txn_us, 0.99) << ",\n"
+    << "  \"merge_txn_seconds_sum\": "
+    << std::accumulate(r.merge_txn_us.begin(), r.merge_txn_us.end(), 0.0) / 1e6
+    << ",\n"
+    << "  \"merge_prescan_seconds_sum\": "
+    << std::accumulate(r.merge_prescan_latency_us.begin(),
+                       r.merge_prescan_latency_us.end(), 0.0) / 1e6
+    << ",\n"
     << "  \"merge_prescan_p50_us\": "
     << Percentile(&r.merge_prescan_latency_us, 0.50) << ",\n"
     << "  \"merge_prescan_p95_us\": "
@@ -2344,6 +2368,8 @@ SimConfig ParseArgs(int argc, char** argv) {
     } else if (key == "enable_gdct_delete_fast_path" ||
                key == "gdct_delete_fast_path") {
       c.enable_gdct_delete_fast_path_override = ParseBool(val) ? 1 : 0;
+    } else if (key == "enable_gdct_batch_markers" || key == "gdct_batch_markers") {
+      c.enable_gdct_batch_markers_override = ParseBool(val) ? 1 : 0;
     } else if (key ==
                    "enable_gdct_delete_fast_path_skip_duplicate_locks" ||
                key == "gdct_delete_fast_path_skip_duplicate_locks") {
@@ -2484,6 +2510,8 @@ int main(int argc, char** argv) {
             << " enable_gdct_override=" << config.enable_gdct_override
             << " enable_gdct_delete_fast_path_override="
             << config.enable_gdct_delete_fast_path_override
+            << " enable_gdct_batch_markers_override="
+            << config.enable_gdct_batch_markers_override
             << " enable_gdct_delete_fast_path_skip_duplicate_locks_override="
             << config.enable_gdct_delete_fast_path_skip_duplicate_locks_override
             << " enable_gdct_barrier_wal_persist_override="
