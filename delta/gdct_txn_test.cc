@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <limits>
@@ -17,6 +18,7 @@
 
 #include "db/delta_l0.h"
 #include "db/version_edit.h"
+#include "delta/delta_cuid_collector.h"
 #include "delta/delta_key.h"
 #include "delta/gdct_delete_memtable.h"
 #include "delta/hotspot_manager.h"
@@ -497,6 +499,21 @@ class GDCTTxnTest : public TransactionTestBase {
   }
 
   void FlushDeltaCF() { ASSERT_OK(db->Flush(FlushOptions(), delta_cf_)); }
+
+  bool WaitForPersistentGDCTDeleteCount(uint64_t expected) {
+    // Poll only the index counter. In particular, this helper must not call
+    // PruneGDCTExactDeletes or request work: the test exercises the production
+    // flush/compaction/SuperVersion scheduling chain without assistance.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto& deletes =
+        GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes();
+    while (deletes->NumEntries() != expected) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      env->SleepForMicroseconds(1000);
+    }
+    return true;
+  }
 
   void ExpectNoDeltaSstTombstones() {
     TablePropertiesCollection properties;
@@ -2301,6 +2318,152 @@ TEST_F(GDCTTxnTest, ExactGcConservativelyKeepsNamespaceWithOlderLiveRow) {
             1U);
   ExpectNotFoundAt(GetCurrentCsn(), remove);
   ExpectReadValueAt(GetCurrentCsn(), retained, "retained");
+}
+
+TEST_F(GDCTTxnTest, ExactGcAutomaticallyRunsAfterFlushAndCompaction) {
+  options.disable_auto_compactions = true;
+  ReopenWithDeltaColumnFamily();
+  ASSERT_NE(GetHotspotManager(), nullptr);
+  const auto background_runs = std::make_shared<std::atomic<uint64_t>>(0);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundDeltaWork:Start", [background_runs](void*) {
+        background_runs->fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = MakeDeltaKey(1, 1, 7906, 0, 1);
+  ASSERT_NE(CommitBaselineValue(key, "old", 1040), kInvalidCsn);
+  FlushDeltaCF();
+  std::unique_ptr<Transaction> merge(BeginNamedTxn(1041, 0));
+  ASSERT_OK(merge->Delete(delta_cf_, key));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(merge.get(), 1041), kInvalidCsn);
+  merge.reset();
+  AdvanceOldestLsnPast(1041);
+  FlushDeltaCF();
+  // The old value is still in an SST, so flush alone cannot erase its marker.
+  ASSERT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
+            1U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  ExpectNoDeltaSstTombstones();
+
+  CompactDeltaCF();
+  ASSERT_TRUE(WaitForPersistentGDCTDeleteCount(0))
+      << "production background GC did not retire the compacted deletion; "
+      << "background_runs=" << background_runs->load();
+  EXPECT_GT(background_runs->load(), 0U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+  EXPECT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
+            0U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+}
+
+TEST_F(GDCTTxnTest, ExactGcAutomaticallyRetriesWhenOldMemtableReaderIsReleased) {
+  options.disable_auto_compactions = true;
+  ReopenWithDeltaColumnFamily();
+  ASSERT_NE(GetHotspotManager(), nullptr);
+  const auto background_runs = std::make_shared<std::atomic<uint64_t>>(0);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundDeltaWork:Start", [background_runs](void*) {
+        background_runs->fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const auto key = MakeDeltaKey(1, 1, 7907, 0, 1);
+  ASSERT_NE(CommitBaselineValue(key, "old", 1050), kInvalidCsn);
+  std::unique_ptr<Transaction> merge(BeginNamedTxn(1051, 0));
+  ASSERT_OK(merge->Delete(delta_cf_, key));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(merge.get(), 1051), kInvalidCsn);
+  merge.reset();
+  std::unique_ptr<Transaction> reader(BeginNamedTxn(1052, 0));
+  std::unique_ptr<Iterator> old_iter(
+      reader->GetIterator(GetReadOptions(), delta_cf_));
+  old_iter->Seek(key);
+  ASSERT_FALSE(old_iter->Valid());
+  ASSERT_OK(old_iter->status());
+
+  AdvanceOldestLsnPast(1052);
+  FlushDeltaCF();
+  CompactDeltaCF();
+  ASSERT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
+            1U);
+  old_iter->Seek(key);
+  ASSERT_FALSE(old_iter->Valid());
+  ASSERT_OK(old_iter->status());
+
+  // No further write, flush, compaction, or explicit GC request is allowed
+  // before the counter falls: releasing the old read view is the trigger.
+  old_iter.reset();
+  reader.reset();
+  ASSERT_TRUE(WaitForPersistentGDCTDeleteCount(0))
+      << "releasing the old SuperVersion did not trigger background GC; "
+      << "background_runs=" << background_runs->load();
+  EXPECT_GT(background_runs->load(), 0U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+  EXPECT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
+            0U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+}
+
+TEST_F(GDCTTxnTest, ExactGcAutomaticallyRunsWithLegacySstMissingCuidProperty) {
+  options.disable_auto_compactions = true;
+  ReopenWithDeltaColumnFamily();
+  const auto key = MakeDeltaKey(1, 1, 7908, 0, 1);
+  const auto external_key = MakeDeltaKey(1, 2, 7908, 0, 1);
+  ASSERT_NE(CommitBaselineValue(key, "old", 1060), kInvalidCsn);
+  FlushDeltaCF();
+  IngestExternalDeltaSstWithoutGDCTProperty({{external_key, "external"}}, 7908);
+  TablePropertiesCollection properties;
+  ASSERT_OK(db->GetPropertiesOfAllTables(delta_cf_, &properties));
+  bool found_missing_property = false;
+  for (const auto& table : properties) {
+    if (table.second->user_collected_properties.count(kGDCTCUIDsPropertyKey) ==
+        0) {
+      found_missing_property = true;
+    }
+  }
+  ASSERT_TRUE(found_missing_property)
+      << "the regression requires a real SST without the legacy summary";
+  CheckpointColumnFamilies();
+  // Reopening runs RecoverLiveFileRefs against the actual missing property.
+  // Its conservative legacy-barrier guard must not disable exact-delete GC.
+  ReopenWithDeltaColumnFamilyNoDelete(true);
+  ASSERT_NE(GetHotspotManager(), nullptr);
+  const auto background_runs = std::make_shared<std::atomic<uint64_t>>(0);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundDeltaWork:Start", [background_runs](void*) {
+        background_runs->fetch_add(1, std::memory_order_relaxed);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::unique_ptr<Transaction> merge(BeginNamedTxn(1061, 0));
+  ASSERT_OK(merge->Delete(delta_cf_, key));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(merge.get(), 1061), kInvalidCsn);
+  merge.reset();
+  AdvanceOldestLsnPast(1061);
+  FlushDeltaCF();
+  ASSERT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
+            1U);
+  CompactDeltaCF();
+  ASSERT_TRUE(WaitForPersistentGDCTDeleteCount(0))
+      << "missing legacy gdct_cuids property disabled exact-delete GC; "
+      << "background_runs=" << background_runs->load();
+  EXPECT_GT(background_runs->load(), 0U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  // External ingestion does not create GaussDB transaction-state entries, so
+  // verify this unrelated raw SST value through the underlying RocksDB API.
+  std::string external_value;
+  ASSERT_OK(GetDBImpl()->Get(ReadOptions(), delta_cf_, external_key,
+                            &external_value));
+  EXPECT_EQ(external_value, "external");
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete(true);
+  EXPECT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
+            0U);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
 }
 
 TEST_F(GDCTTxnTest, ExactCompatibilitySetterCannotDeleteUnselectedKeys) {
