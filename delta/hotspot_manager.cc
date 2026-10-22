@@ -137,6 +137,7 @@ HotspotManager::HotspotManager(const ImmutableDBOptions& db_options,
 HotspotManager::~HotspotManager() = default;
 
 void HotspotManager::SetGaussdbTxnDB(GaussdbTxnDB* db) {
+  exact_gc_ready_.store(false, std::memory_order_release);
   gaussdb_txn_db_ = db;
   ColumnFamilyData* delta_cfd = nullptr;
   if (gaussdb_txn_db_ != nullptr) {
@@ -146,6 +147,11 @@ void HotspotManager::SetGaussdbTxnDB(GaussdbTxnDB* db) {
   }
   LoadManifestStateFromColumnFamily(delta_cfd);
   RecoverLiveFileRefs();
+  // Publish the transaction/CSNLog context even when an older or externally
+  // ingested SST lacks gdct_cuids. Exact GC has its own live-data proof and
+  // must not inherit the legacy barrier's all-file-reference prerequisite.
+  exact_gc_ready_.store(db != nullptr, std::memory_order_release);
+  if (db != nullptr) MarkPruneDirty();
 }
 
 void HotspotManager::LoadManifestStateFromColumnFamily(
@@ -170,7 +176,7 @@ void HotspotManager::SetScheduleDeltaWorkCallback(
 }
 
 bool HotspotManager::HasPendingGDCTFlush() const {
-  if (!live_file_refs_ready_.load(std::memory_order_acquire)) {
+  if (!exact_gc_ready_.load(std::memory_order_acquire)) {
     return false;
   }
   return prune_completed_epoch_.load(std::memory_order_acquire) <
@@ -1086,20 +1092,22 @@ void HotspotManager::PruneObsoleteBarriersIfNeeded() {
       }
     }
 
-    const auto erased =
-        delete_table_.GetObsoleteBarrierRecords(min_unflushed_seq);
-    if (!erased.empty()) {
-      Status s = PersistBarrierErases(erased);
-      if (!s.ok()) {
-        ROCKS_LOG_WARN(info_log_,
-                       "[GDCT] Failed to persist barrier erase records: %s",
-                       s.ToString().c_str());
-        return;
-      }
-      for (const auto& record : erased) {
-        delete_table_.EraseCommittedBarrier(record.key, record.scan_min_csn,
-                                            record.publish_csn,
-                                            record.publish_lsn);
+    if (live_file_refs_ready_.load(std::memory_order_acquire)) {
+      const auto erased =
+          delete_table_.GetObsoleteBarrierRecords(min_unflushed_seq);
+      if (!erased.empty()) {
+        Status s = PersistBarrierErases(erased);
+        if (!s.ok()) {
+          ROCKS_LOG_WARN(info_log_,
+                         "[GDCT] Failed to persist barrier erase records: %s",
+                         s.ToString().c_str());
+          return;
+        }
+        for (const auto& record : erased) {
+          delete_table_.EraseCommittedBarrier(record.key, record.scan_min_csn,
+                                              record.publish_csn,
+                                              record.publish_lsn);
+        }
       }
     }
 

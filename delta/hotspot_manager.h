@@ -250,6 +250,11 @@ class HotspotManager {
   mutable std::mutex gdct_manifest_checkpoint_mutex_;
   std::vector<GDCTJournalRecord> gdct_manifest_checkpoint_pending_;
 
+  // Exact-delete GC proves safety from live Versions/SuperVersions and SST
+  // namespace summaries (with a conservative fallback for older SSTs). Its
+  // scheduling only needs the transaction context to have been published.
+  std::atomic<bool> exact_gc_ready_{false};
+  // Legacy CU barriers additionally require complete legacy file references.
   std::atomic<bool> live_file_refs_ready_{false};
 
   mutable std::atomic<uint64_t> read_visibility_checks_{0};
