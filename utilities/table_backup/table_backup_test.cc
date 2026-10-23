@@ -233,9 +233,8 @@ class TableBackupTest : public testing::Test {
     ColumnFamilyOptions default_options(options);
     default_options.comparator = default_comparator;
     ColumnFamilyOptions delta_options(options);
-    // This fixture exercises the utility on ordinary RocksDB. Dedicated GDCT
-    // tests cover the GaussDB runtime integration.
-    delta_options.delta_options.enable_gdct = false;
+    // This fixture exercises ordinary RocksDB; gaussdb_table_backup_test
+    // covers the transaction integration without Delta optimizations.
     std::vector<ColumnFamilyDescriptor> descriptors;
     descriptors.emplace_back(kDefaultColumnFamilyName, default_options);
     if (add_intermediate_cf) {

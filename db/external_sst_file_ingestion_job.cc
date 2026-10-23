@@ -12,10 +12,7 @@
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
-#include "db/delta_l0.h"
 #include "db/version_edit.h"
-#include "delta/delta_cuid_collector.h"
-#include "delta/delta_key.h"
 #include "file/file_util.h"
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
@@ -157,13 +154,12 @@ Status ExternalSstFileIngestionJob::Prepare(
       break;
     }
 
-    // Strict GDCT and plain sequence-zero validation must inspect the final
+    // Plain sequence-zero validation must inspect the final
     // records, and callers providing an integrity binding need all ingestion
     // metadata to describe those same bytes. Re-open the private DB copy so a
     // source-path replacement between the first read and CopyFile cannot make
     // us install stale bounds or properties.
-    if (ingestion_options_.require_gdct_file_refs ||
-        ingestion_options_.require_plain_sequence_zero_entries ||
+    if (ingestion_options_.require_plain_sequence_zero_entries ||
         verify_expected_integrity) {
       const std::string original_external_path = f.external_file_path;
       const bool copied_file = f.copy_file;
@@ -574,83 +570,7 @@ Status ExternalSstFileIngestionJob::Run() {
         f.file_checksum, f.file_checksum_func_name, f.unique_id, 0);
     f_metadata.temperature = f.file_temperature;
 
-    if (ingestion_options_.require_gdct_file_refs) {
-      if (!cfd_->IsGDCTEnabled()) {
-        return Status::InvalidArgument(
-            "require_gdct_file_refs is only valid for a GDCT-enabled "
-            "column family");
-      }
-      const auto property = f.table_properties.user_collected_properties.find(
-          kGDCTCUIDsPropertyKey);
-      if (property == f.table_properties.user_collected_properties.end()) {
-        return Status::Corruption("delta external SST is missing gdct_cuids");
-      }
-      std::vector<GDCTSSTFileRef> refs;
-      status = DeserializeGDCTSSTFileRefsStrict(property->second, &refs);
-      if (!status.ok()) {
-        return status;
-      }
-      if (assigned_seqno != 0) {
-        return Status::InvalidArgument(
-            "strict GDCT ingestion requires sequence-zero external files");
-      }
-      std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
-      cuid_min_seqs.reserve(refs.size());
-      for (const auto& ref : refs) {
-        if (ref.min_seq != 0) {
-          return Status::Corruption(
-              "strict GDCT ingestion requires sequence-zero gdct_cuids "
-              "references");
-        }
-        cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
-      }
-      edit_.AddGDCTFileRefDelta(f.fd.GetNumber(), GDCTFileRefDeltaOp::kAdd,
-                                std::move(cuid_min_seqs));
-      gdct_file_ref_properties_.emplace_back(f.fd.GetNumber(),
-                                             property->second);
-    }
-    MaybePopulateDeltaL0FileMeta(cfd_->GetName(), f.picked_level,
-                                 cfd_->IsDeltaL0PartitionEnabled(),
-                                 &f_metadata);
-    if (f_metadata.delta_l0_meta.valid) {
-      DeltaL0PartitionDirectory* const directory =
-          cfd_->delta_l0_partition_directory();
-      if (directory != nullptr) {
-        directory->Observe(f_metadata.delta_l0_meta.tableid_min);
-        directory->Observe(f_metadata.delta_l0_meta.tableid_max);
-        const DeltaL0Partition min_partition =
-            directory->Lookup(f_metadata.delta_l0_meta.tableid_min);
-        const DeltaL0Partition max_partition =
-            directory->Lookup(f_metadata.delta_l0_meta.tableid_max);
-        if (min_partition.partition_id == max_partition.partition_id &&
-            min_partition.generation == max_partition.generation) {
-          f_metadata.delta_l0_meta.partition_id =
-              min_partition.partition_id;
-          f_metadata.delta_l0_meta.partition_generation =
-              min_partition.generation;
-        } else {
-          // A file spanning partitions has no single safe identity. Treat it
-          // as a legacy file so parallel L0 compaction stays conservative.
-          f_metadata.delta_l0_meta = {};
-        }
-      } else {
-        f_metadata.delta_l0_meta = {};
-      }
-    }
     edit_.AddFile(f.picked_level, f_metadata);
-  }
-
-  DeltaL0PartitionDirectory* const directory =
-      cfd_->delta_l0_partition_directory();
-  const VersionStorageInfo* const vstorage =
-      cfd_->current() == nullptr ? nullptr : cfd_->current()->storage_info();
-  Slice persisted_snapshot;
-  if (vstorage != nullptr && vstorage->HasDeltaL0PartitionSnapshot()) {
-    persisted_snapshot = Slice(vstorage->GetDeltaL0PartitionSnapshot());
-  }
-  if (directory != nullptr &&
-      directory->NeedsSnapshotPersist(persisted_snapshot)) {
-    edit_.SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
   }
 
   CreateEquivalentFileIngestingCompactions();
@@ -937,34 +857,6 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
   file_to_ingest->num_entries = props->num_entries;
   file_to_ingest->num_range_deletions = props->num_range_deletions;
 
-  std::vector<GDCTSSTFileRef> strict_gdct_refs;
-  std::unordered_set<uint64_t> expected_gdct_cuids;
-  if (ingestion_options_.require_gdct_file_refs) {
-    if (!cfd_->IsGDCTEnabled()) {
-      return Status::InvalidArgument(
-          "require_gdct_file_refs is only valid for a GDCT-enabled "
-          "column family");
-    }
-    const auto property = uprops.find(kGDCTCUIDsPropertyKey);
-    if (property == uprops.end()) {
-      return Status::Corruption("delta external SST is missing gdct_cuids");
-    }
-    status =
-        DeserializeGDCTSSTFileRefsStrict(property->second, &strict_gdct_refs);
-    if (!status.ok()) {
-      return status;
-    }
-    expected_gdct_cuids.reserve(strict_gdct_refs.size());
-    for (const auto& ref : strict_gdct_refs) {
-      if (ref.min_seq != 0) {
-        return Status::Corruption(
-            "strict GDCT ingestion requires sequence-zero gdct_cuids "
-            "references");
-      }
-      expected_gdct_cuids.insert(ref.key.cuid);
-    }
-  }
-
   ParsedInternalKey key;
   ReadOptions ro;
   std::unique_ptr<InternalIterator> iter(table_reader->NewIterator(
@@ -1007,9 +899,7 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
     bounds_set = true;
   }
 
-  if (verify_plain_sequence_zero_entries ||
-      ingestion_options_.require_gdct_file_refs) {
-    std::unordered_set<uint64_t> actual_gdct_cuids;
+  if (verify_plain_sequence_zero_entries) {
     for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
       ParsedInternalKey parsed;
       Status parsed_status = ParseInternalKey(iter->key(), &parsed,
@@ -1026,40 +916,10 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
         return Status::Corruption(
             "external SST has a non-value raw point record");
       }
-      if (!ingestion_options_.require_gdct_file_refs) {
-        continue;
-      }
-      if (parsed.sequence != 0) {
-        return Status::Corruption(
-            "strict GDCT ingestion requires sequence-zero point keys");
-      }
-      if (parsed.type != kTypeValue) {
-        return Status::Corruption(
-            "strict GDCT ingestion requires value point records");
-      }
-      uint32_t db_id = 0;
-      uint32_t table_id = 0;
-      uint64_t cuid = 0;
-      if (!TryParseDeltaBinaryKeyPrefix(parsed.user_key, &db_id, &table_id,
-                                        &cuid)) {
-        return Status::Corruption(
-            "strict GDCT ingestion found an invalid delta key");
-      }
-      actual_gdct_cuids.insert(cuid);
     }
     status = iter->status();
     if (!status.ok()) {
       return status;
-    }
-    if (ingestion_options_.require_gdct_file_refs &&
-        !actual_gdct_cuids.empty() && strict_gdct_refs.empty()) {
-      return Status::Corruption(
-          "non-empty delta SST has empty gdct_cuids references");
-    }
-    if (ingestion_options_.require_gdct_file_refs &&
-        actual_gdct_cuids != expected_gdct_cuids) {
-      return Status::Corruption(
-          "delta SST keys do not match its gdct_cuids references");
     }
   }
 

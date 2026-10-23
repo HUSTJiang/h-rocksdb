@@ -151,13 +151,6 @@ void AllVersionsIteratorForDelta::FindValid() {
       continue;
     }
 
-    // Preserve Delta merge's scan boundary inputs without changing the new
-    // xmin/xmax version-entry representation used by the mainline iterator.
-    max_visible_lsn_ = std::max(max_visible_lsn_, ikey.sequence);
-    if (COMMITSEQNO_IS_COMMITTED(csn)) {
-      max_visible_csn_ = std::max<uint64_t>(max_visible_csn_, GetCSN(csn));
-    }
-
     entry_.key = ikey.user_key;
     StripTimestampFromUserKey();
     entry_.value = iter_->value();
@@ -202,8 +195,6 @@ void AllVersionsIteratorForDelta::ClearBeforeSeek() {
   last_valid_key_.clear();
   last_valid_user_key_.clear();
   last_delete_csn_ = COMMITSEQNO_INVALID;
-  max_visible_lsn_ = 0;
-  max_visible_csn_ = 0;
 }
 
 void AllVersionsIteratorForDelta::KeepLastValidKey(const ParsedInternalKey& key, const CommitSequenceNumber& csn) {

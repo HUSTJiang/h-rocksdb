@@ -23,16 +23,12 @@
 #include "db/compaction/compaction_picker_level.h"
 #include "db/compaction/compaction_picker_universal.h"
 #include "db/db_impl/db_impl.h"
-#include "db/delta_l0.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/table_properties_collector.h"
-#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
-#include "delta/delta_cuid_collector.h"
-#include "delta/delta_key.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "monitoring/thread_status_util.h"
@@ -46,24 +42,6 @@
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
-
-namespace {
-
-DeltaL0PartitionDirectoryOptions BuildDeltaL0PartitionDirectoryOptions(
-    const DeltaOptions& options) {
-  DeltaL0PartitionDirectoryOptions directory_options;
-  directory_options.target_tables_per_partition =
-      options.l0_target_tables_per_partition;
-  directory_options.split_factor = options.l0_split_factor;
-  directory_options.min_tables_to_split = options.l0_min_tables_to_split;
-  directory_options.max_partition_count =
-      static_cast<size_t>(options.l0_max_partition_count);
-  directory_options.observed_table_ids_per_partition_snapshot =
-      options.l0_observed_table_ids_per_partition_snapshot;
-  return directory_options;
-}
-
-}  // namespace
 
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
@@ -584,19 +562,7 @@ ColumnFamilyData::ColumnFamilyData(
       last_memtable_id_(0),
       db_paths_registered_(false),
       mempurge_used_(false),
-      next_epoch_number_(1),
-      delta_l0_partition_directory_(
-          IsDeltaColumnFamilyName(name) &&
-                  cf_options.delta_options.enable_l0_partition
-              ? new DeltaL0PartitionDirectory(
-                    BuildDeltaL0PartitionDirectoryOptions(
-                        cf_options.delta_options))
-              : nullptr),
-      gdct_manifest_table_(
-          IsDeltaColumnFamilyName(name) && cf_options.delta_options.enable_gdct
-              ? new GlobalDeleteCountTable(
-                    cf_options.delta_options.sharding_count)
-              : nullptr) {
+      next_epoch_number_(1) {
   if (id_ != kDummyColumnFamilyDataId) {
     // TODO(cc): RegisterDbPaths can be expensive, considering moving it
     // outside of this constructor which might be called with db mutex held.
@@ -616,14 +582,6 @@ ColumnFamilyData::ColumnFamilyData(
 
   // Convert user defined table properties collector factories to internal ones.
   GetIntTblPropCollectorFactory(ioptions_, &int_tbl_prop_collector_factories_);
-
-  // GDCT file-reference recovery needs the CUID/min-sequence summary in every
-  // SST written by an enabled delta column family.
-  if (IsGDCTEnabled()) {
-    int_tbl_prop_collector_factories_.emplace_back(
-        new UserKeyTablePropertiesCollectorFactory(
-            std::make_shared<DeltaCUIDCollectorFactory>()));
-  }
 
   // if _dummy_versions is nullptr, then this is a dummy column family.
   if (_dummy_versions != nullptr) {
@@ -1559,71 +1517,6 @@ void ColumnFamilyData::RecoverEpochNumbers() {
   auto* vstorage = current_->storage_info();
   assert(vstorage);
   vstorage->RecoverEpochNumbers(this);
-}
-
-bool ColumnFamilyData::IsDeltaColumnFamily() const {
-  return IsDeltaColumnFamilyName(name_);
-}
-
-bool ColumnFamilyData::IsDeltaL0PartitionEnabled() const {
-  return IsDeltaColumnFamily() &&
-         ioptions_.delta_options.enable_l0_partition;
-}
-
-void ColumnFamilyData::RecoverDeltaL0PartitionDirectory() {
-  if (!IsDeltaL0PartitionEnabled() || delta_l0_partition_directory_ == nullptr ||
-      current_ == nullptr) {
-    return;
-  }
-
-  auto* vstorage = current_->storage_info();
-  assert(vstorage != nullptr);
-  bool restored = false;
-  if (vstorage->HasDeltaL0PartitionSnapshot()) {
-    restored = delta_l0_partition_directory_->RestoreFromSnapshot(
-        Slice(vstorage->GetDeltaL0PartitionSnapshot()));
-  }
-  if (!restored) {
-    delta_l0_partition_directory_->RestoreFromL0Files(
-        vstorage->LevelFiles(0));
-  }
-}
-
-bool ColumnFamilyData::IsGDCTEnabled() const {
-  return IsDeltaColumnFamily() && ioptions_.delta_options.enable_gdct;
-}
-
-Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
-  if (!IsGDCTEnabled() || gdct_manifest_table_ == nullptr) {
-    return Status::OK();
-  }
-
-  for (const auto& barrier : edit.GetGDCTBarrierAdds()) {
-    gdct_manifest_table_->PublishCommittedRecord(
-        GDCTKey{barrier.cuid}, barrier.scan_min_csn, barrier.publish_csn,
-        barrier.publish_lsn);
-  }
-  for (const auto& barrier : edit.GetGDCTBarrierErases()) {
-    gdct_manifest_table_->EraseCommittedBarrier(
-        GDCTKey{barrier.cuid}, barrier.scan_min_csn, barrier.publish_csn,
-        barrier.publish_lsn);
-  }
-  for (const auto& delta : edit.GetGDCTFileRefDeltas()) {
-    if (delta.op == GDCTFileRefDeltaOp::kAdd) {
-      for (const auto& cuid_and_min_seq : delta.cuid_min_seqs) {
-        gdct_manifest_table_->ApplyFlushChange(
-            GDCTKey{cuid_and_min_seq.first},
-            GDCTFileRef{delta.file_id, cuid_and_min_seq.second});
-      }
-    } else {
-      const std::vector<uint64_t> file_ids{delta.file_id};
-      for (const auto& cuid_and_min_seq : delta.cuid_min_seqs) {
-        gdct_manifest_table_->UntrackFiles(GDCTKey{cuid_and_min_seq.first},
-                                           file_ids);
-      }
-    }
-  }
-  return Status::OK();
 }
 
 ColumnFamilySet::ColumnFamilySet(const std::string& dbname,

@@ -28,7 +28,6 @@
 #include "db/compaction/compaction.h"
 #include "db/compaction/file_pri.h"
 #include "db/dbformat.h"
-#include "db/delta_l0.h"
 #include "db/internal_stats.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -131,31 +130,6 @@ Status OverlapWithIterator(const Comparator* ucmp,
   return iter->status();
 }
 
-bool GetDeltaL0PointLookupTableId(const std::string& cf_name,
-                                  const Slice& user_key, uint64_t* tableid) {
-  return IsDeltaColumnFamilyName(cf_name) &&
-         TryParseDeltaTableIdFromUserKey(user_key, tableid);
-}
-
-bool GetDeltaL0IterateTableIdRange(const std::string& cf_name,
-                                   const ReadOptions& read_options,
-                                   uint64_t* tableid_min,
-                                   uint64_t* tableid_max) {
-  if (!IsDeltaColumnFamilyName(cf_name) ||
-      read_options.iterate_lower_bound == nullptr ||
-      read_options.iterate_upper_bound == nullptr ||
-      !TryParseDeltaTableIdFromUserKey(*read_options.iterate_lower_bound,
-                                       tableid_min) ||
-      !TryParseDeltaTableIdFromUserKey(*read_options.iterate_upper_bound,
-                                       tableid_max)) {
-    return false;
-  }
-  if (*tableid_max < *tableid_min) {
-    std::swap(*tableid_min, *tableid_max);
-  }
-  return true;
-}
-
 // Class to help choose the next file to search for the particular key.
 // Searches and returns files level by level.
 // We can search level-by-level since entries never hop across
@@ -167,10 +141,7 @@ class FilePicker {
   FilePicker(const Slice& user_key, const Slice& ikey,
              autovector<LevelFilesBrief>* file_levels, unsigned int num_levels,
              FileIndexer* file_indexer, const Comparator* user_comparator,
-             const InternalKeyComparator* internal_comparator,
-             bool delta_l0_pruning_enabled = false,
-             uint64_t delta_l0_target_tableid = 0,
-             uint64_t* delta_l0_candidates_after_prune = nullptr)
+             const InternalKeyComparator* internal_comparator)
       : num_levels_(num_levels),
         curr_level_(static_cast<unsigned int>(-1)),
         returned_file_level_(static_cast<unsigned int>(-1)),
@@ -184,27 +155,13 @@ class FilePicker {
         ikey_(ikey),
         file_indexer_(file_indexer),
         user_comparator_(user_comparator),
-        internal_comparator_(internal_comparator),
-        delta_l0_pruning_enabled_(delta_l0_pruning_enabled),
-        delta_l0_target_tableid_(delta_l0_target_tableid) {
-    if (delta_l0_candidates_after_prune != nullptr) {
-      *delta_l0_candidates_after_prune = 0;
-    }
+        internal_comparator_(internal_comparator) {
     // Setup member variables to search first level.
     search_ended_ = !PrepareNextLevel();
     if (!search_ended_) {
       // Prefetch Level 0 table data to avoid cache miss if possible.
       for (unsigned int i = 0; i < (*level_files_brief_)[0].num_files; ++i) {
-        const auto& file = (*level_files_brief_)[0].files[i];
-        if (delta_l0_pruning_enabled_ &&
-            !DeltaL0FileMayContainTableId(*file.file_metadata,
-                                          delta_l0_target_tableid_)) {
-          continue;
-        }
-        if (delta_l0_candidates_after_prune != nullptr) {
-          ++*delta_l0_candidates_after_prune;
-        }
-        auto* r = file.fd.table_reader;
+        auto* r = (*level_files_brief_)[0].files[i].fd.table_reader;
         if (r) {
           r->Prepare(ikey);
         }
@@ -223,13 +180,6 @@ class FilePicker {
         is_hit_file_last_in_level_ =
             curr_index_in_curr_level_ == curr_file_level_->num_files - 1;
         int cmp_largest = -1;
-
-        if (curr_level_ == 0 && delta_l0_pruning_enabled_ &&
-            !DeltaL0FileMayContainTableId(*f->file_metadata,
-                                          delta_l0_target_tableid_)) {
-          ++curr_index_in_curr_level_;
-          continue;
-        }
 
         // Do key range filtering of files or/and fractional cascading if:
         // (1) not all the files are in level 0, or
@@ -316,8 +266,6 @@ class FilePicker {
   FileIndexer* file_indexer_;
   const Comparator* user_comparator_;
   const InternalKeyComparator* internal_comparator_;
-  bool delta_l0_pruning_enabled_;
-  uint64_t delta_l0_target_tableid_;
 
   // Setup local variables to search next level.
   // Returns false if there are no more levels to search.
@@ -886,8 +834,7 @@ Version::~Version() {
         assert(path_id < cfd_->ioptions()->cf_paths.size());
         vset_->obsolete_files_.push_back(
             ObsoleteFileInfo(f, cfd_->ioptions()->cf_paths[path_id].path,
-                             cfd_->GetFileMetadataCacheReservationManager(),
-                             cfd_->IsGDCTEnabled(), cfd_->GetName()));
+                             cfd_->GetFileMetadataCacheReservationManager()));
       }
     }
   }
@@ -1976,23 +1923,10 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
 
   auto* arena = merge_iter_builder->GetArena();
   if (level == 0) {
-    uint64_t l0_tableid_min = 0;
-    uint64_t l0_tableid_max = 0;
-    const bool has_delta_l0_range =
-        cfd_->delta_l0_partition_directory() != nullptr &&
-        GetDeltaL0IterateTableIdRange(cfd_->GetName(), read_options,
-                                      &l0_tableid_min, &l0_tableid_max);
-    uint64_t l0_candidates_after_prune = 0;
     // Merge all level zero files together since they may overlap
     TruncatedRangeDelIterator* tombstone_iter = nullptr;
     for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
       const auto& file = storage_info_.LevelFilesBrief(0).files[i];
-      if (has_delta_l0_range &&
-          !DeltaL0FileMayOverlapTableIdRange(*file.file_metadata,
-                                             l0_tableid_min, l0_tableid_max)) {
-        continue;
-      }
-      ++l0_candidates_after_prune;
       auto table_iter = cfd_->table_cache()->NewIterator(
           read_options, soptions, cfd_->internal_comparator(),
           *file.file_metadata, /*range_del_agg=*/nullptr,
@@ -2016,19 +1950,7 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
       // If users execute one range query per iterator, there may be some
       // discrepancy here.
       for (FileMetaData* meta : storage_info_.LevelFiles(0)) {
-        if (!has_delta_l0_range || DeltaL0FileMayOverlapTableIdRange(
-                                       *meta, l0_tableid_min, l0_tableid_max)) {
-          sample_file_read_inc(meta);
-        }
-      }
-    }
-    if (has_delta_l0_range) {
-      const DeltaL0PartitionDirectory* const directory =
-          cfd_->delta_l0_partition_directory();
-      if (directory != nullptr) {
-        directory->RecordScanL0CandidateFiles(
-            storage_info_.LevelFilesBrief(0).num_files,
-            l0_candidates_after_prune);
+        sample_file_read_inc(meta);
       }
     }
   } else if (storage_info_.LevelFilesBrief(level).num_files > 0) {
@@ -2072,23 +1994,8 @@ Status Version::OverlapWithLevelIterator(const ReadOptions& read_options,
   *overlap = false;
 
   if (level == 0) {
-    uint64_t l0_tableid_min = 0;
-    uint64_t l0_tableid_max = 0;
-    const bool has_delta_l0_range =
-        cfd_->delta_l0_partition_directory() != nullptr &&
-        IsDeltaColumnFamilyName(cfd_->GetName()) &&
-        TryParseDeltaTableIdFromUserKey(smallest_user_key, &l0_tableid_min) &&
-        TryParseDeltaTableIdFromUserKey(largest_user_key, &l0_tableid_max);
-    if (has_delta_l0_range && l0_tableid_max < l0_tableid_min) {
-      std::swap(l0_tableid_min, l0_tableid_max);
-    }
     for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
       const auto file = &storage_info_.LevelFilesBrief(0).files[i];
-      if (has_delta_l0_range &&
-          !DeltaL0FileMayOverlapTableIdRange(*file->file_metadata,
-                                             l0_tableid_min, l0_tableid_max)) {
-        continue;
-      }
       if (AfterFile(ucmp, &smallest_user_key, file) ||
           BeforeFile(ucmp, &largest_user_key, file)) {
         continue;
@@ -2179,9 +2086,6 @@ VersionStorageInfo::VersionStorageInfo(
         ref_vstorage->last_oldest_snapshot_seqnum_mark_bottommost_compaction_;
     compact_cursor_ = ref_vstorage->compact_cursor_;
     compact_cursor_.resize(num_levels_);
-    has_delta_l0_partition_snapshot_ =
-        ref_vstorage->has_delta_l0_partition_snapshot_;
-    delta_l0_partition_snapshot_ = ref_vstorage->delta_l0_partition_snapshot_;
   }
 }
 
@@ -2398,27 +2302,10 @@ void Version::Get(const ReadOptions& read_options, const LookupKey& k,
     pinned_iters_mgr->StartPinning();
   }
 
-  uint64_t delta_l0_target_tableid = 0;
-  const bool delta_l0_pruning_enabled =
-      cfd_->delta_l0_partition_directory() != nullptr &&
-      GetDeltaL0PointLookupTableId(cfd_->GetName(), user_key,
-                                   &delta_l0_target_tableid);
-
-  uint64_t delta_l0_candidates_after_prune = 0;
-  FilePicker fp(
-      user_key, ikey, &storage_info_.level_files_brief_,
-      storage_info_.num_non_empty_levels_, &storage_info_.file_indexer_,
-      user_comparator(), internal_comparator(), delta_l0_pruning_enabled,
-      delta_l0_target_tableid,
-      delta_l0_pruning_enabled ? &delta_l0_candidates_after_prune : nullptr);
-  if (delta_l0_pruning_enabled) {
-    const DeltaL0PartitionDirectory* const directory =
-        cfd_->delta_l0_partition_directory();
-    if (directory != nullptr) {
-      directory->RecordGetL0CandidateFiles(storage_info_.LevelFiles(0).size(),
-                                           delta_l0_candidates_after_prune);
-    }
-  }
+  FilePicker fp(user_key, ikey, &storage_info_.level_files_brief_,
+                storage_info_.num_non_empty_levels_,
+                &storage_info_.file_indexer_, user_comparator(),
+                internal_comparator());
   FdWithKeyRange* f = fp.GetNextFile();
 
   while (f != nullptr) {
@@ -3261,131 +3148,11 @@ int VersionStorageInfo::MaxOutputLevel(bool allow_ingest_behind) const {
   return num_levels() - 1;
 }
 
-namespace {
-struct DeltaL0CurrentPartitionStats {
-  uint64_t active_bytes = 0;
-  uint64_t active_file_count = 0;
-  uint64_t old_parent_file_count = 0;
-};
-
-struct DeltaL0CompactionPressure {
-  double max_partition_score = 0.0;
-  int max_active_file_count = 0;
-  uint64_t estimated_compaction_bytes = 0;
-};
-
-double ScoreDeltaL0CurrentPartition(
-    const DeltaL0CurrentPartitionStats& stats,
-    const MutableCFOptions& mutable_cf_options) {
-  const double target_l0_bytes = static_cast<double>(std::max<uint64_t>(
-      1, mutable_cf_options.delta_l0_partition_max_bytes == 0
-             ? mutable_cf_options.max_compaction_bytes
-             : mutable_cf_options.delta_l0_partition_max_bytes));
-  const double target_l0_files = static_cast<double>(
-      std::max(1, mutable_cf_options.level0_file_num_compaction_trigger));
-  const double file_ratio =
-      static_cast<double>(stats.active_file_count) / target_l0_files;
-  const double byte_ratio =
-      static_cast<double>(stats.active_bytes) / target_l0_bytes;
-  double score = std::max(file_ratio, byte_ratio);
-
-  if (stats.old_parent_file_count > 0) {
-    score = std::max(score, 1.0 + file_ratio);
-  }
-  return score;
-}
-
-DeltaL0CompactionPressure ComputeDeltaL0CompactionPressure(
-    const VersionStorageInfo& storage_info,
-    const std::vector<FileMetaData*>& level0_files,
-    const MutableCFOptions& mutable_cf_options) {
-  DeltaL0CompactionPressure pressure;
-  if (level0_files.empty()) {
-    return pressure;
-  }
-
-  DeltaL0PartitionDirectory directory;
-  if (!(storage_info.HasDeltaL0PartitionSnapshot() &&
-        directory.RestoreFromSnapshot(
-            Slice(storage_info.GetDeltaL0PartitionSnapshot())))) {
-    directory.RestoreFromL0Files(level0_files);
-  }
-
-  const auto partitions = directory.GetPartitionsSnapshot();
-  if (partitions.empty()) {
-    return pressure;
-  }
-
-  std::vector<DeltaL0CurrentPartitionStats> partition_stats(partitions.size());
-  for (const auto* file_meta : level0_files) {
-    if (file_meta == nullptr || file_meta->being_compacted) {
-      continue;
-    }
-
-    const bool is_old_parent = DeltaL0FileIsOldParent(*file_meta, directory);
-    for (size_t i = 0; i < partitions.size(); ++i) {
-      const auto& partition = partitions[i];
-      if (!DeltaL0FileMayOverlapTableIdRange(
-              *file_meta, partition.tableid_begin, partition.tableid_end)) {
-        continue;
-      }
-
-      auto& stats = partition_stats[i];
-      stats.active_bytes += file_meta->fd.GetFileSize();
-      ++stats.active_file_count;
-      if (is_old_parent) {
-        ++stats.old_parent_file_count;
-      }
-    }
-  }
-
-  std::vector<bool> partition_triggered(partitions.size(), false);
-  for (size_t i = 0; i < partition_stats.size(); ++i) {
-    const auto& stats = partition_stats[i];
-    pressure.max_active_file_count =
-        std::max(pressure.max_active_file_count,
-                 static_cast<int>(stats.active_file_count));
-    const double score =
-        ScoreDeltaL0CurrentPartition(stats, mutable_cf_options);
-    pressure.max_partition_score =
-        std::max(pressure.max_partition_score, score);
-    partition_triggered[i] = score >= 1.0;
-  }
-
-  for (const auto* file_meta : level0_files) {
-    if (file_meta == nullptr || file_meta->being_compacted) {
-      continue;
-    }
-
-    for (size_t i = 0; i < partitions.size(); ++i) {
-      if (!partition_triggered[i]) {
-        continue;
-      }
-      const auto& partition = partitions[i];
-      if (DeltaL0FileMayOverlapTableIdRange(*file_meta, partition.tableid_begin,
-                                            partition.tableid_end)) {
-        pressure.estimated_compaction_bytes += file_meta->fd.GetFileSize();
-        break;
-      }
-    }
-  }
-
-  return pressure;
-}
-}  // namespace
-
 void VersionStorageInfo::EstimateCompactionBytesNeeded(
-    const MutableCFOptions& mutable_cf_options, bool is_delta_cf) {
+    const MutableCFOptions& mutable_cf_options) {
   // Only implemented for level-based compaction
   if (compaction_style_ != kCompactionStyleLevel) {
     estimated_compaction_needed_bytes_ = 0;
-    return;
-  }
-
-  if (is_delta_cf) {
-    estimated_compaction_needed_bytes_ =
-        ComputeDeltaL0CompactionPressure(*this, files_[0], mutable_cf_options)
-            .estimated_compaction_bytes;
     return;
   }
 
@@ -3492,7 +3259,7 @@ uint32_t GetExpiredTtlFilesCount(const ImmutableOptions& ioptions,
 
 void VersionStorageInfo::ComputeCompactionScore(
     const ImmutableOptions& immutable_options,
-    const MutableCFOptions& mutable_cf_options, bool is_delta_cf) {
+    const MutableCFOptions& mutable_cf_options) {
   double total_downcompact_bytes = 0.0;
   // Historically, score is defined as actual bytes in a level divided by
   // the level's target size, and 1.0 is the threshold for triggering
@@ -3505,13 +3272,7 @@ void VersionStorageInfo::ComputeCompactionScore(
   const double kScoreScale = 10.0;
   for (int level = 0; level <= MaxInputLevel(); level++) {
     double score;
-    if (level == 0 && is_delta_cf &&
-        compaction_style_ == kCompactionStyleLevel) {
-      const auto pressure = ComputeDeltaL0CompactionPressure(
-          *this, files_[0], mutable_cf_options);
-      score = pressure.max_partition_score;
-      set_l0_delay_trigger_count(pressure.max_active_file_count);
-    } else if (level == 0) {
+    if (level == 0) {
       // We treat level-0 specially by bounding the number of files
       // instead of number of bytes for two reasons:
       //
@@ -3682,7 +3443,7 @@ void VersionStorageInfo::ComputeCompactionScore(
         mutable_cf_options.blob_garbage_collection_force_threshold);
   }
 
-  EstimateCompactionBytesNeeded(mutable_cf_options, is_delta_cf);
+  EstimateCompactionBytesNeeded(mutable_cf_options);
 }
 
 void VersionStorageInfo::ComputeFilesMarkedForCompaction() {
@@ -4268,10 +4029,8 @@ void VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction() {
       // largest_seqno might be nonzero due to containing the final key in an
       // earlier compaction, whose seqnum we didn't zero out. Multiple deletions
       // ensures the file really contains deleted or overwritten keys.
-      // optimize: if oldest snapshot not change, do not mark file to do
-      // bottommmost compaction
-      if (last_oldest_snapshot_seqnum_mark_bottommost_compaction_ <
-              oldest_snapshot_seqnum_ &&
+      // optimize: if oldest snapshot not change, do not mark file to do bottommmost compaction
+      if (last_oldest_snapshot_seqnum_mark_bottommost_compaction_ < oldest_snapshot_seqnum_ &&
           level_and_file.second->fd.largest_seqno < oldest_snapshot_seqnum_) {
         bottommost_files_marked_for_compaction_.push_back(level_and_file);
       } else {
@@ -4281,8 +4040,7 @@ void VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction() {
       }
     }
   }
-  last_oldest_snapshot_seqnum_mark_bottommost_compaction_ =
-      oldest_snapshot_seqnum_;
+  last_oldest_snapshot_seqnum_mark_bottommost_compaction_ = oldest_snapshot_seqnum_;
 }
 
 void Version::Ref() { ++refs_; }
@@ -5155,8 +4913,7 @@ void VersionSet::AppendVersion(ColumnFamilyData* column_family_data,
   // compute new compaction score
   v->storage_info()->ComputeCompactionScore(
       *column_family_data->ioptions(),
-      *column_family_data->GetLatestMutableCFOptions(),
-      column_family_data->IsDeltaL0PartitionEnabled());
+      *column_family_data->GetLatestMutableCFOptions());
 
   // Mark v finalized
   v->storage_info_.SetFinalized();
@@ -5191,7 +4948,7 @@ Status VersionSet::ProcessManifestWrites(
   assert(!manifest_writers_.empty());
   assert(manifest_writers_.front() == &first_writer);
 
-  auto cleanupFn = [&](const rocksdb::Status& s) {
+  auto cleanupFn = [&](const rocksdb::Status &s) {
     this->UpdateLastXlogLsnIfNeeded(s);
 
     // wake up all the waiting writers
@@ -5232,8 +4989,7 @@ Status VersionSet::ProcessManifestWrites(
   // recovery code's requirement. It also allows us to defer updating
   // `descriptor_last_sequence_` until the apply phase, after the log phase
   // succeeds.
-  descriptor_last_sequence_ =
-      std::max(descriptor_last_sequence_, LastSequence());
+  descriptor_last_sequence_ = std::max(descriptor_last_sequence_, LastSequence());
   SequenceNumber max_last_sequence = descriptor_last_sequence_;
 
   if (first_writer.edit_list.front()->IsColumnFamilyManipulation()) {
@@ -5462,9 +5218,7 @@ Status VersionSet::ProcessManifestWrites(
       // This is fine because everything inside of this block is serialized --
       // only one thread can be here at the same time
       // create new manifest file
-      ROCKS_LOG_INFO(db_options_->info_log,
-                     "Creating manifest %" PRIu64 " (previous manifest %" PRIu64
-                     ")\n",
+      ROCKS_LOG_INFO(db_options_->info_log, "Creating manifest %" PRIu64 " (previous manifest %" PRIu64 ")\n",
                      pending_manifest_file_number_, manifest_file_number_);
       std::string descriptor_fname =
           DescriptorFileName(dbname_, pending_manifest_file_number_);
@@ -5548,11 +5302,8 @@ Status VersionSet::ProcessManifestWrites(
           break;
         }
 
-        ROCKS_LOG_INFO(db_options_->info_log,
-                       "Write manifest %lu and update log lsn %lu succeed",
-                       new_descriptor_log ? pending_manifest_file_number_
-                                          : manifest_file_number_,
-                       e->GetXlogLsn());
+        ROCKS_LOG_INFO(db_options_->info_log, "Write manifest %lu and update log lsn %lu succeed",
+                       new_descriptor_log ? pending_manifest_file_number_ : manifest_file_number_, e->GetXlogLsn());
       }
 
       if (s.ok()) {
@@ -5679,10 +5430,6 @@ Status VersionSet::ProcessManifestWrites(
           }
           if (e->HasFullHistoryTsLow()) {
             cfd->SetFullHistoryTsLow(e->GetFullHistoryTsLow());
-          }
-          s = cfd->ApplyGDCTManifestRecords(*e);
-          if (!s.ok()) {
-            break;
           }
         }
         if (e->has_min_log_number_to_keep_) {
@@ -6010,7 +5757,6 @@ Status VersionSet::Recover(
     }
     if (s.ok()) {
       RecoverEpochNumbers();
-      RecoverDeltaL0PartitionDirectories();
     }
   }
 
@@ -6184,7 +5930,6 @@ Status VersionSet::TryRecoverFromOneManifest(
   s = handler_pit.status();
   if (s.ok()) {
     RecoverEpochNumbers();
-    RecoverDeltaL0PartitionDirectories();
   }
   return s;
 }
@@ -6196,16 +5941,6 @@ void VersionSet::RecoverEpochNumbers() {
     }
     assert(cfd->initialized());
     cfd->RecoverEpochNumbers();
-  }
-}
-
-void VersionSet::RecoverDeltaL0PartitionDirectories() {
-  for (auto cfd : *column_family_set_) {
-    if (cfd->IsDropped()) {
-      continue;
-    }
-    assert(cfd->initialized());
-    cfd->RecoverDeltaL0PartitionDirectory();
   }
 }
 
@@ -6434,11 +6169,9 @@ Status VersionSet::DumpManifest(Options& options, std::string& dscname,
       dscname, options.env->GetFileSystem().get(), &column_families);
   if (!s.ok()) {
     if (verbose) {
-      fprintf(stderr,
-              "Error in processing file %s %s. Force setting column families "
-              "to {default, index, delta, cudesc}\n",
+      fprintf(stderr, "Error in processing file %s %s. Force setting column families to {default, index, delta, cudesc}\n",
               dscname.c_str(), s.ToString().c_str());
-      column_families = {"default", "index", "delta", "cudesc"};
+      column_families = { "default", "index", "delta", "cudesc" };
     }
     return s;
   }
@@ -6573,7 +6306,14 @@ Status VersionSet::WriteCurrentStateToManifest(
         for (const auto& f : level_files) {
           assert(f);
 
-          edit.AddFile(level, *f);
+          edit.AddFile(level, f->fd.GetNumber(), f->fd.GetPathId(),
+                       f->fd.GetFileSize(), f->smallest, f->largest,
+                       f->fd.smallest_seqno, f->fd.largest_seqno, f->fd.non_zero_smallest_seqno,
+                       f->marked_for_compaction, f->temperature,
+                       f->oldest_blob_file_number, f->oldest_ancester_time,
+                       f->file_creation_time, f->epoch_number, f->file_checksum,
+                       f->file_checksum_func_name, f->unique_id,
+                       f->compensated_range_deletion_size);
         }
       }
 
@@ -6615,34 +6355,11 @@ Status VersionSet::WriteCurrentStateToManifest(
         edit.SetFullHistoryTsLow(full_history_ts_low);
       }
 
-      const DeltaL0PartitionDirectory* const directory =
-          cfd->delta_l0_partition_directory();
-      if (directory != nullptr) {
-        edit.SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
-      }
-
       edit.SetLastSequence(descriptor_last_sequence_);
 
       io_s = WriteVersionEditToManifest(edit, log);
       if (!io_s.ok()) {
         return io_s;
-      }
-    }
-
-    if (cfd->gdct_manifest_table() != nullptr) {
-      const auto barriers =
-          cfd->gdct_manifest_table()->GetAllCommittedBarriers();
-      if (!barriers.empty()) {
-        VersionEdit gdct_edit;
-        gdct_edit.SetColumnFamily(cfd->GetID());
-        for (const auto& barrier : barriers) {
-          gdct_edit.AddGDCTBarrier(barrier.key.cuid, barrier.scan_min_csn,
-                                   barrier.publish_csn, barrier.publish_lsn);
-        }
-        io_s = WriteVersionEditToManifest(gdct_edit, log);
-        if (!io_s.ok()) {
-          return io_s;
-        }
       }
     }
   }
@@ -7307,7 +7024,6 @@ Status ReactiveVersionSet::Recover(
   s = manifest_tailer_->status();
   if (s.ok()) {
     RecoverEpochNumbers();
-    RecoverDeltaL0PartitionDirectories();
   }
   return s;
 }

@@ -188,15 +188,17 @@ uint16_t VersionSet::GetXlogBucketId() const { return db_options_->xlog_bucket_i
 
 IOStatus VersionSet::WriteVersionEditToManifest(VersionEdit& edit,
                                                 log::Writer* log) {
-  // during manifest rewrite, write old manifest's last_xlog_lsn to new version
-  // edit of new manifest
-  if (db_options_->write_manifest_to_xlog) {
-    edit.SetXlogLsn(last_xlog_lsn_);
-  }
   std::string record;
   if (!edit.EncodeTo(&record)) {
     return status_to_io_status(Status::Corruption(
         "Unable to Encode VersionEdit:" + edit.DebugString(true)));
+  }
+
+  // during manifest rewrite, write old manifest's last_xlog_lsn to new version
+  // edit of new manifest
+  if (db_options_->write_manifest_to_xlog) {
+    edit.SetXlogLsn(last_xlog_lsn_);
+    edit.AppendXlogLsnEncodeTo(&record);
   }
 
   return log->AddRecord(record);

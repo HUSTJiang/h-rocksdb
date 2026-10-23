@@ -64,7 +64,6 @@ Status OpenDatabase(const std::string& path, OpenedDb* opened) {
   options.create_if_missing = true;
   options.create_missing_column_families = true;
   options.disable_auto_compactions = true;
-  options.delta_options.enable_gdct = false;
   const std::vector<ColumnFamilyDescriptor> descriptors{
       {kDefaultColumnFamilyName, ColumnFamilyOptions(options)}};
   return DB::Open(DBOptions(options), path, descriptors, &opened->handles,

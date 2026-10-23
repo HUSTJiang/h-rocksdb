@@ -23,9 +23,6 @@
 #include "db/builder.h"
 #include "db/compaction/clipping_iterator.h"
 #include "db/compaction/compaction_state.h"
-#include "db/delta_l0.h"
-#include "delta/delta_cuid_collector.h"
-#include "delta/hotspot_manager.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/error_handler.h"
@@ -841,10 +838,6 @@ Status CompactionJob::Install(const MutableCFOptions& mutable_cf_options) {
   cfd->internal_stats()->AddCompactionStats(output_level, thread_pri_,
                                             compaction_stats_);
 
-  // Keep Delta file-reference installation atomic with the compaction edit.
-  TEST_SYNC_POINT_CALLBACK("CompactionJob::GDCT:BeforeInstallResults",
-                           &status);
-
   if (status.ok()) {
     status = InstallCompactionResults(mutable_cf_options);
   }
@@ -1262,17 +1255,6 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
   const SequenceNumber job_snapshot_seq =
       job_context_ ? job_context_->GetJobSnapshotSequence()
                    : kMaxSequenceNumber;
-  HotspotManager* hotspot_manager = db_options_.hotspot_manager.get();
-  const bool enable_gdct_compaction_drop =
-      hotspot_manager != nullptr &&
-      hotspot_manager->IsDeltaColumnFamily(cfd->GetName());
-
-  // GDCT visibility resolves an ordinary delta row's sequence through
-  // CSNLog. Bottommost compaction must therefore not apply RocksDB's seq-zero
-  // optimization to delta rows: sequence zero is reserved for explicitly
-  // ingested frozen/base SSTs and has no CSNLog identity.
-  const SequenceNumber gdct_preserve_time_min_seqno =
-      enable_gdct_compaction_drop ? 0 : preserve_time_min_seqno_;
 
   auto c_iter = std::make_unique<CompactionIterator>(
       input, cfd->user_comparator(), &merge, versions_->LastSequence(),
@@ -1282,11 +1264,8 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       blob_file_builder.get(), db_options_.allow_data_in_errors,
       db_options_.enforce_single_del_contracts, manual_compaction_canceled_,
       sub_compact->compaction, compaction_filter, shutting_down_,
-      db_options_.info_log, full_history_ts_low,
-      gdct_preserve_time_min_seqno,
-      preclude_last_level_min_seqno_,
-      enable_gdct_compaction_drop ? hotspot_manager : nullptr,
-      enable_gdct_compaction_drop);
+      db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
+      preclude_last_level_min_seqno_);
   c_iter->SeekToFirst();
 
   // Assign range delete aggregator to the target output level, which makes sure
@@ -1712,34 +1691,10 @@ Status CompactionJob::InstallCompactionResults(
   // Add compaction inputs
   compaction->AddInputDeletions(edit);
 
-  std::vector<std::pair<uint64_t, std::string>> gdct_added_ssts;
-
   std::unordered_map<uint64_t, BlobGarbageMeter::BlobStats> blob_total_garbage;
 
   for (const auto& sub_compact : compact_->sub_compact_states) {
     sub_compact.AddOutputsEdit(edit);
-
-    if (compaction->column_family_data()->IsGDCTEnabled()) {
-      for (const auto& output : sub_compact.GetOutputs()) {
-        if (output.table_properties == nullptr) {
-          continue;
-        }
-        const auto it =
-            output.table_properties->user_collected_properties.find(
-                kGDCTCUIDsPropertyKey);
-        if (it == output.table_properties->user_collected_properties.end()) {
-          continue;
-        }
-        std::vector<std::pair<uint64_t, SequenceNumber>> cuid_min_seqs;
-        for (const auto& ref : DeserializeGDCTSSTFileRefs(it->second)) {
-          cuid_min_seqs.emplace_back(ref.key.cuid, ref.min_seq);
-        }
-        edit->AddGDCTFileRefDelta(output.meta.fd.GetNumber(),
-                                  GDCTFileRefDeltaOp::kAdd,
-                                  std::move(cuid_min_seqs));
-        gdct_added_ssts.emplace_back(output.meta.fd.GetNumber(), it->second);
-      }
-    }
 
     for (const auto& blob : sub_compact.Current().GetBlobFileAdditions()) {
       edit->AddBlobFile(blob);
@@ -1782,41 +1737,9 @@ Status CompactionJob::InstallCompactionResults(
     }
   }
 
-  // Persist a directory generation produced before this L0->L0 rewrite. This
-  // keeps recovery from falling back to a stale pre-split directory snapshot.
-  if (compaction->start_level() == 0 && compaction->output_level() == 0 &&
-      compaction->column_family_data()->IsDeltaL0PartitionEnabled()) {
-    DeltaL0PartitionDirectory* const directory =
-        compaction->column_family_data()->delta_l0_partition_directory();
-    const VersionStorageInfo* const vstorage =
-        compaction->input_version() == nullptr
-            ? nullptr
-            : compaction->input_version()->storage_info();
-    Slice persisted_snapshot;
-    if (vstorage != nullptr && vstorage->HasDeltaL0PartitionSnapshot()) {
-      persisted_snapshot = Slice(vstorage->GetDeltaL0PartitionSnapshot());
-    }
-    if (directory != nullptr &&
-        directory->NeedsSnapshotPersist(persisted_snapshot)) {
-      edit->SetDeltaL0PartitionSnapshot(directory->EncodeSnapshot());
-    }
-  }
-
-  Status s = versions_->LogAndApply(compaction->column_family_data(),
-                                    mutable_cf_options, edit, db_mutex_,
-                                    db_directory_);
-  if (!s.ok()) {
-    return s;
-  }
-  if (auto* hotspot_manager = db_options_.hotspot_manager.get()) {
-    if (hotspot_manager->IsDeltaColumnFamily(
-            compaction->column_family_data()->GetName())) {
-      for (const auto& [file_id, cuid_blob] : gdct_added_ssts) {
-        hotspot_manager->ApplyNewSSTToGDCT(file_id, cuid_blob);
-      }
-    }
-  }
-  return s;
+  return versions_->LogAndApply(compaction->column_family_data(),
+                                mutable_cf_options, edit, db_mutex_,
+                                db_directory_);
 }
 
 void CompactionJob::RecordCompactionIOStats() {

@@ -3,7 +3,7 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 
-#include "tools/gdct_simulation_backup_coordinator.h"
+#include "tools/table_backup_simulation_coordinator.h"
 
 #include <atomic>
 #include <chrono>

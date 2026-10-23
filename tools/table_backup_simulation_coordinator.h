@@ -102,7 +102,7 @@ class SimulationBackupCoordinator {
     if (enabled_) Leave(&admission_, &transaction_depth_);
   }
 
-  // Include CSN allocation, the complete CommitWithCsn call (including GDCT
+  // Include CSN allocation, the complete CommitWithCsn call (including
   // publication), and the simulated committed-status update in this scope.
   // These pairs also support same-thread nesting and must not cross threads.
   void BeginPublication() {

@@ -160,11 +160,6 @@ class ExternalSstFileIngestionJob {
     return files_to_ingest_;
   }
 
-  const std::vector<std::pair<uint64_t, std::string>>&
-  gdct_file_ref_properties() const {
-    return gdct_file_ref_properties_;
-  }
-
   // How many sequence numbers did we consume as part of the ingest job?
   int ConsumedSequenceNumbersCount() const { return consumed_seqno_count_; }
 
@@ -235,11 +230,6 @@ class ExternalSstFileIngestionJob {
   // file_checksum_gen_factory is set, DB will generate checksum each file.
   bool need_generate_file_checksum_{true};
   std::shared_ptr<IOTracer> io_tracer_;
-
-  // Populated only for strict, GDCT-aware ingestion. These blobs are also
-  // represented as file-ref records in edit_ and are used to update the
-  // runtime HotspotManager after the MANIFEST group commits.
-  std::vector<std::pair<uint64_t, std::string>> gdct_file_ref_properties_;
 
   // Below are variables used in (un)registering range for this ingestion job
   //

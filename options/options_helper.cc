@@ -29,7 +29,9 @@
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
-ConfigOptions::ConfigOptions() : registry(ObjectRegistry::NewInstance()) {
+ConfigOptions::ConfigOptions()
+    : registry(ObjectRegistry::NewInstance())
+{
   env = Env::Default();
 }
 
@@ -85,8 +87,6 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.wal_bytes_per_sync = mutable_db_options.wal_bytes_per_sync;
   options.strict_bytes_per_sync = mutable_db_options.strict_bytes_per_sync;
   options.max_subcompactions = mutable_db_options.max_subcompactions;
-  options.delta_l0_max_concurrent_compactions =
-      mutable_db_options.delta_l0_max_concurrent_compactions;
   options.max_background_flushes = mutable_db_options.max_background_flushes;
   options.max_log_file_size = immutable_db_options.max_log_file_size;
   options.log_file_time_to_roll = immutable_db_options.log_file_time_to_roll;
@@ -234,7 +234,6 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
       moptions.level0_slowdown_writes_trigger;
   cf_opts->level0_stop_writes_trigger = moptions.level0_stop_writes_trigger;
   cf_opts->max_compaction_bytes = moptions.max_compaction_bytes;
-  cf_opts->delta_l0_partition_max_bytes = moptions.delta_l0_partition_max_bytes;
   cf_opts->ignore_max_compaction_bytes_for_input =
       moptions.ignore_max_compaction_bytes_for_input;
   cf_opts->target_file_size_base = moptions.target_file_size_base;
@@ -320,7 +319,6 @@ void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
   cf_opts->compaction_thread_limiter = ioptions.compaction_thread_limiter;
   cf_opts->sst_partitioner_factory = ioptions.sst_partitioner_factory;
   cf_opts->blob_cache = ioptions.blob_cache;
-  cf_opts->delta_options = ioptions.delta_options;
   cf_opts->preclude_last_level_data_seconds =
       ioptions.preclude_last_level_data_seconds;
   cf_opts->preserve_internal_time_seconds =
@@ -498,11 +496,13 @@ bool SerializeSingleOptionHelper(const void* opt_address,
     case OptionType::kInt32T:
       *value = std::to_string(*(static_cast<const int32_t*>(opt_address)));
       break;
-    case OptionType::kInt64T: {
-      int64_t v;
-      GetUnaligned(static_cast<const int64_t*>(opt_address), &v);
-      *value = std::to_string(v);
-    } break;
+    case OptionType::kInt64T:
+      {
+        int64_t v;
+        GetUnaligned(static_cast<const int64_t*>(opt_address), &v);
+        *value = std::to_string(v);
+      }
+      break;
     case OptionType::kUInt:
       *value = std::to_string(*(static_cast<const unsigned int*>(opt_address)));
       break;
@@ -515,16 +515,20 @@ bool SerializeSingleOptionHelper(const void* opt_address,
     case OptionType::kUInt32T:
       *value = std::to_string(*(static_cast<const uint32_t*>(opt_address)));
       break;
-    case OptionType::kUInt64T: {
-      uint64_t v;
-      GetUnaligned(static_cast<const uint64_t*>(opt_address), &v);
-      *value = std::to_string(v);
-    } break;
-    case OptionType::kSizeT: {
-      size_t v;
-      GetUnaligned(static_cast<const size_t*>(opt_address), &v);
-      *value = std::to_string(v);
-    } break;
+    case OptionType::kUInt64T:
+      {
+        uint64_t v;
+        GetUnaligned(static_cast<const uint64_t*>(opt_address), &v);
+        *value = std::to_string(v);
+      }
+      break;
+    case OptionType::kSizeT:
+      {
+        size_t v;
+        GetUnaligned(static_cast<const size_t*>(opt_address), &v);
+        *value = std::to_string(v);
+      }
+      break;
     case OptionType::kDouble:
       *value = std::to_string(*(static_cast<const double*>(opt_address)));
       break;
@@ -585,6 +589,7 @@ Status ConfigureFromMap(
   return s;
 }
 
+
 Status StringToMap(const std::string& opts_str,
                    std::unordered_map<std::string, std::string>* opts_map) {
   assert(opts_map);
@@ -628,6 +633,7 @@ Status StringToMap(const std::string& opts_str,
   return Status::OK();
 }
 
+
 Status GetStringFromDBOptions(std::string* opt_string,
                               const DBOptions& db_options,
                               const std::string& delimiter) {
@@ -644,6 +650,7 @@ Status GetStringFromDBOptions(const ConfigOptions& config_options,
   auto config = DBOptionsAsConfigurable(db_options);
   return config->GetOptionString(config_options, opt_string);
 }
+
 
 Status GetStringFromColumnFamilyOptions(std::string* opt_string,
                                         const ColumnFamilyOptions& cf_options,

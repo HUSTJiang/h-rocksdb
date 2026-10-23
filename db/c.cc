@@ -3552,16 +3552,6 @@ uint32_t rocksdb_options_get_max_subcompactions(rocksdb_options_t* opt) {
   return opt->rep.max_subcompactions;
 }
 
-void rocksdb_options_set_delta_l0_max_concurrent_compactions(
-    rocksdb_options_t* opt, int n) {
-  opt->rep.delta_l0_max_concurrent_compactions = n;
-}
-
-int rocksdb_options_get_delta_l0_max_concurrent_compactions(
-    rocksdb_options_t* opt) {
-  return opt->rep.delta_l0_max_concurrent_compactions;
-}
-
 void rocksdb_options_set_max_background_jobs(rocksdb_options_t* opt, int n) {
   opt->rep.max_background_jobs = n;
 }
@@ -5150,8 +5140,7 @@ rocksdb_fifo_compaction_options_t* rocksdb_fifo_compaction_options_create() {
 }
 
 void rocksdb_fifo_compaction_options_set_allow_compaction(
-    rocksdb_fifo_compaction_options_t* fifo_opts,
-    unsigned char allow_compaction) {
+    rocksdb_fifo_compaction_options_t* fifo_opts, unsigned char allow_compaction) {
   fifo_opts->rep.allow_compaction = allow_compaction;
 }
 

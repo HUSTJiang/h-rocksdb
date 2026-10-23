@@ -23,7 +23,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 class Version;
-class HotspotManager;
 
 // This file declares the factory functions of DBIter, in its original form
 // or a wrapped form with class ArenaWrappedDBIter, which is defined here.
@@ -240,15 +239,12 @@ class DBIter final : public Iterator {
   bool FindNextUserEntryInternal(bool skipping_saved_key, const Slice* prefix);
   bool ParseKey(ParsedInternalKey* key);
   bool MergeValuesNewToOld();
-  bool IsDeltaVisible(const Slice& user_key_without_ts,
-                      SequenceNumber sequence) const;
 
   // If prefix is not null, we need to set the iterator to invalid if no more
   // entry can be found within the prefix.
   void PrevInternal(const Slice* prefix);
   bool TooManyInternalKeysSkipped(bool increment = true);
-  bool IsVisible(const Slice& user_key_without_ts, SequenceNumber sequence,
-                 const Slice& ts,
+  bool IsVisible(SequenceNumber sequence, const Slice& ts,
                  bool* more_recent = nullptr);
 
   // Temporarily pin the blocks that we encounter until ReleaseTempPinnedData()
@@ -388,9 +384,6 @@ class DBIter final : public Iterator {
   bool expose_blob_index_;
   bool is_blob_;
   bool arena_mode_;
-  HotspotManager* hotspot_manager_ = nullptr;
-  uint64_t delta_snap_csn_ = 0;
-  bool delta_visibility_enabled_ = false;
   // List of operands for merge operator.
   MergeContext merge_context_;
   LocalStatistics local_stats_;

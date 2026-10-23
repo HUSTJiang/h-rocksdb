@@ -25,7 +25,6 @@ namespace ROCKSDB_NAMESPACE {
 class BlobFileBuilder;
 class BlobFetcher;
 class PrefetchBufferCollection;
-class HotspotManager;
 
 // A wrapper of internal iterator whose purpose is to count how
 // many entries there are in the iterator.
@@ -206,9 +205,7 @@ class CompactionIterator {
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
       const SequenceNumber preserve_time_min_seqno = kMaxSequenceNumber,
-      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber,
-      HotspotManager* hotspot_manager = nullptr,
-      bool enable_gdct_compaction_drop = false);
+      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber);
 
   // Constructor with custom CompactionProxy, used for tests.
   CompactionIterator(
@@ -227,9 +224,7 @@ class CompactionIterator {
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
       const SequenceNumber preserve_time_min_seqno = kMaxSequenceNumber,
-      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber,
-      HotspotManager* hotspot_manager = nullptr,
-      bool enable_gdct_compaction_drop = false);
+      const SequenceNumber preclude_last_level_min_seqno = kMaxSequenceNumber);
 
   ~CompactionIterator();
 
@@ -377,8 +372,6 @@ class CompactionIterator {
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
   const CompactionFilter* compaction_filter_;
-  HotspotManager* hotspot_manager_;
-  const bool enable_gdct_compaction_drop_;
   const std::atomic<bool>* shutting_down_;
   const std::atomic<bool>& manual_compaction_canceled_;
   const bool bottommost_level_;
@@ -528,9 +521,6 @@ class CompactionIterator {
     // This is a best-effort facility, so memory_order_relaxed is sufficient.
     return manual_compaction_canceled_.load(std::memory_order_relaxed);
   }
-
-  bool IsGDCTCompactionDropEnabledForCF() const;
-  bool ShouldDropForGDCTCompaction() const;
 
   // Stores whether the current compaction iterator output
   // is a range tombstone start key.

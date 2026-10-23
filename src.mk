@@ -322,10 +322,6 @@ LIB_SOURCES =                                                   \
   utilities/wal_filter.cc                                       \
   utilities/write_batch_with_index/write_batch_with_index.cc    \
   utilities/write_batch_with_index/write_batch_with_index_internal.cc    \
-  delta/diag_log.cc                                                       \
-  delta/hotspot_manager.cc                                                \
-  delta/delta_cuid_collector.cc                                          \
-  delta/global_delete_count_table.cc                             \
   utilities/transactions/gaussdb/gaussdb_txn_db.cc              \
   utilities/transactions/gaussdb/gaussdb_txn.cc                 \
   utilities/transactions/gaussdb/gaussdb_utils.cc               \
@@ -340,6 +336,7 @@ LIB_SOURCES =                                                   \
   utilities/transactions/gaussdb/thread_cleanup.cc              \
   utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc        \
   utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc         \
+  utilities/transactions/gaussdb/gaussdb_ldb_helper.cc                      \
 
 ifeq (,$(shell $(CXX) -fsyntax-only -maltivec -xc /dev/null 2>&1))
 LIB_SOURCES_ASM =\
@@ -443,7 +440,6 @@ BENCH_MAIN_SOURCES =                                                    \
   db/range_del_aggregator_bench.cc                                      \
   memtable/memtablerep_bench.cc                                         \
   table/table_reader_bench.cc                                           \
-  tools/gdct_simulation_bench.cc                                        \
   tools/db_bench.cc                                                     \
   util/filter_bench.cc                                                  \
   utilities/persistent_cache/persistent_cache_bench.cc                  \
@@ -625,9 +621,10 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/cassandra/cassandra_serialize_test.cc                       \
   utilities/checkpoint/checkpoint_test.cc                               \
   utilities/table_backup/table_backup_test.cc                           \
+  utilities/table_backup/gaussdb_table_backup_test.cc                    \
   utilities/table_backup/table_backup_fault_test.cc                     \
   utilities/table_backup/table_backup_crash_test.cc                     \
-  tools/gdct_simulation_backup_coordinator_test.cc                       \
+  tools/table_backup_simulation_coordinator_test.cc                      \
   utilities/env_timed_test.cc                                           \
   utilities/memory/memory_test.cc                                       \
   utilities/merge_operators/string_append/stringappend_test.cc          \
@@ -642,9 +639,6 @@ TEST_MAIN_SOURCES =                                                     \
   utilities/transactions/optimistic_transaction_test.cc                 \
   utilities/transactions/lock/range/range_locking_test.cc               \
   utilities/transactions/transaction_test.cc                            \
-  delta/delta_cuid_collector_test.cc                                    \
-  delta/global_delete_count_table_test.cc                               \
-  delta/gdct_txn_test.cc                                                 \
   utilities/transactions/lock/point/point_lock_manager_test.cc          \
   utilities/transactions/write_prepared_transaction_test.cc             \
   utilities/transactions/write_unprepared_transaction_test.cc           \

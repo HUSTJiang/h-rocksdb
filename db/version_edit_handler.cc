@@ -311,9 +311,6 @@ Status VersionEditHandler::OnNonCfOperation(VersionEdit& edit,
       if (s.ok()) {
         s = builder_iter->second->version_builder()->Apply(&edit);
       }
-      if (s.ok()) {
-        s = tmp_cfd->ApplyGDCTManifestRecords(edit);
-      }
     }
     *cfd = tmp_cfd;
   }

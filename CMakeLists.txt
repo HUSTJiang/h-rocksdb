@@ -751,10 +751,6 @@ set(SOURCES
         db/write_controller.cc
         db/write_stall_stats.cc
         db/write_thread.cc
-        delta/diag_log.cc
-        delta/hotspot_manager.cc
-        delta/delta_cuid_collector.cc
-        delta/global_delete_count_table.cc
         env/composite_env.cc
         env/env.cc
         env/env_chroot.cc
@@ -991,7 +987,8 @@ set(SOURCES
         utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
         utilities/transactions/gaussdb/backup/backup_manifest_applyer.cc
         utilities/transactions/gaussdb/backup/backup_manifest_handler.cc
-        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc)
+        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+        utilities/transactions/gaussdb/gaussdb_ldb_helper.cc)
 
 list(APPEND SOURCES
   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc
@@ -1469,7 +1466,7 @@ if(WITH_TESTS)
         trace_replay/io_tracer_test.cc
         tools/block_cache_analyzer/block_cache_trace_analyzer_test.cc
         tools/io_tracer_parser_test.cc
-        tools/gdct_simulation_backup_coordinator_test.cc
+        tools/table_backup_simulation_coordinator_test.cc
         tools/ldb_cmd_test.cc
         tools/reduce_levels_test.cc
         tools/sst_dump_test.cc
@@ -1504,6 +1501,7 @@ if(WITH_TESTS)
         utilities/cassandra/cassandra_serialize_test.cc
         utilities/checkpoint/checkpoint_test.cc
         utilities/table_backup/table_backup_test.cc
+        utilities/table_backup/gaussdb_table_backup_test.cc
         utilities/table_backup/table_backup_fault_test.cc
         utilities/table_backup/table_backup_crash_test.cc
         utilities/env_timed_test.cc
@@ -1519,9 +1517,6 @@ if(WITH_TESTS)
         utilities/table_properties_collectors/compact_on_deletion_collector_test.cc
         utilities/transactions/optimistic_transaction_test.cc
         utilities/transactions/transaction_test.cc
-        delta/delta_cuid_collector_test.cc
-        delta/global_delete_count_table_test.cc
-        delta/gdct_txn_test.cc
         utilities/transactions/lock/point/point_lock_manager_test.cc
         utilities/transactions/write_committed_transaction_ts_test.cc
         utilities/transactions/write_prepared_transaction_test.cc
@@ -1560,6 +1555,10 @@ if(WITH_TESTS)
   foreach(sourcefile ${TESTS})
       get_filename_component(exename ${sourcefile} NAME_WE)
       add_executable(${exename}${ARTIFACT_SUFFIX} ${sourcefile})
+      if("${exename}" STREQUAL "gaussdb_table_backup_test")
+        target_sources(${exename}${ARTIFACT_SUFFIX} PRIVATE
+          tools/table_backup_simulation.cc)
+      endif()
       set_target_properties(${exename}${ARTIFACT_SUFFIX}
         PROPERTIES EXCLUDE_FROM_DEFAULT_BUILD_RELEASE 1
         EXCLUDE_FROM_DEFAULT_BUILD_MINRELEASE 1
@@ -1599,12 +1598,6 @@ if(WITH_BENCHMARK_TOOLS)
     tools/db_bench.cc
     tools/db_bench_tool.cc)
   target_link_libraries(db_bench${ARTIFACT_SUFFIX}
-    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
-
-  add_executable(gdct_simulation_bench${ARTIFACT_SUFFIX}
-    tools/gdct_simulation_bench.cc
-    tools/gdct_simulation_backup.cc)
-  target_link_libraries(gdct_simulation_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
   add_executable(cache_bench${ARTIFACT_SUFFIX}

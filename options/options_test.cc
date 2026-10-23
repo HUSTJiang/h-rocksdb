@@ -618,34 +618,6 @@ TEST_F(OptionsTest, GetColumnFamilyOptionsFromStringTest) {
             0.5);
 }
 
-TEST_F(OptionsTest, DeltaOptionsCanBeParsedAndCopied) {
-  ColumnFamilyOptions base_options;
-  ColumnFamilyOptions parsed_options;
-  ConfigOptions config_options;
-  config_options.input_strings_escaped = false;
-  config_options.ignore_unknown_options = false;
-
-  ASSERT_OK(GetColumnFamilyOptionsFromString(
-      config_options, base_options,
-      "delta_options={enable_gdct=false;"
-      "enable_gdct_delete_fast_path=false;"
-      "sharding_count=64;"
-      "gdct_manifest_group_commit_records=16;"
-      "l0_target_tables_per_partition=48;}",
-      &parsed_options));
-
-  EXPECT_FALSE(parsed_options.delta_options.enable_gdct);
-  EXPECT_FALSE(parsed_options.delta_options.enable_gdct_delete_fast_path);
-  EXPECT_EQ(parsed_options.delta_options.sharding_count, 64U);
-  EXPECT_EQ(parsed_options.delta_options.gdct_manifest_group_commit_records,
-            16U);
-  EXPECT_EQ(parsed_options.delta_options.l0_target_tables_per_partition,
-            48U);
-
-  ImmutableCFOptions immutable_options(parsed_options);
-  EXPECT_EQ(immutable_options.delta_options, parsed_options.delta_options);
-}
-
 TEST_F(OptionsTest, CompressionOptionsFromString) {
   ColumnFamilyOptions base_cf_opt;
   ColumnFamilyOptions new_cf_opt;

@@ -60,7 +60,6 @@
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
-#include "delta/hotspot_manager.h"
 #include "db/flush_scheduler.h"
 #include "db/kv_checksum.h"
 #include "db/memtable.h"
@@ -2092,18 +2091,6 @@ class MemTableInserter : public WriteBatch::Handler {
 
   SequenceNumber sequence() const { return sequence_; }
 
-  void LogData(const Slice& blob) override {
-    if (recovering_log_number_ == 0 || db_ == nullptr) {
-      return;
-    }
-    if (auto* hotspot_mgr = db_->GetHotspotManager()) {
-      const SequenceNumber fallback_publish_lsn =
-          sequence_ == 0 ? 0 : sequence_ - 1;
-      hotspot_mgr->ApplyBarrierLogData(db_, blob, fallback_publish_lsn)
-          .PermitUncheckedError();
-    }
-  }
-
   void PostProcess() {
     assert(concurrent_memtable_writes_);
     // If post info was not created there is nothing
@@ -2131,11 +2118,11 @@ class MemTableInserter : public WriteBatch::Handler {
       return false;
     }
     if (recovering_log_number_ != 0 &&
-        recovering_log_number_ < cf_mems_->GetLogNumber()) {
+        recovering_log_number_ <= cf_mems_->GetLogNumber()) {
       // This is true only in recovery environment (recovering_log_number_ is
       // always 0 in
       // non-recovery, regular write code-path)
-      // * If recovering_log_number_ < cf_mems_->GetLogNumber(), this means that
+      // * If recovering_log_number_ <= cf_mems_->GetLogNumber(), this means that
       // column family already contains updates from this log. We can't apply
       // updates twice because of update-in-place or merge workloads -- ignore
       // the update
@@ -2180,12 +2167,24 @@ class MemTableInserter : public WriteBatch::Handler {
       } else if (ret_status.ok()) {
         MaybeAdvanceSeq(false /* batch_boundary */);
       }
+      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+        "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
+        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
+        cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(), recovering_log_number_);
       return ret_status;
     }
     assert(ret_status.ok());
 
     MemTable* mem = cf_mems_->GetMemTable();
     auto* moptions = mem->GetImmutableMemTableOptions();
+
+    if (recovering_log_number_ != 0) {
+      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+        "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
+        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), mem->GetID(),
+        cf_mems_->GetLogNumber(), mem->GetNextLogNumber(), recovering_log_number_);
+    }
+
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);
@@ -2400,17 +2399,6 @@ class MemTableInserter : public WriteBatch::Handler {
     }
 
     ColumnFamilyData* cfd = cf_mems_->current();
-    if (db_ != nullptr && cfd != nullptr) {
-      if (auto* hotspot_mgr = db_->GetHotspotManager();
-          hotspot_mgr != nullptr &&
-          hotspot_mgr->IsDeltaColumnFamily(cfd->GetName())) {
-        Status s = hotspot_mgr->InterceptDelete(key);
-        if (s.ok()) {
-          MaybeAdvanceSeq();
-          return Status::OK();
-        }
-      }
-    }
     assert(!cfd || cfd->user_comparator());
     const size_t ts_sz = (cfd && cfd->user_comparator())
                              ? cfd->user_comparator()->timestamp_size()

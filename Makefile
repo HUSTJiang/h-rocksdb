@@ -627,7 +627,7 @@ STRESS_OBJECTS =  $(patsubst %.cc, $(OBJ_DIR)/%.o, $(STRESS_LIB_SOURCES))
 # Exclude build_version.cc -- a generated source file -- from all sources.  Not needed for dependencies
 ALL_SOURCES  = $(filter-out util/build_version.cc, $(LIB_SOURCES)) $(TEST_LIB_SOURCES) $(MOCK_LIB_SOURCES) $(GTEST_DIR)/gtest/gtest-all.cc
 ALL_SOURCES += $(TOOL_LIB_SOURCES) $(BENCH_LIB_SOURCES) $(CACHE_BENCH_LIB_SOURCES) $(ANALYZER_LIB_SOURCES) $(STRESS_LIB_SOURCES)
-ALL_SOURCES += tools/gdct_simulation_backup.cc
+ALL_SOURCES += tools/table_backup_simulation.cc
 ALL_SOURCES += $(TEST_MAIN_SOURCES) $(TOOL_MAIN_SOURCES) $(BENCH_MAIN_SOURCES)
 ALL_SOURCES += $(ROCKSDB_PLUGIN_SOURCES) $(ROCKSDB_PLUGIN_TESTS)
 
@@ -1308,12 +1308,6 @@ librocksdb_env_basic_test.a: $(OBJ_DIR)/env/env_basic_test.o $(LIB_OBJECTS) $(TE
 db_bench: $(OBJ_DIR)/tools/db_bench.o $(BENCH_OBJECTS) $(TESTUTIL) $(LIBRARY)
 	$(AM_LINK)
 
-gdct_simulation_bench: $(OBJ_DIR)/tools/gdct_simulation_bench.o $(OBJ_DIR)/tools/gdct_simulation_backup.o $(LIBRARY)
-	$(AM_LINK)
-
-gdct_simulation_backup_coordinator_test: $(OBJ_DIR)/tools/gdct_simulation_backup_coordinator_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
 trace_analyzer: $(OBJ_DIR)/tools/trace_analyzer.o $(ANALYZE_OBJECTS) $(TOOLS_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
@@ -1595,6 +1589,12 @@ checkpoint_test: $(OBJ_DIR)/utilities/checkpoint/checkpoint_test.o $(TEST_LIBRAR
 table_backup_test: $(OBJ_DIR)/utilities/table_backup/table_backup_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
+gaussdb_table_backup_test: $(OBJ_DIR)/utilities/table_backup/gaussdb_table_backup_test.o $(OBJ_DIR)/tools/table_backup_simulation.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
+table_backup_simulation_coordinator_test: $(OBJ_DIR)/tools/table_backup_simulation_coordinator_test.o $(TEST_LIBRARY) $(LIBRARY)
+	$(AM_LINK)
+
 table_backup_fault_test: $(OBJ_DIR)/utilities/table_backup/table_backup_fault_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
@@ -1845,15 +1845,6 @@ point_lock_manager_test: utilities/transactions/lock/point/point_lock_manager_te
 	$(AM_LINK)
 
 transaction_test: $(OBJ_DIR)/utilities/transactions/transaction_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
-delta_cuid_collector_test: $(OBJ_DIR)/delta/delta_cuid_collector_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
-global_delete_count_table_test: $(OBJ_DIR)/delta/global_delete_count_table_test.o $(TEST_LIBRARY) $(LIBRARY)
-	$(AM_LINK)
-
-gdct_txn_test: $(OBJ_DIR)/delta/gdct_txn_test.o $(TEST_LIBRARY) $(LIBRARY)
 	$(AM_LINK)
 
 write_committed_transaction_ts_test: $(OBJ_DIR)/utilities/transactions/write_committed_transaction_ts_test.o $(TEST_LIBRARY) $(LIBRARY)

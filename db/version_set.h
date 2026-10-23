@@ -56,13 +56,13 @@
 #include "port/port.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
-#include "rocksdb/gaussdb/xlog.h"
 #include "table/get_context.h"
 #include "table/multiget_context.h"
 #include "trace_replay/block_cache_tracer.h"
 #include "util/autovector.h"
 #include "util/coro_utils.h"
 #include "util/hash_containers.h"
+#include "rocksdb/gaussdb/xlog.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -197,12 +197,11 @@ class VersionStorageInfo {
   // REQUIRES: db_mutex held!!
   // TODO find a better way to pass compaction_options_fifo.
   void ComputeCompactionScore(const ImmutableOptions& immutable_options,
-                              const MutableCFOptions& mutable_cf_options,
-                              bool is_delta_cf = false);
+                              const MutableCFOptions& mutable_cf_options);
 
   // Estimate est_comp_needed_bytes_
-  void EstimateCompactionBytesNeeded(const MutableCFOptions& mutable_cf_options,
-                                     bool is_delta_cf = false);
+  void EstimateCompactionBytesNeeded(
+      const MutableCFOptions& mutable_cf_options);
 
   // This computes files_marked_for_compaction_ and is called by
   // ComputeCompactionScore()
@@ -338,25 +337,6 @@ class VersionStorageInfo {
     epoch_number_requirement_ = epoch_number_requirement;
   }
   void RecoverEpochNumbers(ColumnFamilyData* cfd);
-
-  bool HasDeltaL0PartitionSnapshot() const {
-    return has_delta_l0_partition_snapshot_;
-  }
-
-  const std::string& GetDeltaL0PartitionSnapshot() const {
-    assert(has_delta_l0_partition_snapshot_);
-    return delta_l0_partition_snapshot_;
-  }
-
-  void SetDeltaL0PartitionSnapshot(std::string snapshot) {
-    has_delta_l0_partition_snapshot_ = true;
-    delta_l0_partition_snapshot_ = std::move(snapshot);
-  }
-
-  void ClearDeltaL0PartitionSnapshot() {
-    has_delta_l0_partition_snapshot_ = false;
-    delta_l0_partition_snapshot_.clear();
-  }
 
   class FileLocation {
    public:
@@ -743,9 +723,6 @@ class VersionStorageInfo {
   // Compact cursors for round-robin compactions in each level
   std::vector<InternalKey> compact_cursor_;
 
-  bool has_delta_l0_partition_snapshot_ = false;
-  std::string delta_l0_partition_snapshot_;
-
   // the following are the sampled temporary stats.
   // the current accumulated size of sampled files.
   uint64_t accumulated_file_size_;
@@ -782,10 +759,6 @@ class VersionStorageInfo {
 struct ObsoleteFileInfo {
   FileMetaData* metadata;
   std::string path;
-  // GDCT file refs remain live until the obsolete SST is physically removed.
-  std::string column_family_name;
-  std::string gdct_cuid_blob;
-  bool is_delta_cf = false;
   // If true, the FileMataData should be destroyed but the file should
   // not be deleted. This is because another FileMetaData still references
   // the file, usually because the file is trivial moved so two FileMetadata
@@ -796,13 +769,9 @@ struct ObsoleteFileInfo {
       : metadata(nullptr), only_delete_metadata(false) {}
   ObsoleteFileInfo(FileMetaData* f, const std::string& file_path,
                    std::shared_ptr<CacheReservationManager>
-                       file_metadata_cache_res_mgr_arg = nullptr,
-                   bool is_delta_cf_arg = false,
-                   std::string column_family_name_arg = std::string())
+                       file_metadata_cache_res_mgr_arg = nullptr)
       : metadata(f),
         path(file_path),
-        column_family_name(std::move(column_family_name_arg)),
-        is_delta_cf(is_delta_cf_arg),
         only_delete_metadata(false),
         file_metadata_cache_res_mgr(file_metadata_cache_res_mgr_arg) {}
 
@@ -817,10 +786,6 @@ struct ObsoleteFileInfo {
     path = std::move(rhs.path);
     metadata = rhs.metadata;
     rhs.metadata = nullptr;
-    column_family_name = std::move(rhs.column_family_name);
-    gdct_cuid_blob = std::move(rhs.gdct_cuid_blob);
-    is_delta_cf = rhs.is_delta_cf;
-    rhs.is_delta_cf = false;
     file_metadata_cache_res_mgr = rhs.file_metadata_cache_res_mgr;
     rhs.file_metadata_cache_res_mgr = nullptr;
 
@@ -1266,10 +1231,6 @@ class VersionSet {
   // of their files (if missing)
   void RecoverEpochNumbers();
 
-  // Restore Delta L0 partition directories after MANIFEST replay has built
-  // the current VersionStorageInfo for each column family.
-  void RecoverDeltaL0PartitionDirectories();
-
   // Reads a manifest file and returns a list of column families in
   // column_families.
   static Status ListColumnFamilies(std::vector<std::string>* column_families,
@@ -1298,6 +1259,7 @@ class VersionSet {
   // printf contents (for debugging)
   Status DumpManifest(Options& options, std::string& manifestFileName,
                       bool verbose, bool hex = false, bool json = false);
+
 
   const std::string& DbSessionId() const { return db_session_id_; }
 
@@ -1328,8 +1290,7 @@ class VersionSet {
   void SetFileNumber(uint64_t file_number) {
     uint64_t current_number = next_file_number_.load();
     while (file_number > current_number &&
-           !next_file_number_.compare_exchange_strong(current_number,
-                                                      file_number));
+          !next_file_number_.compare_exchange_strong(current_number, file_number));
   }
 
   // Return the last sequence number.
@@ -1599,7 +1560,7 @@ class VersionSet {
 
   IOStatus WriteManifestLogToXlogIfNeeded(VersionEdit& edit,
                                           std::string& log_entry);
-  IOStatus AppendXlogLsnIfNeeded(VersionEdit& edit, std::string& log_entry);
+  IOStatus AppendXlogLsnIfNeeded(VersionEdit& edit, std::string &log_entry);
   IOStatus WriteNewManifestToXlog(const std::string& new_manifest_log_file_name,
                                   uint64_t new_manifest_log_file_number,
                                   size_t new_manifest_log_file_size);

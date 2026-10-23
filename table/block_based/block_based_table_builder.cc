@@ -926,7 +926,13 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
   if (IsValueType(value_type)) {
 #ifndef NDEBUG
     if (r->props.num_entries > r->props.num_range_deletions) {
-      assert(r->internal_comparator.Compare(key, Slice(r->last_key)) > 0);
+      int cmp_result = r->internal_comparator.Compare(key, Slice(r->last_key));
+      if (cmp_result <= 0) {
+        ParsedInternalKey parsed_cur, parsed_last;
+        ParseInternalKey(key, &parsed_cur, false);
+        ParseInternalKey(Slice(r->last_key), &parsed_last, false);
+        abort();
+      }
     }
 #endif  // !NDEBUG
 

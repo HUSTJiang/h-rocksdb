@@ -89,10 +89,9 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   Iterator* NewIterator(const ReadOptions& options,
                         ColumnFamilyHandle* column_family, GaussdbTxn* txn);
 
-  // Backup iterators deliberately use the transaction's RocksDB snapshot for
-  // every column family and never overlay the transaction write batch. This
-  // differs from the normal delta iterator, which scans to the latest physical
-  // sequence so a merge transaction can read its own flushed writes.
+  // Backup iterators use the transaction's fixed RocksDB snapshot and never
+  // overlay its write batch. The upstream ordinary iterator instead uses the
+  // latest physical sequence plus a separate own-write command boundary.
   Iterator* NewBackupIterator(const ReadOptions& options,
                               ColumnFamilyHandle* column_family,
                               GaussdbTxn* txn,

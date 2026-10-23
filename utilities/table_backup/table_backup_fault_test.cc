@@ -41,7 +41,6 @@ class TableBackupFaultTest : public testing::TestWithParam<BackupIoFault> {
     EXPECT_OK(env_->CreateDirIfMissing(root_));
     options_.env = env_.get();
     options_.create_if_missing = true;
-    options_.delta_options.enable_gdct = false;
     EXPECT_OK(DB::Open(options_, root_ + "/source", &source_));
     EXPECT_OK(source_->Put(WriteOptions(), TestKey(11), "before"));
     EXPECT_OK(source_->Put(WriteOptions(), TestKey(22), "unselected"));

@@ -3,7 +3,7 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 
-#include "tools/gdct_simulation_backup.h"
+#include "tools/table_backup_simulation.h"
 
 #include <algorithm>
 #include <array>
@@ -211,14 +211,12 @@ ColumnFamilyOptions RestoreColumnFamilyOptions(const Options* source) {
   ColumnFamilyOptions result;
   if (source != nullptr) {
     // Copy format/interpretation requirements, not the source's transaction,
-    // compaction, XLOG, listener or GDCT maintenance configuration.
+    // compaction, XLOG or listener configuration.
     result.comparator = source->comparator;
     result.merge_operator = source->merge_operator;
     result.table_factory = source->table_factory;
   }
   result.disable_auto_compactions = true;
-  result.delta_options.enable_gdct = false;
-  result.delta_options.enable_l0_partition = false;
   return result;
 }
 
