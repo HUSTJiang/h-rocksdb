@@ -12,6 +12,7 @@
 #include "delta/delta_key.h"
 #include "memory/arena.h"
 #include "rocksdb/options.h"
+#include "test_util/sync_point.h"
 #include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -63,7 +64,7 @@ bool GDCTDeleteMemTable::Add(const Slice& user_key, SequenceNumber seq) {
     // Account for a typical balanced-tree node's links, color and alignment.
     memory_usage_ += sizeof(Groups::value_type) + 4 * sizeof(void*);
   }
-  auto& runs = inserted.first->second;
+  auto& runs = inserted.first->second.runs;
   auto next = std::lower_bound(
       runs.begin(), runs.end(), offset, [seq](const Run& run, uint32_t value) {
         return run.seq < seq || (run.seq == seq && run.last < value);
@@ -73,6 +74,7 @@ bool GDCTDeleteMemTable::Add(const Slice& user_key, SequenceNumber seq) {
   if (same_next_seq && next->first <= offset) {
     return false;
   }
+  PreserveGroup(key, &inserted.first->second);
   if (!same_previous_seq && !same_next_seq) {
     ++num_groups_;
   }
@@ -113,7 +115,7 @@ bool GDCTDeleteMemTable::Contains(const Slice& user_key,
       DecodeDeltaBigEndian32(user_key.data() + kDeltaBinaryKeyOffsetOffset);
   std::shared_lock<std::shared_mutex> lock(mutex_);
   auto it = groups_.find(key);
-  return it != groups_.end() && HasOffset(it->second, seq, offset);
+  return it != groups_.end() && HasOffset(it->second.runs, seq, offset);
 }
 
 std::vector<SequenceNumber> GDCTDeleteMemTable::GetSequences(
@@ -128,7 +130,7 @@ std::vector<SequenceNumber> GDCTDeleteMemTable::GetSequences(
   if (group == groups_.end()) {
     return result;
   }
-  const auto& runs = group->second;
+  const auto& runs = group->second.runs;
   auto it = std::upper_bound(
       runs.begin(), runs.end(), max_seq,
       [](SequenceNumber seq, const Run& run) { return seq < run.seq; });
@@ -143,7 +145,7 @@ std::vector<SequenceNumber> GDCTDeleteMemTable::GetSequences(
 
 size_t GDCTDeleteMemTable::ApproximateMemoryUsage() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  return memory_usage_;
+  return memory_usage_ + history_memory_usage_;
 }
 
 uint64_t GDCTDeleteMemTable::NumEntries() const {
@@ -181,10 +183,84 @@ uint64_t GDCTDeleteMemTable::NumRuns() const {
 SequenceNumber GDCTDeleteMemTable::MinSequenceNumber() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   SequenceNumber minimum = min_sequence_;
-  for (const auto& reader : iterator_min_sequences_) {
+  for (const auto& reader : iterator_snapshots_) {
     minimum = std::min(minimum, reader.second);
   }
   return minimum;
+}
+
+void GDCTDeleteMemTable::PreserveGroup(const GroupKey& key, Group* group) {
+  if (iterator_snapshots_.empty()) return;
+  const uint64_t newest_reader = iterator_snapshots_.rbegin()->first;
+  if (group->preserved_epoch >= newest_reader) return;
+  group->preserved_epoch = snapshot_epoch_;
+  auto inserted = history_.try_emplace(key);
+  auto& versions = inserted.first->second;
+  if (!versions.empty() && versions.back().epoch >= newest_reader) return;
+  if (inserted.second) {
+    history_memory_usage_ +=
+        sizeof(GroupHistory::value_type) + 4 * sizeof(void*);
+  }
+  // A long-lived reader must not retain every intervening version generated
+  // by short-lived readers. Keep only intervals containing an active epoch.
+  uint64_t previous_epoch = 0;
+  for (auto version = versions.begin(); version != versions.end();) {
+    const auto reader = iterator_snapshots_.upper_bound(previous_epoch);
+    previous_epoch = version->epoch;
+    auto candidate = version++;
+    if (reader == iterator_snapshots_.end() ||
+        reader->first > candidate->epoch) {
+      EraseHistoryVersion(&versions, candidate);
+    }
+  }
+  // Use the monotonic epoch counter here even if the newest reader has just
+  // disappeared, preserving the ordering required by TrimHistory().
+  history_order_.emplace_back(snapshot_epoch_, key);
+  versions.push_back(HistoricalGroup{snapshot_epoch_, group->runs,
+                                     std::prev(history_order_.end())});
+  history_memory_usage_ += sizeof(HistoricalGroup) + 2 * sizeof(void*) +
+                           sizeof(HistoryOrder::value_type) +
+                           2 * sizeof(void*) +
+                           versions.back().runs.capacity() * sizeof(Run);
+}
+
+void GDCTDeleteMemTable::EraseHistoryVersion(
+    std::list<HistoricalGroup>* versions,
+    std::list<HistoricalGroup>::iterator version) const {
+  history_memory_usage_ -= sizeof(HistoricalGroup) + 2 * sizeof(void*) +
+                           sizeof(HistoryOrder::value_type) +
+                           2 * sizeof(void*) +
+                           version->runs.capacity() * sizeof(Run);
+  history_order_.erase(version->order);
+  versions->erase(version);
+}
+
+void GDCTDeleteMemTable::TrimHistory(GroupHistory* retired,
+                                     HistoryOrder* retired_order) const {
+  if (!history_order_.empty() &&
+      (iterator_snapshots_.empty() ||
+       history_order_.back().first < iterator_snapshots_.begin()->first)) {
+    // Releasing the last old view can retire a large index. Detach it in
+    // constant time so its allocations are freed outside the writer lock.
+    retired->swap(history_);
+    retired_order->swap(history_order_);
+    history_memory_usage_ = 0;
+    return;
+  }
+  while (!history_order_.empty() &&
+         (iterator_snapshots_.empty() ||
+          history_order_.front().first < iterator_snapshots_.begin()->first)) {
+    auto found = history_.find(history_order_.front().second);
+    assert(found != history_.end());
+    auto& versions = found->second;
+    assert(versions.front().epoch == history_order_.front().first);
+    EraseHistoryVersion(&versions, versions.begin());
+    if (versions.empty()) {
+      history_memory_usage_ -=
+          sizeof(GroupHistory::value_type) + 4 * sizeof(void*);
+      history_.erase(found);
+    }
+  }
 }
 
 void GDCTDeleteMemTable::EncodeTo(std::string* dst) const {
@@ -199,9 +275,9 @@ void GDCTDeleteMemTable::EncodeGroups(const Groups& groups, std::string* dst) {
     dst->append(reinterpret_cast<const char*>(group.first.prefix.data()), 16);
     PutVarint64(dst, group.first.eventseq);
     PutVarint32(dst, group.first.offset_bucket);
-    PutVarint64(dst, group.second.size());
+    PutVarint64(dst, group.second.runs.size());
     SequenceNumber previous_seq = 0;
-    for (const auto& run : group.second) {
+    for (const auto& run : group.second.runs) {
       PutVarint64(dst, run.seq - previous_seq);
       dst->push_back(static_cast<char>(run.first & 255));
       dst->push_back(static_cast<char>(run.last - run.first));
@@ -220,9 +296,9 @@ uint64_t GDCTDeleteMemTable::EncodeSelected(
     for (const auto& group : groups_) {
       const Slice prefix(
           reinterpret_cast<const char*>(group.first.prefix.data()), 16);
-      for (const auto& run : group.second) {
+      for (const auto& run : group.second.runs) {
         if (select(prefix, run.seq)) {
-          selected[group.first].push_back(run);
+          selected[group.first].runs.push_back(run);
           count += uint64_t{run.last} - run.first + 1;
         }
       }
@@ -241,9 +317,9 @@ Status GDCTDeleteMemTable::ApplyErased(const Slice& encoded) {
     auto existing = groups_.find(group.first);
     if (existing == groups_.end()) continue;
     std::vector<Run> remaining;
-    const auto& removed = group.second;
+    const auto& removed = group.second.runs;
     size_t first_candidate = 0;
-    for (const auto& run : existing->second) {
+    for (const auto& run : existing->second.runs) {
       while (first_candidate < removed.size() &&
              (removed[first_candidate].seq < run.seq ||
               (removed[first_candidate].seq == run.seq &&
@@ -266,10 +342,11 @@ Status GDCTDeleteMemTable::ApplyErased(const Slice& encoded) {
             Run{run.seq, static_cast<uint32_t>(first), run.last});
       }
     }
+    PreserveGroup(existing->first, &existing->second);
     if (remaining.empty()) {
       groups_.erase(existing);
     } else {
-      existing->second.swap(remaining);
+      existing->second.runs.swap(remaining);
     }
   }
   // Recompute accounting after subtraction, releasing empty tree nodes and
@@ -281,10 +358,10 @@ Status GDCTDeleteMemTable::ApplyErased(const Slice& encoded) {
   memory_usage_ = sizeof(*this);
   for (const auto& group : groups_) {
     memory_usage_ += sizeof(Groups::value_type) + 4 * sizeof(void*) +
-                     group.second.capacity() * sizeof(Run);
+                     group.second.runs.capacity() * sizeof(Run);
     SequenceNumber previous = kMaxSequenceNumber;
-    for (size_t i = 0; i < group.second.size(); ++i) {
-      const auto& run = group.second[i];
+    for (size_t i = 0; i < group.second.runs.size(); ++i) {
+      const auto& run = group.second.runs[i];
       if (i == 0 || run.seq != previous) ++num_groups_;
       previous = run.seq;
       ++num_runs_;
@@ -355,7 +432,7 @@ Status GDCTDeleteMemTable::Decode(const Slice& encoded, Groups* groups,
       previous = run;
     }
     if (groups != nullptr) {
-      groups->emplace(key, std::move(runs));
+      groups->emplace(key, Group{std::move(runs), 0});
     }
     previous_key = key;
   }
@@ -390,7 +467,7 @@ Status GDCTDeleteMemTable::ValidateBatchEncoded(const Slice& encoded,
   if (!status.ok()) return status;
   uint64_t count = 0;
   for (const auto& group : decoded) {
-    for (const auto& run : group.second) {
+    for (const auto& run : group.second.runs) {
       if (run.seq != 0) {
         return Status::Corruption("nonzero GDCT batch sequence placeholder");
       }
@@ -414,7 +491,7 @@ Status GDCTDeleteMemTable::ApplyEncodedAtSequence(const Slice& encoded,
   }
   uint64_t count = 0;
   for (auto& group : decoded) {
-    for (auto& run : group.second) {
+    for (auto& run : group.second.runs) {
       if (run.seq != 0) {
         return Status::Corruption("nonzero GDCT batch sequence placeholder");
       }
@@ -436,8 +513,8 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
     for (const auto& group : decoded) {
       auto existing = groups_.find(group.first);
       if (existing == groups_.end()) continue;
-      for (const auto& run : group.second) {
-        const auto& old = existing->second;
+      for (const auto& run : group.second.runs) {
+        const auto& old = existing->second.runs;
         auto next = std::lower_bound(
             old.begin(), old.end(), run, [](const Run& a, const Run& b) {
               return a.seq < b.seq || (a.seq == b.seq && a.last < b.first);
@@ -466,7 +543,8 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
   };
   for (auto& group : decoded) {
     auto inserted = groups_.try_emplace(group.first);
-    auto& old = inserted.first->second;
+    auto& old = inserted.first->second.runs;
+    PreserveGroup(group.first, &inserted.first->second);
     if (inserted.second) {
       memory_usage_ += sizeof(Groups::value_type) + 4 * sizeof(void*);
     }
@@ -475,9 +553,10 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
     num_runs_ -= old.size();
     memory_usage_ -= old.capacity() * sizeof(Run);
     std::vector<Run> combined;
-    combined.reserve(old.size() + group.second.size());
-    std::merge(old.begin(), old.end(), group.second.begin(), group.second.end(),
-               std::back_inserter(combined), [](const Run& a, const Run& b) {
+    combined.reserve(old.size() + group.second.runs.size());
+    std::merge(old.begin(), old.end(), group.second.runs.begin(),
+               group.second.runs.end(), std::back_inserter(combined),
+               [](const Run& a, const Run& b) {
                  return a.seq < b.seq || (a.seq == b.seq && a.first < b.first);
                });
     size_t kept = 0;
@@ -520,7 +599,7 @@ uint64_t GDCTDeleteMemTable::ApproximateNumEntries(
       encoded[kDeltaBinaryKeyUdseqOffset + i] = static_cast<char>(
           group.first.eventseq >> (8 * (sizeof(group.first.eventseq) - i - 1)));
     }
-    for (const Run& run : group.second) {
+    for (const Run& run : group.second.runs) {
       EncodeFixed64(encoded.data() + kDeltaBinaryKeySize,
                     PackSequenceAndType(run.seq, kTypeDeletion));
       const auto compare_at = [&](uint32_t offset, const Slice& target) {
@@ -570,8 +649,11 @@ class GDCTDeleteMemTableIterator final : public InternalIterator {
         upper_bound_(read_options.iterate_upper_bound) {}
 
   ~GDCTDeleteMemTableIterator() override {
+    GDCTDeleteMemTable::GroupHistory retired;
+    GDCTDeleteMemTable::HistoryOrder retired_order;
     std::unique_lock<std::shared_mutex> lock(table_->mutex_);
-    table_->iterator_min_sequences_.erase(this);
+    table_->iterator_snapshots_.erase(epoch_);
+    table_->TrimHistory(&retired, &retired_order);
   }
 
   bool Valid() const override { return !heap_.empty(); }
@@ -579,27 +661,27 @@ class GDCTDeleteMemTableIterator final : public InternalIterator {
   void SeekToFirst() override {
     Refresh();
     reverse_ = false;
-    PositionAtEnd();
+    if (LoadBucket(nullptr, false)) PositionAtEnd();
   }
 
   void SeekToLast() override {
     Refresh();
     reverse_ = true;
-    PositionAtEnd();
+    if (LoadBucket(nullptr, false)) PositionAtEnd();
   }
 
   void Seek(const Slice& target) override {
     const std::string saved_target = target.ToString();
     Refresh();
     reverse_ = false;
-    Position(saved_target);
+    SeekInView(saved_target);
   }
 
   void SeekForPrev(const Slice& target) override {
     const std::string saved_target = target.ToString();
     Refresh();
     reverse_ = true;
-    Position(saved_target);
+    SeekInView(saved_target);
   }
 
   void Next() override {
@@ -706,46 +788,157 @@ class GDCTDeleteMemTableIterator final : public InternalIterator {
   }
 
   void Refresh() {
+    GDCTDeleteMemTable::GroupHistory retired;
+    GDCTDeleteMemTable::HistoryOrder retired_order;
     heap_.clear();
     groups_.clear();
     snapshots_.clear();
-    {
-      std::unique_lock<std::shared_mutex> lock(table_->mutex_);
-      table_->iterator_min_sequences_[this] = table_->min_sequence_;
-      if (lower_bound_ == nullptr && upper_bound_ == nullptr) {
-        groups_.reserve(table_->num_groups_);
-        snapshots_.reserve(table_->groups_.size());
-      }
-      // Group ordering starts with the complete db/table/CU namespace. A
-      // short bytewise bound is extended with zeros to its smallest possible
-      // namespace. Longer bounds retain the boundary namespace so that no
-      // offset or eventseq inside it can be lost.
-      GroupKey lower{}, upper{};
-      if (lower_bound_ != nullptr && !lower_bound_->empty()) {
-        std::memcpy(lower.prefix.data(), lower_bound_->data(),
-                    std::min(lower.prefix.size(), lower_bound_->size()));
-      }
-      if (upper_bound_ != nullptr && !upper_bound_->empty()) {
-        std::memcpy(upper.prefix.data(), upper_bound_->data(),
-                    std::min(upper.prefix.size(), upper_bound_->size()));
-      }
-      const bool include_upper_namespace =
-          upper_bound_ != nullptr && upper_bound_->size() > upper.prefix.size();
-      auto group = lower_bound_ == nullptr
-                       ? table_->groups_.begin()
-                       : table_->groups_.lower_bound(lower);
-      for (; group != table_->groups_.end(); ++group) {
-        if (upper_bound_ != nullptr &&
-            (include_upper_namespace ? upper.prefix < group->first.prefix
-                                     : !(group->first.prefix < upper.prefix))) {
-          break;
-        }
-        snapshots_.push_back(SnapshotGroup{group->first, group->second});
-      }
+    // Bounds can change before a reseek. As before, retain the complete
+    // boundary namespaces; the outer read iterator enforces exact bounds.
+    lower_ = GroupKey{};
+    upper_ = GroupKey{};
+    has_lower_ = lower_bound_ != nullptr;
+    has_upper_ = upper_bound_ != nullptr;
+    if (has_lower_ && !lower_bound_->empty()) {
+      std::memcpy(lower_.prefix.data(), lower_bound_->data(),
+                  std::min(lower_.prefix.size(), lower_bound_->size()));
     }
-    // Copy each physical bucket once, then represent each sequence's slice
-    // with indices. Frequent small flushes no longer allocate one vector per
-    // deletion sequence when a reader creates or reseeks an iterator.
+    if (has_upper_ && !upper_bound_->empty()) {
+      std::memcpy(upper_.prefix.data(), upper_bound_->data(),
+                  std::min(upper_.prefix.size(), upper_bound_->size()));
+    }
+    include_upper_ = has_upper_ && upper_bound_->size() > upper_.prefix.size();
+    std::unique_lock<std::shared_mutex> lock(table_->mutex_);
+    table_->iterator_snapshots_.erase(epoch_);
+    epoch_ = ++table_->snapshot_epoch_;
+    assert(epoch_ != 0);
+    table_->iterator_snapshots_.emplace(epoch_, table_->min_sequence_);
+    table_->TrimHistory(&retired, &retired_order);
+    has_view_ = !table_->groups_.empty();
+    if (has_view_) {
+      view_first_ = table_->groups_.begin()->first;
+      view_first_.eventseq = 0;
+      view_last_ = table_->groups_.rbegin()->first;
+      view_last_.eventseq = std::numeric_limits<uint64_t>::max();
+    }
+  }
+
+  static bool SameBucket(const GroupKey& a, const GroupKey& b) {
+    return a.prefix == b.prefix && a.offset_bucket == b.offset_bucket;
+  }
+
+  bool InBounds(const GroupKey& key) const {
+    return !(key < view_first_) && !(view_last_ < key) &&
+           (!has_lower_ || !(key.prefix < lower_.prefix)) &&
+           (!has_upper_ || (include_upper_ ? !(upper_.prefix < key.prefix)
+                                           : key.prefix < upper_.prefix));
+  }
+
+  // Load one ordered (namespace, 256-offset) bucket. Event sequences and
+  // deletion LSNs within it still need a merge heap, but unrelated CUs never
+  // enter that heap. History supplies groups removed or changed after Seek.
+  bool LoadBucket(const GroupKey* target, bool exclusive) {
+    GroupKey search = target == nullptr ? GroupKey{} : *target;
+    bool has_search = target != nullptr;
+    heap_.clear();
+    groups_.clear();
+    snapshots_.clear();
+    if (!has_view_) return false;
+    for (;;) {
+      search.eventseq =
+          (reverse_ != exclusive) ? std::numeric_limits<uint64_t>::max() : 0;
+      // Do not chase new buckets outside the original view or history kept
+      // solely for older readers. This also bounds a scan under append load.
+      if (!has_search ||
+          (reverse_ ? view_last_ < search : search < view_first_)) {
+        search = reverse_ ? view_last_ : view_first_;
+        has_search = true;
+        exclusive = false;
+      }
+      if (!reverse_ && has_lower_ && (!has_search || search < lower_)) {
+        search = lower_;
+        has_search = true;
+        exclusive = false;
+      } else if (reverse_ && has_upper_) {
+        GroupKey limit = upper_;
+        if (include_upper_) {
+          limit.offset_bucket = std::numeric_limits<uint32_t>::max() >> 8;
+          limit.eventseq = std::numeric_limits<uint64_t>::max();
+        }
+        if (!has_search || limit < search ||
+            (!include_upper_ && !(search < limit))) {
+          search = limit;
+          has_search = true;
+          exclusive = !include_upper_;
+        }
+      }
+      {
+        std::shared_lock<std::shared_mutex> lock(table_->mutex_);
+        const auto candidate = [&](const auto& index) {
+          if (!reverse_) {
+            return !has_search ? index.begin()
+                               : (exclusive ? index.upper_bound(search)
+                                            : index.lower_bound(search));
+          }
+          auto it = !has_search ? index.end()
+                                : (exclusive ? index.lower_bound(search)
+                                             : index.upper_bound(search));
+          return it == index.begin() ? index.end() : std::prev(it);
+        };
+        const auto live = candidate(table_->groups_);
+        const auto old = candidate(table_->history_);
+        if (live == table_->groups_.end() && old == table_->history_.end()) {
+          return false;
+        }
+        if (old == table_->history_.end()) {
+          bucket_ = live->first;
+        } else if (live == table_->groups_.end()) {
+          bucket_ = old->first;
+        } else {
+          const bool live_first = live->first < old->first;
+          bucket_ =
+              (reverse_ ? !live_first : live_first) ? live->first : old->first;
+        }
+        bucket_.eventseq = 0;
+        if (!InBounds(bucket_)) return false;
+        auto current = table_->groups_.lower_bound(bucket_);
+        auto historical = table_->history_.lower_bound(bucket_);
+        for (;;) {
+          const bool has_current = current != table_->groups_.end() &&
+                                   SameBucket(current->first, bucket_);
+          const bool has_old = historical != table_->history_.end() &&
+                               SameBucket(historical->first, bucket_);
+          if (!has_current && !has_old) break;
+          const GroupKey key =
+              has_current && (!has_old || current->first < historical->first)
+                  ? current->first
+                  : historical->first;
+          const std::vector<Run>* runs = nullptr;
+          if (has_current && !(key < current->first)) {
+            runs = &current->second.runs;
+            ++current;
+          }
+          if (has_old && !(key < historical->first)) {
+            for (const auto& version : historical->second) {
+              if (version.epoch >= epoch_) {
+                runs = &version.runs;
+                break;
+              }
+            }
+            ++historical;
+          }
+          if (runs != nullptr && !runs->empty()) {
+            snapshots_.push_back(SnapshotGroup{key, *runs});
+          }
+        }
+      }
+      if (!snapshots_.empty()) break;
+      // This bucket was inserted after our snapshot or only older readers
+      // need its history. Continue without changing the captured view.
+      search = bucket_;
+      has_search = true;
+      exclusive = true;
+    }
     for (size_t i = 0; i < snapshots_.size(); ++i) {
       const auto& runs = snapshots_[i].runs;
       auto first = runs.begin();
@@ -758,6 +951,27 @@ class GDCTDeleteMemTableIterator final : public InternalIterator {
             static_cast<size_t>(last - runs.begin()), 0, 0});
         first = last;
       }
+    }
+    size_t copied_groups = snapshots_.size();
+    TEST_SYNC_POINT_CALLBACK(
+        "GDCTDeleteMemTableIterator::LoadBucket:CopiedGroups", &copied_groups);
+    return true;
+  }
+
+  void SeekInView(const Slice& target) {
+    const Slice user_key = ExtractUserKey(target);
+    // Zero padding also handles Seek to a short db/table/CU prefix. Position
+    // performs the exact internal-key comparison inside the selected bucket.
+    std::array<char, kDeltaBinaryKeyOffsetOffset + sizeof(uint32_t)> bytes{};
+    std::memcpy(bytes.data(), user_key.data(),
+                std::min(bytes.size(), user_key.size()));
+    GroupKey start{};
+    std::memcpy(start.prefix.data(), bytes.data(), start.prefix.size());
+    start.offset_bucket =
+        DecodeDeltaBigEndian32(bytes.data() + kDeltaBinaryKeyOffsetOffset) >> 8;
+    if (LoadBucket(&start, false)) {
+      Position(target);
+      if (!Valid() && LoadBucket(&bucket_, true)) PositionAtEnd();
     }
   }
 
@@ -859,7 +1073,11 @@ class GDCTDeleteMemTableIterator final : public InternalIterator {
       heap_.push_back(index);
       std::push_heap(heap_.begin(), heap_.end(), cmp);
     }
-    UpdateKey();
+    if (heap_.empty() && LoadBucket(&bucket_, true)) {
+      PositionAtEnd();
+    } else {
+      UpdateKey();
+    }
   }
 
   void UpdateKey() {
@@ -878,6 +1096,16 @@ class GDCTDeleteMemTableIterator final : public InternalIterator {
   std::vector<size_t> heap_;
   std::array<char, kDeltaBinaryKeySize + 8> key_;
   bool reverse_ = false;
+  uint64_t epoch_ = 0;
+  GroupKey bucket_{};
+  GroupKey lower_{};
+  GroupKey upper_{};
+  bool has_lower_ = false;
+  bool has_upper_ = false;
+  bool include_upper_ = false;
+  bool has_view_ = false;
+  GroupKey view_first_{};
+  GroupKey view_last_{};
 };
 
 InternalIterator* GDCTDeleteMemTable::NewIterator(Arena* arena) const {

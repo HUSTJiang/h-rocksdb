@@ -10,9 +10,11 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +23,7 @@
 #include "port/stack_trace.h"
 #include "rocksdb/options.h"
 #include "table/scoped_arena_iterator.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -883,6 +886,273 @@ TEST(GDCTDeleteMemTableTest, IteratorSnapshotPinsTransactionStateAfterIndexGC) {
   ASSERT_EQ(iterator->key().ToString(), InternalKeyFor(DeltaKey(1), 10));
   iterator->~InternalIterator();
   ASSERT_EQ(table.MinSequenceNumber(), kMaxSequenceNumber);
+}
+
+TEST(GDCTDeleteMemTableTest, UnboundedSeekLoadsOnlyTargetOffsetBucket) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  for (uint64_t cu = 0; cu < 1024; ++cu) {
+    for (uint32_t bucket = 0; bucket < 4; ++bucket) {
+      for (uint64_t event = 0; event < 3; ++event) {
+        ASSERT_TRUE(table.Add(DeltaKey(bucket * 256 + 7, event, 1, 2, cu), 10));
+      }
+    }
+  }
+  size_t copied_groups = 0;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack(
+      "GDCTDeleteMemTableIterator::LoadBucket:CopiedGroups",
+      [&](void* count) { copied_groups += *static_cast<size_t*>(count); });
+  sync->EnableProcessing();
+  // Construct a fresh iterator for each CU, just like the upper MVCC cursor.
+  // No explicit ReadOptions bounds and no previous snapshot can be reused.
+  for (uint64_t cu : {0U, 512U, 1023U}) {
+    Arena arena;
+    ScopedArenaIterator iter(table.NewIterator(&arena));
+    const std::string target = InternalKeyFor(DeltaKey(519, 1, 1, 2, cu), 10);
+    copied_groups = 0;
+    iter->Seek(target);
+    EXPECT_TRUE(iter->Valid());
+    if (iter->Valid()) {
+      EXPECT_EQ(iter->key(), Slice(target));
+    }
+    EXPECT_EQ(copied_groups, 3U);
+    copied_groups = 0;
+    iter->SeekForPrev(target);
+    EXPECT_TRUE(iter->Valid());
+    if (iter->Valid()) {
+      EXPECT_EQ(iter->key(), Slice(target));
+    }
+    EXPECT_EQ(copied_groups, 3U);
+  }
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+}
+
+TEST(GDCTDeleteMemTableTest,
+     UnloadedBucketsRetainViewDuringConcurrentWriteAndGc) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::vector<std::string> expected;
+  for (uint32_t rel = 1; rel <= 2; ++rel) {
+    for (uint64_t cu = 1; cu <= 32; ++cu) {
+      for (uint32_t offset : {1U, 255U, 256U, 513U, 1023U}) {
+        const auto key = DeltaKey(offset, 1, 1, rel, cu);
+        ASSERT_TRUE(table.Add(key, 10));
+        expected.push_back(InternalKeyFor(key, 10));
+      }
+    }
+  }
+  Arena arena;
+  ScopedArenaIterator forward(table.NewIterator(&arena));
+  ScopedArenaIterator backward(table.NewIterator(&arena));
+  forward->SeekToFirst();
+  backward->SeekToLast();
+  std::string erased;
+  table.EncodeTo(&erased);
+  std::thread writer([&] {
+    ASSERT_OK(table.ApplyErased(erased));
+    for (uint64_t cu = 0; cu <= 33; ++cu) {
+      for (uint32_t offset : {0U, 255U, 511U, 512U, 768U}) {
+        ASSERT_TRUE(table.Add(DeltaKey(offset, 2, 1, 1, cu), 20));
+      }
+    }
+  });
+  for (size_t i = 0; i < expected.size(); ++i) {
+    // Use nonfatal checks so the writer is always joined on failure.
+    EXPECT_TRUE(forward->Valid());
+    EXPECT_TRUE(backward->Valid());
+    if (forward->Valid()) {
+      EXPECT_EQ(forward->key().ToString(), expected[i]);
+      forward->Next();
+    }
+    if (backward->Valid()) {
+      EXPECT_EQ(backward->key().ToString(), expected[expected.size() - i - 1]);
+      backward->Prev();
+    }
+  }
+  writer.join();
+  ASSERT_FALSE(forward->Valid());
+  ASSERT_FALSE(backward->Valid());
+  ASSERT_EQ(table.MinSequenceNumber(), 10U);
+  forward->SeekToFirst();
+  ASSERT_EQ(forward->key().ToString(),
+            InternalKeyFor(DeltaKey(0, 2, 1, 1, 0), 20));
+  backward->SeekToLast();
+  ASSERT_EQ(table.MinSequenceNumber(), 20U);
+  ASSERT_EQ(backward->key().ToString(),
+            InternalKeyFor(DeltaKey(768, 2, 1, 1, 33), 20));
+  // Reader history is transient; it must never enter the persisted index.
+  std::string encoded;
+  table.EncodeTo(&encoded);
+  GDCTDeleteMemTable restored(comparator);
+  ASSERT_OK(restored.ApplyEncoded(encoded));
+  ASSERT_EQ(restored.NumEntries(), table.NumEntries());
+  ASSERT_EQ(restored.MinSequenceNumber(), 20U);
+}
+
+TEST(GDCTDeleteMemTableTest,
+     LongReaderDoesNotRetainUnusedIntermediateVersions) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator), erased(comparator);
+  ASSERT_TRUE(table.Add(DeltaKey(1), 10));
+  ASSERT_TRUE(table.Add(DeltaKey(513), 10));
+  ASSERT_TRUE(erased.Add(DeltaKey(513), 10));
+  std::string encoded;
+  erased.EncodeTo(&encoded);
+  const size_t initial_memory = table.ApproximateMemoryUsage();
+  {
+    Arena arena;
+    ScopedArenaIterator oldest(table.NewIterator(&arena));
+    oldest->SeekToFirst();
+    for (int round = 0; round < 2000; ++round) {
+      Arena temporary_arena;
+      ScopedArenaIterator temporary(table.NewIterator(&temporary_arena));
+      temporary->SeekToFirst();
+      ASSERT_OK(table.ApplyErased(encoded));
+      ASSERT_TRUE(table.Add(DeltaKey(513), 10));
+      temporary->Next();
+      ASSERT_TRUE(temporary->Valid());
+      ASSERT_EQ(temporary->key().ToString(), InternalKeyFor(DeltaKey(513), 10));
+      ASSERT_LT(table.ApproximateMemoryUsage(), initial_memory + 2048);
+    }
+    oldest->Next();
+    ASSERT_TRUE(oldest->Valid());
+    ASSERT_EQ(oldest->key().ToString(), InternalKeyFor(DeltaKey(513), 10));
+  }
+  ASSERT_EQ(table.ApproximateMemoryUsage(), initial_memory);
+}
+
+TEST(GDCTDeleteMemTableTest, ShortSeekTargetsCrossBucketsInBothDirections) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  std::vector<std::string> expected;
+  for (uint64_t cu : {0U, 1U, 255U, 256U}) {
+    for (uint32_t offset : {0U, 255U, 256U, 511U, 65536U, UINT32_MAX}) {
+      for (uint64_t event : {uint64_t{0}, UINT64_MAX}) {
+        const auto key = DeltaKey(offset, event, 1, 2, cu);
+        ASSERT_TRUE(table.Add(key, 10));
+        expected.push_back(InternalKeyFor(key, 10));
+      }
+    }
+  }
+  const auto less = [&](const std::string& a, const std::string& b) {
+    return comparator.Compare(a, b) < 0;
+  };
+  std::sort(expected.begin(), expected.end(), less);
+  Arena arena;
+  ScopedArenaIterator iter(table.NewIterator(&arena));
+  for (const auto& key : expected) {
+    for (size_t length : {0U, 1U, 4U, 8U, 15U, 16U, 17U, 19U, 20U, 27U, 28U}) {
+      const auto target = InternalKeyFor(key.substr(0, length), 11, kTypeValue);
+      const auto next =
+          std::lower_bound(expected.begin(), expected.end(), target, less);
+      iter->Seek(target);
+      ASSERT_EQ(iter->Valid(), next != expected.end());
+      if (iter->Valid()) {
+        ASSERT_EQ(iter->key().ToString(), *next);
+      }
+      const auto prev =
+          std::upper_bound(expected.begin(), expected.end(), target, less);
+      iter->SeekForPrev(target);
+      ASSERT_EQ(iter->Valid(), prev != expected.begin());
+      if (iter->Valid()) {
+        ASSERT_EQ(iter->key().ToString(), *std::prev(prev));
+      }
+    }
+  }
+}
+
+TEST(GDCTDeleteMemTableTest, PinnedViewsMatchReferenceDuringRandomMutations) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator);
+  const auto less = [&](const std::string& a, const std::string& b) {
+    return comparator.Compare(a, b) < 0;
+  };
+  std::set<std::string, decltype(less)> current(less);
+  struct Reader {
+    explicit Reader(GDCTDeleteMemTable* source)
+        : iter(source->NewIterator(&arena)) {}
+    Arena arena;
+    ScopedArenaIterator iter;
+    std::vector<std::string> expected;
+    int64_t position = -1;
+  };
+  std::array<std::unique_ptr<Reader>, 6> readers;
+  std::mt19937_64 random(0x6275636b6574ULL);
+  for (size_t operation = 0; operation < 3000; ++operation) {
+    SCOPED_TRACE(operation);
+    const auto key = DeltaKey(static_cast<uint32_t>(random() % 6) * 256 +
+                                  static_cast<uint32_t>(random() % 4),
+                              random() % 3, 1, 1 + random() % 2, random() % 3);
+    const SequenceNumber sequence = 10 + random() % 8;
+    const auto encoded_key = InternalKeyFor(key, sequence);
+    if (operation % 3 == 0) {
+      ASSERT_EQ(table.Add(key, sequence), current.insert(encoded_key).second);
+    } else if (operation % 3 == 1) {
+      GDCTDeleteMemTable batch(comparator);
+      std::string encoded;
+      if (!current.empty() && random() % 2 == 0) {
+        auto selected = current.begin();
+        std::advance(selected, random() % current.size());
+        ParsedInternalKey parsed;
+        ASSERT_OK(ParseInternalKey(*selected, &parsed, false));
+        ASSERT_TRUE(batch.Add(parsed.user_key, parsed.sequence));
+        batch.EncodeTo(&encoded);
+        ASSERT_OK(table.ApplyErased(encoded));
+        current.erase(selected);
+      } else {
+        ASSERT_TRUE(batch.Add(key, sequence));
+        batch.EncodeTo(&encoded);
+        ASSERT_OK(table.ApplyEncoded(encoded));
+        current.insert(encoded_key);
+      }
+    }
+    auto& reader = readers[random() % readers.size()];
+    if (random() % 13 == 0) reader.reset();
+    if (!reader) reader.reset(new Reader(&table));
+    if (!reader->iter->Valid() || random() % 4 == 0) {
+      reader->expected.assign(current.begin(), current.end());
+      const bool reverse = random() % 2 == 0;
+      if (reverse) {
+        reader->iter->SeekForPrev(encoded_key);
+        reader->position =
+            std::upper_bound(reader->expected.begin(), reader->expected.end(),
+                             encoded_key, less) -
+            reader->expected.begin() - 1;
+      } else {
+        reader->iter->Seek(encoded_key);
+        reader->position =
+            std::lower_bound(reader->expected.begin(), reader->expected.end(),
+                             encoded_key, less) -
+            reader->expected.begin();
+      }
+    } else if (random() % 2 == 0) {
+      reader->iter->Next();
+      ++reader->position;
+    } else {
+      reader->iter->Prev();
+      --reader->position;
+    }
+    const bool valid =
+        reader->position >= 0 &&
+        static_cast<uint64_t>(reader->position) < reader->expected.size();
+    ASSERT_EQ(reader->iter->Valid(), valid);
+    if (valid) {
+      ASSERT_EQ(reader->iter->key().ToString(),
+                reader->expected[reader->position]);
+    }
+  }
+  for (auto& reader : readers) {
+    if (!reader) continue;
+    while (reader->iter->Valid()) {
+      ASSERT_LT(static_cast<uint64_t>(reader->position),
+                reader->expected.size());
+      ASSERT_EQ(reader->iter->key().ToString(),
+                reader->expected[reader->position++]);
+      reader->iter->Next();
+    }
+  }
 }
 
 }  // namespace

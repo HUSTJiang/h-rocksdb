@@ -1610,6 +1610,11 @@ if(WITH_BENCHMARK_TOOLS)
   target_link_libraries(gdct_exact_delete_bench${ARTIFACT_SUFFIX}
     ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
 
+  add_executable(gdct_iterator_bench${ARTIFACT_SUFFIX}
+    tools/gdct_iterator_bench.cc)
+  target_link_libraries(gdct_iterator_bench${ARTIFACT_SUFFIX}
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+
   add_executable(cache_bench${ARTIFACT_SUFFIX}
     cache/cache_bench.cc
     cache/cache_bench_tool.cc)
