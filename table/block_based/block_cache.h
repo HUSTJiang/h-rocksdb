@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <type_traits>
 
 #include "cache/typed_cache.h"
@@ -34,11 +35,46 @@ class Block_kData : public Block {
 
 class Block_kIndex : public Block {
  public:
-  using Block::Block;
+  explicit Block_kIndex(BlockContents&& contents,
+                        size_t read_amp_bytes_per_bit = 0,
+                        Statistics* statistics = nullptr,
+                        bool enable_point_index = true)
+      : Block(std::move(contents), read_amp_bytes_per_bit, statistics,
+              enable_point_index) {}
+
+  void BuildComparatorPointIndexOnce(const Comparator* comparator,
+                                     bool key_includes_seq, bool value_is_full,
+                                     bool have_first_key, bool direct = false) {
+    if (!index_aux_) return;
+    TEST_SYNC_POINT("Block_kIndex::BuildComparatorPointIndexOnce");
+    std::call_once(point_index_state_->once, [&] {
+      BuildComparatorPointIndex(comparator, key_includes_seq, value_is_full,
+                                have_first_key, direct);
+    });
+  }
+
+  bool GetPointBlock(const Slice& target, const Comparator* comparator,
+                     bool key_includes_seq, IndexValue* value,
+                     uint32_t* ordinal) const;
+
+  const ComparatorPointIndex* comparator_point_index() const {
+    return index_aux_
+               ? point_index_state_->directory.load(std::memory_order_acquire)
+               : nullptr;
+  }
 
   static constexpr CacheEntryRole kCacheEntryRole = CacheEntryRole::kIndexBlock;
   static constexpr BlockType kBlockType = BlockType::kIndex;
+
+ private:
+  void BuildComparatorPointIndex(const Comparator* comparator,
+                                 bool key_includes_seq, bool value_is_full,
+                                 bool have_first_key, bool direct);
 };
+
+static_assert(sizeof(Block_kData) == sizeof(Block), "Typed DATA cache layout");
+static_assert(sizeof(Block_kIndex) == sizeof(Block),
+              "Typed INDEX cache layout");
 
 class Block_kFilterPartitionIndex : public Block {
  public:
@@ -78,6 +114,10 @@ struct BlockCreateContext : public Cache::CreateContext {
   const BlockBasedTableOptions* table_options = nullptr;
   Statistics* statistics = nullptr;
   bool using_zstd = false;
+  const Comparator* point_index_comparator = nullptr;
+  bool point_index_key_includes_seq = true;
+  bool point_index_value_is_full = true;
+  bool point_index_has_first_key = false;
 
   // For TypedCacheInterface
   template <typename TBlocklike>

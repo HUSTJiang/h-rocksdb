@@ -65,6 +65,12 @@ class BlockBasedTable::IndexReaderCommon : public BlockBasedTable::IndexReader {
     return table_->get_rep()->table_options.cache_index_and_filter_blocks;
   }
 
+  // An unowned borrow is safe for the lifetime of the reader. Never pin DATA
+  // or cache-owned INDEX blocks merely to make the point path faster.
+  Block* ResidentIndexBlock() const {
+    return cache_index_blocks() ? nullptr : index_block_.GetValue();
+  }
+
   Status GetOrReadIndexBlock(bool no_io, const ReadOptions& ro,
                              GetContext* get_context,
                              BlockCacheLookupContext* lookup_context,

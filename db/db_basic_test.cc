@@ -8,21 +8,31 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include <cstring>
+#include <thread>
 
 #include "db/db_test_util.h"
+#include "db/read_callback.h"
 #include "options/options_helper.h"
 #include "port/stack_trace.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/flush_block_policy.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/slice_transform.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/debug.h"
+#include "rocksdb/utilities/transaction.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/filter_policy_internal.h"
+#include "table/get_context.h"
+#include "test_util/kvpack_point_comparator.h"
 #include "test_util/sync_point.h"
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
+#include "util/scope_guard.h"
 #include "utilities/counted_fs.h"
 #include "utilities/fault_injection_env.h"
 #include "utilities/merge_operators.h"
@@ -37,6 +47,1777 @@ class DBBasicTest : public DBTestBase {
  public:
   DBBasicTest() : DBTestBase("db_basic_test", /*env_do_fsync=*/false) {}
 };
+
+namespace {
+Options NativePointOptions(
+    const Comparator* comparator = BytewiseComparator()) {
+  Options options;
+  options.create_if_missing = true;
+  options.comparator = comparator;
+  options.index_cf_block_cache_size = 16U << 20;
+  options.write_buffer_size = 64U << 10;
+  options.target_file_size_base = 64U << 10;
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.avoid_flush_during_shutdown = true;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  BlockBasedTableOptions table;
+  table.block_size = 512;
+  table.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  return options;
+}
+struct NativePointSyncGuard {
+  ~NativePointSyncGuard() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+};
+std::string NativePointKey(int i) {
+  char buffer[32];
+  snprintf(buffer, sizeof(buffer), "%012d", i);
+  return buffer;
+}
+}  // namespace
+
+TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
+  for (bool enabled : {false, true})
+    for (bool cached : {false, true}) {
+      auto options = NativePointOptions();
+      options.enable_index_cf_acceleration = enabled;
+      options.index_cf_cache_index_and_filter_blocks = cached;
+      options.index_cf_block_cache_type =
+          cached ? DBOptions::IndexCFBlockCacheType::kLRU
+                 : DBOptions::IndexCFBlockCacheType::kHyperClock;
+      BlockBasedTableOptions configured;
+      configured.block_size = 4096;
+      configured.metadata_block_size = 16384;
+      options.table_factory.reset(NewBlockBasedTableFactory(configured));
+      options.env = env_;
+      DestroyAndReopen(options);
+      CreateAndReopenWithCF({"index", "Delta"}, options);
+      for (int cf : {0, 1, 2}) {
+        const auto* table =
+            db_->GetOptions(handles_[cf])
+                .table_factory->GetOptions<BlockBasedTableOptions>();
+        ASSERT_NE(nullptr, table);
+        ASSERT_EQ(cf == 1 && enabled, table->enable_point_block_index);
+        if (cf == 1) {
+          ASSERT_EQ(cached, table->cache_index_and_filter_blocks);
+          ASSERT_EQ(options.index_cf_block_cache_size,
+                    table->block_cache->GetCapacity());
+          ASSERT_EQ(cached ? "LRUCache" : "HyperClockCache",
+                    std::string(table->block_cache->Name()));
+          if (!cached) {
+            HyperClockCacheOptions expected_cache(
+                options.index_cf_block_cache_size, configured.block_size, -1,
+                false);
+            ASSERT_EQ(expected_cache.MakeSharedCache()->GetTableAddressCount(),
+                      table->block_cache->GetTableAddressCount());
+          }
+        } else {
+          ASSERT_FALSE(table->cache_index_and_filter_blocks);
+          ASSERT_EQ(options.table_factory.get(),
+                    db_->GetOptions(handles_[cf]).table_factory.get());
+        }
+      }
+      Destroy(options);
+    }
+}
+
+TEST_F(DBBasicTest, NativePointVersionsRangeMergeAndRecovery) {
+  test::KVPackPointComparator comparator;
+  for (bool kvpack : {false, true}) {
+    const auto key = [kvpack](int i) {
+      return kvpack ? test::KVPackPointComparator::Pack(
+                          1, test::KVPackPointComparator::kAll,
+                          uint64_t(i) << 32, false, false, std::string(53, 'k'))
+                    : NativePointKey(i);
+    };
+    for (bool cache_native : {false, true}) {
+      auto options =
+          NativePointOptions(kvpack ? &comparator : BytewiseComparator());
+      options.index_cf_cache_index_and_filter_blocks = cache_native;
+      // Exercise native DATA block index selection for both comparator
+      // semantics.
+      BlockBasedTableOptions table;
+      table.block_size = 4096;
+      table.metadata_block_size = 16384;
+      table.data_block_index_type =
+          BlockBasedTableOptions::kDataBlockBinaryAndHash;
+      options.table_factory.reset(NewBlockBasedTableFactory(table));
+      // Exercise parallel compression, including dictionary-buffered output.
+      options.compression = kZSTD;
+      options.compression_opts.parallel_threads = 2;
+      options.compression_opts.max_dict_bytes = 4096;
+      options.env = env_;
+      DestroyAndReopen(options);
+      CreateAndReopenWithCF({"index", "Delta"}, options);
+      NativePointSyncGuard sync_guard;
+      std::atomic<int> hits{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "IndexBlockIter::Seek:ComparatorPointIndex", [&](void*) { ++hits; });
+      SyncPoint::GetInstance()->EnableProcessing();
+      std::vector<std::string> expected(1000);
+      for (int i = 0; i < 1000; ++i) {
+        expected[i] = std::string(80, static_cast<char>('a' + i % 20));
+        ASSERT_OK(Put(1, key(i), expected[i]));
+      }
+      ASSERT_OK(Flush(1));
+      const Snapshot* snapshot = db_->GetSnapshot();
+      const auto original = expected;
+      for (int round = 0; round < 3; ++round) {
+        for (int i = round; i < 1000; i += 7) {
+          if (i % 3 == 0) {
+            ASSERT_OK(Delete(1, key(i)));
+            expected[i] = "NOT_FOUND";
+          } else {
+            expected[i] = "changed" + std::to_string(round);
+            ASSERT_OK(Put(1, key(i), expected[i]));
+          }
+        }
+        ASSERT_OK(
+            db_->DeleteRange(WriteOptions(), handles_[1], key(400), key(480)));
+        for (int i = 400; i < 480; ++i) expected[i] = "NOT_FOUND";
+        ASSERT_OK(Flush(1));
+      }
+      ASSERT_OK(Put(1, key(430), "revived"));
+      expected[430] = "revived";
+      ASSERT_OK(Merge(1, key(700), "operand"));
+      expected[700] =
+          expected[700] == "NOT_FOUND" ? "operand" : expected[700] + ",operand";
+      ASSERT_OK(Flush(1));
+      auto verify = [&] {
+        for (int i = 0; i < 1000; ++i)
+          ASSERT_EQ(expected[i], Get(1, key(i))) << i;
+        std::unique_ptr<Iterator> iter(
+            db_->NewIterator(ReadOptions(), handles_[1]));
+        iter->SeekToFirst();
+        for (int i = 0; i < 1000; ++i)
+          if (expected[i] != "NOT_FOUND") {
+            ASSERT_TRUE(iter->Valid());
+            ASSERT_EQ(key(i), iter->key().ToString());
+            ASSERT_EQ(expected[i], iter->value().ToString());
+            iter->Next();
+          }
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+      };
+      verify();
+      ASSERT_OK(db_->VerifyChecksum(ReadOptions()));
+      ASSERT_GT(hits.load(), 0);
+      hits = 0;
+      for (int i = 0; i < 1000; ++i)
+        ASSERT_EQ(original[i], Get(1, key(i), snapshot));
+      ASSERT_EQ(0, hits.load());
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                                  nullptr));
+      verify();
+      db_->ReleaseSnapshot(snapshot);
+      ReopenWithColumnFamilies({"default", "index", "Delta"}, options);
+      verify();
+      // WAL recovery without a final flush.
+      ASSERT_OK(Put(1, key(5), "wal"));
+      expected[5] = "wal";
+      options.avoid_flush_during_shutdown = true;
+      ReopenWithColumnFamilies({"default", "index", "Delta"}, options);
+      verify();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      Destroy(options);
+    }
+  }
+}
+
+TEST_F(DBBasicTest, NativePointOldSSTAndConcurrentCompaction) {
+  for (const Comparator* comparator :
+       {BytewiseComparator(), ReverseBytewiseComparator()}) {
+    auto options = NativePointOptions(comparator);
+    options.enable_index_cf_acceleration = false;
+    options.env = env_;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index"}, options);
+    for (int i = 0; i < 1000; ++i) ASSERT_OK(Put(1, NativePointKey(i), "old"));
+    ASSERT_OK(Flush(1));
+    options.enable_index_cf_acceleration = true;
+    options.disable_auto_compactions = false;
+    options.level0_file_num_compaction_trigger = 2;
+    options.max_background_jobs = 4;
+    ReopenWithColumnFamilies({"default", "index"}, options);
+    std::atomic<bool> stop{false};
+    std::atomic<int> errors{0};
+    std::thread reader([&] {
+      while (!stop)
+        for (int i = 0; i < 1000; i += 13) {
+          std::string v;
+          Status s =
+              db_->Get(ReadOptions(), handles_[1], NativePointKey(i), &v);
+          if (!s.ok() || (v != "old" && v != "new")) ++errors;
+        }
+    });
+    for (int round = 0; round < 5; ++round) {
+      for (int i = 0; i < 1000; ++i) {
+        Status st = Put(1, NativePointKey(i), "new");
+        if (!st.ok()) ++errors;
+      }
+      Status st = Flush(1);
+      if (!st.ok()) ++errors;
+    }
+    Status compact =
+        db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr);
+    stop = true;
+    reader.join();
+    ASSERT_OK(compact);
+    ASSERT_EQ(0, errors.load());
+    for (int i = 0; i < 1000; ++i) ASSERT_EQ("new", Get(1, NativePointKey(i)));
+  }
+}
+
+TEST_F(DBBasicTest, NativePointFailedFlushWALRecovery) {
+  for (const Comparator* comparator :
+       {BytewiseComparator(), ReverseBytewiseComparator()}) {
+    auto options = NativePointOptions(comparator);
+    options.env = env_;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index"}, options);
+    for (int i = 0; i < 300; ++i)
+      ASSERT_OK(Put(1, NativePointKey(i), "before"));
+    ASSERT_OK(Flush(1));
+    for (int i = 0; i < 300; ++i)
+      ASSERT_OK(Put(1, NativePointKey(i), "wal-recovered"));
+    ASSERT_OK(
+        db_->FlushWAL(true));  // Persist WAL before injecting SST failure.
+    env_->no_space_.store(true);
+    Status failed = Flush(1);
+    env_->no_space_.store(false);
+    ASSERT_NOK(failed);
+    options.avoid_flush_during_shutdown = true;
+    ReopenWithColumnFamilies({"default", "index"}, options);
+    for (int i = 0; i < 300; ++i)
+      ASSERT_EQ("wal-recovered", Get(1, NativePointKey(i)));
+  }
+}
+
+TEST_F(DBBasicTest, NativePointCallbackContinuesAcrossBlocks) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  ASSERT_OK(Put(1, NativePointKey(0), "left"));
+  ASSERT_OK(Put(1, NativePointKey(1), "visible"));
+  const Snapshot* pin = db_->GetSnapshot();
+  const SequenceNumber visible_seq = db_->GetLatestSequenceNumber();
+  for (int i = 0; i < 30; ++i)
+    ASSERT_OK(Put(1, NativePointKey(1), std::string(200, 'x')));
+  ASSERT_OK(Put(1, NativePointKey(2), "right"));
+  ASSERT_OK(Flush(1));
+  class Callback : public ReadCallback {
+   public:
+    explicit Callback(SequenceNumber visible)
+        : ReadCallback(kMaxSequenceNumber), visible_(visible) {}
+    bool IsVisibleFullCheck(SequenceNumber seq) override {
+      return seq <= visible_;
+    }
+
+   private:
+    SequenceNumber visible_;
+  } callback(visible_seq);
+  PinnableSlice value;
+  DBImpl::GetImplOptions get;
+  get.column_family = handles_[1];
+  get.value = &value;
+  get.callback = &callback;
+  ASSERT_OK(dbfull()->GetImpl(ReadOptions(), NativePointKey(1), get));
+  ASSERT_EQ("visible", value.ToString());
+  db_->ReleaseSnapshot(pin);
+}
+
+TEST_F(DBBasicTest, NativePointRangeOnlyOutputAndReclamation) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_OK(Put(1, NativePointKey(i), "old"));
+  }
+  ASSERT_OK(Flush(1));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[1], NativePointKey(0),
+                             NativePointKey(200)));
+  ASSERT_OK(
+      Flush(1));  // Output contains only range tombstones, no DATA blocks.
+  ASSERT_OK(
+      db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(i)));
+    ASSERT_EQ("old", Get(1, NativePointKey(i), snapshot));
+  }
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(
+      db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
+  ASSERT_OK(Put(1, NativePointKey(50), "revived"));
+  ASSERT_OK(Flush(1));
+  ReopenWithColumnFamilies({"default", "index"}, options);
+  ASSERT_EQ("revived", Get(1, NativePointKey(50)));
+  ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(49)));
+}
+
+// Real GaussdbTxn/WBWI/CSNLOG with the user-authorized KVPack semantic model.
+TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
+  for (bool reference_model : {true, false}) {
+    SCOPED_TRACE(reference_model);
+    test::KVPackPointComparator comparator;
+    // The real reference comparator reports false, so BinaryAndHash DATA
+    // remains enabled for this bytewise-only key domain.
+    test::NativeKVPackComparator native_comparator(false);
+    auto options = NativePointOptions();
+    options.env = env_;
+    options.write_buffer_size = 64U << 20;
+    BlockBasedTableOptions table;
+    table.block_size = 4096;
+    table.metadata_block_size = 16384;
+    table.data_block_index_type =
+        BlockBasedTableOptions::kDataBlockBinaryAndHash;
+    options.table_factory.reset(NewBlockBasedTableFactory(table));
+    options.create_missing_column_families = true;
+    env_->SetMockSleep();
+    ColumnFamilyOptions index_options(options);
+    index_options.comparator = reference_model
+                                   ? static_cast<const Comparator*>(&comparator)
+                                   : &native_comparator;
+    TransactionDBOptions txn_options;
+    txn_options.write_policy = GAUSSDB;
+    txn_options.get_oldest_xid_callback = [] { return Xid{3}; };
+    const std::string path = dbname_ + "-native-point-gaussdb";
+    TransactionDB* txn_db = nullptr;
+    std::vector<ColumnFamilyHandle*> cf;
+    ASSERT_OK(TransactionDB::Open(options, txn_options, path,
+                                  {{"default", ColumnFamilyOptions(options)},
+                                   {"index", index_options},
+                                   {"Delta", ColumnFamilyOptions(options)}},
+                                  &cf, &txn_db));
+    auto cleanup = MakeScopeGuard([&] {
+      if (txn_db) {
+        for (auto* handle : cf) {
+          EXPECT_OK(txn_db->DestroyColumnFamilyHandle(handle));
+        }
+        delete txn_db;
+      }
+      EXPECT_OK(DestroyDB(path, options));
+    });
+    NativePointSyncGuard sync_guard;
+    uint64_t comparator_hits = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "IndexBlockIter::Seek:ComparatorPointIndex",
+        [&](void*) { ++comparator_hits; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    TransactionOptions transaction_options;
+    transaction_options.write_batch_flush_threshold = 64U << 20;
+    const auto key = [reference_model](unsigned i) {
+      return reference_model ? test::KVPackPointComparator::Pack(
+                                   1, test::KVPackPointComparator::kFixed,
+                                   uint64_t(i) << 16, true, false, "tail")
+                             : test::NativeKVPackComparator::Pack(
+                                   1, test::KVPackPointComparator::kFixed,
+                                   uint64_t(i) << 16, true, false, "tail");
+    };
+    const auto expected = [](unsigned i) {
+      return "base-" + std::to_string(i);
+    };
+    std::unique_ptr<Transaction> writer(
+        txn_db->BeginTransaction(WriteOptions(), transaction_options));
+    ASSERT_OK(writer->SetName("100"));
+    for (unsigned i = 0; i < 1000; ++i) {
+      ASSERT_OK(writer->Put(cf[1], key(i), expected(i)));
+    }
+    ASSERT_OK(writer->Put(cf[2], key(0), "delta"));
+    ASSERT_OK(writer->CommitWithCsn(100));
+    writer.reset();
+    auto* root = static_cast<DBImpl*>(txn_db->GetRootDB());
+    FlushOptions flush;
+    flush.wait = true;
+    ASSERT_OK(root->Flush(flush, cf[1]));
+    ASSERT_OK(root->Flush(flush, cf[2]));
+    std::unique_ptr<Transaction> reader(
+        txn_db->BeginTransaction(WriteOptions(), transaction_options));
+    ASSERT_OK(reader->SetName("200"));
+    ReadOptions read;
+    read.snapshot_csn = 101;
+    read.xmin = 3;
+    std::string value;
+    for (unsigned i = 0; i < 1000; ++i) {
+      ASSERT_OK(reader->Get(read, cf[1], key(i), &value));
+      ASSERT_EQ(expected(i), value);
+    }
+    ASSERT_GT(comparator_hits, 500U);
+    const auto comparator_before_delta = comparator_hits;
+    ASSERT_OK(reader->Get(read, cf[2], key(0), &value));
+    ASSERT_EQ("delta", value);
+    ASSERT_EQ(comparator_before_delta, comparator_hits);
+    ReadOptions old_read = read;
+    old_read.snapshot_csn = 100;
+    ASSERT_TRUE(reader->Get(old_read, cf[1], key(7), &value).IsNotFound());
+    std::unique_ptr<Transaction> own(
+        txn_db->BeginTransaction(WriteOptions(), transaction_options));
+    ASSERT_OK(own->SetName("300"));
+    ASSERT_OK(own->Put(cf[1], key(7), "own"));
+    ASSERT_OK(own->Get(read, cf[1], key(7), &value));
+    ASSERT_EQ("own", value);
+    ASSERT_OK(own->FlushWriteBufferToDB());
+    ASSERT_OK(own->Get(read, cf[1], key(7), &value));
+    ASSERT_EQ("own", value);
+    ASSERT_OK(reader->Get(read, cf[1], key(7), &value));
+    ASSERT_EQ(expected(7), value);
+    ASSERT_OK(own->CommitWithCsn(200));
+    own.reset();
+    ReadOptions current_read = read;
+    current_read.snapshot_csn = 201;
+    ASSERT_OK(root->Flush(flush, cf[1]));
+    ASSERT_OK(reader->Get(current_read, cf[1], key(7), &value));
+    ASSERT_EQ("own", value);
+    ASSERT_OK(reader->Get(read, cf[1], key(7), &value));
+    ASSERT_EQ(expected(7), value);
+    std::unique_ptr<Transaction> aborted(
+        txn_db->BeginTransaction(WriteOptions(), transaction_options));
+    ASSERT_OK(aborted->SetName("400"));
+    ASSERT_OK(aborted->Put(cf[1], key(9), "aborted"));
+    ASSERT_OK(aborted->FlushWriteBufferToDB());
+    ASSERT_OK(root->Flush(flush, cf[1]));
+    ASSERT_OK(reader->Get(current_read, cf[1], key(9), &value));
+    ASSERT_EQ(expected(9), value);
+    ASSERT_OK(aborted->Rollback());
+    aborted.reset();
+    ASSERT_OK(reader->Get(current_read, cf[1], key(9), &value));
+    ASSERT_EQ(expected(9), value);
+    // Reopen the real wrapper and its CSNLOG, not just a plain DB snapshot.
+    reader.reset();
+    for (auto* handle : cf) {
+      ASSERT_OK(txn_db->DestroyColumnFamilyHandle(handle));
+    }
+    cf.clear();
+    ASSERT_OK(txn_db->Close());
+    delete txn_db;
+    txn_db = nullptr;
+    ASSERT_OK(TransactionDB::Open(options, txn_options, path,
+                                  {{"default", ColumnFamilyOptions(options)},
+                                   {"index", index_options},
+                                   {"Delta", ColumnFamilyOptions(options)}},
+                                  &cf, &txn_db));
+    reader.reset(txn_db->BeginTransaction(WriteOptions(), transaction_options));
+    ASSERT_OK(reader->SetName("500"));
+    ASSERT_OK(reader->Get(current_read, cf[1], key(7), &value));
+    ASSERT_EQ("own", value);
+    ASSERT_OK(reader->Get(read, cf[1], key(7), &value));
+    ASSERT_EQ(expected(7), value);
+    ASSERT_OK(reader->Get(current_read, cf[1], key(9), &value));
+    ASSERT_EQ(expected(9), value);
+  }
+}
+
+namespace {
+std::string SegmentedPointKey(unsigned domain, unsigned ordinal,
+                              bool descending) {
+  std::string raw(8, '\0');
+  for (unsigned b = 0; b < 8; ++b) {
+    raw[b] = static_cast<char>(uint64_t{ordinal} >> (56 - 8 * b));
+  }
+  raw.append(20, 'k');
+  return test::NativeKVPackComparator::Pack(2 * uint64_t{domain + 1},
+                                            test::KVPackPointComparator::kRaw,
+                                            0, descending, false, raw);
+}
+
+std::unique_ptr<Block_kIndex> PointTestBlock(
+    const std::vector<std::string>& keys, bool delta_values = false,
+    bool have_first_key = false) {
+  BlockBuilder builder(1, true, delta_values);
+  BlockHandle previous(15, 80);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const auto first = InternalKey(NativePointKey(static_cast<int>(i)), 0,
+                                   kTypeValue);
+    IndexValue value(BlockHandle(100 + i * 85, 80),
+                     have_first_key ? first.Encode() : Slice());
+    std::string encoded, delta;
+    value.EncodeTo(&encoded, have_first_key, nullptr);
+    value.EncodeTo(&delta, have_first_key, &previous);
+    const Slice delta_slice(delta);
+    builder.Add(keys[i], encoded, &delta_slice);
+    previous = value.handle;
+  }
+  const Slice bytes = builder.Finish();
+  auto allocation = std::make_unique<char[]>(bytes.size());
+  memcpy(allocation.get(), bytes.data(), bytes.size());
+  return std::make_unique<Block_kIndex>(
+      BlockContents(std::move(allocation), bytes.size()));
+}
+
+void AssertPointSeeksMatch(Block_kIndex* block, const Comparator* comparator,
+                           const std::vector<std::string>& probes,
+                           bool internal_keys = false,
+                           bool delta_values = false,
+                           bool have_first_key = false,
+                           SequenceNumber global_seqno =
+                               kDisableGlobalSequenceNumber) {
+  IndexBlockIter native, fast;
+  block->NewIndexIterator(comparator, global_seqno, &native, nullptr, true,
+                          have_first_key, internal_keys, !delta_values);
+  block->NewIndexIterator(comparator, global_seqno, &fast, nullptr, true,
+                          have_first_key, internal_keys, !delta_values);
+  fast.SetComparatorPointIndex(block->comparator_point_index());
+  for (const auto& user : probes) {
+    for (SequenceNumber seq : {110, 100, 95, 90, 0}) {
+      const auto target = InternalKey(user, seq, kValueTypeForSeek);
+      native.Seek(target.Encode());
+      fast.Seek(target.Encode());
+      ASSERT_OK(native.status());
+      ASSERT_OK(fast.status());
+      ASSERT_EQ(native.Valid(), fast.Valid());
+      if (native.Valid()) {
+        ASSERT_EQ(native.key(), fast.key());
+        ASSERT_EQ(native.value().handle, fast.value().handle);
+        ASSERT_EQ(native.value().first_internal_key,
+                  fast.value().first_internal_key);
+        native.Next();
+        fast.Next();
+        ASSERT_OK(native.status());
+        ASSERT_OK(fast.status());
+        ASSERT_EQ(native.Valid(), fast.Valid());
+        if (native.Valid()) {
+          ASSERT_EQ(native.key(), fast.key());
+          ASSERT_EQ(native.value().handle, fast.value().handle);
+          ASSERT_EQ(native.value().first_internal_key,
+                    fast.value().first_internal_key);
+        }
+      }
+    }
+  }
+}
+}  // namespace
+
+TEST(NativePointIndexTest, ValidatedPositionPreservesValueAndNext) {
+  for (bool internal : {false, true}) {
+    for (bool delta : {false, true}) {
+      for (bool first : {false, true}) {
+        std::vector<std::string> keys, probes;
+        for (int i = 0; i < 64; ++i) {
+          const auto user = NativePointKey(i * 2);
+          keys.push_back(internal ? InternalKey(user, 90, kTypeValue)
+                                        .Encode().ToString()
+                                  : user);
+          probes.push_back(user);
+          probes.push_back(NativePointKey(i * 2 + 1));
+        }
+        probes.push_back("");
+        auto block = PointTestBlock(keys, delta, first);
+        block->BuildComparatorPointIndexOnce(BytewiseComparator(), internal,
+                                             !delta, first);
+        ASSERT_NE(nullptr, block->comparator_point_index());
+        for (auto global : {kDisableGlobalSequenceNumber, SequenceNumber{77}}) {
+          AssertPointSeeksMatch(block.get(), BytewiseComparator(), probes,
+                                internal, delta, first, global);
+        }
+      }
+    }
+  }
+}
+
+TEST(NativePointIndexTest,
+     ResidentDirectRadixHandleAndContinuationDifferential) {
+  test::NativeKVPackComparator comparator(false);
+  InternalKeyComparator internal(&comparator);
+  NativePointSyncGuard guard;
+  unsigned radix_hits = 0;
+  SyncPoint::GetInstance()->SetCallBack("ComparatorPointIndex::RadixLookup",
+                                        [&](void*) { ++radix_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (bool internal_keys : {false, true}) {
+    for (bool delta : {false, true}) {
+      for (bool first_key : {false, true}) {
+        std::vector<std::string> keys, probes;
+        for (unsigned d = 0; d < 64; ++d) {
+          // One short domain must not disable large domains' routing.
+          for (unsigned n = 0; n < (d == 0 ? 3U : 96U); ++n) {
+            const auto user = SegmentedPointKey(d, n * 2, d % 2 != 0);
+            probes.push_back(user);
+            probes.push_back(SegmentedPointKey(d, n * 2 + 1, d % 2 != 0));
+            if (internal_keys) {
+              for (SequenceNumber seq : {100, 90})
+                keys.push_back(
+                    InternalKey(user, seq, kTypeValue).Encode().ToString());
+            } else {
+              keys.push_back(user);
+            }
+          }
+          auto missing = SegmentedPointKey(d, 100, false);
+          missing[7] = static_cast<char>(2 * (d + 1) - 1);
+          probes.push_back(missing);
+        }
+        probes.emplace_back();
+        probes.emplace_back("short");
+        probes.emplace_back(32, '\xff');
+        std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+          return internal_keys ? internal.Compare(a, b) < 0
+                               : comparator.Compare(a, b) < 0;
+        });
+        auto block = PointTestBlock(keys, delta, first_key);
+        block->BuildComparatorPointIndexOnce(&comparator, internal_keys, !delta,
+                                             first_key, true);
+        const auto* dir = block->comparator_point_index();
+        ASSERT_NE(nullptr, dir);
+        ASSERT_TRUE(dir->direct);
+        ASSERT_EQ(keys.size(), dir->direct_entries.size());
+        ASSERT_EQ(0U, dir->entries.capacity());
+        ASSERT_EQ(0U, dir->common_entries.capacity());
+        ASSERT_EQ(64U, dir->segment_count);
+        ASSERT_LE(dir->radix_bounds.capacity(), keys.size() / 8 + 64);
+        ASSERT_EQ(first_key ? keys.size() : 0U, dir->first_keys.size());
+        for (auto global : {kDisableGlobalSequenceNumber, SequenceNumber{77}})
+          AssertPointSeeksMatch(block.get(), &comparator, probes, internal_keys,
+                                delta, first_key, global);
+        IndexBlockIter native, resumed;
+        block->NewIndexIterator(&comparator, kDisableGlobalSequenceNumber,
+                                &native, nullptr, true, first_key,
+                                internal_keys, !delta);
+        block->NewIndexIterator(&comparator, kDisableGlobalSequenceNumber,
+                                &resumed, nullptr, true, first_key,
+                                internal_keys, !delta);
+        resumed.SetComparatorPointIndex(dir);
+        unsigned direct = 0;
+        for (const auto& user : probes) {
+          const auto target = InternalKey(user, 95, kValueTypeForSeek);
+          IndexValue value;
+          uint32_t ordinal = 0;
+          if (!block->GetPointBlock(target.Encode(), &comparator, internal_keys,
+                                    &value, &ordinal))
+            continue;
+          ++direct;
+          native.Seek(target.Encode());
+          ASSERT_TRUE(native.Valid());
+          ASSERT_EQ(native.value().handle, value.handle);
+          ASSERT_EQ(native.value().first_internal_key,
+                    value.first_internal_key);
+          resumed.SeekToPointOrdinal(ordinal);
+          ASSERT_EQ(native.key(), resumed.key());
+          native.Next();
+          resumed.Next();
+          ASSERT_EQ(native.Valid(), resumed.Valid());
+          if (native.Valid()) {
+            ASSERT_EQ(native.key(), resumed.key());
+            ASSERT_EQ(native.value().handle, resumed.value().handle);
+            ASSERT_EQ(native.value().first_internal_key,
+                      resumed.value().first_internal_key);
+          }
+        }
+        ASSERT_GT(direct, 1000U);
+      }
+    }
+  }
+  ASSERT_GT(radix_hits, 1000U);
+}
+
+TEST(NativePointIndexTest, ResidentRadixCommonReverseSkewAndPublication) {
+  for (const Comparator* comparator :
+       {BytewiseComparator(), ReverseBytewiseComparator()}) {
+    for (unsigned domains : {1U, 3U, 65U}) {
+      std::vector<std::string> keys, probes;
+      for (unsigned d = 0; d < domains; ++d) {
+        for (unsigned n = 0; n < 200; ++n) {
+          auto key = SegmentedPointKey(d, n < 195 ? n : 1000000000U + n, false);
+          keys.push_back(key);
+          probes.push_back(key);
+          probes.push_back(key + "suffix");
+        }
+      }
+      std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+        return comparator->Compare(a, b) < 0;
+      });
+      auto block = PointTestBlock(keys);
+      const size_t before = block->ApproximateMemoryUsage();
+      std::vector<std::thread> threads;
+      for (unsigned t = 0; t < 8; ++t)
+        threads.emplace_back([&] {
+          block->BuildComparatorPointIndexOnce(comparator, false, true, false,
+                                               true);
+        });
+      for (auto& t : threads) t.join();
+      const auto* dir = block->comparator_point_index();
+      ASSERT_NE(nullptr, dir);
+      ASSERT_TRUE(dir->direct);
+      ASSERT_EQ(before + dir->ApproximateMemoryUsage(),
+                block->ApproximateMemoryUsage());
+      ASSERT_LE(dir->ApproximateMemoryUsage(), keys.size() * 64 + 8192);
+      probes.emplace_back();
+      probes.emplace_back(32, '\xff');
+      AssertPointSeeksMatch(block.get(), comparator, probes);
+    }
+  }
+}
+
+TEST(NativePointIndexTest, DeferredDataVariableKeysTrailerAndNativePosition) {
+  test::NativeKVPackComparator kvpack(false);
+  NativePointSyncGuard guard;
+  unsigned deferred = 0;
+  SyncPoint::GetInstance()->SetCallBack("DataBlockIter::DeferredPointMatch",
+                                        [&](void*) { ++deferred; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (const Comparator* comparator :
+       {BytewiseComparator(), static_cast<const Comparator*>(&kvpack)}) {
+    InternalKeyComparator internal(comparator);
+    std::vector<std::string> users;
+    for (unsigned n = 0; n < 96; ++n) {
+      users.push_back(comparator == &kvpack
+                          ? SegmentedPointKey(n % 4, n, n % 2 != 0)
+                          : NativePointKey(n) + std::string(n % 19, 'a'));
+    }
+    if (comparator == BytewiseComparator()) {
+      users.push_back("");
+      users.push_back("a");
+      auto unusual = InternalKey("a", 100, kTypeValue).Encode().ToString();
+      users.push_back(unusual + "tail");
+    }
+    std::sort(users.begin(), users.end(), [&](const auto& a, const auto& b) {
+      return comparator->Compare(a, b) < 0;
+    });
+    for (int interval : {1, 4, 16, 64}) {
+      for (bool hash : {false, true}) {
+        for (bool collisions : {false, true}) {
+          for (auto global :
+               {kDisableGlobalSequenceNumber, SequenceNumber{77}}) {
+            BlockBuilder builder(
+                interval, true, false,
+                hash ? BlockBasedTableOptions::kDataBlockBinaryAndHash
+                     : BlockBasedTableOptions::kDataBlockBinarySearch,
+                collisions ? 8.0 : 0.75);
+            for (unsigned n = 0; n < users.size(); ++n) {
+              for (SequenceNumber seq : {100, 99, 0}) {
+                if (global != kDisableGlobalSequenceNumber && seq != 0)
+                  continue;
+                const auto type = n % 4 == 0   ? kTypeMerge
+                                  : n % 4 == 1 ? kTypeDeletion
+                                               : kTypeValue;
+                builder.Add(InternalKey(users[n], seq, type).Encode(),
+                            std::to_string(n));
+              }
+            }
+            const auto bytes = builder.Finish();
+            auto allocation = std::make_unique<char[]>(bytes.size());
+            memcpy(allocation.get(), bytes.data(), bytes.size());
+            Block block(BlockContents(std::move(allocation), bytes.size()));
+            DataBlockIter native, fast;
+            block.NewDataIterator(comparator, global, &native);
+            block.NewDataIterator(comparator, global, &fast);
+            auto probes = users;
+            for (const auto& key : users) probes.push_back(key + "missing");
+            for (const auto& user : probes) {
+              for (SequenceNumber seq : {110, 100, 99, 90, 77, 0}) {
+                const auto target = InternalKey(user, seq, kValueTypeForSeek);
+                const bool expected = native.SeekForGet(target.Encode());
+                bool match = false;
+                ASSERT_EQ(expected, fast.SeekForGet(target.Encode(), &match));
+                ASSERT_OK(native.status());
+                ASSERT_OK(fast.status());
+                ASSERT_EQ(native.Valid(), fast.Valid());
+                if (native.Valid()) {
+                  ASSERT_EQ(native.key(), fast.key());
+                  ASSERT_EQ(native.value(), fast.value());
+                  if (match) {
+                    ASSERT_EQ(ExtractUserKey(native.key()), Slice(user));
+                  }
+                  native.Next();
+                  fast.Next();
+                  ASSERT_EQ(native.Valid(), fast.Valid());
+                  if (native.Valid()) {
+                    ASSERT_EQ(native.key(), fast.key());
+                    ASSERT_EQ(native.value(), fast.value());
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ASSERT_GT(deferred, 1000U);
+}
+
+TEST(NativePointIndexTest, PreparedBloomHashKeepsLegacyAndNativeFormats) {
+  const std::unique_ptr<const FilterPolicy> policy(
+      NewBloomFilterPolicy(10, false));
+  for (unsigned format : {4U, 5U}) {
+    BlockBasedTableOptions options;
+    options.format_version = format;
+    FilterBuildingContext context(options);
+    std::unique_ptr<FilterBitsBuilder> builder(
+        policy->GetBuilderWithContext(context));
+    for (int i = 0; i < 100; ++i) builder->AddKey(NativePointKey(i * 2));
+    std::unique_ptr<const char[]> allocation;
+    const Slice contents = builder->Finish(&allocation);
+    std::unique_ptr<FilterBitsReader> reader(
+        policy->GetFilterBitsReader(contents));
+    for (int i = 0; i < 200; ++i) {
+      const auto key = NativePointKey(i);
+      bool valid = false;
+      uint64_t hash = 0;
+      ASSERT_EQ(reader->MayMatch(key),
+                reader->MayMatchWithCachedHash(key, &hash, &valid));
+      ASSERT_EQ(format == 5, valid);
+      ASSERT_EQ(reader->MayMatch(key),
+                reader->MayMatchWithCachedHash(key, &hash, &valid));
+    }
+  }
+}
+
+TEST_F(DBBasicTest, NativePointEnhancementScopesAndSharesHashAcrossFiles) {
+  test::NativeKVPackComparator comparator(false);
+  auto options = NativePointOptions(&comparator);
+  options.write_buffer_size = 16U << 20;
+  options.target_file_size_base = 16U << 20;
+  options.prefix_extractor.reset(NewNoopTransform());
+  BlockBasedTableOptions table;
+  table.format_version = 5;
+  table.block_size = 4096;
+  table.data_block_index_type = BlockBasedTableOptions::kDataBlockBinaryAndHash;
+  table.whole_key_filtering = false;
+  table.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index", "Delta"}, options);
+  NativePointSyncGuard guard;
+  unsigned builds = 0, direct = 0, deferred = 0, hashes = 0, filters = 0;
+  SyncPoint::GetInstance()->SetCallBack("Block::BuildComparatorPointIndex",
+                                        [&](void*) { ++builds; });
+  SyncPoint::GetInstance()->SetCallBack("Block_kIndex::GetPointBlock",
+                                        [&](void*) { ++direct; });
+  SyncPoint::GetInstance()->SetCallBack("DataBlockIter::DeferredPointMatch",
+                                        [&](void*) { ++deferred; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "FastLocalBloomBitsReader::PreparePointHash", [&](void*) { ++hashes; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::Get:BeforeFilterMatch", [&](void*) { ++filters; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (unsigned file = 0; file < 3; ++file) {
+    for (unsigned d = 0; d < 64; ++d) {
+      for (unsigned n = 0; n < 128; ++n) {
+        const unsigned ordinal = file == 0 ? n : n + file * 256;
+        ASSERT_OK(Put(1, SegmentedPointKey(d, ordinal, d % 2 != 0),
+                      std::string(24, 'v')));
+      }
+      ASSERT_OK(Put(1, SegmentedPointKey(d, 0, d % 2 != 0), "edge"));
+      ASSERT_OK(Put(1, SegmentedPointKey(d, 1024, d % 2 != 0), "edge"));
+    }
+    ASSERT_OK(Flush(1));
+  }
+  ASSERT_OK(Put(2, SegmentedPointKey(0, 4, false), "delta"));
+  ASSERT_OK(Flush(2));
+  ReopenWithColumnFamilies({"default", "index", "Delta"}, options);
+  {
+    std::unique_ptr<Iterator> scan(
+        db_->NewIterator(ReadOptions(), handles_[1]));
+    for (scan->SeekToFirst(); scan->Valid(); scan->Next()) {
+    }
+    ASSERT_OK(scan->status());
+  }
+  ASSERT_EQ(0U, builds);
+  ASSERT_EQ(0U, direct);
+  ASSERT_EQ(0U, deferred);
+  ASSERT_EQ(0U, hashes);
+  for (unsigned d = 0; d < 64; ++d) {
+    const unsigned before_hash = hashes;
+    ASSERT_EQ(std::string(24, 'v'),
+              Get(1, SegmentedPointKey(d, 4, d % 2 != 0)));
+    ASSERT_EQ(before_hash + 1, hashes);
+  }
+  ASSERT_GT(filters, 64U);
+  ASSERT_GT(direct, 0U);
+  ASSERT_GT(deferred, 0U);
+  const auto original_builds = builds, original_direct = direct;
+  const auto original_deferred = deferred, original_hashes = hashes;
+  ASSERT_EQ("delta", Get(2, SegmentedPointKey(0, 4, false)));
+  ASSERT_EQ(original_builds, builds);
+  ASSERT_EQ(original_direct, direct);
+  ASSERT_EQ(original_deferred, deferred);
+  ASSERT_EQ(original_hashes, hashes);
+  ASSERT_OK(
+      db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
+  ASSERT_EQ(original_builds, builds);
+  ASSERT_EQ(original_direct, direct);
+  ASSERT_EQ(original_deferred, deferred);
+  ASSERT_EQ(original_hashes, hashes);
+  ASSERT_EQ(std::string(24, 'v'), Get(1, SegmentedPointKey(0, 4, false)));
+  ASSERT_GT(builds, original_builds);
+  options.enable_index_cf_acceleration = false;
+  ReopenWithColumnFamilies({"default", "index", "Delta"}, options);
+  const auto disabled_direct = direct, disabled_deferred = deferred,
+             disabled_hashes = hashes;
+  ASSERT_EQ(std::string(24, 'v'), Get(1, SegmentedPointKey(0, 4, false)));
+  ASSERT_EQ(disabled_direct, direct);
+  ASSERT_EQ(disabled_deferred, deferred);
+  ASSERT_EQ(disabled_hashes, hashes);
+}
+
+TEST(NativePointIndexTest, DataSeekMatchProofMatchesNativeComparator) {
+  test::NativeKVPackComparator kvpack;
+  const Comparator* comparators[] = {
+      BytewiseComparator(), &kvpack,
+      test::BytewiseComparatorWithU64TsWrapper()};
+  unsigned proofs = 0, equivalent_proofs = 0;
+  for (const auto* comparator : comparators) {
+    const bool semantic = comparator == &kvpack;
+    const auto user_key = [&](int n, bool probe) {
+      std::string raw = NativePointKey(n);
+      if (semantic) {
+        return test::NativeKVPackComparator::Pack(
+            2, test::KVPackPointComparator::kBpchar, 0, false, false,
+            raw + (probe ? "" : "   "));
+      }
+      if (comparator->timestamp_size()) PutFixed64(&raw, 100);
+      return raw;
+    };
+    for (bool hash : {false, true}) {
+      // Native hash indexing requires byte equality. KVPack collation/BPCHAR
+      // and user timestamps exercise the binary path instead.
+      if (hash && comparator != BytewiseComparator()) continue;
+      for (int interval : {1, 4, 16}) {
+        for (auto global : {kDisableGlobalSequenceNumber, SequenceNumber{77}}) {
+          BlockBuilder builder(
+              interval, true, false,
+              hash ? BlockBasedTableOptions::kDataBlockBinaryAndHash
+                   : BlockBasedTableOptions::kDataBlockBinarySearch);
+          for (int i = 0; i < 64; ++i) {
+            for (SequenceNumber seq : {100, 90, 0}) {
+              if (global != kDisableGlobalSequenceNumber && seq != 0) continue;
+              const ValueType type = i % 3 == 0 ? kTypeMerge
+                                      : i % 3 == 1 ? kTypeDeletion : kTypeValue;
+              builder.Add(InternalKey(user_key(i * 2, false), seq, type).Encode(),
+                          "value");
+            }
+          }
+          const auto bytes = builder.Finish();
+          auto allocation = std::make_unique<char[]>(bytes.size());
+          memcpy(allocation.get(), bytes.data(), bytes.size());
+          Block block(BlockContents(std::move(allocation), bytes.size()));
+          DataBlockIter native, fast;
+          block.NewDataIterator(comparator, global, &native);
+          block.NewDataIterator(comparator, global, &fast);
+          for (int i = -1; i < 130; ++i) {
+            for (SequenceNumber seq : {110, 100, 95, 90, 80, 77, 0}) {
+              const auto user = user_key(i, true);
+              const auto target = InternalKey(user, seq, kValueTypeForSeek);
+              native.SeekForGet(target.Encode());
+              bool match = true;  // Must be overwritten even for misses.
+              fast.SeekForGet(target.Encode(), &match);
+              ASSERT_OK(native.status());
+              ASSERT_OK(fast.status());
+              ASSERT_EQ(native.Valid(), fast.Valid());
+              if (fast.Valid()) {
+                ASSERT_EQ(native.key(), fast.key());
+                ASSERT_EQ(native.value(), fast.value());
+              }
+              if (comparator->timestamp_size()) {
+                ASSERT_FALSE(match);
+              }
+              if (match) {
+                ASSERT_TRUE(fast.Valid());
+                const Slice found = ExtractUserKey(fast.key());
+                ASSERT_TRUE(comparator->EqualWithoutTimestamp(found, user));
+                ++proofs;
+                if (found != Slice(user)) ++equivalent_proofs;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  ASSERT_GT(proofs, 0U);
+  ASSERT_GT(equivalent_proofs, 0U);
+}
+
+TEST(NativePointIndexTest, SaveValueReusesOnlyCurrentRecordMatch) {
+  class CountingComparator : public test::NativeKVPackComparator {
+   public:
+    mutable unsigned equalities = 0;
+    bool EqualWithoutTimestamp(const Slice& a, const Slice& b) const override {
+      ++equalities;
+      return NativeKVPackComparator::EqualWithoutTimestamp(a, b);
+    }
+  } comparator;
+  const auto key = test::NativeKVPackComparator::Pack(
+      2, test::KVPackPointComparator::kBpchar, 0, false, false, "hello");
+  const auto equivalent = test::NativeKVPackComparator::Pack(
+      2, test::KVPackPointComparator::kBpchar, 0, false, false, "hello   ");
+  const auto other = test::NativeKVPackComparator::Pack(
+      2, test::KVPackPointComparator::kBpchar, 0, false, false, "world");
+  for (bool reuse : {false, true}) {
+    PinnableSlice value;
+    GetContext context(&comparator, nullptr, nullptr, nullptr,
+                       GetContext::kNotFound, key, &value, nullptr, nullptr,
+                       nullptr, true, nullptr, nullptr);
+    bool matched = false;
+    const unsigned before = comparator.equalities;
+    ASSERT_FALSE(context.SaveValue(ParsedInternalKey(equivalent, 90, kTypeValue),
+                                    "value", &matched, nullptr, reuse));
+    ASSERT_TRUE(matched);
+    ASSERT_EQ(GetContext::kFound, context.State());
+    ASSERT_EQ("value", value.ToString());
+    ASSERT_EQ(before + (reuse ? 0U : 1U), comparator.equalities);
+  }
+  PinnableSlice value;
+  GetContext context(&comparator, nullptr, nullptr, nullptr,
+                     GetContext::kNotFound, key, &value, nullptr, nullptr,
+                     nullptr, true, nullptr, nullptr);
+  bool matched = false;
+  ASSERT_FALSE(context.SaveValue(ParsedInternalKey(other, 90, kTypeValue),
+                                  "other", &matched));
+  ASSERT_FALSE(matched);
+  ASSERT_EQ(GetContext::kNotFound, context.State());
+}
+
+TEST_F(DBBasicTest, NativePointReadyDirectorySkipsConstructionGate) {
+  for (bool cached : {false, true}) {
+    auto options = NativePointOptions();
+    options.env = env_;
+    options.index_cf_cache_index_and_filter_blocks = cached;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index"}, options);
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_OK(Put(1, NativePointKey(i), std::string(80, 'v')));
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_EQ(std::string(80, 'v'), Get(1, NativePointKey(100)));
+    NativePointSyncGuard guard;
+    unsigned gates = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "Block_kIndex::BuildComparatorPointIndexOnce", [&](void*) { ++gates; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_EQ(std::string(80, 'v'), Get(1, NativePointKey(i)));
+    }
+    ASSERT_EQ(0U, gates);
+  }
+}
+
+TEST_F(DBBasicTest, NativePointMatchProofExpiresAfterCallbackAndNext) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index"}, options);
+  ASSERT_OK(Put(1, NativePointKey(2), "other-user"));
+  const SequenceNumber visible = db_->GetLatestSequenceNumber();
+  ASSERT_OK(Put(1, NativePointKey(1), "invisible"));
+  ASSERT_OK(Flush(1));
+  class Callback : public ReadCallback {
+   public:
+    explicit Callback(SequenceNumber sequence)
+        : ReadCallback(kMaxSequenceNumber), visible_(sequence) {}
+    bool IsVisibleFullCheck(SequenceNumber sequence) override {
+      return sequence <= visible_;
+    }
+   private:
+    SequenceNumber visible_;
+  } callback(visible);
+  PinnableSlice value;
+  DBImpl::GetImplOptions get;
+  get.column_family = handles_[1];
+  get.value = &value;
+  get.callback = &callback;
+  ASSERT_TRUE(dbfull()->GetImpl(ReadOptions(), NativePointKey(1), get)
+                  .IsNotFound());
+  ASSERT_TRUE(value.empty());
+  ASSERT_EQ("other-user", Get(1, NativePointKey(2)));
+}
+
+TEST(NativePointIndexTest, DataLayoutAndCommonMetadataCompression) {
+  // Native DATA layout, before any point-directory fields were added.
+  struct NativeDataLayout {
+    BlockContents contents;
+    const char* data;
+    size_t size;
+    uint32_t restart_offset;
+    uint32_t num_restarts;
+    std::unique_ptr<BlockReadAmpBitmap> read_amp_bitmap;
+    DataBlockHashIndex hash_index;
+  };
+  ASSERT_EQ(sizeof(NativeDataLayout), sizeof(Block));
+  ASSERT_EQ(sizeof(Block), sizeof(Block_kData));
+  ASSERT_EQ(sizeof(Block), sizeof(Block_kIndex));
+  test::NativeKVPackComparator comparator;
+  for (bool descending : {false, true}) {
+    std::vector<std::string> keys;
+    for (unsigned i = 0; i < 128; ++i) {
+      keys.push_back(SegmentedPointKey(0, i, descending));
+    }
+    std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+      return comparator.Compare(a, b) < 0;
+    });
+    auto block = PointTestBlock(keys);
+    const auto before = block->ApproximateMemoryUsage();
+    block->BuildComparatorPointIndexOnce(&comparator, false, true, false);
+    const auto* directory = block->comparator_point_index();
+    ASSERT_NE(nullptr, directory);
+    ASSERT_TRUE(directory->common);
+    ASSERT_EQ(descending, directory->descending);
+    ASSERT_EQ(128U, directory->common_entries.size());
+    ASSERT_EQ(0U, directory->entries.capacity());
+    ASSERT_EQ(0U, directory->segment_count);
+    ASSERT_EQ(before + directory->ApproximateMemoryUsage(),
+              block->ApproximateMemoryUsage());
+    auto probes = keys;
+    probes.push_back(SegmentedPointKey(1, 50, descending));
+    probes.push_back(SegmentedPointKey(0, 128, descending));
+    probes.emplace_back();
+    probes.emplace_back("short");
+    AssertPointSeeksMatch(block.get(), &comparator, probes);
+  }
+}
+
+TEST(NativePointIndexTest, MetadataSegmentsMixedDirectionsAndInternalVersions) {
+  test::NativeKVPackComparator comparator;
+  InternalKeyComparator internal(&comparator);
+  NativePointSyncGuard guard;
+  std::atomic<unsigned> segment_hits{0}, candidate_hits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexBlockIter::Seek:ComparatorPointSegments",
+      [&](void*) { ++segment_hits; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexBlockIter::Seek:ComparatorPointIndex",
+      [&](void*) { ++candidate_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (bool delta_values : {false, true}) {
+    for (bool internal_keys : {false, true}) {
+      std::vector<std::string> keys, probes;
+      for (unsigned domain = 0; domain < 64; ++domain) {
+        for (unsigned n = 0; n < 96; ++n) {
+          const auto user = SegmentedPointKey(domain, n, domain % 2 != 0);
+          probes.push_back(user);
+          if (internal_keys) {
+            for (SequenceNumber seq : {100, 90}) {
+              keys.push_back(
+                  InternalKey(user, seq, kTypeValue).Encode().ToString());
+            }
+          } else {
+            keys.push_back(user);
+          }
+        }
+        probes.push_back(SegmentedPointKey(domain, 96, domain % 2 != 0));
+        // Missing metadata between each adjacent pair, not just outside SST.
+        auto missing = probes.back();
+        missing[7] = static_cast<char>(2 * (domain + 1) - 1);
+        probes.push_back(std::move(missing));
+      }
+      probes.emplace_back();
+      probes.emplace_back("tiny");
+      probes.push_back(SegmentedPointKey(64, 0, false));
+      std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+        return internal_keys ? internal.Compare(a, b) < 0
+                             : comparator.Compare(a, b) < 0;
+      });
+      auto block = PointTestBlock(keys, delta_values);
+      block->BuildComparatorPointIndexOnce(&comparator, internal_keys,
+                                           !delta_values, false);
+      const auto* directory = block->comparator_point_index();
+      ASSERT_NE(nullptr, directory);
+      ASSERT_FALSE(directory->common);
+      ASSERT_EQ(64U, directory->segment_count);
+      ASSERT_EQ(0U, directory->common_entries.capacity());
+      ASSERT_FALSE(directory->metadata_descending);
+      for (unsigned d = 0; d < 64; ++d) {
+        ASSERT_EQ(d % 2 != 0, directory->segments[d].descending);
+      }
+      const auto previous_hits = candidate_hits.load();
+      AssertPointSeeksMatch(block.get(), &comparator, probes, internal_keys,
+                            delta_values);
+      ASSERT_GT(candidate_hits.load(), previous_hits + 6000);
+    }
+  }
+  ASSERT_GT(segment_hits.load(), 0U);
+}
+
+TEST(NativePointIndexTest, SegmentThresholdsPreserveGlobalCandidate) {
+  test::NativeKVPackComparator comparator;
+  for (unsigned domains : {2U, 64U, 65U}) {
+    for (unsigned per_domain : {63U, 64U}) {
+      std::vector<std::string> keys;
+      for (unsigned d = 0; d < domains; ++d) {
+        for (unsigned n = 0; n < per_domain; ++n) {
+          keys.push_back(SegmentedPointKey(d, n, false));
+        }
+      }
+      auto block = PointTestBlock(keys);
+      block->BuildComparatorPointIndexOnce(&comparator, false, true, false);
+      const auto* directory = block->comparator_point_index();
+      ASSERT_NE(nullptr, directory);
+      const bool segmented = domains <= 64 && per_domain >= 64;
+      ASSERT_EQ(segmented ? domains : 0U, directory->segment_count);
+      ASSERT_EQ(segmented, directory->segments != nullptr);
+      NativePointSyncGuard guard;
+      std::atomic<unsigned> hits{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "IndexBlockIter::Seek:ComparatorPointIndex", [&](void*) { ++hits; });
+      SyncPoint::GetInstance()->EnableProcessing();
+      AssertPointSeeksMatch(block.get(), &comparator, keys);
+      ASSERT_EQ(keys.size() * 5, hits.load());
+    }
+  }
+}
+
+TEST(NativePointIndexTest, ReverseMetadataAndShortSeparatorDifferential) {
+  for (const Comparator* comparator :
+       {BytewiseComparator(), ReverseBytewiseComparator()}) {
+    std::vector<std::string> keys;
+    for (unsigned d = 0; d < 3; ++d) {
+      for (unsigned n = 0; n < 80; ++n) {
+        keys.push_back(SegmentedPointKey(d, n, false));
+      }
+    }
+    std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+      return comparator->Compare(a, b) < 0;
+    });
+    auto block = PointTestBlock(keys);
+    block->BuildComparatorPointIndexOnce(comparator, false, true, false);
+    ASSERT_NE(nullptr, block->comparator_point_index());
+    ASSERT_EQ(3U, block->comparator_point_index()->segment_count);
+    ASSERT_EQ(comparator == ReverseBytewiseComparator(),
+              block->comparator_point_index()->metadata_descending);
+    auto probes = keys;
+    probes.push_back("short");
+    probes.emplace_back();
+    AssertPointSeeksMatch(block.get(), comparator, probes);
+    keys = {"", "a", "ab", "b", "zz"};
+    std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+      return comparator->Compare(a, b) < 0;
+    });
+    block = PointTestBlock(keys);
+    block->BuildComparatorPointIndexOnce(comparator, false, true, false);
+    ASSERT_NE(nullptr, block->comparator_point_index());
+    ASSERT_FALSE(block->comparator_point_index()->common);
+    AssertPointSeeksMatch(block.get(), comparator, keys);
+  }
+}
+
+TEST(NativePointIndexTest, ConcurrentConstructionAndMemoryAccounting) {
+  test::NativeKVPackComparator comparator;
+  std::vector<std::string> keys;
+  for (unsigned d = 0; d < 64; ++d) {
+    for (unsigned n = 0; n < 64; ++n) {
+      keys.push_back(SegmentedPointKey(d, n, false));
+    }
+  }
+  auto block = PointTestBlock(keys);
+  const auto before = block->ApproximateMemoryUsage();
+  NativePointSyncGuard guard;
+  std::atomic<unsigned> builds{0}, errors{0};
+  std::atomic<bool> start{false}, done{false};
+  SyncPoint::GetInstance()->SetCallBack("Block::BuildComparatorPointIndex",
+                                        [&](void*) { ++builds; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::thread observer([&] {
+    while (!done) {
+      if (block->ApproximateMemoryUsage() < before) ++errors;
+    }
+  });
+  std::vector<std::thread> readers;
+  for (unsigned t = 0; t < 8; ++t) {
+    readers.emplace_back([&] {
+      while (!start) std::this_thread::yield();
+      block->BuildComparatorPointIndexOnce(&comparator, false, true, false);
+      const auto* directory = block->comparator_point_index();
+      if (!directory || directory->segment_count != 64) ++errors;
+    });
+  }
+  start = true;
+  for (auto& reader : readers) reader.join();
+  done = true;
+  observer.join();
+  ASSERT_EQ(0U, errors.load());
+  ASSERT_EQ(1U, builds.load());
+  const auto* directory = block->comparator_point_index();
+  ASSERT_EQ(before + directory->ApproximateMemoryUsage(),
+            block->ApproximateMemoryUsage());
+  ASSERT_GE(directory->ApproximateMemoryUsage(),
+            sizeof(ComparatorPointIndex) +
+                directory->entries.capacity() * sizeof(ComparatorPointEntry) +
+                64 * sizeof(ComparatorPointSegment));
+}
+
+TEST(NativePointIndexTest, TypedCacheConstructionChargesCompleteDirectory) {
+  test::NativeKVPackComparator comparator;
+  for (bool common : {false, true}) {
+    std::vector<std::string> keys;
+    for (unsigned d = 0; d < (common ? 1U : 64U); ++d) {
+      for (unsigned n = 0; n < 64; ++n) {
+        keys.push_back(SegmentedPointKey(d, n, false));
+      }
+    }
+    auto source = PointTestBlock(keys);
+    BlockBasedTableOptions table;
+    table.cache_index_and_filter_blocks = true;
+    BlockCreateContext context(&table, nullptr, false);
+    context.point_index_comparator = &comparator;
+    context.point_index_key_includes_seq = false;
+    std::unique_ptr<Block_kIndex> parsed;
+    size_t charge = 0;
+    context.Create(&parsed, &charge, Slice(source->data(), source->size()),
+                   nullptr);
+    ASSERT_NE(nullptr, parsed->comparator_point_index());
+    ASSERT_EQ(common, parsed->comparator_point_index()->common);
+    ASSERT_EQ(charge, parsed->ApproximateMemoryUsage());
+    const auto* original = parsed->comparator_point_index();
+    parsed->BuildComparatorPointIndexOnce(&comparator, false, true, false);
+    ASSERT_EQ(original, parsed->comparator_point_index());
+    ASSERT_EQ(charge, parsed->ApproximateMemoryUsage());
+    context.point_index_comparator = nullptr;
+    std::unique_ptr<Block_kIndex> disabled;
+    context.Create(&disabled, &charge, Slice(source->data(), source->size()),
+                   nullptr);
+    ASSERT_EQ(nullptr, disabled->comparator_point_index());
+    ASSERT_LT(disabled->ApproximateMemoryUsage(),
+              parsed->ApproximateMemoryUsage());
+  }
+}
+
+TEST(NativePointIndexTest, CustomComparatorDescendingRawPrefixDirectory) {
+  test::NativeKVPackComparator comparator(/*distinct_bytes_can_be_equal=*/false);
+  const uint64_t table_id = 0x8000000000000000ULL |
+                            test::KVPackPointComparator::kRaw;
+  std::vector<std::string> keys;
+  for (unsigned i = 0; i < 32; ++i) {
+    std::string raw = "k" + std::to_string(i);
+    if (i < 10) raw.insert(1, "0");
+    keys.push_back(test::NativeKVPackComparator::Pack(
+        table_id, test::KVPackPointComparator::kRaw, 0, true, false, raw));
+  }
+  std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+    return comparator.Compare(a, b) < 0;
+  });
+
+  BlockBuilder builder(1, true, false);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    IndexValue value(BlockHandle(100 + i * 85, 80), Slice());
+    std::string encoded;
+    value.EncodeTo(&encoded, false, nullptr);
+    builder.Add(keys[i], encoded);
+  }
+  const Slice bytes = builder.Finish();
+  auto allocation = std::make_unique<char[]>(bytes.size());
+  memcpy(allocation.get(), bytes.data(), bytes.size());
+  Block_kIndex block(BlockContents(std::move(allocation), bytes.size()));
+  block.BuildComparatorPointIndexOnce(&comparator, false, true, false);
+  ASSERT_NE(nullptr, block.comparator_point_index());
+  ASSERT_TRUE(block.comparator_point_index()->descending);
+
+  IndexBlockIter native, fast;
+  block.NewIndexIterator(&comparator, kDisableGlobalSequenceNumber, &native,
+                         nullptr, true, false, false, true);
+  block.NewIndexIterator(&comparator, kDisableGlobalSequenceNumber, &fast,
+                         nullptr, true, false, false, true);
+  fast.SetComparatorPointIndex(block.comparator_point_index());
+  std::vector<std::string> probes = keys;
+  for (unsigned i = 0; i < 40; ++i) {
+    std::string raw = "k" + std::to_string(i);
+    if (i < 10) raw.insert(1, "0");
+    probes.push_back(test::NativeKVPackComparator::Pack(
+        table_id, test::KVPackPointComparator::kRaw, 0, true, false, raw));
+  }
+  for (uint64_t other_table : {0x7fffffffffffff00ULL, 0xff00000000000000ULL}) {
+    probes.push_back(test::NativeKVPackComparator::Pack(
+        other_table | test::KVPackPointComparator::kRaw,
+        test::KVPackPointComparator::kRaw, 0, true, false, "k17"));
+  }
+  for (const auto& user : probes) {
+    const auto probe = InternalKey(user, 100, kValueTypeForSeek);
+    native.Seek(probe.Encode());
+    fast.Seek(probe.Encode());
+    ASSERT_OK(native.status());
+    ASSERT_OK(fast.status());
+    ASSERT_EQ(native.Valid(), fast.Valid());
+    if (native.Valid()) {
+      ASSERT_EQ(native.key(), fast.key());
+      ASSERT_EQ(native.value().handle, fast.value().handle);
+    }
+  }
+}
+
+TEST(NativePointIndexTest, CustomComparatorDirectoryMatchesNativeSeek) {
+  test::NativeKVPackComparator comparator;
+  for (bool delta_values : {false, true}) {
+    for (bool internal_keys : {false, true}) {
+      for (int interval : {1, 4}) {
+        for (bool variable_tail : {false, true}) {
+          SCOPED_TRACE(variable_tail);
+          SCOPED_TRACE(delta_values);
+          SCOPED_TRACE(internal_keys);
+          SCOPED_TRACE(interval);
+          InternalKeyComparator internal(&comparator);
+          std::vector<std::string> keys;
+          for (auto kind : {test::KVPackPointComparator::kAll,
+                            test::KVPackPointComparator::kFixed,
+                            test::KVPackPointComparator::kVar,
+                            test::KVPackPointComparator::kRaw,
+                            test::KVPackPointComparator::kBpchar}) {
+            // KVPack compares the fixed 8-byte table metadata with memcmp.
+            // Include sign and high-byte boundaries in the encoded table ID.
+            for (uint64_t table_id : {
+                     0x0000000000000000ULL, 0x0000000000000100ULL,
+                     0x7fffffffffffff00ULL, 0x8000000000000000ULL,
+                     0xff00000000000000ULL}) {
+              for (unsigned i = 0; i < 12; ++i) {
+                const uint64_t id =
+                    table_id | static_cast<uint64_t>(kind);
+                const bool desc =
+                    kind != test::KVPackPointComparator::kRaw &&
+                    kind != test::KVPackPointComparator::kBpchar;
+                std::string tail = variable_tail
+                                       ? std::to_string(i) + "Ab  "
+                                       : std::string(16, 'k');
+                if (kind == test::KVPackPointComparator::kRaw ||
+                    kind == test::KVPackPointComparator::kBpchar) {
+                  tail = std::to_string(i);
+                  if (!variable_tail && i < 10) tail.insert(0, "0");
+                  tail += "Ab  ";
+                }
+                auto user = test::NativeKVPackComparator::Pack(
+                    id, kind, uint64_t(i) << 24, desc, false, std::move(tail),
+                    true, true);
+                if (internal_keys) {
+                  keys.push_back(
+                      InternalKey(user, 100, kTypeValue).Encode().ToString());
+                  keys.push_back(InternalKey(user, 90, kTypeValue)
+                                     .Encode()
+                                     .ToString());
+                } else {
+                  keys.push_back(std::move(user));
+                }
+              }
+            }
+          }
+          std::sort(keys.begin(), keys.end(),
+                    [&](const auto& a, const auto& b) {
+                      return internal_keys ? internal.Compare(a, b) < 0
+                                           : comparator.Compare(a, b) < 0;
+                    });
+          keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+          BlockBuilder builder(interval, true, delta_values);
+          BlockHandle previous(15, 80);
+          for (size_t i = 0; i < keys.size(); ++i) {
+            IndexValue value(BlockHandle(100 + i * 85, 80), Slice());
+            std::string encoded, delta;
+            value.EncodeTo(&encoded, false, nullptr);
+            value.EncodeTo(&delta, false, &previous);
+            const Slice delta_slice(delta);
+            builder.Add(keys[i], encoded, &delta_slice);
+            previous = value.handle;
+          }
+          const Slice bytes = builder.Finish();
+          auto allocation = std::make_unique<char[]>(bytes.size());
+          memcpy(allocation.get(), bytes.data(), bytes.size());
+          auto owned_block = std::make_unique<Block_kIndex>(
+              BlockContents(std::move(allocation), bytes.size()));
+          Block_kIndex& block = *owned_block;
+          const auto before = block.ApproximateMemoryUsage();
+          block.BuildComparatorPointIndexOnce(&comparator, internal_keys,
+                                          !delta_values, false);
+          const auto* directory = block.comparator_point_index();
+          if (interval != 1 || variable_tail) {
+            ASSERT_EQ(nullptr, directory);
+          } else {
+            ASSERT_NE(nullptr, directory);
+            ASSERT_EQ(keys.size(), directory->size());
+            ASSERT_EQ(before + directory->ApproximateMemoryUsage(),
+                      block.ApproximateMemoryUsage());
+          }
+          IndexBlockIter native, fast;
+          block.NewIndexIterator(&comparator, kDisableGlobalSequenceNumber,
+                                 &native, nullptr, true, false, internal_keys,
+                                 !delta_values);
+          block.NewIndexIterator(&comparator, kDisableGlobalSequenceNumber,
+                                 &fast, nullptr, true, false, internal_keys,
+                                 !delta_values);
+          fast.SetComparatorPointIndex(directory);
+          auto probes = keys;
+          for (auto kind : {test::KVPackPointComparator::kAll,
+                            test::KVPackPointComparator::kFixed,
+                            test::KVPackPointComparator::kVar,
+                            test::KVPackPointComparator::kRaw,
+                            test::KVPackPointComparator::kBpchar}) {
+            const bool desc =
+                kind != test::KVPackPointComparator::kRaw &&
+                kind != test::KVPackPointComparator::kBpchar;
+            auto null_key = test::NativeKVPackComparator::Pack(
+                kind, kind, 0, desc, true, "Ab  ", true, true);
+            probes.push_back(
+                internal_keys
+                    ? InternalKey(null_key, 100, kTypeValue).Encode().ToString()
+                    : null_key);
+          }
+          for (const auto& key : probes) {
+            const auto user = internal_keys ? ExtractUserKey(key) : Slice(key);
+            for (SequenceNumber seq : {110, 100, 95, 90, 80}) {
+              const auto probe = InternalKey(user, seq, kValueTypeForSeek);
+              native.Seek(probe.Encode());
+              fast.Seek(probe.Encode());
+              ASSERT_OK(native.status());
+              ASSERT_OK(fast.status());
+              ASSERT_EQ(native.Valid(), fast.Valid());
+              if (native.Valid()) {
+                ASSERT_EQ(native.key(), fast.key());
+                ASSERT_EQ(native.value().handle, fast.value().handle);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DBBasicTest, NativePoint64DomainsBloomRangeCompactionAndRecovery) {
+  test::NativeKVPackComparator comparator(
+      /*distinct_bytes_can_be_equal=*/false);
+  for (bool cached : {false, true}) {
+    SCOPED_TRACE(cached);
+    auto options = NativePointOptions(&comparator);
+    options.env = env_;
+    options.write_buffer_size = 16U << 20;
+    options.target_file_size_base = 16U << 20;
+    options.index_cf_cache_index_and_filter_blocks = cached;
+    options.index_cf_block_cache_type =
+        cached ? DBOptions::IndexCFBlockCacheType::kLRU
+               : DBOptions::IndexCFBlockCacheType::kHyperClock;
+    options.prefix_extractor.reset(NewNoopTransform());
+    BlockBasedTableOptions table;
+    table.block_size = 128;
+    table.whole_key_filtering = false;
+    table.filter_policy.reset(NewBloomFilterPolicy(10, false));
+    options.table_factory.reset(NewBlockBasedTableFactory(table));
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index", "Delta"}, options);
+    const auto key = [](unsigned d, unsigned n) {
+      return SegmentedPointKey(d, n, d % 2 != 0);
+    };
+    const auto value = [](unsigned d, unsigned n) {
+      return std::to_string(d) + ":" + std::to_string(n) +
+             std::string(128, 'v');
+    };
+    for (unsigned d = 0; d < 64; ++d) {
+      for (unsigned n = 0; n < 256; ++n) {
+        ASSERT_OK(Put(1, key(d, n), value(d, n)));
+      }
+    }
+    ASSERT_OK(Put(2, key(0, 0), "delta"));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+    ReopenWithColumnFamilies({"default", "index", "Delta"}, options);
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[1], &properties));
+    ASSERT_EQ(1U, properties.size());
+    ASSERT_GT(properties.begin()->second->filter_size, 0U);
+    ASSERT_GT(properties.begin()->second->num_filter_entries, 0U);
+    ASSERT_EQ("rocksdb.Noop",
+              properties.begin()->second->prefix_extractor_name);
+    NativePointSyncGuard guard;
+    std::atomic<unsigned> segments{0}, builds{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "IndexBlockIter::Seek:ComparatorPointSegments",
+        [&](void*) { ++segments; });
+    SyncPoint::GetInstance()->SetCallBack("Block::BuildComparatorPointIndex",
+                                          [&](void*) { ++builds; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    std::unique_ptr<Iterator> range(
+        db_->NewIterator(ReadOptions(), handles_[1]));
+    unsigned count = 0;
+    for (range->SeekToFirst(); range->Valid(); range->Next()) ++count;
+    ASSERT_OK(range->status());
+    ASSERT_EQ(64U * 256, count);
+    if (!cached) {
+      ASSERT_EQ(0U, builds.load());
+    }
+    ASSERT_EQ(0U, segments.load());
+    range.reset();
+    for (unsigned d = 0; d < 64; ++d) {
+      for (unsigned n = 0; n < 256; ++n) {
+        ASSERT_EQ(value(d, n), Get(1, key(d, n)));
+      }
+      ASSERT_EQ("NOT_FOUND", Get(1, key(d, 300)));
+    }
+    ASSERT_GT(segments.load(), 1000U);
+    const auto before_delta = builds.load();
+    ASSERT_EQ("delta", Get(2, key(0, 0)));
+    ASSERT_EQ(before_delta, builds.load());
+    const Snapshot* snapshot = db_->GetSnapshot();
+    auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+    ASSERT_OK(Put(1, key(0, 1), "new"));
+    ASSERT_OK(Delete(1, key(1, 2)));
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[1], key(2, 100),
+                               key(2, 110)));
+    ASSERT_OK(Flush(1));
+    ASSERT_EQ("new", Get(1, key(0, 1)));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(1, 2)));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(2, 105)));
+    ASSERT_EQ(value(0, 1), Get(1, key(0, 1), snapshot));
+    ASSERT_EQ(value(1, 2), Get(1, key(1, 2), snapshot));
+    ASSERT_EQ(value(2, 105), Get(1, key(2, 105), snapshot));
+    db_->ReleaseSnapshot(snapshot);
+    release.Dismiss();
+    std::atomic<bool> stop{false}, started{false};
+    std::atomic<unsigned> errors{0};
+    std::thread reader([&] {
+      do {
+        std::string actual;
+        const Status status =
+            db_->Get(ReadOptions(), handles_[1], key(63, 255), &actual);
+        if (!status.ok() || actual != value(63, 255)) ++errors;
+        started = true;
+      } while (!stop);
+    });
+    while (!started) std::this_thread::yield();
+    const Status compact =
+        db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr);
+    stop = true;
+    reader.join();
+    ASSERT_OK(compact);
+    ASSERT_EQ(0U, errors.load());
+    auto actual_table =
+        db_->GetOptions(handles_[1])
+            .table_factory->GetOptions<BlockBasedTableOptions>();
+    actual_table->block_cache->EraseUnRefEntries();
+    ReadOptions no_io;
+    no_io.read_tier = kBlockCacheTier;
+    std::string actual;
+    Status status = db_->Get(no_io, handles_[1], key(63, 255), &actual);
+    ASSERT_TRUE(status.ok() || status.IsIncomplete());
+    ASSERT_EQ(value(63, 255), Get(1, key(63, 255)));
+    ASSERT_OK(Put(1, key(62, 0), "wal"));
+    ReopenWithColumnFamilies({"default", "index", "Delta"}, options);
+    ASSERT_EQ("wal", Get(1, key(62, 0)));
+    ASSERT_EQ("new", Get(1, key(0, 1)));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(1, 2)));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(2, 105)));
+    ASSERT_EQ("delta", Get(2, key(0, 0)));
+    ASSERT_OK(db_->VerifyChecksum(ReadOptions()));
+    Close();
+  }
+}
+
+TEST_F(DBBasicTest, NativePointCustomComparatorOldFilesCacheRangeAndRecovery) {
+  test::NativeKVPackComparator comparator;
+  for (bool cached : {false, true}) {
+    auto options = NativePointOptions(&comparator);
+    options.env = env_;
+    options.write_buffer_size = 8U << 20;
+    options.enable_index_cf_acceleration = false;
+    options.index_cf_cache_index_and_filter_blocks = cached;
+    // Collated aliases require the native application's filter normalization;
+    // this test uses no bytewise Bloom filter for such comparator equality.
+    BlockBasedTableOptions table;
+    table.block_size = 512;
+    options.table_factory.reset(NewBlockBasedTableFactory(table));
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index", "other"}, options);
+    const auto key = [](unsigned i, bool alias = false) {
+      return test::NativeKVPackComparator::Pack(
+          1, test::KVPackPointComparator::kFixed, uint64_t(i) << 32, true,
+          false, alias ? "ab" : "Ab", true);
+    };
+    for (unsigned i = 0; i < 1000; ++i) {
+      ASSERT_OK(Put(1, key(i), std::to_string(i)));
+      ASSERT_OK(Put(2, key(i), "other"));
+    }
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Flush(2));
+    options.enable_index_cf_acceleration = true;
+    NativePointSyncGuard guard;
+    std::atomic<unsigned> hits{0};
+    std::atomic<unsigned> directory_builds{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "IndexBlockIter::Seek:ComparatorPointIndex", [&](void*) { ++hits; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "Block::BuildComparatorPointIndex", [&](void*) { ++directory_builds; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ReopenWithColumnFamilies({"default", "index", "other"}, options);
+    if (!cached) {
+      std::unique_ptr<Iterator> range(
+          db_->NewIterator(ReadOptions(), handles_[1]));
+      unsigned range_count = 0;
+      for (range->SeekToFirst(); range->Valid(); range->Next()) ++range_count;
+      ASSERT_OK(range->status());
+      ASSERT_EQ(1000U, range_count);
+      ASSERT_EQ(0U, directory_builds.load());
+      range.reset();
+      ASSERT_EQ("500", Get(1, key(500)));
+      ASSERT_GT(directory_builds.load(), 0U);
+    }
+    for (unsigned i = 0; i < 1000; ++i) {
+      ASSERT_EQ(std::to_string(i), Get(1, key(i)));
+    }
+    ASSERT_GT(hits.load(), 900U);
+    for (unsigned i = 0; i < 1000; i += 7) {
+      ASSERT_EQ(std::to_string(i), Get(1, key(i, true)));
+    }
+    const auto before_other = hits.load();
+    ASSERT_EQ("other", Get(2, key(3)));
+    ASSERT_EQ(before_other, hits.load());
+    const Snapshot* snapshot = db_->GetSnapshot();
+    auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+    ASSERT_OK(Put(1, key(3), "updated"));
+    ASSERT_OK(Delete(1, key(4)));
+    ASSERT_OK(Flush(1));
+    ASSERT_EQ("updated", Get(1, key(3)));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(4)));
+    ASSERT_EQ("3", Get(1, key(3), snapshot));
+    ASSERT_EQ("4", Get(1, key(4), snapshot));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(10000)));
+    ReadOptions no_io;
+    no_io.read_tier = kBlockCacheTier;
+    std::string value;
+    Status s = db_->Get(no_io, handles_[1], key(500), &value);
+    ASSERT_TRUE(s.ok() || s.IsIncomplete());
+    const auto before_range = hits.load();
+    std::unique_ptr<Iterator> iter(
+        db_->NewIterator(ReadOptions(), handles_[1]));
+    unsigned count = 0;
+    for (iter->Seek(key(999)); iter->Valid(); iter->Next()) ++count;
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(999U, count);
+    ASSERT_EQ(before_range, hits.load());
+    iter.reset();
+    db_->ReleaseSnapshot(snapshot);
+    release.Dismiss();
+    std::atomic<bool> stop{false}, started{false};
+    std::atomic<unsigned> errors{0};
+    std::thread concurrent_reader([&] {
+      do {
+        for (unsigned i = 0; i < 1000; i += 113) {
+          std::string actual;
+          Status st = db_->Get(ReadOptions(), handles_[1], key(i), &actual);
+          if (!st.ok() || actual != std::to_string(i)) ++errors;
+        }
+        started = true;
+      } while (!stop);
+    });
+    while (!started) std::this_thread::yield();
+    Status compact =
+        db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr);
+    stop = true;
+    concurrent_reader.join();
+    ASSERT_OK(compact);
+    ASSERT_EQ(0U, errors.load());
+    ASSERT_EQ("updated", Get(1, key(3)));
+    ASSERT_EQ("NOT_FOUND", Get(1, key(4)));
+    ReopenWithColumnFamilies({"default", "index", "other"}, options);
+    const auto before_reopen = hits.load();
+    ASSERT_EQ("500", Get(1, key(500)));
+    ASSERT_GT(hits.load(), before_reopen);
+    ASSERT_EQ("500", Get(1, key(500, true)));
+    options.enable_index_cf_acceleration = false;
+    ReopenWithColumnFamilies({"default", "index", "other"}, options);
+    const auto before_disabled = hits.load();
+    ASSERT_EQ("500", Get(1, key(500)));
+    ASSERT_EQ(before_disabled, hits.load());
+    Close();
+  }
+}
 
 TEST_F(DBBasicTest, OpenWhenOpen) {
   Options options = CurrentOptions();

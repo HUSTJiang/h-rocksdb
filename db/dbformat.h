@@ -297,6 +297,12 @@ class InternalKeyComparator
   // value `kDisableGlobalSequenceNumber`.
   int Compare(const Slice& a, SequenceNumber a_global_seqno, const Slice& b,
               SequenceNumber b_global_seqno) const;
+
+  // Also return the user-key comparison already performed by Compare().
+  // The caller must not reuse this result after moving to another record.
+  int CompareWithUserKeyMatch(const Slice& a, SequenceNumber a_global_seqno,
+                              const Slice& b, SequenceNumber b_global_seqno,
+                              bool* user_key_match) const;
 };
 
 // The class represent the internal key in encoded form.
@@ -481,6 +487,7 @@ class IterKey {
   // This function is used in Block::Iter::ParseNextKey
   // shared_len: bytes in [0, shard_len-1] would be remained
   // non_shared_data: data to be append, its length must be >= non_shared_len
+  template <bool inline_point_copy = false>
   void TrimAppend(const size_t shared_len, const char* non_shared_data,
                   const size_t non_shared_len) {
     assert(shared_len <= key_size_);
@@ -503,7 +510,30 @@ class IterKey {
       buf_size_ = total_size;
     }
 
-    memcpy(buf_ + shared_len, non_shared_data, non_shared_len);
+    if constexpr (inline_point_copy) {
+      // DATA point-seek suffixes are commonly 64--128 bytes. Keep those
+      // copies in the decode loop instead of dispatching through libc on
+      // every skipped key. Each fixed-width source/destination span stays
+      // inside the requested copy; overlapping destination writes are OK.
+      char* dst = buf_ + shared_len;
+      if (non_shared_len >= 64 && non_shared_len <= 128) {
+        memcpy(dst, non_shared_data, 64);
+        memcpy(dst + non_shared_len - 64, non_shared_data + non_shared_len - 64,
+               64);
+      } else if (non_shared_len >= 32 && non_shared_len < 64) {
+        memcpy(dst, non_shared_data, 32);
+        memcpy(dst + non_shared_len - 32, non_shared_data + non_shared_len - 32,
+               32);
+      } else if (non_shared_len >= 16 && non_shared_len < 32) {
+        memcpy(dst, non_shared_data, 16);
+        memcpy(dst + non_shared_len - 16, non_shared_data + non_shared_len - 16,
+               16);
+      } else {
+        memcpy(dst, non_shared_data, non_shared_len);
+      }
+    } else {
+      memcpy(buf_ + shared_len, non_shared_data, non_shared_len);
+    }
     key_ = buf_;
     key_size_ = total_size;
   }
@@ -838,7 +868,16 @@ inline int InternalKeyComparator::Compare(const Slice& a,
                                           SequenceNumber a_global_seqno,
                                           const Slice& b,
                                           SequenceNumber b_global_seqno) const {
+  return CompareWithUserKeyMatch(a, a_global_seqno, b, b_global_seqno, nullptr);
+}
+
+inline int InternalKeyComparator::CompareWithUserKeyMatch(
+    const Slice& a, SequenceNumber a_global_seqno, const Slice& b,
+    SequenceNumber b_global_seqno, bool* user_key_match) const {
   int r = user_comparator_.Compare(ExtractUserKey(a), ExtractUserKey(b));
+  if (user_key_match != nullptr) {
+    *user_key_match = r == 0;
+  }
   if (r == 0) {
     uint64_t a_footer, b_footer;
     if (a_global_seqno == kDisableGlobalSequenceNumber) {

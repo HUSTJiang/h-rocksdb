@@ -89,6 +89,13 @@ class FilterBitsReader {
   // Check if the entry match the bits in filter
   virtual bool MayMatch(const Slice& entry) = 0;
 
+  // Get-local scratch. Only readers with the exact native 64-bit hash
+  // contract opt in; legacy, Ribbon and custom readers retain MayMatch.
+  virtual bool MayMatchWithCachedHash(const Slice& entry, uint64_t* /*hash*/,
+                                      bool* /*valid*/) {
+    return MayMatch(entry);
+  }
+
   // Check if an array of entries match the bits in filter
   virtual void MayMatch(int num_keys, Slice** keys, bool* may_match) {
     for (int i = 0; i < num_keys; ++i) {

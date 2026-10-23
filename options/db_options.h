@@ -114,6 +114,10 @@ struct ImmutableDBOptions {
   bool avoid_manifest_update_during_recovery;
   bool init_manifest_writer_when_new_db;
   bool skip_delete_obsolete_files_on_db_open;
+  bool enable_index_cf_acceleration;
+  size_t index_cf_block_cache_size;
+  DBOptions::IndexCFBlockCacheType index_cf_block_cache_type;
+  bool index_cf_cache_index_and_filter_blocks;
 
   bool IsWalDirSameAsDBPath() const;
   bool IsWalDirSameAsDBPath(const std::string& path) const;

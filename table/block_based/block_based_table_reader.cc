@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -675,6 +676,15 @@ Status BlockBasedTable::Open(
   rep->create_context =
       BlockCreateContext(&rep->table_options, rep->ioptions.stats,
                          blocks_definitely_zstd_compressed);
+  if (table_options.enable_point_block_index &&
+      rep->index_type == BlockBasedTableOptions::kBinarySearch) {
+    rep->create_context.point_index_comparator =
+        internal_comparator.user_comparator();
+    rep->create_context.point_index_key_includes_seq =
+        rep->index_key_includes_seq;
+    rep->create_context.point_index_value_is_full = rep->index_value_is_full;
+    rep->create_context.point_index_has_first_key = rep->index_has_first_key;
+  }
 
   // Check expected unique id if provided
   if (expected_unique_id != kNullUniqueId64x2) {
@@ -1300,6 +1310,11 @@ WithBlocklikeCheck<Status, TBlocklike> BlockBasedTable::GetDataBlockFromCache(
     } else {
       TBlocklike* value = block_cache.Value(cache_handle);
       if (value) {
+        if constexpr (TBlocklike::kBlockType == BlockType::kData) {
+          if (get_context && rep_->table_options.enable_point_block_index) {
+            value->PrefetchIteratorState();
+          }
+        }
         UpdateCacheHitMetrics(TBlocklike::kBlockType, get_context,
                               block_cache.get()->GetUsage(cache_handle));
       }
@@ -2020,27 +2035,41 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
     RecordTick(rep_->ioptions.stats, BLOOM_FILTER_USEFUL);
     PERF_COUNTER_BY_LEVEL_ADD(bloom_filter_useful, 1, rep_->level);
   } else {
-    IndexBlockIter iiter_on_stack;
+    std::optional<IndexBlockIter> iiter_on_stack;
+    IndexValue point_value;
+    uint32_t point_ordinal = 0;
+    bool direct_point =
+        rep_->table_options.enable_point_block_index &&
+        !rep_->table_options.cache_index_and_filter_blocks &&
+        read_options.snapshot == nullptr &&
+        rep_->index_reader->GetPointBlock(key, &point_value, &point_ordinal);
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter =
-        NewIndexIterator(read_options, need_upper_bound_check, &iiter_on_stack,
-                         get_context, &lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
-      iiter_unique_ptr.reset(iiter);
-    }
+    const auto prepare_index_iterator = [&](bool resume) {
+      iiter_on_stack.emplace();
+      iiter = NewIndexIterator(read_options, need_upper_bound_check,
+                               &*iiter_on_stack, get_context, &lookup_context);
+      if (iiter != &*iiter_on_stack) iiter_unique_ptr.reset(iiter);
+      if (resume && iiter == &*iiter_on_stack) {
+        iiter_on_stack->SeekToPointOrdinal(point_ordinal);
+      } else {
+        iiter->Seek(key);
+      }
+    };
+    if (!direct_point) prepare_index_iterator(false);
 
     size_t ts_sz =
         rep_->internal_comparator.user_comparator()->timestamp_size();
     bool matched = false;  // if such user key matched a key in SST
     bool done = false;
-    for (iiter->Seek(key); iiter->Valid() && !done; iiter->Next()) {
-      IndexValue v = iiter->value();
+    while (!done && (direct_point || iiter->Valid())) {
+      IndexValue v = direct_point ? point_value : iiter->value();
 
       if (!v.first_internal_key.empty() && !skip_filters &&
           UserComparatorWrapper(rep_->internal_comparator.user_comparator())
@@ -2058,7 +2087,6 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
               nullptr};
       bool does_referenced_key_exist = false;
       DataBlockIter biter;
-      uint64_t referenced_data_size = 0;
       Status tmp_status;
       NewDataBlockIterator<DataBlockIter>(
           read_options, v.handle, &biter, BlockType::kData, get_context,
@@ -2078,7 +2106,11 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
         break;
       }
 
-      bool may_exist = biter.SeekForGet(key);
+      bool user_key_match = false;
+      bool may_exist = biter.SeekForGet(
+          key, rep_->table_options.enable_point_block_index && ts_sz == 0
+                   ? &user_key_match
+                   : nullptr);
       // If user-specified timestamp is supported, we cannot end the search
       // just because hash index lookup indicates the key+ts does not exist.
       if (!may_exist && ts_sz == 0) {
@@ -2097,12 +2129,14 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
             s = pik_status;
           }
 
+          const bool current_user_key_match = user_key_match;
+          user_key_match = false;
           if (!get_context->SaveValue(
                   parsed_key, biter.value(), &matched,
-                  biter.IsValuePinned() ? &biter : nullptr)) {
+                  biter.IsValuePinned() ? &biter : nullptr,
+                  current_user_key_match)) {
             if (get_context->State() == GetContext::GetState::kFound) {
               does_referenced_key_exist = true;
-              referenced_data_size = biter.key().size() + biter.value().size();
             }
             done = true;
             break;
@@ -2115,8 +2149,10 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
         // Avoid making copy of block_key, cf_name, and referenced_key when
         // constructing the access record.
         Slice referenced_key;
+        uint64_t referenced_data_size = 0;
         if (does_referenced_key_exist) {
           referenced_key = biter.key();
+          referenced_data_size = referenced_key.size() + biter.value().size();
         } else {
           referenced_key = key;
         }
@@ -2145,13 +2181,18 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
         // Avoid the extra Next which is expensive in two-level indexes
         break;
       }
+      if (direct_point) {
+        prepare_index_iterator(true);
+        direct_point = false;
+      }
+      if (iiter->Valid()) iiter->Next();
     }
     if (matched && filter != nullptr) {
       RecordTick(rep_->ioptions.stats, BLOOM_FILTER_FULL_TRUE_POSITIVE);
       PERF_COUNTER_BY_LEVEL_ADD(bloom_filter_full_true_positive, 1,
                                 rep_->level);
     }
-    if (s.ok() && !iiter->status().IsNotFound()) {
+    if (s.ok() && iiter != nullptr && !iiter->status().IsNotFound()) {
       s = iiter->status();
     }
   }
@@ -2336,6 +2377,12 @@ BlockType BlockBasedTable::GetBlockTypeForMetaBlockByName(
   if (meta_block_name.starts_with(kPartitionedFilterBlockPrefix)) {
     return BlockType::kFilterPartitionIndex;
   }
+
+  // These optional blocks were written by older builds. Keep checksum
+  // verification compatible with those SSTs, but never load or use them.
+  if (meta_block_name == "rocksdb.point.block.index.v1" ||
+      meta_block_name == "rocksdb.point.restart.index.v1")
+    return BlockType::kIndex;
 
   if (meta_block_name == kPropertiesBlockName) {
     return BlockType::kProperties;

@@ -217,6 +217,9 @@ class BlockBasedTable : public TableReader {
         IndexBlockIter* iter, GetContext* get_context,
         BlockCacheLookupContext* lookup_context) = 0;
 
+    virtual bool GetPointBlock(const Slice& /*key*/, IndexValue* /*value*/,
+                               uint32_t* /*ordinal*/) { return false; }
+
     // Report an approximation of how much memory has been used other than
     // memory that was allocated in block cache.
     virtual size_t ApproximateMemoryUsage() const = 0;

@@ -8,7 +8,27 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/binary_search_index_reader.h"
 
+#include "table/block_based/block_cache.h"
+
 namespace ROCKSDB_NAMESPACE {
+bool BinarySearchIndexReader::GetPointBlock(const Slice& key, IndexValue* value,
+                                            uint32_t* ordinal) {
+  auto* block = static_cast<Block_kIndex*>(ResidentIndexBlock());
+  const auto* rep = table()->get_rep();
+  if (block == nullptr ||
+      internal_comparator()->user_comparator()->timestamp_size() != 0 ||
+      (index_has_first_key() && rep->get_global_seqno(BlockType::kIndex) !=
+                                    kDisableGlobalSequenceNumber))
+    return false;
+  if (block->comparator_point_index() == nullptr) {
+    block->BuildComparatorPointIndexOnce(
+        internal_comparator()->user_comparator(), index_key_includes_seq(),
+        index_value_is_full(), index_has_first_key(), true);
+  }
+  return block->GetPointBlock(key, internal_comparator()->user_comparator(),
+                              index_key_includes_seq(), value, ordinal);
+}
+
 Status BinarySearchIndexReader::Create(
     const BlockBasedTable* table, const ReadOptions& ro,
     FilePrefetchBuffer* prefetch_buffer, bool use_cache, bool prefetch,
@@ -65,6 +85,19 @@ InternalIteratorBase<IndexValue>* BinarySearchIndexReader::NewIterator(
       internal_comparator()->user_comparator(),
       rep->get_global_seqno(BlockType::kIndex), iter, kNullStats, true,
       index_has_first_key(), index_key_includes_seq(), index_value_is_full());
+  if (get_context != nullptr && read_options.snapshot == nullptr &&
+      rep->table_options.enable_point_block_index) {
+    auto* parsed_index =
+        static_cast<Block_kIndex*>(index_block.GetValue());
+    const auto* directory = parsed_index->comparator_point_index();
+    if (directory == nullptr) {
+      parsed_index->BuildComparatorPointIndexOnce(
+          internal_comparator()->user_comparator(), index_key_includes_seq(),
+          index_value_is_full(), index_has_first_key(), !cache_index_blocks());
+      directory = parsed_index->comparator_point_index();
+    }
+    it->SetComparatorPointIndex(directory);
+  }
 
   assert(it != nullptr);
   index_block.TransferTo(it);

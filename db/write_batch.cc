@@ -2117,17 +2117,22 @@ class MemTableInserter : public WriteBatch::Handler {
       }
       return false;
     }
-    if (recovering_log_number_ != 0 &&
-        recovering_log_number_ <= cf_mems_->GetLogNumber()) {
-      // This is true only in recovery environment (recovering_log_number_ is
-      // always 0 in
-      // non-recovery, regular write code-path)
-      // * If recovering_log_number_ <= cf_mems_->GetLogNumber(), this means that
-      // column family already contains updates from this log. We can't apply
-      // updates twice because of update-in-place or merge workloads -- ignore
-      // the update
-      *s = Status::OK();
-      return false;
+    if (recovering_log_number_ != 0) {
+      const uint64_t persisted_log = cf_mems_->GetLogNumber();
+      auto* current_cfd = cf_mems_->current();
+      const bool index_cf = current_cfd && current_cfd->GetName() == "index";
+      // Keep Delta's existing boundary for unrelated CFs. The index CF's
+      // native WAL boundary is exclusive, while GaussDB XLOG is inclusive.
+      const bool skip_replay =
+          index_cf
+              ? (recovering_log_number_ < persisted_log ||
+                 (recovering_log_number_ == persisted_log && db_ &&
+                  db_->immutable_db_options().write_wal_to_xlog))
+              : (recovering_log_number_ <= persisted_log);
+      if (skip_replay) {
+        *s = Status::OK();
+        return false;
+      }
     }
 
     if (has_valid_writes_ != nullptr) {

@@ -441,6 +441,44 @@ ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
   return result;
 }
 
+namespace {
+ColumnFamilyOptions SanitizeOptionsForColumnFamily(
+    const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
+    const std::string& name) {
+  ColumnFamilyOptions result = SanitizeOptions(db_options, src);
+  const auto* configured =
+      result.table_factory->GetOptions<BlockBasedTableOptions>();
+  if (!configured) return result;
+  // Preserve native/custom factory identity and ownership for every other CF.
+  // Only sanitize an explicitly requested point index off on those CFs.
+  if (name != "index" && !configured->enable_point_block_index) return result;
+  BlockBasedTableOptions table_options = *configured;
+  table_options.enable_point_block_index =
+      name == "index" && db_options.enable_index_cf_acceleration;
+  if (name == "index") {
+    table_options.cache_index_and_filter_blocks =
+        db_options.index_cf_cache_index_and_filter_blocks;
+    if (db_options.index_cf_block_cache_type ==
+        DBOptions::IndexCFBlockCacheType::kHyperClock) {
+      HyperClockCacheOptions cache_options(
+          db_options.index_cf_block_cache_size,
+          // DATA blocks dominate the entry count. In reader-resident mode,
+          // filter/index metadata does not occupy cache slots at all. Using
+          // metadata_block_size here can prematurely limit HyperClock's
+          // fixed-size table even when its byte capacity is not exhausted.
+          static_cast<size_t>(table_options.block_size), -1, false);
+      table_options.block_cache = cache_options.MakeSharedCache();
+    } else {
+      table_options.block_cache =
+          NewLRUCache(db_options.index_cf_block_cache_size);
+    }
+    table_options.no_block_cache = false;
+  }
+  result.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  return result;
+}
+}  // namespace
+
 int SuperVersion::dummy = 0;
 void* const SuperVersion::kSVInUse = &SuperVersion::dummy;
 void* const SuperVersion::kSVObsolete = nullptr;
@@ -538,7 +576,8 @@ ColumnFamilyData::ColumnFamilyData(
       initialized_(false),
       dropped_(false),
       internal_comparator_(cf_options.comparator),
-      initial_cf_options_(SanitizeOptions(db_options, cf_options)),
+      initial_cf_options_(
+          SanitizeOptionsForColumnFamily(db_options, cf_options, name)),
       ioptions_(db_options, initial_cf_options_),
       mutable_cf_options_(initial_cf_options_),
       is_delete_range_supported_(

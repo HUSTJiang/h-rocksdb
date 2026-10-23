@@ -53,8 +53,8 @@
 #include "util/compression.h"
 #include "util/stop_watch.h"
 #include "util/string_util.h"
-#include "util/work_queue.h"
 #include "util/thread_guard.h"
+#include "util/work_queue.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -65,6 +65,13 @@ extern const std::string kHashIndexPrefixesMetadataBlock;
 namespace {
 
 constexpr size_t kBlockTrailerSize = BlockBasedTable::kBlockTrailerSize;
+
+BlockBasedTableOptions::DataBlockIndexType EffectiveDataBlockIndexType(
+    const BlockBasedTableOptions& options, const Comparator* comparator) {
+  return comparator->CanKeysWithDifferentByteContentsBeEqual()
+             ? BlockBasedTableOptions::kDataBlockBinarySearch
+             : options.data_block_index_type;
+}
 
 // Create a filter block builder based on its type.
 FilterBlockBuilder* CreateFilterBlockBuilder(
@@ -418,10 +425,8 @@ struct BlockBasedTableBuilder::Rep {
         data_block(table_options.block_restart_interval,
                    table_options.use_delta_encoding,
                    false /* use_value_delta_encoding */,
-                   tbo.internal_comparator.user_comparator()
-                           ->CanKeysWithDifferentByteContentsBeEqual()
-                       ? BlockBasedTableOptions::kDataBlockBinarySearch
-                       : table_options.data_block_index_type,
+                   EffectiveDataBlockIndexType(
+                       table_options, internal_comparator.user_comparator()),
                    table_options.data_block_hash_table_util_ratio),
         range_del_block(1 /* block_restart_interval */),
         internal_prefix_transform(tbo.moptions.prefix_extractor.get()),
@@ -1512,6 +1517,17 @@ void BlockBasedTableBuilder::WriteIndexBlock(
   }
   IndexBuilder::IndexBlocks index_blocks;
   auto index_builder_status = rep_->index_builder->Finish(&index_blocks);
+  if (rep_->table_options.enable_point_block_index &&
+      rep_->table_options.index_type == BlockBasedTableOptions::kBinarySearch) {
+    // Cache-warmed INDEX blocks must have the same optional native directory
+    // as blocks parsed by a subsequently opened TableReader.
+    rep_->create_context.point_index_comparator =
+        rep_->internal_comparator.user_comparator();
+    rep_->create_context.point_index_key_includes_seq =
+        rep_->index_builder->seperator_is_key_plus_seq();
+    rep_->create_context.point_index_value_is_full =
+        !rep_->use_delta_encoding_for_index_values;
+  }
   if (index_builder_status.IsIncomplete()) {
     // We we have more than one index partition then meta_blocks are not
     // supported for the index. Currently meta_blocks are used only by

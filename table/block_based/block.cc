@@ -12,6 +12,7 @@
 #include "table/block_based/block.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,9 +22,11 @@
 #include "port/stack_trace.h"
 #include "rocksdb/comparator.h"
 #include "table/block_based/block_prefix_index.h"
+#include "table/block_based/block_cache.h"
 #include "table/block_based/data_block_footer.h"
 #include "table/format.h"
 #include "util/coding.h"
+#include "util/math.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -271,6 +274,22 @@ void DataBlockIter::PrevImpl() {
   prev_entries_idx_ = static_cast<int32_t>(prev_entries_.size()) - 1;
 }
 
+bool DataBlockIter::SeekForGetFromRestart(const Slice& target, uint32_t index,
+                                          uint32_t offset, uint32_t count,
+                                          bool before_first) {
+  if (data_ == nullptr || data_block_hash_index_ || count != num_restarts_ ||
+      index >= num_restarts_ || offset >= restarts_ ||
+      GetRestartPoint(index) != offset)
+    return false;
+  PERF_TIMER_GUARD(block_seek_nanos);
+  FindKeyAfterBinarySeekImpl(target, index, before_first, [this] {
+    bool is_shared = false;
+    ParseNextDataKey<true>(&is_shared);
+  });
+  UpdateKey();
+  return true;
+}
+
 void DataBlockIter::SeekImpl(const Slice& target) {
   Slice seek_key = target;
   PERF_TIMER_GUARD(block_seek_nanos);
@@ -285,6 +304,25 @@ void DataBlockIter::SeekImpl(const Slice& target) {
     return;
   }
   FindKeyAfterBinarySeek(seek_key, index, skip_linear_scan);
+}
+
+void DataBlockIter::SeekForGetWithMatch(const Slice& target,
+                                       bool* user_key_match) {
+  PERF_TIMER_GUARD(block_seek_nanos);
+  if (data_ == nullptr) return;
+  uint32_t index = 0;
+  bool skip_linear_scan = false;
+  if (!BinarySeek<DecodeKey, true>(target, &index, &skip_linear_scan,
+                                   user_key_match)) {
+    *user_key_match = false;
+    return;
+  }
+  if (!skip_linear_scan && TryDeferredPointSeek(target, index, user_key_match)) {
+    return;
+  }
+  FindKeyAfterBinarySeekImpl<true>(
+      target, index, skip_linear_scan, [this] { NextImpl(); }, user_key_match);
+  if (!Valid()) *user_key_match = false;
 }
 
 void MetaBlockIter::SeekImpl(const Slice& target) {
@@ -327,7 +365,7 @@ void MetaBlockIter::SeekImpl(const Slice& target) {
 //    than the seek_user_key, or the block ends with a matching user_key but
 //    with a smaller [ type | seqno ] (i.e. a larger seqno, or the same seqno
 //    but larger type).
-bool DataBlockIter::SeekForGetImpl(const Slice& target) {
+bool DataBlockIter::SeekForGetImpl(const Slice& target, bool* user_key_match) {
   Slice target_user_key = ExtractUserKey(target);
   uint32_t map_offset = restarts_ + num_restarts_ * sizeof(uint32_t);
   uint8_t entry =
@@ -335,7 +373,16 @@ bool DataBlockIter::SeekForGetImpl(const Slice& target) {
 
   if (entry == kCollision) {
     // HashSeek not effective, falling back
-    SeekImpl(target);
+    if (user_key_match != nullptr) {
+      SeekForGetWithMatch(target, user_key_match);
+    } else {
+      SeekImpl(target);
+    }
+    return true;
+  }
+
+  if (entry != kNoEntry && user_key_match != nullptr &&
+      TryDeferredPointSeek(target, entry, user_key_match)) {
     return true;
   }
 
@@ -402,8 +449,8 @@ bool DataBlockIter::SeekForGetImpl(const Slice& target) {
     return true;
   }
 
-  if (icmp_->user_comparator()->Compare(raw_key_.GetUserKey(),
-                                        target_user_key) != 0) {
+  if (icmp_.user_comparator()->Compare(raw_key_.GetUserKey(),
+                                       target_user_key) != 0) {
     // the key is not in this block and cannot be at the next block either.
     return false;
   }
@@ -420,7 +467,338 @@ bool DataBlockIter::SeekForGetImpl(const Slice& target) {
   }
 
   // Result found, and the iter is correctly set.
+  if (user_key_match != nullptr) *user_key_match = true;
   return true;
+}
+
+bool DataBlockIter::TryDeferredPointSeek(const Slice& target, uint32_t restart,
+                                         bool* user_key_match) {
+  if (data_ == nullptr || restart >= num_restarts_ ||
+      icmp_.user_comparator()->CanKeysWithDifferentByteContentsBeEqual()) {
+    return false;
+  }
+  // This is a point-only, positive-match optimization. No DATA fields, key
+  // hashes, or persistent per-key state are added. A non-match retains the
+  // native iterator positioning and cross-block continuation algorithm.
+  struct Piece {
+    const char* suffix;
+    uint32_t shared;
+    uint32_t length;
+  };
+  std::array<Piece, 32> pieces;
+  const Slice user = ExtractUserKey(target);
+  const uint64_t seek_tag = DecodeFixed64(target.data() + target.size() - 8);
+  const uint32_t limit =
+      restart + 1 < num_restarts_ ? GetRestartPoint(restart + 1) : restarts_;
+  uint32_t offset = GetRestartPoint(restart);
+  if (offset >= limit || limit > restarts_) return false;
+  uint32_t previous_size = 0;
+  size_t common = 0, count = 0;
+  while (offset < limit && count < pieces.size()) {
+    uint32_t shared, unshared, value_length;
+    const char* p = DecodeEntry()(data_ + offset, data_ + restarts_, &shared,
+                                  &unshared, &value_length);
+    if (p == nullptr || shared > previous_size ||
+        unshared > static_cast<size_t>(data_ + restarts_ - p) ||
+        value_length > static_cast<size_t>(data_ + restarts_ - p - unshared) ||
+        uint64_t(shared) + unshared < 8 ||
+        uint64_t(shared) + unshared > UINT32_MAX ||
+        p + unshared + value_length > data_ + limit)
+      return false;
+    const uint32_t key_size = shared + unshared;
+    pieces[count++] = {p, shared, unshared};
+    // LCP is with the full encoded previous key, bounded by the query user
+    // key. This also covers shared prefixes crossing an internal trailer or
+    // a change in user-key length; user-key ordering is never inferred.
+    if (shared <= common) {
+      common = shared;
+      const size_t bound = std::min<size_t>(unshared, user.size() - common);
+      size_t matched = 0;
+      while (matched < bound && p[matched] == user[common + matched]) ++matched;
+      common += matched;
+    }
+    if (key_size - 8 == user.size() && common >= user.size()) {
+      char trailer[8];
+      if (unshared >= 8) {
+        memcpy(trailer, p + unshared - 8, 8);
+      } else {
+        const uint32_t begin = key_size - 8;
+        uint32_t end = key_size;
+        for (size_t n = count; n > 0 && end > begin; --n) {
+          const auto& piece = pieces[n - 1];
+          if (end > piece.shared) {
+            const uint32_t from = std::max(begin, piece.shared);
+            memcpy(trailer + from - begin, piece.suffix + from - piece.shared,
+                   end - from);
+            end = from;
+          }
+        }
+        if (end != begin) return false;
+      }
+      const uint64_t tag = DecodeFixed64(trailer);
+      const auto type = static_cast<ValueType>(tag & 0xff);
+      const uint64_t effective = global_seqno_ == kDisableGlobalSequenceNumber
+                                     ? tag
+                                     : PackSequenceAndType(global_seqno_, type);
+      if (effective <= seek_tag) {
+        if (type != kTypeValue && type != kTypeDeletion &&
+            type != kTypeSingleDeletion && type != kTypeBlobIndex &&
+            type != kTypeWideColumnEntity)
+          return false;
+        if (shared == 0) {
+          raw_key_.SetInternalKey(Slice(p, unshared), false);
+        } else {
+          raw_key_.SetInternalKey(user, tag >> 8, type);
+        }
+        current_ = offset;
+        restart_index_ = restart;
+        value_ = Slice(p + unshared, value_length);
+        status_ = Status::OK();
+        *user_key_match = true;
+        TEST_SYNC_POINT("DataBlockIter::DeferredPointMatch");
+        return true;
+      }
+    }
+    previous_size = key_size;
+    offset = static_cast<uint32_t>(p + unshared + value_length - data_);
+  }
+  return false;
+}
+
+namespace {
+template <bool descending>
+inline bool PointSuffixBefore(const uint64_t* a, const uint64_t* b) {
+  if (a[0] != b[0]) return descending ? a[0] > b[0] : a[0] < b[0];
+  return descending ? a[1] > b[1] : a[1] < b[1];
+}
+
+template <bool descending, class Entry>
+size_t PointSuffixBound(const std::vector<Entry>& entries, size_t lo, size_t hi,
+                        const uint64_t* suffix) {
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (PointSuffixBefore<descending>(entries[mid].suffix, suffix)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+template <bool descending, class Entry>
+size_t PointFullBound(const std::vector<Entry>& entries, uint64_t metadata,
+                      const uint64_t* suffix) {
+  size_t lo = 0, hi = entries.size();
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    const auto& entry = entries[mid];
+    const bool less = entry.metadata != metadata
+                          ? (descending ? entry.metadata > metadata
+                                        : entry.metadata < metadata)
+                          : PointSuffixBefore<descending>(entry.suffix, suffix);
+    if (less) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+template <bool descending>
+uint32_t PointSegmentBound(const ComparatorPointIndex& index,
+                           uint64_t metadata) {
+  uint32_t lo = 0, hi = index.segment_count;
+  while (lo < hi) {
+    const uint32_t mid = lo + (hi - lo) / 2;
+    const uint64_t candidate = index.segments[mid].metadata;
+    if (descending ? candidate > metadata : candidate < metadata) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+uint64_t PointMetadataHash(uint64_t metadata) {
+  metadata ^= metadata >> 33;
+  metadata *= UINT64_C(0xff51afd7ed558ccd);
+  return metadata ^ (metadata >> 33);
+}
+}  // namespace
+
+void ComparatorPointIndex::BuildRadix() {
+  assert(direct);
+  if (segment_count > 1) {
+    size_t slots = 2;
+    while (slots < segment_count * 2) slots <<= 1;
+    metadata_slots.resize(slots, 0);
+    for (uint32_t i = 0; i < segment_count; ++i) {
+      size_t slot = PointMetadataHash(segments[i].metadata) & (slots - 1);
+      while (metadata_slots[slot] != 0) slot = (slot + 1) & (slots - 1);
+      metadata_slots[slot] = static_cast<uint8_t>(i + 1);
+    }
+  }
+  for (uint32_t i = 0; i < segment_count; ++i) {
+    auto& segment = segments[i];
+    if (segment.count < 64) continue;
+    const auto& first = direct_entries[segment.begin];
+    const auto& last = direct_entries[segment.begin + segment.count - 1];
+    segment.radix_word = first.suffix[0] != last.suffix[0] ? 0 : 1;
+    const uint64_t flip = segment.descending ? UINT64_MAX : 0;
+    const uint64_t low = first.suffix[segment.radix_word] ^ flip;
+    const uint64_t high = last.suffix[segment.radix_word] ^ flip;
+    uint64_t difference = low ^ high;
+    if (difference == 0) continue;
+    unsigned varying_bits = 0;
+    do {
+      ++varying_bits;
+      difference >>= 1;
+    } while (difference != 0);
+    unsigned bits = 0;
+    while ((uint32_t{1} << (bits + 1)) <= segment.count / 8 && bits < 12 &&
+           bits < varying_bits) {
+      ++bits;
+    }
+    if (bits == 0) continue;
+    segment.radix_buckets = static_cast<uint16_t>(uint32_t{1} << bits);
+    segment.radix_shift = static_cast<uint8_t>(varying_bits - bits);
+    segment.radix_base =
+        (low >> segment.radix_shift) & ~uint64_t(segment.radix_buckets - 1);
+    if (radix_bounds.empty()) radix_bounds.reserve(size() / 8 + segment_count);
+    segment.radix_offset = static_cast<uint32_t>(radix_bounds.size());
+    radix_bounds.resize(radix_bounds.size() + segment.radix_buckets + 1);
+    uint32_t p = segment.begin;
+    const uint32_t end = p + segment.count;
+    for (uint32_t b = 0; b <= segment.radix_buckets; ++b) {
+      while (p < end &&
+             (((direct_entries[p].suffix[segment.radix_word] ^ flip) >>
+               segment.radix_shift) -
+              segment.radix_base) < b) {
+        ++p;
+      }
+      radix_bounds[segment.radix_offset + b] = p;
+    }
+  }
+}
+
+size_t ComparatorPointIndex::DirectLowerBound(const Slice& user_key) const {
+  assert(direct);
+  char padded[24];
+  const char* prefix = user_key.data();
+  if (user_key.size() < sizeof(padded)) {
+    memset(padded, 0, sizeof(padded));
+    memcpy(padded, prefix, user_key.size());
+    prefix = padded;
+  }
+  const uint64_t metadata = EndianSwapValue(DecodeFixed64(prefix));
+  const uint64_t suffix[2] = {EndianSwapValue(DecodeFixed64(prefix + 8)),
+                              EndianSwapValue(DecodeFixed64(prefix + 16))};
+  if (segment_count == 0) {
+    return descending ? PointFullBound<true>(direct_entries, metadata, suffix)
+                      : PointFullBound<false>(direct_entries, metadata, suffix);
+  }
+  uint32_t pos = segment_count;
+  if (!metadata_slots.empty()) {
+    const size_t mask = metadata_slots.size() - 1;
+    size_t slot = PointMetadataHash(metadata) & mask;
+    while (metadata_slots[slot] != 0) {
+      const uint32_t candidate = metadata_slots[slot] - 1;
+      if (segments[candidate].metadata == metadata) {
+        pos = candidate;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+  } else if (segments[0].metadata == metadata) {
+    pos = 0;
+  }
+  if (pos == segment_count) {
+    pos = metadata_descending ? PointSegmentBound<true>(*this, metadata)
+                              : PointSegmentBound<false>(*this, metadata);
+  }
+  if (pos == segment_count) return size();
+  const auto& segment = segments[pos];
+  TEST_SYNC_POINT("IndexBlockIter::Seek:ComparatorPointSegments");
+  size_t lo = segment.begin, hi = lo + segment.count;
+  if (metadata != segment.metadata) return lo;
+  if (segment.radix_buckets != 0) {
+    const uint64_t flip = segment.descending ? UINT64_MAX : 0;
+    if (segment.radix_word == 1 && suffix[0] != direct_entries[lo].suffix[0]) {
+      return (suffix[0] ^ flip) < (direct_entries[lo].suffix[0] ^ flip) ? lo
+                                                                        : hi;
+    }
+    const uint64_t code =
+        (suffix[segment.radix_word] ^ flip) >> segment.radix_shift;
+    if (code < segment.radix_base) return lo;
+    const uint64_t bucket = code - segment.radix_base;
+    if (bucket >= segment.radix_buckets) return hi;
+    lo = radix_bounds[segment.radix_offset + bucket];
+    hi = radix_bounds[segment.radix_offset + bucket + 1];
+    TEST_SYNC_POINT("ComparatorPointIndex::RadixLookup");
+  }
+  return segment.descending
+             ? PointSuffixBound<true>(direct_entries, lo, hi, suffix)
+             : PointSuffixBound<false>(direct_entries, lo, hi, suffix);
+}
+
+bool Block_kIndex::GetPointBlock(const Slice& target,
+                                 const Comparator* comparator,
+                                 bool key_includes_seq, IndexValue* value,
+                                 uint32_t* ordinal) const {
+  const auto* directory = comparator_point_index();
+  if (directory == nullptr || !directory->direct) return false;
+  const size_t pos = directory->DirectLowerBound(ExtractUserKey(target));
+  const InternalKeyComparator icmp(comparator);
+  const auto compare = [&](size_t n) {
+    const Slice separator(data_ + directory->KeyOffset(n),
+                          directory->KeySize(n));
+    return key_includes_seq
+               ? icmp.Compare(separator, target)
+               : comparator->Compare(separator, ExtractUserKey(target));
+  };
+  if ((pos != directory->size() && compare(pos) < 0) ||
+      (pos != 0 && compare(pos - 1) >= 0))
+    return false;
+  // An end candidate stays on the native iterator path, preserving status.
+  if (pos == directory->size()) return false;
+  *ordinal = static_cast<uint32_t>(pos);
+  *value = IndexValue(
+      directory->direct_entries[pos].handle,
+      directory->first_keys.empty() ? Slice() : directory->first_keys[pos]);
+  TEST_SYNC_POINT("IndexBlockIter::Seek:ComparatorPointIndex");
+  TEST_SYNC_POINT("Block_kIndex::GetPointBlock");
+  return true;
+}
+
+void IndexBlockIter::PositionPointEntry(size_t ordinal) {
+  const auto& directory = *comparator_point_index_;
+  point_value_ = false;
+  status_ = Status::OK();
+  if (ordinal == directory.size()) {
+    current_ = restarts_;
+    restart_index_ = num_restarts_;
+    return;
+  }
+  const uint32_t offset = directory.KeyOffset(ordinal);
+  const uint32_t length = directory.KeySize(ordinal);
+  restart_index_ = static_cast<uint32_t>(ordinal);
+  current_ = GetRestartPoint(restart_index_);
+  const uint32_t end = restart_index_ + 1 < num_restarts_
+                           ? GetRestartPoint(restart_index_ + 1)
+                           : restarts_;
+  raw_key_.SetKey(Slice(data_ + offset, length), false);
+  value_ = Slice(data_ + offset + length, end - offset - length);
+  if (directory.direct && global_seqno_state_ == nullptr) {
+    decoded_value_ = IndexValue(
+        directory.direct_entries[ordinal].handle,
+        directory.first_keys.empty() ? Slice() : directory.first_keys[ordinal]);
+    point_value_ = true;
+  } else if (value_delta_encoded_ || global_seqno_state_ != nullptr) {
+    DecodeCurrentValue(false);
+  }
 }
 
 void IndexBlockIter::SeekImpl(const Slice& target) {
@@ -434,6 +812,79 @@ void IndexBlockIter::SeekImpl(const Slice& target) {
     seek_key = ExtractUserKey(target);
   }
   status_ = Status::OK();
+  point_value_ = false;
+  if (comparator_point_index_ != nullptr) {
+    const auto& directory = *comparator_point_index_;
+    const Slice user_key =
+        raw_key_.IsUserKey() ? seek_key : ExtractUserKey(seek_key);
+    char padded[24];
+    const char* prefix = user_key.data();
+    if (user_key.size() < sizeof(padded)) {
+      memset(padded, 0, sizeof(padded));
+      memcpy(padded, prefix, user_key.size());
+      prefix = padded;
+    }
+    // Explicit big-endian decoding preserves the original byte order on
+    // every host. These raw codes propose a candidate, never semantic equality.
+    const uint64_t metadata = EndianSwapValue(DecodeFixed64(prefix));
+    const uint64_t suffix[2] = {EndianSwapValue(DecodeFixed64(prefix + 8)),
+                                EndianSwapValue(DecodeFixed64(prefix + 16))};
+    size_t lo;
+    if (directory.direct) {
+      lo = directory.DirectLowerBound(user_key);
+    } else if (directory.common) {
+      if (metadata != directory.common_metadata) {
+        lo = metadata < directory.common_metadata ? 0 : directory.size();
+      } else {
+        lo = directory.descending
+                 ? PointSuffixBound<true>(directory.common_entries, 0,
+                                          directory.size(), suffix)
+                 : PointSuffixBound<false>(directory.common_entries, 0,
+                                           directory.size(), suffix);
+      }
+    } else if (directory.segment_count != 0) {
+      const uint32_t pos = directory.metadata_descending
+                               ? PointSegmentBound<true>(directory, metadata)
+                               : PointSegmentBound<false>(directory, metadata);
+      if (pos == directory.segment_count) {
+        lo = directory.size();
+      } else {
+        const auto& segment = directory.segments[pos];
+        lo = segment.begin;
+        if (metadata == segment.metadata) {
+          const size_t end = segment.begin + segment.count;
+          lo =
+              segment.descending
+                  ? PointSuffixBound<true>(directory.entries, lo, end, suffix)
+                  : PointSuffixBound<false>(directory.entries, lo, end, suffix);
+        }
+      }
+      TEST_SYNC_POINT("IndexBlockIter::Seek:ComparatorPointSegments");
+    } else {
+      lo = directory.descending
+               ? PointFullBound<true>(directory.entries, metadata, suffix)
+               : PointFullBound<false>(directory.entries, metadata, suffix);
+    }
+    const auto compare = [&](size_t pos) {
+      const uint32_t offset = directory.KeyOffset(pos);
+      const uint32_t length = directory.KeySize(pos);
+      const Slice separator(data_ + offset, length);
+      return raw_key_.IsUserKey()
+                 ? icmp_.user_comparator()->Compare(separator, seek_key)
+                 : icmp_.Compare(separator, seek_key);
+    };
+    // Raw prefixes only propose a position. Both native comparisons together
+    // prove the exact lower_bound for any Comparator, including collation,
+    // DESC/NULL, composite fields and internal sequence boundaries.
+    if ((lo == directory.size() || compare(lo) >= 0) &&
+        (lo == 0 || compare(lo - 1) < 0)) {
+      TEST_SYNC_POINT("IndexBlockIter::Seek:ComparatorPointIndex");
+      PositionPointEntry(lo);
+      return;
+    }
+    // An inconclusive prefix is never used as ordering/equality evidence.
+    // Continue with native INDEX Seek on this same block.
+  }
   uint32_t index = 0;
   bool skip_linear_scan = false;
   bool ok = false;
@@ -581,7 +1032,7 @@ void BlockIter<TValue>::CorruptionError() {
 }
 
 template <class TValue>
-template <typename DecodeEntryFunc>
+template <typename DecodeEntryFunc, bool inline_point_copy>
 bool BlockIter<TValue>::ParseNextKey(bool* is_shared) {
   current_ = NextEntryOffset();
   const char* p = data_ + current_;
@@ -608,7 +1059,7 @@ bool BlockIter<TValue>::ParseNextKey(bool* is_shared) {
     } else {
       // This key share `shared` bytes with prev key, we need to decode it
       *is_shared = true;
-      raw_key_.TrimAppend(shared, p, non_shared);
+      raw_key_.TrimAppend<inline_point_copy>(shared, p, non_shared);
     }
     value_ = Slice(p + non_shared, value_length);
     if (shared == 0) {
@@ -623,8 +1074,9 @@ bool BlockIter<TValue>::ParseNextKey(bool* is_shared) {
   }
 }
 
+template <bool inline_point_copy>
 bool DataBlockIter::ParseNextDataKey(bool* is_shared) {
-  if (ParseNextKey<DecodeEntry>(is_shared)) {
+  if (ParseNextKey<DecodeEntry, inline_point_copy>(is_shared)) {
 #ifndef NDEBUG
     if (global_seqno_ != kDisableGlobalSequenceNumber) {
       // If we are reading a file with a global sequence number we should
@@ -650,6 +1102,7 @@ bool DataBlockIter::ParseNextDataKey(bool* is_shared) {
 }
 
 bool IndexBlockIter::ParseNextIndexKey() {
+  point_value_ = false;
   bool is_shared = false;
   bool ok = (value_delta_encoded_) ? ParseNextKey<DecodeEntryV4>(&is_shared)
                                    : ParseNextKey<DecodeEntry>(&is_shared);
@@ -706,11 +1159,22 @@ template <class TValue>
 void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
                                                uint32_t index,
                                                bool skip_linear_scan) {
+  FindKeyAfterBinarySeekImpl(target, index, skip_linear_scan,
+                             [this] { NextImpl(); });
+}
+
+template <class TValue>
+template <bool track_user_key_match, typename Advance>
+void BlockIter<TValue>::FindKeyAfterBinarySeekImpl(const Slice& target,
+                                                   uint32_t index,
+                                                   bool skip_linear_scan,
+                                                   Advance&& advance,
+                                                   bool* user_key_match) {
   // SeekToRestartPoint() only does the lookup in the restart block. We need
   // to follow it up with NextImpl() to position the iterator at the restart
   // key.
   SeekToRestartPoint(index);
-  NextImpl();
+  advance();
 
   if (!skip_linear_scan) {
     // Linear search (within restart block) for first key >= target
@@ -726,14 +1190,16 @@ void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
       max_offset = std::numeric_limits<uint32_t>::max();
     }
     while (true) {
-      NextImpl();
+      if constexpr (track_user_key_match) *user_key_match = false;
+      advance();
       if (!Valid()) {
         break;
       }
       if (current_ == max_offset) {
         assert(CompareCurrentKey(target) > 0);
         break;
-      } else if (CompareCurrentKey(target) >= 0) {
+      } else if (CompareSeekKey<track_user_key_match>(target, user_key_match) >=
+                 0) {
         break;
       }
     }
@@ -749,9 +1215,10 @@ void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
 // `*index`th restart key is the final result so that key does not need to be
 // compared again later.
 template <class TValue>
-template <typename DecodeKeyFunc>
+template <typename DecodeKeyFunc, bool track_user_key_match>
 bool BlockIter<TValue>::BinarySeek(const Slice& target, uint32_t* index,
-                                   bool* skip_linear_scan) {
+                                   bool* skip_linear_scan,
+                                   bool* user_key_match) {
   if (restarts_ == 0) {
     // SST files dedicated to range tombstones are written with index blocks
     // that have no keys while also having `num_restarts_ == 1`. This would
@@ -783,7 +1250,7 @@ bool BlockIter<TValue>::BinarySeek(const Slice& target, uint32_t* index,
     }
     Slice mid_key(key_ptr, non_shared);
     raw_key_.SetKey(mid_key, false /* copy */);
-    int cmp = CompareCurrentKey(target);
+    int cmp = CompareSeekKey<track_user_key_match>(target, user_key_match);
     if (cmp < 0) {
       // Key at "mid" is smaller than "target". Therefore all
       // blocks before "mid" are uninteresting.
@@ -973,18 +1440,29 @@ BlockBasedTableOptions::DataBlockIndexType Block::IndexType() const {
 }
 
 Block::~Block() {
+  if (index_aux_) {
+    delete point_index_state_;
+  } else {
+    delete read_amp_bitmap_;
+  }
   // This sync point can be re-enabled if RocksDB can control the
   // initialization order of any/all static options created by the user.
   // TEST_SYNC_POINT("Block::~Block");
 }
 
 Block::Block(BlockContents&& contents, size_t read_amp_bytes_per_bit,
-             Statistics* statistics)
+             Statistics* statistics, bool point_index_state)
     : contents_(std::move(contents)),
       data_(contents_.data.data()),
       size_(contents_.data.size()),
       restart_offset_(0),
-      num_restarts_(0) {
+      num_restarts_(0),
+      read_amp_bitmap_(nullptr),
+      index_aux_(point_index_state) {
+  if (index_aux_) {
+    assert(read_amp_bytes_per_bit == 0);
+    point_index_state_ = new ComparatorPointIndexState;
+  }
   TEST_SYNC_POINT("Block::Block:0");
   if (size_ < sizeof(uint32_t)) {
     size_ = 0;  // Error marker
@@ -1029,10 +1507,212 @@ Block::Block(BlockContents&& contents, size_t read_amp_bytes_per_bit,
         size_ = 0;  // Error marker
     }
   }
-  if (read_amp_bytes_per_bit != 0 && statistics && size_ != 0) {
-    read_amp_bitmap_.reset(new BlockReadAmpBitmap(
-        restart_offset_, read_amp_bytes_per_bit, statistics));
+  if (!index_aux_ && read_amp_bytes_per_bit != 0 && statistics && size_ != 0) {
+    read_amp_bitmap_ = new BlockReadAmpBitmap(
+        restart_offset_, read_amp_bytes_per_bit, statistics);
   }
+}
+
+void Block_kIndex::BuildComparatorPointIndex(const Comparator* comparator,
+                                             bool key_includes_seq,
+                                             bool value_is_full,
+                                             bool have_first_key, bool direct) {
+  if (comparator == nullptr || comparator->timestamp_size() != 0 ||
+      num_restarts_ < 2 || size_ > UINT32_MAX || restart_offset_ >= size_ ||
+      (static_cast<uint64_t>(num_restarts_) + 1) * sizeof(uint32_t) > size_ ||
+      IndexType() != BlockBasedTableOptions::kDataBlockBinarySearch) {
+    return;
+  }
+  TEST_SYNC_POINT("Block::BuildComparatorPointIndex");
+  const char* const limit = data_ + restart_offset_;
+  const auto decode_key = [&](uint32_t offset, Slice* separator) {
+    if (offset >= restart_offset_) return false;
+    uint32_t shared, length, value_length;
+    const char* key =
+        value_is_full ? CheckAndDecodeEntry()(data_ + offset, limit, &shared,
+                                              &length, &value_length)
+                      : DecodeEntryV4()(data_ + offset, limit, &shared, &length,
+                                        &value_length);
+    if (key == nullptr || shared != 0 ||
+        length > static_cast<size_t>(limit - key) ||
+        (key_includes_seq && length < kNumInternalBytes)) {
+      return false;
+    }
+    *separator = Slice(key, length);
+    return true;
+  };
+  Slice first_key, last_key;
+  if (!decode_key(DecodeFixed32(data_ + restart_offset_), &first_key) ||
+      !decode_key(DecodeFixed32(data_ + restart_offset_ +
+                                (num_restarts_ - 1) * sizeof(uint32_t)),
+                  &last_key)) {
+    return;
+  }
+  const Slice first_user =
+      key_includes_seq ? ExtractUserKey(first_key) : first_key;
+  const Slice last_user =
+      key_includes_seq ? ExtractUserKey(last_key) : last_key;
+  auto directory = std::make_unique<ComparatorPointIndex>();
+  directory->direct = direct;
+  directory->common = first_user.size() >= 8 && last_user.size() >= 8 &&
+                      memcmp(first_user.data(), last_user.data(), 8) == 0;
+  if (directory->common) {
+    directory->common_metadata =
+        EndianSwapValue(DecodeFixed64(first_user.data()));
+  }
+  if (direct) {
+    directory->direct_entries.reserve(num_restarts_);
+    if (have_first_key) directory->first_keys.reserve(num_restarts_);
+  } else if (directory->common) {
+    directory->common_entries.reserve(num_restarts_);
+  } else {
+    directory->entries.reserve(num_restarts_);
+  }
+
+  std::array<ComparatorPointSegment, ComparatorPointIndex::kMaxSegments> groups;
+  uint32_t group_count = 0;
+  int metadata_order = 0, suffix_order = 0, prefix_order = 0;
+  bool groups_valid = direct || !directory->common, global_valid = true;
+  ComparatorPointEntry previous{};
+  const auto finish_group = [&] {
+    auto& group = groups[group_count - 1];
+    group.descending = suffix_order < 0;
+    return direct || group.count >= ComparatorPointIndex::kMinSegmentEntries;
+  };
+  // One independent separator per restart (the native default). If the user
+  // chooses prefix-compressed INDEX restart groups, retain the native Seek.
+  uint32_t expected_offset = 0;
+  for (uint32_t i = 0; i < num_restarts_; ++i) {
+    const uint32_t offset =
+        DecodeFixed32(data_ + restart_offset_ + i * sizeof(uint32_t));
+    if (offset != expected_offset || offset >= restart_offset_) return;
+    uint32_t shared, length, value_length;
+    const char* key =
+        value_is_full ? CheckAndDecodeEntry()(data_ + offset, limit, &shared,
+                                              &length, &value_length)
+                      : DecodeEntryV4()(data_ + offset, limit, &shared, &length,
+                                        &value_length);
+    if (key == nullptr || shared != 0 ||
+        length > static_cast<size_t>(limit - key) ||
+        (key_includes_seq && length < kNumInternalBytes)) {
+      return;
+    }
+    const char* const value = key + length;
+    if (value_is_full && value_length > static_cast<size_t>(limit - value)) {
+      return;
+    }
+    Slice encoded_value(value, value_is_full ? value_length : limit - value);
+    IndexValue decoded;
+    Status s = decoded.DecodeFrom(&encoded_value, have_first_key, nullptr);
+    if (!s.ok()) {
+      s.PermitUncheckedError();
+      return;
+    }
+    // At a restart the native handle is complete even in format v4+.
+    // Reject groups with additional entries, malformed lengths, or trailing
+    // bytes; their ordinary iterator remains responsible for error handling.
+    if (value_is_full && !encoded_value.empty()) return;
+    expected_offset = static_cast<uint32_t>(
+        (value_is_full ? value + value_length : encoded_value.data()) - data_);
+    ComparatorPointEntry entry{};
+    entry.key_offset = static_cast<uint32_t>(key - data_);
+    entry.key_size = length;
+    const Slice separator(key, length);
+    const Slice user_key =
+        key_includes_seq ? ExtractUserKey(separator) : separator;
+    char padded[24];
+    const char* prefix = user_key.data();
+    if (user_key.size() < sizeof(padded)) {
+      memset(padded, 0, sizeof(padded));
+      memcpy(padded, prefix, user_key.size());
+      prefix = padded;
+    }
+    entry.metadata = EndianSwapValue(DecodeFixed64(prefix));
+    entry.suffix[0] = EndianSwapValue(DecodeFixed64(prefix + 8));
+    entry.suffix[1] = EndianSwapValue(DecodeFixed64(prefix + 16));
+    int suffix_cmp = 0;
+    if (i != 0 && previous.metadata == entry.metadata) {
+      suffix_cmp =
+          PointSuffixBefore<false>(previous.suffix, entry.suffix)
+              ? 1
+              : (PointSuffixBefore<true>(previous.suffix, entry.suffix) ? -1
+                                                                        : 0);
+    }
+    if (i != 0) {
+      const int current_order =
+          previous.metadata == entry.metadata
+              ? suffix_cmp
+              : (previous.metadata < entry.metadata ? 1 : -1);
+      if (current_order != 0) {
+        if (prefix_order != 0 && prefix_order != current_order) {
+          global_valid = false;
+        }
+        prefix_order = current_order;
+      }
+    }
+    if (directory->common) {
+      if (user_key.size() < 8 || entry.metadata != directory->common_metadata)
+        return;
+    }
+    if (direct) {
+      ComparatorPointDirectEntry result;
+      static_cast<ComparatorPointEntry&>(result) = entry;
+      result.handle = decoded.handle;
+      directory->direct_entries.push_back(result);
+      if (have_first_key)
+        directory->first_keys.push_back(decoded.first_internal_key);
+    } else if (directory->common) {
+      directory->common_entries.push_back({entry.key_offset,
+                                           entry.key_size,
+                                           {entry.suffix[0], entry.suffix[1]}});
+    } else {
+      directory->entries.push_back(entry);
+    }
+    if (groups_valid) {
+      if (user_key.size() < 8) {
+        groups_valid = false;
+      } else if (group_count == 0 ||
+                 groups[group_count - 1].metadata != entry.metadata) {
+        if (group_count != 0) {
+          const int next_order = previous.metadata < entry.metadata ? 1 : -1;
+          groups_valid = finish_group() &&
+                         (metadata_order == 0 || metadata_order == next_order);
+          metadata_order = next_order;
+        }
+        if (group_count == groups.size()) groups_valid = false;
+        if (groups_valid) {
+          groups[group_count++] = {entry.metadata, i, 1, false};
+          suffix_order = 0;
+        }
+      } else {
+        ++groups[group_count - 1].count;
+        if (suffix_cmp != 0) {
+          if (suffix_order != 0 && suffix_order != suffix_cmp) {
+            groups_valid = false;
+          }
+          suffix_order = suffix_cmp;
+        }
+      }
+    }
+    previous = entry;
+  }
+  if (expected_offset != restart_offset_) return;
+  groups_valid =
+      groups_valid && group_count >= (direct ? 1U : 2U) && finish_group();
+  if (groups_valid) {
+    directory->segment_count = group_count;
+    directory->metadata_descending = metadata_order < 0;
+    directory->segments =
+        std::make_unique<ComparatorPointSegment[]>(group_count);
+    std::copy_n(groups.begin(), group_count, directory->segments.get());
+  }
+  if (!groups_valid && (!global_valid || prefix_order == 0)) return;
+  directory->descending = prefix_order < 0;
+  if (direct) directory->BuildRadix();
+  // Publish once after all arrays and headers are immutable. Memory estimates
+  // can run concurrently with a reader's lazy construction.
+  point_index_state_->directory.store(directory.release(),
+                                      std::memory_order_release);
 }
 
 MetaBlockIter* Block::NewMetaIterator(bool block_contents_pinned) {
@@ -1069,14 +1749,15 @@ DataBlockIter* Block::NewDataIterator(const Comparator* raw_ucmp,
     ret_iter->Invalidate(Status::OK());
     return ret_iter;
   } else {
+    auto* bitmap = index_aux_ ? nullptr : read_amp_bitmap_;
     ret_iter->Initialize(
-        raw_ucmp, data_, restart_offset_, num_restarts_, global_seqno,
-        read_amp_bitmap_.get(), block_contents_pinned,
+        raw_ucmp, data_, restart_offset_, num_restarts_, global_seqno, bitmap,
+        block_contents_pinned,
         data_block_hash_index_.Valid() ? &data_block_hash_index_ : nullptr);
-    if (read_amp_bitmap_) {
-      if (read_amp_bitmap_->GetStatistics() != stats) {
+    if (bitmap) {
+      if (bitmap->GetStatistics() != stats) {
         // DB changed the Statistics pointer, we need to notify read_amp_bitmap_
-        read_amp_bitmap_->SetStatistics(stats);
+        bitmap->SetStatistics(stats);
       }
     }
   }
@@ -1115,6 +1796,38 @@ IndexBlockIter* Block::NewIndexIterator(
   return ret_iter;
 }
 
+namespace {
+size_t PointAllocationUsage(const void* pointer, size_t requested) {
+  if (pointer == nullptr) return 0;
+#ifdef ROCKSDB_MALLOC_USABLE_SIZE
+  return std::max(malloc_usable_size(const_cast<void*>(pointer)), requested);
+#else
+  return requested;
+#endif
+}
+}  // namespace
+
+size_t ComparatorPointIndex::ApproximateMemoryUsage() const {
+  return PointAllocationUsage(this, sizeof(*this)) +
+         PointAllocationUsage(
+             entries.data(),
+             entries.capacity() * sizeof(ComparatorPointEntry)) +
+         PointAllocationUsage(
+             common_entries.data(),
+             common_entries.capacity() * sizeof(ComparatorPointCommonEntry)) +
+         PointAllocationUsage(
+             direct_entries.data(),
+             direct_entries.capacity() * sizeof(ComparatorPointDirectEntry)) +
+         PointAllocationUsage(first_keys.data(),
+                              first_keys.capacity() * sizeof(Slice)) +
+         PointAllocationUsage(radix_bounds.data(),
+                              radix_bounds.capacity() * sizeof(uint32_t)) +
+         PointAllocationUsage(metadata_slots.data(),
+                              metadata_slots.capacity()) +
+         PointAllocationUsage(segments.get(),
+                              segment_count * sizeof(ComparatorPointSegment));
+}
+
 size_t Block::ApproximateMemoryUsage() const {
   size_t usage = usable_size();
 #ifdef ROCKSDB_MALLOC_USABLE_SIZE
@@ -1122,7 +1835,13 @@ size_t Block::ApproximateMemoryUsage() const {
 #else
   usage += sizeof(*this);
 #endif  // ROCKSDB_MALLOC_USABLE_SIZE
-  if (read_amp_bitmap_) {
+  if (index_aux_) {
+    usage += PointAllocationUsage(point_index_state_,
+                                  sizeof(ComparatorPointIndexState));
+    const auto* directory =
+        point_index_state_->directory.load(std::memory_order_acquire);
+    if (directory) usage += directory->ApproximateMemoryUsage();
+  } else if (read_amp_bitmap_) {
     usage += read_amp_bitmap_->ApproximateMemoryUsage();
   }
   return usage;

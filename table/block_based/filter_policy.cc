@@ -534,6 +534,16 @@ class FastLocalBloomBitsReader : public BuiltinFilterBitsReader {
                                                     data_ + byte_offset);
   }
 
+  bool MayMatchWithCachedHash(const Slice& key, uint64_t* hash,
+                              bool* valid) override {
+    if (!*valid) {
+      *hash = GetSliceHash64(key);
+      *valid = true;
+      TEST_SYNC_POINT("FastLocalBloomBitsReader::PreparePointHash");
+    }
+    return HashMayMatch(*hash);
+  }
+
   virtual void MayMatch(int num_keys, Slice** keys, bool* may_match) override {
     std::array<uint32_t, MultiGetContext::MAX_BATCH_SIZE> hashes;
     std::array<uint32_t, MultiGetContext::MAX_BATCH_SIZE> byte_offsets;
