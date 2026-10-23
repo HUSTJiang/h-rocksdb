@@ -139,6 +139,36 @@ TEST_F(FormatTest, InternalKeyShortestSuccessor) {
             ShortSuccessor(IKey("\xff\xff", 100, kTypeValue)));
 }
 
+TEST_F(FormatTest, PointSeekCopyMatchesGenericTrimAppend) {
+  std::string original(160, '\0');
+  for (size_t i = 0; i < original.size(); ++i)
+    original[i] = static_cast<char>(i * 37);
+  for (bool copy : {false, true}) {
+    for (size_t shared : {0U, 1U, 7U, 16U, 31U, 32U, 63U, 64U, 128U, 160U}) {
+      for (size_t suffix_size = 0; suffix_size <= 260; ++suffix_size) {
+        std::string suffix(suffix_size, '\0');
+        for (size_t i = 0; i < suffix.size(); ++i)
+          suffix[i] = static_cast<char>(i * 19 + suffix_size);
+        IterKey generic, point;
+        generic.SetKey(original, copy);
+        point.SetKey(original, copy);
+        generic.TrimAppend(shared, suffix.data(), suffix.size());
+        point.TrimAppend<true>(shared, suffix.data(), suffix.size());
+        const std::string expected = original.substr(0, shared) + suffix;
+        ASSERT_EQ(expected, generic.GetKey());
+        ASSERT_EQ(generic.GetKey(), point.GetKey());
+        // A subsequent append exercises the already-owned buffer, including
+        // growth and shortening across every fixed-copy boundary.
+        const size_t keep = point.Size() / 2;
+        generic.TrimAppend(keep, original.data(), original.size());
+        point.TrimAppend<true>(keep, original.data(), original.size());
+        ASSERT_EQ(expected.substr(0, keep) + original, point.GetKey());
+        ASSERT_EQ(generic.GetKey(), point.GetKey());
+      }
+    }
+  }
+}
+
 TEST_F(FormatTest, IterKeyOperation) {
   IterKey k;
   const char p[] = "abcdefghijklmnopqrstuvwxyz";

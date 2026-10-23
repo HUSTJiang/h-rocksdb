@@ -51,6 +51,14 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
                          const MutableDBOptions& mutable_db_options) {
   DBOptions options;
 
+  options.enable_index_cf_acceleration =
+      immutable_db_options.enable_index_cf_acceleration;
+  options.index_cf_block_cache_size =
+      immutable_db_options.index_cf_block_cache_size;
+  options.index_cf_block_cache_type =
+      immutable_db_options.index_cf_block_cache_type;
+  options.index_cf_cache_index_and_filter_blocks =
+      immutable_db_options.index_cf_cache_index_and_filter_blocks;
   options.create_if_missing = immutable_db_options.create_if_missing;
   options.create_missing_column_families =
       immutable_db_options.create_missing_column_families;

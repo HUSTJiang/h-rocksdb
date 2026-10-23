@@ -2268,14 +2268,13 @@ class MemTableInserter : public WriteBatch::Handler {
       return false;
     }
     if (recovering_log_number_ != 0 &&
-        recovering_log_number_ <= cf_mems_->GetLogNumber()) {
-      // This is true only in recovery environment (recovering_log_number_ is
-      // always 0 in
-      // non-recovery, regular write code-path)
-      // * If recovering_log_number_ <= cf_mems_->GetLogNumber(), this means that
-      // column family already contains updates from this log. We can't apply
-      // updates twice because of update-in-place or merge workloads -- ignore
-      // the update
+        (recovering_log_number_ < cf_mems_->GetLogNumber() ||
+         (recovering_log_number_ == cf_mems_->GetLogNumber() &&
+          db_ != nullptr &&
+          db_->immutable_db_options().write_wal_to_xlog))) {
+      // XLOG stores the last applied LSN (inclusive). Native WAL stores the
+      // first log still needing replay, so equality must remain replayable.
+      // The same boundary applies to Puts and exact GDCT delete markers.
       *s = Status::OK();
       return false;
     }

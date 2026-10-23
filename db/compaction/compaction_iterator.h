@@ -314,7 +314,9 @@ class CompactionIterator {
       SequenceNumber in, SequenceNumber* prev_snapshot);
 
   inline bool KeyCommitted(SequenceNumber sequence) {
-    return GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
+    // Plain RocksDB records are committed without a transaction checker.
+    return snapshot_checker_ == nullptr ||
+           GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
   }
 
   inline KeyState GetKeyState(SequenceNumber sequence) {

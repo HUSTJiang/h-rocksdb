@@ -217,11 +217,15 @@ void GetContext::ReportCounters() {
 
 bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
                            const Slice& value, bool* matched,
-                           Cleanable* value_pinner) {
+                           Cleanable* value_pinner, bool user_key_match) {
   assert(matched);
   assert((state_ != kMerge && parsed_key.type != kTypeMerge) ||
          merge_context_ != nullptr);
-  if (ucmp_->EqualWithoutTimestamp(parsed_key.user_key, user_key_)) {
+  // Only a real Comparator result for this exact record may bypass equality.
+  // Timestamped reads retain EqualWithoutTimestamp's original semantics.
+  assert(!user_key_match || ucmp_->timestamp_size() == 0);
+  if (user_key_match ||
+      ucmp_->EqualWithoutTimestamp(parsed_key.user_key, user_key_)) {
     *matched = true;
     // If the value is not in the snapshot, skip it
     if (!CheckCallback(parsed_key.sequence)) {

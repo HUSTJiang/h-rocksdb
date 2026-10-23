@@ -15,7 +15,15 @@ void BlockCreateContext::Create(std::unique_ptr<Block_kData>* parsed_out,
 void BlockCreateContext::Create(std::unique_ptr<Block_kIndex>* parsed_out,
                                 BlockContents&& block) {
   parsed_out->reset(new Block_kIndex(std::move(block),
-                                     /*read_amp_bytes_per_bit*/ 0, statistics));
+                                     /*read_amp_bytes_per_bit*/ 0, statistics,
+                                     point_index_comparator != nullptr));
+  if (point_index_comparator != nullptr && table_options != nullptr &&
+      table_options->cache_index_and_filter_blocks) {
+    (*parsed_out)
+        ->BuildComparatorPointIndexOnce(
+            point_index_comparator, point_index_key_includes_seq,
+            point_index_value_is_full, point_index_has_first_key);
+  }
 }
 void BlockCreateContext::Create(
     std::unique_ptr<Block_kFilterPartitionIndex>* parsed_out,

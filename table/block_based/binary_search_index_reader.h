@@ -30,6 +30,9 @@ class BinarySearchIndexReader : public BlockBasedTable::IndexReaderCommon {
       IndexBlockIter* iter, GetContext* get_context,
       BlockCacheLookupContext* lookup_context) override;
 
+  bool GetPointBlock(const Slice& key, IndexValue* value,
+                     uint32_t* ordinal) override;
+
   size_t ApproximateMemoryUsage() const override {
     size_t usage = ApproximateIndexBlockMemoryUsage();
 #ifdef ROCKSDB_MALLOC_USABLE_SIZE

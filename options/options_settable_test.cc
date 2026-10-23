@@ -114,6 +114,32 @@ bool CompareBytes(char* start_ptr1, char* start_ptr2, size_t total_size,
 // passed to the GetBlockBasedTableOptionsFromString() in this test.
 // If it is a complicated type, you also need to add the field to
 // kBbtoExcluded, and maybe add customized verification for it.
+TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
+  DBOptions input, parsed;
+  ConfigOptions config;
+  ASSERT_OK(GetDBOptionsFromString(
+      config, input,
+      "enable_index_cf_acceleration=false;index_cf_block_cache_size=8388608;"
+      "index_cf_block_cache_type=kLRU;index_cf_cache_index_and_filter_blocks="
+      "true",
+      &parsed));
+  ASSERT_FALSE(parsed.enable_index_cf_acceleration);
+  ASSERT_EQ(8388608U, parsed.index_cf_block_cache_size);
+  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
+            parsed.index_cf_block_cache_type);
+  ASSERT_TRUE(parsed.index_cf_cache_index_and_filter_blocks);
+  std::string serialized;
+  ASSERT_OK(GetStringFromDBOptions(config, parsed, &serialized));
+  DBOptions roundtrip;
+  ASSERT_OK(GetDBOptionsFromString(config, input, serialized, &roundtrip));
+  ASSERT_FALSE(roundtrip.enable_index_cf_acceleration);
+  ASSERT_EQ(parsed.index_cf_block_cache_size,
+            roundtrip.index_cf_block_cache_size);
+  ASSERT_EQ(parsed.index_cf_block_cache_type,
+            roundtrip.index_cf_block_cache_type);
+  ASSERT_TRUE(roundtrip.index_cf_cache_index_and_filter_blocks);
+}
+
 TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
   // Items in the form of <offset, size>. Need to be in ascending order
   // and not overlapping. Need to update if new option to be excluded is added
@@ -174,6 +200,7 @@ TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
   config_options.ignore_unsupported_options = false;
   ASSERT_OK(GetBlockBasedTableOptionsFromString(
       config_options, *bbto,
+      "enable_point_block_index=true;"
       "cache_index_and_filter_blocks=1;"
       "cache_index_and_filter_blocks_with_high_priority=true;"
       "metadata_cache_options={top_level_index_pinning=kFallback;"
@@ -252,6 +279,17 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
        sizeof(FileTypeSet)},
       {offsetof(struct DBOptions, compaction_service),
        sizeof(std::shared_ptr<CompactionService>)},
+      {offsetof(struct DBOptions, write_to_xlog_func), sizeof(WriteToXlogFunc)},
+      {offsetof(struct DBOptions, get_xlog_callback),
+       sizeof(decltype(DBOptions::get_xlog_callback))},
+      {offsetof(struct DBOptions, xlog_flush_callback),
+       sizeof(decltype(DBOptions::xlog_flush_callback))},
+      {offsetof(struct DBOptions, skip_delete_obsolete_files_on_db_close),
+       sizeof(bool)},
+      {offsetof(struct DBOptions, enable_index_cf_acceleration) + sizeof(bool),
+       offsetof(struct DBOptions, index_cf_block_cache_size) -
+           offsetof(struct DBOptions, enable_index_cf_acceleration) -
+           sizeof(bool)},
   };
 
   char* options_ptr = new char[sizeof(DBOptions)];
@@ -281,91 +319,103 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
   ConfigOptions config_options(*options);
   config_options.input_strings_escaped = false;
   config_options.ignore_unknown_options = false;
-  ASSERT_OK(
-      GetDBOptionsFromString(config_options, *options,
-                             "wal_bytes_per_sync=4295048118;"
-                             "delete_obsolete_files_period_micros=4294967758;"
-                             "WAL_ttl_seconds=4295008036;"
-                             "WAL_size_limit_MB=4295036161;"
-                             "max_write_batch_group_size_bytes=1048576;"
-                             "wal_dir=path/to/wal_dir;"
-                             "db_write_buffer_size=2587;"
-                             "max_subcompactions=64330;"
-                             "table_cache_numshardbits=28;"
-                             "max_open_files=72;"
-                             "max_file_opening_threads=35;"
-                             "max_background_jobs=8;"
-                             "max_background_compactions=33;"
-                             "use_fsync=true;"
-                             "use_adaptive_mutex=false;"
-                             "max_total_wal_size=4295005604;"
-                             "compaction_readahead_size=0;"
-                             "keep_log_file_num=4890;"
-                             "skip_stats_update_on_db_open=false;"
-                             "skip_checking_sst_file_sizes_on_db_open=false;"
-                             "max_manifest_file_size=4295009941;"
-                             "db_log_dir=path/to/db_log_dir;"
-                             "writable_file_max_buffer_size=1048576;"
-                             "paranoid_checks=true;"
-                             "flush_verify_memtable_count=true;"
-                             "track_and_verify_wals_in_manifest=true;"
-                             "verify_sst_unique_id_in_manifest=true;"
-                             "is_fd_close_on_exec=false;"
-                             "bytes_per_sync=4295013613;"
-                             "strict_bytes_per_sync=true;"
-                             "enable_thread_tracking=false;"
-                             "recycle_log_file_num=0;"
-                             "create_missing_column_families=true;"
-                             "log_file_time_to_roll=3097;"
-                             "max_background_flushes=35;"
-                             "create_if_missing=false;"
-                             "error_if_exists=true;"
-                             "delayed_write_rate=4294976214;"
-                             "manifest_preallocation_size=1222;"
-                             "allow_mmap_writes=false;"
-                             "stats_dump_period_sec=70127;"
-                             "stats_persist_period_sec=54321;"
-                             "persist_stats_to_disk=true;"
-                             "stats_history_buffer_size=14159;"
-                             "allow_fallocate=true;"
-                             "allow_mmap_reads=false;"
-                             "use_direct_reads=false;"
-                             "use_direct_io_for_flush_and_compaction=false;"
-                             "max_log_file_size=4607;"
-                             "random_access_max_buffer_size=1048576;"
-                             "advise_random_on_open=true;"
-                             "fail_if_options_file_error=false;"
-                             "enable_pipelined_write=false;"
-                             "unordered_write=false;"
-                             "allow_concurrent_memtable_write=true;"
-                             "wal_recovery_mode=kPointInTimeRecovery;"
-                             "enable_write_thread_adaptive_yield=true;"
-                             "write_thread_slow_yield_usec=5;"
-                             "write_thread_max_yield_usec=1000;"
-                             "access_hint_on_compaction_start=NONE;"
-                             "info_log_level=DEBUG_LEVEL;"
-                             "dump_malloc_stats=false;"
-                             "allow_2pc=false;"
-                             "avoid_flush_during_recovery=false;"
-                             "avoid_flush_during_shutdown=false;"
-                             "allow_ingest_behind=false;"
-                             "concurrent_prepare=false;"
-                             "two_write_queues=false;"
-                             "manual_wal_flush=false;"
-                             "wal_compression=kZSTD;"
-                             "seq_per_batch=false;"
-                             "atomic_flush=false;"
-                             "avoid_unnecessary_blocking_io=false;"
-                             "log_readahead_size=0;"
-                             "write_dbid_to_manifest=false;"
-                             "best_efforts_recovery=false;"
-                             "max_bgerror_resume_count=2;"
-                             "bgerror_resume_retry_interval=1000000;"
-                             "db_host_id=hostname;"
-                             "lowest_used_cache_tier=kNonVolatileBlockTier;"
-                             "allow_data_in_errors=false;"
-                             "enforce_single_del_contracts=false;",
-                             new_options));
+  ASSERT_OK(GetDBOptionsFromString(
+      config_options, *options,
+      "wal_bytes_per_sync=4295048118;"
+      "delete_obsolete_files_period_micros=4294967758;"
+      "WAL_ttl_seconds=4295008036;"
+      "WAL_size_limit_MB=4295036161;"
+      "max_write_batch_group_size_bytes=1048576;"
+      "wal_dir=path/to/wal_dir;"
+      "db_write_buffer_size=2587;"
+      "max_subcompactions=64330;"
+      "delta_l0_max_concurrent_compactions=2;"
+      "table_cache_numshardbits=28;"
+      "max_open_files=72;"
+      "max_file_opening_threads=35;"
+      "max_background_jobs=8;"
+      "max_background_compactions=33;"
+      "use_fsync=true;"
+      "use_adaptive_mutex=false;"
+      "max_total_wal_size=4295005604;"
+      "compaction_readahead_size=0;"
+      "keep_log_file_num=4890;"
+      "skip_stats_update_on_db_open=false;"
+      "skip_checking_sst_file_sizes_on_db_open=false;"
+      "max_manifest_file_size=4295009941;"
+      "db_log_dir=path/to/db_log_dir;"
+      "writable_file_max_buffer_size=1048576;"
+      "paranoid_checks=true;"
+      "flush_verify_memtable_count=true;"
+      "track_and_verify_wals_in_manifest=true;"
+      "verify_sst_unique_id_in_manifest=true;"
+      "is_fd_close_on_exec=false;"
+      "bytes_per_sync=4295013613;"
+      "strict_bytes_per_sync=true;"
+      "enable_thread_tracking=false;"
+      "recycle_log_file_num=0;"
+      "create_missing_column_families=true;"
+      "log_file_time_to_roll=3097;"
+      "max_background_flushes=35;"
+      "create_if_missing=false;"
+      "error_if_exists=true;"
+      "delayed_write_rate=4294976214;"
+      "manifest_preallocation_size=1222;"
+      "allow_mmap_writes=false;"
+      "stats_dump_period_sec=70127;"
+      "stats_persist_period_sec=54321;"
+      "persist_stats_to_disk=true;"
+      "stats_history_buffer_size=14159;"
+      "allow_fallocate=true;"
+      "allow_mmap_reads=false;"
+      "use_direct_reads=false;"
+      "use_direct_io_for_flush_and_compaction=false;"
+      "max_log_file_size=4607;"
+      "random_access_max_buffer_size=1048576;"
+      "advise_random_on_open=true;"
+      "fail_if_options_file_error=false;"
+      "enable_pipelined_write=false;"
+      "unordered_write=false;"
+      "allow_concurrent_memtable_write=true;"
+      "wal_recovery_mode=kPointInTimeRecovery;"
+      "enable_write_thread_adaptive_yield=true;"
+      "write_thread_slow_yield_usec=5;"
+      "write_thread_max_yield_usec=1000;"
+      "access_hint_on_compaction_start=NONE;"
+      "info_log_level=DEBUG_LEVEL;"
+      "dump_malloc_stats=false;"
+      "allow_2pc=false;"
+      "avoid_flush_during_recovery=false;"
+      "avoid_flush_during_shutdown=false;"
+      "allow_ingest_behind=false;"
+      "concurrent_prepare=false;"
+      "two_write_queues=false;"
+      "manual_wal_flush=false;"
+      "wal_compression=kZSTD;"
+      "seq_per_batch=false;"
+      "atomic_flush=false;"
+      "avoid_unnecessary_blocking_io=false;"
+      "log_readahead_size=0;"
+      "write_dbid_to_manifest=false;"
+      "best_efforts_recovery=false;"
+      "max_bgerror_resume_count=2;"
+      "bgerror_resume_retry_interval=1000000;"
+      "db_host_id=hostname;"
+      "lowest_used_cache_tier=kNonVolatileBlockTier;"
+      "allow_data_in_errors=false;"
+      "enforce_single_del_contracts=false;"
+      "disable_persist_cf_options_to_file=false;"
+      "txndb_keep_min_log_policy=kDoNotKeepLog;"
+      "write_wal_to_xlog=false;write_manifest_to_xlog=false;"
+      "xlog_db_id=1;xlog_bucket_id=2;"
+      "avoid_manifest_update_during_recovery=false;"
+      "init_manifest_writer_when_new_db=false;"
+      "skip_delete_obsolete_files_on_db_open=false;"
+      "enable_index_cf_acceleration=false;"
+      "index_cf_block_cache_size=16777216;"
+      "index_cf_block_cache_type=kHyperClock;"
+      "index_cf_cache_index_and_filter_blocks=false;",
+      new_options));
 
   ASSERT_EQ(unset_bytes_base, NumUnsetBytes(new_options_ptr, sizeof(DBOptions),
                                             kDBOptionsExcluded));
@@ -391,7 +441,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
   // ColumnFamilyOptions.
   const OffsetGap kColumnFamilyOptionsExcluded = {
       {offsetof(struct ColumnFamilyOptions, inplace_callback),
-       sizeof(UpdateStatus(*)(char*, uint32_t*, Slice, std::string*))},
+       sizeof(UpdateStatus (*)(char*, uint32_t*, Slice, std::string*))},
       {offsetof(struct ColumnFamilyOptions,
                 memtable_insert_with_hint_prefix_extractor),
        sizeof(std::shared_ptr<const SliceTransform>)},
@@ -493,6 +543,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "max_write_buffer_number=84;"
       "write_buffer_size=1653;"
       "max_compaction_bytes=64;"
+      "delta_l0_partition_max_bytes=16777216;"
       "ignore_max_compaction_bytes_for_input=true;"
       "max_bytes_for_level_multiplier=60;"
       "memtable_factory=SkipListFactory;"
@@ -546,6 +597,16 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "compaction_options_fifo={max_table_files_size=3;allow_"
       "compaction=false;age_for_warm=1;};"
       "blob_cache=1M;"
+      "delta_options={enable_l0_partition=false;enable_gdct=false;"
+      "enable_gdct_delete_fast_path=false;"
+      "enable_gdct_delete_fast_path_skip_duplicate_locks=false;"
+      "enable_gdct_batch_markers=false;enable_gdct_barrier_wal_persist=false;"
+      "gdct_log_compact_size=33554432;gdct_flush_threshold_records=15;"
+      "gdct_flush_interval_us=30000000;gdct_compact_interval_us=600000000;"
+      "gdct_manifest_group_commit_records=32;gdct_manifest_group_commit_wait_us=100;"
+      "sharding_count=128;l0_target_tables_per_partition=32;l0_split_factor=2;"
+      "l0_min_tables_to_split=16;l0_max_partition_count=256;"
+      "l0_observed_table_ids_per_partition_snapshot=128;};"
       "memtable_protection_bytes_per_key=2;",
       new_options));
 

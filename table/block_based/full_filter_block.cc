@@ -13,6 +13,7 @@
 #include "port/port.h"
 #include "rocksdb/filter_policy.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/get_context.h"
 #include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -190,7 +191,16 @@ bool FullFilterBlockReader::MayMatch(
       filter_block.GetValue()->filter_bits_reader();
 
   if (filter_bits_reader) {
-    if (filter_bits_reader->MayMatch(entry)) {
+    const bool use_point_hash =
+        get_context != nullptr &&
+        table()->get_rep()->table_options.enable_point_block_index &&
+        get_context->IsPointFilterKey(entry);
+    const bool may_match = use_point_hash
+                               ? filter_bits_reader->MayMatchWithCachedHash(
+                                     entry, &get_context->point_bloom_hash,
+                                     &get_context->point_bloom_hash_valid)
+                               : filter_bits_reader->MayMatch(entry);
+    if (may_match) {
       PERF_COUNTER_ADD(bloom_sst_hit_count, 1);
       return true;
     } else {

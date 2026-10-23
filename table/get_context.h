@@ -78,6 +78,11 @@ class GetContext {
     kMergeOperatorFailed,
   };
   GetContextStats get_context_stats_;
+  uint64_t point_bloom_hash = 0;
+  bool point_bloom_hash_valid = false;
+  bool IsPointFilterKey(const Slice& key) const {
+    return key.data() == user_key_.data() && key.size() == user_key_.size();
+  }
 
   // Constructor
   // @param value Holds the value corresponding to user_key. If its nullptr
@@ -134,8 +139,11 @@ class GetContext {
   //
   // Returns True if more keys need to be read (due to merges) or
   //         False if the complete value has been found.
+  // user_key_match may be true only for a timestamp-free current record whose
+  // user key has already compared equal to user_key_ using the Comparator.
   bool SaveValue(const ParsedInternalKey& parsed_key, const Slice& value,
-                 bool* matched, Cleanable* value_pinner = nullptr);
+                 bool* matched, Cleanable* value_pinner = nullptr,
+                 bool user_key_match = false);
 
   // Simplified version of the previous function. Should only be used when we
   // know that the operation is a Put.

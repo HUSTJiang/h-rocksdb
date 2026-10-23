@@ -101,4 +101,8 @@ third-party/folly/
 a_test_tmp
 build-debug
 design.md
+build-*
+bench_logs
+docs/bench_results
+docs/sst_native*
 INDEX_TABLE_OPTIMIZATION.md

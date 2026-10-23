@@ -220,8 +220,29 @@ Status ValidateOptionsByTable(
     const DBOptions& db_opts,
     const std::vector<ColumnFamilyDescriptor>& column_families) {
   Status s;
-  for (auto& cf : column_families) {
-    s = ValidateOptions(db_opts, cf.options);
+  for (const auto& cf : column_families) {
+    ColumnFamilyOptions options = cf.options;
+    if (cf.name == "index") {
+      if (db_opts.index_cf_block_cache_size == 0 ||
+          (db_opts.index_cf_block_cache_type !=
+               DBOptions::IndexCFBlockCacheType::kHyperClock &&
+           db_opts.index_cf_block_cache_type !=
+               DBOptions::IndexCFBlockCacheType::kLRU)) {
+        return Status::InvalidArgument(
+            "invalid index CF block cache configuration");
+      }
+      const auto* configured =
+          options.table_factory->GetOptions<BlockBasedTableOptions>();
+      if (configured) {
+        BlockBasedTableOptions forced = *configured;
+        forced.cache_index_and_filter_blocks =
+            db_opts.index_cf_cache_index_and_filter_blocks;
+        forced.no_block_cache = false;
+        forced.block_cache = NewLRUCache(8U << 20);
+        options.table_factory.reset(NewBlockBasedTableFactory(forced));
+      }
+    }
+    s = ValidateOptions(db_opts, options);
     if (!s.ok()) {
       return s;
     }

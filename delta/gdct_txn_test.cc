@@ -28,10 +28,13 @@
 #include "rocksdb/gaussdb/xlog_applyer.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "table/scoped_arena_iterator.h"
+#include "test_util/kvpack_point_comparator.h"
 #include "test_util/sync_point.h"
+#include "util/scope_guard.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
@@ -713,6 +716,173 @@ class GDCTTxnTest : public TransactionTestBase {
 };
 
 }  // namespace
+
+TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
+  for (bool accelerated : {false, true}) {
+    for (bool cached : {false, true}) {
+      SCOPED_TRACE(accelerated);
+      SCOPED_TRACE(cached);
+      oldest_xid_getter_.RefreshOldestXid(kInvalidXid);
+      options.enable_index_cf_acceleration = accelerated;
+      options.index_cf_cache_index_and_filter_blocks = cached;
+      options.index_cf_block_cache_size = 16U << 20;
+      options.disable_auto_compactions = true;
+      BlockBasedTableOptions table;
+      table.block_size = 512;
+      table.data_block_index_type =
+          BlockBasedTableOptions::kDataBlockBinaryAndHash;
+      // Even an explicit table-level request must be removed from other CFs.
+      table.enable_point_block_index = true;
+      options.table_factory.reset(NewBlockBasedTableFactory(table));
+      ReopenWithDeltaColumnFamily();
+      test::NativeKVPackComparator comparator(false);
+      auto cleanup = MakeScopeGuard([&] {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        CloseDBNoDelete();
+      });
+      ColumnFamilyOptions index_options(options);
+      index_options.comparator = &comparator;
+      ColumnFamilyHandle* index_cf = nullptr;
+      ASSERT_OK(db->CreateColumnFamily(index_options, "index", &index_cf));
+      handles_.push_back(index_cf);
+      auto* manager = GetHotspotManager();
+      ASSERT_NE(manager, nullptr);
+      ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+      for (auto* cf : handles_) {
+        const auto* configured =
+            db->GetOptions(cf)
+                .table_factory->GetOptions<BlockBasedTableOptions>();
+        ASSERT_NE(configured, nullptr);
+        ASSERT_EQ(configured->enable_point_block_index,
+                  accelerated && cf == index_cf);
+        ASSERT_EQ(configured->cache_index_and_filter_blocks,
+                  cached && cf == index_cf);
+      }
+      const auto index_key = [](unsigned i) {
+        return test::NativeKVPackComparator::Pack(
+            1 + i % 64, test::KVPackPointComparator::kAll, i, false, false,
+            std::string(53, 'k'));
+      };
+      const auto a = MakeDeltaKey(1, 1, 99001, 1, 1);
+      const auto b = MakeDeltaKey(1, 1, 99001, 2, 1);
+      const Xid seed_xid =
+          10000 + unsigned(accelerated) * 100 + unsigned(cached) * 10;
+      std::unique_ptr<Transaction> seed(BeginNamedTxn(seed_xid));
+      for (unsigned i = 0; i < 2048; ++i) {
+        ASSERT_OK(
+            seed->Put(index_cf, index_key(i), "index:" + std::to_string(i)));
+      }
+      ASSERT_OK(seed->Put(delta_cf_, a, "delta:a"));
+      ASSERT_OK(seed->Put(delta_cf_, b, "delta:b"));
+      ASSERT_OK(seed->Put(handles_[0], "ordinary", "default"));
+      ASSERT_NE(CommitTxnAndRefreshOldestXid(seed.get(), seed_xid),
+                kInvalidCsn);
+      seed.reset();
+      FlushOptions flush;
+      flush.wait = true;
+      for (auto* cf : handles_) {
+        ASSERT_OK(db->Flush(flush, cf));
+      }
+
+      std::atomic<uint64_t> hits{0};
+      SyncPoint::GetInstance()->SetCallBack("Block_kIndex::GetPointBlock",
+                                            [&](void*) { ++hits; });
+      SyncPoint::GetInstance()->SetCallBack(
+          "IndexBlockIter::Seek:ComparatorPointIndex", [&](void*) { ++hits; });
+      SyncPoint::GetInstance()->EnableProcessing();
+      std::unique_ptr<Transaction> reader(BeginNamedTxn(seed_xid + 1));
+      std::string value;
+      for (unsigned i = 0; i < 2048; ++i) {
+        ASSERT_OK(
+            reader->Get(GetReadOptions(), index_cf, index_key(i), &value));
+        ASSERT_EQ(value, "index:" + std::to_string(i));
+      }
+      ASSERT_EQ(hits.load() > 0, accelerated);
+      const uint64_t index_hits = hits.load();
+      ASSERT_OK(reader->Get(GetReadOptions(), delta_cf_, a, &value));
+      ASSERT_EQ(value, "delta:a");
+      ASSERT_OK(reader->Get(GetReadOptions(), handles_[0], "ordinary", &value));
+      ASSERT_EQ(value, "default");
+      ASSERT_EQ(hits.load(), index_hits);
+      reader.reset();
+
+      // The same transaction uses exact GDCT deletion only for delta. Both
+      // index and default keep their ordinary tombstone/version behavior.
+      std::unique_ptr<Transaction> change(BeginNamedTxn(seed_xid + 1, 0));
+      ASSERT_OK(change->Put(index_cf, index_key(7), "updated"));
+      ASSERT_OK(change->Delete(index_cf, index_key(8)));
+      ASSERT_OK(change->Delete(delta_cf_, a));
+      ASSERT_OK(change->Delete(handles_[0], "ordinary"));
+      CommitSequenceNumber change_csn = kInvalidCsn;
+      ASSERT_OK(TxnCommit(change.get(), &change_csn));
+      change.reset();
+      oldest_xid_getter_.RefreshOldestXid(seed_xid + 2);
+      ASSERT_EQ(GetHotspotManager(), manager);
+      ASSERT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(), 1U);
+      reader.reset(BeginNamedTxn(seed_xid + 2));
+      ASSERT_OK(reader->Get(GetReadOptionsAt(change_csn), index_cf,
+                            index_key(7), &value));
+      ASSERT_EQ(value, "index:7");
+      ASSERT_OK(
+          reader->Get(GetReadOptionsAt(change_csn), delta_cf_, a, &value));
+      ASSERT_EQ(value, "delta:a");
+      reader.reset();
+      const auto verify_current = [&] {
+        std::unique_ptr<Transaction> current(BeginNamedTxn(seed_xid + 2));
+        ASSERT_OK(
+            current->Get(GetReadOptions(), index_cf, index_key(7), &value));
+        ASSERT_EQ(value, "updated");
+        ASSERT_TRUE(
+            current->Get(GetReadOptions(), index_cf, index_key(8), &value)
+                .IsNotFound());
+        ASSERT_TRUE(
+            current->Get(GetReadOptions(), delta_cf_, a, &value).IsNotFound());
+        ASSERT_OK(current->Get(GetReadOptions(), delta_cf_, b, &value));
+        ASSERT_EQ(value, "delta:b");
+        ASSERT_TRUE(
+            current->Get(GetReadOptions(), handles_[0], "ordinary", &value)
+                .IsNotFound());
+        for (auto* cf : {index_cf, delta_cf_}) {
+          const uint64_t before_scan = hits.load();
+          std::unique_ptr<Iterator> it(
+              current->GetIterator(GetReadOptions(), cf));
+          unsigned count = 0;
+          for (it->SeekToFirst(); it->Valid(); it->Next()) {
+            ++count;
+          }
+          ASSERT_OK(it->status());
+          ASSERT_EQ(count, cf == index_cf ? 2047U : 1U);
+          ASSERT_EQ(hits.load(), before_scan);
+        }
+      };
+      verify_current();
+      for (auto* cf : handles_) {
+        ASSERT_OK(db->Flush(flush, cf));
+        ASSERT_OK(
+            db->CompactRange(CompactRangeOptions(), cf, nullptr, nullptr));
+      }
+      verify_current();
+      CloseDBNoDelete();
+      ColumnFamilyOptions reopened_index(options);
+      reopened_index.comparator = &comparator;
+      ASSERT_OK(TransactionDB::Open(
+          options, txn_db_options, dbname,
+          {{kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+           {"delta", ColumnFamilyOptions(options)},
+           {"index", reopened_index}},
+          &handles_, &db));
+      delta_cf_ = handles_[1];
+      index_cf = handles_[2];
+      ASSERT_NE(GetHotspotManager(), nullptr);
+      ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+      verify_current();
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      CloseDBNoDelete();
+    }
+  }
+}
 
 TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
   GlobalDeleteCountTable table(/*num_shards=*/4);

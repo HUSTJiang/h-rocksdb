@@ -145,6 +145,9 @@ struct BlockBasedTableOptions {
   // block cache regardless of this option.
   bool cache_index_and_filter_blocks = false;
 
+  // Set by index-CF policy. Optional, comparator-certified block routing index.
+  bool enable_point_block_index = false;
+
   // If cache_index_and_filter_blocks is enabled, cache index and filter
   // blocks with high priority. If set to true, depending on implementation of
   // block cache, index, filter, and other metadata blocks may be less likely

@@ -1548,7 +1548,9 @@ if(WITH_TESTS)
   add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND})
   set(TESTUTILLIB testutillib${ARTIFACT_SUFFIX})
   add_library(${TESTUTILLIB} STATIC ${TESTUTIL_SOURCE})
-  target_link_libraries(${TESTUTILLIB} ${ROCKSDB_LIB} ${FOLLY_LIBS})
+  # Test utilities include compression headers under the same global feature
+  # defines as RocksDB, including non-system LZ4 include directories.
+  target_link_libraries(${TESTUTILLIB} ${ROCKSDB_LIB} ${FOLLY_LIBS} ${THIRDPARTY_LIBS})
   if(MSVC)
     set_target_properties(${TESTUTILLIB} PROPERTIES COMPILE_FLAGS "/Fd${CMAKE_CFG_INTDIR}/testutillib${ARTIFACT_SUFFIX}.pdb")
   endif()
@@ -1595,6 +1597,12 @@ if(WITH_TESTS)
 endif()
 
 if(WITH_BENCHMARK_TOOLS)
+  add_executable(sst_point_bench tools/sst_point_bench.cc)
+  target_link_libraries(sst_point_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
+  add_executable(sst_candidate_options_bench
+    tools/sst_candidate_options_bench.cc)
+  target_link_libraries(sst_candidate_options_bench
+    ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(db_bench${ARTIFACT_SUFFIX}
     tools/simulated_hybrid_file_system.cc
     tools/db_bench.cc

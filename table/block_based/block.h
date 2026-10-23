@@ -11,11 +11,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "db/pinned_iterators_manager.h"
 #include "port/malloc.h"
+#include "port/port.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
@@ -38,6 +41,89 @@ class DataBlockIter;
 class IndexBlockIter;
 class MetaBlockIter;
 class BlockPrefixIndex;
+
+// Locations of complete separators in the existing INDEX bytes, with raw
+// candidate prefixes. Native comparator bounds validate EVERY candidate; raw
+// bytes are never treated as a collation encoding or equality proof.
+struct ComparatorPointEntry {
+  uint32_t key_offset;
+  uint32_t key_size;
+  uint64_t metadata;
+  uint64_t suffix[2];
+};
+
+struct ComparatorPointCommonEntry {
+  uint32_t key_offset;
+  uint32_t key_size;
+  uint64_t suffix[2];
+};
+
+// Resident INDEX only: replace, rather than duplicate, the candidate array.
+// The native builder already decoded this handle while validating the entry.
+struct ComparatorPointDirectEntry : ComparatorPointEntry {
+  BlockHandle handle;
+};
+static_assert(sizeof(ComparatorPointDirectEntry) == 48,
+              "Resident point entry must stay within its block-level budget");
+
+struct ComparatorPointSegment {
+  uint64_t metadata;
+  uint32_t begin;
+  uint32_t count;
+  bool descending;
+  uint8_t radix_word = 0;
+  uint8_t radix_shift = 0;
+  uint16_t radix_buckets = 0;
+  uint32_t radix_offset = 0;
+  uint64_t radix_base = 0;
+};
+
+struct ComparatorPointIndex {
+  static constexpr uint32_t kMaxSegments = 64;
+  static constexpr uint32_t kMinSegmentEntries = 64;
+  std::vector<ComparatorPointEntry> entries;
+  std::vector<ComparatorPointCommonEntry> common_entries;
+  std::vector<ComparatorPointDirectEntry> direct_entries;
+  std::vector<Slice> first_keys;
+  std::vector<uint32_t> radix_bounds;
+  std::vector<uint8_t> metadata_slots;
+  std::unique_ptr<ComparatorPointSegment[]> segments;
+  uint64_t common_metadata = 0;
+  uint32_t segment_count = 0;
+  bool common = false;
+  bool descending = false;
+  bool metadata_descending = false;
+  bool direct = false;
+  size_t size() const {
+    return direct ? direct_entries.size()
+                  : (common ? common_entries.size() : entries.size());
+  }
+  uint32_t KeyOffset(size_t n) const {
+    return direct ? direct_entries[n].key_offset
+                  : (common ? common_entries[n].key_offset
+                            : entries[n].key_offset);
+  }
+  uint32_t KeySize(size_t n) const {
+    return direct ? direct_entries[n].key_size
+                  : (common ? common_entries[n].key_size : entries[n].key_size);
+  }
+  size_t DirectLowerBound(const Slice& user_key) const;
+  void BuildRadix();
+  size_t ApproximateMemoryUsage() const;
+};
+
+struct ComparatorPointIndexState {
+  std::once_flag once;
+  std::atomic<ComparatorPointIndex*> directory{nullptr};
+  ~ComparatorPointIndexState() {
+    delete directory.load(std::memory_order_relaxed);
+  }
+};
+
+static_assert(sizeof(ComparatorPointEntry) == 32,
+              "Full point directory layout");
+static_assert(sizeof(ComparatorPointCommonEntry) == 24,
+              "Common metadata point directory layout");
 
 // BlockReadAmpBitmap is a bitmap that map the ROCKSDB_NAMESPACE::Block data
 // bytes to a bitmap with ratio bytes_per_bit. Whenever we access a range of
@@ -155,7 +241,8 @@ class Block {
  public:
   // Initialize the block with the specified contents.
   explicit Block(BlockContents&& contents, size_t read_amp_bytes_per_bit = 0,
-                 Statistics* statistics = nullptr);
+                 Statistics* statistics = nullptr,
+                 bool point_index_state = false);
   // No copying allowed
   Block(const Block&) = delete;
   void operator=(const Block&) = delete;
@@ -170,6 +257,14 @@ class Block {
   bool own_bytes() const { return contents_.own_bytes(); }
 
   BlockBasedTableOptions::DataBlockIndexType IndexType() const;
+
+  // The cache reference must already be held. Start bringing the object
+  // header used by NewDataIterator into CPU cache while lookup bookkeeping
+  // is still running; this never touches an additional DATA block.
+  void PrefetchIteratorState() const {
+    PREFETCH(&size_, 0, 3);
+    PREFETCH(&data_block_hash_index_, 0, 3);
+  }
 
   // raw_ucmp is a raw (i.e., not wrapped by `UserComparatorWrapper`) user key
   // comparator.
@@ -241,13 +336,21 @@ class Block {
   const Slice& ContentSlice() const { return contents_.data; }
 
  private:
+  friend class Block_kIndex;
   BlockContents contents_;
   const char* data_;         // contents_.data.data()
   size_t size_;              // contents_.data.size()
   uint32_t restart_offset_;  // Offset in data_ of restart array
   uint32_t num_restarts_;
-  std::unique_ptr<BlockReadAmpBitmap> read_amp_bitmap_;
+  // INDEX state reuses the native optional read-amplification pointer slot.
+  // The tag fits beside the small hash-index field, without another DATA
+  // pointer. An INDEX state is allocated before publishing the INDEX object.
+  union {
+    BlockReadAmpBitmap* read_amp_bitmap_;
+    ComparatorPointIndexState* point_index_state_;
+  };
   DataBlockHashIndex data_block_hash_index_;
+  bool index_aux_;
 };
 
 // A `BlockIter` iterates over the entries in a `Block`'s data buffer. The
@@ -360,7 +463,9 @@ class BlockIter : public InternalIteratorBase<TValue> {
   Cache::Handle* cache_handle() { return cache_handle_; }
 
  protected:
-  std::unique_ptr<InternalKeyComparator> icmp_;
+  // Comparator lifetime is exactly the iterator's. Inline it to avoid an
+  // allocation/free and pointer chase for each DATA/index iterator.
+  InternalKeyComparator icmp_;
   const char* data_;       // underlying block contents
   uint32_t num_restarts_;  // Number of uint32_t entries in restart array
 
@@ -392,7 +497,7 @@ class BlockIter : public InternalIteratorBase<TValue> {
 
   virtual void PrevImpl() = 0;
 
-  template <typename DecodeEntryFunc>
+  template <typename DecodeEntryFunc, bool inline_point_copy = false>
   inline bool ParseNextKey(bool* is_shared);
 
   void InitializeBase(const Comparator* raw_ucmp, const char* data,
@@ -401,7 +506,7 @@ class BlockIter : public InternalIteratorBase<TValue> {
     assert(data_ == nullptr);  // Ensure it is called only once
     assert(num_restarts > 0);  // Ensure the param is valid
 
-    icmp_ = std::make_unique<InternalKeyComparator>(raw_ucmp);
+    icmp_ = InternalKeyComparator(raw_ucmp);
     data_ = data;
     restarts_ = restarts;
     num_restarts_ = num_restarts;
@@ -441,12 +546,24 @@ class BlockIter : public InternalIteratorBase<TValue> {
   int CompareCurrentKey(const Slice& other) {
     if (raw_key_.IsUserKey()) {
       assert(global_seqno_ == kDisableGlobalSequenceNumber);
-      return icmp_->user_comparator()->Compare(raw_key_.GetUserKey(), other);
+      return icmp_.user_comparator()->Compare(raw_key_.GetUserKey(), other);
     } else if (global_seqno_ == kDisableGlobalSequenceNumber) {
-      return icmp_->Compare(raw_key_.GetInternalKey(), other);
+      return icmp_.Compare(raw_key_.GetInternalKey(), other);
     }
-    return icmp_->Compare(raw_key_.GetInternalKey(), global_seqno_, other,
-                          kDisableGlobalSequenceNumber);
+    return icmp_.Compare(raw_key_.GetInternalKey(), global_seqno_, other,
+                         kDisableGlobalSequenceNumber);
+  }
+
+  template <bool track_user_key_match>
+  int CompareSeekKey(const Slice& other, bool* user_key_match) {
+    if constexpr (track_user_key_match) {
+      assert(!raw_key_.IsUserKey());
+      return icmp_.CompareWithUserKeyMatch(
+          raw_key_.GetInternalKey(), global_seqno_, other,
+          kDisableGlobalSequenceNumber, user_key_match);
+    } else {
+      return CompareCurrentKey(other);
+    }
   }
 
  private:
@@ -482,12 +599,20 @@ class BlockIter : public InternalIteratorBase<TValue> {
   void CorruptionError();
 
  protected:
-  template <typename DecodeKeyFunc>
+  template <typename DecodeKeyFunc, bool track_user_key_match = false>
   inline bool BinarySeek(const Slice& target, uint32_t* index,
-                         bool* is_index_key_result);
+                         bool* is_index_key_result,
+                         bool* user_key_match = nullptr);
 
   void FindKeyAfterBinarySeek(const Slice& target, uint32_t index,
                               bool is_index_key_result);
+
+  // The positioning algorithm is shared; a concrete advance operation lets
+  // point Get specialize key copying without changing range/compaction Next.
+  template <bool track_user_key_match = false, typename Advance>
+  void FindKeyAfterBinarySeekImpl(const Slice& target, uint32_t index,
+                                  bool skip_linear_scan, Advance&& advance,
+                                  bool* user_key_match = nullptr);
 };
 
 class DataBlockIter final : public BlockIter<Slice> {
@@ -527,7 +652,19 @@ class DataBlockIter final : public BlockIter<Slice> {
     return value_;
   }
 
-  inline bool SeekForGet(const Slice& target) {
+  // Optional match proof is request-local and applies only to the first
+  // positioned record. Never carry it across Next(), including callback skips.
+  inline bool SeekForGet(const Slice& target, bool* user_key_match = nullptr) {
+    if (user_key_match != nullptr) {
+      *user_key_match = false;
+      if (icmp_.user_comparator()->timestamp_size() == 0) {
+        bool res = data_block_hash_index_
+                       ? SeekForGetImpl(target, user_key_match)
+                       : (SeekForGetWithMatch(target, user_key_match), true);
+        UpdateKey();
+        return res;
+      }
+    }
     if (!data_block_hash_index_) {
       SeekImpl(target);
       UpdateKey();
@@ -537,6 +674,10 @@ class DataBlockIter final : public BlockIter<Slice> {
     UpdateKey();
     return res;
   }
+
+  bool SeekForGetFromRestart(const Slice& target, uint32_t index,
+                             uint32_t offset, uint32_t count,
+                             bool before_first);
 
   void Invalidate(const Status& s) override {
     BlockIter::Invalidate(s);
@@ -548,6 +689,7 @@ class DataBlockIter final : public BlockIter<Slice> {
 
  protected:
   friend Block;
+  template <bool inline_point_copy = false>
   inline bool ParseNextDataKey(bool* is_shared);
   void SeekToFirstImpl() override;
   void SeekToLastImpl() override;
@@ -555,6 +697,8 @@ class DataBlockIter final : public BlockIter<Slice> {
   void SeekForPrevImpl(const Slice& target) override;
   void NextImpl() override;
   void PrevImpl() override;
+
+  void SeekForGetWithMatch(const Slice& target, bool* user_key_match);
 
  private:
   // read-amp bitmap
@@ -587,7 +731,9 @@ class DataBlockIter final : public BlockIter<Slice> {
 
   DataBlockHashIndex* data_block_hash_index_;
 
-  bool SeekForGetImpl(const Slice& target);
+  bool SeekForGetImpl(const Slice& target, bool* user_key_match = nullptr);
+  bool TryDeferredPointSeek(const Slice& target, uint32_t restart,
+                            bool* user_key_match);
 };
 
 // Iterator over MetaBlocks.  MetaBlocks are similar to Data Blocks and
@@ -638,6 +784,8 @@ class IndexBlockIter final : public BlockIter<IndexValue> {
                    kDisableGlobalSequenceNumber, block_contents_pinned);
     raw_key_.SetIsUserKey(!key_includes_seq);
     prefix_index_ = prefix_index;
+    comparator_point_index_ = nullptr;
+    point_value_ = false;
     value_delta_encoded_ = !value_is_full;
     have_first_key_ = have_first_key;
     if (have_first_key_ && global_seqno != kDisableGlobalSequenceNumber) {
@@ -652,9 +800,20 @@ class IndexBlockIter final : public BlockIter<IndexValue> {
     return raw_key_.GetUserKey();
   }
 
+  void SetComparatorPointIndex(const ComparatorPointIndex* index) {
+    comparator_point_index_ = index;
+  }
+
+  void SeekToPointOrdinal(uint32_t ordinal) {
+    assert(comparator_point_index_ != nullptr);
+    PositionPointEntry(ordinal);
+    UpdateKey();
+  }
+
   IndexValue value() const override {
     assert(Valid());
-    if (value_delta_encoded_ || global_seqno_state_ != nullptr) {
+    if (point_value_ || value_delta_encoded_ ||
+        global_seqno_state_ != nullptr) {
       return decoded_value_;
     } else {
       IndexValue entry;
@@ -700,9 +859,12 @@ class IndexBlockIter final : public BlockIter<IndexValue> {
   void SeekToLastImpl() override;
 
  private:
+  void PositionPointEntry(size_t ordinal);
+  bool point_value_ = false;
   bool value_delta_encoded_;
   bool have_first_key_;  // value includes first_internal_key
   BlockPrefixIndex* prefix_index_;
+  const ComparatorPointIndex* comparator_point_index_ = nullptr;
   // Whether the value is delta encoded. In that case the value is assumed to be
   // BlockHandle. The first value in each restart interval is the full encoded
   // BlockHandle; the restart of encoded size part of the BlockHandle. The

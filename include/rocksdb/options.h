@@ -531,6 +531,8 @@ using WriteToXlogFunc = std::function<IOStatus(
     bool flush)>;
 
 struct DBOptions {
+  enum class IndexCFBlockCacheType : char { kHyperClock = 0, kLRU = 1 };
+
   // The function recovers options to the option as in version 4.6.
   // NOT MAINTAINED: This function has not been and is not maintained.
   // DEPRECATED: This function might be removed in a future release.
@@ -1565,6 +1567,15 @@ struct DBOptions {
   // Default: false
   bool skip_delete_obsolete_files_on_db_open = false;
   bool skip_delete_obsolete_files_on_db_close = false;  // not used right now
+
+  // Only controls building/using the optional SST point-block index for CF
+  // named "index". Cache capacity/type and metadata placement are independent.
+  bool enable_index_cf_acceleration = true;
+  size_t index_cf_block_cache_size = size_t{4} << 30;
+  IndexCFBlockCacheType index_cf_block_cache_type =
+      IndexCFBlockCacheType::kHyperClock;
+  // false: reader owns metadata; true: metadata is evictable in block cache.
+  bool index_cf_cache_index_and_filter_blocks = false;
 };
 
 // Options to control the behavior of a database (passed to DB::Open)
