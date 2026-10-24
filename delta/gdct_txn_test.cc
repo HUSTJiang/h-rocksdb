@@ -884,6 +884,272 @@ TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
   }
 }
 
+TEST_F(GDCTTxnTest, IndexIteratorBorrowsOnlyPublishedDirectoryAndStaysIsolated) {
+  options.enable_index_cf_acceleration = true;
+  options.index_cf_cache_index_and_filter_blocks = false;
+  options.disable_auto_compactions = true;
+  BlockBasedTableOptions table;
+  table.block_size = 512;
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  ReopenWithDeltaColumnFamily();
+  test::NativeKVPackComparator comparator(false);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  ColumnFamilyHandle *index = nullptr, *control = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index_control", &control));
+  handles_.push_back(control);
+  const auto key = [](unsigned n) {
+    return test::NativeKVPackComparator::Pack(
+        1 + n % 64, test::KVPackPointComparator::kAll, n,
+        false, false, std::string(53, 'k'));
+  };
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(31000, 0));
+  for (unsigned n = 0; n < 4096; ++n) {
+    for (auto* cf : {index, control}) {
+      ASSERT_OK(writer->PutUnlock(cf, key(n), std::to_string(n)));
+    }
+  }
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(writer.get(), 31000), kInvalidCsn);
+  writer.reset();
+  ASSERT_OK(db->Flush(FlushOptions(), index));
+  ASSERT_OK(db->Flush(FlushOptions(), control));
+  unsigned builds = 0, borrows = 0, direct = 0, referenced = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "Block_kIndex::BuildComparatorPointIndexOnce", [&](void*) { ++builds; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexIterator::BorrowDirectory", [&](void*) { ++borrows; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexIterator::DirectComparator", [&](void*) { ++direct; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "IndexIterator::ReferencedSuperVersion", [&](void*) { ++referenced; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::string low_key = key(7), high_key = key(71);
+  Slice lower(low_key), upper(high_key);
+  ReadOptions ro = GetReadOptions();
+  ro.iterate_lower_bound = &lower;
+  ro.iterate_upper_bound = &upper;
+  const auto check = [&](ColumnFamilyHandle* cf) {
+    std::unique_ptr<AllVersionsIterator> it(db->GetAllVersionsForDelta(ro, cf));
+    ASSERT_NE(it, nullptr);
+    it->SeekToFirst();
+    ASSERT_TRUE(it->Valid());
+    EXPECT_EQ(it->Entry().key, Slice(low_key));
+    EXPECT_EQ(it->Entry().value, Slice("7"));
+    it->Next();
+    EXPECT_FALSE(it->Valid());
+    EXPECT_OK(it->status());
+  };
+  check(index);
+  ASSERT_EQ(builds, 0U);
+  ASSERT_EQ(borrows, 0U);
+  ASSERT_EQ(direct, 1U);
+  ASSERT_EQ(referenced, 1U);
+  check(control);
+  ASSERT_EQ(direct, 1U);
+  ASSERT_EQ(referenced, 1U);
+  std::unique_ptr<Transaction> reader(BeginNamedTxn(31001));
+  std::string value;
+  ASSERT_OK(reader->Get(GetReadOptions(), index, low_key, &value));
+  ASSERT_GT(builds, 0U);
+  const auto before = builds;
+  check(index);
+  ASSERT_GT(borrows, 0U);
+  ASSERT_EQ(builds, before);
+  auto scan = std::unique_ptr<Iterator>(reader->GetIterator(ro, index));
+  scan->Seek(low_key);
+  ASSERT_TRUE(scan->Valid());
+  ASSERT_EQ(scan->key(), Slice(low_key));
+  scan->Next();
+  ASSERT_FALSE(scan->Valid());
+  ASSERT_OK(scan->status());
+  scan.reset();
+  reader.reset();
+  ASSERT_EQ(builds, before);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(GDCTTxnTest, IndexIteratorAllVersionsMatchControlAcrossRollbackAndFlush) {
+  test::NativeKVPackComparator comparator(false);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  ColumnFamilyHandle *index = nullptr, *control = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index_control", &control));
+  handles_.push_back(control);
+  std::string key = test::NativeKVPackComparator::Pack(
+      9, test::KVPackPointComparator::kAll, 100, false, false,
+      std::string(53, 'k'));
+  std::string end = test::NativeKVPackComparator::Pack(
+      9, test::KVPackPointComparator::kAll, 101, false, false,
+      std::string(53, 'k'));
+  Slice lower(key), upper(end);
+  const auto versions = [&](ColumnFamilyHandle* cf) {
+    ReadOptions ro = GetReadOptions();
+    ro.iterate_lower_bound = &lower;
+    ro.iterate_upper_bound = &upper;
+    std::unique_ptr<AllVersionsIterator> it(db->GetAllVersionsForDelta(ro, cf));
+    std::vector<std::string> rows;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      auto e = it->Entry();
+      rows.push_back(e.key.ToString() + ":" + e.value.ToString() + ":" +
+                     std::to_string(e.xmin) + ":" + std::to_string(e.xmax) +
+                     ":" + std::to_string(static_cast<int>(e.xmin_type)) +
+                     ":" + std::to_string(static_cast<int>(e.xmax_type)));
+    }
+    EXPECT_OK(it->status());
+    return rows;
+  };
+  // Preserve the history on both CFs while aborted and pending records coexist.
+  oldest_xid_getter_.RefreshOldestXid(1);
+  for (unsigned round = 0; round < 8; ++round) {
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(32000 + round, 0));
+    for (auto* cf : {index, control}) {
+      ASSERT_OK(txn->PutUnlock(cf, key, "v" + std::to_string(round)));
+    }
+    ASSERT_OK(static_cast<GaussdbTxn*>(txn.get())->FlushWriteBufferToDB());
+    ASSERT_EQ(versions(index), versions(control));
+    if (round % 3 == 1) {
+      ASSERT_OK(txn->Rollback());
+    } else {
+      ASSERT_OK(TxnCommit(txn.get(), nullptr));
+    }
+    txn.reset();
+    std::unique_ptr<Transaction> del(BeginNamedTxn(33000 + round, 0));
+    for (auto* cf : {index, control}) ASSERT_OK(del->Delete(cf, key));
+    ASSERT_OK(static_cast<GaussdbTxn*>(del.get())->FlushWriteBufferToDB());
+    ASSERT_EQ(versions(index), versions(control));
+    if (round % 2) {
+      ASSERT_OK(del->Rollback());
+    } else {
+      ASSERT_OK(TxnCommit(del.get(), nullptr));
+    }
+    del.reset();
+    ASSERT_EQ(versions(index), versions(control));
+    for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+    ASSERT_EQ(versions(index), versions(control));
+  }
+}
+
+TEST_F(GDCTTxnTest, IndexIteratorViewsSurviveConcurrentFlushAndCompaction) {
+  test::NativeKVPackComparator comparator(false);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  ColumnFamilyHandle* index = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  const auto key = [](uint64_t n) {
+    return test::NativeKVPackComparator::Pack(
+        1, test::KVPackPointComparator::kAll, n, false, false,
+        std::string(53, 'k'));
+  };
+  oldest_xid_getter_.RefreshOldestXid(1);
+  std::unique_ptr<Transaction> seed(BeginNamedTxn(41000, 0));
+  for (unsigned n = 0; n < 256; ++n) ASSERT_OK(seed->PutUnlock(index, key(n), "stable"));
+  ASSERT_OK(TxnCommit(seed.get(), nullptr));
+  seed.reset();
+  ASSERT_OK(db->Flush(FlushOptions(), index));
+  std::atomic<bool> start{false};
+  std::vector<std::thread> readers;
+  for (unsigned t = 0; t < 2; ++t) readers.emplace_back([&, t] {
+    while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(41001 + t, 0));
+    for (unsigned n = 0; n < 200; ++n) {
+      auto low_key = key(n % 256), high_key = key(n % 256 + 1);
+      Slice lower(low_key), upper(high_key);
+      auto ro = GetReadOptions();
+      ro.iterate_lower_bound = &lower;
+      ro.iterate_upper_bound = &upper;
+      std::unique_ptr<AllVersionsIterator> av(db->GetAllVersionsForDelta(ro, index));
+      av->SeekToFirst();
+      ASSERT_TRUE(av->Valid());
+      ASSERT_EQ(av->Entry().value, Slice("stable"));
+      ASSERT_OK(av->status());
+      std::unique_ptr<Iterator> it(txn->GetIterator(ro, index));
+      it->Seek(low_key);
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(it->key(), Slice(low_key));
+      ASSERT_EQ(it->value(), Slice("stable"));
+      it->Next();
+      ASSERT_FALSE(it->Valid());
+      ASSERT_OK(it->status());
+    }
+  });
+  start.store(true, std::memory_order_release);
+  for (unsigned round = 0; round < 6; ++round) {
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(42000 + round, 0));
+    for (unsigned n = 0; n < 128; ++n)
+      ASSERT_OK(txn->PutUnlock(index, key(10000 + round * 128 + n), "new"));
+    ASSERT_OK(TxnCommit(txn.get(), nullptr));
+    txn.reset();
+    ASSERT_OK(db->Flush(FlushOptions(), index));
+    ASSERT_OK(db->CompactRange(CompactRangeOptions(), index, nullptr, nullptr));
+  }
+  for (auto& reader : readers) reader.join();
+}
+
+TEST_F(GDCTTxnTest, IndexIteratorComparatorAliasesAndDroppedCFKeepViews) {
+  test::NativeKVPackComparator comparator(true);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  ColumnFamilyHandle *index = nullptr, *control = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index_control", &control));
+  handles_.push_back(control);
+  auto a = test::NativeKVPackComparator::Pack(
+      1, test::KVPackPointComparator::kBpchar, 0, false, false, "Ab  ", true);
+  auto b = test::NativeKVPackComparator::Pack(
+      1, test::KVPackPointComparator::kBpchar, 0, false, false, "aB", true);
+  ASSERT_EQ(comparator.Compare(a, b), 0);
+  ASSERT_NE(a, b);
+  oldest_xid_getter_.RefreshOldestXid(1);
+  for (unsigned round = 0; round < 4; ++round) {
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(43000 + round, 0));
+    const auto& k = round % 2 ? b : a;
+    for (auto* cf : {index, control}) {
+      if (round == 2) ASSERT_OK(txn->Delete(cf, k));
+      else ASSERT_OK(txn->PutUnlock(cf, k, "v" + std::to_string(round)));
+    }
+    ASSERT_OK(TxnCommit(txn.get(), nullptr));
+  }
+  for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  std::string low = a.substr(0, 8), high = low;
+  high.back() = 2;
+  Slice lower(low), upper(high);
+  auto ro = GetReadOptions();
+  ro.iterate_lower_bound = &lower;
+  ro.iterate_upper_bound = &upper;
+  std::unique_ptr<AllVersionsIterator> old(db->GetAllVersionsForDelta(ro, index));
+  const auto read = [](AllVersionsIterator* it) {
+    std::vector<std::string> out;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      const auto e = it->Entry();
+      out.push_back(e.key.ToString() + e.value.ToString() + std::to_string(e.xmin) + ":" +
+                    std::to_string(e.xmax) + ":" +
+                    std::to_string(static_cast<int>(e.xmax_type)));
+    }
+    EXPECT_OK(it->status());
+    return out;
+  };
+  std::unique_ptr<AllVersionsIterator> reference(db->GetAllVersionsForDelta(ro, control));
+  const auto expected = read(reference.get());
+  ASSERT_FALSE(expected.empty());
+  ASSERT_EQ(read(old.get()), expected);
+  ASSERT_OK(db->DropColumnFamily(index));
+  handles_.erase(std::find(handles_.begin(), handles_.end(), index));
+  delete index;
+  ASSERT_EQ(read(old.get()), expected);
+  old.reset(); reference.reset();
+}
+
 TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
   const GDCTKey key = MakeGDCTKey(1, 2, 3);

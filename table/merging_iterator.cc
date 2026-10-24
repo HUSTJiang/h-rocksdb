@@ -1651,6 +1651,11 @@ MergeIteratorBuilder::~MergeIteratorBuilder() {
   }
 }
 
+void MergeIteratorBuilder::ReserveChildren(size_t count) {
+  assert(!use_merging_iter && first_iter == nullptr);
+  merge_iter->children_.reserve(count);
+}
+
 void MergeIteratorBuilder::AddIterator(InternalIterator* iter) {
   if (!use_merging_iter && first_iter != nullptr) {
     merge_iter->AddIterator(first_iter);

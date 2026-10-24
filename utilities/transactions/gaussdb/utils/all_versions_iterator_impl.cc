@@ -1,6 +1,7 @@
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
 
 #include "db/dbformat.h"
+#include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -10,15 +11,19 @@ AllVersionsIterator* NewErrorAllVersionsIterator(const Status& status) {
 
 AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-    const ReadOptions* read_options)
+    const ReadOptions* read_options, bool index_path)
     : gaussdb_(gaussdb),
-      oldest_lsn_(gaussdb->GetOldestSequenceNumber()),
       iterate_lower_bound_(read_options->iterate_lower_bound),
       iterate_upper_bound_(read_options->iterate_upper_bound) {
-  assert(oldest_lsn_ != kMaxSequenceNumber);
-
   DBImpl* db_impl_ = static_cast_with_check<DBImpl>(gaussdb->GetRootDB());
-  ucmp_ = db_impl_->GetOptions(cfh).comparator;
+  if (index_path) {
+    ucmp_ = cfh->GetComparator();
+    TEST_SYNC_POINT("IndexIterator::DirectComparator");
+  } else {
+    oldest_lsn_ = gaussdb->GetOldestSequenceNumber();
+    assert(oldest_lsn_ != kMaxSequenceNumber);
+    ucmp_ = db_impl_->GetOptions(cfh).comparator;
+  }
   ts_size_ = ucmp_->timestamp_size();
 
   iter_ = db_impl_->NewInternalIterator(*read_options, &arena_,
@@ -90,12 +95,20 @@ void AllVersionsIteratorImplBase::StripTimestampFromUserKey() {
 
 AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-    const ReadOptions* read_options)
-    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options) {}
+    const ReadOptions* read_options, bool index_path)
+    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, index_path) {}
 
 AllVersionsIteratorForDelta::~AllVersionsIteratorForDelta() {}
 
-void AllVersionsIteratorForDelta::FindValid() {
+void AllVersionsIteratorForDelta::FindValid() { FindValidImpl<false>(); }
+
+void AllVersionsIteratorForIndex::FindValid() { FindValidImpl<true>(); }
+
+template <bool IndexPath>
+void AllVersionsIteratorForDelta::FindValidImpl() {
+  // This proof lasts only for this invocation: clients may change the bound
+  // before a reseek. It is derived from the prefix check already below.
+  bool saved_exact_lower = false;
   for (; iter_->Valid(); iter_->Next()) {
     ParsedInternalKey ikey;
     status_ = ParseInternalKey(iter_->key(), &ikey, true);
@@ -132,15 +145,23 @@ void AllVersionsIteratorForDelta::FindValid() {
 
     CommitSequenceNumber lastDeleteCsn = COMMITSEQNO_INVALID;
     CommitSequenceNumber currentCsn = COMMITSEQNO_INVALID;
+    const bool exact_lower =
+        IndexPath && iterate_lower_bound_ != nullptr &&
+        ikey.user_key.size() == iterate_lower_bound_->size();
+    bool same_user_key = false;
     if (!last_valid_user_key_.empty()) {
-      int cmp = ucmp_->Compare(
-          Slice(last_valid_user_key_.data(), last_valid_user_key_.length()),
-          ikey.user_key);
+      int cmp = saved_exact_lower && exact_lower
+                    ? 0
+                    : ucmp_->Compare(Slice(last_valid_user_key_.data(),
+                                           last_valid_user_key_.length()),
+                                     ikey.user_key);
       if (cmp == 0) {
+        same_user_key = true;
         lastDeleteCsn = last_delete_csn_;
       } else {
         assert(cmp < 0);
         ClearBeforeSeek();
+        saved_exact_lower = false;
       }
     }
 
@@ -150,7 +171,18 @@ void AllVersionsIteratorForDelta::FindValid() {
       } else {
         currentCsn = csn;
       }
-      KeepLastValidKey(ikey, currentCsn);
+      // Comparator equality alone is not a byte-identity proof. Retain the
+      // original spelling unless the existing lower-bound check proved it.
+      if constexpr (IndexPath) {
+        if (!(same_user_key && saved_exact_lower && exact_lower)) {
+          last_valid_user_key_.assign(ikey.user_key.data(),
+                                      ikey.user_key.size());
+        }
+        last_delete_csn_ = currentCsn;
+        saved_exact_lower = exact_lower;
+      } else {
+        KeepLastValidKey(ikey, currentCsn);
+      }
       // ignore delete
       continue;
     }
@@ -210,9 +242,17 @@ void AllVersionsIteratorForDelta::ClearBeforeSeek() {
   max_visible_csn_ = 0;
 }
 
-void AllVersionsIteratorForDelta::KeepLastValidKey(const ParsedInternalKey& key, const CommitSequenceNumber& csn) {
+void AllVersionsIteratorForDelta::KeepLastValidKey(
+    const ParsedInternalKey& key, const CommitSequenceNumber& csn) {
   last_valid_key_ = key;
   last_valid_user_key_ = key.user_key.ToString();
   last_delete_csn_ = csn;
 }
-}// namespace ROCKSDB_NAMESPACE
+
+void AllVersionsIteratorForIndex::ClearBeforeSeek() {
+  last_valid_user_key_.clear();
+  last_delete_csn_ = COMMITSEQNO_INVALID;
+  max_visible_lsn_ = 0;
+  max_visible_csn_ = 0;
+}
+}  // namespace ROCKSDB_NAMESPACE
