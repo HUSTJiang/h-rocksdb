@@ -1189,10 +1189,11 @@ uint64_t ColumnFamilyData::GetLiveSstFilesSize() const {
 
 MemTable* ColumnFamilyData::ConstructNewMemtable(
     const MutableCFOptions& mutable_cf_options, SequenceNumber earliest_seq) {
-  return new MemTable(internal_comparator_, ioptions_, mutable_cf_options,
-                      write_buffer_manager_, earliest_seq, id_,
-                      IsGDCTEnabled() &&
-                          ioptions_.delta_options.enable_gdct_delete_fast_path);
+  return new MemTable(
+      internal_comparator_, ioptions_, mutable_cf_options,
+      write_buffer_manager_, earliest_seq, id_,
+      IsGDCTEnabled() && ioptions_.delta_options.enable_gdct_delete_fast_path &&
+          !IsGDCTFlushInterceptionEnabled());
 }
 
 void ColumnFamilyData::CreateNewMemtable(
@@ -1639,6 +1640,16 @@ bool ColumnFamilyData::IsGDCTEnabled() const {
   return IsDeltaColumnFamily() && ioptions_.delta_options.enable_gdct;
 }
 
+bool ColumnFamilyData::IsGDCTFlushInterceptionEnabled() const {
+  return IsGDCTEnabled() &&
+         ioptions_.delta_options.enable_gdct_flush_interception &&
+         user_comparator() == BytewiseComparator() &&
+         !ioptions_.inplace_update_support && !ioptions_.merge_operator &&
+         (ioptions_.table_factory == nullptr ||
+          std::string(ioptions_.table_factory->Name()) !=
+              TableFactory::kCuckooTableName());
+}
+
 void ColumnFamilyData::RegisterGDCTSuperVersion(SuperVersion* sv) {
   gdct_live_superversions_.insert(sv);
 }
@@ -1653,13 +1664,7 @@ void ColumnFamilyData::UnregisterGDCTSuperVersion(SuperVersion* sv) {
   }
 }
 
-Status ColumnFamilyData::BuildGDCTExactDeleteGCEdit(
-    VersionEdit* edit,
-    const std::function<bool(SequenceNumber)>& sequence_is_obsolete) {
-  if (persistent_gdct_deletes_->NumEntries() == 0 || dummy_versions_ == nullptr) {
-    return Status::OK();
-  }
-
+SequenceNumber ColumnFamilyData::GetGDCTMinMemSequenceNumber() const {
   SequenceNumber min_mem = kMaxSequenceNumber;
   const auto account_mem = [&min_mem](MemTable* mem) {
     if (mem != nullptr) {
@@ -1678,6 +1683,13 @@ Status ColumnFamilyData::BuildGDCTExactDeleteGCEdit(
     account_mem(sv->mem);
     min_mem = std::min(min_mem, sv->imm->GetFirstSequenceNumber());
   }
+  return min_mem;
+}
+
+Status ColumnFamilyData::BuildGDCTExactDeleteGCEdit(
+    VersionEdit* edit, const std::vector<Version*>& live_versions,
+    SequenceNumber min_mem,
+    const std::function<bool(SequenceNumber)>& sequence_is_obsolete) {
   if (min_mem <= persistent_gdct_deletes_->MinSequenceNumber()) {
     return Status::OK();
   }
@@ -1685,8 +1697,7 @@ Status ColumnFamilyData::BuildGDCTExactDeleteGCEdit(
   GDCTNamespaceSequences min_files;
   std::vector<const FileMetaData*> unknown_files;
   std::unordered_set<uint64_t> live_files;
-  for (Version* version = dummy_versions_->Next(); version != dummy_versions_;
-       version = version->Next()) {
+  for (Version* version : live_versions) {
     const auto* storage = version->storage_info();
     for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
       for (const auto* file : storage->LevelFiles(level)) {
@@ -1728,22 +1739,33 @@ Status ColumnFamilyData::BuildGDCTExactDeleteGCEdit(
 
   std::unordered_map<SequenceNumber, bool> obsolete_sequences;
   std::string encoded;
+  std::string current_namespace;
+  SequenceNumber namespace_floor = min_mem;
   const uint64_t count = persistent_gdct_deletes_->EncodeSelected(
       [&](const Slice& prefix, SequenceNumber sequence) {
         if (sequence >= min_mem) return false;
-        const auto ns = min_files.find(prefix.ToString());
-        if (ns != min_files.end() && ns->second <= sequence) return false;
-        std::string lower = prefix.ToString();
-        lower.append(12, '\0');
-        std::string upper = prefix.ToString();
-        upper.append(12, '\xff');
-        for (const auto* file : unknown_files) {
-          if (file->fd.smallest_seqno <= sequence &&
-              file->smallest.user_key().compare(upper) <= 0 &&
-              file->largest.user_key().compare(lower) >= 0) {
-            return false;
+        // Groups are ordered by namespace. Establish the file proof once per
+        // CU, rather than allocating and searching again for every bucket/LSN.
+        if (prefix != Slice(current_namespace)) {
+          current_namespace.assign(prefix.data(), prefix.size());
+          namespace_floor = min_mem;
+          const auto ns = min_files.find(current_namespace);
+          if (ns != min_files.end()) {
+            namespace_floor = std::min(namespace_floor, ns->second);
+          }
+          if (!unknown_files.empty()) {
+            std::string lower = current_namespace + std::string(12, '\0');
+            std::string upper = current_namespace + std::string(12, '\xff');
+            for (const auto* file : unknown_files) {
+              if (file->smallest.user_key().compare(upper) <= 0 &&
+                  file->largest.user_key().compare(lower) >= 0) {
+                namespace_floor =
+                    std::min(namespace_floor, file->fd.smallest_seqno);
+              }
+            }
           }
         }
+        if (sequence >= namespace_floor) return false;
         auto cached = obsolete_sequences.find(sequence);
         if (cached == obsolete_sequences.end()) {
           cached = obsolete_sequences
@@ -1805,7 +1827,7 @@ Status ColumnFamilyData::ApplyGDCTManifestRecords(const VersionEdit& edit) {
     Status s = persistent_gdct_deletes_->ApplyErased(Slice(encoded));
     if (!s.ok()) return s;
   }
-  if (!IsGDCTEnabled() || gdct_manifest_table_ == nullptr) {
+  if (!IsGDCTEnabled() || !HasGDCTLegacyBarriers()) {
     return Status::OK();
   }
 

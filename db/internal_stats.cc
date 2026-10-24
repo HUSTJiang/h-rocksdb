@@ -1356,8 +1356,13 @@ bool InternalStats::HandleGDCTDeleteStatsMap(
   const uint64_t persistent_groups = persistent->NumGroups();
   values->clear();
   (*values)["scope"] = "active_immutable_and_persistent_gdct";
-  (*values)["enabled"] = active_bytes != 0 ? "1" : "0";
-  (*values)["fallback_reason"] = active->GetGDCTDeleteFallbackReason();
+  const bool flush_interception = cfd_->IsGDCTFlushInterceptionEnabled();
+  (*values)["enabled"] = active_bytes != 0 || flush_interception ? "1" : "0";
+  (*values)["interception_stage"] = flush_interception  ? "flush"
+                                    : active_bytes != 0 ? "memtable"
+                                                        : "disabled";
+  (*values)["fallback_reason"] =
+      flush_interception ? "none" : active->GetGDCTDeleteFallbackReason();
   (*values)["active_delete_count"] = std::to_string(active_deletes);
   (*values)["immutable_delete_count"] = std::to_string(immutable_deletes);
   (*values)["persistent_delete_count"] = std::to_string(persistent_deletes);

@@ -525,6 +525,12 @@ class ColumnFamilyData {
   bool IsDeltaColumnFamily() const;
   bool IsDeltaL0PartitionEnabled() const;
   bool IsGDCTEnabled() const;
+  // Exact-delete GC uses namespaced SST summaries, not the old CUID file
+  // reference index. Legacy barrier files are rejected during recovery.
+  bool HasGDCTLegacyBarriers() const {
+    return gdct_manifest_table_ && gdct_manifest_table_->HasCommittedBarriers();
+  }
+  bool IsGDCTFlushInterceptionEnabled() const;
   DeltaL0PartitionDirectory* delta_l0_partition_directory() {
     return delta_l0_partition_directory_.get();
   }
@@ -547,8 +553,13 @@ class ColumnFamilyData {
   void RegisterGDCTSuperVersion(SuperVersion* sv);
   void UnregisterGDCTSuperVersion(SuperVersion* sv);
   Status BuildGDCTExactDeleteGCEdit(
-      VersionEdit* edit,
+      VersionEdit* edit, const std::vector<Version*>& live_versions,
+      SequenceNumber min_mem,
       const std::function<bool(SequenceNumber)>& sequence_is_obsolete);
+  SequenceNumber GetGDCTMinMemSequenceNumber() const;
+  // Serializes GC planners and their file-summary cache, independently of
+  // the DB mutex. Acquire this before acquiring the DB mutex.
+  std::mutex& gdct_gc_mutex() { return gdct_gc_mutex_; }
   // Reading existing logical deletions is mandatory even when new-delete
   // interception is disabled. Keep the shared index alive for old iterators.
   const std::shared_ptr<GDCTDeleteMemTable>& GetPersistentGDCTDeletes() const {
@@ -688,6 +699,7 @@ class ColumnFamilyData {
   // Cache only validated namespace summaries; missing/old properties use the
   // file's complete key range and minimum sequence as a conservative bound.
   std::unordered_map<uint64_t, GDCTNamespaceSequences> gdct_file_summaries_;
+  std::mutex gdct_gc_mutex_;
 };
 
 // ColumnFamilySet has interesting thread-safety requirements

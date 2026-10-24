@@ -94,6 +94,13 @@ class HotspotManager {
     return delta_options_.enable_gdct_delete_fast_path;
   }
 
+  bool ShouldBuildGDCTBatchMarkers() const {
+    return delta_options_.enable_gdct &&
+           delta_options_.enable_gdct_delete_fast_path &&
+           delta_options_.enable_gdct_batch_markers &&
+           !delta_options_.enable_gdct_flush_interception;
+  }
+
   bool ShouldSkipDuplicateGDCTDeleteFastPathLocks() const {
     return delta_options_.enable_gdct_delete_fast_path_skip_duplicate_locks;
   }

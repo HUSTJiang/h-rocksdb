@@ -1680,7 +1680,7 @@ TEST_F(GDCTTxnTest, InvalidDeltaKeyDeleteFallsBackToPhysicalTombstone) {
   ExpectNotFoundAt(GetCurrentCsn(), key);
 }
 
-TEST_F(GDCTTxnTest, FlushTracksMultipleCUIDsFromSameSst) {
+TEST_F(GDCTTxnTest, FlushUsesNamespacesWithoutLegacyFileRefs) {
   const std::string key_a = MakeDeltaKey(1, 1, 86, 1, 1);
   const std::string key_b = MakeDeltaKey(1, 1, 87, 1, 1);
   const GDCTKey gdct_key_a = ExtractGDCTKeyOrDie(key_a);
@@ -1693,25 +1693,37 @@ TEST_F(GDCTTxnTest, FlushTracksMultipleCUIDsFromSameSst) {
 
   FlushDeltaCF();
 
-  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key_a));
-  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key_b));
-  EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_a), 0);
-  EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_b), 0);
+  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key_a));
+  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key_b));
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_a), 0);
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key_b), 0);
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db->GetPropertiesOfAllTables(delta_cf_, &properties));
+  ASSERT_EQ(properties.size(), 1U);
+  GDCTNamespaceSequences summaries;
+  ASSERT_OK(DecodeGDCTNamespaceSequences(
+      properties.begin()->second->user_collected_properties.at(
+          kGDCTNamespacesPropertyKey),
+      &summaries));
+  EXPECT_EQ(summaries.size(), 2U);
+  ExpectReadValueAt(GetCurrentCsn(), key_a, "row-a");
+  ExpectReadValueAt(GetCurrentCsn(), key_b, "row-b");
 }
 
-TEST_F(GDCTTxnTest, ReopenRebuildsFileRefsFromExistingSsts) {
+TEST_F(GDCTTxnTest, ReopenDoesNotRebuildUnusedLegacyFileRefs) {
   const std::string key = MakeDeltaKey(1, 1, 100, 1, 1);
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
 
   ASSERT_NE(CommitBaselineValue(key, "row", /*xid=*/100), kInvalidCsn);
   FlushDeltaCF();
-  ASSERT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
+  ASSERT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
 
   CheckpointColumnFamilies();
   ReopenWithDeltaColumnFamilyNoDelete();
 
-  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
-  EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
+  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
   ExpectReadValueAt(GetCurrentCsn(), key, "row");
 }
 
@@ -1730,7 +1742,7 @@ TEST_F(GDCTTxnTest, FlushInstallFailureDoesNotInstallOutputFileRef) {
   EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
 }
 
-TEST_F(GDCTTxnTest, FlushTracksFileRefsForDeltaSst) {
+TEST_F(GDCTTxnTest, ExactFlushDoesNotPopulateLegacyManifestTable) {
   const std::string key = MakeDeltaKey(1, 1, 47, 12, 1);
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
 
@@ -1739,11 +1751,15 @@ TEST_F(GDCTTxnTest, FlushTracksFileRefsForDeltaSst) {
 
   FlushDeltaCF();
 
-  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
-  EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
+  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
+  EXPECT_TRUE(GetDeltaColumnFamilyData()
+                  ->gdct_manifest_table()
+                  ->GetAllEntries()
+                  .empty());
 }
 
-TEST_F(GDCTTxnTest, CompactionPreservesTrackingForLiveCUID) {
+TEST_F(GDCTTxnTest, CompactionPreservesValuesWithoutLegacyFileRefs) {
   const std::string key = MakeDeltaKey(1, 1, 56, 1, 1);
   const std::string peer_key = MakeDeltaKey(1, 1, 56, 2, 1);
   const GDCTKey gdct_key = ExtractGDCTKeyOrDie(key);
@@ -1753,7 +1769,7 @@ TEST_F(GDCTTxnTest, CompactionPreservesTrackingForLiveCUID) {
   FlushDeltaCF();
   const int ref_count_after_first_flush =
       GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key);
-  ASSERT_GT(ref_count_after_first_flush, 0);
+  ASSERT_EQ(ref_count_after_first_flush, 0);
 
   ASSERT_NE(CommitBaselineValue(peer_key, "row-b-v2", /*xid=*/27), kInvalidCsn);
   FlushDeltaCF();
@@ -1762,8 +1778,8 @@ TEST_F(GDCTTxnTest, CompactionPreservesTrackingForLiveCUID) {
 
   ExpectReadValueAt(GetCurrentCsn(), key, "row-a-v1");
   ExpectReadValueAt(GetCurrentCsn(), peer_key, "row-b-v2");
-  EXPECT_TRUE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
-  EXPECT_GT(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
+  EXPECT_FALSE(GetHotspotManager()->GetDeleteTable().IsTracked(gdct_key));
+  EXPECT_EQ(GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key), 0);
 }
 
 TEST_F(GDCTTxnTest, CompactionInstallFailureDoesNotInstallOutputFileRef) {
@@ -1775,14 +1791,14 @@ TEST_F(GDCTTxnTest, CompactionInstallFailureDoesNotInstallOutputFileRef) {
   FlushDeltaCF();
   const int ref_count_after_first_flush =
       GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key);
-  ASSERT_GT(ref_count_after_first_flush, 0);
+  ASSERT_EQ(ref_count_after_first_flush, 0);
 
   ASSERT_NE(CommitBaselineValue(peer_key, "row-b-v1", /*xid=*/103),
             kInvalidCsn);
   FlushDeltaCF();
   const int ref_count_before_compaction =
       GetHotspotManager()->GetDeleteTable().GetRefCount(gdct_key);
-  ASSERT_GT(ref_count_before_compaction, ref_count_after_first_flush);
+  ASSERT_EQ(ref_count_before_compaction, ref_count_after_first_flush);
 
   InjectGDCTInstallFailure("CompactionJob::GDCT:BeforeInstallResults");
   const Status compact_status = CompactDeltaCFStatus();
@@ -2078,6 +2094,13 @@ TEST_F(GDCTTxnTest, GetAllVersionsForDeltaCuidPrefixReturnsWholeCuid) {
   // to the GDCT physical-reclamation boundary.
   EXPECT_GT(scan.max_visible_lsn, 0U);
   EXPECT_EQ(scan.max_visible_csn, std::max(row1_csn, row2_csn));
+
+  read_options.iterate_upper_bound = nullptr;
+  const DeltaScanResult implicit = ScanAllVersionsForDelta(read_options);
+  ASSERT_OK(implicit.status);
+  ASSERT_EQ(implicit.entries.size(), 2U);
+  EXPECT_EQ(implicit.entries[0].key, row1);
+  EXPECT_EQ(implicit.entries[1].key, row2);
 }
 
 TEST_F(GDCTTxnTest, DeltaL0StatsReflectsPartitionPruning) {
@@ -2535,6 +2558,36 @@ TEST_F(GDCTTxnTest, ExactDuplicateKeysPreserveSubBatchSequenceOrder) {
   }
 }
 
+TEST_F(GDCTTxnTest, UniqueDeltaBatchesBypassCrossRepresentationChecks) {
+  const auto checks = std::make_shared<std::atomic<uint64_t>>(0);
+  SyncPoint::GetInstance()->SetCallBack("MemTable::Add:GDCTDuplicateCheck",
+                                        [checks](void*) { ++*checks; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  for (int64_t threshold : {int64_t(0), int64_t(1)}) {
+    const Xid xid = 20000 + threshold * 2;
+    std::vector<std::string> keys;
+    std::unique_ptr<Transaction> put(BeginNamedTxn(xid, threshold));
+    for (uint32_t row = 0; row < 64; ++row) {
+      keys.push_back(MakeDeltaKey(1, 1, 8100 + threshold, row, 1));
+      ASSERT_OK(put->Put(delta_cf_, keys.back(), "value"));
+    }
+    ASSERT_NE(CommitTxnAndRefreshOldestXid(put.get(), xid), kInvalidCsn);
+    put.reset();
+    std::unique_ptr<Transaction> erase(BeginNamedTxn(xid + 1, threshold));
+    for (const auto& key : keys) ASSERT_OK(erase->Delete(delta_cf_, key));
+    ASSERT_NE(CommitTxnAndRefreshOldestXid(erase.get(), xid + 1), kInvalidCsn);
+    erase.reset();
+    for (const auto& key : keys) ExpectNotFoundAt(GetCurrentCsn(), key);
+  }
+  ClearSyncPointCallbacks();
+  EXPECT_EQ(checks->load(), 0U);
+  EXPECT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(), 128U);
+  CheckpointColumnFamilies();
+  ReopenWithDeltaColumnFamilyNoDelete();
+  ExpectNotFoundAt(GetCurrentCsn(), MakeDeltaKey(1, 1, 8100, 0, 1));
+  ExpectNotFoundAt(GetCurrentCsn(), MakeDeltaKey(1, 1, 8101, 0, 1));
+}
+
 TEST_F(GDCTTxnTest, ExactRollbackAfterFlushOrPreparePreservesRows) {
   const auto key = MakeDeltaKey(1, 1, 7102, 1, 1);
   ASSERT_NE(CommitBaselineValue(key, "keep", 320), kInvalidCsn);
@@ -2560,12 +2613,13 @@ TEST_F(GDCTTxnTest, ExactRollbackAfterFlushOrPreparePreservesRows) {
 }
 
 TEST_F(GDCTTxnTest, PersistentLogicalDeleteKeepsTransactionVisibility) {
-  for (int mode = 0; mode < 4; ++mode) {
+  for (int mode = 0; mode < 8; ++mode) {
     SCOPED_TRACE(mode);
     options.disable_auto_compactions = true;
+    options.delta_options.enable_gdct_flush_interception = mode >= 4;
     ReopenWithDeltaColumnFamily();
     const bool prepare = mode % 2 != 0;
-    const bool rollback = mode >= 2;
+    const bool rollback = mode % 4 >= 2;
     const Xid xid = 800 + mode * 10;
     const auto key = MakeDeltaKey(1, 1, 7200, 1, 1);
     const auto other_table = MakeDeltaKey(1, 2, 7200, 1, 1);
@@ -3067,6 +3121,38 @@ TEST_F(GDCTTxnTest, ExactGcAutomaticallyRunsAfterFlushAndCompaction) {
   ExpectNotFoundAt(GetCurrentCsn(), key);
 }
 
+TEST_F(GDCTTxnTest, ExactGcRetriesAfterLastSstVersionReferenceIsReleased) {
+  options.disable_auto_compactions = true;
+  ReopenWithDeltaColumnFamily();
+  const auto key = MakeDeltaKey(1, 1, 8190, 0, 1);
+  ASSERT_NE(CommitBaselineValue(key, "old", 21000), kInvalidCsn);
+  FlushDeltaCF();
+  auto* impl = GetDBImpl();
+  const auto release = [impl](Version* version) {
+    InstrumentedMutexLock lock(impl->mutex());
+    version->Unref();
+  };
+  std::unique_ptr<Version, decltype(release)> old(nullptr, release);
+  {
+    InstrumentedMutexLock lock(impl->mutex());
+    old.reset(GetDeltaColumnFamilyData()->current());
+    old->Ref();
+  }
+  std::unique_ptr<Transaction> erase(BeginNamedTxn(21001, 0));
+  ASSERT_OK(erase->Delete(delta_cf_, key));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(erase.get(), 21001), kInvalidCsn);
+  erase.reset();
+  AdvanceOldestLsnPast(21001);
+  FlushDeltaCF();
+  CompactDeltaCF();
+  ASSERT_OK(impl->PruneGDCTExactDeletes(GetDeltaColumnFamilyData()));
+  EXPECT_EQ(
+      GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(), 1U);
+  old.reset();
+  ASSERT_TRUE(WaitForPersistentGDCTDeleteCount(0));
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+}
+
 TEST_F(GDCTTxnTest, ExactGcAutomaticallyRetriesWhenOldMemtableReaderIsReleased) {
   options.disable_auto_compactions = true;
   ReopenWithDeltaColumnFamily();
@@ -3136,8 +3222,8 @@ TEST_F(GDCTTxnTest, ExactGcAutomaticallyRunsWithLegacySstMissingCuidProperty) {
   ASSERT_TRUE(found_missing_property)
       << "the regression requires a real SST without the legacy summary";
   CheckpointColumnFamilies();
-  // Reopening runs RecoverLiveFileRefs against the actual missing property.
-  // Its conservative legacy-barrier guard must not disable exact-delete GC.
+  // Reopening must not require the obsolete legacy file-reference index.
+  // Exact GC independently handles files without namespace summaries.
   ReopenWithDeltaColumnFamilyNoDelete(true);
   ASSERT_NE(GetHotspotManager(), nullptr);
   const auto background_runs = std::make_shared<std::atomic<uint64_t>>(0);
@@ -3172,6 +3258,107 @@ TEST_F(GDCTTxnTest, ExactGcAutomaticallyRunsWithLegacySstMissingCuidProperty) {
   EXPECT_EQ(GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(),
             0U);
   ExpectNotFoundAt(GetCurrentCsn(), key);
+}
+
+TEST_F(GDCTTxnTest, ExactGcUnlocksDatabaseAndRevalidatesConcurrentFlush) {
+  options.disable_auto_compactions = true;
+  ReopenWithDeltaColumnFamily();
+  GetHotspotManager()->SetScheduleDeltaWorkCallback({});
+  const auto key = MakeDeltaKey(1, 1, 7990, 0, 1);
+  ASSERT_NE(CommitBaselineValue(key, "old", 1300), kInvalidCsn);
+  FlushDeltaCF();
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(1301, 0));
+  ASSERT_OK(txn->Delete(delta_cf_, key));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn.get(), 1301), kInvalidCsn);
+  txn.reset();
+  AdvanceOldestLsnPast(1302);
+  FlushDeltaCF();
+  CompactDeltaCF();
+  const auto deletes = GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes();
+  ASSERT_EQ(deletes->NumEntries(), 1U);
+  bool flushed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::PruneGDCTExactDeletes:Unlocked", [&](void*) {
+        if (flushed) return;
+        flushed = true;
+        ASSERT_NE(CommitBaselineValue(key, "new", 1304), kInvalidCsn);
+        FlushDeltaCF();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(GetDBImpl()->PruneGDCTExactDeletes(GetDeltaColumnFamilyData()));
+  ClearSyncPointCallbacks();
+  ASSERT_TRUE(flushed);
+  // A new Version invalidates the old proof, even if erasure happens to be
+  // safe for this particular newer value. A fresh pass can establish that.
+  EXPECT_EQ(deletes->NumEntries(), 1U);
+  ASSERT_OK(GetDBImpl()->PruneGDCTExactDeletes(GetDeltaColumnFamilyData()));
+  EXPECT_EQ(deletes->NumEntries(), 0U);
+  ExpectReadValueAt(GetCurrentCsn(), key, "new");
+}
+
+TEST_F(GDCTTxnTest, FlushInterceptionUsesNativeMemtableAndSurvivesModeSwitch) {
+  options.delta_options.enable_gdct_flush_interception = true;
+  options.disable_auto_compactions = true;
+  ReopenWithDeltaColumnFamily();
+  GetHotspotManager()->SetScheduleDeltaWorkCallback({});
+  const auto key = MakeDeltaKey(1, 1, 7991, 0, 1);
+  const auto keep = MakeDeltaKey(1, 2, 7991, 0, 1);
+  CommitDeltaBatch({{key, "old"}, {keep, "keep"}}, 1400);
+  FlushDeltaCF();
+  const auto files = GetLiveDeltaFileNumbers();
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(1401, 0));
+  ASSERT_OK(txn->Delete(delta_cf_, key));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn.get(), 1401), kInvalidCsn);
+  txn.reset();
+  auto* mem = GetDeltaColumnFamilyData()->mem();
+  EXPECT_EQ(mem->GetGDCTDeleteCount(), 0U);
+  EXPECT_EQ(mem->num_deletes(), 1U);
+  std::map<std::string, std::string> stats;
+  ASSERT_TRUE(
+      db->GetMapProperty(delta_cf_, DB::Properties::kGDCTDeleteStats, &stats));
+  EXPECT_EQ(stats.at("interception_stage"), "flush");
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  const auto created = std::make_shared<std::atomic<uint64_t>>(0);
+  SyncPoint::GetInstance()->SetCallBack("BuildTable:create_file",
+                                        [created](void*) { ++*created; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  FlushDeltaCF();
+  ClearSyncPointCallbacks();
+  EXPECT_EQ(created->load(), 0U);
+  EXPECT_EQ(GetLiveDeltaFileNumbers(), files);
+  EXPECT_EQ(
+      GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(), 1U);
+  ExpectNoDeltaSstTombstones();
+  CheckpointColumnFamilies();
+  options.delta_options.enable_gdct_flush_interception = false;
+  ReopenWithDeltaColumnFamilyNoDelete(true);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  ExpectReadValueAt(GetCurrentCsn(), keep, "keep");
+  ASSERT_NE(CommitBaselineValue(key, "new", 1402), kInvalidCsn);
+  FlushDeltaCF();
+  ExpectReadValueAt(GetCurrentCsn(), key, "new");
+}
+
+TEST_F(GDCTTxnTest, FlushInterceptionInstallFailureRetainsNativeDeletion) {
+  options.delta_options.enable_gdct_flush_interception = true;
+  ReopenWithDeltaColumnFamily();
+  const auto key = MakeDeltaKey(1, 1, 7992, 0, 1);
+  ASSERT_NE(CommitBaselineValue(key, "old", 1500), kInvalidCsn);
+  FlushDeltaCF();
+  const auto files = GetLiveDeltaFileNumbers();
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(1501, 0));
+  ASSERT_OK(txn->Delete(delta_cf_, key));
+  const auto csn = CommitTxnAndRefreshOldestXid(txn.get(), 1501);
+  ASSERT_NE(csn, kInvalidCsn);
+  txn.reset();
+  InjectGDCTInstallFailure("FlushJob::GDCT:BeforeInstallResults");
+  EXPECT_TRUE(db->Flush(FlushOptions(), delta_cf_).IsIOError());
+  ClearSyncPointCallbacks();
+  EXPECT_EQ(
+      GetDeltaColumnFamilyData()->GetPersistentGDCTDeletes()->NumEntries(), 0U);
+  EXPECT_EQ(GetLiveDeltaFileNumbers(), files);
+  ExpectNotFoundAt(GetCurrentCsn(), key);
+  ExpectPointReadValueAt(csn, key, "old");
 }
 
 TEST_F(GDCTTxnTest, ExactCompatibilitySetterCannotDeleteUnselectedKeys) {
@@ -3338,8 +3525,8 @@ TEST_F(GDCTTxnTest, ExactLiveIteratorRefreshesAfterChangingDirection) {
 
 TEST_F(GDCTTxnTest, ExactRandomizedTransactionsMatchNativeAndReferenceModel) {
   using State = std::map<std::string, std::string>;
-  std::vector<State> observations[2];
-  std::vector<std::string> histories[2];
+  std::vector<State> observations[3];
+  std::vector<std::string> histories[3];
   std::vector<std::string> keys;
   for (uint32_t i = 0; i < 48; ++i) {
     // Repeat CUIDs across databases/tables, with sparse offsets and multiple
@@ -3348,9 +3535,10 @@ TEST_F(GDCTTxnTest, ExactRandomizedTransactionsMatchNativeAndReferenceModel) {
                                7300, (i % 6) * 7, 1 + i / 24));
   }
 
-  for (int enabled = 0; enabled < 2; ++enabled) {
+  for (int enabled = 0; enabled < 3; ++enabled) {
     SCOPED_TRACE(enabled);
     options.delta_options.enable_gdct_delete_fast_path = enabled != 0;
+    options.delta_options.enable_gdct_flush_interception = enabled == 2;
     options.disable_auto_compactions = true;
     csn_.store(COMMITSEQNO_FIRST_NORMAL);
     oldest_xid_getter_.RefreshOldestXid(kInvalidXid);
@@ -3479,7 +3667,7 @@ TEST_F(GDCTTxnTest, ExactRandomizedTransactionsMatchNativeAndReferenceModel) {
         FlushDeltaCF();
       }
     }
-    if (enabled) {
+    if (enabled == 1) {
       ASSERT_GT(observed_compressed_deletes, 0U);
     } else {
       ASSERT_EQ(observed_compressed_deletes, 0U);
@@ -3507,6 +3695,8 @@ TEST_F(GDCTTxnTest, ExactRandomizedTransactionsMatchNativeAndReferenceModel) {
   }
   EXPECT_EQ(observations[0], observations[1]);
   EXPECT_EQ(histories[0], histories[1]);
+  EXPECT_EQ(observations[0], observations[2]);
+  EXPECT_EQ(histories[0], histories[2]);
 }
 
 TEST_F(GDCTTxnTest, AllVersionsHonorsUpperCUWithTablePrefixAndLogicalDeletes) {

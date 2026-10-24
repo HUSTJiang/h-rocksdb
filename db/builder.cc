@@ -23,6 +23,7 @@
 #include "db/range_del_aggregator.h"
 #include "db/table_cache.h"
 #include "db/version_edit.h"
+#include "delta/gdct_delete_memtable.h"
 #include "file/file_util.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
@@ -75,7 +76,7 @@ Status BuildTable(
     const std::string* full_history_ts_low,
     BlobFileCompletionCallback* blob_callback, Version* version,
     uint64_t* num_input_entries, uint64_t* memtable_payload_bytes,
-    uint64_t* memtable_garbage_bytes) {
+    uint64_t* memtable_garbage_bytes, GDCTDeleteBuilder* flush_gdct_deletes) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -140,9 +141,9 @@ Status BuildTable(
       }
     }
 
-    TableBuilder* builder;
+    TableBuilder* builder = nullptr;
     std::unique_ptr<WritableFileWriter> file_writer;
-    {
+    const auto create_builder = [&]() -> Status {
       std::unique_ptr<FSWritableFile> file;
 #ifndef NDEBUG
       bool use_direct_writes = file_options.use_direct_writes;
@@ -155,11 +156,6 @@ Status BuildTable(
         *io_status = io_s;
       }
       if (!s.ok()) {
-        EventHelpers::LogAndNotifyTableFileCreationFinished(
-            event_logger, ioptions.listeners, dbname,
-            tboptions.column_family_name, fname, job_id, meta->fd,
-            kInvalidBlobFileNumber, tp, tboptions.reason, s, file_checksum,
-            file_checksum_func_name);
         return s;
       }
 
@@ -174,6 +170,20 @@ Status BuildTable(
           tmp_set.Contains(FileType::kTableFile), false));
 
       builder = NewTableBuilder(tboptions, file_writer.get());
+      return Status::OK();
+    };
+    // A logical-delete-only flush needs no SST object at all. In particular,
+    // avoid create/abandon/delete requests on remote object storage.
+    if (flush_gdct_deletes == nullptr) {
+      s = create_builder();
+      if (!s.ok()) {
+        EventHelpers::LogAndNotifyTableFileCreationFinished(
+            event_logger, ioptions.listeners, dbname,
+            tboptions.column_family_name, fname, job_id, meta->fd,
+            kInvalidBlobFileNumber, tp, tboptions.reason, s, file_checksum,
+            file_checksum_func_name);
+        return s;
+      }
     }
 
     auto ucmp = tboptions.internal_comparator.user_comparator();
@@ -215,12 +225,24 @@ Status BuildTable(
       const Slice& key = c_iter.key();
       const Slice& value = c_iter.value();
       const ParsedInternalKey& ikey = c_iter.ikey();
+      // First let native flush merging enforce transaction/snapshot semantics
+      // and discard obsolete versions. Divert only surviving exact point
+      // tombstones; publish them atomically with this flush's output files.
+      if (flush_gdct_deletes != nullptr && ikey.type == kTypeDeletion &&
+          ikey.user_key.size() == kDeltaBinaryKeySize && value.empty()) {
+        flush_gdct_deletes->Add(ikey.user_key, ikey.sequence);
+        continue;
+      }
       // Generate a rolling 64-bit hash of the key and values
       // Note :
       // Here "key" integrates 'sequence_number'+'kType'+'user key'.
       s = output_validator.Add(key, value);
       if (!s.ok()) {
         break;
+      }
+      if (builder == nullptr) {
+        s = create_builder();
+        if (!s.ok()) break;
       }
       builder->Add(key, value);
 
@@ -256,6 +278,10 @@ Status BuildTable(
            range_del_it->Next()) {
         auto tombstone = range_del_it->Tombstone();
         auto kv = tombstone.Serialize();
+        if (builder == nullptr) {
+          s = create_builder();
+          if (!s.ok()) break;
+        }
         builder->Add(kv.first.Encode(), kv.second);
         InternalKey tombstone_end = tombstone.SerializeEndKey();
         meta->UpdateBoundariesForRange(kv.first, tombstone_end, tombstone.seq_,
@@ -282,13 +308,13 @@ Status BuildTable(
     }
 
     TEST_SYNC_POINT("BuildTable:BeforeFinishBuildTable");
-    const bool empty = builder->IsEmpty();
+    const bool empty = builder == nullptr || builder->IsEmpty();
     if (num_input_entries != nullptr) {
       *num_input_entries =
           c_iter.num_input_entry_scanned() + num_unfragmented_tombstones;
     }
     if (!s.ok() || empty) {
-      builder->Abandon();
+      if (builder != nullptr) builder->Abandon();
     } else {
       std::string seqno_time_mapping_str;
       seqno_to_time_mapping.Encode(
@@ -301,7 +327,7 @@ Status BuildTable(
               : meta->oldest_ancester_time);
       s = builder->Finish();
     }
-    if (io_status->ok()) {
+    if (io_status->ok() && builder != nullptr) {
       *io_status = builder->io_status();
     }
 

@@ -2055,6 +2055,11 @@ class MemTableInserter : public WriteBatch::Handler {
   // Increase seq number once per each write batch. Otherwise increase it once
   // per key.
   bool seq_per_batch_;
+  // The writer already reserves disjoint sequence intervals. A single
+  // sub-batch additionally proves unique (CF, key), so neither Put nor Delete
+  // needs cross-representation GDCT lookup/locking. Recovery and batches
+  // containing repeated keys keep the conservative MemTable path.
+  bool gdct_batch_disjoint_ = false;
   // Whether the memtable write will be done only after the commit
   bool write_after_commit_;
   // Whether memtable write can be done before prepare
@@ -2209,6 +2214,11 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   void set_log_number_ref(uint64_t log) { log_number_ref_ = log; }
+  void set_gdct_batch_disjoint(const WriteBatch* batch, size_t batch_count) {
+    gdct_batch_disjoint_ =
+        recovering_log_number_ == 0 &&
+        (!seq_per_batch_ || batch_count == 1 || !batch->HasDelete());
+  }
   void set_prot_info(const WriteBatch::ProtectionInfo* prot_info) {
     prot_info_ = prot_info;
     prot_info_idx_ = 0;
@@ -2338,10 +2348,10 @@ class MemTableInserter : public WriteBatch::Handler {
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);
     if (!moptions->inplace_update_support) {
-      ret_status =
-          mem->Add(sequence_, value_type, key, value, kv_prot_info,
-                   concurrent_memtable_writes_, get_post_process_info(mem),
-                   hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+      ret_status = mem->Add(
+          sequence_, value_type, key, value, kv_prot_info,
+          concurrent_memtable_writes_, get_post_process_info(mem),
+          hint_per_batch_ ? &GetHintMap()[mem] : nullptr, gdct_batch_disjoint_);
     } else if (moptions->inplace_callback == nullptr ||
                value_type != kTypeValue) {
       assert(!concurrent_memtable_writes_);
@@ -2502,10 +2512,10 @@ class MemTableInserter : public WriteBatch::Handler {
                     const ProtectionInfoKVOS64* kv_prot_info) {
     Status ret_status;
     MemTable* mem = cf_mems_->GetMemTable();
-    ret_status =
-        mem->Add(sequence_, delete_type, key, value, kv_prot_info,
-                 concurrent_memtable_writes_, get_post_process_info(mem),
-                 hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+    ret_status = mem->Add(
+        sequence_, delete_type, key, value, kv_prot_info,
+        concurrent_memtable_writes_, get_post_process_info(mem),
+        hint_per_batch_ ? &GetHintMap()[mem] : nullptr, gdct_batch_disjoint_);
     if (UNLIKELY(ret_status.IsTryAgain())) {
       assert(seq_per_batch_);
       const bool kBatchBoundary = true;
@@ -2616,9 +2626,9 @@ class MemTableInserter : public WriteBatch::Handler {
           "GDCT WAL markers require SST sequence numbers; CuckooTable is unsupported");
     }
     MemTable* mem = cf_mems_->GetMemTable();
-    status = mem->AddGDCTDeleteBatch(sequence_, encoded, logical_count,
-                                    concurrent_memtable_writes_,
-                                    get_post_process_info(mem));
+    status = mem->AddGDCTDeleteBatch(
+        sequence_, encoded, logical_count, concurrent_memtable_writes_,
+        get_post_process_info(mem), gdct_batch_disjoint_);
     if (!status.ok()) return status;
     MaybeAdvanceSeq(false);
     CheckMemtableFull();
@@ -3388,6 +3398,7 @@ Status WriteBatchInternal::InsertInto(
     SetSequence(w->batch, inserter.sequence());
     inserter.set_log_number_ref(w->log_ref);
     inserter.set_prot_info(w->batch->prot_info_.get());
+    inserter.set_gdct_batch_disjoint(w->batch, w->batch_cnt);
     w->status = w->batch->Iterate(&inserter);
     if (!inserter.gdct_log_status_.ok()) {
       w->status = inserter.gdct_log_status_;
@@ -3421,6 +3432,7 @@ Status WriteBatchInternal::InsertInto(
   SetSequence(writer->batch, sequence);
   inserter.set_log_number_ref(writer->log_ref);
   inserter.set_prot_info(writer->batch->prot_info_.get());
+  inserter.set_gdct_batch_disjoint(writer->batch, batch_cnt);
   Status s = writer->batch->Iterate(&inserter);
   if (!inserter.gdct_log_status_.ok()) {
     s = inserter.gdct_log_status_;

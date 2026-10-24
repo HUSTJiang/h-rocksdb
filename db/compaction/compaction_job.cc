@@ -1711,7 +1711,7 @@ Status CompactionJob::InstallCompactionResults(
   for (const auto& sub_compact : compact_->sub_compact_states) {
     sub_compact.AddOutputsEdit(edit);
 
-    if (compaction->column_family_data()->IsGDCTEnabled()) {
+    if (compaction->column_family_data()->HasGDCTLegacyBarriers()) {
       for (const auto& output : sub_compact.GetOutputs()) {
         if (output.table_properties == nullptr) {
           continue;

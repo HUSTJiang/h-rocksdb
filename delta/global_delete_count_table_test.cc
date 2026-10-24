@@ -15,6 +15,7 @@ GDCTKey MakeGDCTKey(uint64_t cuid) {
 
 TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
   GlobalDeleteCountTable table(/*num_shards=*/4);
+  EXPECT_FALSE(table.HasCommittedBarriers());
   const GDCTKey key = MakeGDCTKey(3);
 
   EXPECT_FALSE(table.ShouldHideForRead(key, /*row_csn=*/5,
@@ -22,6 +23,7 @@ TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
   EXPECT_FALSE(table.IsTracked(key));
 
   table.ApplyFlushChange(key, GDCTFileRef{101});
+  EXPECT_FALSE(table.HasCommittedBarriers());
   EXPECT_TRUE(table.IsTracked(key));
   EXPECT_EQ(table.GetRefCount(key), 1);
   EXPECT_FALSE(table.ShouldHideForRead(key, /*row_csn=*/5,
@@ -32,6 +34,7 @@ TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
                                            /*publish_csn=*/20,
                                            /*publish_lsn=*/10));
   const auto records = table.GetAllCommittedBarriers();
+  EXPECT_TRUE(table.HasCommittedBarriers());
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(records[0].key.cuid, key.cuid);
   EXPECT_EQ(records[0].scan_min_csn, 15U);
@@ -44,6 +47,11 @@ TEST(GlobalDeleteCountTableTest, StateMachineUsesStrictReadVisibility) {
                                       /*reader_snap_csn=*/21));
   EXPECT_FALSE(table.ShouldHideForRead(key, /*row_csn=*/15,
                                        /*reader_snap_csn=*/21));
+  ASSERT_TRUE(table.EraseCommittedBarrier(key, 15, 20, 10));
+  EXPECT_FALSE(table.HasCommittedBarriers());
+  ASSERT_TRUE(table.PublishCommittedRecord(key, 15, 20, 10));
+  table.Clear();
+  EXPECT_FALSE(table.HasCommittedBarriers());
 }
 
 TEST(GlobalDeleteCountTableTest, CompactionDropUsesPublishLsnAndScanMinCsn) {

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "db/dbformat.h"
+#include "db/memtable.h"
 #include "memory/arena.h"
 #include "port/stack_trace.h"
 #include "rocksdb/options.h"
@@ -48,6 +49,13 @@ std::string DeltaKey(uint32_t offset, uint64_t eventseq = 1, uint32_t dbid = 1,
 std::string InternalKeyFor(const std::string& key, SequenceNumber seq,
                            ValueType type = kTypeDeletion) {
   return InternalKey(key, seq, type).Encode().ToString();
+}
+
+std::vector<SequenceNumber> ReadSequences(const GDCTDeleteMemTable& table,
+                                          const Slice& key,
+                                          SequenceNumber max_seq) {
+  const auto sequences = table.GetSequences(key, max_seq);
+  return {sequences.begin(), sequences.end()};
 }
 
 void ExpectIteratorRows(InternalIterator* iter,
@@ -284,17 +292,18 @@ TEST(GDCTDeleteMemTableTest, ScopeEventSequenceAndDeleteHistoryStayDistinct) {
       DeltaKey(7, 2), DeltaKey(7, 1, 9), DeltaKey(7, 1, 1, 9),
       DeltaKey(7, 1, 1, 2, 9)};
   for (const auto& other : other_keys) {
-    EXPECT_TRUE(table.GetSequences(other, kMaxSequenceNumber).empty());
+    EXPECT_TRUE(ReadSequences(table, other, kMaxSequenceNumber).empty());
     ASSERT_TRUE(table.Add(other, 70));
-    EXPECT_EQ(table.GetSequences(other, kMaxSequenceNumber),
+    EXPECT_EQ(ReadSequences(table, other, kMaxSequenceNumber),
               (std::vector<SequenceNumber>{70}));
     EXPECT_FALSE(table.Contains(other, 50));
   }
-  EXPECT_EQ(table.GetSequences(key, kMaxSequenceNumber),
+  EXPECT_EQ(ReadSequences(table, key, kMaxSequenceNumber),
             (std::vector<SequenceNumber>{90, 50, 10}));
-  EXPECT_EQ(table.GetSequences(key, 50), (std::vector<SequenceNumber>{50, 10}));
-  EXPECT_EQ(table.GetSequences(key, 49), (std::vector<SequenceNumber>{10}));
-  EXPECT_TRUE(table.GetSequences(key, 9).empty());
+  EXPECT_EQ(ReadSequences(table, key, 50),
+            (std::vector<SequenceNumber>{50, 10}));
+  EXPECT_EQ(ReadSequences(table, key, 49), (std::vector<SequenceNumber>{10}));
+  EXPECT_TRUE(ReadSequences(table, key, 9).empty());
   EXPECT_FALSE(table.Contains(key, 70));
   EXPECT_FALSE(table.Add(key, 50));
   EXPECT_EQ(table.NumEntries(), 7U);
@@ -600,6 +609,41 @@ TEST(GDCTDeleteMemTableTest, RepositionRefreshesCompressedIteratorSnapshot) {
   ASSERT_OK(iter->status());
 }
 
+TEST(GDCTDeleteMemTableTest, PrivateBatchEncoderPreservesExactKeys) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable reference(comparator);
+  std::vector<std::string> keys;
+  for (uint32_t rel : {2U, 3U}) {
+    for (uint64_t event : {1U, 2U}) {
+      for (uint32_t offset = 240; offset < 520; ++offset) {
+        if (offset % 7 != 0) keys.push_back(DeltaKey(offset, event, 1, rel));
+      }
+      keys.push_back(DeltaKey(UINT32_MAX, event, 1, rel));
+    }
+  }
+  std::mt19937 rng(7351);
+  std::shuffle(keys.begin(), keys.end(), rng);
+  std::vector<Slice> slices;
+  for (const auto& key : keys) {
+    slices.emplace_back(key);
+    ASSERT_TRUE(reference.Add(key, 0));
+  }
+  std::string expected;
+  reference.EncodeTo(&expected);
+  std::string encoded;
+  ASSERT_TRUE(GDCTDeleteMemTable::EncodeBatch(slices, &encoded));
+  ASSERT_EQ(encoded, expected);
+  ASSERT_OK(GDCTDeleteMemTable::ValidateBatchEncoded(encoded, keys.size()));
+  GDCTDeleteMemTable restored(comparator);
+  ASSERT_OK(restored.ApplyEncodedAtSequence(encoded, 55, keys.size()));
+  EXPECT_EQ(restored.NumEntries(), keys.size());
+  for (const auto& key : keys) EXPECT_TRUE(restored.Contains(key, 55));
+  slices.push_back(keys.front());
+  encoded.clear();
+  EXPECT_FALSE(GDCTDeleteMemTable::EncodeBatch(slices, &encoded));
+  EXPECT_TRUE(encoded.empty());
+}
+
 TEST(GDCTDeleteMemTableTest, DenseDeleteBatchUsesBoundedMemory) {
   InternalKeyComparator comparator(BytewiseComparator());
   GDCTDeleteMemTable table(comparator);
@@ -657,7 +701,7 @@ TEST(GDCTDeleteMemTableTest, UniqueDeleteSequencesStillShareKeyPrefixes) {
   ASSERT_OK(iter->status());
 }
 
-TEST(GDCTDeleteMemTableTest, LiveRefreshCanSkipOnlyOneDeletionBehindPosition) {
+TEST(GDCTDeleteMemTableTest, LiveRefreshSkipsMultipleDeletionsBehindPosition) {
   InternalKeyComparator comparator(BytewiseComparator());
   GDCTDeleteMemTable table(comparator);
   const std::string current = InternalKeyFor(DeltaKey(5), 10, kTypeValue);
@@ -678,14 +722,104 @@ TEST(GDCTDeleteMemTableTest, LiveRefreshCanSkipOnlyOneDeletionBehindPosition) {
 
   ASSERT_TRUE(table.Add(DeltaKey(1), 22));
   ASSERT_TRUE(table.Add(DeltaKey(2), 22));
-  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
-  EXPECT_EQ(generation, 2U);
+  EXPECT_TRUE(table.CanSkipRefresh(generation, current, false, &generation));
+  EXPECT_EQ(generation, 4U);
   generation = table.Generation();
   ASSERT_TRUE(table.Add(DeltaKey(5), 23));
   // A new tombstone for the current user key precedes its older value in
   // internal-key order, so it is behind a forward cursor but ahead in reverse.
   EXPECT_FALSE(table.CanSkipRefresh(generation, current, true, &generation));
   EXPECT_TRUE(table.CanSkipRefresh(generation, current, false, &generation));
+}
+
+TEST(GDCTDeleteMemTableTest, LiveRefreshHonorsBatchBoundsAndJournalOverflow) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator), batch(comparator);
+  const std::string current = InternalKeyFor(DeltaKey(5), 10, kTypeValue);
+  const std::string limit_key = DeltaKey(0, 1, 1, 2, 4).substr(0, 16);
+  const Slice limit(limit_key);
+  uint64_t generation = table.Generation();
+  for (uint32_t i = 0; i < 32; ++i) {
+    ASSERT_TRUE(batch.Add(DeltaKey(i, 1, 1, 2, 4), 20));
+  }
+  std::string encoded;
+  batch.EncodeTo(&encoded);
+  ASSERT_OK(table.ApplyEncoded(encoded));
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
+  EXPECT_TRUE(table.CanSkipRefresh(generation, current, false, &generation,
+                                   nullptr, &limit));
+  ASSERT_TRUE(table.Add(DeltaKey(7), 21));
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation,
+                                    nullptr, &limit));
+  generation = table.Generation();
+  for (uint64_t seq = 100; seq < 200; ++seq) {
+    ASSERT_TRUE(table.Add(DeltaKey(1), seq));
+  }
+  // Journal overflow must fall back to refreshing, even for behind writes.
+  EXPECT_FALSE(table.CanSkipRefresh(generation, current, false, &generation));
+}
+
+TEST(GDCTDeleteMemTableTest, PartialGcMaintainsMinimumAndAccounting) {
+  InternalKeyComparator comparator(BytewiseComparator());
+  GDCTDeleteMemTable table(comparator), erased(comparator);
+  for (uint32_t bucket = 0; bucket < 64; ++bucket) {
+    ASSERT_TRUE(table.Add(DeltaKey(bucket * 256), 10 + bucket));
+    ASSERT_TRUE(table.Add(DeltaKey(bucket * 256 + 1), 100 + bucket));
+  }
+  const size_t before = table.ApproximateMemoryUsage();
+  ASSERT_TRUE(erased.Add(DeltaKey(0), 10));
+  std::string encoded;
+  erased.EncodeTo(&encoded);
+  ASSERT_OK(table.ApplyErased(encoded));
+  EXPECT_EQ(table.NumEntries(), 127U);
+  EXPECT_EQ(table.NumGroups(), 127U);
+  EXPECT_EQ(table.NumRuns(), 127U);
+  EXPECT_EQ(table.MinSequenceNumber(), 11U);
+  EXPECT_LE(table.ApproximateMemoryUsage(), before);
+  const size_t after = table.ApproximateMemoryUsage();
+  const auto generation = table.Generation();
+  ASSERT_OK(table.ApplyErased(encoded));
+  EXPECT_EQ(table.ApproximateMemoryUsage(), after);
+  EXPECT_EQ(table.Generation(), generation);
+  EXPECT_TRUE(table.Contains(DeltaKey(1), 100));
+}
+
+TEST(GDCTDeleteMemTableTest,
+     ConcurrentPutDeletePreservesCrossRepresentationDuplicates) {
+  Options options;
+  InternalKeyComparator comparator(BytewiseComparator());
+  ImmutableOptions immutable(options);
+  WriteBufferManager buffer(options.db_write_buffer_size);
+  std::unique_ptr<MemTable> mem(new MemTable(
+      comparator, immutable, MutableCFOptions(options), &buffer, 0, 1, true));
+  for (uint32_t row = 0; row < 128; ++row) {
+    const auto key = DeltaKey(row);
+    Status put_status, delete_status;
+    MemTablePostProcessInfo put_info, delete_info;
+    std::atomic<unsigned> ready{0};
+    const auto wait = [&] {
+      ready.fetch_add(1);
+      while (ready.load() != 2) std::this_thread::yield();
+    };
+    std::thread put([&] {
+      wait();
+      put_status = mem->Add(100 + row, kTypeValue, key, "value", nullptr, true,
+                            &put_info);
+    });
+    std::thread erase([&] {
+      wait();
+      delete_status = mem->Add(100 + row, kTypeDeletion, key, "", nullptr, true,
+                               &delete_info);
+    });
+    put.join();
+    erase.join();
+    EXPECT_NE(put_status.ok(), delete_status.ok());
+    EXPECT_TRUE(put_status.ok() || put_status.IsTryAgain());
+    EXPECT_TRUE(delete_status.ok() || delete_status.IsTryAgain());
+    mem->BatchPostProcess(put_info);
+    mem->BatchPostProcess(delete_info);
+  }
+  EXPECT_EQ(mem->num_entries(), 128U);
 }
 
 TEST(GDCTDeleteMemTableTest, RandomOperationsMatchIndependentVersionMap) {
@@ -734,7 +868,7 @@ TEST(GDCTDeleteMemTableTest, RandomOperationsMatchIndependentVersionMap) {
         }
       }
     }
-    ASSERT_EQ(table.GetSequences(query_key, query_seq), expected_sequences);
+    ASSERT_EQ(ReadSequences(table, query_key, query_seq), expected_sequences);
   }
 
   std::vector<std::string> expected;

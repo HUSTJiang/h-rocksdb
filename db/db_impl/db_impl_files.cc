@@ -52,7 +52,7 @@ void MaybeLoadGDCTCUIDBlobForObsoleteFile(VersionSet* versions,
 
   ColumnFamilyData* cfd =
       FindColumnFamilyDataByName(versions, file->column_family_name);
-  if (cfd == nullptr) {
+  if (cfd == nullptr || !cfd->HasGDCTLegacyBarriers()) {
     return;
   }
 

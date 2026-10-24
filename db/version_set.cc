@@ -40,6 +40,7 @@
 #include "db/version_builder.h"
 #include "db/version_edit_handler.h"
 #include "delta/gdct_delete_memtable.h"
+#include "delta/hotspot_manager.h"
 #include "table/compaction_merging_iterator.h"
 
 #if USE_COROUTINES
@@ -878,12 +879,14 @@ Version::~Version() {
   next_->prev_ = prev_;
 
   // Drop references to files
+  bool released_file = false;
   for (int level = 0; level < storage_info_.num_levels_; level++) {
     for (size_t i = 0; i < storage_info_.files_[level].size(); i++) {
       FileMetaData* f = storage_info_.files_[level][i];
       assert(f->refs > 0);
       f->refs--;
       if (f->refs <= 0) {
+        released_file = true;
         assert(cfd_ != nullptr);
         uint32_t path_id = f->fd.GetPathId();
         assert(path_id < cfd_->ioptions()->cf_paths.size());
@@ -892,6 +895,16 @@ Version::~Version() {
                              cfd_->GetFileMetadataCacheReservationManager(),
                              cfd_->IsGDCTEnabled(), cfd_->GetName()));
       }
+    }
+  }
+  // Compactions can pin a Version without pinning its SuperVersion. Retiring
+  // the last reference to an old SST must retry exact GC even when no later
+  // flush occurs. This replaces the obsolete legacy file-deletion callback,
+  // without loading SST properties or writing a per-file MANIFEST record.
+  if (released_file && cfd_->IsDeltaColumnFamily() &&
+      cfd_->GetPersistentGDCTDeletes()->NumEntries() != 0) {
+    if (auto* manager = vset_->db_options_->GetHotspotManager()) {
+      manager->RequestExactDeleteGC();
     }
   }
 }

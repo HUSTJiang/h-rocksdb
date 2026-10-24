@@ -30,7 +30,8 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
  public:
   AllVersionsIteratorImplBase(GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
                               const ReadOptions* read_options,
-                              bool index_path = false);
+                              bool index_path = false,
+                              bool lower_is_prefix = false);
   // No copying allowed
   AllVersionsIteratorImplBase(const AllVersionsIteratorImplBase&) = delete;
   void operator=(const AllVersionsIteratorImplBase&) = delete;
@@ -61,6 +62,9 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
   const Comparator* ucmp_{nullptr};
   const Slice* iterate_lower_bound_{nullptr};
   const Slice* iterate_upper_bound_{nullptr};
+  std::string prefix_upper_storage_;
+  Slice prefix_upper_slice_;
+  ReadOptions internal_read_options_;
   Arena arena_;
   VersionEntry entry_;
   Status status_;

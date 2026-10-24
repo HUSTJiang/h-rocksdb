@@ -447,7 +447,7 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
 
   auto* hotspot_manager = db_options_.GetHotspotManager();
   if (s.ok() && write_manifest_ && meta_.fd.GetFileSize() > 0 &&
-      hotspot_manager != nullptr &&
+      cfd_->HasGDCTLegacyBarriers() && hotspot_manager != nullptr &&
       hotspot_manager->IsDeltaColumnFamily(cfd_->GetName())) {
     const auto it = table_properties_.user_collected_properties.find(
         kGDCTCUIDsPropertyKey);
@@ -987,6 +987,10 @@ Status FlushJob::WriteLevel0Table() {
   std::vector<FileMetaData> output_metas;
   std::vector<std::pair<uint64_t, std::string>> gdct_file_ref_properties;
   std::vector<std::string> gdct_exact_delete_batches;
+  std::unique_ptr<GDCTDeleteBuilder> flush_gdct_deletes;
+  if (cfd_->IsGDCTFlushInterceptionEnabled()) {
+    flush_gdct_deletes.reset(new GDCTDeleteBuilder);
+  }
 
   {
     auto write_hint = cfd_->CalculateSSTWriteHint(0);
@@ -1096,7 +1100,7 @@ Status FlushJob::WriteLevel0Table() {
       const auto record_gdct_file_refs =
           [&](const FileMetaData& file_meta,
               const TableProperties& file_table_properties) {
-            if (!cfd_->IsGDCTEnabled()) {
+            if (!cfd_->HasGDCTLegacyBarriers()) {
               return;
             }
             const auto it =
@@ -1146,16 +1150,16 @@ Status FlushJob::WriteLevel0Table() {
               file_meta.fd.GetNumber());
           s = BuildTable(
               dbname_, versions_, db_options_, tboptions, file_options_,
-              cfd_->table_cache(), &partitioned_iter,
-              {} /* range_del_iters */, &file_meta, &blob_file_additions,
-              existing_snapshots_, earliest_write_conflict_snapshot_,
-              job_snapshot_seq, snapshot_checker_,
-              mutable_cf_options_.paranoid_file_checks, cfd_->internal_stats(),
-              &io_s, io_tracer_, BlobFileCreationReason::kFlush,
-              seqno_to_time_mapping_, event_logger_, job_context_->job_id,
-              io_priority, &file_table_properties, write_hint,
-              full_history_ts_low, blob_callback_, base_, &file_input_entries,
-              &file_payload_bytes, &file_garbage_bytes);
+              cfd_->table_cache(), &partitioned_iter, {} /* range_del_iters */,
+              &file_meta, &blob_file_additions, existing_snapshots_,
+              earliest_write_conflict_snapshot_, job_snapshot_seq,
+              snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
+              cfd_->internal_stats(), &io_s, io_tracer_,
+              BlobFileCreationReason::kFlush, seqno_to_time_mapping_,
+              event_logger_, job_context_->job_id, io_priority,
+              &file_table_properties, write_hint, full_history_ts_low,
+              blob_callback_, base_, &file_input_entries, &file_payload_bytes,
+              &file_garbage_bytes, flush_gdct_deletes.get());
           assert(!s.ok() || io_s.ok());
           io_s.PermitUncheckedError();
           if (!s.ok()) {
@@ -1202,8 +1206,8 @@ Status FlushJob::WriteLevel0Table() {
             0 /* target_file_size */, meta_.fd.GetNumber());
         s = BuildTable(
             dbname_, versions_, db_options_, tboptions, file_options_,
-            cfd_->table_cache(), iter.get(), std::move(range_del_iters),
-            &meta_, &blob_file_additions, existing_snapshots_,
+            cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
+            &blob_file_additions, existing_snapshots_,
             earliest_write_conflict_snapshot_, job_snapshot_seq,
             snapshot_checker_, mutable_cf_options_.paranoid_file_checks,
             cfd_->internal_stats(), &io_s, io_tracer_,
@@ -1211,7 +1215,7 @@ Status FlushJob::WriteLevel0Table() {
             event_logger_, job_context_->job_id, io_priority,
             &table_properties_, write_hint, full_history_ts_low, blob_callback_,
             base_, &num_input_entries, &memtable_payload_bytes,
-            &memtable_garbage_bytes);
+            &memtable_garbage_bytes, flush_gdct_deletes.get());
         assert(!s.ok() || io_s.ok());
         io_s.PermitUncheckedError();
         if (s.ok() && meta_.fd.GetFileSize() > 0) {
@@ -1252,6 +1256,11 @@ Status FlushJob::WriteLevel0Table() {
       s = output_file_directory_->FsyncWithDirOptions(
           IOOptions(), nullptr,
           DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+    }
+    if (s.ok() && flush_gdct_deletes && flush_gdct_deletes->NumEntries() != 0) {
+      std::string encoded;
+      flush_gdct_deletes->EncodeTo(&encoded);
+      gdct_exact_delete_batches.emplace_back(std::move(encoded));
     }
     TEST_SYNC_POINT_CALLBACK("FlushJob::WriteLevel0Table", &mems_);
     db_mutex_->Lock();

@@ -12,41 +12,45 @@ namespace ROCKSDB_NAMESPACE {
 Status DeltaCUIDCollector::AddUserKey(const Slice& key, const Slice& /*value*/,
                                       EntryType /*type*/, SequenceNumber seq,
                                       uint64_t /*file_size*/) {
+  // SST keys from one CU are contiguous. Avoid allocating strings and looking
+  // up two maps for every row; retain only the namespaced summary used by GC.
+  if (last_minimum_ && key.size() == kDeltaBinaryKeySize &&
+      std::memcmp(key.data(), last_namespace_.data(), last_namespace_.size()) ==
+          0) {
+    *last_minimum_ = std::min(*last_minimum_, seq);
+    return Status::OK();
+  }
   uint32_t dbid = 0;
   uint32_t relid = 0;
   uint64_t cuid = 0;
   if (TryParseDeltaBinaryKeyPrefix(key, &dbid, &relid, &cuid)) {
-    GDCTKey gdct_key;
-    gdct_key.cuid = cuid;
-    auto [it, inserted] = min_seq_by_key_.emplace(gdct_key, seq);
-    if (!inserted) {
-      it->second = std::min(it->second, seq);
-    }
-    auto ns = min_seq_by_namespace_.emplace(key.ToString().substr(0, 16), seq);
+    auto ns = min_seq_by_namespace_.emplace(std::string(key.data(), 16), seq);
     if (!ns.second) ns.first->second = std::min(ns.first->second, seq);
+    std::memcpy(last_namespace_.data(), key.data(), last_namespace_.size());
+    last_minimum_ = &ns.first->second;
   }
   return Status::OK();
 }
 
 Status DeltaCUIDCollector::Finish(UserCollectedProperties* properties) {
-  const uint32_t count = static_cast<uint32_t>(min_seq_by_key_.size());
+  // Preserve the old property format for tooling without maintaining a
+  // second per-row index on the flush/compaction hot path.
+  std::map<uint64_t, SequenceNumber> legacy;
+  for (const auto& entry : min_seq_by_namespace_) {
+    const auto cuid = DecodeDeltaBigEndian64(entry.first.data() + 8);
+    auto inserted = legacy.emplace(cuid, entry.second);
+    if (!inserted.second) {
+      inserted.first->second = std::min(inserted.first->second, entry.second);
+    }
+  }
+  const uint32_t count = static_cast<uint32_t>(legacy.size());
   std::string buffer(
       4 + static_cast<size_t>(count) * (sizeof(uint64_t) + sizeof(uint64_t)),
       '\0');
-  std::vector<std::pair<uint64_t, SequenceNumber>> entries;
-  entries.reserve(min_seq_by_key_.size());
-  for (const auto& entry : min_seq_by_key_) {
-    entries.emplace_back(entry.first.cuid, entry.second);
-  }
-  std::sort(entries.begin(), entries.end(),
-            [](const auto& lhs, const auto& rhs) {
-              return lhs.first < rhs.first;
-            });
-
   char* ptr = &buffer[0];
   memcpy(ptr, &count, sizeof(count));
   ptr += sizeof(count);
-  for (const auto& entry : entries) {
+  for (const auto& entry : legacy) {
     memcpy(ptr, &entry.first, sizeof(entry.first));
     ptr += sizeof(entry.first);
     memcpy(ptr, &entry.second, sizeof(entry.second));

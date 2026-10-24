@@ -65,6 +65,7 @@ bool GDCTDeleteMemTable::Add(const Slice& user_key, SequenceNumber seq) {
     memory_usage_ += sizeof(Groups::value_type) + 4 * sizeof(void*);
   }
   auto& runs = inserted.first->second.runs;
+  const auto old_minimum = runs.empty() ? kMaxSequenceNumber : runs.front().seq;
   auto next = std::lower_bound(
       runs.begin(), runs.end(), offset, [seq](const Run& run, uint32_t value) {
         return run.seq < seq || (run.seq == seq && run.last < value);
@@ -97,19 +98,29 @@ bool GDCTDeleteMemTable::Add(const Slice& user_key, SequenceNumber seq) {
     ++num_runs_;
   }
   memory_usage_ += (runs.capacity() - old_capacity) * sizeof(Run);
-  std::memcpy(last_inserted_key_.data(), user_key.data(), user_key.size());
-  EncodeFixed64(last_inserted_key_.data() + kDeltaBinaryKeySize,
+  UpdateGroupMinimum(old_minimum, runs.front().seq);
+  Change change;
+  std::memcpy(change.first.data(), user_key.data(), user_key.size());
+  EncodeFixed64(change.first.data() + kDeltaBinaryKeySize,
                 PackSequenceAndType(seq, kTypeDeletion));
+  change.last = change.first;
+  change.insertion_only = true;
   min_sequence_ = std::min(min_sequence_, seq);
-  last_change_single_insert_ = true;
+  max_sequence_.store(
+      std::max(max_sequence_.load(std::memory_order_relaxed), seq),
+      std::memory_order_release);
   num_entries_.fetch_add(1, std::memory_order_release);
-  generation_.fetch_add(1, std::memory_order_release);
+  RecordChange(&change);
   return true;
 }
 
 bool GDCTDeleteMemTable::Contains(const Slice& user_key,
                                   SequenceNumber seq) const {
   assert(user_key.size() == kDeltaBinaryKeySize);
+  if (seq > max_sequence_.load(std::memory_order_acquire) ||
+      NumEntries() == 0) {
+    return false;
+  }
   const GroupKey key = MakeGroupKey(user_key);
   const uint32_t offset =
       DecodeDeltaBigEndian32(user_key.data() + kDeltaBinaryKeyOffsetOffset);
@@ -118,13 +129,14 @@ bool GDCTDeleteMemTable::Contains(const Slice& user_key,
   return it != groups_.end() && HasOffset(it->second.runs, seq, offset);
 }
 
-std::vector<SequenceNumber> GDCTDeleteMemTable::GetSequences(
+GDCTDeleteMemTable::Sequences GDCTDeleteMemTable::GetSequences(
     const Slice& user_key, SequenceNumber max_seq) const {
   assert(user_key.size() == kDeltaBinaryKeySize);
   const GroupKey key = MakeGroupKey(user_key);
   const uint32_t offset =
       DecodeDeltaBigEndian32(user_key.data() + kDeltaBinaryKeyOffsetOffset);
-  std::vector<SequenceNumber> result;
+  Sequences result;
+  if (NumEntries() == 0) return result;
   std::shared_lock<std::shared_mutex> lock(mutex_);
   auto group = groups_.find(key);
   if (group == groups_.end()) {
@@ -154,20 +166,61 @@ uint64_t GDCTDeleteMemTable::NumEntries() const {
 
 bool GDCTDeleteMemTable::CanSkipRefresh(uint64_t generation,
                                         const Slice& current, bool reverse,
-                                        uint64_t* refreshed_generation) const {
+                                        uint64_t* refreshed_generation,
+                                        const Slice* lower_bound,
+                                        const Slice* upper_bound) const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
-  const uint64_t entries = generation_.load(std::memory_order_relaxed);
-  if (!last_change_single_insert_ || entries == 0 ||
-      entries - 1 != generation) {
+  const uint64_t latest = generation_.load(std::memory_order_relaxed);
+  if (generation >= latest || latest - generation > kChangeHistorySize) {
     return false;
   }
-  const int order = comparator_.Compare(
-      Slice(last_inserted_key_.data(), last_inserted_key_.size()), current);
-  if (reverse ? order <= 0 : order >= 0) {
-    return false;
+  for (uint64_t index = generation; index < latest; ++index) {
+    const auto& change = changes_[index % kChangeHistorySize];
+    if (!change.insertion_only) return false;
+    const Slice first(change.first.data(), change.first.size());
+    const Slice last(change.last.data(), change.last.size());
+    if ((lower_bound && ExtractUserKey(last).compare(*lower_bound) < 0) ||
+        (upper_bound && ExtractUserKey(first).compare(*upper_bound) >= 0)) {
+      continue;
+    }
+    const int order = comparator_.Compare(reverse ? first : last, current);
+    if (reverse ? order <= 0 : order >= 0) return false;
   }
-  *refreshed_generation = entries;
+  *refreshed_generation = latest;
   return true;
+}
+
+void GDCTDeleteMemTable::RecordChange(const Change* change) {
+  const auto generation = generation_.load(std::memory_order_relaxed);
+  auto& slot = changes_[generation % kChangeHistorySize];
+  if (change)
+    slot = *change;
+  else
+    slot.insertion_only = false;
+  generation_.store(generation + 1, std::memory_order_release);
+}
+
+GDCTDeleteMemTable::Change GDCTDeleteMemTable::GroupBounds(
+    const Groups& groups) {
+  assert(!groups.empty());
+  Change change;
+  // Full bucket endpoints are conservative even when event sequences order
+  // differently from the tree's bucket/event grouping.
+  const auto endpoint = [](const GroupKey& key, bool last, ChangeKey* output) {
+    std::memcpy(output->data(), key.prefix.data(), key.prefix.size());
+    const uint32_t offset = (key.offset_bucket << 8) | (last ? 255 : 0);
+    for (unsigned i = 0; i < 4; ++i) {
+      (*output)[16 + i] = static_cast<char>(offset >> (24 - i * 8));
+    }
+    std::memset(output->data() + 20, last ? 255 : 0, 8);
+    EncodeFixed64(
+        output->data() + kDeltaBinaryKeySize,
+        PackSequenceAndType(last ? 0 : kMaxSequenceNumber, kTypeDeletion));
+  };
+  endpoint(groups.begin()->first, false, &change.first);
+  endpoint(groups.rbegin()->first, true, &change.last);
+  change.insertion_only = true;
+  return change;
 }
 
 uint64_t GDCTDeleteMemTable::NumGroups() const {
@@ -268,6 +321,48 @@ void GDCTDeleteMemTable::EncodeTo(std::string* dst) const {
   EncodeGroups(groups_, dst);
 }
 
+bool GDCTDeleteMemTable::EncodeBatch(const std::vector<Slice>& keys,
+                                     std::string* dst) {
+  GDCTDeleteBuilder builder;
+  for (const auto& key : keys) {
+    if (!builder.Add(key, 0)) return false;
+  }
+  builder.EncodeTo(dst);
+  return true;
+}
+
+bool GDCTDeleteBuilder::Add(const Slice& key, SequenceNumber sequence) {
+  using Run = GDCTDeleteMemTable::Run;
+  auto& runs = groups_[GDCTDeleteMemTable::MakeGroupKey(key)].runs;
+  const uint32_t offset =
+      DecodeDeltaBigEndian32(key.data() + kDeltaBinaryKeyOffsetOffset);
+  auto next = std::lower_bound(
+      runs.begin(), runs.end(), offset,
+      [sequence](const Run& run, uint32_t value) {
+        return run.seq < sequence || (run.seq == sequence && run.last < value);
+      });
+  if (next != runs.end() && next->seq == sequence && next->first <= offset) {
+    return false;
+  }
+  const bool joins_previous = next != runs.begin() &&
+                              (next - 1)->seq == sequence && offset != 0 &&
+                              (next - 1)->last == offset - 1;
+  const bool joins_next = next != runs.end() && next->seq == sequence &&
+                          uint64_t{next->first} == uint64_t{offset} + 1;
+  if (joins_previous && joins_next) {
+    (next - 1)->last = next->last;
+    runs.erase(next);
+  } else if (joins_previous) {
+    (next - 1)->last = offset;
+  } else if (joins_next) {
+    next->first = offset;
+  } else {
+    runs.insert(next, Run{sequence, offset, offset});
+  }
+  ++count_;
+  return true;
+}
+
 void GDCTDeleteMemTable::EncodeGroups(const Groups& groups, std::string* dst) {
   dst->append("GDCTEX01", 8);
   PutVarint64(dst, groups.size());
@@ -313,6 +408,15 @@ Status GDCTDeleteMemTable::ApplyErased(const Slice& encoded) {
   Status status = Decode(encoded, &erased, nullptr);
   if (!status.ok()) return status;
   std::unique_lock<std::shared_mutex> lock(mutex_);
+  uint64_t erased_count = 0;
+  const auto accounting = [](const std::vector<Run>& runs) {
+    std::pair<uint64_t, uint64_t> result{0, 0};
+    for (size_t i = 0; i < runs.size(); ++i) {
+      result.first += uint64_t{runs[i].last} - runs[i].first + 1;
+      if (i == 0 || runs[i].seq != runs[i - 1].seq) ++result.second;
+    }
+    return result;
+  };
   for (const auto& group : erased) {
     auto existing = groups_.find(group.first);
     if (existing == groups_.end()) continue;
@@ -342,41 +446,59 @@ Status GDCTDeleteMemTable::ApplyErased(const Slice& encoded) {
             Run{run.seq, static_cast<uint32_t>(first), run.last});
       }
     }
+    const auto before = accounting(existing->second.runs);
+    const auto after = accounting(remaining);
+    if (before.first == after.first) continue;
+    erased_count += before.first - after.first;
+    num_groups_ = num_groups_ - before.second + after.second;
+    num_runs_ = num_runs_ - existing->second.runs.size() + remaining.size();
+    memory_usage_ -= existing->second.runs.capacity() * sizeof(Run);
+    UpdateGroupMinimum(
+        existing->second.runs.front().seq,
+        remaining.empty() ? kMaxSequenceNumber : remaining.front().seq);
     PreserveGroup(existing->first, &existing->second);
     if (remaining.empty()) {
+      memory_usage_ -= sizeof(Groups::value_type) + 4 * sizeof(void*);
       groups_.erase(existing);
     } else {
+      memory_usage_ += remaining.capacity() * sizeof(Run);
       existing->second.runs.swap(remaining);
     }
   }
-  // Recompute accounting after subtraction, releasing empty tree nodes and
-  // excess vector capacity rather than retaining a high-water mark forever.
-  uint64_t count = 0;
-  num_groups_ = 0;
-  num_runs_ = 0;
-  min_sequence_ = kMaxSequenceNumber;
-  memory_usage_ = sizeof(*this);
-  for (const auto& group : groups_) {
-    memory_usage_ += sizeof(Groups::value_type) + 4 * sizeof(void*) +
-                     group.second.runs.capacity() * sizeof(Run);
-    SequenceNumber previous = kMaxSequenceNumber;
-    for (size_t i = 0; i < group.second.runs.size(); ++i) {
-      const auto& run = group.second.runs[i];
-      if (i == 0 || run.seq != previous) ++num_groups_;
-      previous = run.seq;
-      ++num_runs_;
-      count += uint64_t{run.last} - run.first + 1;
-      min_sequence_ = std::min(min_sequence_, run.seq);
-    }
+  min_sequence_ =
+      group_minima_.empty() ? kMaxSequenceNumber : group_minima_.begin()->first;
+  if (erased_count != 0) {
+    num_entries_.fetch_sub(erased_count, std::memory_order_release);
+    RecordChange(nullptr);
   }
-  last_change_single_insert_ = false;
-  num_entries_.store(count, std::memory_order_release);
-  generation_.fetch_add(1, std::memory_order_release);
   return Status::OK();
 }
 
+void GDCTDeleteMemTable::UpdateGroupMinimum(SequenceNumber before,
+                                            SequenceNumber after) {
+  if (before == after) return;
+  constexpr size_t node_bytes =
+      sizeof(decltype(group_minima_)::value_type) + 4 * sizeof(void*);
+  // kMaxSequenceNumber also represents an absent group; a group containing
+  // only that sequence cannot lower the minimum, so needs no index entry.
+  if (before != kMaxSequenceNumber) {
+    auto it = group_minima_.find(before);
+    assert(it != group_minima_.end());
+    if (--it->second == 0) {
+      group_minima_.erase(it);
+      memory_usage_ -= node_bytes;
+    }
+  }
+  if (after != kMaxSequenceNumber) {
+    auto inserted = group_minima_.try_emplace(after, 0);
+    if (inserted.second) memory_usage_ += node_bytes;
+    ++inserted.first->second;
+  }
+}
+
 Status GDCTDeleteMemTable::Decode(const Slice& encoded, Groups* groups,
-                                 SequenceNumber* min_sequence) {
+                                  SequenceNumber* min_sequence,
+                                  uint64_t* batch_count) {
   Slice input = encoded;
   if (!input.starts_with(Slice("GDCTEX01", 8))) {
     return Status::Corruption("unknown exact GDCT encoding");
@@ -388,6 +510,7 @@ Status GDCTDeleteMemTable::Decode(const Slice& encoded, Groups* groups,
     return Status::Corruption("invalid exact GDCT group count");
   }
   SequenceNumber minimum = kMaxSequenceNumber;
+  uint64_t logical_count = 0;
   GroupKey previous_key{};
   for (uint64_t i = 0; i < group_count; ++i) {
     GroupKey key;
@@ -425,6 +548,10 @@ Status GDCTDeleteMemTable::Decode(const Slice& encoded, Groups* groups,
           (j != 0 && run.seq == previous.seq && run.first <= previous.last)) {
         return Status::Corruption("overlapping exact GDCT runs");
       }
+      if (batch_count != nullptr && run.seq != 0) {
+        return Status::Corruption("nonzero GDCT batch sequence placeholder");
+      }
+      logical_count += length + 1;
       minimum = std::min(minimum, run.seq);
       if (groups != nullptr) {
         runs.push_back(run);
@@ -442,6 +569,7 @@ Status GDCTDeleteMemTable::Decode(const Slice& encoded, Groups* groups,
   if (min_sequence != nullptr) {
     *min_sequence = minimum;
   }
+  if (batch_count != nullptr) *batch_count = logical_count;
   return Status::OK();
 }
 
@@ -462,18 +590,9 @@ Status GDCTDeleteMemTable::ApplyEncoded(const Slice& encoded) {
 
 Status GDCTDeleteMemTable::ValidateBatchEncoded(const Slice& encoded,
                                                 uint32_t logical_count) {
-  Groups decoded;
-  Status status = Decode(encoded, &decoded, nullptr);
-  if (!status.ok()) return status;
   uint64_t count = 0;
-  for (const auto& group : decoded) {
-    for (const auto& run : group.second.runs) {
-      if (run.seq != 0) {
-        return Status::Corruption("nonzero GDCT batch sequence placeholder");
-      }
-      count += uint64_t{run.last} - run.first + 1;
-    }
-  }
+  Status status = Decode(encoded, nullptr, nullptr, &count);
+  if (!status.ok()) return status;
   if (logical_count == 0 || count != logical_count) {
     return Status::Corruption("GDCT batch logical count mismatch");
   }
@@ -542,6 +661,12 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
     return count;
   };
   for (auto& group : decoded) {
+    if (!group.second.runs.empty()) {
+      max_sequence_.store(
+          std::max(max_sequence_.load(std::memory_order_relaxed),
+                   group.second.runs.back().seq),
+          std::memory_order_release);
+    }
     auto inserted = groups_.try_emplace(group.first);
     auto& old = inserted.first->second.runs;
     PreserveGroup(group.first, &inserted.first->second);
@@ -549,6 +674,7 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
       memory_usage_ += sizeof(Groups::value_type) + 4 * sizeof(void*);
     }
     const uint64_t old_entries = count_entries(old);
+    const auto old_minimum = old.empty() ? kMaxSequenceNumber : old.front().seq;
     num_groups_ -= count_groups(old);
     num_runs_ -= old.size();
     memory_usage_ -= old.capacity() * sizeof(Run);
@@ -570,6 +696,7 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
     }
     combined.resize(kept);
     old = std::move(combined);
+    UpdateGroupMinimum(old_minimum, old.front().seq);
     added_entries += count_entries(old) - old_entries;
     num_groups_ += count_groups(old);
     num_runs_ += old.size();
@@ -577,9 +704,9 @@ Status GDCTDeleteMemTable::ApplyDecoded(Groups&& decoded,
   }
   min_sequence_ = std::min(min_sequence_, minimum);
   if (added_entries != 0) {
-    last_change_single_insert_ = false;
+    const Change change = GroupBounds(decoded);
     num_entries_.fetch_add(added_entries, std::memory_order_release);
-    generation_.fetch_add(1, std::memory_order_release);
+    RecordChange(&change);
   }
   return Status::OK();
 }

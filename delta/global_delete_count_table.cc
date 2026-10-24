@@ -130,6 +130,7 @@ bool GlobalDeleteCountTable::PublishCommittedRecord(
       publish_csn,
       [](uint64_t csn, const GDCTBarrier& b) { return csn < b.publish_csn; });
   entry.committed_barriers.insert(insert_pos, barrier);
+  barrier_count_.fetch_add(1, std::memory_order_release);
   return true;
 }
 
@@ -163,6 +164,9 @@ std::vector<GDCTJournalRecord> GlobalDeleteCountTable::PruneObsoleteRecords(
         record.publish_lsn = barrier_it->publish_lsn;
         erased.push_back(record);
       }
+      barrier_count_.fetch_sub(
+          static_cast<uint64_t>(entry.committed_barriers.end() - keep_begin),
+          std::memory_order_release);
       entry.committed_barriers.erase(keep_begin, entry.committed_barriers.end());
       if (entry.Empty()) {
         it = shard.table.erase(it);
@@ -178,6 +182,7 @@ std::vector<GDCTJournalRecord>
 GlobalDeleteCountTable::GetObsoleteBarrierRecords(
     SequenceNumber min_unflushed_seq) const {
   std::vector<GDCTJournalRecord> erased;
+  if (!HasCommittedBarriers()) return erased;
   for (const auto& shard : shards_) {
     std::shared_lock<std::shared_mutex> lock(shard.mutex);
     for (const auto& kv : shard.table) {
@@ -217,6 +222,7 @@ bool GlobalDeleteCountTable::MayHideForReader(
 GDCTReadBarrierSummary GlobalDeleteCountTable::GetReadBarrierSummary(
     const GDCTKey& key, uint64_t reader_snap_csn) const {
   GDCTReadBarrierSummary summary;
+  if (!HasCommittedBarriers()) return summary;
   const auto& shard = GetShard(key);
   std::shared_lock<std::shared_mutex> lock(shard.mutex);
   auto it = shard.table.find(key);
@@ -335,6 +341,11 @@ int GlobalDeleteCountTable::GetRefCount(const GDCTKey& key) const {
 void GlobalDeleteCountTable::Clear() {
   for (auto& shard : shards_) {
     std::unique_lock<std::shared_mutex> lock(shard.mutex);
+    uint64_t count = 0;
+    for (const auto& entry : shard.table) {
+      count += entry.second.committed_barriers.size();
+    }
+    barrier_count_.fetch_sub(count, std::memory_order_release);
     shard.table.clear();
   }
 }
@@ -432,6 +443,7 @@ bool GlobalDeleteCountTable::EraseCommittedBarrier(
     return false;
   }
   barriers.erase(barrier_it);
+  barrier_count_.fetch_sub(1, std::memory_order_release);
   if (it->second.Empty()) {
     shard.table.erase(it);
   }
