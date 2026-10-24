@@ -10,7 +10,7 @@ AllVersionsIterator* NewErrorAllVersionsIterator(const Status& status) {
 
 AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-    const ReadOptions* read_options)
+    const ReadOptions* read_options, bool lower_is_prefix)
     : gaussdb_(gaussdb),
       oldest_lsn_(gaussdb->GetOldestSequenceNumber()),
       iterate_lower_bound_(read_options->iterate_lower_bound),
@@ -21,7 +21,29 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   ucmp_ = db_impl_->GetOptions(cfh).comparator;
   ts_size_ = ucmp_->timestamp_size();
 
-  iter_ = db_impl_->NewInternalIterator(*read_options, &arena_,
+  // SST iterators retain a reference to ReadOptions; own the adjusted copy.
+  internal_read_options_ = *read_options;
+  // FindValid in the Delta specialization already stops on prefix mismatch.
+  // Push that existing boundary down to SST/GDCT iterator construction; do
+  // not infer a CU boundary for ordinary unbounded RocksDB iterators.
+  if (lower_is_prefix && ucmp_ == BytewiseComparator() && ts_size_ == 0 &&
+      iterate_lower_bound_ && !iterate_lower_bound_->empty()) {
+    prefix_upper_storage_ = iterate_lower_bound_->ToString();
+    while (!prefix_upper_storage_.empty() &&
+           static_cast<unsigned char>(prefix_upper_storage_.back()) == 255) {
+      prefix_upper_storage_.pop_back();
+    }
+    if (!prefix_upper_storage_.empty()) {
+      prefix_upper_storage_.back() = static_cast<char>(
+          static_cast<unsigned char>(prefix_upper_storage_.back()) + 1);
+      prefix_upper_slice_ = Slice(prefix_upper_storage_);
+      if (!iterate_upper_bound_ ||
+          prefix_upper_slice_.compare(*iterate_upper_bound_) < 0) {
+        internal_read_options_.iterate_upper_bound = &prefix_upper_slice_;
+      }
+    }
+  }
+  iter_ = db_impl_->NewInternalIterator(internal_read_options_, &arena_,
                                         kMaxSequenceNumber, cfh);
 }
 
@@ -91,7 +113,7 @@ void AllVersionsIteratorImplBase::StripTimestampFromUserKey() {
 AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options)
-    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options) {}
+    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, true) {}
 
 AllVersionsIteratorForDelta::~AllVersionsIteratorForDelta() {}
 

@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <array>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -248,13 +249,14 @@ class MemTable {
              const Slice& value, const ProtectionInfoKVOS64* kv_prot_info,
              bool allow_concurrent = false,
              MemTablePostProcessInfo* post_process_info = nullptr,
-             void** hint = nullptr);
+             void** hint = nullptr, bool gdct_batch_disjoint = false);
 
   // Install an exact WAL marker without materializing per-key SST tombstones.
   // The producer has proved all keys in this seq-per-batch sub-batch unique.
   Status AddGDCTDeleteBatch(SequenceNumber seq, const Slice& encoded,
                             uint32_t logical_count, bool allow_concurrent,
-                            MemTablePostProcessInfo* post_process_info);
+                            MemTablePostProcessInfo* post_process_info,
+                            bool gdct_batch_disjoint = false);
 
   // Used to Get value associated with key or Get Merge Operands associated
   // with key.
@@ -572,7 +574,15 @@ class MemTable {
   // Their normal internal keys are reconstructed for reads and SST flushes.
   const char* const gdct_fallback_reason_;
   std::unique_ptr<GDCTDeleteMemTable> gdct_deletes_;
-  std::mutex gdct_add_mutex_;
+  struct GDCTWriteState {
+    // A sequence belongs to one write sub-batch. Serialize only colliding
+    // sequences, including a batch marker and ordinary entries at that LSN.
+    std::array<std::mutex, 64> sequence_locks;
+    std::atomic<SequenceNumber> max_regular_sequence{0};
+    std::mutex accounting_mutex;
+  };
+  std::unique_ptr<GDCTWriteState> gdct_write_state_;
+  void AccountGDCTMemory();
   size_t gdct_accounted_bytes_ = 0;
   const bool has_write_buffer_manager_;
 

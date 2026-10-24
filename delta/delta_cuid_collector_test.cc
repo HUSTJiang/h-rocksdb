@@ -109,6 +109,8 @@ TEST(DeltaCUIDCollectorTest, NamespaceSummarySeparatesEqualCuidsAcrossTables) {
   const auto third = MakeDeltaKey(2, 2, 9, 1, 1);
   ASSERT_OK(collector.AddUserKey(first, "v", kEntryPut, 80, 0));
   ASSERT_OK(collector.AddUserKey(first, "v", kEntryPut, 90, 0));
+  ASSERT_OK(
+      collector.AddUserKey(first.substr(0, 16), "invalid", kEntryPut, 1, 0));
   ASSERT_OK(collector.AddUserKey(second, "v", kEntryPut, 10, 0));
   ASSERT_OK(collector.AddUserKey(third, "v", kEntryPut, 30, 0));
   ASSERT_OK(collector.Finish(&properties));

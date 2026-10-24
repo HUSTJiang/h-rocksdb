@@ -33,9 +33,16 @@ bool CompactionOutputs::LookupDeltaL0PartitionForKey(
   if (!TryParseDeltaTableIdFromUserKey(user_key, &tableid)) {
     return false;
   }
-  *partition = compaction_->column_family_data()
-                   ->delta_l0_partition_directory()
-                   ->LookupAndRegister(tableid);
+  if (!delta_l0_lookup_valid_ || tableid != delta_l0_lookup_tableid_) {
+    delta_l0_lookup_ = compaction_->column_family_data()
+                           ->delta_l0_partition_directory()
+                           ->LookupAndRegisterBounds(tableid);
+    delta_l0_lookup_tableid_ = tableid;
+    delta_l0_lookup_valid_ = true;
+  }
+  // Pin one routing result across a contiguous table-ID run, just as flush
+  // does. Concurrent directory splits leave valid parent-generation metadata.
+  *partition = delta_l0_lookup_;
   return true;
 }
 

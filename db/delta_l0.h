@@ -262,6 +262,19 @@ class DeltaL0PartitionDirectory {
     return LookupLocked(tableid);
   }
 
+  // Writers need only routing metadata, not a copy of the observed-ID set.
+  DeltaL0Partition LookupAndRegisterBounds(uint64_t tableid) {
+    WriteLock lock(&mutex_);
+    ObserveLocked(tableid);
+    const auto& partition = partitions_[FindPartitionIndex(tableid)];
+    DeltaL0Partition result;
+    result.partition_id = partition.partition_id;
+    result.generation = partition.generation;
+    result.tableid_begin = partition.tableid_begin;
+    result.tableid_end = partition.tableid_end;
+    return result;
+  }
+
   // 将 table id 记录到当前所属分区的 observed_tableids 中。
   // 当分区内观察到的 table id 过多时，尝试触发分区拆分。
   void Observe(uint64_t tableid) {

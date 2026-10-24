@@ -242,8 +242,8 @@ GDCTReadBarrierSummary HotspotManager::GetReadBarrierSummary(
 
 bool HotspotManager::ShouldHideForRead(
     const GDCTReadBarrierSummary& summary, SequenceNumber put_seq) const {
-  read_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   if (!summary.MayHide()) return false;
+  read_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   read_slow_path_checks_.fetch_add(1, std::memory_order_relaxed);
   uint64_t row_csn = LookupRowCsn(put_seq);
   if (row_csn == 0) return false;
@@ -252,6 +252,10 @@ bool HotspotManager::ShouldHideForRead(
 
 bool HotspotManager::ShouldDropDuringCompaction(const Slice& key,
                                                 SequenceNumber put_seq) const {
+  // New databases use exact deletes. Do not consult transaction state (or
+  // log an oldest-LSN recomputation) for every value when no legacy barrier
+  // exists. In particular, physical file tracking alone is not a barrier.
+  if (!delete_table_.HasCommittedBarriers()) return false;
   compaction_visibility_checks_.fetch_add(1, std::memory_order_relaxed);
   GDCTKey gdct_key;
   if (!ExtractGDCTKey(key, &gdct_key)) return false;
@@ -957,7 +961,7 @@ Status HotspotManager::PersistBarrierErases(
 
 void HotspotManager::RecoverLiveFileRefs() {
   live_file_refs_ready_.store(false, std::memory_order_release);
-  if (gaussdb_txn_db_ == nullptr) {
+  if (gaussdb_txn_db_ == nullptr || !delete_table_.HasCommittedBarriers()) {
     return;
   }
 
@@ -1082,12 +1086,13 @@ void HotspotManager::PruneObsoleteBarriersIfNeeded() {
           ROCKS_LOG_WARN(info_log_, "[GDCT] Exact-delete GC deferred: %s",
                          gc_status.ToString().c_str());
         }
-        SuperVersion* sv = db_impl->GetAndRefSuperVersion(cfd);
-        if (sv != nullptr) {
-          min_unflushed_seq =
-              db_impl->GetEarliestMemTableSequenceNumber(
-                  sv, /*include_history=*/false);
-          db_impl->ReturnAndCleanupSuperVersion(cfd, sv);
+        if (delete_table_.HasCommittedBarriers()) {
+          SuperVersion* sv = db_impl->GetAndRefSuperVersion(cfd);
+          if (sv != nullptr) {
+            min_unflushed_seq = db_impl->GetEarliestMemTableSequenceNumber(
+                sv, /*include_history=*/false);
+            db_impl->ReturnAndCleanupSuperVersion(cfd, sv);
+          }
         }
       }
     }

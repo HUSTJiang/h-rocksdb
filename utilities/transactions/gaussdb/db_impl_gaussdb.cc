@@ -7,7 +7,15 @@ namespace ROCKSDB_NAMESPACE {
 
 Status DBImpl::PruneGDCTExactDeletes(ColumnFamilyData* cfd) {
   if (cfd == nullptr) return Status::InvalidArgument("missing GDCT column family");
+  std::unique_lock<std::mutex> gc_lock(cfd->gdct_gc_mutex());
   InstrumentedMutexLock lock(&mutex_);
+  cfd->Ref();
+  const auto release_cf = [&gc_lock](ColumnFamilyData* pinned) {
+    gc_lock.unlock();
+    pinned->UnrefAndTryDelete();
+  };
+  std::unique_ptr<ColumnFamilyData, decltype(release_cf)> cf_pin(cfd,
+                                                                 release_cf);
   if (cfd->IsDropped() || immutable_db_options_.allow_ingest_behind ||
       cfd->GetPersistentGDCTDeletes()->NumEntries() == 0) {
     return Status::OK();
@@ -27,15 +35,47 @@ Status DBImpl::PruneGDCTExactDeletes(ColumnFamilyData* cfd) {
       std::min(earliest_snapshot, conflict_snapshot);
   VersionEdit edit;
   edit.SetColumnFamily(cfd->GetID());
-  Status status = cfd->BuildGDCTExactDeleteGCEdit(
-      &edit, [&](SequenceNumber sequence) {
-        if (sequence >= obsolete_before) return false;
-        if (checker == nullptr) return true;
-        return checker->GetKeyState(sequence, job_snapshot) ==
-                   KeyState::kCommittedAndInJobSnapshot &&
-               checker->CheckInSnapshot(sequence, earliest_snapshot) ==
-                   SnapshotCheckerResult::kInSnapshot;
-      });
+  const SequenceNumber min_mem = cfd->GetGDCTMinMemSequenceNumber();
+  if (min_mem <= cfd->GetPersistentGDCTDeletes()->MinSequenceNumber()) {
+    return Status::OK();
+  }
+  Version* const current = cfd->current();
+  std::vector<Version*> live_versions;
+  for (Version* version = cfd->dummy_versions()->Next();
+       version != cfd->dummy_versions(); version = version->Next()) {
+    version->Ref();
+    live_versions.push_back(version);
+  }
+  Status status;
+  {
+    InstrumentedMutexUnlock unlock(&mutex_);
+    TEST_SYNC_POINT("DBImpl::PruneGDCTExactDeletes:Unlocked");
+    // Version refs keep SST metadata and files alive during property reads.
+    // Index traversal, property I/O and transaction lookups do not hold the
+    // DB mutex. Publication below revalidates the captured proof.
+    status = cfd->BuildGDCTExactDeleteGCEdit(
+        &edit, live_versions, min_mem, [&](SequenceNumber sequence) {
+          if (sequence >= obsolete_before) return false;
+          if (checker == nullptr) return true;
+          return checker->GetKeyState(sequence, job_snapshot) ==
+                     KeyState::kCommittedAndInJobSnapshot &&
+                 checker->CheckInSnapshot(sequence, earliest_snapshot) ==
+                     SnapshotCheckerResult::kInSnapshot;
+        });
+  }
+  const bool unchanged = !cfd->IsDropped() && cfd->current() == current &&
+                         cfd->GetGDCTMinMemSequenceNumber() >= min_mem;
+  for (Version* version : live_versions) version->Unref();
+  if (!status.ok()) return status;
+  if (!unchanged) return Status::OK();
+  // A newly registered snapshot must not invalidate a planned erasure. New
+  // ordinary snapshots are monotonic, but conflict snapshots also participate.
+  SequenceNumber new_conflict = kMaxSequenceNumber;
+  const auto new_snapshots = snapshots_.GetAll(&new_conflict);
+  if (new_conflict < obsolete_before ||
+      (!new_snapshots.empty() && new_snapshots.front() < obsolete_before)) {
+    return Status::OK();
+  }
   if (!status.ok() || edit.GetGDCTExactDeleteErases().empty()) return status;
   return versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(), &edit,
                                 &mutex_, directories_.GetDbDir());

@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -31,6 +32,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/delta_l0.h"
 #include "delta/hotspot_manager.h"
+#include "tools/sst_delay_env.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
 #include "rocksdb/gaussdb/xlog_applyer.h"
@@ -82,6 +84,9 @@ struct SimConfig {
   uint32_t max_subcompactions = 1;
   bool destroy_after = false;
   bool compact_after_write = false;
+  bool enable_background_gc = true;
+  bool enable_gdct_flush_interception = false;
+  sst_delay::Config sst_delay;
   uint64_t write_buffer_size = 64ULL << 20;
   uint64_t target_file_size_base = 64ULL << 20;
   uint64_t l0_target_tables_per_partition = 32;
@@ -155,6 +160,8 @@ struct SimResult {
   double mode_wall_seconds = 0;
   double scan_seconds = 0;
   double manual_compact_seconds = 0;
+  double process_cpu_seconds = 0;
+  sst_delay::Stats sst_workload_stats, sst_final_stats;
 
   std::mutex latency_mutex;
   std::vector<double> insert_put_latency_us;
@@ -163,6 +170,8 @@ struct SimResult {
   std::vector<double> merge_prescan_latency_us;
   std::vector<double> scan_latency_us;
   std::vector<double> get_latency_us;
+  std::vector<double> insert_txn_us, update_txn_us, merge_delete_apply_us;
+  std::vector<double> merge_commit_us, verification_us;
 
   uint64_t live_sst_files = 0;
   uint64_t live_sst_bytes = 0;
@@ -170,6 +179,13 @@ struct SimResult {
   uint64_t flush_write_bytes = 0;
   uint64_t compact_read_bytes = 0;
   uint64_t compact_write_bytes = 0;
+  uint64_t write_stall_micros = 0;
+  uint64_t last_sequence_after_compact = 0;
+  uint64_t oldest_sequence_after_compact = 0;
+  uint64_t gdct_exact_deletes_before_compact = 0;
+  uint64_t gdct_exact_bytes_before_compact = 0;
+  uint64_t gdct_exact_deletes_after_compact = 0;
+  uint64_t gdct_exact_bytes_after_compact = 0;
   uint64_t manifest_write_io_count = 0;
   uint64_t manifest_file_count = 0;
   uint64_t manifest_total_bytes = 0;
@@ -178,6 +194,8 @@ struct SimResult {
   uint64_t flush_count = 0;
   uint64_t compaction_time_micros = 0;
   uint64_t compaction_count = 0;
+  double flush_p99_us = 0, flush_max_us = 0;
+  double compaction_p99_us = 0, compaction_max_us = 0;
   uint64_t subcompaction_setup_micros = 0;
   uint64_t subcompaction_setup_count = 0;
   uint64_t num_subcompactions_scheduled = 0;
@@ -557,6 +575,8 @@ struct SimContext {
   TransactionDBOptions txn_db_options;
   std::shared_ptr<std::atomic<uint64_t>> manifest_write_io_count;
   std::shared_ptr<Env> manifest_counting_env;
+  std::shared_ptr<sst_delay::State> sst_delay_state;
+  std::unique_ptr<Env> sst_delay_env;
   MockOldestXidGetter oldest_xid_getter;
   MockXlog xlog;
   SimDwsTxnStatusRegistry dws_txn_status;
@@ -781,7 +801,11 @@ void ArchiveRocksDBLogs(const std::string& db_path,
 
   const auto maybe_copy = [&](const fs::path& src_path) {
     const std::string filename = src_path.filename().string();
-    if (!(filename == "LOG" || filename.rfind("LOG.old", 0) == 0)) {
+    const bool timestamped_log =
+        filename.rfind("rocksdb-", 0) == 0 && filename.size() >= 4 &&
+        filename.compare(filename.size() - 4, 4, ".log") == 0;
+    if (!(filename == "LOG" || filename.rfind("LOG.old", 0) == 0 ||
+          timestamped_log)) {
       return;
     }
     std::error_code status_ec;
@@ -1269,6 +1293,8 @@ struct WriterLocalMetrics {
   std::vector<double> merge_us;
   std::vector<double> merge_prescan_us;
   std::vector<double> get_us;
+  std::vector<double> insert_txn_us, update_txn_us, merge_delete_apply_us;
+  std::vector<double> merge_commit_us, verification_us;
 };
 
 void MergeWriterLocalMetrics(SimResult* result,
@@ -1287,6 +1313,14 @@ void MergeWriterLocalMetrics(SimResult* result,
       local.merge_prescan_us.end());
   result->get_latency_us.insert(result->get_latency_us.end(),
                                 local.get_us.begin(), local.get_us.end());
+  const auto append = [](std::vector<double>* to, const std::vector<double>& from) {
+    to->insert(to->end(), from.begin(), from.end());
+  };
+  append(&result->insert_txn_us, local.insert_txn_us);
+  append(&result->update_txn_us, local.update_txn_us);
+  append(&result->merge_delete_apply_us, local.merge_delete_apply_us);
+  append(&result->merge_commit_us, local.merge_commit_us);
+  append(&result->verification_us, local.verification_us);
 }
 
 void ReportCuidProgress(const SimConfig& config, const std::string& mode,
@@ -1352,7 +1386,6 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
                           const std::string& mode, SimResult* result,
                           uint64_t cuid, uint32_t table_id, bool active_cuid,
                           WriterLocalMetrics* local) {
-  const ModeFeatures features = FeaturesForMode(config, mode);
   const bool table_active_workload = UseTableActiveWorkload(config);
   const std::string val = MakeValue(config.value_size);
   const uint32_t update_rows_per_round =
@@ -1378,12 +1411,14 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
 
   // --- Phase 1: Insert ---
   {
+    const auto phase_start = std::chrono::steady_clock::now();
     Transaction* txn = BeginTxn(ctx);
     PutRowRange(txn, ctx->workload_cf, table_id, cuid, /*start_row=*/0,
                 config.rows_per_cuid, /*udseq=*/1, val, "insert",
                 &local->insert_put_us, config.get_sample_interval, nullptr);
     CommitTxn(ctx, txn);
     delete txn;
+    local->insert_txn_us.push_back(MicrosSince(phase_start));
     result->inserted_rows.fetch_add(config.rows_per_cuid,
                                     std::memory_order_relaxed);
   }
@@ -1407,18 +1442,20 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     // Mainline pessimistic transactions require this before merge deletes.
     // Delta visibility still uses scan_start_csn below.
     txn->SetSnapshot();
-    if (features.enable_gdct) {
-      RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
-    }
+    RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
     const auto prescan_start = std::chrono::steady_clock::now();
     MergeScanResult scan =
         ScanVisibleRowsForCuid(ctx, table_id, cuid, scan_start_csn, merge_xid);
     local->merge_prescan_us.push_back(MicrosSince(prescan_start));
+    const auto delete_start = std::chrono::steady_clock::now();
     ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
                       "ins merge del");
+    local->merge_delete_apply_us.push_back(MicrosSince(delete_start));
     result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
                                         std::memory_order_relaxed);
+    const auto commit_start = std::chrono::steady_clock::now();
     CommitTxn(ctx, txn);
+    local->merge_commit_us.push_back(MicrosSince(commit_start));
     delete txn;
     local->merge_us.push_back(MicrosSince(t0));
   }
@@ -1437,6 +1474,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     }
 
     if (!update_rows.empty()) {
+      const auto phase_start = std::chrono::steady_clock::now();
       const uint64_t update_udseq = 2 + (static_cast<uint64_t>(round) * 2);
       Transaction* txn = BeginTxn(ctx);
       ReadOptions ro = MakeReadOptions(ctx, CurrentReaderSnapshotCsn(ctx));
@@ -1459,6 +1497,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
       }
       CommitTxn(ctx, txn);
       delete txn;
+      local->update_txn_us.push_back(MicrosSince(phase_start));
       result->update_rows.fetch_add(update_rows.size(),
                                     std::memory_order_relaxed);
       final_update_rows = std::move(update_rows);
@@ -1474,9 +1513,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
           CurrentReaderSnapshotCsn(ctx);
       // See the insert-merge path: select rows at one snapshot boundary.
       txn->SetSnapshot();
-      if (features.enable_gdct) {
-        RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
-      }
+      RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
       const auto prescan_start = std::chrono::steady_clock::now();
       MergeScanResult scan =
           ScanVisibleRowsForCuid(ctx, table_id, cuid, scan_start_csn,
@@ -1495,11 +1532,15 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
                     &result->update_rows);
         RequireOk(late_txn->FlushWriteBufferToDB(), "concurrent writer flush");
       }
+      const auto delete_start = std::chrono::steady_clock::now();
       ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
                         "upd merge del");
+      local->merge_delete_apply_us.push_back(MicrosSince(delete_start));
       result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
                                           std::memory_order_relaxed);
+      const auto commit_start = std::chrono::steady_clock::now();
       CommitTxn(ctx, txn);
+      local->merge_commit_us.push_back(MicrosSince(commit_start));
       delete txn;
       if (late_txn != nullptr) {
         CommitTxn(ctx, late_txn);
@@ -1513,7 +1554,9 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
 
   // Verify: retired CUIDs should be empty; active CUIDs should retain only
   // the newest concurrent-writer rows after the last merge.
-  if (features.enable_gdct) {
+  {
+    // Identical correctness checks and transaction metadata in every mode.
+    const auto verify_start = std::chrono::steady_clock::now();
     Xid verify_xid = kInvalidXid;
     Transaction* verify_txn = BeginTxn(ctx, &verify_xid);
     const CommitSequenceNumber verify_snapshot_csn =
@@ -1545,6 +1588,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
     }
     RollbackTxn(ctx, verify_txn);
     delete verify_txn;
+    local->verification_us.push_back(MicrosSince(verify_start));
   }
 
   if (config.scans_per_cuid > 0) {
@@ -1664,6 +1708,8 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
   const ModeFeatures features = FeaturesForMode(config, mode);
   cf_options.delta_options.enable_l0_partition = features.enable_partition;
   cf_options.delta_options.enable_gdct = features.enable_gdct;
+  cf_options.delta_options.enable_gdct_flush_interception =
+      config.enable_gdct_flush_interception;
   cf_options.delta_options.enable_gdct_delete_fast_path =
       config.enable_gdct_delete_fast_path_override < 0
           ? true
@@ -1742,6 +1788,12 @@ void OpenDB(const SimConfig& config, const std::string& mode,
       std::make_shared<ManifestCountingEnv>(base_env,
                                             ctx->manifest_write_io_count);
   ctx->options.env = ctx->manifest_counting_env.get();
+  if (config.sst_delay.enabled()) {
+    ctx->sst_delay_state = std::make_shared<sst_delay::State>(config.sst_delay);
+    ctx->sst_delay_env = NewCompositeEnv(std::make_shared<sst_delay::FileSystem>(
+        ctx->options.env->GetFileSystem(), ctx->sst_delay_state));
+    ctx->options.env = ctx->sst_delay_env.get();
+  }
 
   std::filesystem::remove_all(db_path);
   std::filesystem::create_directories(
@@ -1775,11 +1827,9 @@ void OpenDB(const SimConfig& config, const std::string& mode,
     RequireOk(Status::Corruption("GDCT runtime missing after opening delta CF"),
               "initialize delta runtime");
   }
-  if (hotspot_mgr != nullptr) {
-    // TODO(delta-bench): Restore production background Delta work once this
-    // harness measures the full GDCT/file-ref lifecycle. Keeping the reference
-    // behavior avoids asynchronous benchmark variance, but excludes barrier
-    // prune and erase-persistence costs from its results.
+  if (hotspot_mgr != nullptr && !config.enable_background_gc) {
+    // Explicit opt-out for reproducing historical benchmark results. Normal
+    // comparisons must include production GC and its interference with writes.
     hotspot_mgr->SetScheduleDeltaWorkCallback({});
   }
 }
@@ -1906,13 +1956,14 @@ ManifestFileStats CollectManifestFileStats(const std::string& db_path,
 void RunOneMode(const SimConfig& config, const std::string& mode,
                 SimResult* result) {
   const auto mode_start = std::chrono::steady_clock::now();
+  const auto cpu_start = std::clock();
   SimContext ctx;
   const ModeFeatures features = FeaturesForMode(config, mode);
   result->mode = mode;
   result->enable_partition = features.enable_partition;
   result->enable_gdct = features.enable_gdct;
   result->enable_gdct_delete_fast_path =
-      features.enable_gdct &&
+      features.enable_gdct && !config.enable_gdct_flush_interception &&
       (config.enable_gdct_delete_fast_path_override < 0 ||
        config.enable_gdct_delete_fast_path_override != 0);
   result->enable_gdct_batch_markers =
@@ -1952,6 +2003,7 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   }
   result->writer_seconds = SecondsSince(total_start);
   result->total_seconds = result->writer_seconds;
+  if (ctx.sst_delay_state) result->sst_workload_stats = ctx.sst_delay_state->Snapshot();
 
   // Stop scan threads
   ctx.all_done.store(true, std::memory_order_release);
@@ -1959,6 +2011,16 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   for (auto& t : scan_threads) t.join();
 
   result->delta_l0_precompact = CollectDeltaL0Stats(ctx.db, ctx.delta_cf);
+  const auto collect_exact = [&](uint64_t* count, uint64_t* bytes) {
+    std::map<std::string, std::string> exact;
+    if (ctx.delta_cf && ctx.db->GetMapProperty(ctx.delta_cf, "rocksdb.gdct-delete-stats",
+                               &exact)) {
+      *count = std::stoull(exact.at("delete_count"));
+      *bytes = std::stoull(exact.at("storage_bytes"));
+    }
+  };
+  collect_exact(&result->gdct_exact_deletes_before_compact,
+                &result->gdct_exact_bytes_before_compact);
 
   if (config.compact_after_write) {
     const auto compact_start = std::chrono::steady_clock::now();
@@ -1973,6 +2035,12 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   }
 
   result->delta_l0_postcompact = CollectDeltaL0Stats(ctx.db, ctx.delta_cf);
+  if (ctx.sst_delay_state) result->sst_final_stats = ctx.sst_delay_state->Snapshot();
+  collect_exact(&result->gdct_exact_deletes_after_compact,
+                &result->gdct_exact_bytes_after_compact);
+  result->last_sequence_after_compact = ctx.db->GetLatestSequenceNumber();
+  result->oldest_sequence_after_compact =
+      static_cast<GaussdbTxnDB*>(ctx.db)->GetOldestSequenceNumber();
 
   // Collect stats
   std::string val;
@@ -1986,6 +2054,7 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   result->flush_write_bytes = stats->getTickerCount(FLUSH_WRITE_BYTES);
   result->compact_read_bytes = stats->getTickerCount(COMPACT_READ_BYTES);
   result->compact_write_bytes = stats->getTickerCount(COMPACT_WRITE_BYTES);
+  result->write_stall_micros = stats->getTickerCount(STALL_MICROS);
   result->num_subcompactions_scheduled =
       GetHistogramData(ctx.options.statistics, NUM_SUBCOMPACTIONS_SCHEDULED)
           .sum;
@@ -1993,10 +2062,14 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
       GetHistogramData(ctx.options.statistics, FLUSH_TIME);
   result->flush_time_micros = flush_time.sum;
   result->flush_count = flush_time.count;
+  result->flush_p99_us = flush_time.percentile99;
+  result->flush_max_us = flush_time.max;
   const HistogramData compaction_time =
       GetHistogramData(ctx.options.statistics, COMPACTION_TIME);
   result->compaction_time_micros = compaction_time.sum;
   result->compaction_count = compaction_time.count;
+  result->compaction_p99_us = compaction_time.percentile99;
+  result->compaction_max_us = compaction_time.max;
   const HistogramData subcompaction_setup =
       GetHistogramData(ctx.options.statistics, SUBCOMPACTION_SETUP_TIME);
   result->subcompaction_setup_micros = subcompaction_setup.sum;
@@ -2058,6 +2131,7 @@ void RunOneMode(const SimConfig& config, const std::string& mode,
   result->manifest_total_bytes = manifest_stats.total_bytes;
   result->manifest_max_file_bytes = manifest_stats.max_file_bytes;
   result->mode_wall_seconds = SecondsSince(mode_start);
+  result->process_cpu_seconds = double(std::clock() - cpu_start) / CLOCKS_PER_SEC;
   std::cerr << "[" << mode << "] db closed\n";
   ArchiveRocksDBLogs(db_path, config.archive_log_dir, mode);
   if (config.destroy_after) {
@@ -2122,8 +2196,56 @@ void PrintResult(const SimConfig& config, SimResult& r) {
   const uint64_t merge_txns = r.merge_txn_us.size();
 
   std::cout << std::fixed << std::setprecision(1);
-  std::cout << "{\n"
+  std::cout << "{\n";
+  const auto phase = [](const char* name, std::vector<double>* values) {
+    std::cout << "  \"" << name << "_seconds_sum\": "
+              << std::accumulate(values->begin(), values->end(), 0.0) / 1e6 << ",\n";
+    for (const auto& p : std::vector<std::pair<const char*, double>>{
+             {"p95_us", 0.95}, {"p99_us", 0.99}, {"max_us", 1.0}}) {
+      std::cout << "  \"" << name << "_" << p.first << "\": "
+                << Percentile(values, p.second) << ",\n";
+    }
+  };
+  phase("insert_txn", &r.insert_txn_us);
+  phase("update_txn", &r.update_txn_us);
+  phase("merge_delete_apply", &r.merge_delete_apply_us);
+  phase("merge_commit", &r.merge_commit_us);
+  phase("verification", &r.verification_us);
+  const auto io_stats = [](const char* prefix, const sst_delay::Stats& stats) {
+    std::cout << "  \"" << prefix << "\": {"
+              << "\"read_calls\":" << stats.read_calls
+              << ",\"get_requests\":" << stats.get_requests
+              << ",\"download_bytes\":" << stats.download_bytes
+              << ",\"upload_requests\":" << stats.upload_requests
+              << ",\"upload_bytes\":" << stats.upload_bytes
+              << ",\"read_wait_us\":" << stats.read_wait_us
+              << ",\"upload_wait_us\":" << stats.upload_wait_us
+              << ",\"max_read_wait_us\":" << stats.max_read_wait_us
+              << ",\"max_upload_wait_us\":" << stats.max_upload_wait_us << "},\n";
+  };
+  io_stats("sst_workload_io", r.sst_workload_stats);
+  io_stats("sst_final_io", r.sst_final_stats);
+  std::cout << "  \"sst_read_latency_us\": " << config.sst_delay.read_us << ",\n"
+            << "  \"sst_upload_latency_us\": " << config.sst_delay.upload_us << ",\n"
+            << "  \"sst_bandwidth_mib_per_sec\": " << config.sst_delay.bandwidth_mib << ",\n"
+            << "  \"sst_cache_mib\": " << config.sst_delay.cache_mib << ",\n"
+            << "  \"sst_read_chunk_kib\": " << config.sst_delay.chunk_kib << ",\n"
+            << "  \"process_cpu_seconds\": " << r.process_cpu_seconds << ",\n"
     << "  \"mode\": \"" << r.mode << "\",\n"
+      << "  \"enable_background_gc\": "
+      << (config.enable_background_gc ? "true" : "false") << ",\n"
+      << "  \"write_buffer_size\": " << config.write_buffer_size << ",\n"
+      << "  \"enable_gdct_flush_interception\": "
+      << (config.enable_gdct_flush_interception ? "true" : "false") << ",\n"
+      << "  \"write_stall_micros\": " << r.write_stall_micros << ",\n"
+      << "  \"gdct_exact_deletes_before_compact\": "
+      << r.gdct_exact_deletes_before_compact << ",\n"
+      << "  \"gdct_exact_bytes_before_compact\": "
+      << r.gdct_exact_bytes_before_compact << ",\n"
+      << "  \"gdct_exact_deletes_after_compact\": "
+      << r.gdct_exact_deletes_after_compact << ",\n"
+      << "  \"gdct_exact_bytes_after_compact\": "
+      << r.gdct_exact_bytes_after_compact << ",\n"
     << "  \"workload_cf\": \"" << r.workload_cf << "\",\n"
     << "  \"enable_partition\": "
     << (r.enable_partition ? "true" : "false") << ",\n"
@@ -2236,6 +2358,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"estimate_live_data_size\": " << r.estimate_live_data_size << ",\n"
     << "  \"live_sst_bytes\": " << r.live_sst_bytes << ",\n"
     << "  \"wal_bytes\": " << r.wal_bytes << ",\n"
+    << "  \"last_sequence_after_compact\": " << r.last_sequence_after_compact << ",\n"
+    << "  \"oldest_sequence_after_compact\": " << r.oldest_sequence_after_compact << ",\n"
     << "  \"flush_write_bytes\": " << r.flush_write_bytes << ",\n"
     << "  \"compact_read_bytes\": " << r.compact_read_bytes << ",\n"
     << "  \"compact_write_bytes\": " << r.compact_write_bytes << ",\n"
@@ -2249,6 +2373,10 @@ void PrintResult(const SimConfig& config, SimResult& r) {
     << "  \"flush_count\": " << r.flush_count << ",\n"
     << "  \"compaction_time_micros\": " << r.compaction_time_micros << ",\n"
     << "  \"compaction_count\": " << r.compaction_count << ",\n"
+    << "  \"flush_p99_us\": " << r.flush_p99_us << ",\n"
+    << "  \"flush_max_us\": " << r.flush_max_us << ",\n"
+    << "  \"compaction_p99_us\": " << r.compaction_p99_us << ",\n"
+    << "  \"compaction_max_us\": " << r.compaction_max_us << ",\n"
     << "  \"subcompaction_setup_micros\": "
     << r.subcompaction_setup_micros << ",\n"
     << "  \"subcompaction_setup_count\": "
@@ -2380,6 +2508,20 @@ SimConfig ParseArgs(int argc, char** argv) {
       c.enable_gdct_barrier_wal_persist_override = ParseBool(val) ? 1 : 0;
     } else if (key == "write_buffer_size") {
       c.write_buffer_size = std::stoull(val);
+    } else if (key == "enable_background_gc") {
+      c.enable_background_gc = ParseBool(val);
+    } else if (key == "enable_gdct_flush_interception") {
+      c.enable_gdct_flush_interception = ParseBool(val);
+    } else if (key == "sst_read_latency_us") {
+      c.sst_delay.read_us = std::stoull(val);
+    } else if (key == "sst_upload_latency_us") {
+      c.sst_delay.upload_us = std::stoull(val);
+    } else if (key == "sst_bandwidth_mib_per_sec") {
+      c.sst_delay.bandwidth_mib = std::stoull(val);
+    } else if (key == "sst_cache_mib") {
+      c.sst_delay.cache_mib = std::stoull(val);
+    } else if (key == "sst_read_chunk_kib") {
+      c.sst_delay.chunk_kib = std::stoull(val);
     } else if (key == "target_file_size_base") {
       c.target_file_size_base = std::stoull(val);
     } else if (key == "l0_target_tables_per_partition") {
@@ -2395,6 +2537,13 @@ SimConfig ParseArgs(int argc, char** argv) {
     } else if (key == "gdct_manifest_group_commit_wait_us") {
       c.gdct_manifest_group_commit_wait_us = std::stoull(val);
     }
+  }
+  if (c.sst_delay.chunk_kib == 0 || c.sst_delay.chunk_kib > (1ULL << 20) ||
+      c.sst_delay.cache_mib == 0 || c.sst_delay.cache_mib > (1ULL << 20) ||
+      c.sst_delay.bandwidth_mib > (1ULL << 20) ||
+      c.sst_delay.read_us > 10000000 || c.sst_delay.upload_us > 10000000) {
+    std::cerr << "invalid SST delay model parameters\n";
+    std::exit(1);
   }
   if (c.workload_model != "table_active" && c.workload_model != "legacy") {
     std::cerr << "--workload_model must be table_active or legacy\n";

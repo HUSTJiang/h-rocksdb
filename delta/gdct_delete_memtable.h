@@ -16,6 +16,7 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "table/internal_iterator.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -34,8 +35,8 @@ class GDCTDeleteMemTable {
   // False means this exact user key and sequence already exist.
   bool Add(const Slice& user_key, SequenceNumber seq);
   bool Contains(const Slice& user_key, SequenceNumber seq) const;
-  std::vector<SequenceNumber> GetSequences(const Slice& user_key,
-                                           SequenceNumber max_seq) const;
+  using Sequences = autovector<SequenceNumber, 1>;
+  Sequences GetSequences(const Slice& user_key, SequenceNumber max_seq) const;
 
   // The caller owns the arena-allocated iterator and must run its destructor.
   // Each Seek pins a fresh view; compressed buckets are loaded on demand.
@@ -63,6 +64,10 @@ class GDCTDeleteMemTable {
   // ApplyEncoded validates the entire payload before changing this index and
   // is idempotent when WAL/MANIFEST recovery repeats an already applied entry.
   void EncodeTo(std::string* dst) const;
+  // Transaction-local construction needs neither a live index nor its locks,
+  // reader history, mutation journal and memory accounting. False indicates
+  // duplicate keys, in which case the caller retains native sub-batches.
+  static bool EncodeBatch(const std::vector<Slice>& keys, std::string* dst);
   Status ApplyEncoded(const Slice& encoded);
   // WAL batches use zero as a sequence placeholder. Validate the exact count
   // and replace it with the enclosing transaction sub-batch's sequence.
@@ -82,10 +87,13 @@ class GDCTDeleteMemTable {
       std::string* dst) const;
   Status ApplyErased(const Slice& encoded);
 
-  // A live iterator can retain its snapshot if the sole newly inserted key
-  // is strictly behind its current position in the traversal direction.
+  // A bounded change journal lets live cursors ignore multiple insertions
+  // behind their position or wholly outside their explicit user-key bounds.
+  // Falling behind the journal conservatively requires a new Seek.
   bool CanSkipRefresh(uint64_t generation, const Slice& current, bool reverse,
-                      uint64_t* refreshed_generation) const;
+                      uint64_t* refreshed_generation,
+                      const Slice* lower_bound = nullptr,
+                      const Slice* upper_bound = nullptr) const;
 
   // Exact entry count in [start_ikey, end_ikey), without expanding offset
   // runs. The name follows the MemTableRep range-statistics interface.
@@ -94,6 +102,7 @@ class GDCTDeleteMemTable {
 
  private:
   friend class GDCTDeleteMemTableIterator;
+  friend class GDCTDeleteBuilder;
 
   struct GroupKey {
     std::array<unsigned char, 16> prefix;
@@ -145,7 +154,8 @@ class GDCTDeleteMemTable {
   static bool HasOffset(const std::vector<Run>& runs, SequenceNumber seq,
                         uint32_t offset);
   static Status Decode(const Slice& encoded, Groups* groups,
-                       SequenceNumber* min_sequence);
+                       SequenceNumber* min_sequence,
+                       uint64_t* batch_count = nullptr);
   static void EncodeGroups(const Groups& groups, std::string* dst);
   Status ApplyDecoded(Groups&& decoded, SequenceNumber minimum,
                        bool reject_overlaps = false);
@@ -153,8 +163,15 @@ class GDCTDeleteMemTable {
   const InternalKeyComparator comparator_;
   mutable std::shared_mutex mutex_;
   Groups groups_;
+  // One reference per bucket/event group, not per deletion or version.
+  // This keeps GC's minimum-LSN maintenance proportional to changed groups.
+  std::map<SequenceNumber, uint64_t> group_minima_;
+  void UpdateGroupMinimum(SequenceNumber before, SequenceNumber after);
   size_t memory_usage_;
   std::atomic<uint64_t> num_entries_{0};
+  // A conservative upper bound, allowed to remain high after GC. New Put
+  // sequences beyond it cannot collide with any compressed deletion.
+  std::atomic<SequenceNumber> max_sequence_{0};
   std::atomic<uint64_t> generation_{0};
   // Snapshot epochs also pin the original delete LSNs after index GC, keeping
   // transaction-state pages alive until the next Seek or destruction.
@@ -163,11 +180,36 @@ class GDCTDeleteMemTable {
   mutable GroupHistory history_;
   mutable HistoryOrder history_order_;
   mutable size_t history_memory_usage_ = 0;
-  std::array<char, kDeltaBinaryKeySize + sizeof(uint64_t)> last_inserted_key_;
+  using ChangeKey = std::array<char, kDeltaBinaryKeySize + sizeof(uint64_t)>;
+  struct Change {
+    ChangeKey first;
+    ChangeKey last;
+    bool insertion_only = false;
+  };
+  static constexpr size_t kChangeHistorySize = 64;
+  std::array<Change, kChangeHistorySize> changes_;
+  // Requires mutex_. A null range denotes erasure or another change that
+  // cannot safely be ignored by a live iterator.
+  void RecordChange(const Change* change);
+  static Change GroupBounds(const Groups& groups);
   uint64_t num_groups_ = 0;
   uint64_t num_runs_ = 0;
   SequenceNumber min_sequence_ = kMaxSequenceNumber;
-  bool last_change_single_insert_ = false;
+};
+
+// A transaction or flush job owns this builder exclusively. It only merges
+// exact offset runs; live-index locks, epochs, counters and history are absent.
+class GDCTDeleteBuilder {
+ public:
+  bool Add(const Slice& key, SequenceNumber sequence);
+  uint64_t NumEntries() const { return count_; }
+  void EncodeTo(std::string* dst) const {
+    GDCTDeleteMemTable::EncodeGroups(groups_, dst);
+  }
+
+ private:
+  GDCTDeleteMemTable::Groups groups_;
+  uint64_t count_ = 0;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

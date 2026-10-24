@@ -366,6 +366,9 @@ class CompactionOutputs {
 
   bool delta_l0_partition_valid_ = false;
   DeltaL0Partition delta_l0_partition_;
+  bool delta_l0_lookup_valid_ = false;
+  uint64_t delta_l0_lookup_tableid_ = 0;
+  DeltaL0Partition delta_l0_lookup_;
 };
 
 // helper struct to concatenate the last level and penultimate level outputs

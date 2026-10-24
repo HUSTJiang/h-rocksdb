@@ -8,6 +8,7 @@
 #include "db/db_impl/db_impl.h"
 #include "db/write_batch_internal.h"
 #include "delta/gdct_delete_memtable.h"
+#include "delta/hotspot_manager.h"
 #include "logging/logging.h"
 #include "rocksdb/status.h"
 #include "util/cast_util.h"
@@ -139,6 +140,10 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
                                       size_t batch_count, WriteBatch* output,
                                       bool* changed) {
   *changed = false;
+  const auto* manager = db_impl_->GetHotspotManager();
+  if (manager == nullptr || !manager->ShouldBuildGDCTBatchMarkers()) {
+    return Status::OK();
+  }
   // Every encoded deletion uses the sub-batch's sequence. Repeated keys must
   // retain their native sub-batch boundaries and ordering. Keep WBWI itself
   // unchanged for reads, savepoints and rollback, and only transform the batch
@@ -162,6 +167,7 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
       auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(handle.get())
                       ->cfd();
       if (cfd->IsDeltaColumnFamily() &&
+          !cfd->IsGDCTFlushInterceptionEnabled() &&
           cfd->ioptions()->delta_options.enable_gdct_batch_markers) {
         auto* sv = db_impl_->GetAndRefSuperVersion(cfd);
         enabled = std::string(sv->mem->GetGDCTDeleteFallbackReason()) == "none";
@@ -176,19 +182,30 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
   std::string rewritten(input.data(), WriteBatchInternal::kHeader);
   rewritten.reserve(input.size());
   input.remove_prefix(WriteBatchInternal::kHeader);
-  std::unique_ptr<GDCTDeleteMemTable> pending;
+  std::vector<Slice> pending;
   uint32_t pending_cf = 0;
-  std::string original_run;
+  const char* original_start = nullptr;
+  size_t original_size = 0;
+  bool duplicate = false;
   auto finish_run = [&]() -> Status {
-    if (pending == nullptr) {
+    if (pending.empty()) {
+      return Status::OK();
+    }
+    if (pending.size() == 1) {
+      rewritten.append(original_start, original_size);
+      pending.clear();
+      original_size = 0;
       return Status::OK();
     }
     std::string encoded;
-    pending->EncodeTo(&encoded);
+    if (!GDCTDeleteMemTable::EncodeBatch(pending, &encoded)) {
+      duplicate = true;
+      *changed = false;
+      return Status::OK();
+    }
     WriteBatch marker;
     Status s = WriteBatchInternal::PutGDCTDeleteBatch(
-        &marker, pending_cf, encoded,
-        static_cast<uint32_t>(pending->NumEntries()));
+        &marker, pending_cf, encoded, static_cast<uint32_t>(pending.size()));
     if (!s.ok()) {
       return s;
     }
@@ -196,14 +213,14 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
     record.remove_prefix(WriteBatchInternal::kHeader);
     // Sparse keys and singleton early flushes can cost more to encode. They
     // retain the existing exact logical-delete path, never an inferred range.
-    if (record.size() < original_run.size()) {
+    if (record.size() < original_size) {
       rewritten.append(record.data(), record.size());
       *changed = true;
     } else {
-      rewritten.append(original_run);
+      rewritten.append(original_start, original_size);
     }
-    pending.reset();
-    original_run.clear();
+    pending.clear();
+    original_size = 0;
     return Status::OK();
   };
 
@@ -223,30 +240,25 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
     const bool compress =
         (tag == kTypeDeletion || tag == kTypeColumnFamilyDeletion) &&
         key.size() == kDeltaBinaryKeySize && can_compress(cf);
-    if (!compress || (pending != nullptr && pending_cf != cf)) {
+    if (!compress || (!pending.empty() && pending_cf != cf)) {
       s = finish_run();
-      if (!s.ok()) {
+      if (!s.ok() || duplicate) {
         return s;
       }
     }
     if (compress) {
-      if (pending == nullptr) {
-        pending.reset(new GDCTDeleteMemTable(
-            InternalKeyComparator(BytewiseComparator())));
+      if (pending.empty()) {
         pending_cf = cf;
+        original_start = start;
       }
-      if (!pending->Add(key, 0)) {
-        // A caller-supplied batch count must not hide duplicate keys.
-        *changed = false;
-        return Status::OK();
-      }
-      original_run.append(start, record_size);
+      pending.push_back(key);
+      original_size += record_size;
     } else {
       rewritten.append(start, record_size);
     }
   }
   Status s = finish_run();
-  if (!s.ok() || !*changed) {
+  if (!s.ok() || duplicate || !*changed) {
     return s;
   }
   // Retain the original logical count and transaction markers verbatim.

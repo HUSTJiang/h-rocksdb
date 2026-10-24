@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -33,8 +34,9 @@ class DeltaCUIDCollector : public TablePropertiesCollector {
   UserCollectedProperties GetReadableProperties() const override { return {}; }
 
  private:
-  std::unordered_map<GDCTKey, SequenceNumber, GDCTKeyHash> min_seq_by_key_;
   GDCTNamespaceSequences min_seq_by_namespace_;
+  std::array<char, 16> last_namespace_{};
+  SequenceNumber* last_minimum_ = nullptr;
 };
 
 class DeltaCUIDCollectorFactory : public TablePropertiesCollectorFactory {

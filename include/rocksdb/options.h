@@ -74,6 +74,12 @@ struct DeltaOptions {
   // Compress eligible transaction deletion batches before WAL insertion.
   // Disabling this retains exact logical GDCT deletes with per-key WAL records.
   bool enable_gdct_batch_markers = true;
+  // Experimental alternative: retain native foreground Delete/WAL entries
+  // and convert surviving point deletions to exact GDCT metadata during
+  // flush. Takes precedence over the memtable/batch fast paths, only for
+  // compatible delta CFs. Existing persistent GDCT remains readable in both
+  // modes. No upper-layer merge barrier or workload change is required.
+  bool enable_gdct_flush_interception = false;
   // Legacy range-barrier options retained for configuration compatibility;
   // exact deletes keep normal locking and WAL behavior regardless of these.
   bool enable_gdct_delete_fast_path_skip_duplicate_locks = true;
@@ -98,6 +104,8 @@ struct DeltaOptions {
            enable_gdct == other.enable_gdct &&
            enable_gdct_delete_fast_path == other.enable_gdct_delete_fast_path &&
            enable_gdct_batch_markers == other.enable_gdct_batch_markers &&
+           enable_gdct_flush_interception ==
+               other.enable_gdct_flush_interception &&
            enable_gdct_delete_fast_path_skip_duplicate_locks ==
                other.enable_gdct_delete_fast_path_skip_duplicate_locks &&
            enable_gdct_barrier_wal_persist ==

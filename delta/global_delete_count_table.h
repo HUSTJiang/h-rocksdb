@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <shared_mutex>
@@ -137,6 +138,9 @@ class GlobalDeleteCountTable {
                              SequenceNumber publish_lsn);
 
   size_t GetShardCount() const { return shards_.size(); }
+  bool HasCommittedBarriers() const {
+    return barrier_count_.load(std::memory_order_acquire) != 0;
+  }
 
  private:
   struct Shard {
@@ -153,6 +157,7 @@ class GlobalDeleteCountTable {
   }
 
   std::vector<Shard> shards_;
+  std::atomic<uint64_t> barrier_count_{0};
 };
 
 }  // namespace ROCKSDB_NAMESPACE
