@@ -1,6 +1,12 @@
 // Copyright (c) 2026. Licensed under Apache 2.0 / GPLv2.
 // Index-only projection of the supplied GaussDB workload. Both engines must
 // build this exact source; no candidate-specific API or performance shortcut.
+#ifdef __linux__
+#include <linux/perf_event.h>
+#include <sched.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -32,9 +38,14 @@
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "table/block_based/block.h"
+#include "table/block_based/block_builder.h"
+#include "table/block_based/block_cache.h"
+#include "table/get_context.h"
 #include "test_util/kvpack_point_comparator.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
+#include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
 using namespace ROCKSDB_NAMESPACE;
 namespace {
@@ -143,11 +154,55 @@ std::string SeedKey(uint64_t n) {
   const auto o = n / 10;
   return Key(Line, o / 30000 + 1, o / 3000 % 10 + 1, o % 3000 + 1, n % 10 + 1);
 }
+// Optional per-worker diagnostics, used only by isolated protection guards.
+// No per-operation instrumentation or engine changes.
+class TaskCounter {
+ public:
+  TaskCounter(bool enabled, bool instructions) {
+    if (!enabled) return;
+#ifdef __linux__
+    perf_event_attr attr{};
+    attr.size = sizeof(attr);
+    attr.type = PERF_TYPE_HARDWARE;
+    attr.config =
+        instructions ? PERF_COUNT_HW_INSTRUCTIONS : PERF_COUNT_HW_CPU_CYCLES;
+    attr.disabled = 1;
+    attr.exclude_hv = 1;
+    attr.read_format =
+        PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
+    fd_ = static_cast<int>(syscall(__NR_perf_event_open, &attr, 0, -1, -1, 0));
+    Require(fd_ >= 0, "perf_event_open failed");
+    Require(ioctl(fd_, PERF_EVENT_IOC_ENABLE, 0) == 0, "perf enable failed");
+#else
+    (void)instructions;
+    Require(false, "hardware counters require Linux");
+#endif
+  }
+  ~TaskCounter() {
+    if (fd_ >= 0) close(fd_);
+  }
+  uint64_t Finish() {
+    if (fd_ < 0) return 0;
+#ifdef __linux__
+    Require(ioctl(fd_, PERF_EVENT_IOC_DISABLE, 0) == 0, "perf disable failed");
+    uint64_t data[3];
+    Require(read(fd_, data, sizeof(data)) == sizeof(data), "perf read failed");
+    Require(data[2] != 0, "perf counter not scheduled");
+    return static_cast<uint64_t>(static_cast<long double>(data[0]) * data[1] /
+                                 data[2]);
+#else
+    return 0;
+#endif
+  }
+
+ private:
+  int fd_ = -1;
+};
 struct Config {
   std::string mode = "suite", path, checkpoint, locate = "iterator";
   uint64_t keys = 40000000, reads = 40000000, seeks = 200000;
   unsigned threads = 8, clients = 16, batches = 100, guard_batches = 20;
-  bool warm = false, cached = false;
+  bool warm = false, cached = false, pin_workers = false, hardware = false;
 };
 uint64_t ThreadCPU();
 struct Maintenance : EventListener {
@@ -191,6 +246,7 @@ struct Maintenance : EventListener {
 struct Result {
   uint64_t operations = 0, examined = 0, found = 0, writes = 0, commits = 0,
            checksum = 0, cpu_ns = 0;
+  uint64_t cycles = 0, instructions = 0;
 };
 uint64_t ThreadCPU() {
   timespec t{};
@@ -432,12 +488,28 @@ class Bench {
     std::atomic<bool> start{false};
     for (unsigned t = 0; t < threads; ++t)
       workers.emplace_back([&, t] {
+        bool affinity_ok = true;
+        if (c_.pin_workers) {
+#ifdef __linux__
+          cpu_set_t mask;
+          CPU_ZERO(&mask);
+          CPU_SET(t, &mask);
+          affinity_ok = sched_setaffinity(0, sizeof(mask), &mask) == 0;
+#else
+          affinity_ok = false;
+#endif
+        }
         ++ready;
         while (!start.load(std::memory_order_acquire))
           std::this_thread::yield();
         const auto cpu = ThreadCPU();
         try {
+          Require(affinity_ok, "worker CPU affinity failed");
+          TaskCounter cycles(c_.hardware, false);
+          TaskCounter instructions(c_.hardware, true);
           work(t, results[t]);
+          results[t].cycles = cycles.Finish();
+          results[t].instructions = instructions.Finish();
         } catch (...) {
           std::lock_guard<std::mutex> l(error_mutex);
           if (!error) error = std::current_exception();
@@ -461,6 +533,8 @@ class Bench {
       r.commits += x.commits;
       r.checksum += x.checksum;
       r.cpu_ns += x.cpu_ns;
+      r.cycles += x.cycles;
+      r.instructions += x.instructions;
     }
     std::cout << "{\"phase\":\"" << stage << "\",\"threads\":" << threads
               << ",\"operations\":" << r.operations << ",\"seconds\":" << secs
@@ -468,7 +542,8 @@ class Bench {
               << ",\"examined\":" << r.examined << ",\"found\":" << r.found
               << ",\"writes\":" << r.writes << ",\"commits\":" << r.commits
               << ",\"checksum\":" << r.checksum << ",\"cpu_ns\":" << r.cpu_ns
-              << "}" << std::endl;
+              << ",\"cycles\":" << r.cycles
+              << ",\"instructions\":" << r.instructions << "}" << std::endl;
   }
   void Prepare() {
     Require(c_.keys >= 20000000,
@@ -576,18 +651,206 @@ class Bench {
     ++r.operations;
     ++r.writes;
   }
-  void PointReads(const std::string& stage, uint64_t reads) {
+  void PointReads(const std::string& stage, uint64_t reads, bool raw = false,
+                  bool buffered = false) {
     Parallel(stage, c_.threads, [&](unsigned t, Result& r) {
       auto txn = Begin(t);
+      const auto local = Key(Line, 1, 1, 95000000, 1);
+      if (buffered) {
+        Check(txn->PutUnlock(CF(), local, Value(local)));
+        Require(txn->GetWriteBatch()->GetWriteBatch()->Count() != 0,
+                "nonempty point batch was unexpectedly published");
+      }
       for (uint64_t n = t; n < reads; n += c_.threads) {
-        auto key = SeedKey(Mix(n + 17) % c_.keys);
+        auto key =
+            buffered && n % 8 == 0 ? local : SeedKey(Mix(n + 17) % c_.keys);
         std::string v;
-        Check(txn->Get(Read(), CF(), key, &v));
+        Check(raw ? db_->GetRootDB()->Get(Read(), CF(), key, &v)
+                  : txn->Get(Read(), CF(), key, &v));
         Require(v == Value(key), "point value mismatch");
         ++r.operations;
         r.checksum += static_cast<unsigned char>(v[7]);
       }
     });
+  }
+  void MultiPointReads(const std::string& stage, bool buffered) {
+    constexpr size_t batch = 32;
+    Parallel(stage, c_.threads, [&](unsigned t, Result& r) {
+      auto txn = Begin(t);
+      const auto local = Key(Line, 1, 1, 95000000, 1);
+      if (buffered) {
+        Check(txn->PutUnlock(CF(), local, Value(local)));
+        Require(txn->GetWriteBatch()->GetWriteBatch()->Count() != 0,
+                "nonempty multi batch was unexpectedly published");
+      }
+      std::vector<std::string> storage(batch);
+      std::vector<Slice> keys(batch);
+      std::vector<PinnableSlice> values(batch);
+      std::vector<Status> statuses(batch);
+      for (uint64_t begin = uint64_t{t} * batch; begin < c_.reads;
+           begin += uint64_t{c_.threads} * batch) {
+        const size_t count = std::min<uint64_t>(batch, c_.reads - begin);
+        for (size_t i = 0; i < count; ++i) {
+          const auto n = begin + i;
+          storage[i] =
+              buffered && n % 8 == 0 ? local : SeedKey(Mix(n + 17) % c_.keys);
+          keys[i] = storage[i];
+        }
+        txn->MultiGet(Read(), CF(), count, keys.data(), values.data(),
+                      statuses.data(), false);
+        for (size_t i = 0; i < count; ++i) {
+          Check(statuses[i]);
+          Require(values[i] == Slice(Value(storage[i])),
+                  "multi value mismatch");
+          ++r.operations;
+          r.checksum += static_cast<unsigned char>(values[i][7]);
+        }
+      }
+    });
+  }
+  void BatchHitReads(bool multi) {
+    constexpr size_t count = 128, batch = 32;
+    Parallel(multi ? "txn_multiget_batch_hit_128" : "txn_get_batch_hit_128",
+             c_.threads, [&](unsigned t, Result& r) {
+               auto txn = Begin(t);
+               std::vector<std::string> storage(count), expected(count);
+               for (size_t i = 0; i < count; ++i) {
+                 storage[i] = Key(Line, 1, 1, 96000000 + i, 1);
+                 expected[i] = Value(storage[i]);
+               }
+               // Eight rewrites exercise native overwrite-key index ordering.
+               // Nothing is published; the read sees the final value through
+               // the real WBWI.
+               for (unsigned round = 0; round < 8; ++round)
+                 for (size_t i = 0; i < count; ++i)
+                   Check(txn->PutUnlock(CF(), storage[i], expected[i]));
+               Require(
+                   txn->GetWriteBatch()->GetWriteBatch()->Count() == count * 8,
+                   "batch setup unexpectedly published");
+               std::array<Slice, batch> keys;
+               std::array<size_t, batch> positions;
+               std::array<PinnableSlice, batch> values;
+               std::array<Status, batch> statuses;
+               const size_t step = multi ? batch : 1;
+               for (uint64_t begin = uint64_t{t} * step; begin < c_.reads;
+                    begin += uint64_t{c_.threads} * step) {
+                 const size_t n = std::min<uint64_t>(step, c_.reads - begin);
+                 for (size_t i = 0; i < n; ++i) {
+                   positions[i] = Mix(begin + i + 17) % count;
+                   keys[i] = storage[positions[i]];
+                 }
+                 if (multi) {
+                   txn->MultiGet(Read(), CF(), n, keys.data(), values.data(),
+                                 statuses.data(), false);
+                 } else {
+                   statuses[0] = txn->Get(Read(), CF(), keys[0], &values[0]);
+                 }
+                 for (size_t i = 0; i < n; ++i) {
+                   Check(statuses[i]);
+                   Require(values[i] == Slice(expected[positions[i]]),
+                           "batch-hit value");
+                   ++r.operations;
+                   r.checksum += positions[i];
+                   values[i].Reset();
+                 }
+               }
+             });
+  }
+  void ReadLayout() {
+    std::cout << "{\"layout\":\"native\",\"wbwi\":"
+              << sizeof(WriteBatchWithIndex)
+              << ",\"wbwi_iter\":" << sizeof(WBWIIteratorImpl)
+              << ",\"txn\":" << sizeof(GaussdbTxn)
+              << ",\"data_iter\":" << sizeof(DataBlockIter)
+              << ",\"data_block\":" << sizeof(Block_kData)
+              << ",\"index_block\":" << sizeof(Block_kIndex)
+              << ",\"get_context\":" << sizeof(GetContext) << "}" << std::endl;
+  }
+  void LatestPointSuite() {
+    ReadLayout();
+    ValidateBloom();
+    State("start");
+    PointReads("directory_warmup", c_.keys, true);
+    PointReads("classic_db_get", c_.reads, true);
+    PointReads("txn_get_empty", c_.reads);
+    PointReads("txn_get_buffered", c_.reads, false, true);
+    MultiPointReads("txn_multiget_buffered_32", true);
+    BatchHitReads(false);
+    BatchHitReads(true);
+    ShortRanges();
+    Ranges(false);
+    Ranges(true);
+    State("before_writes");
+    Mixed(false);
+    Mixed(true);
+    Drain("mixed_flush_drain");
+    State("after_mixed_drain");
+    PureWrite(false);
+    PureWrite(true);
+    Drain("pure_guard_drain");
+    State("finish");
+    Save();
+  }
+  void DataPointMicro() {
+    BlockBuilder builder(16, true, false,
+                         BlockBasedTableOptions::kDataBlockBinaryAndHash);
+    std::vector<std::string> probes;
+    std::vector<std::string> expected;
+    for (unsigned i = 0; i < 32; ++i) {
+      const auto user = Key(Line, 1, 1, i + 1, 1);
+      const auto internal =
+          InternalKey(user, 100, kTypeValue).Encode().ToString();
+      builder.Add(internal, Value(user));
+      expected.push_back(Value(user));
+      probes.push_back(InternalKey(user, kMaxSequenceNumber, kValueTypeForSeek)
+                           .Encode()
+                           .ToString());
+    }
+    BlockContents contents;
+    contents.data = builder.Finish();
+    Block_kData block(std::move(contents));
+    Parallel("data_block_point", c_.threads, [&](unsigned t, Result& r) {
+      DataBlockIter it;
+      block.NewDataIterator(&cmp_, kDisableGlobalSequenceNumber, &it);
+      for (uint64_t n = t; n < c_.reads; n += c_.threads) {
+        const auto i = Mix(n + 17) % probes.size();
+        bool match = false;
+        Require(it.SeekForGet(probes[i], &match) && it.Valid() && match,
+                "DATA point positioning");
+        Require(ExtractUserKey(it.key()) == ExtractUserKey(probes[i]),
+                "DATA point key");
+        Require(it.value() == Slice(expected[i]), "DATA point value");
+        ++r.operations;
+        r.checksum += i;
+      }
+      Check(it.status());
+    });
+  }
+  void PointCpuSuite() {
+    ValidateBloom();
+    State("start");
+    ReadLayout();
+    DataPointMicro();
+    PointReads("directory_warmup", c_.keys, true);
+    PointReads("classic_db_get", c_.reads, true);
+    PointReads("txn_get_empty", c_.reads);
+    PointReads("txn_get_buffered", c_.reads, false, true);
+    MultiPointReads("txn_multiget_empty_32", false);
+    MultiPointReads("txn_multiget_buffered_32", true);
+    ShortRanges();
+    StockLevel();
+    Ranges(false);
+    Ranges(true);
+    State("before_writes");
+    Mixed(false);
+    Mixed(true);
+    Drain("mixed_flush_drain");
+    State("after_mixed_drain");
+    PureWrite(false);
+    PureWrite(true);
+    Drain("pure_guard_drain");
+    State("finish");
+    Save();
   }
   void Seeks(bool allversions, const std::string& stage) {
     Parallel(stage, c_.threads, [&](unsigned t, Result& r) {
@@ -727,24 +990,25 @@ class Bench {
         });
     Save();
   }
-  void Ranges(bool reverse) {
-    Parallel(reverse ? "long_reverse" : "long_forward", 1,
-             [&](unsigned t, Result& r) {
-               auto txn = Begin(t);
-               std::unique_ptr<Iterator> it(txn->GetIterator(Read(), CF()));
-               if (reverse)
-                 it->SeekToLast();
-               else
-                 it->SeekToFirst();
-               for (; it->Valid(); reverse ? it->Prev() : it->Next()) {
-                 const auto key = it->key().ToString();
-                 Require(it->value() == Slice(Value(key)),
-                         "long scan value mismatch");
-                 ++r.operations;
-                 r.checksum += static_cast<unsigned char>(key[7]);
-               }
-               Check(it->status());
-             });
+  void Ranges(bool reverse, const std::string& stage = "") {
+    Parallel(
+        stage.empty() ? (reverse ? "long_reverse" : "long_forward") : stage, 1,
+        [&](unsigned t, Result& r) {
+          auto txn = Begin(t);
+          std::unique_ptr<Iterator> it(txn->GetIterator(Read(), CF()));
+          if (reverse)
+            it->SeekToLast();
+          else
+            it->SeekToFirst();
+          for (; it->Valid(); reverse ? it->Prev() : it->Next()) {
+            const auto key = it->key().ToString();
+            Require(it->value() == Slice(Value(key)),
+                    "long scan value mismatch");
+            ++r.operations;
+            r.checksum += static_cast<unsigned char>(key[7]);
+          }
+          Check(it->status());
+        });
   }
   void ShortRanges() {
     Parallel("order_line_short_range", c_.threads, [&](unsigned t, Result& r) {
@@ -931,6 +1195,11 @@ void Bench::CrashWriter() {
   std::_Exit(0);
 }
 void Bench::Correctness() {
+  const auto saved_reads = c_.reads;
+  c_.reads = 257;
+  BatchHitReads(false);
+  BatchHitReads(true);
+  c_.reads = saved_reads;
   auto key = Key(Line, 1, 1, 123, 1), high = Upper(key);
   Slice lower(key), upper(high);
   auto txn = Begin(0);
@@ -1009,6 +1278,31 @@ void Bench::Correctness() {
   Commit(txn.get(), 0);
   Check(db_->Flush(FlushOptions(), CF()));
   Check(db_->CompactRange(CompactRangeOptions(), CF(), nullptr, nullptr));
+  // Exercise real MultiGet in the tool before performance: repeated,
+  // unordered keys and per-key deletion, both empty and nonempty WBWI.
+  {
+    auto reader = Begin(0);
+    const auto missing = Key(Line, 1, 1, 99999999, 1);
+    std::array<Slice, 4> keys{right, left, right, missing};
+    for (bool buffered : {false, true}) {
+      if (buffered) {
+        Check(reader->PutUnlock(CF(), left, Value(left)));
+        Check(reader->Delete(CF(), right));
+      }
+      std::array<PinnableSlice, 4> values;
+      std::array<Status, 4> statuses;
+      reader->MultiGet(Read(), CF(), keys.size(), keys.data(), values.data(),
+                       statuses.data(), false);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        std::string value;
+        auto expected = reader->Get(Read(), CF(), keys[i], &value);
+        Require(expected.ToString() == statuses[i].ToString(), "multi status");
+        if (expected.ok()) Require(values[i] == Slice(value), "multi result");
+      }
+    }
+    Check(reader->Rollback());
+    End(0);
+  }
   // Exercise the actual missing-c_id range on SST, not only exact-key
   // probes in memtables: Noop Bloom must not reject its shorter prefix.
   txn = Begin(0);
@@ -1161,6 +1455,10 @@ int main(int argc, char** argv) {
         c.clients = std::stoul(val);
       else if (name == "batches")
         c.batches = std::stoul(val);
+      else if (name == "pin-workers")
+        c.pin_workers = val == "1";
+      else if (name == "hardware")
+        c.hardware = val == "1";
       else if (name == "guard-batches")
         c.guard_batches = std::stoul(val);
       else if (name == "warm")
@@ -1183,6 +1481,25 @@ int main(int argc, char** argv) {
     Bench b(c);
     if (c.mode == "prepare")
       b.Prepare();
+    else if (c.mode == "staged_pure_guard") {
+      b.State("start");
+      b.PureWrite(false);
+      b.State("after_put");
+      b.Drain("put_flush_drain");
+      b.State("before_delete");
+      b.PureWrite(true);
+      b.State("after_delete");
+      b.Drain("delete_flush_drain");
+      b.State("finish");
+    } else if (c.mode == "forward_guard") {
+      b.State("start");
+      b.Ranges(false, "forward_guard_warmup");
+      b.Ranges(false, "forward_guard_measure");
+      b.State("finish");
+    } else if (c.mode == "latest_point")
+      b.LatestPointSuite();
+    else if (c.mode == "point_cpu")
+      b.PointCpuSuite();
     else if (c.mode == "suite")
       b.Suite();
     else if (c.mode == "prepare_delete") {

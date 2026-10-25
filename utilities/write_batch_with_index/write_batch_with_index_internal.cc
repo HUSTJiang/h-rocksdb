@@ -5,6 +5,7 @@
 
 
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
+#include "test_util/sync_point.h"
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
@@ -391,6 +392,62 @@ WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdate(
   }
 }
 
+template <bool IndexPoint>
+inline WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdateFromLast(
+    const Slice& key, MergeContext* merge_context, WriteEntry* selected) {
+  Result result = WBWIIteratorImpl::kNotFound;
+  // We are at the end of the iterator for this key.  Search backwards for the
+  // last Put or Delete, accumulating merges along the way.
+  while (Valid()) {
+    const WriteEntry entry = Entry();
+    if (comparator_->CompareKey(column_family_id_, entry.key, key) != 0) {
+      break;  // Unexpected error or we've reached a different next key
+    }
+    switch (entry.type) {
+      case kPutRecord:
+        if constexpr (IndexPoint) *selected = entry;
+        return WBWIIteratorImpl::kFound;
+      case kDeleteRecord:
+        if constexpr (IndexPoint) *selected = entry;
+        return WBWIIteratorImpl::kDeleted;
+      case kSingleDeleteRecord:
+        if constexpr (IndexPoint) *selected = entry;
+        return WBWIIteratorImpl::kDeleted;
+      case kMergeRecord:
+        result = WBWIIteratorImpl::kMergeInProgress;
+        merge_context->PushOperand(entry.value);
+        break;
+      case kLogDataRecord:
+        break;  // ignore
+      case kXIDRecord:
+        break;  // ignore
+      default:
+        if constexpr (IndexPoint) *selected = entry;
+        return WBWIIteratorImpl::kError;
+    }  // end switch statement
+    Prev();
+  }  // End while Valid()
+
+  // Public iterators retain their original cursor contract after merge-only
+  // chains. Point callers do not expose the cursor and reseek each query.
+  if constexpr (!IndexPoint) {
+    if (Valid()) {
+      Next();
+    } else {
+      SeekToFirst();
+    }
+  }
+  return result;
+}
+
+WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdateForIndexPoint(
+    const Slice& key, MergeContext* merge_context, WriteEntry* selected) {
+  merge_context->Clear();
+  SeekForPrev(key);
+  TEST_SYNC_POINT("IndexPointRead::SeekLatest");
+  return FindLatestUpdateFromLast<true>(key, merge_context, selected);
+}
+
 WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdate(
     const Slice& key, MergeContext* merge_context) {
   Result result = WBWIIteratorImpl::kNotFound;
@@ -405,6 +462,7 @@ WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdate(
     // We want to iterate in the reverse order that the writes were added to the
     // batch.  Since we don't have a reverse iterator, we must seek past the
     // end. We do this by seeking to the next key, and then back one step
+    TEST_SYNC_POINT("WBWI::FindLatestUpdate::Fold");
     NextKey();
     if (Valid()) {
       Prev();
@@ -412,43 +470,8 @@ WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdate(
       SeekToLast();
     }
 
-    // We are at the end of the iterator for this key.  Search backwards for the
-    // last Put or Delete, accumulating merges along the way.
-    while (Valid()) {
-      const WriteEntry entry = Entry();
-      if (comparator_->CompareKey(column_family_id_, entry.key, key) != 0) {
-        break;  // Unexpected error or we've reached a different next key
-      }
-      switch (entry.type) {
-        case kPutRecord:
-          return WBWIIteratorImpl::kFound;
-        case kDeleteRecord:
-          return WBWIIteratorImpl::kDeleted;
-        case kSingleDeleteRecord:
-          return WBWIIteratorImpl::kDeleted;
-        case kMergeRecord:
-          result = WBWIIteratorImpl::kMergeInProgress;
-          merge_context->PushOperand(entry.value);
-          break;
-        case kLogDataRecord:
-          break;  // ignore
-        case kXIDRecord:
-          break;  // ignore
-        default:
-          return WBWIIteratorImpl::kError;
-      }  // end switch statement
-      Prev();
-    }  // End while Valid()
-    // At this point, we have been through the whole list and found no Puts or
-    // Deletes. The iterator points to the previous key.  Move the iterator back
-    // onto this one.
-    if (Valid()) {
-      Next();
-    } else {
-      SeekToFirst();
-    }
+    return FindLatestUpdateFromLast<false>(key, merge_context, nullptr);
   }
-  return result;
 }
 
 Status ReadableWriteBatch::GetEntryFromDataOffset(size_t data_offset,
@@ -611,6 +634,7 @@ WriteEntry WBWIIteratorImpl::Entry() const {
          iter_entry->column_family == column_family_id_);
   auto s = write_batch_->GetEntryFromDataOffset(
       iter_entry->offset, &ret.type, &ret.key, &ret.value, &blob, &xid);
+  TEST_SYNC_POINT("WBWI::EntryDecoded");
   assert(s.ok());
   assert(ret.type == kPutRecord || ret.type == kDeleteRecord ||
          ret.type == kSingleDeleteRecord || ret.type == kDeleteRangeRecord ||
@@ -707,18 +731,54 @@ WBWIIteratorImpl::Result WriteBatchWithIndexInternal::GetFromBatch(
   std::unique_ptr<WBWIIteratorImpl> iter(
       static_cast_with_check<WBWIIteratorImpl>(
           batch->NewIterator(column_family_)));
+  TEST_SYNC_POINT("WBWI::GetFromBatch::HeapIterator");
+
+  return GetFromBatch(*iter, key, context, value, s);
+}
+
+WBWIIteratorImpl::Result WriteBatchWithIndexInternal::GetFromBatch(
+    WBWIIteratorImpl& iter, const Slice& key, MergeContext* context,
+    std::string* value, Status* s) {
+  return GetFromBatchImpl<false>(iter, key, context, value, s);
+}
+
+WBWIIteratorImpl::Result WriteBatchWithIndexInternal::GetFromBatchForIndex(
+    WBWIIteratorImpl& iter, const Slice& key, MergeContext* context,
+    std::string* value, Status* s) {
+  return GetFromBatchImpl<true>(iter, key, context, value, s);
+}
+
+template <bool IndexPoint>
+WBWIIteratorImpl::Result WriteBatchWithIndexInternal::GetFromBatchImpl(
+    WBWIIteratorImpl& iter, const Slice& key, MergeContext* context,
+    std::string* value, Status* s) {
+  *s = Status::OK();
 
   // Search the iterator for this key, and updates/merges to it.
-  iter->Seek(key);
-  auto result = iter->FindLatestUpdate(key, context);
+  WriteEntry selected;
+  WBWIIteratorImpl::Result result;
+  if constexpr (IndexPoint) {
+    result = iter.FindLatestUpdateForIndexPoint(key, context, &selected);
+  } else {
+    iter.Seek(key);
+    result = iter.FindLatestUpdate(key, context);
+  }
+  const auto entry = [&]() {
+    if constexpr (IndexPoint) {
+      TEST_SYNC_POINT("IndexPointRead::ReuseEntry");
+      return selected;
+    } else {
+      return iter.Entry();
+    }
+  };
   if (result == WBWIIteratorImpl::kError) {
     (*s) = Status::Corruption("Unexpected entry in WriteBatchWithIndex:",
-                              std::to_string(iter->Entry().type));
+                              std::to_string(entry().type));
     return result;
   } else if (result == WBWIIteratorImpl::kNotFound) {
     return result;
   } else if (result == WBWIIteratorImpl::Result::kFound) {  // PUT
-    Slice entry_value = iter->Entry().value;
+    Slice entry_value = entry().value;
     if (context->GetNumOperands() > 0) {
       *s = MergeKey(key, &entry_value, *context, value);
       if (!s->ok()) {

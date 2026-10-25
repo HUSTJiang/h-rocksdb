@@ -281,10 +281,20 @@ class WBWIIteratorImpl : public WBWIIterator {
   Result FindLatestUpdate(const Slice& key, MergeContext* merge_context);
   Result FindLatestUpdate(MergeContext* merge_context);
 
+  // Private-to-engine point lookup. Starts at the last batch entry for key;
+  // no public iterator position is exposed. selected belongs to this call and
+  // is populated for terminal records/errors, without decoding Entry twice.
+  Result FindLatestUpdateForIndexPoint(const Slice& key,
+                                       MergeContext* merge_context,
+                                       WriteEntry* selected);
+
  protected:
   void AdvanceKey(bool forward);
 
  private:
+  template <bool IndexPoint>
+  Result FindLatestUpdateFromLast(const Slice& key, MergeContext* merge_context,
+                                  WriteEntry* selected);
   uint32_t column_family_id_;
   WriteBatchEntrySkipList::Iterator skip_list_iter_;
   const ReadableWriteBatch* write_batch_;
@@ -322,6 +332,14 @@ class WriteBatchWithIndexInternal {
                                         const Slice& key,
                                         MergeContext* merge_context,
                                         std::string* value, Status* s);
+  WBWIIteratorImpl::Result GetFromBatch(WBWIIteratorImpl& iter,
+                                        const Slice& key,
+                                        MergeContext* merge_context,
+                                        std::string* value, Status* s);
+  WBWIIteratorImpl::Result GetFromBatchForIndex(WBWIIteratorImpl& iter,
+                                                const Slice& key,
+                                                MergeContext* merge_context,
+                                                std::string* value, Status* s);
   Status MergeKey(const Slice& key, const Slice* value,
                   std::string* result) const {
     return MergeKey(key, value, merge_context_, result);
@@ -333,6 +351,11 @@ class WriteBatchWithIndexInternal {
   Slice GetOperand(int index) const { return merge_context_.GetOperand(index); }
 
  private:
+  template <bool IndexPoint>
+  WBWIIteratorImpl::Result GetFromBatchImpl(WBWIIteratorImpl& iter,
+                                            const Slice& key,
+                                            MergeContext* merge_context,
+                                            std::string* value, Status* s);
   DB* db_;
   const DBOptions* db_options_;
   ColumnFamilyHandle* column_family_;

@@ -884,7 +884,279 @@ TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
   }
 }
 
-TEST_F(GDCTTxnTest, IndexIteratorBorrowsOnlyPublishedDirectoryAndStaysIsolated) {
+TEST_F(GDCTTxnTest, IndexLatestPointHistoriesSnapshotsAndPublishedFallback) {
+  test::NativeKVPackComparator comparator(false);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  cf_options.merge_operator =
+      MergeOperators::CreateFromStringId("stringappend");
+  ColumnFamilyHandle *index = nullptr, *control = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index_control", &control));
+  handles_.push_back(control);
+  oldest_xid_getter_.RefreshOldestXid(1);
+  const auto pack = [](unsigned n) {
+    return test::NativeKVPackComparator::Pack(
+        1, test::KVPackPointComparator::kAll, n, false, false, "tail");
+  };
+  const auto a = pack(10), b = pack(20), low = pack(1), high = pack(99);
+  std::unique_ptr<Transaction> seed(BeginNamedTxn(43000, 0));
+  for (auto* cf : {index, control}) {
+    ASSERT_OK(seed->PutUnlock(cf, a, "base"));
+    ASSERT_OK(seed->PutUnlock(cf, b, "base"));
+  }
+  ASSERT_OK(TxnCommit(seed.get(), nullptr));
+  seed.reset();
+  for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  const auto old_ro = GetReadOptions();
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(43001, 0));
+  const auto compare = [&](Transaction* txn, const ReadOptions& ro) {
+    std::array<Slice, 6> query{a, high, b, a, low, b};
+    std::array<PinnableSlice, 6> va, vb;
+    std::array<Status, 6> sa, sb;
+    txn->MultiGet(ro, index, query.size(), query.data(), va.data(), sa.data(),
+                  false);
+    txn->MultiGet(ro, control, query.size(), query.data(), vb.data(), sb.data(),
+                  false);
+    for (size_t i = 0; i < query.size(); ++i) {
+      ASSERT_EQ(sa[i].ToString(), sb[i].ToString());
+      if (sa[i].ok()) {
+        ASSERT_EQ(va[i], vb[i]);
+      }
+      std::string single;
+      auto s = txn->Get(ro, index, query[i], &single);
+      ASSERT_EQ(s.ToString(), sa[i].ToString());
+      if (s.ok()) {
+        ASSERT_EQ(single, va[i].ToString());
+      }
+    }
+  };
+  writer->SetSavePoint();
+  for (unsigned round = 0; round < 32; ++round) {
+    for (auto* cf : {index, control}) {
+      if (round % 4 == 0) {
+        ASSERT_OK(writer->PutUnlock(cf, a, std::to_string(round)));
+      } else if (round % 4 == 1) {
+        ASSERT_OK(writer->Merge(cf, a, "operand"));
+      } else if (round % 4 == 2) {
+        ASSERT_OK(writer->Delete(cf, a));
+      } else {
+        ASSERT_OK(writer->Merge(cf, a, "after-delete"));
+      }
+      ASSERT_OK(writer->Merge(cf, b, "m" + std::to_string(round)));
+    }
+    compare(writer.get(), GetReadOptions());
+  }
+  ASSERT_OK(writer->RollbackToSavePoint());
+  compare(writer.get(), GetReadOptions());
+  ASSERT_OK(writer->Rollback());
+  writer.reset(BeginNamedTxn(43002, 0));
+  for (auto* cf : {index, control})
+    ASSERT_OK(writer->PutUnlock(cf, a, "published"));
+  ASSERT_OK(writer->FlushWriteBufferToDB());
+  for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  for (auto* cf : {index, control}) {
+    ASSERT_OK(writer->PutUnlock(cf, low, "low"));
+    ASSERT_OK(writer->PutUnlock(cf, high, "high"));
+  }
+  compare(writer.get(), GetReadOptions());
+  std::unique_ptr<Transaction> reader(BeginNamedTxn(43003, 0));
+  compare(reader.get(), old_ro);
+  std::string value;
+  ASSERT_OK(reader->Get(old_ro, index, a, &value));
+  ASSERT_EQ(value, "base");
+  ASSERT_OK(TxnCommit(writer.get(), nullptr));
+  writer.reset();
+  compare(reader.get(), old_ro);
+  ASSERT_OK(reader->Get(old_ro, index, a, &value));
+  ASSERT_EQ(value, "base");
+  compare(reader.get(), GetReadOptions());
+  ASSERT_OK(reader->Get(GetReadOptions(), index, a, &value));
+  ASSERT_EQ(value, "published");
+}
+
+TEST_F(GDCTTxnTest, IndexPointReadEmptyPublishedAndStackBatchIsolation) {
+  test::NativeKVPackComparator comparator(false);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  ColumnFamilyHandle *index = nullptr, *control = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index_control", &control));
+  handles_.push_back(control);
+  auto key = test::NativeKVPackComparator::Pack(
+      3, test::KVPackPointComparator::kAll, 17, false, false, "tail");
+  oldest_xid_getter_.RefreshOldestXid(1);
+  std::unique_ptr<Transaction> seed(BeginNamedTxn(41000, 0));
+  for (auto* cf : {index, control}) ASSERT_OK(seed->PutUnlock(cf, key, "base"));
+  ASSERT_OK(TxnCommit(seed.get(), nullptr));
+  seed.reset();
+  for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  unsigned empty = 0, stack = 0, heap = 0;
+  SyncPoint::GetInstance()->SetCallBack("IndexPointRead::EmptyBatch",
+                                        [&](void*) { ++empty; });
+  SyncPoint::GetInstance()->SetCallBack("IndexPointRead::StackIterator",
+                                        [&](void*) { ++stack; });
+  SyncPoint::GetInstance()->SetCallBack("WBWI::GetFromBatch::HeapIterator",
+                                        [&](void*) { ++heap; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(41001, 0));
+  std::string value;
+  ReadOptions invalid;
+  ASSERT_FALSE(txn->Get(invalid, index, key, &value).ok());
+  ASSERT_EQ(empty, 0U);
+  ASSERT_EQ(stack, 0U);
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key, &value));
+  ASSERT_EQ(value, "base");
+  ASSERT_EQ(empty, 1U);
+  ASSERT_EQ(heap, 0U);
+  ASSERT_OK(txn->Get(GetReadOptions(), control, key, &value));
+  ASSERT_EQ(empty, 1U);
+  ASSERT_EQ(heap, 1U);
+  ASSERT_OK(txn->GetWriteBatch()->PutLogData("marker-only"));
+  ASSERT_EQ(txn->GetWriteBatch()->GetWriteBatch()->Count(), 0U);
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key, &value));
+  ASSERT_EQ(empty, 2U);
+  // Direct WBWI inserts deliberately stay unflushed to exercise the local
+  // batch, independent of the transaction's automatic publish threshold.
+  for (auto* cf : {index, control})
+    ASSERT_OK(txn->GetWriteBatch()->Put(cf, key, "buffered"));
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key, &value));
+  ASSERT_EQ(value, "buffered");
+  ASSERT_EQ(stack, 1U);
+  ASSERT_EQ(heap, 1U);
+  ASSERT_OK(txn->Get(GetReadOptions(), control, key, &value));
+  ASSERT_EQ(value, "buffered");
+  ASSERT_EQ(heap, 2U);
+  ASSERT_OK(txn->FlushWriteBufferToDB());
+  ASSERT_EQ(txn->GetWriteBatch()->GetWriteBatch()->Count(), 0U);
+  for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key, &value));
+  ASSERT_EQ(value, "buffered");
+  {
+    Slice query(key);
+    PinnableSlice own;
+    Status status;
+    txn->MultiGet(GetReadOptions(), index, 1, &query, &own, &status, false);
+    ASSERT_OK(status);
+    ASSERT_EQ(own.ToString(), "buffered");
+  }
+  std::unique_ptr<Transaction> other(BeginNamedTxn(41002, 0));
+  ASSERT_OK(other->Get(GetReadOptions(), index, key, &value));
+  ASSERT_EQ(value, "base");
+  other.reset();
+  ASSERT_OK(txn->Rollback());
+  txn.reset();
+  txn.reset(BeginNamedTxn(41003, 0));
+  txn->SetSavePoint();
+  ASSERT_OK(txn->GetWriteBatch()->Delete(index, key));
+  ASSERT_TRUE(txn->Get(GetReadOptions(), index, key, &value).IsNotFound());
+  ASSERT_OK(txn->RollbackToSavePoint());
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key, &value));
+  ASSERT_EQ(value, "base");
+  ASSERT_OK(txn->Rollback());
+}
+
+TEST_F(GDCTTxnTest, IndexPointReadMultiGetMixedMergeDuplicatesAndEmpty) {
+  test::NativeKVPackComparator comparator(false);
+  auto cleanup = MakeScopeGuard([&] { CloseDBNoDelete(); });
+  ColumnFamilyOptions cf_options(options);
+  cf_options.comparator = &comparator;
+  cf_options.merge_operator =
+      MergeOperators::CreateFromStringId("stringappend");
+  ColumnFamilyHandle *index = nullptr, *control = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index", &index));
+  handles_.push_back(index);
+  ASSERT_OK(db->CreateColumnFamily(cf_options, "index_control", &control));
+  handles_.push_back(control);
+  std::vector<std::string> key;
+  for (unsigned i = 0; i < 6; ++i)
+    key.push_back(test::NativeKVPackComparator::Pack(
+        1 + i, test::KVPackPointComparator::kAll, i, false, false, "tail"));
+  std::unique_ptr<Transaction> seed(BeginNamedTxn(42000, 0));
+  for (auto* cf : {index, control})
+    for (unsigned i = 0; i < 4; ++i)
+      ASSERT_OK(seed->PutUnlock(cf, key[i], "base"));
+  ASSERT_OK(TxnCommit(seed.get(), nullptr));
+  seed.reset();
+  for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  unsigned local = 0, empty = 0, heap = 0;
+  SyncPoint::GetInstance()->SetCallBack("IndexPointRead::MultiStackIterator",
+                                        [&](void*) { ++local; });
+  SyncPoint::GetInstance()->SetCallBack("IndexPointRead::MultiEmptyBatch",
+                                        [&](void*) { ++empty; });
+  SyncPoint::GetInstance()->SetCallBack("WBWI::GetFromBatch::HeapIterator",
+                                        [&](void*) { ++heap; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(42001, 0));
+  std::vector<Slice> query{key[3], key[0], key[4], key[1],
+                           key[3], key[2], key[5]};
+  const auto compare = [&] {
+    std::vector<PinnableSlice> a(query.size()), b(query.size());
+    std::vector<Status> sa(query.size()), sb(query.size());
+    txn->MultiGet(GetReadOptions(), index, query.size(), query.data(), a.data(),
+                  sa.data(), false);
+    txn->MultiGet(GetReadOptions(), control, query.size(), query.data(),
+                  b.data(), sb.data(), false);
+    for (size_t n = 0; n < query.size(); ++n) {
+      ASSERT_EQ(sa[n].ToString(), sb[n].ToString());
+      if (sa[n].ok()) {
+        ASSERT_EQ(a[n], b[n]);
+      }
+    }
+  };
+  compare();
+  ASSERT_EQ(empty, 1U);
+  ASSERT_EQ(local, 0U);
+  ASSERT_EQ(heap, query.size());
+  txn->MultiGet(GetReadOptions(), index, 0, nullptr, nullptr, nullptr, false);
+  for (auto* cf : {index, control}) {
+    ASSERT_OK(txn->GetWriteBatch()->Put(cf, key[0], "local"));
+    ASSERT_OK(txn->GetWriteBatch()->Delete(cf, key[1]));
+    ASSERT_OK(txn->GetWriteBatch()->Merge(cf, key[2], "operand"));
+    ASSERT_OK(txn->GetWriteBatch()->Put(cf, key[4], "new"));
+    ASSERT_OK(txn->GetWriteBatch()->Merge(cf, key[5], "alone"));
+    ASSERT_OK(txn->GetWriteBatch()->SingleDelete(cf, key[3]));
+  }
+  compare();
+  ASSERT_EQ(local, 1U);
+  ASSERT_EQ(heap, 2 * query.size());
+  std::string value;
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key[2], &value));
+  ASSERT_EQ(value, "base,operand");
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key[5], &value));
+  ASSERT_EQ(value, "alone");
+  // A batch containing only a different CF must not be mistaken for globally
+  // empty, but index lookups still return the original DB value.
+  txn->GetWriteBatch()->Clear();
+  ASSERT_OK(txn->GetWriteBatch()->Put(control, key[0], "other-cf"));
+  ASSERT_OK(txn->Get(GetReadOptions(), index, key[0], &value));
+  ASSERT_EQ(value, "base");
+  txn->GetWriteBatch()->Clear();
+  compare();
+  std::sort(query.begin(), query.end(), [&](const Slice& a, const Slice& b) {
+    return comparator.Compare(a, b) < 0;
+  });
+  std::vector<PinnableSlice> values(query.size());
+  std::vector<Status> statuses(query.size());
+  txn->MultiGet(GetReadOptions(), index, query.size(), query.data(),
+                values.data(), statuses.data(), true);
+  for (size_t i = 0; i < query.size(); ++i) {
+    std::string expected;
+    auto s = txn->Get(GetReadOptions(), index, query[i], &expected);
+    ASSERT_EQ(s.ToString(), statuses[i].ToString());
+    if (s.ok()) {
+      ASSERT_EQ(values[i].ToString(), expected);
+    }
+  }
+  ASSERT_OK(txn->Rollback());
+}
+
+TEST_F(GDCTTxnTest,
+       IndexIteratorBorrowsOnlyPublishedDirectoryAndStaysIsolated) {
   options.enable_index_cf_acceleration = true;
   options.index_cf_cache_index_and_filter_blocks = false;
   options.disable_auto_compactions = true;
@@ -903,8 +1175,8 @@ TEST_F(GDCTTxnTest, IndexIteratorBorrowsOnlyPublishedDirectoryAndStaysIsolated) 
   handles_.push_back(control);
   const auto key = [](unsigned n) {
     return test::NativeKVPackComparator::Pack(
-        1 + n % 64, test::KVPackPointComparator::kAll, n,
-        false, false, std::string(53, 'k'));
+        1 + n % 64, test::KVPackPointComparator::kAll, n, false, false,
+        std::string(53, 'k'));
   };
   std::unique_ptr<Transaction> writer(BeginNamedTxn(31000, 0));
   for (unsigned n = 0; n < 4096; ++n) {
