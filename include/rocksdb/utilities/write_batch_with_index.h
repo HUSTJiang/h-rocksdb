@@ -295,11 +295,34 @@ class WriteBatchWithIndex : public WriteBatchBase {
   Status GetFromBatchAndDB(DB* db, const ReadOptions& read_options,
                            ColumnFamilyHandle* column_family, const Slice& key,
                            PinnableSlice* value, ReadCallback* callback);
+  // GaussDB index-CF point reads only. These share the original algorithms
+  // without changing public iterator ownership or other CFs' read paths.
+  Status GetFromBatchAndDBForIndex(DB* db, const ReadOptions& read_options,
+                                   ColumnFamilyHandle* column_family,
+                                   const Slice& key, PinnableSlice* value,
+                                   ReadCallback* callback);
+  template <bool IndexPoint>
+  Status GetFromBatchAndDBImpl(DB* db, const ReadOptions& read_options,
+                               ColumnFamilyHandle* column_family,
+                               const Slice& key, PinnableSlice* value,
+                               ReadCallback* callback);
   void MultiGetFromBatchAndDB(DB* db, const ReadOptions& read_options,
                               ColumnFamilyHandle* column_family,
                               const size_t num_keys, const Slice* keys,
                               PinnableSlice* values, Status* statuses,
                               bool sorted_input, ReadCallback* callback);
+  void MultiGetFromBatchAndDBForIndex(DB* db, const ReadOptions& read_options,
+                                      ColumnFamilyHandle* column_family,
+                                      size_t num_keys, const Slice* keys,
+                                      PinnableSlice* values, Status* statuses,
+                                      bool sorted_input,
+                                      ReadCallback* callback);
+  template <bool IndexPoint>
+  void MultiGetFromBatchAndDBImpl(DB* db, const ReadOptions& read_options,
+                                  ColumnFamilyHandle* column_family,
+                                  size_t num_keys, const Slice* keys,
+                                  PinnableSlice* values, Status* statuses,
+                                  bool sorted_input, ReadCallback* callback);
   struct Rep;
   std::unique_ptr<Rep> rep;
 };

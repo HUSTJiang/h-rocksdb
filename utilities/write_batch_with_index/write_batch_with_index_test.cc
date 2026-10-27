@@ -16,6 +16,9 @@
 #include "db/column_family.h"
 #include "port/stack_trace.h"
 #include "test_util/testharness.h"
+#include "test_util/kvpack_point_comparator.h"
+#include "test_util/sync_point.h"
+#include "util/scope_guard.h"
 #include "test_util/testutil.h"
 #include "util/random.h"
 #include "util/string_util.h"
@@ -237,6 +240,133 @@ void AssertIterEqual(WBWIIteratorImpl* wbwii,
   ASSERT_FALSE(wbwii->Valid());
 }
 }  // namespace
+
+TEST(WriteBatchIndexPointTest, SeekLatestMatchesOriginalAcrossHistoriesAndCFs) {
+  test::NativeKVPackComparator native(false);
+  test::NativeKVPackComparator aliases(true);
+  for (int format = 0; format != 3; ++format) {
+    const Comparator* cmp =
+        format == 0 ? BytewiseComparator() : (format == 1 ? &native : &aliases);
+    const auto key = [&](unsigned n) {
+      if (format == 0) return std::string(1, static_cast<char>('a' + n));
+      if (format == 1)
+        return test::NativeKVPackComparator::Pack(
+            1 + n % 2, test::KVPackPointComparator::kAll, n, false, false,
+            "tail");
+      return test::NativeKVPackComparator::Pack(
+          7, test::KVPackPointComparator::kBpchar, 0, false, false,
+          std::string(1, static_cast<char>('a' + n)), true);
+    };
+    for (bool overwrite : {false, true}) {
+      ColumnFamilyHandleImplDummy cf(1, cmp), left_cf(0, cmp), right_cf(2, cmp);
+      WriteBatchWithIndex batch(cmp, 0, overwrite);
+      ASSERT_OK(batch.Put(&left_cf, key(0), "left-cf"));
+      ASSERT_OK(batch.Put(&right_cf, key(10), "right-cf"));
+      std::unique_ptr<WBWIIteratorImpl> old(
+          static_cast<WBWIIteratorImpl*>(batch.NewIterator(&cf)));
+      std::unique_ptr<WBWIIteratorImpl> point(
+          static_cast<WBWIIteratorImpl*>(batch.NewIterator(&cf)));
+      const auto check = [&] {
+        for (unsigned n : {0U, 10U, 2U, 3U, 8U, 6U, 1U, 5U, 4U, 2U}) {
+          auto query = key(n);
+          if (format == 2 && n % 2 == 0)
+            query = test::NativeKVPackComparator::Pack(
+                7, test::KVPackPointComparator::kBpchar, 0, false, false,
+                std::string(1, static_cast<char>('A' + n)), true);
+          MergeContext a, b;
+          old->Seek(query);
+          const auto expected = old->FindLatestUpdate(query, &a);
+          WriteEntry selected;
+          const auto actual =
+              point->FindLatestUpdateForIndexPoint(query, &b, &selected);
+          ASSERT_EQ(actual, expected);
+          ASSERT_EQ(a.GetNumOperands(), b.GetNumOperands());
+          for (size_t i = 0; i < a.GetNumOperands(); ++i)
+            ASSERT_EQ(a.GetOperand(static_cast<int>(i)),
+                      b.GetOperand(static_cast<int>(i)));
+          if (actual == WBWIIteratorImpl::kFound ||
+              actual == WBWIIteratorImpl::kDeleted ||
+              actual == WBWIIteratorImpl::kError) {
+            const auto e = old->Entry();
+            ASSERT_EQ(selected.type, e.type);
+            ASSERT_EQ(selected.key, e.key);
+            ASSERT_EQ(selected.value, e.value);
+          }
+        }
+      };
+      check();
+      for (unsigned round = 0; round != 64; ++round) {
+        const auto k = key(2 + 2 * (round % 4));
+        switch (round % 5) {
+          case 0:
+            ASSERT_OK(batch.Put(&cf, k, std::to_string(round)));
+            break;
+          case 1:
+            ASSERT_OK(batch.Merge(&cf, k, "m" + std::to_string(round)));
+            break;
+          case 2:
+            ASSERT_OK(batch.Merge(&cf, k, "n" + std::to_string(round)));
+            break;
+          case 3:
+            ASSERT_OK(batch.Delete(&cf, k));
+            break;
+          case 4:
+            ASSERT_OK(batch.SingleDelete(&cf, k));
+            break;
+        }
+        check();
+      }
+      batch.SetSavePoint();
+      ASSERT_OK(batch.Put(&cf, key(3), "savepoint"));
+      check();
+      ASSERT_OK(batch.RollbackToSavePoint());
+      // Rollback rebuilds the native index. Public callers create new
+      // iterators; don't keep the pre-rebuild skip-list reference.
+      old.reset(static_cast<WBWIIteratorImpl*>(batch.NewIterator(&cf)));
+      point.reset(static_cast<WBWIIteratorImpl*>(batch.NewIterator(&cf)));
+      check();
+    }
+  }
+}
+
+TEST(WriteBatchIndexPointTest, OneDecodeAndNoFoldForTerminalPointRecord) {
+  ColumnFamilyHandleImplDummy cf(1, BytewiseComparator());
+  WriteBatchWithIndex batch(BytewiseComparator(), 0, true);
+  ASSERT_OK(batch.Put(&cf, "b", "value"));
+  ASSERT_OK(batch.Put(&cf, "d", "other"));
+  std::unique_ptr<WBWIIteratorImpl> iter(
+      static_cast<WBWIIteratorImpl*>(batch.NewIterator(&cf)));
+  WriteBatchWithIndexInternal helper(&cf);
+  unsigned decoded = 0, folds = 0, reused = 0;
+  SyncPoint::GetInstance()->SetCallBack("WBWI::EntryDecoded",
+                                        [&](void*) { ++decoded; });
+  SyncPoint::GetInstance()->SetCallBack("WBWI::FindLatestUpdate::Fold",
+                                        [&](void*) { ++folds; });
+  SyncPoint::GetInstance()->SetCallBack("IndexPointRead::ReuseEntry",
+                                        [&](void*) { ++reused; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto cleanup = MakeScopeGuard([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  std::string value;
+  Status s;
+  MergeContext context;
+  ASSERT_EQ(helper.GetFromBatchForIndex(*iter, "b", &context, &value, &s),
+            WBWIIteratorImpl::kFound);
+  ASSERT_OK(s);
+  ASSERT_EQ(value, "value");
+  ASSERT_EQ(decoded, 1U);
+  ASSERT_EQ(folds, 0U);
+  ASSERT_EQ(reused, 1U);
+  decoded = folds = reused = 0;
+  ASSERT_EQ(helper.GetFromBatch(&batch, "b", &context, &value, &s),
+            WBWIIteratorImpl::kFound);
+  ASSERT_OK(s);
+  ASSERT_GT(decoded, 1U);
+  ASSERT_EQ(folds, 1U);
+  ASSERT_EQ(reused, 0U);
+}
 
 class WBWIBaseTest : public testing::Test {
  public:

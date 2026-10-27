@@ -982,9 +982,15 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers(),
                                   /*is_secondary=*/false);
-  write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
-                                      keys, values, statuses, sorted_input,
-                                      &callback);
+  if (column_family != nullptr && column_family->GetName() == "index") {
+    write_batch_.MultiGetFromBatchAndDBForIndex(
+        db_, options, column_family, num_keys, keys, values, statuses,
+        sorted_input, &callback);
+  } else {
+    write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
+                                        keys, values, statuses, sorted_input,
+                                        &callback);
+  }
   if (UNLIKELY(!callback.valid())) {
     gaussdb_->GaussdbTxnRecordTick(TXN_GET_TRY_AGAIN);
     for (size_t i = 0; i < num_keys; i++) {
@@ -1018,8 +1024,11 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers(),
                                   /*is_secondary=*/false);
-  auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
-                                            value, &callback);
+  auto res = column_family != nullptr && column_family->GetName() == "index"
+                 ? write_batch_.GetFromBatchAndDBForIndex(
+                       db_, options, column_family, key, value, &callback)
+                 : write_batch_.GetFromBatchAndDB(db_, options, column_family,
+                                                  key, value, &callback);
   if (LIKELY(callback.valid())) {
     return res;
   } else {

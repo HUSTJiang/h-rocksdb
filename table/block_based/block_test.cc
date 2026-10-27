@@ -7,6 +7,10 @@
 #include "table/block_based/block.h"
 
 #include <stdio.h>
+#ifdef OS_LINUX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <set>
@@ -25,12 +29,67 @@
 #include "rocksdb/table.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
+#include "table/block_based/point_prefix_match.h"
 #include "table/format.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+TEST(IndexPointPrefixTest, MatchesByteLoopAtEveryLengthAlignmentAndDifference) {
+  ASSERT_EQ(IndexPointPrefixMatchLength(nullptr, nullptr, 0), 0U);
+  for (size_t a_offset = 0; a_offset < 8; ++a_offset) {
+    for (size_t b_offset = 0; b_offset < 8; ++b_offset) {
+      std::string a(256, '\0'), b(256, '\0');
+      for (size_t n = 0; n < 192; ++n) {
+        a[a_offset + n] = b[b_offset + n] = static_cast<char>(n * 71 + 129);
+      }
+      for (size_t length = 0; length <= 128; ++length) {
+        ASSERT_EQ(IndexPointPrefixMatchLength(a.data() + a_offset,
+                                              b.data() + b_offset, length),
+                  length);
+        for (size_t mismatch = 0; mismatch < length; ++mismatch) {
+          b[b_offset + mismatch] ^= static_cast<char>(0x81);
+          ASSERT_EQ(IndexPointPrefixMatchLength(a.data() + a_offset,
+                                                b.data() + b_offset, length),
+                    mismatch);
+          b[b_offset + mismatch] ^= static_cast<char>(0x81);
+        }
+      }
+    }
+  }
+}
+
+#ifdef OS_LINUX
+TEST(IndexPointPrefixTest, GuardedPagesPreventAnyOverread) {
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  char *a = static_cast<char *>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(a, MAP_FAILED);
+  char *b = static_cast<char *>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(b, MAP_FAILED);
+  ASSERT_EQ(mprotect(a + page, page, PROT_NONE), 0);
+  ASSERT_EQ(mprotect(b + page, page, PROT_NONE), 0);
+  memset(a, 0x91, page);
+  memset(b, 0x91, page);
+  for (size_t length = 0; length <= 128; ++length) {
+    ASSERT_EQ(IndexPointPrefixMatchLength(a + page - length, b + page - length,
+                                          length),
+              length);
+    for (size_t mismatch = 0; mismatch < length; ++mismatch) {
+      b[page - length + mismatch] ^= 1;
+      ASSERT_EQ(IndexPointPrefixMatchLength(a + page - length,
+                                            b + page - length, length),
+                mismatch);
+      b[page - length + mismatch] ^= 1;
+    }
+  }
+  ASSERT_EQ(munmap(a, 2 * page), 0);
+  ASSERT_EQ(munmap(b, 2 * page), 0);
+}
+#endif
 
 std::string GenerateInternalKey(int primary_key, int secondary_key,
                                 int padding_size, Random *rnd) {

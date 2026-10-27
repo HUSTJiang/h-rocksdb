@@ -24,6 +24,7 @@
 #include "table/block_based/block_prefix_index.h"
 #include "table/block_based/block_cache.h"
 #include "table/block_based/data_block_footer.h"
+#include "table/block_based/point_prefix_match.h"
 #include "table/format.h"
 #include "util/coding.h"
 #include "util/math.h"
@@ -513,9 +514,7 @@ bool DataBlockIter::TryDeferredPointSeek(const Slice& target, uint32_t restart,
     if (shared <= common) {
       common = shared;
       const size_t bound = std::min<size_t>(unshared, user.size() - common);
-      size_t matched = 0;
-      while (matched < bound && p[matched] == user[common + matched]) ++matched;
-      common += matched;
+      common += IndexPointPrefixMatchLength(p, user.data() + common, bound);
     }
     if (key_size - 8 == user.size() && common >= user.size()) {
       char trailer[8];

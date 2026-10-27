@@ -6,6 +6,11 @@
 
 #include "rocksdb/utilities/write_batch_with_index.h"
 
+#include <optional>
+#include <type_traits>
+
+#include "test_util/sync_point.h"
+
 #include <memory>
 
 #include "db/column_family.h"
@@ -510,6 +515,22 @@ Status WriteBatchWithIndex::GetFromBatchAndDB(DB* db,
 Status WriteBatchWithIndex::GetFromBatchAndDB(
     DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     const Slice& key, PinnableSlice* pinnable_val, ReadCallback* callback) {
+  return GetFromBatchAndDBImpl<false>(db, read_options, column_family, key,
+                                      pinnable_val, callback);
+}
+
+Status WriteBatchWithIndex::GetFromBatchAndDBForIndex(
+    DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
+    const Slice& key, PinnableSlice* pinnable_val, ReadCallback* callback) {
+  assert(column_family != nullptr && column_family->GetName() == "index");
+  return GetFromBatchAndDBImpl<true>(db, read_options, column_family, key,
+                                     pinnable_val, callback);
+}
+
+template <bool IndexPoint>
+Status WriteBatchWithIndex::GetFromBatchAndDBImpl(
+    DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
+    const Slice& key, PinnableSlice* pinnable_val, ReadCallback* callback) {
   const Comparator* const ucmp = rep->comparator.GetComparator(column_family);
   size_t ts_sz = ucmp ? ucmp->timestamp_size() : 0;
   if (ts_sz > 0 && !read_options.timestamp) {
@@ -523,7 +544,21 @@ Status WriteBatchWithIndex::GetFromBatchAndDB(
   // we cannot pin it as otherwise the returned value will not be available
   // after the transaction finishes.
   std::string& batch_value = *pinnable_val->GetSelf();
-  auto result = wbwii.GetFromBatch(this, key, &batch_value, &s);
+  WBWIIteratorImpl::Result result;
+  if constexpr (IndexPoint) {
+    if (rep->write_batch.Count() == 0) {
+      result = WBWIIteratorImpl::kNotFound;
+      TEST_SYNC_POINT("IndexPointRead::EmptyBatch");
+    } else {
+      WBWIIteratorImpl iter(GetColumnFamilyID(column_family), &rep->skip_list,
+                            &rep->write_batch, &rep->comparator);
+      TEST_SYNC_POINT("IndexPointRead::StackIterator");
+      result = wbwii.GetFromBatchForIndex(iter, key, wbwii.GetMergeContext(),
+                                          &batch_value, &s);
+    }
+  } else {
+    result = wbwii.GetFromBatch(this, key, &batch_value, &s);
+  }
 
   if (result == WBWIIteratorImpl::kFound) {
     pinnable_val->PinSelf();
@@ -580,6 +615,26 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
     DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     const size_t num_keys, const Slice* keys, PinnableSlice* values,
     Status* statuses, bool sorted_input, ReadCallback* callback) {
+  MultiGetFromBatchAndDBImpl<false>(db, read_options, column_family, num_keys,
+                                    keys, values, statuses, sorted_input,
+                                    callback);
+}
+
+void WriteBatchWithIndex::MultiGetFromBatchAndDBForIndex(
+    DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
+    size_t num_keys, const Slice* keys, PinnableSlice* values, Status* statuses,
+    bool sorted_input, ReadCallback* callback) {
+  assert(column_family != nullptr && column_family->GetName() == "index");
+  MultiGetFromBatchAndDBImpl<true>(db, read_options, column_family, num_keys,
+                                   keys, values, statuses, sorted_input,
+                                   callback);
+}
+
+template <bool IndexPoint>
+void WriteBatchWithIndex::MultiGetFromBatchAndDBImpl(
+    DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
+    size_t num_keys, const Slice* keys, PinnableSlice* values, Status* statuses,
+    bool sorted_input, ReadCallback* callback) {
   const Comparator* const ucmp = rep->comparator.GetComparator(column_family);
   size_t ts_sz = ucmp ? ucmp->timestamp_size() : 0;
   if (ts_sz > 0 && !read_options.timestamp) {
@@ -597,6 +652,20 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
   autovector<std::pair<WBWIIteratorImpl::Result, MergeContext>,
              MultiGetContext::MAX_BATCH_SIZE>
       merges;
+  // Instantiated only for the index specialization: other CFs retain their
+  // original per-key lookup path and do not construct this local object.
+  using LocalIterator =
+      std::conditional_t<IndexPoint, std::optional<WBWIIteratorImpl>, bool>;
+  LocalIterator local_iter{};
+  if constexpr (IndexPoint) {
+    if (num_keys != 0 && rep->write_batch.Count() != 0) {
+      local_iter.emplace(GetColumnFamilyID(column_family), &rep->skip_list,
+                         &rep->write_batch, &rep->comparator);
+      TEST_SYNC_POINT("IndexPointRead::MultiStackIterator");
+    } else {
+      TEST_SYNC_POINT("IndexPointRead::MultiEmptyBatch");
+    }
+  }
   // Since the lifetime of the WriteBatch is the same as that of the transaction
   // we cannot pin it as otherwise the returned value will not be available
   // after the transaction finishes.
@@ -606,8 +675,19 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDB(
     Status* s = &statuses[i];
     PinnableSlice* pinnable_val = &values[i];
     pinnable_val->Reset();
-    auto result =
-        wbwii.GetFromBatch(this, keys[i], &merge_context, &batch_value, s);
+    WBWIIteratorImpl::Result result;
+    if constexpr (IndexPoint) {
+      if (local_iter) {
+        result = wbwii.GetFromBatchForIndex(*local_iter, keys[i],
+                                            &merge_context, &batch_value, s);
+      } else {
+        *s = Status::OK();
+        result = WBWIIteratorImpl::kNotFound;
+      }
+    } else {
+      result =
+          wbwii.GetFromBatch(this, keys[i], &merge_context, &batch_value, s);
+    }
 
     if (result == WBWIIteratorImpl::kFound) {
       *pinnable_val->GetSelf() = std::move(batch_value);
