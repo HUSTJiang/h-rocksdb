@@ -1,1424 +1,841 @@
-01_create_tables.sql：
-DROP TABLE IF EXISTS order_line;
-DROP TABLE IF EXISTS new_order;
-DROP TABLE IF EXISTS orders;
-DROP TABLE IF EXISTS history;
-DROP TABLE IF EXISTS customer;
-DROP TABLE IF EXISTS stock;
-DROP TABLE IF EXISTS item;
-DROP TABLE IF EXISTS district;
-DROP TABLE IF EXISTS warehouse;
-
-CREATE TABLE warehouse (
-    w_id        INTEGER NOT NULL,
-    w_name      VARCHAR(10),
-    w_street_1  VARCHAR(20),
-    w_street_2  VARCHAR(20),
-    w_city      VARCHAR(20),
-    w_state     CHAR(2),
-    w_zip       CHAR(9),
-    w_tax       NUMERIC(6,4),
-    w_ytd       NUMERIC(12,2),
-    PRIMARY KEY (w_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(w_id);
-
-CREATE TABLE district (
-    d_id        INTEGER NOT NULL,
-    d_w_id      INTEGER NOT NULL,
-    d_name      VARCHAR(10),
-    d_street_1  VARCHAR(20),
-    d_street_2  VARCHAR(20),
-    d_city      VARCHAR(20),
-    d_state     CHAR(2),
-    d_zip       CHAR(9),
-    d_tax       NUMERIC(6,4),
-    d_ytd       NUMERIC(12,2),
-    d_next_o_id INTEGER,
-    PRIMARY KEY (d_w_id, d_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(d_w_id);
-
-CREATE TABLE customer (
-    c_id           INTEGER NOT NULL,
-    c_d_id         INTEGER NOT NULL,
-    c_w_id         INTEGER NOT NULL,
-    c_first        VARCHAR(16),
-    c_middle       CHAR(2),
-    c_last         VARCHAR(16),
-    c_street_1     VARCHAR(20),
-    c_street_2     VARCHAR(20),
-    c_city         VARCHAR(20),
-    c_state        CHAR(2),
-    c_zip          CHAR(9),
-    c_phone        CHAR(16),
-    c_since        VARCHAR(32),
-    c_credit       CHAR(2),
-    c_credit_lim   NUMERIC(12,2),
-    c_discount     NUMERIC(6,4),
-    c_balance      NUMERIC(12,2),
-    c_ytd_payment  NUMERIC(12,2),
-    c_payment_cnt  INTEGER,
-    c_delivery_cnt INTEGER,
-    c_data         VARCHAR(500),
-    PRIMARY KEY (c_w_id, c_d_id, c_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(c_w_id);
-
-CREATE TABLE history (
-    h_c_id    INTEGER,
-    h_c_d_id  INTEGER,
-    h_c_w_id  INTEGER,
-    h_d_id    INTEGER,
-    h_w_id    INTEGER,
-    h_date    VARCHAR(32),
-    h_amount  NUMERIC(6,2),
-    h_data    VARCHAR(24)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(h_c_w_id);
-
-CREATE TABLE item (
-    i_id     INTEGER NOT NULL,
-    i_im_id  INTEGER,
-    i_name   VARCHAR(24),
-    i_price  NUMERIC(7,2),
-    i_data   VARCHAR(50),
-    PRIMARY KEY(i_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(i_id);
-
-CREATE TABLE stock (
-    s_i_id       INTEGER NOT NULL,
-    s_w_id       INTEGER NOT NULL,
-    s_quantity   INTEGER,
-    s_dist_01    CHAR(24),
-    s_dist_02    CHAR(24),
-    s_dist_03    CHAR(24),
-    s_dist_04    CHAR(24),
-    s_dist_05    CHAR(24),
-    s_dist_06    CHAR(24),
-    s_dist_07    CHAR(24),
-    s_dist_08    CHAR(24),
-    s_dist_09    CHAR(24),
-    s_dist_10    CHAR(24),
-    s_ytd        INTEGER,
-    s_order_cnt  INTEGER,
-    s_remote_cnt INTEGER,
-    s_data       VARCHAR(50),
-    PRIMARY KEY (s_w_id, s_i_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(s_w_id);
-
-CREATE TABLE orders (
-    o_id         INTEGER NOT NULL,
-    o_d_id       INTEGER NOT NULL,
-    o_w_id       INTEGER NOT NULL,
-    o_c_id       INTEGER,
-    o_entry_d    VARCHAR(32),
-    o_carrier_id INTEGER,
-    o_ol_cnt     INTEGER,
-    o_all_local  INTEGER,
-    PRIMARY KEY (o_w_id, o_d_id, o_c_id, o_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(o_w_id);
-
-CREATE TABLE new_order (
-    no_o_id INTEGER NOT NULL,
-    no_d_id INTEGER NOT NULL,
-    no_w_id INTEGER NOT NULL,
-    PRIMARY KEY (no_w_id, no_d_id, no_o_id)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(no_w_id);
-
-CREATE TABLE order_line (
-    ol_o_id        INTEGER NOT NULL,
-    ol_d_id        INTEGER NOT NULL,
-    ol_w_id        INTEGER NOT NULL,
-    ol_number      INTEGER NOT NULL,
-    ol_i_id        INTEGER,
-    ol_supply_w_id INTEGER,
-    ol_delivery_d  VARCHAR(32),
-    ol_quantity    INTEGER,
-    ol_amount      NUMERIC(6,2),
-    ol_dist_info   CHAR(24),
-    PRIMARY KEY (ol_w_id, ol_d_id, ol_o_id, ol_number)
-)
-WITH (orientation=column, enable_hstore_opt=on, clsm_mode=all)
-DISTRIBUTE BY HASH(ol_w_id);
-
-
-
-
-
-
-
-
-
-
-02_analyze_tables.sql：
--- LSM 约束：索引只能通过 PRIMARY KEY 创建，不支持单独 CREATE INDEX
--- 原二级索引已合并到各表的 PRIMARY KEY 中（见 01_create_tables.sql）
-
-ANALYZE warehouse;
-ANALYZE district;
-ANALYZE customer;
-ANALYZE history;
-ANALYZE item;
-ANALYZE stock;
-ANALYZE orders;
-ANALYZE new_order;
-ANALYZE order_line;
-
-
-
-
-
-
-
-03_load_data.sql：
-\set ON_ERROR_STOP on
-
-\echo 'Loading warehouse'
-\copy warehouse FROM './data/warehouse.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading district'
-\copy district FROM './data/district.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading customer'
-\copy customer FROM './data/customer.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading history'
-\copy history FROM './data/history.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading item'
-\copy item FROM './data/item.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading stock'
-\copy stock FROM './data/stock.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading orders'
-\copy orders FROM './data/order.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading new_order'
-\copy new_order FROM './data/new_order.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-\echo 'Loading order_line'
-\copy order_line FROM './data/order_line.csv' WITH (FORMAT csv, DELIMITER ',', NULL 'null');
-
-ANALYZE warehouse;
-ANALYZE district;
-ANALYZE customer;
-ANALYZE history;
-ANALYZE item;
-ANALYZE stock;
-ANALYZE orders;
-ANALYZE new_order;
-ANALYZE order_line;
-
-
-
-
-
-run_all.sh：
-#!/bin/bash
-#
-# TPC-C LSM Benchmark - Main Orchestration Script
-# Runs the complete benchmark suite
-#
-# Usage:
-#   ./run_all.sh           # Run benchmark (skip if data exists)
-#   ./run_all.sh --clean   # Clean all data/logs/results, then run
-#   ./run_all.sh -c        # Same as --clean
-
-set -e
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# ============ Parse arguments ============
-CLEAN_MODE=false
-
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --clean|-c)
-            CLEAN_MODE=true
-            shift
-            ;;
-        *)
-            echo "Unknown option: $1"
-            echo "Usage: $0 [--clean|-c]"
-            exit 1
-            ;;
-    esac
-done
-
-echo "=========================================="
-echo "TPC-C LSM Benchmark - Full Suite"
-echo "=========================================="
-echo ""
-
-# ============ Step 0: Cleanup (if requested) ============
-if [ "${CLEAN_MODE}" = true ]; then
-    echo "Step 0/5: Cleanup (--clean mode)"
-    echo "------------------------------------------"
-    "${SCRIPT_DIR}/cleanup.sh"
-    echo ""
-fi
-
-# ============ Step 1: Generate Data ============
-echo "Step 1/5: Data Generation"
-echo "------------------------------------------"
-if [ ! -d "${SCRIPT_DIR}/data" ] || [ -z "$(ls -A ${SCRIPT_DIR}/data 2>/dev/null)" ]; then
-    echo "Generating TPC-C data..."
-    python3 "${SCRIPT_DIR}/gen_data.py" 100
-else
-    echo "Data directory already exists, skipping data generation"
-fi
-echo ""
-
-# ============ Step 2: Setup + Concurrent Write/Delete/Merge Test ============
-echo "Step 2/5: Database Setup + Write/Delete/Merge Test"
-echo "------------------------------------------"
-"${SCRIPT_DIR}/run_setup.sh"
-echo ""
-
-# ============ Step 3: Query Point Lookups ============
-echo "Step 3/5: Query Point Lookups"
-echo "------------------------------------------"
-"${SCRIPT_DIR}/run_queries.sh"
-echo ""
-
-# ============ Step 4: Parse Results ============
-echo "Step 4/5: Results Analysis"
-echo "------------------------------------------"
-"${SCRIPT_DIR}/parse_results.sh"
-echo ""
-
-echo "=========================================="
-echo "Benchmark Suite Completed"
-echo "=========================================="
-
-
-
-
-
-
-
-
-run_setup.sh：
-#!/bin/bash
-#
-# TPC-C LSM Benchmark - Setup Script
-# 分两阶段：基础数据导入 + 实时并发入库测试
-#
-
-set -e
-
-# ============ 环境配置 ============
-export PG_ROOT="/data3/w00870088/projects/gaussdb_install/mppdb_temp_install"
-export PGDIR=$PG_ROOT
-export PGLIB=$PGDIR/lib
-export PATH=$PGDIR/bin:$PATH
-export LD_LIBRARY_PATH=$PGLIB:$LD_LIBRARY_PATH
-export PG_BASE_PORT=${PG_BASE_PORT:-50146}
-export PGPORT=$PG_BASE_PORT
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DB="lsm"
-
-# 并发写入参数（可通过环境变量覆盖）
-WRITE_CLIENTS=${WRITE_CLIENTS:-16}
-BATCHES_PER_CLIENT=${BATCHES_PER_CLIENT:-100}
-WAREHOUSES=${WAREHOUSES:-100}
-
-# ============ 切换到脚本目录（确保相对路径正确） ============
-cd "${SCRIPT_DIR}"
-
-# ============ 创建日志目录并设置 tee ============
-mkdir -p reports
-SETUP_LOG="${SCRIPT_DIR}/reports/setup.log"
-exec > >(tee -a "${SETUP_LOG}") 2>&1
-
-# ============ 检查数据目录 ============
-DATA_DIR="${SCRIPT_DIR}/data"
-if [ ! -d "${DATA_DIR}" ]; then
-    echo "ERROR: Data directory not found: ${DATA_DIR}"
-    echo "Please generate data first:"
-    echo "  python3 gen_data.py ${WAREHOUSES}"
-    echo "  or: ./gen_data.sh ${WAREHOUSES}"
-    exit 1
-fi
-
-echo "=========================================="
-echo "TPC-C LSM Benchmark - Setup"
-echo "=========================================="
-echo "Database: ${DB}"
-echo "Script dir: ${SCRIPT_DIR}"
-echo "Write clients: ${WRITE_CLIENTS}"
-echo "Batches per client: ${BATCHES_PER_CLIENT}"
-echo "Warehouses: ${WAREHOUSES}"
-echo ""
-
-# ============ Step 1: Create Tables ============
-echo "[1/5] Creating tables..."
-START_DDL=$(date +%s%N)
-DDL_OUTPUT=$(gsql -d "${DB}" -ar -f "${SCRIPT_DIR}/01_create_tables.sql" 2>&1)
-if echo "${DDL_OUTPUT}" | grep -qE "(^ERROR:|ERROR: |FATAL:)"; then
-    echo "ERROR: DDL failed:" >&2
-    echo "${DDL_OUTPUT}" | grep -E "(^ERROR:|ERROR: |FATAL:)" >&2
-    exit 1
-fi
-END_DDL=$(date +%s%N)
-DDL_MS=$(( (END_DDL - START_DDL) / 1000000 ))
-echo "  DDL completed in ${DDL_MS} ms"
-
-# ============ Step 2: Load Base Data (static tables) ============
-echo "[2/5] Loading base data (warehouse, district, customer, item, stock, history)..."
-START_LOAD=$(date +%s%N)
-LOAD_OUTPUT=$(gsql -d "${DB}" -ar -f "${SCRIPT_DIR}/03_load_data.sql" 2>&1)
-if echo "${LOAD_OUTPUT}" | grep -qE "(^ERROR:|ERROR: |FATAL:)"; then
-    echo "ERROR: Data loading failed:" >&2
-    echo "${LOAD_OUTPUT}" | grep -E "(^ERROR:|ERROR: |FATAL:)" >&2
-    exit 1
-fi
-END_LOAD=$(date +%s%N)
-LOAD_MS=$(( (END_LOAD - START_LOAD) / 1000000 ))
-echo "  Base data load completed in ${LOAD_MS} ms"
-
-# ============ Step 3: Analyze Tables ============
-echo "[3/5] Analyzing tables..."
-START_ANALYZE=$(date +%s%N)
-ANALYZE_OUTPUT=$(gsql -d "${DB}" -ar -f "${SCRIPT_DIR}/02_analyze_tables.sql" 2>&1)
-if echo "${ANALYZE_OUTPUT}" | grep -qE "(^ERROR:|ERROR: |FATAL:)"; then
-    echo "ERROR: ANALYZE failed:" >&2
-    echo "${ANALYZE_OUTPUT}" | grep -E "(^ERROR:|ERROR: |FATAL:)" >&2
-    exit 1
-fi
-END_ANALYZE=$(date +%s%N)
-ANALYZE_MS=$(( (END_ANALYZE - START_ANALYZE) / 1000000 ))
-echo "  ANALYZE completed in ${ANALYZE_MS} ms"
-
-# ============ Step 4: Real-time Concurrent Write Test ============
-echo "[4/5] Running real-time concurrent write test..."
-echo "  Generating workload for ${WRITE_CLIENTS} clients..."
-
-# 生成并发写入 workload
-WORKLOAD_OUTPUT=$("${SCRIPT_DIR}/gen_workload.sh" "${WRITE_CLIENTS}" "${BATCHES_PER_CLIENT}" "${WAREHOUSES}" 2>&1)
-if echo "${WORKLOAD_OUTPUT}" | grep -qE "(ERROR|FATAL|error|failed)"; then
-    echo "ERROR: Workload generation failed:" >&2
-    echo "${WORKLOAD_OUTPUT}" | grep -E "(ERROR|FATAL|error|failed)" >&2
-    exit 1
-fi
-
-echo "  Starting concurrent write test..."
-START_WRITE=$(date +%s%N)
-
-# 运行并发写入测试
-WRITE_OUTPUT=$("${SCRIPT_DIR}/run_tpcc_write.sh" "${WRITE_CLIENTS}" "${DB}" "${PGPORT:-50146}" 2>&1)
-if echo "${WRITE_OUTPUT}" | grep -qE "(ERROR|FATAL|error|failed)"; then
-    echo "ERROR: Write test failed:" >&2
-    echo "${WRITE_OUTPUT}" | grep -E "(ERROR|FATAL|error|failed)" >&2
-    exit 1
-fi
-
-END_WRITE=$(date +%s%N)
-WRITE_MS=$(( (END_WRITE - START_WRITE) / 1000000 ))
-
-# 计算吞吐
-TOTAL_BATCHES=$(( WRITE_CLIENTS * BATCHES_PER_CLIENT ))
-if [ ${WRITE_MS} -gt 0 ]; then
-    TPS=$(echo "scale=2; ${TOTAL_BATCHES} * 1000 / ${WRITE_MS}" | bc)
-else
-    TPS="N/A"
-fi
-
-echo "  Concurrent write test completed in ${WRITE_MS} ms"
-echo "  Total batches: ${TOTAL_BATCHES}"
-echo "  Throughput: ${TPS} batches/s"
-
-# ============ Step 5: Real-time Concurrent DELETE/UPDATE Test ============
-echo "[5/5] Running real-time concurrent DELETE/UPDATE test..."
-echo "  Generating DELETE/UPDATE workload for ${WRITE_CLIENTS} clients..."
-
-# 生成 DELETE/UPDATE workload
-DELETE_WORKLOAD_OUTPUT=$(python3 "${SCRIPT_DIR}/gen_workload_delete.py" "${WRITE_CLIENTS}" "${BATCHES_PER_CLIENT}" "${WAREHOUSES}" 2>&1)
-if echo "${DELETE_WORKLOAD_OUTPUT}" | grep -qE "(ERROR|FATAL|error|failed)"; then
-    echo "ERROR: DELETE workload generation failed:" >&2
-    echo "${DELETE_WORKLOAD_OUTPUT}" | grep -E "(ERROR|FATAL|error|failed)" >&2
-    exit 1
-fi
-
-echo "  Starting concurrent DELETE/UPDATE test..."
-START_DELETE=$(date +%s%N)
-
-# 运行并发 DELETE/UPDATE 测试
-DELETE_OUTPUT=$("${SCRIPT_DIR}/run_tpcc_delete.sh" "${WRITE_CLIENTS}" "${DB}" "${PGPORT:-50146}" 2>&1)
-if echo "${DELETE_OUTPUT}" | grep -qE "(ERROR|FATAL|error|failed)"; then
-    echo "ERROR: DELETE/UPDATE test failed:" >&2
-    echo "${DELETE_OUTPUT}" | grep -E "(ERROR|FATAL|error|failed)" >&2
-    exit 1
-fi
-
-END_DELETE=$(date +%s%N)
-DELETE_MS=$(( (END_DELETE - START_DELETE) / 1000000 ))
-
-# 计算吞吐 (each batch: DELETE 500 + UPDATE 300 + DELETE 200 = 1000 rows)
-TOTAL_DELETE_BATCHES=$(( WRITE_CLIENTS * BATCHES_PER_CLIENT ))
-if [ ${DELETE_MS} -gt 0 ]; then
-    DELETE_TPS=$(echo "scale=2; ${TOTAL_DELETE_BATCHES} * 1000 / ${DELETE_MS}" | bc)
-else
-    DELETE_TPS="N/A"
-fi
-
-echo "  Concurrent DELETE/UPDATE test completed in ${DELETE_MS} ms"
-echo "  Total batches: ${TOTAL_DELETE_BATCHES}"
-echo "  Throughput: ${DELETE_TPS} batches/s"
-echo "  (hstore_full_merge triggered after each batch)"
-
-# ============ Summary ============
-TOTAL_MS=$(( DDL_MS + LOAD_MS + ANALYZE_MS + WRITE_MS + DELETE_MS ))
-
-SUMMARY_FILE="${SCRIPT_DIR}/reports/setup_summary.txt"
-mkdir -p "${SCRIPT_DIR}/reports"
-
+obs_file_system.cpp：
+// Copyright (c) 2024 Huawei
+//
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/status.h"
+#include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/utilities/options_type.h"
+
+#include "access/obs/obs_am.h"
+#include "storage/dfs/dfs_connector.h"
+#include "access/rocksdb/obsfilesystem/obs_file_system.h"
+#include "access/rocksdb/obsfilesystem/obs_file_system_utils.h"
+#include "access/rocksdb/obsfilesystem/obs_fs_sequential_file.h"
+#include "access/rocksdb/obsfilesystem/obs_fs_writable_file.h"
+#include "access/rocksdb/obsfilesystem/obs_fs_random_access_file.h"
+#include "access/rocksdb/kvstore/kv_thread.h"
+
+namespace ROCKSDB_NAMESPACE {
+
+thread_local dfs::DFSConnector *ObsFileSystemImpl::m_obs_conn = nullptr;
+thread_local MemoryContext ObsFileSystemImpl::m_obs_ctx = NULL;
+thread_local MemoryContext ObsFileSystemImpl::m_temp_ctx = NULL;
+
+void set_thread_local_env()
 {
-echo "=========================================="
-echo "Setup Summary"
-echo "=========================================="
-echo "Database: ${DB}"
-echo "Write clients: ${WRITE_CLIENTS}"
-echo "Batches per client: ${BATCHES_PER_CLIENT}"
-echo "Warehouses: ${WAREHOUSES}"
-echo "------------------------------------------"
-echo "DDL (create tables):           ${DDL_MS} ms"
-echo "Base data loading (\\copy):      ${LOAD_MS} ms"
-echo "ANALYZE:                       ${ANALYZE_MS} ms"
-echo "Real-time concurrent writes:   ${WRITE_MS} ms"
-echo "  - Clients:                   ${WRITE_CLIENTS}"
-echo "  - Batches per client:        ${BATCHES_PER_CLIENT}"
-echo "  - Total batches:             ${TOTAL_BATCHES}"
-echo "  - Throughput:                ${TPS} batches/s"
-echo "Real-time concurrent DELETE:   ${DELETE_MS} ms"
-echo "  - Clients:                   ${WRITE_CLIENTS}"
-echo "  - Batches per client:        ${BATCHES_PER_CLIENT}"
-echo "  - Total batches:             ${TOTAL_DELETE_BATCHES}"
-echo "  - Throughput:                ${DELETE_TPS} batches/s"
-echo "  - (hstore_full_merge triggered after each batch)"
-echo "------------------------------------------"
-echo "Total end-to-end:              ${TOTAL_MS} ms"
-echo "=========================================="
-} | tee "${SUMMARY_FILE}"
-
-echo ""
-echo "Summary saved to: ${SUMMARY_FILE}"
-
-
-
-
-
-
-run_queries.sh：
-#!/bin/bash
-#
-# TPC-C LSM Benchmark - Query Runner
-# Supports both single-client and concurrent query testing
-#
-
-set -e
-
-export PG_ROOT="/data3/w00870088/projects/gaussdb_install/mppdb_temp_install"
-export PGDIR=$PG_ROOT
-export PGLIB=$PGDIR/lib
-export PATH=$PGDIR/bin:$PATH
-export LD_LIBRARY_PATH=$PGLIB:$LD_LIBRARY_PATH
-export PG_BASE_PORT=${PG_BASE_PORT:-50146}
-export PGPORT=$PG_BASE_PORT
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DB="lsm"
-WORKLOAD_DIR="${SCRIPT_DIR}/workload/query"
-LOG_DIR="${SCRIPT_DIR}/log/query"
-ITERATIONS=${ITERATIONS:-3}
-
-# Concurrent query parameters
-QUERY_CLIENTS=${QUERY_CLIENTS:-16}
-
-# Clean old query logs
-if [ -d "${LOG_DIR}" ]; then
-    rm -rf "${LOG_DIR}"
-fi
-mkdir -p "${LOG_DIR}"
-
-echo "=========================================="
-echo "TPC-C LSM Benchmark - Query Runner"
-echo "=========================================="
-echo "Database: ${DB}"
-echo "Query clients: ${QUERY_CLIENTS}"
-echo "Iterations per query: ${ITERATIONS}"
-echo "Workload dir: ${WORKLOAD_DIR}"
-echo "Log dir: ${LOG_DIR}"
-echo ""
-
-# Query files list
-QUERY_FILES=(
-    "04_query_point_lookup.sql"
-    "05_query_stock_level.sql"
-)
-
-# Verify workload files exist
-for qf in "${QUERY_FILES[@]}"; do
-    if [ ! -f "${WORKLOAD_DIR}/${qf}" ]; then
-        echo "ERROR: Missing query file: ${WORKLOAD_DIR}/${qf}"
-        exit 1
-    fi
-done
-
-# Function to extract SQL statements from a file
-extract_sql_statements() {
-    local sql_file="$1"
-    local temp_sqls=()
-    local current_sql=""
-
-    while IFS= read -r line || [ -n "$line" ]; do
-        # Skip comments and empty lines
-        [[ "$line" =~ ^[[:space:]]*-- ]] && continue
-        [[ -z "${line// /}" ]] && continue
-
-        current_sql+="$line"$'\n'
-
-        # Check if statement ends with semicolon
-        if [[ "$line" =~ \;[[:space:]]*$ ]]; then
-            temp_sqls+=("$current_sql")
-            current_sql=""
-        fi
-    done < "$sql_file"
-
-    echo "${#temp_sqls[@]}"
+    InitKVStoreThreadContext();
+    return;
 }
 
-# Function to run queries for a single client
-run_client_queries() {
-    local client_id=$1
-    local client_dir="${LOG_DIR}/client_${client_id}"
-    mkdir -p "$client_dir"
-
-    for qf in "${QUERY_FILES[@]}"; do
-        local base_name=$(basename "$qf" .sql)
-        local full_path="${WORKLOAD_DIR}/${qf}"
-
-        [ -f "$full_path" ] || continue
-
-        # Extract SQL statements
-        local sql_count=0
-        local current_sql=""
-        local stmt_index=0
-
-        while IFS= read -r line || [ -n "$line" ]; do
-            # Skip comments and empty lines
-            [[ "$line" =~ ^[[:space:]]*-- ]] && continue
-            [[ -z "${line// /}" ]] && continue
-
-            current_sql+="$line"$'\n'
-
-            # Check if statement ends with semicolon
-            if [[ "$line" =~ \;[[:space:]]*$ ]]; then
-                sql_count=$((sql_count + 1))
-
-                # Run iterations
-                for iter in $(seq 1 ${ITERATIONS}); do
-                    local output_file="${client_dir}/${base_name}_q${sql_count}_iter${iter}.log"
-
-                    {
-                        echo "SET enable_fast_query_shipping = off;"
-                        echo "EXPLAIN PERFORMANCE"
-                        echo "${current_sql}"
-                    } | gsql -d "${DB}" > "$output_file" 2>&1
-                done
-
-                current_sql=""
-            fi
-        done < "$full_path"
-    done
+ObsFileSystemImpl::ObsFileSystemImpl(
+    MemoryContext memctx, ObsOptions *obsOption, const std::shared_ptr<FileSystem> &base_fs)
+    : FileSystemWrapper(base_fs), m_shared_ctx(memctx)
+{
+    set_thread_local_env();
+    m_obs_opt = copyObsOptions(obsOption);
+    m_object_path_ = "/" + std::string(m_obs_opt->bucket) + "/" + std::string(m_obs_opt->prefix) + "/";
+    m_local_fs_ = base_fs;
+    m_disk_cache_ = enable_disk_cache;
 }
 
-# Main execution
-if [ ${QUERY_CLIENTS} -eq 1 ]; then
-    # Single client mode
-    echo "Running single client query test..."
-    START_TIME=$(date +%s%N)
+ObsFileSystemImpl::~ObsFileSystemImpl()
+{
+    m_local_fs_ = nullptr;
+}
+
+dfs::DFSConnector *ObsFileSystemImpl::GetObsConnector()
+{
+    if (m_obs_ctx == NULL) {
+        m_obs_ctx = AllocSetContextCreate(TopMemoryContext, "KV Obs Connector Memory Context",
+                                ALLOCSET_DEFAULT_MINSIZE,
+                                ALLOCSET_DEFAULT_INITSIZE,
+                                ALLOCSET_DEFAULT_MAXSIZE);
+    }
+
+    if (m_temp_ctx == NULL) {
+        m_temp_ctx = AllocSetContextCreate(TopMemoryContext, "KV Obs Temp Memory Context",
+                                ALLOCSET_DEFAULT_MINSIZE,
+                                ALLOCSET_DEFAULT_INITSIZE,
+                                ALLOCSET_DEFAULT_MAXSIZE);
+    }
+
+    if (m_obs_conn == nullptr) {
+        m_obs_conn = dfs::createConnector(m_temp_ctx, T_OBS_SERVER, m_obs_opt, m_obs_ctx);
+    }
+
+    return m_obs_conn;
+}
+
+void ObsFileSystemImpl::ResetKVObsTempMemoryContext()
+{
+    if (m_temp_ctx) {
+        MemoryContextReset(m_temp_ctx);
+    }
+}
+
+IOStatus ObsFileSystemImpl::NewSequentialFile(const std::string &fname, const FileOptions &file_opts,
+    std::unique_ptr<FSSequentialFile> *result, IODebugContext *dbg)
+{
+    set_thread_local_env();
+    AutoContextSwitch contextSwitcher(m_shared_ctx);
+
+    result->reset();
+    if (IsSstFile(fname) || (g_kvstore_rw_meta && IS_KVSTORE_META(fname))) {
+        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
+        ObsSequentialFileImpl *rfile = nullptr;
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            rfile = new ObsSequentialFileImpl(this, fname, cloud_file_name, file_opts);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] new ObsSequentialFileImpl failed, file=" + cloud_file_name,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        result->reset(rfile);
+        return rfile->status();
+    } else {
+        return m_local_fs_->NewSequentialFile(fname, file_opts, result, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::NewRandomAccessFile(const std::string &fname, const rocksdb::FileOptions &file_opts,
+    std::unique_ptr<FSRandomAccessFile> *result, rocksdb::IODebugContext *dbg)
+{
+    set_thread_local_env();
+    AutoContextSwitch contextSwitcher(m_shared_ctx);
+
+    result->reset();
+    if (IsSstFile(fname)) {
+        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
+        ObsRandomAccessFileImpl *rfile = nullptr;
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            rfile = new ObsRandomAccessFileImpl(this, fname, cloud_file_name, file_opts);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] new ObsRandomAccessFileImpl failed, file=" + cloud_file_name,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        result->reset(rfile);
+        return rfile->status();
+    } else {
+        return m_local_fs_->NewRandomAccessFile(fname, file_opts, result, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::NewWritableFile(const std::string &fname, const FileOptions &file_opts,
+    std::unique_ptr<FSWritableFile> *result, IODebugContext *dbg)
+{
+    set_thread_local_env();
+    AutoContextSwitch contextSwitcher(m_shared_ctx);
+
+    result->reset();
+    if (IsSstFile(fname) || (g_kvstore_rw_meta && IS_KVSTORE_META(fname))) {
+        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
+        ObsWritableFileImpl *wfile = nullptr;
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            wfile = new ObsWritableFileImpl(this, fname, cloud_file_name, file_opts);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] new ObsWritableFileImpl failed, file=" + cloud_file_name,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        result->reset(wfile);
+        return wfile->status();
+    } else {
+        return m_local_fs_->NewWritableFile(fname, file_opts, result, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::GetChildren(
+    const std::string &path, const IOOptions &io_opts, std::vector<std::string> *result, IODebugContext *dbg)
+{
+    set_thread_local_env();
+
+    result->clear();
+    IOStatus st;
+    // only meta/delta/cudesc/index dirs will go through obs_connector list
+    if (IsDirContainSstFile(path) || (g_kvstore_rw_meta && IsKvstoreDir(path))) {
+        std::string obs_path = m_object_path_ + GetPostPath(path);
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        // Fetch sst files from obs
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            List *fileList  = GetObsConnector()->listObjectsStat((char *)(obs_path.c_str()), obs_path.c_str());
+            if (list_length(fileList) > 0) {
+                ListCell *fl = nullptr;
+                foreach (fl, fileList) {
+                    SplitInfo *splitinfo = (SplitInfo *)lfirst(fl);
+                    result->push_back(splitinfo->filePath);
+                }
+            }
+        }
+        PG_CATCH();
+        {
+            ResetKVObsTempMemoryContext();
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call obs connector listObjectsStat failed, path=" + obs_path,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+        ResetKVObsTempMemoryContext();
+    } else {
+        // Fetch files from the local directory
+        std::vector<std::string> local_files;
+        st = m_local_fs_->GetChildren(path, io_opts, &local_files, dbg);
+        if (!st.ok()) {
+            ereport("GS_190200230", LOG, (errmodule(MOD_KV_STORE),
+                errmsg("WARNING: [%s] GetChildren: no files exist in this local dir %s", Name(), path.c_str())));
+            return st;
+        }
+        for (auto const& value : local_files) {
+            result->push_back(value);
+        }
+    }
+
+    return IOStatus::OK();
+}
+
+IOStatus ObsFileSystemImpl::DeleteDir(const std::string &fname, const IOOptions &options, IODebugContext *dbg)
+{
+    int ret;
+    if (g_kvstore_rw_meta && IsKvstoreDir(fname)) {
+        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            ret = GetObsConnector()->deleteFile(cloud_file_name.c_str(), 1);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            ResetKVObsTempMemoryContext();
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call deleteFile(OBS) failed");
+        }
+        PG_END_TRY();
+        ResetKVObsTempMemoryContext();
+
+        if (ret == 0) {
+            return IOStatus::OK();
+        } else {
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Delete file on OBS failed");
+        }
+    } else {
+        return m_local_fs_->DeleteDir(fname, options, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::DeleteFile(const std::string &fname, const IOOptions &options, IODebugContext *dbg)
+{
+    set_thread_local_env();
+
+    int ret;
+    if (IsSstFile(fname) || (g_kvstore_rw_meta && IsKvstoreDir(fname))) {
+        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            ret = GetObsConnector()->deleteFile(cloud_file_name.c_str(), 0);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            ResetKVObsTempMemoryContext();
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call deleteFile(OBS) failed, file=" + cloud_file_name,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+        ResetKVObsTempMemoryContext();
+
+        if (m_local_fs_->FileExists(fname, options, dbg).ok()) {
+            if (!m_local_fs_->DeleteFile(fname, options, dbg).ok()) {
+                return IOStatus::OBSIOError("[ObsFileSystemImpl] Delete local file failed");
+            }
+        }
+        if (ret == 0) {
+            return IOStatus::OK();
+        } else {
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Delete file on OBS failed");
+        }
+    } else {
+        return m_local_fs_->DeleteFile(fname, options, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::GetFileSize(
+    const std::string &fname, const IOOptions &options, uint64_t *size, IODebugContext *dbg)
+{
+    set_thread_local_env();
+
+    *size = 0L;
+    if (IsSstFile(fname) || (g_kvstore_rw_meta && IS_KVSTORE_META(fname))) {
+        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            *size = (uint64_t)GetObsConnector()->getFileSize(cloud_file_name.c_str());
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            ResetKVObsTempMemoryContext();
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call getFileSize(OBS) failed, file=" + cloud_file_name,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+        ResetKVObsTempMemoryContext();
+
+        return IOStatus::OK();
+    } else {
+        return m_local_fs_->GetFileSize(fname, options, size, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::GetFileModificationTime(
+    const std::string &fname, const IOOptions &options, uint64_t *time, IODebugContext *dbg)
+{
+    *time = 0;
+    if (IsSstFile(fname)) {
+        if (m_local_fs_->FileExists(fname, options, dbg).ok()) {
+            return m_local_fs_->GetFileModificationTime(fname, options, time, dbg);
+        } else {
+            /*OBSConnector::getLastModifyTime OBS_NOT_IMPLEMENT*/
+            return IOStatus::NotSupported("[ObsFileSystemImpl] GetFileModificationTime is not supported on OBS");
+        }
+    } else {
+        return m_local_fs_->GetFileModificationTime(fname, options, time, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::RenameFile(
+    const std::string &src_name, const std::string &target_name, const IOOptions &options, IODebugContext *dbg)
+{
+    set_thread_local_env();
+
+    if (IsSstFile(src_name)) {
+        std::string src_obs_path = m_object_path_ + GetSubPath(src_name);
+        std::string target_obs_path = m_object_path_ + GetSubPath(target_name);
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        int ret = 0;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            ret = GetObsConnector()->rename(src_obs_path.c_str(), target_obs_path.c_str());
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            ResetKVObsTempMemoryContext();
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call rename(OBS) failed, src=" + src_obs_path +
+                                         ", dst=" + target_obs_path,
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+        ResetKVObsTempMemoryContext();
+
+        if (ret != 0) {
+            return IOStatus::OBSIOError("[ObsFileSystemImpl] RenameFile failed on OBS");
+        }
+        return IOStatus::OK();
+    } else {
+        return m_local_fs_->RenameFile(src_name, target_name, options, dbg);
+    }
+}
+
+IOStatus ObsFileSystemImpl::LinkFile(
+    const std::string &src_name, const std::string &target_name, const IOOptions &options, IODebugContext *dbg)
+{
+    // temparily not support link files on obs
+    return IOStatus::NotSupported("[ObsFileSystemImpl] LinkFile is not supported for ObsFileSystem");
+}
+
+IOStatus ObsFileSystemImpl::LockFile(
+    const std::string &f, const IOOptions &options, FileLock **lock, IODebugContext *dbg)
+{
+    // temparily not support lock files on obs
+    *lock = nullptr;
+    return IOStatus::OK();
+}
+
+IOStatus ObsFileSystemImpl::UnlockFile(FileLock *l, const IOOptions &options, IODebugContext *dbg)
+{
+    return IOStatus::OK();
+}
+
+}  // namespace ROCKSDB_NAMESPACE
+
+
+
+
+
+
+
+obs_fs_random_access_file.cpp：
+// Copyright (c) 2024 Huawei
+//
+#include "rocksdb/env.h"
+#include "rocksdb/status.h"
+#include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/utilities/options_type.h"
+#include "access/rocksdb/obsfilesystem/obs_fs_random_access_file.h"
+#include "../../../access/dfs/orc/OrcObsFile.h"
+
+namespace ROCKSDB_NAMESPACE {
+
+ObsRandomAccessFileImpl::ObsRandomAccessFileImpl(ObsFileSystemImpl *obs_fs, const std::string &local_fname,
+    const std::string &cloud_fname, const FileOptions &file_opts)
+    : m_obs_fs(obs_fs), m_shared_ctx_(obs_fs->m_shared_ctx), cloud_fname_(cloud_fname)
+{
+    AutoContextSwitch contextSwitcher(m_shared_ctx_);
+    m_handler = CreateObsReadWriteHandlerForQuery(m_obs_fs->m_obs_opt);
+    m_reader_state = (dfs::reader::ReaderState *)MemoryContextAlloc(m_shared_ctx_, sizeof(dfs::reader::ReaderState));
+    auto *scanState = (ScanState *)MemoryContextAlloc(m_shared_ctx_, sizeof(ScanState));
+    scanState->ss_currentRelation = (Relation)MemoryContextAlloc(m_shared_ctx_, sizeof(RelationData));
+    auto *split = (SplitInfo *)MemoryContextAlloc(m_shared_ctx_, sizeof(SplitInfo));
+    m_reader_state->scanstate = scanState;
+    m_reader_state->currentSplit = split;
+    m_reader_state->currentSplit->eTag = nullptr;
+    m_reader_state->currentFileSize = FILE_SIZE_UNKNOWN;
+    m_reader_state->currentSplit->filePath = const_cast<char *>(cloud_fname_.c_str());
+}
+
+ObsRandomAccessFileImpl::~ObsRandomAccessFileImpl()
+{
+    m_perThreadInStream.clear();
+    DestroyObsReadWriteHandler(m_handler, false);
+    if (m_reader_state) {
+        pfree_ext(m_reader_state->currentSplit);
+        pfree_ext(m_reader_state->scanstate->ss_currentRelation);
+        pfree_ext(m_reader_state->scanstate);
+        pfree_ext(m_reader_state);
+    }
+}
+
+void set_thread_local_env();
+
+IOStatus ObsRandomAccessFileImpl::GetReadStream(dfs::GSInputStream *&inStream, const IOOptions &opts) const
+{
+    set_thread_local_env();
+    DFS_UNIQUE_PTR<dfs::GSInputStream> in_stream_ptr = nullptr;
+    std::unique_lock<std::mutex> lock(m_mutex);
+    ThreadId cur_tid = pthread_self();
+    int saveInterruptHoldoffCount = InterruptHoldoffCount;
+    if (m_perThreadInStream.find(cur_tid) == m_perThreadInStream.end()) {
+        // release lock
+        lock.unlock();
+        // create
+        PG_TRY();
+        {
+            Assert(AIO_SCHEDULER_PROVISIONED);
+            dfs::VFileInputStream *inputstream = nullptr;
+            inputstream = new dfs::VFileInputStream(m_reader_state, true);
+            inputstream->Init(InvalidOid, cloud_fname_.c_str(), m_reader_state->currentFileSize,
+                m_obs_fs->m_disk_cache_, true, m_handler, RelFileNode{}, 
+                InvalidFileId, 0, true, nullptr, opts.disk_cache_priority);
+            in_stream_ptr = DFS_UNIQUE_PTR<dfs::GSInputStream>(inputstream);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsRandomAccessFileImpl::Read] GSInputStream failed, file " + cloud_fname_, GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        lock.lock();
+        m_perThreadInStream[cur_tid] = std::move(in_stream_ptr);
+        inStream = m_perThreadInStream[cur_tid].get();
+    } else {
+        // use it directly
+        inStream =  m_perThreadInStream[cur_tid].get();
+    }
+
+    return IOStatus::OK();
+}
+
+IOStatus ObsRandomAccessFileImpl::Read(
+    uint64_t offset, size_t n, const IOOptions &opts, Slice *result, char *scratch, IODebugContext *dbg) const
+{
+    dfs::GSInputStream *inStream = nullptr;
+    IOStatus status = GetReadStream(inStream, opts);
+    if (status != IOStatus::OK()) {
+        return status;
+    }
+
+    new_ereport("GS_103202995", DEBUG2, (errmodule(MOD_HSTORE), errcode(ERRCODE_SUCCESSFUL_COMPLETION),
+        errmsg("ObsRandomAccessFileImpl:read obs offset:%lu, length:%lu bytes on file %s", offset, n, cloud_fname_.c_str())));
+    int saveInterruptHoldoffCount = InterruptHoldoffCount;
+    Assert(inStream);
+    int64_t read_size = 0;
+    PG_TRY();
+    {
+        NO_PRINT_ERROR_LOG();
+        read_size = inStream->readRetSize(scratch, (uint64_t)n, offset, true, CLOSE_VERSION_CHECK);
+    }
+    PG_CATCH();
+    {
+        InterruptHoldoffCount = saveInterruptHoldoffCount;
+        return IOStatus::OBSIOError("[ObsRandomAccessFileImpl::Read] readRetSize failed, file " + cloud_fname_ +
+                                     " offset " + std::to_string(offset) + " length " + std::to_string(n),
+                                    GetExceptionMsg());
+    }
+    PG_END_TRY();
+
+    *result = Slice(scratch, (uint64_t)Min((int64_t)n, read_size));
+    return IOStatus::OK();
+}
+
+IOStatus ObsRandomAccessFileImpl::MultiRead(
+    FSReadRequest *reqs, size_t num_reqs, const IOOptions &options, IODebugContext *dbg)
+{
+    return IOStatus::NotSupported("[ObsRandomAccessFileImpl] MultiRead is not supported");
+}
+
+IOStatus ObsRandomAccessFileImpl::Prefetch(uint64_t offset, size_t n, const IOOptions &opts, IODebugContext *dbg)
+{
+    return IOStatus::NotSupported("[ObsRandomAccessFileImpl] Prefetch is not supported");
+}
+
+size_t ObsRandomAccessFileImpl::GetUniqueId(char *id, size_t max_size) const
+{
+    return 0;
+}
+
+}  // namespace ROCKSDB_NAMESPACE
+
+
+
+
+
+
+
+obs_fs_sequential_access_file.cpp：
+#include "rocksdb/env.h"
+#include "rocksdb/status.h"
+#include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/utilities/options_type.h"
+#include "access/rocksdb/obsfilesystem/obs_fs_sequential_file.h"
+#include "../../../access/dfs/orc/OrcObsFile.h"
+
+namespace ROCKSDB_NAMESPACE {
+ObsSequentialFileImpl::ObsSequentialFileImpl(
+    ObsFileSystemImpl *fs, const std::string &local_fname, const std::string &cloud_fname, const FileOptions &file_opts)
+    : m_obs_fs(fs), m_shared_ctx_(fs->m_shared_ctx), cloud_fname_(cloud_fname)
+{
+    AutoContextSwitch contextSwitcher(m_shared_ctx_);
+    m_handler = CreateObsReadWriteHandlerForQuery(m_obs_fs->m_obs_opt);
+    m_reader_state = (dfs::reader::ReaderState *)MemoryContextAlloc(m_shared_ctx_, sizeof(dfs::reader::ReaderState));
+    auto *scanState = (ScanState *)MemoryContextAlloc(m_shared_ctx_, sizeof(ScanState));
+    auto *split = (SplitInfo *)MemoryContextAlloc(m_shared_ctx_, sizeof(SplitInfo));
+    m_reader_state->scanstate = scanState;
+    m_reader_state->currentSplit = split;
+    m_reader_state->currentSplit->eTag = nullptr;
+    m_reader_state->currentFileSize = FILE_SIZE_UNKNOWN;
+    m_reader_state->currentSplit->filePath = const_cast<char *>(cloud_fname_.c_str());
+    Assert(AIO_SCHEDULER_PROVISIONED);
+    dfs::VFileInputStream *inputstream = nullptr;
+    bool meetException = false;
+
+    try {
+        inputstream = new dfs::VFileInputStream(m_reader_state);
+    } catch(...) {
+        meetException = true;
+    }
+
+    if (!inputstream || meetException) {
+        ereport("GS_190200234", ERROR, (errcode(MOD_KV_STORE),
+            errmsg("ERROR: Something abnormal happened in new VFileInputStream for file %s", cloud_fname_.c_str())));
+    }
+    inputstream->Init(InvalidOid, cloud_fname_.c_str(), m_reader_state->currentFileSize,
+        m_obs_fs->m_disk_cache_, true, m_handler, RelFileNode{}, InvalidFileId, 0, true);
+    m_in_stream = DFS_UNIQUE_PTR<dfs::GSInputStream>(inputstream);
+}
+
+ObsSequentialFileImpl::~ObsSequentialFileImpl()
+{
+    DestroyObsReadWriteHandler(m_handler, false);
+    if (m_reader_state) {
+        pfree_ext(m_reader_state->currentSplit);
+        pfree_ext(m_reader_state->scanstate);
+        pfree_ext(m_reader_state);
+    }
+}
+
+void set_thread_local_env();
+
+IOStatus ObsSequentialFileImpl::Read(size_t n, const IOOptions &opts, Slice *result, char *scratch, IODebugContext *)
+{
+    set_thread_local_env();
+    int64_t read_size = 0;
+    int saveInterruptHoldoffCount = InterruptHoldoffCount;
+    PG_TRY();
+    {
+        NO_PRINT_ERROR_LOG();
+        read_size = m_in_stream->readRetSize(scratch, (uint64_t)n, 0, true, CLOSE_VERSION_CHECK);
+    }
+    PG_CATCH();
+    {
+        InterruptHoldoffCount = saveInterruptHoldoffCount;
+        return IOStatus::OBSIOError("[ObsSequentialFileImpl::Read] VFileInputStream readRetSize failed, file " +
+                                     cloud_fname_ + " length " + std::to_string(n),
+                                    GetExceptionMsg());
+    }
+    PG_END_TRY();
+
+    *result = Slice(scratch, (uint64_t)read_size);
+    return IOStatus::OK();
+}
+
+IOStatus ObsSequentialFileImpl::PositionedRead(
+    uint64_t offset, size_t n, const IOOptions &, Slice *result, char *scratch, IODebugContext *)
+{
+    return IOStatus::NotSupported("[ObsSequentialFileImpl] PositionedRead is not supported");
+}
+
+IOStatus ObsSequentialFileImpl::Skip(uint64_t n)
+{
+    return IOStatus::NotSupported("[ObsSequentialFileImpl] Skip is not supported");
+}
+
+IOStatus ObsSequentialFileImpl::InvalidateCache(size_t offset, size_t length)
+{
+    return IOStatus::NotSupported("[ObsSequentialFileImpl] InvalidateCache is not supported");
+}
+
+}  // namespace ROCKSDB_NAMESPACE
+
+
+
+
+
+
+
+
+
+
+obs_fs_writable_file.cpp：
+#include "access/obs/obs_am.h"
+#include "access/rocksdb/obsfilesystem/obs_fs_writable_file.h"
+#include "../../../storage/dfs/obs/obs_connector.h"
+#include "../../../access/dfs/orc/OrcObsFile.h"
+#include "utils/error/elog_exception.h"
+
+namespace ROCKSDB_NAMESPACE {
+ObsWritableFileImpl::ObsWritableFileImpl(
+    ObsFileSystemImpl *fs, const std::string &local_fname, const std::string &cloud_fname, const FileOptions &file_opts)
+    : m_obs_fs(fs), m_shared_ctx_(fs->m_shared_ctx), local_fname_(local_fname), cloud_fname_(cloud_fname)
+{
+    IODebugContext *dbg = nullptr;
+    local_fs_ = m_obs_fs->GetLocalFileSystem();
+    m_use_filecache = false;
+    if (m_use_filecache) {
+        status_ = local_fs_->NewWritableFile(local_fname_, file_opts, &local_file_, dbg);
+    } else {
+        AutoContextSwitch contextSwitcher(m_shared_ctx_);
+        m_handler = CreateObsReadWriteHandlerForQuery(m_obs_fs->m_obs_opt);
+        m_writer_state = (dfs::writer::WriterState*)MemoryContextAllocZero(m_shared_ctx_, sizeof(dfs::writer::WriterState));
+        m_writer_state->fileMaxSize = MAX_FILE_SIZE;
+        Assert(AIO_SCHEDULER_PROVISIONED);
+        dfs::VFileOutputStream *outputstream = nullptr;
+        bool meetException = false;
+        try {
+            outputstream = new dfs::VFileOutputStream(m_writer_state);
+        } catch (...) {
+            meetException = true;
+        }
+
+        if (!outputstream || meetException) {
+            ereport("GS_190200240", ERROR, (errcode(MOD_KV_STORE),
+                errmsg("ERROR: Something abnormal happened in new VFileOutputStream for file %s", cloud_fname_.c_str())));
+        }
+        outputstream->Init(InvalidOid, cloud_fname_.c_str(), true, aio::NO_WRITE, true, nullptr, m_handler);
+        m_out_stream = DFS_UNIQUE_PTR<dfs::GSOutputStream>(outputstream);
+    }
+}
+
+ObsWritableFileImpl::~ObsWritableFileImpl()
+{
+    Assert(local_file_ == nullptr && m_out_stream == nullptr);
+    if (!m_use_filecache) {
+        DestroyObsReadWriteHandler(m_handler, false);
+        if (m_writer_state != nullptr) {
+            pfree_ext(m_writer_state);
+        }
+    }
+}
+
+IOStatus ObsWritableFileImpl::Append(const Slice &data, const IOOptions &opts, IODebugContext *dbg)
+{
+    if (m_use_filecache) {
+        return local_file_->Append(data, opts, dbg);
+    } else {
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            m_out_stream->Write(data.data(), data.size());
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsWritableFileImpl::Append] VFileOutputStream of file " + cloud_fname_ +
+                                         " Write failed",
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        file_size_ += data.size();
+        return IOStatus::OK();
+    }
+}
+
+IOStatus ObsWritableFileImpl::PositionedAppend(
+    const Slice &data, uint64_t offset, const IOOptions &opts, IODebugContext *dbg)
+{
+    if (m_use_filecache) {
+        return local_file_->PositionedAppend(data, offset, opts, dbg);
+    } else {
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            m_out_stream->Write(data.data(), data.size());
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsWritableFileImpl::PositionedAppend] VFileOutputStream of file " +
+                                         cloud_fname_ + " Write offset " + std::to_string(offset) + " failed",
+                                        GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        file_size_ += data.size();
+        return IOStatus::OK();
+    }
+}
+
+IOStatus ObsWritableFileImpl::Truncate(uint64_t size, const IOOptions &opts, IODebugContext *dbg)
+{
+    if (local_file_ != nullptr) {
+        IOStatus status = local_file_->Truncate(size, opts, dbg);
+        if (!status.ok()) {
+            return status;
+        }
+    }
+
+    if (m_handler != nullptr) {
+        char *bucket = nullptr;
+        char *prefix = nullptr;
+        int saveInterruptHoldoffCount = InterruptHoldoffCount;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            FetchUrlPropertiesForQuery(cloud_fname_.c_str(), &bucket, &prefix);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsWritableFileImpl::Truncate] " + cloud_fname_ + " FetchUrlPropertiesForQuery failed", GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        m_handler->m_option.bucket_options.bucket_name = bucket;
+        m_handler->m_object_info.key = prefix;
+        size_t ret = 0;
+        PG_TRY();
+        {
+            NO_PRINT_ERROR_LOG();
+            Assert(AIO_SCHEDULER_PROVISIONED);
+            ret = aio::ObsFileSystem::TruncateFile(m_handler, m_handler->m_object_info.key, size, ERROR);
+        }
+        PG_CATCH();
+        {
+            InterruptHoldoffCount = saveInterruptHoldoffCount;
+            return IOStatus::OBSIOError("[ObsWritableFileImpl::Truncate] Call TruncateFile or TruncateObsFile " + cloud_fname_ + " failed", GetExceptionMsg());
+        }
+        PG_END_TRY();
+
+        pfree_ext(bucket);
+        pfree_ext(prefix);
+        if (unlikely(ret != 0 && size > 0)) {
+            if (g_mainExceptionRecursionDepth > 4) {
+                ereport("GS_190040002", WARNING, (errcode(MOD_KV_STORE), errmsg("WARNING: Something abnormal happened in ObsWritableFileImpl Truncate for file %s", cloud_fname_.c_str())));
+            } else {
+                return IOStatus::OBSIOError("[ObsWritableFileImpl] Truncate " + cloud_fname_ + " failed");
+            }
+        }
+    }
+    return IOStatus::OK();
+}
+IOStatus ObsWritableFileImpl::Close(const IOOptions &opts, IODebugContext *dbg)
+{
+    if (local_file_ == nullptr && m_out_stream == nullptr) {  // already closed
+        return status_;
+    }
+    assert(status_.ok());
+
+    if (m_use_filecache) {
+        // close local file
+        IOStatus status = local_file_->Close(opts, dbg);
+        local_file_.reset();
+        // todo: upload local file to obs
+        return status;
+    } else {
+        m_out_stream->Close();
+        m_out_stream.reset();
+        return IOStatus::OK();
+    }
+}
+
+// Sync a file to stable storage
+IOStatus ObsWritableFileImpl::Sync(const IOOptions &opts, IODebugContext *dbg)
+{
+    if (local_file_ == nullptr) {
+        return status_;
+    }
+    assert(status_.ok());
+    if (m_use_filecache) {
+        // sync local file
+        return local_file_->Sync(opts, dbg);
+    } 
+    return IOStatus::OK();
+}
+
+}  // namespace ROCKSDB_NAMESPACE
 
-    run_client_queries 1
 
-    END_TIME=$(date +%s%N)
-    ELAPSED_MS=$(( (END_TIME - START_TIME) / 1000000 ))
 
-    echo "Single client completed in ${ELAPSED_MS} ms"
-    echo "Logs saved to: ${LOG_DIR}/client_1/"
-else
-    # Concurrent mode
-    echo "Starting ${QUERY_CLIENTS} concurrent clients..."
-    START_TIME=$(date +%s%N)
 
-    pids=""
-    for i in $(seq 1 ${QUERY_CLIENTS}); do
-        run_client_queries $i &
-        pids="$pids $!"
-    done
 
-    # Wait for all clients
-    failed=0
-    for pid in $pids; do
-        if ! wait $pid; then
-            failed=$((failed + 1))
-        fi
-    done
 
-    END_TIME=$(date +%s%N)
-    ELAPSED_MS=$(( (END_TIME - START_TIME) / 1000000 ))
 
-    echo "======================================"
-    echo "Concurrent query test completed."
-    echo "Total clients     : ${QUERY_CLIENTS}"
-    echo "Failed clients    : ${failed}"
-    echo "Elapsed time      : ${ELAPSED_MS} ms"
-    echo "Logs saved to     : ${LOG_DIR}/"
-    echo "======================================"
-fi
 
-echo "=========================================="
-echo "Query benchmark completed."
-echo "=========================================="
 
 
 
 
 
-
-
-
-
-
-
-
-
-
-run_hstore_merge.sh：
-#!/bin/bash
-set -e
-
-# ============ 环境配置 ============
-export PG_ROOT="/data3/w00870088/projects/gaussdb_install/mppdb_temp_install"
-export PGDIR=$PG_ROOT
-export PGLIB=$PGDIR/lib
-export PATH=$PGDIR/bin:$PATH
-export LD_LIBRARY_PATH=$PGLIB:$LD_LIBRARY_PATH
-export PG_BASE_PORT=${PG_BASE_PORT:-50146}
-export PGPORT=$PG_BASE_PORT
-
-DB=${1:-lsm}
-PORT=${2:-${PG_BASE_PORT}}
-
-echo "======================================"
-echo "Triggering hstore_full_merge on all tables"
-echo "======================================"
-echo "db=${DB}, port=${PORT}"
-echo ""
-
-# 9 张 TPC-C 表
-TABLES=(
-    "warehouse"
-    "district"
-    "customer"
-    "history"
-    "item"
-    "stock"
-    "orders"
-    "new_order"
-    "order_line"
-)
-
-echo "Starting concurrent hstore_full_merge for ${#TABLES[@]} tables..."
-
-pids=""
-start_ts=$(date +%s%N)
-
-for table in "${TABLES[@]}"; do
-    echo "  Triggering: ${table}"
-    gsql -d "${DB}" -p "${PORT}" -c "SELECT hstore_full_merge('${table}');" > /dev/null 2>&1 &
-    pids="${pids} $!"
-done
-
-failed=0
-for pid in ${pids}; do
-    if ! wait "${pid}"; then
-        failed=$((failed + 1))
-    fi
-done
-
-end_ts=$(date +%s%N)
-elapsed_ms=$(( (end_ts - start_ts) / 1000000 ))
-
-echo ""
-echo "======================================"
-echo "hstore_full_merge completed"
-echo "  Tables: ${#TABLES[@]}"
-echo "  Elapsed: ${elapsed_ms} ms"
-echo "  Failed: ${failed}"
-echo "======================================"
-
-if [ "${failed}" -ne 0 ]; then
-    exit 1
-fi
-
-
-
-
-
-
-
-run_tpcc_delete.sh：
-#!/bin/bash
-set -e
-
-# ============ 环境配置 ============
-export PG_ROOT="/data3/w00870088/projects/gaussdb_install/mppdb_temp_install"
-export PGDIR=$PG_ROOT
-export PGLIB=$PGDIR/lib
-export PATH=$PGDIR/bin:$PATH
-export LD_LIBRARY_PATH=$PGLIB:$LD_LIBRARY_PATH
-export PG_BASE_PORT=${PG_BASE_PORT:-50146}
-export PGPORT=$PG_BASE_PORT
-
-CLIENTS=${1:-32}
-DB=${2:-lsm}
-PORT=${3:-${PG_BASE_PORT}}
-
-WORKLOAD_DIR="workload/delete"
-LOG_DIR="log/delete"
-
-mkdir -p "${LOG_DIR}"
-
-echo "Starting ${CLIENTS} gsql clients for DELETE/UPDATE workload..."
-echo "db=${DB}, port=${PORT}"
-
-pids=""
-
-start_ts=$(date +%s)
-
-for i in $(seq 1 "${CLIENTS}"); do
-    sql="${WORKLOAD_DIR}/client_${i}.sql"
-    log="${LOG_DIR}/client_${i}.log"
-
-    if [ ! -f "${sql}" ]; then
-        echo "ERROR: missing ${sql}"
-        exit 1
-    fi
-
-    gsql \
-        -d "${DB}" \
-        -p "${PORT}" \
-        -f "${sql}" \
-        > "${log}" 2>&1 &
-
-    pid=$!
-    pids="${pids} ${pid}"
-    echo "client ${i}: pid=${pid}"
-done
-
-failed=0
-
-for pid in ${pids}; do
-    if ! wait "${pid}"; then
-        failed=$((failed + 1))
-    fi
-done
-
-end_ts=$(date +%s)
-elapsed=$((end_ts - start_ts))
-
-echo "======================================"
-echo "All DELETE/UPDATE clients finished."
-echo "Elapsed seconds : ${elapsed}"
-echo "Failed clients  : ${failed}"
-echo "Logs            : ${LOG_DIR}/"
-echo "======================================"
-
-if [ "${failed}" -ne 0 ]; then
-    exit 1
-fi
-
-
-
-
-
-
-
-
-run_tpcc_write.sh：
-#!/bin/bash
-set -e
-
-# ============ 环境配置 ============
-export PG_ROOT="/data3/w00870088/projects/gaussdb_install/mppdb_temp_install"
-export PGDIR=$PG_ROOT
-export PGLIB=$PGDIR/lib
-export PATH=$PGDIR/bin:$PATH
-export LD_LIBRARY_PATH=$PGLIB:$LD_LIBRARY_PATH
-export PG_BASE_PORT=${PG_BASE_PORT:-50146}
-export PGPORT=$PG_BASE_PORT
-
-CLIENTS=${1:-32}
-DB=${2:-lsm}
-PORT=${3:-${PG_BASE_PORT}}
-
-WORKLOAD_DIR="workload/insert"
-LOG_DIR="log/insert"
-
-mkdir -p "${LOG_DIR}"
-
-echo "Starting ${CLIENTS} gsql clients for INSERT workload..."
-echo "db=${DB}, port=${PORT}"
-
-pids=""
-
-start_ts=$(date +%s)
-
-for i in $(seq 1 "${CLIENTS}"); do
-    sql="${WORKLOAD_DIR}/client_${i}.sql"
-    log="${LOG_DIR}/client_${i}.log"
-
-    if [ ! -f "${sql}" ]; then
-        echo "ERROR: missing ${sql}"
-        exit 1
-    fi
-
-    gsql \
-        -d "${DB}" \
-        -p "${PORT}" \
-        -f "${sql}" \
-        > "${log}" 2>&1 &
-
-    pid=$!
-    pids="${pids} ${pid}"
-    echo "client ${i}: pid=${pid}"
-done
-
-failed=0
-
-for pid in ${pids}; do
-    if ! wait "${pid}"; then
-        failed=$((failed + 1))
-    fi
-done
-
-end_ts=$(date +%s)
-elapsed=$((end_ts - start_ts))
-
-echo "======================================"
-echo "All clients finished."
-echo "Elapsed seconds : ${elapsed}"
-echo "Failed clients  : ${failed}"
-echo "Logs            : ${LOG_DIR}/"
-echo "======================================"
-
-if [ "${failed}" -ne 0 ]; then
-    exit 1
-fi
-
-
-
-
-
-
-
-gen_workload_delete.py：
-#!/usr/bin/env python3
-"""
-TPC-C LSM Benchmark - Delete/Update Workload Generator (Batch Mode)
-Generates batch DELETE/UPDATE workload targeting rows written by gen_workload.py.
-
-Usage: python3 gen_workload_delete.py [clients] [batches_per_client] [warehouses]
-
-Each batch = one transaction containing:
-  - Batch DELETE: 500 rows from order_line
-  - Batch UPDATE: 300 rows in orders
-  - Batch DELETE: 200 rows from new_order
-"""
-
-import os
-import sys
-import random
-
-def main():
-    clients = int(sys.argv[1]) if len(sys.argv) > 1 else 16
-    batches_per_client = int(sys.argv[2]) if len(sys.argv) > 2 else 100
-    warehouses = int(sys.argv[3]) if len(sys.argv) > 3 else 100
-
-    DELETE_BATCH = 500    # 每次 DELETE 行数 (order_line)
-    UPDATE_BATCH = 300    # 每次 UPDATE 行数 (orders)
-    DELETE_BATCH2 = 200   # 每次 DELETE 行数 (new_order)
-
-    out_dir = os.path.join("workload", "delete")
-    # Clean old workload files to avoid stale data from previous runs
-    if os.path.exists(out_dir):
-        import shutil
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir)
-
-    print(f"Generating batch DELETE/UPDATE workload...")
-    print(f"  clients={clients}")
-    print(f"  batches_per_client={batches_per_client}")
-    print(f"  warehouses={warehouses}")
-    print(f"  DELETE order_line={DELETE_BATCH}, UPDATE orders={UPDATE_BATCH}, DELETE new_order={DELETE_BATCH2}")
-
-    for c in range(1, clients + 1):
-        fpath = os.path.join(out_dir, f"client_{c}.sql")
-        # 必须与 gen_workload.py 的 base_oid 计算一致
-        INSERT_BATCH = 500
-        UPSERT_BATCH = 200
-        base_oid = 10000000 + c * batches_per_client * (INSERT_BATCH + UPSERT_BATCH)
-
-        # 使用与 gen_workload.py 相同的独立 RNG 和种子，确保 w_id/d_id 序列完全一致
-        loc_rng = random.Random(20000 + c)
-
-        with open(fpath, 'w') as f:
-            f.write("\\set ON_ERROR_STOP off\n")
-
-            for b in range(batches_per_client):
-                w_id = loc_rng.randint(1, warehouses)
-                d_id = loc_rng.randint(1, 10)
-
-                # 与 gen_workload.py 中相同的 o_id
-                o_id = base_oid + b * (INSERT_BATCH + UPSERT_BATCH)
-
-                f.write("\nBEGIN;\n\n")
-
-                # ============ Batch DELETE 500 rows from order_line ============
-                ol_numbers = [str(i + 1) for i in range(DELETE_BATCH)]
-                f.write(f"-- Batch DELETE: {DELETE_BATCH} rows from order_line\n")
-                f.write(
-                    f"DELETE FROM order_line WHERE ol_o_id = {o_id} "
-                    f"AND ol_d_id = {d_id} AND ol_w_id = {w_id} "
-                    f"AND ol_number IN ({', '.join(ol_numbers)});\n\n"
-                )
-
-                # ============ Batch UPDATE 300 rows in orders ============
-                upsert_base_oid = o_id + INSERT_BATCH
-                o_ids = [str(upsert_base_oid + i) for i in range(UPDATE_BATCH)]
-                # NOTE: carrier_id must NOT use loc_rng — loc_rng is reserved exclusively
-                # for w_id/d_id so that its sequence stays aligned with gen_workload.py.
-                carrier_id = random.randint(1, 10)
-                f.write(f"-- Batch UPDATE: {UPDATE_BATCH} rows in orders\n")
-                f.write(
-                    f"UPDATE orders SET o_carrier_id = {carrier_id} "
-                    f"WHERE o_w_id = {w_id} AND o_d_id = {d_id} "
-                    f"AND o_id IN ({', '.join(o_ids)});\n\n"
-                )
-
-                # ============ Batch DELETE 200 rows from new_order ============
-                no_ids = [str(upsert_base_oid + i) for i in range(DELETE_BATCH2)]
-                f.write(f"-- Batch DELETE: {DELETE_BATCH2} rows from new_order\n")
-                f.write(
-                    f"DELETE FROM new_order WHERE no_w_id = {w_id} "
-                    f"AND no_d_id = {d_id} "
-                    f"AND no_o_id IN ({', '.join(no_ids)});\n\n"
-                )
-
-                f.write("COMMIT;\n\n")
-
-                # ============ Trigger hstore_full_merge after each batch ============
-                f.write("-- Trigger hstore_full_merge for affected tables\n")
-                f.write("SELECT hstore_full_merge('order_line');\n")
-                f.write("SELECT hstore_full_merge('orders');\n")
-                f.write("SELECT hstore_full_merge('new_order');\n")
-
-        print(f"  Generated {fpath}: {batches_per_client} batches")
-
-    total_rows = clients * batches_per_client * (DELETE_BATCH + UPDATE_BATCH + DELETE_BATCH2)
-    print(f"\nDone. Total rows affected across all clients: {total_rows}")
-    print(f"SQL files are under {out_dir}/")
-
-if __name__ == "__main__":
-    main()
-
-
-
-
-
-
-
-
-
-
-
-gen_workload.py：
-#!/usr/bin/env python3
-"""
-TPC-C LSM Benchmark - Workload Generator (Batch Mode)
-Generates batch INSERT/UPDATE/UPSERT workload for AP database testing.
-
-Usage: python3 gen_workload.py [clients] [batches_per_client] [warehouses]
-
-Each batch = one transaction containing:
-  - Batch INSERT: 500 rows into order_line
-  - Batch UPDATE: 300 rows in stock
-  - UPSERT: 200 rows into orders (INSERT ON CONFLICT DO UPDATE)
-"""
-
-import os
-import sys
-import random
-import string
-
-def rand_string(length):
-    chars = string.ascii_letters + string.digits
-    return ''.join(random.choice(chars) for _ in range(length))
-
-def main():
-    clients = int(sys.argv[1]) if len(sys.argv) > 1 else 16
-    batches_per_client = int(sys.argv[2]) if len(sys.argv) > 2 else 100
-    warehouses = int(sys.argv[3]) if len(sys.argv) > 3 else 100
-
-    INSERT_BATCH = 500   # 每次 INSERT 行数
-    UPDATE_BATCH = 300   # 每次 UPDATE 行数
-    UPSERT_BATCH = 200   # 每次 UPSERT 行数
-
-    out_dir = os.path.join("workload", "insert")
-    # Clean old workload files to avoid stale data from previous runs
-    if os.path.exists(out_dir):
-        import shutil
-        shutil.rmtree(out_dir)
-    os.makedirs(out_dir)
-
-    print(f"Generating batch INSERT workload...")
-    print(f"  clients={clients}")
-    print(f"  batches_per_client={batches_per_client}")
-    print(f"  warehouses={warehouses}")
-    print(f"  INSERT batch={INSERT_BATCH}, UPDATE batch={UPDATE_BATCH}, UPSERT batch={UPSERT_BATCH}")
-
-    for c in range(1, clients + 1):
-        fpath = os.path.join(out_dir, f"client_{c}.sql")
-        # 每个 client 用不同的 order_id 区间，保证主键不冲突
-        base_oid = 10000000 + c * batches_per_client * (INSERT_BATCH + UPSERT_BATCH)
-
-        # 独立 RNG 专门生成 w_id/d_id，供 gen_workload_delete.py 复现同样的序列
-        loc_rng = random.Random(20000 + c)
-
-        with open(fpath, 'w') as f:
-            f.write("\\set ON_ERROR_STOP off\n")
-
-            for b in range(batches_per_client):
-                w_id = loc_rng.randint(1, warehouses)
-                d_id = loc_rng.randint(1, 10)
-
-                # ============ Batch INSERT 500 rows into order_line ============
-                o_id = base_oid + b * (INSERT_BATCH + UPSERT_BATCH)
-                f.write("\nBEGIN;\n\n")
-                f.write("-- Batch INSERT: 500 rows into order_line\n")
-                f.write("INSERT INTO order_line(\n")
-                f.write("    ol_o_id, ol_d_id, ol_w_id, ol_number,\n")
-                f.write("    ol_i_id, ol_supply_w_id, ol_delivery_d,\n")
-                f.write("    ol_quantity, ol_amount, ol_dist_info\n")
-                f.write(") VALUES\n")
-
-                values = []
-                for i in range(INSERT_BATCH):
-                    ol_number = i + 1
-                    i_id = random.randint(1, 100000)
-                    qty = random.randint(1, 10)
-                    amount = random.randint(1, 9999)
-                    supply_w = random.randint(1, warehouses)
-                    row = (
-                        f"    ({o_id}, {d_id}, {w_id}, {ol_number}, "
-                        f"{i_id}, {supply_w}, NULL, "
-                        f"{qty}, {amount}.00, '{rand_string(24)}')"
-                    )
-                    values.append(row)
-                f.write(",\n".join(values))
-                f.write(";\n\n")
-
-                # ============ Batch UPDATE 300 rows in stock ============
-                f.write(f"-- Batch UPDATE: {UPDATE_BATCH} rows in stock\n")
-                update_start_iid = random.randint(1, 100000 - UPDATE_BATCH)
-                i_ids = [str(update_start_iid + i) for i in range(UPDATE_BATCH)]
-                qty_delta = random.randint(1, 10)
-                f.write(
-                    f"UPDATE stock SET s_quantity = s_quantity - {qty_delta}, "
-                    f"s_ytd = s_ytd + {qty_delta}, "
-                    f"s_order_cnt = s_order_cnt + 1 "
-                    f"WHERE s_w_id = {w_id} AND s_i_id IN ({', '.join(i_ids)});\n\n"
-                )
-
-                # ============ UPSERT 200 rows into orders ============
-                upsert_base_oid = o_id + INSERT_BATCH
-                f.write(f"-- UPSERT: {UPSERT_BATCH} rows into orders\n")
-                f.write("INSERT INTO orders(\n")
-                f.write("    o_id, o_d_id, o_w_id, o_c_id,\n")
-                f.write("    o_entry_d, o_carrier_id, o_ol_cnt, o_all_local\n")
-                f.write(") VALUES\n")
-
-                upsert_values = []
-                for i in range(UPSERT_BATCH):
-                    oid = upsert_base_oid + i
-                    c_id = random.randint(1, 3000)
-                    ol_cnt = random.randint(5, 15)
-                    ts = f"'{rand_string(13)}'"
-                    row = (
-                        f"    ({oid}, {d_id}, {w_id}, {c_id}, "
-                        f"{ts}, NULL, {ol_cnt}, 1)"
-                    )
-                    upsert_values.append(row)
-                f.write(",\n".join(upsert_values))
-                f.write("\nON CONFLICT (o_w_id, o_d_id, o_c_id, o_id) DO UPDATE SET\n")
-                f.write("    o_carrier_id = EXCLUDED.o_carrier_id,\n")
-                f.write("    o_ol_cnt = EXCLUDED.o_ol_cnt;\n\n")
-
-                # ============ Also INSERT new_order for these orders ============
-                f.write(f"-- INSERT: {UPSERT_BATCH} rows into new_order\n")
-                f.write("INSERT INTO new_order(no_o_id, no_d_id, no_w_id) VALUES\n")
-                no_values = []
-                for i in range(UPSERT_BATCH):
-                    oid = upsert_base_oid + i
-                    no_values.append(f"    ({oid}, {d_id}, {w_id})")
-                f.write(",\n".join(no_values))
-                f.write(";\n")
-
-                f.write("\nCOMMIT;\n")
-
-        print(f"  Generated {fpath}: {batches_per_client} batches, ~{INSERT_BATCH + UPDATE_BATCH + UPSERT_BATCH} rows/batch")
-
-    total_rows = clients * batches_per_client * (INSERT_BATCH + UPDATE_BATCH + UPSERT_BATCH)
-    print(f"\nDone. Total rows written across all clients: {total_rows}")
-    print(f"SQL files are under {out_dir}/")
-
-if __name__ == "__main__":
-    main()
-
-
-
-
-
-
-
-04_query_point_lookup.sql：
--- TPC-C LSM Benchmark - Point Lookup Queries
--- Covering all 9 tables with primary key lookups
-
--- ============ Q1: warehouse PK lookup ============
-SELECT w_name, w_street_1, w_street_2, w_city, w_state, w_zip, w_tax, w_ytd
-FROM warehouse
-WHERE w_id = 1;
-
--- ============ Q2: district PK lookup ============
-SELECT d_name, d_street_1, d_street_2, d_city, d_state, d_zip, d_tax, d_ytd, d_next_o_id
-FROM district
-WHERE d_w_id = 1 AND d_id = 5;
-
--- ============ Q3: customer PK lookup ============
-SELECT c_first, c_middle, c_last, c_street_1, c_street_2, c_city, c_state, c_zip,
-       c_phone, c_credit, c_credit_lim, c_discount, c_balance
-FROM customer
-WHERE c_w_id = 1 AND c_d_id = 1 AND c_id = 100;
-
--- ============ Q4: item PK lookup ============
-SELECT i_im_id, i_name, i_price, i_data
-FROM item
-WHERE i_id = 5000;
-
--- ============ Q5: stock PK lookup ============
-SELECT s_quantity, s_ytd, s_order_cnt, s_remote_cnt, s_data
-FROM stock
-WHERE s_w_id = 1 AND s_i_id = 5000;
-
--- ============ Q6: orders PK lookup ============
-SELECT o_c_id, o_entry_d, o_carrier_id, o_ol_cnt, o_all_local
-FROM orders
-WHERE o_w_id = 1 AND o_d_id = 1 AND o_c_id = 100 AND o_id = 2101;
-
--- ============ Q7: new_order PK lookup ============
-SELECT no_o_id, no_d_id, no_w_id
-FROM new_order
-WHERE no_w_id = 1 AND no_d_id = 1 AND no_o_id = 2500;
-
--- ============ Q8: order_line PK lookup (single line) ============
-SELECT ol_i_id, ol_supply_w_id, ol_delivery_d, ol_quantity, ol_amount, ol_dist_info
-FROM order_line
-WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id = 2101 AND ol_number = 1;
-
--- ============ Q9: order_line range scan (all lines for one order) ============
-SELECT ol_number, ol_i_id, ol_supply_w_id, ol_quantity, ol_amount
-FROM order_line
-WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id = 100
-ORDER BY ol_number;
-
--- ============ Q10: customer balance check ============
-SELECT c_balance, c_ytd_payment, c_payment_cnt, c_delivery_cnt
-FROM customer
-WHERE c_w_id = 5 AND c_d_id = 3 AND c_id = 1500;
-
--- ============ Q11: stock quantity check ============
-SELECT s_quantity, s_ytd, s_order_cnt
-FROM stock
-WHERE s_w_id = 3 AND s_i_id = 8000;
-
--- ============ Q12: district next_o_id lookup ============
-SELECT d_next_o_id, d_ytd, d_tax
-FROM district
-WHERE d_w_id = 3 AND d_id = 7;
-
--- ============ Q13: item price lookup ============
-SELECT i_name, i_price
-FROM item
-WHERE i_id = 12345;
-
--- ============ Q14: warehouse tax/ytd lookup ============
-SELECT w_tax, w_ytd
-FROM warehouse
-WHERE w_id = 5;
-
--- ============ Q15: order entry date lookup ============
-SELECT o_entry_d, o_carrier_id, o_ol_cnt
-FROM orders
-WHERE o_w_id = 3 AND o_d_id = 5 AND o_c_id = 500 AND o_id = 1500;
-
-
-
-
-
-
-
-
-
-
-05_query_stock_level.sql：
--- TPC-C Stock-Level 风格查询
--- threshold 建议随机在 10~20
-
-SELECT COUNT(DISTINCT s.s_i_id)
-FROM order_line ol
-JOIN stock s
-  ON s.s_w_id = ol.ol_w_id
- AND s.s_i_id = ol.ol_i_id
-WHERE ol.ol_w_id = 1
-  AND ol.ol_d_id = 1
-  AND ol.ol_o_id >= (
-      SELECT d_next_o_id - 20
-      FROM district
-      WHERE d_w_id = 1
-        AND d_id = 1
-  )
-  AND ol.ol_o_id < (
-      SELECT d_next_o_id
-      FROM district
-      WHERE d_w_id = 1
-        AND d_id = 1
-  )
-  AND s.s_quantity < 15;
-
-
-
-
-
-
-
-06_new_order_template.sql：
--- TPC-C New-Order 风格事务模板
--- 真实压测时由 gen_workload.sh 生成具体值
-
-BEGIN;
-
-UPDATE district
-SET d_next_o_id = d_next_o_id + 1
-WHERE d_w_id = 1
-  AND d_id = 1;
-
-INSERT INTO orders(
-    o_id, o_d_id, o_w_id, o_c_id,
-    o_entry_d, o_carrier_id, o_ol_cnt, o_all_local
-)
-VALUES (
-    3001, 1, 1, 1001,
-    CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000 AS BIGINT)::VARCHAR,
-    NULL, 5, 1
-);
-
-INSERT INTO new_order(no_o_id, no_d_id, no_w_id)
-VALUES (3001, 1, 1);
-
-UPDATE stock
-SET s_quantity = CASE
-        WHEN s_quantity >= 15 THEN s_quantity - 5
-        ELSE s_quantity + 91
-    END,
-    s_ytd = s_ytd + 5,
-    s_order_cnt = s_order_cnt + 1
-WHERE s_w_id = 1
-  AND s_i_id = 100;
-
-INSERT INTO order_line(
-    ol_o_id, ol_d_id, ol_w_id, ol_number,
-    ol_i_id, ol_supply_w_id, ol_delivery_d,
-    ol_quantity, ol_amount, ol_dist_info
-)
-VALUES (
-    3001, 1, 1, 1,
-    100, 1, NULL,
-    5, 10.00, 'DIST-INFO'
-);
-
-COMMIT;
-
-
-
-
-
-
-
-
-
-
-
-
-07_payment_template.sql：
--- TPC-C Payment 风格事务模板
--- 真实压测时由 gen_workload.sh 生成具体值
-
-BEGIN;
-
-UPDATE warehouse
-SET w_ytd = w_ytd + 10.00
-WHERE w_id = 1;
-
-UPDATE district
-SET d_ytd = d_ytd + 10.00
-WHERE d_w_id = 1
-  AND d_id = 1;
-
-UPDATE customer
-SET c_balance = c_balance - 10.00,
-    c_ytd_payment = c_ytd_payment + 10.00,
-    c_payment_cnt = c_payment_cnt + 1
-WHERE c_w_id = 1
-  AND c_d_id = 1
-  AND c_id = 1001;
-
-INSERT INTO history(
-    h_c_id, h_c_d_id, h_c_w_id,
-    h_d_id, h_w_id,
-    h_date, h_amount, h_data
-)
-VALUES (
-    1001, 1, 1,
-    1, 1,
-    CAST(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000 AS BIGINT)::VARCHAR,
-    10.00, 'PAYMENT'
-);
-
-COMMIT;
