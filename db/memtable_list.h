@@ -42,6 +42,9 @@ struct FlushJobInfo;
 // (such as holding the db mutex or being on the write thread).
 class MemTableListVersion {
  public:
+  // The list belongs to this referenced version; no additional synchronization
+  // or tracking is needed when sizing an iterator's child array.
+  size_t NumMemtables() const { return memlist_.size(); }
   explicit MemTableListVersion(size_t* parent_memtable_list_memory_usage,
                                const MemTableListVersion& old);
   explicit MemTableListVersion(size_t* parent_memtable_list_memory_usage,

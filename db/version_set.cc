@@ -945,7 +945,8 @@ class LevelIterator final : public InternalIterator {
       const std::vector<AtomicCompactionUnitBoundary>* compaction_boundaries =
           nullptr,
       bool allow_unprepared_value = false,
-      TruncatedRangeDelIterator**** range_tombstone_iter_ptr_ = nullptr)
+      TruncatedRangeDelIterator**** range_tombstone_iter_ptr_ = nullptr,
+      bool index_user_iterator = false)
       : table_cache_(table_cache),
         read_options_(read_options),
         file_options_(file_options),
@@ -958,6 +959,7 @@ class LevelIterator final : public InternalIterator {
         caller_(caller),
         skip_filters_(skip_filters),
         allow_unprepared_value_(allow_unprepared_value),
+        index_user_iterator_(index_user_iterator),
         file_index_(flevel_->num_files),
         level_(level),
         range_del_agg_(range_del_agg),
@@ -1141,6 +1143,7 @@ class LevelIterator final : public InternalIterator {
   TableReaderCaller caller_;
   bool skip_filters_;
   bool allow_unprepared_value_;
+  const bool index_user_iterator_;
   bool may_be_out_of_lower_bound_ = true;
   size_t file_index_;
   int level_;
@@ -1214,6 +1217,18 @@ void LevelIterator::Seek(const Slice& target) {
   if (need_to_reseek) {
     TEST_SYNC_POINT("LevelIterator::Seek:BeforeFindFile");
     size_t new_file_index = FindFile(icomparator_, *flevel_, target);
+    if (index_user_iterator_ &&
+        user_comparator_.user_comparator()->timestamp_size() == 0 &&
+        new_file_index < flevel_->num_files &&
+        KeyReachedUpperBound(file_smallest_key(new_file_index))) {
+      // Use the complete file boundary (including range tombstones), never
+      // a point-key-only summary. Bounds can change before the next reseek.
+      file_index_ = new_file_index;
+      SetFileIterator(nullptr);
+      ClearRangeTombstoneIter();
+      TEST_SYNC_POINT("IndexIterator::LevelGap");
+      return;
+    }
     InitFileIterator(new_file_index);
   }
 
@@ -1966,7 +1981,8 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
         cfd_->internal_stats()->GetFileReadHist(level),
         TableReaderCaller::kUserIterator, IsFilterSkipped(level), level,
         /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
-        allow_unprepared_value, &tombstone_iter_ptr);
+        allow_unprepared_value, &tombstone_iter_ptr,
+        cfd_->GetName() == "index");
     if (read_options.ignore_range_deletions) {
       merge_iter_builder->AddIterator(level_iter);
     } else {

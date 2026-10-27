@@ -985,6 +985,9 @@ AllVersionsIterator* GaussdbTxnDB::GetAllVersionsForDelta(
     return nullptr;
   }
 
+  if (column_family != nullptr && column_family->GetName() == "index") {
+    return new AllVersionsIteratorForIndex(this, column_family, &read_options);
+  }
   return new AllVersionsIteratorForDelta(this, column_family, &read_options);
 }
 

@@ -1586,6 +1586,8 @@ if(WITH_TESTS)
 endif()
 
 if(WITH_BENCHMARK_TOOLS)
+  add_executable(index_iterator_bench tools/index_iterator_bench.cc)
+  target_link_libraries(index_iterator_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(sst_point_bench tools/sst_point_bench.cc)
   target_link_libraries(sst_point_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   add_executable(sst_candidate_options_bench

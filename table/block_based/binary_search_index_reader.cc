@@ -97,6 +97,25 @@ InternalIteratorBase<IndexValue>* BinarySearchIndexReader::NewIterator(
       directory = parsed_index->comparator_point_index();
     }
     it->SetComparatorPointIndex(directory);
+  } else if (get_context == nullptr &&
+             rep->table_options.enable_point_block_index &&
+             read_options.snapshot == nullptr &&
+             read_options.iterate_lower_bound != nullptr &&
+             read_options.iterate_upper_bound != nullptr &&
+             lookup_context != nullptr &&
+             lookup_context->caller == TableReaderCaller::kUserIterator &&
+             rep->table_properties != nullptr &&
+             rep->table_properties->column_family_name == "index" &&
+             internal_comparator()->user_comparator()->timestamp_size() == 0) {
+    // Borrow only. An index-only insert workload must not start constructing
+    // point directories on its first uniqueness check. TransferTo below pins
+    // the owning INDEX for the entire lifetime of this iterator.
+    const auto* directory = static_cast<Block_kIndex*>(index_block.GetValue())
+                                ->comparator_point_index();
+    if (directory != nullptr) {
+      it->SetComparatorPointIndex(directory);
+      TEST_SYNC_POINT("IndexIterator::BorrowDirectory");
+    }
   }
 
   assert(it != nullptr);

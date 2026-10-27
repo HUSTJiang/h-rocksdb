@@ -29,7 +29,8 @@ AllVersionsIterator* NewErrorAllVersionsIterator(const Status& status);
 class AllVersionsIteratorImplBase : public AllVersionsIterator {
  public:
   AllVersionsIteratorImplBase(GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-                              const ReadOptions* read_options);
+                              const ReadOptions* read_options,
+                              bool index_path = false);
   // No copying allowed
   AllVersionsIteratorImplBase(const AllVersionsIteratorImplBase&) = delete;
   void operator=(const AllVersionsIteratorImplBase&) = delete;
@@ -69,24 +70,40 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
 class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
  public:
   AllVersionsIteratorForDelta(GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
-                              const ReadOptions* read_options);
+                              const ReadOptions* read_options,
+                              bool index_path = false);
   // No copying allowed
   AllVersionsIteratorForDelta(const AllVersionsIteratorForDelta&) = delete;
   void operator=(const AllVersionsIteratorForDelta&) = delete;
 
   ~AllVersionsIteratorForDelta() override;
 
- private:
+ protected:
   void FindValid() override;
   void ClearBeforeSeek() override;
   void KeepLastValidKey(const ParsedInternalKey& key, const Xid& xid);
+  template <bool IndexPath>
+  void FindValidImpl();
 
- private:
+ protected:
   // last_valid_key_.user_key is only valid before next Next()
   // so keep last valid user key to a string
   ParsedInternalKey last_valid_key_;
   CommitSequenceNumber last_delete_csn_;
   std::string last_valid_user_key_;
+};
+
+// Reuse the exact same version algorithm, selected once by CF identity. No
+// per-version index checks or extra state are added to Delta's hot loop.
+class AllVersionsIteratorForIndex final : public AllVersionsIteratorForDelta {
+ public:
+  AllVersionsIteratorForIndex(GaussdbTxnDB* db, ColumnFamilyHandle* cf,
+                              const ReadOptions* ro)
+      : AllVersionsIteratorForDelta(db, cf, ro, true) {}
+
+ private:
+  void FindValid() override;
+  void ClearBeforeSeek() override;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

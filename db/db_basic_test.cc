@@ -80,6 +80,68 @@ std::string NativePointKey(int i) {
 }
 }  // namespace
 
+TEST_F(DBBasicTest, IndexIteratorLevelGapReseekAndRangeTombstoneBounds) {
+  auto options = NativePointOptions();
+  options.merge_operator.reset();
+  options.env = env_;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"index", "index_control"}, options);
+  for (int cf : {1, 2}) {
+    ASSERT_OK(Put(cf, NativePointKey(4000), "right"));
+    ASSERT_OK(Flush(cf));
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[cf], nullptr, nullptr));
+  }
+  NativePointSyncGuard guard;
+  unsigned gaps = 0;
+  SyncPoint::GetInstance()->SetCallBack("IndexIterator::LevelGap", [&](void*) { ++gaps; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto lo_key = NativePointKey(2000), hi_key = NativePointKey(3000);
+  Slice lower(lo_key), upper(hi_key);
+  ReadOptions ro;
+  ro.iterate_lower_bound = &lower;
+  ro.iterate_upper_bound = &upper;
+  std::unique_ptr<Iterator> it(db_->NewIterator(ro, handles_[1]));
+  it->Seek(lo_key);
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+  ASSERT_GT(gaps, 0U);
+  const auto saved_gaps = gaps;
+  std::unique_ptr<Iterator> control(db_->NewIterator(ro, handles_[2]));
+  control->Seek(lo_key);
+  ASSERT_FALSE(control->Valid());
+  ASSERT_OK(control->status());
+  ASSERT_EQ(gaps, saved_gaps);
+  auto expanded = NativePointKey(4001);
+  upper = Slice(expanded);
+  it->Seek(lo_key);
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->value(), Slice("right"));
+  it->SeekForPrev(NativePointKey(4000));
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->key(), Slice(NativePointKey(4000)));
+  it.reset(); control.reset();
+  // Keep range tombstones in the output and compare the protected old view.
+  ASSERT_OK(Put(1, NativePointKey(2000), "old"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[1], NativePointKey(1000),
+                            NativePointKey(3500)));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
+  hi_key = NativePointKey(2001); upper = Slice(hi_key);
+  it.reset(db_->NewIterator(ro, handles_[1]));
+  it->Seek(lo_key);
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+  it.reset();
+  ro.snapshot = snapshot;
+  it.reset(db_->NewIterator(ro, handles_[1]));
+  it->Seek(lo_key);
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ(it->value(), Slice("old"));
+  it.reset();
+  db_->ReleaseSnapshot(snapshot);
+}
+
 TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
   for (bool enabled : {false, true})
     for (bool cached : {false, true}) {

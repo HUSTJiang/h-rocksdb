@@ -1744,9 +1744,15 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
     cfd = cfh->cfd();
   }
 
-  mutex_.Lock();
-  SuperVersion* super_version = cfd->GetSuperVersion()->Ref();
-  mutex_.Unlock();
+  SuperVersion* super_version;
+  if (cfd->GetName() == "index") {
+    super_version = cfd->GetReferencedSuperVersion(this);
+    TEST_SYNC_POINT("IndexIterator::ReferencedSuperVersion");
+  } else {
+    mutex_.Lock();
+    super_version = cfd->GetSuperVersion()->Ref();
+    mutex_.Unlock();
+  }
   return NewInternalIterator(read_options, cfd, super_version, arena, sequence,
                              allow_unprepared_value);
 }
@@ -1891,6 +1897,17 @@ InternalIterator* DBImpl::NewInternalIterator(
       !read_options.total_order_seek &&
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
+  if (cfd->GetName() == "index") {
+    size_t children = 1 + super_version->imm->NumMemtables();
+    if (read_options.read_tier != kMemtableTier) {
+      const auto* storage = super_version->current->storage_info();
+      for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
+        const auto count = storage->LevelFilesBrief(level).num_files;
+        children += level == 0 ? count : (count != 0 ? 1 : 0);
+      }
+    }
+    if (children > 2) merge_iter_builder.ReserveChildren(children);
+  }
   // Collect iterator for mutable memtable
   auto mem_iter = super_version->mem->NewIterator(read_options, arena);
   Status s;
