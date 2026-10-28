@@ -19,6 +19,7 @@
 #include "monitoring/perf_context_imp.h"
 #include "rocksdb/advanced_options.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/get_context.h"
 #include "table/internal_iterator.h"
@@ -85,6 +86,12 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
 }
 
 TableCache::~TableCache() {}
+
+Status TableCache::RegisterFilePlacement(const FileMetaData& meta) {
+  return RegisterSstFilePlacement(ioptions_.fs.get(),
+      TableFileName(ioptions_.cf_paths, meta.fd.GetNumber(), meta.fd.GetPathId()),
+      meta.sst_file_placement, meta.fd.GetFileSize());
+}
 
 Status TableCache::GetTableReader(
     const ReadOptions& ro, const FileOptions& file_options,
@@ -161,6 +168,18 @@ Status TableCache::FindTable(
     size_t max_file_size_for_l0_meta_pin, Temperature file_temperature) {
   PERF_TIMER_GUARD_WITH_CLOCK(find_table_nanos, ioptions_.clock);
   uint64_t number = file_meta.fd.GetNumber();
+  const auto pin_relocated_reader = [&] {
+    if (!file_meta.lazy_reader_pin ||
+        cache_.get()->GetCapacity() != kInfiniteCapacity || !*handle)
+      return;
+    Cache::Handle* expected = nullptr;
+    cache_.get()->Ref(*handle);
+    if (file_meta.table_reader_handle.CompareExchange(expected, *handle)) {
+      file_meta.fd.table_reader = cache_.Value(*handle);
+    } else {
+      cache_.get()->Release(*handle);
+    }
+  };
   Slice key = GetSliceForFileNumber(&number);
   *handle = cache_.Lookup(key);
   TEST_SYNC_POINT_CALLBACK("TableCache::FindTable:0",
@@ -174,6 +193,7 @@ Status TableCache::FindTable(
     // We check the cache again under loading mutex
     *handle = cache_.Lookup(key);
     if (*handle != nullptr) {
+      pin_relocated_reader();
       return Status::OK();
     }
 
@@ -196,8 +216,10 @@ Status TableCache::FindTable(
         table_reader.release();
       }
     }
+    if (s.ok()) pin_relocated_reader();
     return s;
   }
+  pin_relocated_reader();
   return Status::OK();
 }
 
@@ -564,7 +586,7 @@ Status TableCache::GetTableProperties(
     const FileMetaData& file_meta,
     std::shared_ptr<const TableProperties>* properties,
     const std::shared_ptr<const SliceTransform>& prefix_extractor, bool no_io) {
-  auto table_reader = file_meta.fd.table_reader;
+  TableReader* table_reader = file_meta.fd.table_reader;
   // table already been pre-loaded?
   if (table_reader) {
     *properties = table_reader->GetTableProperties();
@@ -611,7 +633,7 @@ size_t TableCache::GetMemoryUsageByTableReader(
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta,
     const std::shared_ptr<const SliceTransform>& prefix_extractor) {
-  auto table_reader = file_meta.fd.table_reader;
+  TableReader* table_reader = file_meta.fd.table_reader;
   // table already been pre-loaded?
   if (table_reader) {
     return table_reader->ApproximateMemoryUsage();

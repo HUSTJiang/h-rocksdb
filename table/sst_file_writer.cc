@@ -253,10 +253,20 @@ SstFileWriter::~SstFileWriter() {
 }
 
 Status SstFileWriter::Open(const std::string& file_path) {
+  return Open(file_path, SstFilePlacement::kDefault);
+}
+
+Status SstFileWriter::Open(const std::string& file_path,
+                           SstFilePlacement placement) {
   Rep* r = rep_.get();
+  if (placement == SstFilePlacement::kLocal &&
+      std::string(r->ioptions.env->GetFileSystem()->Name()) != "TieredSstFileSystem") {
+    return Status::InvalidArgument("local SST output requires TieredSstFileSystem");
+  }
   Status s;
   std::unique_ptr<FSWritableFile> sst_file;
   FileOptions cur_file_opts(r->env_options);
+  cur_file_opts.sst_file_placement = placement;
   s = r->ioptions.env->GetFileSystem()->NewWritableFile(
       file_path, cur_file_opts, &sst_file, nullptr);
   if (!s.ok()) {

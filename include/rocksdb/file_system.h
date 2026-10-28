@@ -150,7 +150,16 @@ struct DirFsyncOptions {
 // File scope options that control how a file is opened/created and accessed
 // while its open. We may add more options here in the future such as
 // redundancy level, media to use etc.
+enum class SstFilePlacement : unsigned char {
+  kDefault = 0,  // Preserve the configured FileSystem's behavior.
+  kLocal = 1,
+  kRemote = 2,
+};
+
 struct FileOptions : EnvOptions {
+  // A creation hint, not a read hint. TieredSstFileSystem remembers the
+  // placement independently of later option changes.
+  SstFilePlacement sst_file_placement = SstFilePlacement::kDefault;
   // Embedded IOOptions to control the parameters for any IOs that need
   // to be issued for the file open/creation
   IOOptions io_options;
@@ -176,6 +185,7 @@ struct FileOptions : EnvOptions {
 
   FileOptions(const FileOptions& opts)
       : EnvOptions(opts),
+        sst_file_placement(opts.sst_file_placement),
         io_options(opts.io_options),
         temperature(opts.temperature),
         handoff_checksum_type(opts.handoff_checksum_type) {}
@@ -695,7 +705,14 @@ class FileSystem : public Customizable {
 
 // A file abstraction for reading sequentially through a file
 class FSSequentialFile {
+ private:
+  // Lifetime bookkeeping only. Read/ReadAsync/MultiRead remain unchanged.
+  std::shared_ptr<void> sst_storage_lease_;
+
  public:
+  void SetSstStorageLease(std::shared_ptr<void> lease) {
+    sst_storage_lease_ = std::move(lease);
+  }
   FSSequentialFile() {}
 
   virtual ~FSSequentialFile() {}
@@ -794,7 +811,14 @@ struct FSReadRequest {
 
 // A file abstraction for randomly reading the contents of a file.
 class FSRandomAccessFile {
+ private:
+  // Lifetime bookkeeping only. Read/ReadAsync/MultiRead remain unchanged.
+  std::shared_ptr<void> sst_storage_lease_;
+
  public:
+  void SetSstStorageLease(std::shared_ptr<void> lease) {
+    sst_storage_lease_ = std::move(lease);
+  }
   FSRandomAccessFile() {}
 
   virtual ~FSRandomAccessFile() {}
@@ -939,7 +963,14 @@ struct DataVerificationInfo {
 // must provide buffering since callers may append small fragments
 // at a time to the file.
 class FSWritableFile {
+ private:
+  // Lifetime bookkeeping only. Read/ReadAsync/MultiRead remain unchanged.
+  std::shared_ptr<void> sst_storage_lease_;
+
  public:
+  void SetSstStorageLease(std::shared_ptr<void> lease) {
+    sst_storage_lease_ = std::move(lease);
+  }
   FSWritableFile()
       : last_preallocated_block_(0),
         preallocation_block_size_(0),
@@ -1184,7 +1215,14 @@ class FSWritableFile {
 
 // A file abstraction for random reading and writing.
 class FSRandomRWFile {
+ private:
+  // Lifetime bookkeeping only. Read/ReadAsync/MultiRead remain unchanged.
+  std::shared_ptr<void> sst_storage_lease_;
+
  public:
+  void SetSstStorageLease(std::shared_ptr<void> lease) {
+    sst_storage_lease_ = std::move(lease);
+  }
   FSRandomRWFile() {}
 
   virtual ~FSRandomRWFile() {}

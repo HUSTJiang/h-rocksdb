@@ -56,6 +56,7 @@ class TableCache {
              const std::shared_ptr<IOTracer>& io_tracer,
              const std::string& db_session_id);
   ~TableCache();
+  Status RegisterFilePlacement(const FileMetaData& file_meta);
 
   // Cache interface for table cache
   using CacheInterface =

@@ -5,6 +5,7 @@
 
 
 #include "db/external_sst_file_ingestion_job.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -475,6 +476,9 @@ Status ExternalSstFileIngestionJob::Run() {
             : cfd_->NewEpochNumber(),
         f.file_checksum, f.file_checksum_func_name, f.unique_id, 0);
     f_metadata.temperature = f.file_temperature;
+    status = GetSstFilePlacement(fs_.get(), f.internal_file_path,
+                                 &f_metadata.sst_file_placement);
+    if (!status.ok()) return status;
     edit_.AddFile(f.picked_level, f_metadata);
   }
 

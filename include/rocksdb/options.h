@@ -1492,6 +1492,15 @@ struct DBOptions {
   bool skip_delete_obsolete_files_on_db_open = false;
   bool skip_delete_obsolete_files_on_db_close = false;  // not used right now
 
+  // Enable local/remote SST routing without replacing the caller's Env.
+  // Keep enabled when reopening a database containing local SSTs, even
+  // after sst_local_storage is disabled for subsequent outputs.
+  bool enable_sst_tiering = false;
+  // nullptr selects FileSystem::Default(); injectable for local testing.
+  std::shared_ptr<FileSystem> sst_local_file_system;
+  // Internal ownership of the DB-private Env; not a serialized option.
+  std::shared_ptr<Env> sst_tiering_env_guard;
+
   // Only controls building/using the optional SST point-block index for CF
   // named "index". Cache capacity/type and metadata placement are independent.
   bool enable_index_cf_acceleration = true;

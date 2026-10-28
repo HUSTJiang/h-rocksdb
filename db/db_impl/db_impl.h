@@ -431,6 +431,9 @@ class DBImpl : public DB {
   virtual const std::string& GetName() const override;
   virtual Env* GetEnv() const override;
   virtual FileSystem* GetFileSystem() const override;
+  Status TransferSstFile(ColumnFamilyHandle* cf, uint64_t file_number,
+                         SstFilePlacement destination,
+                         struct SstTransferResult* result);
   using DB::GetOptions;
   virtual Options GetOptions(ColumnFamilyHandle* column_family) const override;
   using DB::GetDBOptions;

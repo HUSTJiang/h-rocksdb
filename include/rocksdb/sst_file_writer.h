@@ -10,6 +10,7 @@
 #include <string>
 
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table_properties.h"
 #include "rocksdb/types.h"
@@ -108,6 +109,10 @@ class SstFileWriter {
 
   // Prepare SstFileWriter to write into file located at "file_path".
   Status Open(const std::string& file_path);
+
+  // Explicit destination for this SST. Requires an Env using
+  // TieredSstFileSystem for kLocal. Reads never require this parameter.
+  Status Open(const std::string& file_path, SstFilePlacement placement);
 
   // Add a Put key with value to currently opened file (deprecated)
   // REQUIRES: key is after any previously added key according to comparator.

@@ -1,0 +1,85 @@
+// Copyright (c) 2026. Licensed under Apache 2.0 / GPLv2.
+#pragma once
+
+#include <memory>
+
+#include "rocksdb/file_system.h"
+
+namespace ROCKSDB_NAMESPACE {
+class DB;
+class ColumnFamilyHandle;
+
+// Immutable SST routing inside one owning process/shared backend domain.
+// Location comes from MANIFEST plus a local append-only placement journal;
+// read opens never probe either backend. Returned handles are the original
+// backend objects with an open/close lifetime lease, without a read proxy.
+// RegisterDbPaths/CreateDirIfMissing must load the journal before recovery.
+// Keep this wrapper enabled on reopen, including after new outputs go remote.
+// Non-SST files keep the original backend behavior. No connector is created.
+// Independent processes/nodes need external reader coordination before live
+// transfers; this interface does not implement cross-process leases.
+std::shared_ptr<FileSystem> NewTieredSstFileSystem(
+    const std::shared_ptr<FileSystem>& remote_fs,
+    const std::shared_ptr<FileSystem>& local_fs);
+
+struct SstTransferResult {
+  // kDefault means placement could not be determined (e.g. invalid input).
+  SstFilePlacement active_placement = SstFilePlacement::kDefault;
+  uint64_t bytes_copied = 0;
+  // Temporary old bytes protected only by in-flight reader leases or a
+  // cleanup failure. Idle DB cache pins are retired by TransferSstFile.
+  bool local_copy_retained = false;
+  bool source_cleanup_pending = false;
+  // Stage produces a Sync/Close-acknowledged candidate under a private name. It
+  // neither activates that candidate nor deletes the remote object.
+  std::string staged_local_path;
+};
+
+// Stream a completed immutable SST once, require successful Sync/Close,
+// publish its location with one local journal sync, then delete the source.
+// No target HEAD/listing/readback and no extra whole-file checksum pass.
+// Existing readers finish on their original backend; their last close
+// schedules source cleanup. No permanent replica is intentionally retained.
+// DB users should use TransferSstFile to also evict idle cached readers.
+// SST names are exclusively owned by this DB: no out-of-band same-name data.
+// Low-level callers register immutable file size to avoid a source size query.
+// An error may follow publication; inspect active_placement/cleanup_pending.
+IOStatus PushSstFileToRemote(FileSystem* fs, const std::string& file_name,
+                             SstTransferResult* result = nullptr,
+                             const IOOptions& options = IOOptions(),
+                             IODebugContext* dbg = nullptr);
+
+// Optional prefetch: download once, leaving the remote route/source active.
+// Pull reuses this completed candidate via local rename, without downloading
+// again. Ordinary Pull does not require this separate staging step.
+IOStatus StageSstFileToLocal(FileSystem* fs, const std::string& file_name,
+                             SstTransferResult* result = nullptr,
+                             const IOOptions& options = IOOptions(),
+                             IODebugContext* dbg = nullptr);
+
+// Reverse transfer with the same one-pass publication/cleanup protocol.
+// Uses a private local physical name so OBS DeleteFile(logical_name) cannot
+// remove the active local SST through its canonical-cache cleanup side effect.
+IOStatus PullSstFileToLocal(FileSystem* fs, const std::string& file_name,
+                            SstTransferResult* result = nullptr,
+                            const IOOptions& options = IOOptions(),
+                            IODebugContext* dbg = nullptr);
+// Also reports cleanup still blocked by active readers; no busy waiting.
+IOStatus RetrySstTransferCleanup(FileSystem* fs, const std::string& file_name,
+                                 SstTransferResult* result = nullptr);
+
+// DB-aware variants also refresh the file metadata version and evict idle
+// table readers, including max_open_files=-1 pins, to release source space.
+Status TransferSstFile(DB* db, ColumnFamilyHandle* cf, uint64_t file_number,
+                       SstFilePlacement destination,
+                       SstTransferResult* result = nullptr);
+
+// Engine hooks: register location from MANIFEST/file metadata without any
+// storage probe. Recover/register before opening a reader. Existing explicit
+// push overrides take precedence; immutable contents/size never change.
+IOStatus RegisterSstFilePlacement(FileSystem* fs, const std::string& file_name,
+                                  SstFilePlacement placement, uint64_t size);
+IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& file_name,
+                             SstFilePlacement* placement);
+
+}  // namespace ROCKSDB_NAMESPACE

@@ -33,6 +33,9 @@ struct SuperVersionContext {
 #endif
   std::unique_ptr<SuperVersion>
       new_superversion;  // if nullptr no new superversion
+  // Placement refresh must not add a write slowdown penalty when all stall
+  // inputs are unchanged. ColumnFamilyData verifies those inputs on install.
+  bool sst_placement_refresh = false;
 
   explicit SuperVersionContext(bool create_superversion = false)
       : new_superversion(create_superversion ? new SuperVersion() : nullptr) {}
@@ -42,13 +45,15 @@ struct SuperVersionContext {
 #ifndef ROCKSDB_DISABLE_STALL_NOTIFICATION
         write_stall_notifications(std::move(other.write_stall_notifications)),
 #endif
-        new_superversion(std::move(other.new_superversion)) {
+        new_superversion(std::move(other.new_superversion)),
+        sst_placement_refresh(other.sst_placement_refresh) {
   }
   // No copies
   SuperVersionContext(const SuperVersionContext& other) = delete;
   void operator=(const SuperVersionContext& other) = delete;
 
   void NewSuperVersion() {
+    sst_placement_refresh = false;
     new_superversion = std::unique_ptr<SuperVersion>(new SuperVersion());
   }
 

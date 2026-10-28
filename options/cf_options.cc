@@ -228,6 +228,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
 
 static std::unordered_map<std::string, OptionTypeInfo>
     cf_mutable_options_type_info = {
+        {"sst_local_storage",
+         {offsetof(struct MutableCFOptions, sst_local_storage),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"report_bg_io_stats",
          {offsetof(struct MutableCFOptions, report_bg_io_stats),
           OptionType::kBoolean, OptionVerificationType::kNormal,

@@ -22,6 +22,7 @@
 #include "monitoring/persistent_stats_history.h"
 #include "options/options_helper.h"
 #include "rocksdb/table.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "rocksdb/wal_filter.h"
 #include "test_util/sync_point.h"
 #include "util/rate_limiter.h"
@@ -46,6 +47,17 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
 
   if (result.env == nullptr) {
     result.env = Env::Default();
+  }
+
+  if (result.enable_sst_tiering &&
+      std::string(result.env->GetFileSystem()->Name()) != "TieredSstFileSystem") {
+    auto fs = NewTieredSstFileSystem(
+        result.env->GetFileSystem(), result.sst_local_file_system
+                                         ? result.sst_local_file_system
+                                         : FileSystem::Default());
+    result.sst_tiering_env_guard =
+        std::make_shared<CompositeEnvWrapper>(result.env, fs);
+    result.env = result.sst_tiering_env_guard.get();
   }
 
   // result.max_open_files means an "infinite" open files.
@@ -1780,16 +1792,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   constexpr int level = 0;
 
   if (s.ok() && has_output) {
-    edit->AddFile(level, meta.fd.GetNumber(), meta.fd.GetPathId(),
-                  meta.fd.GetFileSize(), meta.smallest, meta.largest,
-                  meta.fd.smallest_seqno, meta.fd.largest_seqno,
-                  meta.fd.non_zero_smallest_seqno, meta.marked_for_compaction,
-                  meta.temperature, meta.oldest_blob_file_number,
-                  meta.oldest_ancester_time, meta.file_creation_time,
-                  meta.epoch_number, meta.file_checksum,
-                  meta.file_checksum_func_name, meta.unique_id,
-                  meta.compensated_range_deletion_size);
-    edit->SetLastNewFileDbRelMetas(meta.db_rel_metas);
+    edit->AddFile(level, meta);
 
     for (const auto& blob : blob_file_additions) {
       edit->AddBlobFile(blob);

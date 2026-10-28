@@ -602,6 +602,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, init_manifest_writer_when_new_db),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"enable_sst_tiering",
+         {offsetof(struct ImmutableDBOptions, enable_sst_tiering),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"enable_index_cf_acceleration",
          {offsetof(struct ImmutableDBOptions, enable_index_cf_acceleration),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -837,6 +841,9 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       skip_delete_obsolete_files_on_db_open(
           options.skip_delete_obsolete_files_on_db_open),
       enable_index_cf_acceleration(options.enable_index_cf_acceleration),
+      enable_sst_tiering(options.enable_sst_tiering),
+      sst_local_file_system(options.sst_local_file_system),
+      sst_tiering_env_guard(options.sst_tiering_env_guard),
       index_cf_block_cache_size(options.index_cf_block_cache_size),
       index_cf_block_cache_type(options.index_cf_block_cache_type),
       index_cf_cache_index_and_filter_blocks(
@@ -848,6 +855,7 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
 }
 
 void ImmutableDBOptions::Dump(Logger* log) const {
+  ROCKS_LOG_HEADER(log, "enable_sst_tiering: %d", enable_sst_tiering);
   ROCKS_LOG_HEADER(log, "enable_index_cf_acceleration: %d",
                    static_cast<int>(enable_index_cf_acceleration));
   ROCKS_LOG_HEADER(log, "index_cf_block_cache_size: %zu",

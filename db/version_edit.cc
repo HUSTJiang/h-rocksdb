@@ -226,6 +226,10 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
       PutLengthPrefixedSlice(dst, Slice(varint_log_number));
       min_log_num_written = true;
     }
+    if (f.sst_file_placement == SstFilePlacement::kLocal) {
+      PutVarint32(dst, NewFileCustomTag::kSstFilePlacement);
+      PutLengthPrefixedSlice(dst, std::string(1, static_cast<char>(f.sst_file_placement)));
+    }
     if (f.oldest_blob_file_number != kInvalidBlobFileNumber) {
       PutVarint32(dst, NewFileCustomTag::kOldestBlobFileNumber);
       std::string oldest_blob_file_number;
@@ -422,6 +426,14 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input) {
             return "invalid oldest blob file number";
           }
           break;
+        case kSstFilePlacement:
+          if (field.size() != 1 ||
+              static_cast<unsigned char>(field[0]) !=
+                  static_cast<unsigned char>(SstFilePlacement::kLocal)) {
+            return "invalid SST placement";
+          }
+          f.sst_file_placement = SstFilePlacement::kLocal;
+          break;
         case kTemperature:
           if (field.size() != 1) {
             return "temperature field wrong size";
@@ -539,6 +551,14 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
           if (!GetVarint64(&field, &f.oldest_blob_file_number)) {
             return "invalid oldest blob file number";
           }
+          break;
+        case kSstFilePlacement:
+          if (field.size() != 1 ||
+              static_cast<unsigned char>(field[0]) !=
+                  static_cast<unsigned char>(SstFilePlacement::kLocal)) {
+            return "invalid SST placement";
+          }
+          f.sst_file_placement = SstFilePlacement::kLocal;
           break;
         case kTemperature:
           if (field.size() != 1) {

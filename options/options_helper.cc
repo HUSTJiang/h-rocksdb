@@ -53,6 +53,10 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
                          const MutableDBOptions& mutable_db_options) {
   DBOptions options;
 
+  options.enable_sst_tiering = immutable_db_options.enable_sst_tiering;
+  options.sst_local_file_system = immutable_db_options.sst_local_file_system;
+  options.sst_tiering_env_guard = immutable_db_options.sst_tiering_env_guard;
+
   options.enable_index_cf_acceleration =
       immutable_db_options.enable_index_cf_acceleration;
   options.index_cf_block_cache_size =
@@ -290,6 +294,7 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
   cf_opts->sample_for_compression = moptions.sample_for_compression;
   cf_opts->compression_per_level = moptions.compression_per_level;
   cf_opts->last_level_temperature = moptions.last_level_temperature;
+  cf_opts->sst_local_storage = moptions.sst_local_storage;
   cf_opts->bottommost_temperature = moptions.last_level_temperature;
 }
 

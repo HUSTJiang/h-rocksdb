@@ -249,6 +249,10 @@ enum class PrepopulateBlobCache : uint8_t {
 };
 
 struct AdvancedColumnFamilyOptions {
+  // Placement for newly built SSTs when enable_sst_tiering is enabled.
+  // false preserves the original (e.g. OBS) backend. Does not move existing
+  // SSTs. Dynamically changeable through SetOptions.
+  bool sst_local_storage = false;
   // The maximum number of write buffers that are built up in memory.
   // The default and the minimum number is 2, so that when 1 write buffer
   // is being flushed to storage, new writes can continue to the other

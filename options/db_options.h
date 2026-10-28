@@ -115,6 +115,9 @@ struct ImmutableDBOptions {
   bool init_manifest_writer_when_new_db;
   bool skip_delete_obsolete_files_on_db_open;
   bool enable_index_cf_acceleration;
+  bool enable_sst_tiering;
+  std::shared_ptr<FileSystem> sst_local_file_system;
+  std::shared_ptr<Env> sst_tiering_env_guard;
   size_t index_cf_block_cache_size;
   DBOptions::IndexCFBlockCacheType index_cf_block_cache_type;
   bool index_cf_cache_index_and_filter_blocks;

@@ -791,6 +791,10 @@ class VersionBuilder::Rep {
     }
 
     FileMetaData* const f = new FileMetaData(meta);
+    if (table_cache_ != nullptr) {
+      auto s = table_cache_->RegisterFilePlacement(meta);
+      if (!s.ok()) { delete f; return s; }
+    }
     f->refs = 1;
 
     if (file_metadata_cache_res_mgr_) {
@@ -1300,7 +1304,8 @@ class VersionBuilder::Rep {
       for (auto& file_meta_pair : levels_[level].added_files) {
         auto* file_meta = file_meta_pair.second;
         // If the file has been opened before, just skip it.
-        if (!file_meta->table_reader_handle) {
+        if (!file_meta->table_reader_handle &&
+            !(file_meta->lazy_reader_pin && !is_initial_load)) {
           files_meta.emplace_back(file_meta, level);
           statuses.emplace_back(Status::OK());
         }

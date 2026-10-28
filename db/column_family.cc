@@ -9,6 +9,7 @@
 
 #include "db/column_family.h"
 
+#include <tuple>
 #include <algorithm>
 #include <cinttypes>
 #include <limits>
@@ -1352,9 +1353,33 @@ void ColumnFamilyData::InstallSuperVersion(
   super_version_ = new_superversion;
   ++super_version_number_;
   super_version_->version_number = super_version_number_;
-  if (old_superversion == nullptr || old_superversion->current != current() ||
-      old_superversion->mem != mem_ ||
-      old_superversion->imm != imm_.current()) {
+  bool recalculate_stall =
+      old_superversion == nullptr || old_superversion->current != current() ||
+      old_superversion->mem != mem_ || old_superversion->imm != imm_.current();
+  if (sv_context->sst_placement_refresh && old_superversion != nullptr &&
+      old_superversion->mem == mem_ && old_superversion->imm == imm_.current()) {
+    const auto& previous = old_superversion->mutable_cf_options;
+    const auto stall_options = [](const MutableCFOptions& options) {
+      return std::tie(options.write_buffer_size, options.max_write_buffer_number,
+                      options.disable_auto_compactions,
+                      options.level0_file_num_compaction_trigger,
+                      options.level0_slowdown_writes_trigger,
+                      options.level0_stop_writes_trigger,
+                      options.soft_pending_compaction_bytes_limit,
+                      options.hard_pending_compaction_bytes_limit);
+    };
+    const auto* old_storage = old_superversion->current->storage_info();
+    const auto* storage = current()->storage_info();
+    if (stall_options(previous) == stall_options(mutable_cf_options) &&
+        old_storage->l0_delay_trigger_count() == storage->l0_delay_trigger_count() &&
+        old_storage->estimated_compaction_needed_bytes() ==
+            storage->estimated_compaction_needed_bytes()) {
+      // A medium change is not another full memtable or worsening LSM debt.
+      // Concurrent real pressure/option changes still take the normal path.
+      recalculate_stall = false;
+    }
+  }
+  if (recalculate_stall) {
     // Should not recalculate slow down condition if nothing has changed, since
     // currently RecalculateWriteStallConditions() treats it as further slowing
     // down is needed.
@@ -1408,6 +1433,11 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
 
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
+  if (cf_options.sst_local_storage && !db_options.enable_sst_tiering &&
+      (db_options.env == nullptr ||
+       std::string(db_options.env->GetFileSystem()->Name()) != "TieredSstFileSystem")) {
+    return Status::InvalidArgument("sst_local_storage requires enable_sst_tiering");
+  }
   Status s;
   s = CheckCompressionSupported(cf_options);
   if (s.ok() && db_options.allow_concurrent_memtable_write) {

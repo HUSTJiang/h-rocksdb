@@ -148,7 +148,14 @@ Status BuildTable(
       bool use_direct_writes = file_options.use_direct_writes;
       TEST_SYNC_POINT_CALLBACK("BuildTable:create_file", &use_direct_writes);
 #endif  // !NDEBUG
-      IOStatus io_s = NewWritableFile(fs, fname, &file, file_options);
+      FileOptions output_options = file_options;
+      if (output_options.sst_file_placement == SstFilePlacement::kDefault) {
+        output_options.sst_file_placement = tboptions.moptions.sst_local_storage
+                                                ? SstFilePlacement::kLocal
+                                                : SstFilePlacement::kRemote;
+      }
+      IOStatus io_s = NewWritableFile(fs, fname, &file, output_options);
+      meta->sst_file_placement = output_options.sst_file_placement;
       assert(s.ok());
       s = io_s;
       if (io_status->ok()) {

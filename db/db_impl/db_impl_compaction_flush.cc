@@ -1742,7 +1742,7 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
           f->temperature, f->oldest_blob_file_number, f->oldest_ancester_time,
           f->file_creation_time, f->epoch_number, f->file_checksum,
           f->file_checksum_func_name, f->unique_id,
-          f->compensated_range_deletion_size);
+          f->compensated_range_deletion_size, f->sst_file_placement);
       edit.SetLastNewFileDbRelMetas(f->db_rel_metas);
     }
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
@@ -3429,7 +3429,7 @@ Status DBImpl::BackgroundCompaction(bool* made_progress,
                            f->oldest_blob_file_number, f->oldest_ancester_time,
                            f->file_creation_time, f->epoch_number,
                            f->file_checksum, f->file_checksum_func_name,
-                           f->unique_id, f->compensated_range_deletion_size);
+                           f->unique_id, f->compensated_range_deletion_size, f->sst_file_placement);
 
         ROCKS_LOG_BUFFER(
             log_buffer,

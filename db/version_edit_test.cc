@@ -32,6 +32,62 @@ static void TestEncodeDecode(const VersionEdit& edit) {
 
 class VersionEditTest : public testing::Test {};
 
+TEST_F(VersionEditTest, SstPlacementRoundTripAndRejectInvalidMedium) {
+  FileMetaData file;
+  file.fd = FileDescriptor(101, 0, 123, 0, 0);
+  file.epoch_number = 1;
+  file.smallest = InternalKey("aa", 0, kTypeValue);
+  file.largest = InternalKey("zz", 0, kTypeValue);
+  std::string placement_field;
+  PutVarint32(&placement_field, NewFileCustomTag::kSstFilePlacement);
+  PutLengthPrefixedSlice(
+      &placement_field,
+      std::string(1, static_cast<char>(SstFilePlacement::kLocal)));
+  ASSERT_NE(NewFileCustomTag::kSstFilePlacement &
+                NewFileCustomTag::kCustomTagNonSafeIgnoreMask,
+            0);
+  for (auto medium : {SstFilePlacement::kRemote, SstFilePlacement::kLocal}) {
+    file.sst_file_placement = medium;
+    VersionEdit edit;
+    edit.AddFile(0, file);
+    std::string encoded;
+    ASSERT_TRUE(edit.EncodeTo(&encoded));
+    VersionEdit parsed;
+    ASSERT_OK(parsed.DecodeFrom(encoded));
+    ASSERT_EQ(parsed.GetNewFiles().size(), 1U);
+    ASSERT_EQ(parsed.GetNewFiles()[0].second.sst_file_placement, medium);
+    const auto position = encoded.find(placement_field);
+    if (medium == SstFilePlacement::kRemote) {
+      ASSERT_EQ(position, std::string::npos);  // Legacy encoding stays remote.
+    } else {
+      ASSERT_NE(position, std::string::npos);
+      encoded[position + placement_field.size() - 1] = 99;
+      ASSERT_TRUE(parsed.DecodeFrom(encoded).IsCorruption());
+    }
+  }
+}
+
+TEST_F(VersionEditTest, NewFile4DecodesExplicitLocalPlacement) {
+  std::string encoded;
+  PutVarint32(&encoded, Tag::kNewFile4);
+  PutVarint32(&encoded, 0);  // level
+  PutVarint64(&encoded, 101);
+  PutVarint64(&encoded, 123);
+  PutLengthPrefixedSlice(&encoded, InternalKey("aa", 0, kTypeValue).Encode());
+  PutLengthPrefixedSlice(&encoded, InternalKey("zz", 0, kTypeValue).Encode());
+  PutVarint64(&encoded, 0);  // smallest seqno
+  PutVarint64(&encoded, 0);  // largest seqno
+  PutVarint32(&encoded, NewFileCustomTag::kSstFilePlacement);
+  PutLengthPrefixedSlice(
+      &encoded, std::string(1, static_cast<char>(SstFilePlacement::kLocal)));
+  PutVarint32(&encoded, NewFileCustomTag::kTerminate);
+  VersionEdit parsed;
+  ASSERT_OK(parsed.DecodeFrom(encoded));
+  ASSERT_EQ(parsed.GetNewFiles().size(), 1U);
+  ASSERT_EQ(parsed.GetNewFiles()[0].second.sst_file_placement,
+            SstFilePlacement::kLocal);
+}
+
 TEST_F(VersionEditTest, EncodeDecode) {
   static const uint64_t kBig = 1ull << 50;
   static const uint32_t kBig32Bit = 1ull << 30;

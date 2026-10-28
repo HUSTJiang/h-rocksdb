@@ -286,6 +286,10 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
        sizeof(decltype(DBOptions::xlog_flush_callback))},
       {offsetof(struct DBOptions, skip_delete_obsolete_files_on_db_close),
        sizeof(bool)},
+      {offsetof(struct DBOptions, sst_local_file_system),
+       sizeof(std::shared_ptr<FileSystem>)},
+      {offsetof(struct DBOptions, sst_tiering_env_guard),
+       sizeof(std::shared_ptr<Env>)},
       {offsetof(struct DBOptions, enable_index_cf_acceleration) + sizeof(bool),
        offsetof(struct DBOptions, index_cf_block_cache_size) -
            offsetof(struct DBOptions, enable_index_cf_acceleration) -
@@ -410,6 +414,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "avoid_manifest_update_during_recovery=false;"
       "init_manifest_writer_when_new_db=false;"
       "skip_delete_obsolete_files_on_db_open=false;"
+      "enable_sst_tiering=false;"
       "enable_index_cf_acceleration=false;"
       "index_cf_block_cache_size=16777216;"
       "index_cf_block_cache_type=kHyperClock;"
@@ -591,6 +596,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "prepopulate_blob_cache=kDisable;"
       "bottommost_temperature=kWarm;"
       "last_level_temperature=kWarm;"
+      "sst_local_storage=true;"
       "preclude_last_level_data_seconds=86400;"
       "preserve_internal_time_seconds=86400;"
       "compaction_options_fifo={max_table_files_size=3;allow_"

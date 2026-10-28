@@ -28,6 +28,7 @@
 #include "util/autovector.h"
 #include "rocksdb/metadata.h"
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
+#include "rocksdb/file_system.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -107,6 +108,7 @@ enum NewFileCustomTag : uint32_t {
 
   // Forward incompatible (aka unignorable) fields
   kPathId,
+  kSstFilePlacement,
 };
 
 class VersionSet;
@@ -121,6 +123,26 @@ constexpr uint64_t kReservedEpochNumberForFileIngestedBehind = 1;
 
 extern uint64_t PackFileNumberAndPathId(uint64_t number, uint64_t path_id);
 
+// Copyable atomic publication; metadata versions own the cache reference.
+template <class T> struct PublishedPointer {
+  mutable std::atomic<T*> value{nullptr};
+  PublishedPointer(T* p = nullptr) : value(p) {}
+  PublishedPointer(const PublishedPointer& p) : value(p.value.load(std::memory_order_acquire)) {}
+  PublishedPointer& operator=(const PublishedPointer& p) {
+    return operator=(p.value.load(std::memory_order_acquire));
+  }
+  PublishedPointer& operator=(T* p) {
+    value.store(p, std::memory_order_release);
+    return *this;
+  }
+  operator T*() const { return value.load(std::memory_order_acquire); }
+  T* operator->() const { return value.load(std::memory_order_acquire); }
+  bool CompareExchange(T*& expected, T* desired) const {
+    return value.compare_exchange_strong(expected, desired,
+                                         std::memory_order_acq_rel);
+  }
+};
+
 // A copyable structure contains information needed to read data from an SST
 // file. It can contain a pointer to a table reader opened for the file, or
 // file number and size, which can be used to create a new table reader for it.
@@ -128,7 +150,7 @@ extern uint64_t PackFileNumberAndPathId(uint64_t number, uint64_t path_id);
 // file is not in any live version any more.
 struct FileDescriptor {
   // Table reader in table_reader_handle
-  TableReader* table_reader;
+  mutable PublishedPointer<TableReader> table_reader;
   uint64_t packed_number_and_path_id;
   uint64_t file_size;             // File size in bytes
   SequenceNumber smallest_seqno;  // The smallest seqno in this file
@@ -209,7 +231,13 @@ struct FileMetaData {
   InternalKey largest;   // Largest internal key served by table
 
   // Needs to be disposed when refs becomes 0.
-  Cache::Handle* table_reader_handle = nullptr;
+  mutable PublishedPointer<Cache::Handle> table_reader_handle;
+  // Relocation must not fetch target metadata during transfer. The first real
+  // query installs the normal permanent reader pin without a steady-state tax.
+  bool lazy_reader_pin = false;
+  // Relocated metadata releases its old reader as soon as its last view ends.
+  // Accessed only under the DB mutex, like refs.
+  bool release_reader_on_obsolete = false;
 
   FileSampledStats stats;
 
@@ -278,6 +306,9 @@ struct FileMetaData {
   std::vector<DBRelMetaEntry> db_rel_metas;
 
   FileMetaData() = default;
+
+  // Missing field in legacy manifests means the original/OBS backend.
+  SstFilePlacement sst_file_placement = SstFilePlacement::kRemote;
 
   FileMetaData(uint64_t file, uint32_t file_path_id, uint64_t file_size,
                const InternalKey& smallest_key, const InternalKey& largest_key,
@@ -520,7 +551,8 @@ class VersionEdit {
                uint64_t epoch_number, const std::string& file_checksum,
                const std::string& file_checksum_func_name,
                const UniqueId64x2& unique_id,
-               const uint64_t compensated_range_deletion_size) {
+               const uint64_t compensated_range_deletion_size,
+               SstFilePlacement placement = SstFilePlacement::kRemote) {
     assert(smallest_seqno <= largest_seqno);
     assert((non_zero_smallest_seqno == kMaxSequenceNumber &&
             smallest_seqno == 0 && largest_seqno == 0) ||
@@ -534,6 +566,7 @@ class VersionEdit {
                    oldest_ancester_time, file_creation_time, epoch_number,
                    file_checksum, file_checksum_func_name, unique_id,
                    compensated_range_deletion_size));
+    new_files_.back().second.sst_file_placement = placement;
     if (!HasLastSequence() || largest_seqno > GetLastSequence()) {
       SetLastSequence(largest_seqno);
     }

@@ -110,7 +110,8 @@ struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {
 struct MutableCFOptions {
   static const char* kName() { return "MutableCFOptions"; }
   explicit MutableCFOptions(const ColumnFamilyOptions& options)
-      : write_buffer_size(options.write_buffer_size),
+      : sst_local_storage(options.sst_local_storage),
+        write_buffer_size(options.write_buffer_size),
         max_write_buffer_number(options.max_write_buffer_number),
         arena_block_size(options.arena_block_size),
         memtable_prefix_bloom_size_ratio(
@@ -242,6 +243,8 @@ struct MutableCFOptions {
   }
 
   void Dump(Logger* log) const;
+
+  bool sst_local_storage = false;
 
   // Memtable related options
   size_t write_buffer_size;

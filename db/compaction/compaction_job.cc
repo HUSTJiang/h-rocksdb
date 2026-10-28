@@ -1797,6 +1797,12 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
         sub_compact->compaction->mutable_cf_options()->last_level_temperature;
   }
   fo_copy.temperature = temperature;
+  if (fo_copy.sst_file_placement == SstFilePlacement::kDefault) {
+    fo_copy.sst_file_placement =
+        sub_compact->compaction->mutable_cf_options()->sst_local_storage
+            ? SstFilePlacement::kLocal
+            : SstFilePlacement::kRemote;
+  }
 
   Status s;
   IOStatus io_s = NewWritableFile(fs_.get(), fname, &writable_file, fo_copy);
@@ -1858,6 +1864,7 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
     meta.file_creation_time = current_time;
     meta.epoch_number = epoch_number;
     meta.temperature = temperature;
+    meta.sst_file_placement = fo_copy.sst_file_placement;
     assert(!db_id_.empty());
     assert(!db_session_id_.empty());
     s = GetSstInternalUniqueId(db_id_, db_session_id_, meta.fd.GetNumber(),

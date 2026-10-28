@@ -101,7 +101,7 @@ Status UpdateManifestForFilesState(
                   lf->oldest_ancester_time, lf->file_creation_time,
                   lf->epoch_number, lf->file_checksum,
                   lf->file_checksum_func_name, lf->unique_id,
-                  lf->compensated_range_deletion_size);
+                  lf->compensated_range_deletion_size, lf->sst_file_placement);
             }
           }
         } else {

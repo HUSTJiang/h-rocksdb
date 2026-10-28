@@ -18,10 +18,81 @@
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "port/port.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "util/autovector.h"
 #include "util/defer.h"
+#include "util/scope_guard.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+Status DBImpl::TransferSstFile(ColumnFamilyHandle* cf, uint64_t number,
+                               SstFilePlacement destination,
+                               SstTransferResult* result) {
+  if (destination != SstFilePlacement::kLocal &&
+      destination != SstFilePlacement::kRemote)
+    return Status::InvalidArgument("explicit SST destination required");
+  if (!cf) cf = DefaultColumnFamily();
+  auto* cfd = static_cast<ColumnFamilyHandleImpl*>(cf)->cfd();
+  auto* sv = cfd->GetReferencedSuperVersion(this);
+  auto release = MakeScopeGuard([&] { CleanupSuperVersion(sv); });
+  auto* meta = sv->current->storage_info()->GetFileMetaDataByNumber(number);
+  if (!meta) return Status::NotFound("SST is not live in this CF");
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    // A concurrent compaction may replace/remove this metadata during copy.
+    // Its old reader must still be released as soon as the pinned view ends.
+    meta->release_reader_on_obsolete = true;
+  }
+  const auto name =
+      TableFileName(cfd->ioptions()->cf_paths, number, meta->fd.GetPathId());
+  Status s = destination == SstFilePlacement::kRemote
+                 ? PushSstFileToRemote(GetFileSystem(), name, result)
+                 : PullSstFileToLocal(GetFileSystem(), name, result);
+  if (!s.ok()) return s;
+  // Erase only this SST's cache entry. Active handles remain valid. A fresh
+  // metadata version also releases infinite-cache pins once old views finish.
+  TableCache::Evict(cfd->table_cache()->get_cache().get(), number);
+  SuperVersionContext context(true);
+  context.sst_placement_refresh = true;
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    auto* storage = cfd->current()->storage_info();
+    auto location = storage->GetFileLocation(number);
+    if (location.IsValid()) {
+      auto* previous = storage->GetFileMetaDataByNumber(number);
+      previous->release_reader_on_obsolete = true;
+      FileMetaData updated = *previous;
+      updated.release_reader_on_obsolete = false;
+      updated.table_reader_handle = nullptr;
+      updated.fd.table_reader = nullptr;
+      updated.sst_file_placement = destination;
+      updated.lazy_reader_pin = true;
+      VersionEdit edit;
+      edit.SetColumnFamily(cfd->GetID());
+      edit.DeleteFile(location.GetLevel(), number);
+      edit.AddFile(location.GetLevel(), updated);
+      s = versions_->LogAndApply(cfd, *cfd->GetLatestMutableCFOptions(), &edit,
+                                 &mutex_, directories_.GetDbDir());
+      if (s.ok())
+        InstallSuperVersionAndScheduleWork(cfd, &context,
+                                           *cfd->GetLatestMutableCFOptions());
+    }
+  }
+  context.Clean();
+  release.Dismiss();
+  CleanupSuperVersion(sv);
+  if (s.ok()) s = RetrySstTransferCleanup(GetFileSystem(), name, result);
+  return s;
+}
+
+Status TransferSstFile(DB* db, ColumnFamilyHandle* cf, uint64_t number,
+                       SstFilePlacement destination,
+                       SstTransferResult* result) {
+  if (!db) return Status::InvalidArgument("null DB for SST transfer");
+  SstTransferResult ignored;
+  return static_cast<DBImpl*>(db->GetRootDB())
+      ->TransferSstFile(cf, number, destination, result ? result : &ignored);
+}
 
 uint64_t DBImpl::MinLogNumberToKeep() {
   return versions_->min_log_number_to_keep();

@@ -756,6 +756,7 @@ set(SOURCES
         env/env_chroot.cc
         env/env_encryption.cc
         env/file_system.cc
+        env/tiered_sst_file_system.cc
         env/file_system_tracer.cc
         env/fs_remap.cc
         env/mock_env.cc
@@ -1428,6 +1429,7 @@ if(WITH_TESTS)
         db/write_callback_test.cc
         db/write_controller_test.cc
         env/env_test.cc
+        env/tiered_sst_file_system_test.cc
         env/io_posix_test.cc
         env/mock_env_test.cc
         file/delete_scheduler_test.cc
