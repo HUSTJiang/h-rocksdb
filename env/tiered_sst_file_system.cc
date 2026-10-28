@@ -33,6 +33,15 @@ std::string Parent(const std::string& f) {
   auto p = f.find_last_of("/\\");
   return p == std::string::npos ? "." : (p == 0 ? "/" : f.substr(0, p));
 }
+// DB paths may include a trailing separator. Keep journal and MANIFEST
+// registrations in the same routing entry without resolving symlinks or URIs.
+std::string DirectoryKey(std::string dir) {
+  while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+  return dir;
+}
+std::string ChildPath(const std::string& dir, const std::string& name) {
+  return dir + (!dir.empty() && dir.back() == '/' ? "" : "/") + name;
+}
 bool IsSst(const std::string& f) {
   auto n = Basename(f);
   if (EndsWith(n, ".sst") || EndsWith(n, ".ldb")) return true;
@@ -69,6 +78,7 @@ struct Entry {
   CopyKind current = Remote;
   bool valid = false, override_metadata = false, stage_ready = false;
   uint64_t size = 0;
+  uint64_t accounted_bytes = 0, accounted_unknown = 0;
   bool size_known = false;
   std::atomic<bool> cancelled{false};
 };
@@ -79,6 +89,8 @@ struct Journal {
   bool truncate_tail = false, exists = false;
 };
 struct RoutingState {
+  std::atomic<uint64_t> local_bytes{0}, local_unknown{0};
+  std::atomic<uint64_t> local_peak{0};
   std::shared_mutex mutex;
   std::unordered_map<std::string, std::shared_ptr<Entry>> files;
   std::map<std::string, std::shared_ptr<Journal>> journals;
@@ -208,6 +220,7 @@ class TieredSstFileSystem final
     }
     e->size = size;
     e->size_known = true;
+    ReaccountLocked(e);
     return IOStatus::OK();
   }
   IOStatus Placement(const std::string& f, SstFilePlacement* placement) {
@@ -217,6 +230,45 @@ class TieredSstFileSystem final
     if (!e->valid) return Unknown(f);
     *placement = e->current == Remote ? SstFilePlacement::kRemote
                                       : SstFilePlacement::kLocal;
+    return IOStatus::OK();
+  }
+
+  IOStatus LocalSpace(const std::string& directory, LocalSstSpace* out) {
+    if (!out) return IOStatus::InvalidArgument("null local space output");
+    *out = {};
+    if (directory.empty()) {
+      out->bytes = state_->local_bytes.load(std::memory_order_relaxed);
+      out->peak_bytes = state_->local_peak.load(std::memory_order_relaxed);
+      out->unknown_size_files =
+          state_->local_unknown.load(std::memory_order_relaxed);
+      return IOStatus::OK();
+    }
+    const auto dir = DirectoryKey(directory);
+    std::vector<std::shared_ptr<Entry>> entries;
+    {
+      std::shared_lock<std::shared_mutex> lock(state_->mutex);
+      for (const auto& item : state_->files) {
+        if (Parent(item.first) == dir) {
+          entries.push_back(item.second);
+        }
+      }
+    }
+    for (const auto& e : entries) {
+      std::lock_guard<std::mutex> lock(e->mutex);
+      for (auto kind : {Local, Alias}) {
+        if (!e->copies[kind]->present) continue;
+        if (e->size_known)
+          out->bytes += e->size;
+        else
+          ++out->unknown_size_files;
+      }
+      if (e->stage_ready) {
+        if (e->size_known)
+          out->bytes += e->size;
+        else
+          ++out->unknown_size_files;
+      }
+    }
     return IOStatus::OK();
   }
 
@@ -236,6 +288,14 @@ class TieredSstFileSystem final
     auto e = Ensure(f);
     auto kind =
         fo.sst_file_placement == SstFilePlacement::kLocal ? Local : Remote;
+    if (kind == Local && fo.sst_local_storage_budget != 0) {
+      LocalSstSpace used;
+      auto s = LocalSpace("", &used);
+      if (!s.ok()) return s;
+      // Admission uses only actual registered file bytes. No prediction,
+      // reservation, whole-output buffering or waiting for other writers.
+      if (used.bytes >= fo.sst_local_storage_budget) kind = Remote;
+    }
     auto copy = e->copies[kind];
     auto s = copy->fs->NewWritableFile(copy->path, fo, out, dbg);
     if (!s.ok()) return s;
@@ -255,6 +315,7 @@ class TieredSstFileSystem final
       copy->ready = copy->present = true;
       e->current = kind;
       e->valid = true;
+      ReaccountLocked(e);
     }
     return IOStatus::OK();
   }
@@ -322,6 +383,7 @@ class TieredSstFileSystem final
       std::lock_guard<std::mutex> lock(e->mutex);
       e->size = *size;
       e->size_known = true;
+      ReaccountLocked(e);
     }
     return s;
   }
@@ -404,6 +466,7 @@ class TieredSstFileSystem final
       std::scoped_lock lock(source->mutex, dest->mutex);
       dest->size = source->size;
       dest->size_known = source->size_known;
+      ReaccountLocked(dest);
     }
     // Checkpoint's copied manifest can describe the original medium, so the
     // destination also needs a durable location override, even when remote.
@@ -470,9 +533,10 @@ class TieredSstFileSystem final
     }
     return s;
   }
-  IOStatus GetChildren(const std::string& dir, const IOOptions& io,
+  IOStatus GetChildren(const std::string& directory, const IOOptions& io,
                        std::vector<std::string>* out,
                        IODebugContext* dbg) override {
+    const auto dir = DirectoryKey(directory);
     auto s = LoadDirectory(dir);
     if (!s.ok()) return s;
     std::vector<std::string> remote, local;
@@ -485,14 +549,14 @@ class TieredSstFileSystem final
     for (const auto& name : remote)
       if (!Internal(name)) {
         names.insert(name);
-        if (IsSst(name)) RegisterIfAbsent(dir + "/" + name, Remote);
+        if (IsSst(name)) RegisterIfAbsent(ChildPath(dir, name), Remote);
       }
     for (const auto& name : local)
       if (!Internal(name)) {
         if (!IsSst(name))
           names.insert(name);
         else {
-          auto e = Find(dir + "/" + name);
+          auto e = Find(ChildPath(dir, name));
           if (e) {
             std::lock_guard<std::mutex> lock(e->mutex);
             if (e->valid && e->current == Local) names.insert(name);
@@ -536,8 +600,9 @@ class TieredSstFileSystem final
     }
     return target()->RegisterDbPaths(paths);
   }
-  IOStatus DeleteDir(const std::string& d, const IOOptions& io,
+  IOStatus DeleteDir(const std::string& directory, const IOOptions& io,
                      IODebugContext* dbg) override {
+    const auto d = DirectoryKey(directory);
     std::vector<std::pair<std::string, std::shared_ptr<Entry>>> entries;
     {
       std::shared_lock<std::shared_mutex> lock(state_->mutex);
@@ -547,6 +612,10 @@ class TieredSstFileSystem final
     for (auto& pair : entries) {
       SstOperationLocks operation({pair.first});
       pair.second->cancelled.store(true);
+      std::lock_guard<std::mutex> lock(pair.second->mutex);
+      state_->local_bytes.fetch_sub(pair.second->accounted_bytes);
+      state_->local_unknown.fetch_sub(pair.second->accounted_unknown);
+      pair.second->accounted_bytes = pair.second->accounted_unknown = 0;
     }
     {
       std::unique_lock<std::shared_mutex> lock(state_->mutex);
@@ -603,7 +672,12 @@ class TieredSstFileSystem final
     if (!destination->ready) {
       if (!to_remote && e->stage_ready) {
         s = local_->RenameFile(f + kStage, destination->path, io, dbg);
-        if (s.ok()) e->stage_ready = false;
+        if (s.ok()) {
+          std::lock_guard<std::mutex> lock(e->mutex);
+          e->stage_ready = false;
+          destination->ready = destination->present = true;
+          ReaccountLocked(e);
+        }
       } else {
         bool created = false;
         s = Copy(source->fs.get(), source->path, destination->fs.get(),
@@ -612,6 +686,7 @@ class TieredSstFileSystem final
           std::lock_guard<std::mutex> lock(e->mutex);
           destination->present = true;
           destination->retired.store(true);
+          ReaccountLocked(e);
         }
       }
       if (!s.ok()) {
@@ -620,6 +695,7 @@ class TieredSstFileSystem final
       }
       std::lock_guard<std::mutex> lock(e->mutex);
       destination->ready = destination->present = true;
+      ReaccountLocked(e);
     }
     if (!to_remote) {
       s = SyncLocalDirectory(Parent(f), io, dbg);
@@ -681,7 +757,11 @@ class TieredSstFileSystem final
         Fill(e, result);
         return s;
       }
-      e->stage_ready = true;
+      {
+        std::lock_guard<std::mutex> lock(e->mutex);
+        e->stage_ready = true;
+        ReaccountLocked(e);
+      }
       s = Persist(e, Remote, Retired(e), false, true, io, dbg);
     }
     Fill(e, result);
@@ -698,6 +778,45 @@ class TieredSstFileSystem final
   }
 
  private:
+  // Called with this entry locked. Each identity owns its accounting delta,
+  // so repeated recovery/cache registration cannot double-count a file.
+  void ReaccountLocked(const std::shared_ptr<Entry>& e) {
+    uint64_t bytes = 0, unknown = 0;
+    for (auto kind : {Local, Alias}) {
+      if (e->copies[kind]->present) {
+        if (e->size_known)
+          bytes += e->size;
+        else
+          ++unknown;
+      }
+    }
+    if (e->stage_ready) {
+      if (e->size_known)
+        bytes += e->size;
+      else
+        ++unknown;
+    }
+    if (bytes > e->accounted_bytes) {
+      const auto delta = bytes - e->accounted_bytes;
+      const auto current =
+          state_->local_bytes.fetch_add(delta, std::memory_order_relaxed) +
+          delta;
+      auto peak = state_->local_peak.load(std::memory_order_relaxed);
+      while (peak < current && !state_->local_peak.compare_exchange_weak(
+                                   peak, current, std::memory_order_relaxed)) {
+      }
+    } else if (bytes < e->accounted_bytes)
+      state_->local_bytes.fetch_sub(e->accounted_bytes - bytes,
+                                    std::memory_order_relaxed);
+    if (unknown > e->accounted_unknown)
+      state_->local_unknown.fetch_add(unknown - e->accounted_unknown,
+                                      std::memory_order_relaxed);
+    else if (unknown < e->accounted_unknown)
+      state_->local_unknown.fetch_sub(e->accounted_unknown - unknown,
+                                      std::memory_order_relaxed);
+    e->accounted_bytes = bytes;
+    e->accounted_unknown = unknown;
+  }
   static std::string Physical(const std::string& f, CopyKind kind) {
     return kind == Alias ? f + kAlias : f;
   }
@@ -732,6 +851,7 @@ class TieredSstFileSystem final
       e->current = kind;
       e->copies[kind]->ready = e->copies[kind]->present = true;
       e->valid = true;
+      ReaccountLocked(e);
     }
   }
   IOStatus Pin(const std::string& f, std::shared_ptr<StorageCopy>* out,
@@ -813,13 +933,16 @@ class TieredSstFileSystem final
         std::lock_guard<std::mutex> lock(e->mutex);
         c->ready = c->present = false;
         c->retired.store(false);
+        ReaccountLocked(e);
       }
     }
     if (!e->valid) {
       if (e->stage_ready) {
         auto s = local_->DeleteFile(e->name + kStage, io, dbg);
         if (!s.ok() && !s.IsNotFound()) return s;
+        std::lock_guard<std::mutex> lock(e->mutex);
         e->stage_ready = false;
+        ReaccountLocked(e);
       }
     }
     return IOStatus::OK();
@@ -839,6 +962,7 @@ class TieredSstFileSystem final
       std::lock_guard<std::mutex> lock(e->mutex);
       e->size = *size;
       e->size_known = true;
+      ReaccountLocked(e);
     }
     return s;
   }
@@ -920,11 +1044,11 @@ class TieredSstFileSystem final
     if (!journal->writer) {
       FileOptions fo;
       if (journal->exists) {
-        s = local_->ReopenWritableFile(dir + "/" + kJournal, fo,
+        s = local_->ReopenWritableFile(ChildPath(dir, kJournal), fo,
                                        &journal->writer, dbg);
       } else {
-        s = local_->NewWritableFile(dir + "/" + kJournal, fo, &journal->writer,
-                                    dbg);
+        s = local_->NewWritableFile(ChildPath(dir, kJournal), fo,
+                                    &journal->writer, dbg);
         created = s.ok();
         journal->exists = s.ok();
       }
@@ -953,7 +1077,8 @@ class TieredSstFileSystem final
     }
     return s;
   }
-  IOStatus LoadDirectory(const std::string& dir) {
+  IOStatus LoadDirectory(const std::string& directory) {
+    const auto dir = DirectoryKey(directory);
     SstOperationLocks operation({dir});
     {
       std::shared_lock<std::shared_mutex> lock(state_->mutex);
@@ -965,8 +1090,8 @@ class TieredSstFileSystem final
     if (!s.ok()) return s;
     if (std::find(names.begin(), names.end(), kJournal) != names.end()) {
       std::unique_ptr<FSSequentialFile> input;
-      s = local_->NewSequentialFile(dir + "/" + kJournal, FileOptions(), &input,
-                                    nullptr);
+      s = local_->NewSequentialFile(ChildPath(dir, kJournal), FileOptions(),
+                                    &input, nullptr);
       if (!s.ok()) return s;
       std::string bytes;
       std::vector<char> scratch(65536);
@@ -995,7 +1120,7 @@ class TieredSstFileSystem final
         auto retired = static_cast<unsigned char>(payload[1]);
         if (kind > Alias || retired > 7)
           return IOStatus::Corruption("SST placement metadata kind");
-        auto f = dir + "/" + name.ToString();
+        auto f = ChildPath(dir, name.ToString());
         auto e = Ensure(f);
         std::lock_guard<std::mutex> lock(e->mutex);
         e->current = kind;
@@ -1009,6 +1134,7 @@ class TieredSstFileSystem final
           c->present = c->ready || (retired & (1U << c->kind));
           c->retired.store((retired & (1U << c->kind)) != 0);
         }
+        ReaccountLocked(e);
         // Retired copies are best-effort cleanup candidates after recovery;
         // never use them as a transfer target without a fresh transfer.
         offset += n + 8;
@@ -1126,5 +1252,10 @@ IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& f,
     return IOStatus::OK();
   }
   return routed->Placement(f, placement);
+}
+IOStatus GetLocalSstSpace(FileSystem* fs, const std::string& directory,
+                          LocalSstSpace* space) {
+  auto* routed = Routed(fs);
+  return routed ? routed->LocalSpace(directory, space) : Unsupported();
 }
 }  // namespace ROCKSDB_NAMESPACE

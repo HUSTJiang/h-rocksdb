@@ -22,6 +22,7 @@ GaussdbTxnDB::~GaussdbTxnDB() {
 }
 
 Status GaussdbTxnDB::Close() {
+  db_impl_->StopDeltaReclamation();
   // At this point there could be running compaction/flush holding a
   // SnapshotChecker, which holds a pointer back to GaussdbTxnDB.
   // Make sure those jobs finished before destructing GaussdbTxnDB.
@@ -263,6 +264,17 @@ Status GaussdbTxnDB::Initialize(
   auto dbimpl = static_cast_with_check<DBImpl>(GetRootDB());
   assert(dbimpl != nullptr);
 
+  // Short-lived Delta should not wait for another 10000 data publications
+  // solely due to the default mapping bucket. Keep the same max-XID proof,
+  // at 256-sequence granularity only for the explicitly selected lifecycle.
+  for (auto* handle : handles) {
+    auto* cfd = static_cast<ColumnFamilyHandleImpl*>(handle)->cfd();
+    if (cfd->GetName() == "delta" &&
+        cfd->ioptions()->enable_delta_local_lifecycle) {
+      xid_oldest_lsn_mapping_.SetLsnStepBeforeWrites(256, true);
+      break;
+    }
+  }
   db_impl_->SetSnapshotChecker(new GaussdbTxnSnapshotChecker(this));
 
   // Secondary DB shares manifest/csnlog via OBS with the primary
@@ -353,6 +365,17 @@ Status GaussdbTxnDB::Initialize(
   }
 
   assert(recovered_prepared_txns_cnt_ == transactions_.size());
+
+  if (s.ok()) {
+    for (auto* handle : handles) {
+      auto* cfd = static_cast<ColumnFamilyHandleImpl*>(handle)->cfd();
+      if (cfd->GetName() == "delta" &&
+          cfd->ioptions()->enable_delta_local_lifecycle) {
+        s = db_impl_->EnableDeltaReclamation();
+        break;
+      }
+    }
+  }
 
   return s;
 }

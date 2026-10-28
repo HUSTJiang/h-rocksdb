@@ -239,6 +239,10 @@ struct FileMetaData {
   // Accessed only under the DB mutex, like refs.
   bool release_reader_on_obsolete = false;
 
+  // Runtime-only frontier actually processed when a Delta compaction produced
+  // this file. A Version-wide marker can miss outputs of concurrent jobs.
+  SequenceNumber delta_reclaim_snapshot = 0;
+
   FileSampledStats stats;
 
   // Stats for compensating deletion entries during compaction

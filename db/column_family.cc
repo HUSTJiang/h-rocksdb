@@ -9,12 +9,12 @@
 
 #include "db/column_family.h"
 
-#include <tuple>
 #include <algorithm>
 #include <cinttypes>
 #include <limits>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "db/blob/blob_file_cache.h"
@@ -37,6 +37,7 @@
 #include "port/port.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/table.h"
+#include "rocksdb/utilities/table_properties_collectors.h"
 #include "table/merging_iterator.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
@@ -446,7 +447,33 @@ namespace {
 ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
     const std::string& name) {
-  ColumnFamilyOptions result = SanitizeOptions(db_options, src);
+  ColumnFamilyOptions selected = src;
+  if (name == "delta" && src.enable_delta_local_lifecycle) {
+    selected.sst_local_storage = true;
+    // Permit puts and the subsequent merge deletes to meet in RAM. Explicit
+    // flush/checkpoint still covers all selected buffers using the native path.
+    selected.max_write_buffer_number = std::max(3, src.max_write_buffer_number);
+    selected.min_write_buffer_number_to_merge =
+        std::max(2, src.min_write_buffer_number_to_merge);
+    // A small surviving tombstone set must not pin a default multi-MiB arena
+    // block after payload reclamation. Keep explicit allocator tuning intact.
+    if (selected.arena_block_size == 0) selected.arena_block_size = 64U << 10;
+    if (selected.experimental_mempurge_threshold == 0.0) {
+      selected.experimental_mempurge_threshold = 0.5;
+    }
+    // This only schedules ordinary MVCC-aware compaction; it never drops keys
+    // by ratio, age, CU number or an uncommitted Delete.
+    bool has_deletion_collector = false;
+    for (const auto& factory : selected.table_properties_collector_factories) {
+      has_deletion_collector |=
+          std::string(factory->Name()) == "CompactOnDeletionCollector";
+    }
+    if (!has_deletion_collector) {
+      selected.table_properties_collector_factories.push_back(
+          NewCompactOnDeletionCollectorFactory(1024, 256, 0.25));
+    }
+  }
+  ColumnFamilyOptions result = SanitizeOptions(db_options, selected);
   const auto* configured =
       result.table_factory->GetOptions<BlockBasedTableOptions>();
   if (!configured) return result;
@@ -1433,9 +1460,13 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
 
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
-  if (cf_options.sst_local_storage && !db_options.enable_sst_tiering &&
+  if ((cf_options.sst_local_storage ||
+       cf_options.enable_delta_local_lifecycle ||
+       cf_options.sst_local_storage_budget != 0) &&
+      !db_options.enable_sst_tiering &&
       (db_options.env == nullptr ||
-       std::string(db_options.env->GetFileSystem()->Name()) != "TieredSstFileSystem")) {
+       std::string(db_options.env->GetFileSystem()->Name()) !=
+           "TieredSstFileSystem")) {
     return Status::InvalidArgument("sst_local_storage requires enable_sst_tiering");
   }
   Status s;

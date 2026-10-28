@@ -208,6 +208,15 @@ class TestSnapshotChecker : public SnapshotChecker {
       : last_committed_sequence_(last_committed_sequence),
         snapshots_(snapshots) {}
 
+  KeyState GetKeyState(SequenceNumber seq,
+                       SequenceNumber job_snapshot) const override {
+    if (seq > last_committed_sequence_) return KeyState::kUnknown;
+    return CheckInSnapshot(seq, job_snapshot) ==
+                   SnapshotCheckerResult::kInSnapshot
+               ? KeyState::kCommittedAndInJobSnapshot
+               : KeyState::kCommitted;
+  }
+
   SnapshotCheckerResult CheckInSnapshot(
       SequenceNumber seq, SequenceNumber snapshot_seq) const override {
     if (snapshot_seq == kMaxSequenceNumber) {

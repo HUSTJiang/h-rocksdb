@@ -3862,7 +3862,14 @@ void DBImpl::ReleaseSnapshot(const Snapshot* s) {
       CfdList cf_scheduled;
       for (auto* cfd : *versions_->GetColumnFamilySet()) {
         if (!cfd->ioptions()->allow_ingest_behind) {
-          cfd->current()->storage_info()->UpdateOldestSnapshot(oldest_snapshot);
+          auto effective_oldest = oldest_snapshot;
+          if (cfd->ioptions()->enable_delta_local_lifecycle &&
+              !snapshots_.empty()) {
+            effective_oldest =
+                std::min(effective_oldest, snapshots_.oldest()->number_);
+          }
+          cfd->current()->storage_info()->UpdateOldestSnapshot(
+              effective_oldest);
           if (!cfd->current()
                    ->storage_info()
                    ->BottommostFilesMarkedForCompaction()

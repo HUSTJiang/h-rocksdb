@@ -51,6 +51,7 @@
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/options_type.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "table/merging_iterator.h"
 #include "table/table_builder.h"
 #include "table/unique_id_impl.h"
@@ -1498,6 +1499,16 @@ Status CompactionJob::FinishCompactionOutputFile(
   assert(output_number != 0);
 
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
+  if (cfd->ioptions()->enable_delta_local_lifecycle) {
+    // Capture the job's pinned visibility, never the current (possibly newer)
+    // PG boundary at install time. Native snapshots can be older still.
+    meta->delta_reclaim_snapshot =
+        job_context_ ? job_context_->GetJobSnapshotSequence() : 0;
+    if (!existing_snapshots_.empty()) {
+      meta->delta_reclaim_snapshot =
+          std::min(meta->delta_reclaim_snapshot, existing_snapshots_.front());
+    }
+  }
   std::string file_checksum = kUnknownFileChecksum;
   std::string file_checksum_func_name = kUnknownFileChecksumFuncName;
 
@@ -1802,10 +1813,15 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
         sub_compact->compaction->mutable_cf_options()->sst_local_storage
             ? SstFilePlacement::kLocal
             : SstFilePlacement::kRemote;
+    fo_copy.sst_local_storage_budget =
+        sub_compact->compaction->mutable_cf_options()->sst_local_storage_budget;
   }
 
   Status s;
   IOStatus io_s = NewWritableFile(fs_.get(), fname, &writable_file, fo_copy);
+  if (io_s.ok() && fo_copy.sst_local_storage_budget != 0) {
+    io_s = GetSstFilePlacement(fs_.get(), fname, &fo_copy.sst_file_placement);
+  }
   s = io_s;
   if (sub_compact->io_status.ok()) {
     sub_compact->io_status = io_s;

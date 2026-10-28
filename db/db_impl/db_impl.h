@@ -403,6 +403,13 @@ class DBImpl : public DB {
       CompactionJobInfo* compaction_job_info = nullptr) override;
 
   virtual Status PauseBackgroundWork() override;
+  // Internal GaussDB post-commit hint. Never changes commit status or waits
+  // for merge/snapshot retirement; background work uses the native checker.
+  void MaybeReclaimDeltaMemory(uint32_t column_family_id,
+                                SequenceNumber cleanup_sequence);
+  Status EnableDeltaReclamation();
+  void StopDeltaReclamation();
+  void SweepDeltaReclamation();
   virtual Status ContinueBackgroundWork() override;
 
   virtual Status EnableAutoCompaction(

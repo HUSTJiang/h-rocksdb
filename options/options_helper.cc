@@ -295,12 +295,14 @@ void UpdateColumnFamilyOptions(const MutableCFOptions& moptions,
   cf_opts->compression_per_level = moptions.compression_per_level;
   cf_opts->last_level_temperature = moptions.last_level_temperature;
   cf_opts->sst_local_storage = moptions.sst_local_storage;
+  cf_opts->sst_local_storage_budget = moptions.sst_local_storage_budget;
   cf_opts->bottommost_temperature = moptions.last_level_temperature;
 }
 
 void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
                                ColumnFamilyOptions* cf_opts) {
   cf_opts->compaction_style = ioptions.compaction_style;
+  cf_opts->enable_delta_local_lifecycle = ioptions.enable_delta_local_lifecycle;
   cf_opts->compaction_pri = ioptions.compaction_pri;
   cf_opts->comparator = ioptions.user_comparator;
   cf_opts->merge_operator = ioptions.merge_operator;

@@ -3,25 +3,33 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
 #include <thread>
 
+#include "db/db_impl/db_impl.h"
 #include "env/env_chroot.h"
 #include "file/filename.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/experimental.h"
+#include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/kvpack_point_comparator.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/scope_guard.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
+#include "utilities/transactions/gaussdb/xid_oldest_lsn_mapping.h"
 
 namespace ROCKSDB_NAMESPACE {
 #ifndef OS_WIN
@@ -56,11 +64,12 @@ class TestBackend : public FileSystemWrapper {
   class ControlledWriter : public FSWritableFileOwnerWrapper {
    public:
     ControlledWriter(std::unique_ptr<FSWritableFile>&& f, TestBackend* owner,
-                     bool journal, bool data)
+                     bool journal, bool data, bool delta = false)
         : FSWritableFileOwnerWrapper(std::move(f)),
           owner_(owner),
           journal_(journal),
-          data_(data) {}
+          data_(data),
+          delta_(delta) {}
     using FSWritableFileOwnerWrapper::Append;
     IOStatus Append(const Slice& bytes, const IOOptions& io,
                     IODebugContext* context) override {
@@ -71,6 +80,8 @@ class TestBackend : public FileSystemWrapper {
         auto s = target()->Append(partial, io, context);
         return s.ok() ? IOStatus::IOError("injected partial write") : s;
       }
+      if (data_) owner_->payload_bytes.fetch_add(bytes.size());
+      if (delta_) owner_->delta_payload_bytes.fetch_add(bytes.size());
       return target()->Append(bytes, io, context);
     }
     IOStatus Close(const IOOptions& io, IODebugContext* dbg) override {
@@ -83,7 +94,7 @@ class TestBackend : public FileSystemWrapper {
 
    private:
     TestBackend* owner_;
-    bool journal_, data_;
+    bool journal_, data_, delta_;
   };
   IOStatus NewWritableFile(const std::string& f, const FileOptions& opts,
                            std::unique_ptr<FSWritableFile>* out,
@@ -95,7 +106,9 @@ class TestBackend : public FileSystemWrapper {
     if (data) ++writes;
     auto s = target()->NewWritableFile(f, opts, out, dbg);
     if (s.ok())
-      out->reset(new ControlledWriter(std::move(*out), this, journal, data));
+      out->reset(
+          new ControlledWriter(std::move(*out), this, journal, data,
+                               data && f.find("/delta/") != std::string::npos));
     return s;
   }
   IOStatus ReopenWritableFile(const std::string& f, const FileOptions& opts,
@@ -157,6 +170,7 @@ class TestBackend : public FileSystemWrapper {
     return target()->FileExists(f, opts, dbg);
   }
   std::atomic<unsigned> writes{0}, reads{0}, deletes{0}, sequential_reads{0};
+  std::atomic<uint64_t> payload_bytes{0}, delta_payload_bytes{0};
   std::atomic<unsigned> exists_queries{0}, size_queries{0}, list_queries{0};
   bool fail_marker = false, fail_read = false, fail_marker_lookup = false;
   bool fail_append = false, fail_publish = false, fail_close = false,
@@ -1385,8 +1399,20 @@ TEST_F(TieredSstTest, OptionsRoundTripAndInvalidConfiguration) {
                                    "enable_sst_tiering=true", &db));
   ASSERT_TRUE(db.enable_sst_tiering);
   ASSERT_OK(GetColumnFamilyOptionsFromString(
-      ConfigOptions(), ColumnFamilyOptions(), "sst_local_storage=true", &cf));
+      ConfigOptions(), ColumnFamilyOptions(),
+      "sst_local_storage=true;enable_delta_local_lifecycle=true;sst_local_"
+      "storage_budget=1048576",
+      &cf));
   ASSERT_TRUE(cf.sst_local_storage);
+  ASSERT_TRUE(cf.enable_delta_local_lifecycle);
+  ASSERT_EQ(cf.sst_local_storage_budget, 1048576U);
+  std::string serialized;
+  ASSERT_OK(GetStringFromColumnFamilyOptions(ConfigOptions(), cf, &serialized));
+  ColumnFamilyOptions parsed;
+  ASSERT_OK(GetColumnFamilyOptionsFromString(
+      ConfigOptions(), ColumnFamilyOptions(), serialized, &parsed));
+  ASSERT_TRUE(parsed.enable_delta_local_lifecycle);
+  ASSERT_EQ(parsed.sst_local_storage_budget, cf.sst_local_storage_budget);
   options_.enable_sst_tiering = false;
   options_.sst_local_storage = true;
   DB* raw = nullptr;
@@ -1414,6 +1440,1135 @@ TEST_F(TieredSstTest, LegacyRemoteDatabaseCanAddLocalSsts) {
   ASSERT_EQ(local_->writes, 1U);
   ASSERT_EQ(remote_->writes, 1U);
   Verify();
+}
+
+TEST(DeltaRetentionMapping, PartialTailProgressNeverCrossesAnActiveXid) {
+  LsnXidRangeMapping mapping;
+  mapping.SetLsnStepBeforeWrites(256, true);
+  mapping.UpsertLsnAndXid(10, 100);
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(101, 12), 11U);
+  mapping.UpsertLsnAndXid(20, 101);
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(101, 22), 11U);
+  mapping.UpsertLsnAndXid(30, 102);
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(101, 32), 11U);
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(103, 32), 31U);
+  mapping.UpsertLsnAndXid(600, 103);
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(103, 602), 31U);
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(104, 602), 601U);
+}
+
+TEST(DeltaRetentionMapping, InterleavedWritesRetainedSnapshotsAndIdleTail) {
+  LsnXidRangeMapping mapping;
+  mapping.SetLsnStepBeforeWrites(256, true);
+  std::vector<std::pair<SequenceNumber, Xid>> records;
+  std::set<Xid> active;
+  SequenceNumber seq = 0;
+  Xid next = 100;
+  uint64_t random = 1;
+  Xid previous_xmin = 100;
+  for (unsigned step = 0; step < 4000; ++step) {
+    random = random * 6364136223846793005ULL + 1;
+    if (active.empty() || (random >> 32) % 4 == 0) active.insert(next++);
+    auto current = active.begin();
+    std::advance(current, (random >> 40) % active.size());
+    const auto xid = *current;
+    mapping.UpsertLsnAndXid(++seq, xid);
+    records.emplace_back(seq, xid);
+    if ((random >> 48) % 3 == 0) {
+      active.erase(xid);
+      ++seq;
+    }
+    const auto xmin = active.empty() ? next : *active.begin();
+    ASSERT_GE(xmin, previous_xmin);
+    previous_xmin = xmin;
+    const auto frontier = mapping.FindOldestLsnAndCleanSelf(xmin, seq);
+    for (const auto& record : records) {
+      if (record.second >= xmin) {
+        ASSERT_LE(frontier, record.first);
+      }
+    }
+  }
+  // With no old view/transaction remaining, the last partially filled bucket
+  // can retire without manufacturing thousands of future publications.
+  ++seq;
+  EXPECT_EQ(mapping.FindOldestLsnAndCleanSelf(next, seq),
+            records.back().first + 1);
+}
+
+TEST_F(TieredSstTest,
+       LocalBudgetChecksActualBytesWithoutEstimateOrReservation) {
+  FileOptions fo;
+  fo.sst_file_placement = SstFilePlacement::kLocal;
+  fo.sst_local_storage_budget = 100;
+  for (int i = 0; i < 3; ++i) {
+    const auto name = "/db/delta/000" + std::to_string(200 + i) + ".sst";
+    std::unique_ptr<FSWritableFile> f;
+    ASSERT_OK(fs_->NewWritableFile(name, fo, &f, nullptr));
+    ASSERT_OK(f->Append(std::string(64, 'x'), IOOptions(), nullptr));
+    ASSERT_OK(f->Close(IOOptions(), nullptr));
+    SstFilePlacement where;
+    ASSERT_OK(GetSstFilePlacement(fs_.get(), name, &where));
+    ASSERT_EQ(where,
+              i < 2 ? SstFilePlacement::kLocal : SstFilePlacement::kRemote);
+    ASSERT_OK(RegisterSstFilePlacement(fs_.get(), name, where, 64));
+  }
+  LocalSstSpace space;
+  ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
+  EXPECT_EQ(space.bytes, 128U);
+  EXPECT_EQ(space.unknown_size_files, 0U);
+  EXPECT_EQ(local_->writes, 2U);
+  EXPECT_EQ(remote_->writes, 1U);
+}
+
+TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
+  PutFile("/db/delta/000220.sst", SstFilePlacement::kLocal,
+          std::string(64, 'x'));
+  std::unique_ptr<FSRandomAccessFile> old;
+  ASSERT_OK(fs_->NewRandomAccessFile("/db/delta/000220.sst", FileOptions(),
+                                     &old, nullptr));
+  SstTransferResult moved;
+  ASSERT_OK(PushSstFileToRemote(fs_.get(), "/db/delta/000220.sst", &moved));
+  ASSERT_TRUE(moved.local_copy_retained);
+  auto create = [&](const std::string& name, SstFilePlacement expected) {
+    FileOptions fo;
+    fo.sst_file_placement = SstFilePlacement::kLocal;
+    fo.sst_local_storage_budget = 64;
+    std::unique_ptr<FSWritableFile> f;
+    ASSERT_OK(fs_->NewWritableFile(name, fo, &f, nullptr));
+    ASSERT_OK(f->Append(std::string(64, 'y'), IOOptions(), nullptr));
+    ASSERT_OK(f->Close(IOOptions(), nullptr));
+    SstFilePlacement where;
+    ASSERT_OK(GetSstFilePlacement(fs_.get(), name, &where));
+    ASSERT_EQ(where, expected);
+    ASSERT_OK(RegisterSstFilePlacement(fs_.get(), name, where, 64));
+  };
+  ASSERT_NO_FATAL_FAILURE(
+      create("/db/delta/000221.sst", SstFilePlacement::kRemote));
+  LocalSstSpace space;
+  ASSERT_OK(GetLocalSstSpace(fs_.get(), "/db/delta", &space));
+  ASSERT_EQ(space.bytes, 64U);
+  old.reset();
+  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), "/db/delta/000220.sst", &moved));
+  ASSERT_FALSE(moved.local_copy_retained);
+  ASSERT_NO_FATAL_FAILURE(
+      create("/db/delta/000222.sst", SstFilePlacement::kLocal));
+}
+
+TEST_F(TieredSstTest,
+       LocalSpaceTracksPrefetchLinksRetirementAndPullWithoutProbes) {
+  PutFile("/db/delta/000240.sst", SstFilePlacement::kLocal,
+          std::string(40, 'a'));
+  PutFile("/db/delta/000241.sst", SstFilePlacement::kRemote,
+          std::string(60, 'b'));
+  ASSERT_OK(StageSstFileToLocal(fs_.get(), "/db/delta/000241.sst"));
+  ASSERT_OK(fs_->LinkFile("/db/delta/000240.sst", "/db/000242.sst", IOOptions(),
+                          nullptr));
+  std::unique_ptr<FSRandomAccessFile> reader;
+  ASSERT_OK(fs_->NewRandomAccessFile("/db/delta/000240.sst", FileOptions(),
+                                     &reader, nullptr));
+  ASSERT_OK(fs_->DeleteFile("/db/delta/000240.sst", IOOptions(), nullptr));
+  LocalSstSpace space;
+  ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
+  ASSERT_EQ(space.bytes, 140U);
+  ASSERT_EQ(space.peak_bytes, 140U);
+  reader.reset();
+  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), "/db/delta/000240.sst"));
+  ASSERT_OK(PullSstFileToLocal(fs_.get(), "/db/delta/000241.sst"));
+  const auto probes = local_->size_queries + remote_->size_queries +
+                      local_->exists_queries + remote_->exists_queries;
+  ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
+  ASSERT_EQ(space.bytes, 100U);
+  ASSERT_EQ(probes, local_->size_queries + remote_->size_queries +
+                        local_->exists_queries + remote_->exists_queries);
+  ASSERT_OK(fs_->DeleteFile("/db/delta/000241.sst", IOOptions(), nullptr));
+  ASSERT_OK(fs_->DeleteFile("/db/000242.sst", IOOptions(), nullptr));
+  ASSERT_OK(GetLocalSstSpace(fs_.get(), "", &space));
+  ASSERT_EQ(space.bytes, 0U);
+}
+
+TEST_F(TieredSstTest, ColdOpenAccountsManifestLocalBytesBeforeAnyNewOutput) {
+  options_.sst_local_storage = true;
+  options_.sst_local_storage_budget = 1;
+  options_.max_open_files = 5000;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_OK(db_->Put(WriteOptions(), "first", std::string(8192, 'a')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  db_.reset();
+  auto local = std::make_shared<TestBackend>(local_->backend());
+  auto remote = std::make_shared<TestBackend>(remote_->backend());
+  fs_ = NewTieredSstFileSystem(remote, local);
+  remote_env_ = NewCompositeEnv(remote);
+  local_ = local;
+  remote_ = remote;
+  options_.env = remote_env_.get();
+  options_.sst_local_file_system = local;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  LocalSstSpace space;
+  ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
+  ASSERT_GT(space.bytes, 8192U);
+  ASSERT_EQ(space.unknown_size_files, 0U);
+  ASSERT_OK(db_->Put(WriteOptions(), "second", "remote after cold recovery"));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(local_->writes, 0U);
+  ASSERT_EQ(remote_->writes, 1U);
+}
+
+TEST_F(TieredSstTest, CompactionFallbackAndReclaimedInputRestoreLocalCapacity) {
+  options_.sst_local_storage = true;
+  options_.sst_local_storage_budget = 1;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_OK(db_->Put(WriteOptions(), "a", std::string(8192, 'a')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->Put(WriteOptions(), "b", std::string(8192, 'b')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  ASSERT_OK(static_cast<DBImpl*>(db_.get())->TEST_WaitForBackgroundWork());
+  LocalSstSpace space;
+  ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
+  ASSERT_EQ(space.bytes, 0U);
+  for (const auto& file : Files()) {
+    SstFilePlacement where;
+    ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(),
+                                  "/db/" + file.name.substr(1), &where));
+    ASSERT_EQ(where, SstFilePlacement::kRemote);
+  }
+  const auto local_before = local_->writes.load();
+  ASSERT_OK(db_->Put(WriteOptions(), "c", std::string(8192, 'c')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(local_->writes, local_before + 1);
+}
+
+TEST_F(TieredSstTest,
+       NativeBudgetFallbackPersistsActualRouteAndCanReturnLocal) {
+  options_.sst_local_storage = true;
+  options_.sst_local_storage_budget = 1;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_OK(db_->Put(WriteOptions(), "a", std::string(8192, 'a')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(local_->writes, 1U);
+  ASSERT_EQ(remote_->writes, 0U);
+  ASSERT_OK(db_->Put(WriteOptions(), "c", std::string(8192, 'c')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(remote_->writes, 1U);
+  ASSERT_OK(db_->SetOptions({{"sst_local_storage_budget", "1048576"}}));
+  ASSERT_OK(db_->Put(WriteOptions(), "b", std::string(8192, 'b')));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(local_->writes, 2U);
+  db_.reset();
+  ASSERT_NO_FATAL_FAILURE(Open());
+  for (const auto* key : {"a", "b", "c"}) {
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), key, &value));
+    ASSERT_EQ(value, std::string(8192, key[0]));
+  }
+}
+
+TEST_F(TieredSstTest, DeltaLifecycleProfileIsOptInAndKeepsCheckpointContract) {
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ColumnFamilyOptions delta(options_);
+  delta.enable_delta_local_lifecycle = true;
+  delta.sst_local_storage_budget = 1U << 20;
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(delta, "delta", &handle));
+  auto guard = MakeScopeGuard([&] { delete handle; });
+  auto effective = db_->GetOptions(handle);
+  ASSERT_TRUE(effective.sst_local_storage);
+  ASSERT_GE(effective.max_write_buffer_number, 3);
+  ASSERT_GE(effective.min_write_buffer_number_to_merge, 2);
+  ASSERT_EQ(effective.experimental_mempurge_threshold, 0.5);
+  ASSERT_FALSE(db_->GetOptions().sst_local_storage);
+  ASSERT_OK(db_->Put(WriteOptions(), handle, "cu1/1", "payload"));
+  ASSERT_OK(db_->Flush(FlushOptions(), handle));
+  ASSERT_EQ(local_->writes, 1U);
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), handle, "cu1/1", &value));
+  ASSERT_EQ(value, "payload");
+}
+
+class DeltaLifecycleTest : public TieredSstTest {
+ protected:
+  void OpenEngine(bool local_profile = true, uint64_t budget = 64U << 20,
+                  TxnDBKeepMinLogPolicy log_policy =
+                      TxnDBKeepMinLogPolicy::kKeepEarliestWalLog) {
+    path_ = root_ + "/gauss_delta";
+    // CSNLOG is native POSIX code; metadata and SST routes remain separate
+    // counted namespaces. Create parents only in this fixture's owned tree.
+    std::filesystem::create_directories(path_);
+    std::filesystem::create_directories(root_ + "/local" + path_);
+    std::filesystem::create_directories(root_ + "/remote" + path_);
+    engine_options_ = options_;
+    engine_options_.create_missing_column_families = true;
+    engine_options_.write_wal_to_xlog = engine_options_.write_manifest_to_xlog =
+        false;
+    engine_options_.txndb_keep_min_log_policy = log_policy;
+    engine_options_.index_cf_block_cache_size = 1U << 20;
+    engine_options_.write_buffer_size = 8U << 20;
+    ColumnFamilyOptions ordinary(engine_options_), delta(engine_options_);
+    delta.enable_delta_local_lifecycle = local_profile;
+    delta.sst_local_storage_budget = budget;
+    delta.cf_paths = {{path_ + "/delta", 0}};
+    descriptors_ = {{kDefaultColumnFamilyName, ordinary},
+                    {"index", ordinary},
+                    {"delta", delta},
+                    {"cudesc", ordinary}};
+    transaction_options_.write_policy = GAUSSDB;
+    transaction_options_.default_write_batch_flush_threshold = 0;
+    transaction_options_.get_oldest_xid_callback = [&] {
+      std::lock_guard<std::mutex> lock(cleanup_callback_mutex_);
+      if (cleanup_for_callback_ &&
+          cleanup_for_callback_->GetState() == Transaction::COMMITTED)
+        return std::max(oldest_.load(), cleanup_frontier_);
+      return oldest_.load();
+    };
+    transaction_options_.get_dws_csn_callback = [](uint64_t) {
+      return uint64_t{COMMITSEQNO_INPROGRESS};
+    };
+    transaction_options_.interrupt_callback = [] { return false; };
+    transaction_options_.rollback_deletion_type_callback =
+        [](TransactionDB*, ColumnFamilyHandle*, const Slice&) { return false; };
+    ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  }
+  void ReopenEngine() {
+    TransactionDB* raw = nullptr;
+    ASSERT_OK(TransactionDB::Open(engine_options_, transaction_options_, path_,
+                                  descriptors_, &handles_, &raw));
+    engine_.reset(raw);
+  }
+  void ObserveCleanup(std::shared_ptr<Transaction> tx = nullptr) {
+    std::shared_ptr<Transaction> previous;
+    {
+      std::lock_guard<std::mutex> lock(cleanup_callback_mutex_);
+      previous.swap(cleanup_for_callback_);
+      cleanup_for_callback_ = std::move(tx);
+      cleanup_frontier_ = next_xid_;
+    }
+  }
+  void CloseEngine() {
+    ObserveCleanup();
+    for (auto* handle : handles_) delete handle;
+    handles_.clear();
+    engine_.reset();
+  }
+  void TearDown() override {
+    if (engine_) {
+      EXPECT_OK(static_cast<DBImpl*>(engine_->GetRootDB())
+                    ->TEST_WaitForBackgroundWork());
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    CloseEngine();
+    if (HasFailure()) {
+      // Retain raw engine logs from a failed local simulation before removing
+      // the fixture's private namespaces. Never retain database payloads.
+      unsigned index = 0;
+      for (const auto& item :
+           std::filesystem::recursive_directory_iterator(root_)) {
+        if (item.is_regular_file() && item.path().filename() == "LOG") {
+          std::filesystem::copy_file(
+              item.path(),
+              "build-stage4/logs/delta-lifecycle-20261028/failed-engine-" +
+                  std::to_string(index++) + ".log",
+              std::filesystem::copy_options::overwrite_existing);
+        }
+      }
+    }
+    TieredSstTest::TearDown();
+  }
+  std::unique_ptr<Transaction> NewTxn() {
+    std::unique_ptr<Transaction> tx(engine_->BeginTransaction(WriteOptions()));
+    EXPECT_OK(tx->SetName(std::to_string(next_xid_++)));
+    tx->DisableIndexing();
+    return tx;
+  }
+  void Commit(Transaction* tx) {
+    ASSERT_OK(tx->FlushWriteBufferToDB());
+    ASSERT_OK(tx->Prepare());
+    ASSERT_OK(tx->CommitWithCsn(next_csn_++));
+  }
+  void WriteRows(unsigned count, size_t bytes = 512) {
+    auto tx = NewTxn();
+    for (unsigned i = 0; i < count; ++i)
+      ASSERT_OK(tx->PutUnlock(handles_[2], "cu1/" + std::to_string(i),
+                              std::string(bytes, 'v')));
+    ASSERT_NO_FATAL_FAILURE(Commit(tx.get()));
+  }
+  void ReadRow(unsigned row, bool present, uint64_t snapshot_csn = 0) {
+    auto tx = NewTxn();
+    ReadOptions ro;
+    ro.xmin = oldest_.load();
+    ro.snapshot_csn = snapshot_csn ? snapshot_csn : next_csn_;
+    std::string value;
+    auto status =
+        tx->Get(ro, handles_[2], "cu1/" + std::to_string(row), &value);
+    if (present) {
+      ASSERT_OK(status);
+      ASSERT_FALSE(value.empty());
+    } else {
+      ASSERT_TRUE(status.IsNotFound()) << status.ToString();
+    }
+    ASSERT_OK(tx->Rollback());
+  }
+  uint64_t DeltaMemory() {
+    uint64_t bytes = 0;
+    EXPECT_TRUE(engine_->GetIntProperty(
+        handles_[2], DB::Properties::kSizeAllMemTables, &bytes));
+    return bytes;
+  }
+  void ExercisePreparedRecovery(bool profile, TxnDBKeepMinLogPolicy policy,
+                                bool commit_recovered = false) {
+    ASSERT_NO_FATAL_FAILURE(OpenEngine(profile, 64U << 20, policy));
+    ASSERT_NO_FATAL_FAILURE(WriteRows(256));
+    auto tx = NewTxn();
+    for (unsigned i = 0; i < 256; ++i)
+      ASSERT_OK(tx->Delete(handles_[2], "cu1/" + std::to_string(i)));
+    ASSERT_OK(tx->FlushWriteBufferToDB());
+    ASSERT_OK(tx->Prepare());
+    uint64_t redo = 100000;
+    ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+    fprintf(
+        stdout,
+        "prepared_cleanup prepare_log=%llu last_log=%llu min_log_keep=%llu\n",
+        (unsigned long long)static_cast<GaussdbTxn*>(tx.get())
+            ->GetPrepareLogNumber(),
+        (unsigned long long)static_cast<GaussdbTxn*>(tx.get())
+            ->GetLastLogNumber(),
+        (unsigned long long)static_cast<DBImpl*>(engine_->GetRootDB())
+            ->GetVersionSet()
+            ->min_log_number_to_keep());
+    tx.reset();  // A prepared transaction stays prepared in the durable state.
+    CloseEngine();
+    ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+    auto recovered = engine_->GetAllRecoveredPreparedTransactions();
+    ASSERT_EQ(recovered.size(), 1U);
+    EXPECT_EQ(engine_->BeginTransaction(WriteOptions()), nullptr);
+    if (commit_recovered) {
+      ASSERT_OK(recovered[0]->CommitWithCsn(next_csn_++));
+    } else {
+      ASSERT_OK(recovered[0]->Rollback());
+    }
+    delete recovered[0];
+    ASSERT_NO_FATAL_FAILURE(ReadRow(255, !commit_recovered));
+  }
+  void MeasureLifecycle(bool profile, uint64_t budget, const char* mode) {
+    ASSERT_NO_FATAL_FAILURE(OpenEngine(profile, budget));
+    constexpr unsigned rounds = 8, rows = 2048;
+    constexpr size_t width = 512;
+    purges_.store(0);
+    SyncPoint::GetInstance()->SetCallBack(
+        "GaussdbTxn::DeltaCleanupPublished",
+        [&](void*) { oldest_.store(next_xid_); });
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::FlushJob:MemPurgeSuccessful",
+                                          [&](void*) { ++purges_; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    uint64_t peak_memory = 0, peak_local = 0, scanned = 0;
+    const auto start = std::chrono::steady_clock::now();
+    timespec cpu_start{}, cpu_end{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_start);
+    for (unsigned round = 0; round < rounds; ++round) {
+      auto writer = NewTxn();
+      const auto prefix = "cu" + std::to_string(1000 + round) + "/";
+      for (unsigned row = 0; row < rows; ++row) {
+        const auto key = prefix + std::to_string(row);
+        ASSERT_OK(writer->PutUnlock(handles_[2], key, std::string(width, 'd')));
+        // Model the existing primary-index-driven publication boundary.
+        ASSERT_OK(writer->PutUnlock(handles_[1], key, "tid"));
+        ASSERT_OK(writer->FlushWriteBufferToDB());
+      }
+      for (unsigned col = 0; col < 11; ++col) {
+        ASSERT_OK(writer->PutUnlock(handles_[3], prefix + std::to_string(col),
+                                    "CUDesc"));
+        ASSERT_OK(writer->FlushWriteBufferToDB());
+      }
+      ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+      writer.reset();
+      oldest_.store(next_xid_);
+      peak_memory = std::max(peak_memory, DeltaMemory());
+      std::shared_ptr<Transaction> merge(NewTxn().release());
+      ReadOptions ro;
+      ro.xmin = oldest_.load();
+      ro.snapshot_csn = next_csn_;
+      const std::string limit = prefix + "~";
+      Slice lower(prefix), upper(limit);
+      ro.iterate_lower_bound = &lower;
+      ro.iterate_upper_bound = &upper;
+      std::unique_ptr<Iterator> iterator(merge->GetIterator(ro, handles_[2]));
+      unsigned seen = 0;
+      for (iterator->Seek(lower); iterator->Valid(); iterator->Next()) {
+        ASSERT_EQ(iterator->value().size(), width);
+        ++seen;
+      }
+      ASSERT_OK(iterator->status());
+      ASSERT_EQ(seen, rows);
+      scanned += seen;
+      iterator.reset();
+      // Keep one CU out of four queued/unconsumed in every variant. This
+      // exercises real local capacity fallback rather than assuming every
+      // Delta becomes reclaimable before the next checkpoint.
+      if (round % 4 != 3) {
+        for (unsigned row = 0; row < rows; ++row)
+          ASSERT_OK(merge->Delete(handles_[2], prefix + std::to_string(row)));
+        // The simulated PG xmin observes committed state even during the
+        // engine's post-commit hint. This works in Release without SyncPoints.
+        ObserveCleanup(merge);
+        ASSERT_NO_FATAL_FAILURE(Commit(merge.get()));
+        ObserveCleanup();
+      } else {
+        ASSERT_OK(merge->Rollback());
+      }
+      merge.reset();
+      oldest_.store(next_xid_);
+      ASSERT_OK(static_cast<DBImpl*>(engine_->GetRootDB())
+                    ->TEST_WaitForBackgroundWork());
+      // Force some necessary checkpoint boundaries in both variants; do not
+      // confuse avoiding Delta payload SSTs with removing checkpoint coverage.
+      if ((round + 1) % 2 == 0) {
+        uint64_t redo = 1;
+        ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+      }
+      peak_memory = std::max(peak_memory, DeltaMemory());
+      LocalSstSpace space;
+      ASSERT_OK(
+          GetLocalSstSpace(engine_->GetRootDB()->GetFileSystem(), "", &space));
+      peak_local = std::max(peak_local, space.bytes);
+    }
+    CompactRangeOptions compact;
+    compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+    ASSERT_OK(static_cast<DBImpl*>(engine_->GetRootDB())
+                  ->TEST_WaitForBackgroundWork());
+    LocalSstSpace remaining;
+    ASSERT_OK(GetLocalSstSpace(engine_->GetRootDB()->GetFileSystem(), "",
+                               &remaining));
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu_end);
+    const auto seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    const double cpu_seconds = cpu_end.tv_sec - cpu_start.tv_sec +
+                               (cpu_end.tv_nsec - cpu_start.tv_nsec) / 1e9;
+    ASSERT_EQ(scanned, rounds * rows);
+    if (profile) {
+      ASSERT_GT(local_->delta_payload_bytes, 0U);
+    }
+    fprintf(stdout,
+            "delta_lifecycle_bench mode=%s rows=%u seconds=%.6f "
+            "rows_per_s=%.2f cpu_ns_per_row=%.2f local_delta_written=%llu "
+            "remote_delta_written=%llu sampled_peak_mem=%llu "
+            "sampled_peak_local=%llu local_remaining=%llu ram_purges=%u\n",
+            mode, rounds * rows, seconds, rounds * rows / seconds,
+            cpu_seconds * 1e9 / (rounds * rows),
+            (unsigned long long)local_->delta_payload_bytes.load(),
+            (unsigned long long)remote_->delta_payload_bytes.load(),
+            (unsigned long long)peak_memory, (unsigned long long)peak_local,
+            (unsigned long long)remaining.bytes, purges_.load());
+  }
+  std::mutex cleanup_callback_mutex_;
+  std::shared_ptr<Transaction> cleanup_for_callback_;
+  Xid cleanup_frontier_ = 100000;
+  std::string path_;
+  Options engine_options_;
+  TransactionDBOptions transaction_options_;
+  std::vector<ColumnFamilyDescriptor> descriptors_;
+  std::vector<ColumnFamilyHandle*> handles_;
+  std::unique_ptr<TransactionDB> engine_;
+  std::atomic<unsigned> purges_{0};
+  std::atomic<Xid> oldest_{100000};
+  Xid next_xid_ = 100001;
+  uint64_t next_csn_ = COMMITSEQNO_FIRST_NORMAL;
+};
+
+TEST_F(DeltaLifecycleTest,
+       CleanupCommitReclaimsPayloadInRamBeforeWriteBufferFills) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(512));
+  const auto before = DeltaMemory();
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 512; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_OK(cleanup->FlushWriteBufferToDB());
+  ASSERT_OK(cleanup->Prepare());
+  purges_.store(0);
+  SyncPoint::GetInstance()->SetCallBack(
+      "GaussdbTxn::DeltaCleanupPublished",
+      [&](void*) { oldest_.store(next_xid_); });
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::FlushJob:MemPurgeSuccessful",
+                                        [&](void*) { ++purges_; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(cleanup->CommitWithCsn(next_csn_++));
+  cleanup.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(purges_, 1U);
+  const auto after = DeltaMemory();
+  ASSERT_LT(after, before / 4);
+  ASSERT_EQ(local_->writes, 0U);
+  ASSERT_EQ(remote_->writes, 0U);
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  ASSERT_NO_FATAL_FAILURE(ReadRow(511, false));
+  fprintf(stdout,
+          "delta_ram_reclaim bytes_before=%llu bytes_after=%llu local_sst=0 "
+          "remote_sst=0\n",
+          (unsigned long long)before, (unsigned long long)after);
+  // Add one survivor: checkpoint must persist it without resurrecting the
+  // retired CU, even when both its tombstones and payload disappeared in RAM.
+  auto survivor = NewTxn();
+  ASSERT_OK(survivor->PutUnlock(handles_[2], "survivor", "still-live"));
+  ASSERT_NO_FATAL_FAILURE(Commit(survivor.get()));
+  survivor.reset();
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  ASSERT_GT(local_->writes, 0U);
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  auto reader = NewTxn();
+  ReadOptions ro;
+  ro.xmin = oldest_.load();
+  ro.snapshot_csn = next_csn_;
+  std::string live;
+  ASSERT_OK(reader->Get(ro, handles_[2], "survivor", &live));
+  ASSERT_EQ(live, "still-live");
+  ASSERT_OK(reader->Rollback());
+}
+
+TEST_F(DeltaLifecycleTest, NativeSnapshotPinsPayloadThenIdleSweepReclaimsIt) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_EQ(engine_->GetOptions(handles_[2]).max_write_buffer_size_to_maintain,
+            0);
+  ASSERT_NO_FATAL_FAILURE(WriteRows(512));
+  const Snapshot* snapshot = engine_->GetSnapshot();
+  ASSERT_NE(snapshot, nullptr);
+  auto release = MakeScopeGuard([&] { engine_->ReleaseSnapshot(snapshot); });
+  SyncPoint::GetInstance()->SetCallBack("GaussdbTxn::DeltaCleanupPublished",
+                                        [&](void*) { oldest_ = next_xid_; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 512; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ReadOptions native;
+  native.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(engine_->GetRootDB()->Get(native, handles_[2], "cu1/0", &value));
+  ASSERT_EQ(value, std::string(512, 'v'));
+  const auto pinned = DeltaMemory();
+  ASSERT_GT(pinned, 64U << 10);
+  release.Dismiss();
+  engine_->ReleaseSnapshot(snapshot);
+  uint64_t after = pinned;
+  // No data writes, flush, checkpoint or forced compaction after release.
+  for (unsigned attempt = 0; attempt < 250; ++attempt) {
+    after = DeltaMemory();
+    if (after < pinned / 4) break;
+    Env::Default()->SleepForMicroseconds(10000);
+  }
+  ASSERT_LT(after, pinned / 4);
+  fprintf(stdout,
+          "delta_idle_reclaim pinned_bytes=%llu after_release_bytes=%llu\n",
+          (unsigned long long)pinned, (unsigned long long)after);
+}
+
+TEST_F(DeltaLifecycleTest, InFlightIteratorRetainsOnlyItsRetiredPayload) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(512));
+  std::unique_ptr<Iterator> old(
+      engine_->GetRootDB()->NewIterator(ReadOptions(), handles_[2]));
+  old->SeekToFirst();
+  ASSERT_TRUE(old->Valid());
+  SyncPoint::GetInstance()->SetCallBack("GaussdbTxn::DeltaCleanupPublished",
+                                        [&](void*) { oldest_ = next_xid_; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 512; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  const auto pinned = DeltaMemory();
+  ASSERT_GT(pinned, 64U << 10);
+  unsigned count = 0;
+  for (old->SeekToFirst(); old->Valid(); old->Next()) {
+    ASSERT_EQ(old->value(), std::string(512, 'v'));
+    ++count;
+  }
+  ASSERT_OK(old->status());
+  ASSERT_EQ(count, 512U);
+  old.reset();
+  ASSERT_LT(DeltaMemory(), pinned / 4);
+}
+
+TEST_F(DeltaLifecycleTest,
+       NativeConflictCheckStillFindsNewerWriteWithoutHistory) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(256));
+  TransactionOptions options;
+  options.set_snapshot = true;
+  options.csn = next_csn_;
+  std::unique_ptr<Transaction> old(
+      engine_->BeginTransaction(WriteOptions(), options));
+  ASSERT_NE(old, nullptr);
+  ASSERT_OK(old->SetName(std::to_string(next_xid_++)));
+  auto writer = NewTxn();
+  ASSERT_OK(writer->PutUnlock(handles_[2], "cu1/0", "newer"));
+  ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+  writer.reset();
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ReadOptions read;
+  read.xmin = oldest_.load();
+  read.snapshot_csn = options.csn;
+  std::string value;
+  const auto status = old->GetForUpdate(read, handles_[2], "cu1/0", &value);
+  ASSERT_TRUE(status.IsBusy()) << status.ToString();
+  ASSERT_OK(old->Rollback());
+}
+
+TEST_F(DeltaLifecycleTest,
+       PreparedAndRolledBackDeletesKeepOldSnapshotReadable) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(256));
+  const auto old_csn = next_csn_;
+  auto rollback = NewTxn();
+  for (unsigned i = 0; i < 256; ++i)
+    ASSERT_OK(rollback->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_OK(rollback->FlushWriteBufferToDB());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, true));
+  ASSERT_OK(rollback->Rollback());
+  rollback.reset();
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 256; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_OK(cleanup->FlushWriteBufferToDB());
+  ASSERT_OK(cleanup->Prepare());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, true, old_csn));
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(ReadRow(255, true, old_csn));
+  ASSERT_OK(cleanup->CommitWithCsn(next_csn_++));
+  cleanup.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, true, old_csn));
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, true, old_csn));
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+}
+
+TEST_F(DeltaLifecycleTest,
+       ExistingSstKeepsDeletionCoverageAndNewValuesSurvive) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(512));
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 512; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_OK(cleanup->PutUnlock(handles_[2], "other-cu/live",
+                               std::string(128U << 10, 'x')));
+  SyncPoint::GetInstance()->SetCallBack("GaussdbTxn::DeltaCleanupPublished",
+                                        [&](void*) { oldest_ = next_xid_; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(511, false));
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  auto reader = NewTxn();
+  ReadOptions ro;
+  ro.xmin = oldest_.load();
+  ro.snapshot_csn = next_csn_;
+  std::string value;
+  ASSERT_OK(reader->Get(ro, handles_[2], "other-cu/live", &value));
+  ASSERT_EQ(value, std::string(128U << 10, 'x'));
+  ASSERT_OK(reader->Rollback());
+}
+
+TEST_F(DeltaLifecycleTest,
+       ConsumedOnDiskCuIsReclaimedWithoutAnotherCheckpoint) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(512));
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ASSERT_OK(engine_->SetOptions(handles_[2],
+                                {{"disable_auto_compactions", "false"},
+                                 {"level0_file_num_compaction_trigger", "100"},
+                                 {"level0_slowdown_writes_trigger", "200"},
+                                 {"level0_stop_writes_trigger", "300"}}));
+  SyncPoint::GetInstance()->SetCallBack("GaussdbTxn::DeltaCleanupPublished",
+                                        [&](void*) { oldest_ = next_xid_; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 512; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  LocalSstSpace space;
+  for (unsigned attempt = 0; attempt < 100; ++attempt) {
+    ASSERT_OK(GetLocalSstSpace(engine_->GetFileSystem(), "", &space));
+    if (space.bytes == 0) break;
+    Env::Default()->SleepForMicroseconds(1000);
+  }
+  ASSERT_EQ(space.bytes, 0U);
+  ASSERT_GT(local_->deletes, 0U);
+  ASSERT_EQ(remote_->delta_payload_bytes, 0U);
+}
+
+TEST_F(DeltaLifecycleTest, SavepointRollbackDoesNotMakePayloadReclaimable) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(256));
+  auto tx = NewTxn();
+  tx->SetSavePoint();
+  for (unsigned i = 0; i < 256; ++i)
+    ASSERT_OK(tx->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_OK(tx->FlushWriteBufferToDB());
+  ASSERT_OK(tx->RollbackToSavePoint());
+  ASSERT_NO_FATAL_FAILURE(Commit(tx.get()));
+  tx.reset();
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, true));
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  ASSERT_NO_FATAL_FAILURE(ReadRow(255, true));
+}
+
+TEST_F(DeltaLifecycleTest, PreparedCleanupRecoversBeforeCommitOrAbort) {
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      true, TxnDBKeepMinLogPolicy::kKeepEarliestWalLog));
+}
+TEST_F(DeltaLifecycleTest,
+       PreparedRecoveryWithoutLifecycleUsesBalancedWalRetention) {
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      false, TxnDBKeepMinLogPolicy::kKeepEarliestWalLog));
+}
+TEST_F(DeltaLifecycleTest, PreparedRecoveryWithPrepareLogRetention) {
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      true, TxnDBKeepMinLogPolicy::kKeepEarliestPrepareLog));
+}
+TEST_F(DeltaLifecycleTest, PreparedRecoveryWithStateFilesCommitsTheCleanup) {
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      true, TxnDBKeepMinLogPolicy::kDoNotKeepLog, true));
+}
+
+TEST_F(DeltaLifecycleTest, PublishedInProgressXidSurvivesConcurrentFlush) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  auto tx = NewTxn();
+  ASSERT_OK(tx->PutUnlock(handles_[2], "active", std::string(512, 'v')));
+  ASSERT_OK(tx->FlushWriteBufferToDB());
+  const auto sequence = engine_->GetLatestSequenceNumber();
+  GaussdbTxnSnapshotChecker checker(static_cast<GaussdbTxnDB*>(engine_.get()));
+  EXPECT_EQ(checker.GetKeyState(sequence, sequence + 200000),
+            KeyState::kUnknown);
+  // Checkpoint/flush can encounter data that SQL has published but not yet
+  // prepared. Keep that payload, then verify the original transaction commits.
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ASSERT_NO_FATAL_FAILURE(Commit(tx.get()));
+  ReadOptions read;
+  read.xmin = oldest_.load();
+  read.snapshot_csn = next_csn_;
+  std::string value;
+  ASSERT_OK(engine_->Get(read, handles_[2], "active", &value));
+  ASSERT_EQ(value, std::string(512, 'v'));
+}
+
+TEST_F(DeltaLifecycleTest, DisabledWalDoesNotRegisterANonexistentRetentionLog) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  WriteOptions write;
+  write.disableWAL = true;
+  TransactionOptions options;
+  options.csn = next_csn_;
+  std::unique_ptr<Transaction> tx(engine_->BeginTransaction(write, options));
+  ASSERT_NE(tx, nullptr);
+  ASSERT_OK(tx->SetName(std::to_string(next_xid_++)));
+  ASSERT_OK(tx->PutUnlock(handles_[2], "no-wal", "live"));
+  ASSERT_NO_FATAL_FAILURE(Commit(tx.get()));
+  ReadOptions read;
+  read.xmin = oldest_.load();
+  read.snapshot_csn = next_csn_;
+  std::string value;
+  ASSERT_OK(engine_->Get(read, handles_[2], "no-wal", &value));
+  ASSERT_EQ(value, "live");
+}
+
+TEST_F(DeltaLifecycleTest,
+       NativeSnapshotProtectsDiskPayloadThenIdleSweepReclaimsIt) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(512));
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ASSERT_OK(engine_->SetOptions(handles_[2],
+                                {{"disable_auto_compactions", "false"}}));
+  const Snapshot* snapshot = engine_->GetSnapshot();
+  ASSERT_NE(snapshot, nullptr);
+  auto release = MakeScopeGuard([&] {
+    if (snapshot) engine_->ReleaseSnapshot(snapshot);
+  });
+  SyncPoint::GetInstance()->SetCallBack("GaussdbTxn::DeltaCleanupPublished",
+                                        [&](void*) { oldest_ = next_xid_; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto cleanup = NewTxn();
+  for (unsigned i = 0; i < 512; ++i)
+    ASSERT_OK(cleanup->Delete(handles_[2], "cu1/" + std::to_string(i)));
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ASSERT_OK(
+      static_cast<DBImpl*>(engine_->GetRootDB())->TEST_WaitForBackgroundWork());
+  ReadOptions read;
+  read.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(engine_->GetRootDB()->Get(read, handles_[2], "cu1/0", &value));
+  ASSERT_EQ(value, std::string(512, 'v'));
+  engine_->ReleaseSnapshot(snapshot);
+  snapshot = nullptr;
+  unsigned files_left = 1;
+  for (unsigned attempt = 0; attempt < 500; ++attempt) {
+    std::vector<LiveFileMetaData> files;
+    engine_->GetLiveFilesMetaData(&files);
+    files_left = 0;
+    for (const auto& file : files)
+      if (file.column_family_name == "delta") ++files_left;
+    if (files_left == 0) break;
+    Env::Default()->SleepForMicroseconds(10000);
+  }
+  ASSERT_EQ(files_left, 0U);
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+}
+
+TEST_F(DeltaLifecycleTest, ConcurrentCopyMergeCheckpointAndCapacityFallback) {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine(true, 32U << 10));
+  ASSERT_OK(engine_->SetOptions(handles_[2],
+                                {{"disable_auto_compactions", "false"},
+                                 {"level0_file_num_compaction_trigger", "2"}}));
+  constexpr unsigned writers = 3, batches = 8, rows = 128;
+  std::atomic<Xid> xid{500000};
+  std::atomic<uint64_t> csn{1000};
+  std::atomic<unsigned> remaining{writers}, errors{0}, consumed{0}, overlaps{0};
+  std::mutex queue_mutex;
+  std::condition_variable ready;
+  std::deque<unsigned> committed;
+  const auto prefix = [](unsigned cu) {
+    return "cu" + std::to_string(1000 + cu) + "/";
+  };
+  const auto key = [&](unsigned cu, unsigned row) {
+    auto number = std::to_string(row);
+    return prefix(cu) + std::string(6 - number.size(), '0') + number;
+  };
+  const auto report = [&](const Status& status) {
+    if (!status.ok()) {
+      ++errors;
+      fprintf(stderr, "concurrent_delta %s\n", status.ToString().c_str());
+    }
+    return status.ok();
+  };
+  const auto begin = [&]() {
+    std::unique_ptr<Transaction> tx(engine_->BeginTransaction(WriteOptions()));
+    if (tx) {
+      report(tx->SetName(std::to_string(xid.fetch_add(1))));
+      tx->DisableIndexing();
+    } else
+      ++errors;
+    return tx;
+  };
+  const auto commit = [&](Transaction* tx) {
+    return report(tx->FlushWriteBufferToDB()) && report(tx->Prepare()) &&
+           report(tx->CommitWithCsn(csn.fetch_add(1)));
+  };
+  std::vector<std::thread> producers;
+  for (unsigned worker = 0; worker < writers; ++worker) {
+    producers.emplace_back([&, worker] {
+      for (unsigned batch = 0; batch < batches; ++batch) {
+        const unsigned cu = worker * batches + batch;
+        auto tx = begin();
+        if (!tx) break;
+        bool good = true;
+        for (unsigned row = 0; row < rows && good; ++row) {
+          good = report(tx->PutUnlock(handles_[2], key(cu, row),
+                                      std::string(512, 'v'))) &&
+                 report(tx->PutUnlock(handles_[1], key(cu, row), "tid")) &&
+                 report(tx->FlushWriteBufferToDB());
+        }
+        if (!good ||
+            !report(
+                tx->PutUnlock(handles_[3], prefix(cu) + "desc", "CUDesc")) ||
+            !commit(tx.get()))
+          break;
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex);
+          committed.push_back(cu);
+        }
+        ready.notify_one();
+      }
+      --remaining;
+      ready.notify_one();
+    });
+  }
+  std::thread consumer([&] {
+    for (;;) {
+      unsigned cu;
+      {
+        std::unique_lock<std::mutex> lock(queue_mutex);
+        ready.wait(lock,
+                   [&] { return !committed.empty() || remaining.load() == 0; });
+        if (committed.empty()) break;
+        cu = committed.front();
+        committed.pop_front();
+      }
+      auto tx = begin();
+      if (!tx) break;
+      ReadOptions read;
+      read.xmin = oldest_.load();
+      read.snapshot_csn = csn.load();
+      const auto first = prefix(cu), end = prefix(cu + 1);
+      Slice lower(first), upper(end);
+      read.iterate_lower_bound = &lower;
+      read.iterate_upper_bound = &upper;
+      std::unique_ptr<Iterator> iterator(tx->GetIterator(read, handles_[2]));
+      unsigned seen = 0;
+      for (iterator->Seek(lower); iterator->Valid(); iterator->Next()) ++seen;
+      report(iterator->status());
+      if (seen != rows) {
+        ++errors;
+        fprintf(stderr, "concurrent_delta cu=%u seen=%u\n", cu, seen);
+      }
+      iterator.reset();
+      bool good = true;
+      for (unsigned row = 0; row < rows && good; ++row)
+        good = report(tx->Delete(handles_[2], key(cu, row)));
+      if (good && commit(tx.get())) ++consumed;
+    }
+  });
+  std::thread checkpoint([&] {
+    for (unsigned round = 0; round < 8; ++round) {
+      if (remaining.load() != 0) ++overlaps;
+      uint64_t redo = 1;
+      report(engine_->Checkpoint(&redo, handles_, false));
+      Env::Default()->SleepForMicroseconds(1000);
+    }
+  });
+  for (auto& producer : producers) producer.join();
+  consumer.join();
+  checkpoint.join();
+  ASSERT_EQ(errors, 0U);
+  ASSERT_EQ(consumed, writers * batches);
+  ASSERT_GT(overlaps, 0U);
+  next_xid_ = xid.load() + 1;
+  next_csn_ = csn.load() + 1;
+  // Release the simulated long PG retention boundary. No further data input
+  // is necessary: the periodic sweep must retire on-disk cleanup debt too.
+  oldest_.store(next_xid_);
+  unsigned delta_files = 1;
+  for (unsigned attempt = 0; attempt < 500; ++attempt) {
+    std::vector<LiveFileMetaData> files;
+    engine_->GetLiveFilesMetaData(&files);
+    delta_files = 0;
+    for (const auto& file : files)
+      if (file.column_family_name == "delta") ++delta_files;
+    if (delta_files == 0) break;
+    Env::Default()->SleepForMicroseconds(10000);
+  }
+  if (delta_files != 0) {
+    auto* native = static_cast<DBImpl*>(engine_->GetRootDB());
+    auto* gauss = static_cast<GaussdbTxnDB*>(engine_.get());
+    fprintf(stdout,
+            "delta_gc_tail frontier=%llu last_sequence=%llu xmin=%llu\n",
+            (unsigned long long)gauss->GetOldestSequenceNumber(true),
+            (unsigned long long)engine_->GetLatestSequenceNumber(),
+            (unsigned long long)oldest_.load());
+    std::vector<LiveFileMetaData> files;
+    engine_->GetLiveFilesMetaData(&files);
+    for (const auto& file : files)
+      if (file.column_family_name == "delta") {
+        fprintf(stdout,
+                "delta_gc_file number=%llu level=%d smallest_seq=%llu "
+                "largest_seq=%llu bytes=%llu\n",
+                (unsigned long long)file.file_number, file.level,
+                (unsigned long long)file.smallest_seqno,
+                (unsigned long long)file.largest_seqno,
+                (unsigned long long)file.size);
+      }
+    Arena arena;
+    ReadOptions raw_options;
+    auto* raw = native->NewInternalIterator(raw_options, &arena,
+                                            kMaxSequenceNumber, handles_[2]);
+    unsigned printed = 0;
+    for (raw->SeekToFirst(); raw->Valid() && printed < 24;
+         raw->Next(), ++printed) {
+      ParsedInternalKey parsed;
+      ASSERT_OK(ParseInternalKey(raw->key(), &parsed, true));
+      CommitSequenceNumber state;
+      ASSERT_OK(gauss->GetCommitSeqeunceNumber(parsed.sequence, state));
+      fprintf(
+          stdout,
+          "delta_gc_record key=%s seq=%llu type=%u csn=%llu value_bytes=%zu\n",
+          parsed.user_key.ToString(true).c_str(),
+          (unsigned long long)parsed.sequence, unsigned(parsed.type),
+          (unsigned long long)state, raw->value().size());
+    }
+    EXPECT_OK(raw->status());
+    raw->~InternalIterator();
+  }
+  ASSERT_EQ(delta_files, 0U);
+  ASSERT_GT(local_->delta_payload_bytes, 0U);
+  ASSERT_GT(remote_->delta_payload_bytes, 0U);
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  auto verify = NewTxn();
+  ReadOptions read;
+  read.xmin = oldest_.load();
+  read.snapshot_csn = next_csn_;
+  for (unsigned cu = 0; cu < writers * batches; ++cu) {
+    for (unsigned row : {0U, rows - 1}) {
+      std::string value;
+      ASSERT_TRUE(
+          verify->Get(read, handles_[2], key(cu, row), &value).IsNotFound());
+      ASSERT_OK(verify->Get(read, handles_[1], key(cu, row), &value));
+      ASSERT_EQ(value, "tid");
+    }
+  }
+  ASSERT_OK(verify->Rollback());
+  fprintf(stdout,
+          "concurrent_delta writers=%u consumed_cus=%u checkpoint_overlap=%u "
+          "local_written=%llu remote_written=%llu final_delta_files=%u\n",
+          writers, consumed.load(), overlaps.load(),
+          (unsigned long long)local_->delta_payload_bytes.load(),
+          (unsigned long long)remote_->delta_payload_bytes.load(), delta_files);
+}
+
+TEST_F(DeltaLifecycleTest, PerformanceOriginalRemote) {
+  ASSERT_NO_FATAL_FAILURE(
+      MeasureLifecycle(false, 64U << 20, "original_remote"));
+}
+TEST_F(DeltaLifecycleTest, PerformanceLocalLifecycle) {
+  ASSERT_NO_FATAL_FAILURE(MeasureLifecycle(true, 64U << 20, "local_lifecycle"));
+}
+TEST_F(DeltaLifecycleTest, PerformanceCapacityFallback) {
+  ASSERT_NO_FATAL_FAILURE(
+      MeasureLifecycle(true, 64U << 10, "capacity_fallback"));
 }
 
 TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {

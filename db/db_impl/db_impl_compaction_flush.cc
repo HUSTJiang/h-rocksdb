@@ -2075,6 +2075,114 @@ void DBImpl::GenerateFlushRequest(const autovector<ColumnFamilyData*>& cfds,
   }
 }
 
+Status DBImpl::EnableDeltaReclamation() {
+  return periodic_task_scheduler_.Register(
+      PeriodicTaskType::kDeltaReclaim, [this] { SweepDeltaReclamation(); }, 1);
+}
+
+void DBImpl::StopDeltaReclamation() {
+  periodic_task_scheduler_.Unregister(PeriodicTaskType::kDeltaReclaim)
+      .PermitUncheckedError();
+}
+
+void DBImpl::SweepDeltaReclamation() {
+  std::vector<std::pair<uint32_t, SequenceNumber>> candidates;
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    if (shutting_down_.load() || !snapshot_checker_) return;
+    auto frontier = snapshot_checker_->GetCustomJobSnapshotSequenceNumber();
+    if (!snapshots_.empty())
+      frontier = std::min(frontier, snapshots_.oldest()->number_);
+    for (auto* cfd : *versions_->GetColumnFamilySet()) {
+      if (cfd->IsDropped() || cfd->GetName() != "delta" ||
+          !cfd->ioptions()->enable_delta_local_lifecycle)
+        continue;
+      if (frontier > cfd->delta_last_disk_snapshot) {
+        cfd->delta_last_disk_snapshot = frontier;
+        cfd->current()->storage_info()->UpdateOldestSnapshot(frontier);
+      }
+      // A job may have installed an output using an older pinned boundary.
+      // Its per-file frontier keeps this work eligible even without new writes.
+      if (cfd->NeedsCompaction()) SchedulePendingCompaction(cfd);
+      if (cfd->mem()->num_deletes() +
+              cfd->imm()->current()->GetTotalNumDeletes() >=
+          128) {
+        auto first = cfd->mem()->GetFirstSequenceNumber();
+        if (first == 0) first = kMaxSequenceNumber;
+        first =
+            std::min(first, cfd->imm()->current()->GetFirstSequenceNumber());
+        const auto hint = cfd->delta_oldest_cleanup_sequence;
+        candidates.emplace_back(
+            cfd->GetID(),
+            hint == kMaxSequenceNumber || first > hint ? first : hint);
+      }
+    }
+    MaybeScheduleFlushOrCompaction();
+  }
+  for (const auto& candidate : candidates)
+    MaybeReclaimDeltaMemory(candidate.first, candidate.second);
+}
+
+void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
+                                     SequenceNumber cleanup_sequence) {
+  ColumnFamilyData* cfd;
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    cfd = versions_->GetColumnFamilySet()->GetColumnFamily(column_family_id);
+    if (!cfd || cfd->IsDropped() ||
+        !cfd->ioptions()->enable_delta_local_lifecycle ||
+        cfd->GetName() != "delta" || immutable_db_options_.atomic_flush ||
+        write_controller_.IsStopped() ||
+        cfd->mem()->num_deletes() +
+                cfd->imm()->current()->GetTotalNumDeletes() <
+            128 ||
+        (cfd->current()->storage_info()->num_non_empty_levels() == 0 &&
+         cfd->mem()->ApproximateMemoryUsage() +
+                 cfd->imm()->ApproximateUnflushedMemTablesMemoryUsage() <
+             (64U << 10))) {
+      return;
+    }
+    auto first = cfd->mem()->GetFirstSequenceNumber();
+    if (first == 0) first = kMaxSequenceNumber;
+    first = std::min(first, cfd->imm()->current()->GetFirstSequenceNumber());
+    if (first > cfd->delta_oldest_cleanup_sequence) {
+      cfd->delta_oldest_cleanup_sequence = cleanup_sequence;
+    } else {
+      cfd->delta_oldest_cleanup_sequence =
+          std::min(cfd->delta_oldest_cleanup_sequence, cleanup_sequence);
+    }
+    if (snapshot_checker_ && snapshot_checker_->UseCustomJobSnapshot()) {
+      const auto frontier =
+          snapshot_checker_->GetCustomJobSnapshotSequenceNumber();
+      const auto native_oldest = snapshots_.empty()
+                                     ? kMaxSequenceNumber
+                                     : snapshots_.oldest()->number_;
+      // A cleanup not yet below the PG retention boundary cannot make its
+      // payload reclaimable. Avoid copying it or retrying the same frontier.
+      if (frontier <= cfd->delta_oldest_cleanup_sequence ||
+          native_oldest <= cfd->delta_oldest_cleanup_sequence ||
+          (frontier <= cfd->delta_last_reclaim_snapshot &&
+           native_oldest <= cfd->delta_last_reclaim_native_snapshot))
+        return;
+      cfd->delta_last_reclaim_snapshot = frontier;
+      cfd->delta_last_reclaim_native_snapshot = native_oldest;
+    }
+    cfd->Ref();
+  }
+  FlushOptions options;
+  options.wait = false;
+  options.allow_write_stall = true;
+  auto s = FlushMemTable(cfd, options, FlushReason::kDeltaReclaim);
+  // This is maintenance following an already successful commit. A normal
+  // checkpoint still reports its own flush errors through the existing path.
+  if (!s.ok() && !s.IsShutdownInProgress() && !s.IsColumnFamilyDropped()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Delta reclamation scheduling: %s", s.ToString().c_str());
+  }
+  InstrumentedMutexLock lock(&mutex_);
+  cfd->UnrefAndTryDelete();
+}
+
 Status DBImpl::FlushMemTable(ColumnFamilyData* cfd,
                              const FlushOptions& flush_options,
                              FlushReason flush_reason,

@@ -119,6 +119,10 @@ class GaussdbTxn : public PessimisticTransaction {
       const;
 
  protected:
+  // Kept independently of flushed batches so merge deletes can trigger RAM
+  // reclamation after commit publication. Savepoint rollback is a harmless
+  // overestimate; MVCC decisions remain inside the native compaction iterator.
+  std::map<uint32_t, uint64_t> delta_cleanup_counts_;
   void Initialize(const TransactionOptions& txn_options) override;
 
   Status PrepareInternal() override;

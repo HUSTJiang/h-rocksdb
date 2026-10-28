@@ -904,13 +904,14 @@ void CompactionIterator::NextFromInput() {
 
       ++iter_stats_.num_record_drop_hidden;  // rule (A)
       AdvanceInputIter();
-    } else if (compaction_ != nullptr &&
+    } else if ((compaction_ != nullptr || no_older_data_for_reclaim_) &&
                (ikey_.type == kTypeDeletion ||
                 (ikey_.type == kTypeDeletionWithTimestamp &&
                  cmp_with_history_ts_low_ < 0)) &&
                DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
-               compaction_->KeyNotExistsBeyondOutputLevel(ikey_.user_key,
-                                                          &level_ptrs_)) {
+               (no_older_data_for_reclaim_ ||
+                compaction_->KeyNotExistsBeyondOutputLevel(ikey_.user_key,
+                                                           &level_ptrs_))) {
       // TODO(noetzli): This is the only place where we use compaction_
       // (besides the constructor). We should probably get rid of this
       // dependency and find a way to do similar filtering during flushes.

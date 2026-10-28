@@ -65,6 +65,8 @@ const char* GetFlushReasonString(FlushReason flush_reason) {
       return "Write Buffer Manager";
     case FlushReason::kWriteBufferFull:
       return "Write Buffer Full";
+    case FlushReason::kDeltaReclaim:
+      return "Delta RAM Reclaim";
     case FlushReason::kTest:
       return "Test";
     case FlushReason::kDeleteFiles:
@@ -245,9 +247,12 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     prev_cpu_read_nanos = IOSTATS(cpu_read_nanos);
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
+  const bool delta_reclaim = flush_reason_ == FlushReason::kDeltaReclaim;
   if ((mempurge_threshold > 0.0) &&
-      (flush_reason_ == FlushReason::kWriteBufferFull) && (!mems_.empty()) &&
-      MemPurgeDecider(mempurge_threshold) && !(db_options_.atomic_flush)) {
+      (flush_reason_ == FlushReason::kWriteBufferFull || delta_reclaim) &&
+      (!mems_.empty()) &&
+      (delta_reclaim || MemPurgeDecider(mempurge_threshold)) &&
+      !(db_options_.atomic_flush)) {
     cfd_->SetMempurgeUsed();
     mempurge_s = MemPurge();
     if (!mempurge_s.ok()) {
@@ -363,6 +368,11 @@ void FlushJob::Cancel() {
 Status FlushJob::MemPurge() {
   Status s;
   db_mutex_->AssertHeld();
+  const bool covers_older_memtables =
+      flush_reason_ == FlushReason::kDeltaReclaim &&
+      mems_.size() == static_cast<size_t>(cfd_->imm()->NumNotFlushed()) &&
+      !cfd_->ioptions()->allow_ingest_behind &&
+      cfd_->user_comparator()->timestamp_size() == 0;
   db_mutex_->Unlock();
   assert(!mems_.empty());
 
@@ -416,6 +426,35 @@ Status FlushJob::MemPurge() {
 
   // Place iterator at the First (meaning most recent) key node.
   iter->SeekToFirst();
+  bool no_older_data = covers_older_memtables &&
+                       base_->storage_info()->num_non_empty_levels() == 0;
+  if (covers_older_memtables && !no_older_data && iter->Valid()) {
+    // Prove the complete point-key input range is disjoint from older SSTs.
+    // This lets an unrelated unmerged CU remain on disk without forcing every
+    // newly consumed CU to persist its tombstones. Only metadata is examined.
+    const std::string first_user = ExtractUserKey(iter->key()).ToString();
+    iter->SeekToLast();
+    if (iter->Valid()) {
+      const std::string last_user = ExtractUserKey(iter->key()).ToString();
+      const Slice first(first_user), last(last_user);
+      no_older_data = true;
+      auto* storage = base_->storage_info();
+      for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
+        if (storage->OverlapInLevel(level, &first, &last)) {
+          no_older_data = false;
+          break;
+        }
+      }
+    }
+    iter->SeekToFirst();
+  }
+  if (flush_reason_ == FlushReason::kDeltaReclaim && !no_older_data) {
+    // Keeping these tombstones only in RAM would continue pinning obsolete
+    // SST payload. Publish them through the normal flush, whose deletion
+    // collector requests MVCC-aware compaction of the overlapping files.
+    db_mutex_->Lock();
+    return Status::Aborted("Delta cleanup requires SST reclamation");
+  }
 
   const std::string* const full_history_ts_low = &(cfd_->GetFullHistoryTsLow());
   std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
@@ -479,6 +518,8 @@ Status FlushJob::MemPurge() {
         /*manual_compaction_canceled=*/kManualCompactionCanceledFalse,
         /*compaction=*/nullptr, compaction_filter.get(),
         /*shutting_down=*/nullptr, ioptions->info_log, full_history_ts_low);
+
+    if (no_older_data) c_iter.SetNoOlderDataForReclaim();
 
     // Set earliest sequence number in the new memtable
     // to be equal to the earliest sequence number of the

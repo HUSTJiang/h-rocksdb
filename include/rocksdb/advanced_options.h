@@ -253,6 +253,18 @@ struct AdvancedColumnFamilyOptions {
   // false preserves the original (e.g. OBS) backend. Does not move existing
   // SSTs. Dynamically changeable through SetOptions.
   bool sst_local_storage = false;
+  // Opt-in Delta lifecycle defaults (only the CF named "delta"): local SSTs,
+  // two-buffer coalescing, native MemPurge and deletion-driven compaction.
+  // Requires SST tiering. Does not change transaction/snapshot/flush contracts.
+  bool enable_delta_local_lifecycle = false;
+  // Local SST admission threshold across registered paths of this routing
+  // domain. Zero is unlimited. If actual known local SST bytes are below it,
+  // a new output may go local; otherwise it goes to the original backend.
+  // No output-size estimate or reservation. In-flight outputs may exceed the
+  // threshold (one SST for serial output, several with concurrent jobs).
+  // Counts obsolete reader-pinned copies until physical deletion succeeds.
+  // Dynamically changeable; no automatic copying of existing files.
+  uint64_t sst_local_storage_budget = 0;
   // The maximum number of write buffers that are built up in memory.
   // The default and the minimum number is 2, so that when 1 write buffer
   // is being flushed to storage, new writes can continue to the other

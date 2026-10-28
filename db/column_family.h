@@ -269,6 +269,11 @@ class ColumnFamilySet;
 // Most methods require DB mutex held, unless otherwise noted
 class ColumnFamilyData {
  public:
+  // Opportunistic Delta scheduling hints, accessed only under DB mutex.
+  SequenceNumber delta_oldest_cleanup_sequence = kMaxSequenceNumber;
+  SequenceNumber delta_last_reclaim_snapshot = 0;
+  SequenceNumber delta_last_reclaim_native_snapshot = 0;
+  SequenceNumber delta_last_disk_snapshot = 0;
   ~ColumnFamilyData();
 
   // thread-safe

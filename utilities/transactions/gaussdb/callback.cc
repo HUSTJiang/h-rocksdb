@@ -160,6 +160,19 @@ Status GaussdbTxnWritePreReleaseCallback::Callback(SequenceNumber prepare_seq,
   } else {
     db_->AddWritten(prepare_seq, sub_batch_cnt_, xid_);
   }
+  const auto policy =
+      db_impl_->immutable_db_options().txndb_keep_min_log_policy;
+  if (log_number != 0 &&
+      ((policy == TxnDBKeepMinLogPolicy::kKeepEarliestWalLog &&
+        first_prepare_batch_) ||
+       (policy == TxnDBKeepMinLogPolicy::kKeepEarliestPrepareLog &&
+        for_prepare_))) {
+    // Pair with GaussdbTxn::MarkLogAsHavingPrepSectionFlushed. Register before
+    // publication so a concurrent flush/checkpoint cannot retire this WAL
+    // while the transaction is still in progress or prepared.
+    db_impl_->logs_with_prep_tracker()->MarkLogAsContainingPrepSection(
+        log_number);
+  }
   return Status::OK();
 }
 

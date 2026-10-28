@@ -47,12 +47,16 @@ KeyState GaussdbTxnSnapshotChecker::GetKeyState(
   } else if (CSNIsCommitting(csn)) {
     return KeyState::kUnknown;
   } else if (CSNIsInprogress(csn) || CSNIsSubtrans(csn)) {
-    assert(zero_csn_maybe_aborted_);
-    if (oldest_sequence > 100000 && sequence < oldest_sequence - 100000) {
-      return KeyState::kAborted;
-    } else {
-      return KeyState::kUnknown;
+    // A packed XID is a live transaction, even under WAL retention. The
+    // recovery heuristic applies only to a genuinely missing (zero) CSN.
+    if (csn == COMMITSEQNO_INPROGRESS) {
+      assert(zero_csn_maybe_aborted_);
+      if (zero_csn_maybe_aborted_ && oldest_sequence > 100000 &&
+          sequence < oldest_sequence - 100000) {
+        return KeyState::kAborted;
+      }
     }
+    return KeyState::kUnknown;
   } else {
     assert(CSNIsCommitted(csn));
     return sequence < oldest_sequence ? KeyState::kCommittedAndInJobSnapshot

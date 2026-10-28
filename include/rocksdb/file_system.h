@@ -160,6 +160,9 @@ struct FileOptions : EnvOptions {
   // A creation hint, not a read hint. TieredSstFileSystem remembers the
   // placement independently of later option changes.
   SstFilePlacement sst_file_placement = SstFilePlacement::kDefault;
+  // Optional local admission threshold, using actual registered local bytes.
+  // No output estimate or reservation. Zero preserves explicit placement.
+  uint64_t sst_local_storage_budget = 0;
   // Embedded IOOptions to control the parameters for any IOs that need
   // to be issued for the file open/creation
   IOOptions io_options;

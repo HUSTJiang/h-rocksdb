@@ -82,4 +82,17 @@ IOStatus RegisterSstFilePlacement(FileSystem* fs, const std::string& file_name,
 IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& file_name,
                              SstFilePlacement* placement);
 
+// Metadata-only accounting of actual known SST bytes, including retired
+// reader-pinned local copies and completed prefetches. Empty directory means
+// all registered paths in this routing domain. No backend probes/reservations.
+struct LocalSstSpace {
+  uint64_t bytes = 0;
+  // Lifetime high-water of known registered bytes (all directories only).
+  // Pending outputs without final metadata are not estimated.
+  uint64_t peak_bytes = 0;
+  uint64_t unknown_size_files = 0;
+};
+IOStatus GetLocalSstSpace(FileSystem* fs, const std::string& directory,
+                          LocalSstSpace* space);
+
 }  // namespace ROCKSDB_NAMESPACE

@@ -21,6 +21,7 @@ namespace ROCKSDB_NAMESPACE {
 // they point to. Options contains std::shared_ptr to these data.
 struct ImmutableCFOptions {
  public:
+  bool enable_delta_local_lifecycle = false;
   static const char* kName() { return "ImmutableCFOptions"; }
   explicit ImmutableCFOptions();
   explicit ImmutableCFOptions(const ColumnFamilyOptions& cf_options);
@@ -111,6 +112,7 @@ struct MutableCFOptions {
   static const char* kName() { return "MutableCFOptions"; }
   explicit MutableCFOptions(const ColumnFamilyOptions& options)
       : sst_local_storage(options.sst_local_storage),
+        sst_local_storage_budget(options.sst_local_storage_budget),
         write_buffer_size(options.write_buffer_size),
         max_write_buffer_number(options.max_write_buffer_number),
         arena_block_size(options.arena_block_size),
@@ -245,6 +247,7 @@ struct MutableCFOptions {
   void Dump(Logger* log) const;
 
   bool sst_local_storage = false;
+  uint64_t sst_local_storage_budget = 0;
 
   // Memtable related options
   size_t write_buffer_size;

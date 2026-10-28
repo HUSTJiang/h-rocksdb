@@ -3460,6 +3460,7 @@ void VersionStorageInfo::ComputeCompactionScore(
       }
     }
   }
+  delta_local_lifecycle_ = immutable_options.enable_delta_local_lifecycle;
   ComputeFilesMarkedForCompaction();
   if (!immutable_options.allow_ingest_behind) {
     ComputeBottommostFilesMarkedForCompaction();
@@ -4083,12 +4084,18 @@ void VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction() {
   bottommost_files_mark_threshold_ = kMaxSequenceNumber;
   for (auto& level_and_file : bottommost_files_) {
     if (!level_and_file.second->being_compacted &&
-        level_and_file.second->fd.largest_seqno != 0) {
+        level_and_file.second->fd.largest_seqno != 0 &&
+        (!delta_local_lifecycle_ ||
+         level_and_file.second->num_deletions != 0)) {
       // largest_seqno might be nonzero due to containing the final key in an
       // earlier compaction, whose seqnum we didn't zero out. Multiple deletions
       // ensures the file really contains deleted or overwritten keys.
       // optimize: if oldest snapshot not change, do not mark file to do bottommmost compaction
-      if (last_oldest_snapshot_seqnum_mark_bottommost_compaction_ < oldest_snapshot_seqnum_ &&
+      if ((delta_local_lifecycle_
+               ? level_and_file.second->delta_reclaim_snapshot <
+                     oldest_snapshot_seqnum_
+               : last_oldest_snapshot_seqnum_mark_bottommost_compaction_ <
+                     oldest_snapshot_seqnum_) &&
           level_and_file.second->fd.largest_seqno < oldest_snapshot_seqnum_) {
         bottommost_files_marked_for_compaction_.push_back(level_and_file);
       } else {

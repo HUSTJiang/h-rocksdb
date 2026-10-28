@@ -228,6 +228,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
 
 static std::unordered_map<std::string, OptionTypeInfo>
     cf_mutable_options_type_info = {
+        {"sst_local_storage_budget",
+         {offsetof(struct MutableCFOptions, sst_local_storage_budget),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"sst_local_storage",
          {offsetof(struct MutableCFOptions, sst_local_storage),
           OptionType::kBoolean, OptionVerificationType::kNormal,
@@ -533,6 +537,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
 
 static std::unordered_map<std::string, OptionTypeInfo>
     cf_immutable_options_type_info = {
+        {"enable_delta_local_lifecycle",
+         {offsetof(struct ImmutableCFOptions, enable_delta_local_lifecycle),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         /* not yet supported
         CompressionOptions compression_opts;
         TablePropertiesCollectorFactories table_properties_collector_factories;
@@ -891,7 +899,8 @@ std::unique_ptr<Configurable> CFOptionsAsConfigurable(
 ImmutableCFOptions::ImmutableCFOptions() : ImmutableCFOptions(Options()) {}
 
 ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
-    : compaction_style(cf_options.compaction_style),
+    : enable_delta_local_lifecycle(cf_options.enable_delta_local_lifecycle),
+      compaction_style(cf_options.compaction_style),
       compaction_pri(cf_options.compaction_pri),
       user_comparator(cf_options.comparator),
       internal_comparator(InternalKeyComparator(cf_options.comparator)),

@@ -178,6 +178,9 @@ enum class FlushReason : int {
   // will not be called to avoid many small immutable memtables.
   kErrorRecoveryRetryFlush = 0xc,
   kWalFull = 0xd,
+  // Opportunistic RAM reclamation after a published Delta cleanup commit.
+  // Unlike a checkpoint, this may replace immutable buffers with a MemPurge.
+  kDeltaReclaim = 0xe,
 };
 
 // TODO: In the future, BackgroundErrorReason will only be used to indicate

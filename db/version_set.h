@@ -715,6 +715,8 @@ class VersionStorageInfo {
   // created that references it.
   SequenceNumber oldest_snapshot_seqnum_ = 0;
 
+  bool delta_local_lifecycle_ = false;
+
   // Last oldest_snapshot_seqnum_ to mark bottommost compaction
   SequenceNumber last_oldest_snapshot_seqnum_mark_bottommost_compaction_ = 0;
 

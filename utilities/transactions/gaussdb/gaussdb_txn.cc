@@ -173,6 +173,10 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
     Status s = GetBatchForWrite()->Delete(column_family, key);
     if (s.ok()) {
       num_deletes_++;
+      auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
+      if (cfd->ioptions()->enable_delta_local_lifecycle &&
+          cfd->GetName() == "delta")
+        ++delta_cleanup_counts_[cfd->GetID()];
     }
     return s;
   });
@@ -185,6 +189,10 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
     Status s = GetBatchForWrite()->Delete(column_family, key);
     if (s.ok()) {
       num_deletes_++;
+      auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
+      if (cfd->ioptions()->enable_delta_local_lifecycle &&
+          cfd->GetName() == "delta")
+        ++delta_cleanup_counts_[cfd->GetID()];
     }
     return s;
   });
@@ -772,6 +780,7 @@ Status GaussdbTxn::RollbackInternal() {
 }
 
 void GaussdbTxn::Clear() {
+  delta_cleanup_counts_.clear();
   if (!recovered_txn_) {
     txn_db_impl_->UnLock(this, *tracked_locks_);
   } else {
@@ -1115,6 +1124,11 @@ Status GaussdbTxn::Commit() {
 }
 
 Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
+  const auto cleanup_seq =
+      delta_cleanup_counts_.empty()
+          ? kMaxSequenceNumber
+          : (unprep_seqs_.empty() ? db_impl_->GetLatestSequenceNumber() + 1
+                                  : unprep_seqs_.begin()->first);
   bool commit_without_prepare = false;
   bool commit_prepared = false;
 
@@ -1163,8 +1177,16 @@ Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
         txn_db_impl_->UnregisterTransaction(this);
       }
 
+      auto cleanup = std::move(delta_cleanup_counts_);
       Clear();
       txn_state_.store(COMMITTED);
+      if (!cleanup.empty()) {
+        TEST_SYNC_POINT("GaussdbTxn::DeltaCleanupPublished");
+      }
+      for (const auto& cf : cleanup) {
+        if (cf.second >= 128)
+          db_impl_->MaybeReclaimDeltaMemory(cf.first, cleanup_seq);
+      }
     }
   } else if (commit_prepared) {
     s = CommitInternal(csn);
@@ -1182,8 +1204,16 @@ Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
     MarkLogAsHavingPrepSectionFlushed();
     txn_db_impl_->UnregisterTransaction(this);
 
+    auto cleanup = std::move(delta_cleanup_counts_);
     Clear();
     txn_state_.store(COMMITTED);
+    if (!cleanup.empty()) {
+      TEST_SYNC_POINT("GaussdbTxn::DeltaCleanupPublished");
+    }
+    for (const auto& cf : cleanup) {
+      if (cf.second >= 128)
+        db_impl_->MaybeReclaimDeltaMemory(cf.first, cleanup_seq);
+    }
   } else if (txn_state_ == LOCKS_STOLEN) {
     s = Status::Expired();
   } else if (txn_state_ == COMMITTED) {

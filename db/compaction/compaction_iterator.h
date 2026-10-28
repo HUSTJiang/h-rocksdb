@@ -228,6 +228,12 @@ class CompactionIterator {
 
   ~CompactionIterator();
 
+  // Before SeekToFirst only. Caller proves this input covers every older
+  // memtable and its point-key range cannot overlap older SSTs in the pinned
+  // Version. Snapshot/transaction checks
+  // still decide whether a deletion and its hidden payload are obsolete.
+  void SetNoOlderDataForReclaim() { no_older_data_for_reclaim_ = true; }
+
   void ResetRecordCounts();
 
   // Seek to the beginning of the compaction iterator output.
@@ -369,6 +375,7 @@ class CompactionIterator {
   CompactionRangeDelAggregator* range_del_agg_;
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
+  bool no_older_data_for_reclaim_ = false;
   const CompactionFilter* compaction_filter_;
   const std::atomic<bool>* shutting_down_;
   const std::atomic<bool>& manual_compaction_canceled_;

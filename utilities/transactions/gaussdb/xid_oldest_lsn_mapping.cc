@@ -5,10 +5,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-#define LSN_STEP_SIZE (10000)
-#define LSN_GET_UPPER_ONE(lsn) (((SequenceNumber)((lsn) + LSN_STEP_SIZE - 1) / LSN_STEP_SIZE) * LSN_STEP_SIZE)
 bool LsnXidRangeMapping::Add(SequenceNumber endLsn, Xid xmax) {
-  auto result = data_.emplace(endLsn, xmax);
+  auto result = data_.emplace(endLsn, RangeState{xmax, endLsn});
   return result.second;
 }
 
@@ -22,33 +20,37 @@ SequenceNumber LsnXidRangeMapping::FindOldestLsnAndCleanSelf(Xid oldestxmin, Seq
   }
   std::lock_guard<std::mutex> lock(lock_);
   SequenceNumber candidate = kMinUnCommittedSeq;
-  bool notLastOne = false;
-  for (auto& pair : data_) {
-    SequenceNumber end_lsn = pair.first;
-    Xid xmax = pair.second;
-    if (end_lsn > lastSeq) {
-      break;
-    }
-    if (xmax < oldestxmin) {
-      if (candidate != kMinUnCommittedSeq) {
-        (void)Remove(candidate);
-      }
-      candidate = end_lsn;
-    } else {
-      break;
-    }
+  std::optional<SequenceNumber> previous_key;
+  for (const auto& pair : data_) {
+    const auto end_lsn = pair.first;
+    const auto& range = pair.second;
+    const auto known_end = use_observed_end_ ? range.observed_end : end_lsn;
+    if (known_end > lastSeq || range.xmax >= oldestxmin) break;
+    if (previous_key) Remove(*previous_key);
+    previous_key = end_lsn;
+    // A real data endpoint is inclusive; SnapshotChecker uses strict '<'.
+    // Commit/prepare markers can provide the next published boundary. Never
+    // claim a future sequence, or wait for a bucket that has not been filled.
+    candidate = use_observed_end_ ? std::min(lastSeq, known_end + 1) : end_lsn;
+  }
+  if (use_observed_end_) {
+    // Extending the retained last bucket with a new active XID cannot revoke
+    // a prefix already proved safe under an earlier (older) PG xmin.
+    proven_frontier_ = std::max(proven_frontier_, candidate);
+    return proven_frontier_;
   }
   return candidate;
 }
 
 void LsnXidRangeMapping::UpsertLsnAndXid(SequenceNumber lsn, Xid xid) {
   std::lock_guard<std::mutex> lock(lock_);
-  SequenceNumber upperLsn = LSN_GET_UPPER_ONE(lsn);
+  SequenceNumber upperLsn = ((lsn + lsn_step_ - 1) / lsn_step_) * lsn_step_;
   auto it = data_.find(upperLsn);
   if (it != data_.end()) {
-    it->second = std::max(it->second, xid);
+    it->second.xmax = std::max(it->second.xmax, xid);
+    it->second.observed_end = std::max(it->second.observed_end, lsn);
   } else {
-    (void)Add(upperLsn, xid);
+    data_.emplace(upperLsn, RangeState{xid, lsn});
   }
 }
 
@@ -60,10 +62,12 @@ XidOldestLsnMapping::~XidOldestLsnMapping() {}
 SequenceNumber XidOldestLsnMapping::GetOldestLsn(SequenceNumber lastSeq, bool calc) {
   if (calc) {
     Xid oldestxmin = get_oldest_xid_callback_();
-    last_compute_lsn = internal_map_.FindOldestLsnAndCleanSelf(oldestxmin, lastSeq);
-    ROCKS_LOG_INFO(info_log_, "compute latest oldestlsn: %lu\n", last_compute_lsn);
+    const auto frontier =
+        internal_map_.FindOldestLsnAndCleanSelf(oldestxmin, lastSeq);
+    last_compute_lsn.store(frontier, std::memory_order_relaxed);
+    ROCKS_LOG_INFO(info_log_, "compute latest oldestlsn: %lu\n", frontier);
   }
-  return last_compute_lsn;
+  return last_compute_lsn.load(std::memory_order_relaxed);
 }
 
 void XidOldestLsnMapping::MapXidToLsn(Xid xid, SequenceNumber lsn) {

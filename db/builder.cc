@@ -35,6 +35,7 @@
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
+#include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
@@ -153,9 +154,14 @@ Status BuildTable(
         output_options.sst_file_placement = tboptions.moptions.sst_local_storage
                                                 ? SstFilePlacement::kLocal
                                                 : SstFilePlacement::kRemote;
+        output_options.sst_local_storage_budget =
+            tboptions.moptions.sst_local_storage_budget;
       }
       IOStatus io_s = NewWritableFile(fs, fname, &file, output_options);
       meta->sst_file_placement = output_options.sst_file_placement;
+      if (io_s.ok() && output_options.sst_local_storage_budget != 0) {
+        io_s = GetSstFilePlacement(fs, fname, &meta->sst_file_placement);
+      }
       assert(s.ok());
       s = io_s;
       if (io_status->ok()) {
