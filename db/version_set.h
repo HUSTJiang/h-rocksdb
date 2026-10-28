@@ -181,7 +181,8 @@ class VersionStorageInfo {
   void AddBlobFile(std::shared_ptr<BlobFileMetaData> blob_file_meta);
 
   void PrepareForVersionAppend(const ImmutableOptions& immutable_options,
-                               const MutableCFOptions& mutable_cf_options);
+                               const MutableCFOptions& mutable_cf_options,
+                               bool prepare_index_l0_run = false);
 
   // REQUIRES: PrepareForVersionAppend has been called
   void SetFinalized();
@@ -445,6 +446,12 @@ class VersionStorageInfo {
     return level_files_brief_[level];
   }
 
+  // Key-sorted view of Index L0, populated only when complete user-key
+  // boundaries are strictly disjoint. The normal L0 ordering is unchanged.
+  const ROCKSDB_NAMESPACE::LevelFilesBrief& IndexL0Run() const {
+    return index_l0_run_;
+  }
+
   // REQUIRES: PrepareForVersionAppend has been called
   const std::vector<int>& FilesByCompactionPri(int level) const {
     assert(finalized_);
@@ -616,7 +623,7 @@ class VersionStorageInfo {
   }
 
   void GenerateLevelFilesBrief();
-  void GenerateLevel0NonOverlapping();
+  void GenerateLevel0NonOverlapping(bool prepare_index_l0_run);
   void GenerateBottommostFiles();
   void GenerateFileLocationIndex();
 
@@ -630,6 +637,7 @@ class VersionStorageInfo {
 
   // A short brief metadata of files per level
   autovector<ROCKSDB_NAMESPACE::LevelFilesBrief> level_files_brief_;
+  ROCKSDB_NAMESPACE::LevelFilesBrief index_l0_run_;
   FileIndexer file_indexer_;
   Arena arena_;  // Used to allocate space for file_levels_
 

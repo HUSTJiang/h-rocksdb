@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <limits>
 #include "env/io_posix.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/status.h"
@@ -81,6 +82,33 @@ Status CSNLOGCtlData::CSNLogSetCommitSeqNo(const uint64_t *lsnarray, size_t arra
     return Status::OK();
 }
 
+Status CSNLOGCtlData::CSNLogSetCommitSeqNoRange(
+    uint64_t start, size_t count, CommitSequenceNumber csn)
+{
+    if (count == 0) {
+        return Status::OK();
+    }
+    if (count - 1 > std::numeric_limits<uint64_t>::max() - start) {
+        return Status::InvalidArgument("CSNLOG sequence range overflows");
+    }
+
+    for (;;) {
+        const int64_t pageno = LSNToCSNPage(start);
+        const size_t on_page = std::min<size_t>(
+            count, CSNLOG_PER_PAGE - LSNToCSNPgIndex(start));
+        Status status = CSNLogSetPageStatusImpl(
+            on_page, [start](size_t i) { return start + i; }, csn, pageno);
+        if (!status.ok()) {
+            return status;
+        }
+        count -= on_page;
+        if (count == 0) {
+            return Status::OK();
+        }
+        start += on_page;
+    }
+}
+
 /**
  * @in lsnarray - array of lsn which need to set CSN status
  * @in arraylen -  length of lsnarray
@@ -91,19 +119,29 @@ Status CSNLOGCtlData::CSNLogSetCommitSeqNo(const uint64_t *lsnarray, size_t arra
  */
 Status CSNLOGCtlData::CSNLogSetPageStatus(const uint64_t *lsnarray, size_t arraylen, CommitSequenceNumber csn, int64_t pageno)
 {
+    return CSNLogSetPageStatusImpl(
+        arraylen, [lsnarray](size_t i) { return lsnarray[i]; }, csn, pageno);
+}
+
+template <typename SequenceAt>
+Status CSNLOGCtlData::CSNLogSetPageStatusImpl(
+    size_t count, SequenceAt sequence_at, CommitSequenceNumber csn,
+    int64_t pageno)
+{
     int slot;
     bool modified = false;
 
     /* lock is acquired by SimpleLruReadPage_ReadOnly */
-    Status status = CsnlogCtl(pageno)->SimpleLruReadPage_ReadOnly(pageno, lsnarray[0], slot);
+    Status status = CsnlogCtl(pageno)->SimpleLruReadPage_ReadOnly(pageno, sequence_at(0), slot);
     if (!status.ok()) {
         return status;
     }
 
-    for (size_t i = 0; i < arraylen; i++) {
-        assert(CsnlogCtl(pageno)->shared->page_number[slot] == (int64_t)LSNToCSNPage(lsnarray[i]));
+    for (size_t i = 0; i < count; i++) {
+        const uint64_t lsn = sequence_at(i);
+        assert(CsnlogCtl(pageno)->shared->page_number[slot] == (int64_t)LSNToCSNPage(lsn));
 
-        if (CSNLogSetCSN(CsnlogCtl(pageno), lsnarray[i], csn, slot)) {
+        if (CSNLogSetCSN(CsnlogCtl(pageno), lsn, csn, slot)) {
             modified = true;
         }
     }

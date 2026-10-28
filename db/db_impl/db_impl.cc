@@ -1903,7 +1903,9 @@ InternalIterator* DBImpl::NewInternalIterator(
       const auto* storage = super_version->current->storage_info();
       for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
         const auto count = storage->LevelFilesBrief(level).num_files;
-        children += level == 0 ? count : (count != 0 ? 1 : 0);
+        children += (level == 0 && storage->IndexL0Run().num_files == 0)
+                        ? count
+                        : (count != 0 ? 1 : 0);
       }
     }
     if (children > 2) merge_iter_builder.ReserveChildren(children);

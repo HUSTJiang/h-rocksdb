@@ -497,11 +497,9 @@ void GaussdbTxnDB::AddPrepared(
 void GaussdbTxnDB::AddWritten(SequenceNumber unprepare_seq_start,
                               size_t batch_cnt, Xid xid) {
   assert(batch_cnt > 0);
-  std::vector<SequenceNumber> seqs(batch_cnt);
-  std::iota(seqs.begin(), seqs.end(), unprepare_seq_start);
   db_impl_->lsn_csn_log_.ExtendCSNLOG(unprepare_seq_start + batch_cnt);
-  db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(
-      seqs.data(), seqs.size(), PackXidInProgress(xid));
+  db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNoRange(
+      unprepare_seq_start, batch_cnt, PackXidInProgress(xid));
 }
 
 void GaussdbTxnDB::AddWritten(

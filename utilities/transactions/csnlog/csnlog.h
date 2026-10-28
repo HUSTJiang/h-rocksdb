@@ -48,6 +48,10 @@ public:
     ~CSNLOGCtlData();
 
     Status CSNLogSetCommitSeqNo(const uint64_t *lsnarray, size_t arraylen, CommitSequenceNumber csn);
+    // The same ordered updates as an iota(start, count) array, without
+    // materializing sequence numbers. Keeps one lock acquisition per page.
+    Status CSNLogSetCommitSeqNoRange(uint64_t start, size_t count,
+                                    CommitSequenceNumber csn);
     Status CSNLogGetCommitSeqNo(uint64_t lsn, CommitSequenceNumber &csn);
 
     void Init(const char *dir, const DBOptions *db_options);
@@ -105,6 +109,9 @@ private:
 
     int ZeroCSNLOGPage(int64_t pageno);
     Status CSNLogSetPageStatus(const uint64_t *lsnarray, size_t arraylen, CommitSequenceNumber csn, int64_t pageno);
+    template <typename SequenceAt>
+    Status CSNLogSetPageStatusImpl(size_t count, SequenceAt sequence_at,
+                                   CommitSequenceNumber csn, int64_t pageno);
     bool CSNLogSetCSN(SlruCtlData *ctl, uint64_t lsn, CommitSequenceNumber csn, int slotno);
     size_t CSNLOGShmemBuffers(void);
 

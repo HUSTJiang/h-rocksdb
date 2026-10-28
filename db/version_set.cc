@@ -953,7 +953,8 @@ class LevelIterator final : public InternalIterator {
           nullptr,
       bool allow_unprepared_value = false,
       TruncatedRangeDelIterator**** range_tombstone_iter_ptr_ = nullptr,
-      bool index_user_iterator = false)
+      bool index_user_iterator = false,
+      size_t max_file_size_for_l0_meta_pin = 0)
       : table_cache_(table_cache),
         read_options_(read_options),
         file_options_(file_options),
@@ -974,7 +975,8 @@ class LevelIterator final : public InternalIterator {
         compaction_boundaries_(compaction_boundaries),
         is_next_read_sequential_(false),
         range_tombstone_iter_(nullptr),
-        to_return_sentinel_(false) {
+        to_return_sentinel_(false),
+        max_file_size_for_l0_meta_pin_(max_file_size_for_l0_meta_pin) {
     // Empty level is not supported.
     assert(flevel_ != nullptr && flevel_->num_files > 0);
     if (range_tombstone_iter_ptr_) {
@@ -1115,7 +1117,7 @@ class LevelIterator final : public InternalIterator {
         range_del_agg_, prefix_extractor_,
         nullptr /* don't need reference to table */, file_read_hist_, caller_,
         /*arena=*/nullptr, skip_filters_, level_,
-        /*max_file_size_for_l0_meta_pin=*/0, smallest_compaction_key,
+        max_file_size_for_l0_meta_pin_, smallest_compaction_key,
         largest_compaction_key, allow_unprepared_value_, range_tombstone_iter_);
   }
 
@@ -1194,6 +1196,7 @@ class LevelIterator final : public InternalIterator {
   // and the next file has a different prefix. SkipEmptyFileForward()
   // will not move to next file when this flag is set.
   bool prefix_exhausted_ = false;
+  const size_t max_file_size_for_l0_meta_pin_;
 };
 
 void LevelIterator::TrySetDeleteRangeSentinel(const Slice& boundary_key) {
@@ -1944,7 +1947,9 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
   bool should_sample = should_sample_file_read();
 
   auto* arena = merge_iter_builder->GetArena();
-  if (level == 0) {
+  const auto& index_l0_run = storage_info_.IndexL0Run();
+  const bool concatenate_l0 = level == 0 && index_l0_run.num_files > 1;
+  if (level == 0 && !concatenate_l0) {
     // Merge all level zero files together since they may overlap
     TruncatedRangeDelIterator* tombstone_iter = nullptr;
     for (size_t i = 0; i < storage_info_.LevelFilesBrief(0).num_files; i++) {
@@ -1976,20 +1981,25 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
       }
     }
   } else if (storage_info_.LevelFilesBrief(level).num_files > 0) {
-    // For levels > 0, we can use a concatenating iterator that sequentially
-    // walks through the non-overlapping files in the level, opening them
-    // lazily.
+    // Non-overlapping Index L0 has the same user-key ordering invariant as
+    // higher levels. Reuse their binary file lookup and lazy opening rather
+    // than constructing a table iterator for every file on each PK check.
+    const auto* file_level = concatenate_l0
+                                 ? &index_l0_run
+                                 : &storage_info_.LevelFilesBrief(level);
     auto* mem = arena->AllocateAligned(sizeof(LevelIterator));
     TruncatedRangeDelIterator*** tombstone_iter_ptr = nullptr;
     auto level_iter = new (mem) LevelIterator(
         cfd_->table_cache(), read_options, soptions,
-        cfd_->internal_comparator(), &storage_info_.LevelFilesBrief(level),
+        cfd_->internal_comparator(), file_level,
         mutable_cf_options_.prefix_extractor, should_sample_file_read(),
         cfd_->internal_stats()->GetFileReadHist(level),
-        TableReaderCaller::kUserIterator, IsFilterSkipped(level), level,
+        TableReaderCaller::kUserIterator,
+        level == 0 ? false : IsFilterSkipped(level), level,
         /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
         allow_unprepared_value, &tombstone_iter_ptr,
-        cfd_->GetName() == "index");
+        cfd_->GetName() == "index",
+        level == 0 ? max_file_size_for_l0_meta_pin_ : 0);
     if (read_options.ignore_range_deletions) {
       merge_iter_builder->AddIterator(level_iter);
     } else {
@@ -2994,14 +3004,14 @@ void VersionStorageInfo::GenerateLevelFilesBrief() {
 
 void VersionStorageInfo::PrepareForVersionAppend(
     const ImmutableOptions& immutable_options,
-    const MutableCFOptions& mutable_cf_options) {
+    const MutableCFOptions& mutable_cf_options, bool prepare_index_l0_run) {
   ComputeCompensatedSizes();
   UpdateNumNonEmptyLevels();
   CalculateBaseBytes(immutable_options, mutable_cf_options);
   UpdateFilesByCompactionPri(immutable_options, mutable_cf_options);
   GenerateFileIndexer();
   GenerateLevelFilesBrief();
-  GenerateLevel0NonOverlapping();
+  GenerateLevel0NonOverlapping(prepare_index_l0_run);
   if (!immutable_options.allow_ingest_behind) {
     GenerateBottommostFiles();
   }
@@ -3018,7 +3028,11 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
     UpdateAccumulatedStats();
   }
 
-  storage_info_.PrepareForVersionAppend(*cfd_->ioptions(), mutable_cf_options);
+  storage_info_.PrepareForVersionAppend(
+      *cfd_->ioptions(), mutable_cf_options,
+      cfd_->GetName() == "index" &&
+          cfd_->ioptions()->enable_index_cf_acceleration &&
+          cfd_->user_comparator()->timestamp_size() == 0);
 }
 
 bool Version::MaybeInitializeFileMetaData(FileMetaData* file_meta) {
@@ -3961,8 +3975,9 @@ void VersionStorageInfo::UpdateFilesByCompactionPri(
   }
 }
 
-void VersionStorageInfo::GenerateLevel0NonOverlapping() {
+void VersionStorageInfo::GenerateLevel0NonOverlapping(bool prepare_index_l0_run) {
   assert(!finalized_);
+  index_l0_run_ = ROCKSDB_NAMESPACE::LevelFilesBrief();
   level0_non_overlapping_ = true;
   if (level_files_brief_.size() == 0) {
     return;
@@ -3978,6 +3993,8 @@ void VersionStorageInfo::GenerateLevel0NonOverlapping() {
                                                     f2.smallest_key) < 0);
             });
 
+  bool disjoint_user_keys =
+      prepare_index_l0_run && user_comparator_->timestamp_size() == 0;
   for (size_t i = 1; i < level0_sorted_file.size(); ++i) {
     FdWithKeyRange& f = level0_sorted_file[i];
     FdWithKeyRange& prev = level0_sorted_file[i - 1];
@@ -3985,6 +4002,24 @@ void VersionStorageInfo::GenerateLevel0NonOverlapping() {
       level0_non_overlapping_ = false;
       break;
     }
+    // Internal-key disjointness alone permits the same user key's versions
+    // to be split across files. Require the stronger higher-level invariant,
+    // using the real comparator and boundaries including range tombstones.
+    if (disjoint_user_keys &&
+        user_comparator_->CompareWithoutTimestamp(
+            ExtractUserKey(prev.largest_key),
+            ExtractUserKey(f.smallest_key)) >= 0) {
+      disjoint_user_keys = false;
+    }
+  }
+  if (level0_non_overlapping_ && disjoint_user_keys &&
+      level0_sorted_file.size() > 1) {
+    const size_t count = level0_sorted_file.size();
+    char* memory = arena_.AllocateAligned(count * sizeof(FdWithKeyRange));
+    index_l0_run_.files = new (memory) FdWithKeyRange[count];
+    std::copy(level0_sorted_file.begin(), level0_sorted_file.end(),
+              index_l0_run_.files);
+    index_l0_run_.num_files = count;
   }
 }
 
