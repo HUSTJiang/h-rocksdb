@@ -16,6 +16,7 @@ class GaussdbTxnSnapshotChecker : public SnapshotChecker {
   virtual SnapshotCheckerResult CheckInSnapshot(
       SequenceNumber sequence, SequenceNumber snapshot_sequence) const override;
   virtual bool UseCustomJobSnapshot() const override;
+  bool HasStableTerminalKeyStates() const override { return true; }
   virtual SequenceNumber GetCustomJobSnapshotSequenceNumber() const override;
   virtual KeyState GetKeyState(SequenceNumber sequence,
                                SequenceNumber snapshot_sequence) const override;

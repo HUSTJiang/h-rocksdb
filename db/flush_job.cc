@@ -368,6 +368,15 @@ void FlushJob::Cancel() {
 Status FlushJob::MemPurge() {
   Status s;
   db_mutex_->AssertHeld();
+  const auto persistence_requested = [&] {
+    const auto boundary = cfd_->delta_persist_through_mem_id;
+    if (boundary == UINT64_MAX) return false;
+    for (const auto* mem : mems_)
+      if (mem->GetID() <= boundary) return true;
+    return false;
+  };
+  if (persistence_requested())
+    return Status::Aborted("Delta generation requested for SST persistence");
   const bool covers_older_memtables =
       flush_reason_ == FlushReason::kDeltaReclaim &&
       mems_.size() == static_cast<size_t>(cfd_->imm()->NumNotFlushed()) &&
@@ -447,6 +456,49 @@ Status FlushJob::MemPurge() {
       }
     }
     iter->SeekToFirst();
+    if (!no_older_data && iter->Valid() &&
+        cfd_->user_comparator() == BytewiseComparator()) {
+      // A broad [first,last] interval may span an unrelated CU's SST. Prove
+      // absence per occupied 16-byte namespace/CU instead. Seek skips a whole
+      // CU at once; never visit every payload record just to build a summary.
+      // Prefix intervals conservatively cover all keys/versions in that CU,
+      // and pinned SST boundaries include range tombstone coverage.
+      no_older_data = true;
+      auto* storage = base_->storage_info();
+      while (iter->Valid()) {
+        const Slice user = ExtractUserKey(iter->key());
+        if (user.size() != 28) {
+          no_older_data = false;
+          break;
+        }
+        std::string prefix(user.data(), 16), next = prefix;
+        bool successor = false;
+        for (size_t i = next.size(); i > 0; --i) {
+          if (static_cast<unsigned char>(next[i - 1]) != 255) {
+            ++next[i - 1];
+            next.resize(i);
+            successor = true;
+            break;
+          }
+        }
+        const Slice lower(prefix), upper(next);
+        for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
+          if (storage->OverlapInLevel(level, &lower,
+                                      successor ? &upper : nullptr)) {
+            no_older_data = false;
+            break;
+          }
+        }
+        if (!no_older_data || !successor) break;
+        InternalKey seek(next, kMaxSequenceNumber, kValueTypeForSeek);
+        iter->Seek(seek.Encode());
+      }
+      if (!iter->status().ok()) no_older_data = false;
+      if (no_older_data) {
+        TEST_SYNC_POINT("FlushJob::DeltaDisjointCuProof");
+      }
+      iter->SeekToFirst();
+    }
   }
   if (flush_reason_ == FlushReason::kDeltaReclaim && !no_older_data) {
     // Keeping these tombstones only in RAM would continue pinning obsolete
@@ -627,20 +679,26 @@ Status FlushJob::MemPurge() {
           !(new_mem->ShouldFlushNow())) {
         // Construct fragmented memtable range tombstones without mutex
         new_mem->ConstructFragmentedRangeTombstones();
+        TEST_SYNC_POINT("FlushJob::MemPurge:BeforeKeepDeltaPayload");
         db_mutex_->Lock();
-        uint64_t new_mem_id = mems_[0]->GetID();
+        if (persistence_requested()) {
+          s = Status::Aborted("Delta persistence requested during MemPurge");
+          job_context_->memtables_to_free.push_back(new_mem);
+        } else {
+          uint64_t new_mem_id = mems_[0]->GetID();
 
-        new_mem->SetID(new_mem_id);
-        new_mem->SetNextLogNumber(mems_[0]->GetNextLogNumber());
+          new_mem->SetID(new_mem_id);
+          new_mem->SetNextLogNumber(mems_[0]->GetNextLogNumber());
 
-        // This addition will not trigger another flush, because
-        // we do not call SchedulePendingFlush().
-        cfd_->imm()->Add(new_mem, &job_context_->memtables_to_free);
-        new_mem->Ref();
-        // Piggyback FlushJobInfo on the first flushed memtable.
-        db_mutex_->AssertHeld();
-        meta_.fd.file_size = 0;
-        mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
+          // This addition will not trigger another flush, because
+          // we do not call SchedulePendingFlush().
+          cfd_->imm()->Add(new_mem, &job_context_->memtables_to_free);
+          new_mem->Ref();
+          // Piggyback FlushJobInfo on the first flushed memtable.
+          db_mutex_->AssertHeld();
+          meta_.fd.file_size = 0;
+          mems_[0]->SetFlushJobInfo(GetFlushJobInfo());
+        }
         db_mutex_->Unlock();
       } else {
         s = Status::Aborted(Slice("Mempurge filled more than one memtable."));
@@ -728,6 +786,7 @@ bool FlushJob::MemPurgeDecider(double threshold) {
     std::unordered_set<const char*> sentries = {};
     // Populate sample entries set.
     mt->UniqueRandomSample(target_sample_size, &sentries);
+    TEST_SYNC_POINT_CALLBACK("FlushJob::MemPurgeSample", &sentries);
 
     // Estimate the garbage ratio by comparing if
     // each sample corresponds to a valid entry.

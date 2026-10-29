@@ -5,6 +5,9 @@
 #include "utilities/transactions/gaussdb/get_oldest_snapshot_callback.h"
 
 namespace ROCKSDB_NAMESPACE {
+class GaussdbTxnDB;
+class DBImpl;
+class TwoPhaseTxnHandle;
 
 // GaussdbTxn transactions needs to be able to read their own uncommitted
 // writes, and supporting this requires some careful consideration. Because
@@ -43,32 +46,10 @@ namespace ROCKSDB_NAMESPACE {
 
 inline bool IsInUnprepareSeqs(
     const std::map<SequenceNumber, size_t>& unprep_seqs, SequenceNumber seq) {
-  size_t unprep_seqs_cnt = unprep_seqs.size();
-  if (unprep_seqs_cnt > 1) {
-    auto iter = unprep_seqs.lower_bound(seq);
-    if (iter != unprep_seqs.begin()) {
-      if (iter == unprep_seqs.end()) {
-        --iter;
-      }
-    }
-    if (iter->first == seq) {
-      return true;
-    }
-    if (iter != unprep_seqs.begin()) {
-      --iter;
-    } else {
-      return false;
-    }
-    if (iter->first <= seq && seq < iter->first + iter->second) {
-      return true;
-    }
-  } else if (unprep_seqs_cnt == 1) {
-    auto iter = unprep_seqs.begin();
-    if (iter->first <= seq && seq < iter->first + iter->second) {
-      return true;
-    }
-  }
-  return false;
+  auto iter = unprep_seqs.upper_bound(seq);
+  if (iter == unprep_seqs.begin()) return false;
+  --iter;
+  return seq - iter->first < iter->second;
 }
 
 class GaussdbTxnReadCallback : public ReadCallback {

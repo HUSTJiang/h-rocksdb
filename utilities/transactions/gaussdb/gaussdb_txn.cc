@@ -466,7 +466,13 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // unprep_seqs_ will also contain prepared seqnos since they are treated in
   // the same way in the prepare/commit callbacks. See the comment on the
   // definition of unprep_seqs_.
-  unprep_seqs_[prepare_seq] = batch_cnt;
+  // Adjacent publications share one exact span; other writers leave holes.
+  if (!unprep_seqs_.empty() &&
+      unprep_seqs_.rbegin()->first + unprep_seqs_.rbegin()->second == prepare_seq) {
+    unprep_seqs_.rbegin()->second += batch_cnt;
+  } else {
+    unprep_seqs_.insert_or_assign(unprep_seqs_.end(), prepare_seq, batch_cnt);
+  }
   if (include_data) {
     InvariantCheckAfterDBWrite(prepared ? WriteDBReason::Prepare
                                       : WriteDBReason::Write);
@@ -846,7 +852,9 @@ Status GaussdbTxn::RollbackToSavePointInternal() {
   GaussdbTxn::SavePoint& top = flushed_save_points_->back();
 
   // savepoint flushed no data to DB
-  if (unprep_seqs_.size() == top.unprep_seqs_.size()) {
+  if ((unprep_seqs_.empty() && top.unprep_seqs_.empty()) ||
+      (!unprep_seqs_.empty() && !top.unprep_seqs_.empty() &&
+       *unprep_seqs_.rbegin() == *top.unprep_seqs_.rbegin())) {
     assert(unprep_seqs_ == top.unprep_seqs_);
 
     write_batch_.SetSavePoint();
@@ -868,8 +876,14 @@ Status GaussdbTxn::RollbackToSavePointInternal() {
   if (top.unprep_seqs_.empty()) {
     unprep_seqs_during_savepoint = unprep_seqs_;
   } else {
-    auto iter = unprep_seqs_.upper_bound(top.unprep_seqs_.rbegin()->first);
+    const auto saved = top.unprep_seqs_.rbegin();
+    auto iter = unprep_seqs_.find(saved->first);
     assert(iter != unprep_seqs_.end());
+    if (iter->second > saved->second) {
+      unprep_seqs_during_savepoint.emplace(saved->first + saved->second,
+                                         iter->second - saved->second);
+    }
+    ++iter;
     unprep_seqs_during_savepoint.insert(iter, unprep_seqs_.end());
   }
   assert(!unprep_seqs_during_savepoint.empty());

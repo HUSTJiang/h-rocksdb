@@ -129,7 +129,7 @@
 
 V=256 B 时，普通 memtable 单条编码在 284 B 的 key+value 外还有 8 B internal sequence/type、1 B key 长度和 2 B value 长度，即至少 295 B，再加配置的 memtable 校验字节、索引节点、对齐及 arena 空洞。WriteOptions 的 `protection_bytes_per_key=8` 不能直接当作 memtable 校验配置；后者由 `memtable_protection_bytes_per_key` 决定。WriteBatch、Delete、缓存和未释放旧 arena 另计。因此 4.76 GiB 不能当作 1800 万条记录的实际 RAM 上限。
 
-对应的内存周转方案见 [Delta 内存生命周期与通用事务设计](delta_memory_turnover_transaction_design_20261027.md)。本轮只做源码推导和设计，不运行模拟或测试。
+对应的内存周转方案见 [Delta CF 索引与全流程性能优化实施设计](delta_cu_index_performance_implementation_design_20261029.md)。本轮只做源码推导和设计，不运行模拟或测试。
 
 ## 1. 三类容量的增长方式
 

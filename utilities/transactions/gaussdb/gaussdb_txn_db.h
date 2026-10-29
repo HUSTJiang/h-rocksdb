@@ -80,6 +80,13 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   // mapping transaction's unprepare_seq to COMMITSEQNO_ABORTED when rollback
   void AddAborted(const std::vector<SequenceNumber>& unprepare_seqs);
 
+  // Preserve a contiguous transaction's representation through CSNLOG.
+  // Sparse spans use the native page-grouped vector update.
+  Status SetSequenceSpanStatus(const std::map<SequenceNumber, size_t>& spans,
+                               CommitSequenceNumber csn,
+                               SequenceNumber trailing_start = 0,
+                               size_t trailing_count = 0);
+
   virtual std::vector<Transaction*> GetAllRecoveredPreparedTransactions()
       override;
 

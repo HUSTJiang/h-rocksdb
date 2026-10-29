@@ -73,6 +73,8 @@ CompactionIterator::CompactionIterator(
       earliest_write_conflict_snapshot_(earliest_write_conflict_snapshot),
       job_snapshot_(job_snapshot),
       snapshot_checker_(snapshot_checker),
+      cache_terminal_key_states_(
+          snapshot_checker && snapshot_checker->HasStableTerminalKeyStates()),
       env_(env),
       clock_(env_->GetSystemClock().get()),
       report_detailed_time_(report_detailed_time),

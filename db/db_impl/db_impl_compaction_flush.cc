@@ -2104,9 +2104,12 @@ void DBImpl::SweepDeltaReclamation() {
       // A job may have installed an output using an older pinned boundary.
       // Its per-file frontier keeps this work eligible even without new writes.
       if (cfd->NeedsCompaction()) SchedulePendingCompaction(cfd);
+      // Periodic work also drains a final sub-threshold cleanup batch. The
+      // commit path retains its larger batching gate; visibility still gates
+      // both paths, and an unchanged boundary is never recopied repeatedly.
       if (cfd->mem()->num_deletes() +
-              cfd->imm()->current()->GetTotalNumDeletes() >=
-          128) {
+              cfd->imm()->current()->GetTotalNumDeletes() !=
+          0) {
         auto first = cfd->mem()->GetFirstSequenceNumber();
         if (first == 0) first = kMaxSequenceNumber;
         first =
@@ -2120,11 +2123,12 @@ void DBImpl::SweepDeltaReclamation() {
     MaybeScheduleFlushOrCompaction();
   }
   for (const auto& candidate : candidates)
-    MaybeReclaimDeltaMemory(candidate.first, candidate.second);
+    MaybeReclaimDeltaMemory(candidate.first, candidate.second, true);
 }
 
 void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
-                                     SequenceNumber cleanup_sequence) {
+                                     SequenceNumber cleanup_sequence,
+                                     bool periodic_tail) {
   ColumnFamilyData* cfd;
   {
     InstrumentedMutexLock lock(&mutex_);
@@ -2134,12 +2138,16 @@ void DBImpl::MaybeReclaimDeltaMemory(uint32_t column_family_id,
         cfd->GetName() != "delta" || immutable_db_options_.atomic_flush ||
         write_controller_.IsStopped() ||
         cfd->mem()->num_deletes() +
-                cfd->imm()->current()->GetTotalNumDeletes() <
-            128 ||
-        (cfd->current()->storage_info()->num_non_empty_levels() == 0 &&
-         cfd->mem()->ApproximateMemoryUsage() +
-                 cfd->imm()->ApproximateUnflushedMemTablesMemoryUsage() <
-             (64U << 10))) {
+                cfd->imm()->current()->GetTotalNumDeletes() ==
+            0 ||
+        (!periodic_tail &&
+         (cfd->mem()->num_deletes() +
+                  cfd->imm()->current()->GetTotalNumDeletes() <
+              128 ||
+          (cfd->current()->storage_info()->num_non_empty_levels() == 0 &&
+           cfd->mem()->ApproximateMemoryUsage() +
+                   cfd->imm()->ApproximateUnflushedMemTablesMemoryUsage() <
+               (64U << 10))))) {
       return;
     }
     auto first = cfd->mem()->GetFirstSequenceNumber();
@@ -2492,6 +2500,18 @@ Status DBImpl::WaitUntilFlushWouldNotStallWrites(ColumnFamilyData* cfd,
         // successfully, resulting in the stall condition lasting indefinitely
         if (error_handler_.IsBGWorkStopped()) {
           return error_handler_.GetBGError();
+        }
+
+        // Silent MemPurge outputs can occupy the last slot needed by this
+        // explicit flush without any job being queued. Persist existing inputs
+        // before waiting for room; waiting alone cannot create that progress.
+        if (cfd->ioptions()->enable_delta_local_lifecycle &&
+            cfd->imm()->IsFlushPending()) {
+          cfd->imm()->FlushRequested();
+          FlushRequest request{FlushReason::kManualFlush,
+                               {{cfd, cfd->imm()->GetLatestMemTableID()}}};
+          SchedulePendingFlush(request);
+          MaybeScheduleFlushOrCompaction();
         }
 
         TEST_SYNC_POINT("DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait");
@@ -2855,7 +2875,40 @@ void DBImpl::SchedulePendingFlush(const FlushRequest& flush_req) {
         flush_req.cfd_to_max_mem_id_to_persist.begin()->first;
     assert(cfd);
 
-    if (!cfd->queued_for_flush() && cfd->imm()->IsFlushPending()) {
+    if (cfd->ioptions()->enable_delta_local_lifecycle &&
+        flush_req.flush_reason != FlushReason::kDeltaReclaim &&
+        flush_req.flush_reason != FlushReason::kWriteBufferFull) {
+      const auto requested =
+          flush_req.cfd_to_max_mem_id_to_persist.begin()->second;
+      const auto bound = requested == UINT64_MAX
+                             ? cfd->imm()->GetLatestMemTableID()
+                             : requested;
+      auto& watermark = cfd->delta_persist_through_mem_id;
+      watermark = watermark == UINT64_MAX ? bound : std::max(watermark, bound);
+    }
+
+    if (cfd->queued_for_flush() &&
+        cfd->ioptions()->enable_delta_local_lifecycle) {
+      // A queued opportunistic MemPurge cannot satisfy a later checkpoint or
+      // manual flush: its surviving immutable retains the very ID the caller
+      // waits to persist. Coalesce the bound and persistence requirement into
+      // the existing request rather than discarding the stronger request.
+      for (auto& pending : flush_queue_) {
+        auto found = pending.cfd_to_max_mem_id_to_persist.find(cfd);
+        if (found == pending.cfd_to_max_mem_id_to_persist.end()) continue;
+        found->second =
+            std::max(found->second,
+                     flush_req.cfd_to_max_mem_id_to_persist.begin()->second);
+        const auto can_purge = [](FlushReason reason) {
+          return reason == FlushReason::kDeltaReclaim ||
+                 reason == FlushReason::kWriteBufferFull;
+        };
+        if (can_purge(pending.flush_reason) &&
+            !can_purge(flush_req.flush_reason))
+          pending.flush_reason = flush_req.flush_reason;
+        break;
+      }
+    } else if (!cfd->queued_for_flush() && cfd->imm()->IsFlushPending()) {
       cfd->Ref();
       cfd->set_queued_for_flush(true);
       ++unscheduled_flushes_;
@@ -3957,6 +4010,17 @@ void DBImpl::InstallSuperVersionAndScheduleWork(
     sv_context->NewSuperVersion();
   }
   cfd->InstallSuperVersion(sv_context, mutable_cf_options);
+
+  // Concurrent MemPurge jobs can leave several silent surviving generations.
+  // At the write-stop boundary they must coalesce (or take the native SST
+  // fallback) without waiting for a future writer to request another flush.
+  if (cfd->ioptions()->enable_delta_local_lifecycle &&
+      cfd->imm()->NumNotFlushed() >=
+          mutable_cf_options.max_write_buffer_number &&
+      cfd->imm()->IsFlushPending()) {
+    FlushRequest request{FlushReason::kDeltaReclaim, {{cfd, UINT64_MAX}}};
+    SchedulePendingFlush(request);
+  }
 
   // There may be a small data race here. The snapshot tricking bottommost
   // compaction may already be released here. But assuming there will always be

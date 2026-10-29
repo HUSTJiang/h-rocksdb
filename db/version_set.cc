@@ -5352,7 +5352,9 @@ Status VersionSet::ProcessManifestWrites(
             manifest_io_status = io_s;
             break;
           }
-          manifest_write_to_xlog_success = true;
+          // The helper is a no-op when XLOG integration is disabled. Only an
+          // actual XLOG write makes a subsequent MANIFEST failure fatal.
+          manifest_write_to_xlog_success = db_options_->write_manifest_to_xlog;
         } else {
           io_s = AppendXlogLsnIfNeeded(*e, record);
         }

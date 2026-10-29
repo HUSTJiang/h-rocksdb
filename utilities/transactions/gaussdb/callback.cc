@@ -68,26 +68,10 @@ Status GaussdbTxnCommitPreReleaseCallback::Callback(SequenceNumber commit_seq,
   const uint64_t last_commit_seq = LIKELY(data_batch_cnt_ <= 1)
                                        ? commit_seq
                                        : commit_seq + data_batch_cnt_ - 1;
-  // Recall that unprep_seqs maps (un)prepared_seq => prepare_batch_cnt.
-  std::vector<SequenceNumber> unprepare_seqs;
-  for (const auto& s : unprep_seqs_) {
-    for (size_t i = 0; i < s.second; i++) {
-      unprepare_seqs.emplace_back(s.first + i);
-    }
-  }
-
-  if (includes_data_) {
-    unprepare_seqs.reserve(unprepare_seqs.size() + data_batch_cnt_);
-    for (size_t i = 0; i < data_batch_cnt_; i++) {
-      unprepare_seqs.emplace_back(commit_seq + i);
-    }
-  }
-
-  if (!for_rollback_) {
-    db_->AddCommitted(unprepare_seqs, csn_);
-  } else {
-    db_->AddAborted(unprepare_seqs);
-  }
+  Status status = db_->SetSequenceSpanStatus(
+      unprep_seqs_, for_rollback_ ? COMMITSEQNO_ABORTED : csn_, commit_seq,
+      includes_data_ ? data_batch_cnt_ : 0);
+  if (!status.ok()) return status;
 
   // After commit + csnlog has been written, set finish and do not
   // delay checkpoint anymore
@@ -141,15 +125,10 @@ Status GaussdbTxnWritePreReleaseCallback::Callback(SequenceNumber prepare_seq,
                                                    size_t /*index*/,
                                                    size_t /*total*/) {
   if (for_prepare_) {
-    std::vector<SequenceNumber> unprepare_seqs;
-    for (const auto& s : unprep_seqs_) {
-      for (size_t i = 0; i < s.second; i++) {
-        unprepare_seqs.emplace_back(s.first + i);
-      }
-    }
     assert(!sub_batch_cnt_);
-
-    db_->AddPrepared(unprepare_seqs, xid_);
+    Status status = db_->SetSequenceSpanStatus(
+        unprep_seqs_, PackXidAndCommitInProgress(xid_));
+    if (!status.ok()) return status;
 
     // after prepare log + csnlog has been written, set prepare info and do not
     // delay checkpoint anymore

@@ -1589,6 +1589,8 @@ endif()
 
 if(WITH_BENCHMARK_TOOLS)
   if(UNIX)
+    add_executable(delta_path_bench tools/delta_path_bench.cc)
+    target_link_libraries(delta_path_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
     add_executable(delta_lifecycle_bench tools/delta_lifecycle_bench.cc)
     target_link_libraries(delta_lifecycle_bench ${ROCKSDB_LIB} ${THIRDPARTY_LIBS})
   endif()

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <deque>
 #include <string>
@@ -324,7 +325,15 @@ class CompactionIterator {
     if (!snapshot_checker_) {
       return KeyState::kUnknown;
     }
-    return snapshot_checker_->GetKeyState(sequence, job_snapshot_);
+    if (!cache_terminal_key_states_)
+      return snapshot_checker_->GetKeyState(sequence, job_snapshot_);
+    auto& entry = key_state_cache_[sequence % key_state_cache_.size()];
+    if (entry.sequence == sequence) return entry.state;
+    const auto state = snapshot_checker_->GetKeyState(sequence, job_snapshot_);
+    // An active transaction can commit while the job is running. Never cache
+    // Unknown, including failed CSN lookups and prepared/in-progress states.
+    if (state != KeyState::kUnknown) entry = {sequence, state};
+    return state;
   }
 
   // Process aborted key
@@ -368,6 +377,12 @@ class CompactionIterator {
   const SequenceNumber earliest_write_conflict_snapshot_;
   const SequenceNumber job_snapshot_;
   const SnapshotChecker* const snapshot_checker_;
+  const bool cache_terminal_key_states_;
+  struct CachedKeyState {
+    SequenceNumber sequence = kMaxSequenceNumber + 1;
+    KeyState state = KeyState::kUnknown;
+  };
+  std::array<CachedKeyState, 16> key_state_cache_{};
   Env* env_;
   SystemClock* clock_;
   const bool report_detailed_time_;

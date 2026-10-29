@@ -34,6 +34,9 @@ class SnapshotChecker {
   virtual SequenceNumber GetCustomJobSnapshotSequenceNumber() const {
     return kMaxSequenceNumber;
   }
+  // Explicit opt-in: non-Unknown key states are terminal for a fixed job
+  // snapshot. Other checker implementations retain their existing behavior.
+  virtual bool HasStableTerminalKeyStates() const { return false; }
   virtual KeyState GetKeyState([[maybe_unused]]SequenceNumber sequence,
                                [[maybe_unused]]SequenceNumber snapshot_sequence) const {
     return KeyState::kUnknown;

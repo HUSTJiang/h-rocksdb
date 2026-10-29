@@ -256,7 +256,8 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
       bool bottommost_level = false,
       SequenceNumber earliest_write_conflict_snapshot = kMaxSequenceNumber,
       bool key_not_exists_beyond_output_level = false,
-      const std::string* full_history_ts_low = nullptr) {
+      const std::string* full_history_ts_low = nullptr,
+      SnapshotChecker* owned_checker_override = nullptr) {
     std::unique_ptr<InternalIterator> unfragmented_range_del_iter(
         new VectorIterator(range_del_ks, range_del_vs, &icmp_));
     auto tombstone_list = std::make_shared<FragmentedRangeTombstoneList>(
@@ -278,7 +279,10 @@ class CompactionIteratorTest : public testing::TestWithParam<bool> {
       compaction.reset(compaction_proxy_);
     }
     bool use_snapshot_checker = UseSnapshotChecker() || GetParam();
-    if (use_snapshot_checker || last_committed_sequence < kMaxSequenceNumber) {
+    if (owned_checker_override) {
+      snapshot_checker_.reset(owned_checker_override);
+    } else if (use_snapshot_checker ||
+               last_committed_sequence < kMaxSequenceNumber) {
       snapshot_checker_.reset(
           new TestSnapshotChecker(last_committed_sequence, snapshot_map_));
     }
@@ -774,6 +778,82 @@ TEST_P(CompactionIteratorTest, ConvertToPutAtBottom) {
           {"a2,a3,a4", "b1"}, kMaxSequenceNumber /*last_committed_seq*/,
           merge_op.get(), nullptr /*compaction_filter*/,
           true /*bottomost_level*/);
+}
+
+class CountingTerminalChecker : public SnapshotChecker {
+ public:
+  bool cacheable = true;
+  bool initially_unknown = false;
+  SequenceNumber aborted = kMaxSequenceNumber;
+  mutable unsigned calls = 0;
+  bool HasStableTerminalKeyStates() const override { return cacheable; }
+  KeyState GetKeyState(SequenceNumber seq, SequenceNumber) const override {
+    ++calls;
+    if (initially_unknown && calls == 1) return KeyState::kUnknown;
+    return seq == aborted ? KeyState::kAborted
+                          : KeyState::kCommittedAndInJobSnapshot;
+  }
+  SnapshotCheckerResult CheckInSnapshot(
+      SequenceNumber seq, SequenceNumber snapshot) const override {
+    return seq < snapshot ? SnapshotCheckerResult::kInSnapshot
+                          : SnapshotCheckerResult::kNotInSnapshot;
+  }
+};
+
+TEST_P(CompactionIteratorTest, StableBatchSequenceUsesOneTerminalLookup) {
+  for (bool cacheable : {false, true}) {
+    auto* checker = new CountingTerminalChecker;
+    checker->cacheable = cacheable;
+    std::vector<std::string> keys, values;
+    for (unsigned i = 0; i < 20; ++i) {
+      keys.push_back(
+          test::KeyStr(std::string(1, char('a' + i)), 7, kTypeValue));
+      values.push_back("payload");
+    }
+    InitIterators(keys, values, {}, {}, 7, kMaxSequenceNumber, nullptr, nullptr,
+                  false, kMaxSequenceNumber, false, nullptr, checker);
+    unsigned seen = 0;
+    for (c_iter_->SeekToFirst(); c_iter_->Valid(); c_iter_->Next()) ++seen;
+    ASSERT_OK(c_iter_->status());
+    ASSERT_EQ(seen, 20U);
+    if (cacheable)
+      EXPECT_EQ(checker->calls, 1U);
+    else
+      EXPECT_GE(checker->calls, 20U);
+  }
+}
+
+TEST_P(CompactionIteratorTest, InProgressStateIsRetriedBeforeTerminalCaching) {
+  auto* checker = new CountingTerminalChecker;
+  checker->initially_unknown = true;
+  InitIterators(
+      {test::KeyStr("a", 7, kTypeValue), test::KeyStr("b", 7, kTypeValue),
+       test::KeyStr("c", 7, kTypeValue)},
+      {"a", "b", "c"}, {}, {}, 7, kMaxSequenceNumber, nullptr, nullptr, false,
+      kMaxSequenceNumber, false, nullptr, checker);
+  unsigned seen = 0;
+  for (c_iter_->SeekToFirst(); c_iter_->Valid(); c_iter_->Next()) ++seen;
+  ASSERT_OK(c_iter_->status());
+  ASSERT_EQ(seen, 3U);
+  EXPECT_EQ(checker->calls, 2U);
+}
+
+TEST_P(CompactionIteratorTest, TerminalCacheCollisionCannotReuseOtherSequence) {
+  auto* checker = new CountingTerminalChecker;
+  checker->aborted = 23;  // 7 and 23 share the direct-mapped cache slot.
+  std::vector<std::string> keys, values;
+  for (unsigned i = 0; i < 20; ++i) {
+    keys.push_back(test::KeyStr(std::string(1, char('a' + i)), i % 2 ? 23 : 7,
+                                kTypeValue));
+    values.push_back("payload");
+  }
+  InitIterators(keys, values, {}, {}, 23, kMaxSequenceNumber, nullptr, nullptr,
+                false, kMaxSequenceNumber, false, nullptr, checker);
+  unsigned seen = 0;
+  for (c_iter_->SeekToFirst(); c_iter_->Valid(); c_iter_->Next()) ++seen;
+  ASSERT_OK(c_iter_->status());
+  EXPECT_EQ(seen, 10U);
+  EXPECT_GE(checker->calls, 20U);
 }
 
 INSTANTIATE_TEST_CASE_P(CompactionIteratorTestInstance, CompactionIteratorTest,

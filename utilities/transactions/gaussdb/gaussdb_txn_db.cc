@@ -82,14 +82,19 @@ Status GaussdbTxnDB::RollbackRecoveredTransaction(
 Status GaussdbTxnDB::RecreatePreparedTxn(
     const DBImpl::RecoveredTransaction* recovered_trx,
     SequenceNumber& min_unprepared_seq) {
-  bool log_is_partial =
+  [[maybe_unused]] bool log_is_partial =
       (db_impl_->immutable_db_options().txndb_keep_min_log_policy !=
        TxnDBKeepMinLogPolicy::kKeepEarliestWalLog);
+#ifndef NDEBUG
+  size_t span_sequences = 0, batch_sequences = 0;
+  for (const auto& span : recovered_trx->unprep_seqs_)
+    span_sequences += span.second;
+  for (const auto& batch : recovered_trx->batches_)
+    batch_sequences += batch.second.batch_cnt_;
   assert(!recovered_trx->unprep_seqs_.empty() &&
-         ((log_is_partial && recovered_trx->unprep_seqs_.size() >=
-                                 recovered_trx->batches_.size()) ||
-          (!log_is_partial && recovered_trx->unprep_seqs_.size() ==
-                                  recovered_trx->batches_.size())));
+         (log_is_partial ? span_sequences >= batch_sequences
+                         : span_sequences == batch_sequences));
+#endif
 
   WriteOptions w_options;
   w_options.sync = true;
@@ -499,6 +504,34 @@ static void CleanupGaussdbTxnDBIterator(void* arg1, void* /*arg2*/) {
   delete reinterpret_cast<GaussdbTxnDB::IteratorState*>(arg1);
 }
 }  // anonymous namespace
+Status GaussdbTxnDB::SetSequenceSpanStatus(
+    const std::map<SequenceNumber, size_t>& spans, CommitSequenceNumber csn,
+    SequenceNumber trailing_start, size_t trailing_count) {
+  auto& log = db_impl_->lsn_csn_log_;
+  if (spans.empty()) {
+    if (trailing_count == 0) return Status::OK();
+    log.ExtendCSNLOG(trailing_start + trailing_count - 1);
+    return log.CSNLogSetCommitSeqNoRange(trailing_start, trailing_count, csn);
+  }
+  const auto first = spans.begin();
+  if (spans.size() == 1 &&
+      (trailing_count == 0 || first->first + first->second == trailing_start)) {
+    const auto count = first->second + trailing_count;
+    log.ExtendCSNLOG(first->first + count - 1);
+    return log.CSNLogSetCommitSeqNoRange(first->first, count, csn);
+  }
+  // Keep one lock per CSNLOG page when writers interleave. Calling the range
+  // API once per tiny span would reacquire the same page lock for every row.
+  std::vector<SequenceNumber> sequences;
+  for (const auto& span : spans)
+    for (size_t i = 0; i < span.second; ++i)
+      sequences.push_back(span.first + i);
+  for (size_t i = 0; i < trailing_count; ++i)
+    sequences.push_back(trailing_start + i);
+  log.ExtendCSNLOG(sequences.back());
+  return log.CSNLogSetCommitSeqNo(sequences.data(), sequences.size(), csn);
+}
+
 void GaussdbTxnDB::AddCommitted(
     const std::vector<SequenceNumber>& unprepare_seqs,
     CommitSequenceNumber csn) {

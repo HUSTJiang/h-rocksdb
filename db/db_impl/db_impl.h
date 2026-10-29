@@ -406,7 +406,8 @@ class DBImpl : public DB {
   // Internal GaussDB post-commit hint. Never changes commit status or waits
   // for merge/snapshot retirement; background work uses the native checker.
   void MaybeReclaimDeltaMemory(uint32_t column_family_id,
-                                SequenceNumber cleanup_sequence);
+                               SequenceNumber cleanup_sequence,
+                               bool periodic_tail = false);
   Status EnableDeltaReclamation();
   void StopDeltaReclamation();
   void SweepDeltaReclamation();
@@ -1061,12 +1062,13 @@ class DBImpl : public DB {
       return false;
     }
 
-    if (unprep_seqs->size() < rtxn->batches_.size()) {
-      return false;
-    }
     for (const auto& batch : rtxn->batches_) {
-      auto it = unprep_seqs->find(batch.first);
-      if (it == unprep_seqs->end() || it->second != batch.second.batch_cnt_) {
+      auto it = unprep_seqs->upper_bound(batch.first);
+      if (it == unprep_seqs->begin()) return false;
+      --it;
+      const auto offset = batch.first - it->first;
+      if (offset >= it->second ||
+          batch.second.batch_cnt_ > it->second - offset) {
         return false;
       }
     }
@@ -1200,10 +1202,12 @@ class DBImpl : public DB {
 
     auto first_rollback_batch_it = batches.end();
     for (auto& iter : unprep_seqs) {
-      first_rollback_batch_it = batches.find(iter.first);
-      if (first_rollback_batch_it != batches.end()) {
+      first_rollback_batch_it = batches.lower_bound(iter.first);
+      if (first_rollback_batch_it != batches.end() &&
+          first_rollback_batch_it->first - iter.first < iter.second) {
         break;
       }
+      first_rollback_batch_it = batches.end();
     }
 
     // if savepoint's first write is txn's first write to DB,
@@ -1218,7 +1222,12 @@ class DBImpl : public DB {
     auto rollback_batch_it = first_rollback_batch_it;
     for (; rollback_batch_it != batches.end(); ++rollback_batch_it) {
       delete rollback_batch_it->second.batch_;
-      assert(unprep_seqs.find(rollback_batch_it->first) != unprep_seqs.end());
+#ifndef NDEBUG
+      auto span = unprep_seqs.upper_bound(rollback_batch_it->first);
+      assert(span != unprep_seqs.begin());
+      --span;
+      assert(rollback_batch_it->first - span->first < span->second);
+#endif
     }
 
     batches.erase(first_rollback_batch_it, batches.end());
