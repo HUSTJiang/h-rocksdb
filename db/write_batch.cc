@@ -1947,6 +1947,27 @@ class MemTableInserter : public WriteBatch::Handler {
   using HintMapType = std::aligned_storage<sizeof(HintMap)>::type;
   HintMapType hint_;
 
+  // The original decoder holds the CF set/memtable stable through each
+  // batch. Reuse those lookups and post counters instead of redoing them for
+  // every record. Only a specialized rep uses the stack installation state.
+  MemTableRep::BatchContext batch_storage_;
+  MemTable* selected_mem_ = nullptr;
+  MemTablePostProcessInfo* selected_post_ = nullptr;
+  void** selected_hint_ = nullptr;
+  void* selected_context_ = nullptr;
+  uint32_t selected_cf_ = 0;
+  bool selected_ = false;
+  bool selected_skip_replay_ = false;
+  bool batch_context_enabled_ = false;
+
+  void FinishBatchContext() {
+    if (selected_context_) {
+      selected_mem_->EndBatchContext(selected_context_);
+      selected_context_ = nullptr;
+    }
+    selected_ = false;
+  }
+
   HintMap& GetHintMap() {
     assert(hint_per_batch_);
     if (!hint_created_) {
@@ -2048,6 +2069,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   ~MemTableInserter() override {
+    FinishBatchContext();
     if (dup_dectector_on_) {
       reinterpret_cast<DuplicateDetector*>(&duplicate_detector_)
           ->~DuplicateDetector();
@@ -2091,7 +2113,14 @@ class MemTableInserter : public WriteBatch::Handler {
 
   SequenceNumber sequence() const { return sequence_; }
 
+  void BeginBatch(uint32_t count) {
+    FinishBatchContext();
+    selected_ = false;
+    batch_context_enabled_ = count > 1;
+  }
+
   void PostProcess() {
+    FinishBatchContext();
     assert(concurrent_memtable_writes_);
     // If post info was not created there is nothing
     // to process and no need to create on demand
@@ -2107,7 +2136,43 @@ class MemTableInserter : public WriteBatch::Handler {
     // to clone the original ColumnFamilyMemTables so that each thread
     // has its own instance.  Otherwise, it must be guaranteed that there
     // is no concurrent access
-    bool found = cf_mems_->Seek(column_family_id);
+    bool found = true;
+    if (!selected_ || selected_cf_ != column_family_id) {
+      FinishBatchContext();
+      found = cf_mems_->Seek(column_family_id);
+      if (found) {
+        selected_cf_ = column_family_id;
+        selected_mem_ = cf_mems_->GetMemTable();
+        selected_skip_replay_ = false;
+        if (recovering_log_number_ != 0) {
+          const uint64_t persisted_log = cf_mems_->GetLogNumber();
+          auto* current_cfd = cf_mems_->current();
+          const bool index_cf =
+              current_cfd && current_cfd->GetName() == "index";
+          // The native index CF keeps its XLOG-specific inclusive boundary.
+          // Ordinary CFs must replay the boundary log itself because it can
+          // contain writes that were not included in the last manifest edit.
+          selected_skip_replay_ =
+              index_cf ? (recovering_log_number_ < persisted_log ||
+                          (recovering_log_number_ == persisted_log && db_ &&
+                           db_->immutable_db_options().write_wal_to_xlog))
+                       : (recovering_log_number_ < persisted_log);
+        }
+        if (!selected_skip_replay_) {
+          selected_post_ = concurrent_memtable_writes_
+                               ? &GetPostMap()[selected_mem_]
+                               : nullptr;
+          selected_context_ =
+              batch_context_enabled_
+                  ? selected_mem_->BeginBatchContext(&batch_storage_, &sequence_)
+                  : nullptr;
+          selected_hint_ = hint_per_batch_ && !selected_context_
+                               ? &GetHintMap()[selected_mem_]
+                               : nullptr;
+        }
+        selected_ = true;
+      }
+    }
     if (!found) {
       if (ignore_missing_column_families_) {
         *s = Status::OK();
@@ -2117,22 +2182,9 @@ class MemTableInserter : public WriteBatch::Handler {
       }
       return false;
     }
-    if (recovering_log_number_ != 0) {
-      const uint64_t persisted_log = cf_mems_->GetLogNumber();
-      auto* current_cfd = cf_mems_->current();
-      const bool index_cf = current_cfd && current_cfd->GetName() == "index";
-      // Keep Delta's existing boundary for unrelated CFs. The index CF's
-      // native WAL boundary is exclusive, while GaussDB XLOG is inclusive.
-      const bool skip_replay =
-          index_cf
-              ? (recovering_log_number_ < persisted_log ||
-                 (recovering_log_number_ == persisted_log && db_ &&
-                  db_->immutable_db_options().write_wal_to_xlog))
-              : (recovering_log_number_ <= persisted_log);
-      if (skip_replay) {
-        *s = Status::OK();
-        return false;
-      }
+    if (selected_skip_replay_) {
+      *s = Status::OK();
+      return false;
     }
 
     if (has_valid_writes_ != nullptr) {
@@ -2172,32 +2224,40 @@ class MemTableInserter : public WriteBatch::Handler {
       } else if (ret_status.ok()) {
         MaybeAdvanceSeq(false /* batch_boundary */);
       }
-      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
-        "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
-        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
-        cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(), recovering_log_number_);
+      ROCKS_LOG_INFO(
+          db_->immutable_db_options().info_log,
+          "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64
+          " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64
+          " recovering_log=%" PRIu64,
+          column_family_id, sequence_, static_cast<int>(value_type),
+          key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
+          cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(),
+          recovering_log_number_);
       return ret_status;
     }
     assert(ret_status.ok());
 
-    MemTable* mem = cf_mems_->GetMemTable();
+    MemTable* mem = selected_mem_;
     auto* moptions = mem->GetImmutableMemTableOptions();
 
     if (recovering_log_number_ != 0) {
-      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
-        "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
-        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), mem->GetID(),
-        cf_mems_->GetLogNumber(), mem->GetNextLogNumber(), recovering_log_number_);
+      ROCKS_LOG_INFO(
+          db_->immutable_db_options().info_log,
+          "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64
+          " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64
+          " recovering_log=%" PRIu64,
+          column_family_id, sequence_, static_cast<int>(value_type),
+          key.ToString(true).c_str(), mem->GetID(), cf_mems_->GetLogNumber(),
+          mem->GetNextLogNumber(), recovering_log_number_);
     }
 
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);
     if (!moptions->inplace_update_support) {
-      ret_status =
-          mem->Add(sequence_, value_type, key, value, kv_prot_info,
-                   concurrent_memtable_writes_, get_post_process_info(mem),
-                   hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+      ret_status = mem->Add(sequence_, value_type, key, value, kv_prot_info,
+                            concurrent_memtable_writes_, selected_post_,
+                            selected_hint_, selected_context_);
     } else if (moptions->inplace_callback == nullptr ||
                value_type != kTypeValue) {
       assert(!concurrent_memtable_writes_);
@@ -2259,7 +2319,8 @@ class MemTableInserter : public WriteBatch::Handler {
             } else {
               ret_status = mem->Add(sequence_, value_type, key,
                                     Slice(prev_buffer, prev_size),
-                                    nullptr /* kv_prot_info */);
+                                    nullptr /* kv_prot_info */, false, nullptr,
+                                    selected_hint_, selected_context_);
             }
             if (ret_status.ok()) {
               RecordTick(moptions->statistics, NUMBER_KEYS_WRITTEN);
@@ -2357,11 +2418,10 @@ class MemTableInserter : public WriteBatch::Handler {
                     const Slice& value, ValueType delete_type,
                     const ProtectionInfoKVOS64* kv_prot_info) {
     Status ret_status;
-    MemTable* mem = cf_mems_->GetMemTable();
-    ret_status =
-        mem->Add(sequence_, delete_type, key, value, kv_prot_info,
-                 concurrent_memtable_writes_, get_post_process_info(mem),
-                 hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+    MemTable* mem = selected_mem_;
+    ret_status = mem->Add(sequence_, delete_type, key, value, kv_prot_info,
+                          concurrent_memtable_writes_, selected_post_,
+                          selected_hint_, selected_context_);
     if (UNLIKELY(ret_status.IsTryAgain())) {
       assert(seq_per_batch_);
       const bool kBatchBoundary = true;
@@ -2497,6 +2557,7 @@ class MemTableInserter : public WriteBatch::Handler {
 
   Status DeleteRangeCF(uint32_t column_family_id, const Slice& begin_key,
                        const Slice& end_key) override {
+    FinishBatchContext();
     const auto* kv_prot_info = NextProtectionInfo();
     // optimize for non-recovery mode
     if (UNLIKELY(write_after_commit_ && rebuilding_trx_ != nullptr)) {
@@ -2587,6 +2648,7 @@ class MemTableInserter : public WriteBatch::Handler {
 
   Status MergeCF(uint32_t column_family_id, const Slice& key,
                  const Slice& value) override {
+    FinishBatchContext();
     const auto* kv_prot_info = NextProtectionInfo();
     // optimize for non-recovery mode
     if (UNLIKELY(write_after_commit_ && rebuilding_trx_ != nullptr)) {
@@ -2618,7 +2680,7 @@ class MemTableInserter : public WriteBatch::Handler {
     }
     assert(ret_status.ok());
 
-    MemTable* mem = cf_mems_->GetMemTable();
+    MemTable* mem = selected_mem_;
     auto* moptions = mem->GetImmutableMemTableOptions();
     if (moptions->merge_operator == nullptr) {
       return Status::InvalidArgument(
@@ -2695,10 +2757,12 @@ class MemTableInserter : public WriteBatch::Handler {
             merged_kv_prot_info.UpdateV(value, new_value);
             merged_kv_prot_info.UpdateO(kTypeMerge, kTypeValue);
             ret_status = mem->Add(sequence_, kTypeValue, key, new_value,
-                                  &merged_kv_prot_info);
+                                  &merged_kv_prot_info, false, nullptr,
+                                  selected_hint_, selected_context_);
           } else {
             ret_status = mem->Add(sequence_, kTypeValue, key, new_value,
-                                  nullptr /* kv_prot_info */);
+                                  nullptr /* kv_prot_info */, false, nullptr,
+                                  selected_hint_, selected_context_);
           }
         }
       }
@@ -2712,11 +2776,13 @@ class MemTableInserter : public WriteBatch::Handler {
             kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
         ret_status =
             mem->Add(sequence_, kTypeMerge, key, value, &mem_kv_prot_info,
-                     concurrent_memtable_writes_, get_post_process_info(mem));
+                     concurrent_memtable_writes_, selected_post_,
+                     selected_hint_, selected_context_);
       } else {
-        ret_status = mem->Add(
-            sequence_, kTypeMerge, key, value, nullptr /* kv_prot_info */,
-            concurrent_memtable_writes_, get_post_process_info(mem));
+        ret_status =
+            mem->Add(sequence_, kTypeMerge, key, value,
+                     nullptr /* kv_prot_info */, concurrent_memtable_writes_,
+                     selected_post_, selected_hint_, selected_context_);
       }
     }
 
@@ -2809,6 +2875,7 @@ class MemTableInserter : public WriteBatch::Handler {
   // The write batch handler calls MarkBeginPrepare with unprepare set to true
   // if it encounters the kTypeBeginUnprepareXID marker.
   Status MarkBeginPrepare(bool unprepare) override {
+    FinishBatchContext();
     assert(rebuilding_trx_ == nullptr);
     assert(db_);
 
@@ -2840,6 +2907,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkEndPrepare(const Slice& name) override {
+    FinishBatchContext();
     assert(db_);
     assert((rebuilding_trx_ != nullptr) == (recovering_log_number_ != 0));
 
@@ -2865,6 +2933,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkNoop(bool empty_batch) override {
+    FinishBatchContext();
     if (recovering_log_number_ != 0) {
       db_->mutex()->AssertHeld();
     }
@@ -2881,6 +2950,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkCommit(const Slice& name) override {
+    FinishBatchContext();
     assert(db_);
 
     Status s;
@@ -2937,6 +3007,7 @@ class MemTableInserter : public WriteBatch::Handler {
 
   Status MarkCommitWithTimestamp(const Slice& name,
                                  const Slice& commit_ts) override {
+    FinishBatchContext();
     assert(db_);
 
     Status s;
@@ -3007,6 +3078,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status MarkRollback(const Slice& name) override {
+    FinishBatchContext();
     assert(db_);
 
     if (recovering_log_number_ != 0) {
@@ -3031,6 +3103,7 @@ class MemTableInserter : public WriteBatch::Handler {
   Status MarkEndPrepareXIDAndLSN(
       const Slice& xid,
       const std::map<SequenceNumber, size_t>& unprep_seqs) override {
+    FinishBatchContext();
     assert(db_);
     assert((rebuilding_trx_ != nullptr) == (recovering_log_number_ != 0));
     assert(!write_after_commit_);
@@ -3096,6 +3169,7 @@ class MemTableInserter : public WriteBatch::Handler {
   Status MarkCommitXIDAndCSNAndLSN(
       const Slice& xid, CommitSequenceNumber csn,
       const std::map<SequenceNumber, size_t>& unprep_seqs) override {
+    FinishBatchContext();
     Status s;
     if (recovering_log_number_ != 0) {
       auto iter = unprep_seqs.find(kDisableGlobalSequenceNumber);
@@ -3125,6 +3199,7 @@ class MemTableInserter : public WriteBatch::Handler {
   Status MarkRollbackXIDAndLSN(
       const Slice& xid,
       const std::map<SequenceNumber, size_t>& unprep_seqs) override {
+    FinishBatchContext();
     Status s;
     if (recovering_log_number_ != 0) {
       s = db_->RecoverCsnlog(unprep_seqs, COMMITSEQNO_ABORTED);
@@ -3140,6 +3215,7 @@ class MemTableInserter : public WriteBatch::Handler {
   Status MarkRollbackToSavePointXIDAndLSN(
       const Slice& xid,
       const std::map<SequenceNumber, size_t>& unprep_seqs) override {
+    FinishBatchContext();
     Status s;
     if (recovering_log_number_ != 0) {
       s = db_->RecoverCsnlog(unprep_seqs, COMMITSEQNO_ABORTED);
@@ -3153,15 +3229,6 @@ class MemTableInserter : public WriteBatch::Handler {
     MaybeAdvanceSeq(true);
 
     return s;
-  }
-
- private:
-  MemTablePostProcessInfo* get_post_process_info(MemTable* mem) {
-    if (!concurrent_memtable_writes_) {
-      // No need to batch counters locally if we don't use concurrent mode.
-      return nullptr;
-    }
-    return &GetPostMap()[mem];
   }
 };
 
@@ -3196,6 +3263,7 @@ Status WriteBatchInternal::InsertInto(
     SetSequence(w->batch, inserter.sequence());
     inserter.set_log_number_ref(w->log_ref);
     inserter.set_prot_info(w->batch->prot_info_.get());
+    inserter.BeginBatch(w->batch->Count());
     w->status = w->batch->Iterate(&inserter);
     if (!w->status.ok()) {
       return w->status;
@@ -3226,6 +3294,7 @@ Status WriteBatchInternal::InsertInto(
   SetSequence(writer->batch, sequence);
   inserter.set_log_number_ref(writer->log_ref);
   inserter.set_prot_info(writer->batch->prot_info_.get());
+  inserter.BeginBatch(writer->batch->Count());
   Status s = writer->batch->Iterate(&inserter);
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
@@ -3247,6 +3316,7 @@ Status WriteBatchInternal::InsertInto(
                             ignore_missing_column_families, log_number, db,
                             concurrent_memtable_writes, batch->prot_info_.get(),
                             has_valid_writes, seq_per_batch, batch_per_txn);
+  inserter.BeginBatch(batch->Count());
   Status s = batch->Iterate(&inserter);
   if (next_seq != nullptr) {
     *next_seq = inserter.sequence();

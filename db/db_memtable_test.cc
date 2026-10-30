@@ -42,8 +42,8 @@ class MockMemTableRep : public MemTableRep {
   bool Contains(const char* key) const override { return rep_->Contains(key); }
 
   void Get(const LookupKey& k, void* callback_args,
-           bool (*callback_func)(void* arg, const char* entry)) override {
-    rep_->Get(k, callback_args, callback_func);
+           bool (*callback_func)(void* arg, const char* entry), Status* error) override {
+    rep_->Get(k, callback_args, callback_func, error);
   }
 
   size_t ApproximateMemoryUsage() override {

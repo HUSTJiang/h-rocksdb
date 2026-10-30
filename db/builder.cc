@@ -10,6 +10,7 @@
 #include "db/builder.h"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <vector>
 
@@ -76,7 +77,8 @@ Status BuildTable(
     const std::string* full_history_ts_low,
     BlobFileCompletionCallback* blob_callback, Version* version,
     uint64_t* num_input_entries, uint64_t* memtable_payload_bytes,
-    uint64_t* memtable_garbage_bytes) {
+    uint64_t* memtable_garbage_bytes,
+    const std::vector<MemTableRep::ConsumeSpan>* consume_spans) {
   assert((tboptions.column_family_id ==
           TablePropertiesCollectorFactory::Context::kUnknownColumnFamily) ==
          tboptions.column_family_name.empty());
@@ -224,7 +226,142 @@ Status BuildTable(
     std::vector<DBRelMetaEntry> collected_db_rel_metas;
 
     c_iter.SeekToFirst();
-    for (; c_iter.Valid(); c_iter.Next()) {
+    uint64_t direct_consume_entries = 0;
+    if (consume_spans != nullptr && !consume_spans->empty()) {
+      for (const auto& span : *consume_spans) {
+        s = builder->AddConsumeSpan(
+            Slice(span.cu.data(), span.cu.size()),
+            Slice(span.event.data(), span.event.size()), span.sequence,
+            span.first, span.last);
+        if (!s.ok()) break;
+        direct_consume_entries += uint64_t(span.last) - span.first + 1;
+        std::array<char, 28> user{};
+        memcpy(user.data(), span.cu.data(), 16);
+        for (unsigned n = 0; n < 4; ++n)
+          user[16 + n] = char(span.first >> (24 - n * 8));
+        memcpy(user.data() + 20, span.event.data(), 8);
+        InternalKey first_key(Slice(user.data(), user.size()), span.sequence,
+                              kTypeDeletion);
+        const std::string first_encoded = first_key.Encode().ToString();
+        s = meta->UpdateBoundaries(first_encoded, Slice(), span.sequence,
+                                   kTypeDeletion);
+        if (!s.ok()) break;
+        for (unsigned n = 0; n < 4; ++n)
+          user[16 + n] = char(span.last >> (24 - n * 8));
+        InternalKey last_key(Slice(user.data(), user.size()), span.sequence,
+                             kTypeDeletion);
+        const std::string last_encoded = last_key.Encode().ToString();
+        s = meta->UpdateBoundaries(last_encoded, Slice(), span.sequence,
+                                   kTypeDeletion);
+        if (!s.ok()) break;
+      }
+      // The consume channel is independent of the native data stream. A
+      // mixed Delta memtable can therefore flush its data iterator directly
+      // without expanding consume spans into per-key entries.
+      c_iter.SeekToFirst();
+      const bool has_data = c_iter.Valid();
+      if (!has_data) {
+        // Keep validator and metadata fences for consume-only files.
+        for (const auto& span : *consume_spans) {
+          std::array<char, 28> user{};
+          memcpy(user.data(), span.cu.data(), 16);
+          for (unsigned n = 0; n < 4; ++n)
+            user[16 + n] = char(span.first >> (24 - n * 8));
+          memcpy(user.data() + 20, span.event.data(), 8);
+          InternalKey first_key(Slice(user.data(), user.size()), span.sequence,
+                                kTypeDeletion);
+          const std::string first_encoded = first_key.Encode().ToString();
+          s = output_validator.Add(first_encoded, Slice());
+          if (!s.ok()) break;
+        }
+      }
+      for (; s.ok() && c_iter.Valid(); c_iter.Next()) {
+        const Slice& key = c_iter.key();
+        const Slice& value = c_iter.value();
+        const ParsedInternalKey& ikey = c_iter.ikey();
+        s = output_validator.Add(key, value);
+        if (!s.ok()) break;
+        builder->Add(key, value);
+        s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
+        if (!s.ok()) break;
+      }
+      // The compaction iterator can drop a Put already consumed in this same
+      // flush. Count its scanned input as well as the separate consume spans
+      // so flush verification still accounts for every memtable entry.
+      direct_consume_entries += c_iter.num_input_entry_scanned();
+    } else if (builder->SupportsDirectConsume()) {
+      // Delta compaction input exposes point-consumption keys in the same
+      // order as the ordinary internal stream. Keep validation and metadata
+      // fences per key, while retaining the output as exact contiguous units.
+      struct PendingConsume {
+        std::array<char, 16> cu;
+        std::array<char, 8> event;
+        SequenceNumber sequence = 0;
+        uint32_t first = 0;
+        uint32_t last = 0;
+        bool valid = false;
+      } pending;
+      auto flush_pending = [&]() {
+        if (!pending.valid || !s.ok()) return;
+        s = builder->AddConsumeSpan(
+            Slice(pending.cu.data(), pending.cu.size()),
+            Slice(pending.event.data(), pending.event.size()),
+            pending.sequence, pending.first, pending.last);
+        pending.valid = false;
+      };
+      for (; s.ok() && c_iter.Valid(); c_iter.Next()) {
+        const Slice& key = c_iter.key();
+        const Slice& value = c_iter.value();
+        const ParsedInternalKey& ikey = c_iter.ikey();
+        s = output_validator.Add(key, value);
+        if (!s.ok()) break;
+        bool is_consume = false;
+        if (key.size() == 36 && value.empty() &&
+            ikey.type == kTypeDeletion) {
+          MemTableRep::ConsumeSpan source_span;
+          const uint32_t offset =
+              (uint32_t(uint8_t(key[16])) << 24) |
+              (uint32_t(uint8_t(key[17])) << 16) |
+              (uint32_t(uint8_t(key[18])) << 8) | uint8_t(key[19]);
+          is_consume = c_iter.GetCurrentConsumeSpan(&source_span) &&
+                       source_span.sequence == ikey.sequence &&
+                       source_span.first <= offset && offset <= source_span.last;
+        }
+        if (is_consume) {
+          const uint32_t offset =
+              (uint32_t(uint8_t(key[16])) << 24) |
+              (uint32_t(uint8_t(key[17])) << 16) |
+              (uint32_t(uint8_t(key[18])) << 8) | uint8_t(key[19]);
+          const bool extends =
+              pending.valid && pending.sequence == ikey.sequence &&
+              pending.last != UINT32_MAX && pending.last + 1 == offset &&
+              memcmp(pending.cu.data(), key.data(), pending.cu.size()) == 0 &&
+              memcmp(pending.event.data(), key.data() + 20,
+                     pending.event.size()) == 0;
+          if (extends) {
+            pending.last = offset;
+          } else {
+            flush_pending();
+            if (!s.ok()) break;
+            memcpy(pending.cu.data(), key.data(), pending.cu.size());
+            memcpy(pending.event.data(), key.data() + 20,
+                   pending.event.size());
+            pending.sequence = ikey.sequence;
+            pending.first = pending.last = offset;
+            pending.valid = true;
+          }
+        } else {
+          flush_pending();
+          if (!s.ok()) break;
+          builder->AddOrdinary(key, value);
+        }
+        s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
+        if (!s.ok()) break;
+        ++direct_consume_entries;
+      }
+      flush_pending();
+    } else {
+      for (; c_iter.Valid(); c_iter.Next()) {
       const Slice& key = c_iter.key();
       const Slice& value = c_iter.value();
       const ParsedInternalKey& ikey = c_iter.ikey();
@@ -253,6 +390,7 @@ Status BuildTable(
         ThreadStatusUtil::SetThreadOperationProperty(
             ThreadStatus::FLUSH_BYTES_WRITTEN, IOSTATS(bytes_written));
       }
+      }
     }
     if (!s.ok()) {
       c_iter.status().PermitUncheckedError();
@@ -269,7 +407,7 @@ Status BuildTable(
            range_del_it->Next()) {
         auto tombstone = range_del_it->Tombstone();
         auto kv = tombstone.Serialize();
-        builder->Add(kv.first.Encode(), kv.second);
+        builder->AddOrdinary(kv.first.Encode(), kv.second);
         InternalKey tombstone_end = tombstone.SerializeEndKey();
         meta->UpdateBoundariesForRange(kv.first, tombstone_end, tombstone.seq_,
                                        tboptions.internal_comparator);
@@ -298,7 +436,9 @@ Status BuildTable(
     const bool empty = builder->IsEmpty();
     if (num_input_entries != nullptr) {
       *num_input_entries =
-          c_iter.num_input_entry_scanned() + num_unfragmented_tombstones;
+          (consume_spans != nullptr && !consume_spans->empty())
+              ? direct_consume_entries
+              : c_iter.num_input_entry_scanned() + num_unfragmented_tombstones;
     }
     if (!s.ok() || empty) {
       builder->Abandon();

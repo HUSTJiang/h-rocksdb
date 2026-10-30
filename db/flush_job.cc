@@ -942,6 +942,28 @@ Status FlushJob::WriteLevel0Table() {
     ReadOptions ro;
     ro.total_order_seek = true;
     Arena arena;
+    std::vector<MemTableRep::ConsumeSpan> direct_consume_spans;
+    bool direct_consume =
+        !mems_.empty() && flush_reason_ != FlushReason::kDeltaReclaim &&
+        existing_snapshots_.empty() && full_history_ts_low_.empty() &&
+        cfd_->ioptions()->compaction_filter_factory == nullptr &&
+        !mutable_cf_options_.paranoid_file_checks;
+    if (direct_consume) {
+      for (MemTable* mem : mems_) {
+        if (mem->HasRangeDeletions() || !mem->SupportsDirectConsume()) {
+          direct_consume = false;
+          break;
+        }
+        std::vector<MemTableRep::ConsumeSpan> local;
+        if (!mem->GetConsumeSpans(&local)) {
+          direct_consume = false;
+          break;
+        }
+        direct_consume_spans.insert(direct_consume_spans.end(), local.begin(),
+                                    local.end());
+      }
+      if (direct_consume && direct_consume_spans.empty()) direct_consume = false;
+    }
     uint64_t total_num_entries = 0, total_num_deletes = 0;
     uint64_t total_data_size = 0;
     size_t total_memory_usage = 0;
@@ -957,7 +979,8 @@ Status FlushJob::WriteLevel0Table() {
           db_options_.info_log,
           "[%s] [JOB %d] Flushing memtable with next log file: %" PRIu64 "\n",
           cfd_->GetName().c_str(), job_context_->job_id, m->GetNextLogNumber());
-      memtables.push_back(m->NewIterator(ro, &arena));
+      memtables.push_back(direct_consume ? m->NewDataIterator(ro, &arena)
+                                         : m->NewIterator(ro, &arena));
       auto* range_del_iter = m->NewRangeTombstoneIterator(
           ro, kMaxSequenceNumber, true /* immutable_memtable */);
       if (range_del_iter != nullptr) {
@@ -1040,7 +1063,8 @@ Status FlushJob::WriteLevel0Table() {
           BlobFileCreationReason::kFlush, seqno_to_time_mapping_, event_logger_,
           job_context_->job_id, io_priority, &table_properties_, write_hint,
           full_history_ts_low, blob_callback_, base_, &num_input_entries,
-          &memtable_payload_bytes, &memtable_garbage_bytes);
+          &memtable_payload_bytes, &memtable_garbage_bytes,
+          direct_consume ? &direct_consume_spans : nullptr);
       // TODO: Cleanup io_status in BuildTable and table builders
       assert(!s.ok() || io_s.ok());
       io_s.PermitUncheckedError();

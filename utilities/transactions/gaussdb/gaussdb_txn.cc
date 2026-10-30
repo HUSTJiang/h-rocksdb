@@ -121,18 +121,6 @@ void GaussdbTxn::Initialize(const TransactionOptions& txn_options) {
   untracked_keys_.clear();
 }
 
-Status GaussdbTxn::HandleWrite(std::function<Status()> do_write) {
-  Status s;
-  if (active_iterators_.empty()) {
-    s = MaybeFlushWriteBatchToDB();
-    if (!s.ok()) {
-      return s;
-    }
-  }
-  s = do_write();
-  return s;
-}
-
 Status GaussdbTxn::Put(ColumnFamilyHandle* column_family, const Slice& key,
                        const Slice& value, const bool assume_tracked) {
   return HandleWrite([&]() {
@@ -175,8 +163,10 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family, const Slice& key,
       num_deletes_++;
       auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
       if (cfd->ioptions()->enable_delta_local_lifecycle &&
-          cfd->GetName() == "delta")
-        ++delta_cleanup_counts_[cfd->GetID()];
+          cfd->GetName() == "delta") {
+        delta_cleanup_cf_id_ = cfd->GetID();
+        ++delta_cleanup_count_;
+      }
     }
     return s;
   });
@@ -191,8 +181,10 @@ Status GaussdbTxn::Delete(ColumnFamilyHandle* column_family,
       num_deletes_++;
       auto* cfd = static_cast<ColumnFamilyHandleImpl*>(column_family)->cfd();
       if (cfd->ioptions()->enable_delta_local_lifecycle &&
-          cfd->GetName() == "delta")
-        ++delta_cleanup_counts_[cfd->GetID()];
+          cfd->GetName() == "delta") {
+        delta_cleanup_cf_id_ = cfd->GetID();
+        ++delta_cleanup_count_;
+      }
     }
     return s;
   });
@@ -786,7 +778,8 @@ Status GaussdbTxn::RollbackInternal() {
 }
 
 void GaussdbTxn::Clear() {
-  delta_cleanup_counts_.clear();
+  delta_cleanup_cf_id_ = 0;
+  delta_cleanup_count_ = 0;
   if (!recovered_txn_) {
     txn_db_impl_->UnLock(this, *tracked_locks_);
   } else {
@@ -1139,7 +1132,7 @@ Status GaussdbTxn::Commit() {
 
 Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
   const auto cleanup_seq =
-      delta_cleanup_counts_.empty()
+      delta_cleanup_count_ == 0
           ? kMaxSequenceNumber
           : (unprep_seqs_.empty() ? db_impl_->GetLatestSequenceNumber() + 1
                                   : unprep_seqs_.begin()->first);
@@ -1191,16 +1184,15 @@ Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
         txn_db_impl_->UnregisterTransaction(this);
       }
 
-      auto cleanup = std::move(delta_cleanup_counts_);
+      const uint32_t cleanup_cf = delta_cleanup_cf_id_;
+      const uint64_t cleanup_count = delta_cleanup_count_;
       Clear();
       txn_state_.store(COMMITTED);
-      if (!cleanup.empty()) {
+      if (cleanup_count != 0) {
         TEST_SYNC_POINT("GaussdbTxn::DeltaCleanupPublished");
       }
-      for (const auto& cf : cleanup) {
-        if (cf.second >= 128)
-          db_impl_->MaybeReclaimDeltaMemory(cf.first, cleanup_seq);
-      }
+      if (cleanup_count >= 128)
+        db_impl_->MaybeReclaimDeltaMemory(cleanup_cf, cleanup_seq);
     }
   } else if (commit_prepared) {
     s = CommitInternal(csn);
@@ -1218,16 +1210,15 @@ Status GaussdbTxn::CommitWithCsn(CommitSequenceNumber csn) {
     MarkLogAsHavingPrepSectionFlushed();
     txn_db_impl_->UnregisterTransaction(this);
 
-    auto cleanup = std::move(delta_cleanup_counts_);
+    const uint32_t cleanup_cf = delta_cleanup_cf_id_;
+    const uint64_t cleanup_count = delta_cleanup_count_;
     Clear();
     txn_state_.store(COMMITTED);
-    if (!cleanup.empty()) {
+    if (cleanup_count != 0) {
       TEST_SYNC_POINT("GaussdbTxn::DeltaCleanupPublished");
     }
-    for (const auto& cf : cleanup) {
-      if (cf.second >= 128)
-        db_impl_->MaybeReclaimDeltaMemory(cf.first, cleanup_seq);
-    }
+    if (cleanup_count >= 128)
+      db_impl_->MaybeReclaimDeltaMemory(cleanup_cf, cleanup_seq);
   } else if (txn_state_ == LOCKS_STOLEN) {
     s = Status::Expired();
   } else if (txn_state_ == COMMITTED) {

@@ -137,6 +137,9 @@ LIB_SOURCES =                                                   \
   memtable/hash_linklist_rep.cc                                 \
   memtable/hash_skiplist_rep.cc                                 \
   memtable/skiplistrep.cc                                       \
+  memtable/delta_cu_rep.cc                                      \
+  memtable/delta_cu_consume_index.cc                                      \
+  table/block_based/delta_cu_consume.cc                         \
   memtable/vectorrep.cc                                         \
   memtable/write_buffer_manager.cc                              \
   monitoring/histogram.cc                                       \
@@ -560,6 +563,7 @@ TEST_MAIN_SOURCES =                                                     \
   memory/arena_test.cc                                                  \
   memory/memory_allocator_test.cc                                       \
   memtable/inlineskiplist_test.cc                                       \
+  memtable/delta_cu_rep_test.cc                                          \
   memtable/skiplist_test.cc                                             \
   memtable/write_buffer_manager_test.cc                                 \
   monitoring/histogram_test.cc                                          \

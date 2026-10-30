@@ -6,6 +6,7 @@
 #include <random>
 
 #include "db/memtable.h"
+#include "db/memtable_entry.h"
 #include "memory/arena.h"
 #include "memtable/inlineskiplist.h"
 #include "rocksdb/memtablerep.h"
@@ -34,6 +35,14 @@ class SkipListRep : public MemTableRep {
 
   KeyHandle Allocate(const size_t len, char** buf) override {
     *buf = skip_list_.AllocateKey(len);
+    return static_cast<KeyHandle>(*buf);
+  }
+
+  KeyHandle EncodeEntry(size_t len, const Slice& key, const Slice& value,
+                        uint64_t packed, char** buf, AllocationContext*,
+                        void*) override {
+    *buf = skip_list_.AllocateKey(len);
+    EncodeNativeMemTableEntry(*buf, key, value, packed);
     return static_cast<KeyHandle>(*buf);
   }
 
@@ -83,7 +92,8 @@ class SkipListRep : public MemTableRep {
   }
 
   void Get(const LookupKey& k, void* callback_args,
-           bool (*callback_func)(void* arg, const char* entry)) override {
+           bool (*callback_func)(void* arg, const char* entry),
+           Status*) override {
     SkipListRep::Iterator iter(&skip_list_);
     Slice dummy_slice;
     for (iter.Seek(dummy_slice, k.memtable_key().data());
@@ -327,13 +337,11 @@ class SkipListRep : public MemTableRep {
     if (lookahead_ > 0) {
       void* mem =
           arena ? arena->AllocateAligned(sizeof(SkipListRep::LookaheadIterator))
-                :
-                operator new(sizeof(SkipListRep::LookaheadIterator));
+                : operator new(sizeof(SkipListRep::LookaheadIterator));
       return new (mem) SkipListRep::LookaheadIterator(*this);
     } else {
       void* mem = arena ? arena->AllocateAligned(sizeof(SkipListRep::Iterator))
-                        :
-                        operator new(sizeof(SkipListRep::Iterator));
+                        : operator new(sizeof(SkipListRep::Iterator));
       return new (mem) SkipListRep::Iterator(&skip_list_);
     }
   }

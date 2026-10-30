@@ -56,6 +56,11 @@ class BlockBasedTableBuilder : public TableBuilder {
   // REQUIRES: key is after any previously added key according to comparator.
   // REQUIRES: Finish(), Abandon() have not been called
   void Add(const Slice& key, const Slice& value) override;
+  Status AddConsumeSpan(const Slice& cu, const Slice& event,
+                        SequenceNumber sequence, uint32_t first,
+                        uint32_t last) override;
+  bool SupportsDirectConsume() const override;
+  void AddOrdinary(const Slice& key, const Slice& value) override;
 
   // Return non-ok iff some error has been detected.
   Status status() const override;
@@ -103,6 +108,11 @@ class BlockBasedTableBuilder : public TableBuilder {
   void SetSeqnoTimeTableProperties(
       const std::string& encoded_seqno_to_time_mapping,
       uint64_t oldest_ancestor_time) override;
+
+ protected:
+  void InitializeCuConsume();
+  void AddCu(const Slice& key, const Slice& value);
+  uint64_t EstimatedCuFileSize() const;
 
  private:
   bool ok() const { return status().ok(); }
@@ -199,5 +209,10 @@ Slice CompressBlock(const Slice& uncompressed_data, const CompressionInfo& info,
                     bool do_sample, std::string* compressed_output,
                     std::string* sampled_output_fast,
                     std::string* sampled_output_slow);
+
+// Selected once at builder creation, never by ordinary CF Add calls.
+TableBuilder* NewDeltaCuTableBuilder(const BlockBasedTableOptions& options,
+                                     const TableBuilderOptions& builder_options,
+                                     WritableFileWriter* file);
 
 }  // namespace ROCKSDB_NAMESPACE

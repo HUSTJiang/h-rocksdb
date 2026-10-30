@@ -116,9 +116,10 @@ std::shared_ptr<RoutingState> SharedRouting(FileSystem* remote,
 }
 struct ReaderLease {
   std::shared_ptr<StorageCopy> copy;
-  std::function<void()> release;
+  std::weak_ptr<void> self;
+  std::function<void(std::weak_ptr<void>)> release;
   ~ReaderLease() {
-    if (copy->retired.load(std::memory_order_acquire)) release();
+    if (copy->retired.load(std::memory_order_acquire)) release(self);
   }
 };
 // Serialize lifecycle changes of the same immutable identity, not unrelated
@@ -866,12 +867,41 @@ class TieredSstFileSystem final
     if (!*pin) {
       auto lease = std::make_shared<ReaderLease>();
       lease->copy = c;
-      lease->release = [owner = shared_from_this(), e] { owner->Schedule(e); };
+      lease->self = lease;
+      lease->release = [owner = shared_from_this(), e, c](
+                           std::weak_ptr<void> self) {
+        owner->ReleaseReader(e, c, std::move(self));
+      };
       *pin = lease;
       c->readers = lease;
     }
     *out = c;
     return IOStatus::OK();
+  }
+  void ReleaseReader(const std::shared_ptr<Entry>& e,
+                     const std::shared_ptr<StorageCopy>& copy,
+                     std::weak_ptr<void> self) {
+    std::string name;
+    {
+      std::lock_guard<std::mutex> lock(e->mutex);
+      const bool is_current =
+          !copy->readers.owner_before(self) &&
+          !self.owner_before(copy->readers);
+      if (!is_current) return;
+      // ReaderLease is still inside its destructor, so its control block has
+      // not expired yet. Clear the token before scheduling cleanup and only
+      // for the lease that actually owned the current reader slot. A newer
+      // concurrent lease remains authoritative and will schedule its own
+      // cleanup when it is released.
+      copy->readers.reset();
+      name = e->name;
+    }
+    SstOperationLocks operation({name});
+    // The lease is being destroyed on the reader close path. The token was
+    // cleared above, so cleanup is now safe and deterministic; retain the
+    // asynchronous retry only for backend deletion failures.
+    auto s = Clean(e, IOOptions(), nullptr);
+    if (!s.ok()) Schedule(e);
   }
   void Schedule(const std::shared_ptr<Entry>& e) {
     struct Job {

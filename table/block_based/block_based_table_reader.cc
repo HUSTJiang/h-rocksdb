@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -51,8 +52,10 @@
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_iterator.h"
+#include "table/block_based/block_based_table_iterator.h"
 #include "table/block_based/block_prefix_index.h"
 #include "table/block_based/block_type.h"
+#include "table/block_based/delta_cu_consume.h"
 #include "table/block_based/filter_block.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "table/block_based/full_filter_block.h"
@@ -63,6 +66,7 @@
 #include "table/format.h"
 #include "table/get_context.h"
 #include "table/internal_iterator.h"
+#include "table/iterator_wrapper.h"
 #include "table/meta_blocks.h"
 #include "table/multiget_context.h"
 #include "table/persistent_cache_helper.h"
@@ -72,6 +76,7 @@
 #include "test_util/sync_point.h"
 #include "util/coding.h"
 #include "util/crc32c.h"
+#include "util/hash.h"
 #include "util/stop_watch.h"
 #include "util/string_util.h"
 
@@ -556,6 +561,782 @@ CacheKey BlockBasedTable::GetCacheKey(const OffsetableCacheKey& base_cache_key,
   return base_cache_key.WithOffset(handle.offset() >> 2);
 }
 
+namespace {
+class DeltaCuDataAnchorProvider {
+ public:
+  virtual ~DeltaCuDataAnchorProvider() = default;
+  virtual bool SeekDataAnchor(InternalIterator* data,
+                              const Slice& target,
+                              bool fill_cache) const = 0;
+  virtual void CaptureDataAnchor(InternalIterator* data,
+                                 const Slice& target,
+                                 bool fill_cache) const = 0;
+};
+
+// Exactly two sorted sources. Unlike the root merging iterator, a table
+// child must answer upper-bound queries even after becoming invalid.
+class DeltaCuSstIterator final : public InternalIterator {
+ public:
+  DeltaCuSstIterator(const InternalKeyComparator& cmp, InternalIterator* data,
+                     InternalIterator* consume, bool arena,
+                     bool fill_cache,
+                     const DeltaCuDataAnchorProvider* anchor_provider =
+                         nullptr)
+      : cmp_(cmp), arena_(arena), fill_cache_(fill_cache),
+        anchor_provider_(anchor_provider) {
+    children_[0].Set(data);
+    children_[1].Set(consume);
+  }
+  ~DeltaCuSstIterator() override {
+    for (auto& child : children_) child.DeleteIter(arena_);
+  }
+  bool Valid() const override { return current_ >= 0; }
+  Slice key() const override {
+    assert(Valid());
+    return children_[current_].key();
+  }
+  Slice value() const override {
+    assert(Valid());
+    return children_[current_].value();
+  }
+  Status status() const override { return status_; }
+  bool IsKeyPinned() const override {
+    return children_[current_].IsKeyPinned();
+  }
+  bool IsValuePinned() const override {
+    return children_[current_].IsValuePinned();
+  }
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans,
+      bool* found) const override {
+    spans->clear();
+    *found = false;
+    if (children_[1].iter() == nullptr) return Status::OK();
+    return children_[1].iter()->GetConsumeHistory(user_key, sequence, spans,
+                                                  found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    *found = false;
+    if (children_[1].iter() == nullptr) return Status::OK();
+    return children_[1].iter()->GetLatestConsumeSequence(
+        user_key, after, through, sequence, found);
+  }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
+    return current_ == 1 && children_[1].iter()->GetCurrentConsumeSpan(span);
+  }
+  bool PrepareValue() override {
+    if (children_[current_].PrepareValue()) return true;
+    status_ = children_[current_].status();
+    current_ = -1;
+    return false;
+  }
+  void SetPinnedItersMgr(PinnedIteratorsManager* mgr) override {
+    for (auto& child : children_) child.SetPinnedItersMgr(mgr);
+  }
+  void GetReadaheadState(ReadaheadFileInfo* info) override {
+    children_[0].iter()->GetReadaheadState(info);
+  }
+  void SetReadaheadState(ReadaheadFileInfo* info) override {
+    children_[0].iter()->SetReadaheadState(info);
+  }
+  bool MayBeOutOfLowerBound() override {
+    return children_[current_].MayBeOutOfLowerBound();
+  }
+  IterBoundCheck UpperBoundCheckResult() override {
+    return Valid() ? children_[current_].UpperBoundCheckResult()
+                   : children_[0].iter()->UpperBoundCheckResult();
+  }
+  void SeekWithPositionedConsume(const Slice& target) {
+    status_ = Status::OK();
+    reverse_ = false;
+    children_[0].Seek(target);
+    for (const auto& child : children_) Check(child);
+    Choose();
+  }
+  void SeekWithPositionedChildren() {
+    status_ = Status::OK();
+    reverse_ = false;
+    for (const auto& child : children_) Check(child);
+    Choose();
+  }
+  void Seek(const Slice& target) override { SeekImpl(target, false); }
+  void SeekForPrev(const Slice& target) override { SeekImpl(target, true); }
+  void SeekToFirst() override {
+    status_ = Status::OK();
+    reverse_ = false;
+    for (auto& child : children_) {
+      child.SeekToFirst();
+      Check(child);
+    }
+    Choose();
+  }
+  void SeekToLast() override {
+    status_ = Status::OK();
+    reverse_ = true;
+    for (auto& child : children_) {
+      child.SeekToLast();
+      Check(child);
+    }
+    Choose();
+  }
+  void Next() override { Advance(false); }
+  bool NextAndGetResult(IterateResult* result) override {
+    Advance(false);
+    if (!Valid()) return false;
+    const auto& current = children_[current_];
+    result->key = current.key();
+    result->bound_check_result = children_[current_].UpperBoundCheckResult();
+    result->value_prepared = current.IsValuePrepared();
+    return true;
+  }
+  void Prev() override { Advance(true); }
+
+ private:
+  void Check(const IteratorWrapper& child) {
+    if (!child.Valid() && status_.ok()) status_ = child.status();
+  }
+  void Choose() {
+    if (!status_.ok()) {
+      current_ = -1;
+      return;
+    }
+    if (!children_[0].Valid())
+      current_ = children_[1].Valid() ? 1 : -1;
+    else if (!children_[1].Valid())
+      current_ = 0;
+    else {
+      const int order = cmp_.Compare(children_[0].key(), children_[1].key());
+      current_ = (reverse_ ? order > 0 : order < 0) ? 0 : 1;
+    }
+  }
+  void SeekImpl(const Slice& target, bool reverse) {
+    status_ = Status::OK();
+    reverse_ = reverse;
+    const bool anchored = !reverse && anchor_provider_ &&
+                          anchor_provider_->SeekDataAnchor(
+                              children_[0].iter(), target, fill_cache_);
+    if (!anchored) {
+      if (reverse)
+        children_[0].SeekForPrev(target);
+      else
+        children_[0].Seek(target);
+      Check(children_[0]);
+      if (!reverse && anchor_provider_) {
+        anchor_provider_->CaptureDataAnchor(children_[0].iter(), target,
+                                            fill_cache_);
+      }
+    }
+    if (reverse)
+      children_[1].SeekForPrev(target);
+    else
+      children_[1].Seek(target);
+    Check(children_[1]);
+    Choose();
+  }
+  void Advance(bool reverse) {
+    assert(Valid());
+    if (reverse != reverse_) {
+      IterKey target;
+      target.SetInternalKey(key());
+      SeekImpl(target.GetInternalKey(), reverse);
+    }
+    if (reverse)
+      children_[current_].Prev();
+    else
+      children_[current_].Next();
+    Check(children_[current_]);
+    Choose();
+  }
+  const InternalKeyComparator& cmp_;
+  IteratorWrapper children_[2];
+  const bool arena_;
+  const bool fill_cache_;
+  const DeltaCuDataAnchorProvider* anchor_provider_;
+  int current_ = -1;
+  bool reverse_ = false;
+  Status status_;
+};
+
+// A data cursor for one CU in a Delta SST. The child remains the native table
+// iterator, so its index position, block reader, cache, checksum, decompressor,
+// and readahead state are reused. The cursor only adds the CU end condition.
+class CUBlockCursor final : public InternalIterator {
+ public:
+  CUBlockCursor(const Slice& cu, InternalIterator* child, bool arena)
+      : child_(child), arena_(arena) {
+    assert(cu.size() == cu_.size());
+    memcpy(cu_.data(), cu.data(), cu_.size());
+    std::string lower(cu.data(), cu.size());
+    lower_key_ = InternalKey(lower, kMaxSequenceNumber, kTypeValue).Encode().ToString();
+    std::string next(cu.data(), cu.size());
+    next_key_valid_ = false;
+    for (size_t i = next.size(); i > 0; --i) {
+      auto byte = static_cast<unsigned char>(next[i - 1]);
+      if (byte != 0xff) {
+        next[i - 1] = static_cast<char>(byte + 1);
+        next.resize(i);
+        next_key_ = InternalKey(next, kMaxSequenceNumber, kTypeValue)
+                        .Encode()
+                        .ToString();
+        next_key_valid_ = true;
+        break;
+      }
+    }
+  }
+  ~CUBlockCursor() override {
+    if (child_) {
+      if (arena_) child_->~InternalIterator();
+      else delete child_;
+    }
+  }
+  bool Valid() const override {
+    return child_ && child_->Valid() && child_->key().size() >= cu_.size() + 8 &&
+           memcmp(child_->key().data(), cu_.data(), cu_.size()) == 0;
+  }
+  Slice key() const override { assert(Valid()); return child_->key(); }
+  Slice value() const override { assert(Valid()); return child_->value(); }
+  Status status() const override { return child_->status(); }
+  bool IsKeyPinned() const override { return child_->IsKeyPinned(); }
+  bool IsValuePinned() const override { return child_->IsValuePinned(); }
+  bool PrepareValue() override { return child_->PrepareValue(); }
+  void SetPinnedItersMgr(PinnedIteratorsManager* mgr) override {
+    child_->SetPinnedItersMgr(mgr);
+  }
+  void GetReadaheadState(ReadaheadFileInfo* info) override {
+    child_->GetReadaheadState(info);
+  }
+  void SetReadaheadState(ReadaheadFileInfo* info) override {
+    child_->SetReadaheadState(info);
+  }
+  bool MayBeOutOfLowerBound() override {
+    return Valid() && child_->MayBeOutOfLowerBound();
+  }
+  IterBoundCheck UpperBoundCheckResult() override {
+    return Valid() ? child_->UpperBoundCheckResult() : IterBoundCheck::kOutOfBound;
+  }
+  Status GetConsumeHistory(const Slice& user_key, SequenceNumber sequence,
+                           std::vector<MemTableRep::ConsumeSpan>* spans,
+                           bool* found) const override {
+    return child_->GetConsumeHistory(user_key, sequence, spans, found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    return child_->GetLatestConsumeSequence(user_key, after, through,
+                                            sequence, found);
+  }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
+    return child_->GetCurrentConsumeSpan(span);
+  }
+  void Seek(const Slice& target) override { child_->Seek(target); }
+  void SeekForPrev(const Slice& target) override { child_->SeekForPrev(target); }
+  void SeekToFirst() override { child_->Seek(lower_key_); }
+  void SeekToLast() override {
+    if (next_key_valid_) child_->SeekForPrev(next_key_);
+    else child_->SeekToLast();
+  }
+  void Next() override { child_->Next(); }
+  bool NextAndGetResult(IterateResult* result) override {
+    if (!child_->NextAndGetResult(result)) return false;
+    return Valid();
+  }
+  void Prev() override { child_->Prev(); }
+
+ private:
+  InternalIterator* child_;
+  bool arena_;
+  std::array<char, 16> cu_{};
+  std::string lower_key_;
+  std::string next_key_;
+  bool next_key_valid_ = false;
+};
+
+// A consume-bearing SST uses a distinct reader selected once from its footer.
+// Ordinary SST iterator/Get implementations have no new per-key checks.
+class DeltaCuTableReader final : public BlockBasedTable,
+                                 public DeltaCuConsumePages::Reader,
+                                 public DeltaCuDataAnchorProvider {
+ public:
+  DeltaCuTableReader(Rep* rep, BlockCacheTracer* tracer)
+      : BlockBasedTable(rep, tracer) {}
+  Status LoadConsume() {
+    if (!rep_->table_properties)
+      return Status::Corruption("CU table missing properties");
+    const auto& props = rep_->table_properties->user_collected_properties;
+    auto found = props.find(DeltaCuConsumePages::kProperty);
+    if (found == props.end())
+      return Status::Corruption("CU table missing consumption");
+    auto status = consume_.DecodeFrom(found->second, rep_->file_size);
+    if (!status.ok()) return status;
+    auto groups = props.find(DeltaCuDataBlockGroups::kProperty);
+    if (groups != props.end()) {
+      // A group root is only a hint. Reject malformed metadata locally and
+      // leave ordinary index seeks authoritative.
+      data_groups_.DecodeFrom(groups->second, rep_->file_size)
+          .PermitUncheckedError();
+    }
+    return Status::OK();
+  }
+  InternalIterator* NewIterator(const ReadOptions& options,
+                                const SliceTransform* prefix, Arena* arena,
+                                bool skip_filters, TableReaderCaller caller,
+                                size_t readahead = 0,
+                                bool unprepared = false) override {
+    InternalIterator* children[] = {
+        BlockBasedTable::NewIterator(options, prefix, arena, skip_filters,
+                                     caller, readahead, unprepared),
+        consume_.NewIterator(this, rep_->internal_comparator, options, arena,
+                             rep_->get_global_seqno(BlockType::kData))};
+    if (!arena)
+      return new DeltaCuSstIterator(rep_->internal_comparator, children[0],
+                                    children[1], false, options.fill_cache,
+                                    this);
+    void* memory = arena->AllocateAligned(sizeof(DeltaCuSstIterator));
+    return new (memory) DeltaCuSstIterator(rep_->internal_comparator,
+                                           children[0], children[1], true,
+                                           options.fill_cache, this);
+  }
+  Status Get(const ReadOptions& options, const Slice& key, GetContext* context,
+             const SliceTransform* prefix, bool skip_filters) override {
+    if (key.size() != 36)
+      return BlockBasedTable::Get(options, key, context, prefix, skip_filters);
+    ReadOptions lookup = options;
+    lookup.iterate_lower_bound = nullptr;
+    lookup.iterate_upper_bound = nullptr;
+    lookup.total_order_seek = true;
+    lookup.prefix_same_as_start = false;
+    lookup.async_io = false;
+    size_t page_begin = 0, page_end = SIZE_MAX;
+    const bool have_plan = LocateSourcePlan(
+        Slice(key.data(), 16), options.fill_cache, &page_begin, &page_end);
+    std::unique_ptr<InternalIterator> point(
+        consume_.NewIterator(this, rep_->internal_comparator, lookup, nullptr,
+                             rep_->get_global_seqno(BlockType::kData), &key,
+                             have_plan ? page_begin : 0,
+                             have_plan ? page_end : SIZE_MAX));
+    point->Seek(key);
+    if (!point->status().ok()) {
+      if (point->status().IsIncomplete()) context->MarkKeyMayExist();
+      return point->status();
+    }
+    if (!point->Valid())
+      return BlockBasedTable::Get(options, key, context, prefix, skip_filters);
+    TEST_SYNC_POINT_CALLBACK("DeltaCuTableReader::Get:ConsumePointValid",
+                             nullptr);
+    InternalIterator* data_cursor = nullptr;
+    bool used_data_anchor = false;
+    SourcePlan cached_anchor;
+    if (LookupDataAnchor(Slice(key.data(), 16), &cached_anchor)) {
+      std::array<char, 28> first = cached_anchor.first_user_key;
+      std::array<char, 28> last = cached_anchor.last_user_key;
+      bool captured = false;
+      data_cursor = TryOpenDataAnchor(lookup, key, cached_anchor.handle, &first,
+                                      &last, &captured,
+                                      /*have_bounds=*/true);
+      used_data_anchor = data_cursor != nullptr;
+    }
+    const DeltaCuDataBlockGroups::Group* group = nullptr;
+    Cache* block_cache = rep_->table_options.block_cache.get();
+    if (data_cursor == nullptr && block_cache &&
+        data_groups_.Locate(Slice(key.data(), 16), &group)) {
+      std::array<char, 28> first{}, last{};
+      bool captured = false;
+      data_cursor = TryOpenDataAnchor(lookup, key, group->anchor, &first, &last,
+                                      &captured,
+                                      /*have_bounds=*/false);
+      used_data_anchor = data_cursor != nullptr;
+      if (captured) {
+        CacheDataAnchor(Slice(key.data(), 16), group->anchor, first, last,
+                        options.fill_cache);
+      }
+    }
+    if (data_cursor == nullptr) {
+      data_cursor = BlockBasedTable::NewIterator(
+          lookup, prefix, nullptr, true, TableReaderCaller::kUserGet);
+      data_cursor->Seek(key);
+      if (data_cursor->status().ok()) {
+        auto* native = static_cast<BlockBasedTableIterator*>(data_cursor);
+        BlockHandle handle;
+        std::array<char, 28> first{}, last{};
+        if (native->CaptureCurrentDataBlockAnchor(&handle, &first, &last)) {
+          TEST_SYNC_POINT_CALLBACK(
+              "DeltaCuTableReader::Get:AnchorCaptured", nullptr);
+          CacheDataAnchor(Slice(key.data(), 16), handle, first, last,
+                          options.fill_cache);
+        }
+      }
+    }
+    if (used_data_anchor) {
+      TEST_SYNC_POINT_CALLBACK("DeltaCuTableReader::DataAnchor:Hit", nullptr);
+    }
+    // Only exact consumption history participates, including page-spanning
+    // versions. GetContext copies operands borrowed from moving cursors.
+    DeltaCuSstIterator merged(
+        rep_->internal_comparator,
+        new CUBlockCursor(Slice(key.data(), 16), data_cursor, false),
+        point.release(), false, lookup.fill_cache);
+    InternalIterator* it = &merged;
+    merged.SeekWithPositionedChildren();
+    for (; it->Valid(); it->Next()) {
+      ParsedInternalKey parsed;
+      auto status = ParseInternalKey(it->key(), &parsed, false);
+      if (!status.ok()) return status;
+      bool matched = false;
+      if (!context->SaveValue(parsed, it->value(), &matched, nullptr) ||
+          !matched)
+        break;
+    }
+    return it->status();
+  }
+  bool SeekDataAnchor(InternalIterator* data,
+                      const Slice& target,
+                      bool fill_cache) const override {
+    if (target.size() != 36) return false;
+    auto* native = static_cast<BlockBasedTableIterator*>(data);
+    const Slice cu(target.data(), 16);
+    SourcePlan plan;
+    if (LookupDataAnchor(cu, &plan) && plan.has_anchor &&
+        native->SeekFromDataBlockAnchor(plan.handle, target,
+                                        &plan.first_user_key,
+                                        &plan.last_user_key,
+                                        /*have_bounds=*/true)) {
+      TEST_SYNC_POINT_CALLBACK(
+          "DeltaCuTableReader::IteratorDataAnchor:CacheHit", nullptr);
+      TEST_SYNC_POINT_CALLBACK(
+          "DeltaCuTableReader::IteratorDataAnchor:Hit", nullptr);
+      return true;
+    }
+    const DeltaCuDataBlockGroups::Group* group = nullptr;
+    if (data_groups_.Locate(cu, &group)) {
+      std::array<char, 28> first{}, last{};
+      if (native->SeekFromDataBlockAnchor(group->anchor, target, &first, &last,
+                                          /*have_bounds=*/false)) {
+        CacheDataAnchor(cu, group->anchor, first, last, fill_cache);
+        TEST_SYNC_POINT_CALLBACK(
+            "DeltaCuTableReader::IteratorDataAnchor:Hit", nullptr);
+        return true;
+      }
+    }
+    return false;
+  }
+  void CaptureDataAnchor(InternalIterator* data,
+                         const Slice& target,
+                         bool fill_cache) const override {
+    if (target.size() != 36) return;
+    auto* native = static_cast<BlockBasedTableIterator*>(data);
+    BlockHandle handle;
+    std::array<char, 28> first{}, last{};
+    if (native->CaptureCurrentDataBlockAnchor(&handle, &first, &last)) {
+      CacheDataAnchor(Slice(target.data(), 16), handle, first, last,
+                      fill_cache);
+    }
+  }
+  Status MultiGetFilter(const ReadOptions&, const SliceTransform*,
+                        MultiGetRange*) override {
+    return Status::OK();
+  }
+  void MultiGet(const ReadOptions& options, const MultiGetContext::Range* range,
+                const SliceTransform* prefix, bool skip_filters) override {
+    TableReader::MultiGet(options, range, prefix, skip_filters);
+  }
+#if defined(USE_COROUTINES)
+  folly::coro::Task<void> MultiGetCoroutine(const ReadOptions& options,
+                                            const MultiGetContext::Range* range,
+                                            const SliceTransform* prefix,
+                                            bool skip_filters) override {
+    MultiGet(options, range, prefix, skip_filters);
+    co_return;
+  }
+#endif
+  Status ReadConsumePage(const ReadOptions& options,
+                         const DeltaCuConsumePages::Page& page,
+                         CachableEntry<DeltaCuConsume>* output) const override {
+    Cache* cache = rep_->table_options.block_cache.get();
+    // Native block offsets are shifted right by two (GetCacheKey), leaving
+    // the high two bits unused. This namespace retains native 16-byte keys
+    // and the SST's original stable identity, including HyperClockCache.
+    const CacheKey key = rep_->base_cache_key.WithOffset(
+        (uint64_t{1} << 63) | (page.handle.offset() >> 2));
+    if (cache) {
+      if (auto* handle = cache->Lookup(key.AsSlice())) {
+        output->SetCachedValue(
+            static_cast<DeltaCuConsume*>(cache->Value(handle)), cache, handle);
+        return Status::OK();
+      }
+    }
+    BlockCacheLookupContext context{TableReaderCaller::kUserIterator};
+    DataBlockIter block;
+    Status io_status;
+    ReadOptions block_options = options;
+    // Cache the parsed facts instead of keeping a second serialized copy in
+    // the same primary cache. A page is decoded once per cache residency.
+    block_options.fill_cache = false;
+    NewDataBlockIterator<DataBlockIter>(block_options, page.handle, &block,
+                                        BlockType::kData, nullptr, &context,
+                                        nullptr, false, false, io_status);
+    block.SeekToFirst();
+    if (!block.status().ok()) return block.status();
+    if (!block.Valid()) return Status::Corruption("Empty CU consume page");
+    auto parsed = std::make_unique<DeltaCuConsume>();
+    auto status = parsed->DecodeFrom(block.value());
+    if (!status.ok()) return status;
+    if (page.coverage_hint) {
+      char first[36], last[36];
+      parsed->FirstInternalKey(first);
+      parsed->LastInternalKey(last);
+      if (!parsed->HasExactCoverage() ||
+          memcmp(first, page.first.data(), sizeof(first)) != 0 ||
+          memcmp(last, page.last.data(), sizeof(last)) != 0 ||
+          parsed->NumEntries() != page.entries) {
+        return Status::Corruption("Invalid Delta CU coverage hint");
+      }
+    }
+    block.Next();
+    if (!block.status().ok()) return block.status();
+    if (block.Valid())
+      return Status::Corruption("Extra CU consume page record");
+    TEST_SYNC_POINT("DeltaCuTableReader::ConsumePage:Decoded");
+    if (cache && options.fill_cache) {
+      if (rep_->table_options.prepopulate_block_cache !=
+          BlockBasedTableOptions::PrepopulateBlockCache::kDisable) {
+        cache->Erase(GetCacheKey(rep_->base_cache_key, page.handle).AsSlice());
+      }
+      static const Cache::CacheItemHelper helper(
+          CacheEntryRole::kDataBlock,
+          [](Cache::ObjectPtr value, MemoryAllocator*) {
+            delete static_cast<DeltaCuConsume*>(value);
+          });
+      Cache::Handle* handle = nullptr;
+      auto inserted = cache->Insert(key.AsSlice(), parsed.get(), &helper,
+                                    parsed->ApproximateMemoryUsage(), &handle);
+      if (inserted.ok()) {
+        output->SetCachedValue(parsed.release(), cache, handle);
+        return Status::OK();
+      }
+      inserted.PermitUncheckedError();
+    }
+    output->SetOwnedValue(std::move(parsed));
+    return Status::OK();
+  }
+  Status VerifyChecksum(const ReadOptions& options,
+                        TableReaderCaller caller) override {
+    auto status = BlockBasedTable::VerifyChecksum(options, caller);
+    if (!status.ok()) return status;
+    for (const auto& page : consume_.pages()) {
+      BlockContents contents;
+      BlockFetcher fetcher(rep_->file.get(), nullptr, rep_->footer, options,
+                           page.handle, &contents, rep_->ioptions, false, false,
+                           BlockType::kData, UncompressionDict::GetEmptyDict(),
+                           rep_->persistent_cache_options);
+      status = fetcher.ReadBlockContents();
+      if (!status.ok()) return status;
+    }
+    return Status::OK();
+  }
+  size_t ApproximateMemoryUsage() const override {
+    return BlockBasedTable::ApproximateMemoryUsage() +
+           consume_.ApproximateMemoryUsage() +
+           data_groups_.ApproximateMemoryUsage();
+  }
+
+ private:
+  struct SourcePlan {
+    std::array<char, 16> cu{};
+    bool has_pages = false;
+    size_t page_begin = 0;
+    size_t page_end = 0;
+    bool has_anchor = false;
+    BlockHandle handle;
+    std::array<char, 28> first_user_key{};
+    std::array<char, 28> last_user_key{};
+  };
+  CacheKey SourcePlanCacheKey(const Slice& cu) const {
+    const uint64_t hash = Hash64(cu.data(), cu.size());
+    // Consume blocks use bit 63. Bit 62 identifies all per-CU source plans;
+    // native block offsets shifted right by two cannot use either bit.
+    return rep_->base_cache_key.WithOffset(
+        (uint64_t{1} << 62) | (hash & ((uint64_t{1} << 62) - 1)));
+  }
+  bool LookupDataAnchor(const Slice& cu, SourcePlan* output) const {
+    Cache* cache = rep_->table_options.block_cache.get();
+    if (!cache || cu.size() != 16 || output == nullptr) return false;
+    const CacheKey key = SourcePlanCacheKey(cu);
+    Cache::Handle* handle = cache->Lookup(key.AsSlice());
+    if (!handle) return false;
+    const auto* plan = static_cast<const SourcePlan*>(cache->Value(handle));
+    const bool same_cu = memcmp(plan->cu.data(), cu.data(), 16) == 0;
+    if (same_cu && plan->has_anchor) {
+      *output = *plan;
+      cache->Release(handle);
+      TEST_SYNC_POINT_CALLBACK("DeltaCuTableReader::Get:AnchorLookup",
+                               nullptr);
+      return true;
+    }
+    cache->Release(handle);
+    if (same_cu) return false;
+    // The cache is only a hint. A CU hash collision drops the entry and lets
+    // the immutable group root or native index rebuild it.
+    cache->Erase(key.AsSlice());
+    return false;
+  }
+  void StoreSourcePlan(const Slice& cu, SourcePlan plan) const {
+    Cache* cache = rep_->table_options.block_cache.get();
+    if (!cache || cu.size() != 16) return;
+    const CacheKey key = SourcePlanCacheKey(cu);
+    if (Cache::Handle* existing = cache->Lookup(key.AsSlice())) {
+      const auto* old = static_cast<const SourcePlan*>(cache->Value(existing));
+      if (memcmp(old->cu.data(), cu.data(), 16) == 0) {
+        if (!plan.has_pages && old->has_pages) {
+          plan.has_pages = old->has_pages;
+          plan.page_begin = old->page_begin;
+          plan.page_end = old->page_end;
+        }
+        if (!plan.has_anchor && old->has_anchor) {
+          plan.has_anchor = true;
+          plan.handle = old->handle;
+          plan.first_user_key = old->first_user_key;
+          plan.last_user_key = old->last_user_key;
+        }
+      }
+      cache->Release(existing);
+      cache->Erase(key.AsSlice());
+    }
+    static const Cache::CacheItemHelper helper(
+        CacheEntryRole::kMisc,
+        [](Cache::ObjectPtr value, MemoryAllocator*) {
+          delete static_cast<SourcePlan*>(value);
+        });
+    auto stored = std::make_unique<SourcePlan>(std::move(plan));
+    Cache::Handle* handle = nullptr;
+    auto inserted = cache->Insert(key.AsSlice(), stored.get(), &helper,
+                                  sizeof(SourcePlan), &handle);
+    if (inserted.ok()) {
+      stored.release();
+      cache->Release(handle);
+    } else {
+      inserted.PermitUncheckedError();
+    }
+  }
+  void CacheDataAnchor(const Slice& cu, const BlockHandle& block,
+                       const std::array<char, 28>& first,
+                       const std::array<char, 28>& last,
+                       bool fill_cache) const {
+    if (!fill_cache || cu.size() != 16) return;
+    SourcePlan plan;
+    memcpy(plan.cu.data(), cu.data(), 16);
+    plan.has_anchor = true;
+    plan.handle = block;
+    plan.first_user_key = first;
+    plan.last_user_key = last;
+    StoreSourcePlan(cu, std::move(plan));
+  }
+  DataBlockIter* TryOpenDataAnchor(
+      const ReadOptions& options, const Slice& target,
+      const BlockHandle& block, std::array<char, 28>* first_user_key,
+      std::array<char, 28>* last_user_key, bool* captured,
+      bool have_bounds) const {
+    if (captured) *captured = false;
+    Cache* cache = rep_->table_options.block_cache.get();
+    if (!cache || !first_user_key || !last_user_key || target.size() != 36)
+      return nullptr;
+    const auto* comparator = rep_->internal_comparator.user_comparator();
+    if (have_bounds &&
+        (comparator->Compare(Slice(target.data(), 28),
+                             Slice(first_user_key->data(), 28)) <= 0 ||
+         comparator->Compare(Slice(target.data(), 28),
+                             Slice(last_user_key->data(), 28)) >= 0)) {
+      return nullptr;
+    }
+    Cache::Handle* resident =
+        cache->Lookup(GetCacheKey(rep_->base_cache_key, block).AsSlice());
+    if (!resident) return nullptr;
+    BlockCacheLookupContext context{TableReaderCaller::kUserGet};
+    ReadOptions block_options = options;
+    block_options.fill_cache = false;
+    Status status;
+    DataBlockIter* iter = NewDataBlockIterator<DataBlockIter>(
+        block_options, block, nullptr, BlockType::kData, nullptr, &context,
+        nullptr, false, false, status);
+    cache->Release(resident);
+    if (!status.ok() || !iter->status().ok()) {
+      delete iter;
+      return nullptr;
+    }
+    iter->SeekToFirst();
+    if (!iter->Valid() || iter->user_key().size() != 28) {
+      delete iter;
+      return nullptr;
+    }
+    memcpy(first_user_key->data(), iter->user_key().data(), 28);
+    iter->SeekToLast();
+    if (!iter->Valid() || iter->user_key().size() != 28) {
+      delete iter;
+      return nullptr;
+    }
+    memcpy(last_user_key->data(), iter->user_key().data(), 28);
+    if (captured) *captured = true;
+    const bool strictly_inside =
+        comparator->Compare(Slice(target.data(), 28),
+                            Slice(first_user_key->data(), 28)) > 0 &&
+        comparator->Compare(Slice(target.data(), 28),
+                            Slice(last_user_key->data(), 28)) < 0;
+    if (!strictly_inside) {
+      delete iter;
+      return nullptr;
+    }
+    iter->Seek(target);
+    if (!iter->status().ok()) {
+      delete iter;
+      return nullptr;
+    }
+    return iter;
+  }
+  bool LocateSourcePlan(const Slice& cu, bool fill_cache, size_t* page_begin,
+                        size_t* page_end) const {
+    if (cu.size() != 16) return false;
+    Cache* cache = rep_->table_options.block_cache.get();
+    if (cache) {
+      const CacheKey key = SourcePlanCacheKey(cu);
+      if (auto* handle = cache->Lookup(key.AsSlice())) {
+        auto* plan = static_cast<SourcePlan*>(cache->Value(handle));
+        if (memcmp(plan->cu.data(), cu.data(), cu.size()) == 0 &&
+            plan->has_pages) {
+          *page_begin = plan->page_begin;
+          *page_end = plan->page_end;
+          cache->Release(handle);
+          return true;
+        }
+        const bool same_cu =
+            memcmp(plan->cu.data(), cu.data(), cu.size()) == 0;
+        cache->Release(handle);
+        if (!same_cu) {
+          // A hash collision only evicts this hint; the immutable page root is
+          // authoritative and will rebuild the exact CU range below.
+          cache->Erase(key.AsSlice());
+        }
+      }
+    }
+    size_t begin = 0, end = 0;
+    if (!consume_.LocateCU(cu, &begin, &end)) return false;
+    if (cache && fill_cache) {
+      SourcePlan plan;
+      memcpy(plan.cu.data(), cu.data(), cu.size());
+      plan.has_pages = true;
+      plan.page_begin = begin;
+      plan.page_end = end;
+      StoreSourcePlan(cu, std::move(plan));
+    }
+    *page_begin = begin;
+    *page_end = end;
+    return true;
+  }
+  DeltaCuConsumePages consume_;
+  DeltaCuDataBlockGroups data_groups_;
+};
+}  // namespace
 Status BlockBasedTable::Open(
     const ReadOptions& read_options, const ImmutableOptions& ioptions,
     const EnvOptions& env_options, const BlockBasedTableOptions& table_options,
@@ -619,11 +1400,15 @@ Status BlockBasedTable::Open(
   if (s.ok()) {
     s = ReadFooterFromFile(opts, file.get(), *ioptions.fs,
                            prefetch_buffer.get(), file_size, &footer,
-                           kBlockBasedTableMagicNumber);
+                           0 /* select reader by actual magic */);
   }
   if (!s.ok()) {
     return s;
   }
+  const bool cu_consume =
+      footer.table_magic_number() == kDeltaCuConsumeTableMagicNumber;
+  if (!cu_consume && footer.table_magic_number() != kBlockBasedTableMagicNumber)
+    return Status::Corruption("Bad block-based table magic number");
   if (!IsSupportedFormatVersion(footer.format_version())) {
     return Status::Corruption(
         "Unknown Footer version. Maybe this file was created with newer "
@@ -649,7 +1434,9 @@ Status BlockBasedTable::Open(
 
   // Read metaindex
   std::unique_ptr<BlockBasedTable> new_table(
-      new BlockBasedTable(rep, block_cache_tracer));
+      cu_consume ? static_cast<BlockBasedTable*>(
+                       new DeltaCuTableReader(rep, block_cache_tracer))
+                 : new BlockBasedTable(rep, block_cache_tracer));
   std::unique_ptr<Block> metaindex;
   std::unique_ptr<InternalIterator> metaindex_iter;
   s = new_table->ReadMetaIndexBlock(ro, prefetch_buffer.get(), &metaindex,
@@ -664,6 +1451,11 @@ Status BlockBasedTable::Open(
                                      metaindex_iter.get(), largest_seqno);
   if (!s.ok()) {
     return s;
+  }
+
+  if (cu_consume) {
+    s = static_cast<DeltaCuTableReader*>(new_table.get())->LoadConsume();
+    if (!s.ok()) return s;
   }
 
   // Populate BlockCreateContext
@@ -844,8 +1636,7 @@ Status BlockBasedTable::PrefetchTail(
 
   // Try file system prefetch
   if (!file->use_direct_io() && !force_direct_prefetch) {
-    if (!file->Prefetch(prefetch_off, prefetch_len, ro)
-             .IsNotSupported()) {
+    if (!file->Prefetch(prefetch_off, prefetch_len, ro).IsNotSupported()) {
       prefetch_buffer->reset(new FilePrefetchBuffer(
           0 /* readahead_size */, 0 /* max_readahead_size */,
           false /* enable */, true /* track_min_offset */));
@@ -2131,10 +2922,9 @@ Status BlockBasedTable::Get(const ReadOptions& read_options, const Slice& key,
 
           const bool current_user_key_match = user_key_match;
           user_key_match = false;
-          if (!get_context->SaveValue(
-                  parsed_key, biter.value(), &matched,
-                  biter.IsValuePinned() ? &biter : nullptr,
-                  current_user_key_match)) {
+          if (!get_context->SaveValue(parsed_key, biter.value(), &matched,
+                                      biter.IsValuePinned() ? &biter : nullptr,
+                                      current_user_key_match)) {
             if (get_context->State() == GetContext::GetState::kFound) {
               does_referenced_key_exist = true;
             }

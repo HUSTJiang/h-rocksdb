@@ -21,6 +21,7 @@
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/kvpack_point_comparator.h"
 #include "test_util/sync_point.h"
@@ -1724,6 +1725,7 @@ class DeltaLifecycleTest : public TieredSstTest {
     engine_options_.index_cf_block_cache_size = 1U << 20;
     engine_options_.write_buffer_size = 8U << 20;
     ColumnFamilyOptions ordinary(engine_options_), delta(engine_options_);
+    if (cu_index_) delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
     delta.enable_delta_local_lifecycle = local_profile;
     delta.sst_local_storage_budget = budget;
     delta.cf_paths = {{path_ + "/delta", 0}};
@@ -1990,6 +1992,9 @@ class DeltaLifecycleTest : public TieredSstTest {
     }
   }
   void ExerciseConcurrentCopyMergeCheckpoint(bool binary);
+  void ExerciseThreeMergeShapes();
+  void ExerciseSpanSavepoint();
+  bool cu_index_ = false;
   void MeasureLifecycle(bool profile, uint64_t budget, const char* mode) {
     ASSERT_NO_FATAL_FAILURE(OpenEngine(profile, budget));
     constexpr unsigned rounds = 8, rows = 2048;
@@ -2749,8 +2754,7 @@ TEST_F(DeltaLifecycleTest, NativeDeleteBinarySmallTailRetiresWithoutMoreWrites) 
 
 
 
-TEST_F(DeltaLifecycleTest,
-       NativeDeleteThreeMergeShapesPreserveHolesEventsAndOldSnapshot) {
+void DeltaLifecycleTest::ExerciseThreeMergeShapes() {
   ASSERT_NO_FATAL_FAILURE(OpenEngine());
   std::vector<std::string> consumed, survivors;
   // insert merge: dense event=1; update/delete merge: sparse rows and multiple
@@ -2823,6 +2827,106 @@ TEST_F(DeltaLifecycleTest,
 
 
 
+TEST_F(DeltaLifecycleTest,
+       NativeDeleteThreeMergeShapesPreserveHolesEventsAndOldSnapshot) {
+  ASSERT_NO_FATAL_FAILURE(ExerciseThreeMergeShapes());
+}
+TEST_F(DeltaLifecycleTest, CuIndexThreeMergeShapesAndOldSnapshot) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExerciseThreeMergeShapes());
+}
+TEST_F(DeltaLifecycleTest,
+       CuIndexAllVersionsUsesDirectConsumeSequenceFromRamAndSst) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  std::vector<std::string> keys;
+  for (uint32_t row = 17; row < 25; ++row)
+    keys.push_back(DeltaBinaryKeyForTest(311, row, 5));
+  auto writer = NewTxn();
+  for (const auto& key : keys)
+    ASSERT_OK(writer->PutUnlock(handles_[2], key, "payload"));
+  ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+  writer.reset();
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  const Snapshot* retained = engine_->GetSnapshot();
+  ASSERT_NE(nullptr, retained);
+  auto release_snapshot = MakeScopeGuard([&] {
+    if (retained) engine_->ReleaseSnapshot(retained);
+  });
+
+  auto deleter = NewTxn();
+  for (const auto& key : keys)
+    ASSERT_OK(deleter->Delete(handles_[2], key));
+  const uint64_t expected_xmax = next_csn_;
+  ASSERT_NO_FATAL_FAILURE(Commit(deleter.get()));
+  deleter.reset();
+
+  // Keep a later aborted consume in the same source history. AllVersions
+  // must skip it and select the committed sequence below it for xmax.
+  auto aborted = NewTxn();
+  ASSERT_OK(aborted->Delete(handles_[2], keys[3]));
+  ASSERT_OK(aborted->FlushWriteBufferToDB());
+  ASSERT_OK(aborted->Rollback());
+  aborted.reset();
+
+  auto* gauss = static_cast<GaussdbTxnDB*>(engine_.get());
+  ReadOptions read;
+  read.xmin = oldest_.load();
+  read.snapshot_csn = next_csn_;
+  int span_hint_hits = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "AllVersions::ConsumeSpanHint:Hit",
+      [&](void*) { ++span_hint_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  auto check_all_versions = [&] {
+    std::unique_ptr<AllVersionsIterator> versions(
+        gauss->GetAllVersionsForDelta(read, handles_[2]));
+    versions->SeekToFirst();
+    for (const auto& key : keys) {
+      ASSERT_TRUE(versions->Valid()) << versions->status().ToString();
+      const auto entry = versions->Entry();
+      ASSERT_EQ(key, entry.key.ToString());
+      ASSERT_EQ("payload", entry.value.ToString());
+      ASSERT_EQ(expected_xmax, entry.xmax);
+      ASSERT_EQ(SequenceType::CSN, entry.xmax_type);
+      versions->Next();
+    }
+    ASSERT_FALSE(versions->Valid());
+    ASSERT_OK(versions->status());
+  };
+
+  // The first pass merges an SST Put with the current RAM consume unit.
+  check_all_versions();
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  // The second pass reads both sides from SST, including its consume page.
+  check_all_versions();
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  // The snapshot keeps the old Put and its exact consumed xmax in the
+  // compacted output SST.
+  check_all_versions();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_GE(span_hint_hits, keys.size());
+  engine_->ReleaseSnapshot(retained);
+  retained = nullptr;
+}
+TEST_F(DeltaLifecycleTest, CuIndexPreparedRecoveryAbort) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      true, TxnDBKeepMinLogPolicy::kKeepEarliestWalLog, false, true, true));
+}
+TEST_F(DeltaLifecycleTest, CuIndexPreparedRecoveryCommit) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      true, TxnDBKeepMinLogPolicy::kKeepEarliestPrepareLog, true, true, true));
+}
+TEST_F(DeltaLifecycleTest, CuIndexPreparedRecoveryStateFiles) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      true, TxnDBKeepMinLogPolicy::kDoNotKeepLog, true, true, true));
+}
 TEST_F(DeltaLifecycleTest, NativeDeletePreparedRecoveryAbort) {
   ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
       true, TxnDBKeepMinLogPolicy::kKeepEarliestWalLog, false, true));
@@ -2874,8 +2978,7 @@ TEST_F(DeltaLifecycleTest, RowPublicationSpansRecoverStateFile) {
       true, TxnDBKeepMinLogPolicy::kDoNotKeepLog, true, true, true));
 }
 
-TEST_F(DeltaLifecycleTest,
-       RowPublicationSpansSavepointHolesAndCommandSnapshot) {
+void DeltaLifecycleTest::ExerciseSpanSavepoint() {
   ASSERT_NO_FATAL_FAILURE(OpenEngine());
   auto tx = NewTxn(false, 8, true);
   auto publish = [&](unsigned row) {
@@ -2951,6 +3054,89 @@ TEST_F(DeltaLifecycleTest,
 }
 
 
+
+TEST_F(DeltaLifecycleTest, RowPublicationSpansSavepointHolesAndCommandSnapshot) {
+  ASSERT_NO_FATAL_FAILURE(ExerciseSpanSavepoint());
+}
+TEST_F(DeltaLifecycleTest, CuIndexSavepointHolesAndCommandSnapshot) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExerciseSpanSavepoint());
+}
+TEST_F(DeltaLifecycleTest, CuIndexConcurrentCopyMergeCheckpointAndCapacity) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExerciseConcurrentCopyMergeCheckpoint(true));
+}
+
+TEST_F(DeltaLifecycleTest,
+       CuIndexObservedTailKeepsNativeSnapshotWithLifecycleOff) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(OpenEngine(false));
+  ASSERT_FALSE(engine_->GetOptions(handles_[2]).enable_delta_local_lifecycle);
+  auto* gauss = static_cast<GaussdbTxnDB*>(engine_.get());
+  auto writer = NewTxn(false, 8, true);
+  for (unsigned row = 0; row < 32; ++row)
+    ASSERT_OK(writer->PutUnlock(handles_[2], DeltaBinaryKeyForTest(177, row),
+                                "payload"));
+  ASSERT_OK(writer->FlushWriteBufferToDB());
+  const auto put_seq = engine_->GetLatestSequenceNumber();
+  ASSERT_LE(gauss->GetOldestSequenceNumber(true), put_seq);
+  ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+  writer.reset();
+  oldest_ = next_xid_;
+  const Snapshot* snapshot = engine_->GetSnapshot();
+  ASSERT_NE(snapshot, nullptr);
+  auto release = MakeScopeGuard([&] {
+    if (snapshot) engine_->ReleaseSnapshot(snapshot);
+  });
+  auto cleanup = NewTxn(false, 8, true);
+  for (unsigned row = 0; row < 32; ++row)
+    ASSERT_OK(cleanup->Delete(handles_[2], DeltaBinaryKeyForTest(177, row)));
+  ASSERT_OK(cleanup->FlushWriteBufferToDB());
+  const auto delete_seq = engine_->GetLatestSequenceNumber();
+  ASSERT_LE(gauss->GetOldestSequenceNumber(true), delete_seq);
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  oldest_ = next_xid_;
+  ASSERT_LT(engine_->GetLatestSequenceNumber(), 256U);
+  ASSERT_GT(gauss->GetOldestSequenceNumber(true), delete_seq);
+  ASSERT_LE(gauss->GetOldestSequenceNumber(),
+            engine_->GetLatestSequenceNumber());
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ReadOptions old;
+  old.snapshot = snapshot;
+  for (unsigned row = 0; row < 32; ++row) {
+    std::string value;
+    ASSERT_OK(engine_->GetRootDB()->Get(
+        old, handles_[2], DeltaBinaryKeyForTest(177, row), &value));
+    ASSERT_EQ(value, "payload");
+  }
+  engine_->ReleaseSnapshot(snapshot);
+  snapshot = nullptr;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  auto reader = NewTxn(false, 8, true);
+  ReadOptions read;
+  read.xmin = oldest_;
+  read.snapshot_csn = next_csn_;
+  for (unsigned row = 0; row < 32; ++row) {
+    std::string value;
+    ASSERT_TRUE(
+        reader->Get(read, handles_[2], DeltaBinaryKeyForTest(177, row), &value)
+            .IsNotFound());
+  }
+}
+
+TEST_F(DeltaLifecycleTest, CuIndexNativeStoragePreparedCommitRecovery) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(
+      false, TxnDBKeepMinLogPolicy::kKeepEarliestWalLog, true, true, true));
+}
 
 TEST_F(DeltaLifecycleTest, PreparedCleanupRecoversBeforeCommitOrAbort) {
   ASSERT_NO_FATAL_FAILURE(ExercisePreparedRecovery(

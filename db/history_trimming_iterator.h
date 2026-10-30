@@ -78,6 +78,19 @@ class HistoryTrimmingIterator : public InternalIterator {
 
   Status status() const override { return input_->status(); }
 
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans,
+      bool* found) const override {
+    return input_->GetConsumeHistory(user_key, sequence, spans, found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    return input_->GetLatestConsumeSequence(user_key, after, through,
+                                            sequence, found);
+  }
+
   bool IsKeyPinned() const override { return input_->IsKeyPinned(); }
 
   bool IsValuePinned() const override { return input_->IsValuePinned(); }

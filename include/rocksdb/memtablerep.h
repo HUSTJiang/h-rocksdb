@@ -38,12 +38,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include <array>
 #include <memory>
 #include <stdexcept>
 #include <unordered_set>
+#include <vector>
 
 #include "rocksdb/customizable.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -60,6 +64,16 @@ extern Slice GetLengthPrefixedSlice(const char* data);
 
 class MemTableRep {
  public:
+  // Exact offset consumption unit exported by a specialized Delta rep.
+  // Identity is shared by the whole span; there is no per-key owner state.
+  struct ConsumeSpan {
+    std::array<char, 16> cu;
+    std::array<char, 8> event;
+    SequenceNumber sequence = 0;
+    uint32_t first = 0;
+    uint32_t last = 0;
+  };
+
   // KeyComparator provides a means to compare keys, which are internal keys
   // concatenated with values.
   class KeyComparator {
@@ -91,6 +105,34 @@ class MemTableRep {
   // correlated stuff in consecutive memory area to make processor
   // prefetching more efficient.
   virtual KeyHandle Allocate(const size_t len, char** buf);
+
+  // Stack-owned installation state. A key-aware representation can locate its
+  // destination before encoding, without storing a per-record owner pointer.
+  struct AllocationContext {
+    void* opaque[4];
+    char scratch[48];
+  };
+  // Original WriteBatch scope, never a new grouping/wait boundary. The
+  // decoder owns this storage and ends it on CF changes, reads and return.
+  struct BatchContext {
+    void* opaque[12];
+  };
+  // The original inserter's monotone sequence remains alive through End.
+  // Reps can use its upper bound at original scope boundaries, not per key.
+  virtual void* BeginBatchContext(BatchContext*,
+                                  const uint64_t* = nullptr) {
+    return nullptr;
+  }
+  virtual void EndBatchContext(void*) {}
+  // The rep sees type/sequence before allocating. A specialized rep may
+  // encode into transient installation storage rather than retain a native
+  // entry. MemTable still verifies original protection before InsertKey.
+  virtual KeyHandle EncodeEntry(size_t len, const Slice& user_key,
+                                const Slice& value, uint64_t packed, char** buf,
+                                AllocationContext* context,
+                                void* batch_context = nullptr);
+  // Called only if encoding/protection fails before InsertKey consumes handle.
+  virtual void AbortAllocation(KeyHandle /*handle*/) {}
 
   // Insert key into the collection. (The caller will pack key and value into a
   // single buffer and pass that in as the parameter to Insert).
@@ -192,7 +234,8 @@ class MemTableRep {
   // Get() function with a default value of dynamically construct an iterator,
   // seek and call the call back function.
   virtual void Get(const LookupKey& k, void* callback_args,
-                   bool (*callback_func)(void* arg, const char* entry));
+                   bool (*callback_func)(void* arg, const char* entry),
+                   Status* error = nullptr);
 
   virtual uint64_t ApproximateNumEntries(const Slice& /*start_ikey*/,
                                          const Slice& /*end_key*/) {
@@ -213,6 +256,7 @@ class MemTableRep {
   // Report an approximation of how much memory has been used other than memory
   // that was allocated through the allocator.  Safe to call from any thread.
   virtual size_t ApproximateMemoryUsage() = 0;
+  virtual bool HasTransientKeys() const { return false; }
 
   virtual ~MemTableRep() {}
 
@@ -230,6 +274,14 @@ class MemTableRep {
     // Returns the key at the current position.
     // REQUIRES: Valid()
     virtual const char* key() const = 0;
+    virtual Slice GetInternalKey() const;
+    virtual Slice GetValue() const;
+    virtual bool IsKeyPinned() const { return true; }
+    virtual Status VerifyCurrentEntry(size_t protection) const;
+    virtual bool GetCurrentConsumeSpan(ConsumeSpan* span) const {
+      (void)span;
+      return false;
+    }
 
     // Advances to the next position.
     // REQUIRES: Valid()
@@ -263,6 +315,46 @@ class MemTableRep {
   //        but Iterator::~Iterator() directly. The destructor needs to destroy
   //        all the states but those allocated in arena.
   virtual Iterator* GetIterator(Arena* arena = nullptr) = 0;
+
+  // Optional direct consume path. Generic reps retain normal iteration;
+  // specialized Delta reps expose data-only iteration and exact units.
+  virtual Iterator* GetDataIterator(Arena* arena = nullptr) {
+    return GetIterator(arena);
+  }
+  virtual bool GetConsumeSpans(std::vector<ConsumeSpan>* spans) const {
+    spans->clear();
+    return false;
+  }
+  // Return exact consumption history for one user key. The sequence argument
+  // is an inclusive upper bound; implementations return only matching
+  // event/sequence units containing the key's offset.
+  virtual Status GetConsumeHistory(
+      const Slice& key, SequenceNumber sequence,
+      std::vector<ConsumeSpan>* spans, bool* found) const {
+    spans->clear();
+    *found = false;
+    return Status::OK();
+  }
+  // Return the greatest exact consume sequence in (after, through].
+  // Implementations may answer directly without materializing all histories.
+  virtual Status GetLatestConsumeSequence(
+      const Slice& key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const {
+    std::vector<ConsumeSpan> spans;
+    auto status = GetConsumeHistory(key, through, &spans, found);
+    if (!status.ok()) return status;
+    *found = false;
+    for (const auto& span : spans) {
+      if (span.sequence > after && span.sequence <= through &&
+          (!*found || span.sequence > *sequence)) {
+        *sequence = span.sequence;
+        *found = true;
+      }
+    }
+    return Status::OK();
+  }
+  virtual bool SupportsDirectConsume() const { return false; }
+  virtual bool IsConsumeOnly() const { return false; }
 
   // Return an iterator that has a special Seek semantics. The result of
   // a Seek might only include keys with the same prefix as the target key.

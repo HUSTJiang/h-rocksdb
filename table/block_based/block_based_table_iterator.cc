@@ -18,6 +18,8 @@ void BlockBasedTableIterator::Seek(const Slice& target) {
 
 void BlockBasedTableIterator::SeekImpl(const Slice* target,
                                        bool async_prefetch) {
+  data_block_anchor_active_ = false;
+  last_data_anchor_key_valid_ = false;
   bool is_first_pass = true;
   if (async_read_in_progress_) {
     AsyncInitDataBlock(false);
@@ -123,6 +125,8 @@ void BlockBasedTableIterator::SeekImpl(const Slice* target,
 }
 
 void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
+  data_block_anchor_active_ = false;
+  last_data_anchor_key_valid_ = false;
   is_out_of_bound_ = false;
   is_at_first_key_from_index_ = false;
   // For now totally disable prefix seek in auto prefix mode because we don't
@@ -183,6 +187,8 @@ void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
 }
 
 void BlockBasedTableIterator::SeekToLast() {
+  data_block_anchor_active_ = false;
+  last_data_anchor_key_valid_ = false;
   is_out_of_bound_ = false;
   is_at_first_key_from_index_ = false;
   SavePrevIndexValue();
@@ -202,6 +208,12 @@ void BlockBasedTableIterator::Next() {
     return;
   }
   assert(block_iter_points_to_real_block_);
+  if (data_block_anchor_active_) {
+    assert(block_iter_.key().size() == last_data_anchor_key_.size());
+    memcpy(last_data_anchor_key_.data(), block_iter_.key().data(),
+           last_data_anchor_key_.size());
+    last_data_anchor_key_valid_ = true;
+  }
   block_iter_.Next();
   FindKeyForward();
   CheckOutOfBound();
@@ -231,6 +243,12 @@ void BlockBasedTableIterator::Prev() {
     block_iter_.SeekToLast();
   } else {
     assert(block_iter_points_to_real_block_);
+    if (data_block_anchor_active_) {
+      assert(block_iter_.key().size() == last_data_anchor_key_.size());
+      memcpy(last_data_anchor_key_.data(), block_iter_.key().data(),
+             last_data_anchor_key_.size());
+      last_data_anchor_key_valid_ = true;
+    }
     block_iter_.Prev();
   }
 
@@ -267,6 +285,137 @@ void BlockBasedTableIterator::InitDataBlock() {
     block_iter_points_to_real_block_ = true;
     CheckDataBlockWithinUpperBound();
   }
+}
+
+bool BlockBasedTableIterator::SeekFromDataBlockAnchor(
+    const BlockHandle& handle, const Slice& target,
+    std::array<char, 28>* first_user_key,
+    std::array<char, 28>* last_user_key, bool have_bounds) {
+  // The regular iterator's prefix and bound checks depend on the index
+  // iterator. Anchors are only valid for an unbounded total-order seek; all
+  // other reads retain the authoritative index path.
+  if (target.size() != 36 || prefix_extractor_ != nullptr ||
+      read_options_.iterate_lower_bound != nullptr ||
+      read_options_.iterate_upper_bound != nullptr ||
+      !index_iter_->status().ok()) {
+    return false;
+  }
+  if (!CheckPrefixMayMatch(target, IterDirection::kForward)) return false;
+  if (have_bounds && first_user_key != nullptr && last_user_key != nullptr) {
+    const auto* comparator = icomp_.user_comparator();
+    if (comparator->Compare(ExtractUserKey(target),
+                            Slice(first_user_key->data(),
+                                  first_user_key->size())) <= 0 ||
+        comparator->Compare(ExtractUserKey(target),
+                            Slice(last_user_key->data(),
+                                  last_user_key->size())) >= 0) {
+      return false;
+    }
+  }
+
+  data_block_anchor_active_ = false;
+  last_data_anchor_key_valid_ = false;
+  if (block_iter_points_to_real_block_) ResetDataIter();
+
+  auto* rep = table_->get_rep();
+  Cache* block_cache = rep->table_options.block_cache.get();
+  if (block_cache == nullptr) return false;
+  Cache::Handle* resident = block_cache->Lookup(
+      BlockBasedTable::GetCacheKey(rep->base_cache_key, handle).AsSlice());
+  if (resident == nullptr) return false;
+  const bool is_for_compaction =
+      lookup_context_.caller == TableReaderCaller::kCompaction;
+  Status status;
+  table_->NewDataBlockIterator<DataBlockIter>(
+      read_options_, handle, &block_iter_, BlockType::kData,
+      /*get_context=*/nullptr, &lookup_context_,
+      /*prefetch_buffer=*/nullptr, is_for_compaction, /*async_read=*/false,
+      status);
+  block_cache->Release(resident);
+  block_iter_points_to_real_block_ = true;
+  if (!status.ok() || !block_iter_.status().ok()) {
+    ResetDataIter();
+    return false;
+  }
+  block_iter_.Seek(target);
+  if (!block_iter_.Valid() || !block_iter_.status().ok()) {
+    ResetDataIter();
+    return false;
+  }
+  if (!have_bounds) {
+    const std::string current_key = block_iter_.key().ToString();
+    block_iter_.SeekToFirst();
+    if (!block_iter_.Valid() || block_iter_.user_key().size() != 28) {
+      ResetDataIter();
+      return false;
+    }
+    const Slice first = block_iter_.user_key();
+    block_iter_.SeekToLast();
+    if (!block_iter_.Valid() || block_iter_.user_key().size() != 28) {
+      ResetDataIter();
+      return false;
+    }
+    const Slice last = block_iter_.user_key();
+    const auto* comparator = icomp_.user_comparator();
+    const Slice user_target = ExtractUserKey(target);
+    if (comparator->Compare(user_target, first) <= 0 ||
+        comparator->Compare(user_target, last) >= 0) {
+      ResetDataIter();
+      return false;
+    }
+    if (first_user_key != nullptr) {
+      memcpy(first_user_key->data(), first.data(), first.size());
+    }
+    if (last_user_key != nullptr) {
+      memcpy(last_user_key->data(), last.data(), last.size());
+    }
+    block_iter_.Seek(current_key);
+    if (!block_iter_.Valid() || block_iter_.key().compare(current_key) != 0) {
+      ResetDataIter();
+      return false;
+    }
+  }
+  // Check the iterator's prefix policy against the actual positioned key too.
+  if (!CheckPrefixMayMatch(block_iter_.key(), IterDirection::kForward)) {
+    ResetDataIter();
+    return false;
+  }
+  block_upper_bound_check_ = BlockUpperBound::kUnknown;
+  is_at_first_key_from_index_ = false;
+  is_out_of_bound_ = false;
+  data_block_anchor_handle_ = handle;
+  data_block_anchor_active_ = true;
+  CheckOutOfBound();
+  return Valid();
+}
+
+bool BlockBasedTableIterator::CaptureCurrentDataBlockAnchor(
+    BlockHandle* handle, std::array<char, 28>* first_user_key,
+    std::array<char, 28>* last_user_key) {
+  if (handle == nullptr || first_user_key == nullptr ||
+      last_user_key == nullptr ||
+      !block_iter_points_to_real_block_ || !block_iter_.Valid() ||
+      !index_iter_->Valid()) {
+    return false;
+  }
+  const std::string current_key = block_iter_.key().ToString();
+  *handle = index_iter_->value().handle;
+  block_iter_.SeekToFirst();
+  if (!block_iter_.Valid() || block_iter_.user_key().size() != 28) {
+    block_iter_.Seek(current_key);
+    return false;
+  }
+  memcpy(first_user_key->data(), block_iter_.user_key().data(),
+         first_user_key->size());
+  block_iter_.SeekToLast();
+  if (!block_iter_.Valid() || block_iter_.user_key().size() != 28) {
+    block_iter_.Seek(current_key);
+    return false;
+  }
+  memcpy(last_user_key->data(), block_iter_.user_key().data(),
+         last_user_key->size());
+  block_iter_.Seek(current_key);
+  return block_iter_.Valid() && block_iter_.key().compare(current_key) == 0;
 }
 
 void BlockBasedTableIterator::AsyncInitDataBlock(bool is_first_pass) {
@@ -367,6 +516,22 @@ void BlockBasedTableIterator::FindKeyForward() {
 }
 
 void BlockBasedTableIterator::FindBlockForward() {
+  bool index_already_at_next_block = false;
+  if (data_block_anchor_active_) {
+    // The data iterator was positioned from a cached handle without touching
+    // the index. Rejoin the authoritative index only when this block ends.
+    assert(last_data_anchor_key_valid_);
+    index_iter_->Seek(Slice(last_data_anchor_key_.data(),
+                            last_data_anchor_key_.size()));
+    data_block_anchor_active_ = false;
+    if (!index_iter_->Valid()) {
+      ResetDataIter();
+      return;
+    }
+    index_already_at_next_block =
+        index_iter_->value().handle.offset() !=
+        data_block_anchor_handle_.offset();
+  }
   // TODO the while loop inherits from two-level-iterator. We don't know
   // whether a block can be empty so it can be replaced by an "if".
   do {
@@ -383,7 +548,11 @@ void BlockBasedTableIterator::FindBlockForward() {
                *read_options_.iterate_upper_bound, /*a_has_ts=*/false,
                index_iter_->user_key(), /*b_has_ts=*/true) <= 0);
     ResetDataIter();
-    index_iter_->Next();
+    if (index_already_at_next_block) {
+      index_already_at_next_block = false;
+    } else {
+      index_iter_->Next();
+    }
     if (next_block_is_out_of_bound) {
       // The next block is out of bound. No need to read it.
       TEST_SYNC_POINT_CALLBACK("BlockBasedTableIterator:out_of_bound", nullptr);
@@ -414,6 +583,18 @@ void BlockBasedTableIterator::FindBlockForward() {
 }
 
 void BlockBasedTableIterator::FindKeyBackward() {
+  if (data_block_anchor_active_ && !block_iter_.Valid()) {
+    assert(last_data_anchor_key_valid_);
+    index_iter_->Seek(Slice(last_data_anchor_key_.data(),
+                            last_data_anchor_key_.size()));
+    data_block_anchor_active_ = false;
+    if (!index_iter_->Valid() ||
+        index_iter_->value().handle.offset() !=
+            data_block_anchor_handle_.offset()) {
+      ResetDataIter();
+      return;
+    }
+  }
   while (!block_iter_.Valid()) {
     if (!block_iter_.status().ok()) {
       return;

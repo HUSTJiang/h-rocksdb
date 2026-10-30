@@ -33,6 +33,8 @@
 #include "util/string_util.h"
 #include "util/xxhash.h"
 
+#include "table/block_based/delta_cu_consume.h"
+
 namespace ROCKSDB_NAMESPACE {
 
 extern const uint64_t kLegacyBlockBasedTableMagicNumber;
@@ -181,6 +183,7 @@ inline uint64_t DownconvertToLegacyFooterFormat(uint64_t magic_number) {
 }
 inline uint8_t BlockTrailerSizeForMagicNumber(uint64_t magic_number) {
   if (magic_number == kBlockBasedTableMagicNumber ||
+      magic_number == kDeltaCuConsumeTableMagicNumber ||
       magic_number == kLegacyBlockBasedTableMagicNumber) {
     return static_cast<uint8_t>(BlockBasedTable::kBlockTrailerSize);
   } else {

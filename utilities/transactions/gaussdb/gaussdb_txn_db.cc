@@ -8,6 +8,7 @@
 #include "db/arena_wrapped_db_iter.h"
 #include "db/db_impl/db_impl_secondary.h"
 #include "logging/logging.h"
+#include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
 #include "utilities/transactions/gaussdb/callback.h"
@@ -269,13 +270,16 @@ Status GaussdbTxnDB::Initialize(
   auto dbimpl = static_cast_with_check<DBImpl>(GetRootDB());
   assert(dbimpl != nullptr);
 
-  // Short-lived Delta should not wait for another 10000 data publications
-  // solely due to the default mapping bucket. Keep the same max-XID proof,
-  // at 256-sequence granularity only for the explicitly selected lifecycle.
+  // CU-organized Delta must finish cleanup at its observed publication end,
+  // rather than wait for a future 10000-sequence bucket. Reuse the same max-XID
+  // proof and 256-sequence mapping as the explicit lifecycle mode. Selecting
+  // a CU memtable changes neither SST placement nor the reclamation scheduler.
   for (auto* handle : handles) {
     auto* cfd = static_cast<ColumnFamilyHandleImpl*>(handle)->cfd();
     if (cfd->GetName() == "delta" &&
-        cfd->ioptions()->enable_delta_local_lifecycle) {
+        (cfd->ioptions()->enable_delta_local_lifecycle ||
+         cfd->ioptions()->memtable_factory->IsInstanceOf(
+             DeltaCuMemTableFactory::kClassName()))) {
       xid_oldest_lsn_mapping_.SetLsnStepBeforeWrites(256, true);
       break;
     }
@@ -508,28 +512,102 @@ Status GaussdbTxnDB::SetSequenceSpanStatus(
     const std::map<SequenceNumber, size_t>& spans, CommitSequenceNumber csn,
     SequenceNumber trailing_start, size_t trailing_count) {
   auto& log = db_impl_->lsn_csn_log_;
+  Status status;
   if (spans.empty()) {
     if (trailing_count == 0) return Status::OK();
     log.ExtendCSNLOG(trailing_start + trailing_count - 1);
-    return log.CSNLogSetCommitSeqNoRange(trailing_start, trailing_count, csn);
+    status = log.CSNLogSetCommitSeqNoRange(trailing_start, trailing_count, csn);
+  } else {
+    const auto first = spans.begin();
+    if (spans.size() == 1 &&
+        (trailing_count == 0 ||
+         first->first + first->second == trailing_start)) {
+      const auto count = first->second + trailing_count;
+      log.ExtendCSNLOG(first->first + count - 1);
+      status = log.CSNLogSetCommitSeqNoRange(first->first, count, csn);
+    } else {
+      // Keep one lock per CSNLOG page when writers interleave. Calling the
+      // range API once per tiny span would reacquire the same page lock for
+      // every row.
+      std::vector<SequenceNumber> sequences;
+      for (const auto& span : spans)
+        for (size_t i = 0; i < span.second; ++i)
+          sequences.push_back(span.first + i);
+      for (size_t i = 0; i < trailing_count; ++i)
+        sequences.push_back(trailing_start + i);
+      log.ExtendCSNLOG(sequences.back());
+      status = log.CSNLogSetCommitSeqNo(sequences.data(), sequences.size(), csn);
+    }
   }
-  const auto first = spans.begin();
-  if (spans.size() == 1 &&
-      (trailing_count == 0 || first->first + first->second == trailing_start)) {
-    const auto count = first->second + trailing_count;
-    log.ExtendCSNLOG(first->first + count - 1);
-    return log.CSNLogSetCommitSeqNoRange(first->first, count, csn);
+  if (status.ok() && (CSNIsCommitted(csn) || CSNIsAborted(csn))) {
+    RememberPublishedVersionSpans(spans, csn, trailing_start, trailing_count);
   }
-  // Keep one lock per CSNLOG page when writers interleave. Calling the range
-  // API once per tiny span would reacquire the same page lock for every row.
-  std::vector<SequenceNumber> sequences;
-  for (const auto& span : spans)
-    for (size_t i = 0; i < span.second; ++i)
-      sequences.push_back(span.first + i);
-  for (size_t i = 0; i < trailing_count; ++i)
-    sequences.push_back(trailing_start + i);
-  log.ExtendCSNLOG(sequences.back());
-  return log.CSNLogSetCommitSeqNo(sequences.data(), sequences.size(), csn);
+  return status;
+}
+
+bool GaussdbTxnDB::LookupPublishedVersionSpan(
+    SequenceNumber sequence, CommitSequenceNumber* csn,
+    uint64_t* publish_id, SequenceNumber* first, SequenceNumber* last) const {
+  std::lock_guard<std::mutex> lock(published_spans_mutex_);
+  for (const auto& span : published_spans_) {
+    if (span.valid && sequence >= span.first && sequence <= span.last) {
+      *csn = span.csn;
+      if (publish_id != nullptr) *publish_id = span.publish_id;
+      if (first != nullptr) *first = span.first;
+      if (last != nullptr) *last = span.last;
+      return true;
+    }
+  }
+  return false;
+}
+
+void GaussdbTxnDB::RememberPublishedVersionSpans(
+    const std::map<SequenceNumber, size_t>& spans,
+    CommitSequenceNumber csn, SequenceNumber trailing_start,
+    size_t trailing_count) {
+  if (!(CSNIsCommitted(csn) || CSNIsAborted(csn))) return;
+  std::lock_guard<std::mutex> lock(published_spans_mutex_);
+  const uint64_t publish_id = next_publish_id_++;
+  size_t previous_slot = published_spans_.size();
+  auto remember = [&](SequenceNumber first, size_t count) {
+    if (count == 0) return;
+    const SequenceNumber last = first + count - 1;
+    if (previous_slot < published_spans_.size()) {
+      auto& previous = published_spans_[previous_slot];
+      if (previous.valid && previous.publish_id == publish_id &&
+          previous.csn == csn && previous.last != kMaxSequenceNumber &&
+          previous.last + 1 == first) {
+        previous.last = last;
+        return;
+      }
+    }
+    auto& slot =
+        published_spans_[next_published_span_++ % published_spans_.size()];
+    slot = {first, last, csn, publish_id, true};
+    previous_slot = (next_published_span_ - 1) % published_spans_.size();
+  };
+  for (const auto& span : spans) remember(span.first, span.second);
+  remember(trailing_start, trailing_count);
+}
+
+void GaussdbTxnDB::RememberPublishedSequenceList(
+    const std::vector<SequenceNumber>& sequences, CommitSequenceNumber csn) {
+  if (sequences.empty() || !(CSNIsCommitted(csn) || CSNIsAborted(csn))) {
+    return;
+  }
+  std::map<SequenceNumber, size_t> spans;
+  SequenceNumber first = sequences.front();
+  SequenceNumber previous = first;
+  for (size_t n = 1; n < sequences.size(); ++n) {
+    if (sequences[n] == previous + 1) {
+      previous = sequences[n];
+      continue;
+    }
+    spans.emplace(first, static_cast<size_t>(previous - first + 1));
+    first = previous = sequences[n];
+  }
+  spans.emplace(first, static_cast<size_t>(previous - first + 1));
+  RememberPublishedVersionSpans(spans, csn, 0, 0);
 }
 
 void GaussdbTxnDB::AddCommitted(
@@ -539,6 +617,7 @@ void GaussdbTxnDB::AddCommitted(
   db_impl_->lsn_csn_log_.ExtendCSNLOG(unprepare_seqs.back());
   db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(unprepare_seqs.data(),
                                               unprepare_seqs.size(), csn);
+  RememberPublishedSequenceList(unprepare_seqs, csn);
 }
 
 void GaussdbTxnDB::AddPrepared(
@@ -572,6 +651,7 @@ void GaussdbTxnDB::AddAborted(
   db_impl_->lsn_csn_log_.ExtendCSNLOG(unprepare_seqs.back());
   db_impl_->lsn_csn_log_.CSNLogSetCommitSeqNo(
       unprepare_seqs.data(), unprepare_seqs.size(), COMMITSEQNO_ABORTED);
+  RememberPublishedSequenceList(unprepare_seqs, COMMITSEQNO_ABORTED);
 }
 
 Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,

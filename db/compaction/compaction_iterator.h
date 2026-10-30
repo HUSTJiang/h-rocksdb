@@ -69,6 +69,22 @@ class SequenceIterWrapper : public InternalIterator {
     return inner_iter_->IsDeleteRangeSentinelKey();
   }
 
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans,
+      bool* found) const override {
+    return inner_iter_->GetConsumeHistory(user_key, sequence, spans, found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    return inner_iter_->GetLatestConsumeSequence(user_key, after, through,
+                                                 sequence, found);
+  }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
+    return inner_iter_->GetCurrentConsumeSpan(span);
+  }
+
  private:
   InternalKeyComparator icmp_;
   InternalIterator* inner_iter_;  // not owned
@@ -267,6 +283,21 @@ class CompactionIterator {
     return output_to_penultimate_level_;
   }
   Status InputStatus() const { return input_.status(); }
+
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans, bool* found) const {
+    return input_.GetConsumeHistory(user_key, sequence, spans, found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const {
+    return input_.GetLatestConsumeSequence(user_key, after, through, sequence,
+                                           found);
+  }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const {
+    return input_.GetCurrentConsumeSpan(span);
+  }
 
   bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
 

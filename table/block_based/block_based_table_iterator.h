@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
+#include <array>
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_based_table_reader_impl.h"
 #include "table/block_based/block_prefetcher.h"
@@ -153,6 +154,20 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
     }
   }
 
+  // Start from an already cached data block. The next block transition
+  // rejoins the authoritative index iterator from the saved key fence.
+  bool SeekFromDataBlockAnchor(const BlockHandle& handle,
+                               const Slice& target,
+                               std::array<char, 28>* first_user_key =
+                                   nullptr,
+                               std::array<char, 28>* last_user_key =
+                                   nullptr,
+                               bool have_bounds = false);
+
+  bool CaptureCurrentDataBlockAnchor(
+      BlockHandle* handle, std::array<char, 28>* first_user_key,
+      std::array<char, 28>* last_user_key);
+
   void GetReadaheadState(ReadaheadFileInfo* readahead_file_info) override {
     if (block_prefetcher_.prefetch_buffer() != nullptr &&
         read_options_.adaptive_readahead) {
@@ -226,6 +241,10 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
   // True if block_iter_ is initialized and points to the same block
   // as index iterator.
   bool block_iter_points_to_real_block_;
+  bool data_block_anchor_active_ = false;
+  BlockHandle data_block_anchor_handle_;
+  std::array<char, 36> last_data_anchor_key_{};
+  bool last_data_anchor_key_valid_ = false;
   // See InternalIteratorBase::IsOutOfBound().
   bool is_out_of_bound_ = false;
   // How current data block's boundary key with the next block is compared with

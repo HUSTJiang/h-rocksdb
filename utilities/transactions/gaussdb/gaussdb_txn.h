@@ -1,6 +1,7 @@
 #pragma once
 
 #include <set>
+#include <utility>
 
 #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
@@ -122,7 +123,11 @@ class GaussdbTxn : public PessimisticTransaction {
   // Kept independently of flushed batches so merge deletes can trigger RAM
   // reclamation after commit publication. Savepoint rollback is a harmless
   // overestimate; MVCC decisions remain inside the native compaction iterator.
-  std::map<uint32_t, uint64_t> delta_cleanup_counts_;
+  // There is one Delta column family per transaction database. Keep the
+  // reclamation threshold as a scalar instead of doing a tree lookup for
+  // every Delete in a large merge transaction.
+  uint32_t delta_cleanup_cf_id_ = 0;
+  uint64_t delta_cleanup_count_ = 0;
   void Initialize(const TransactionOptions& txn_options) override;
 
   Status PrepareInternal() override;
@@ -178,7 +183,17 @@ class GaussdbTxn : public PessimisticTransaction {
   Status FlushWriteBatchToDBInternal(bool prepared);
   Status FlushWriteBatchWithSavePointToDB();
   Status RollbackToSavePointInternal();
-  Status HandleWrite(std::function<Status()> do_write);
+  // This path is exercised once per row by COPY/merge workloads. A concrete
+  // callable avoids std::function type erasure and possible allocation while
+  // preserving the existing flush-before-write rule.
+  template <typename F>
+  Status HandleWrite(F&& do_write) {
+    if (active_iterators_.empty() && write_batch_flush_threshold_ > 0) {
+      Status s = MaybeFlushWriteBatchToDB();
+      if (!s.ok()) return s;
+    }
+    return std::forward<F>(do_write)();
+  }
 
   Status CommitWithoutPrepareInternal() override;
   Status CommitBatchInternal(WriteBatch* batch, size_t batch_cnt = 0) override;

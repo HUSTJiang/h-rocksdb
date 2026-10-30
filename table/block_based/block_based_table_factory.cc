@@ -26,6 +26,7 @@
 #include "rocksdb/flush_block_policy.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/table.h"
+#include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/options_type.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/block_based/block_based_table_reader.h"
@@ -587,6 +588,9 @@ Status BlockBasedTableFactory::NewTableReader(
 TableBuilder* BlockBasedTableFactory::NewTableBuilder(
     const TableBuilderOptions& table_builder_options,
     WritableFileWriter* file) const {
+  if (table_builder_options.ioptions.memtable_factory->IsInstanceOf(
+          DeltaCuMemTableFactory::kClassName()))
+    return NewDeltaCuTableBuilder(table_options_, table_builder_options, file);
   return new BlockBasedTableBuilder(table_options_, table_builder_options,
                                     file);
 }

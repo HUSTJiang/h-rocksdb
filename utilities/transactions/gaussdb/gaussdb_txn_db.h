@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <array>
+#include <mutex>
+
 #include "db/db_impl/db_impl.h"
 #include "logging/logging.h"
 #include "utilities/transactions/csnlog/csnlog.h"
@@ -86,6 +89,14 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
                                CommitSequenceNumber csn,
                                SequenceNumber trailing_start = 0,
                                size_t trailing_count = 0);
+
+  // Lookup is limited to terminal spans recorded at the original publish
+  // boundary. In-progress and committing states are deliberately excluded.
+  bool LookupPublishedVersionSpan(SequenceNumber sequence,
+                                  CommitSequenceNumber* csn,
+                                  uint64_t* publish_id,
+                                  SequenceNumber* first = nullptr,
+                                  SequenceNumber* last = nullptr) const;
 
   virtual std::vector<Transaction*> GetAllRecoveredPreparedTransactions()
       override;
@@ -289,6 +300,14 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
                              SequenceNumber& min_prepared_seq);
   Status RecoverTxnsFromTwoPhaseFiles(SequenceNumber& min_prepared_seq);
 
+  void RememberPublishedVersionSpans(
+      const std::map<SequenceNumber, size_t>& spans,
+      CommitSequenceNumber csn, SequenceNumber trailing_start,
+      size_t trailing_count);
+  void RememberPublishedSequenceList(
+      const std::vector<SequenceNumber>& sequences,
+      CommitSequenceNumber csn);
+
   void CleanRecoveredPreparedTxns();
 
   // Record whether there still are some recoverd prepared txns
@@ -321,6 +340,21 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   // mutex for GaussdbTxnDB::Checkpoint
   InstrumentedMutex checkpoint_mutex_;
+
+  struct PublishedVersionSpan {
+    SequenceNumber first = 0;
+    SequenceNumber last = 0;
+    CommitSequenceNumber csn = kInvalidCsn;
+    uint64_t publish_id = 0;
+    bool valid = false;
+  };
+  // The cache is a bounded description of original publish groups, not a
+  // second CSNLOG. Entries are immutable after publication and can be rebuilt
+  // from CSNLOG when evicted.
+  mutable std::mutex published_spans_mutex_;
+  std::array<PublishedVersionSpan, 64> published_spans_{};
+  size_t next_published_span_ = 0;
+  uint64_t next_publish_id_ = 1;
 
   // manage all two phase(2PC) transactions
   TwoPhaseTxnManager two_phase_txn_mgr_;

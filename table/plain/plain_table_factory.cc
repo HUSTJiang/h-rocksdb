@@ -13,6 +13,7 @@
 #include "port/port.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/utilities/customizable_util.h"
+#include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "table/plain/plain_table_builder.h"
@@ -144,6 +145,13 @@ Status GetPlainTableOptionsFromString(const ConfigOptions& config_options,
 
 static int RegisterBuiltinMemTableRepFactory(ObjectLibrary& library,
                                              const std::string& /*arg*/) {
+  library.AddFactory<MemTableRepFactory>(
+      DeltaCuMemTableFactory::kClassName(),
+      [](const std::string&, std::unique_ptr<MemTableRepFactory>* guard,
+         std::string*) {
+        guard->reset(new DeltaCuMemTableFactory());
+        return guard->get();
+      });
   // The MemTableRepFactory built-in classes will be either a class
   // (VectorRepFactory) or a nickname (vector), followed optionally by ":#",
   // where # is the "size" of the factory.

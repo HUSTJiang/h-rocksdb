@@ -1029,6 +1029,28 @@ class LevelIterator final : public InternalIterator {
     return file_iter_.iter() ? file_iter_.status() : Status::OK();
   }
 
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans,
+      bool* found) const override {
+    spans->clear();
+    *found = false;
+    if (!file_iter_.iter() || to_return_sentinel_) return Status::OK();
+    return file_iter_.iter()->GetConsumeHistory(user_key, sequence, spans,
+                                                found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    *found = false;
+    if (!file_iter_.iter() || to_return_sentinel_) return Status::OK();
+    return file_iter_.iter()->GetLatestConsumeSequence(
+        user_key, after, through, sequence, found);
+  }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
+    return file_iter_.iter()->GetCurrentConsumeSpan(span);
+  }
+
   bool PrepareValue() override { return file_iter_.PrepareValue(); }
 
   inline bool MayBeOutOfLowerBound() override {

@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include <atomic>
+#include <array>
 #include <list>
 #include <map>
 #include <memory>
@@ -42,6 +43,7 @@
 #include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
+#include "table/block_based/delta_cu_consume.h"
 #include "table/block_based/filter_block.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "table/block_based/full_filter_block.h"
@@ -264,6 +266,11 @@ class BlockBasedTableBuilder::BlockBasedTablePropertiesCollector
 };
 
 struct BlockBasedTableBuilder::Rep {
+  struct CuDataBlockGroup {
+    std::array<char, 16> first_cu{};
+    std::array<char, 16> last_cu{};
+    BlockHandle anchor;
+  };
   const ImmutableOptions ioptions;
   const MutableCFOptions moptions;
   const BlockBasedTableOptions table_options;
@@ -277,6 +284,11 @@ struct BlockBasedTableBuilder::Rep {
   // compressing any data blocks.
   std::vector<std::string> data_block_buffers;
   BlockBuilder range_del_block;
+  std::unique_ptr<DeltaCuConsumePagesBuilder> cu_consume;
+  std::string cu_data_block_first_key;
+  std::vector<CuDataBlockGroup> cu_data_block_groups;
+  CuDataBlockGroup cu_data_block_group;
+  size_t cu_data_block_group_size = 0;
 
   InternalKeySliceTransform internal_prefix_transform;
   std::unique_ptr<IndexBuilder> index_builder;
@@ -350,6 +362,49 @@ struct BlockBasedTableBuilder::Rep {
 
   bool IsParallelCompressionEnabled() const {
     return compression_opts.parallel_threads > 1;
+  }
+
+  void RecordCuDataBlock(const Slice& first_key,
+                         const Slice& last_internal_key,
+                         const BlockHandle& handle) {
+    if (!cu_consume || first_key.size() != 36 ||
+        last_internal_key.size() != 36)
+      return;
+    if (cu_data_block_group_size == 0) {
+      memcpy(cu_data_block_group.first_cu.data(), first_key.data(), 16);
+      cu_data_block_group.anchor = handle;
+    }
+    memcpy(cu_data_block_group.last_cu.data(), last_internal_key.data(), 16);
+    if (++cu_data_block_group_size == 16) {
+      cu_data_block_groups.push_back(cu_data_block_group);
+      CompactCuDataBlockGroupsIfNeeded();
+      cu_data_block_group = CuDataBlockGroup{};
+      cu_data_block_group_size = 0;
+    }
+  }
+
+  void CompactCuDataBlockGroupsIfNeeded() {
+    constexpr size_t kMaxBufferedGroups = 128;
+    if (cu_data_block_groups.size() <= kMaxBufferedGroups) return;
+    std::vector<CuDataBlockGroup> compacted;
+    compacted.reserve(kMaxBufferedGroups / 2);
+    for (size_t i = 0; i < cu_data_block_groups.size(); i += 2) {
+      CuDataBlockGroup merged = cu_data_block_groups[i];
+      if (i + 1 < cu_data_block_groups.size()) {
+        merged.last_cu = cu_data_block_groups[i + 1].last_cu;
+      }
+      compacted.push_back(merged);
+    }
+    cu_data_block_groups.swap(compacted);
+  }
+
+  void FinishCuDataBlockGroup() {
+    if (cu_data_block_group_size != 0) {
+      cu_data_block_groups.push_back(cu_data_block_group);
+      CompactCuDataBlockGroupsIfNeeded();
+      cu_data_block_group = CuDataBlockGroup{};
+      cu_data_block_group_size = 0;
+    }
   }
 
   Status GetStatus() {
@@ -923,6 +978,83 @@ BlockBasedTableBuilder::~BlockBasedTableBuilder() {
   delete rep_;
 }
 
+void BlockBasedTableBuilder::InitializeCuConsume() {
+  rep_->cu_consume = std::make_unique<DeltaCuConsumePagesBuilder>();
+  if (rep_->table_options.format_version == 0)
+    rep_->SetStatus(
+        Status::NotSupported("CU consumption requires SST format >= 1"));
+}
+
+void BlockBasedTableBuilder::AddCu(const Slice& key, const Slice& value) {
+  if (ExtractValueType(key) != kTypeDeletion) {
+    BlockBasedTableBuilder::Add(key, value);
+    return;
+  }
+  Rep* r = rep_;
+  if (!ok()) return;
+  if (key.size() != 36 || !value.empty() || !r->cu_consume->Add(key)) {
+    r->SetStatus(Status::Corruption("CU consume input key/order"));
+    return;
+  }
+  // The deletion belongs only to the consume region, never a duplicate data
+  // block record. Keep the original logical counts and collector contract.
+  NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
+                                    r->table_properties_collectors,
+                                    r->ioptions.logger);
+  ++r->props.num_entries;
+  ++r->props.num_deletions;
+  r->props.raw_key_size += key.size();
+}
+
+Status BlockBasedTableBuilder::AddConsumeSpan(const Slice& cu,
+                                              const Slice& event,
+                                              SequenceNumber sequence,
+                                              uint32_t first, uint32_t last) {
+  if (!rep_->cu_consume) {
+    return Status::NotSupported("direct consume spans");
+  }
+  if (cu.size() != 16 || event.size() != 8 || first > last ||
+      !rep_->cu_consume->AddSpan(cu, event, sequence, first, last)) {
+    rep_->SetStatus(Status::Corruption("CU consume span order"));
+    return status();
+  }
+  const uint64_t count = uint64_t(last) - first + 1;
+  rep_->props.num_entries += count;
+  rep_->props.num_deletions += count;
+  rep_->props.raw_key_size += count * 36;
+  return status();
+}
+
+bool BlockBasedTableBuilder::SupportsDirectConsume() const {
+  return rep_->cu_consume != nullptr;
+}
+
+void BlockBasedTableBuilder::AddOrdinary(const Slice& key,
+                                         const Slice& value) {
+  BlockBasedTableBuilder::Add(key, value);
+}
+
+namespace {
+class DeltaCuTableBuilder final : public BlockBasedTableBuilder {
+ public:
+  DeltaCuTableBuilder(const BlockBasedTableOptions& options,
+                      const TableBuilderOptions& builder_options,
+                      WritableFileWriter* file)
+      : BlockBasedTableBuilder(options, builder_options, file) {
+    InitializeCuConsume();
+  }
+  void Add(const Slice& key, const Slice& value) override { AddCu(key, value); }
+  void AddOrdinary(const Slice& key, const Slice& value) override {
+    BlockBasedTableBuilder::Add(key, value);
+  }
+  uint64_t EstimatedFileSize() const override { return EstimatedCuFileSize(); }
+};
+}  // namespace
+TableBuilder* NewDeltaCuTableBuilder(const BlockBasedTableOptions& options,
+                                     const TableBuilderOptions& builder_options,
+                                     WritableFileWriter* file) {
+  return new DeltaCuTableBuilder(options, builder_options, file);
+}
 void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
   Rep* r = rep_;
   assert(rep_->state != Rep::State::kClosed);
@@ -930,7 +1062,7 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
   ValueType value_type = ExtractValueType(key);
   if (IsValueType(value_type)) {
 #ifndef NDEBUG
-    if (r->props.num_entries > r->props.num_range_deletions) {
+    if (!r->last_key.empty()) {
       int cmp_result = r->internal_comparator.Compare(key, Slice(r->last_key));
       if (cmp_result <= 0) {
         ParsedInternalKey parsed_cur, parsed_last;
@@ -999,6 +1131,9 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
       }
     }
 
+    if (r->cu_consume && r->data_block.empty()) {
+      r->cu_data_block_first_key.assign(key.data(), key.size());
+    }
     r->data_block.AddWithLastKey(key, value, r->last_key);
     r->last_key.assign(key.data(), key.size());
     if (r->state == Rep::State::kBuffered) {
@@ -1043,6 +1178,13 @@ void BlockBasedTableBuilder::Flush() {
   assert(rep_->state != Rep::State::kClosed);
   if (!ok()) return;
   if (r->data_block.empty()) return;
+  const bool capture_cu_group = r->cu_consume &&
+                                r->state == Rep::State::kUnbuffered &&
+                                !r->IsParallelCompressionEnabled();
+  const std::string first_key = capture_cu_group
+                                    ? r->cu_data_block_first_key
+                                    : std::string();
+  const std::string last_key = capture_cu_group ? r->last_key : std::string();
   if (r->IsParallelCompressionEnabled() &&
       r->state == Rep::State::kUnbuffered) {
     r->data_block.Finish();
@@ -1055,6 +1197,10 @@ void BlockBasedTableBuilder::Flush() {
   } else {
     WriteBlock(&r->data_block, &r->pending_handle, BlockType::kData);
   }
+  if (capture_cu_group && ok()) {
+    r->RecordCuDataBlock(first_key, last_key, r->pending_handle);
+  }
+  r->cu_data_block_first_key.clear();
 }
 
 void BlockBasedTableBuilder::WriteBlock(BlockBuilder* block,
@@ -1387,6 +1533,11 @@ void BlockBasedTableBuilder::BGWorkWriteMaybeCompressedBlock() {
     r->props.data_size = r->get_offset();
     ++r->props.num_data_blocks;
 
+    if (r->cu_consume && block_rep->keys->Size() != 0) {
+      r->RecordCuDataBlock((*block_rep->keys)[0], block_rep->keys->Back(),
+                           r->pending_handle);
+    }
+
     if (block_rep->first_key_in_next_block == nullptr) {
       r->index_builder->AddIndexEntry(&(block_rep->keys->Back()), nullptr,
                                       r->pending_handle);
@@ -1435,7 +1586,6 @@ IOStatus BlockBasedTableBuilder::io_status() const {
 Status BlockBasedTableBuilder::InsertBlockInCacheHelper(
     const Slice& block_contents, const BlockHandle* handle,
     BlockType block_type) {
-
   Cache* block_cache = rep_->table_options.block_cache.get();
   Status s;
   auto helper =
@@ -1634,6 +1784,35 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
         !rep_->index_builder->seperator_is_key_plus_seq();
     rep_->props.index_value_is_delta_encoded =
         rep_->use_delta_encoding_for_index_values;
+    if (rep_->cu_consume && rep_->cu_consume->NumEntries() != 0 &&
+        !rep_->cu_data_block_groups.empty()) {
+      // Keep the root bounded independently of file size. When there are too
+      // many small groups, adjacent groups become one conservative CU range
+      // anchored at the first physical block.
+      constexpr size_t kMaxGroups = 64;
+      const size_t merge = std::max<size_t>(
+          1, (rep_->cu_data_block_groups.size() + kMaxGroups - 1) /
+                 kMaxGroups);
+      std::string encoded;
+      encoded.push_back(1);
+      const size_t count =
+          (rep_->cu_data_block_groups.size() + merge - 1) / merge;
+      PutVarint32(&encoded, static_cast<uint32_t>(count));
+      for (size_t begin = 0; begin < rep_->cu_data_block_groups.size();
+           begin += merge) {
+        const auto& first = rep_->cu_data_block_groups[begin];
+        const auto& last = rep_->cu_data_block_groups[
+            std::min(begin + merge, rep_->cu_data_block_groups.size()) - 1];
+        encoded.append(first.first_cu.data(), first.first_cu.size());
+        encoded.append(last.last_cu.data(), last.last_cu.size());
+        first.anchor.EncodeTo(&encoded);
+      }
+      constexpr const char* kCuDataBlockGroupsProperty =
+          "rocksdb.delta.cu.data.block.groups.v1";
+      rep_->props.user_collected_properties[kCuDataBlockGroupsProperty] =
+          encoded;
+      property_block_builder.Add(kCuDataBlockGroupsProperty, encoded);
+    }
     if (rep_->sampled_input_data_bytes > 0) {
       rep_->props.slow_compression_estimated_data_size = static_cast<uint64_t>(
           static_cast<double>(rep_->sampled_output_slow_data_bytes) /
@@ -1658,6 +1837,15 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
 
     // Add basic properties
     property_block_builder.AddTableProperty(rep_->props);
+    if (rep_->cu_consume && rep_->cu_consume->NumEntries()) {
+      std::string encoded;
+      rep_->cu_consume->root().EncodeTo(&encoded);
+      TEST_SYNC_POINT_CALLBACK("DeltaCuTableBuilder::ConsumeRoot:Encoded",
+                               &encoded);
+      rep_->props.user_collected_properties[DeltaCuConsumePages::kProperty] =
+          encoded;
+      property_block_builder.Add(DeltaCuConsumePages::kProperty, encoded);
+    }
 
     // Add use collected properties
     NotifyCollectTableCollectorsOnFinish(rep_->table_properties_collectors,
@@ -1735,9 +1923,12 @@ void BlockBasedTableBuilder::WriteFooter(BlockHandle& metaindex_block_handle,
   assert(ok());
 
   FooterBuilder footer;
-  footer.Build(kBlockBasedTableMagicNumber, r->table_options.format_version,
-               r->get_offset(), r->table_options.checksum,
-               metaindex_block_handle, index_block_handle);
+  const uint64_t magic = r->cu_consume && r->cu_consume->NumEntries()
+                             ? kDeltaCuConsumeTableMagicNumber
+                             : kBlockBasedTableMagicNumber;
+  footer.Build(magic, r->table_options.format_version, r->get_offset(),
+               r->table_options.checksum, metaindex_block_handle,
+               index_block_handle);
   IOStatus ios = r->file->Append(footer.GetSlice());
   if (ios.ok()) {
     r->set_offset(r->get_offset() + footer.GetSlice().size());
@@ -1866,8 +2057,14 @@ void BlockBasedTableBuilder::EnterUnbuffered() {
                                                r->get_offset());
       r->pc_rep->EmitBlock(block_rep);
     } else {
+      std::string first_key;
+      std::string last_key;
+      if (r->cu_consume && iter->Valid()) {
+        first_key = iter->key().ToString();
+      }
       for (; iter->Valid(); iter->Next()) {
         Slice key = iter->key();
+        if (r->cu_consume) last_key.assign(key.data(), key.size());
         if (r->filter_builder != nullptr) {
           size_t ts_sz =
               r->internal_comparator.user_comparator()->timestamp_size();
@@ -1876,6 +2073,9 @@ void BlockBasedTableBuilder::EnterUnbuffered() {
         r->index_builder->OnKeyAdded(key);
       }
       WriteBlock(Slice(data_block), &r->pending_handle, BlockType::kData);
+      if (ok() && r->cu_consume) {
+        r->RecordCuDataBlock(first_key, last_key, r->pending_handle);
+      }
       if (ok() && i + 1 < r->data_block_buffers.size()) {
         assert(next_block_iter != nullptr);
         Slice first_key_in_next_block = next_block_iter->key();
@@ -1883,8 +2083,9 @@ void BlockBasedTableBuilder::EnterUnbuffered() {
         Slice* first_key_in_next_block_ptr = &first_key_in_next_block;
 
         iter->SeekToLast();
-        std::string last_key = iter->key().ToString();
-        r->index_builder->AddIndexEntry(&last_key, first_key_in_next_block_ptr,
+        std::string buffered_last_key = iter->key().ToString();
+        r->index_builder->AddIndexEntry(&buffered_last_key,
+                                        first_key_in_next_block_ptr,
                                         r->pending_handle);
       }
     }
@@ -1922,6 +2123,38 @@ Status BlockBasedTableBuilder::Finish() {
     if (ok() && !empty_data_block) {
       r->index_builder->AddIndexEntry(
           &r->last_key, nullptr /* no next data block */, r->pending_handle);
+    }
+  }
+  if (r->cu_consume) r->FinishCuDataBlockGroup();
+
+  if (r->cu_consume && r->cu_consume->NumEntries()) {
+    r->cu_consume->FinishPage();
+    // The original compression workers have stopped above. Pages share the
+    // SST writer, compression dictionary, block checksum and block cache.
+    BlockBuilder page_block(1);
+    const InternalKey page_key(Slice(), 0, kTypeValue);
+    for (auto& buffer : r->cu_consume->buffers()) {
+      if (!ok()) break;
+      TEST_SYNC_POINT_CALLBACK("DeltaCuTableBuilder::ConsumePage:Encoded",
+                               &buffer.encoded);
+      page_block.Add(page_key.Encode(), buffer.encoded);
+      const uint64_t data_size = r->props.data_size;
+      const uint64_t data_blocks = r->props.num_data_blocks;
+      const Slice page_data = page_block.Finish();
+      if (r->IsParallelCompressionEnabled()) {
+        // These sequential tail blocks use the same write accounting as
+        // native compressed blocks, after all queued workers have stopped.
+        r->pc_rep->file_size_estimator.EmitBlock(page_data.size(),
+                                                 r->get_offset());
+        r->pc_rep->file_size_estimator.SetCurrBlockUncompSize(page_data.size());
+      }
+      WriteBlock(page_data, &buffer.page.handle, BlockType::kData);
+      // This is the separate consumption channel, not a native payload block.
+      r->props.data_size = data_size;
+      r->props.num_data_blocks = data_blocks;
+      if (ok()) r->cu_consume->Installed(buffer.page);
+      std::string().swap(buffer.encoded);
+      page_block.Reset();
     }
   }
 
@@ -1974,6 +2207,15 @@ bool BlockBasedTableBuilder::IsEmpty() const {
 }
 
 uint64_t BlockBasedTableBuilder::FileSize() const { return rep_->offset; }
+
+uint64_t BlockBasedTableBuilder::EstimatedCuFileSize() const {
+  const uint64_t pending_consume =
+      rep_->state != Rep::State::kClosed && rep_->cu_consume &&
+              rep_->cu_consume->NumEntries()
+          ? rep_->cu_consume->EstimatedEncodedSize()
+          : 0;
+  return BlockBasedTableBuilder::EstimatedFileSize() + pending_consume;
+}
 
 uint64_t BlockBasedTableBuilder::EstimatedFileSize() const {
   if (rep_->IsParallelCompressionEnabled()) {

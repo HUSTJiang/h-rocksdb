@@ -90,6 +90,19 @@ class BlobCountingIterator : public InternalIterator {
 
   Status status() const override { return status_; }
 
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans,
+      bool* found) const override {
+    return iter_->GetConsumeHistory(user_key, sequence, spans, found);
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    return iter_->GetLatestConsumeSequence(user_key, after, through, sequence,
+                                           found);
+  }
+
   bool PrepareValue() override {
     assert(Valid());
     return iter_->PrepareValue();

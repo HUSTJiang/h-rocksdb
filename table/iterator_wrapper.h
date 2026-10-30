@@ -70,6 +70,9 @@ class IteratorWrapperBase {
     assert(iter_);
     return iter_->status();
   }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const {
+    return iter_ != nullptr && iter_->GetCurrentConsumeSpan(span);
+  }
   bool PrepareValue() {
     assert(Valid());
     if (result_.value_prepared) {

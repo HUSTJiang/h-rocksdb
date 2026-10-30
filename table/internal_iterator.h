@@ -7,11 +7,13 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "db/dbformat.h"
 #include "file/readahead_file_info.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/iterator.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/status.h"
 #include "table/format.h"
 
@@ -192,6 +194,40 @@ class InternalIteratorBase : public Cleanable {
   // it cheap to check if the current key is a sentinel key. This should only be
   // used by MergingIterator and LevelIterator for now.
   virtual bool IsDeleteRangeSentinelKey() const { return false; }
+
+  // Optional exact Delta consumption history for the current source view.
+  // Generic iterators return false and retain the ordinary Delete stream.
+  virtual Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans, bool* found) const {
+    spans->clear();
+    *found = false;
+    return Status::OK();
+  }
+  virtual Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const {
+    std::vector<MemTableRep::ConsumeSpan> spans;
+    Status status = GetConsumeHistory(user_key, through, &spans, found);
+    if (!status.ok()) return status;
+    *found = false;
+    for (const auto& span : spans) {
+      if (span.sequence > after && span.sequence <= through &&
+          (!*found || span.sequence > *sequence)) {
+        *sequence = span.sequence;
+        *found = true;
+      }
+    }
+    return Status::OK();
+  }
+
+  // Optional source fact for the current exact consumption key. Unlike
+  // GetConsumeHistory this does not allocate or search by user key; wrappers
+  // may forward the span while the cursor is already positioned.
+  virtual bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const {
+    (void)span;
+    return false;
+  }
 
  protected:
   void SeekForPrevImpl(const Slice& target, const CompareInterface* cmp) {

@@ -163,6 +163,29 @@ class TableBuilder {
   // REQUIRES: Finish(), Abandon() have not been called
   virtual void Add(const Slice& key, const Slice& value) = 0;
 
+  // Optional direct Delta consume unit. Implementations that do not carry a
+  // consume region reject this path without changing ordinary Add semantics.
+  virtual Status AddConsumeSpan(const Slice& cu, const Slice& event,
+                                SequenceNumber sequence, uint32_t first,
+                                uint32_t last) {
+    (void)cu;
+    (void)event;
+    (void)sequence;
+    (void)first;
+    (void)last;
+    return Status::NotSupported("direct consume spans");
+  }
+
+  // Delta builders can retain exact point-consumption units without
+  // materializing one deletion entry per offset during compaction.
+  virtual bool SupportsDirectConsume() const { return false; }
+
+  // Preserve a logical point Delete in the ordinary data stream when a
+  // builder otherwise routes Delta consumption records to its side stream.
+  virtual void AddOrdinary(const Slice& key, const Slice& value) {
+    Add(key, value);
+  }
+
   // Return non-ok iff some error has been detected.
   virtual Status status() const = 0;
 

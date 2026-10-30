@@ -62,6 +62,44 @@ class CompactionMergingIterator : public InternalIterator {
 
   Status status() const override { return status_; }
 
+  Status GetConsumeHistory(
+      const Slice& user_key, SequenceNumber sequence,
+      std::vector<MemTableRep::ConsumeSpan>* spans,
+      bool* found) const override {
+    spans->clear();
+    *found = false;
+    for (const auto& child : children_) {
+      std::vector<MemTableRep::ConsumeSpan> child_spans;
+      bool child_found = false;
+      Status status = child.iter.iter()->GetConsumeHistory(
+          user_key, sequence, &child_spans, &child_found);
+      if (!status.ok()) return status;
+      *found |= child_found;
+      spans->insert(spans->end(), child_spans.begin(), child_spans.end());
+    }
+    return Status::OK();
+  }
+  Status GetLatestConsumeSequence(
+      const Slice& user_key, SequenceNumber after, SequenceNumber through,
+      SequenceNumber* sequence, bool* found) const override {
+    *found = false;
+    for (const auto& child : children_) {
+      SequenceNumber candidate = 0;
+      bool child_found = false;
+      Status status = child.iter.iter()->GetLatestConsumeSequence(
+          user_key, after, through, &candidate, &child_found);
+      if (!status.ok()) return status;
+      if (child_found && (!*found || candidate > *sequence)) {
+        *sequence = candidate;
+        *found = true;
+      }
+    }
+    return Status::OK();
+  }
+  bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
+    return current_ != nullptr && current_->iter.GetCurrentConsumeSpan(span);
+  }
+
   void SeekToFirst() override;
 
   void Seek(const Slice& target) override;

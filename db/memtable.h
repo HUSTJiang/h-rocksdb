@@ -36,6 +36,7 @@ namespace ROCKSDB_NAMESPACE {
 
 struct FlushJobInfo;
 class Mutex;
+template <bool Transient>
 class MemTableIterator;
 class MergeContext;
 class SystemClock;
@@ -203,6 +204,30 @@ class MemTable {
   //        those allocated in arena.
   InternalIterator* NewIterator(const ReadOptions& read_options, Arena* arena);
 
+  // Data-only iterator and exact Delta consume units used by direct flush.
+  InternalIterator* NewDataIterator(const ReadOptions& read_options,
+                                    Arena* arena);
+  bool GetConsumeSpans(std::vector<MemTableRep::ConsumeSpan>* spans) const {
+    return table_->GetConsumeSpans(spans);
+  }
+  Status GetConsumeHistory(const Slice& key, SequenceNumber sequence,
+                           std::vector<MemTableRep::ConsumeSpan>* spans,
+                           bool* found) const {
+    return table_->GetConsumeHistory(key, sequence, spans, found);
+  }
+  Status GetLatestConsumeSequence(const Slice& key, SequenceNumber after,
+                                  SequenceNumber through,
+                                  SequenceNumber* sequence,
+                                  bool* found) const {
+    return table_->GetLatestConsumeSequence(key, after, through, sequence,
+                                            found);
+  }
+  bool SupportsDirectConsume() const { return table_->SupportsDirectConsume(); }
+  bool IsConsumeOnly() const { return table_->IsConsumeOnly(); }
+  bool HasRangeDeletions() const {
+    return !is_range_del_table_empty_.load(std::memory_order_relaxed);
+  }
+
   // Returns an iterator that yields the range tombstones of the memtable.
   // The caller must ensure that the underlying MemTable remains live
   // while the returned iterator is live.
@@ -234,7 +259,13 @@ class MemTable {
              const Slice& value, const ProtectionInfoKVOS64* kv_prot_info,
              bool allow_concurrent = false,
              MemTablePostProcessInfo* post_process_info = nullptr,
-             void** hint = nullptr);
+             void** hint = nullptr, void* batch_context = nullptr);
+
+  void* BeginBatchContext(MemTableRep::BatchContext* storage,
+                          const SequenceNumber* original_sequence) {
+    return table_->BeginBatchContext(storage, original_sequence);
+  }
+  void EndBatchContext(void* context) { table_->EndBatchContext(context); }
 
   // Used to Get value associated with key or Get Merge Operands associated
   // with key.
@@ -535,6 +566,7 @@ class MemTable {
  private:
   enum FlushStateEnum { FLUSH_NOT_REQUESTED, FLUSH_REQUESTED, FLUSH_SCHEDULED };
 
+  template <bool Transient>
   friend class MemTableIterator;
   friend class MemTableBackwardIterator;
   friend class MemTableList;
