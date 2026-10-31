@@ -1988,13 +1988,25 @@ class MemTableInserter : public WriteBatch::Handler {
 
   bool IsDuplicateKeySeq(uint32_t column_family_id, const Slice& key) {
     assert(!write_after_commit_);
-    assert(rebuilding_trx_ != nullptr);
+    assert(rebuilding_trx_ != nullptr ||
+           (recovering_log_number_ != 0 && selected_skip_replay_));
     if (!dup_dectector_on_) {
       new (&duplicate_detector_) DuplicateDetector(db_);
       dup_dectector_on_ = true;
     }
     return reinterpret_cast<DuplicateDetector*>(&duplicate_detector_)
         ->IsDuplicateKeySeq(column_family_id, key, sequence_);
+  }
+
+  void AdvanceSkippedSequence(uint32_t column_family_id, const Slice& key) {
+    // Even an already-flushed CF participates in the original sub-batch
+    // boundaries. Otherwise replay assigns other CFs and commit markers the
+    // wrong sequences when a committed data batch contains duplicate keys.
+    const bool duplicate = seq_per_batch_ && recovering_log_number_ != 0 &&
+                           selected_ && selected_cf_ == column_family_id &&
+                           selected_skip_replay_ &&
+                           IsDuplicateKeySeq(column_family_id, key);
+    MaybeAdvanceSeq(duplicate);
   }
 
   const ProtectionInfoKVOC64* NextProtectionInfo() {
@@ -2222,7 +2234,7 @@ class MemTableInserter : public WriteBatch::Handler {
           MaybeAdvanceSeq(IsDuplicateKeySeq(column_family_id, key));
         }
       } else if (ret_status.ok()) {
-        MaybeAdvanceSeq(false /* batch_boundary */);
+        AdvanceSkippedSequence(column_family_id, key);
       }
       ROCKS_LOG_INFO(
           db_->immutable_db_options().info_log,
@@ -2455,7 +2467,7 @@ class MemTableInserter : public WriteBatch::Handler {
           MaybeAdvanceSeq(IsDuplicateKeySeq(column_family_id, key));
         }
       } else if (ret_status.ok()) {
-        MaybeAdvanceSeq(false /* batch_boundary */);
+        AdvanceSkippedSequence(column_family_id, key);
       }
       if (UNLIKELY(ret_status.IsTryAgain())) {
         DecrementProtectionInfoIdxForTryAgain();
@@ -2520,7 +2532,7 @@ class MemTableInserter : public WriteBatch::Handler {
           MaybeAdvanceSeq(IsDuplicateKeySeq(column_family_id, key));
         }
       } else if (ret_status.ok()) {
-        MaybeAdvanceSeq(false /* batch_boundary */);
+        AdvanceSkippedSequence(column_family_id, key);
       }
       if (UNLIKELY(ret_status.IsTryAgain())) {
         DecrementProtectionInfoIdxForTryAgain();
@@ -2580,7 +2592,7 @@ class MemTableInserter : public WriteBatch::Handler {
           MaybeAdvanceSeq(IsDuplicateKeySeq(column_family_id, begin_key));
         }
       } else if (ret_status.ok()) {
-        MaybeAdvanceSeq(false /* batch_boundary */);
+        AdvanceSkippedSequence(column_family_id, begin_key);
       }
       if (UNLIKELY(ret_status.IsTryAgain())) {
         DecrementProtectionInfoIdxForTryAgain();
@@ -2671,7 +2683,7 @@ class MemTableInserter : public WriteBatch::Handler {
           MaybeAdvanceSeq(IsDuplicateKeySeq(column_family_id, key));
         }
       } else if (ret_status.ok()) {
-        MaybeAdvanceSeq(false /* batch_boundary */);
+        AdvanceSkippedSequence(column_family_id, key);
       }
       if (UNLIKELY(ret_status.IsTryAgain())) {
         DecrementProtectionInfoIdxForTryAgain();

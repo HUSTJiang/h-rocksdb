@@ -34,6 +34,9 @@ class DuplicateDetector {
       keys_.clear();
       InitWithComp(cf);
       keys_[cf].insert(key);
+      // The caller advances the sequence after this duplicate. Retain the
+      // first key of that new sub-batch across the next detector call.
+      batch_seq_ = seq + 1;
       return true;
     }
     return false;

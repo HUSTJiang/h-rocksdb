@@ -160,16 +160,30 @@ class MergingIterator : public InternalIterator {
       const Slice& user_key, SequenceNumber after, SequenceNumber through,
       SequenceNumber* sequence, bool* found) const override {
     *found = false;
-    for (const auto& child : children_) {
+    auto query_child = [&](size_t index) {
       SequenceNumber candidate = 0;
       bool child_found = false;
-      Status status = child.iter.iter()->GetLatestConsumeSequence(
+      Status status = children_[index].iter.iter()->GetLatestConsumeSequence(
           user_key, after, through, &candidate, &child_found);
       if (!status.ok()) return status;
       if (child_found && (!*found || candidate > *sequence)) {
         *sequence = candidate;
         *found = true;
+        latest_consume_child_ = index;
       }
+      return Status::OK();
+    };
+    const size_t hinted = latest_consume_child_;
+    if (hinted < children_.size()) {
+      Status status = query_child(hinted);
+      if (!status.ok()) return status;
+      if (*found && *sequence == through) return Status::OK();
+    }
+    for (size_t index = 0; index < children_.size(); ++index) {
+      if (index == hinted) continue;
+      Status status = query_child(index);
+      if (!status.ok()) return status;
+      if (*found && *sequence == through) return Status::OK();
     }
     return Status::OK();
   }
@@ -664,6 +678,10 @@ class MergingIterator : public InternalIterator {
   IteratorWrapper* current_;
   // If any of the children have non-ok status, this is one of them.
   Status status_;
+  // Source that most recently supplied the maximum consume sequence. This is
+  // only a query-order hint; every non-terminal query still checks all other
+  // children and therefore remains correct across source publication changes.
+  mutable size_t latest_consume_child_ = SIZE_MAX;
   // Invariant: min heap property is maintained (parent is always <= child).
   // This holds by using only BinaryHeap APIs to modify heap. One
   // exception is to modify heap top item directly (by caller iter->Next()), and

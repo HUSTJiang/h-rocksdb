@@ -83,16 +83,30 @@ class CompactionMergingIterator : public InternalIterator {
       const Slice& user_key, SequenceNumber after, SequenceNumber through,
       SequenceNumber* sequence, bool* found) const override {
     *found = false;
-    for (const auto& child : children_) {
+    auto query_child = [&](size_t index) {
       SequenceNumber candidate = 0;
       bool child_found = false;
-      Status status = child.iter.iter()->GetLatestConsumeSequence(
+      Status status = children_[index].iter.iter()->GetLatestConsumeSequence(
           user_key, after, through, &candidate, &child_found);
       if (!status.ok()) return status;
       if (child_found && (!*found || candidate > *sequence)) {
         *sequence = candidate;
         *found = true;
+        latest_consume_child_ = index;
       }
+      return Status::OK();
+    };
+    const size_t hinted = latest_consume_child_;
+    if (hinted < children_.size()) {
+      Status status = query_child(hinted);
+      if (!status.ok()) return status;
+      if (*found && *sequence == through) return Status::OK();
+    }
+    for (size_t index = 0; index < children_.size(); ++index) {
+      if (index == hinted) continue;
+      Status status = query_child(index);
+      if (!status.ok()) return status;
+      if (*found && *sequence == through) return Status::OK();
     }
     return Status::OK();
   }
@@ -246,6 +260,9 @@ class CompactionMergingIterator : public InternalIterator {
   HeapItem* current_;
   // If any of the children have non-ok status, this is one of them.
   Status status_;
+  // Query-order hint only; all non-terminal queries still inspect every
+  // source, so publication changes cannot affect the result.
+  mutable size_t latest_consume_child_ = SIZE_MAX;
   CompactionMinHeap minHeap_;
   PinnedIteratorsManager* pinned_iters_mgr_;
   // Process a child that is not in the min heap.

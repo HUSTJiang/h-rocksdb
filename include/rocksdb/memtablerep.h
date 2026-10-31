@@ -72,6 +72,10 @@ class MemTableRep {
     SequenceNumber sequence = 0;
     uint32_t first = 0;
     uint32_t last = 0;
+    // The source proved that this span is the complete exact coverage unit
+    // represented by its consume page. Compaction may use it to seek over
+    // older point records only when the remaining lifecycle proof holds.
+    bool exact_coverage = false;
   };
 
   // KeyComparator provides a means to compare keys, which are internal keys

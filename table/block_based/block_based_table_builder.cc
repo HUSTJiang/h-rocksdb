@@ -1025,6 +1025,10 @@ Status BlockBasedTableBuilder::AddConsumeSpan(const Slice& cu,
   return status();
 }
 
+void BlockBasedTableBuilder::ObserveDeltaDataKey(const Slice& user_key) {
+  if (rep_->cu_consume) rep_->cu_consume->ObserveDataKey(user_key);
+}
+
 bool BlockBasedTableBuilder::SupportsDirectConsume() const {
   return rep_->cu_consume != nullptr;
 }

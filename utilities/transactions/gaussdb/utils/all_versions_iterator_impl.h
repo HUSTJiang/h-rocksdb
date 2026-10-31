@@ -88,15 +88,6 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
     uint64_t publish_id = 0;
     bool valid = false;
   };
-  struct ConsumeSpanHint {
-    std::array<char, 16> cu{};
-    std::array<char, 8> event{};
-    SequenceNumber sequence = 0;
-    uint32_t first = 0;
-    uint32_t last = 0;
-    bool valid = false;
-  };
-
   void FindValid() override;
   void ClearBeforeSeek() override;
   void KeepLastValidKey(const ParsedInternalKey& key, const Xid& xid);
@@ -126,10 +117,7 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
   // remains iterator-local and never records in-flight transaction state.
   std::array<VersionSpan, 8> version_spans_{};
   size_t next_version_span_ = 0;
-  // A direct consume span encountered by the ordered source iterator also
-  // covers later keys in its interval. Reusing it avoids one exact history
-  // lookup per Put while retaining the source iterator's Version lifetime.
-  ConsumeSpanHint consume_span_hint_;
+
 };
 
 // Reuse the exact same version algorithm, selected once by CF identity. No

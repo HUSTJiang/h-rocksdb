@@ -94,6 +94,8 @@ class SequenceIterWrapper : public InternalIterator {
 
 class CompactionIterator {
  public:
+  using DeltaMemtableReclaimPredicate = bool (*)(
+      void* context, const Slice& user_key, SequenceNumber data_sequence);
   // A wrapper around Compaction. Has a much smaller interface, only what
   // CompactionIterator uses. Tests can override it.
   class CompactionProxy {
@@ -251,6 +253,15 @@ class CompactionIterator {
   // still decide whether a deletion and its hidden payload are obsolete.
   void SetNoOlderDataForReclaim() { no_older_data_for_reclaim_ = true; }
 
+  // Flush-only Delta projection. The predicate is installed only when the
+  // caller has a complete consume/snapshot proof; generic compaction leaves it
+  // unset. A matching value is discarded before merge/version processing.
+  void SetDeltaMemtableReclaimPredicate(
+      void* context, DeltaMemtableReclaimPredicate predicate) {
+    delta_reclaim_context_ = context;
+    delta_reclaim_predicate_ = predicate;
+  }
+
   void ResetRecordCounts();
 
   // Seek to the beginning of the compaction iterator output.
@@ -299,11 +310,30 @@ class CompactionIterator {
     return input_.GetCurrentConsumeSpan(span);
   }
 
+  // Return the exact consume span represented by the current output once.
+  // Delta compaction uses this to preserve a span after seeking over its old
+  // point versions. Generic iterators never set this state.
+  bool GetDeltaConsumeSpanForOutput(MemTableRep::ConsumeSpan* span) {
+    if (!delta_consume_output_span_valid_ ||
+        delta_consume_output_span_reported_ || span == nullptr) {
+      return false;
+    }
+    *span = delta_consume_output_span_;
+    delta_consume_output_span_reported_ = true;
+    return true;
+  }
+
   bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
 
  private:
   // Processes the input stream to find the next output
   void NextFromInput();
+
+  // Schedule a seek over a complete Delta consume page. The caller must have
+  // already established the snapshot/transaction proof for the current
+  // deletion. The seek is performed by AdvanceInputIter so the current output
+  // remains visible to the builder.
+  bool MaybeScheduleDeltaConsumeSkip(bool first_version);
 
   // Do final preparations before presenting the output to the callee.
   void PrepareOutput();
@@ -559,7 +589,15 @@ class CompactionIterator {
   // than this, it will be output to penultimate level
   const SequenceNumber preclude_last_level_min_seqno_ = kMaxSequenceNumber;
 
-  void AdvanceInputIter() { input_.Next(); }
+  void AdvanceInputIter() {
+    if (delta_consume_skip_pending_) {
+      input_.Seek(delta_consume_skip_target_);
+      delta_consume_skip_pending_ = false;
+      delta_consume_skip_target_.clear();
+    } else {
+      input_.Next();
+    }
+  }
 
   void SkipUntil(const Slice& skip_until) { input_.Seek(skip_until); }
 
@@ -576,6 +614,16 @@ class CompactionIterator {
   // Stores whether the current compaction iterator output
   // is a range tombstone start key.
   bool is_range_del_{false};
+
+  // A pending target is consumed by the next input advance. Keeping it local
+  // to this iterator avoids any cross-file or cross-batch cache.
+  bool delta_consume_skip_pending_ = false;
+  std::string delta_consume_skip_target_;
+  MemTableRep::ConsumeSpan delta_consume_output_span_;
+  bool delta_consume_output_span_valid_ = false;
+  bool delta_consume_output_span_reported_ = false;
+  void* delta_reclaim_context_ = nullptr;
+  DeltaMemtableReclaimPredicate delta_reclaim_predicate_ = nullptr;
 };
 
 inline bool CompactionIterator::DefinitelyInSnapshot(SequenceNumber seq,

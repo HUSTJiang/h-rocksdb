@@ -186,6 +186,10 @@ class DeltaCuConsumePagesBuilder {
   bool Add(const Slice& key);
   bool AddSpan(const Slice& cu, const Slice& event, SequenceNumber sequence,
                uint32_t first, uint32_t last);
+  // Observe native data keys while the matching Delta table is built. An
+  // exact consume page remains eligible only when no unconsumed event falls
+  // inside its CU/offset envelope.
+  void ObserveDataKey(const Slice& user_key);
   uint64_t NumEntries() const { return count_; }
   uint64_t EstimatedEncodedSize() const;
   void FinishPage();
@@ -198,6 +202,7 @@ class DeltaCuConsumePagesBuilder {
   std::unique_ptr<DeltaCuConsume> current_;
   std::array<char, 36> first_;
   std::vector<Buffer> buffers_;
+  bool current_coverage_valid_ = true;
   uint64_t count_ = 0, buffered_bytes_ = 0;
 };
 

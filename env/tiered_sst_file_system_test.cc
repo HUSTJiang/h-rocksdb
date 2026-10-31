@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <random>
+#include <set>
 #include <thread>
+#include <tuple>
 
 #include "db/db_impl/db_impl.h"
 #include "db/memtable.h"
@@ -1993,6 +1997,10 @@ class DeltaLifecycleTest : public TieredSstTest {
   }
   void ExerciseConcurrentCopyMergeCheckpoint(bool binary);
   void ExerciseThreeMergeShapes();
+  void ExerciseUpperLayerCleanupContract();
+  void ExerciseUpperLayerDifferential(uint64_t seed,
+                                     TxnDBKeepMinLogPolicy policy);
+  void ExerciseUnindexedDuplicateBatch();
   void ExerciseSpanSavepoint();
   bool cu_index_ = false;
   void MeasureLifecycle(bool profile, uint64_t budget, const char* mode) {
@@ -2835,8 +2843,631 @@ TEST_F(DeltaLifecycleTest, CuIndexThreeMergeShapesAndOldSnapshot) {
   cu_index_ = true;
   ASSERT_NO_FATAL_FAILURE(ExerciseThreeMergeShapes());
 }
+
+void DeltaLifecycleTest::ExerciseUpperLayerCleanupContract() {
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  std::map<std::string, std::string> original;
+  std::vector<std::string> holes;
+  uint64_t cu = 401;
+  // These are actual row counts, not CU capacities. Two transactions append
+  // to each CU, starting at a nonzero offset and leaving allocation holes.
+  for (uint32_t count : {1U, 17U, 255U, 258U, 513U}) {
+    for (uint32_t part = 0; part < 2; ++part) {
+      auto writer = NewTxn(false, 8, true);
+      const uint32_t begin = part == 0 ? 0 : count / 2;
+      const uint32_t end = part == 0 ? count / 2 : count;
+      for (uint32_t row = begin; row < end; ++row) {
+        const uint32_t offset = 13 + row;
+        if (row % 11 == 3) {
+          holes.push_back(DeltaBinaryKeyForTest(cu, offset));
+          continue;
+        }
+        for (uint64_t event : {1U, 7U, 19U}) {
+          if (event != 1 && row % 13 != 0) continue;
+          auto key = DeltaBinaryKeyForTest(cu, offset, event);
+          auto value = std::to_string(cu) + "/" + std::to_string(offset) +
+                       "/" + std::to_string(event);
+          original.emplace(key, value);
+          ASSERT_OK(writer->PutUnlock(handles_[2], key, value));
+          ASSERT_OK(writer->PutUnlock(handles_[1], key, "index"));
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+    }
+    ++cu;
+  }
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  const Snapshot* retained = engine_->GetSnapshot();
+  auto release_snapshot = MakeScopeGuard([&] {
+    if (retained) engine_->ReleaseSnapshot(retained);
+  });
+  std::map<std::string, std::string> survivors = original;
+  auto cleanup = NewTxn(false, 8, true);
+  // Published but rolled-back cleanup must not become a coverage proof.
+  const auto rolled_back_key = original.begin()->first;
+  cleanup->SetSavePoint();
+  ASSERT_OK(cleanup->Delete(handles_[2], rolled_back_key));
+  ASSERT_OK(cleanup->FlushWriteBufferToDB());
+  ASSERT_OK(cleanup->RollbackToSavePoint());
+  size_t ordinal = 0;
+  for (const auto& kv : original) {
+    ++ordinal;
+    // Leave both ordinary records and other events at the same offset alive.
+    if (kv.first == rolled_back_key || ordinal % 3 == 0 ||
+        kv.first.back() == 19) {
+      continue;
+    }
+    ASSERT_OK(cleanup->Delete(handles_[2], kv.first));
+    survivors.erase(kv.first);
+    if (ordinal % 17 == 0) {
+      ASSERT_OK(cleanup->PutUnlock(handles_[3], "desc", "merged subset"));
+      ASSERT_OK(cleanup->FlushWriteBufferToDB());
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  auto check = [&](bool check_old_snapshot) {
+    auto reader = NewTxn(false, 8, true);
+    ReadOptions read;
+    read.xmin = oldest_;
+    read.snapshot_csn = next_csn_;
+    ReadOptions old;
+    old.snapshot = retained;
+    std::string value;
+    for (const auto& kv : original) {
+      auto status = reader->Get(read, handles_[2], kv.first, &value);
+      if (survivors.count(kv.first)) {
+        ASSERT_OK(status);
+        ASSERT_EQ(kv.second, value);
+      } else {
+        ASSERT_TRUE(status.IsNotFound()) << status.ToString();
+      }
+      ASSERT_OK(reader->Get(read, handles_[1], kv.first, &value));
+      ASSERT_EQ("index", value);
+      if (check_old_snapshot) {
+        ASSERT_OK(engine_->GetRootDB()->Get(old, handles_[2], kv.first,
+                                            &value));
+        ASSERT_EQ(kv.second, value);
+      }
+    }
+    for (const auto& key : holes) {
+      ASSERT_TRUE(reader->Get(read, handles_[2], key, &value).IsNotFound());
+    }
+    ASSERT_OK(reader->Rollback());
+  };
+  ASSERT_NO_FATAL_FAILURE(check(true));  // SST data plus RAM cleanup.
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ASSERT_NO_FATAL_FAILURE(check(true));
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(check(true));
+  engine_->ReleaseSnapshot(retained);
+  retained = nullptr;
+  uint64_t redo = 1;
+  ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  ASSERT_NO_FATAL_FAILURE(check(false));
+}
+
+TEST_F(DeltaLifecycleTest, NativeDeleteUpperLayerPartialCuCleanupContract) {
+  ASSERT_NO_FATAL_FAILURE(ExerciseUpperLayerCleanupContract());
+}
+
+TEST_F(DeltaLifecycleTest, CuIndexUpperLayerPartialCuCleanupContract) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExerciseUpperLayerCleanupContract());
+}
+
+void DeltaLifecycleTest::ExerciseUnindexedDuplicateBatch() {
+  options_.disable_auto_compactions = false;
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    SCOPED_TRACE("mode=" + std::to_string(mode));
+    auto tx = NewTxn(false, 8, true);
+    const auto key = DeltaBinaryKeyForTest(800 + mode, 255, 7);
+    const auto other = DeltaBinaryKeyForTest(800 + mode, 256, 7);
+    ASSERT_OK(tx->PutUnlock(handles_[2], key, "first"));
+    ASSERT_OK(tx->PutUnlock(handles_[1], key, "index"));
+    ASSERT_OK(tx->PutUnlock(handles_[2], other, "neighbor"));
+    ASSERT_OK(tx->PutUnlock(handles_[2], key, "second"));
+    ASSERT_OK(tx->Delete(handles_[2], key));
+    if (mode == 2) tx->EnableIndexing();
+    ASSERT_OK(tx->PutUnlock(handles_[2], key, "final"));
+    if (mode == 0) {
+      ASSERT_OK(tx->FlushWriteBufferToDB());
+      ASSERT_OK(tx->Prepare());
+    }
+    ASSERT_OK(tx->CommitWithCsn(next_csn_++));
+  }
+  auto check = [&] {
+    auto reader = NewTxn();
+    ReadOptions read;
+    read.xmin = oldest_;
+    read.snapshot_csn = next_csn_;
+    std::string value;
+    for (unsigned mode = 0; mode < 3; ++mode) {
+      const auto key = DeltaBinaryKeyForTest(800 + mode, 255, 7);
+      const auto other = DeltaBinaryKeyForTest(800 + mode, 256, 7);
+      ASSERT_OK(reader->Get(read, handles_[2], key, &value));
+      ASSERT_EQ("final", value);
+      ASSERT_OK(reader->Get(read, handles_[2], other, &value));
+      ASSERT_EQ("neighbor", value);
+      ASSERT_OK(reader->Get(read, handles_[1], key, &value));
+      ASSERT_EQ("index", value);
+    }
+    ASSERT_OK(reader->Rollback());
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  CompactRangeOptions compact;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(check());
+  CloseEngine();
+  ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+
+TEST_F(DeltaLifecycleTest, NativeUnindexedDuplicateBatchFlushAndDirectCommit) {
+  ASSERT_NO_FATAL_FAILURE(ExerciseUnindexedDuplicateBatch());
+}
+
+TEST_F(DeltaLifecycleTest, CuIndexUnindexedDuplicateBatchFlushAndDirectCommit) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(ExerciseUnindexedDuplicateBatch());
+}
+
+void DeltaLifecycleTest::ExerciseUpperLayerDifferential(
+    uint64_t seed, TxnDBKeepMinLogPolicy policy) {
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  std::mt19937_64 random(seed);
+  options_.disable_auto_compactions = false;
+  ASSERT_NO_FATAL_FAILURE(OpenEngine(true, 64U << 20, policy));
+  struct DifferentialSide {
+    std::string path;
+    Options options;
+    std::vector<ColumnFamilyDescriptor> descriptors;
+    std::vector<ColumnFamilyHandle*> handles;
+    std::unique_ptr<TransactionDB> db;
+    void Close() {
+      for (auto* handle : handles) delete handle;
+      handles.clear();
+      db.reset();
+    }
+    ~DifferentialSide() { Close(); }
+  } sides[2];
+  sides[0].path = path_;
+  sides[0].options = engine_options_;
+  sides[0].descriptors = descriptors_;
+  sides[0].handles.swap(handles_);
+  sides[0].db = std::move(engine_);
+  sides[1].path = path_ + "_cu_differential";
+  sides[1].options = engine_options_;
+  sides[1].descriptors = descriptors_;
+  sides[1].descriptors[2].options.memtable_factory =
+      std::make_shared<DeltaCuMemTableFactory>();
+  sides[1].descriptors[2].options.cf_paths = {{sides[1].path + "/delta", 0}};
+  for (const auto& prefix :
+       {std::string(), root_ + "/local", root_ + "/remote"}) {
+    std::filesystem::create_directories(prefix + sides[1].path);
+  }
+  auto open = [&](DifferentialSide& side) {
+    TransactionDB* raw = nullptr;
+    ASSERT_OK(TransactionDB::Open(side.options, transaction_options_, side.path,
+                                  side.descriptors, &side.handles, &raw));
+    side.db.reset(raw);
+  };
+  ASSERT_NO_FATAL_FAILURE(open(sides[1]));
+  struct TxState {
+    uint64_t xid, csn = 0;
+    bool aborted = false;
+  };
+  struct Operation {
+    unsigned cf;
+    std::string key, value;
+    size_t transaction;
+    bool deletion, valid = true, published = false;
+  };
+  struct Pair {
+    size_t id;
+    std::unique_ptr<Transaction> tx[2];
+    std::vector<size_t> operations;
+  };
+  std::vector<TxState> states;
+  std::vector<Operation> history;
+  std::set<std::string> keys, prefixes;
+  // Several namespaces, CUs, event streams, page edges and non-full CUs.
+  for (uint64_t cu = 100; cu < 106; ++cu) {
+    for (uint32_t offset : {0U, 1U, 2U, 7U, 17U, 127U, 128U, 254U, 255U, 256U,
+                            257U, 511U, 512U, 1023U, 4095U, 59999U}) {
+      for (uint64_t event : {1U, 3U, 17U}) {
+        auto key = DeltaBinaryKeyForTest(cu, offset, event);
+        key[3] = static_cast<char>(1 + cu % 2);
+        key[7] = static_cast<char>(2 + cu % 3);
+        keys.insert(key);
+        prefixes.insert(key.substr(0, 16));
+      }
+    }
+  }
+  const std::vector<std::string> universe(keys.begin(), keys.end());
+  const std::vector<std::string> cu_prefixes(prefixes.begin(), prefixes.end());
+  auto begin = [&](Pair& pair, int64_t threshold = 0) {
+    pair.id = states.size();
+    states.push_back({next_xid_++});
+    TransactionOptions options;
+    options.write_batch_flush_threshold = threshold;
+    WriteOptions write;
+    write.protection_bytes_per_key = 8;
+    for (unsigned side = 0; side < 2; ++side) {
+      pair.tx[side].reset(sides[side].db->BeginTransaction(write, options));
+      ASSERT_NE(nullptr, pair.tx[side]);
+      ASSERT_OK(pair.tx[side]->SetName(std::to_string(states[pair.id].xid)));
+      pair.tx[side]->DisableIndexing();
+      pair.tx[side]->SetSnapshot();
+    }
+  };
+  auto write = [&](Pair& pair, unsigned cf, const std::string& key,
+                   bool deletion) {
+    std::string value = std::to_string(states[pair.id].xid) + ":" +
+                        std::to_string(history.size()) + ":";
+    value.append(1 + random() % 513, static_cast<char>('a' + random() % 26));
+    for (unsigned side = 0; side < 2; ++side) {
+      auto s = deletion ? pair.tx[side]->Delete(sides[side].handles[cf], key)
+                        : pair.tx[side]->PutUnlock(sides[side].handles[cf], key,
+                                                   value);
+      ASSERT_OK(s) << "side=" << side << " operation=" << history.size();
+    }
+    pair.operations.push_back(history.size());
+    history.push_back({cf, key, value, pair.id, deletion});
+    keys.insert(key);
+  };
+  auto publish = [&](Pair& pair) {
+    for (auto& tx : pair.tx) {
+      ASSERT_OK(tx->FlushWriteBufferToDB());
+    }
+    for (auto index : pair.operations) history[index].published = true;
+  };
+  auto finish = [&](Pair& pair, bool commit) {
+    if (commit) {
+      ASSERT_NO_FATAL_FAILURE(publish(pair));
+      const auto csn = next_csn_++;
+      for (auto& tx : pair.tx) {
+        ASSERT_OK(tx->Prepare());
+        ASSERT_OK(tx->CommitWithCsn(csn));
+      }
+      states[pair.id].csn = csn;
+    } else {
+      for (auto& tx : pair.tx) {
+        ASSERT_OK(tx->Rollback());
+      }
+      states[pair.id].aborted = true;
+    }
+    for (auto& tx : pair.tx) tx.reset();
+  };
+  using Model = std::map<std::pair<unsigned, std::string>, std::string>;
+  auto model = [&](uint64_t cutoff) {
+    Model result;
+    for (const auto& op : history) {
+      const auto& state = states[op.transaction];
+      if (!op.valid || !op.published || state.aborted || state.csn == 0 ||
+          state.csn >= cutoff)
+        continue;
+      const auto key = std::make_pair(op.cf, op.key);
+      if (op.deletion)
+        result.erase(key);
+      else
+        result[key] = op.value;
+    }
+    return result;
+  };
+  Pair initial;
+  ASSERT_NO_FATAL_FAILURE(begin(initial));
+  for (size_t i = 0; i < universe.size(); ++i) {
+    if (i % 5 == 0) continue;
+    for (unsigned cf = 1; cf <= 3; ++cf) {
+      ASSERT_NO_FATAL_FAILURE(write(initial, cf, universe[i], false));
+    }
+    if (i % 23 == 0) {
+      ASSERT_NO_FATAL_FAILURE(publish(initial));
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(finish(initial, true));
+  const auto initial_csn = next_csn_;
+  const Snapshot* pinned[2] = {sides[0].db->GetSnapshot(),
+                               sides[1].db->GetSnapshot()};
+  auto release = MakeScopeGuard([&] {
+    for (unsigned side = 0; side < 2; ++side)
+      if (pinned[side]) sides[side].db->ReleaseSnapshot(pinned[side]);
+  });
+  auto check_reads = [&] {
+    const auto current = model(next_csn_);
+    const auto old = model(initial_csn);
+    Pair reader;
+    ASSERT_NO_FATAL_FAILURE(begin(reader));
+    for (unsigned side = 0; side < 2; ++side) {
+      SCOPED_TRACE("side=" + std::to_string(side));
+      for (unsigned cf = 1; cf <= 3; ++cf) {
+        for (const auto& key : keys) {
+          for (bool historic : {false, true}) {
+            ReadOptions read;
+            read.xmin = oldest_;
+            read.snapshot_csn = historic ? initial_csn : next_csn_;
+            std::string value;
+            auto s = reader.tx[side]->Get(read, sides[side].handles[cf], key,
+                                          &value);
+            const auto& expected = historic ? old : current;
+            auto entry = expected.find({cf, key});
+            if (entry == expected.end()) {
+              ASSERT_TRUE(s.IsNotFound()) << s.ToString();
+            } else {
+              ASSERT_OK(s);
+              ASSERT_EQ(entry->second, value);
+            }
+          }
+          if (pinned[side]) {
+            ReadOptions read;
+            read.snapshot = pinned[side];
+            std::string value;
+            auto s = sides[side].db->GetRootDB()->Get(
+                read, sides[side].handles[cf], key, &value);
+            auto entry = old.find({cf, key});
+            if (entry == old.end()) {
+              ASSERT_TRUE(s.IsNotFound()) << s.ToString();
+            } else {
+              ASSERT_OK(s);
+              ASSERT_EQ(entry->second, value);
+            }
+          }
+        }
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(finish(reader, false));
+  };
+  // Independent version oracle: only submitted/published operations and their
+  // transaction outcomes. No CU/span/sequence implementation is consulted.
+  using Row = std::tuple<std::string, std::string, uint64_t, SequenceType,
+                         uint64_t, SequenceType>;
+  auto expected_versions = [&](const std::string& prefix) {
+    std::map<std::string, std::vector<size_t>> per_key;
+    for (size_t i = 0; i < history.size(); ++i) {
+      const auto& op = history[i];
+      if (op.cf == 2 && op.valid && op.published &&
+          !states[op.transaction].aborted &&
+          (prefix.empty() || op.key.compare(0, prefix.size(), prefix) == 0))
+        per_key[op.key].push_back(i);
+    }
+    std::vector<Row> result;
+    for (const auto& item : per_key) {
+      const TxState* consumed = nullptr;
+      for (auto it = item.second.rbegin(); it != item.second.rend(); ++it) {
+        const auto& op = history[*it];
+        const auto& tx = states[op.transaction];
+        // A version is closed by its first subsequent non-aborted deletion,
+        // not by an unrelated later consume after another version was written.
+        if (op.deletion) {
+          consumed = &tx;
+          continue;
+        }
+        result.emplace_back(
+            op.key, op.value, tx.csn ? tx.csn : tx.xid,
+            tx.csn ? SequenceType::CSN : SequenceType::XID,
+            consumed ? (consumed->csn ? consumed->csn : consumed->xid)
+                     : COMMITSEQNO_INVALID,
+            !consumed       ? SequenceType::UNKNOWN
+            : consumed->csn ? SequenceType::CSN
+                            : SequenceType::XID);
+      }
+    }
+    return result;
+  };
+  auto check_versions = [&](const std::string& prefix,
+                            std::vector<std::string>* cleanable) {
+    const auto expected = expected_versions(prefix);
+    std::vector<Row> got[2];
+    Pair owner;
+    ASSERT_NO_FATAL_FAILURE(begin(owner));
+    std::string upper = prefix;
+    if (!upper.empty()) ++upper.back();
+    Slice lower_slice(prefix), upper_slice(upper);
+    for (unsigned side = 0; side < 2; ++side) {
+      ReadOptions read;
+      read.xmin = oldest_;
+      read.snapshot_csn = next_csn_;
+      read.readahead_size = 0;
+      read.prefix_same_as_start = read.auto_prefix_mode = true;
+      if (!prefix.empty()) {
+        read.iterate_lower_bound = &lower_slice;
+        read.iterate_upper_bound = &upper_slice;
+      }
+      std::unique_ptr<AllVersionsIterator> it(
+          sides[side].db->GetAllVersionsForDelta(read, sides[side].handles[2]));
+      ASSERT_NE(nullptr, it);
+      owner.tx[side]->RegisterAllversionIterator(it.get());
+      // Reseeking the same iterator must invalidate all version/span caches.
+      for (unsigned pass = 0; pass < 2; ++pass) {
+        got[side].clear();
+        it->SeekToFirst();
+        while (it->Valid()) {
+          const auto e = it->Entry();
+          got[side].emplace_back(e.key.ToString(), e.value.ToString(), e.xmin,
+                                 e.xmin_type, e.xmax, e.xmax_type);
+          it->Next();
+        }
+        ASSERT_OK(it->status());
+        ASSERT_EQ(expected.size(), got[side].size()) << "side=" << side;
+        for (size_t i = 0; i < expected.size(); ++i) {
+          SCOPED_TRACE("version=" + std::to_string(i));
+          ASSERT_EQ(expected[i], got[side][i]) << "side=" << side;
+        }
+      }
+    }
+    ASSERT_EQ(got[0], got[1]);
+    if (cleanable) {
+      std::set<std::string> seen;
+      for (const auto& row : got[0]) {
+        if (std::get<3>(row) == SequenceType::CSN &&
+            std::get<5>(row) == SequenceType::UNKNOWN &&
+            seen.insert(std::get<0>(row)).second)
+          cleanable->push_back(std::get<0>(row));
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(finish(owner, false));
+  };
+  auto storage_step = [&](bool compact) {
+    for (auto& side : sides) {
+      ASSERT_OK(side.db->Flush(FlushOptions(), side.handles[2]));
+      if (compact) {
+        CompactRangeOptions options;
+        options.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+        ASSERT_OK(
+            side.db->CompactRange(options, side.handles[2], nullptr, nullptr));
+      }
+    }
+  };
+  for (unsigned round = 0; round < 48; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    Pair tx;
+    ASSERT_NO_FATAL_FAILURE(begin(tx, round % 2 ? 0 : 1024));
+    const auto count = 1 + random() % 97;
+    for (size_t n = 0; n < count; ++n) {
+      const auto& key = universe[random() % universe.size()];
+      ASSERT_NO_FATAL_FAILURE(write(tx, 2, key, random() % 4 == 0));
+      if (n % 7 == 0) {
+        ASSERT_NO_FATAL_FAILURE(write(tx, 1, key, false));
+      }
+      if (n % 13 == 0) {
+        ASSERT_NO_FATAL_FAILURE(publish(tx));
+      }
+    }
+    for (auto& t : tx.tx) t->SetSavePoint();
+    const auto saved = tx.operations.size();
+    for (unsigned n = 0; n < 9; ++n) {
+      ASSERT_NO_FATAL_FAILURE(
+          write(tx, 2, universe[random() % universe.size()], n % 2 == 0));
+    }
+    ASSERT_NO_FATAL_FAILURE(publish(tx));
+    ASSERT_NO_FATAL_FAILURE(check_versions(cu_prefixes[round % 6], nullptr));
+    for (auto& t : tx.tx) {
+      ASSERT_OK(t->RollbackToSavePoint());
+    }
+    for (size_t n = saved; n < tx.operations.size(); ++n)
+      history[tx.operations[n]].valid = false;
+    tx.operations.resize(saved);
+    ASSERT_NO_FATAL_FAILURE(
+        write(tx, 3, universe[round % universe.size()], false));
+    ASSERT_NO_FATAL_FAILURE(publish(tx));
+    // Compaction must preserve published, in-progress transaction records.
+    if (round % 12 == 0) {
+      ASSERT_NO_FATAL_FAILURE(storage_step(true));
+    }
+    ASSERT_NO_FATAL_FAILURE(check_versions(cu_prefixes[round % 6], nullptr));
+    ASSERT_NO_FATAL_FAILURE(finish(tx, round % 7 != 0));
+    if (round % 4 == 0) {
+      std::vector<std::string> cleanable;
+      ASSERT_NO_FATAL_FAILURE(
+          check_versions(cu_prefixes[round % 6], &cleanable));
+      std::shuffle(cleanable.begin(), cleanable.end(), random);
+      Pair cleanup;
+      ASSERT_NO_FATAL_FAILURE(begin(cleanup));
+      for (size_t i = 0; i < cleanable.size(); ++i) {
+        if (i % 3 == 0) continue;  // A CU is deliberately only partly consumed.
+        ASSERT_NO_FATAL_FAILURE(write(cleanup, 2, cleanable[i], true));
+        if (i % 11 == 0) {
+          ASSERT_NO_FATAL_FAILURE(publish(cleanup));
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(finish(cleanup, round % 8 == 0));
+      ASSERT_NO_FATAL_FAILURE(check_reads());
+      ASSERT_NO_FATAL_FAILURE(check_versions("", nullptr));
+    }
+    if (round % 8 == 7) {
+      ASSERT_NO_FATAL_FAILURE(storage_step(true));
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(check_reads());
+  ASSERT_NO_FATAL_FAILURE(check_versions("", nullptr));
+  // Recover two unresolved prepared transactions, one committed and one
+  // aborted after reopen. Exercise all supported retention policies.
+  Pair prepared[2];
+  for (unsigned p = 0; p < 2; ++p) {
+    ASSERT_NO_FATAL_FAILURE(begin(prepared[p]));
+    for (size_t i = p; i < universe.size(); i += 19) {
+      ASSERT_NO_FATAL_FAILURE(write(prepared[p], 2, universe[i], i % 2 == 0));
+    }
+    ASSERT_NO_FATAL_FAILURE(publish(prepared[p]));
+    for (auto& tx : prepared[p].tx) {
+      ASSERT_OK(tx->Prepare());
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(check_versions("", nullptr));
+  for (unsigned side = 0; side < 2; ++side) {
+    sides[side].db->ReleaseSnapshot(pinned[side]);
+    pinned[side] = nullptr;
+    uint64_t redo = 1;
+    for (auto& pair : prepared) {
+      redo = std::max(
+          redo,
+          static_cast<GaussdbTxn*>(pair.tx[side].get())->GetPrepareLogNumber() +
+              1);
+    }
+    ASSERT_OK(sides[side].db->Checkpoint(&redo, sides[side].handles, false));
+    for (auto& pair : prepared) pair.tx[side].reset();
+    sides[side].Close();
+    ASSERT_NO_FATAL_FAILURE(open(sides[side]));
+    const auto recovered =
+        sides[side].db->GetAllRecoveredPreparedTransactions();
+    ASSERT_EQ(2U, recovered.size());
+    for (auto* tx : recovered) {
+      if (tx->GetName() == std::to_string(states[prepared[0].id].xid)) {
+        ASSERT_OK(tx->CommitWithCsn(next_csn_));
+      } else {
+        ASSERT_EQ(std::to_string(states[prepared[1].id].xid), tx->GetName());
+        ASSERT_OK(tx->Rollback());
+      }
+      delete tx;
+    }
+  }
+  states[prepared[0].id].csn = next_csn_++;
+  states[prepared[1].id].aborted = true;
+  ASSERT_NO_FATAL_FAILURE(check_reads());
+  ASSERT_NO_FATAL_FAILURE(check_versions("", nullptr));
+  ASSERT_NO_FATAL_FAILURE(storage_step(true));
+  ASSERT_NO_FATAL_FAILURE(check_reads());
+  ASSERT_NO_FATAL_FAILURE(check_versions("", nullptr));
+  fprintf(stdout,
+          "upper_contract_differential seed=%llu policy=%d "
+          "transactions=%zu operations=%zu keys=%zu rounds=48 passed=1\n",
+          static_cast<unsigned long long>(seed), static_cast<int>(policy),
+          states.size(), history.size(), keys.size());
+}
+
 TEST_F(DeltaLifecycleTest,
-       CuIndexAllVersionsUsesDirectConsumeSequenceFromRamAndSst) {
+       UpperLayerRandomizedNativeCuWalRetentionDifferential) {
+  const char* seed = std::getenv("DELTA_CU_CORRECTNESS_SEED");
+  ASSERT_NO_FATAL_FAILURE(ExerciseUpperLayerDifferential(
+      seed ? std::strtoull(seed, nullptr, 0) : 0x5eed1234U,
+      TxnDBKeepMinLogPolicy::kKeepEarliestWalLog));
+}
+
+TEST_F(DeltaLifecycleTest,
+       UpperLayerRandomizedNativeCuPrepareRetentionDifferential) {
+  const char* seed = std::getenv("DELTA_CU_CORRECTNESS_SEED");
+  ASSERT_NO_FATAL_FAILURE(ExerciseUpperLayerDifferential(
+      seed ? std::strtoull(seed, nullptr, 0) : 0x7eed3456U,
+      TxnDBKeepMinLogPolicy::kKeepEarliestPrepareLog));
+}
+
+TEST_F(DeltaLifecycleTest, UpperLayerRandomizedNativeCuStateFileDifferential) {
+  const char* seed = std::getenv("DELTA_CU_CORRECTNESS_SEED");
+  ASSERT_NO_FATAL_FAILURE(ExerciseUpperLayerDifferential(
+      seed ? std::strtoull(seed, nullptr, 0) : 0x9eed5678U,
+      TxnDBKeepMinLogPolicy::kDoNotKeepLog));
+}
+
+TEST_F(DeltaLifecycleTest,
+       CuIndexAllVersionsPreservesConsumedHistoryFromRamAndSst) {
   cu_index_ = true;
   ASSERT_NO_FATAL_FAILURE(OpenEngine());
   std::vector<std::string> keys;
@@ -2854,9 +3485,14 @@ TEST_F(DeltaLifecycleTest,
     if (retained) engine_->ReleaseSnapshot(retained);
   });
 
-  auto deleter = NewTxn();
+  auto updater = NewTxn();
   for (const auto& key : keys)
-    ASSERT_OK(deleter->Delete(handles_[2], key));
+    ASSERT_OK(updater->PutUnlock(handles_[2], key, "updated"));
+  ASSERT_NO_FATAL_FAILURE(Commit(updater.get()));
+  updater.reset();
+
+  auto deleter = NewTxn();
+  for (const auto& key : keys) ASSERT_OK(deleter->Delete(handles_[2], key));
   const uint64_t expected_xmax = next_csn_;
   ASSERT_NO_FATAL_FAILURE(Commit(deleter.get()));
   deleter.reset();
@@ -2873,23 +3509,20 @@ TEST_F(DeltaLifecycleTest,
   ReadOptions read;
   read.xmin = oldest_.load();
   read.snapshot_csn = next_csn_;
-  int span_hint_hits = 0;
-  SyncPoint::GetInstance()->SetCallBack(
-      "AllVersions::ConsumeSpanHint:Hit",
-      [&](void*) { ++span_hint_hits; });
-  SyncPoint::GetInstance()->EnableProcessing();
   auto check_all_versions = [&] {
     std::unique_ptr<AllVersionsIterator> versions(
         gauss->GetAllVersionsForDelta(read, handles_[2]));
     versions->SeekToFirst();
     for (const auto& key : keys) {
-      ASSERT_TRUE(versions->Valid()) << versions->status().ToString();
-      const auto entry = versions->Entry();
-      ASSERT_EQ(key, entry.key.ToString());
-      ASSERT_EQ("payload", entry.value.ToString());
-      ASSERT_EQ(expected_xmax, entry.xmax);
-      ASSERT_EQ(SequenceType::CSN, entry.xmax_type);
-      versions->Next();
+      for (const char* value : {"updated", "payload"}) {
+        ASSERT_TRUE(versions->Valid()) << versions->status().ToString();
+        const auto entry = versions->Entry();
+        ASSERT_EQ(key, entry.key.ToString());
+        ASSERT_EQ(value, entry.value.ToString());
+        ASSERT_EQ(expected_xmax, entry.xmax);
+        ASSERT_EQ(SequenceType::CSN, entry.xmax_type);
+        versions->Next();
+      }
     }
     ASSERT_FALSE(versions->Valid());
     ASSERT_OK(versions->status());
@@ -2908,7 +3541,49 @@ TEST_F(DeltaLifecycleTest,
   check_all_versions();
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
-  ASSERT_GE(span_hint_hits, keys.size());
+  // A rewrite and another consume must not replace the original versions'
+  // xmax with the later transaction's XID/CSN. The native history closes each
+  // version at its nearest subsequent non-aborted deletion.
+  auto rewrite = NewTxn(false, 8, true);
+  for (const auto& key : keys) {
+    ASSERT_OK(rewrite->PutUnlock(handles_[2], key, "rewritten"));
+  }
+  ASSERT_NO_FATAL_FAILURE(Commit(rewrite.get()));
+  rewrite.reset();
+  auto later_cleanup = NewTxn(false, 8, true);
+  for (const auto& key : keys) {
+    ASSERT_OK(later_cleanup->Delete(handles_[2], key));
+  }
+  ASSERT_OK(later_cleanup->FlushWriteBufferToDB());
+  auto check_repeated_cleanup = [&](uint64_t later_xmax,
+                                    SequenceType later_type) {
+    std::unique_ptr<AllVersionsIterator> versions(
+        gauss->GetAllVersionsForDelta(read, handles_[2]));
+    versions->SeekToFirst();
+    for (const auto& key : keys) {
+      for (const char* value : {"rewritten", "updated", "payload"}) {
+        ASSERT_TRUE(versions->Valid()) << versions->status().ToString();
+        const auto entry = versions->Entry();
+        ASSERT_EQ(key, entry.key.ToString());
+        ASSERT_EQ(value, entry.value.ToString());
+        const bool rewritten = std::string(value) == "rewritten";
+        ASSERT_EQ(rewritten ? later_xmax : expected_xmax, entry.xmax);
+        ASSERT_EQ(rewritten ? later_type : SequenceType::CSN, entry.xmax_type);
+        versions->Next();
+      }
+    }
+    ASSERT_FALSE(versions->Valid());
+    ASSERT_OK(versions->status());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_repeated_cleanup(
+      std::stoull(later_cleanup->GetName()), SequenceType::XID));
+  const uint64_t later_csn = next_csn_;
+  ASSERT_NO_FATAL_FAILURE(Commit(later_cleanup.get()));
+  later_cleanup.reset();
+  ASSERT_NO_FATAL_FAILURE(check_repeated_cleanup(later_csn, SequenceType::CSN));
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(check_repeated_cleanup(later_csn, SequenceType::CSN));
   engine_->ReleaseSnapshot(retained);
   retained = nullptr;
 }

@@ -175,6 +175,7 @@ class TableBuilder {
     (void)last;
     return Status::NotSupported("direct consume spans");
   }
+  virtual void ObserveDeltaDataKey(const Slice& /*user_key*/) {}
 
   // Delta builders can retain exact point-consumption units without
   // materializing one deletion entry per offset during compaction.

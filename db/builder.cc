@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <memory>
 #include <vector>
 
 #include "db/blob/blob_file_builder.h"
@@ -46,6 +47,119 @@
 #include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+// A Delta flush already has the authoritative consume spans for all input
+// memtables. When no native snapshot is retained, an older value covered by
+// a terminal consume sequence has no reader-visible use after materialization.
+// Keep this filter local to one BuildTable call.
+class DeltaMemtableReclaimFilter {
+ public:
+  DeltaMemtableReclaimFilter(
+      const std::vector<MemTableRep::ConsumeSpan>* spans,
+      const std::vector<SequenceNumber>& snapshots,
+      SnapshotChecker* snapshot_checker)
+      : snapshot_checker_(snapshot_checker) {
+    if (spans == nullptr || spans->empty() || !snapshots.empty()) return;
+    if (snapshot_checker_ &&
+        (!snapshot_checker_->UseCustomJobSnapshot() ||
+         !snapshot_checker_->HasStableTerminalKeyStates())) {
+      return;
+    }
+    const SequenceNumber frontier =
+        snapshot_checker_
+            ? snapshot_checker_->GetCustomJobSnapshotSequenceNumber()
+            : kMaxSequenceNumber;
+    frontier_ = frontier;
+    for (const auto& span : *spans) {
+      if (span.first > span.last || span.cu.size() != 16 ||
+          span.event.size() != 8) {
+        continue;
+      }
+      if (snapshot_checker_ &&
+          snapshot_checker_->GetKeyState(span.sequence, frontier) !=
+              KeyState::kCommittedAndInJobSnapshot) {
+        continue;
+      }
+      safe_spans_.push_back(span);
+    }
+    std::sort(safe_spans_.begin(), safe_spans_.end(),
+              [](const MemTableRep::ConsumeSpan& left,
+                 const MemTableRep::ConsumeSpan& right) {
+                const int cu = memcmp(left.cu.data(), right.cu.data(), 16);
+                if (cu != 0) return cu < 0;
+                const int event =
+                    memcmp(left.event.data(), right.event.data(), 8);
+                if (event != 0) return event < 0;
+                if (left.sequence != right.sequence)
+                  return left.sequence > right.sequence;
+                return left.first < right.first;
+              });
+    enabled_ = !safe_spans_.empty();
+  }
+
+  bool enabled() const { return enabled_; }
+
+  bool Drop(const Slice& user_key, SequenceNumber data_sequence) {
+    if (!enabled_ || user_key.size() != 28) return false;
+    const Slice cu(user_key.data(), 16);
+    const Slice event(user_key.data() + 20, 8);
+    if (!group_valid_ || memcmp(group_cu_.data(), cu.data(), 16) != 0 ||
+        memcmp(group_event_.data(), event.data(), 8) != 0) {
+      auto begin = std::lower_bound(
+          safe_spans_.begin(), safe_spans_.end(), user_key,
+          [](const MemTableRep::ConsumeSpan& span, const Slice& key) {
+            const int cu_order = memcmp(span.cu.data(), key.data(), 16);
+            if (cu_order != 0) return cu_order < 0;
+            return memcmp(span.event.data(), key.data() + 20, 8) < 0;
+          });
+      group_begin_ = static_cast<size_t>(begin - safe_spans_.begin());
+      group_end_ = group_begin_;
+      while (group_end_ < safe_spans_.size() &&
+             memcmp(safe_spans_[group_end_].cu.data(), cu.data(), 16) == 0 &&
+             memcmp(safe_spans_[group_end_].event.data(), event.data(), 8) ==
+                 0) {
+        ++group_end_;
+      }
+      memcpy(group_cu_.data(), cu.data(), group_cu_.size());
+      memcpy(group_event_.data(), event.data(), group_event_.size());
+      group_valid_ = true;
+    }
+    if (group_begin_ == group_end_) return false;
+    if (snapshot_checker_ &&
+        snapshot_checker_->GetKeyState(data_sequence, frontier_) !=
+            KeyState::kCommittedAndInJobSnapshot) {
+      return false;
+    }
+    const uint32_t offset =
+        (uint32_t(uint8_t(user_key[16])) << 24) |
+        (uint32_t(uint8_t(user_key[17])) << 16) |
+        (uint32_t(uint8_t(user_key[18])) << 8) | uint8_t(user_key[19]);
+    for (size_t n = group_begin_; n < group_end_; ++n) {
+      const auto& span = safe_spans_[n];
+      if (span.sequence <= data_sequence) break;
+      if (offset >= span.first && offset <= span.last) {
+        TEST_SYNC_POINT_CALLBACK("BuildTable::DeltaMemtableReclaim", nullptr);
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  SnapshotChecker* const snapshot_checker_;
+  SequenceNumber frontier_ = kMaxSequenceNumber;
+  std::vector<MemTableRep::ConsumeSpan> safe_spans_;
+  std::array<char, 16> group_cu_{};
+  std::array<char, 8> group_event_{};
+  size_t group_begin_ = 0;
+  size_t group_end_ = 0;
+  bool group_valid_ = false;
+  bool enabled_ = false;
+};
+
+}  // namespace
 
 class TableFactory;
 
@@ -211,6 +325,12 @@ Status BuildTable(
             : nullptr);
 
     const std::atomic<bool> kManualCompactionCanceledFalse{false};
+    std::unique_ptr<DeltaMemtableReclaimFilter> reclaim_filter;
+    if (consume_spans != nullptr && !consume_spans->empty()) {
+      reclaim_filter = std::make_unique<DeltaMemtableReclaimFilter>(
+          consume_spans, snapshots, snapshot_checker);
+    }
+
     CompactionIterator c_iter(
         iter, ucmp, &merge, kMaxSequenceNumber, &snapshots,
         earliest_write_conflict_snapshot, job_snapshot, snapshot_checker, env,
@@ -224,6 +344,15 @@ Status BuildTable(
 
     // Used by Gaussdb: collect dbOid + relfileNode from user key META prefix.
     std::vector<DBRelMetaEntry> collected_db_rel_metas;
+    if (reclaim_filter && reclaim_filter->enabled()) {
+      c_iter.SetDeltaMemtableReclaimPredicate(
+          reclaim_filter.get(),
+          [](void* context, const Slice& user_key,
+             SequenceNumber data_sequence) {
+            return static_cast<DeltaMemtableReclaimFilter*>(context)->Drop(
+                user_key, data_sequence);
+          });
+    }
 
     c_iter.SeekToFirst();
     uint64_t direct_consume_entries = 0;
@@ -262,17 +391,28 @@ Status BuildTable(
       const bool has_data = c_iter.Valid();
       if (!has_data) {
         // Keep validator and metadata fences for consume-only files.
-        for (const auto& span : *consume_spans) {
-          std::array<char, 28> user{};
-          memcpy(user.data(), span.cu.data(), 16);
-          for (unsigned n = 0; n < 4; ++n)
-            user[16 + n] = char(span.first >> (24 - n * 8));
-          memcpy(user.data() + 20, span.event.data(), 8);
-          InternalKey first_key(Slice(user.data(), user.size()), span.sequence,
-                                kTypeDeletion);
-          const std::string first_encoded = first_key.Encode().ToString();
-          s = output_validator.Add(first_encoded, Slice());
-          if (!s.ok()) break;
+        if (tboptions.moptions.check_flush_compaction_key_order) {
+          std::vector<std::string> consume_validator_keys;
+          consume_validator_keys.reserve(consume_spans->size());
+          for (const auto& span : *consume_spans) {
+            std::array<char, 28> user{};
+            memcpy(user.data(), span.cu.data(), 16);
+            for (unsigned n = 0; n < 4; ++n)
+              user[16 + n] = char(span.first >> (24 - n * 8));
+            memcpy(user.data() + 20, span.event.data(), 8);
+            InternalKey first_key(Slice(user.data(), user.size()),
+                                  span.sequence, kTypeDeletion);
+            consume_validator_keys.push_back(first_key.Encode().ToString());
+          }
+          std::sort(
+              consume_validator_keys.begin(), consume_validator_keys.end(),
+              [&](const std::string& left, const std::string& right) {
+                return tboptions.internal_comparator.Compare(left, right) < 0;
+              });
+          for (const auto& key : consume_validator_keys) {
+            s = output_validator.Add(key, Slice());
+            if (!s.ok()) break;
+          }
         }
       }
       for (; s.ok() && c_iter.Valid(); c_iter.Next()) {
@@ -281,6 +421,7 @@ Status BuildTable(
         const ParsedInternalKey& ikey = c_iter.ikey();
         s = output_validator.Add(key, value);
         if (!s.ok()) break;
+        builder->ObserveDeltaDataKey(ExtractUserKey(key));
         builder->Add(key, value);
         s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
         if (!s.ok()) break;
@@ -316,6 +457,9 @@ Status BuildTable(
         s = output_validator.Add(key, value);
         if (!s.ok()) break;
         bool is_consume = false;
+        MemTableRep::ConsumeSpan skipped_span;
+        const bool skipped_exact_span =
+            c_iter.GetDeltaConsumeSpanForOutput(&skipped_span);
         if (key.size() == 36 && value.empty() &&
             ikey.type == kTypeDeletion) {
           MemTableRep::ConsumeSpan source_span;
@@ -332,31 +476,66 @@ Status BuildTable(
               (uint32_t(uint8_t(key[16])) << 24) |
               (uint32_t(uint8_t(key[17])) << 16) |
               (uint32_t(uint8_t(key[18])) << 8) | uint8_t(key[19]);
-          const bool extends =
-              pending.valid && pending.sequence == ikey.sequence &&
-              pending.last != UINT32_MAX && pending.last + 1 == offset &&
-              memcmp(pending.cu.data(), key.data(), pending.cu.size()) == 0 &&
-              memcmp(pending.event.data(), key.data() + 20,
-                     pending.event.size()) == 0;
-          if (extends) {
-            pending.last = offset;
-          } else {
+          if (skipped_exact_span) {
+            // Compaction skipped the rest of one exact consume page. Preserve
+            // the entire logical span in the output consume channel while
+            // validating only the emitted first key.
             flush_pending();
             if (!s.ok()) break;
-            memcpy(pending.cu.data(), key.data(), pending.cu.size());
-            memcpy(pending.event.data(), key.data() + 20,
+            memcpy(pending.cu.data(), skipped_span.cu.data(),
+                   pending.cu.size());
+            memcpy(pending.event.data(), skipped_span.event.data(),
                    pending.event.size());
-            pending.sequence = ikey.sequence;
-            pending.first = pending.last = offset;
+            pending.sequence = skipped_span.sequence;
+            pending.first = skipped_span.first;
+            pending.last = skipped_span.last;
             pending.valid = true;
+          } else {
+            const bool extends =
+                pending.valid && pending.sequence == ikey.sequence &&
+                pending.last != UINT32_MAX && pending.last + 1 == offset &&
+                memcmp(pending.cu.data(), key.data(), pending.cu.size()) == 0 &&
+                memcmp(pending.event.data(), key.data() + 20,
+                       pending.event.size()) == 0;
+            if (extends) {
+              pending.last = offset;
+            } else {
+              flush_pending();
+              if (!s.ok()) break;
+              memcpy(pending.cu.data(), key.data(), pending.cu.size());
+              memcpy(pending.event.data(), key.data() + 20,
+                     pending.event.size());
+              pending.sequence = ikey.sequence;
+              pending.first = pending.last = offset;
+              pending.valid = true;
+            }
           }
         } else {
           flush_pending();
           if (!s.ok()) break;
+          builder->ObserveDeltaDataKey(ExtractUserKey(key));
           builder->AddOrdinary(key, value);
         }
         s = meta->UpdateBoundaries(key, value, ikey.sequence, ikey.type);
         if (!s.ok()) break;
+        if (skipped_exact_span) {
+          // The skipped consume records still define the SST's largest
+          // boundary. Keep the footer range exact even though only the span's
+          // first internal key was emitted to the validator.
+          std::array<char, 28> last_user{};
+          memcpy(last_user.data(), skipped_span.cu.data(), 16);
+          last_user[16] = char(skipped_span.last >> 24);
+          last_user[17] = char(skipped_span.last >> 16);
+          last_user[18] = char(skipped_span.last >> 8);
+          last_user[19] = char(skipped_span.last);
+          memcpy(last_user.data() + 20, skipped_span.event.data(), 8);
+          InternalKey last_key(
+              Slice(last_user.data(), last_user.size()),
+              skipped_span.sequence, kTypeDeletion);
+          s = meta->UpdateBoundaries(last_key.Encode(), Slice(),
+                                     skipped_span.sequence, kTypeDeletion);
+          if (!s.ok()) break;
+        }
         ++direct_consume_entries;
       }
       flush_pending();

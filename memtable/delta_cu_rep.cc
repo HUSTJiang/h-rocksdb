@@ -155,14 +155,18 @@ constexpr uint16_t kInlineInstall = 0x2000;
 struct CuBatchContext {
   Cu* cu = nullptr;
   Page* page = nullptr;
+  // Snapshotted under cu->writer and maintained by this batch while it holds
+  // that lock, avoiding per-entry atomic reads on the common Put path.
+  DeltaCuConsumeIndex* consume_root = nullptr;
+  DeltaCuConsumeIndex::Span span;
+  const uint64_t* original_sequence = nullptr;
+  SequenceNumber previous_upper_bound = 0;
+  uint64_t limit = 0;
   uint32_t window = UINT32_MAX;
+  uint8_t inline_count = 0;
   bool locked = false;
   bool pending = false;
   bool saw_data = false;
-  DeltaCuConsumeIndex::Span span;
-  uint64_t limit = 0;
-  const uint64_t* original_sequence = nullptr;
-  SequenceNumber previous_upper_bound = 0;
 };
 static_assert(sizeof(CuBatchContext) <= sizeof(MemTableRep::BatchContext));
 struct Install {
@@ -193,7 +197,8 @@ class DeltaCuRep final : public MemTableRep {
   }
   void FlushConsume(CuBatchContext* batch) {
     if (!batch->pending) return;
-    auto* root = batch->cu->consume.load(std::memory_order_relaxed);
+    auto* root = batch->consume_root;
+    assert(root != nullptr);
     const bool inserted = root->AddSpanLocked(batch->span);
     assert(inserted);
     (void)inserted;
@@ -231,6 +236,10 @@ class DeltaCuRep final : public MemTableRep {
         batch->locked = true;
         batch->previous_upper_bound = cu->installed_upper_bound;
         batch->saw_data = false;
+        batch->consume_root =
+            cu->consume.load(std::memory_order_acquire);
+        batch->inline_count =
+            cu->inline_count.load(std::memory_order_relaxed);
         TEST_SYNC_POINT("DeltaCuRep::Batch:Lock");
       }
     } else {
@@ -266,15 +275,21 @@ class DeltaCuRep final : public MemTableRep {
       FlushConsume(batch);
       batch->saw_data = true;
     }
-    if (cu->consume.load(std::memory_order_acquire) == nullptr &&
-        cu->inline_count.load(std::memory_order_relaxed) < kInlineCuEntries) {
+    const bool inline_available =
+        batch ? batch->consume_root == nullptr &&
+                    batch->inline_count < kInlineCuEntries
+              : cu->consume.load(std::memory_order_acquire) == nullptr &&
+                    cu->inline_count.load(std::memory_order_relaxed) <
+                        kInlineCuEntries;
+    if (inline_available) {
       if (batch) {
         batch->page = nullptr;
         batch->window = UINT32_MAX;
       }
       auto* install = new (context)
           Install{nullptr, allocator_->Allocate(len),
-                  cu->inline_count.load(std::memory_order_relaxed),
+                  batch ? batch->inline_count
+                        : cu->inline_count.load(std::memory_order_relaxed),
                   uint16_t(kInlineInstall | batch_flag),
                   batch ? static_cast<void*>(batch) : cu};
       *buf = install->entry;
@@ -345,9 +360,16 @@ class DeltaCuRep final : public MemTableRep {
   }
   bool InsertKey(KeyHandle handle) override {
     auto* i = static_cast<Install*>(handle);
+    auto* batch = i->slot & kBatchInstall
+                      ? static_cast<CuBatchContext*>(i->owner)
+                      : nullptr;
     if (i->slot & kInlineInstall) {
       Cu* cu = i->cu();
       const bool inserted = InsertInline(cu, i->entry);
+      if (inserted && batch) {
+        assert(batch->inline_count < kInlineCuEntries);
+        ++batch->inline_count;
+      }
       AbortAllocation(handle);
       if (inserted) data_count_.fetch_add(1, std::memory_order_relaxed);
       return inserted;
@@ -356,26 +378,25 @@ class DeltaCuRep final : public MemTableRep {
       Slice internal = GetLengthPrefixedSlice(i->entry);
       Slice user = ExtractUserKey(internal);
       const auto sequence = GetInternalKeySeqno(internal);
-      auto* batch = i->slot & kBatchInstall
-                        ? static_cast<CuBatchContext*>(i->owner) : nullptr;
+      const uint32_t offset = Offset(user.data() + 16);
       bool duplicate = DataContainsInline(i->cu(), i->entry) ||
                        (i->page && DataContains(
-                                       i->page,
-                                       Offset(user.data() + 16) & 255,
-                                       i->entry));
+                                       i->page, offset & 255, i->entry));
       bool inserted = false;
       if (!duplicate) {
-        auto* root = i->cu()->consume.load(std::memory_order_acquire);
+        auto* root = batch
+                         ? batch->consume_root
+                         : i->cu()->consume.load(std::memory_order_acquire);
         if (!root) {
           root = new (allocator_->AllocateAligned(sizeof(DeltaCuConsumeIndex)))
               DeltaCuConsumeIndex(allocator_, i->cu()->prefix, i->reference,
                                   &i->cu()->writer);
           i->cu()->consume.store(root, std::memory_order_release);
         }
+        if (batch) batch->consume_root = root;
         assert(root->protection_bytes() == i->reference);
         TEST_SYNC_POINT_CALLBACK("DeltaCuRep::Consume:Checksum", i->entry + 38);
         if (batch) {
-          const uint32_t offset = Offset(user.data() + 16);
           if (batch->pending && batch->span.sequence == sequence &&
               !memcmp(batch->span.event.data(), user.data() + 20, 8)) {
             if (offset >= batch->span.first && offset <= batch->span.last) {
@@ -414,10 +435,13 @@ class DeltaCuRep final : public MemTableRep {
       i->slot = uint16_t(Offset(key.data() + 16) & 255);
       MakeComplex(i->page);
     }
-    if (auto* root = i->cu()->consume.load(std::memory_order_acquire)) {
+    auto* consume_root = batch
+                             ? batch->consume_root
+                             : i->cu()->consume.load(std::memory_order_acquire);
+    if (consume_root) {
       Slice internal = GetLengthPrefixedSlice(i->entry);
-      if (root->ContainsLocked(ExtractUserKey(internal),
-                               GetInternalKeySeqno(internal))) {
+      if (consume_root->ContainsLocked(ExtractUserKey(internal),
+                                       GetInternalKeySeqno(internal))) {
         AbortAllocation(handle);
         return false;
       }

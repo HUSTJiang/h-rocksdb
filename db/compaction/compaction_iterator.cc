@@ -464,9 +464,74 @@ void CompactionIterator::ProcessAbortedKey() {
   ++iter_stats_.num_record_drop_aborted;
 }
 
+bool CompactionIterator::MaybeScheduleDeltaConsumeSkip(bool first_version) {
+  if (!first_version || ikey_.type != kTypeDeletion || !snapshot_checker_ ||
+      !snapshot_checker_->UseCustomJobSnapshot() ||
+      !snapshot_checker_->HasStableTerminalKeyStates() ||
+      current_key_state_ != KeyState::kCommittedAndInJobSnapshot ||
+      range_del_agg_ == nullptr || !range_del_agg_->IsEmpty() ||
+      !DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) ||
+      cmp_ != BytewiseComparator()) {
+    return false;
+  }
+
+  MemTableRep::ConsumeSpan span;
+  if (!input_.GetCurrentConsumeSpan(&span) || !span.exact_coverage ||
+      span.sequence != ikey_.sequence || span.first > span.last ||
+      ikey_.user_key.size() != 28 || span.cu.size() != 16 ||
+      span.event.size() != 8) {
+    return false;
+  }
+
+  const Slice user = ikey_.user_key;
+  if (memcmp(user.data(), span.cu.data(), span.cu.size()) != 0 ||
+      memcmp(user.data() + 20, span.event.data(), span.event.size()) != 0) {
+    return false;
+  }
+  const uint32_t offset =
+      (uint32_t(uint8_t(user[16])) << 24) |
+      (uint32_t(uint8_t(user[17])) << 16) |
+      (uint32_t(uint8_t(user[18])) << 8) | uint8_t(user[19]);
+  // The exact page is emitted in offset order. Only its first record may
+  // install the span in the output; later records would overlap that span.
+  if (offset != span.first) return false;
+
+  std::array<char, 28> next_user;
+  memcpy(next_user.data(), user.data(), next_user.size());
+  size_t increment = next_user.size();
+  bool found_successor = false;
+  while (increment > 0) {
+    --increment;
+    const auto byte = static_cast<unsigned char>(next_user[increment]);
+    if (byte != 0xff) {
+      next_user[increment] = static_cast<char>(byte + 1);
+      for (size_t n = increment + 1; n < next_user.size(); ++n) {
+        next_user[n] = 0;
+      }
+      found_successor = true;
+      break;
+    }
+  }
+  if (!found_successor) {
+    // There is no representable successor for the final possible Delta key.
+    return false;
+  }
+
+  InternalKey target(Slice(next_user.data(), next_user.size()),
+                     kMaxSequenceNumber, kValueTypeForSeek);
+  delta_consume_skip_target_ = target.Encode().ToString();
+  delta_consume_skip_pending_ = true;
+  delta_consume_output_span_ = span;
+  delta_consume_output_span_valid_ = true;
+  TEST_SYNC_POINT_CALLBACK("CompactionIterator::DeltaConsumeSkip", &span);
+  return true;
+}
+
 void CompactionIterator::NextFromInput() {
   at_next_ = false;
   validity_info_.Invalidate();
+  delta_consume_output_span_valid_ = false;
+  delta_consume_output_span_reported_ = false;
 
   while (!Valid() && input_.Valid() && !IsPausingManualCompaction() &&
          !IsShuttingDown()) {
@@ -506,6 +571,17 @@ void CompactionIterator::NextFromInput() {
     }
     iter_stats_.total_input_raw_key_bytes += key_.size();
     iter_stats_.total_input_raw_value_bytes += value_.size();
+
+    // A Delta flush may already have a complete consume projection for this
+    // memtable. Drop covered values before transaction-state, merge, and
+    // snapshot processing so the flush pays only for records that can reach
+    // the SST. The predicate is unset for every generic compaction path.
+    if (delta_reclaim_predicate_ && ikey_.type == kTypeValue &&
+        delta_reclaim_predicate_(delta_reclaim_context_, ikey_.user_key,
+                                 ikey_.sequence)) {
+      AdvanceInputIter();
+      continue;
+    }
 
     current_key_state_ = GetKeyState(ikey_.sequence);
     if (current_key_state_ == KeyState::kAborted) {
@@ -627,6 +703,14 @@ void CompactionIterator::NextFromInput() {
         visible_at_tip_
             ? earliest_snapshot_
             : findEarliestVisibleSnapshot(ikey_.sequence, &prev_snapshot);
+
+    // Delta consume pages can prove that the current deletion covers a whole
+    // exact CU/event/sequence unit. Once the transaction is terminal and
+    // older than the pinned oldest-LSN snapshot, seek over the corresponding
+    // old point versions. The current deletion remains the output record (or
+    // is dropped by the existing compaction rules), and the builder receives
+    // the complete span through GetDeltaConsumeSpanForOutput().
+    MaybeScheduleDeltaConsumeSkip(last_sequence == kMaxSequenceNumber);
 
     if (need_skip) {
       // This case is handled below.

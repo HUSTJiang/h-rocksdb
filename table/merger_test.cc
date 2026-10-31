@@ -14,6 +14,26 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+class ConsumeSequenceVectorIterator : public VectorIterator {
+ public:
+  explicit ConsumeSequenceVectorIterator(SequenceNumber result)
+      : VectorIterator({}, {}), result_(result) {}
+
+  Status GetLatestConsumeSequence(const Slice&, SequenceNumber,
+                                  SequenceNumber, SequenceNumber* sequence,
+                                  bool* found) const override {
+    ++calls;
+    *sequence = result_;
+    *found = result_ != 0;
+    return Status::OK();
+  }
+
+  mutable size_t calls = 0;
+
+ private:
+  SequenceNumber result_;
+};
+
 class MergerTest : public testing::Test {
  public:
   MergerTest()
@@ -126,6 +146,49 @@ TEST_F(MergerTest, SeekToRandomNextTest) {
     AssertEquivalence();
     Next(50000);
   }
+}
+
+TEST_F(MergerTest, LatestConsumeSequenceStopsAtInclusiveUpperBound) {
+  auto* maximum = new ConsumeSequenceVectorIterator(7);
+  auto* unnecessary = new ConsumeSequenceVectorIterator(3);
+  InternalIterator* children[] = {maximum, unnecessary};
+  std::unique_ptr<InternalIterator> merging(
+      NewMergingIterator(&icomp_, children, 2));
+
+  SequenceNumber sequence = 0;
+  bool found = false;
+  ASSERT_OK(merging->GetLatestConsumeSequence("key", 0, 7, &sequence,
+                                               &found));
+  ASSERT_TRUE(found);
+  ASSERT_EQ(7, sequence);
+  ASSERT_EQ(1U, maximum->calls);
+  ASSERT_EQ(0U, unnecessary->calls);
+}
+
+TEST_F(MergerTest, LatestConsumeSequenceReusesLastMaximumSource) {
+  auto* lower = new ConsumeSequenceVectorIterator(3);
+  auto* maximum = new ConsumeSequenceVectorIterator(7);
+  InternalIterator* children[] = {lower, maximum};
+  std::unique_ptr<InternalIterator> merging(
+      NewMergingIterator(&icomp_, children, 2));
+
+  SequenceNumber sequence = 0;
+  bool found = false;
+  ASSERT_OK(merging->GetLatestConsumeSequence("key", 0, 10, &sequence,
+                                               &found));
+  ASSERT_TRUE(found);
+  ASSERT_EQ(7, sequence);
+  ASSERT_EQ(1U, lower->calls);
+  ASSERT_EQ(1U, maximum->calls);
+
+  // The second query has an inclusive bound equal to the previous maximum.
+  // The source hint should reach that child first and avoid waking lower.
+  ASSERT_OK(merging->GetLatestConsumeSequence("key", 0, 7, &sequence,
+                                               &found));
+  ASSERT_TRUE(found);
+  ASSERT_EQ(7, sequence);
+  ASSERT_EQ(1U, lower->calls);
+  ASSERT_EQ(2U, maximum->calls);
 }
 
 TEST_F(MergerTest, SeekToRandomNextSmallStringsTest) {

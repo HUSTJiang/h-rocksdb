@@ -14,6 +14,7 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
+constexpr size_t kConsumePartitionPages = 256;
 uint32_t Offset(const char* p) {
   return uint32_t(uint8_t(p[0])) << 24 | uint32_t(uint8_t(p[1])) << 16 |
          uint32_t(uint8_t(p[2])) << 8 | uint8_t(p[3]);
@@ -513,6 +514,7 @@ class DeltaCuConsumeIterator final : public InternalIterator {
                          : global_;
     span->first = range.first;
     span->last = range.last;
+    span->exact_coverage = data_->HasExactCoverage();
     return true;
   }
   Status status() const override { return Status::OK(); }
@@ -809,17 +811,72 @@ bool DeltaCuConsumePagesBuilder::AddSpan(const Slice& cu, const Slice& event,
   count_ += uint64_t(last) - first + 1;
   return true;
 }
+
+void DeltaCuConsumePagesBuilder::ObserveDataKey(const Slice& user_key) {
+  if (user_key.size() != 28) return;
+
+  const auto overlaps = [&](const DeltaCuConsumePages::Page& page) {
+    if (memcmp(user_key.data(), page.first.data(), 16) != 0) return false;
+    const uint32_t first_offset = Offset(page.first.data() + 16);
+    const uint32_t last_offset = Offset(page.last.data() + 16);
+    const uint32_t offset = Offset(user_key.data() + 16);
+    return offset >= first_offset && offset <= last_offset;
+  };
+  const auto unrelated_event = [&](const DeltaCuConsumePages::Page& page) {
+    return memcmp(user_key.data() + 20, page.first.data() + 20, 8) != 0;
+  };
+
+  auto invalidate = [&](DeltaCuConsumePages::Page* page) {
+    if (page != nullptr && page->coverage_hint && overlaps(*page) &&
+        unrelated_event(*page)) {
+      page->coverage_hint = false;
+    }
+  };
+
+  auto page_last = [](const Buffer& buffer) {
+    return Slice(buffer.page.last.data(), 28);
+  };
+  auto it = std::lower_bound(
+      buffers_.begin(), buffers_.end(), user_key,
+      [&](const Buffer& buffer, const Slice& key) {
+        return page_last(buffer).compare(key) < 0;
+      });
+  if (it != buffers_.end()) {
+    invalidate(&it->page);
+  }
+  if (it != buffers_.begin()) {
+    auto previous = it;
+    --previous;
+    invalidate(&previous->page);
+  }
+
+  if (current_) {
+    std::array<char, 36> last{};
+    current_->LastInternalKey(last.data());
+    DeltaCuConsumePages::Page page;
+    memcpy(page.first.data(), first_.data(), page.first.size());
+    memcpy(page.last.data(), last.data(), page.last.size());
+    page.coverage_hint = current_->HasExactCoverage() &&
+                         current_coverage_valid_;
+    if (overlaps(page) && unrelated_event(page)) {
+      current_coverage_valid_ = false;
+    }
+  }
+}
+
 void DeltaCuConsumePagesBuilder::FinishPage() {
   if (!current_) return;
   Buffer buffer;
   buffer.page.first = first_;
   current_->LastInternalKey(buffer.page.last.data());
   buffer.page.entries = current_->NumEntries();
-  buffer.page.coverage_hint = current_->HasExactCoverage();
+  buffer.page.coverage_hint = current_->HasExactCoverage() &&
+                              current_coverage_valid_;
   current_->EncodeTo(&buffer.encoded);
   buffered_bytes_ += buffer.encoded.size() + 141;
   buffers_.push_back(std::move(buffer));
   current_.reset();
+  current_coverage_valid_ = true;
 }
 uint64_t DeltaCuConsumePagesBuilder::EstimatedEncodedSize() const {
   return 16 + buffered_bytes_ +
@@ -886,10 +943,9 @@ Status DeltaCuConsumePages::DecodeFrom(const Slice& encoded,
   if (!input.empty() || expected != count) return bad();
   pages_.swap(decoded);
   partitions_.clear();
-  constexpr size_t kPartitionPages = 256;
-  partitions_.reserve((pages_.size() + kPartitionPages - 1) /
-                      kPartitionPages);
-  for (size_t n = 0; n < pages_.size(); n += kPartitionPages)
+  partitions_.reserve((pages_.size() + kConsumePartitionPages - 1) /
+                      kConsumePartitionPages);
+  for (size_t n = 0; n < pages_.size(); n += kConsumePartitionPages)
     partitions_.push_back(n);
   count_ = count;
   return Status::OK();
@@ -904,8 +960,12 @@ bool DeltaCuConsumePages::LocateCU(const Slice& cu, size_t* page_begin,
     size_t left = 0, right = partitions_.size();
     while (left < right) {
       const size_t middle = left + (right - left) / 2;
-      if (memcmp(pages_[partitions_[middle]].last.data(), cu.data(), 16) <
-          0) {
+      // partitions_ stores starts; search on the whole partition's upper
+      // fence, including the final partial partition.
+      const size_t partition_last =
+          std::min(partitions_[middle] + kConsumePartitionPages,
+                   pages_.size()) - 1;
+      if (memcmp(pages_[partition_last].last.data(), cu.data(), 16) < 0) {
         left = middle + 1;
       } else {
         right = middle;
@@ -1040,28 +1100,9 @@ class DeltaCuConsumePagedIterator final : public InternalIterator {
     spans->clear();
     *found = false;
     if (user_key.size() != 28 || !reader_) return Status::OK();
-    size_t begin = 0, end = 0;
-    if (!root_->LocateCU(Slice(user_key.data(), 16), &begin, &end))
-      return Status::OK();
-    begin = std::max(begin, page_begin_);
-    end = std::min(end, page_end_);
-    auto page_user = [](const std::array<char, 36>& fence) {
-      return Slice(fence.data(), 28);
-    };
-    auto first = root_->pages().begin() + begin;
-    auto last = root_->pages().begin() + end;
-    first = std::lower_bound(
-        first, last, user_key,
-        [&](const Page& page, const Slice& key) {
-          return page_user(page.last).compare(key) < 0;
-        });
-    last = std::upper_bound(
-        first, last, user_key,
-        [&](const Slice& key, const Page& page) {
-          return key.compare(page_user(page.first)) < 0;
-        });
-    for (auto page = first; page != last; ++page) {
-      const size_t page_index = static_cast<size_t>(page - root_->pages().begin());
+    size_t first = 0, last = 0;
+    if (!LocateLookupPages(user_key, &first, &last)) return Status::OK();
+    for (size_t page_index = first; page_index < last; ++page_index) {
       Status status = LoadLookupPage(page_index);
       if (!status.ok()) return status;
       if (lookup_data_.GetValue()->GetConsumeHistory(
@@ -1077,26 +1118,9 @@ class DeltaCuConsumePagedIterator final : public InternalIterator {
     *found = false;
     if (user_key.size() != 28 || !reader_ || after >= through)
       return Status::OK();
-    size_t begin = 0, end = 0;
-    if (!root_->LocateCU(Slice(user_key.data(), 16), &begin, &end))
-      return Status::OK();
-    begin = std::max(begin, page_begin_);
-    end = std::min(end, page_end_);
-    auto page_user = [](const std::array<char, 36>& fence) {
-      return Slice(fence.data(), 28);
-    };
-    auto first = std::lower_bound(
-        root_->pages().begin() + begin, root_->pages().begin() + end,
-        user_key, [&](const Page& page, const Slice& key) {
-          return page_user(page.last).compare(key) < 0;
-        });
-    auto last = std::upper_bound(
-        first, root_->pages().begin() + end, user_key,
-        [&](const Slice& key, const Page& page) {
-          return key.compare(page_user(page.first)) < 0;
-        });
-    for (auto page = first; page != last; ++page) {
-      const size_t page_index = static_cast<size_t>(page - root_->pages().begin());
+    size_t first = 0, last = 0;
+    if (!LocateLookupPages(user_key, &first, &last)) return Status::OK();
+    for (size_t page_index = first; page_index < last; ++page_index) {
       Status status = LoadLookupPage(page_index);
       if (!status.ok()) return status;
       SequenceNumber candidate = 0;
@@ -1110,7 +1134,12 @@ class DeltaCuConsumePagedIterator final : public InternalIterator {
     return Status::OK();
   }
   bool GetCurrentConsumeSpan(MemTableRep::ConsumeSpan* span) const override {
-    return Valid() && inner_->GetCurrentConsumeSpan(span);
+    if (!Valid() || !inner_->GetCurrentConsumeSpan(span)) return false;
+    // A page marked exact contains one CU/event/sequence range with no holes.
+    // The page boundary is part of the proof: without it, a span may cover
+    // only one event among other interleaved events in the same CU.
+    span->exact_coverage = root_->pages()[page_].coverage_hint;
+    return true;
   }
   void SeekToFirst() override {
     if (options_.iterate_lower_bound) {
@@ -1144,6 +1173,74 @@ class DeltaCuConsumePagedIterator final : public InternalIterator {
   using Page = DeltaCuConsumePages::Page;
   using Inner = std::conditional_t<Point, DeltaCuConsumePointIterator,
                                    DeltaCuConsumeIterator>;
+  bool LocateLookupPages(const Slice& user_key, size_t* first,
+                         size_t* last) const {
+    const auto& pages = root_->pages();
+    const Slice cu(user_key.data(), 16);
+    size_t cu_begin = 0, cu_end = 0;
+    if (lookup_cu_valid_ &&
+        memcmp(lookup_cu_.data(), cu.data(), 16) == 0) {
+      cu_begin = lookup_cu_begin_;
+      cu_end = lookup_cu_end_;
+      TEST_SYNC_POINT_CALLBACK(
+          "DeltaCuConsumePagesIterator::Lookup:CuCacheHit", nullptr);
+    } else {
+      if (root_->LocateCU(cu, &cu_begin, &cu_end)) {
+        cu_begin = std::max(cu_begin, page_begin_);
+        cu_end = std::min(cu_end, page_end_);
+        if (cu_begin > cu_end) cu_begin = cu_end;
+      } else {
+        cu_begin = cu_end = page_begin_;
+      }
+      memcpy(lookup_cu_.data(), cu.data(), lookup_cu_.size());
+      lookup_cu_begin_ = cu_begin;
+      lookup_cu_end_ = cu_end;
+      lookup_cu_valid_ = true;
+    }
+    if (cu_begin == cu_end) {
+      lookup_range_valid_ = false;
+      *first = *last = cu_begin;
+      return false;
+    }
+
+    auto page_user = [](const std::array<char, 36>& fence) {
+      return Slice(fence.data(), 28);
+    };
+    if (lookup_range_valid_ && lookup_range_end_ == lookup_range_begin_ + 1 &&
+        lookup_range_begin_ >= cu_begin && lookup_range_begin_ < cu_end &&
+        memcmp(lookup_range_last_key_.data(), user_key.data(), 16) == 0 &&
+        memcmp(lookup_range_last_key_.data(), user_key.data(), 28) <= 0 &&
+        page_user(pages[lookup_range_begin_].first).compare(user_key) <= 0 &&
+        page_user(pages[lookup_range_begin_].last).compare(user_key) >= 0) {
+      *first = lookup_range_begin_;
+      *last = lookup_range_end_;
+      memcpy(lookup_range_last_key_.data(), user_key.data(),
+             lookup_range_last_key_.size());
+      TEST_SYNC_POINT_CALLBACK(
+          "DeltaCuConsumePagesIterator::Lookup:PageRangeCursorHit", nullptr);
+      return true;
+    }
+    auto first_page = std::lower_bound(
+        pages.begin() + cu_begin, pages.begin() + cu_end, user_key,
+        [&](const Page& page, const Slice& key) {
+          return page_user(page.last).compare(key) < 0;
+        });
+    auto last_page = std::upper_bound(
+        first_page, pages.begin() + cu_end, user_key,
+        [&](const Slice& key, const Page& page) {
+          return key.compare(page_user(page.first)) < 0;
+        });
+    *first = static_cast<size_t>(first_page - pages.begin());
+    *last = static_cast<size_t>(last_page - pages.begin());
+    lookup_range_valid_ = *first + 1 == *last;
+    if (lookup_range_valid_) {
+      lookup_range_begin_ = *first;
+      lookup_range_end_ = *last;
+      memcpy(lookup_range_last_key_.data(), user_key.data(),
+             lookup_range_last_key_.size());
+    }
+    return *first != *last;
+  }
   int CompareFence(const std::array<char, 36>& fence, const Slice& key) const {
     if (global_ == kDisableGlobalSequenceNumber)
       return cmp_.Compare(Slice(fence.data(), fence.size()), key);
@@ -1295,6 +1392,14 @@ class DeltaCuConsumePagedIterator final : public InternalIterator {
   // page-cache lookup and handle setup for every key in that page.
   mutable size_t lookup_page_ = SIZE_MAX;
   mutable CachableEntry<DeltaCuConsume> lookup_data_;
+  mutable bool lookup_cu_valid_ = false;
+  mutable std::array<char, 16> lookup_cu_{};
+  mutable size_t lookup_cu_begin_ = 0, lookup_cu_end_ = 0;
+  // Sequential exact-key history queries commonly remain within one consume
+  // page. Reuse its fence range while keys advance inside that page.
+  mutable bool lookup_range_valid_ = false;
+  mutable std::array<char, 28> lookup_range_last_key_{};
+  mutable size_t lookup_range_begin_ = 0, lookup_range_end_ = 0;
   std::unique_ptr<Inner> inner_;
 };
 InternalIterator* DeltaCuConsumePages::NewIterator(

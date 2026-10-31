@@ -123,6 +123,9 @@ TEST_F(DeltaCuRepTest, InlineCuEntriesMergeWithPagesAcrossSeeks) {
   // must join the ordered page stream and remain seekable in the same CU.
   entries.push_back(Add(17, 700, 1, 5));
   entries.push_back(Add(18, 5, 1, 6));
+  // Exact duplicate checks must cover both inline and page-backed entries.
+  Add(17, 10, 1, 1, kTypeValue, 200, false);
+  Add(17, 700, 1, 5, kTypeValue, 200, false);
   CheckOrder(entries);
 
   std::unique_ptr<MemTableRep::Iterator> i(rep_->GetIterator());
@@ -1471,6 +1474,70 @@ TEST_F(DeltaCuRepTest,
   ASSERT_OK(DestroyDB(path, options));
 }
 
+TEST_F(DeltaCuRepTest, FlushReclaimsCoveredValuesBeforeSstMaterialization) {
+  const auto path = test::PerThreadDBPath("cu_memtable_reclaim");
+  Options options;
+  options.create_if_missing = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.flush_verify_memtable_count = true;
+  BlockBasedTableOptions table;
+  table.block_size = 512;
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+
+  WriteOptions write;
+  for (uint32_t row = 0; row < 512; ++row) {
+    ASSERT_OK(db->Put(write, CuKey(9, row), "same-memtable"));
+  }
+  // Keep the Put and the consuming Delete in one mutable memtable. With no
+  // snapshot, the Delta consume span is a complete proof that these old
+  // values need not be materialized into the output SST.
+  for (uint32_t row = 0; row < 512; ++row) {
+    ASSERT_OK(db->Delete(write, CuKey(9, row)));
+  }
+  size_t reclaimed = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable::DeltaMemtableReclaim", [&](void*) { ++reclaimed; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db->Flush(FlushOptions()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(512U, reclaimed);
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db->GetPropertiesOfAllTables(&properties));
+  unsigned consume_files = 0;
+  for (const auto& entry : properties) {
+    if (entry.second->user_collected_properties.count(
+            DeltaCuConsumePages::kProperty)) {
+      ++consume_files;
+      ASSERT_EQ(0U, entry.second->num_data_blocks);
+      ASSERT_EQ(512U, entry.second->num_deletions);
+      // TableProperties counts logical consume offsets as deletions. Equality
+      // means no ordinary data key was materialized into the SST.
+      ASSERT_EQ(entry.second->num_entries, entry.second->num_deletions);
+    }
+  }
+  ASSERT_EQ(1U, consume_files);
+  for (uint32_t row : {0U, 255U, 511U}) {
+    std::string value;
+    ASSERT_TRUE(db->Get(ReadOptions(), CuKey(9, row), &value).IsNotFound());
+  }
+  ASSERT_OK(db->VerifyChecksum());
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  ASSERT_TRUE(db->Get(ReadOptions(), CuKey(9, 255), &value).IsNotFound());
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
+}
+
 TEST_F(DeltaCuRepTest, CachedDataBlockAnchorSkipsRepeatedIndexSeek) {
   const auto path = test::PerThreadDBPath("cu_data_anchor_cache");
   Options options;
@@ -1615,6 +1682,41 @@ TEST_F(DeltaCuRepTest, ConsumeSstMixedMergeOperandsAndBoundedDirectionChanges) {
   ASSERT_OK(DestroyDB(path, options));
 }
 
+TEST_F(DeltaCuRepTest, ConsumePageCuLookupCrossesPartitionBoundaries) {
+  DeltaCuConsumePagesBuilder builder;
+  const std::string event = CuKey(1, 0, 1).substr(20, 8);
+  for (uint64_t cu = 1; cu <= 100; ++cu) {
+    const std::string prefix = CuKey(cu, 0).substr(0, 16);
+    for (uint32_t offset = 0; offset < 6; ++offset) {
+      ASSERT_TRUE(builder.AddSpan(prefix, event, offset + 1, offset, offset));
+      builder.FinishPage();
+    }
+  }
+  uint64_t file_size = 0;
+  for (auto& buffer : builder.buffers()) {
+    buffer.page.handle.set_offset(file_size);
+    buffer.page.handle.set_size(buffer.encoded.size());
+    file_size += buffer.encoded.size() + 5;
+    builder.Installed(buffer.page);
+  }
+  std::string encoded;
+  builder.root().EncodeTo(&encoded);
+  DeltaCuConsumePages root;
+  ASSERT_OK(root.DecodeFrom(encoded, file_size));
+  ASSERT_EQ(600U, root.pages().size());
+
+  for (uint64_t cu : {1ULL, 43ULL, 44ULL, 100ULL}) {
+    size_t begin = 0, end = 0;
+    const auto key = CuKey(cu, 0);
+    ASSERT_TRUE(root.LocateCU(Slice(key.data(), 16), &begin, &end));
+    ASSERT_EQ((cu - 1) * 6, begin);
+    ASSERT_EQ(cu * 6, end);
+  }
+  size_t begin = 0, end = 0;
+  const auto absent = CuKey(101, 0);
+  ASSERT_FALSE(root.LocateCU(Slice(absent.data(), 16), &begin, &end));
+}
+
 TEST_F(DeltaCuRepTest, ConsumePagesBoundResidentFactsAndSeekAcrossHistories) {
   DeltaCuConsumePagesBuilder builder;
   std::vector<std::string> keys;
@@ -1675,6 +1777,85 @@ TEST_F(DeltaCuRepTest, ConsumePagesBoundResidentFactsAndSeekAcrossHistories) {
     }
   } reader(builder.buffers());
   ReadOptions options;
+  size_t cu_cache_hits = 0;
+  size_t page_range_cursor_hits = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuConsumePagesIterator::Lookup:CuCacheHit",
+      [&](void*) { ++cu_cache_hits; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuConsumePagesIterator::Lookup:PageRangeCursorHit",
+      [&](void*) { ++page_range_cursor_hits; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  {
+    std::unique_ptr<InternalIterator> lookup(
+        root.NewIterator(&reader, cmp_.comparator, options, nullptr,
+                         kDisableGlobalSequenceNumber));
+    SequenceNumber cached_sequence = 0;
+    bool cached_found = false;
+    std::vector<MemTableRep::ConsumeSpan> cached_history, expected_history;
+    bool cached_history_found = false, expected_history_found = false;
+    const auto history_key = CuKey(2, 99, 8);
+    size_t history_cu_begin = 0, history_cu_end = 0;
+    ASSERT_TRUE(root.LocateCU(Slice(history_key.data(), 16),
+                              &history_cu_begin, &history_cu_end));
+    ASSERT_OK(lookup->GetConsumeHistory(history_key, 4011, &cached_history,
+                                        &cached_history_found));
+    ASSERT_OK(root.GetConsumeHistory(
+        &reader, options, history_key, 4011, kDisableGlobalSequenceNumber,
+        &expected_history, &expected_history_found));
+    ASSERT_TRUE(expected_history_found);
+    ASSERT_EQ(expected_history_found, cached_history_found);
+    ASSERT_EQ(expected_history.size(), cached_history.size());
+    for (size_t n = 0; n < expected_history.size(); ++n) {
+      ASSERT_EQ(expected_history[n].cu, cached_history[n].cu);
+      ASSERT_EQ(expected_history[n].event, cached_history[n].event);
+      ASSERT_EQ(expected_history[n].sequence, cached_history[n].sequence);
+      ASSERT_EQ(expected_history[n].first, cached_history[n].first);
+      ASSERT_EQ(expected_history[n].last, cached_history[n].last);
+    }
+    for (uint32_t offset = 0; offset < 128; ++offset) {
+      const auto key = CuKey(2, offset, 5);
+      ASSERT_OK(lookup->GetLatestConsumeSequence(
+          key, 0, 10000, &cached_sequence, &cached_found));
+      SequenceNumber expected_sequence = 0;
+      bool expected_found = false;
+      ASSERT_OK(root.GetLatestConsumeSequence(
+          &reader, options, key, 0, 10000, kDisableGlobalSequenceNumber,
+          &expected_sequence, &expected_found));
+      ASSERT_TRUE(expected_found);
+      ASSERT_EQ(expected_found, cached_found);
+      ASSERT_EQ(expected_sequence, cached_sequence);
+    }
+    // Reverse keys must leave the forward page-range cursor and use the exact
+    // fence search; advancing across a page and CU boundary must also reset it.
+    for (uint32_t offset = 128; offset-- > 0;) {
+      const auto key = CuKey(2, offset, 5);
+      ASSERT_OK(lookup->GetLatestConsumeSequence(
+          key, 0, 10000, &cached_sequence, &cached_found));
+      ASSERT_TRUE(cached_found);
+      ASSERT_EQ(offset + 17, cached_sequence);
+    }
+    for (const auto& entry : std::array<std::pair<uint64_t, uint32_t>, 2>{{
+             {2, 2999}, {4, 42}}}) {
+      const auto key = CuKey(entry.first, entry.second, 5);
+      ASSERT_OK(lookup->GetLatestConsumeSequence(
+          key, 0, 10000, &cached_sequence, &cached_found));
+      ASSERT_TRUE(cached_found);
+      ASSERT_EQ(entry.second + 17, cached_sequence);
+    }
+    // A CU absent from this immutable root is also reusable across the
+    // sequential offsets in the same iterator.
+    for (uint32_t offset = 0; offset < 32; ++offset) {
+      const auto key = CuKey(3, offset, 5);
+      ASSERT_OK(lookup->GetLatestConsumeSequence(
+          key, 0, 10000, &cached_sequence, &cached_found));
+      ASSERT_FALSE(cached_found);
+    }
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_GT(cu_cache_hits, 100U);
+  ASSERT_GT(page_range_cursor_hits, 100U);
   {
     std::vector<MemTableRep::ConsumeSpan> history;
     bool found = false;

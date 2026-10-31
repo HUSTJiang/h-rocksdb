@@ -258,68 +258,19 @@ void AllVersionsIteratorForDelta::FindValidImpl() {
       }
     }
 
-    bool direct_consume_delete = false;
-    if (ikey.type == kTypeDeletion && ikey.sequence != 0 &&
-        ikey.user_key.size() == 28) {
-      MemTableRep::ConsumeSpan span;
-      if (iter_->GetCurrentConsumeSpan(&span) &&
-          span.sequence == ikey.sequence &&
-          memcmp(span.cu.data(), ikey.user_key.data(), span.cu.size()) == 0 &&
-          memcmp(span.event.data(), ikey.user_key.data() + 20,
-                 span.event.size()) == 0) {
-        uint32_t offset = 0;
-        for (unsigned n = 0; n < 4; ++n)
-          offset = (offset << 8) | uint8_t(ikey.user_key[16 + n]);
-        direct_consume_delete = span.first <= offset && offset <= span.last;
-        if (direct_consume_delete) {
-          const bool hint_covers_key =
-              consume_span_hint_.valid &&
-              memcmp(consume_span_hint_.cu.data(), span.cu.data(),
-                     span.cu.size()) == 0 &&
-              memcmp(consume_span_hint_.event.data(), span.event.data(),
-                     span.event.size()) == 0 &&
-              offset >= consume_span_hint_.first &&
-              offset <= consume_span_hint_.last;
-          if (!hint_covers_key ||
-              span.sequence > consume_span_hint_.sequence) {
-            consume_span_hint_.cu = span.cu;
-            consume_span_hint_.event = span.event;
-            consume_span_hint_.sequence = span.sequence;
-            consume_span_hint_.first = span.first;
-            consume_span_hint_.last = span.last;
-            consume_span_hint_.valid = true;
-          }
-        }
-      }
-      if (!direct_consume_delete) {
-        SequenceNumber exact_sequence = 0;
-        bool found = false;
-        status_ = iter_->GetLatestConsumeSequence(
-            ikey.user_key, ikey.sequence - 1, ikey.sequence, &exact_sequence,
-            &found);
-        if (!status_.ok()) return;
-        direct_consume_delete = found && exact_sequence == ikey.sequence;
-      }
-    }
-
+    // Walk the actual ordered history. A version's xmax is the nearest
+    // subsequent non-aborted deletion. A CU-wide/latest consume lookup can
+    // instead select a later delete after a rewrite, changing upper-layer
+    // XID/CSN visibility and merge decisions.
     CommitSequenceNumber csn = kInvalidCsn;
-    if (!direct_consume_delete) {
-      status_ = GetCommitSeqeunceNumber(ikey.sequence, &csn);
-      if (!status_.ok()) {
-        return;
-      }
-
-      if (!CSNIsValid(csn)) {
-        assert(false);
-        status_ = Status::Aborted("get invalid csn");
-        return;
-      }
-
-      if (CSNIsAborted(csn)) {
-        // ignore aborted
-        continue;
-      }
+    status_ = GetCommitSeqeunceNumber(ikey.sequence, &csn);
+    if (!status_.ok()) return;
+    if (!CSNIsValid(csn)) {
+      assert(false);
+      status_ = Status::Aborted("get invalid csn");
+      return;
     }
+    if (CSNIsAborted(csn)) continue;
 
     CommitSequenceNumber lastDeleteCsn = COMMITSEQNO_INVALID;
     CommitSequenceNumber currentCsn = COMMITSEQNO_INVALID;
@@ -344,11 +295,6 @@ void AllVersionsIteratorForDelta::FindValidImpl() {
     }
 
     if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion) {
-      if (direct_consume_delete) {
-        // The exact history is consumed at the Put version below; do not
-        // expand this logical unit into a per-key Delete relationship.
-        continue;
-      }
       if (ikey.sequence == 0) {
         currentCsn = COMMITSEQNO_FROZEN;
       } else {
@@ -386,48 +332,6 @@ void AllVersionsIteratorForDelta::FindValidImpl() {
       entry_.xmax_type = SequenceType::UNKNOWN;
     } else {
       SetVersionEntryState(lastDeleteCsn, false);
-    }
-
-    SequenceNumber delete_sequence = 0;
-    uint32_t offset = 0;
-    if (ikey.user_key.size() == 28) {
-      for (unsigned n = 0; n < 4; ++n)
-        offset = (offset << 8) | uint8_t(ikey.user_key[16 + n]);
-    }
-    const bool consume_hint_matches =
-        ikey.user_key.size() == 28 && consume_span_hint_.valid &&
-        memcmp(consume_span_hint_.cu.data(), ikey.user_key.data(), 16) == 0 &&
-        memcmp(consume_span_hint_.event.data(), ikey.user_key.data() + 20, 8) ==
-            0 &&
-        offset >= consume_span_hint_.first &&
-        offset <= consume_span_hint_.last &&
-        consume_span_hint_.sequence > ikey.sequence;
-    bool found = consume_hint_matches;
-    if (consume_hint_matches) {
-      TEST_SYNC_POINT_CALLBACK("AllVersions::ConsumeSpanHint:Hit", nullptr);
-      delete_sequence = consume_span_hint_.sequence;
-    } else {
-      status_ = iter_->GetLatestConsumeSequence(
-          ikey.user_key, ikey.sequence, kMaxSequenceNumber, &delete_sequence,
-          &found);
-      if (!status_.ok()) return;
-    }
-    while (found &&
-           (lastDeleteCsn == COMMITSEQNO_INVALID ||
-            delete_sequence > last_delete_sequence_)) {
-      CommitSequenceNumber delete_csn = kInvalidCsn;
-      status_ = GetCommitSeqeunceNumber(delete_sequence, &delete_csn);
-      if (!status_.ok()) return;
-      if (!CSNIsAborted(delete_csn)) {
-        SetVersionEntryState(delete_csn, false);
-        break;
-      }
-      if (delete_sequence == 0) break;
-      const SequenceNumber previous = delete_sequence;
-      status_ = iter_->GetLatestConsumeSequence(
-          ikey.user_key, ikey.sequence, previous - 1, &delete_sequence,
-          &found);
-      if (!status_.ok()) return;
     }
 
     return;

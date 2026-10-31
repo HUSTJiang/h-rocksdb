@@ -37,9 +37,16 @@ class SnapshotChecker {
   // Explicit opt-in: non-Unknown key states are terminal for a fixed job
   // snapshot. Other checker implementations retain their existing behavior.
   virtual bool HasStableTerminalKeyStates() const { return false; }
-  virtual KeyState GetKeyState([[maybe_unused]]SequenceNumber sequence,
-                               [[maybe_unused]]SequenceNumber snapshot_sequence) const {
-    return KeyState::kUnknown;
+  virtual KeyState GetKeyState(SequenceNumber sequence,
+                              SequenceNumber snapshot_sequence) const {
+    // Checkers without custom transaction states retain the original
+    // DefinitelyInSnapshot-based compaction behavior. Unknown must not make
+    // every committed WritePrepared record look uncommitted to compaction.
+    return sequence <= snapshot_sequence &&
+                   CheckInSnapshot(sequence, snapshot_sequence) ==
+                       SnapshotCheckerResult::kInSnapshot
+               ? KeyState::kCommittedAndInJobSnapshot
+               : KeyState::kUnknown;
   }
 };
 

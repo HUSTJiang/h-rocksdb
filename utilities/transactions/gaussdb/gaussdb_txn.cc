@@ -370,6 +370,19 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     }
   }
 
+  const bool include_data = (batch->Count() != 0);
+  size_t batch_cnt = 1;
+  if (include_data) {
+    // GaussDB disables transaction indexing. In that mode writes bypass
+    // WBWI, so its SubBatchCnt() does not account for duplicate keys. Count
+    // the actual batch before reserving sequences or modifying WAL markers.
+    // This also covers callers that mix indexed and unindexed writes.
+    SubBatchCounter counter(*gaussdb_->GetCFComparatorMap());
+    Status count_status = batch->Iterate(&counter);
+    if (!count_status.ok()) return count_status;
+    batch_cnt = counter.BatchCount();
+  }
+
   Status s;
   // TODO(lth): Reduce duplicate code with WritePrepared prepare logic.
   const bool WRITE_AFTER_COMMIT = true;
@@ -402,9 +415,6 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   }
 
   assert(s.ok());
-  const bool include_data = (batch->Count() != 0);
-  // For each duplicate key we account for a new sub-batch
-  size_t batch_cnt = include_data ? GetWriteBatch()->SubBatchCnt() : 1;
   // update_lsn_log better to be called in the pre-release callback otherwise
   // there is a non-zero chance of max advancing prepare_seq and readers assume
   // the data as committed. Also having it in the PreReleaseCallback allows
@@ -1282,9 +1292,8 @@ Status GaussdbTxn::FlushWriteBufferToDB() { return FlushWriteBatchToDB(false); }
 
 Status GaussdbTxn::CommitWithoutPrepareInternalWithCsn(
     CommitSequenceNumber csn) {
-  // For each duplicate key we account for a new sub-batch
-  const size_t batch_cnt = GetWriteBatch()->SubBatchCnt();
-  return CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), batch_cnt, csn);
+  // Let WriteInternal count the actual records, including unindexed writes.
+  return CommitBatchInternal(GetWriteBatch()->GetWriteBatch(), 0, csn);
 }
 
 Status GaussdbTxn::CommitBatchInternal(WriteBatch* batch, size_t batch_cnt,
