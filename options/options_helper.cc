@@ -65,6 +65,24 @@ DBOptions BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
       immutable_db_options.index_cf_block_cache_type;
   options.index_cf_cache_index_and_filter_blocks =
       immutable_db_options.index_cf_cache_index_and_filter_blocks;
+  options.enable_delta_cf_acceleration =
+      immutable_db_options.enable_delta_cf_acceleration;
+  options.delta_cf_use_cu_memtable =
+      immutable_db_options.delta_cf_use_cu_memtable;
+  options.delta_cf_block_cache_size =
+      immutable_db_options.delta_cf_block_cache_size;
+  options.delta_cf_block_cache_type =
+      immutable_db_options.delta_cf_block_cache_type;
+  options.delta_cf_cache_index_and_filter_blocks =
+      immutable_db_options.delta_cf_cache_index_and_filter_blocks;
+  options.enable_cudesc_cf_acceleration =
+      immutable_db_options.enable_cudesc_cf_acceleration;
+  options.cudesc_cf_block_cache_size =
+      immutable_db_options.cudesc_cf_block_cache_size;
+  options.cudesc_cf_block_cache_type =
+      immutable_db_options.cudesc_cf_block_cache_type;
+  options.cudesc_cf_cache_index_and_filter_blocks =
+      immutable_db_options.cudesc_cf_cache_index_and_filter_blocks;
   options.create_if_missing = immutable_db_options.create_if_missing;
   options.create_missing_column_families =
       immutable_db_options.create_missing_column_families;

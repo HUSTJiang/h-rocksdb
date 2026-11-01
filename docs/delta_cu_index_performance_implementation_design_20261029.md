@@ -64,3 +64,9 @@ MemPurge 对输入 point-key 范围检查已有 SST 文件边界；bytewise Delt
 3. consume spans、deletion 逻辑计数和 footer boundary 仍完整写入 SST，保证读取、snapshot 与恢复语义；被覆盖 Value 不进入 data blocks 或后续 compaction 输入。
 
 这条路径减少同一 flush 输入集合中进入 SST data stream 的 key 数。512 行 Put→Delete 测试确认 512 个 data key 均未 materialize，consume deletion span 仍覆盖 512 个 offset。
+
+## Delta 开关
+
+`DBOptions::enable_delta_cf_acceleration` 为 Delta CF 的总开关，默认 `true`。开启时启用 Delta 生命周期、flush/compaction 和事务批次相关优化；关闭时使用普通 SkipList 和普通生命周期。`DBOptions::delta_cf_use_cu_memtable` 默认 `true`，仅在总开关开启时生效，为 `false` 时使用 SkipList。CU memtable 要求 Bytewise comparator 和固定 28 字节 Delta key。
+
+SST 本地/远端分层依赖显式配置的分层文件系统；没有启用分层时，Delta SST 使用原文件系统。数据库运行及重启必须使用相同的总开关配置，不提供两种模式之间的迁移或兼容保证。

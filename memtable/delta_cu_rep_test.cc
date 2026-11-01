@@ -701,6 +701,36 @@ TEST_F(DeltaCuRepTest, ConcurrentWritersAndReader) {
   ASSERT_EQ(16000, count);
 }
 
+TEST_F(DeltaCuRepTest, ReverseFromInlineOnlyLastCuCrossesEarlierPagedCus) {
+  std::vector<std::string> keys;
+  for (uint64_t cu : {1ULL, 3ULL, 5ULL}) {
+    for (uint32_t offset = 0; offset < (cu == 5 ? 1U : 64U); ++offset) {
+      keys.push_back(GetLengthPrefixedSlice(Add(cu, offset, 1, 7)).ToString());
+    }
+  }
+  std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+  it->SeekToFirst();
+  while (it->Valid()) it->Next();
+  it->SeekToLast();
+  for (auto key = keys.rbegin(); key != keys.rend(); ++key) {
+    ASSERT_TRUE(it->Valid()) << "remaining=" << std::distance(key, keys.rend());
+    ASSERT_EQ(*key, GetLengthPrefixedSlice(it->key()).ToString());
+    it->Prev();
+  }
+  ASSERT_FALSE(it->Valid());
+  auto upper = CuKey(6, 0);
+  upper.resize(8);
+  upper[7] = char(uint8_t(upper[7]) + 1);
+  InternalKey boundary(upper, 0, kTypeValue);
+  it->SeekForPrev(boundary.Encode(), nullptr);
+  for (auto key = keys.rbegin(); key != keys.rend(); ++key) {
+    ASSERT_TRUE(it->Valid()) << "remaining-from-prefix=" << std::distance(key, keys.rend());
+    ASSERT_EQ(*key, GetLengthPrefixedSlice(it->key()).ToString());
+    it->Prev();
+  }
+  ASSERT_FALSE(it->Valid());
+}
+
 TEST_F(DeltaCuRepTest, MissingAndPrefixSeeksMatchSortedOracle) {
   std::vector<std::string> sorted;
   for (uint64_t cu : {1ULL, 4ULL, 200ULL})

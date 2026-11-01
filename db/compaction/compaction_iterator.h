@@ -247,6 +247,11 @@ class CompactionIterator {
 
   ~CompactionIterator();
 
+  // Use the baseline GaussDB per-record snapshot checks for Delta jobs.
+  void UseBaselineDeltaSnapshotChecks() {
+    if (snapshot_checker_ != nullptr) cache_terminal_key_states_ = false;
+  }
+
   // Before SeekToFirst only. Caller proves this input covers every older
   // memtable and its point-key range cannot overlap older SSTs in the pinned
   // Version. Snapshot/transaction checks
@@ -463,7 +468,7 @@ class CompactionIterator {
   const SequenceNumber earliest_write_conflict_snapshot_;
   const SequenceNumber job_snapshot_;
   const SnapshotChecker* const snapshot_checker_;
-  const bool cache_terminal_key_states_;
+  bool cache_terminal_key_states_;
   struct CachedKeyState {
     SequenceNumber sequence = kMaxSequenceNumber + 1;
     KeyState state = KeyState::kUnknown;

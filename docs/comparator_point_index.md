@@ -27,3 +27,9 @@ resident 增强采用 metadata 路由、radix 范围和预解码 DATA handle，4
 ## 正确性覆盖
 
 `db_basic_test` 保留内存目录与原生 Seek 的差分测试，覆盖 bytewise 与自定义 Comparator、前缀递增/递减、内部键、INDEX value 两种编码和不符合条件时回退；数据库级测试覆盖 index CF 隔离、版本与 snapshot、范围删除、merge、并发 compaction、flush/WAL 恢复和重启。测试 Comparator 模拟 KVPack 的排序特征，不代表 GaussDB wire 格式；实际 KVPack Comparator 不需要改动。
+
+### cudesc 与缓存配置
+
+`enable_cudesc_cf_acceleration` 控制 cudesc 加速路径，默认开启。
+`cudesc_cf_cache_index_and_filter_blocks` 为 false 时 index/filter 由 table reader 持有，为 true 时进入 block cache；`cudesc_cf_block_cache_type` 可选 `kHyperClock` 或 `kLRU`。
+`cudesc_cf_block_cache_size` 默认 0，表示不覆盖列族已有的 block cache；非零时按指定类型和容量创建独立缓存。`index_cf_block_cache_size` 也支持相同的 0 语义，其原有默认容量保持不变。两侧的元数据驻留选项不受容量是否为 0 的影响。重新打开数据库时应继续传入所需选项。

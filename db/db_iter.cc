@@ -1085,6 +1085,13 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   while (true) {
     if (!iter_.Valid()) {
       valid_ = false;
+      // A transaction callback can reject every version of the largest key
+      // (for example after rollback). The forward visibility seek then runs
+      // off the end. Restore an internal position so PrevInternal can move
+      // before saved_key_ instead of treating the whole reverse scan as done.
+      if (iterate_prev_using_seek_ && iter_.status().ok()) {
+        iter_.SeekToLast();
+      }
       return iter_.status().ok();
     }
 

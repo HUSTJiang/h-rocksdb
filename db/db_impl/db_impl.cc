@@ -1745,7 +1745,9 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
   }
 
   SuperVersion* super_version;
-  if (cfd->GetName() == "index" || cfd->GetName() == "cudesc") {
+  if (cfd->GetName() == "index" ||
+      (cfd->GetName() == "cudesc" &&
+       cfd->ioptions()->enable_cudesc_cf_acceleration)) {
     super_version = cfd->GetReferencedSuperVersion(this);
     TEST_SYNC_POINT("IndexIterator::ReferencedSuperVersion");
   } else {
@@ -1897,7 +1899,9 @@ InternalIterator* DBImpl::NewInternalIterator(
       !read_options.total_order_seek &&
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
-  if (cfd->GetName() == "index" || cfd->GetName() == "cudesc") {
+  if (cfd->GetName() == "index" ||
+      (cfd->GetName() == "cudesc" &&
+       cfd->ioptions()->enable_cudesc_cf_acceleration)) {
     size_t children = 1 + super_version->imm->NumMemtables();
     if (read_options.read_tier != kMemtableTier) {
       const auto* storage = super_version->current->storage_info();
@@ -3197,7 +3201,23 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
 
   DBOptions db_options =
       BuildDBOptions(immutable_db_options_, mutable_db_options_);
-  s = ColumnFamilyData::ValidateOptions(db_options, cf_options);
+  if (column_family_name == "delta" &&
+      db_options.enable_delta_cf_acceleration &&
+      db_options.delta_cf_use_cu_memtable &&
+      (cf_options.comparator != BytewiseComparator() ||
+       cf_options.inplace_update_support)) {
+    return Status::InvalidArgument(
+        "Delta CU memtable requires bytewise comparator and immutable entries");
+  }
+  ColumnFamilyOptions effective_options = cf_options;
+  if (column_family_name == "delta" &&
+      !db_options.enable_delta_cf_acceleration) {
+    effective_options.sst_local_storage = false;
+    effective_options.sst_local_storage_budget = 0;
+    effective_options.enable_delta_local_lifecycle = false;
+    effective_options.memtable_factory = std::make_shared<SkipListFactory>();
+  }
+  s = ColumnFamilyData::ValidateOptions(db_options, effective_options);
   if (s.ok()) {
     for (auto& cf_path : cf_options.cf_paths) {
       s = env_->CreateDirIfMissing(cf_path.path);

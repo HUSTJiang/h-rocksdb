@@ -464,6 +464,7 @@ using WriteToXlogFunc = std::function<IOStatus(
 
 struct DBOptions {
   enum class IndexCFBlockCacheType : char { kHyperClock = 0, kLRU = 1 };
+  using CudescCFBlockCacheType = IndexCFBlockCacheType;
 
   // The function recovers options to the option as in version 4.6.
   // NOT MAINTAINED: This function has not been and is not maintained.
@@ -1504,11 +1505,33 @@ struct DBOptions {
   // Only controls building/using the optional SST point-block index for CF
   // named "index". Cache capacity/type and metadata placement are independent.
   bool enable_index_cf_acceleration = true;
+  // Zero preserves the block cache configured by the column family.
   size_t index_cf_block_cache_size = size_t{4} << 30;
   IndexCFBlockCacheType index_cf_block_cache_type =
       IndexCFBlockCacheType::kHyperClock;
   // false: reader owns metadata; true: metadata is evictable in block cache.
   bool index_cf_cache_index_and_filter_blocks = false;
+
+  // Master switch for Delta CF optimizations. This and the memtable selector
+  // are fixed for the lifetime of an open database.
+  bool enable_delta_cf_acceleration = true;
+  // Only used when Delta acceleration is enabled. False selects SkipList.
+  bool delta_cf_use_cu_memtable = true;
+  // Zero preserves the block cache configured by the Delta column family.
+  size_t delta_cf_block_cache_size = size_t{1} << 30;
+  IndexCFBlockCacheType delta_cf_block_cache_type =
+      IndexCFBlockCacheType::kHyperClock;
+  // false keeps filter and index blocks resident in table readers.
+  bool delta_cf_cache_index_and_filter_blocks = false;
+
+  // Controls cudesc read, write and iterator fast paths.
+  bool enable_cudesc_cf_acceleration = true;
+  // Zero preserves the block cache configured by the column family.
+  size_t cudesc_cf_block_cache_size = size_t{1} << 30;
+  IndexCFBlockCacheType cudesc_cf_block_cache_type =
+      IndexCFBlockCacheType::kHyperClock;
+  // false keeps index and filter blocks in table readers.
+  bool cudesc_cf_cache_index_and_filter_blocks = false;
 };
 
 // Options to control the behavior of a database (passed to DB::Open)

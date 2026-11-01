@@ -470,6 +470,11 @@ Status BuildTable(
 
     // Used by Gaussdb: collect dbOid + relfileNode from user key META prefix.
     std::vector<DBRelMetaEntry> collected_db_rel_metas;
+    if (tboptions.column_family_name == "delta" &&
+        !ioptions.enable_delta_cf_acceleration) {
+      c_iter.UseBaselineDeltaSnapshotChecks();
+    }
+
     if (ioptions.enable_delta_local_lifecycle &&
         ioptions.merge_operator == nullptr) {
       c_iter.EnableDeltaCommittedDeletionFolding();

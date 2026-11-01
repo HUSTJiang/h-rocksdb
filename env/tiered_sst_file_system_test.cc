@@ -2808,6 +2808,8 @@ class DeltaLifecycleTest : public TieredSstTest {
     std::filesystem::create_directories(root_ + "/local" + path_);
     std::filesystem::create_directories(root_ + "/remote" + path_);
     engine_options_ = options_;
+    engine_options_.enable_delta_cf_acceleration = local_profile;
+    engine_options_.delta_cf_use_cu_memtable = cu_index_;
     engine_options_.create_missing_column_families = true;
     engine_options_.write_wal_to_xlog = engine_options_.write_manifest_to_xlog =
         false;
@@ -2845,6 +2847,67 @@ class DeltaLifecycleTest : public TieredSstTest {
     ASSERT_OK(TransactionDB::Open(engine_options_, transaction_options_, path_,
                                   descriptors_, &handles_, &raw));
     engine_.reset(raw);
+  }
+  void CheckSwitchRecovery(bool enabled, bool cu_memtable) {
+    options_.enable_delta_cf_acceleration = enabled;
+    options_.delta_cf_use_cu_memtable = cu_memtable;
+    cu_index_ = cu_memtable;
+    ASSERT_NO_FATAL_FAILURE(OpenEngine(enabled));
+    auto verify_options = [&] {
+      auto effective = engine_->GetOptions(handles_[2]);
+      ASSERT_EQ(enabled, effective.enable_delta_local_lifecycle);
+      ASSERT_EQ(enabled && cu_memtable,
+                effective.memtable_factory->IsInstanceOf(
+                    DeltaCuMemTableFactory::kClassName()));
+      ASSERT_EQ(!(enabled && cu_memtable),
+                effective.memtable_factory->IsInstanceOf(
+                    SkipListFactory::kClassName()));
+    };
+    verify_options();
+    auto writer = NewTxn();
+    for (unsigned row = 0; row < 64; ++row) {
+      ASSERT_OK(writer->PutUnlock(handles_[2], DeltaBinaryKeyForTest(9, row),
+                                  "committed"));
+    }
+    ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+    writer.reset();
+    ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+    auto prepared = NewTxn();
+    ASSERT_OK(prepared->Delete(handles_[2], DeltaBinaryKeyForTest(9, 0)));
+    ASSERT_OK(prepared->PutUnlock(handles_[2], DeltaBinaryKeyForTest(9, 1),
+                                  "prepared"));
+    ASSERT_OK(prepared->FlushWriteBufferToDB());
+    ASSERT_OK(prepared->Prepare());
+    prepared.reset();
+    uint64_t redo = 1;
+    ASSERT_OK(engine_->Checkpoint(&redo, handles_, false));
+    CloseEngine();
+    ASSERT_NO_FATAL_FAILURE(ReopenEngine());
+    verify_options();
+    auto recovered = engine_->GetAllRecoveredPreparedTransactions();
+    ASSERT_EQ(1U, recovered.size());
+    ASSERT_OK(recovered[0]->CommitWithCsn(next_csn_++));
+    recovered.clear();
+    auto reader = NewTxn();
+    ReadOptions read;
+    read.xmin = oldest_.load();
+    read.snapshot_csn = next_csn_;
+    std::string value;
+    ASSERT_TRUE(reader->Get(read, handles_[2], DeltaBinaryKeyForTest(9, 0),
+                            &value).IsNotFound());
+    ASSERT_OK(reader->Get(read, handles_[2], DeltaBinaryKeyForTest(9, 1),
+                          &value));
+    ASSERT_EQ("prepared", value);
+    ASSERT_OK(reader->Get(read, handles_[2], DeltaBinaryKeyForTest(9, 2),
+                          &value));
+    ASSERT_EQ("committed", value);
+    std::unique_ptr<AllVersionsIterator> versions(
+        engine_->GetAllVersionsForDelta(read, handles_[2]));
+    ASSERT_NE(nullptr, versions);
+    unsigned count = 0;
+    for (versions->SeekToFirst(); versions->Valid(); versions->Next()) ++count;
+    ASSERT_OK(versions->status());
+    ASSERT_GE(count, 63U);
   }
   void ObserveCleanup(std::shared_ptr<Transaction> tx = nullptr) {
     std::shared_ptr<Transaction> previous;
@@ -3294,6 +3357,19 @@ class DeltaLifecycleTest : public TieredSstTest {
   Xid next_xid_ = 100001;
   uint64_t next_csn_ = COMMITSEQNO_FIRST_NORMAL;
 };
+
+TEST_F(DeltaLifecycleTest, DeltaSwitchRecoveryEnabledCu) {
+  CheckSwitchRecovery(true, true);
+}
+TEST_F(DeltaLifecycleTest, DeltaSwitchRecoveryEnabledSkipList) {
+  CheckSwitchRecovery(true, false);
+}
+TEST_F(DeltaLifecycleTest, DeltaSwitchRecoveryDisabledCuSelection) {
+  CheckSwitchRecovery(false, true);
+}
+TEST_F(DeltaLifecycleTest, DeltaSwitchRecoveryDisabledSkipList) {
+  CheckSwitchRecovery(false, false);
+}
 
 TEST_F(DeltaLifecycleTest, AtomicDeleteProjectionRequiresExplicitPermission) {
   cu_index_ = true;
@@ -4740,6 +4816,42 @@ TEST_F(DeltaLifecycleTest, CuIndexUnindexedDuplicateBatchFlushAndDirectCommit) {
   ASSERT_NO_FATAL_FAILURE(ExerciseUnindexedDuplicateBatch());
 }
 
+TEST_F(DeltaLifecycleTest, ThreeCfReverseSkipsAbortedLargestKey) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  auto writer = NewTxn(false, 8, true);
+  for (unsigned cf : {1U, 2U, 3U}) {
+    ASSERT_OK(writer->PutUnlock(handles_[cf], DeltaBinaryKeyForTest(1, 0), "a"));
+    ASSERT_OK(writer->PutUnlock(handles_[cf], DeltaBinaryKeyForTest(1, 1), "b"));
+  }
+  ASSERT_NO_FATAL_FAILURE(Commit(writer.get()));
+  writer.reset();
+  auto aborted = NewTxn(false, 8, true);
+  for (unsigned cf : {1U, 2U, 3U})
+    ASSERT_OK(aborted->PutUnlock(handles_[cf], DeltaBinaryKeyForTest(2, 0), "aborted"));
+  ASSERT_OK(aborted->FlushWriteBufferToDB());
+  ASSERT_OK(aborted->Rollback());
+  aborted.reset();
+  auto reader = NewTxn(false, 8, true);
+  ReadOptions read;
+  read.xmin = oldest_;
+  read.snapshot_csn = next_csn_;
+  for (unsigned cf : {1U, 2U, 3U}) {
+    SCOPED_TRACE(handles_[cf]->GetName());
+    std::unique_ptr<Iterator> it(reader->GetIterator(read, handles_[cf]));
+    it->SeekToLast();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("b", it->value().ToString());
+    it->Prev();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("a", it->value().ToString());
+    it->Prev();
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+  }
+  ASSERT_OK(reader->Rollback());
+}
+
 void DeltaLifecycleTest::ExerciseUpperLayerDifferential(
     uint64_t seed, TxnDBKeepMinLogPolicy policy) {
   SCOPED_TRACE("seed=" + std::to_string(seed));
@@ -5505,10 +5617,12 @@ TEST_F(DeltaLifecycleTest, CuIndexConcurrentCopyMergeCheckpointAndCapacity) {
 }
 
 TEST_F(DeltaLifecycleTest,
-       CuIndexObservedTailKeepsNativeSnapshotWithLifecycleOff) {
+       DeltaSwitchOffKeepsNativeSnapshotAcrossRecovery) {
   cu_index_ = true;
   ASSERT_NO_FATAL_FAILURE(OpenEngine(false));
   ASSERT_FALSE(engine_->GetOptions(handles_[2]).enable_delta_local_lifecycle);
+  ASSERT_TRUE(engine_->GetOptions(handles_[2]).memtable_factory->IsInstanceOf(
+      SkipListFactory::kClassName()));
   auto* gauss = static_cast<GaussdbTxnDB*>(engine_.get());
   auto writer = NewTxn(false, 8, true);
   for (unsigned row = 0; row < 32; ++row)
@@ -5535,7 +5649,8 @@ TEST_F(DeltaLifecycleTest,
   cleanup.reset();
   oldest_ = next_xid_;
   ASSERT_LT(engine_->GetLatestSequenceNumber(), 256U);
-  ASSERT_GT(gauss->GetOldestSequenceNumber(true), delete_seq);
+  // With the master switch off the CU-specific early frontier is disabled.
+  ASSERT_LE(gauss->GetOldestSequenceNumber(true), delete_seq);
   ASSERT_LE(gauss->GetOldestSequenceNumber(),
             engine_->GetLatestSequenceNumber());
   CompactRangeOptions compact;
@@ -5957,13 +6072,16 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   engine.reset(raw);
   const auto key = test::NativeKVPackComparator::Pack(
       1, test::KVPackPointComparator::kAll, 100, false, false, "tail");
+  // DeltaCuMemTableFactory consumes the 28-byte Delta key protocol.
+  const std::string delta_key(28, '\0');
   const auto first = CommitSequenceNumber{COMMITSEQNO_FIRST_NORMAL};
   for (unsigned round = 0; round < 2; ++round) {
     std::unique_ptr<Transaction> writer(
         engine->BeginTransaction(WriteOptions()));
     ASSERT_OK(writer->SetName(std::to_string(100001 + round)));
     for (unsigned cf = 1; cf < handles.size(); ++cf) {
-      ASSERT_OK(writer->PutUnlock(handles[cf], key, round ? "new" : "old"));
+      const auto& cf_key = cf == 2 ? delta_key : key;
+      ASSERT_OK(writer->PutUnlock(handles[cf], cf_key, round ? "new" : "old"));
     }
     ASSERT_OK(writer->FlushWriteBufferToDB());
     ASSERT_OK(writer->Prepare());
@@ -5973,19 +6091,20 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
       ASSERT_OK(engine->Flush(FlushOptions(), handles[cf]));
     }
   }
-  ASSERT_EQ(local->writes, 4U);
-  ASSERT_EQ(remote->writes, 2U);
+  ASSERT_EQ(local->writes, 6U);
+  ASSERT_EQ(remote->writes, 0U);
   std::unique_ptr<Transaction> reader(engine->BeginTransaction(WriteOptions()));
   ASSERT_OK(reader->SetName("100003"));
   ReadOptions ro;
   ro.xmin = 100000;
   for (unsigned cf = 1; cf < handles.size(); ++cf) {
     std::string v;
+    const auto& cf_key = cf == 2 ? delta_key : key;
     ro.snapshot_csn = first + 1;
-    ASSERT_OK(reader->Get(ro, handles[cf], key, &v));
+    ASSERT_OK(reader->Get(ro, handles[cf], cf_key, &v));
     ASSERT_EQ(v, "old");
     ro.snapshot_csn = first + 2;
-    ASSERT_OK(reader->Get(ro, handles[cf], key, &v));
+    ASSERT_OK(reader->Get(ro, handles[cf], cf_key, &v));
     ASSERT_EQ(v, "new");
   }
   ASSERT_OK(reader->Rollback());
@@ -6000,7 +6119,8 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   ASSERT_OK(reader->SetName("100004"));
   for (unsigned cf = 1; cf < handles.size(); ++cf) {
     std::string v;
-    ASSERT_OK(reader->Get(ro, handles[cf], key, &v));
+    const auto& cf_key = cf == 2 ? delta_key : key;
+    ASSERT_OK(reader->Get(ro, handles[cf], cf_key, &v));
     ASSERT_EQ(v, "new");
   }
   ASSERT_OK(reader->Rollback());

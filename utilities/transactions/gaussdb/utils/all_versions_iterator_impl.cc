@@ -98,16 +98,125 @@ void AllVersionsIteratorImplBase::StripTimestampFromUserKey() {
 AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options, bool index_path)
-    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, index_path) {}
+    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, index_path) {
+  if (cfh->GetName() == "delta") {
+    auto* db = static_cast_with_check<DBImpl>(gaussdb->GetRootDB());
+    cache_versions_ = db->immutable_db_options().enable_delta_cf_acceleration;
+  }
+}
 
 AllVersionsIteratorForDelta::~AllVersionsIteratorForDelta() {}
 
-void AllVersionsIteratorForDelta::FindValid() { FindValidImpl<false>(); }
+void AllVersionsIteratorForDelta::FindValid() {
+  if (!cache_versions_) return FindValidBaseline();
+  FindValidImpl<false>();
+}
+
+void AllVersionsIteratorForDelta::FindValidBaseline() {
+  for (; iter_->Valid(); iter_->Next()) {
+    ParsedInternalKey ikey;
+    status_ = ParseInternalKey(iter_->key(), &ikey, true);
+    if (!status_.ok()) {
+      return;
+    }
+
+    if (iterate_lower_bound_ &&
+        memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), iterate_lower_bound_->size()) != 0) {
+      is_out_of_bound_ = true;
+      return;
+    }
+
+    CommitSequenceNumber csn = kInvalidCsn;
+    status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
+    if (!status_.ok()) {
+      return;
+    }
+
+    if (!CSNIsValid(csn)) {
+      assert(false);
+      status_ = Status::Aborted("get invalid csn");
+      return;
+    }
+
+    if (CSNIsAborted(csn)) {
+      // ignore aborted
+      continue;
+    }
+
+    CommitSequenceNumber lastDeleteCsn = COMMITSEQNO_INVALID;
+    CommitSequenceNumber currentCsn = COMMITSEQNO_INVALID;
+    if (!last_valid_user_key_.empty()) {
+      int cmp = ucmp_->Compare(
+          Slice(last_valid_user_key_.data(), last_valid_user_key_.length()),
+          ikey.user_key);
+      if (cmp == 0) {
+        lastDeleteCsn = last_delete_csn_;
+      } else {
+        assert(cmp < 0);
+        ClearBeforeSeek();
+      }
+    }
+
+    if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion) {
+      if (ikey.sequence == 0) {
+        currentCsn = COMMITSEQNO_FROZEN;
+      } else {
+        currentCsn = csn;
+      }
+      KeepLastValidKey(ikey, currentCsn);
+      // ignore delete
+      continue;
+    }
+
+    entry_.key = ikey.user_key;
+    StripTimestampFromUserKey();
+    entry_.value = iter_->value();
+    if (ikey.sequence == 0) {
+      entry_.xmin = COMMITSEQNO_FROZEN;
+      entry_.xmin_type = SequenceType::CSN;
+    } else if (COMMITSEQNO_IS_XID_IN_PROGRESS(csn)) {
+      entry_.xmin = UnpackXidInProgress(csn);
+      entry_.xmin_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTING(csn)) {
+      entry_.xmin = UnpackXidCommitInProgress(csn);
+      entry_.xmin_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTED(csn)) {
+      entry_.xmin = GetCSN(csn);
+      entry_.xmin_type = SequenceType::CSN;
+    } else {
+      continue;
+    }
+
+    if (lastDeleteCsn == COMMITSEQNO_INVALID) {
+      entry_.xmax = COMMITSEQNO_INVALID;
+      entry_.xmax_type = SequenceType::UNKNOWN;
+    } else if (COMMITSEQNO_IS_XID_IN_PROGRESS(lastDeleteCsn)) {
+      entry_.xmax = UnpackXidInProgress(lastDeleteCsn);
+      entry_.xmax_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTING(lastDeleteCsn)) {
+      entry_.xmax = UnpackXidCommitInProgress(lastDeleteCsn);
+      entry_.xmax_type = SequenceType::XID;
+    } else if (COMMITSEQNO_IS_COMMITTED(lastDeleteCsn)) {
+      entry_.xmax = GetCSN(lastDeleteCsn);
+      entry_.xmax_type = SequenceType::CSN;
+    } else {
+      entry_.xmax = COMMITSEQNO_INVALID;
+      entry_.xmax_type = SequenceType::UNKNOWN;
+    }
+
+    return;
+  }
+}
+
+
 
 void AllVersionsIteratorForIndex::FindValid() { FindValidImpl<true>(); }
 
 Status AllVersionsIteratorForDelta::GetCommitSeqeunceNumber(
     SequenceNumber sequence, CommitSequenceNumber* csn) {
+  if (!cache_versions_) {
+    return gaussdb_->GetCommitSeqeunceNumber(sequence, *csn);
+  }
   if (LookupVersion(sequence, csn)) {
     return Status::OK();
   }

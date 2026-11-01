@@ -294,7 +294,7 @@ void TransactionDB::PrepareWrap(
     if (cf_options->max_write_buffer_size_to_maintain == 0 &&
         cf_options->max_write_buffer_number_to_maintain == 0 &&
         !((*column_families)[i].name == "delta" &&
-          cf_options->enable_delta_local_lifecycle)) {
+          db_options->enable_delta_cf_acceleration)) {
       // Setting to -1 will set the History size to
       // max_write_buffer_number * write_buffer_size.
       cf_options->max_write_buffer_size_to_maintain = -1;

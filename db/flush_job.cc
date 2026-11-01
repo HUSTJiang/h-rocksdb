@@ -594,6 +594,11 @@ Status FlushJob::MemPurge() {
         /*compaction=*/nullptr, compaction_filter.get(),
         /*shutting_down=*/nullptr, ioptions->info_log, full_history_ts_low);
 
+    if (cfd_->GetName() == "delta" &&
+        !ioptions->enable_delta_cf_acceleration) {
+      c_iter.UseBaselineDeltaSnapshotChecks();
+    }
+
     if (ioptions->enable_delta_local_lifecycle &&
         ioptions->merge_operator == nullptr) {
       c_iter.EnableDeltaCommittedDeletionFolding();

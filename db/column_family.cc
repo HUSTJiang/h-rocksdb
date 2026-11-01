@@ -38,6 +38,7 @@
 #include "rocksdb/convenience.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/table_properties_collectors.h"
+#include "rocksdb/utilities/delta_cu_memtable.h"
 #include "table/merging_iterator.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
@@ -448,8 +449,26 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
     const std::string& name) {
   ColumnFamilyOptions selected = src;
-  if (name == "delta" && src.enable_delta_local_lifecycle) {
-    selected.sst_local_storage = true;
+  if (name == "delta") {
+    selected.enable_delta_local_lifecycle =
+        db_options.enable_delta_cf_acceleration;
+    if (db_options.enable_delta_cf_acceleration &&
+        db_options.delta_cf_use_cu_memtable) {
+      selected.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+    } else {
+      selected.memtable_factory = std::make_shared<SkipListFactory>();
+    }
+    if (!db_options.enable_delta_cf_acceleration) {
+      selected.sst_local_storage = false;
+      selected.sst_local_storage_budget = 0;
+    }
+  }
+  if (name == "delta" && selected.enable_delta_local_lifecycle) {
+    if (db_options.enable_sst_tiering ||
+        std::string(db_options.env->GetFileSystem()->Name()) ==
+            "TieredSstFileSystem") {
+      selected.sst_local_storage = true;
+    }
     // Permit puts and the subsequent merge deletes to meet in RAM. Explicit
     // flush/checkpoint still covers all selected buffers using the native path.
     selected.max_write_buffer_number = std::max(3, src.max_write_buffer_number);
@@ -479,33 +498,47 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
   if (!configured) return result;
   // Preserve native/custom factory identity and ownership for every other CF.
   // Only sanitize an explicitly requested point index off on those CFs.
+  const bool is_index = name == "index";
+  const bool is_cudesc = name == "cudesc";
   const bool bytewise_cudesc =
-      name == "cudesc" && result.comparator == BytewiseComparator();
-  if (name != "index" && !bytewise_cudesc &&
+      is_cudesc && result.comparator == BytewiseComparator();
+  const bool is_delta = name == "delta";
+  const bool bytewise_accelerated_delta =
+      is_delta && result.comparator == BytewiseComparator() &&
+      db_options.enable_delta_cf_acceleration;
+  if (!is_index && !is_cudesc && !bytewise_accelerated_delta &&
       !configured->enable_point_block_index)
     return result;
   BlockBasedTableOptions table_options = *configured;
   table_options.enable_point_block_index =
-      (name == "index" && db_options.enable_index_cf_acceleration) ||
-      bytewise_cudesc;
-  if (name == "index") {
+      (is_index && db_options.enable_index_cf_acceleration) ||
+      (bytewise_cudesc && db_options.enable_cudesc_cf_acceleration) ||
+      bytewise_accelerated_delta;
+  if (is_index || is_cudesc || bytewise_accelerated_delta) {
     table_options.cache_index_and_filter_blocks =
-        db_options.index_cf_cache_index_and_filter_blocks;
-    if (db_options.index_cf_block_cache_type ==
-        DBOptions::IndexCFBlockCacheType::kHyperClock) {
-      HyperClockCacheOptions cache_options(
-          db_options.index_cf_block_cache_size,
-          // DATA blocks dominate the entry count. In reader-resident mode,
-          // filter/index metadata does not occupy cache slots at all. Using
-          // metadata_block_size here can prematurely limit HyperClock's
-          // fixed-size table even when its byte capacity is not exhausted.
-          static_cast<size_t>(table_options.block_size), -1, false);
-      table_options.block_cache = cache_options.MakeSharedCache();
-    } else {
-      table_options.block_cache =
-          NewLRUCache(db_options.index_cf_block_cache_size);
+        is_index ? db_options.index_cf_cache_index_and_filter_blocks
+                 : (is_cudesc
+                        ? db_options.cudesc_cf_cache_index_and_filter_blocks
+                        : db_options.delta_cf_cache_index_and_filter_blocks);
+    const size_t cache_size =
+        is_index ? db_options.index_cf_block_cache_size
+                 : (is_cudesc ? db_options.cudesc_cf_block_cache_size
+                              : db_options.delta_cf_block_cache_size);
+    const auto cache_type =
+        is_index ? db_options.index_cf_block_cache_type
+                 : (is_cudesc ? db_options.cudesc_cf_block_cache_type
+                              : db_options.delta_cf_block_cache_type);
+    if (cache_size != 0) {
+      if (cache_type == DBOptions::IndexCFBlockCacheType::kHyperClock) {
+        HyperClockCacheOptions cache_options(
+            cache_size, static_cast<size_t>(table_options.block_size), -1,
+            false);
+        table_options.block_cache = cache_options.MakeSharedCache();
+      } else {
+        table_options.block_cache = NewLRUCache(cache_size);
+      }
+      table_options.no_block_cache = false;
     }
-    table_options.no_block_cache = false;
   }
   result.table_factory.reset(NewBlockBasedTableFactory(table_options));
   return result;
@@ -1466,7 +1499,6 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
   if ((cf_options.sst_local_storage ||
-       cf_options.enable_delta_local_lifecycle ||
        cf_options.sst_local_storage_budget != 0) &&
       !db_options.enable_sst_tiering &&
       (db_options.env == nullptr ||

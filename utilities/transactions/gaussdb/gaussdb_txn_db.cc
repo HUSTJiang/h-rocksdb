@@ -77,6 +77,12 @@ class CudescOrderedBatchCounter final : public SubBatchCounter {
 
 Status GaussdbTxnDB::CountSubBatches(WriteBatch* batch, size_t* count) {
   const auto comparators = GetCFComparatorMap();
+  if (!db_impl_->immutable_db_options().enable_cudesc_cf_acceleration) {
+    SubBatchCounter original(*comparators);
+    Status s = batch->Iterate(&original);
+    if (s.ok()) *count = original.BatchCount();
+    return s;
+  }
   const auto handles = GetCFHandleMap();
   CudescOrderedBatchCounter ordered(*comparators, *handles);
   Status s = batch->Iterate(&ordered);
@@ -1191,8 +1197,10 @@ AllVersionsIterator* GaussdbTxnDB::GetAllVersionsForDelta(
     return nullptr;
   }
 
-  if (column_family != nullptr && (column_family->GetName() == "index" ||
-                                   column_family->GetName() == "cudesc")) {
+  if (column_family != nullptr &&
+      (column_family->GetName() == "index" ||
+       (column_family->GetName() == "cudesc" &&
+        db_impl_->immutable_db_options().enable_cudesc_cf_acceleration))) {
     return new AllVersionsIteratorForIndex(this, column_family, &read_options);
   }
   return new AllVersionsIteratorForDelta(this, column_family, &read_options);

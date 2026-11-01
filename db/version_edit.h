@@ -239,9 +239,9 @@ struct FileMetaData {
   // Accessed only under the DB mutex, like refs.
   bool release_reader_on_obsolete = false;
 
-  // Runtime-only frontier actually processed when a Delta compaction produced
-  // this file. A Version-wide marker can miss outputs of concurrent jobs.
-  SequenceNumber delta_reclaim_snapshot = 0;
+  // Runtime-only snapshot frontier processed for bottommost reclamation.
+  // A Version-wide marker can miss files pending in concurrent jobs.
+  SequenceNumber bottommost_reclaim_snapshot = 0;
 
   FileSampledStats stats;
 
@@ -612,6 +612,8 @@ class VersionEdit {
            (f.fd.smallest_seqno <= f.fd.non_zero_smallest_seqno &&
             f.fd.non_zero_smallest_seqno <= f.fd.largest_seqno));
     new_files_.emplace_back(level, f);
+    TEST_SYNC_POINT_CALLBACK("FileMetaData::FileMetaData",
+                             &new_files_.back().second);
     if (!HasLastSequence() || f.fd.largest_seqno > GetLastSequence()) {
       SetLastSequence(f.fd.largest_seqno);
     }

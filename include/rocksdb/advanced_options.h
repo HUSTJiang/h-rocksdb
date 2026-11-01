@@ -253,9 +253,10 @@ struct AdvancedColumnFamilyOptions {
   // false preserves the original (e.g. OBS) backend. Does not move existing
   // SSTs. Dynamically changeable through SetOptions.
   bool sst_local_storage = false;
-  // Opt-in Delta lifecycle defaults (only the CF named "delta"): local SSTs,
-  // two-buffer coalescing, native MemPurge and deletion-driven compaction.
-  // Requires SST tiering. Does not change transaction/snapshot/flush contracts.
+  // For the CF named "delta", DBOptions::enable_delta_cf_acceleration
+  // selects lifecycle optimizations, overriding this field. Local SST
+  // placement also requires an explicitly configured tiered filesystem.
+  // Does not change transaction/snapshot/flush contracts.
   bool enable_delta_local_lifecycle = false;
   // Local SST admission threshold across registered paths of this routing
   // domain. Zero is unlimited. If actual known local SST bytes are below it,

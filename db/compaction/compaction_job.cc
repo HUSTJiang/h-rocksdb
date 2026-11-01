@@ -1267,6 +1267,10 @@ void CompactionJob::ProcessKeyValueCompaction(SubcompactionState* sub_compact) {
       sub_compact->compaction, compaction_filter, shutting_down_,
       db_options_.info_log, full_history_ts_low, preserve_time_min_seqno_,
       preclude_last_level_min_seqno_);
+  if (cfd->GetName() == "delta" &&
+      !cfd->ioptions()->enable_delta_cf_acceleration) {
+    c_iter->UseBaselineDeltaSnapshotChecks();
+  }
   c_iter->SeekToFirst();
 
   // Assign range delete aggregator to the target output level, which makes sure
@@ -1499,14 +1503,16 @@ Status CompactionJob::FinishCompactionOutputFile(
   assert(output_number != 0);
 
   ColumnFamilyData* cfd = sub_compact->compaction->column_family_data();
-  if (cfd->ioptions()->enable_delta_local_lifecycle) {
+  if (cfd->ioptions()->enable_delta_local_lifecycle ||
+      sub_compact->compaction->compaction_reason() ==
+          CompactionReason::kBottommostFiles) {
     // Capture the job's pinned visibility, never the current (possibly newer)
     // PG boundary at install time. Native snapshots can be older still.
-    meta->delta_reclaim_snapshot =
+    meta->bottommost_reclaim_snapshot =
         job_context_ ? job_context_->GetJobSnapshotSequence() : 0;
     if (!existing_snapshots_.empty()) {
-      meta->delta_reclaim_snapshot =
-          std::min(meta->delta_reclaim_snapshot, existing_snapshots_.front());
+      meta->bottommost_reclaim_snapshot = std::min(
+          meta->bottommost_reclaim_snapshot, existing_snapshots_.front());
     }
   }
   std::string file_checksum = kUnknownFileChecksum;

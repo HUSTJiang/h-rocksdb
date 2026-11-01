@@ -234,23 +234,41 @@ Status ValidateOptionsByTable(
   Status s;
   for (const auto& cf : column_families) {
     ColumnFamilyOptions options = cf.options;
-    if (cf.name == "index") {
-      if (db_opts.index_cf_block_cache_size == 0 ||
-          (db_opts.index_cf_block_cache_type !=
-               DBOptions::IndexCFBlockCacheType::kHyperClock &&
-           db_opts.index_cf_block_cache_type !=
-               DBOptions::IndexCFBlockCacheType::kLRU)) {
-        return Status::InvalidArgument(
-            "invalid index CF block cache configuration");
+    if (cf.name == "delta" && !db_opts.enable_delta_cf_acceleration) {
+      options.sst_local_storage = false;
+      options.sst_local_storage_budget = 0;
+      options.enable_delta_local_lifecycle = false;
+      options.memtable_factory = std::make_shared<SkipListFactory>();
+    }
+    if (cf.name == "index" || cf.name == "cudesc" || cf.name == "delta") {
+      const bool index = cf.name == "index";
+      const bool delta = cf.name == "delta";
+      const size_t cache_size =
+          index ? db_opts.index_cf_block_cache_size
+                : (delta ? db_opts.delta_cf_block_cache_size
+                         : db_opts.cudesc_cf_block_cache_size);
+      const auto cache_type =
+          index ? db_opts.index_cf_block_cache_type
+                : (delta ? db_opts.delta_cf_block_cache_type
+                         : db_opts.cudesc_cf_block_cache_type);
+      if (cache_size != 0 &&
+          cache_type != DBOptions::IndexCFBlockCacheType::kHyperClock &&
+          cache_type != DBOptions::IndexCFBlockCacheType::kLRU) {
+        return Status::InvalidArgument("invalid " + cf.name +
+                                       " CF block cache configuration");
       }
       const auto* configured =
           options.table_factory->GetOptions<BlockBasedTableOptions>();
       if (configured) {
         BlockBasedTableOptions forced = *configured;
         forced.cache_index_and_filter_blocks =
-            db_opts.index_cf_cache_index_and_filter_blocks;
-        forced.no_block_cache = false;
-        forced.block_cache = NewLRUCache(8U << 20);
+            index ? db_opts.index_cf_cache_index_and_filter_blocks
+                  : (delta ? db_opts.delta_cf_cache_index_and_filter_blocks
+                           : db_opts.cudesc_cf_cache_index_and_filter_blocks);
+        if (cache_size != 0) {
+          forced.no_block_cache = false;
+          forced.block_cache = NewLRUCache(8U << 20);
+        }
         options.table_factory.reset(NewBlockBasedTableFactory(forced));
       }
     }
@@ -268,7 +286,21 @@ Status DBImpl::ValidateOptions(
     const std::vector<ColumnFamilyDescriptor>& column_families) {
   Status s;
   for (auto& cfd : column_families) {
-    s = ColumnFamilyData::ValidateOptions(db_options, cfd.options);
+    if (cfd.name == "delta" && db_options.enable_delta_cf_acceleration &&
+        db_options.delta_cf_use_cu_memtable &&
+        (cfd.options.comparator != BytewiseComparator() ||
+         cfd.options.inplace_update_support)) {
+      return Status::InvalidArgument(
+          "Delta CU memtable requires bytewise comparator and immutable entries");
+    }
+    ColumnFamilyOptions effective_options = cfd.options;
+    if (cfd.name == "delta" && !db_options.enable_delta_cf_acceleration) {
+      effective_options.sst_local_storage = false;
+      effective_options.sst_local_storage_budget = 0;
+      effective_options.enable_delta_local_lifecycle = false;
+      effective_options.memtable_factory = std::make_shared<SkipListFactory>();
+    }
+    s = ColumnFamilyData::ValidateOptions(db_options, effective_options);
     if (!s.ok()) {
       return s;
     }

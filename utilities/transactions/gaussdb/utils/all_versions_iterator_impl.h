@@ -89,6 +89,7 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
     bool valid = false;
   };
   void FindValid() override;
+  void FindValidBaseline();
   void ClearBeforeSeek() override;
   void KeepLastValidKey(const ParsedInternalKey& key, const Xid& xid);
   Status GetCommitSeqeunceNumber(SequenceNumber sequence,
@@ -110,6 +111,7 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
   CommitSequenceNumber last_delete_csn_;
   std::string last_valid_user_key_;
   SequenceNumber last_delete_sequence_ = 0;
+  bool cache_versions_ = true;
   SequenceNumber cached_terminal_sequence_ = 0;
   CommitSequenceNumber cached_terminal_csn_ = kInvalidCsn;
   bool cached_terminal_csn_valid_ = false;

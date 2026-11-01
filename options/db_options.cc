@@ -623,6 +623,44 @@ static std::unordered_map<std::string, OptionTypeInfo>
                    index_cf_cache_index_and_filter_blocks),
           OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"enable_delta_cf_acceleration",
+         {offsetof(struct ImmutableDBOptions, enable_delta_cf_acceleration),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"delta_cf_use_cu_memtable",
+         {offsetof(struct ImmutableDBOptions, delta_cf_use_cu_memtable),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"delta_cf_block_cache_size",
+         {offsetof(struct ImmutableDBOptions, delta_cf_block_cache_size),
+          OptionType::kSizeT, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"delta_cf_block_cache_type",
+         OptionTypeInfo::Enum<DBOptions::IndexCFBlockCacheType>(
+             offsetof(struct ImmutableDBOptions, delta_cf_block_cache_type),
+             &index_cf_block_cache_type_string_map)},
+        {"delta_cf_cache_index_and_filter_blocks",
+         {offsetof(struct ImmutableDBOptions,
+                   delta_cf_cache_index_and_filter_blocks),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"enable_cudesc_cf_acceleration",
+         {offsetof(struct ImmutableDBOptions, enable_cudesc_cf_acceleration),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"cudesc_cf_block_cache_size",
+         {offsetof(struct ImmutableDBOptions, cudesc_cf_block_cache_size),
+          OptionType::kSizeT, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"cudesc_cf_block_cache_type",
+         OptionTypeInfo::Enum<DBOptions::IndexCFBlockCacheType>(
+             offsetof(struct ImmutableDBOptions, cudesc_cf_block_cache_type),
+             &index_cf_block_cache_type_string_map)},
+        {"cudesc_cf_cache_index_and_filter_blocks",
+         {offsetof(struct ImmutableDBOptions,
+                   cudesc_cf_cache_index_and_filter_blocks),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"skip_delete_obsolete_files_on_db_open",
          {offsetof(struct ImmutableDBOptions,
                    skip_delete_obsolete_files_on_db_open),
@@ -847,7 +885,18 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
       index_cf_block_cache_size(options.index_cf_block_cache_size),
       index_cf_block_cache_type(options.index_cf_block_cache_type),
       index_cf_cache_index_and_filter_blocks(
-          options.index_cf_cache_index_and_filter_blocks) {
+          options.index_cf_cache_index_and_filter_blocks),
+      enable_delta_cf_acceleration(options.enable_delta_cf_acceleration),
+      delta_cf_use_cu_memtable(options.delta_cf_use_cu_memtable),
+      delta_cf_block_cache_size(options.delta_cf_block_cache_size),
+      delta_cf_block_cache_type(options.delta_cf_block_cache_type),
+      delta_cf_cache_index_and_filter_blocks(
+          options.delta_cf_cache_index_and_filter_blocks),
+      enable_cudesc_cf_acceleration(options.enable_cudesc_cf_acceleration),
+      cudesc_cf_block_cache_size(options.cudesc_cf_block_cache_size),
+      cudesc_cf_block_cache_type(options.cudesc_cf_block_cache_type),
+      cudesc_cf_cache_index_and_filter_blocks(
+          options.cudesc_cf_cache_index_and_filter_blocks) {
   fs = env->GetFileSystem();
   clock = env->GetSystemClock().get();
   logger = info_log.get();
@@ -858,6 +907,24 @@ void ImmutableDBOptions::Dump(Logger* log) const {
   ROCKS_LOG_HEADER(log, "enable_sst_tiering: %d", enable_sst_tiering);
   ROCKS_LOG_HEADER(log, "enable_index_cf_acceleration: %d",
                    static_cast<int>(enable_index_cf_acceleration));
+  ROCKS_LOG_HEADER(log, "enable_delta_cf_acceleration: %d",
+                   static_cast<int>(enable_delta_cf_acceleration));
+  ROCKS_LOG_HEADER(log, "delta_cf_use_cu_memtable: %d",
+                   static_cast<int>(delta_cf_use_cu_memtable));
+  ROCKS_LOG_HEADER(log, "delta_cf_block_cache_size: %zu",
+                   delta_cf_block_cache_size);
+  ROCKS_LOG_HEADER(log, "delta_cf_block_cache_type: %d",
+                   static_cast<int>(delta_cf_block_cache_type));
+  ROCKS_LOG_HEADER(log, "delta_cf_cache_index_and_filter_blocks: %d",
+                   static_cast<int>(delta_cf_cache_index_and_filter_blocks));
+  ROCKS_LOG_HEADER(log, "enable_cudesc_cf_acceleration: %d",
+                   static_cast<int>(enable_cudesc_cf_acceleration));
+  ROCKS_LOG_HEADER(log, "cudesc_cf_block_cache_size: %zu",
+                   cudesc_cf_block_cache_size);
+  ROCKS_LOG_HEADER(log, "cudesc_cf_block_cache_type: %d",
+                   static_cast<int>(cudesc_cf_block_cache_type));
+  ROCKS_LOG_HEADER(log, "cudesc_cf_cache_index_and_filter_blocks: %d",
+                   static_cast<int>(cudesc_cf_cache_index_and_filter_blocks));
   ROCKS_LOG_HEADER(log, "index_cf_block_cache_size: %zu",
                    index_cf_block_cache_size);
   ROCKS_LOG_HEADER(log, "index_cf_block_cache_type: %d",

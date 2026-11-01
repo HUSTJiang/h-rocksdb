@@ -41,8 +41,13 @@ class DeltaLifecycleCrashChild : public DeltaLifecycleTest {
       retention = TxnDBKeepMinLogPolicy::kDoNotKeepLog;
     }
     ASSERT_NO_FATAL_FAILURE(SetUpAtRoot(root));
-    cu_index_ = true;
-    ASSERT_NO_FATAL_FAILURE(OpenEngine(true, 64U << 20, retention));
+    const char* enabled = std::getenv("DELTA_LIFECYCLE_CRASH_ACCELERATION");
+    const char* cu_memtable = std::getenv("DELTA_LIFECYCLE_CRASH_CU_MEMTABLE");
+    options_.enable_delta_cf_acceleration = !enabled || std::string(enabled) == "1";
+    options_.delta_cf_use_cu_memtable = !cu_memtable || std::string(cu_memtable) == "1";
+    cu_index_ = options_.delta_cf_use_cu_memtable;
+    ASSERT_NO_FATAL_FAILURE(OpenEngine(options_.enable_delta_cf_acceleration,
+                                     64U << 20, retention));
     if (action == "create") {
       ASSERT_NO_FATAL_FAILURE(Create());
       FAIL() << "Requested crash point was not reached: " << phase_;
@@ -156,7 +161,10 @@ class DeltaLifecycleCrashChild : public DeltaLifecycleTest {
     // This is a process crash, not a power-loss simulation. Flush/sync the
     // native WAL explicitly; do not invent a CSNLOG device durability promise.
     ASSERT_OK(engine_->FlushWAL(true));
-    ASSERT_GT(installed_, 0U);
+    if (options_.enable_delta_cf_acceleration &&
+        options_.delta_cf_use_cu_memtable) {
+      ASSERT_GT(installed_, 0U);
+    }
     if (retained) {
       ReadOptions read;
       read.snapshot = retained;
@@ -180,11 +188,14 @@ class DeltaLifecycleCrashChild : public DeltaLifecycleTest {
         if (phase_ == "manifest-sync") {
           ASSERT_OK(*static_cast<IOStatus*>(status));
         }
-        if (scenario_ == "joint") {
-          ASSERT_EQ(kRows, elided_);
-          ASSERT_EQ(0U, local_->delta_payload_bytes);
-        } else {
-          ASSERT_GE(encoded_, kRows);
+        if (options_.enable_delta_cf_acceleration &&
+            options_.delta_cf_use_cu_memtable) {
+          if (scenario_ == "joint") {
+            ASSERT_EQ(kRows, elided_);
+            ASSERT_EQ(0U, local_->delta_payload_bytes);
+          } else {
+            ASSERT_GE(encoded_, kRows);
+          }
         }
         Kill(phase_);
       });

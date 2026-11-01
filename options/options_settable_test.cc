@@ -121,13 +121,29 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
       config, input,
       "enable_index_cf_acceleration=false;index_cf_block_cache_size=8388608;"
       "index_cf_block_cache_type=kLRU;index_cf_cache_index_and_filter_blocks="
-      "true",
+      "true;enable_delta_cf_acceleration=false;delta_cf_use_cu_memtable=false;"
+      "delta_cf_block_cache_size=16777216;delta_cf_block_cache_type=kLRU;"
+      "delta_cf_cache_index_and_filter_blocks=true;"
+      "enable_cudesc_cf_acceleration=false;"
+      "cudesc_cf_block_cache_size=0;cudesc_cf_block_cache_type=kLRU;"
+      "cudesc_cf_cache_index_and_filter_blocks=true",
       &parsed));
   ASSERT_FALSE(parsed.enable_index_cf_acceleration);
   ASSERT_EQ(8388608U, parsed.index_cf_block_cache_size);
   ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
             parsed.index_cf_block_cache_type);
   ASSERT_TRUE(parsed.index_cf_cache_index_and_filter_blocks);
+  ASSERT_FALSE(parsed.enable_delta_cf_acceleration);
+  ASSERT_FALSE(parsed.delta_cf_use_cu_memtable);
+  ASSERT_EQ(16777216U, parsed.delta_cf_block_cache_size);
+  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
+            parsed.delta_cf_block_cache_type);
+  ASSERT_TRUE(parsed.delta_cf_cache_index_and_filter_blocks);
+  ASSERT_FALSE(parsed.enable_cudesc_cf_acceleration);
+  ASSERT_EQ(0U, parsed.cudesc_cf_block_cache_size);
+  ASSERT_EQ(DBOptions::IndexCFBlockCacheType::kLRU,
+            parsed.cudesc_cf_block_cache_type);
+  ASSERT_TRUE(parsed.cudesc_cf_cache_index_and_filter_blocks);
   std::string serialized;
   ASSERT_OK(GetStringFromDBOptions(config, parsed, &serialized));
   DBOptions roundtrip;
@@ -138,6 +154,17 @@ TEST_F(OptionsSettableTest, IndexCFIndependentOptionsRoundTrip) {
   ASSERT_EQ(parsed.index_cf_block_cache_type,
             roundtrip.index_cf_block_cache_type);
   ASSERT_TRUE(roundtrip.index_cf_cache_index_and_filter_blocks);
+  ASSERT_FALSE(roundtrip.enable_delta_cf_acceleration);
+  ASSERT_FALSE(roundtrip.delta_cf_use_cu_memtable);
+  ASSERT_EQ(parsed.delta_cf_block_cache_size,
+            roundtrip.delta_cf_block_cache_size);
+  ASSERT_EQ(parsed.delta_cf_block_cache_type,
+            roundtrip.delta_cf_block_cache_type);
+  ASSERT_TRUE(roundtrip.delta_cf_cache_index_and_filter_blocks);
+  ASSERT_FALSE(roundtrip.enable_cudesc_cf_acceleration);
+  ASSERT_EQ(0U, roundtrip.cudesc_cf_block_cache_size);
+  ASSERT_EQ(parsed.cudesc_cf_block_cache_type, roundtrip.cudesc_cf_block_cache_type);
+  ASSERT_TRUE(roundtrip.cudesc_cf_cache_index_and_filter_blocks);
 }
 
 TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
@@ -418,7 +445,16 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "enable_index_cf_acceleration=false;"
       "index_cf_block_cache_size=16777216;"
       "index_cf_block_cache_type=kHyperClock;"
-      "index_cf_cache_index_and_filter_blocks=false;",
+      "index_cf_cache_index_and_filter_blocks=false;"
+      "enable_delta_cf_acceleration=false;"
+      "delta_cf_use_cu_memtable=false;"
+      "delta_cf_block_cache_size=16777216;"
+      "delta_cf_block_cache_type=kLRU;"
+      "delta_cf_cache_index_and_filter_blocks=true;"
+      "enable_cudesc_cf_acceleration=false;"
+      "cudesc_cf_block_cache_size=8388608;"
+      "cudesc_cf_block_cache_type=kLRU;"
+      "cudesc_cf_cache_index_and_filter_blocks=true;",
       new_options));
 
   ASSERT_EQ(unset_bytes_base, NumUnsetBytes(new_options_ptr, sizeof(DBOptions),
@@ -596,7 +632,9 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "prepopulate_blob_cache=kDisable;"
       "bottommost_temperature=kWarm;"
       "last_level_temperature=kWarm;"
+      "enable_delta_local_lifecycle=true;"
       "sst_local_storage=true;"
+      "sst_local_storage_budget=16777216;"
       "preclude_last_level_data_seconds=86400;"
       "preserve_internal_time_seconds=86400;"
       "compaction_options_fifo={max_table_files_size=3;allow_"

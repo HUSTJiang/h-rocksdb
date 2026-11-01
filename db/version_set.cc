@@ -2020,7 +2020,9 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
         level == 0 ? false : IsFilterSkipped(level), level,
         /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
         allow_unprepared_value, &tombstone_iter_ptr,
-        cfd_->GetName() == "index" || cfd_->GetName() == "cudesc",
+        cfd_->GetName() == "index" ||
+            (cfd_->GetName() == "cudesc" &&
+             cfd_->ioptions()->enable_cudesc_cf_acceleration),
         level == 0 ? max_file_size_for_l0_meta_pin_ : 0);
     if (read_options.ignore_range_deletions) {
       merge_iter_builder->AddIterator(level_iter);
@@ -2137,8 +2139,6 @@ VersionStorageInfo::VersionStorageInfo(
     current_num_deletions_ = ref_vstorage->current_num_deletions_;
     current_num_samples_ = ref_vstorage->current_num_samples_;
     oldest_snapshot_seqnum_ = ref_vstorage->oldest_snapshot_seqnum_;
-    last_oldest_snapshot_seqnum_mark_bottommost_compaction_ =
-        ref_vstorage->last_oldest_snapshot_seqnum_mark_bottommost_compaction_;
     compact_cursor_ = ref_vstorage->compact_cursor_;
     compact_cursor_.resize(num_levels_);
   }
@@ -3055,6 +3055,7 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
       ((cfd_->GetName() == "index" &&
         cfd_->ioptions()->enable_index_cf_acceleration) ||
        (cfd_->GetName() == "cudesc" &&
+        cfd_->ioptions()->enable_cudesc_cf_acceleration &&
         cfd_->user_comparator() == BytewiseComparator())) &&
           cfd_->user_comparator()->timestamp_size() == 0);
 }
@@ -4114,12 +4115,8 @@ void VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction() {
       // largest_seqno might be nonzero due to containing the final key in an
       // earlier compaction, whose seqnum we didn't zero out. Multiple deletions
       // ensures the file really contains deleted or overwritten keys.
-      // optimize: if oldest snapshot not change, do not mark file to do bottommmost compaction
-      if ((delta_local_lifecycle_
-               ? level_and_file.second->delta_reclaim_snapshot <
-                     oldest_snapshot_seqnum_
-               : last_oldest_snapshot_seqnum_mark_bottommost_compaction_ <
-                     oldest_snapshot_seqnum_) &&
+      if (level_and_file.second->bottommost_reclaim_snapshot <
+              oldest_snapshot_seqnum_ &&
           level_and_file.second->fd.largest_seqno < oldest_snapshot_seqnum_) {
         bottommost_files_marked_for_compaction_.push_back(level_and_file);
       } else {
@@ -4129,7 +4126,6 @@ void VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction() {
       }
     }
   }
-  last_oldest_snapshot_seqnum_mark_bottommost_compaction_ = oldest_snapshot_seqnum_;
 }
 
 void Version::Ref() { ++refs_; }

@@ -543,19 +543,12 @@ class DeltaCuRep final : public MemTableRep {
       StartCu(true);
     }
     void Seek(const Slice& key, const char* encoded) override {
-      if (!encoded && key.size() == 16) {
-        SeekToFirst();
-        while (Valid() && memcmp(current_, key.data(), 16) < 0) Next();
-        return;
-      }
+      // Without an encoded memtable key, key is still an internal key.
+      // In particular 16 bytes can mean an 8-byte metadata bound plus the
+      // sequence/type trailer, rather than a raw 16-byte CU prefix.
       SeekImpl(encoded ? GetLengthPrefixedSlice(encoded) : key, false);
     }
     void SeekForPrev(const Slice& key, const char* encoded) override {
-      if (!encoded && key.size() == 16) {
-        SeekToLast();
-        while (Valid() && memcmp(current_, key.data(), 16) > 0) Prev();
-        return;
-      }
       SeekImpl(encoded ? GetLengthPrefixedSlice(encoded) : key, true);
     }
     void RandomSeek() override {

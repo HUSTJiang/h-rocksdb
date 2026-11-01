@@ -1018,6 +1018,7 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   if (column_family != nullptr &&
       (column_family->GetName() == "index" ||
        (column_family->GetName() == "cudesc" &&
+        db_impl_->immutable_db_options().enable_cudesc_cf_acceleration &&
         column_family->GetComparator()->timestamp_size() == 0))) {
     write_batch_.MultiGetFromBatchAndDBForIndex(
         db_, options, column_family, num_keys, keys, values, statuses,
@@ -1063,6 +1064,7 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   auto res = column_family != nullptr &&
                      (column_family->GetName() == "index" ||
                       (column_family->GetName() == "cudesc" &&
+                       db_impl_->immutable_db_options().enable_cudesc_cf_acceleration &&
                        column_family->GetComparator()->timestamp_size() == 0))
                  ? write_batch_.GetFromBatchAndDBForIndex(
                        db_, options, column_family, key, value, &callback)

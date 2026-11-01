@@ -717,9 +717,6 @@ class VersionStorageInfo {
 
   bool delta_local_lifecycle_ = false;
 
-  // Last oldest_snapshot_seqnum_ to mark bottommost compaction
-  SequenceNumber last_oldest_snapshot_seqnum_mark_bottommost_compaction_ = 0;
-
   // Level that should be compacted next and its compaction score.
   // Score < 1 means compaction is not strictly needed.  These fields
   // are initialized by ComputeCompactionScore.

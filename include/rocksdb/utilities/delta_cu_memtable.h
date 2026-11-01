@@ -6,7 +6,8 @@
 namespace ROCKSDB_NAMESPACE {
 
 // Delta key codec: dbid[4]/relid[4]/cuid[8]/offset[4]/event[8], big endian.
-// Explicit opt-in; use only for Delta CF with the bytewise comparator.
+// Selected for the "delta" CF by DBOptions::enable_delta_cf_acceleration and
+// DBOptions::delta_cf_use_cu_memtable. Requires the bytewise comparator.
 // The ordinary MemTable entry, protection, sequence and publication are intact.
 class DeltaCuMemTableFactory : public MemTableRepFactory {
  public:

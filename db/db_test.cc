@@ -2661,7 +2661,9 @@ TEST_F(DBTest, PurgeInfoLogs) {
         options.db_log_dir.empty() ? dbname_ : options.db_log_dir, &files));
     int info_log_count = 0;
     for (std::string file : files) {
-      if (file.find("LOG") != std::string::npos) {
+      if (file.find("LOG") != std::string::npos ||
+          (file.find("rocksdb-") == 0 &&
+           file.find(".log") == file.size() - 4)) {
         info_log_count++;
       }
     }
