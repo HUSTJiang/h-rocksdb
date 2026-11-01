@@ -210,6 +210,9 @@ class MemTable {
   bool GetConsumeSpans(std::vector<MemTableRep::ConsumeSpan>* spans) const {
     return table_->GetConsumeSpans(spans);
   }
+  bool GetConsumeRuns(std::vector<MemTableRep::ConsumeRun>* runs) const {
+    return table_->GetConsumeRuns(runs);
+  }
   Status GetConsumeHistory(const Slice& key, SequenceNumber sequence,
                            std::vector<MemTableRep::ConsumeSpan>* spans,
                            bool* found) const {

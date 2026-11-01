@@ -10,6 +10,16 @@
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
+uint64_t DeltaCuConsumeIndex::Span::EventAt(uint32_t offset) const {
+  uint64_t value = 0;
+  for (const auto byte : event) value = (value << 8) | uint8_t(byte);
+  return value + (affine ? offset : 0);
+}
+void DeltaCuConsumeIndex::Span::EncodeEventAt(char* output,
+                                             uint32_t offset) const {
+  const uint64_t value = EventAt(offset);
+  for (unsigned n = 0; n < 8; ++n) output[n] = char(value >> (56 - 8 * n));
+}
 DeltaCuConsumeIndex::DeltaCuConsumeIndex(Allocator* allocator, const char* cu,
                                          size_t protection, SpinMutex* writer)
     : cu_(cu),
@@ -22,6 +32,7 @@ int DeltaCuConsumeIndex::Compare::operator()(const char* a,
                                              const char* b) const {
   const auto& left = *reinterpret_cast<const Key*>(a);
   const auto& right = *reinterpret_cast<const Key*>(b);
+  if (left.affine != right.affine) return left.affine ? 1 : -1;
   const int event = memcmp(left.event.data(), right.event.data(), 8);
   if (event != 0) return event;
   if (left.sequence != right.sequence) {
@@ -37,7 +48,7 @@ uint32_t DeltaCuConsumeIndex::Offset(const Slice& key) {
 }
 
 bool DeltaCuConsumeIndex::Same(const Key& a, const Key& b) {
-  return a.sequence == b.sequence && a.event == b.event;
+  return a.sequence == b.sequence && a.event == b.event && a.affine == b.affine;
 }
 
 uint64_t DeltaCuConsumeIndex::Checksum(const char* bytes) const {
@@ -107,18 +118,20 @@ bool DeltaCuConsumeIndex::AddLocked(const Slice& key, SequenceNumber sequence,
 
 bool DeltaCuConsumeIndex::BeginSpanLocked(
     const Slice& key, SequenceNumber sequence, const char* checksum,
-    Span* span, uint64_t* limit) const {
+    Span* span, uint32_t* limit) const {
   Key lookup;
   memcpy(lookup.event.data(), key.data() + 20, 8);
   lookup.sequence = sequence;
   const uint32_t offset = Offset(key);
+  if (has_affine_ && sequence <= max_affine_sequence_ &&
+      ContainsLocked(key, sequence)) return false;
   auto* group = FindGroup(lookup);
   if (group == nullptr) {
-    *limit = uint64_t{1} << 32;
+    *limit = 0;  // Zero denotes the exclusive 2^32 endpoint.
   } else if (GroupContains(group, offset)) {
     return false;
   } else if (group->mode == Group::Mode::kSpans) {
-    *limit = uint64_t{1} << 32;
+    *limit = 0;
     for (uint32_t n = 0; n < group->span_count; ++n) {
       if (group->spans[n].first > offset) {
         *limit = group->spans[n].first;
@@ -126,7 +139,7 @@ bool DeltaCuConsumeIndex::BeginSpanLocked(
       }
     }
   } else {
-    *limit = uint64_t{1} << 32;
+    *limit = 0;
     for (uint64_t n = uint64_t(offset) + 1; n <= group->last; ++n) {
       if (GetBitmapBit(group, static_cast<uint32_t>(n))) {
         *limit = n;
@@ -134,6 +147,11 @@ bool DeltaCuConsumeIndex::BeginSpanLocked(
       }
     }
   }
+  // A constant-event run may intersect a previous affine group at a single
+  // exact offset. Until the original sequence proves this is a fresh scope,
+  // require another exact-key probe rather than spanning that hidden point.
+  if (has_affine_ && sequence <= max_affine_sequence_)
+    *limit = offset + 1;
   *span = {lookup.event, sequence, offset, offset, Checksum(checksum),
            Checksum(checksum)};
   return true;
@@ -163,10 +181,13 @@ bool DeltaCuConsumeIndex::AddToSpanGroup(Group* group, const Span& span) {
     return false;
 
   const bool merge_left =
-      pos > 0 && uint64_t(group->spans[pos - 1].last) + 1 == span.first;
+      pos > 0 && uint64_t(group->spans[pos - 1].last) + 1 == span.first &&
+      (!span.affine || group->spans[pos - 1].EventAt(
+                           group->spans[pos - 1].last) != UINT64_MAX);
   const bool merge_right =
       pos < group->span_count &&
-      uint64_t(span.last) + 1 == group->spans[pos].first;
+      uint64_t(span.last) + 1 == group->spans[pos].first &&
+      (!span.affine || span.EventAt(span.last) != UINT64_MAX);
   if (!merge_left && !merge_right) {
     if (group->span_count == group->span_capacity) {
       const uint32_t capacity = group->span_capacity == 0
@@ -206,7 +227,7 @@ bool DeltaCuConsumeIndex::AddToSpanGroup(Group* group, const Span& span) {
 }
 
 void DeltaCuConsumeIndex::PromoteToBitmap(Group* group) {
-  if (group->mode == Group::Mode::kBitmap || protection_ != 0 ||
+  if (group->key.affine || group->mode == Group::Mode::kBitmap || protection_ != 0 ||
       group->span_count < 2 || BitmapWidth(group) > 65536) {
     return;
   }
@@ -319,13 +340,48 @@ bool DeltaCuConsumeIndex::AddToGroup(Group* group, const Span& span) {
 }
 
 bool DeltaCuConsumeIndex::AddSpanLocked(const Span& span) {
-  if (span.first > span.last) return false;
-  Group* group = FindOrCreateGroup(Key{span.event, span.sequence});
+  if (span.first > span.last || span.sequence > kMaxSequenceNumber ||
+      (span.affine && span.EventAt(span.first) >
+                          UINT64_MAX - (uint64_t(span.last) - span.first)))
+    return false;
+  if (CrossKindDuplicate(span)) return false;
+  Group* group = FindOrCreateGroup(Key{span.event, span.sequence, span.affine});
   const bool inserted = AddToGroup(group, span);
   if (!inserted) return false;
   count_ += uint64_t(span.last) - span.first + 1;
+  if (span.affine) {
+    has_affine_ = true;
+    max_affine_sequence_ = std::max(max_affine_sequence_, span.sequence);
+    TEST_SYNC_POINT("DeltaCuConsumeIndex::Affine:Installed");
+  } else {
+    max_constant_sequence_ = std::max(max_constant_sequence_, span.sequence);
+  }
   TEST_SYNC_POINT("DeltaCuConsumeIndex::Span:Installed");
   return true;
+}
+
+bool DeltaCuConsumeIndex::CrossKindDuplicate(const Span& span) const {
+  if ((!span.affine && (!has_affine_ ||
+                        span.sequence > max_affine_sequence_)) ||
+      (span.affine && span.sequence > max_constant_sequence_)) return false;
+  Key lower{};
+  lower.affine = !span.affine;
+  lower.sequence = kMaxSequenceNumber;
+  Runs::Iterator it(&runs_);
+  for (it.Seek(reinterpret_cast<const char*>(&lower)); it.Valid(); it.Next()) {
+    const auto& group = *reinterpret_cast<const Group*>(it.key());
+    if (group.key.affine != lower.affine) break;
+    if (group.key.sequence != span.sequence) continue;
+    Span identity{group.key.event, group.key.sequence, 0, 0, 0, 0,
+                  group.key.affine};
+    const uint64_t offset = span.affine
+        ? identity.EventAt(0) - span.EventAt(0)
+        : span.EventAt(0) - identity.EventAt(0);
+    if (offset <= UINT32_MAX && offset >= span.first &&
+        offset <= span.last && GroupContains(&group, uint32_t(offset)))
+      return true;
+  }
+  return false;
 }
 
 bool DeltaCuConsumeIndex::GroupContains(const Group* group,
@@ -411,16 +467,25 @@ bool DeltaCuConsumeIndex::ContainsLocked(const Slice& key,
   memcpy(lookup.event.data(), key.data() + 20, 8);
   lookup.sequence = sequence;
   auto* group = FindGroup(lookup);
-  return group != nullptr && GroupContains(group, Offset(key));
+  const uint32_t offset = Offset(key);
+  if (group != nullptr && GroupContains(group, offset)) return true;
+  if (!has_affine_ || sequence > max_affine_sequence_) return false;
+  Span identity{lookup.event, sequence, 0, 0, 0, 0};
+  const uint64_t intercept = identity.EventAt(0) - offset;
+  lookup.affine = true;
+  for (unsigned n = 0; n < 8; ++n)
+    lookup.event[n] = char(intercept >> (56 - 8 * n));
+  group = FindGroup(lookup);
+  return group != nullptr && GroupContains(group, offset);
 }
 
 Status DeltaCuConsumeIndex::Verify(const Span& span) const {
   if (!protection_) return Status::OK();
   char key[28], encoded[46];
   memcpy(key, cu_, 16);
-  memcpy(key + 20, span.event.data(), 8);
   for (bool last : {false, true}) {
     const uint32_t offset = last ? span.last : span.first;
+    span.EncodeEventAt(key + 20, offset);
     for (unsigned n = 0; n < 4; ++n)
       key[16 + n] = char(offset >> (24 - 8 * n));
     EncodeNativeMemTableEntry(
@@ -454,8 +519,10 @@ Status DeltaCuConsumeIndex::Snapshot(std::vector<Span>* spans) const {
   for (const auto& span : *spans) {
     if (kept != 0) {
       auto& previous = (*spans)[kept - 1];
-      if (previous.event == span.event && previous.sequence == span.sequence &&
-          uint64_t(previous.last) + 1 == span.first) {
+      if (previous.affine == span.affine && previous.event == span.event &&
+          previous.sequence == span.sequence &&
+          uint64_t(previous.last) + 1 == span.first &&
+          (!span.affine || previous.EventAt(previous.last) != UINT64_MAX)) {
         previous.last = span.last;
         previous.last_checksum = span.last_checksum;
         continue;
@@ -479,17 +546,32 @@ Status DeltaCuConsumeIndex::SnapshotHistory(
   const uint32_t offset = Offset(key);
   {
     std::lock_guard<SpinMutex> lock(*writer_);
-    Runs::Iterator groups(&runs_);
-    groups.Seek(reinterpret_cast<const char*>(&group_key));
-    while (groups.Valid()) {
-      const auto& group = *reinterpret_cast<const Group*>(groups.key());
-      if (group.key.event != group_key.event) break;
-      if (group.key.sequence <= sequence) {
-        Span span;
-        if (GroupSpanAt(&group, offset, &span)) spans->push_back(span);
-        TEST_SYNC_POINT("DeltaCuConsumeIndex::History:Group");
+    auto collect = [&](const Key& identity) {
+      Runs::Iterator groups(&runs_);
+      groups.Seek(reinterpret_cast<const char*>(&identity));
+      while (groups.Valid()) {
+        const auto& group = *reinterpret_cast<const Group*>(groups.key());
+        if (group.key.affine != identity.affine ||
+            group.key.event != identity.event) break;
+        if (group.key.sequence <= sequence) {
+          Span span;
+          if (GroupSpanAt(&group, offset, &span)) spans->push_back(span);
+          TEST_SYNC_POINT("DeltaCuConsumeIndex::History:Group");
+        }
+        groups.Next();
       }
-      groups.Next();
+    };
+    collect(group_key);
+    if (has_affine_) {
+      Span identity{group_key.event, sequence, 0, 0, 0, 0};
+      const uint64_t intercept = identity.EventAt(0) - offset;
+      group_key.affine = true;
+      for (unsigned n = 0; n < 8; ++n)
+        group_key.event[n] = char(intercept >> (56 - 8 * n));
+      collect(group_key);
+      std::sort(spans->begin(), spans->end(), [](const Span& a, const Span& b) {
+        return a.sequence > b.sequence;
+      });
     }
   }
   for (const auto& span : *spans) {
@@ -514,25 +596,35 @@ Status DeltaCuConsumeIndex::LatestHistory(
   Span latest{};
   {
     std::lock_guard<SpinMutex> lock(*writer_);
-    Runs::Iterator groups(&runs_);
-    groups.Seek(reinterpret_cast<const char*>(&group_key));
-    while (groups.Valid()) {
-      const auto& group = *reinterpret_cast<const Group*>(groups.key());
-      if (group.key.event != group_key.event) break;
-      TEST_SYNC_POINT("DeltaCuConsumeIndex::LatestHistory:Visit");
-      // Groups are ordered by descending sequence within an event. Once the
-      // lower bound is reached, later groups cannot contribute a candidate.
-      if (group.key.sequence <= after) break;
-      TEST_SYNC_POINT("DeltaCuConsumeIndex::LatestHistory:Group");
-      if (group.key.sequence > after && group.key.sequence <= through) {
-        Span candidate;
-        if (GroupSpanAt(&group, offset, &candidate) &&
-            (!*found || candidate.sequence > latest.sequence)) {
-          latest = candidate;
-          *found = true;
+    auto probe = [&](const Key& identity) {
+      Runs::Iterator groups(&runs_);
+      groups.Seek(reinterpret_cast<const char*>(&identity));
+      while (groups.Valid()) {
+        const auto& group = *reinterpret_cast<const Group*>(groups.key());
+        if (group.key.affine != identity.affine ||
+            group.key.event != identity.event) break;
+        TEST_SYNC_POINT("DeltaCuConsumeIndex::LatestHistory:Visit");
+        if (group.key.sequence <= after) break;
+        TEST_SYNC_POINT("DeltaCuConsumeIndex::LatestHistory:Group");
+        if (group.key.sequence <= through) {
+          Span candidate;
+          if (GroupSpanAt(&group, offset, &candidate) &&
+              (!*found || candidate.sequence > latest.sequence)) {
+            latest = candidate;
+            *found = true;
+          }
         }
+        groups.Next();
       }
-      groups.Next();
+    };
+    probe(group_key);
+    if (has_affine_) {
+      Span identity{group_key.event, through, 0, 0, 0, 0};
+      const uint64_t intercept = identity.EventAt(0) - offset;
+      group_key.affine = true;
+      for (unsigned n = 0; n < 8; ++n)
+        group_key.event[n] = char(intercept >> (56 - 8 * n));
+      probe(group_key);
     }
   }
   if (*found) {

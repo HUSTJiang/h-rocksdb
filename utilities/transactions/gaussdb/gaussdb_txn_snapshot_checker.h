@@ -17,6 +17,8 @@ class GaussdbTxnSnapshotChecker : public SnapshotChecker {
       SequenceNumber sequence, SequenceNumber snapshot_sequence) const override;
   virtual bool UseCustomJobSnapshot() const override;
   bool HasStableTerminalKeyStates() const override { return true; }
+  uint64_t GetStableDeletionVisibilityToken(SequenceNumber sequence) const
+      override;
   virtual SequenceNumber GetCustomJobSnapshotSequenceNumber() const override;
   virtual KeyState GetKeyState(SequenceNumber sequence,
                                SequenceNumber snapshot_sequence) const override;

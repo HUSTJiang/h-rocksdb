@@ -856,6 +856,105 @@ TEST_P(CompactionIteratorTest, TerminalCacheCollisionCannotReuseOtherSequence) {
   EXPECT_GE(checker->calls, 20U);
 }
 
+class DeltaCsnStreamChecker : public SnapshotChecker {
+ public:
+  SequenceNumber unknown = 0, different = 0;
+  bool released = false;
+  bool first_token_missing = false;
+  mutable unsigned token_calls = 0;
+  bool UseCustomJobSnapshot() const override { return true; }
+  bool HasStableTerminalKeyStates() const override { return true; }
+  KeyState GetKeyState(SequenceNumber sequence, SequenceNumber) const override {
+    return sequence == unknown ? KeyState::kUnknown : KeyState::kCommitted;
+  }
+  uint64_t GetStableDeletionVisibilityToken(SequenceNumber sequence) const
+      override {
+    ++token_calls;
+    if (first_token_missing && token_calls == 1) return 0;
+    return sequence == unknown ? 0 : (sequence == different ? 43 : 42);
+  }
+  SnapshotCheckerResult CheckInSnapshot(
+      SequenceNumber sequence, SequenceNumber snapshot) const override {
+    return released ? SnapshotCheckerResult::kSnapshotReleased
+           : sequence < snapshot ? SnapshotCheckerResult::kInSnapshot
+                                 : SnapshotCheckerResult::kNotInSnapshot;
+  }
+};
+
+TEST_P(CompactionIteratorTest, DeltaCsnStreamPreservesAllPutsAndKeyBoundaries) {
+  const std::string a(28, 'a'), b(28, 'b');
+  const std::vector<std::string> keys = {
+      test::KeyStr(a, 30, kTypeDeletion), test::KeyStr(a, 29, kTypeValue),
+      test::KeyStr(a, 28, kTypeDeletion), test::KeyStr(a, 27, kTypeValue),
+      test::KeyStr(a, 26, kTypeDeletion), test::KeyStr(b, 25, kTypeDeletion),
+      test::KeyStr(b, 24, kTypeDeletion)};
+  const std::vector<std::string> values = {"", "new", "", "old", "", "", ""};
+  for (bool enable : {false, true}) {
+    InitIterators(keys, values, {}, {}, 30, kMaxSequenceNumber, nullptr, nullptr,
+                  false, kMaxSequenceNumber, false, nullptr,
+                  new DeltaCsnStreamChecker);
+    if (enable) c_iter_->EnableDeltaCommittedDeletionFolding();
+    std::vector<std::string> actual_keys, actual_values;
+    for (c_iter_->SeekToFirst(); c_iter_->Valid(); c_iter_->Next()) {
+      actual_keys.push_back(c_iter_->key().ToString());
+      actual_values.push_back(c_iter_->value().ToString());
+    }
+    ASSERT_OK(c_iter_->status());
+    ASSERT_EQ((enable ? std::vector<std::string>{keys[0], keys[1], keys[3],
+                                                keys[5]}
+                      : keys), actual_keys);
+    ASSERT_EQ((enable ? std::vector<std::string>{"", "new", "old", ""}
+                      : values), actual_values);
+    ASSERT_EQ(7U, c_iter_->num_input_entry_scanned());
+  }
+}
+
+TEST_P(CompactionIteratorTest, DeltaCsnStreamHonorsEveryBarrier) {
+  for (bool released : {false, true}) {
+    auto* checker = new DeltaCsnStreamChecker;
+    checker->unknown = 56;
+    checker->different = 58;
+    checker->released = released;
+    snapshots_ = {55};
+    std::vector<std::string> keys;
+    for (SequenceNumber seq = 60; seq >= 53; --seq)
+      keys.push_back(test::KeyStr(std::string(28, 'a'), seq, kTypeDeletion));
+    InitIterators(keys, std::vector<std::string>(keys.size()), {}, {}, 60,
+                  kMaxSequenceNumber, nullptr, nullptr, false,
+                  kMaxSequenceNumber, false, nullptr, checker);
+    c_iter_->EnableDeltaCommittedDeletionFolding();
+    std::vector<SequenceNumber> actual;
+    for (c_iter_->SeekToFirst(); c_iter_->Valid(); c_iter_->Next())
+      actual.push_back(c_iter_->ikey().sequence);
+    ASSERT_OK(c_iter_->status());
+    ASSERT_EQ((released
+                   ? std::vector<SequenceNumber>{60, 59, 58, 57, 56, 55, 54, 53}
+                   : std::vector<SequenceNumber>{60, 58, 57, 56, 55, 54}),
+              actual);
+  }
+}
+
+TEST_P(CompactionIteratorTest, DeltaCsnStreamSharesOnlyStableJobLocalTokens) {
+  std::vector<std::string> keys;
+  for (char key = 'a'; key <= 'z'; ++key) {
+    keys.push_back(test::KeyStr(std::string(28, key), 30, kTypeDeletion));
+    keys.push_back(test::KeyStr(std::string(28, key), 29, kTypeDeletion));
+  }
+  for (bool first_missing : {false, true}) {
+    auto* checker = new DeltaCsnStreamChecker;
+    checker->first_token_missing = first_missing;
+    InitIterators(keys, std::vector<std::string>(keys.size()), {}, {}, 30,
+                  kMaxSequenceNumber, nullptr, nullptr, false,
+                  kMaxSequenceNumber, false, nullptr, checker);
+    c_iter_->EnableDeltaCommittedDeletionFolding();
+    unsigned seen = 0;
+    for (c_iter_->SeekToFirst(); c_iter_->Valid(); c_iter_->Next()) ++seen;
+    ASSERT_OK(c_iter_->status());
+    ASSERT_EQ(first_missing ? 27U : 26U, seen);
+    ASSERT_EQ(first_missing ? 3U : 2U, checker->token_calls);
+  }
+}
+
 INSTANTIATE_TEST_CASE_P(CompactionIteratorTestInstance, CompactionIteratorTest,
                         testing::Values(true, false));
 

@@ -18,6 +18,10 @@ void BlockBasedTableIterator::Seek(const Slice& target) {
 
 void BlockBasedTableIterator::SeekImpl(const Slice* target,
                                        bool async_prefetch) {
+  // An anchor positions only the data iterator, leaving the index elsewhere.
+  // Ordinary reseek reuse assumes both refer to the same block. Discard the
+  // anchored iterator before restoring that invariant through the index path.
+  if (data_block_anchor_active_) ResetDataIter();
   data_block_anchor_active_ = false;
   last_data_anchor_key_valid_ = false;
   bool is_first_pass = true;
@@ -125,6 +129,7 @@ void BlockBasedTableIterator::SeekImpl(const Slice* target,
 }
 
 void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
+  if (data_block_anchor_active_) ResetDataIter();
   data_block_anchor_active_ = false;
   last_data_anchor_key_valid_ = false;
   is_out_of_bound_ = false;
@@ -187,6 +192,7 @@ void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
 }
 
 void BlockBasedTableIterator::SeekToLast() {
+  if (data_block_anchor_active_) ResetDataIter();
   data_block_anchor_active_ = false;
   last_data_anchor_key_valid_ = false;
   is_out_of_bound_ = false;
@@ -394,6 +400,7 @@ bool BlockBasedTableIterator::CaptureCurrentDataBlockAnchor(
     std::array<char, 28>* last_user_key) {
   if (handle == nullptr || first_user_key == nullptr ||
       last_user_key == nullptr ||
+      data_block_anchor_active_ ||
       !block_iter_points_to_real_block_ || !block_iter_.Valid() ||
       !index_iter_->Valid()) {
     return false;

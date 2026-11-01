@@ -78,6 +78,28 @@ class MemTableRep {
     bool exact_coverage = false;
   };
 
+  // Immutable-job transport, distinct from the constant-event public span
+  // contract. Affine event bytes hold event-offset modulo 2^64; every offset
+  // is an observed Delete at the original sequence, never a coverage hint.
+  struct ConsumeRun {
+    std::array<char, 16> cu;
+    std::array<char, 8> event;
+    SequenceNumber sequence = 0;
+    uint32_t first = 0, last = 0;
+    bool affine = false;
+    bool exact_coverage = false;
+    uint64_t EventAt(uint32_t offset) const {
+      uint64_t value = 0;
+      for (char byte : event) value = (value << 8) | uint8_t(byte);
+      return value + (affine ? offset : 0);
+    }
+    void EncodeEventAt(char* output, uint32_t offset) const {
+      const uint64_t value = EventAt(offset);
+      for (unsigned n = 0; n < 8; ++n)
+        output[n] = char(value >> (56 - 8 * n));
+    }
+  };
+
   // KeyComparator provides a means to compare keys, which are internal keys
   // concatenated with values.
   class KeyComparator {
@@ -328,6 +350,16 @@ class MemTableRep {
   virtual bool GetConsumeSpans(std::vector<ConsumeSpan>* spans) const {
     spans->clear();
     return false;
+  }
+  virtual bool GetConsumeRuns(std::vector<ConsumeRun>* runs) const {
+    runs->clear();
+    std::vector<ConsumeSpan> spans;
+    if (!GetConsumeSpans(&spans)) return false;
+    runs->reserve(spans.size());
+    for (const auto& span : spans)
+      runs->push_back({span.cu, span.event, span.sequence, span.first,
+                       span.last, false, false});
+    return true;
   }
   // Return exact consumption history for one user key. The sequence argument
   // is an inclusive upper bound; implementations return only matching

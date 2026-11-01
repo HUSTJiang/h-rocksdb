@@ -165,6 +165,9 @@ class TableBuilder {
 
   // Optional direct Delta consume unit. Implementations that do not carry a
   // consume region reject this path without changing ordinary Add semantics.
+  // Data emitted before the direct consume channel cannot be re-observed
+  // against its future pages. Disable speculative compaction coverage hints.
+  virtual void DisableDeltaConsumeCoverageHints() {}
   virtual Status AddConsumeSpan(const Slice& cu, const Slice& event,
                                 SequenceNumber sequence, uint32_t first,
                                 uint32_t last) {
@@ -176,6 +179,30 @@ class TableBuilder {
     return Status::NotSupported("direct consume spans");
   }
   virtual void ObserveDeltaDataKey(const Slice& /*user_key*/) {}
+
+  // The event argument is an affine intercept, not a constant-event hint.
+  // Generic direct builders may expand exact points; Delta SST builders
+  // preserve the run without materializing a group for every event.
+  virtual Status AddAffineConsumeSpan(const Slice& cu, const Slice& intercept,
+                                      SequenceNumber sequence, uint32_t first,
+                                      uint32_t last) {
+    if (intercept.size() != 8 || first > last)
+      return Status::Corruption("affine consume span");
+    uint64_t label = 0;
+    for (unsigned n = 0; n < 8; ++n)
+      label = (label << 8) | uint8_t(intercept[n]);
+    if (label + first > UINT64_MAX - (uint64_t(last) - first))
+      return Status::Corruption("affine consume wrap");
+    for (uint64_t offset = first; offset <= last; ++offset) {
+      char event[8];
+      for (unsigned n = 0; n < 8; ++n)
+        event[n] = char((label + offset) >> (56 - 8 * n));
+      auto s = AddConsumeSpan(cu, Slice(event, 8), sequence,
+                              uint32_t(offset), uint32_t(offset));
+      if (!s.ok()) return s;
+    }
+    return Status::OK();
+  }
 
   // Delta builders can retain exact point-consumption units without
   // materializing one deletion entry per offset during compaction.

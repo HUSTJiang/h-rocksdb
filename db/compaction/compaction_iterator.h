@@ -253,6 +253,15 @@ class CompactionIterator {
   // still decide whether a deletion and its hidden payload are obsolete.
   void SetNoOlderDataForReclaim() { no_older_data_for_reclaim_ = true; }
 
+  // Flush-local proof, checked only for a deletion that already passed the
+  // transaction/snapshot rules. The caller covers every older memtable; the
+  // predicate proves absence from the pinned SST Version for this user key.
+  void SetNoOlderDataForReclaimPredicate(
+      void* context, DeltaMemtableReclaimPredicate predicate) {
+    no_older_data_context_ = context;
+    no_older_data_predicate_ = predicate;
+  }
+
   // Flush-only Delta projection. The predicate is installed only when the
   // caller has a complete consume/snapshot proof; generic compaction leaves it
   // unset. A matching value is discarded before merge/version processing.
@@ -260,6 +269,20 @@ class CompactionIterator {
       void* context, DeltaMemtableReclaimPredicate predicate) {
     delta_reclaim_context_ = context;
     delta_reclaim_predicate_ = predicate;
+  }
+
+  // Immutable Delta jobs only. Preserve every Put, but allow committed
+  // Deletes above oldest-LSN to share their stable CSN and snapshot identity.
+  // In particular this survives a direct-span envelope falling back to the
+  // native stream. The caller must exclude Merge operands.
+  void EnableDeltaCommittedDeletionFolding() {
+    delta_committed_deletion_folding_ =
+        compaction_ == nullptr && compaction_filter_ == nullptr &&
+        cmp_ == BytewiseComparator() && timestamp_size_ == 0 &&
+        range_del_agg_ != nullptr && range_del_agg_->IsEmpty() &&
+        snapshot_checker_ != nullptr &&
+        snapshot_checker_->UseCustomJobSnapshot() &&
+        snapshot_checker_->HasStableTerminalKeyStates();
   }
 
   void ResetRecordCounts();
@@ -334,6 +357,8 @@ class CompactionIterator {
   // deletion. The seek is performed by AdvanceInputIter so the current output
   // remains visible to the builder.
   bool MaybeScheduleDeltaConsumeSkip(bool first_version);
+
+  bool FoldEquivalentCommittedDeletion();
 
   // Do final preparations before presenting the output to the callee.
   void PrepareOutput();
@@ -444,6 +469,15 @@ class CompactionIterator {
     KeyState state = KeyState::kUnknown;
   };
   std::array<CachedKeyState, 16> key_state_cache_{};
+  bool delta_committed_deletion_folding_ = false;
+  SequenceNumber delta_previous_deletion_sequence_ = 0;
+  uint64_t delta_previous_deletion_token_ = 0;
+  struct CachedDeletionToken {
+    SequenceNumber sequence = kMaxSequenceNumber + 1;
+    uint64_t token = 0;
+  };
+  // Job-local and bounded. Never cache a failed lookup or unresolved state.
+  std::array<CachedDeletionToken, 16> delta_deletion_tokens_{};
   Env* env_;
   SystemClock* clock_;
   const bool report_detailed_time_;
@@ -452,6 +486,8 @@ class CompactionIterator {
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
   bool no_older_data_for_reclaim_ = false;
+  void* no_older_data_context_ = nullptr;
+  DeltaMemtableReclaimPredicate no_older_data_predicate_ = nullptr;
   const CompactionFilter* compaction_filter_;
   const std::atomic<bool>* shutting_down_;
   const std::atomic<bool>& manual_compaction_canceled_;

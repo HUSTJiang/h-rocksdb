@@ -56,9 +56,13 @@ class BlockBasedTableBuilder : public TableBuilder {
   // REQUIRES: key is after any previously added key according to comparator.
   // REQUIRES: Finish(), Abandon() have not been called
   void Add(const Slice& key, const Slice& value) override;
+  void DisableDeltaConsumeCoverageHints() override;
   Status AddConsumeSpan(const Slice& cu, const Slice& event,
                         SequenceNumber sequence, uint32_t first,
                         uint32_t last) override;
+  Status AddAffineConsumeSpan(const Slice& cu, const Slice& intercept,
+                              SequenceNumber sequence, uint32_t first,
+                              uint32_t last) override;
   void ObserveDeltaDataKey(const Slice& user_key) override;
   bool SupportsDirectConsume() const override;
   void AddOrdinary(const Slice& key, const Slice& value) override;

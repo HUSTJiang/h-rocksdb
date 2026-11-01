@@ -99,6 +99,7 @@ enum ContentFlags : uint32_t {
   HAS_BLOB_INDEX = 1 << 10,
   HAS_BEGIN_UNPREPARE = 1 << 11,
   HAS_PUT_ENTITY = 1 << 12,
+  DELTA_ATOMIC_PROJECTION = 1 << 13,
 };
 
 struct BatchContentClassifier : public WriteBatch::Handler {
@@ -228,7 +229,8 @@ WriteBatch::WriteBatch(std::string&& rep)
 
 WriteBatch::WriteBatch(const WriteBatch& src)
     : wal_term_point_(src.wal_term_point_),
-      content_flags_(src.content_flags_.load(std::memory_order_relaxed)),
+      content_flags_(src.content_flags_.load(std::memory_order_relaxed) &
+                     ~ContentFlags::DELTA_ATOMIC_PROJECTION),
       max_bytes_(src.max_bytes_),
       default_cf_ts_sz_(src.default_cf_ts_sz_),
       rep_(src.rep_) {
@@ -245,7 +247,8 @@ WriteBatch::WriteBatch(const WriteBatch& src)
 WriteBatch::WriteBatch(WriteBatch&& src) noexcept
     : save_points_(std::move(src.save_points_)),
       wal_term_point_(std::move(src.wal_term_point_)),
-      content_flags_(src.content_flags_.load(std::memory_order_relaxed)),
+      content_flags_(src.content_flags_.load(std::memory_order_relaxed) &
+                     ~ContentFlags::DELTA_ATOMIC_PROJECTION),
       max_bytes_(src.max_bytes_),
       prot_info_(std::move(src.prot_info_)),
       default_cf_ts_sz_(src.default_cf_ts_sz_),
@@ -298,6 +301,25 @@ void WriteBatch::Clear() {
 }
 
 uint32_t WriteBatch::Count() const { return WriteBatchInternal::Count(this); }
+
+void WriteBatchInternal::SetDeltaAtomicProjection(WriteBatch* batch,
+                                                  bool enabled) {
+  // This cache bit changes neither WriteBatch's public layout nor its WAL
+  // representation. Copies, Append(), SetContents(), and Clear() strip it.
+  if (enabled) {
+    batch->ComputeContentFlags();
+    batch->content_flags_.fetch_or(ContentFlags::DELTA_ATOMIC_PROJECTION,
+                                   std::memory_order_relaxed);
+  } else {
+    batch->content_flags_.fetch_and(~ContentFlags::DELTA_ATOMIC_PROJECTION,
+                                    std::memory_order_relaxed);
+  }
+}
+
+bool WriteBatchInternal::HasDeltaAtomicProjection(const WriteBatch* batch) {
+  return (batch->content_flags_.load(std::memory_order_relaxed) &
+          ContentFlags::DELTA_ATOMIC_PROJECTION) != 0;
+}
 
 uint32_t WriteBatch::ComputeContentFlags() const {
   auto rv = content_flags_.load(std::memory_order_relaxed);
@@ -1770,7 +1792,9 @@ Status WriteBatch::RollbackToSavePoint() {
       prot_info_->entries_.resize(savepoint.count);
     }
     WriteBatchInternal::SetCount(this, savepoint.count);
-    content_flags_.store(savepoint.content_flags, std::memory_order_relaxed);
+    content_flags_.store(
+        savepoint.content_flags & ~ContentFlags::DELTA_ATOMIC_PROJECTION,
+        std::memory_order_relaxed);
   }
 
   return Status::OK();
@@ -1900,6 +1924,85 @@ Status WriteBatch::VerifyChecksum() const {
 
 namespace {
 
+// Current atomic publication only; every original sequence remains assigned.
+// GaussDB AllVersions observes every Put even within one transaction. Only
+// repeated Deletes without an intervening Put may coalesce in that mode.
+// Native atomic batches (explicit internal opt-in) may retain the final state.
+// Savepoint publications and WAL/recovery keep their original boundaries.
+class DeltaAtomicBatchProjection : public WriteBatch::Handler {
+ public:
+  struct Item {
+    SequenceNumber delta;
+    bool keep = true;
+    bool deletion = false;
+  };
+  DeltaAtomicBatchProjection(ColumnFamilyMemTables* mems, bool seq_per_batch,
+                             bool gaussdb)
+      : mems_(mems), seq_per_batch_(seq_per_batch), gaussdb_(gaussdb) {}
+  Status PutCF(uint32_t cf, const Slice& key, const Slice&) override {
+    return Add(cf, key, false);
+  }
+  Status DeleteCF(uint32_t cf, const Slice& key) override {
+    return Add(cf, key, true);
+  }
+  Status MarkBeginPrepare(bool unprepared) override {
+    if (!gaussdb_ || !unprepared || begun_ || !items.empty()) invalid_ = true;
+    begun_ = true;
+    return Status::OK();
+  }
+  Status MarkEndPrepare(const Slice&) override {
+    if (!begun_ || ended_) invalid_ = true;
+    ended_ = true;
+    return Status::OK();
+  }
+  Status MarkNoop(bool empty) override {
+    if (gaussdb_ || !empty || !items.empty()) invalid_ = true;
+    return Status::OK();
+  }
+  bool Useful() const {
+    return !invalid_ && duplicates_ && (!gaussdb_ || (begun_ && ended_));
+  }
+  std::vector<Item> items;
+
+ private:
+  static Status Reject() {
+    return Status::NotSupported("Delta batch projection scope");
+  }
+  Status Add(uint32_t cf, const Slice& key, bool deletion) {
+    if (ended_ || key.size() != 28 || (gaussdb_ && !begun_)) return Reject();
+    if (items.empty()) {
+      if (!mems_->Seek(cf)) return Reject();
+      auto* cfd = mems_->current();
+      if (!cfd || !cfd->ioptions()->enable_delta_local_lifecycle ||
+          cfd->user_comparator() != BytewiseComparator() ||
+          cfd->ioptions()->merge_operator != nullptr ||
+          !mems_->GetMemTable()->SupportsDirectConsume())
+        return Reject();
+      cf_ = cf;
+    }
+    if (cf != cf_) return Reject();
+    auto inserted = last_.try_emplace(key.ToString(), items.size());
+    if (!inserted.second) {
+      Item& previous = items[inserted.first->second];
+      if (seq_per_batch_ && previous.delta == delta_) ++delta_;
+      if (!gaussdb_ || (previous.deletion && deletion)) {
+        previous.keep = false;
+        duplicates_ = true;
+      }
+      inserted.first->second = items.size();
+    }
+    items.push_back({seq_per_batch_ ? delta_ : items.size(), true, deletion});
+    return Status::OK();
+  }
+  ColumnFamilyMemTables* mems_;
+  bool seq_per_batch_, gaussdb_, begun_ = false, ended_ = false;
+  bool duplicates_ = false;
+  bool invalid_ = false;
+  uint32_t cf_ = 0;
+  SequenceNumber delta_ = 0;
+  std::unordered_map<std::string, size_t> last_;
+};
+
 class MemTableInserter : public WriteBatch::Handler {
   SequenceNumber sequence_;
   ColumnFamilyMemTables* const cf_mems_;
@@ -1959,6 +2062,30 @@ class MemTableInserter : public WriteBatch::Handler {
   bool selected_ = false;
   bool selected_skip_replay_ = false;
   bool batch_context_enabled_ = false;
+  std::unique_ptr<DeltaAtomicBatchProjection> delta_projection_;
+  SequenceNumber delta_projection_start_ = 0;
+  size_t delta_projection_position_ = 0;
+  bool delta_projection_drop_ = false;
+
+  void PrepareDeltaProjectionWrite() {
+    if (!delta_projection_) return;
+    assert(delta_projection_position_ < delta_projection_->items.size());
+    const auto& item = delta_projection_->items[delta_projection_position_++];
+    sequence_ = delta_projection_start_ + item.delta;
+    delta_projection_drop_ = !item.keep;
+  }
+  Status ProjectedWrite(const Slice& key, const Slice& value, ValueType type,
+                        const ProtectionInfoKVOS64* info) {
+    // Skipped payloads still participate in original protection verification.
+    Status s =
+        info ? info->StripS(sequence_).StripKVO(key, value, type).GetStatus()
+             : Status::OK();
+    if (s.ok()) {
+      TEST_SYNC_POINT("MemTableInserter::DeltaProjectedWrite");
+      MaybeAdvanceSeq();
+    }
+    return s;
+  }
 
   void FinishBatchContext() {
     if (selected_context_) {
@@ -2125,10 +2252,25 @@ class MemTableInserter : public WriteBatch::Handler {
 
   SequenceNumber sequence() const { return sequence_; }
 
-  void BeginBatch(uint32_t count) {
+  void BeginBatch(const WriteBatch* batch, bool atomic_projection) {
     FinishBatchContext();
     selected_ = false;
-    batch_context_enabled_ = count > 1;
+    batch_context_enabled_ = batch->Count() > 1;
+    delta_projection_.reset();
+    delta_projection_drop_ = false;
+    delta_projection_position_ = 0;
+    if (atomic_projection && batch_context_enabled_ &&
+        recovering_log_number_ == 0 && !batch->HasCommit() &&
+        !batch->HasRollback()) {
+      auto plan = std::make_unique<DeltaAtomicBatchProjection>(
+          cf_mems_, seq_per_batch_, seq_per_batch_ && atomic_projection);
+      Status s = batch->Iterate(plan.get());
+      if (s.ok() && plan->Useful() && plan->items.size() == batch->Count()) {
+        delta_projection_start_ = sequence_;
+        delta_projection_ = std::move(plan);
+      }
+      s.PermitUncheckedError();  // unsupported operations use the original path
+    }
   }
 
   void PostProcess() {
@@ -2251,6 +2393,9 @@ class MemTableInserter : public WriteBatch::Handler {
 
     MemTable* mem = selected_mem_;
     auto* moptions = mem->GetImmutableMemTableOptions();
+
+    if (delta_projection_drop_ && delta_projection_)
+      return ProjectedWrite(key, value, value_type, kv_prot_info);
 
     if (recovering_log_number_ != 0) {
       ROCKS_LOG_INFO(
@@ -2381,6 +2526,7 @@ class MemTableInserter : public WriteBatch::Handler {
 
   Status PutCF(uint32_t column_family_id, const Slice& key,
                const Slice& value) override {
+    PrepareDeltaProjectionWrite();
     const auto* kv_prot_info = NextProtectionInfo();
     Status ret_status;
     if (kv_prot_info != nullptr) {
@@ -2430,6 +2576,8 @@ class MemTableInserter : public WriteBatch::Handler {
                     const Slice& value, ValueType delete_type,
                     const ProtectionInfoKVOS64* kv_prot_info) {
     Status ret_status;
+    if (delta_projection_drop_ && delta_projection_)
+      return ProjectedWrite(key, value, delete_type, kv_prot_info);
     MemTable* mem = selected_mem_;
     ret_status = mem->Add(sequence_, delete_type, key, value, kv_prot_info,
                           concurrent_memtable_writes_, selected_post_,
@@ -2446,6 +2594,7 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   Status DeleteCF(uint32_t column_family_id, const Slice& key) override {
+    PrepareDeltaProjectionWrite();
     const auto* kv_prot_info = NextProtectionInfo();
     // optimize for non-recovery mode
     if (UNLIKELY(write_after_commit_ && rebuilding_trx_ != nullptr)) {
@@ -3275,7 +3424,9 @@ Status WriteBatchInternal::InsertInto(
     SetSequence(w->batch, inserter.sequence());
     inserter.set_log_number_ref(w->log_ref);
     inserter.set_prot_info(w->batch->prot_info_.get());
-    inserter.BeginBatch(w->batch->Count());
+    inserter.BeginBatch(
+        w->batch, w->batch->content_flags_.load(std::memory_order_relaxed) &
+                      ContentFlags::DELTA_ATOMIC_PROJECTION);
     w->status = w->batch->Iterate(&inserter);
     if (!w->status.ok()) {
       return w->status;
@@ -3306,7 +3457,9 @@ Status WriteBatchInternal::InsertInto(
   SetSequence(writer->batch, sequence);
   inserter.set_log_number_ref(writer->log_ref);
   inserter.set_prot_info(writer->batch->prot_info_.get());
-  inserter.BeginBatch(writer->batch->Count());
+  inserter.BeginBatch(writer->batch, writer->batch->content_flags_.load(
+                                         std::memory_order_relaxed) &
+                                         ContentFlags::DELTA_ATOMIC_PROJECTION);
   Status s = writer->batch->Iterate(&inserter);
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
@@ -3328,7 +3481,9 @@ Status WriteBatchInternal::InsertInto(
                             ignore_missing_column_families, log_number, db,
                             concurrent_memtable_writes, batch->prot_info_.get(),
                             has_valid_writes, seq_per_batch, batch_per_txn);
-  inserter.BeginBatch(batch->Count());
+  inserter.BeginBatch(batch,
+                      batch->content_flags_.load(std::memory_order_relaxed) &
+                          ContentFlags::DELTA_ATOMIC_PROJECTION);
   Status s = batch->Iterate(&inserter);
   if (next_seq != nullptr) {
     *next_seq = inserter.sequence();
@@ -3495,7 +3650,8 @@ Status WriteBatchInternal::Append(WriteBatch* dst, const WriteBatch* src,
   assert(src->rep_.size() >= WriteBatchInternal::kHeader);
   dst->rep_.append(src->rep_.data() + WriteBatchInternal::kHeader, src_len);
   dst->content_flags_.store(
-      dst->content_flags_.load(std::memory_order_relaxed) | src_flags,
+      (dst->content_flags_.load(std::memory_order_relaxed) | src_flags) &
+          ~ContentFlags::DELTA_ATOMIC_PROJECTION,
       std::memory_order_relaxed);
   return Status::OK();
 }

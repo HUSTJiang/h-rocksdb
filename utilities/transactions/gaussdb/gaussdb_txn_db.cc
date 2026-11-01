@@ -1028,7 +1028,8 @@ Status GaussdbTxnDB::Checkpoint(
 
   if (min_log_policy == TxnDBKeepMinLogPolicy::kDoNotKeepLog) {
     // step4: checkpoint two phase txns
-    s = two_phase_txn_mgr_.CheckpointTwoPhaseTxns(*redo_log_number);
+    s = two_phase_txn_mgr_.CheckpointTwoPhaseTxns(
+        *redo_log_number, &db_impl_->logs_with_prep_tracker_);
   } else {
     // step4: compute redo log point
     *redo_log_number =

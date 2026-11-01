@@ -1006,6 +1006,10 @@ void BlockBasedTableBuilder::AddCu(const Slice& key, const Slice& value) {
   r->props.raw_key_size += key.size();
 }
 
+void BlockBasedTableBuilder::DisableDeltaConsumeCoverageHints() {
+  if (rep_->cu_consume) rep_->cu_consume->DisableCoverageHints();
+}
+
 Status BlockBasedTableBuilder::AddConsumeSpan(const Slice& cu,
                                               const Slice& event,
                                               SequenceNumber sequence,
@@ -1027,6 +1031,23 @@ Status BlockBasedTableBuilder::AddConsumeSpan(const Slice& cu,
 
 void BlockBasedTableBuilder::ObserveDeltaDataKey(const Slice& user_key) {
   if (rep_->cu_consume) rep_->cu_consume->ObserveDataKey(user_key);
+}
+
+Status BlockBasedTableBuilder::AddAffineConsumeSpan(
+    const Slice& cu, const Slice& intercept, SequenceNumber sequence,
+    uint32_t first, uint32_t last) {
+  if (!rep_->cu_consume) return Status::NotSupported("direct affine consumes");
+  if (!rep_->cu_consume->AddAffineSpan(cu, intercept, sequence, first, last)) {
+    rep_->SetStatus(Status::Corruption("CU affine consume span order"));
+    return status();
+  }
+  const uint64_t count = uint64_t(last) - first + 1;
+  rep_->props.num_entries += count;
+  rep_->props.num_deletions += count;
+  rep_->props.raw_key_size += count * 36;
+  uint64_t observed = count;
+  TEST_SYNC_POINT_CALLBACK("BlockBasedTableBuilder::AffineConsumeEntries", &observed);
+  return status();
 }
 
 bool BlockBasedTableBuilder::SupportsDirectConsume() const {
@@ -1849,6 +1870,16 @@ void BlockBasedTableBuilder::WritePropertiesBlock(
       rep_->props.user_collected_properties[DeltaCuConsumePages::kProperty] =
           encoded;
       property_block_builder.Add(DeltaCuConsumePages::kProperty, encoded);
+      // Audit physical affine encoding separately from logical deletions.
+      for (const auto& metric :
+           {std::make_pair("rocksdb.delta.consume.affine.entries",
+                           rep_->cu_consume->AffineEntries()),
+            std::make_pair("rocksdb.delta.consume.affine.runs",
+                           rep_->cu_consume->AffineRuns())}) {
+        const auto value = std::to_string(metric.second);
+        rep_->props.user_collected_properties[metric.first] = value;
+        property_block_builder.Add(metric.first, value);
+      }
     }
 
     // Add use collected properties

@@ -23,6 +23,7 @@ constexpr unsigned kSlots = 256, kSlabs = 17, kSlabBytes = 4096;
 constexpr unsigned kInitialSlabBytes = 1024;
 constexpr uint8_t kNoInlineEntry = UINT8_MAX;
 constexpr unsigned kInlineCuEntries = 4;
+constexpr uint32_t kInvalidBatchWindow = (1U << 25) - 1;
 
 uint32_t Offset(const char* p) {
   return (uint32_t(uint8_t(p[0])) << 24) | (uint32_t(uint8_t(p[1])) << 16) |
@@ -153,6 +154,9 @@ constexpr uint16_t kConsumeInstall = 0x8000;
 constexpr uint16_t kBatchInstall = 0x4000;
 constexpr uint16_t kInlineInstall = 0x2000;
 struct CuBatchContext {
+  CuBatchContext()
+      : window(kInvalidBatchWindow), inline_count(0), locked(false),
+        pending(false), saw_data(false), affine_monotone(true) {}
   Cu* cu = nullptr;
   Page* page = nullptr;
   // Snapshotted under cu->writer and maintained by this batch while it holds
@@ -161,12 +165,15 @@ struct CuBatchContext {
   DeltaCuConsumeIndex::Span span;
   const uint64_t* original_sequence = nullptr;
   SequenceNumber previous_upper_bound = 0;
-  uint64_t limit = 0;
-  uint32_t window = UINT32_MAX;
-  uint8_t inline_count = 0;
-  bool locked = false;
-  bool pending = false;
-  bool saw_data = false;
+  uint32_t limit = 0;  // Zero denotes the exclusive 2^32 endpoint.
+  // Keep the original 96-byte WriteBatch scratch contract. Window is 24 bits
+  // plus an out-of-domain sentinel; remaining bits are writer-owned flags.
+  uint32_t window : 25;
+  uint32_t inline_count : 3;
+  uint32_t locked : 1;
+  uint32_t pending : 1;
+  uint32_t saw_data : 1;
+  uint32_t affine_monotone : 1;
 };
 static_assert(sizeof(CuBatchContext) <= sizeof(MemTableRep::BatchContext));
 struct Install {
@@ -229,13 +236,14 @@ class DeltaCuRep final : public MemTableRep {
         EndBatchContext(batch);
         cu = batch->cu = FindCu(key.data());
         batch->page = nullptr;
-        batch->window = UINT32_MAX;
+        batch->window = kInvalidBatchWindow;
       }
       if (!batch->locked) {
         cu->writer.lock();
         batch->locked = true;
         batch->previous_upper_bound = cu->installed_upper_bound;
         batch->saw_data = false;
+        batch->affine_monotone = true;
         batch->consume_root =
             cu->consume.load(std::memory_order_acquire);
         batch->inline_count =
@@ -284,12 +292,12 @@ class DeltaCuRep final : public MemTableRep {
     if (inline_available) {
       if (batch) {
         batch->page = nullptr;
-        batch->window = UINT32_MAX;
+        batch->window = kInvalidBatchWindow;
       }
       auto* install = new (context)
           Install{nullptr, allocator_->Allocate(len),
-                  batch ? batch->inline_count
-                        : cu->inline_count.load(std::memory_order_relaxed),
+                  uint16_t(batch ? batch->inline_count
+                        : cu->inline_count.load(std::memory_order_relaxed)),
                   uint16_t(kInlineInstall | batch_flag),
                   batch ? static_cast<void*>(batch) : cu};
       *buf = install->entry;
@@ -397,14 +405,50 @@ class DeltaCuRep final : public MemTableRep {
         assert(root->protection_bytes() == i->reference);
         TEST_SYNC_POINT_CALLBACK("DeltaCuRep::Consume:Checksum", i->entry + 38);
         if (batch) {
+          if (batch->pending && batch->span.affine &&
+              batch->span.sequence == sequence &&
+              offset >= batch->span.first && offset <= batch->span.last) {
+            char event[8];
+            batch->span.EncodeEventAt(event, offset);
+            if (!memcmp(event, user.data() + 20, 8)) {
+              AbortAllocation(handle);
+              return false;
+            }
+          }
+          if (batch->pending && offset <= batch->span.last)
+            batch->affine_monotone = false;
+          const bool fresh_monotone = batch->affine_monotone &&
+              batch->original_sequence && !batch->saw_data &&
+              sequence > batch->previous_upper_bound;
+          if (batch->pending && fresh_monotone &&
+              batch->span.sequence == sequence &&
+              uint64_t(batch->span.last) + 1 == offset &&
+              (batch->span.affine || batch->span.first == batch->span.last)) {
+            const uint64_t previous_event =
+                batch->span.EventAt(batch->span.last);
+            DeltaCuConsumeIndex::Span point{};
+            memcpy(point.event.data(), user.data() + 20, 8);
+            if (previous_event != UINT64_MAX &&
+                previous_event + 1 == point.EventAt(0)) {
+              if (!batch->span.affine) {
+                const uint64_t intercept = previous_event - batch->span.first;
+                for (unsigned n = 0; n < 8; ++n)
+                  batch->span.event[n] = char(intercept >> (56 - 8 * n));
+                batch->span.affine = true;
+              }
+              root->ExtendSpan(&batch->span, offset, i->entry + 38);
+              return true;
+            }
+          }
           if (batch->pending && batch->span.sequence == sequence &&
+              !batch->span.affine &&
               !memcmp(batch->span.event.data(), user.data() + 20, 8)) {
             if (offset >= batch->span.first && offset <= batch->span.last) {
               AbortAllocation(handle);
               return false;
             }
             if (uint64_t(batch->span.last) + 1 == offset &&
-                offset < batch->limit) {
+                (batch->limit == 0 || offset < batch->limit)) {
               root->ExtendSpan(&batch->span, offset, i->entry + 38);
               return true;
             }
@@ -860,9 +904,11 @@ class DeltaCuRep final : public MemTableRep {
       const auto& span = spans_[heap_[0].run];
       memcpy(out->cu.data(), cu()->prefix, out->cu.size());
       out->event = span.event;
+      if (span.affine) span.EncodeEventAt(out->event.data(), heap_[0].offset);
       out->sequence = span.sequence;
-      out->first = span.first;
-      out->last = span.last;
+      out->first = span.affine ? heap_[0].offset : span.first;
+      out->last = span.affine ? heap_[0].offset : span.last;
+      out->exact_coverage = false;
       return true;
     }
     size_t protection() const { return protection_; }
@@ -913,7 +959,14 @@ class DeltaCuRep final : public MemTableRep {
         return reverse_ ? a.offset > b.offset : a.offset < b.offset;
       const auto& left = spans_[a.run];
       const auto& right = spans_[b.run];
-      int order = memcmp(left.event.data(), right.event.data(), 8);
+      int order;
+      if (left.affine || right.affine) {
+        const uint64_t a_event = left.EventAt(a.offset);
+        const uint64_t b_event = right.EventAt(b.offset);
+        order = a_event < b_event ? -1 : a_event > b_event ? 1 : 0;
+      } else {
+        order = memcmp(left.event.data(), right.event.data(), 8);
+      }
       if (order) return reverse_ ? order > 0 : order < 0;
       return reverse_ ? left.sequence < right.sequence
                       : left.sequence > right.sequence;
@@ -935,6 +988,7 @@ class DeltaCuRep final : public MemTableRep {
       for (unsigned n = 0; n < 4; ++n)
         entry[17 + n] = char(offset >> (24 - n * 8));
       memcpy(entry + 21, span.event.data(), 8);
+      if (span.affine) span.EncodeEventAt(entry + 21, offset);
       EncodeFixed64(entry + 29,
                     PackSequenceAndType(span.sequence, kTypeDeletion));
     }
@@ -973,6 +1027,8 @@ class DeltaCuRep final : public MemTableRep {
       } else {
         for (unsigned n = 0; n < 4; ++n)
           entry_[17 + n] = char(top.offset >> (24 - n * 8));
+        if (spans_[top.run].affine)
+          spans_[top.run].EncodeEventAt(entry_.data() + 21, top.offset);
       }
       checksum_ready_ = false;
     }
@@ -990,6 +1046,7 @@ class DeltaCuRep final : public MemTableRep {
       for (size_t begin = 0; begin < spans_.size();) {
         size_t end = begin + 1;
         while (end < spans_.size() &&
+               spans_[end].affine == spans_[begin].affine &&
                spans_[end].event == spans_[begin].event &&
                spans_[end].sequence == spans_[begin].sequence)
           ++end;
@@ -1222,6 +1279,28 @@ class DeltaCuRep final : public MemTableRep {
                          : operator new(sizeof(DataIter));
     return new (memory) DataIter(this);
   }
+  bool GetConsumeRuns(std::vector<ConsumeRun>* runs) const override {
+    runs->clear();
+    CuList::Iterator cu(&cus_);
+    for (cu.SeekToFirst(); cu.Valid(); cu.Next()) {
+      const auto* state = reinterpret_cast<const Cu*>(cu.key());
+      auto* root = state->consume.load(std::memory_order_acquire);
+      if (!root) continue;
+      std::vector<DeltaCuConsumeIndex::Span> local;
+      if (!root->Snapshot(&local).ok()) return false;
+      for (const auto& span : local) {
+        ConsumeRun out;
+        memcpy(out.cu.data(), state->prefix, out.cu.size());
+        out.event = span.event;
+        out.sequence = span.sequence;
+        out.first = span.first;
+        out.last = span.last;
+        out.affine = span.affine;
+        runs->push_back(out);
+      }
+    }
+    return true;
+  }
   bool GetConsumeSpans(std::vector<ConsumeSpan>* spans) const override {
     spans->clear();
     CuList::Iterator cu(&cus_);
@@ -1239,7 +1318,18 @@ class DeltaCuRep final : public MemTableRep {
         out.sequence = span.sequence;
         out.first = span.first;
         out.last = span.last;
-        spans->push_back(out);
+        if (!span.affine) {
+          spans->push_back(out);
+        } else {
+          // The public interface represents constant events only. Expand
+          // exact points here; neither the envelope nor its intercept grants
+          // constant-event coverage to flush/reclaim callers.
+          for (uint64_t offset = span.first; offset <= span.last; ++offset) {
+            span.EncodeEventAt(out.event.data(), uint32_t(offset));
+            out.first = out.last = uint32_t(offset);
+            spans->push_back(out);
+          }
+        }
       }
     }
     return true;
@@ -1268,6 +1358,10 @@ class DeltaCuRep final : public MemTableRep {
       out.sequence = span.sequence;
       out.first = span.first;
       out.last = span.last;
+      if (span.affine) {
+        out.first = out.last = Offset(key.data() + 16);
+        span.EncodeEventAt(out.event.data(), out.first);
+      }
       spans->push_back(out);
     }
     *found = true;

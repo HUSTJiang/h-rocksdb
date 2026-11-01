@@ -383,6 +383,8 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     batch_cnt = counter.BatchCount();
   }
 
+  const bool projection_requested =
+      WriteBatchInternal::HasDeltaAtomicProjection(batch);
   Status s;
   // TODO(lth): Reduce duplicate code with WritePrepared prepare logic.
   const bool WRITE_AFTER_COMMIT = true;
@@ -430,10 +432,17 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   // from the current transaction. This means that if log_number_ is set,
   // WriteImpl should not overwrite that value, so set log_used to nullptr if
   // log_number_ is already set.
+  // Experimental opt-in only: fewer Delete nodes can change MemPurge/flush
+  // timing and increase SST writes. Duplicate keys alone do not authorize it.
+  // Preserve an explicit request across MarkEndPrepare's flag invalidation.
+  WriteBatchInternal::SetDeltaAtomicProjection(
+      batch, projection_requested && include_data && !prepared &&
+                 batch_cnt > 1 && batch->HasDelete());
   s = db_impl_->WriteImpl(write_options_, batch,
                           /*callback*/ nullptr, &last_log_number_,
                           /*log ref*/ 0, DISABLE_MEMTABLE, &seq_used, batch_cnt,
                           &update_lsn_log);
+  WriteBatchInternal::SetDeltaAtomicProjection(batch, false);
   if (!s.ok()) {
     if (prepared && need_two_phase_handle_) {
       assert(two_phase_handle_);
@@ -1395,7 +1404,13 @@ Status GaussdbTxn::TEST_Crash() {
 void GaussdbTxn::MarkLogAsHavingPrepSectionFlushed() {
   if (db_impl_->immutable_db_options().txndb_keep_min_log_policy ==
       TxnDBKeepMinLogPolicy::kDoNotKeepLog) {
-    // do nothing
+    // A prepared transaction in state-file mode registers its prepare WAL
+    // before publication. Once it commits or aborts, that WAL no longer needs
+    // to be retained for recovery, even if no state-file checkpoint occurred.
+    if (prepare_log_number_ > 0) {
+      db_impl_->logs_with_prep_tracker()->MarkLogAsHavingPrepSectionFlushed(
+          prepare_log_number_);
+    }
   } else if (db_impl_->immutable_db_options().txndb_keep_min_log_policy ==
              TxnDBKeepMinLogPolicy::kKeepEarliestPrepareLog) {
     if (prepare_log_number_ > 0) {

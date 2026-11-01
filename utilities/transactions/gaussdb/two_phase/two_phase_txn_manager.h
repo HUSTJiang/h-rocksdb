@@ -8,6 +8,7 @@
 #include "rocksdb/types.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/mutexlock.h"
+#include "db/logs_with_prep_tracker.h"
 #include "utilities/transactions/csnlog/csnlog.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -90,7 +91,9 @@ class TwoPhaseTxnManager {
   void DelayCheckpoint(XlogLsn checkpoint_redo);
   std::vector<Xid> DelayCheckpointTxns(XlogLsn checkpoint_redo);
 
-  Status CheckpointTwoPhaseTxns(XlogLsn checkpoint_redo);
+  Status CheckpointTwoPhaseTxns(
+      XlogLsn checkpoint_redo,
+      LogsWithPrepTracker* prep_tracker = nullptr);
 
   Status Recover();
 

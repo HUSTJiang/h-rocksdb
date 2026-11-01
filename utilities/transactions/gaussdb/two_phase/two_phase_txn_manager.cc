@@ -221,7 +221,8 @@ std::vector<Xid> TwoPhaseTxnManager::DelayCheckpointTxns(
   return xids;
 }
 
-Status TwoPhaseTxnManager::CheckpointTwoPhaseTxns(XlogLsn checkpoint_redo) {
+Status TwoPhaseTxnManager::CheckpointTwoPhaseTxns(
+    XlogLsn checkpoint_redo, LogsWithPrepTracker* prep_tracker) {
   ReadLock lock_guard(&lock_);
 
   for (auto iter : two_phase_txns_) {
@@ -236,6 +237,12 @@ Status TwoPhaseTxnManager::CheckpointTwoPhaseTxns(XlogLsn checkpoint_redo) {
         return s;
       }
       handle->on_disk = true;
+      // CreateTwoPhaseTxnFile synchronously writes the file and fsyncs its
+      // containing directory below. Only now can the prepare WAL be retired.
+      if (prep_tracker != nullptr) {
+        prep_tracker->MarkLogAsHavingPrepSectionFlushed(
+            handle->prepare_log_lsn);
+      }
     }
   }
 
@@ -432,31 +439,78 @@ Status TwoPhaseTxnManager::CreateTwoPhaseTxnFile(TwoPhaseTxnHandle *handle) {
 
   std::string two_phase_file_path = TwoPhaseFilePath(handle->xid);
   std::string tmp_file_path = TwoPhaseFilePath(TempTwoPhaseFileName(handle->xid));
-#ifndef NDEBUG
-  IOStatus debug_io_s =
+  // A prior attempt may have completed file fsync and rename but failed the
+  // directory fsync. Validate the already-published record and retry only the
+  // directory durability step; never overwrite a potentially recoverable file.
+  IOStatus existing_status =
       fs_->FileExists(two_phase_file_path, default_io_opts_, nullptr);
-  assert(debug_io_s.IsNotFound());
+  if (existing_status.ok()) {
+    std::unique_ptr<TwoPhaseTxnHandle> existing;
+    Status read_status = ReadTwoPhaseTxnFile(fs_, logger_, two_phase_file_path,
+                                             &existing);
+    if (!read_status.ok()) return read_status;
+    if (existing->xid != handle->xid ||
+        existing->prepare_log_lsn != handle->prepare_log_lsn ||
+        existing->unprepare_seqs != handle->unprepare_seqs) {
+      return Status::Corruption(
+          "Existing two phase state does not match prepared transaction " +
+          std::to_string(handle->xid));
+    }
+  } else if (!existing_status.IsNotFound()) {
+    return existing_status;
+  }
+#ifndef NDEBUG
+  if (existing_status.IsNotFound()) {
+    IOStatus debug_io_s =
+        fs_->FileExists(two_phase_file_path, default_io_opts_, nullptr);
+    assert(debug_io_s.IsNotFound());
+  }
 #endif
 
-  IOStatus io_s = WriteStringToFile(fs_.get(), Slice(buf.data(), buf.size()),
-                                    tmp_file_path, true);
-  if (!io_s.ok()) {
-    ROCKS_LOG_ERROR(logger_.get(),
-                    "Create tmp two phase file %s failed, error = %s",
-                    two_phase_file_path.c_str(), io_s.ToString().c_str());
-    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
-    return io_s;
+  IOStatus io_s;
+  if (existing_status.IsNotFound()) {
+    io_s = WriteStringToFile(fs_.get(), Slice(buf.data(), buf.size()),
+                             tmp_file_path, true);
+    if (!io_s.ok()) {
+      ROCKS_LOG_ERROR(logger_.get(),
+                      "Create tmp two phase file %s failed, error = %s",
+                      two_phase_file_path.c_str(), io_s.ToString().c_str());
+      fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
+      return io_s;
+    }
+
+    io_s = fs_->RenameFile(tmp_file_path, two_phase_file_path,
+                           default_io_opts_, nullptr);
+    if (!io_s.ok()) {
+      ROCKS_LOG_ERROR(logger_.get(),
+                      "Create two phase file %s failed at rename, error = %s",
+                      two_phase_file_path.c_str(), io_s.ToString().c_str());
+      fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
+      return io_s;
+    }
   }
 
-  io_s = fs_->RenameFile(tmp_file_path, two_phase_file_path,
-                         default_io_opts_, nullptr);
+  // The file's contents were synced by WriteStringToFile(..., true). Sync
+  // the directory after rename before allowing its source WAL to be retired;
+  // otherwise a process crash can lose the directory entry while recovery is
+  // already past the prepare log.
+  std::unique_ptr<FSDirectory> directory;
+  io_s = fs_->NewDirectory(two_phase_dir_, default_io_opts_, &directory,
+                           nullptr);
+  if (io_s.ok()) {
+    io_s = directory->FsyncWithDirOptions(
+        default_io_opts_, nullptr, DirFsyncOptions(two_phase_file_path));
+  }
   if (!io_s.ok()) {
     ROCKS_LOG_ERROR(logger_.get(),
-                    "Create two phase file %s failed at rename, error = %s",
-                    two_phase_file_path.c_str(), io_s.ToString().c_str());
-    fs_->DeleteFile(tmp_file_path, default_io_opts_, nullptr);
+                    "Sync two phase directory %s failed, error = %s",
+                    two_phase_dir_.c_str(), io_s.ToString().c_str());
     return io_s;
   }
+  TEST_SYNC_POINT_CALLBACK(
+      "TwoPhaseTxnManager::CheckpointTwoPhaseTxns:AfterStateFileDirectorySync",
+      &io_s);
+  if (!io_s.ok()) return io_s;
 
   ROCKS_LOG_INFO(logger_.get(), "Create two phase file %s success, ",
                  two_phase_file_path.c_str());

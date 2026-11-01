@@ -77,6 +77,9 @@ struct WriteBatch::ProtectionInfo {
 // WriteBatch that we don't want in the public WriteBatch interface.
 class WriteBatchInternal {
  public:
+  // Non-serialized permission scoped to the original atomic publication.
+  static void SetDeltaAtomicProjection(WriteBatch* b, bool enabled);
+  static bool HasDeltaAtomicProjection(const WriteBatch* b);
   // WriteBatch header has an 8-byte sequence number followed by a 4-byte count.
   static constexpr size_t kHeader = 12;
 

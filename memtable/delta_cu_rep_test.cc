@@ -8,6 +8,7 @@
 #include <set>
 #include <thread>
 
+#include "db/delta_consume_projection.h"
 #include "db/kv_checksum.h"
 #include "db/memtable.h"
 #include "file/writable_file_writer.h"
@@ -19,6 +20,7 @@
 #include "rocksdb/db.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/options.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/table.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #include "table/block_based/block_based_table_builder.h"
@@ -30,6 +32,379 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
+TEST(DeltaConsumeProjectionTest, AffineTransportFoldAndNativeEnvelopeBarriers) {
+  using Run = MemTableRep::ConsumeRun;
+  Run run;
+  run.cu.fill(0);
+  run.event.fill(0);
+  run.event[6] = 3; run.event[7] = char(232);  // intercept 1000
+  run.affine = true; run.sequence = 10; run.first = 10; run.last = 99;
+  auto newer = run;
+  newer.sequence = 20; newer.first = 30; newer.last = 39;
+  std::vector<Run> runs{run, newer};
+  ASSERT_EQ(10U, FoldDeltaConsumeHistory(&runs, {}, nullptr, kMaxSequenceNumber));
+  ASSERT_EQ(3U, runs.size());
+  ASSERT_TRUE(OrderDeltaConsumeSpans(&runs));
+  ASSERT_EQ(1030U, runs[1].EventAt(runs[1].first));
+  ASSERT_EQ(20U, runs[1].sequence);
+  runs = {run, newer};
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&runs, {15}, nullptr, kMaxSequenceNumber));
+  ASSERT_FALSE(OrderDeltaConsumeSpans(&runs));  // Retained historical overlap.
+  Run point = run;
+  point.affine = false; point.first = point.last = 32;
+  point.event[6] = 4; point.event[7] = 8;  // actual event 1032
+  runs = {run, point};
+  ASSERT_FALSE(OrderDeltaConsumeSpans(&runs));  // Cross-kind intersection.
+  run.event.fill(char(0xff)); run.first = 0; run.last = 1;
+  runs = {run};
+  ASSERT_FALSE(OrderDeltaConsumeSpans(&runs));  // No event wrap within a run.
+}
+
+TEST(DeltaConsumeProjectionTest, AffineTransportProjectionMatchesPointOracle) {
+  using Run = MemTableRep::ConsumeRun;
+  std::mt19937 random(0xaff1e);
+  auto visible = [](const std::vector<Run>& runs, SequenceNumber bound) {
+    std::map<std::string, SequenceNumber> points;
+    for (const auto& run : runs) {
+      if (run.sequence > bound) continue;
+      for (uint64_t off = run.first; off <= run.last; ++off) {
+        std::string key(run.cu.data(), 16);
+        for (unsigned n = 0; n < 4; ++n) key.push_back(char(off >> (24 - n * 8)));
+        char event[8]; run.EncodeEventAt(event, uint32_t(off));
+        key.append(event, 8);
+        points[key] = std::max(points[key], run.sequence);
+      }
+    }
+    return points;
+  };
+  for (unsigned trial = 0; trial < 100; ++trial) {
+    std::vector<Run> original;
+    for (unsigned n = 0; n < 30; ++n) {
+      Run run;
+      run.cu.fill(0); run.cu[15] = char(random() % 2);
+      run.event.fill(0); run.event[7] = char(100 + random() % 4);
+      run.affine = random() % 2;
+      run.sequence = 5 + random() % 30;
+      run.first = random() % 50; run.last = run.first + random() % 12;
+      original.push_back(run);
+    }
+    for (const std::vector<SequenceNumber>& snapshots :
+         {std::vector<SequenceNumber>{}, std::vector<SequenceNumber>{15}}) {
+      auto projected = original;
+      FoldDeltaConsumeHistory(&projected, snapshots, nullptr, kMaxSequenceNumber);
+      ASSERT_EQ(visible(original, kMaxSequenceNumber),
+                visible(projected, kMaxSequenceNumber));
+      if (!snapshots.empty()) {
+        ASSERT_EQ(visible(original, 15), visible(projected, 15));
+      }
+    }
+  }
+}
+
+TEST(DeltaConsumeProjectionTest, ExactEventHolesAndOffsetLimit) {
+  using Span = MemTableRep::ConsumeSpan;
+  std::vector<Span> spans(4);
+  spans[0].sequence = 10;
+  spans[0].first = UINT32_MAX - 4;
+  spans[0].last = UINT32_MAX;
+  spans[1] = spans[0];
+  spans[1].sequence = 20;
+  spans[1].first = UINT32_MAX - 3;
+  spans[1].last = UINT32_MAX - 2;
+  spans[2] = spans[0];
+  spans[2].sequence = 30;
+  spans[2].first = UINT32_MAX;
+  spans[3] = spans[1];
+  spans[3].event[7] = 1;
+  ASSERT_EQ(3U,
+            FoldDeltaConsumeHistory(&spans, {}, nullptr, kMaxSequenceNumber));
+  uint64_t count = 0;
+  for (const auto& span : spans) count += uint64_t(span.last) - span.first + 1;
+  ASSERT_EQ(7U, count);
+  for (uint32_t row = UINT32_MAX - 4;; ++row) {
+    SequenceNumber maximum = 0;
+    unsigned found = 0;
+    for (const auto& span : spans) {
+      if (span.event[7] == 0 && row >= span.first && row <= span.last) {
+        maximum = span.sequence;
+        ++found;
+      }
+    }
+    ASSERT_EQ(1U, found);
+    ASSERT_EQ(
+        row == UINT32_MAX
+            ? 30U
+            : (row == UINT32_MAX - 3 || row == UINT32_MAX - 2 ? 20U : 10U),
+        maximum);
+    if (row == UINT32_MAX) break;
+  }
+}
+
+TEST(DeltaConsumeProjectionTest, DisjointMonotoneHistoryRemainsVerbatim) {
+  std::vector<MemTableRep::ConsumeSpan> spans;
+  for (unsigned direction = 0; direction < 2; ++direction) {
+    for (unsigned n = 0; n < 16; ++n) {
+      MemTableRep::ConsumeSpan span;
+      span.cu[15] = static_cast<char>(direction);
+      span.sequence = 100 + n;
+      span.first = (direction ? 15 - n : n) * 2;
+      span.last = span.first + 1;
+      span.exact_coverage = true;
+      spans.push_back(span);
+    }
+  }
+  ASSERT_EQ(0U,
+            FoldDeltaConsumeHistory(&spans, {}, nullptr, kMaxSequenceNumber));
+  ASSERT_EQ(32U, spans.size());
+  for (const auto& span : spans) {
+    const auto n = static_cast<uint32_t>(span.sequence - 100);
+    ASSERT_EQ((span.cu[15] ? 15 - n : n) * 2, span.first);
+    ASSERT_EQ(span.first + 1, span.last);
+    ASSERT_TRUE(span.exact_coverage);
+  }
+}
+
+TEST(DeltaConsumeProjectionTest, SnapshotAndUnknownStatesRetainHistory) {
+  class Checker : public SnapshotChecker {
+    SnapshotCheckerResult CheckInSnapshot(SequenceNumber,
+                                          SequenceNumber) const override {
+      return SnapshotCheckerResult::kNotInSnapshot;
+    }
+    bool HasStableTerminalKeyStates() const override { return true; }
+    bool UseCustomJobSnapshot() const override { return true; }
+  } checker;
+  std::vector<MemTableRep::ConsumeSpan> spans(2);
+  spans[0].sequence = 10;
+  spans[1].sequence = 20;
+  ASSERT_EQ(0U,
+            FoldDeltaConsumeHistory(&spans, {15}, nullptr, kMaxSequenceNumber));
+  ASSERT_EQ(2U, spans.size());
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {}, &checker, 30));
+  ASSERT_EQ(2U, spans.size());
+}
+
+TEST(DeltaConsumeProjectionTest, RandomEnvelopeMatchesExactKeyOracle) {
+  std::mt19937 random(7919);
+  for (unsigned trial = 0; trial < 200; ++trial) {
+    std::vector<MemTableRep::ConsumeSpan> spans;
+    std::map<std::pair<unsigned, unsigned>, SequenceNumber> oracle;
+    for (SequenceNumber seq = 1; seq <= 100; ++seq) {
+      MemTableRep::ConsumeSpan span;
+      const unsigned event = random() % 4;
+      span.event[7] = static_cast<char>(event);
+      span.sequence = seq;
+      span.first = random() % 128;
+      span.last = span.first + random() % (128 - span.first);
+      for (unsigned row = span.first; row <= span.last; ++row)
+        oracle[{event, row}] = seq;
+      spans.push_back(span);
+    }
+    FoldDeltaConsumeHistory(&spans, {}, nullptr, kMaxSequenceNumber);
+    std::map<std::pair<unsigned, unsigned>, SequenceNumber> actual;
+    for (const auto& span : spans)
+      for (unsigned row = span.first; row <= span.last; ++row) {
+        auto inserted =
+            actual.emplace(std::make_pair(span.event[7], row), span.sequence);
+        ASSERT_TRUE(inserted.second);
+      }
+    ASSERT_EQ(oracle, actual);
+  }
+}
+
+TEST(DeltaConsumeProjectionTest, SnapshotFrontiersPreserveEveryObservableView) {
+  std::mt19937 random(1847);
+  for (unsigned trial = 0; trial < 100; ++trial) {
+    std::vector<MemTableRep::ConsumeSpan> spans;
+    for (SequenceNumber seq = 1; seq <= 100; ++seq) {
+      MemTableRep::ConsumeSpan span;
+      span.event[7] = static_cast<char>(random() % 3);
+      span.sequence = seq;
+      span.first = random() % 32;
+      span.last = span.first + random() % (32 - span.first);
+      spans.push_back(span);
+    }
+    const auto original = spans;
+    FoldDeltaConsumeHistory(&spans, {75, 15, 35}, nullptr,
+                            kMaxSequenceNumber);
+    // Include the strict custom-checker boundary as well as native inclusive
+    // snapshot views. Histories at/above the oldest snapshot remain verbatim.
+    for (SequenceNumber snapshot : {14U, 15U, 34U, 35U, 74U, 75U, 100U}) {
+      auto view = [&](const auto& source) {
+        std::map<std::pair<unsigned, unsigned>, SequenceNumber> result;
+        for (const auto& span : source) {
+          if (span.sequence > snapshot) continue;
+          for (unsigned row = span.first; row <= span.last; ++row) {
+            auto& latest = result[{unsigned(span.event[7]), row}];
+            latest = std::max(latest, span.sequence);
+          }
+        }
+        return result;
+      };
+      ASSERT_EQ(view(original), view(spans));
+    }
+    for (const auto& before : original) {
+      if (before.sequence < 15) continue;
+      ASSERT_TRUE(std::any_of(spans.begin(), spans.end(), [&](const auto& after) {
+        return before.sequence == after.sequence &&
+               before.event == after.event && before.first == after.first &&
+               before.last == after.last;
+      }));
+    }
+  }
+}
+
+TEST(DeltaConsumeProjectionTest, CheckerMustApproveEveryRetainedSnapshot) {
+  class Checker : public SnapshotChecker {
+   public:
+    bool UseCustomJobSnapshot() const override { return true; }
+    bool HasStableTerminalKeyStates() const override { return true; }
+    KeyState GetKeyState(SequenceNumber, SequenceNumber) const override {
+      return KeyState::kCommittedAndInJobSnapshot;
+    }
+    SnapshotCheckerResult CheckInSnapshot(SequenceNumber sequence,
+                                          SequenceNumber snapshot) const override {
+      return sequence == 20 && snapshot == 50
+                 ? SnapshotCheckerResult::kNotInSnapshot
+                 : SnapshotCheckerResult::kInSnapshot;
+    }
+  } checker;
+  std::vector<MemTableRep::ConsumeSpan> spans(2);
+  spans[0].sequence = 10;
+  spans[1].sequence = 20;
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {50, 100}, &checker, 100));
+  ASSERT_EQ(2U, spans.size());
+  ASSERT_FALSE(DeltaConsumeVisibleInSnapshots(20, {50, 100}, &checker));
+  ASSERT_TRUE(DeltaConsumeVisibleInSnapshots(20, {100}, &checker));
+}
+
+class CommittedConsumeCohortChecker : public SnapshotChecker {
+ public:
+  std::map<SequenceNumber, uint64_t> tokens;
+  SequenceNumber released = 0;
+  bool UseCustomJobSnapshot() const override { return true; }
+  bool HasStableTerminalKeyStates() const override { return true; }
+  uint64_t GetStableDeletionVisibilityToken(SequenceNumber sequence) const
+      override {
+    const auto found = tokens.find(sequence);
+    return found == tokens.end() ? 0 : found->second;
+  }
+  KeyState GetKeyState(SequenceNumber sequence, SequenceNumber) const override {
+    return GetStableDeletionVisibilityToken(sequence) ? KeyState::kCommitted
+                                                     : KeyState::kUnknown;
+  }
+  SnapshotCheckerResult CheckInSnapshot(SequenceNumber sequence,
+                                        SequenceNumber snapshot) const override {
+    if (sequence == released) return SnapshotCheckerResult::kSnapshotReleased;
+    return sequence < snapshot ? SnapshotCheckerResult::kInSnapshot
+                               : SnapshotCheckerResult::kNotInSnapshot;
+  }
+};
+
+TEST(DeltaConsumeProjectionTest, SameCommittedCsnFoldsAboveOldestLsn) {
+  CommittedConsumeCohortChecker checker;
+  std::vector<MemTableRep::ConsumeSpan> spans(3);
+  for (unsigned n = 0; n < spans.size(); ++n) {
+    spans[n].sequence = (n + 1) * 10;
+    spans[n].last = 7;
+    checker.tokens[spans[n].sequence] = 42;
+  }
+  ASSERT_EQ(16U, FoldDeltaConsumeHistory(&spans, {1, 40}, &checker, 1));
+  ASSERT_EQ(1U, spans.size());
+  ASSERT_EQ(30U, spans.front().sequence);
+  ASSERT_EQ(7U, spans.front().last);
+}
+
+TEST(DeltaConsumeProjectionTest, CsnSnapshotUnknownAndRangeBarriersRemain) {
+  CommittedConsumeCohortChecker checker;
+  std::vector<MemTableRep::ConsumeSpan> spans(5);
+  for (unsigned n = 0; n < spans.size(); ++n) {
+    spans[n].sequence = (n + 1) * 10;
+    checker.tokens[spans[n].sequence] = n == 1 ? 0 : (n == 3 ? 99 : 42);
+  }
+  // The middle different-CSN and Unknown Deletes are barriers, even though
+  // matching CSNs exist on either side. AllVersions needs the nearest xmax.
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {1}, &checker, 1));
+  ASSERT_EQ(5U, spans.size());
+  spans.resize(2);
+  spans[0].sequence = 20;
+  spans[1].sequence = 10;
+  checker.tokens[10] = checker.tokens[20] = 42;
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {1, 15}, &checker, 1));
+  checker.released = 10;
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {1}, &checker, 1));
+  checker.released = 0;
+  spans[1].last = 1;
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {1}, &checker, 1));
+  spans[1].last = 0;
+  spans[1].event[0] = static_cast<char>(0x80);
+  ASSERT_EQ(0U, FoldDeltaConsumeHistory(&spans, {1}, &checker, 1));
+}
+
+TEST(DeltaConsumeProjectionTest, CsnCohortsPreserveSnapshotAndNearestXmaxOracle) {
+  std::mt19937 random(0x43534e);
+  uint64_t total_removed = 0;
+  for (unsigned trial = 0; trial < 50; ++trial) {
+    CommittedConsumeCohortChecker checker;
+    std::vector<MemTableRep::ConsumeSpan> spans;
+    struct Put { unsigned event, offset; SequenceNumber sequence; uint64_t csn; };
+    std::vector<Put> puts;
+    for (unsigned n = 0; n < 60; ++n) {
+      MemTableRep::ConsumeSpan span{};
+      span.event[7] = static_cast<char>(random() % 2);
+      span.sequence = 3 * n + 2;
+      span.first = random() % 8;
+      span.last = span.first + random() % 2;
+      spans.push_back(span);
+      checker.tokens[span.sequence] = (random() % 3) * 10;
+      puts.push_back({unsigned(span.event[7]), span.first, 3 * n + 1,
+                      10 + (random() % 2) * 10});
+    }
+    const auto original = spans;
+    const std::vector<SequenceNumber> snapshots{1, 25, 85, 145, 200};
+    total_removed += FoldDeltaConsumeHistory(&spans, snapshots, &checker, 1);
+    for (const auto& put : puts) {
+      auto xmax = [&](const auto& source) {
+        SequenceNumber nearest = kMaxSequenceNumber;
+        for (const auto& span : source)
+          if (unsigned(span.event[7]) == put.event &&
+              span.first <= put.offset && put.offset <= span.last &&
+              span.sequence > put.sequence)
+            nearest = std::min(nearest, span.sequence);
+        if (nearest == kMaxSequenceNumber) return uint64_t{0};
+        const auto token = checker.GetStableDeletionVisibilityToken(nearest);
+        return token ? token : 10000 + nearest;
+      };
+      ASSERT_EQ(xmax(original), xmax(spans));
+    }
+    for (auto snapshot : snapshots)
+      for (uint64_t csn : {10U, 20U, 30U})
+        for (unsigned event = 0; event < 2; ++event)
+          for (unsigned offset = 0; offset < 9; ++offset) {
+            auto view = [&](const auto& source) {
+              SequenceNumber latest = 0, result = 0;
+              for (const auto& put : puts)
+                if (put.event == event && put.offset == offset &&
+                    put.sequence < snapshot && put.csn <= csn &&
+                    put.sequence > latest)
+                  result = latest = put.sequence;
+              for (const auto& span : source) {
+                const auto token = checker.GetStableDeletionVisibilityToken(
+                    span.sequence);
+                if (unsigned(span.event[7]) == event && span.first <= offset &&
+                    offset <= span.last && span.sequence < snapshot &&
+                    (!token || token <= csn) && span.sequence > latest) {
+                  latest = span.sequence;
+                  result = kMaxSequenceNumber;
+                }
+              }
+              return result;
+            };
+            ASSERT_EQ(view(original), view(spans));
+          }
+  }
+  ASSERT_GT(total_removed, 0U);
+}
+
 std::string CuKey(uint64_t cu, uint32_t offset, uint64_t event = 1) {
   std::string key(28, '\0');
   key[3] = 1;
@@ -609,6 +984,421 @@ TEST_F(DeltaCuRepTest, PrivateBatchInstallsOnlyActualConsumeRuns) {
   CheckOrder(expected);
 }
 
+TEST_F(DeltaCuRepTest, RunTransportExportsOneRunWithoutChangingLegacySpans) {
+  MemTableRep::BatchContext storage;
+  uint64_t original = 7;
+  void* batch = rep_->BeginBatchContext(&storage, &original);
+  for (uint32_t off = 100; off < 400; ++off)
+    Add(7, off, 1000 + off, 7, kTypeDeletion, 0, true, batch);
+  rep_->EndBatchContext(batch);
+  std::vector<MemTableRep::ConsumeRun> runs;
+  ASSERT_TRUE(rep_->GetConsumeRuns(&runs));
+  ASSERT_EQ(1U, runs.size());
+  ASSERT_TRUE(runs[0].affine);
+  ASSERT_FALSE(runs[0].exact_coverage);
+  ASSERT_EQ(100U, runs[0].first);
+  ASSERT_EQ(399U, runs[0].last);
+  ASSERT_EQ(7U, runs[0].sequence);
+  std::vector<MemTableRep::ConsumeSpan> points;
+  ASSERT_TRUE(rep_->GetConsumeSpans(&points));
+  ASSERT_EQ(300U, points.size());
+  for (size_t n = 0; n < points.size(); ++n) {
+    char event[8]; runs[0].EncodeEventAt(event, points[n].first);
+    ASSERT_EQ(std::string(event, 8), std::string(points[n].event.data(), 8));
+    ASSERT_EQ(points[n].first, points[n].last);
+    ASSERT_FALSE(points[n].exact_coverage);
+  }
+}
+
+TEST_F(DeltaCuRepTest, DirectAffinePageTransportMatchesExpandedDeletes) {
+  DeltaCuConsume run, points;
+  const auto key = CuKey(70, 0, 1000);
+  ASSERT_TRUE(run.AddAffineSpan(Slice(key.data(), 16), Slice(key.data() + 20, 8),
+                                 17, 100, 399));
+  for (uint32_t off = 100; off < 400; ++off) {
+    InternalKey point(CuKey(70, off, 1000 + off), 17, kTypeDeletion);
+    ASSERT_TRUE(points.Add(point.Encode()));
+  }
+  std::string a, b;
+  run.EncodeTo(&a); points.EncodeTo(&b);
+  ASSERT_EQ(a, b);
+  ASSERT_FALSE(run.HasExactCoverage());
+  ASSERT_FALSE(run.AddSpan(Slice(key.data(), 16), Slice(key.data() + 20, 8),
+                           17, 400, 400));  // Distinct page domains.
+  ASSERT_FALSE(run.AddAffineSpan(Slice(key.data(), 16), Slice(key.data() + 20, 8),
+                                 18, 200, 299));
+  DeltaCuConsume decoded;
+  ASSERT_OK(decoded.DecodeFrom(a));
+  ASSERT_EQ(300U, decoded.NumEntries());
+  InternalKeyComparator cmp(BytewiseComparator());
+  std::unique_ptr<InternalIterator> it(decoded.NewIterator(
+      cmp, ReadOptions(), nullptr, kDisableGlobalSequenceNumber));
+  for (uint32_t off : {100U, 101U, 250U, 399U}) {
+    InternalKey point(CuKey(70, off, 1000 + off), 17, kTypeDeletion);
+    it->Seek(point.Encode()); ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(point.Encode(), it->key());
+    it->SeekForPrev(point.Encode()); ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(point.Encode(), it->key());
+  }
+  char first[36], last[36];
+  run.FirstInternalKey(first); run.LastInternalKey(last);
+  InternalKey expected_first(CuKey(70, 100, 1100), 17, kTypeDeletion);
+  InternalKey expected_last(CuKey(70, 399, 1399), 17, kTypeDeletion);
+  ASSERT_EQ(expected_first.Encode(), Slice(first, 36));
+  ASSERT_EQ(expected_last.Encode(), Slice(last, 36));
+  DeltaCuConsumePagesBuilder pages;
+  ASSERT_TRUE(pages.AddSpan(Slice(key.data(), 16), Slice(key.data() + 20, 8), 5, 0, 9));
+  ASSERT_TRUE(pages.AddAffineSpan(Slice(key.data(), 16), Slice(key.data() + 20, 8), 17, 100, 399));
+  ASSERT_TRUE(pages.AddSpan(Slice(key.data(), 16), Slice(key.data() + 20, 8), 19, 500, 599));
+  pages.FinishPage();
+  ASSERT_EQ(3U, pages.buffers().size());
+  ASSERT_EQ(410U, pages.NumEntries());
+  ASSERT_FALSE(pages.buffers()[1].page.coverage_hint);
+  ASSERT_EQ(expected_first.Encode(), Slice(pages.buffers()[1].page.first.data(), 36));
+  ASSERT_EQ(expected_last.Encode(), Slice(pages.buffers()[1].page.last.data(), 36));
+  DeltaCuConsume edge;
+  const auto wrap = CuKey(71, 0, UINT64_MAX - 1);
+  const Slice cu(wrap.data(), 16), label(wrap.data() + 20, 8);
+  ASSERT_TRUE(edge.AddAffineSpan(cu, label, 7, 0, 1));
+  ASSERT_TRUE(edge.AddAffineSpan(cu, label, 7, 2, 3));
+  ASSERT_FALSE(edge.AddAffineSpan(cu, label, 8, 0, 2));
+  edge.EncodeTo(&a);
+  ASSERT_OK(decoded.DecodeFrom(a));
+  ASSERT_EQ(4U, decoded.NumEntries());
+}
+
+TEST_F(DeltaCuRepTest, MemAffineBatchStoresOneExactRunAndExportsPoints) {
+  MemTableRep::BatchContext storage;
+  uint64_t original = 7;
+  void* batch = rep_->BeginBatchContext(&storage, &original);
+  size_t installed = 0, affine = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuConsumeIndex::Span:Installed", [&](void*) { ++installed; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DeltaCuConsumeIndex::Affine:Installed", [&](void*) { ++affine; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<const char*> expected;
+  for (uint32_t off = 100; off < 400; ++off)
+    expected.push_back(Add(7, off, 1000 + off, 7, kTypeDeletion, 0, true, batch));
+  EXPECT_EQ(0U, installed);
+  Add(7, 250, 1250, 7, kTypeDeletion, 0, false, batch);
+  EXPECT_EQ(0U, installed);
+  rep_->EndBatchContext(batch);
+  ASSERT_EQ(1U, installed);
+  ASSERT_EQ(1U, affine);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  std::vector<MemTableRep::ConsumeSpan> spans;
+  ASSERT_TRUE(rep_->GetConsumeSpans(&spans));
+  ASSERT_EQ(300U, spans.size());
+  for (uint32_t n = 0; n < 300; ++n) {
+    ASSERT_EQ(n + 100, spans[n].first);
+    ASSERT_EQ(spans[n].first, spans[n].last);
+    ASSERT_EQ(CuKey(7, 0, 1100 + n).substr(20),
+              std::string(spans[n].event.data(), 8));
+    ASSERT_EQ(7U, spans[n].sequence);
+    ASSERT_FALSE(spans[n].exact_coverage);
+  }
+  {
+    std::unique_ptr<MemTableRep::Iterator> cursor(rep_->GetIterator());
+    cursor->SeekToFirst();
+    MemTableRep::ConsumeSpan unit;
+    unit.exact_coverage = true;
+    ASSERT_TRUE(cursor->GetCurrentConsumeSpan(&unit));
+    ASSERT_FALSE(unit.exact_coverage);
+    ASSERT_EQ(unit.first, unit.last);
+  }
+  // Native, replay and data cross-channel duplicates must see the affine run.
+  Add(7, 250, 1250, 7, kTypeDeletion, 0, false);
+  Add(7, 250, 1250, 7, kTypeValue, 200, false);
+  expected.push_back(Add(7, 250, 1250, 8));
+  expected.push_back(Add(7, 250, 5, 7));
+  CheckOrder(expected);
+  for (uint32_t off : {99U, 100U, 250U, 399U, 400U}) {
+    const auto key = CuKey(7, off, 1000 + off);
+    bool found = false;
+    spans.clear();
+    ASSERT_OK(rep_->GetConsumeHistory(key, 7, &spans, &found));
+    ASSERT_EQ(off >= 100 && off < 400, found);
+    if (found) {
+      ASSERT_EQ(1U, spans.size());
+      ASSERT_EQ(off, spans[0].first);
+      ASSERT_EQ(off, spans[0].last);
+    }
+    SequenceNumber sequence = 999;
+    ASSERT_OK(rep_->GetLatestConsumeSequence(key, 0, 7, &sequence, &found));
+    ASSERT_EQ(off >= 100 && off < 400, found);
+    if (found) { ASSERT_EQ(7U, sequence); }
+    ASSERT_OK(rep_->GetLatestConsumeSequence(key, 7, 8, &sequence, &found));
+    ASSERT_FALSE(found);
+  }
+  // An old sequence in a later batch cannot jump over an affine intersection.
+  batch = rep_->BeginBatchContext(&storage, &original);
+  for (uint32_t off = 245; off < 256; ++off) {
+    const bool unique = off != 250;
+    const auto* entry = Add(7, off, 1250, 7, kTypeDeletion, 0, unique, batch);
+    if (unique) expected.push_back(entry);
+  }
+  rep_->EndBatchContext(batch);
+  CheckOrder(expected);
+}
+
+TEST_F(DeltaCuRepTest, MemAffineKeepsHolesSequencesOrderAndMaximumWindow) {
+  MemTableRep::BatchContext storage;
+  uint64_t original = 5;
+  void* batch = rep_->BeginBatchContext(&storage, &original);
+  std::vector<const char*> expected;
+  for (uint32_t off : {1U, 2U, 4U, 5U})
+    expected.push_back(Add(1, off, 1000 + off, 5, kTypeDeletion, 0, true, batch));
+  // A native order reversal permanently disables promotion in this scope.
+  expected.push_back(Add(1, 0, 1000, 5, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, 6, 1006, 5, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, 7, 1007, 5, kTypeDeletion, 0, true, batch));
+  rep_->EndBatchContext(batch);
+  original = 6;
+  batch = rep_->BeginBatchContext(&storage, &original);
+  expected.push_back(Add(1, 100, UINT64_MAX - 1, 6, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, 101, UINT64_MAX, 6, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, 102, 0, 6, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, 103, 1, 6, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, UINT32_MAX - 1, 1, 6, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(1, UINT32_MAX, 2, 6, kTypeDeletion, 0, true, batch));
+  // A CU change releases the original writer and ends the previous proof.
+  expected.push_back(Add(2, UINT32_MAX - 1, 1, 6, kTypeDeletion, 0, true, batch));
+  expected.push_back(Add(2, UINT32_MAX, 2, 6, kTypeDeletion, 0, true, batch));
+  rep_->EndBatchContext(batch);
+  expected.push_back(Add(3, UINT32_MAX, 1, 6));
+  batch = rep_->BeginBatchContext(&storage, &original);
+  // Max valid window must differ from the packed scratch sentinel.
+  Add(3, UINT32_MAX, 1, 6, kTypeDeletion, 0, false, batch);
+  rep_->EndBatchContext(batch);
+  CheckOrder(expected);
+  std::vector<MemTableRep::ConsumeSpan> spans;
+  ASSERT_TRUE(rep_->GetConsumeSpans(&spans));
+  bool found = false;
+  ASSERT_OK(rep_->GetConsumeHistory(CuKey(1, 3, 1003), 6, &spans, &found));
+  ASSERT_FALSE(found);
+  ASSERT_OK(rep_->GetConsumeHistory(CuKey(1, 102, 0), 6, &spans, &found));
+  ASSERT_TRUE(found);
+}
+
+TEST_F(DeltaCuRepTest, MemAffineCursorSeeksAndHistoryMatchExpandedOracle) {
+  MemTableRep::BatchContext storage;
+  std::vector<std::string> keys;
+  uint64_t original = 1;
+  std::mt19937 random(0xaff1e);
+  for (unsigned round = 0; round < 5; ++round) {
+    original = 10 + round;
+    void* batch = rep_->BeginBatchContext(&storage, &original);
+    for (uint32_t off = 0; off < 400; ++off) {
+      if (random() % 13 == 0) continue;
+      const uint64_t event = off < 200 ? 1000 + off : 5000 + off;
+      Add(7, off, event, original, kTypeDeletion, 0, true, batch);
+      keys.push_back(InternalKey(CuKey(7, off, event), original, kTypeDeletion)
+                         .Encode().ToString());
+    }
+    rep_->EndBatchContext(batch);
+  }
+  std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+    return cmp_.comparator.CompareKeySeq(a, b) < 0;
+  });
+  std::unique_ptr<MemTableRep::Iterator> it(rep_->GetIterator());
+  for (uint32_t off : {0U, 1U, 15U, 99U, 199U, 200U, 255U, 399U, 400U}) {
+    for (uint64_t event : {uint64_t{0}, uint64_t{1000} + off,
+                           uint64_t{5000} + off, UINT64_MAX}) {
+      for (size_t length : {size_t{8}, size_t{16}, size_t{17}, size_t{20},
+                            size_t{28}}) {
+        const auto user = CuKey(7, off, event).substr(0, length);
+        for (SequenceNumber seq : {SequenceNumber{0}, SequenceNumber{10},
+                                   SequenceNumber{12}, kMaxSequenceNumber}) {
+          SCOPED_TRACE("off=" + std::to_string(off) + " event=" +
+                       std::to_string(event) + " length=" +
+                       std::to_string(length) + " seq=" + std::to_string(seq));
+          InternalKey target(user, seq, kTypeValue);
+          auto lower = std::lower_bound(keys.begin(), keys.end(), target.Encode(),
+              [&](const auto& a, const Slice& b) {
+                return cmp_.comparator.CompareKeySeq(a, b) < 0;
+              });
+          it->Seek(target.Encode(), nullptr);
+          ASSERT_EQ(lower != keys.end(), it->Valid());
+          if (it->Valid()) {
+            ASSERT_EQ(*lower, GetLengthPrefixedSlice(it->key()).ToString());
+          }
+          auto upper = std::upper_bound(keys.begin(), keys.end(), target.Encode(),
+              [&](const Slice& a, const auto& b) {
+                return cmp_.comparator.CompareKeySeq(a, b) < 0;
+              });
+          it->SeekForPrev(target.Encode(), nullptr);
+          ASSERT_EQ(upper != keys.begin(), it->Valid());
+          if (it->Valid()) {
+            ASSERT_EQ(*std::prev(upper), GetLengthPrefixedSlice(it->key()).ToString());
+          }
+        }
+      }
+      for (SequenceNumber seq : {SequenceNumber{9}, SequenceNumber{10},
+                                 SequenceNumber{12}, SequenceNumber{14}}) {
+        const auto user = CuKey(7, off, event);
+        std::vector<SequenceNumber> expected;
+        for (const auto& key : keys)
+          if (ExtractUserKey(key) == user && GetInternalKeySeqno(key) <= seq)
+            expected.push_back(GetInternalKeySeqno(key));
+        std::vector<MemTableRep::ConsumeSpan> history;
+        bool found = false;
+        ASSERT_OK(rep_->GetConsumeHistory(user, seq, &history, &found));
+        ASSERT_EQ(!expected.empty(), found);
+        ASSERT_EQ(expected.size(), history.size());
+        for (size_t n = 0; n < history.size(); ++n) {
+          ASSERT_EQ(expected[n], history[n].sequence);
+          ASSERT_EQ(off, history[n].first);
+          ASSERT_EQ(off, history[n].last);
+        }
+      }
+    }
+  }
+  for (size_t n = 1; n + 1 < keys.size(); n += 17) {
+    it->Seek(keys[n], nullptr);
+    it->Prev();
+    ASSERT_EQ(keys[n - 1], GetLengthPrefixedSlice(it->key()).ToString());
+    it->Next();
+    ASSERT_EQ(keys[n], GetLengthPrefixedSlice(it->key()).ToString());
+    it->Next();
+    ASSERT_EQ(keys[n + 1], GetLengthPrefixedSlice(it->key()).ToString());
+  }
+}
+
+TEST_F(DeltaCuRepTest, MemAffineUsesLessArenaWithoutChangingLogicalKeys) {
+  size_t usage[2]{};
+  for (unsigned mode = 0; mode < 2; ++mode) {
+    ConcurrentArena arena;
+    std::unique_ptr<MemTableRep> rep(
+        factory_.CreateMemTableRep(cmp_, &arena, nullptr, nullptr));
+    for (uint32_t first = 0; first < 60000; first += 300) {
+      MemTableRep::BatchContext storage;
+      uint64_t sequence = first / 300 + 1;
+      void* batch = rep->BeginBatchContext(&storage, mode ? &sequence : nullptr);
+      for (uint32_t off = first; off < first + 300; ++off) {
+        const auto user = CuKey(7, off, 1000 + off);
+        char* encoded;
+        MemTableRep::AllocationContext context;
+        auto handle = rep->EncodeEntry(38, user, Slice(),
+            PackSequenceAndType(sequence, kTypeDeletion), &encoded, &context, batch);
+        ASSERT_TRUE(rep->InsertKeyConcurrently(handle));
+      }
+      rep->EndBatchContext(batch);
+    }
+    usage[mode] = arena.ApproximateMemoryUsage();
+    std::vector<MemTableRep::ConsumeSpan> spans;
+    ASSERT_TRUE(rep->GetConsumeSpans(&spans));
+    ASSERT_EQ(60000U, spans.size());
+    std::unique_ptr<MemTableRep::Iterator> cursor(rep->GetIterator());
+    cursor->SeekToFirst();
+    for (uint32_t off = 0; off < 60000; ++off) {
+      ASSERT_TRUE(cursor->Valid());
+      ASSERT_EQ(CuKey(7, off, 1000 + off),
+                ExtractUserKey(GetLengthPrefixedSlice(cursor->key())).ToString());
+      ASSERT_EQ(off / 300 + 1,
+                GetInternalKeySeqno(GetLengthPrefixedSlice(cursor->key())));
+      cursor->Next();
+    }
+    ASSERT_FALSE(cursor->Valid());
+  }
+  ASSERT_LT(usage[1] * 20, usage[0]);
+  fprintf(stdout, "mem_affine_arena logical_deletes=60000 fallback_bytes=%zu "
+                  "fresh_bytes=%zu same_keys=1\n", usage[0], usage[1]);
+}
+
+TEST_F(DeltaCuRepTest, MemAffineIndexProtectsHistoryAndCrossKindDuplicates) {
+  const auto cu = CuKey(7, 0);
+  auto checksum = [&](uint32_t off, uint64_t event, SequenceNumber seq) {
+    return ProtectionInfo64().ProtectKVO(CuKey(7, off, event), Slice(),
+                                         kTypeDeletion).ProtectS(seq).GetVal();
+  };
+  for (size_t protection : {0U, 1U, 2U, 4U, 8U}) {
+    DeltaCuConsumeIndex index(&arena_, cu.data(), protection);
+    DeltaCuConsumeIndex::Span span{};
+    const auto identity = CuKey(7, 0, 1000);
+    memcpy(span.event.data(), identity.data() + 20, 8);
+    span.sequence = 5;
+    span.first = 10;
+    span.last = 100;
+    span.affine = true;
+    const uint64_t mask = protection == 8 ? UINT64_MAX
+        : protection == 0 ? 0 : (uint64_t{1} << (8 * protection)) - 1;
+    span.first_checksum = checksum(10, 1010, 5) & mask;
+    span.last_checksum = checksum(100, 1100, 5) & mask;
+    ASSERT_TRUE(index.AddSpanLocked(span));
+    ASSERT_EQ(91U, index.NumEntries());
+    std::vector<DeltaCuConsumeIndex::Span> history;
+    ASSERT_OK(index.Snapshot(&history));
+    ASSERT_EQ(1U, history.size());
+    ASSERT_TRUE(history[0].affine);
+    ASSERT_EQ(1050U, history[0].EventAt(50));
+    ASSERT_TRUE(index.Contains(CuKey(7, 50, 1050), 5));
+    ASSERT_FALSE(index.Contains(CuKey(7, 50, 1051), 5));
+    char encoded[8];
+    EncodeFixed64(encoded, checksum(50, 1050, 5));
+    ASSERT_FALSE(index.Add(CuKey(7, 50, 1050), 5, encoded));
+    EncodeFixed64(encoded, checksum(50, 1050, 6));
+    ASSERT_TRUE(index.Add(CuKey(7, 50, 1050), 6, encoded));
+    ASSERT_OK(index.SnapshotHistory(CuKey(7, 50, 1050), 6, &history));
+    ASSERT_EQ(2U, history.size());
+    ASSERT_EQ(6U, history[0].sequence);
+    ASSERT_EQ(5U, history[1].sequence);
+    SequenceNumber latest = 0;
+    bool found = false;
+    ASSERT_OK(index.LatestHistory(CuKey(7, 50, 1050), 0, 6, &latest, &found));
+    ASSERT_TRUE(found);
+    ASSERT_EQ(6U, latest);
+    ASSERT_OK(index.LatestHistory(CuKey(7, 50, 1050), 0, 5, &latest, &found));
+    ASSERT_TRUE(found);
+    ASSERT_EQ(5U, latest);
+    auto conflicting = span;
+    conflicting.sequence = 6;
+    conflicting.first_checksum = checksum(10, 1010, 6) & mask;
+    conflicting.last_checksum = checksum(100, 1100, 6) & mask;
+    ASSERT_FALSE(index.AddSpanLocked(conflicting));
+    conflicting.sequence = 7;
+    conflicting.first_checksum = checksum(10, 1010, 7) & mask;
+    conflicting.last_checksum = checksum(100, 1100, 7) & mask;
+    ASSERT_TRUE(index.AddSpanLocked(conflicting));
+    auto wrap = span;
+    const auto label = CuKey(7, 0, UINT64_MAX - 101);
+    memcpy(wrap.event.data(), label.data() + 20, 8);
+    wrap.sequence = 8;
+    wrap.first = 100;
+    wrap.last = 101;
+    wrap.first_checksum = checksum(100, UINT64_MAX - 1, 8) & mask;
+    wrap.last_checksum = checksum(101, UINT64_MAX, 8) & mask;
+    ASSERT_TRUE(index.AddSpanLocked(wrap));
+    wrap.first = 102;
+    wrap.last = 103;
+    wrap.first_checksum = checksum(102, 0, 8) & mask;
+    wrap.last_checksum = checksum(103, 1, 8) & mask;
+    ASSERT_TRUE(index.AddSpanLocked(wrap));
+    ASSERT_OK(index.Snapshot(&history));
+    unsigned wrap_runs = 0;
+    for (const auto& run : history) {
+      if (run.sequence != 8) continue;
+      ++wrap_runs;
+      ASSERT_LE(run.EventAt(run.first),
+                UINT64_MAX - (uint64_t(run.last) - run.first));
+    }
+    ASSERT_EQ(2U, wrap_runs);
+    // Corrupted source endpoints are not laundered by synthesized point keys.
+    if (protection) {
+      DeltaCuConsumeIndex corrupt(&arena_, cu.data(), protection);
+      span.first_checksum ^= 1;
+      ASSERT_TRUE(corrupt.AddSpanLocked(span));
+      ASSERT_TRUE(corrupt.Snapshot(&history).IsCorruption());
+      ASSERT_TRUE(corrupt.SnapshotHistory(CuKey(7, 50, 1050), 5,
+                                         &history).IsCorruption());
+      ASSERT_TRUE(corrupt.LatestHistory(CuKey(7, 50, 1050), 0, 5,
+                                       &latest, &found).IsCorruption());
+      ASSERT_FALSE(found);
+    }
+  }
+}
+
 TEST_F(DeltaCuRepTest, PrivateConsumeRespectsExistingRunFencesAndAborts) {
   std::vector<const char*> expected;
   for (uint32_t off = 100; off < 200; ++off)
@@ -989,6 +1779,345 @@ TEST_F(DeltaCuRepTest, RamConsumeRejectsCorruptUnitEndpoints) {
   ASSERT_TRUE(index.Add(CuKey(9, 0), 1, checksum));
   std::vector<DeltaCuConsumeIndex::Span> spans;
   ASSERT_TRUE(index.Snapshot(&spans).IsCorruption());
+}
+
+TEST_F(DeltaCuRepTest,
+       MonotoneSpanMaterializationMatchesPointsAndRejectsHiddenOverlap) {
+  DeltaCuConsume spans, points;
+  std::mt19937 random(0x535354);
+  uint32_t cursor = 0;
+  for (unsigned n = 0; n < 256; ++n) {
+    const uint32_t first = cursor, last = first + random() % 3;
+    const SequenceNumber sequence = 1 + n / 4;
+    const auto key = CuKey(19, first);
+    ASSERT_TRUE(spans.AddSpan(Slice(key.data(), 16),
+                              Slice(key.data() + 20, 8), sequence, first, last));
+    for (uint32_t offset = first; offset <= last; ++offset) {
+      InternalKey point(CuKey(19, offset), sequence, kTypeDeletion);
+      ASSERT_TRUE(points.Add(point.Encode()));
+    }
+    cursor = last + 1 + random() % 3;
+  }
+  std::string encoded_spans, encoded_points;
+  spans.EncodeTo(&encoded_spans);
+  points.EncodeTo(&encoded_points);
+  ASSERT_EQ(encoded_points, encoded_spans);
+  ASSERT_EQ(points.NumEntries(), spans.NumEntries());
+  DeltaCuConsume decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded_spans));
+  ASSERT_EQ(spans.NumEntries(), decoded.NumEntries());
+
+  DeltaCuConsume overlap;
+  const auto key = CuKey(19, 50);
+  const Slice cu(key.data(), 16), event(key.data() + 20, 8);
+  ASSERT_TRUE(overlap.AddSpan(cu, event, 5, 1, 100));
+  ASSERT_TRUE(overlap.AddSpan(cu, event, 6, 10, 10));
+  std::string before, after;
+  overlap.EncodeTo(&before);
+  // The last range ends at 10, but the prefix envelope still reaches 100.
+  ASSERT_FALSE(overlap.AddSpan(cu, event, 5, 50, 50));
+  overlap.EncodeTo(&after);
+  ASSERT_EQ(before, after);
+  ASSERT_TRUE(overlap.AddSpan(cu, event, 7, 50, 50));
+  ASSERT_TRUE(overlap.AddSpan(cu, event, 8, 0, 0));
+  ASSERT_TRUE(overlap.AddSpan(cu, event, 9, 200, 201));
+  SequenceNumber latest = 0;
+  ASSERT_TRUE(overlap.GetLatestConsumeSequence(
+      key, 0, 100, kDisableGlobalSequenceNumber, &latest));
+  ASSERT_EQ(7U, latest);
+}
+
+TEST_F(DeltaCuRepTest, AffineConsumeMatchesExactExpandedHistory) {
+  DeltaCuConsume consume;
+  std::vector<std::string> keys;
+  auto add = [&](uint64_t cu, uint32_t off, uint64_t event,
+                 SequenceNumber seq) {
+    keys.push_back(InternalKey(CuKey(cu, off, event), seq, kTypeDeletion)
+                       .Encode().ToString());
+  };
+  for (uint32_t off = 100; off < 450; ++off) {
+    if (off == 420) continue;  // Never infer a missing offset/event.
+    add(7, off, 1000 + off, off < 400 ? 40 : 50);
+  }
+  // The intercept may be negative modulo 2^64, but actual events never wrap.
+  for (uint32_t off = 500; off < 510; ++off) add(7, off, off - 499, 60);
+  add(7, 200, 1200, 30);  // Exact historical identity stays separate.
+  for (uint32_t off = 0; off < 20; ++off) add(7, off, 5, 20);
+  add(7, 700, UINT64_MAX - 1, 70);
+  add(7, 701, UINT64_MAX, 70);
+  add(7, 702, 0, 70);  // No event wrap across an affine range.
+  add(8, UINT32_MAX - 1, 1, 80);
+  add(8, UINT32_MAX, 2, 80);
+  std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+    return cmp_.comparator.Compare(a, b) < 0;
+  });
+  for (const auto& key : keys) ASSERT_TRUE(consume.Add(key));
+  std::string encoded;
+  uint64_t entries = 0, runs = 0;
+  consume.EncodeTo(&encoded, &entries, &runs);
+  ASSERT_EQ(4, encoded[0]);
+  ASSERT_GT(entries, 300U);
+  ASSERT_LT(runs, 12U);
+  ASSERT_LT(encoded.size(), consume.EstimatedEncodedSize());
+  ASSERT_LT(encoded.size(), 900U);
+  DeltaCuConsume decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  ASSERT_EQ(keys.size(), decoded.NumEntries());
+  ASSERT_FALSE(decoded.HasExactCoverage());
+  std::string encoded_again;
+  decoded.EncodeTo(&encoded_again);
+  ASSERT_EQ(encoded, encoded_again);
+  char endpoint[36];
+  decoded.FirstInternalKey(endpoint);
+  ASSERT_EQ(keys.front(), std::string(endpoint, 36));
+  decoded.LastInternalKey(endpoint);
+  ASSERT_EQ(keys.back(), std::string(endpoint, 36));
+  ReadOptions ro;
+  std::unique_ptr<InternalIterator> it(decoded.NewIterator(
+      cmp_.comparator, ro, nullptr, kDisableGlobalSequenceNumber));
+  it->SeekToFirst();
+  for (const auto& key : keys) {
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(key, it->key().ToString());
+    MemTableRep::ConsumeSpan span;
+    ASSERT_TRUE(it->GetCurrentConsumeSpan(&span));
+    ASSERT_EQ(Slice(key.data() + 20, 8),
+              Slice(span.event.data(), 8));
+    ASSERT_FALSE(span.exact_coverage);
+    it->Next();
+  }
+  ASSERT_FALSE(it->Valid());
+  it->SeekToLast();
+  for (auto k = keys.rbegin(); k != keys.rend(); ++k, it->Prev()) {
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(*k, it->key().ToString());
+  }
+  ASSERT_FALSE(it->Valid());
+  for (uint32_t off : {0U, 1U, 99U, 100U, 199U, 200U, 201U, 419U,
+                       420U, 421U, 449U, 450U, 500U, 702U, UINT32_MAX}) {
+    for (uint64_t event : {uint64_t{0}, uint64_t{5}, uint64_t{1000} + off,
+                           UINT64_MAX}) {
+      auto user = CuKey(7, off, event);
+      for (size_t length : {size_t{8}, size_t{16}, size_t{17}, size_t{20},
+                            size_t{28}}) {
+        InternalKey target(user.substr(0, length), 35, kTypeValue);
+        auto lower = std::lower_bound(keys.begin(), keys.end(), target.Encode(),
+            [&](const auto& a, const Slice& b) {
+              return cmp_.comparator.Compare(a, b) < 0;
+            });
+        it->Seek(target.Encode());
+        ASSERT_EQ(lower != keys.end(), it->Valid());
+        if (it->Valid()) { ASSERT_EQ(*lower, it->key().ToString()); }
+        auto upper = std::upper_bound(keys.begin(), keys.end(), target.Encode(),
+            [&](const Slice& a, const auto& b) {
+              return cmp_.comparator.Compare(a, b) < 0;
+            });
+        it->SeekForPrev(target.Encode());
+        ASSERT_EQ(upper != keys.begin(), it->Valid());
+        if (it->Valid()) { ASSERT_EQ(*std::prev(upper), it->key().ToString()); }
+      }
+      for (SequenceNumber seq : {SequenceNumber{0}, SequenceNumber{30},
+                                 SequenceNumber{40}, kMaxSequenceNumber}) {
+        std::vector<SequenceNumber> expected;
+        for (const auto& k : keys)
+          if (ExtractUserKey(k) == user && GetInternalKeySeqno(k) <= seq)
+            expected.push_back(GetInternalKeySeqno(k));
+        for (auto global : {kDisableGlobalSequenceNumber, SequenceNumber{12}}) {
+          std::vector<SequenceNumber> effective = expected;
+          if (global != kDisableGlobalSequenceNumber) {
+            effective.clear();
+            for (const auto& k : keys)
+              if (ExtractUserKey(k) == user && global <= seq)
+                effective.push_back(global);
+          }
+          std::vector<MemTableRep::ConsumeSpan> spans;
+          ASSERT_EQ(!effective.empty(), decoded.GetConsumeHistory(
+              user, seq, global, &spans));
+          ASSERT_EQ(effective.size(), spans.size());
+          for (size_t n = 0; n < spans.size(); ++n)
+            ASSERT_EQ(effective[n], spans[n].sequence);
+          SequenceNumber latest = 999;
+          auto expected_latest = std::find_if(effective.begin(), effective.end(),
+                                             [](auto n) { return n > 0; });
+          ASSERT_EQ(expected_latest != effective.end(),
+                    decoded.GetLatestConsumeSequence(user, 0, seq, global,
+                                                      &latest));
+          if (expected_latest != effective.end()) {
+            ASSERT_EQ(*expected_latest, latest);
+          }
+          InternalKey target(user, seq, kTypeDeletion);
+          std::unique_ptr<InternalIterator> point(
+              decoded.NewPointIterator(target.Encode(), global));
+          ASSERT_EQ(!effective.empty(), point != nullptr);
+          if (point) {
+            for (const auto value : effective) {
+              ASSERT_TRUE(point->Valid());
+              ASSERT_EQ(value, GetInternalKeySeqno(point->key()));
+              ASSERT_EQ(user, ExtractUserKey(point->key()).ToString());
+              point->Next();
+            }
+            ASSERT_FALSE(point->Valid());
+          }
+        }
+      }
+    }
+  }
+  for (size_t n = 1; n + 1 < keys.size(); ++n) {
+    it->Seek(keys[n]);
+    it->Prev();
+    ASSERT_EQ(keys[n - 1], it->key().ToString());
+    it->Next();
+    ASSERT_EQ(keys[n], it->key().ToString());
+    it->Next();
+    ASSERT_EQ(keys[n + 1], it->key().ToString());
+  }
+}
+
+TEST_F(DeltaCuRepTest, AffineConsumeRejectsMalformedCoverage) {
+  const auto cu = CuKey(7, 0, 1000);
+  auto page = [&](uint64_t count, uint64_t event, uint8_t mode,
+                  const std::vector<std::array<uint64_t, 3>>& ranges) {
+    std::string out(1, 4);
+    PutVarint64(&out, count);
+    PutVarint32(&out, 1);
+    out.append(cu.data(), 16);
+    for (unsigned n = 0; n < 8; ++n)
+      out.push_back(char(event >> (56 - n * 8)));
+    out.push_back(char(mode));
+    PutVarint32(&out, static_cast<uint32_t>(ranges.size()));
+    for (const auto& r : ranges) {
+      PutVarint32(&out, static_cast<uint32_t>(r[0]));
+      PutVarint32(&out, static_cast<uint32_t>(r[1]));
+      PutVarint64(&out, r[2]);
+    }
+    return out;
+  };
+  const auto valid = page(300, 1000, 2, {{0, 299, 40}});
+  DeltaCuConsume decoded;
+  ASSERT_OK(decoded.DecodeFrom(valid));
+  ASSERT_EQ(300U, decoded.NumEntries());
+  ASSERT_FALSE(decoded.HasExactCoverage());
+  ASSERT_FALSE(decoded.Add(InternalKey(cu, 50, kTypeDeletion).Encode()));
+  for (size_t cut = 0; cut < valid.size(); ++cut) {
+    ASSERT_TRUE(decoded.DecodeFrom(Slice(valid.data(), cut)).IsCorruption());
+    ASSERT_EQ(300U, decoded.NumEntries());
+  }
+  for (auto bad : {page(299, 1000, 2, {{0, 299, 40}}),
+                   page(300, UINT64_MAX, 2, {{0, 299, 40}}),
+                   page(300, 1000, 5, {{0, 299, 40}}),
+                   page(300, 1000, 2, {{UINT32_MAX, 299, 40}}),
+                   page(300, 1000, 2, {{0, 299, kMaxSequenceNumber + 1}}),
+                   page(4, 1000, 2, {{0, 1, 40}, {1, 1, 30}})})
+    ASSERT_TRUE(decoded.DecodeFrom(bad).IsCorruption());
+  auto old = valid;
+  old[0] = 3;
+  ASSERT_TRUE(decoded.DecodeFrom(old).IsCorruption());
+  auto duplicate = valid;
+  auto constant = page(1, 1000, 0, {{0, 0, 40}});
+  // Construct header independently so count varint width is not assumed.
+  duplicate.assign(1, 4);
+  PutVarint64(&duplicate, 301);
+  PutVarint32(&duplicate, 2);
+  duplicate.append(valid.data() + 4, valid.size() - 4);
+  duplicate.append(constant.data() + 3, constant.size() - 3);
+  ASSERT_TRUE(decoded.DecodeFrom(duplicate).IsCorruption());
+  // A distinct sequence at the intersection is legal historical evidence.
+  constant = page(1, 1000, 0, {{0, 0, 30}});
+  duplicate.assign(1, 4);
+  PutVarint64(&duplicate, 301);
+  PutVarint32(&duplicate, 2);
+  duplicate.append(valid.data() + 4, valid.size() - 4);
+  duplicate.append(constant.data() + 3, constant.size() - 3);
+  ASSERT_OK(decoded.DecodeFrom(duplicate));
+  std::vector<MemTableRep::ConsumeSpan> history;
+  ASSERT_TRUE(decoded.GetConsumeHistory(cu, 40, kDisableGlobalSequenceNumber,
+                                        &history));
+  ASSERT_EQ(2U, history.size());
+  ASSERT_EQ(40U, history[0].sequence);
+  ASSERT_EQ(30U, history[1].sequence);
+}
+
+TEST_F(DeltaCuRepTest, AffineConsumeSstPreservesSnapshotAndCompaction) {
+  const auto path = test::PerThreadDBPath("affine_consume_sst");
+  Options options;
+  options.create_if_missing = true;
+  options.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  ASSERT_OK(DestroyDB(path, options));
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(options, path, &raw));
+  std::unique_ptr<DB> db(raw);
+  WriteOptions write;
+  write.protection_bytes_per_key = 8;
+  for (uint32_t off = 0; off < 300; ++off)
+    ASSERT_OK(db->Put(write, CuKey(7, off, 1000 + off), "old"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  const auto* snapshot = db->GetSnapshot();
+  const auto external = path + "/affine.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(external));
+    for (uint32_t off = 0; off < 300; ++off) {
+      if (off != 150) {
+        ASSERT_OK(writer.Delete(CuKey(7, off, 1000 + off)));
+      }
+    }
+    ASSERT_OK(writer.Finish());
+  }
+  IngestExternalFileOptions ingest;
+  ASSERT_OK(db->IngestExternalFile({external}, ingest));
+  TablePropertiesCollection properties;
+  ASSERT_OK(db->GetPropertiesOfAllTables(&properties));
+  uint64_t affine = 0;
+  for (const auto& entry : properties) {
+    auto found = entry.second->user_collected_properties.find(
+        "rocksdb.delta.consume.affine.entries");
+    if (found != entry.second->user_collected_properties.end())
+      affine += std::stoull(found->second);
+  }
+  ASSERT_EQ(299U, affine);
+  auto verify = [&] {
+    for (uint32_t off = 0; off < 300; ++off) {
+      std::string value;
+      const auto status = db->Get(ReadOptions(), CuKey(7, off, 1000 + off), &value);
+      if (off == 150) {
+        ASSERT_OK(status);
+        ASSERT_EQ("old", value);
+      } else {
+        ASSERT_TRUE(status.IsNotFound());
+      }
+      if (snapshot) {
+        ReadOptions ro;
+        ro.snapshot = snapshot;
+        ASSERT_OK(db->Get(ro, CuKey(7, off, 1000 + off), &value));
+        ASSERT_EQ("old", value);
+      }
+    }
+    ASSERT_OK(db->VerifyChecksum());
+  };
+  verify();
+  ASSERT_OK(db->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  verify();
+  db->ReleaseSnapshot(snapshot);
+  snapshot = nullptr;
+  db.reset();
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  verify();
+  ASSERT_OK(db->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  verify();
+  ASSERT_OK(db->Put(write, CuKey(7, 100, 1100), "new"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  db.reset();
+  ASSERT_OK(DB::Open(options, path, &raw));
+  db.reset(raw);
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), CuKey(7, 100, 1100), &value));
+  ASSERT_EQ("new", value);
+  db.reset();
+  ASSERT_OK(DestroyDB(path, options));
 }
 
 TEST_F(DeltaCuRepTest, ConsumeRunCodecPreservesExactNativeOrderAndSeeks) {

@@ -16,6 +16,7 @@
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
+#include "db/delta_consume_projection.h"
 #include "db/event_helpers.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
@@ -248,7 +249,11 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
   const bool delta_reclaim = flush_reason_ == FlushReason::kDeltaReclaim;
-  if ((mempurge_threshold > 0.0) &&
+  // Delta survivors are materialized once through the ordinary flush path.
+  // Retire payload-retaining MemPurge generations rather than repairing their
+  // publication/requeue protocol; asynchronous writers can supersede them.
+  if (!cfd_->ioptions()->enable_delta_local_lifecycle &&
+      (mempurge_threshold > 0.0) &&
       (flush_reason_ == FlushReason::kWriteBufferFull || delta_reclaim) &&
       (!mems_.empty()) &&
       (delta_reclaim || MemPurgeDecider(mempurge_threshold)) &&
@@ -377,11 +382,13 @@ Status FlushJob::MemPurge() {
   };
   if (persistence_requested())
     return Status::Aborted("Delta generation requested for SST persistence");
-  const bool covers_older_memtables =
+  const bool can_prove_sst_absence =
       flush_reason_ == FlushReason::kDeltaReclaim &&
-      mems_.size() == static_cast<size_t>(cfd_->imm()->NumNotFlushed()) &&
       !cfd_->ioptions()->allow_ingest_behind &&
       cfd_->user_comparator()->timestamp_size() == 0;
+  const bool covers_older_memtables =
+      can_prove_sst_absence &&
+      mems_.size() == static_cast<size_t>(cfd_->imm()->NumNotFlushed());
   db_mutex_->Unlock();
   assert(!mems_.empty());
 
@@ -435,9 +442,9 @@ Status FlushJob::MemPurge() {
 
   // Place iterator at the First (meaning most recent) key node.
   iter->SeekToFirst();
-  bool no_older_data = covers_older_memtables &&
-                       base_->storage_info()->num_non_empty_levels() == 0;
-  if (covers_older_memtables && !no_older_data && iter->Valid()) {
+  bool no_older_sst_data = can_prove_sst_absence &&
+                           base_->storage_info()->num_non_empty_levels() == 0;
+  if (can_prove_sst_absence && !no_older_sst_data && iter->Valid()) {
     // Prove the complete point-key input range is disjoint from older SSTs.
     // This lets an unrelated unmerged CU remain on disk without forcing every
     // newly consumed CU to persist its tombstones. Only metadata is examined.
@@ -446,29 +453,29 @@ Status FlushJob::MemPurge() {
     if (iter->Valid()) {
       const std::string last_user = ExtractUserKey(iter->key()).ToString();
       const Slice first(first_user), last(last_user);
-      no_older_data = true;
+      no_older_sst_data = true;
       auto* storage = base_->storage_info();
       for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
         if (storage->OverlapInLevel(level, &first, &last)) {
-          no_older_data = false;
+          no_older_sst_data = false;
           break;
         }
       }
     }
     iter->SeekToFirst();
-    if (!no_older_data && iter->Valid() &&
+    if (!no_older_sst_data && iter->Valid() &&
         cfd_->user_comparator() == BytewiseComparator()) {
       // A broad [first,last] interval may span an unrelated CU's SST. Prove
       // absence per occupied 16-byte namespace/CU instead. Seek skips a whole
       // CU at once; never visit every payload record just to build a summary.
       // Prefix intervals conservatively cover all keys/versions in that CU,
       // and pinned SST boundaries include range tombstone coverage.
-      no_older_data = true;
+      no_older_sst_data = true;
       auto* storage = base_->storage_info();
       while (iter->Valid()) {
         const Slice user = ExtractUserKey(iter->key());
         if (user.size() != 28) {
-          no_older_data = false;
+          no_older_sst_data = false;
           break;
         }
         std::string prefix(user.data(), 16), next = prefix;
@@ -485,22 +492,38 @@ Status FlushJob::MemPurge() {
         for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
           if (storage->OverlapInLevel(level, &lower,
                                       successor ? &upper : nullptr)) {
-            no_older_data = false;
+            no_older_sst_data = false;
             break;
           }
         }
-        if (!no_older_data || !successor) break;
+        if (!no_older_sst_data || !successor) break;
         InternalKey seek(next, kMaxSequenceNumber, kValueTypeForSeek);
         iter->Seek(seek.Encode());
       }
-      if (!iter->status().ok()) no_older_data = false;
-      if (no_older_data) {
+      if (!iter->status().ok()) no_older_sst_data = false;
+      if (no_older_sst_data) {
         TEST_SYNC_POINT("FlushJob::DeltaDisjointCuProof");
       }
       iter->SeekToFirst();
     }
   }
-  if (flush_reason_ == FlushReason::kDeltaReclaim && !no_older_data) {
+  // Physical SST absence decides whether this generation can remain in RAM.
+  // Transaction visibility is a separate proof: an unresolved Value must keep
+  // its protecting Delete, but does not create an older on-disk dependency.
+  // An older in-flight flush may still publish SST data after this pinned
+  // Version. Keep the Delete in RAM in that case; only complete prefix input
+  // permits deleting the evidence itself.
+  bool can_elide_deletions = covers_older_memtables && no_older_sst_data;
+  if (can_elide_deletions &&
+      !DeltaJobAllStatesTerminal(iter.get(), snapshot_checker_,
+                                 job_context_->GetJobSnapshotSequence(), &s)) {
+    can_elide_deletions = false;
+    if (!s.ok()) {
+      db_mutex_->Lock();
+      return s;
+    }
+  }
+  if (flush_reason_ == FlushReason::kDeltaReclaim && !no_older_sst_data) {
     // Keeping these tombstones only in RAM would continue pinning obsolete
     // SST payload. Publish them through the normal flush, whose deletion
     // collector requests MVCC-aware compaction of the overlapping files.
@@ -571,7 +594,12 @@ Status FlushJob::MemPurge() {
         /*compaction=*/nullptr, compaction_filter.get(),
         /*shutting_down=*/nullptr, ioptions->info_log, full_history_ts_low);
 
-    if (no_older_data) c_iter.SetNoOlderDataForReclaim();
+    if (ioptions->enable_delta_local_lifecycle &&
+        ioptions->merge_operator == nullptr) {
+      c_iter.EnableDeltaCommittedDeletionFolding();
+    }
+
+    if (can_elide_deletions) c_iter.SetNoOlderDataForReclaim();
 
     // Set earliest sequence number in the new memtable
     // to be equal to the earliest sequence number of the
@@ -917,6 +945,22 @@ Status FlushJob::WriteLevel0Table() {
   const uint64_t start_cpu_micros = clock_->CPUMicros();
   Status s;
 
+  // Capture under DB mutex: a concurrent flush must not hide older input
+  // generations from the proof. New mutable/immutable generations are newer
+  // than this complete input prefix and cannot require its deletion markers.
+  const bool delta_reclaim_covers_older_memtables =
+      cfd_->ioptions()->enable_delta_local_lifecycle &&
+      std::any_of(
+          mems_.begin(), mems_.end(),
+          [](const MemTable* mem) { return mem->num_deletes() != 0; }) &&
+      mems_.size() == static_cast<size_t>(cfd_->imm()->NumNotFlushed()) &&
+      !cfd_->ioptions()->allow_ingest_behind &&
+      cfd_->user_comparator() == BytewiseComparator() &&
+      cfd_->ioptions()->compaction_filter_factory == nullptr &&
+      std::all_of(mems_.begin(), mems_.end(), [](const MemTable* mem) {
+        return mem->SupportsDirectConsume() && !mem->HasRangeDeletions();
+      });
+
   SequenceNumber smallest_seqno = mems_.front()->GetEarliestSequenceNumber();
   if (!db_impl_seqno_time_mapping_.Empty()) {
     // make a local copy, as the seqno_time_mapping from db_impl is not thread
@@ -942,20 +986,27 @@ Status FlushJob::WriteLevel0Table() {
     ReadOptions ro;
     ro.total_order_seek = true;
     Arena arena;
-    std::vector<MemTableRep::ConsumeSpan> direct_consume_spans;
+    std::vector<MemTableRep::ConsumeRun> direct_consume_spans;
+    // Delta reclaim now installs through the ordinary flush protocol too.
+    // Keep consume spans encoded through this path instead of expanding them
+    // into per-key deletion iterators solely because maintenance requested it.
+    // The same snapshot, terminal-state and older-generation proofs below
+    // still control filtering and elision; the flush reason grants nothing.
     bool direct_consume =
-        !mems_.empty() && flush_reason_ != FlushReason::kDeltaReclaim &&
-        existing_snapshots_.empty() && full_history_ts_low_.empty() &&
+        !mems_.empty() &&
+        full_history_ts_low_.empty() &&
         cfd_->ioptions()->compaction_filter_factory == nullptr &&
+        cfd_->ioptions()->merge_operator == nullptr &&
         !mutable_cf_options_.paranoid_file_checks;
+    uint64_t folded_consume_entries = 0;
     if (direct_consume) {
       for (MemTable* mem : mems_) {
         if (mem->HasRangeDeletions() || !mem->SupportsDirectConsume()) {
           direct_consume = false;
           break;
         }
-        std::vector<MemTableRep::ConsumeSpan> local;
-        if (!mem->GetConsumeSpans(&local)) {
+        std::vector<MemTableRep::ConsumeRun> local;
+        if (!mem->GetConsumeRuns(&local)) {
           direct_consume = false;
           break;
         }
@@ -963,6 +1014,12 @@ Status FlushJob::WriteLevel0Table() {
                                     local.end());
       }
       if (direct_consume && direct_consume_spans.empty()) direct_consume = false;
+      if (direct_consume) {
+        folded_consume_entries = FoldDeltaConsumeHistory(
+            &direct_consume_spans, existing_snapshots_, snapshot_checker_,
+            job_context_->GetJobSnapshotSequence());
+        direct_consume = OrderDeltaConsumeSpans(&direct_consume_spans);
+      }
     }
     uint64_t total_num_entries = 0, total_num_deletes = 0;
     uint64_t total_data_size = 0;
@@ -1064,7 +1121,9 @@ Status FlushJob::WriteLevel0Table() {
           job_context_->job_id, io_priority, &table_properties_, write_hint,
           full_history_ts_low, blob_callback_, base_, &num_input_entries,
           &memtable_payload_bytes, &memtable_garbage_bytes,
-          direct_consume ? &direct_consume_spans : nullptr);
+          direct_consume ? &direct_consume_spans : nullptr,
+          delta_reclaim_covers_older_memtables,
+          direct_consume ? folded_consume_entries : 0);
       // TODO: Cleanup io_status in BuildTable and table builders
       assert(!s.ok() || io_s.ok());
       io_s.PermitUncheckedError();

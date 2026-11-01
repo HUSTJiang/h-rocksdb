@@ -723,12 +723,19 @@ class DeltaCuSstIterator final : public InternalIterator {
         children_[0].SeekForPrev(target);
       else
         children_[0].Seek(target);
-      Check(children_[0]);
       if (!reverse && anchor_provider_) {
         anchor_provider_->CaptureDataAnchor(children_[0].iter(), target,
                                             fill_cache_);
       }
     }
+    if (!reverse && anchor_provider_) {
+      // Anchor seek/capture move the native iterator directly. Capture may
+      // restore the same logical key using different key storage. Refresh
+      // the wrapper's borrowed key, validity and value-prepared state before
+      // merging either child; its pre-anchor cache is no longer authoritative.
+      children_[0].Set(children_[0].iter());
+    }
+    Check(children_[0]);
     if (reverse)
       children_[1].SeekForPrev(target);
     else

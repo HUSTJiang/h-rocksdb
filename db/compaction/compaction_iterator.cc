@@ -527,6 +527,45 @@ bool CompactionIterator::MaybeScheduleDeltaConsumeSkip(bool first_version) {
   return true;
 }
 
+bool CompactionIterator::FoldEquivalentCommittedDeletion() {
+  if (!delta_committed_deletion_folding_) return false;
+  // Terminal frontier processing continues to use the original GC rules.
+  // Unknown/prepared/aborted records and unsupported types are barriers.
+  if (current_key_state_ != KeyState::kCommitted ||
+      ikey_.user_key.size() != 28 ||
+      (ikey_.type != kTypeValue && ikey_.type != kTypeDeletion)) {
+    delta_previous_deletion_token_ = 0;
+    return false;
+  }
+  // AllVersions observes every Put, even within one committed transaction.
+  // Leaving Puts in place preserves payloads; equal Delete CSNs preserve the
+  // nearest subsequent xmax even when a Put separates the two Deletes.
+  if (ikey_.type == kTypeValue) return false;
+  auto& cached = delta_deletion_tokens_[ikey_.sequence %
+                                         delta_deletion_tokens_.size()];
+  uint64_t token = cached.sequence == ikey_.sequence
+                       ? cached.token
+                       : snapshot_checker_->GetStableDeletionVisibilityToken(
+                             ikey_.sequence);
+  if (token != 0) cached = {ikey_.sequence, token};
+  if (token != 0 && token == delta_previous_deletion_token_ &&
+      delta_previous_deletion_sequence_ > ikey_.sequence &&
+      std::all_of(snapshots_->begin(), snapshots_->end(), [&](auto snapshot) {
+        const auto newer = snapshot_checker_->CheckInSnapshot(
+            delta_previous_deletion_sequence_, snapshot);
+        return newer != SnapshotCheckerResult::kSnapshotReleased &&
+               newer == snapshot_checker_->CheckInSnapshot(ikey_.sequence,
+                                                            snapshot);
+      })) {
+    ++iter_stats_.num_record_drop_hidden;
+    TEST_SYNC_POINT("CompactionIterator::DeltaCommittedDeletionFolded");
+    return true;
+  }
+  delta_previous_deletion_sequence_ = ikey_.sequence;
+  delta_previous_deletion_token_ = token;
+  return false;
+}
+
 void CompactionIterator::NextFromInput() {
   at_next_ = false;
   validity_info_.Invalidate();
@@ -543,6 +582,7 @@ void CompactionIterator::NextFromInput() {
 
     Status pik_status = ParseInternalKey(key_, &ikey_, allow_data_in_errors_);
     if (!pik_status.ok()) {
+      delta_previous_deletion_token_ = 0;
       iter_stats_.num_input_corrupt_records++;
 
       // If `expect_valid_internal_key_` is false, return the corrupted key
@@ -560,6 +600,7 @@ void CompactionIterator::NextFromInput() {
     }
     TEST_SYNC_POINT_CALLBACK("CompactionIterator:ProcessKV", &ikey_);
     if (is_range_del_) {
+      delta_previous_deletion_token_ = 0;
       validity_info_.SetValid(kRangeDeletion);
       break;
     }
@@ -585,6 +626,7 @@ void CompactionIterator::NextFromInput() {
 
     current_key_state_ = GetKeyState(ikey_.sequence);
     if (current_key_state_ == KeyState::kAborted) {
+      delta_previous_deletion_token_ = 0;
       ProcessAbortedKey();
       continue;
     }
@@ -613,6 +655,7 @@ void CompactionIterator::NextFromInput() {
     // is a copy of the current input key (maybe converted to a delete by the
     // compaction filter). ikey_.user_key is pointing to the copy.
     if (!has_current_user_key_ || !user_key_equal_without_ts || cmp_ts != 0) {
+      delta_previous_deletion_token_ = 0;
       // First occurrence of this user key
       // Copy key for output
       key_ = current_key_.SetInternalKey(key_, &ikey_);
@@ -674,7 +717,12 @@ void CompactionIterator::NextFromInput() {
       // Note that newer version of a key is ordered before older versions. If a
       // newer version of a key is committed, so as the older version. No need
       // to query snapshot_checker_ in that case.
-      if (UNLIKELY(!current_key_committed_)) {
+      if (cache_terminal_key_states_) {
+        // CSN lookup failures and out-of-order transaction resolution break
+        // the legacy assumption that an older version is also committed.
+        current_key_committed_ =
+            current_key_state_ == KeyState::kCommittedAndInJobSnapshot;
+      } else if (UNLIKELY(!current_key_committed_)) {
         assert(snapshot_checker_ != nullptr);
         current_key_committed_ = KeyCommitted(ikey_.sequence);
         // Apply the compaction filter to the first committed version of the
@@ -688,9 +736,15 @@ void CompactionIterator::NextFromInput() {
 
     if (UNLIKELY(!current_key_committed_)) {
       assert(snapshot_checker_ != nullptr);
+      if (FoldEquivalentCommittedDeletion()) {
+        AdvanceInputIter();
+        continue;
+      }
       validity_info_.SetValid(ValidContext::kCurrentKeyUncommitted);
       break;
     }
+
+    delta_previous_deletion_token_ = 0;
 
     // If there are no snapshots, then this kv affect visibility at tip.
     // Otherwise, search though all existing snapshots to find the earliest
@@ -990,14 +1044,18 @@ void CompactionIterator::NextFromInput() {
 
       ++iter_stats_.num_record_drop_hidden;  // rule (A)
       AdvanceInputIter();
-    } else if ((compaction_ != nullptr || no_older_data_for_reclaim_) &&
+    } else if ((compaction_ != nullptr || no_older_data_for_reclaim_ ||
+                no_older_data_predicate_ != nullptr) &&
                (ikey_.type == kTypeDeletion ||
                 (ikey_.type == kTypeDeletionWithTimestamp &&
                  cmp_with_history_ts_low_ < 0)) &&
                DefinitelyInSnapshot(ikey_.sequence, earliest_snapshot_) &&
                (no_older_data_for_reclaim_ ||
-                compaction_->KeyNotExistsBeyondOutputLevel(ikey_.user_key,
-                                                           &level_ptrs_))) {
+                (no_older_data_predicate_ &&
+                 no_older_data_predicate_(no_older_data_context_,
+                                          ikey_.user_key, ikey_.sequence)) ||
+                (compaction_ && compaction_->KeyNotExistsBeyondOutputLevel(
+                                    ikey_.user_key, &level_ptrs_)))) {
       // TODO(noetzli): This is the only place where we use compaction_
       // (besides the constructor). We should probably get rid of this
       // dependency and find a way to do similar filtering during flushes.

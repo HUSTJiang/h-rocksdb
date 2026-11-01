@@ -23,6 +23,16 @@ SnapshotCheckerResult GaussdbTxnSnapshotChecker::CheckInSnapshot(
 
 bool GaussdbTxnSnapshotChecker::UseCustomJobSnapshot() const { return true; }
 
+uint64_t GaussdbTxnSnapshotChecker::GetStableDeletionVisibilityToken(
+    SequenceNumber sequence) const {
+  if (sequence == 0) return 0;
+  CommitSequenceNumber csn;
+  Status s = gaussdb_->GetCommitSeqeunceNumber(sequence, csn);
+  // AllVersions exposes this same committed CSN as xmax. Neither a live XID
+  // nor a failed lookup is a stable equivalence proof.
+  return s.ok() && CSNIsCommitted(csn) ? csn : 0;
+}
+
 SequenceNumber GaussdbTxnSnapshotChecker::GetCustomJobSnapshotSequenceNumber()
     const {
   return gaussdb_->GetOldestSequenceNumber(true);

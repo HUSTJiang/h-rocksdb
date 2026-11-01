@@ -21,6 +21,7 @@
 #include "rocksdb/file_system.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/block_based/block_based_table_factory.h"
+#include "table/block_based/block_based_table_iterator.h"
 #include "table/block_based/partitioned_index_iterator.h"
 #include "table/format.h"
 #include "test_util/testharness.h"
@@ -201,6 +202,84 @@ class BlockBasedTableReaderTest
   CompressionType compression_type_;
   bool use_direct_reads_;
 };
+
+class DataBlockAnchorRepositionTest : public BlockBasedTableReaderBaseTest {
+ protected:
+  void ConfigureTableFactory() override {
+    BlockBasedTableOptions table;
+    table.block_size = 2048;
+    options_.table_factory.reset(NewBlockBasedTableFactory(table));
+  }
+  static std::string UserKey(unsigned row) {
+    std::string key(28, '\0');
+    key[19] = static_cast<char>(row);
+    key[27] = 1;
+    return key;
+  }
+};
+
+TEST_F(DataBlockAnchorRepositionTest, OrdinarySeeksDiscardUnjoinedDataBlock) {
+  std::map<std::string, std::string> kv;
+  for (unsigned row = 0; row < 128; ++row)
+    kv[UserKey(row)] = std::string(128, static_cast<char>(row));
+  CreateTable("anchors.sst", kNoCompression, kv);
+  const InternalKeyComparator comparator(options_.comparator);
+  const ImmutableOptions ioptions(options_);
+  std::unique_ptr<BlockBasedTable> table;
+  Status status;
+  NewBlockBasedTableReader(FileOptions(), ioptions, comparator, "anchors.sst",
+                           &table, true, &status);
+  ASSERT_OK(status);
+  ReadOptions read;
+  auto new_iterator = [&] {
+    return std::unique_ptr<BlockBasedTableIterator>(
+        static_cast<BlockBasedTableIterator*>(table->NewIterator(
+            read, nullptr, nullptr, true, TableReaderCaller::kUserIterator)));
+  };
+  auto source = new_iterator();
+  const InternalKey middle(UserKey(64), 0, kTypeValue);
+  source->Seek(middle.Encode());
+  BlockHandle anchor;
+  std::array<char, 28> first{}, last{};
+  ASSERT_TRUE(source->CaptureCurrentDataBlockAnchor(&anchor, &first, &last));
+  // Select a strict interior key so the cached block is a proven anchor.
+  const unsigned row = static_cast<unsigned char>(first[19]) + 1;
+  ASSERT_LT(row, static_cast<unsigned char>(last[19]));
+  const InternalKey target(UserKey(row), 0, kTypeValue);
+  const InternalKey low(UserKey(1), 0, kTypeValue);
+  for (unsigned operation = 0; operation < 4; ++operation) {
+    auto iterator = new_iterator();
+    if (operation == 2)
+      iterator->SeekToLast();
+    else
+      iterator->Seek(low.Encode());
+    ASSERT_TRUE(iterator->SeekFromDataBlockAnchor(
+        anchor, target.Encode(), &first, &last, true));
+    ASSERT_EQ(target.Encode().ToString(), iterator->key().ToString());
+    // An unjoined index cannot certify the active data block's handle.
+    BlockHandle ignored;
+    std::array<char, 28> ignored_first{}, ignored_last{};
+    ASSERT_FALSE(iterator->CaptureCurrentDataBlockAnchor(
+        &ignored, &ignored_first, &ignored_last));
+    if (operation == 0) {
+      iterator->Seek(low.Encode());
+    } else if (operation == 1) {
+      iterator->SeekForPrev(low.Encode());
+    } else if (operation == 2) {
+      iterator->SeekToLast();
+    } else {
+      iterator->SeekToFirst();
+    }
+    ASSERT_TRUE(iterator->Valid()) << operation;
+    ASSERT_OK(iterator->status());
+    const unsigned expected = operation == 2 ? 127 : (operation == 3 ? 0 : 1);
+    const InternalKey expected_key(UserKey(expected), 0, kTypeValue);
+    ASSERT_EQ(expected_key.Encode().ToString(), iterator->key().ToString())
+        << operation;
+    ASSERT_EQ(std::string(128, static_cast<char>(expected)),
+              iterator->value().ToString());
+  }
+}
 
 // Tests MultiGet in both direct IO and non-direct IO mode.
 // The keys should be in cache after MultiGet.

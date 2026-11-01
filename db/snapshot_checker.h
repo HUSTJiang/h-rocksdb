@@ -37,6 +37,14 @@ class SnapshotChecker {
   // Explicit opt-in: non-Unknown key states are terminal for a fixed job
   // snapshot. Other checker implementations retain their existing behavior.
   virtual bool HasStableTerminalKeyStates() const { return false; }
+  // Optional proof for Delete-only materialization. Equal nonzero tokens
+  // identify the same stable committed read visibility and AllVersions xmax.
+  // They do not authorize dropping Puts, crossing a retained sequence-view
+  // boundary, or skipping an intervening non-equivalent Delete. Unknown,
+  // prepared and aborted states must return zero.
+  virtual uint64_t GetStableDeletionVisibilityToken(SequenceNumber) const {
+    return 0;
+  }
   virtual KeyState GetKeyState(SequenceNumber sequence,
                               SequenceNumber snapshot_sequence) const {
     // Checkers without custom transaction states retain the original

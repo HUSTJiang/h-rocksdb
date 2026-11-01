@@ -145,7 +145,11 @@ Status GaussdbTxnWritePreReleaseCallback::Callback(SequenceNumber prepare_seq,
       ((policy == TxnDBKeepMinLogPolicy::kKeepEarliestWalLog &&
         first_prepare_batch_) ||
        (policy == TxnDBKeepMinLogPolicy::kKeepEarliestPrepareLog &&
-        for_prepare_))) {
+        for_prepare_) ||
+       // State-file retention still needs the prepare WAL until the state
+       // file has been durably published. Ordinary Flush() may advance the
+       // MANIFEST before CheckpointTwoPhaseTxns runs.
+       (policy == TxnDBKeepMinLogPolicy::kDoNotKeepLog && for_prepare_))) {
     // Pair with GaussdbTxn::MarkLogAsHavingPrepSectionFlushed. Register before
     // publication so a concurrent flush/checkpoint cannot retire this WAL
     // while the transaction is still in progress or prepared.

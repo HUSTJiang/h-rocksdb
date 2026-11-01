@@ -21,6 +21,11 @@ class DeltaCuConsumeIndex {
     SequenceNumber sequence;
     uint32_t first, last;
     uint64_t first_checksum, last_checksum;
+    // Affine spans store event-offset modulo 2^64 in event. Actual events
+    // never wrap inside a span. This is private rep storage, not ConsumeSpan.
+    bool affine = false;
+    uint64_t EventAt(uint32_t offset) const;
+    void EncodeEventAt(char* output, uint32_t offset) const;
   };
   DeltaCuConsumeIndex(Allocator* allocator, const char* cu, size_t protection,
                       SpinMutex* writer = nullptr);
@@ -34,7 +39,7 @@ class DeltaCuConsumeIndex {
   // Caller owns the CU writer until the private span is installed. The next
   // existing run limits O(1) appends without per-row index lookups.
   bool BeginSpanLocked(const Slice& key, SequenceNumber sequence,
-                       const char* checksum, Span* span, uint64_t* limit) const;
+                       const char* checksum, Span* span, uint32_t* limit) const;
   bool AddSpanLocked(const Span& span);
   void ExtendSpan(Span* span, uint32_t last, const char* checksum) const {
     span->last = last;
@@ -93,6 +98,7 @@ class DeltaCuConsumeIndex {
   struct Key {
     std::array<char, 8> event;
     SequenceNumber sequence;
+    bool affine = false;
   };
   struct Group {
     Key key;  // InlineSkipList key starts here and never changes.
@@ -129,6 +135,7 @@ class DeltaCuConsumeIndex {
   void PromoteToBitmap(Group* group);
   void DemoteBitmap(Group* group);
   bool GroupContains(const Group* group, uint32_t offset) const;
+  bool CrossKindDuplicate(const Span& span) const;
   bool GroupSpanAt(const Group* group, uint32_t offset, Span* span) const;
   void AppendGroupSpans(const Group* group, std::vector<Span>* spans) const;
   Span MakeSpan(const Group* group, uint32_t first, uint32_t last) const;
@@ -147,5 +154,8 @@ class DeltaCuConsumeIndex {
   mutable SpinMutex own_writer_;
   SpinMutex* const writer_;
   uint64_t count_ = 0;
+  SequenceNumber max_constant_sequence_ = 0;
+  SequenceNumber max_affine_sequence_ = 0;
+  bool has_affine_ = false;
 };
 }  // namespace ROCKSDB_NAMESPACE

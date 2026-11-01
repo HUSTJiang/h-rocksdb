@@ -75,6 +75,8 @@ extern Status BuildTable(
     Version* version = nullptr, uint64_t* num_input_entries = nullptr,
     uint64_t* memtable_payload_bytes = nullptr,
     uint64_t* memtable_garbage_bytes = nullptr,
-    const std::vector<MemTableRep::ConsumeSpan>* consume_spans = nullptr);
+    const std::vector<MemTableRep::ConsumeRun>* consume_spans = nullptr,
+    bool delta_reclaim_covers_older_memtables = false,
+    uint64_t delta_folded_consume_entries = 0);
 
 }  // namespace ROCKSDB_NAMESPACE

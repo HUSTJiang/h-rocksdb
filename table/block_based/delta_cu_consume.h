@@ -31,7 +31,12 @@ class DeltaCuConsume {
   bool Add(const Slice& internal_key);
   bool AddSpan(const Slice& cu, const Slice& event, SequenceNumber sequence,
                uint32_t first, uint32_t last);
-  void EncodeTo(std::string* output) const;
+  // Private affine pages never mix constant-event groups. Offsets within
+  // each intercept must be disjoint, including different sequences.
+  bool AddAffineSpan(const Slice& cu, const Slice& intercept,
+                     SequenceNumber sequence, uint32_t first, uint32_t last);
+  void EncodeTo(std::string* output, uint64_t* affine_entries = nullptr,
+                uint64_t* affine_runs = nullptr) const;
   Status DecodeFrom(const Slice& encoded);
   InternalIterator* NewIterator(const InternalKeyComparator& comparator,
                                 const ReadOptions& options, Arena* arena,
@@ -65,6 +70,9 @@ class DeltaCuConsume {
   struct Key {
     std::array<char, 16> cu;
     std::array<char, 8> event;
+    // In immutable affine groups event is the modulo-2^64 intercept.
+    // Actual events are intercept + offset; encoded runs may never wrap.
+    bool affine = false;
     bool operator<(const Key& other) const;
   };
   struct Range {
@@ -92,6 +100,8 @@ class DeltaCuConsume {
   Groups::iterator last_ = groups_.end();
   uint64_t count_ = 0;
   uint64_t encoded_bound_ = 16;
+  bool immutable_ = false;
+  bool has_affine_ = false;
 };
 
 // Only page fences/handles remain resident in a table reader. Encoded facts
@@ -186,11 +196,16 @@ class DeltaCuConsumePagesBuilder {
   bool Add(const Slice& key);
   bool AddSpan(const Slice& cu, const Slice& event, SequenceNumber sequence,
                uint32_t first, uint32_t last);
+  bool AddAffineSpan(const Slice& cu, const Slice& intercept,
+                     SequenceNumber sequence, uint32_t first, uint32_t last);
   // Observe native data keys while the matching Delta table is built. An
   // exact consume page remains eligible only when no unconsumed event falls
   // inside its CU/offset envelope.
   void ObserveDataKey(const Slice& user_key);
+  void DisableCoverageHints() { coverage_allowed_ = false; }
   uint64_t NumEntries() const { return count_; }
+  uint64_t AffineEntries() const { return affine_entries_; }
+  uint64_t AffineRuns() const { return affine_runs_; }
   uint64_t EstimatedEncodedSize() const;
   void FinishPage();
   std::vector<Buffer>& buffers() { return buffers_; }
@@ -203,7 +218,10 @@ class DeltaCuConsumePagesBuilder {
   std::array<char, 36> first_;
   std::vector<Buffer> buffers_;
   bool current_coverage_valid_ = true;
+  bool current_affine_ = false;
+  bool coverage_allowed_ = true;
   uint64_t count_ = 0, buffered_bytes_ = 0;
+  uint64_t affine_entries_ = 0, affine_runs_ = 0;
 };
 
 // Distinct magic makes unaware readers reject rather than ignore deletions.

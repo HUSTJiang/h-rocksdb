@@ -9,19 +9,25 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
+#include "db/write_batch_internal.h"
+#include "tools/delta_tpcc_ingest_model.h"
 #include "env/env_chroot.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
@@ -29,12 +35,33 @@
 #include "rocksdb/gaussdb/all_versions_iterator.h"
 #include "rocksdb/utilities/tiered_sst_file_system.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/utilities/write_batch_with_index.h"
 #include "rocksdb/utilities/delta_cu_memtable.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
+// Keep the identical workload source buildable against the control library.
+// The experimental permission is internal and absent from the old headers.
+template <class T, class = void>
+struct AtomicProjectionRequest {
+  static constexpr bool available = false;
+  static void Set(WriteBatch*) {}
+};
+#ifndef DELTA_TPCC_REPLAY_ONLY
+template <class T>
+struct AtomicProjectionRequest<
+    T, std::void_t<decltype(T::SetDeltaAtomicProjection(
+           static_cast<WriteBatch*>(nullptr), true))>> {
+  static constexpr bool available = true;
+  static void Set(WriteBatch* batch) {
+    T::SetDeltaAtomicProjection(batch, true);
+  }
+};
+#endif
+
 void Check(const Status& status) {
   if (!status.ok()) {
     fprintf(stderr, "simulation failed: %s\n", status.ToString().c_str());
@@ -100,25 +127,42 @@ class CountedBackend : public FileSystemWrapper {
   const char* Name() const override { return "LocalDeltaSimulation"; }
   class Writer : public FSWritableFileOwnerWrapper {
    public:
-    Writer(std::unique_ptr<FSWritableFile> file, std::atomic<uint64_t>* bytes)
-        : FSWritableFileOwnerWrapper(std::move(file)), bytes_(bytes) {}
+    Writer(std::unique_ptr<FSWritableFile> file, CountedBackend* owner,
+           bool delta, bool sst, bool wal)
+        : FSWritableFileOwnerWrapper(std::move(file)), owner_(owner),
+          delta_(delta), sst_(sst), wal_(wal) {}
     using FSWritableFileOwnerWrapper::Append;
     IOStatus Append(const Slice& data, const IOOptions& io,
                     IODebugContext* dbg) override {
       auto s = target()->Append(data, io, dbg);
-      if (s.ok()) bytes_->fetch_add(data.size(), std::memory_order_relaxed);
+      if (s.ok()) {
+        owner_->engine_bytes.fetch_add(data.size(), std::memory_order_relaxed);
+        if (delta_)
+          owner_->bytes.fetch_add(data.size(), std::memory_order_relaxed);
+        if (sst_)
+          owner_->sst_bytes.fetch_add(data.size(), std::memory_order_relaxed);
+        if (wal_)
+          owner_->wal_bytes.fetch_add(data.size(), std::memory_order_relaxed);
+      }
       return s;
     }
 
    private:
-    std::atomic<uint64_t>* bytes_;
+    CountedBackend* owner_;
+    bool delta_, sst_, wal_;
   };
   IOStatus NewWritableFile(const std::string& name, const FileOptions& fo,
                            std::unique_ptr<FSWritableFile>* out,
                            IODebugContext* dbg) override {
     auto s = target()->NewWritableFile(name, fo, out, dbg);
-    if (s.ok() && count_io_ && DeltaSst(name))
-      out->reset(new Writer(std::move(*out), &bytes));
+    if (s.ok() && count_io_) Wrap(name, out);
+    return s;
+  }
+  IOStatus ReopenWritableFile(const std::string& name, const FileOptions& fo,
+                              std::unique_ptr<FSWritableFile>* out,
+                              IODebugContext* dbg) override {
+    auto s = target()->ReopenWritableFile(name, fo, out, dbg);
+    if (s.ok() && count_io_) Wrap(name, out);
     return s;
   }
   IOStatus NewRandomAccessFile(const std::string& name, const FileOptions& fo,
@@ -128,16 +172,26 @@ class CountedBackend : public FileSystemWrapper {
     return target()->NewRandomAccessFile(name, fo, out, dbg);
   }
   std::atomic<uint64_t> bytes{0}, opens{0};
+  std::atomic<uint64_t> engine_bytes{0}, sst_bytes{0}, wal_bytes{0};
 
  private:
+  void Wrap(const std::string& name, std::unique_ptr<FSWritableFile>* out) {
+    const auto suffix = name.size() >= 4 ? name.substr(name.size() - 4) : "";
+    out->reset(new Writer(std::move(*out), this, DeltaSst(name),
+                           suffix == ".sst", suffix == ".log"));
+  }
   const bool count_io_;
 };
 
 // Optional diagnostic callbacks run once per job/file, never per row.
 class DeltaJobTrace : public EventListener {
  public:
+  explicit DeltaJobTrace(bool trace = true) : trace_(trace) {}
   void OnFlushCompleted(DB*, const FlushJobInfo& info) override {
     if (info.cf_name != "delta") return;
+    flush_entries += info.table_properties.num_entries;
+    flush_deletions += info.table_properties.num_deletions;
+    if (!trace_) return;
     printf("delta_job_flush job=%d reason=%d entries=%llu deletions=%llu "
            "raw_key_bytes=%llu raw_value_bytes=%llu\n", info.job_id,
            int(info.flush_reason),
@@ -149,6 +203,8 @@ class DeltaJobTrace : public EventListener {
   void OnCompactionCompleted(DB*, const CompactionJobInfo& info) override {
     if (info.cf_name != "delta") return;
     Check(info.status);
+    compaction_input_records += info.stats.num_input_records;
+    if (!trace_) return;
     printf("delta_job_compaction job=%d reason=%d input_level=%d "
            "output_level=%d input_bytes=%llu output_bytes=%llu "
            "input_records=%llu output_records=%llu elapsed_us=%llu\n",
@@ -161,11 +217,36 @@ class DeltaJobTrace : public EventListener {
   }
   void OnTableFileCreated(const TableFileCreationInfo& info) override {
     if (info.cf_name != "delta") return;
+    if (info.status.IsAborted() && !info.file_size) return;
     Check(info.status);
-    printf("delta_job_file job=%d reason=%d bytes=%llu entries=%llu\n",
+    if (!info.file_size) return;
+    sst_entries += info.table_properties.num_entries;
+    sst_deletions += info.table_properties.num_deletions;
+    const auto& props = info.table_properties.user_collected_properties;
+    auto affine_entries_prop =
+        props.find("rocksdb.delta.consume.affine.entries");
+    auto affine_runs_prop = props.find("rocksdb.delta.consume.affine.runs");
+    if (affine_entries_prop != props.end()) {
+      this->affine_entries += std::stoull(affine_entries_prop->second);
+    }
+    if (affine_runs_prop != props.end()) {
+      this->affine_runs += std::stoull(affine_runs_prop->second);
+    }
+    if (!trace_) return;
+    printf("delta_job_file job=%d reason=%d bytes=%llu entries=%llu "
+           "deletions=%llu value_bytes=%llu\n",
            info.job_id, int(info.reason), (unsigned long long)info.file_size,
-           (unsigned long long)info.table_properties.num_entries);
+           (unsigned long long)info.table_properties.num_entries,
+           (unsigned long long)info.table_properties.num_deletions,
+           (unsigned long long)info.table_properties.raw_value_size);
   }
+  std::atomic<uint64_t> flush_entries{0}, flush_deletions{0};
+  std::atomic<uint64_t> sst_entries{0}, sst_deletions{0};
+  std::atomic<uint64_t> compaction_input_records{0};
+  std::atomic<uint64_t> affine_entries{0}, affine_runs{0};
+
+ private:
+  bool trace_;
 };
 
 class Simulation {
@@ -196,7 +277,8 @@ class Simulation {
     command_snapshot_ = command_snapshot;
     memory_ = std::make_shared<WriteBufferManager>(uint64_t{1} << 50);
     Options options;
-    if (trace_jobs) options.listeners.push_back(std::make_shared<DeltaJobTrace>());
+    job_stats_ = std::make_shared<DeltaJobTrace>(trace_jobs);
+    options.listeners.push_back(job_stats_);
     options.env = env_.get();
     options.write_buffer_manager = memory_;
     options.enable_sst_tiering = true;
@@ -237,14 +319,13 @@ class Simulation {
         {"index", ordinary},
         {"delta", delta},
         {"cudesc", ordinary}};
-    TransactionDB* raw = nullptr;
-    Check(TransactionDB::Open(options, txn, path_, cfs, &handles_, &raw));
-    db_.reset(raw);
+    open_options_ = options;
+    txn_options_ = txn;
+    descriptors_ = cfs;
+    OpenEngine();
   }
   ~Simulation() {
-    Observe();
-    for (auto* h : handles_) delete h;
-    db_.reset();
+    CloseEngine();
     // Only this mkdtemp-created simulation tree, never user DB paths.
     std::filesystem::remove_all(root_);
   }
@@ -535,8 +616,154 @@ class Simulation {
     fflush(stdout);
     Check(db_->ContinueBackgroundWork());
   }
+  void RunSpanTrim(const std::string& scenario, unsigned rounds, unsigned rows) {
+    Require(rows > 1 && rows < 128, "span below automatic reclaim trigger");
+    const bool other_event = scenario == "other_event" || scenario == "snapshot";
+    const bool dense = scenario == "dense";
+    const bool keep_snapshot = scenario == "snapshot";
+    Require(other_event || dense || scenario == "sparse" || scenario == "max",
+            "known consume-edge scenario");
+    const uint32_t first = scenario == "max" ? UINT32_MAX - rows + 1 : 0;
+    const auto key_for = [&](unsigned row) { return Key(1000, first + row); };
+    auto seed_key = key_for(rows / 2);
+    if (other_event) seed_key[27] = 2;
+    const std::string payload(512, 'd');
+    const auto begin = std::chrono::steady_clock::now();
+    const auto cpu = CpuNanos();
+    for (unsigned round = 0; round < rounds; ++round) {
+      // A live different-event seed stays on disk for the entire positive
+      // case. The sparse/dense cases refresh genuine older values each round
+      // so an earlier compaction cannot accidentally remove the dependency.
+      if (!other_event || round == 0) {
+        auto old = Begin();
+        if (dense) {
+          for (unsigned row = 0; row < rows; ++row)
+            Check(old->PutUnlock(handles_[2], key_for(row), "seed"));
+        } else {
+          Check(old->PutUnlock(handles_[2], seed_key, "seed"));
+        }
+        Commit(old.get());
+        old.reset();
+        Check(db_->Flush(FlushOptions(), handles_[2]));
+      }
+      auto writer = Begin();
+      for (unsigned row = 0; row < rows; ++row)
+        Check(writer->PutUnlock(handles_[2], key_for(row), payload));
+      Commit(writer.get());
+      writer.reset();
+      oldest_ = next_xid_.load();
+      const Snapshot* snapshot = keep_snapshot ? db_->GetSnapshot() : nullptr;
+      auto cleanup = Begin();
+      ReadOptions read;
+      read.xmin = oldest_.load();
+      read.snapshot_csn = csn_;
+      // The consume follows actual reads of every row; an offset count is
+      // never used as evidence of a durable base-generation publication.
+      for (unsigned row = 0; row < rows; ++row) {
+        std::string value;
+        Check(cleanup->Get(read, handles_[2], key_for(row), &value));
+        Require(value == payload, "span payload before consume");
+      }
+      for (unsigned row = 0; row < rows; ++row) {
+        Check(cleanup->Delete(handles_[2], key_for(row)));
+      }
+      Check(cleanup->FlushWriteBufferToDB());
+      Require(static_cast<GaussdbTxn*>(cleanup.get())
+                      ->TEST_GetUnpreparedSequenceNumbers().size() == 1,
+              "single same-sequence consume publication");
+      Observe(cleanup);
+      Commit(cleanup.get());
+      Observe();
+      cleanup.reset();
+      oldest_ = next_xid_.load();
+      Check(db_->Flush(FlushOptions(), handles_[2]));
+      auto reader = Begin();
+      read.xmin = oldest_.load();
+      read.snapshot_csn = csn_;
+      for (unsigned row = 0; row < rows; ++row) {
+        std::string value;
+        Require(reader->Get(read, handles_[2], key_for(row), &value).IsNotFound(),
+                "trimmed consume remains absent");
+        if (snapshot) {
+          ReadOptions retained;
+          retained.snapshot = snapshot;
+          Check(db_->GetRootDB()->Get(retained, handles_[2], key_for(row), &value));
+          Require(value == payload, "span native snapshot payload");
+        }
+      }
+      if (other_event) {
+        std::string value;
+        Check(reader->Get(read, handles_[2], seed_key, &value));
+        Require(value == "seed", "different event seed survives");
+      }
+      Check(reader->Rollback());
+      reader.reset();
+      if (snapshot) db_->ReleaseSnapshot(snapshot);
+      Sample();
+    }
+    uint64_t redo = 1;
+    Check(db_->Checkpoint(&redo, handles_, false));
+    CompactRangeOptions compact;
+    compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    Check(db_->CompactRange(compact, handles_[2], nullptr, nullptr));
+    Check(db_->PauseBackgroundWork());
+    Check(db_->ContinueBackgroundWork());
+    CloseEngine();
+    OpenEngine();
+    auto reader = Begin();
+    ReadOptions read;
+    read.xmin = oldest_.load();
+    read.snapshot_csn = csn_;
+    for (unsigned row = 0; row < rows; ++row) {
+      std::string value;
+      Require(reader->Get(read, handles_[2], key_for(row), &value).IsNotFound(),
+              "recovered consumed offset");
+    }
+    std::unique_ptr<Iterator> iterator(reader->GetIterator(read, handles_[2]));
+    iterator->SeekToFirst();
+    if (other_event) {
+      Require(iterator->Valid() && iterator->key() == seed_key &&
+                  iterator->value() == "seed", "recovered exact seed");
+      iterator->Next();
+    }
+    Require(!iterator->Valid(), "recovered exact live key set");
+    Check(iterator->status());
+    iterator.reset();
+    Check(reader->Rollback());
+    reader.reset();
+    Check(db_->VerifyChecksum());
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - begin)
+            .count();
+    printf("delta_span_trim_bench mode=%s rows=%llu seconds=%.9f "
+           "rows_per_s=%.3f cpu_ns_per_row=%.3f local_delta_written=%llu "
+           "delta_flush_entries=%llu delta_flush_deletions=%llu "
+           "delta_sst_entries=%llu delta_sst_deletions=%llu "
+           "delta_compaction_input_records=%llu all_sst_append_bytes=%llu "
+           "wal_append_bytes=%llu tracked_engine_append_bytes=%llu "
+           "sampled_peak_mem=%llu durable_final=1 data_errors=0\n",
+           scenario.c_str(), (unsigned long long)(uint64_t(rows) * rounds),
+           seconds, double(rows) * rounds / seconds,
+           double(CpuNanos() - cpu) / (uint64_t(rows) * rounds),
+           (unsigned long long)local_->bytes.load(),
+           (unsigned long long)job_stats_->flush_entries.load(),
+           (unsigned long long)job_stats_->flush_deletions.load(),
+           (unsigned long long)job_stats_->sst_entries.load(),
+           (unsigned long long)job_stats_->sst_deletions.load(),
+           (unsigned long long)job_stats_->compaction_input_records.load(),
+           (unsigned long long)(local_->sst_bytes + remote_->sst_bytes),
+           (unsigned long long)(local_->wal_bytes + remote_->wal_bytes),
+           (unsigned long long)(local_->engine_bytes + remote_->engine_bytes),
+           (unsigned long long)peak_memory_);
+    fflush(stdout);
+  }
+
+#include "tools/delta_tpcc_ingest.inc"
+
   void Run(const char* mode, unsigned repeat, unsigned rounds, unsigned rows,
-           unsigned checkpoint_every, unsigned retained_every, int cpu_id) {
+           unsigned checkpoint_every, unsigned retained_every, int cpu_id,
+           unsigned consume_repeats, bool project_deletes,
+           bool durable_final) {
     if (cpu_id >= 0) {
       // Create the standard worker pools before constraining the calling SQL
       // thread, so background workers retain their normal CPU placement.
@@ -550,8 +777,12 @@ class Simulation {
     }
     printf(
         "delta_workload mode=%s checkpoint_every=%u retained_every=%u "
-        "main_cpu=%d\n",
-        mode, checkpoint_every, retained_every, cpu_id);
+        "main_cpu=%d consume_repeats=%u project_deletes=%u "
+        "projection_available=%u durable_final=%u\n",
+        mode, checkpoint_every, retained_every, cpu_id, consume_repeats,
+        unsigned(project_deletes),
+        unsigned(AtomicProjectionRequest<WriteBatchInternal>::available),
+        unsigned(durable_final));
     fflush(stdout);
     const auto begin = std::chrono::steady_clock::now();
     const auto cpu = CpuNanos();
@@ -648,12 +879,16 @@ class Simulation {
       scan_cpu += ThreadNanos() - phase;
       phase = ThreadNanos();
       if (round % retained_every != retained_every - 1) {
-        for (unsigned row = 0; row < rows; ++row)
-          Check(merge->Delete(handles_[2], Key(cu, row)));
+        for (unsigned consume = 0; consume < consume_repeats; ++consume)
+          for (unsigned row = 0; row < rows; ++row)
+            Check(merge->Delete(handles_[2], Key(cu, row)));
         delete_cpu += ThreadNanos() - phase;
         deleted += rows;
         Sample();
         phase = ThreadNanos();
+        if (project_deletes)
+          AtomicProjectionRequest<WriteBatchInternal>::Set(
+              merge->GetWriteBatch()->GetWriteBatch());
         Observe(merge);
         Commit(merge.get());
         publish_cpu += ThreadNanos() - phase;
@@ -670,6 +905,10 @@ class Simulation {
         Check(db_->Checkpoint(&redo, handles_, false));
       }
       Sample();
+    }
+    if (durable_final) {
+      uint64_t redo = 1;
+      Check(db_->Checkpoint(&redo, handles_, false));
     }
     CompactRangeOptions compact;
     compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
@@ -697,6 +936,33 @@ class Simulation {
       Env::Default()->SleepForMicroseconds(100);
     } while (std::chrono::steady_clock::now() < deadline);
     Require(space.bytes == active_local, "retired local SST space released");
+    if (durable_final) {
+      Check(db_->ContinueBackgroundWork());
+      CloseEngine();
+      OpenEngine();
+      auto recovered_reader = Begin();
+      ReadOptions recovered_read;
+      recovered_read.xmin = oldest_.load();
+      recovered_read.snapshot_csn = csn_;
+      // Check every row, including deleted offsets, after real close/reopen.
+      for (unsigned round = 0; round < rounds; ++round) {
+        for (unsigned row = 0; row < rows; ++row) {
+          std::string value;
+          const auto status = recovered_reader->Get(
+              recovered_read, handles_[2], Key(1000 + round, row), &value);
+          if (round % retained_every == retained_every - 1) {
+            Check(status);
+            Require(value == std::string(512, 'd'), "recovered retained row");
+          } else {
+            Require(status.IsNotFound(), "recovered consumed row");
+          }
+        }
+      }
+      Check(recovered_reader->Rollback());
+      recovered_reader.reset();
+      Check(db_->VerifyChecksum());
+      Check(db_->PauseBackgroundWork());
+    }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - begin)
             .count();
@@ -749,7 +1015,11 @@ class Simulation {
         "remote_delta_written=%llu local_delta_opens=%llu "
         "remote_delta_opens=%llu sampled_peak_mem=%llu "
         "sampled_peak_all_cf_mem=%llu peak_known_local=%llu "
-        "local_remaining=%llu\n",
+        "local_remaining=%llu durable_final=%u data_errors=0 "
+        "delta_flush_entries=%llu delta_flush_deletions=%llu "
+        "delta_sst_entries=%llu delta_sst_deletions=%llu "
+        "delta_compaction_input_records=%llu all_sst_append_bytes=%llu "
+        "wal_append_bytes=%llu tracked_engine_append_bytes=%llu\n",
         mode, repeat, static_cast<unsigned long long>(rounds * uint64_t{rows}),
         seconds, rounds * double(rows) / seconds, cpu_ns,
         static_cast<unsigned long long>(local_->bytes.load()),
@@ -759,12 +1029,32 @@ class Simulation {
         static_cast<unsigned long long>(peak_memory_),
         static_cast<unsigned long long>(peak_all_memory_),
         static_cast<unsigned long long>(space.peak_bytes),
-        static_cast<unsigned long long>(space.bytes));
+        static_cast<unsigned long long>(space.bytes), unsigned(durable_final),
+        (unsigned long long)job_stats_->flush_entries.load(),
+        (unsigned long long)job_stats_->flush_deletions.load(),
+        (unsigned long long)job_stats_->sst_entries.load(),
+        (unsigned long long)job_stats_->sst_deletions.load(),
+        (unsigned long long)job_stats_->compaction_input_records.load(),
+        (unsigned long long)(local_->sst_bytes + remote_->sst_bytes),
+        (unsigned long long)(local_->wal_bytes + remote_->wal_bytes),
+        (unsigned long long)(local_->engine_bytes + remote_->engine_bytes));
     fflush(stdout);
     Check(db_->ContinueBackgroundWork());
   }
 
  private:
+  void OpenEngine() {
+    TransactionDB* raw = nullptr;
+    Check(TransactionDB::Open(open_options_, txn_options_, path_, descriptors_,
+                              &handles_, &raw));
+    db_.reset(raw);
+  }
+  void CloseEngine() {
+    Observe();
+    for (auto* h : handles_) delete h;
+    handles_.clear();
+    db_.reset();
+  }
   std::shared_ptr<Transaction> Begin() {
     Xid xid;
     {
@@ -773,6 +1063,14 @@ class Simulation {
       if (track_active_) {
         active_xids_.insert(xid);
         oldest_ = *active_xids_.begin();
+        if (track_snapshot_xmin_) {
+          // PG snapshots retain the running-XID floor captured at snapshot
+          // creation, even after that older writer finishes. Do not inherit
+          // another snapshot's floor into every new snapshot indefinitely.
+          snapshot_xmins_[xid] = *active_xids_.begin();
+          for (const auto& item : snapshot_xmins_)
+            oldest_ = std::min(oldest_.load(), item.second);
+        }
       }
     }
     WriteOptions write;
@@ -783,7 +1081,10 @@ class Simulation {
           if (track_active_) {
             std::lock_guard<std::mutex> lock(callback_mutex_);
             active_xids_.erase(xid);
+            snapshot_xmins_.erase(xid);
             oldest_ = active_xids_.empty() ? next_xid_.load() : *active_xids_.begin();
+            for (const auto& item : snapshot_xmins_)
+              oldest_ = std::min(oldest_.load(), item.second);
           }
         });
     Require(tx != nullptr, "begin transaction");
@@ -799,10 +1100,14 @@ class Simulation {
   }
   void Probe(Transaction* writer, ColumnFamilyHandle* cf,
              const std::string& key) {
+    ProbeAtXmin(writer, cf, key, ReadXmin(writer));
+  }
+  void ProbeAtXmin(Transaction* writer, ColumnFamilyHandle* cf,
+                   const std::string& key, Xid xmin) {
     const std::string after = key + '\0';
     Slice lower(key), upper(after);
     ReadOptions read;
-    read.xmin = oldest_.load();
+    read.xmin = xmin;
     read.iterate_lower_bound = &lower;
     read.iterate_upper_bound = &upper;
     std::unique_ptr<AllVersionsIterator> iterator(
@@ -812,6 +1117,13 @@ class Simulation {
     iterator->SeekToFirst();
     Check(iterator->status());
     Require(!iterator->Valid(), "new unique key");
+  }
+  Xid ReadXmin(Transaction* tx) {
+    if (!track_snapshot_xmin_) return oldest_.load();
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    const auto found = snapshot_xmins_.find(std::stoull(tx->GetName()));
+    Require(found != snapshot_xmins_.end(), "active PG snapshot floor");
+    return found->second;
   }
   void Observe(std::shared_ptr<Transaction> tx = nullptr) {
     std::shared_ptr<Transaction> previous;
@@ -844,6 +1156,10 @@ class Simulation {
   std::shared_ptr<CountedBackend> local_, remote_;
   std::unique_ptr<Env> env_;
   std::unique_ptr<TransactionDB> db_;
+  Options open_options_;
+  TransactionDBOptions txn_options_;
+  std::vector<ColumnFamilyDescriptor> descriptors_;
+  std::shared_ptr<DeltaJobTrace> job_stats_;
   std::vector<ColumnFamilyHandle*> handles_;
   std::atomic<Xid> oldest_{100000};
   std::atomic<Xid> next_xid_{100001};
@@ -852,7 +1168,10 @@ class Simulation {
   uint64_t peak_memory_ = 0;
   uint64_t peak_all_memory_ = 0;
   bool track_active_ = false;
+  bool track_snapshot_xmin_ = false;
   std::set<Xid> active_xids_;
+  // Bounded application-process snapshot bookkeeping, not a storage index.
+  std::map<Xid, Xid> snapshot_xmins_;
   std::mutex callback_mutex_;
   std::shared_ptr<Transaction> cleanup_;
 };
@@ -863,13 +1182,16 @@ int main(int argc, char** argv) {
   constexpr uint64_t kMaxScaleRows = 60000000;
   unsigned rows = 8192, rounds = 16, repeat = 1;
   unsigned checkpoint_every = 2, retained_every = 4;
+  unsigned consume_repeats = 1;
   uint64_t scale_keys = 0;
   unsigned workers = 8;
   size_t protection = 8;
   bool indexed = false, command_snapshot = true, trace_jobs = false;
+  bool project_deletes = false;
+  bool durable_final = false;
   unsigned cu_index = 0;
   int cpu_id = -1;
-  std::string selected_mode;
+  std::string selected_mode, span_trim, tpcc_trace;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg.find("--scale-keys=") == 0)
@@ -888,12 +1210,22 @@ int main(int argc, char** argv) {
       repeat = static_cast<unsigned>(std::stoul(arg.substr(9)));
     else if (arg.find("--mode=") == 0)
       selected_mode = arg.substr(7);
+    else if (arg.find("--span-trim=") == 0)
+      span_trim = arg.substr(12);
+    else if (arg.find("--tpcc-ingest-trace=") == 0)
+      tpcc_trace = arg.substr(20);
     else if (arg.find("--protection=") == 0)
       protection = std::stoul(arg.substr(13));
     else if (arg.find("--checkpoint-every=") == 0)
       checkpoint_every = std::stoul(arg.substr(19));
     else if (arg.find("--retained-every=") == 0)
       retained_every = std::stoul(arg.substr(17));
+    else if (arg.find("--consume-repeats=") == 0)
+      consume_repeats = std::stoul(arg.substr(18));
+    else if (arg == "--project-deletes")
+      project_deletes = true;
+    else if (arg == "--durable-final")
+      durable_final = true;
     else if (arg.find("--cpu=") == 0)
       cpu_id = std::stoi(arg.substr(6));
     else if (arg == "--trace-jobs")
@@ -910,14 +1242,35 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (!rows || !rounds || !repeat || !retained_every || cpu_id >= CPU_SETSIZE ||
+  if (!rows || !rounds || !repeat || !retained_every || !consume_repeats ||
+      consume_repeats > 64 || cpu_id >= CPU_SETSIZE ||
       !workers || workers > 64 ||
       (protection != 0 && protection != 8) ||
       (!selected_mode.empty() && selected_mode != "original_remote" &&
        selected_mode != "local_lifecycle" &&
        selected_mode != "capacity_fallback"))
     return 2;
+  if (!tpcc_trace.empty()) {
+    if (scale_keys || project_deletes || !span_trim.empty() || indexed ||
+        !command_snapshot || cpu_id >= 0 || repeat != 1 || protection != 8 ||
+        cu_index != 1 || selected_mode != "local_lifecycle") return 2;
+    ROCKSDB_NAMESPACE::Simulation simulation(true, uint64_t{64} << 20,
+        protection, false, true, false, trace_jobs, cu_index);
+    simulation.RunTpccIngest(tpcc_trace);
+    return 0;
+  }
+  if (!span_trim.empty()) {
+    if (scale_keys || project_deletes || rows < 2 || rows >= 128 ||
+        cu_index != 1 || selected_mode != "local_lifecycle" ||
+        command_snapshot || cpu_id >= 0 || repeat != 1)
+      return 2;
+    ROCKSDB_NAMESPACE::Simulation simulation(true, uint64_t{64} << 20,
+        protection, indexed, false, false, trace_jobs, cu_index);
+    simulation.RunSpanTrim(span_trim, rounds, rows);
+    return 0;
+  }
   if (scale_keys) {
+    if (project_deletes || durable_final) return 2;
     if (scale_keys > kMaxScaleRows) {
       fprintf(stderr, "--sql-rows is limited to %llu\n",
               static_cast<unsigned long long>(kMaxScaleRows));
@@ -938,9 +1291,10 @@ int main(int argc, char** argv) {
       if (!selected_mode.empty() && selected_mode != modes[mode]) continue;
       ROCKSDB_NAMESPACE::Simulation simulation(
           mode != 0, mode == 2 ? 64U << 10 : 64U << 20, protection, indexed,
-          command_snapshot, false, false, cu_index);
+          command_snapshot, false, trace_jobs, cu_index);
       simulation.Run(modes[mode], r, rounds, rows, checkpoint_every,
-                     retained_every, cpu_id);
+                     retained_every, cpu_id, consume_repeats, project_deletes,
+                     durable_final);
     }
   }
 }
