@@ -479,10 +479,15 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
   if (!configured) return result;
   // Preserve native/custom factory identity and ownership for every other CF.
   // Only sanitize an explicitly requested point index off on those CFs.
-  if (name != "index" && !configured->enable_point_block_index) return result;
+  const bool bytewise_cudesc =
+      name == "cudesc" && result.comparator == BytewiseComparator();
+  if (name != "index" && !bytewise_cudesc &&
+      !configured->enable_point_block_index)
+    return result;
   BlockBasedTableOptions table_options = *configured;
   table_options.enable_point_block_index =
-      name == "index" && db_options.enable_index_cf_acceleration;
+      (name == "index" && db_options.enable_index_cf_acceleration) ||
+      bytewise_cudesc;
   if (name == "index") {
     table_options.cache_index_and_filter_blocks =
         db_options.index_cf_cache_index_and_filter_blocks;

@@ -522,7 +522,8 @@ Status WriteBatchWithIndex::GetFromBatchAndDB(
 Status WriteBatchWithIndex::GetFromBatchAndDBForIndex(
     DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     const Slice& key, PinnableSlice* pinnable_val, ReadCallback* callback) {
-  assert(column_family != nullptr && column_family->GetName() == "index");
+  assert(column_family != nullptr && (column_family->GetName() == "index" ||
+                                      column_family->GetName() == "cudesc"));
   return GetFromBatchAndDBImpl<true>(db, read_options, column_family, key,
                                      pinnable_val, callback);
 }
@@ -624,7 +625,8 @@ void WriteBatchWithIndex::MultiGetFromBatchAndDBForIndex(
     DB* db, const ReadOptions& read_options, ColumnFamilyHandle* column_family,
     size_t num_keys, const Slice* keys, PinnableSlice* values, Status* statuses,
     bool sorted_input, ReadCallback* callback) {
-  assert(column_family != nullptr && column_family->GetName() == "index");
+  assert(column_family != nullptr && (column_family->GetName() == "index" ||
+                                      column_family->GetName() == "cudesc"));
   MultiGetFromBatchAndDBImpl<true>(db, read_options, column_family, num_keys,
                                    keys, values, statuses, sorted_input,
                                    callback);

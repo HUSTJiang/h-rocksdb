@@ -377,10 +377,8 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
     // WBWI, so its SubBatchCnt() does not account for duplicate keys. Count
     // the actual batch before reserving sequences or modifying WAL markers.
     // This also covers callers that mix indexed and unindexed writes.
-    SubBatchCounter counter(*gaussdb_->GetCFComparatorMap());
-    Status count_status = batch->Iterate(&counter);
+    Status count_status = gaussdb_->CountSubBatches(batch, &batch_cnt);
     if (!count_status.ok()) return count_status;
-    batch_cnt = counter.BatchCount();
   }
 
   const bool projection_requested =
@@ -1017,7 +1015,10 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers(),
                                   /*is_secondary=*/false);
-  if (column_family != nullptr && column_family->GetName() == "index") {
+  if (column_family != nullptr &&
+      (column_family->GetName() == "index" ||
+       (column_family->GetName() == "cudesc" &&
+        column_family->GetComparator()->timestamp_size() == 0))) {
     write_batch_.MultiGetFromBatchAndDBForIndex(
         db_, options, column_family, num_keys, keys, values, statuses,
         sorted_input, &callback);
@@ -1059,7 +1060,10 @@ Status GaussdbTxn::Get(const ReadOptions& options,
   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
                                   oldest_lsn, GetUnpreparedSequenceNumbers(),
                                   /*is_secondary=*/false);
-  auto res = column_family != nullptr && column_family->GetName() == "index"
+  auto res = column_family != nullptr &&
+                     (column_family->GetName() == "index" ||
+                      (column_family->GetName() == "cudesc" &&
+                       column_family->GetComparator()->timestamp_size() == 0))
                  ? write_batch_.GetFromBatchAndDBForIndex(
                        db_, options, column_family, key, value, &callback)
                  : write_batch_.GetFromBatchAndDB(db_, options, column_family,

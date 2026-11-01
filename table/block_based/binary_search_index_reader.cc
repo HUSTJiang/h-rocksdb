@@ -105,7 +105,8 @@ InternalIteratorBase<IndexValue>* BinarySearchIndexReader::NewIterator(
              lookup_context != nullptr &&
              lookup_context->caller == TableReaderCaller::kUserIterator &&
              rep->table_properties != nullptr &&
-             rep->table_properties->column_family_name == "index" &&
+             (rep->table_properties->column_family_name == "index" ||
+              rep->table_properties->column_family_name == "cudesc") &&
              internal_comparator()->user_comparator()->timestamp_size() == 0) {
     // Borrow only. An index-only insert workload must not start constructing
     // point directories on its first uniqueness check. TransferTo below pins

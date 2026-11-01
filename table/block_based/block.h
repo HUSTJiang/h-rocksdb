@@ -89,6 +89,8 @@ struct ComparatorPointIndex {
   std::vector<uint8_t> metadata_slots;
   std::unique_ptr<ComparatorPointSegment[]> segments;
   uint64_t common_metadata = 0;
+  // A measured common byte prefix, not a field offset or KVPack layout.
+  uint32_t bytewise_prefix_bytes = 0;
   uint32_t segment_count = 0;
   bool common = false;
   bool descending = false;

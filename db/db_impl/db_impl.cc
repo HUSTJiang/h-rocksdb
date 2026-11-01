@@ -1745,7 +1745,7 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
   }
 
   SuperVersion* super_version;
-  if (cfd->GetName() == "index") {
+  if (cfd->GetName() == "index" || cfd->GetName() == "cudesc") {
     super_version = cfd->GetReferencedSuperVersion(this);
     TEST_SYNC_POINT("IndexIterator::ReferencedSuperVersion");
   } else {
@@ -1897,15 +1897,15 @@ InternalIterator* DBImpl::NewInternalIterator(
       !read_options.total_order_seek &&
           super_version->mutable_cf_options.prefix_extractor != nullptr,
       read_options.iterate_upper_bound);
-  if (cfd->GetName() == "index") {
+  if (cfd->GetName() == "index" || cfd->GetName() == "cudesc") {
     size_t children = 1 + super_version->imm->NumMemtables();
     if (read_options.read_tier != kMemtableTier) {
       const auto* storage = super_version->current->storage_info();
       for (int level = 0; level < storage->num_non_empty_levels(); ++level) {
         const auto count = storage->LevelFilesBrief(level).num_files;
-        children += (level == 0 && storage->IndexL0Run().num_files == 0)
-                        ? count
-                        : (count != 0 ? 1 : 0);
+        const bool concatenated_l0 = storage->IndexL0Run().num_files != 0;
+        children +=
+            (level == 0 && !concatenated_l0) ? count : (count != 0 ? 1 : 0);
       }
     }
     if (children > 2) merge_iter_builder.ReserveChildren(children);

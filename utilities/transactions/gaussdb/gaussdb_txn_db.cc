@@ -16,6 +16,81 @@
 #include "utilities/transactions/write_prepared_txn_db.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+// Bytewise monotonic keys cannot repeat after leaving their equal-key group.
+// No field offsets or CUID arithmetic are needed. All records still pass the
+// original parser; an order/CF change restarts with the original full counter.
+class CudescOrderedBatchCounter final : public SubBatchCounter {
+ public:
+  CudescOrderedBatchCounter(
+      std::map<uint32_t, const Comparator*>& comparators,
+      const std::map<uint32_t, ColumnFamilyHandle*>& handles)
+      : SubBatchCounter(comparators), handles_(handles) {}
+
+  bool Continue() override { return eligible_; }
+  bool eligible() const { return eligible_ && seen_; }
+  Status PutCF(uint32_t cf, const Slice& key, const Slice&) override {
+    return CountKey(cf, key);
+  }
+  Status DeleteCF(uint32_t cf, const Slice& key) override {
+    return CountKey(cf, key);
+  }
+  Status SingleDeleteCF(uint32_t cf, const Slice& key) override {
+    return CountKey(cf, key);
+  }
+  Status MergeCF(uint32_t cf, const Slice& key, const Slice&) override {
+    return CountKey(cf, key);
+  }
+
+ private:
+  Status CountKey(uint32_t cf, const Slice& key) {
+    if (!seen_) {
+      const auto it = handles_.find(cf);
+      eligible_ = it != handles_.end() && it->second->GetName() == "cudesc" &&
+                  it->second->GetComparator() == BytewiseComparator();
+      cf_ = cf;
+      seen_ = true;
+    } else if (cf != cf_) {
+      eligible_ = false;
+    } else {
+      const int cmp = previous_.compare(key);
+      if (cmp == 0) {
+        ++batches_;
+      } else {
+        const int direction = cmp < 0 ? -1 : 1;
+        if (direction_ != 0 && direction_ != direction) eligible_ = false;
+        direction_ = direction;
+      }
+    }
+    previous_ = key;
+    return Status::OK();
+  }
+
+  const std::map<uint32_t, ColumnFamilyHandle*>& handles_;
+  Slice previous_;
+  uint32_t cf_ = 0;
+  int direction_ = 0;
+  bool seen_ = false;
+  bool eligible_ = true;
+};
+}  // namespace
+
+Status GaussdbTxnDB::CountSubBatches(WriteBatch* batch, size_t* count) {
+  const auto comparators = GetCFComparatorMap();
+  const auto handles = GetCFHandleMap();
+  CudescOrderedBatchCounter ordered(*comparators, *handles);
+  Status s = batch->Iterate(&ordered);
+  if (!s.ok()) return s;
+  if (ordered.eligible()) {
+    *count = ordered.BatchCount();
+    TEST_SYNC_POINT("Cudesc::OrderedBatchCount");
+    return Status::OK();
+  }
+  SubBatchCounter original(*comparators);
+  s = batch->Iterate(&original);
+  if (s.ok()) *count = original.BatchCount();
+  return s;
+}
 
 GaussdbTxnDB::~GaussdbTxnDB() {
   ROCKS_LOG_INFO(info_log_, "close gaussdb txn db");
@@ -821,12 +896,8 @@ Status GaussdbTxnDB::WriteInternal(const WriteOptions& write_options_orig,
 
   if (batch_cnt == 0) {  // not provided, then compute it
     // TODO(myabandeh): add an option to allow user skipping this cost
-    SubBatchCounter counter(*GetCFComparatorMap());
-    auto s = batch->Iterate(&counter);
-    if (!s.ok()) {
-      return s;
-    }
-    batch_cnt = counter.BatchCount();
+    auto s = CountSubBatches(batch, &batch_cnt);
+    if (!s.ok()) return s;
     GaussdbTxnRecordTick(TXN_DUPLICATE_KEY_OVERHEAD);
     ROCKS_LOG_DETAILS(info_log_, "Duplicate key overhead: %" PRIu64 " batches",
                       static_cast<uint64_t>(batch_cnt));
@@ -1120,7 +1191,8 @@ AllVersionsIterator* GaussdbTxnDB::GetAllVersionsForDelta(
     return nullptr;
   }
 
-  if (column_family != nullptr && column_family->GetName() == "index") {
+  if (column_family != nullptr && (column_family->GetName() == "index" ||
+                                   column_family->GetName() == "cudesc")) {
     return new AllVersionsIteratorForIndex(this, column_family, &read_options);
   }
   return new AllVersionsIteratorForDelta(this, column_family, &read_options);

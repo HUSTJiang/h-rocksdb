@@ -2020,7 +2020,7 @@ void Version::AddIteratorsForLevel(const ReadOptions& read_options,
         level == 0 ? false : IsFilterSkipped(level), level,
         /*range_del_agg=*/nullptr, /*compaction_boundaries=*/nullptr,
         allow_unprepared_value, &tombstone_iter_ptr,
-        cfd_->GetName() == "index",
+        cfd_->GetName() == "index" || cfd_->GetName() == "cudesc",
         level == 0 ? max_file_size_for_l0_meta_pin_ : 0);
     if (read_options.ignore_range_deletions) {
       merge_iter_builder->AddIterator(level_iter);
@@ -3052,8 +3052,10 @@ void Version::PrepareAppend(const MutableCFOptions& mutable_cf_options,
 
   storage_info_.PrepareForVersionAppend(
       *cfd_->ioptions(), mutable_cf_options,
-      cfd_->GetName() == "index" &&
-          cfd_->ioptions()->enable_index_cf_acceleration &&
+      ((cfd_->GetName() == "index" &&
+        cfd_->ioptions()->enable_index_cf_acceleration) ||
+       (cfd_->GetName() == "cudesc" &&
+        cfd_->user_comparator() == BytewiseComparator())) &&
           cfd_->user_comparator()->timestamp_size() == 0);
 }
 

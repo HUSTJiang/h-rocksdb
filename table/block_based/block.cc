@@ -685,11 +685,14 @@ void ComparatorPointIndex::BuildRadix() {
 
 size_t ComparatorPointIndex::DirectLowerBound(const Slice& user_key) const {
   assert(direct);
+  Slice normalized = user_key;
+  normalized.remove_prefix(
+      std::min<size_t>(bytewise_prefix_bytes, normalized.size()));
   char padded[24];
-  const char* prefix = user_key.data();
-  if (user_key.size() < sizeof(padded)) {
+  const char* prefix = normalized.data();
+  if (normalized.size() < sizeof(padded)) {
     memset(padded, 0, sizeof(padded));
-    memcpy(padded, prefix, user_key.size());
+    memcpy(padded, prefix, normalized.size());
     prefix = padded;
   }
   const uint64_t metadata = EndianSwapValue(DecodeFixed64(prefix));
@@ -1553,11 +1556,24 @@ void Block_kIndex::BuildComparatorPointIndex(const Comparator* comparator,
       key_includes_seq ? ExtractUserKey(last_key) : last_key;
   auto directory = std::make_unique<ComparatorPointIndex>();
   directory->direct = direct;
-  directory->common = first_user.size() >= 8 && last_user.size() >= 8 &&
-                      memcmp(first_user.data(), last_user.data(), 8) == 0;
+  if (direct && comparator == BytewiseComparator()) {
+    size_t common = 0;
+    const size_t limit_size = std::min(first_user.size(), last_user.size());
+    while (common < limit_size && first_user[common] == last_user[common]) {
+      ++common;
+    }
+    // Keep eight common bytes for the existing radix grouping; use the
+    // remaining words for varying column/CU bytes even with long prefixes.
+    if (common > 8) directory->bytewise_prefix_bytes = common - 8;
+  }
+  Slice first_code = first_user, last_code = last_user;
+  first_code.remove_prefix(directory->bytewise_prefix_bytes);
+  last_code.remove_prefix(directory->bytewise_prefix_bytes);
+  directory->common = first_code.size() >= 8 && last_code.size() >= 8 &&
+                      memcmp(first_code.data(), last_code.data(), 8) == 0;
   if (directory->common) {
     directory->common_metadata =
-        EndianSwapValue(DecodeFixed64(first_user.data()));
+        EndianSwapValue(DecodeFixed64(first_code.data()));
   }
   if (direct) {
     directory->direct_entries.reserve(num_restarts_);
@@ -1617,8 +1633,9 @@ void Block_kIndex::BuildComparatorPointIndex(const Comparator* comparator,
     entry.key_offset = static_cast<uint32_t>(key - data_);
     entry.key_size = length;
     const Slice separator(key, length);
-    const Slice user_key =
-        key_includes_seq ? ExtractUserKey(separator) : separator;
+    Slice user_key = key_includes_seq ? ExtractUserKey(separator) : separator;
+    user_key.remove_prefix(
+        std::min<size_t>(directory->bytewise_prefix_bytes, user_key.size()));
     char padded[24];
     const char* prefix = user_key.data();
     if (user_key.size() < sizeof(padded)) {

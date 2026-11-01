@@ -37,6 +37,9 @@
 #include "utilities/fault_injection_env.h"
 #include "utilities/merge_operators.h"
 #include "utilities/merge_operators/string_append/stringappend.h"
+#include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
+#include "utilities/transactions/write_prepared_txn_db.h"
+#include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -78,68 +81,424 @@ std::string NativePointKey(int i) {
   snprintf(buffer, sizeof(buffer), "%012d", i);
   return buffer;
 }
+// Opaque bytewise model of db/relation/column/CU order, not wire offsets.
+std::string CudescBytewiseTestKey(uint32_t column, uint32_t cu) {
+  std::string key;
+  for (uint32_t field : {1U, 7U, column, cu}) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      key.push_back(static_cast<char>(field >> shift));
+    }
+  }
+  return key;
+}
 }  // namespace
 
 TEST_F(DBBasicTest, IndexIteratorLevelGapReseekAndRangeTombstoneBounds) {
-  auto options = NativePointOptions();
-  options.merge_operator.reset();
-  options.env = env_;
-  DestroyAndReopen(options);
-  CreateAndReopenWithCF({"index", "index_control"}, options);
-  for (int cf : {1, 2}) {
-    ASSERT_OK(Put(cf, NativePointKey(4000), "right"));
-    ASSERT_OK(Flush(cf));
-    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[cf], nullptr, nullptr));
+  for (const std::string name : {"index", "cudesc"}) {
+    SCOPED_TRACE(name);
+    const auto key = [&](int cu) {
+      return name == "cudesc" ? CudescBytewiseTestKey(2, cu)
+                              : NativePointKey(cu);
+    };
+    auto options = NativePointOptions();
+    options.merge_operator.reset();
+    options.env = env_;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({name, "index_control"}, options);
+    for (int cf : {1, 2}) {
+      ASSERT_OK(Put(cf, key(4000), "right"));
+      ASSERT_OK(Flush(cf));
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[cf], nullptr,
+                                  nullptr));
+    }
+    NativePointSyncGuard guard;
+    unsigned gaps = 0;
+    SyncPoint::GetInstance()->SetCallBack("IndexIterator::LevelGap",
+                                          [&](void*) { ++gaps; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    auto lo_key = key(2000), hi_key = key(3000);
+    Slice lower(lo_key), upper(hi_key);
+    ReadOptions ro;
+    ro.iterate_lower_bound = &lower;
+    ro.iterate_upper_bound = &upper;
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro, handles_[1]));
+    it->Seek(lo_key);
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+    ASSERT_GT(gaps, 0U);
+    RecordProperty(name + "_gap_prunes", static_cast<int>(gaps));
+    const auto saved_gaps = gaps;
+    std::unique_ptr<Iterator> control(db_->NewIterator(ro, handles_[2]));
+    control->Seek(lo_key);
+    ASSERT_FALSE(control->Valid());
+    ASSERT_OK(control->status());
+    ASSERT_EQ(gaps, saved_gaps);
+    auto expanded = key(4001);
+    upper = Slice(expanded);
+    it->Seek(lo_key);
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->value(), Slice("right"));
+    it->SeekForPrev(key(4000));
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->key(), Slice(key(4000)));
+    it.reset();
+    control.reset();
+    // Keep range tombstones in the output and compare the protected old view.
+    ASSERT_OK(Put(1, key(2000), "old"));
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ASSERT_OK(
+        db_->DeleteRange(WriteOptions(), handles_[1], key(1000), key(3500)));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                                nullptr));
+    hi_key = key(2001);
+    upper = Slice(hi_key);
+    it.reset(db_->NewIterator(ro, handles_[1]));
+    it->Seek(lo_key);
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+    it.reset();
+    ro.snapshot = snapshot;
+    it.reset(db_->NewIterator(ro, handles_[1]));
+    it->Seek(lo_key);
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ(it->value(), Slice("old"));
+    it.reset();
+    db_->ReleaseSnapshot(snapshot);
   }
-  NativePointSyncGuard guard;
-  unsigned gaps = 0;
-  SyncPoint::GetInstance()->SetCallBack("IndexIterator::LevelGap", [&](void*) { ++gaps; });
-  SyncPoint::GetInstance()->EnableProcessing();
-  auto lo_key = NativePointKey(2000), hi_key = NativePointKey(3000);
-  Slice lower(lo_key), upper(hi_key);
+}
+
+TEST_F(DBBasicTest, IndexCudescAllVersionsDifferential) {
+  auto options = NativePointOptions();
+  options.create_missing_column_families = true;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  TransactionDBOptions txoptions;
+  txoptions.write_policy = GAUSSDB;
+  txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+  const auto path = dbname_ + "-hotpath";
+  TransactionDB* db = nullptr;
+  std::vector<ColumnFamilyHandle*> cf;
+  ASSERT_OK(TransactionDB::Open(options, txoptions, path,
+                                {{"default", ColumnFamilyOptions(options)},
+                                 {"index", ColumnFamilyOptions(options)},
+                                 {"cudesc", ColumnFamilyOptions(options)},
+                                 {"control", ColumnFamilyOptions(options)}},
+                                &cf, &db));
+  auto cleanup = MakeScopeGuard([&] {
+    for (auto* h : cf) delete h;
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+  uint64_t xid = 100, csn = 100;
+  auto begin = [&] {
+    std::unique_ptr<Transaction> tx(db->BeginTransaction(WriteOptions()));
+    EXPECT_OK(tx->SetName(std::to_string(++xid)));
+    return tx;
+  };
   ReadOptions ro;
-  ro.iterate_lower_bound = &lower;
-  ro.iterate_upper_bound = &upper;
-  std::unique_ptr<Iterator> it(db_->NewIterator(ro, handles_[1]));
-  it->Seek(lo_key);
-  ASSERT_FALSE(it->Valid());
-  ASSERT_OK(it->status());
-  ASSERT_GT(gaps, 0U);
-  const auto saved_gaps = gaps;
-  std::unique_ptr<Iterator> control(db_->NewIterator(ro, handles_[2]));
-  control->Seek(lo_key);
-  ASSERT_FALSE(control->Valid());
-  ASSERT_OK(control->status());
-  ASSERT_EQ(gaps, saved_gaps);
-  auto expanded = NativePointKey(4001);
-  upper = Slice(expanded);
-  it->Seek(lo_key);
-  ASSERT_TRUE(it->Valid());
-  ASSERT_EQ(it->value(), Slice("right"));
-  it->SeekForPrev(NativePointKey(4000));
-  ASSERT_TRUE(it->Valid());
-  ASSERT_EQ(it->key(), Slice(NativePointKey(4000)));
-  it.reset(); control.reset();
-  // Keep range tombstones in the output and compare the protected old view.
-  ASSERT_OK(Put(1, NativePointKey(2000), "old"));
-  const Snapshot* snapshot = db_->GetSnapshot();
-  ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[1], NativePointKey(1000),
-                            NativePointKey(3500)));
-  ASSERT_OK(Flush(1));
-  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
-  hi_key = NativePointKey(2001); upper = Slice(hi_key);
-  it.reset(db_->NewIterator(ro, handles_[1]));
-  it->Seek(lo_key);
-  ASSERT_FALSE(it->Valid());
-  ASSERT_OK(it->status());
-  it.reset();
-  ro.snapshot = snapshot;
-  it.reset(db_->NewIterator(ro, handles_[1]));
-  it->Seek(lo_key);
-  ASSERT_TRUE(it->Valid());
-  ASSERT_EQ(it->value(), Slice("old"));
-  it.reset();
-  db_->ReleaseSnapshot(snapshot);
+  ro.xmin = 3;
+  ro.snapshot_csn = 10000;
+  auto compare = [&](ColumnFamilyHandle* h, const ReadOptions& read) {
+    AllVersionsIteratorForDelta reference(static_cast<GaussdbTxnDB*>(db), h,
+                                          &read);
+    std::unique_ptr<AllVersionsIterator> actual(
+        db->GetAllVersionsForDelta(read, h));
+    reference.SeekToFirst();
+    actual->SeekToFirst();
+    unsigned count = 0;
+    while (reference.Valid() && actual->Valid()) {
+      auto a = actual->Entry(), b = reference.Entry();
+      ASSERT_EQ(a.key, b.key);
+      ASSERT_EQ(a.value, b.value);
+      ASSERT_EQ(a.xmin, b.xmin);
+      ASSERT_EQ(a.xmax, b.xmax);
+      ASSERT_EQ(a.xmin_type, b.xmin_type);
+      ASSERT_EQ(a.xmax_type, b.xmax_type);
+      actual->Next();
+      reference.Next();
+      ASSERT_LT(++count, 10000U);
+    }
+    ASSERT_EQ(actual->Valid(), reference.Valid());
+    ASSERT_EQ(actual->status().ToString(), reference.status().ToString());
+  };
+  std::vector<std::string> keys;
+  for (size_t size : {0U, 1U, 8U, 15U, 16U, 72U, 187U, 188U, 4096U})
+    keys.push_back(
+        size == 0 ? "" : std::string(size, static_cast<char>(keys.size() + 1)));
+  for (uint32_t column : {0U, 1U, 2U, 65535U}) {
+    for (uint32_t cu : {0U, 1U, 255U, 256U, 65535U, 65536U, UINT32_MAX}) {
+      keys.push_back(CudescBytewiseTestKey(column, cu));
+    }
+  }
+  const Snapshot* retained = db->GetSnapshot();
+  auto release = MakeScopeGuard([&] { db->ReleaseSnapshot(retained); });
+  for (unsigned round = 0; round < 12; ++round) {
+    auto tx = begin();
+    for (unsigned i = 1; i < cf.size(); ++i)
+      for (const auto& k : keys) {
+        if (round % 4 == 1 || round % 4 == 2) {
+          ASSERT_OK(tx->Delete(cf[i], k));
+        } else
+          ASSERT_OK(tx->PutUnlock(cf[i], k, "value-" + std::to_string(round)));
+      }
+    ASSERT_OK(tx->FlushWriteBufferToDB());
+    for (unsigned i = 1; i < cf.size(); ++i) compare(cf[i], ro);
+    ASSERT_OK(tx->Prepare());
+    for (unsigned i = 1; i < cf.size(); ++i) compare(cf[i], ro);
+    if (round % 4 == 3)
+      ASSERT_OK(tx->Rollback());
+    else
+      ASSERT_OK(tx->CommitWithCsn(++csn));
+    tx.reset();
+    for (unsigned i = 1; i < cf.size(); ++i) {
+      ASSERT_OK(db->Flush(FlushOptions(), cf[i]));
+      compare(cf[i], ro);
+      for (const auto& key : keys) {
+        auto high = key + '\xff';
+        Slice low(key), upper(high);
+        auto bounded = ro;
+        bounded.iterate_lower_bound = &low;
+        bounded.iterate_upper_bound = &upper;
+        compare(cf[i], bounded);
+      }
+    }
+  }
+  for (unsigned i = 1; i < cf.size(); ++i) {
+    ASSERT_OK(db->CompactRange(CompactRangeOptions(), cf[i], nullptr, nullptr));
+    compare(cf[i], ro);
+  }
+  // A referenced view remains valid after drop, and cleans up the old Version.
+  std::unique_ptr<AllVersionsIterator> old(
+      db->GetAllVersionsForDelta(ro, cf[2]));
+  ASSERT_OK(db->DropColumnFamily(cf[2]));
+  old->SeekToFirst();
+  ASSERT_OK(old->status());
+}
+
+TEST_F(DBBasicTest, IndexCudescWBWIDifferential) {
+  test::NativeKVPackComparator alias_comparator(true);
+  for (bool aliases : {false, true}) {
+    const Comparator* cmp =
+        aliases ? static_cast<const Comparator*>(&alias_comparator)
+                : BytewiseComparator();
+    auto options = NativePointOptions(cmp);
+    options.env = env_;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"index", "cudesc"}, options);
+    const auto key = [&](unsigned n) {
+      return aliases
+                 ? test::NativeKVPackComparator::Pack(
+                       1, test::KVPackPointComparator::kBpchar, 0, false, false,
+                       std::string(1, static_cast<char>('a' + n)), true)
+                 : std::to_string(n);
+    };
+    for (int c : {1, 2}) ASSERT_OK(Put(c, key(0), "base"));
+    for (bool overwrite : {false, true}) {
+      WriteBatchWithIndex batch(cmp, 0, overwrite);
+      const auto check = [&] {
+        for (int c : {1, 2}) {
+          for (unsigned n = 0; n < 12; ++n) {
+            auto query = key(n);
+            if (aliases && n % 2 == 0)
+              query = test::NativeKVPackComparator::Pack(
+                  1, test::KVPackPointComparator::kBpchar, 0, false, false,
+                  std::string(1, static_cast<char>('A' + n)) + "  ", true);
+            std::string original, point;
+            Status a, b;
+            WriteBatchWithIndexInternal generic(db_, handles_[c]);
+            WriteBatchWithIndexInternal light(db_, handles_[c]);
+            std::unique_ptr<WBWIIteratorImpl> it(
+                static_cast<WBWIIteratorImpl*>(batch.NewIterator(handles_[c])));
+            auto ra = generic.GetFromBatch(&batch, query, &original, &a);
+            auto rb = light.GetFromBatchForIndex(
+                *it, query, light.GetMergeContext(), &point, &b);
+            ASSERT_EQ(ra, rb);
+            ASSERT_EQ(a.ToString(), b.ToString());
+            if (ra == WBWIIteratorImpl::kFound) {
+              ASSERT_EQ(original, point);
+            }
+            ASSERT_EQ(generic.GetMergeContext()->GetNumOperands(),
+                      light.GetMergeContext()->GetNumOperands());
+            for (size_t j = 0; j < generic.GetMergeContext()->GetNumOperands();
+                 ++j)
+              ASSERT_EQ(
+                  generic.GetMergeContext()->GetOperand(static_cast<int>(j)),
+                  light.GetMergeContext()->GetOperand(static_cast<int>(j)));
+          }
+        }
+      };
+      check();
+      batch.SetSavePoint();
+      for (unsigned round = 0; round < 64; ++round) {
+        auto* cf = handles_[1 + round % 2];
+        auto k = key(round % 8);
+        switch (round % 5) {
+          case 0:
+            ASSERT_OK(batch.Put(cf, k, "value"));
+            break;
+          case 1:
+            ASSERT_OK(batch.Merge(cf, k, "merge"));
+            break;
+          case 2:
+            ASSERT_OK(batch.Delete(cf, k));
+            break;
+          case 3:
+            ASSERT_OK(batch.SingleDelete(cf, k));
+            break;
+          // Mimics unindexed writes mixed with existing indexed records.
+          case 4:
+            ASSERT_OK(batch.GetWriteBatch()->Put(cf, k, "unindexed"));
+            break;
+        }
+        check();
+      }
+      ASSERT_OK(batch.RollbackToSavePoint());
+      check();
+    }
+  }
+}
+
+TEST_F(DBBasicTest, CudescBytewiseOrderedBatchDifferentialAndRecovery) {
+  for (bool custom : {false, true}) {
+    SCOPED_TRACE(custom);
+    test::NativeKVPackComparator alias(true);
+    auto options = NativePointOptions();
+    options.write_wal_to_xlog = false;
+    options.write_manifest_to_xlog = false;
+    options.create_missing_column_families = true;
+    ColumnFamilyOptions cudesc_options(options);
+    if (custom) cudesc_options.comparator = &alias;
+    TransactionDBOptions txoptions;
+    txoptions.write_policy = GAUSSDB;
+    txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+    const std::string path = dbname_ + "-ordered-cudesc";
+    TransactionDB* db = nullptr;
+    std::vector<ColumnFamilyHandle*> cf;
+    const std::vector<ColumnFamilyDescriptor> descriptors = {
+        {"default", ColumnFamilyOptions(options)},
+        {"cudesc", cudesc_options},
+        {"control", ColumnFamilyOptions(options)}};
+    ASSERT_OK(
+        TransactionDB::Open(options, txoptions, path, descriptors, &cf, &db));
+    auto cleanup = MakeScopeGuard([&] {
+      for (auto* handle : cf) delete handle;
+      delete db;
+      EXPECT_OK(DestroyDB(path, options));
+    });
+    const auto key = [&](unsigned cu) {
+      return custom ? test::NativeKVPackComparator::Pack(
+                          1, test::KVPackPointComparator::kBpchar, 0, false,
+                          false, std::to_string(cu), true)
+                    : CudescBytewiseTestKey(3, cu);
+    };
+    auto* impl = static_cast<GaussdbTxnDB*>(db);
+    NativePointSyncGuard guard;
+    unsigned ordered = 0;
+    SyncPoint::GetInstance()->SetCallBack("Cudesc::OrderedBatchCount",
+                                          [&](void*) { ++ordered; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const auto compare = [&](WriteBatch* batch) {
+      auto comparators = impl->GetCFComparatorMap();
+      SubBatchCounter reference(*comparators);
+      const Status expected = batch->Iterate(&reference);
+      size_t actual_count = 0;
+      const Status actual = impl->CountSubBatches(batch, &actual_count);
+      ASSERT_EQ(expected.ToString(), actual.ToString());
+      if (expected.ok()) {
+        ASSERT_EQ(reference.BatchCount(), actual_count);
+      }
+    };
+    WriteBatch empty;
+    compare(&empty);
+    WriteBatch equal;
+    for (unsigned i = 0; i < 8; ++i) {
+      ASSERT_OK(equal.Put(cf[1], custom ? key(0) : std::string(), "same"));
+    }
+    compare(&equal);
+    WriteBatch large;
+    for (unsigned cu = 0; cu < 8192; ++cu) {
+      ASSERT_OK(large.Put(cf[1], key(cu), "ordered"));
+    }
+    compare(&large);
+    Random random(701);
+    for (unsigned round = 0; round < 2000; ++round) {
+      WriteBatch batch;
+      const unsigned n = round < 8 ? round : random.Uniform(80);
+      for (unsigned i = 0; i < n; ++i) {
+        const unsigned cu = round % 4 == 0   ? i / 2
+                            : round % 4 == 1 ? (n - i) / 2
+                                             : random.Uniform(24);
+        const auto k = key(cu);
+        auto* handle = cf[round % 7 == 0 && i % 3 == 0 ? 2 : 1];
+        switch (random.Uniform(4)) {
+          case 0:
+            ASSERT_OK(batch.Put(handle, k, "v"));
+            break;
+          case 1:
+            ASSERT_OK(batch.Delete(handle, k));
+            break;
+          case 2:
+            ASSERT_OK(batch.SingleDelete(handle, k));
+            break;
+          case 3:
+            ASSERT_OK(batch.Merge(handle, k, "v"));
+            break;
+        }
+        if (i % 5 == 0) {
+          ASSERT_OK(batch.PutLogData("metadata"));
+        }
+      }
+      compare(&batch);
+      if (n != 0 && round % 17 == 0) {
+        WriteBatch truncated(batch.Data().substr(0, batch.Data().size() - 1));
+        compare(&truncated);
+        WriteBatch bad_count(batch.Data());
+        WriteBatchInternal::SetCount(&bad_count, batch.Count() + 1);
+        compare(&bad_count);
+      }
+    }
+    if (custom) {
+      ASSERT_EQ(0U, ordered);
+    } else {
+      ASSERT_GT(ordered, 100U);
+    }
+
+    // Actual unindexed writes must allocate the same sequences, publish all
+    // duplicates, and preserve delete/put histories through commit/reopen.
+    std::unique_ptr<Transaction> writer(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(writer->SetName("100"));
+    writer->DisableIndexing();
+    for (unsigned cu = 0; cu < 256; ++cu) {
+      const auto k = key(cu);
+      ASSERT_OK(writer->PutUnlock(cf[1], k, "before"));
+      ASSERT_OK(writer->Delete(cf[1], k));
+      ASSERT_OK(writer->PutUnlock(cf[1], k, "after"));
+    }
+    ASSERT_OK(writer->FlushWriteBufferToDB());
+    ASSERT_OK(writer->Prepare());
+    ASSERT_OK(writer->CommitWithCsn(100));
+    writer.reset();
+    ASSERT_OK(db->Flush(FlushOptions(), cf[1]));
+    ASSERT_OK(db->CompactRange(CompactRangeOptions(), cf[1], nullptr, nullptr));
+    for (auto* handle : cf) delete handle;
+    cf.clear();
+    ASSERT_OK(db->Close());
+    delete db;
+    db = nullptr;
+    ASSERT_OK(
+        TransactionDB::Open(options, txoptions, path, descriptors, &cf, &db));
+    std::unique_ptr<Transaction> reader(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(reader->SetName("200"));
+    ReadOptions read;
+    read.xmin = 3;
+    read.snapshot_csn = 101;
+    for (unsigned cu = 0; cu < 256; ++cu) {
+      std::string value;
+      ASSERT_OK(reader->Get(read, cf[1], key(cu), &value));
+      ASSERT_EQ("after", value);
+    }
+  }
 }
 
 TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
@@ -157,13 +516,14 @@ TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
       options.table_factory.reset(NewBlockBasedTableFactory(configured));
       options.env = env_;
       DestroyAndReopen(options);
-      CreateAndReopenWithCF({"index", "Delta"}, options);
-      for (int cf : {0, 1, 2}) {
+      CreateAndReopenWithCF({"index", "cudesc", "Delta"}, options);
+      for (int cf : {0, 1, 2, 3}) {
         const auto* table =
             db_->GetOptions(handles_[cf])
                 .table_factory->GetOptions<BlockBasedTableOptions>();
         ASSERT_NE(nullptr, table);
-        ASSERT_EQ(cf == 1 && enabled, table->enable_point_block_index);
+        ASSERT_EQ((cf == 1 && enabled) || cf == 2,
+                  table->enable_point_block_index);
         if (cf == 1) {
           ASSERT_EQ(cached, table->cache_index_and_filter_blocks);
           ASSERT_EQ(options.index_cf_block_cache_size,
@@ -177,6 +537,12 @@ TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
             ASSERT_EQ(expected_cache.MakeSharedCache()->GetTableAddressCount(),
                       table->block_cache->GetTableAddressCount());
           }
+        } else if (cf == 2) {
+          const auto* original =
+              options.table_factory->GetOptions<BlockBasedTableOptions>();
+          ASSERT_EQ(original->block_cache, table->block_cache);
+          ASSERT_EQ(original->cache_index_and_filter_blocks,
+                    table->cache_index_and_filter_blocks);
         } else {
           ASSERT_FALSE(table->cache_index_and_filter_blocks);
           ASSERT_EQ(options.table_factory.get(),
@@ -395,39 +761,61 @@ TEST_F(DBBasicTest, NativePointCallbackContinuesAcrossBlocks) {
 }
 
 TEST_F(DBBasicTest, NativePointRangeOnlyOutputAndReclamation) {
-  auto options = NativePointOptions();
-  options.env = env_;
-  DestroyAndReopen(options);
-  CreateAndReopenWithCF({"index"}, options);
-  for (int i = 0; i < 200; ++i) {
-    ASSERT_OK(Put(1, NativePointKey(i), "old"));
+  for (const std::string name : {"index", "cudesc"}) {
+    auto options = NativePointOptions();
+    options.env = env_;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({name}, options);
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_OK(Put(1, NativePointKey(i), "old"));
+    }
+    ASSERT_OK(Flush(1));
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[1], NativePointKey(0),
+                               NativePointKey(200)));
+    ASSERT_OK(
+        Flush(1));  // Output contains only range tombstones, no DATA blocks.
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                                nullptr));
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(i)));
+      ASSERT_EQ("old", Get(1, NativePointKey(i), snapshot));
+    }
+    auto low_key = NativePointKey(50), high_key = NativePointKey(51);
+    Slice low(low_key), high(high_key);
+    ReadOptions bounded;
+    bounded.iterate_lower_bound = &low;
+    bounded.iterate_upper_bound = &high;
+    std::unique_ptr<Iterator> scan(db_->NewIterator(bounded, handles_[1]));
+    scan->Seek(low_key);
+    ASSERT_FALSE(scan->Valid());
+    ASSERT_OK(scan->status());
+    scan.reset();
+    bounded.snapshot = snapshot;
+    scan.reset(db_->NewIterator(bounded, handles_[1]));
+    scan->Seek(low_key);
+    ASSERT_TRUE(scan->Valid());
+    ASSERT_EQ(scan->value(), Slice("old"));
+    ASSERT_OK(scan->status());
+    scan.reset();
+    db_->ReleaseSnapshot(snapshot);
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                                nullptr));
+    ASSERT_OK(Put(1, NativePointKey(50), "revived"));
+    ASSERT_OK(Flush(1));
+    ReopenWithColumnFamilies({"default", name}, options);
+    ASSERT_EQ("revived", Get(1, NativePointKey(50)));
+    ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(49)));
   }
-  ASSERT_OK(Flush(1));
-  const Snapshot* snapshot = db_->GetSnapshot();
-  ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[1], NativePointKey(0),
-                             NativePointKey(200)));
-  ASSERT_OK(
-      Flush(1));  // Output contains only range tombstones, no DATA blocks.
-  ASSERT_OK(
-      db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
-  for (int i = 0; i < 200; ++i) {
-    ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(i)));
-    ASSERT_EQ("old", Get(1, NativePointKey(i), snapshot));
-  }
-  db_->ReleaseSnapshot(snapshot);
-  ASSERT_OK(
-      db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr, nullptr));
-  ASSERT_OK(Put(1, NativePointKey(50), "revived"));
-  ASSERT_OK(Flush(1));
-  ReopenWithColumnFamilies({"default", "index"}, options);
-  ASSERT_EQ("revived", Get(1, NativePointKey(50)));
-  ASSERT_EQ("NOT_FOUND", Get(1, NativePointKey(49)));
 }
 
 // Real GaussdbTxn/WBWI/CSNLOG with the user-authorized KVPack semantic model.
 TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
-  for (bool reference_model : {true, false}) {
-    SCOPED_TRACE(reference_model);
+  for (unsigned mode : {0U, 1U, 2U}) {
+    SCOPED_TRACE(mode);
+    const bool reference_model = mode == 0;
+    const bool cudesc = mode == 2;
+    const std::string cf_name = cudesc ? "cudesc" : "index";
     test::KVPackPointComparator comparator;
     // The real reference comparator reports false, so BinaryAndHash DATA
     // remains enabled for this bytewise-only key domain.
@@ -444,7 +832,8 @@ TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
     options.create_missing_column_families = true;
     env_->SetMockSleep();
     ColumnFamilyOptions index_options(options);
-    index_options.comparator = reference_model
+    index_options.comparator = cudesc ? BytewiseComparator()
+                               : reference_model
                                    ? static_cast<const Comparator*>(&comparator)
                                    : &native_comparator;
     TransactionDBOptions txn_options;
@@ -455,7 +844,7 @@ TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
     std::vector<ColumnFamilyHandle*> cf;
     ASSERT_OK(TransactionDB::Open(options, txn_options, path,
                                   {{"default", ColumnFamilyOptions(options)},
-                                   {"index", index_options},
+                                   {cf_name, index_options},
                                    {"Delta", ColumnFamilyOptions(options)}},
                                   &cf, &txn_db));
     auto cleanup = MakeScopeGuard([&] {
@@ -468,14 +857,22 @@ TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
       EXPECT_OK(DestroyDB(path, options));
     });
     NativePointSyncGuard sync_guard;
-    uint64_t comparator_hits = 0;
+    uint64_t comparator_hits = 0, empty_batch = 0, stack_batch = 0,
+             multi_batch = 0;
+    SyncPoint::GetInstance()->SetCallBack("IndexPointRead::EmptyBatch",
+                                          [&](void*) { ++empty_batch; });
+    SyncPoint::GetInstance()->SetCallBack("IndexPointRead::StackIterator",
+                                          [&](void*) { ++stack_batch; });
+    SyncPoint::GetInstance()->SetCallBack("IndexPointRead::MultiStackIterator",
+                                          [&](void*) { ++multi_batch; });
     SyncPoint::GetInstance()->SetCallBack(
         "IndexBlockIter::Seek:ComparatorPointIndex",
         [&](void*) { ++comparator_hits; });
     SyncPoint::GetInstance()->EnableProcessing();
     TransactionOptions transaction_options;
     transaction_options.write_batch_flush_threshold = 64U << 20;
-    const auto key = [reference_model](unsigned i) {
+    const auto key = [reference_model, cudesc](unsigned i) {
+      if (cudesc) return CudescBytewiseTestKey(3, i);
       return reference_model ? test::KVPackPointComparator::Pack(
                                    1, test::KVPackPointComparator::kFixed,
                                    uint64_t(i) << 16, true, false, "tail")
@@ -512,6 +909,7 @@ TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
       ASSERT_EQ(expected(i), value);
     }
     ASSERT_GT(comparator_hits, 500U);
+    ASSERT_GE(empty_batch, 1000U);
     const auto comparator_before_delta = comparator_hits;
     ASSERT_OK(reader->Get(read, cf[2], key(0), &value));
     ASSERT_EQ("delta", value);
@@ -522,9 +920,24 @@ TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
     std::unique_ptr<Transaction> own(
         txn_db->BeginTransaction(WriteOptions(), transaction_options));
     ASSERT_OK(own->SetName("300"));
-    ASSERT_OK(own->Put(cf[1], key(7), "own"));
+    for (unsigned repeat = 0; repeat < 8; ++repeat) {
+      ASSERT_OK(own->Put(cf[1], key(7), "own"));
+    }
     ASSERT_OK(own->Get(read, cf[1], key(7), &value));
     ASSERT_EQ("own", value);
+    ASSERT_GT(stack_batch, 0U);
+    const std::string multi_keys[] = {key(7), key(8)};
+    const Slice slices[] = {multi_keys[0], multi_keys[1]};
+    PinnableSlice values[2];
+    Status statuses[2];
+    own->MultiGet(read, cf[1], 2, slices, values, statuses, true);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ(Slice("own"), values[0]);
+    ASSERT_EQ(Slice(expected(8)), values[1]);
+    ASSERT_GT(multi_batch, 0U);
+    values[0].Reset();
+    values[1].Reset();
     ASSERT_OK(own->FlushWriteBufferToDB());
     ASSERT_OK(own->Get(read, cf[1], key(7), &value));
     ASSERT_EQ("own", value);
@@ -562,7 +975,7 @@ TEST_F(DBBasicTest, NativePointGaussdbTxnKVPackCallbackChain) {
     txn_db = nullptr;
     ASSERT_OK(TransactionDB::Open(options, txn_options, path,
                                   {{"default", ColumnFamilyOptions(options)},
-                                   {"index", index_options},
+                                   {cf_name, index_options},
                                    {"Delta", ColumnFamilyOptions(options)}},
                                   &cf, &txn_db));
     reader.reset(txn_db->BeginTransaction(WriteOptions(), transaction_options));
@@ -681,6 +1094,135 @@ TEST(NativePointIndexTest, ValidatedPositionPreservesValueAndNext) {
       }
     }
   }
+}
+
+TEST(NativePointIndexTest, CudescBytewiseLongPrefixDirectAndRange) {
+  for (size_t prefix_length : {0U, 8U, 64U}) {
+    for (bool internal : {false, true}) {
+      for (bool delta : {false, true}) {
+        for (bool first : {false, true}) {
+          const std::string prefix(prefix_length, '\x81');
+          std::vector<std::string> keys, probes;
+          for (unsigned cu = 0; cu < 512; ++cu) {
+            auto user = prefix + CudescBytewiseTestKey(3, cu * 2);
+            if (cu % 3 == 0) user.append(cu % 7, '\0');
+            keys.push_back(
+                internal ? InternalKey(user, 90, kTypeValue).Encode().ToString()
+                         : user);
+            probes.push_back(user);
+            probes.push_back(prefix + CudescBytewiseTestKey(3, cu * 2 + 1));
+          }
+          probes.emplace_back();
+          probes.push_back(prefix);
+          probes.push_back(prefix + CudescBytewiseTestKey(2, UINT32_MAX));
+          probes.push_back(prefix + CudescBytewiseTestKey(4, 0));
+          probes.push_back(std::string(prefix_length + 16, '\xff'));
+          auto block = PointTestBlock(keys, delta, first);
+          block->BuildComparatorPointIndexOnce(BytewiseComparator(), internal,
+                                               !delta, first, true);
+          const auto* directory = block->comparator_point_index();
+          ASSERT_NE(nullptr, directory);
+          ASSERT_GT(directory->bytewise_prefix_bytes, 0U);
+          for (auto global :
+               {kDisableGlobalSequenceNumber, SequenceNumber{77}}) {
+            AssertPointSeeksMatch(block.get(), BytewiseComparator(), probes,
+                                  internal, delta, first, global);
+          }
+          for (const auto& user : probes) {
+            const auto target = InternalKey(user, 95, kTypeValue);
+            IndexValue value;
+            uint32_t ordinal = 0;
+            if (!block->GetPointBlock(target.Encode(), BytewiseComparator(),
+                                      internal, &value, &ordinal))
+              continue;
+            IndexBlockIter native;
+            block->NewIndexIterator(BytewiseComparator(),
+                                    kDisableGlobalSequenceNumber, &native,
+                                    nullptr, true, first, internal, !delta);
+            native.Seek(target.Encode());
+            ASSERT_TRUE(native.Valid());
+            ASSERT_OK(native.status());
+            ASSERT_EQ(native.value().handle, value.handle);
+            ASSERT_EQ(native.value().first_internal_key,
+                      value.first_internal_key);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(DBBasicTest, CudescBytewiseDisjointL0AndOverlappingHistory) {
+  auto options = NativePointOptions();
+  options.env = env_;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"cudesc", "control"}, options);
+  for (uint32_t column : {1U, 2U, 4U}) {
+    for (int cf : {1, 2}) {
+      for (uint32_t cu = 0; cu < 16; ++cu) {
+        ASSERT_OK(Put(cf, CudescBytewiseTestKey(column, cu), "old"));
+      }
+      ASSERT_OK(Flush(cf));
+    }
+  }
+  const auto run_size = [&] {
+    return static_cast<ColumnFamilyHandleImpl*>(handles_[1])
+        ->cfd()
+        ->current()
+        ->storage_info()
+        ->IndexL0Run()
+        .num_files;
+  };
+  ASSERT_EQ(3U, run_size());
+  auto low_key = CudescBytewiseTestKey(1, 8);
+  auto high_key = CudescBytewiseTestKey(4, 4);
+  Slice low(low_key), high(high_key);
+  ReadOptions read;
+  read.iterate_lower_bound = &low;
+  read.iterate_upper_bound = &high;
+  const Snapshot* snapshot = db_->GetSnapshot();
+  auto release = MakeScopeGuard([&] { db_->ReleaseSnapshot(snapshot); });
+  std::unique_ptr<Iterator> held(db_->NewIterator(read, handles_[1]));
+  const auto compare = [&](const ReadOptions& ro) {
+    std::unique_ptr<Iterator> actual(db_->NewIterator(ro, handles_[1]));
+    std::unique_ptr<Iterator> reference(db_->NewIterator(ro, handles_[2]));
+    for (bool reverse : {false, true}) {
+      if (reverse) {
+        actual->SeekToLast();
+        reference->SeekToLast();
+      } else {
+        actual->SeekToFirst();
+        reference->SeekToFirst();
+      }
+      while (actual->Valid() && reference->Valid()) {
+        ASSERT_EQ(actual->key(), reference->key());
+        ASSERT_EQ(actual->value(), reference->value());
+        if (reverse) {
+          actual->Prev();
+          reference->Prev();
+        } else {
+          actual->Next();
+          reference->Next();
+        }
+      }
+      ASSERT_EQ(actual->Valid(), reference->Valid());
+      ASSERT_OK(actual->status());
+      ASSERT_OK(reference->status());
+    }
+  };
+  compare(read);
+  for (int cf : {1, 2}) {
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[cf], low, high));
+    ASSERT_OK(Flush(cf));
+  }
+  ASSERT_EQ(0U, run_size());
+  compare(read);
+  read.snapshot = snapshot;
+  compare(read);
+  held->Seek(low);
+  ASSERT_TRUE(held->Valid());
+  ASSERT_EQ(Slice("old"), held->value());
+  ASSERT_OK(held->status());
 }
 
 TEST(NativePointIndexTest,
