@@ -1,841 +1,381 @@
-obs_file_system.cpp：
-// Copyright (c) 2024 Huawei
-//
-#include "rocksdb/db.h"
-#include "rocksdb/env.h"
-#include "rocksdb/status.h"
-#include "rocksdb/utilities/object_registry.h"
-#include "rocksdb/utilities/options_type.h"
-
-#include "access/obs/obs_am.h"
-#include "storage/dfs/dfs_connector.h"
-#include "access/rocksdb/obsfilesystem/obs_file_system.h"
-#include "access/rocksdb/obsfilesystem/obs_file_system_utils.h"
-#include "access/rocksdb/obsfilesystem/obs_fs_sequential_file.h"
-#include "access/rocksdb/obsfilesystem/obs_fs_writable_file.h"
-#include "access/rocksdb/obsfilesystem/obs_fs_random_access_file.h"
-#include "access/rocksdb/kvstore/kv_thread.h"
-
-namespace ROCKSDB_NAMESPACE {
-
-thread_local dfs::DFSConnector *ObsFileSystemImpl::m_obs_conn = nullptr;
-thread_local MemoryContext ObsFileSystemImpl::m_obs_ctx = NULL;
-thread_local MemoryContext ObsFileSystemImpl::m_temp_ctx = NULL;
-
-void set_thread_local_env()
-{
-    InitKVStoreThreadContext();
-    return;
-}
-
-ObsFileSystemImpl::ObsFileSystemImpl(
-    MemoryContext memctx, ObsOptions *obsOption, const std::shared_ptr<FileSystem> &base_fs)
-    : FileSystemWrapper(base_fs), m_shared_ctx(memctx)
-{
-    set_thread_local_env();
-    m_obs_opt = copyObsOptions(obsOption);
-    m_object_path_ = "/" + std::string(m_obs_opt->bucket) + "/" + std::string(m_obs_opt->prefix) + "/";
-    m_local_fs_ = base_fs;
-    m_disk_cache_ = enable_disk_cache;
-}
-
-ObsFileSystemImpl::~ObsFileSystemImpl()
-{
-    m_local_fs_ = nullptr;
-}
-
-dfs::DFSConnector *ObsFileSystemImpl::GetObsConnector()
-{
-    if (m_obs_ctx == NULL) {
-        m_obs_ctx = AllocSetContextCreate(TopMemoryContext, "KV Obs Connector Memory Context",
-                                ALLOCSET_DEFAULT_MINSIZE,
-                                ALLOCSET_DEFAULT_INITSIZE,
-                                ALLOCSET_DEFAULT_MAXSIZE);
-    }
-
-    if (m_temp_ctx == NULL) {
-        m_temp_ctx = AllocSetContextCreate(TopMemoryContext, "KV Obs Temp Memory Context",
-                                ALLOCSET_DEFAULT_MINSIZE,
-                                ALLOCSET_DEFAULT_INITSIZE,
-                                ALLOCSET_DEFAULT_MAXSIZE);
-    }
-
-    if (m_obs_conn == nullptr) {
-        m_obs_conn = dfs::createConnector(m_temp_ctx, T_OBS_SERVER, m_obs_opt, m_obs_ctx);
-    }
-
-    return m_obs_conn;
-}
-
-void ObsFileSystemImpl::ResetKVObsTempMemoryContext()
-{
-    if (m_temp_ctx) {
-        MemoryContextReset(m_temp_ctx);
-    }
-}
-
-IOStatus ObsFileSystemImpl::NewSequentialFile(const std::string &fname, const FileOptions &file_opts,
-    std::unique_ptr<FSSequentialFile> *result, IODebugContext *dbg)
-{
-    set_thread_local_env();
-    AutoContextSwitch contextSwitcher(m_shared_ctx);
-
-    result->reset();
-    if (IsSstFile(fname) || (g_kvstore_rw_meta && IS_KVSTORE_META(fname))) {
-        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
-        ObsSequentialFileImpl *rfile = nullptr;
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            rfile = new ObsSequentialFileImpl(this, fname, cloud_file_name, file_opts);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] new ObsSequentialFileImpl failed, file=" + cloud_file_name,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        result->reset(rfile);
-        return rfile->status();
-    } else {
-        return m_local_fs_->NewSequentialFile(fname, file_opts, result, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::NewRandomAccessFile(const std::string &fname, const rocksdb::FileOptions &file_opts,
-    std::unique_ptr<FSRandomAccessFile> *result, rocksdb::IODebugContext *dbg)
-{
-    set_thread_local_env();
-    AutoContextSwitch contextSwitcher(m_shared_ctx);
-
-    result->reset();
-    if (IsSstFile(fname)) {
-        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
-        ObsRandomAccessFileImpl *rfile = nullptr;
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            rfile = new ObsRandomAccessFileImpl(this, fname, cloud_file_name, file_opts);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] new ObsRandomAccessFileImpl failed, file=" + cloud_file_name,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        result->reset(rfile);
-        return rfile->status();
-    } else {
-        return m_local_fs_->NewRandomAccessFile(fname, file_opts, result, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::NewWritableFile(const std::string &fname, const FileOptions &file_opts,
-    std::unique_ptr<FSWritableFile> *result, IODebugContext *dbg)
-{
-    set_thread_local_env();
-    AutoContextSwitch contextSwitcher(m_shared_ctx);
-
-    result->reset();
-    if (IsSstFile(fname) || (g_kvstore_rw_meta && IS_KVSTORE_META(fname))) {
-        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
-        ObsWritableFileImpl *wfile = nullptr;
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            wfile = new ObsWritableFileImpl(this, fname, cloud_file_name, file_opts);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] new ObsWritableFileImpl failed, file=" + cloud_file_name,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        result->reset(wfile);
-        return wfile->status();
-    } else {
-        return m_local_fs_->NewWritableFile(fname, file_opts, result, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::GetChildren(
-    const std::string &path, const IOOptions &io_opts, std::vector<std::string> *result, IODebugContext *dbg)
-{
-    set_thread_local_env();
-
-    result->clear();
-    IOStatus st;
-    // only meta/delta/cudesc/index dirs will go through obs_connector list
-    if (IsDirContainSstFile(path) || (g_kvstore_rw_meta && IsKvstoreDir(path))) {
-        std::string obs_path = m_object_path_ + GetPostPath(path);
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        // Fetch sst files from obs
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            List *fileList  = GetObsConnector()->listObjectsStat((char *)(obs_path.c_str()), obs_path.c_str());
-            if (list_length(fileList) > 0) {
-                ListCell *fl = nullptr;
-                foreach (fl, fileList) {
-                    SplitInfo *splitinfo = (SplitInfo *)lfirst(fl);
-                    result->push_back(splitinfo->filePath);
-                }
-            }
-        }
-        PG_CATCH();
-        {
-            ResetKVObsTempMemoryContext();
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call obs connector listObjectsStat failed, path=" + obs_path,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-        ResetKVObsTempMemoryContext();
-    } else {
-        // Fetch files from the local directory
-        std::vector<std::string> local_files;
-        st = m_local_fs_->GetChildren(path, io_opts, &local_files, dbg);
-        if (!st.ok()) {
-            ereport("GS_190200230", LOG, (errmodule(MOD_KV_STORE),
-                errmsg("WARNING: [%s] GetChildren: no files exist in this local dir %s", Name(), path.c_str())));
-            return st;
-        }
-        for (auto const& value : local_files) {
-            result->push_back(value);
-        }
-    }
-
-    return IOStatus::OK();
-}
-
-IOStatus ObsFileSystemImpl::DeleteDir(const std::string &fname, const IOOptions &options, IODebugContext *dbg)
-{
-    int ret;
-    if (g_kvstore_rw_meta && IsKvstoreDir(fname)) {
-        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            ret = GetObsConnector()->deleteFile(cloud_file_name.c_str(), 1);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            ResetKVObsTempMemoryContext();
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call deleteFile(OBS) failed");
-        }
-        PG_END_TRY();
-        ResetKVObsTempMemoryContext();
-
-        if (ret == 0) {
-            return IOStatus::OK();
-        } else {
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Delete file on OBS failed");
-        }
-    } else {
-        return m_local_fs_->DeleteDir(fname, options, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::DeleteFile(const std::string &fname, const IOOptions &options, IODebugContext *dbg)
-{
-    set_thread_local_env();
-
-    int ret;
-    if (IsSstFile(fname) || (g_kvstore_rw_meta && IsKvstoreDir(fname))) {
-        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            ret = GetObsConnector()->deleteFile(cloud_file_name.c_str(), 0);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            ResetKVObsTempMemoryContext();
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call deleteFile(OBS) failed, file=" + cloud_file_name,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-        ResetKVObsTempMemoryContext();
-
-        if (m_local_fs_->FileExists(fname, options, dbg).ok()) {
-            if (!m_local_fs_->DeleteFile(fname, options, dbg).ok()) {
-                return IOStatus::OBSIOError("[ObsFileSystemImpl] Delete local file failed");
-            }
-        }
-        if (ret == 0) {
-            return IOStatus::OK();
-        } else {
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Delete file on OBS failed");
-        }
-    } else {
-        return m_local_fs_->DeleteFile(fname, options, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::GetFileSize(
-    const std::string &fname, const IOOptions &options, uint64_t *size, IODebugContext *dbg)
-{
-    set_thread_local_env();
-
-    *size = 0L;
-    if (IsSstFile(fname) || (g_kvstore_rw_meta && IS_KVSTORE_META(fname))) {
-        std::string cloud_file_name = m_object_path_ + GetSubPath(fname);
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            *size = (uint64_t)GetObsConnector()->getFileSize(cloud_file_name.c_str());
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            ResetKVObsTempMemoryContext();
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call getFileSize(OBS) failed, file=" + cloud_file_name,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-        ResetKVObsTempMemoryContext();
-
-        return IOStatus::OK();
-    } else {
-        return m_local_fs_->GetFileSize(fname, options, size, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::GetFileModificationTime(
-    const std::string &fname, const IOOptions &options, uint64_t *time, IODebugContext *dbg)
-{
-    *time = 0;
-    if (IsSstFile(fname)) {
-        if (m_local_fs_->FileExists(fname, options, dbg).ok()) {
-            return m_local_fs_->GetFileModificationTime(fname, options, time, dbg);
-        } else {
-            /*OBSConnector::getLastModifyTime OBS_NOT_IMPLEMENT*/
-            return IOStatus::NotSupported("[ObsFileSystemImpl] GetFileModificationTime is not supported on OBS");
-        }
-    } else {
-        return m_local_fs_->GetFileModificationTime(fname, options, time, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::RenameFile(
-    const std::string &src_name, const std::string &target_name, const IOOptions &options, IODebugContext *dbg)
-{
-    set_thread_local_env();
-
-    if (IsSstFile(src_name)) {
-        std::string src_obs_path = m_object_path_ + GetSubPath(src_name);
-        std::string target_obs_path = m_object_path_ + GetSubPath(target_name);
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        int ret = 0;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            ret = GetObsConnector()->rename(src_obs_path.c_str(), target_obs_path.c_str());
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            ResetKVObsTempMemoryContext();
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] Call rename(OBS) failed, src=" + src_obs_path +
-                                         ", dst=" + target_obs_path,
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-        ResetKVObsTempMemoryContext();
-
-        if (ret != 0) {
-            return IOStatus::OBSIOError("[ObsFileSystemImpl] RenameFile failed on OBS");
-        }
-        return IOStatus::OK();
-    } else {
-        return m_local_fs_->RenameFile(src_name, target_name, options, dbg);
-    }
-}
-
-IOStatus ObsFileSystemImpl::LinkFile(
-    const std::string &src_name, const std::string &target_name, const IOOptions &options, IODebugContext *dbg)
-{
-    // temparily not support link files on obs
-    return IOStatus::NotSupported("[ObsFileSystemImpl] LinkFile is not supported for ObsFileSystem");
-}
-
-IOStatus ObsFileSystemImpl::LockFile(
-    const std::string &f, const IOOptions &options, FileLock **lock, IODebugContext *dbg)
-{
-    // temparily not support lock files on obs
-    *lock = nullptr;
-    return IOStatus::OK();
-}
-
-IOStatus ObsFileSystemImpl::UnlockFile(FileLock *l, const IOOptions &options, IODebugContext *dbg)
-{
-    return IOStatus::OK();
-}
-
-}  // namespace ROCKSDB_NAMESPACE
-
-
-
-
-
-
-
-obs_fs_random_access_file.cpp：
-// Copyright (c) 2024 Huawei
-//
-#include "rocksdb/env.h"
-#include "rocksdb/status.h"
-#include "rocksdb/utilities/object_registry.h"
-#include "rocksdb/utilities/options_type.h"
-#include "access/rocksdb/obsfilesystem/obs_fs_random_access_file.h"
-#include "../../../access/dfs/orc/OrcObsFile.h"
-
-namespace ROCKSDB_NAMESPACE {
-
-ObsRandomAccessFileImpl::ObsRandomAccessFileImpl(ObsFileSystemImpl *obs_fs, const std::string &local_fname,
-    const std::string &cloud_fname, const FileOptions &file_opts)
-    : m_obs_fs(obs_fs), m_shared_ctx_(obs_fs->m_shared_ctx), cloud_fname_(cloud_fname)
-{
-    AutoContextSwitch contextSwitcher(m_shared_ctx_);
-    m_handler = CreateObsReadWriteHandlerForQuery(m_obs_fs->m_obs_opt);
-    m_reader_state = (dfs::reader::ReaderState *)MemoryContextAlloc(m_shared_ctx_, sizeof(dfs::reader::ReaderState));
-    auto *scanState = (ScanState *)MemoryContextAlloc(m_shared_ctx_, sizeof(ScanState));
-    scanState->ss_currentRelation = (Relation)MemoryContextAlloc(m_shared_ctx_, sizeof(RelationData));
-    auto *split = (SplitInfo *)MemoryContextAlloc(m_shared_ctx_, sizeof(SplitInfo));
-    m_reader_state->scanstate = scanState;
-    m_reader_state->currentSplit = split;
-    m_reader_state->currentSplit->eTag = nullptr;
-    m_reader_state->currentFileSize = FILE_SIZE_UNKNOWN;
-    m_reader_state->currentSplit->filePath = const_cast<char *>(cloud_fname_.c_str());
-}
-
-ObsRandomAccessFileImpl::~ObsRandomAccessFileImpl()
-{
-    m_perThreadInStream.clear();
-    DestroyObsReadWriteHandler(m_handler, false);
-    if (m_reader_state) {
-        pfree_ext(m_reader_state->currentSplit);
-        pfree_ext(m_reader_state->scanstate->ss_currentRelation);
-        pfree_ext(m_reader_state->scanstate);
-        pfree_ext(m_reader_state);
-    }
-}
-
-void set_thread_local_env();
-
-IOStatus ObsRandomAccessFileImpl::GetReadStream(dfs::GSInputStream *&inStream, const IOOptions &opts) const
-{
-    set_thread_local_env();
-    DFS_UNIQUE_PTR<dfs::GSInputStream> in_stream_ptr = nullptr;
-    std::unique_lock<std::mutex> lock(m_mutex);
-    ThreadId cur_tid = pthread_self();
-    int saveInterruptHoldoffCount = InterruptHoldoffCount;
-    if (m_perThreadInStream.find(cur_tid) == m_perThreadInStream.end()) {
-        // release lock
-        lock.unlock();
-        // create
-        PG_TRY();
-        {
-            Assert(AIO_SCHEDULER_PROVISIONED);
-            dfs::VFileInputStream *inputstream = nullptr;
-            inputstream = new dfs::VFileInputStream(m_reader_state, true);
-            inputstream->Init(InvalidOid, cloud_fname_.c_str(), m_reader_state->currentFileSize,
-                m_obs_fs->m_disk_cache_, true, m_handler, RelFileNode{}, 
-                InvalidFileId, 0, true, nullptr, opts.disk_cache_priority);
-            in_stream_ptr = DFS_UNIQUE_PTR<dfs::GSInputStream>(inputstream);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsRandomAccessFileImpl::Read] GSInputStream failed, file " + cloud_fname_, GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        lock.lock();
-        m_perThreadInStream[cur_tid] = std::move(in_stream_ptr);
-        inStream = m_perThreadInStream[cur_tid].get();
-    } else {
-        // use it directly
-        inStream =  m_perThreadInStream[cur_tid].get();
-    }
-
-    return IOStatus::OK();
-}
-
-IOStatus ObsRandomAccessFileImpl::Read(
-    uint64_t offset, size_t n, const IOOptions &opts, Slice *result, char *scratch, IODebugContext *dbg) const
-{
-    dfs::GSInputStream *inStream = nullptr;
-    IOStatus status = GetReadStream(inStream, opts);
-    if (status != IOStatus::OK()) {
-        return status;
-    }
-
-    new_ereport("GS_103202995", DEBUG2, (errmodule(MOD_HSTORE), errcode(ERRCODE_SUCCESSFUL_COMPLETION),
-        errmsg("ObsRandomAccessFileImpl:read obs offset:%lu, length:%lu bytes on file %s", offset, n, cloud_fname_.c_str())));
-    int saveInterruptHoldoffCount = InterruptHoldoffCount;
-    Assert(inStream);
-    int64_t read_size = 0;
-    PG_TRY();
-    {
-        NO_PRINT_ERROR_LOG();
-        read_size = inStream->readRetSize(scratch, (uint64_t)n, offset, true, CLOSE_VERSION_CHECK);
-    }
-    PG_CATCH();
-    {
-        InterruptHoldoffCount = saveInterruptHoldoffCount;
-        return IOStatus::OBSIOError("[ObsRandomAccessFileImpl::Read] readRetSize failed, file " + cloud_fname_ +
-                                     " offset " + std::to_string(offset) + " length " + std::to_string(n),
-                                    GetExceptionMsg());
-    }
-    PG_END_TRY();
-
-    *result = Slice(scratch, (uint64_t)Min((int64_t)n, read_size));
-    return IOStatus::OK();
-}
-
-IOStatus ObsRandomAccessFileImpl::MultiRead(
-    FSReadRequest *reqs, size_t num_reqs, const IOOptions &options, IODebugContext *dbg)
-{
-    return IOStatus::NotSupported("[ObsRandomAccessFileImpl] MultiRead is not supported");
-}
-
-IOStatus ObsRandomAccessFileImpl::Prefetch(uint64_t offset, size_t n, const IOOptions &opts, IODebugContext *dbg)
-{
-    return IOStatus::NotSupported("[ObsRandomAccessFileImpl] Prefetch is not supported");
-}
-
-size_t ObsRandomAccessFileImpl::GetUniqueId(char *id, size_t max_size) const
-{
-    return 0;
-}
-
-}  // namespace ROCKSDB_NAMESPACE
-
-
-
-
-
-
-
-obs_fs_sequential_access_file.cpp：
-#include "rocksdb/env.h"
-#include "rocksdb/status.h"
-#include "rocksdb/utilities/object_registry.h"
-#include "rocksdb/utilities/options_type.h"
-#include "access/rocksdb/obsfilesystem/obs_fs_sequential_file.h"
-#include "../../../access/dfs/orc/OrcObsFile.h"
-
-namespace ROCKSDB_NAMESPACE {
-ObsSequentialFileImpl::ObsSequentialFileImpl(
-    ObsFileSystemImpl *fs, const std::string &local_fname, const std::string &cloud_fname, const FileOptions &file_opts)
-    : m_obs_fs(fs), m_shared_ctx_(fs->m_shared_ctx), cloud_fname_(cloud_fname)
-{
-    AutoContextSwitch contextSwitcher(m_shared_ctx_);
-    m_handler = CreateObsReadWriteHandlerForQuery(m_obs_fs->m_obs_opt);
-    m_reader_state = (dfs::reader::ReaderState *)MemoryContextAlloc(m_shared_ctx_, sizeof(dfs::reader::ReaderState));
-    auto *scanState = (ScanState *)MemoryContextAlloc(m_shared_ctx_, sizeof(ScanState));
-    auto *split = (SplitInfo *)MemoryContextAlloc(m_shared_ctx_, sizeof(SplitInfo));
-    m_reader_state->scanstate = scanState;
-    m_reader_state->currentSplit = split;
-    m_reader_state->currentSplit->eTag = nullptr;
-    m_reader_state->currentFileSize = FILE_SIZE_UNKNOWN;
-    m_reader_state->currentSplit->filePath = const_cast<char *>(cloud_fname_.c_str());
-    Assert(AIO_SCHEDULER_PROVISIONED);
-    dfs::VFileInputStream *inputstream = nullptr;
-    bool meetException = false;
-
-    try {
-        inputstream = new dfs::VFileInputStream(m_reader_state);
-    } catch(...) {
-        meetException = true;
-    }
-
-    if (!inputstream || meetException) {
-        ereport("GS_190200234", ERROR, (errcode(MOD_KV_STORE),
-            errmsg("ERROR: Something abnormal happened in new VFileInputStream for file %s", cloud_fname_.c_str())));
-    }
-    inputstream->Init(InvalidOid, cloud_fname_.c_str(), m_reader_state->currentFileSize,
-        m_obs_fs->m_disk_cache_, true, m_handler, RelFileNode{}, InvalidFileId, 0, true);
-    m_in_stream = DFS_UNIQUE_PTR<dfs::GSInputStream>(inputstream);
-}
-
-ObsSequentialFileImpl::~ObsSequentialFileImpl()
-{
-    DestroyObsReadWriteHandler(m_handler, false);
-    if (m_reader_state) {
-        pfree_ext(m_reader_state->currentSplit);
-        pfree_ext(m_reader_state->scanstate);
-        pfree_ext(m_reader_state);
-    }
-}
-
-void set_thread_local_env();
-
-IOStatus ObsSequentialFileImpl::Read(size_t n, const IOOptions &opts, Slice *result, char *scratch, IODebugContext *)
-{
-    set_thread_local_env();
-    int64_t read_size = 0;
-    int saveInterruptHoldoffCount = InterruptHoldoffCount;
-    PG_TRY();
-    {
-        NO_PRINT_ERROR_LOG();
-        read_size = m_in_stream->readRetSize(scratch, (uint64_t)n, 0, true, CLOSE_VERSION_CHECK);
-    }
-    PG_CATCH();
-    {
-        InterruptHoldoffCount = saveInterruptHoldoffCount;
-        return IOStatus::OBSIOError("[ObsSequentialFileImpl::Read] VFileInputStream readRetSize failed, file " +
-                                     cloud_fname_ + " length " + std::to_string(n),
-                                    GetExceptionMsg());
-    }
-    PG_END_TRY();
-
-    *result = Slice(scratch, (uint64_t)read_size);
-    return IOStatus::OK();
-}
-
-IOStatus ObsSequentialFileImpl::PositionedRead(
-    uint64_t offset, size_t n, const IOOptions &, Slice *result, char *scratch, IODebugContext *)
-{
-    return IOStatus::NotSupported("[ObsSequentialFileImpl] PositionedRead is not supported");
-}
-
-IOStatus ObsSequentialFileImpl::Skip(uint64_t n)
-{
-    return IOStatus::NotSupported("[ObsSequentialFileImpl] Skip is not supported");
-}
-
-IOStatus ObsSequentialFileImpl::InvalidateCache(size_t offset, size_t length)
-{
-    return IOStatus::NotSupported("[ObsSequentialFileImpl] InvalidateCache is not supported");
-}
-
-}  // namespace ROCKSDB_NAMESPACE
-
-
-
-
-
-
-
-
-
-
-obs_fs_writable_file.cpp：
-#include "access/obs/obs_am.h"
-#include "access/rocksdb/obsfilesystem/obs_fs_writable_file.h"
-#include "../../../storage/dfs/obs/obs_connector.h"
-#include "../../../access/dfs/orc/OrcObsFile.h"
-#include "utils/error/elog_exception.h"
-
-namespace ROCKSDB_NAMESPACE {
-ObsWritableFileImpl::ObsWritableFileImpl(
-    ObsFileSystemImpl *fs, const std::string &local_fname, const std::string &cloud_fname, const FileOptions &file_opts)
-    : m_obs_fs(fs), m_shared_ctx_(fs->m_shared_ctx), local_fname_(local_fname), cloud_fname_(cloud_fname)
-{
-    IODebugContext *dbg = nullptr;
-    local_fs_ = m_obs_fs->GetLocalFileSystem();
-    m_use_filecache = false;
-    if (m_use_filecache) {
-        status_ = local_fs_->NewWritableFile(local_fname_, file_opts, &local_file_, dbg);
-    } else {
-        AutoContextSwitch contextSwitcher(m_shared_ctx_);
-        m_handler = CreateObsReadWriteHandlerForQuery(m_obs_fs->m_obs_opt);
-        m_writer_state = (dfs::writer::WriterState*)MemoryContextAllocZero(m_shared_ctx_, sizeof(dfs::writer::WriterState));
-        m_writer_state->fileMaxSize = MAX_FILE_SIZE;
-        Assert(AIO_SCHEDULER_PROVISIONED);
-        dfs::VFileOutputStream *outputstream = nullptr;
-        bool meetException = false;
-        try {
-            outputstream = new dfs::VFileOutputStream(m_writer_state);
-        } catch (...) {
-            meetException = true;
-        }
-
-        if (!outputstream || meetException) {
-            ereport("GS_190200240", ERROR, (errcode(MOD_KV_STORE),
-                errmsg("ERROR: Something abnormal happened in new VFileOutputStream for file %s", cloud_fname_.c_str())));
-        }
-        outputstream->Init(InvalidOid, cloud_fname_.c_str(), true, aio::NO_WRITE, true, nullptr, m_handler);
-        m_out_stream = DFS_UNIQUE_PTR<dfs::GSOutputStream>(outputstream);
-    }
-}
-
-ObsWritableFileImpl::~ObsWritableFileImpl()
-{
-    Assert(local_file_ == nullptr && m_out_stream == nullptr);
-    if (!m_use_filecache) {
-        DestroyObsReadWriteHandler(m_handler, false);
-        if (m_writer_state != nullptr) {
-            pfree_ext(m_writer_state);
-        }
-    }
-}
-
-IOStatus ObsWritableFileImpl::Append(const Slice &data, const IOOptions &opts, IODebugContext *dbg)
-{
-    if (m_use_filecache) {
-        return local_file_->Append(data, opts, dbg);
-    } else {
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            m_out_stream->Write(data.data(), data.size());
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsWritableFileImpl::Append] VFileOutputStream of file " + cloud_fname_ +
-                                         " Write failed",
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        file_size_ += data.size();
-        return IOStatus::OK();
-    }
-}
-
-IOStatus ObsWritableFileImpl::PositionedAppend(
-    const Slice &data, uint64_t offset, const IOOptions &opts, IODebugContext *dbg)
-{
-    if (m_use_filecache) {
-        return local_file_->PositionedAppend(data, offset, opts, dbg);
-    } else {
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            m_out_stream->Write(data.data(), data.size());
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsWritableFileImpl::PositionedAppend] VFileOutputStream of file " +
-                                         cloud_fname_ + " Write offset " + std::to_string(offset) + " failed",
-                                        GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        file_size_ += data.size();
-        return IOStatus::OK();
-    }
-}
-
-IOStatus ObsWritableFileImpl::Truncate(uint64_t size, const IOOptions &opts, IODebugContext *dbg)
-{
-    if (local_file_ != nullptr) {
-        IOStatus status = local_file_->Truncate(size, opts, dbg);
-        if (!status.ok()) {
-            return status;
-        }
-    }
-
-    if (m_handler != nullptr) {
-        char *bucket = nullptr;
-        char *prefix = nullptr;
-        int saveInterruptHoldoffCount = InterruptHoldoffCount;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            FetchUrlPropertiesForQuery(cloud_fname_.c_str(), &bucket, &prefix);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsWritableFileImpl::Truncate] " + cloud_fname_ + " FetchUrlPropertiesForQuery failed", GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        m_handler->m_option.bucket_options.bucket_name = bucket;
-        m_handler->m_object_info.key = prefix;
-        size_t ret = 0;
-        PG_TRY();
-        {
-            NO_PRINT_ERROR_LOG();
-            Assert(AIO_SCHEDULER_PROVISIONED);
-            ret = aio::ObsFileSystem::TruncateFile(m_handler, m_handler->m_object_info.key, size, ERROR);
-        }
-        PG_CATCH();
-        {
-            InterruptHoldoffCount = saveInterruptHoldoffCount;
-            return IOStatus::OBSIOError("[ObsWritableFileImpl::Truncate] Call TruncateFile or TruncateObsFile " + cloud_fname_ + " failed", GetExceptionMsg());
-        }
-        PG_END_TRY();
-
-        pfree_ext(bucket);
-        pfree_ext(prefix);
-        if (unlikely(ret != 0 && size > 0)) {
-            if (g_mainExceptionRecursionDepth > 4) {
-                ereport("GS_190040002", WARNING, (errcode(MOD_KV_STORE), errmsg("WARNING: Something abnormal happened in ObsWritableFileImpl Truncate for file %s", cloud_fname_.c_str())));
-            } else {
-                return IOStatus::OBSIOError("[ObsWritableFileImpl] Truncate " + cloud_fname_ + " failed");
-            }
-        }
-    }
-    return IOStatus::OK();
-}
-IOStatus ObsWritableFileImpl::Close(const IOOptions &opts, IODebugContext *dbg)
-{
-    if (local_file_ == nullptr && m_out_stream == nullptr) {  // already closed
-        return status_;
-    }
-    assert(status_.ok());
-
-    if (m_use_filecache) {
-        // close local file
-        IOStatus status = local_file_->Close(opts, dbg);
-        local_file_.reset();
-        // todo: upload local file to obs
-        return status;
-    } else {
-        m_out_stream->Close();
-        m_out_stream.reset();
-        return IOStatus::OK();
-    }
-}
-
-// Sync a file to stable storage
-IOStatus ObsWritableFileImpl::Sync(const IOOptions &opts, IODebugContext *dbg)
-{
-    if (local_file_ == nullptr) {
-        return status_;
-    }
-    assert(status_.ok());
-    if (m_use_filecache) {
-        // sync local file
-        return local_file_->Sync(opts, dbg);
-    } 
-    return IOStatus::OK();
-}
-
-}  // namespace ROCKSDB_NAMESPACE
-
-
-
-
-
-
-
-
-
-
-
-
+*** /ssd2/wx1485003/projects1/build/regress/expected/clsm_prepare.out.smartmatch	2026-11-02 17:32:15.490938311 +0800
+--- /ssd2/wx1485003/projects1/build/regress/results/clsm_prepare.out	2026-11-02 17:32:15.080930596 +0800
+***************
+*** 13,17 ****
+      secret_access_key = 'ZHaNKtMSORxX1fbACpW8H4WLR5DdgaB7wEjYeJ9H',
+      storepath='/serverless-llt/obsview/lsm_check/wx1485003/rhel_10_90_45_56/cu_obs_tbs/'
+  );
+  update pgxc_node set nodeis_central = true where node_name = 'coordinator1';
+! CREATE NODE GROUP write_group WITH(datanode1, datanode2) vcgroup;
+\ No newline at end of file
+--- 13,18 ----
+      secret_access_key = 'ZHaNKtMSORxX1fbACpW8H4WLR5DdgaB7wEjYeJ9H',
+      storepath='/serverless-llt/obsview/lsm_check/wx1485003/rhel_10_90_45_56/cu_obs_tbs/'
+  );
++ ERROR:  Fail to head OBS object in node:coordinator1 with error code: HttpErrorForbidden . Error details: 
+  update pgxc_node set nodeis_central = true where node_name = 'coordinator1';
+! CREATE NODE GROUP write_group WITH(datanode1, datanode2) vcgroup;
+
+==================================================================================
+
+*** /ssd2/wx1485003/projects1/gaussdb/Code/src/test/regress/expected/clsm_alter_option.out	2026-11-02 16:30:02.241690716 +0800
+--- /ssd2/wx1485003/projects1/build/regress/results/clsm_alter_option.out	2026-11-02 17:32:16.574958708 +0800
+***************
+*** 2,176 ****
+  CREATE TABLE test1(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test1_pkey" for table "test1"
+  INSERT INTO test1 VALUES(1, 1);
+  SELECT * FROM test1;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test1 SET(CLSM_MODE="ALL");
+! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test1_pkey" for table "test1"
+! CONTEXT:  SQL statement "ALTER TABLE public.test1 ADD PRIMARY KEY (a)"
+  SELECT * FROM test1;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  DROP TABLE test1;
+  --alter clsm_mode from none to all
+  CREATE TABLE test2(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test2_pkey" for table "test2"
+  INSERT INTO test2 VALUES(1, 1);
+  SELECT * FROM test2;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test2 SET(CLSM_MODE="ALL");
+! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test2_pkey" for table "test2"
+! CONTEXT:  SQL statement "ALTER TABLE public.test2 ADD PRIMARY KEY (a)"
+  SELECT * FROM test2;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  DROP TABLE test2;
+  -- Replicate to all
+  CREATE TABLE test2(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, colversion=3.0)
+  DISTRIBUTE BY replication TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test2_pkey" for table "test2"
+  INSERT INTO test2 VALUES(1, 1);
+  SELECT * FROM test2;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test2 SET(CLSM_MODE="ALL");
+! ERROR:  LSM engine only support hash or round-robin table.
+  SELECT * FROM test2;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  DROP TABLE test2;
+  --ALL to OFF
+  CREATE TABLE test3(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=ALL, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test3_pkey" for table "test3"
+  INSERT INTO test3 VALUES(1, 1);
+  SELECT * FROM test3;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test3 SET(CLSM_MODE="OFF");
+! ERROR:  invalid clsm_mode change from "all" to "off"
+  SELECT * FROM test3;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  DROP TABLE test3;
+  --OFF to OFF
+  CREATE TABLE test4(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test4_pkey" for table "test4"
+  INSERT INTO test4 VALUES(1, 1);
+  SELECT * FROM test4;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test4 SET(CLSM_MODE="OFF");
+  SELECT * FROM test4;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  DROP TABLE test4;
+  --invalid test
+  CREATE TABLE test5(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test5_pkey" for table "test5"
+  INSERT INTO test5 VALUES(1, 1);
+  SELECT * FROM test5;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test5 SET(CLSM_MODE="sdas");
+! ERROR:  Invalid string for "CLSM_MODE" option
+! DETAIL:  Valid strings are "off", "all".
+  ALTER TABLE test5 SET(CLSM_MODE="PK");
+! ERROR:  Invalid string for "CLSM_MODE" option
+! DETAIL:  Valid strings are "off", "all".
+  DROP TABLE test5;
+  --alter without primary key
+  CREATE TABLE test6(a int, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+  INSERT INTO test6 VALUES(1, 1);
+  SELECT * FROM test6;
+!  a | b 
+! ---+---
+!  1 | 1
+! (1 row)
+! 
+  ALTER TABLE test6 SET(CLSM_MODE="ALL");
+! NOTICE:  table "public.test6" has no primary key
+  alter table test6 add constraint pkey_test6 primary key(a);
+! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "pkey_test6" for table "test6"
+  select c.relname, t.spcname from pg_class c, pg_tablespace t where c.relname like '%pkey_test6%' and c.reltablespace = t.oid;
+!   relname   |  spcname   
+! ------------+------------
+!  pkey_test6 | cu_obs_tbs
+! (1 row)
+  
+  INSERT INTO test6 VALUES(2, 2);
+  alter table test6 drop constraint pkey_test6;
+  DROP TABLE test6;
+  -- BUG2026080602317: ALTER TABLE SET (clsm_mode=all) should update pgxc_class.options
+  CREATE TABLE test7(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! NOTICE:  CREATE TABLE / PRIMARY KEY will create implicit index "test7_pkey" for table "test7"
+  -- before alter: options should be NULL
+  SELECT c.relname, x.options FROM pg_class c
+  JOIN pgxc_class x ON x.pcrelid = c.oid
+  WHERE c.relname = 'test7';
+   relname | options 
+  ---------+---------
+!  test7   | 
+! (1 row)
+  
+  ALTER TABLE test7 SET(CLSM_MODE="ALL");
+! NOTICE:  ALTER TABLE / ADD PRIMARY KEY will create implicit index "test7_pkey" for table "test7"
+! CONTEXT:  SQL statement "ALTER TABLE public.test7 ADD PRIMARY KEY (a)"
+  -- after alter: options should be 'L', not NULL
+  SELECT c.relname, x.options FROM pg_class c
+  JOIN pgxc_class x ON x.pcrelid = c.oid
+  WHERE c.relname = 'test7';
+   relname | options 
+  ---------+---------
+!  test7   | L
+! (1 row)
+  
+  DROP TABLE test7;
+--- 2,179 ----
+  CREATE TABLE test1(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test1 VALUES(1, 1);
++ ERROR:  relation "test1" does not exist
++ LINE 1: INSERT INTO test1 VALUES(1, 1);
++                     ^
+  SELECT * FROM test1;
+! ERROR:  relation "test1" does not exist
+! LINE 1: SELECT * FROM test1;
+!                       ^
+  ALTER TABLE test1 SET(CLSM_MODE="ALL");
+! ERROR:  relation "test1" does not exist
+  SELECT * FROM test1;
+! ERROR:  relation "test1" does not exist
+! LINE 1: SELECT * FROM test1;
+!                       ^
+  DROP TABLE test1;
++ ERROR:  table "test1" does not exist
+  --alter clsm_mode from none to all
+  CREATE TABLE test2(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test2 VALUES(1, 1);
++ ERROR:  relation "test2" does not exist
++ LINE 1: INSERT INTO test2 VALUES(1, 1);
++                     ^
+  SELECT * FROM test2;
+! ERROR:  relation "test2" does not exist
+! LINE 1: SELECT * FROM test2;
+!                       ^
+  ALTER TABLE test2 SET(CLSM_MODE="ALL");
+! ERROR:  relation "test2" does not exist
+  SELECT * FROM test2;
+! ERROR:  relation "test2" does not exist
+! LINE 1: SELECT * FROM test2;
+!                       ^
+  DROP TABLE test2;
++ ERROR:  table "test2" does not exist
+  -- Replicate to all
+  CREATE TABLE test2(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, colversion=3.0)
+  DISTRIBUTE BY replication TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test2 VALUES(1, 1);
++ ERROR:  relation "test2" does not exist
++ LINE 1: INSERT INTO test2 VALUES(1, 1);
++                     ^
+  SELECT * FROM test2;
+! ERROR:  relation "test2" does not exist
+! LINE 1: SELECT * FROM test2;
+!                       ^
+  ALTER TABLE test2 SET(CLSM_MODE="ALL");
+! ERROR:  relation "test2" does not exist
+  SELECT * FROM test2;
+! ERROR:  relation "test2" does not exist
+! LINE 1: SELECT * FROM test2;
+!                       ^
+  DROP TABLE test2;
++ ERROR:  table "test2" does not exist
+  --ALL to OFF
+  CREATE TABLE test3(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=ALL, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test3 VALUES(1, 1);
++ ERROR:  relation "test3" does not exist
++ LINE 1: INSERT INTO test3 VALUES(1, 1);
++                     ^
+  SELECT * FROM test3;
+! ERROR:  relation "test3" does not exist
+! LINE 1: SELECT * FROM test3;
+!                       ^
+  ALTER TABLE test3 SET(CLSM_MODE="OFF");
+! ERROR:  relation "test3" does not exist
+  SELECT * FROM test3;
+! ERROR:  relation "test3" does not exist
+! LINE 1: SELECT * FROM test3;
+!                       ^
+  DROP TABLE test3;
++ ERROR:  table "test3" does not exist
+  --OFF to OFF
+  CREATE TABLE test4(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test4 VALUES(1, 1);
++ ERROR:  relation "test4" does not exist
++ LINE 1: INSERT INTO test4 VALUES(1, 1);
++                     ^
+  SELECT * FROM test4;
+! ERROR:  relation "test4" does not exist
+! LINE 1: SELECT * FROM test4;
+!                       ^
+  ALTER TABLE test4 SET(CLSM_MODE="OFF");
++ ERROR:  relation "test4" does not exist
+  SELECT * FROM test4;
+! ERROR:  relation "test4" does not exist
+! LINE 1: SELECT * FROM test4;
+!                       ^
+  DROP TABLE test4;
++ ERROR:  table "test4" does not exist
+  --invalid test
+  CREATE TABLE test5(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test5 VALUES(1, 1);
++ ERROR:  relation "test5" does not exist
++ LINE 1: INSERT INTO test5 VALUES(1, 1);
++                     ^
+  SELECT * FROM test5;
+! ERROR:  relation "test5" does not exist
+! LINE 1: SELECT * FROM test5;
+!                       ^
+  ALTER TABLE test5 SET(CLSM_MODE="sdas");
+! ERROR:  relation "test5" does not exist
+  ALTER TABLE test5 SET(CLSM_MODE="PK");
+! ERROR:  relation "test5" does not exist
+  DROP TABLE test5;
++ ERROR:  table "test5" does not exist
+  --alter without primary key
+  CREATE TABLE test6(a int, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
++ ERROR:  tablespace "cu_obs_tbs" does not exist
+  INSERT INTO test6 VALUES(1, 1);
++ ERROR:  relation "test6" does not exist
++ LINE 1: INSERT INTO test6 VALUES(1, 1);
++                     ^
+  SELECT * FROM test6;
+! ERROR:  relation "test6" does not exist
+! LINE 1: SELECT * FROM test6;
+!                       ^
+  ALTER TABLE test6 SET(CLSM_MODE="ALL");
+! ERROR:  relation "test6" does not exist
+  alter table test6 add constraint pkey_test6 primary key(a);
+! ERROR:  relation "test6" does not exist
+  select c.relname, t.spcname from pg_class c, pg_tablespace t where c.relname like '%pkey_test6%' and c.reltablespace = t.oid;
+!  relname | spcname 
+! ---------+---------
+! (0 rows)
+  
+  INSERT INTO test6 VALUES(2, 2);
++ ERROR:  relation "test6" does not exist
++ LINE 1: INSERT INTO test6 VALUES(2, 2);
++                     ^
+  alter table test6 drop constraint pkey_test6;
++ ERROR:  relation "test6" does not exist
+  DROP TABLE test6;
++ ERROR:  table "test6" does not exist
+  -- BUG2026080602317: ALTER TABLE SET (clsm_mode=all) should update pgxc_class.options
+  CREATE TABLE test7(a int primary key, b int)
+  WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+  DISTRIBUTE BY HASH(a) TO GROUP write_group;
+! ERROR:  tablespace "cu_obs_tbs" does not exist
+  -- before alter: options should be NULL
+  SELECT c.relname, x.options FROM pg_class c
+  JOIN pgxc_class x ON x.pcrelid = c.oid
+  WHERE c.relname = 'test7';
+   relname | options 
+  ---------+---------
+! (0 rows)
+  
+  ALTER TABLE test7 SET(CLSM_MODE="ALL");
+! ERROR:  relation "test7" does not exist
+  -- after alter: options should be 'L', not NULL
+  SELECT c.relname, x.options FROM pg_class c
+  JOIN pgxc_class x ON x.pcrelid = c.oid
+  WHERE c.relname = 'test7';
+   relname | options 
+  ---------+---------
+! (0 rows)
+  
+  DROP TABLE test7;
++ ERROR:  table "test7" does not exist
+
+==================================================================================
 
