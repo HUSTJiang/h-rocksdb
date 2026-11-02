@@ -28,8 +28,13 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   }
   ts_size_ = ucmp_->timestamp_size();
 
+  const auto& options = db_impl_->immutable_db_options();
+  const bool cf_cleanup = index_path && ts_size_ == 0 &&
+      ((cfh->GetName() == "index" && options.enable_index_cf_acceleration) ||
+       (cfh->GetName() == "cudesc" && options.enable_cudesc_cf_acceleration));
   iter_ = db_impl_->NewInternalIterator(*read_options, &arena_,
-                                        kMaxSequenceNumber, cfh);
+                                        kMaxSequenceNumber, cfh, false,
+                                        cf_cleanup);
 }
 
 AllVersionsIteratorImplBase::~AllVersionsIteratorImplBase() {
@@ -54,9 +59,10 @@ void AllVersionsIteratorImplBase::SeekToFirst() {
   ClearBeforeSeek();
 
   if (iterate_lower_bound_) {
-    InternalKey ikey;
-    ikey.SetMinPossibleForUserKey(*iterate_lower_bound_);
-    iter_->Seek(ikey.Encode());
+    IterKey ikey;
+    ikey.SetInternalKey(*iterate_lower_bound_, kMaxSequenceNumber,
+                        kValueTypeForSeek);
+    iter_->Seek(ikey.GetInternalKey());
   } else {
     iter_->SeekToFirst();
   }
@@ -243,8 +249,9 @@ bool AllVersionsIteratorForDelta::LookupVersion(
     *csn = cached_terminal_csn_;
     return true;
   }
-  for (const auto& span : version_spans_) {
-    if (span.valid && sequence >= span.first && sequence <= span.last) {
+  for (size_t i = 0; i < version_span_count_; ++i) {
+    const auto& span = version_spans_[i];
+    if (sequence >= span.first && sequence <= span.last) {
       *csn = span.csn;
       return true;
     }
@@ -264,8 +271,8 @@ void AllVersionsIteratorForDelta::RememberVersion(SequenceNumber sequence,
   cached_terminal_sequence_ = sequence;
   cached_terminal_csn_ = csn;
   cached_terminal_csn_valid_ = true;
-  for (auto& span : version_spans_) {
-    if (!span.valid) continue;
+  for (size_t i = 0; i < version_span_count_; ++i) {
+    auto& span = version_spans_[i];
     const bool new_starts_near =
         span_first <= span.last ||
         (span.last != kMaxSequenceNumber && span_first == span.last + 1);
@@ -280,8 +287,8 @@ void AllVersionsIteratorForDelta::RememberVersion(SequenceNumber sequence,
       return;
     }
   }
-  version_spans_[next_version_span_] = {span_first, span_last, csn, publish_id,
-                                        true};
+  version_spans_[next_version_span_] = {span_first, span_last, csn, publish_id};
+  version_span_count_ = std::min(version_span_count_ + 1, version_spans_.size());
   next_version_span_ = (next_version_span_ + 1) % version_spans_.size();
 }
 

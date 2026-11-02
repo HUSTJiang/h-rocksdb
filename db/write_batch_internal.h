@@ -169,6 +169,13 @@ class WriteBatchInternal {
 
   static Slice Contents(const WriteBatch* batch) { return Slice(batch->rep_); }
 
+  // If batch contains exactly one Put, optionally preceded by the transaction
+  // initialization Noop, return its CF/key/value without iterating handlers.
+  static Status GetSinglePutRecord(const WriteBatch* batch,
+                                  bool allow_initial_noop,
+                                  uint32_t* column_family, Slice* key,
+                                  Slice* value, bool* is_single_put);
+
   static size_t ByteSize(const WriteBatch* batch) { return batch->rep_.size(); }
 
   static Status SetContents(WriteBatch* batch, const Slice& contents);

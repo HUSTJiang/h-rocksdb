@@ -1209,7 +1209,13 @@ uint64_t ColumnFamilyData::GetLiveSstFilesSize() const {
 MemTable* ColumnFamilyData::ConstructNewMemtable(
     const MutableCFOptions& mutable_cf_options, SequenceNumber earliest_seq) {
   return new MemTable(internal_comparator_, ioptions_, mutable_cf_options,
-                      write_buffer_manager_, earliest_seq, id_);
+                      write_buffer_manager_, earliest_seq, id_,
+                      (GetName() == "index" &&
+                       ioptions_.enable_index_cf_acceleration) ||
+                      (GetName() == "cudesc" &&
+                       ioptions_.enable_cudesc_cf_acceleration) ||
+                      (GetName() == "delta" &&
+                       ioptions_.enable_delta_cf_acceleration));
 }
 
 void ColumnFamilyData::CreateNewMemtable(

@@ -82,11 +82,10 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
 
  protected:
   struct VersionSpan {
-    SequenceNumber first = 0;
-    SequenceNumber last = 0;
-    CommitSequenceNumber csn = kInvalidCsn;
-    uint64_t publish_id = 0;
-    bool valid = false;
+    SequenceNumber first;
+    SequenceNumber last;
+    CommitSequenceNumber csn;
+    uint64_t publish_id;
   };
   void FindValid() override;
   void FindValidBaseline();
@@ -117,7 +116,10 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
   bool cached_terminal_csn_valid_ = false;
   // Bounded shared descriptions for observed terminal sequence spans. This
   // remains iterator-local and never records in-flight transaction state.
-  std::array<VersionSpan, 8> version_spans_{};
+  // Only [0, version_span_count_) has been initialized. Empty uniqueness
+  // probes do not need to clear the entire cache on every construction.
+  std::array<VersionSpan, 8> version_spans_;
+  size_t version_span_count_ = 0;
   size_t next_version_span_ = 0;
 
 };

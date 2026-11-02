@@ -66,6 +66,7 @@
 #include "db/merge_context.h"
 #include "db/snapshot_impl.h"
 #include "db/trim_history_scheduler.h"
+#include "db/version_set.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/write_batch_internal.h"
 #include "monitoring/perf_context_imp.h"
@@ -194,6 +195,33 @@ struct BatchContentClassifier : public WriteBatch::Handler {
     return Status::OK();
   }
 };
+
+// Decode only the two Put record encodings used by a single-record batch.
+// Callers fall back to Iterate() for every other record type.
+Status ReadSinglePutRecord(Slice* input, uint32_t* column_family, Slice* key,
+                           Slice* value, bool* is_put) {
+  *is_put = false;
+  if (input->empty()) return Status::OK();
+
+  const char tag = (*input)[0];
+  if (tag != static_cast<char>(kTypeValue) &&
+      tag != static_cast<char>(kTypeColumnFamilyValue)) {
+    return Status::OK();
+  }
+  input->remove_prefix(1);
+
+  *column_family = 0;
+  if (tag == static_cast<char>(kTypeColumnFamilyValue) &&
+      !GetVarint32(input, column_family)) {
+    return Status::Corruption("bad WriteBatch Put");
+  }
+  if (!GetLengthPrefixedSlice(input, key) ||
+      !GetLengthPrefixedSlice(input, value)) {
+    return Status::Corruption("bad WriteBatch Put");
+  }
+  *is_put = true;
+  return Status::OK();
+}
 
 }  // anonymous namespace
 
@@ -547,6 +575,38 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
     default:
       return Status::Corruption("unknown WriteBatch tag");
   }
+  return Status::OK();
+}
+
+Status WriteBatchInternal::GetSinglePutRecord(
+    const WriteBatch* batch, bool allow_initial_noop,
+    uint32_t* column_family, Slice* key, Slice* value, bool* is_single_put) {
+  assert(column_family != nullptr && key != nullptr && value != nullptr &&
+         is_single_put != nullptr);
+  *is_single_put = false;
+  if (batch->Count() != 1) {
+    return Status::OK();
+  }
+  Slice input = Contents(batch);
+  if (input.size() < kHeader) {
+    return Status::OK();
+  }
+  input.remove_prefix(kHeader);
+  if (allow_initial_noop && !input.empty() &&
+      input[0] == static_cast<char>(kTypeNoop)) {
+    // Noop has no payload. Leave all validation of any following record to
+    // the specialized Put decoder or to Iterate() on fallback.
+    input.remove_prefix(1);
+  }
+  if (input.empty()) {
+    return Status::OK();
+  }
+  bool is_put = false;
+  Status s = ReadSinglePutRecord(&input, column_family, key, value, &is_put);
+  if (!s.ok()) {
+    return s;
+  }
+  *is_single_put = is_put && input.empty();
   return Status::OK();
 }
 
@@ -1826,6 +1886,35 @@ Status WriteBatch::VerifyChecksum() const {
   if (prot_info_ == nullptr) {
     return Status::OK();
   }
+  // GaussDB's per-row flush serializes one protected Put inside this
+  // unprepared envelope. Decode its unprotected begin tag without the generic
+  // record handler; the checksum loop stops after the protected Put either way.
+  if (WriteBatchInternal::Count(this) == 1 &&
+      prot_info_->entries_.size() == 1) {
+    Slice fast(rep_.data() + WriteBatchInternal::kHeader,
+               rep_.size() - WriteBatchInternal::kHeader);
+    if (!fast.empty() &&
+        fast[0] == static_cast<char>(kTypeBeginUnprepareXID)) {
+      fast.remove_prefix(1);
+      Slice fast_key, fast_value;
+      uint32_t fast_cf = 0;
+      bool is_put = false;
+      Status fast_status = ReadSinglePutRecord(
+          &fast, &fast_cf, &fast_key, &fast_value, &is_put);
+      if (!fast_status.ok()) return fast_status;
+      if (is_put) {
+        fast_status = prot_info_->entries_[0]
+                          .StripC(fast_cf)
+                          .StripKVO(fast_key, fast_value, kTypeValue)
+                          .GetStatus();
+        // The generic checksum loop stops once it has verified Count() data
+        // entries, leaving trailing unprotected markers to Iterate(). Keep
+        // that validation boundary and precedence exactly.
+        return fast_status;
+      }
+    }
+  }
+
   Slice input(rep_.data() + WriteBatchInternal::kHeader,
               rep_.size() - WriteBatchInternal::kHeader);
   Slice key, value, blob, xid;
@@ -2271,6 +2360,34 @@ class MemTableInserter : public WriteBatch::Handler {
       }
       s.PermitUncheckedError();  // unsupported operations use the original path
     }
+  }
+
+  bool IsAcceleratedIngestCF(uint32_t column_family_id) {
+    if (db_ == nullptr) return false;
+    const auto& options = db_->immutable_db_options();
+    if (!options.enable_index_cf_acceleration &&
+        !options.enable_delta_cf_acceleration &&
+        !options.enable_cudesc_cf_acceleration) {
+      return false;
+    }
+    // Inspect the CF directly so the fast-path eligibility check does not
+    // disturb ColumnFamilyMemTables' state or perform a second Seek before
+    // PutCFImpl selects the memtable.
+    ColumnFamilyData* cfd = db_->GetVersionSet()
+                                ->GetColumnFamilySet()
+                                ->GetColumnFamily(column_family_id);
+    if (cfd == nullptr || cfd->user_comparator()->timestamp_size() != 0) {
+      return false;
+    }
+    const auto& name = cfd->GetName();
+    return (name == "index" && options.enable_index_cf_acceleration) ||
+           (name == "delta" && options.enable_delta_cf_acceleration) ||
+           (name == "cudesc" && options.enable_cudesc_cf_acceleration);
+  }
+
+  bool CanHandleSingleUnpreparedPut() const {
+    return write_before_prepare_ && !write_after_commit_ &&
+           recovering_log_number_ == 0;
   }
 
   void PostProcess() {
@@ -3393,6 +3510,88 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 };
 
+Status TryInsertSingleTxnPut(const WriteBatch* batch, MemTableInserter* inserter,
+                             bool* handled, bool allow_unprepared_envelope) {
+  *handled = false;
+  Slice input = WriteBatchInternal::Contents(batch);
+  if (input.size() < WriteBatchInternal::kHeader ||
+      WriteBatchInternal::Count(batch) != 1) {
+    return Status::OK();
+  }
+  input.remove_prefix(WriteBatchInternal::kHeader);
+  if (input.empty()) {
+    return Status::OK();
+  }
+
+  // GaussDB flushes one write at a time inside an unprepared transaction.
+  // MarkEndPrepare rewrites the initial Noop to BeginUnprepareXID and appends
+  // EndPrepareXID. Keep recovery and other marker layouts on Iterate().
+  if (!allow_unprepared_envelope ||
+      !inserter->CanHandleSingleUnpreparedPut() ||
+      input[0] != static_cast<char>(kTypeBeginUnprepareXID)) {
+    return Status::OK();
+  }
+  // BeginUnprepareXID has no payload.
+  input.remove_prefix(1);
+
+  Slice key, value;
+  uint32_t put_column_family = 0;
+  bool is_put = false;
+  Status s = ReadSinglePutRecord(&input, &put_column_family, &key, &value,
+                                 &is_put);
+  if (!s.ok()) {
+    // BeginUnprepare has no effect on the normal write path, and the Put
+    // itself has not run yet. Preserve Iterate's parse error result.
+    *handled = true;
+    return s;
+  }
+  if (!is_put || input.empty() ||
+      input[0] != static_cast<char>(kTypeEndPrepareXID)) {
+    return Status::OK();
+  }
+  if (!inserter->IsAcceleratedIngestCF(put_column_family)) {
+    return Status::OK();
+  }
+
+  Slice end_xid;
+  input.remove_prefix(1);
+  if (!GetLengthPrefixedSlice(&input, &end_xid)) {
+    // Iterate applies the Put before it discovers a malformed end marker.
+    // Keep that ordering for corrupted batches too.
+    s = inserter->MarkBeginPrepare(true);
+    if (!s.ok()) {
+      *handled = true;
+      return s;
+    }
+    s = inserter->PutCF(put_column_family, key, value);
+    if (s.IsTryAgain()) return Status::OK();
+    *handled = true;
+    return s.ok() ? Status::Corruption("bad EndPrepare XID") : s;
+  }
+  if (!input.empty()) {
+    return Status::OK();
+  }
+
+  // The common CF uniqueness path publishes one Put per WriteImpl. Decode
+  // that one record directly to avoid the general handler loop. For its
+  // unprepared envelope, replay the same marker callbacks as Iterate.
+  s = inserter->MarkBeginPrepare(true);
+  if (!s.ok()) {
+    *handled = true;
+    return s;
+  }
+  s = inserter->PutCF(put_column_family, key, value);
+  if (s.IsTryAgain()) {
+    // Iterate owns the retry loop for this status; leave the record for it.
+    return Status::OK();
+  }
+  *handled = true;
+  if (s.ok()) {
+    s = inserter->MarkEndPrepare(end_xid);
+  }
+  return s;
+}
+
 }  // anonymous namespace
 
 // This function can only be called in these conditions:
@@ -3427,7 +3626,13 @@ Status WriteBatchInternal::InsertInto(
     inserter.BeginBatch(
         w->batch, w->batch->content_flags_.load(std::memory_order_relaxed) &
                       ContentFlags::DELTA_ATOMIC_PROJECTION);
-    w->status = w->batch->Iterate(&inserter);
+    bool handled_single_put = false;
+    w->status = TryInsertSingleTxnPut(w->batch, &inserter,
+                                      &handled_single_put,
+                                      recovery_log_number == 0);
+    if (w->status.ok() && !handled_single_put) {
+      w->status = w->batch->Iterate(&inserter);
+    }
     if (!w->status.ok()) {
       return w->status;
     }
@@ -3460,7 +3665,12 @@ Status WriteBatchInternal::InsertInto(
   inserter.BeginBatch(writer->batch, writer->batch->content_flags_.load(
                                          std::memory_order_relaxed) &
                                          ContentFlags::DELTA_ATOMIC_PROJECTION);
-  Status s = writer->batch->Iterate(&inserter);
+  bool handled_single_put = false;
+  Status s = TryInsertSingleTxnPut(writer->batch, &inserter,
+                                   &handled_single_put, log_number == 0);
+  if (s.ok() && !handled_single_put) {
+    s = writer->batch->Iterate(&inserter);
+  }
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
   if (concurrent_memtable_writes) {

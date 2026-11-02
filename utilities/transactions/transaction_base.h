@@ -282,9 +282,13 @@ class TransactionBaseImpl : public Transaction {
   void SetSnapshotIfNeeded();
 
   // Initialize write_batch_ for 2PC by inserting Noop.
-  inline void InitWriteBatch(bool clear = false) {
+  inline void InitWriteBatch(bool clear = false, bool reuse_empty_index = false) {
     if (clear) {
-      write_batch_.Clear();
+      if (reuse_empty_index) {
+        write_batch_.ClearWithIndexReuse();
+      } else {
+        write_batch_.Clear();
+      }
     }
     assert(write_batch_.GetDataSize() == WriteBatchInternal::kHeader);
     auto s = WriteBatchInternal::InsertNoop(write_batch_.GetWriteBatch());

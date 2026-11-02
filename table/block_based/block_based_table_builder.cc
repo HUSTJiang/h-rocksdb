@@ -119,6 +119,16 @@ bool GoodCompressionRatio(size_t compressed_size, size_t uncomp_size) {
   return compressed_size < uncomp_size - (uncomp_size / 8u);
 }
 
+bool IsAcceleratedIngestCF(const ImmutableOptions& ioptions,
+                           const std::string& column_family_name) {
+  return (column_family_name == "index" &&
+          ioptions.enable_index_cf_acceleration) ||
+         (column_family_name == "delta" &&
+          ioptions.enable_delta_cf_acceleration) ||
+         (column_family_name == "cudesc" &&
+          ioptions.enable_cudesc_cf_acceleration);
+}
+
 }  // namespace
 
 // format_version is the block format as defined in include/rocksdb/table.h
@@ -297,6 +307,8 @@ struct BlockBasedTableBuilder::Rep {
   std::string last_key;
   const Slice* first_key_in_next_block = nullptr;
   CompressionType compression_type;
+  const bool accelerated_ingest_cf;
+  const bool notify_table_collectors;
   uint64_t sample_for_compression;
   std::atomic<uint64_t> compressible_input_data_bytes;
   std::atomic<uint64_t> uncompressible_input_data_bytes;
@@ -350,6 +362,7 @@ struct BlockBasedTableBuilder::Rep {
   BlockHandle pending_handle;  // Handle to add to index block
 
   std::string compressed_output;
+  std::string reusable_uncompressed_block;
   std::unique_ptr<FlushBlockPolicy> flush_block_policy;
 
   std::vector<std::unique_ptr<IntTblPropCollector>> table_properties_collectors;
@@ -486,6 +499,13 @@ struct BlockBasedTableBuilder::Rep {
         range_del_block(1 /* block_restart_interval */),
         internal_prefix_transform(tbo.moptions.prefix_extractor.get()),
         compression_type(tbo.compression_type),
+        accelerated_ingest_cf(
+            IsAcceleratedIngestCF(tbo.ioptions, tbo.column_family_name)),
+        notify_table_collectors(
+            !accelerated_ingest_cf ||
+            tbo.int_tbl_prop_collector_factories == nullptr ||
+            !tbo.int_tbl_prop_collector_factories->empty() ||
+            internal_comparator.user_comparator()->timestamp_size() > 0),
         sample_for_compression(tbo.moptions.sample_for_compression),
         compressible_input_data_bytes(0),
         uncompressible_input_data_bytes(0),
@@ -537,7 +557,8 @@ struct BlockBasedTableBuilder::Rep {
     }
 
     for (uint32_t i = 0; i < compression_opts.parallel_threads; i++) {
-      compression_ctxs[i].reset(new CompressionContext(compression_type));
+      compression_ctxs[i].reset(new CompressionContext(
+          compression_type, accelerated_ingest_cf));
     }
     if (table_options.index_type ==
         BlockBasedTableOptions::kTwoLevelIndexSearch) {
@@ -998,9 +1019,11 @@ void BlockBasedTableBuilder::AddCu(const Slice& key, const Slice& value) {
   }
   // The deletion belongs only to the consume region, never a duplicate data
   // block record. Keep the original logical counts and collector contract.
-  NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
-                                    r->table_properties_collectors,
-                                    r->ioptions.logger);
+  if (r->notify_table_collectors) {
+    NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
+                                      r->table_properties_collectors,
+                                      r->ioptions.logger);
+  }
   ++r->props.num_entries;
   ++r->props.num_deletions;
   r->props.raw_key_size += key.size();
@@ -1170,16 +1193,20 @@ void BlockBasedTableBuilder::Add(const Slice& key, const Slice& value) {
       }
     }
     // TODO offset passed in is not accurate for parallel compression case
-    NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
-                                      r->table_properties_collectors,
-                                      r->ioptions.logger);
+    if (r->notify_table_collectors) {
+      NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
+                                        r->table_properties_collectors,
+                                        r->ioptions.logger);
+    }
 
   } else if (value_type == kTypeRangeDeletion) {
     r->range_del_block.Add(key, value);
     // TODO offset passed in is not accurate for parallel compression case
-    NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
-                                      r->table_properties_collectors,
-                                      r->ioptions.logger);
+    if (r->notify_table_collectors) {
+      NotifyCollectTableCollectorsOnAdd(key, value, r->get_offset(),
+                                        r->table_properties_collectors,
+                                        r->ioptions.logger);
+    }
   } else {
     assert(false);
   }
@@ -1231,17 +1258,27 @@ void BlockBasedTableBuilder::Flush() {
 void BlockBasedTableBuilder::WriteBlock(BlockBuilder* block,
                                         BlockHandle* handle,
                                         BlockType block_type) {
+  Rep* r = rep_;
   block->Finish();
   std::string uncompressed_block_data;
-  uncompressed_block_data.reserve(rep_->table_options.block_size);
-  block->SwapAndReset(uncompressed_block_data);
-  if (rep_->state == Rep::State::kBuffered) {
+  std::string* block_buffer = &uncompressed_block_data;
+  if (r->state == Rep::State::kBuffered || !r->accelerated_ingest_cf) {
+    uncompressed_block_data.reserve(r->table_options.block_size);
+  } else {
+    block_buffer = &r->reusable_uncompressed_block;
+    block_buffer->clear();
+    if (block_buffer->capacity() < r->table_options.block_size) {
+      block_buffer->reserve(r->table_options.block_size);
+    }
+  }
+  block->SwapAndReset(*block_buffer);
+  if (r->state == Rep::State::kBuffered) {
     assert(block_type == BlockType::kData);
-    rep_->data_block_buffers.emplace_back(std::move(uncompressed_block_data));
-    rep_->data_begin_offset += rep_->data_block_buffers.back().size();
+    r->data_block_buffers.emplace_back(std::move(uncompressed_block_data));
+    r->data_begin_offset += r->data_block_buffers.back().size();
     return;
   }
-  WriteBlock(uncompressed_block_data, handle, block_type);
+  WriteBlock(*block_buffer, handle, block_type);
 }
 
 void BlockBasedTableBuilder::WriteBlock(const Slice& uncompressed_block_data,
@@ -1345,9 +1382,11 @@ void BlockBasedTableBuilder::CompressAndVerifyBlock(
                                                   std::memory_order_relaxed);
     }
     // notify collectors on block add
-    NotifyCollectTableCollectorsOnBlockAdd(
-        r->table_properties_collectors, uncompressed_block_data.size(),
-        sampled_output_fast.size(), sampled_output_slow.size());
+    if (r->notify_table_collectors) {
+      NotifyCollectTableCollectorsOnBlockAdd(
+          r->table_properties_collectors, uncompressed_block_data.size(),
+          sampled_output_fast.size(), sampled_output_slow.size());
+    }
 
     // Some of the compression algorithms are known to be unreliable. If
     // the verify_compression flag is set then try to de-compress the

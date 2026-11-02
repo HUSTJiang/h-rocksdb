@@ -469,6 +469,10 @@ class Simulation {
         table.format_version = 5;
         table.checksum = kXXH3;
         table.filter_policy.reset(NewBloomFilterPolicy(10));
+        // access/rocksdb/dbmgr/kv_conf_types.cpp defaults this to false for
+        // index, delta, and cudesc; index's Noop prefix extractor still emits
+        // full-key prefix filters.
+        table.whole_key_filtering = false;
         // Delta's native sanitizer preserves the caller's cache, unlike the
         // index/cudesc sanitizer. Set the requested native baseline explicitly.
         if (cfg.native && cf == kDelta) {
@@ -520,6 +524,8 @@ class Simulation {
         const auto* table =
             actual.table_factory->GetOptions<BlockBasedTableOptions>();
         Require(table && table->filter_policy, "Bloom filter missing");
+        Require(!table->whole_key_filtering,
+                "table whole-key filtering does not match access config");
         Require(actual.comparator ==
                     (cf == kIndex ? &comparator : BytewiseComparator()),
                 "comparator mismatch");
@@ -547,6 +553,14 @@ class Simulation {
                 "CF write buffer does not match GaussDB OPTIONS");
         Require(actual.target_file_size_base == (size_t{64} << 20),
                 "CF target file size does not match GaussDB OPTIONS");
+        Require(actual.compression == kLZ4HCCompression &&
+                    actual.compression_opts.level ==
+                        CompressionOptions::kDefaultCompressionLevel &&
+                    actual.compression_per_level ==
+                        std::vector<CompressionType>(5, kLZ4HCCompression) &&
+                    actual.bottommost_compression == kLZ4HCCompression,
+                std::string("CF compression does not match access config: ") +
+                    kNames[cf]);
         std::printf(
             "open side=%s bucket=%u cf=%s comparator=%s memtable=%s "
             "point_index=%d cache_bytes=%zu cache_type=%s metadata_cached=%d "

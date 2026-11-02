@@ -31,6 +31,7 @@
 #include "table/get_context.h"
 #include "test_util/kvpack_point_comparator.h"
 #include "test_util/sync_point.h"
+#include "util/compression.h"
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
 #include "util/scope_guard.h"
@@ -53,6 +54,7 @@ class DBBasicTest : public DBTestBase {
 };
 
 namespace {
+
 Options NativePointOptions(
     const Comparator* comparator = BytewiseComparator()) {
   Options options;
@@ -76,6 +78,12 @@ struct NativePointSyncGuard {
     SyncPoint::GetInstance()->DisableProcessing();
     SyncPoint::GetInstance()->ClearAllCallBacks();
   }
+};
+class AllVersionCacheProbe : public AllVersionsIteratorForDelta {
+ public:
+  using AllVersionsIteratorForDelta::AllVersionsIteratorForDelta;
+  using AllVersionsIteratorForDelta::LookupVersion;
+  using AllVersionsIteratorForDelta::RememberVersion;
 };
 std::string NativePointKey(int i) {
   char buffer[32];
@@ -267,6 +275,26 @@ TEST_F(DBBasicTest, IndexCudescAllVersionsDifferential) {
     ReadOptions ro;
     ro.xmin = 3;
     ro.snapshot_csn = 10000;
+    {
+      AllVersionCacheProbe cache(static_cast<GaussdbTxnDB*>(db), cf[1], &ro);
+      CommitSequenceNumber found = 0;
+      ASSERT_FALSE(cache.LookupVersion(1000, &found));
+      for (unsigned i = 0; i < 10; ++i)
+        cache.RememberVersion(1000 + i, 100 + i, 1, 1000 + i, 1000 + i);
+      ASSERT_FALSE(cache.LookupVersion(1000, &found));
+      ASSERT_FALSE(cache.LookupVersion(1001, &found));
+      for (unsigned i = 2; i < 10; ++i) {
+        ASSERT_TRUE(cache.LookupVersion(1000 + i, &found));
+        ASSERT_EQ(100U + i, found);
+      }
+      cache.RememberVersion(2000, PackXidInProgress(500));
+      ASSERT_FALSE(cache.LookupVersion(2000, &found));
+      cache.RememberVersion(3000, 20000, 9, 3000, 3002);
+      cache.RememberVersion(3003, 20000, 9, 3003, 3005);
+      ASSERT_TRUE(cache.LookupVersion(3004, &found));
+      ASSERT_EQ(20000U, found);
+      ASSERT_FALSE(cache.LookupVersion(3006, &found));
+    }
     auto compare = [&](ColumnFamilyHandle* h, const ReadOptions& read) {
       AllVersionsIteratorForDelta reference(static_cast<GaussdbTxnDB*>(db), h,
                                             &read);
@@ -574,6 +602,111 @@ TEST_F(DBBasicTest, CudescBytewiseOrderedBatchDifferentialAndRecovery) {
   }
 }
 
+TEST_F(DBBasicTest, DeltaIndexOrderedBatchDifferential) {
+  test::NativeKVPackComparator alias(true);
+  auto options = NativePointOptions();
+  options.delta_cf_use_cu_memtable = false;
+  options.create_missing_column_families = true;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  ColumnFamilyOptions index_options(options);
+  index_options.comparator = &alias;
+  TransactionDBOptions txoptions;
+  txoptions.write_policy = GAUSSDB;
+  txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+  TransactionDB* db = nullptr;
+  std::vector<ColumnFamilyHandle*> cf;
+  const auto path = dbname_ + "-ordered-target-cfs";
+  ASSERT_OK(TransactionDB::Open(
+      options, txoptions, path,
+      {{"default", ColumnFamilyOptions(options)},
+       {"delta", ColumnFamilyOptions(options)}, {"index", index_options},
+       {"control", ColumnFamilyOptions(options)}}, &cf, &db));
+  auto cleanup = MakeScopeGuard([&] {
+    for (auto* h : cf) delete h;
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+  auto* impl = static_cast<GaussdbTxnDB*>(db);
+  const auto compare = [&](WriteBatch* batch) {
+    auto comparators = impl->GetCFComparatorMap();
+    SubBatchCounter reference(*comparators);
+    const auto expected = batch->Iterate(&reference);
+    size_t actual_count = 0;
+    const auto actual = impl->CountSubBatches(batch, &actual_count);
+    EXPECT_EQ(expected.ToString(), actual.ToString());
+    if (expected.ok()) {
+      EXPECT_EQ(reference.BatchCount(), actual_count);
+    }
+  };
+  for (unsigned target : {1U, 2U}) {
+    SCOPED_TRACE(target);
+    const auto key = [&](unsigned n) {
+      return target == 1
+          ? CudescBytewiseTestKey(3, n)
+          : test::NativeKVPackComparator::Pack(
+                1, test::KVPackPointComparator::kBpchar, 0, false, false,
+                std::to_string(n), true);
+    };
+    // Sort using the actual comparator, rather than assuming byte order.
+    std::vector<std::string> keys;
+    for (unsigned n = 0; n < 256; ++n) keys.push_back(key(n));
+    std::sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+      return cf[target]->GetComparator()->Compare(a, b) < 0;
+    });
+    for (bool descending : {false, true}) {
+      WriteBatch ordered;
+      for (size_t n = 0; n < keys.size(); ++n) {
+        const auto& k = keys[descending ? keys.size() - n - 1 : n];
+        ASSERT_OK(ordered.Put(cf[target], k, "before"));
+        ASSERT_OK(ordered.Delete(cf[target], k));
+        ASSERT_OK(ordered.Put(cf[target], k, "after"));
+      }
+      bool used_ordered = false;
+      size_t count = 0;
+      ASSERT_OK(impl->CountSubBatches(&ordered, &count, &used_ordered));
+      ASSERT_TRUE(used_ordered);
+      compare(&ordered);
+    }
+    Random random(711 + target);
+    for (unsigned round = 0; round < 600; ++round) {
+      WriteBatch batch;
+      const unsigned n = round < 3 ? round : random.Uniform(70);
+      for (unsigned i = 0; i < n; ++i) {
+        auto* h = cf[round % 7 == 0 && i % 3 == 0 ? 3 : target];
+        const auto k = key(random.Uniform(24));
+        switch (random.Uniform(4)) {
+          case 0: ASSERT_OK(batch.Put(h, k, "v")); break;
+          case 1: ASSERT_OK(batch.Delete(h, k)); break;
+          case 2: ASSERT_OK(batch.SingleDelete(h, k)); break;
+          case 3: ASSERT_OK(batch.Merge(h, k, "v")); break;
+        }
+        ASSERT_OK(batch.PutLogData("metadata"));
+      }
+      compare(&batch);
+      if (n != 0) {
+        WriteBatch bad_count(batch.Data());
+        WriteBatchInternal::SetCount(&bad_count, batch.Count() + 1);
+        compare(&bad_count);
+        WriteBatch truncated(batch.Data().substr(0, batch.Data().size() - 1));
+        compare(&truncated);
+      }
+    }
+  }
+  // Distinct byte strings can denote the same SQL value. They must consume
+  // separate sub-batches just as the original comparator-backed set does.
+  WriteBatch aliases;
+  for (const char* text : {"A", "a", "B", "b"}) {
+    ASSERT_OK(aliases.Put(cf[2], test::NativeKVPackComparator::Pack(
+        1, test::KVPackPointComparator::kBpchar, 0, false, false, text, true),
+        "alias"));
+  }
+  size_t count = 0;
+  ASSERT_OK(impl->CountSubBatches(&aliases, &count));
+  ASSERT_EQ(3U, count);
+  compare(&aliases);
+}
+
 TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
   for (bool enabled : {false, true})
     for (bool cached : {false, true}) {
@@ -675,6 +808,59 @@ TEST_F(DBBasicTest, CudescAndIndexIndependentCacheAndAcceleration) {
           if (reopen == 0) {
             ReopenWithColumnFamilies({"default", "index", "cudesc"}, options);
           }
+        }
+        Destroy(options);
+      }
+    }
+  }
+}
+
+TEST_F(DBBasicTest, AcceleratedCfPreservesCompressionPolicy) {
+  if (!CompressionTypeSupported(kLZ4HCCompression)) {
+    ROCKSDB_GTEST_SKIP("LZ4HC compression is not supported in this build");
+  }
+  for (bool accelerated : {false, true}) {
+    for (bool explicit_level : {false, true}) {
+      for (bool mixed_levels : {false, true}) {
+        SCOPED_TRACE(accelerated);
+        SCOPED_TRACE(explicit_level);
+        SCOPED_TRACE(mixed_levels);
+        auto options = NativePointOptions();
+        options.env = env_;
+        options.compression = kLZ4HCCompression;
+        options.bottommost_compression = kLZ4HCCompression;
+        options.compression_per_level.assign(options.num_levels,
+                                             kLZ4HCCompression);
+        if (mixed_levels) {
+          options.compression_per_level[2] = kNoCompression;
+        }
+        options.enable_index_cf_acceleration = accelerated;
+        options.enable_delta_cf_acceleration = accelerated;
+        options.enable_cudesc_cf_acceleration = accelerated;
+        options.level_compaction_dynamic_level_bytes = true;
+        if (explicit_level) {
+          options.compression_opts.level = 5;
+          options.bottommost_compression_opts.level = 6;
+          options.bottommost_compression_opts.enabled = true;
+        }
+        DestroyAndReopen(options);
+        CreateAndReopenWithCF({"index", "cudesc", "delta"}, options);
+        const auto default_cf = db_->GetOptions(handles_[0]);
+        const auto index = db_->GetOptions(handles_[1]);
+        const auto cudesc = db_->GetOptions(handles_[2]);
+        const auto delta = db_->GetOptions(handles_[3]);
+        for (const auto* actual : {&default_cf, &index, &cudesc, &delta}) {
+          ASSERT_EQ(options.compression, actual->compression);
+          ASSERT_EQ(options.compression_opts.level,
+                    actual->compression_opts.level);
+          ASSERT_EQ(options.compression_per_level,
+                    actual->compression_per_level);
+          ASSERT_EQ(options.bottommost_compression,
+                    actual->bottommost_compression);
+          ASSERT_EQ(options.bottommost_compression_opts.level,
+                    actual->bottommost_compression_opts.level);
+          ASSERT_EQ(options.bottommost_compression_opts.enabled,
+                    actual->bottommost_compression_opts.enabled);
         }
         Destroy(options);
       }

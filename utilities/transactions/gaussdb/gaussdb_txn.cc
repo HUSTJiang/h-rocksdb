@@ -372,12 +372,13 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
 
   const bool include_data = (batch->Count() != 0);
   size_t batch_cnt = 1;
+  bool ordered_cf = false;
   if (include_data) {
     // GaussDB disables transaction indexing. In that mode writes bypass
     // WBWI, so its SubBatchCnt() does not account for duplicate keys. Count
     // the actual batch before reserving sequences or modifying WAL markers.
     // This also covers callers that mix indexed and unindexed writes.
-    Status count_status = gaussdb_->CountSubBatches(batch, &batch_cnt);
+    Status count_status = gaussdb_->CountSubBatches(batch, &batch_cnt, &ordered_cf);
     if (!count_status.ok()) return count_status;
   }
 
@@ -491,7 +492,7 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
   if (!prepared) {
     prepare_batch_cnt_ = 0;
     const bool kClear = true;
-    TransactionBaseImpl::InitWriteBatch(kClear);
+    TransactionBaseImpl::InitWriteBatch(kClear, ordered_cf);
   }
 
   return s;

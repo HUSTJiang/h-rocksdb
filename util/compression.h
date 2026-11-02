@@ -361,6 +361,24 @@ struct UncompressionDict {
 
 class CompressionContext {
  private:
+#if defined(LZ4) && LZ4_VERSION_NUMBER >= 10400
+  // Owned by one table-builder compression worker and reused across blocks.
+  LZ4_streamHC_t* lz4hc_ctx_ = nullptr;
+  void CreateLZ4HCContext(CompressionType type, bool reuse_lz4hc_context) {
+    if (reuse_lz4hc_context && type == kLZ4HCCompression) {
+      lz4hc_ctx_ = LZ4_createStreamHC();
+    }
+  }
+  void DestroyLZ4HCContext() {
+    if (lz4hc_ctx_ != nullptr) {
+      LZ4_freeStreamHC(lz4hc_ctx_);
+    }
+  }
+#else
+  void CreateLZ4HCContext(CompressionType /* type */, bool /* reuse */) {}
+  void DestroyLZ4HCContext() {}
+#endif
+
 #if defined(ZSTD) && (ZSTD_VERSION_NUMBER >= 500)
   ZSTD_CCtx* zstd_ctx_ = nullptr;
   void CreateNativeContext(CompressionType type) {
@@ -392,10 +410,18 @@ class CompressionContext {
   void DestroyNativeContext() {}
 #endif  // ZSTD && (ZSTD_VERSION_NUMBER >= 500)
  public:
-  explicit CompressionContext(CompressionType type) {
+  explicit CompressionContext(CompressionType type,
+                              bool reuse_lz4hc_context = false) {
     CreateNativeContext(type);
+    CreateLZ4HCContext(type, reuse_lz4hc_context);
   }
-  ~CompressionContext() { DestroyNativeContext(); }
+  ~CompressionContext() {
+    DestroyNativeContext();
+    DestroyLZ4HCContext();
+  }
+#if defined(LZ4) && LZ4_VERSION_NUMBER >= 10400
+  LZ4_streamHC_t* LZ4HCContext() const { return lz4hc_ctx_; }
+#endif
   CompressionContext(const CompressionContext&) = delete;
   CompressionContext& operator=(const CompressionContext&) = delete;
 };
@@ -1257,8 +1283,25 @@ inline bool LZ4HC_Compress(const CompressionInfo& info,
     level = info.options().level;
   }
 #if LZ4_VERSION_NUMBER >= 10400  // r124+
-  LZ4_streamHC_t* stream = LZ4_createStreamHC();
+  LZ4_streamHC_t* stream = info.context().LZ4HCContext();
+  const bool reused_stream = stream != nullptr;
+  if (!reused_stream) {
+    stream = LZ4_createStreamHC();
+    if (stream == nullptr) {
+      return false;
+    }
+  }
+#if LZ4_VERSION_NUMBER >= 10900
+  if (reused_stream) {
+    // The context was initialized by LZ4_createStreamHC and each block starts
+    // a fresh dictionary below, so the fast reset is sufficient here.
+    LZ4_resetStreamHC_fast(stream, level);
+  } else {
+    LZ4_resetStreamHC(stream, level);
+  }
+#else
   LZ4_resetStreamHC(stream, level);
+#endif
   Slice compression_dict = info.dict().GetRawDict();
   const char* compression_dict_data =
       compression_dict.size() > 0 ? compression_dict.data() : nullptr;
@@ -1277,7 +1320,9 @@ inline bool LZ4HC_Compress(const CompressionInfo& info,
       stream, input, &(*output)[output_header_len], static_cast<int>(length),
       compress_bound);
 #endif  // LZ4_VERSION_NUMBER >= 10700
-  LZ4_freeStreamHC(stream);
+  if (!reused_stream) {
+    LZ4_freeStreamHC(stream);
+  }
 
 #elif LZ4_VERSION_MAJOR  // r113-r123
   outlen = LZ4_compressHC2_limitedOutput(input, &(*output)[output_header_len],

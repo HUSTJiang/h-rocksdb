@@ -1735,7 +1735,8 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
                                               Arena* arena,
                                               SequenceNumber sequence,
                                               ColumnFamilyHandle* column_family,
-                                              bool allow_unprepared_value) {
+                                              bool allow_unprepared_value,
+                                              bool arena_owned_cleanup) {
   ColumnFamilyData* cfd;
   if (column_family == nullptr) {
     cfd = default_cf_handle_->cfd();
@@ -1756,7 +1757,7 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
     mutex_.Unlock();
   }
   return NewInternalIterator(read_options, cfd, super_version, arena, sequence,
-                             allow_unprepared_value);
+                             allow_unprepared_value, nullptr, arena_owned_cleanup);
 }
 
 void DBImpl::SchedulePurge() {
@@ -1842,7 +1843,7 @@ struct SuperVersionHandle {
   bool background_purge;
 };
 
-static void CleanupSuperVersionHandle(void* arg1, void* /*arg2*/) {
+static void CleanupSuperVersionHandle(void* arg1, void* arena_owned) {
   SuperVersionHandle* sv_handle = reinterpret_cast<SuperVersionHandle*>(arg1);
 
   if (sv_handle->super_version->Unref()) {
@@ -1870,7 +1871,11 @@ static void CleanupSuperVersionHandle(void* arg1, void* /*arg2*/) {
     job_context.Clean();
   }
 
-  delete sv_handle;
+  if (arena_owned != nullptr) {
+    sv_handle->~SuperVersionHandle();
+  } else {
+    delete sv_handle;
+  }
 }
 
 struct GetMergeOperandsState {
@@ -1890,7 +1895,8 @@ static void CleanupGetMergeOperandsState(void* arg1, void* /*arg2*/) {
 InternalIterator* DBImpl::NewInternalIterator(
     const ReadOptions& read_options, ColumnFamilyData* cfd,
     SuperVersion* super_version, Arena* arena, SequenceNumber sequence,
-    bool allow_unprepared_value, ArenaWrappedDBIter* db_iter) {
+    bool allow_unprepared_value, ArenaWrappedDBIter* db_iter,
+    bool arena_owned_cleanup) {
   InternalIterator* internal_iter;
   assert(arena != nullptr);
   // Need to create internal iterator from the arena.
@@ -1950,11 +1956,21 @@ InternalIterator* DBImpl::NewInternalIterator(
     }
     internal_iter = merge_iter_builder.Finish(
         read_options.ignore_range_deletions ? nullptr : db_iter);
-    SuperVersionHandle* cleanup = new SuperVersionHandle(
-        this, &mutex_, super_version,
+    const bool background_purge =
         read_options.background_purge_on_iterator_cleanup ||
-            immutable_db_options_.avoid_unnecessary_blocking_io);
-    internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup, nullptr);
+        immutable_db_options_.avoid_unnecessary_blocking_io;
+    SuperVersionHandle* cleanup;
+    if (arena_owned_cleanup) {
+      // This iterator already owns an arena. Avoid a separate heap allocation
+      // for every short-lived CF uniqueness check.
+      cleanup = new (arena->AllocateAligned(sizeof(SuperVersionHandle)))
+          SuperVersionHandle(this, &mutex_, super_version, background_purge);
+    } else {
+      cleanup = new SuperVersionHandle(this, &mutex_, super_version,
+                                       background_purge);
+    }
+    internal_iter->RegisterCleanup(CleanupSuperVersionHandle, cleanup,
+                                   arena_owned_cleanup ? cleanup : nullptr);
 
     return internal_iter;
   } else {

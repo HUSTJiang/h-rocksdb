@@ -1771,6 +1771,48 @@ TEST_P(WriteBatchWithIndexTest, TestNewIteratorWithBaseFromWbwi) {
   ASSERT_OK(iter->status());
 }
 
+TEST_P(WriteBatchWithIndexTest, ClearWithIndexReuseAcrossRawAndIndexedWrites) {
+  ColumnFamilyHandleImplDummy cf(6, BytewiseComparator());
+  for (unsigned cycle = 0; cycle < 100; ++cycle) {
+    SCOPED_TRACE(cycle);
+    // Cover an empty index, a populated index, and raw/indexed mixtures. Raw
+    // writes are deliberately invisible to WBWI's in-memory index.
+    if (cycle % 3 != 0) {
+      ASSERT_OK(batch_->Put(&cf, "indexed-old", "old"));
+    }
+    ASSERT_OK(batch_->GetWriteBatch()->Put(&cf, "raw-old", "raw"));
+    batch_->SetSavePoint();
+    ASSERT_OK(batch_->Put(&cf, "after-savepoint", "temporary"));
+    ASSERT_OK(batch_->RollbackToSavePoint());
+    batch_->ClearWithIndexReuse();
+    ASSERT_EQ(0U, batch_->GetWriteBatch()->Count());
+    ASSERT_TRUE(batch_->RollbackToSavePoint().IsNotFound());
+    {
+      std::unique_ptr<WBWIIterator> it(batch_->NewIterator(&cf));
+      it->SeekToFirst();
+      ASSERT_FALSE(it->Valid());
+      ASSERT_OK(it->status());
+    }
+    // Exercise repeated raw-only reuse before indexed writes are enabled.
+    for (unsigned repeat = 0; repeat < 3; ++repeat) {
+      ASSERT_OK(batch_->GetWriteBatch()->Put(&cf, "raw-new", "raw"));
+      batch_->ClearWithIndexReuse();
+    }
+    ASSERT_OK(batch_->Put(&cf, "fresh", "value"));
+    batch_->SetSavePoint();
+    ASSERT_OK(batch_->Put(&cf, "discarded", "value"));
+    ASSERT_OK(batch_->RollbackToSavePoint());
+    std::unique_ptr<WBWIIterator> it(batch_->NewIterator(&cf));
+    it->SeekToFirst();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("fresh", it->Entry().key);
+    ASSERT_EQ("value", it->Entry().value);
+    it->Next();
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+  }
+}
+
 TEST_P(WriteBatchWithIndexTest, SavePointTest) {
   ColumnFamilyHandleImplDummy cf1(1, BytewiseComparator());
   KVMap empty_map;

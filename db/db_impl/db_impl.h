@@ -780,7 +780,8 @@ class DBImpl : public DB {
   InternalIterator* NewInternalIterator(
       const ReadOptions& read_options, Arena* arena, SequenceNumber sequence,
       ColumnFamilyHandle* column_family = nullptr,
-      bool allow_unprepared_value = false);
+      bool allow_unprepared_value = false,
+      bool arena_owned_cleanup = false);
 
   // Note: to support DB iterator refresh, memtable range tombstones in the
   // underlying merging iterator needs to be refreshed. If db_iter is not
@@ -793,7 +794,8 @@ class DBImpl : public DB {
                                         SuperVersion* super_version,
                                         Arena* arena, SequenceNumber sequence,
                                         bool allow_unprepared_value,
-                                        ArenaWrappedDBIter* db_iter = nullptr);
+                                        ArenaWrappedDBIter* db_iter = nullptr,
+                                        bool arena_owned_cleanup = false);
 
   LogsWithPrepTracker* logs_with_prep_tracker() {
     return &logs_with_prep_tracker_;

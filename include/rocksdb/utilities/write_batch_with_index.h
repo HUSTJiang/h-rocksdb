@@ -172,6 +172,10 @@ class WriteBatchWithIndex : public WriteBatchBase {
   using WriteBatchBase::Clear;
   void Clear() override;
 
+  // Clear the batch, retaining an already empty index. Intended for repeated
+  // unindexed transaction publications; a populated index is still rebuilt.
+  void ClearWithIndexReuse();
+
   using WriteBatchBase::GetWriteBatch;
   WriteBatch* GetWriteBatch() override;
 

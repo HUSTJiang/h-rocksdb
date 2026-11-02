@@ -73,7 +73,8 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                    const ImmutableOptions& ioptions,
                    const MutableCFOptions& mutable_cf_options,
                    WriteBufferManager* write_buffer_manager,
-                   SequenceNumber latest_seq, uint32_t column_family_id)
+                   SequenceNumber latest_seq, uint32_t column_family_id,
+                   bool cf_accelerated)
     : comparator_(cmp),
       moptions_(ioptions, mutable_cf_options),
       refs_(0),
@@ -109,6 +110,7 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                  ? moptions_.inplace_update_num_locks
                  : 0),
       prefix_extractor_(mutable_cf_options.prefix_extractor.get()),
+      cf_accelerated_(cf_accelerated),
       flush_state_(FLUSH_NOT_REQUESTED),
       clock_(ioptions.clock),
       insert_with_hint_prefix_extractor_(
@@ -444,7 +446,17 @@ class MemTableIterator : public InternalIterator {
         }
       }
     }
-    iter_->Seek(k, nullptr);
+    // Short-lived CF uniqueness iterators otherwise allocate a std::string
+    // just to prepend a varint length to this seek target. The rep consumes
+    // memtable_key during Seek; it does not retain the temporary buffer.
+    char encoded[64];
+    if (mem_->cf_accelerated_ && k.size() <= sizeof(encoded) - 5) {
+      char* key_begin = EncodeVarint32(encoded, static_cast<uint32_t>(k.size()));
+      memcpy(key_begin, k.data(), k.size());
+      iter_->Seek(k, encoded);
+    } else {
+      iter_->Seek(k, nullptr);
+    }
     valid_ = iter_->Valid();
     VerifyEntryChecksum();
   }
@@ -844,11 +856,17 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                          std::memory_order_relaxed);
     }
 
+    bool whole_key_added = false;
     if (bloom_filter_ && prefix_extractor_ &&
         prefix_extractor_->InDomain(key_without_ts)) {
-      bloom_filter_->Add(prefix_extractor_->Transform(key_without_ts));
+      const Slice prefix = prefix_extractor_->Transform(key_without_ts);
+      bloom_filter_->Add(prefix);
+      whole_key_added = cf_accelerated_ &&
+                        prefix.data() == key_without_ts.data() &&
+                        prefix.size() == key_without_ts.size();
     }
-    if (bloom_filter_ && moptions_.memtable_whole_key_filtering) {
+    if (bloom_filter_ && moptions_.memtable_whole_key_filtering &&
+        !whole_key_added) {
       bloom_filter_->Add(key_without_ts);
     }
 
@@ -880,12 +898,17 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
       post_process_info->num_deletes++;
     }
 
+    bool whole_key_added = false;
     if (bloom_filter_ && prefix_extractor_ &&
         prefix_extractor_->InDomain(key_without_ts)) {
-      bloom_filter_->AddConcurrently(
-          prefix_extractor_->Transform(key_without_ts));
+      const Slice prefix = prefix_extractor_->Transform(key_without_ts);
+      bloom_filter_->AddConcurrently(prefix);
+      whole_key_added = cf_accelerated_ &&
+                        prefix.data() == key_without_ts.data() &&
+                        prefix.size() == key_without_ts.size();
     }
-    if (bloom_filter_ && moptions_.memtable_whole_key_filtering) {
+    if (bloom_filter_ && moptions_.memtable_whole_key_filtering &&
+        !whole_key_added) {
       bloom_filter_->AddConcurrently(key_without_ts);
     }
 

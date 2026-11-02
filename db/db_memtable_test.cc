@@ -12,6 +12,7 @@
 #include "port/stack_trace.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
+#include "table/scoped_arena_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -19,6 +20,89 @@ class DBMemTableTest : public DBTestBase {
  public:
   DBMemTableTest() : DBTestBase("db_memtable_test", /*env_do_fsync=*/true) {}
 };
+
+TEST_F(DBMemTableTest, TargetCfBloomReuseAndShortSeekDifferential) {
+  for (bool concurrent : {false, true}) {
+    for (unsigned prefix_kind : {0U, 1U, 2U}) {
+      SCOPED_TRACE(concurrent);
+      SCOPED_TRACE(prefix_kind);
+      Options options;
+      options.write_buffer_size = 1U << 20;
+      options.memtable_prefix_bloom_size_ratio = 0.1;
+      options.memtable_whole_key_filtering = true;
+      if (prefix_kind == 0) options.prefix_extractor.reset(NewNoopTransform());
+      if (prefix_kind == 1)
+        options.prefix_extractor.reset(NewCappedPrefixTransform(4));
+      InternalKeyComparator comparator(BytewiseComparator());
+      ImmutableOptions immutable(options);
+      WriteBufferManager manager(0);
+      std::unique_ptr<MemTable> original(new MemTable(
+          comparator, immutable, MutableCFOptions(options), &manager,
+          kMaxSequenceNumber, 1, false));
+      std::unique_ptr<MemTable> candidate(new MemTable(
+          comparator, immutable, MutableCFOptions(options), &manager,
+          kMaxSequenceNumber, 1, true));
+      std::vector<std::string> keys;
+      // Internal key sizes 59/60 straddle the stack-encoding boundary. The
+      // longer cases also cover multi-byte length prefixes and heap fallback.
+      for (size_t length : {0U, 1U, 15U, 23U, 31U, 50U, 51U, 52U,
+                            119U, 120U, 127U, 128U, 512U})
+        keys.emplace_back(length, 'k');
+      SequenceNumber seq = 10;
+      MemTablePostProcessInfo original_post, candidate_post;
+      for (const auto& key : keys) {
+        const auto value = "value-" + std::to_string(seq);
+        ASSERT_OK(original->Add(seq, kTypeValue, key, value, nullptr,
+                                concurrent,
+                                concurrent ? &original_post : nullptr));
+        ASSERT_OK(candidate->Add(seq++, kTypeValue, key, value, nullptr,
+                                 concurrent,
+                                 concurrent ? &candidate_post : nullptr));
+      }
+      if (concurrent) {
+        original->BatchPostProcess(original_post);
+        candidate->BatchPostProcess(candidate_post);
+      }
+      ReadOptions read;
+      Arena original_arena, candidate_arena;
+      ScopedArenaIterator original_iter(original->NewIterator(read, &original_arena));
+      ScopedArenaIterator candidate_iter(candidate->NewIterator(read, &candidate_arena));
+      seq = 10;
+      for (const auto& key : keys) {
+        for (auto* mem : {original.get(), candidate.get()}) {
+          std::string value;
+          Status status;
+          MergeContext merge;
+          SequenceNumber covering = 0;
+          ASSERT_TRUE(mem->Get(LookupKey(key, kMaxSequenceNumber), &value,
+                              nullptr, nullptr, &status, &merge, &covering,
+                              read, false));
+          ASSERT_OK(status);
+          ASSERT_EQ("value-" + std::to_string(seq), value);
+        }
+        InternalKey target(key, kMaxSequenceNumber, kValueTypeForSeek);
+        original_iter->Seek(target.Encode());
+        candidate_iter->Seek(target.Encode());
+        ASSERT_TRUE(original_iter->Valid());
+        ASSERT_TRUE(candidate_iter->Valid());
+        ASSERT_EQ(original_iter->key(), candidate_iter->key());
+        ASSERT_EQ(original_iter->value(), candidate_iter->value());
+        ASSERT_EQ(key, ExtractUserKey(candidate_iter->key()));
+        ++seq;
+      }
+      for (auto* mem : {original.get(), candidate.get()}) {
+        std::string value;
+        Status status;
+        MergeContext merge;
+        SequenceNumber covering = 0;
+        ASSERT_FALSE(mem->Get(LookupKey("absent", kMaxSequenceNumber), &value,
+                             nullptr, nullptr, &status, &merge, &covering,
+                             read, false));
+        ASSERT_OK(status);
+      }
+    }
+  }
+}
 
 class MockMemTableRep : public MemTableRep {
  public:

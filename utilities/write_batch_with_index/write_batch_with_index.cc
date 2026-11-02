@@ -75,8 +75,8 @@ struct WriteBatchWithIndex::Rep {
   void AddNewEntry(uint32_t column_family_id);
 
   // Clear all updates buffered in this batch.
-  void Clear();
-  void ClearIndex();
+  void Clear(bool reuse_empty_index = false);
+  void ClearIndex(bool reuse_empty_index = false);
 
   // Rebuild index by reading all records from the batch.
   // Returns non-ok status on corruption.
@@ -171,16 +171,24 @@ void WriteBatchWithIndex::Rep::AddNewEntry(uint32_t column_family_id) {
   skip_list.Insert(index_entry);
 }
 
-void WriteBatchWithIndex::Rep::Clear() {
+void WriteBatchWithIndex::Rep::Clear(bool reuse_empty_index) {
   write_batch.Clear();
-  ClearIndex();
+  ClearIndex(reuse_empty_index);
 }
 
-void WriteBatchWithIndex::Rep::ClearIndex() {
-  skip_list.~WriteBatchEntrySkipList();
-  arena.~Arena();
-  new (&arena) Arena();
-  new (&skip_list) WriteBatchEntrySkipList(comparator, &arena);
+void WriteBatchWithIndex::Rep::ClearIndex(bool reuse_empty_index) {
+  bool rebuild = true;
+  if (reuse_empty_index) {
+    WriteBatchEntrySkipList::Iterator first(&skip_list);
+    first.SeekToFirst();
+    rebuild = first.Valid();
+  }
+  if (rebuild) {
+    skip_list.~WriteBatchEntrySkipList();
+    arena.~Arena();
+    new (&arena) Arena();
+    new (&skip_list) WriteBatchEntrySkipList(comparator, &arena);
+  }
   last_entry_offset = 0;
   last_sub_batch_offset = 0;
   sub_batch_cnt = 1;
@@ -437,6 +445,8 @@ Status WriteBatchWithIndex::PutLogData(const Slice& blob) {
 }
 
 void WriteBatchWithIndex::Clear() { rep->Clear(); }
+
+void WriteBatchWithIndex::ClearWithIndexReuse() { rep->Clear(true); }
 
 Status WriteBatchWithIndex::GetFromBatch(ColumnFamilyHandle* column_family,
                                          const DBOptions& options,

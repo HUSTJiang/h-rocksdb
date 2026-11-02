@@ -17,18 +17,20 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
-// Bytewise monotonic keys cannot repeat after leaving their equal-key group.
+// Monotonic keys cannot repeat after leaving their equal-key group.
 // No field offsets or CUID arithmetic are needed. All records still pass the
 // original parser; an order/CF change restarts with the original full counter.
-class CudescOrderedBatchCounter final : public SubBatchCounter {
+class CfOrderedBatchCounter final : public SubBatchCounter {
  public:
-  CudescOrderedBatchCounter(
+  CfOrderedBatchCounter(
       std::map<uint32_t, const Comparator*>& comparators,
-      const std::map<uint32_t, ColumnFamilyHandle*>& handles)
-      : SubBatchCounter(comparators), handles_(handles) {}
+      const std::map<uint32_t, ColumnFamilyHandle*>& handles,
+      const ImmutableDBOptions& options)
+      : SubBatchCounter(comparators), handles_(handles), options_(options) {}
 
   bool Continue() override { return eligible_; }
   bool eligible() const { return eligible_ && seen_; }
+  bool cudesc() const { return cudesc_; }
   Status PutCF(uint32_t cf, const Slice& key, const Slice&) override {
     return CountKey(cf, key);
   }
@@ -46,14 +48,24 @@ class CudescOrderedBatchCounter final : public SubBatchCounter {
   Status CountKey(uint32_t cf, const Slice& key) {
     if (!seen_) {
       const auto it = handles_.find(cf);
-      eligible_ = it != handles_.end() && it->second->GetName() == "cudesc" &&
-                  it->second->GetComparator() == BytewiseComparator();
+      if (it == handles_.end()) {
+        eligible_ = false;
+      } else {
+        const auto& name = it->second->GetName();
+        comparator_ = it->second->GetComparator();
+        cudesc_ = name == "cudesc";
+        eligible_ = comparator_->timestamp_size() == 0 &&
+            ((name == "delta" && options_.enable_delta_cf_acceleration) ||
+             (name == "index" && options_.enable_index_cf_acceleration) ||
+             (cudesc_ && options_.enable_cudesc_cf_acceleration &&
+              comparator_ == BytewiseComparator()));
+      }
       cf_ = cf;
       seen_ = true;
     } else if (cf != cf_) {
       eligible_ = false;
     } else {
-      const int cmp = previous_.compare(key);
+      const int cmp = comparator_->Compare(previous_, key);
       if (cmp == 0) {
         ++batches_;
       } else {
@@ -67,29 +79,73 @@ class CudescOrderedBatchCounter final : public SubBatchCounter {
   }
 
   const std::map<uint32_t, ColumnFamilyHandle*>& handles_;
+  const ImmutableDBOptions& options_;
+  const Comparator* comparator_ = nullptr;
   Slice previous_;
   uint32_t cf_ = 0;
   int direction_ = 0;
   bool seen_ = false;
   bool eligible_ = true;
+  bool cudesc_ = false;
 };
 }  // namespace
 
-Status GaussdbTxnDB::CountSubBatches(WriteBatch* batch, size_t* count) {
-  const auto comparators = GetCFComparatorMap();
-  if (!db_impl_->immutable_db_options().enable_cudesc_cf_acceleration) {
+Status GaussdbTxnDB::CountSubBatches(WriteBatch* batch, size_t* count,
+                                   bool* ordered_cf) {
+  if (ordered_cf != nullptr) *ordered_cf = false;
+  const auto& options = db_impl_->immutable_db_options();
+  if (!options.enable_cudesc_cf_acceleration &&
+      !options.enable_delta_cf_acceleration &&
+      !options.enable_index_cf_acceleration) {
+    const auto comparators = GetCFComparatorMap();
     SubBatchCounter original(*comparators);
     Status s = batch->Iterate(&original);
     if (s.ok()) *count = original.BatchCount();
     return s;
   }
   const auto handles = GetCFHandleMap();
-  CudescOrderedBatchCounter ordered(*comparators, *handles);
+  if (WriteBatchInternal::Count(batch) == 1) {
+    uint32_t cf = 0;
+    Slice key, value;
+    bool single_put = false;
+    Status s = WriteBatchInternal::GetSinglePutRecord(
+        batch, true /* allow_initial_noop */, &cf, &key, &value,
+        &single_put);
+    if (!s.ok()) return s;
+    if (single_put) {
+      const auto handle = handles->find(cf);
+      if (handle != handles->end()) {
+        const auto& name = handle->second->GetName();
+        const auto* comparator = handle->second->GetComparator();
+        const bool cudesc = name == "cudesc";
+        const bool eligible = comparator->timestamp_size() == 0 &&
+            ((name == "delta" && options.enable_delta_cf_acceleration) ||
+             (name == "index" && options.enable_index_cf_acceleration) ||
+             (cudesc && options.enable_cudesc_cf_acceleration &&
+              comparator == BytewiseComparator()));
+        if (eligible) {
+          *count = 1;
+          if (ordered_cf != nullptr) *ordered_cf = true;
+          if (cudesc) {
+            TEST_SYNC_POINT("Cudesc::OrderedBatchCount");
+          }
+          TEST_SYNC_POINT("GaussdbCF::OrderedBatchCount");
+          return Status::OK();
+        }
+      }
+    }
+  }
+  const auto comparators = GetCFComparatorMap();
+  CfOrderedBatchCounter ordered(*comparators, *handles, options);
   Status s = batch->Iterate(&ordered);
   if (!s.ok()) return s;
   if (ordered.eligible()) {
     *count = ordered.BatchCount();
-    TEST_SYNC_POINT("Cudesc::OrderedBatchCount");
+    if (ordered_cf != nullptr) *ordered_cf = true;
+    if (ordered.cudesc()) {
+      TEST_SYNC_POINT("Cudesc::OrderedBatchCount");
+    }
+    TEST_SYNC_POINT("GaussdbCF::OrderedBatchCount");
     return Status::OK();
   }
   SubBatchCounter original(*comparators);

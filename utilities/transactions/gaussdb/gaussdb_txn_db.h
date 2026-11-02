@@ -111,7 +111,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   }
 
   // Count actual serialized updates before sequence reservation/WAL markers.
-  Status CountSubBatches(WriteBatch* batch, size_t* count);
+  Status CountSubBatches(WriteBatch* batch, size_t* count,
+                        bool* ordered_cf = nullptr);
 
   void UpdateCFComparatorMap(
       const std::vector<ColumnFamilyHandle*>& handles) override;
