@@ -1,1155 +1,136 @@
-#include "pgstat_report.h"
-#include "access/rocksdb/clsm.h"
-#include "access/rocksdb/clsmelastic.h"
-#include "access/rocksdb/kvstore/kv_store_mgr.h"
-#include "pgxc/pgxc.h"
-#include "pgxc/pgxc_bucket_dispatcher.h"
-#include "rocksdb/env.h"
-#include "storage/lwlock.h"
-#include "utils/atomic.h"
-#include "rocksdb/gaussdb/xlog.h"
-#include "rocksdb/gaussdb/thread_cleanup.h"
-#include "utils/memutils.h"
-#include "utils/snapmgr.h"
-
-KVStoreManager* KVStoreManager::GetInstance(bool needLock)
-{
-    /*
-     * Locks are only acquired when there is a need to modify rocksdb.
-     * Therefore, it is necessary to determine whether to acquire the lock based on the calling context;
-     * by default, no lock is acquired.
-     */
-    if (needLock) {
-        pg_shared_lock_for_lsm_dilatation();
-    }
-
-    if (g_KVStoreContext == NULL) {
-        g_KVStoreContext = AllocSetContextCreate(ProcessMemoryContext, "KVStoreContext", ALLOCSET_DEFAULT_MINSIZE,
-                                                ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE, SHARED_CONTEXT);
-    }
-    AutoContextSwitch contextSwitcher(g_KVStoreContext);
-    static KVStoreManager kvStoreMgr;
-    return &kvStoreMgr;
-}
-
-KVStoreManager::KVStoreManager()
-{
-    InitKvStateMap();
-    if (m_kvStoreMap == nullptr) {
-        m_kvStoreMap = PallocNew<unordered_map_mc<KVStoreID, KVStore *>>();
-        m_kvStoreMap->init(MAX_KVSTORE_NUM);
-    }
-}
-
-KVStoreManager::~KVStoreManager()
-{
-    {
-        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
-        m_kvStoreMap->clear();
-    }
-
-    PFreeDelete(m_kvStoreMap);
-    m_kvStoreMap = nullptr;
-
-    if (g_KVStoreContext != NULL) {
-        MemoryContextDelete(g_KVStoreContext);
-        g_KVStoreContext = NULL;
-    }
-}
-
-ErrorCode KVStoreManager::InitKVStore(const KVStartOption &startOption)
-{
-    KVStartOption opt = startOption;
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = NULL;
-    MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
-    char *path = GetKvPath();
-    opt.path = path;
-    char *infoLogPrefix = GetKvInfoLogPrefix();
-    opt.info_log_prefix = infoLogPrefix;
-    kvStore = opt.isDestKvstore ? GetKVStore(opt.vgroup_cf_start, tblSpcOid) : New(g_KVStoreContext) KVStore();
-
-    MemoryContextSwitchTo(oldContext);
-    if (!kvStore) {
-        ereport("GS_190200049", LOG, (errmodule(MOD_KV_STORE),
-            errmsg("ERROR: Alloc KVStore failed, size=%lu", sizeof(KVStore))));
-        return ErrorCode::ALLOC_FAILED;
-    }
-    kvStore->SetContext(g_KVStoreContext);
-    kvStore->SetParallelState(m_parallelState);
-
-    ErrorCode ecode = kvStore->Init(opt);
-
-    m_parallelState = kvStore->GetParallelState();
-    if (ecode != ErrorCode::OK) {
-        if (!opt.isDestKvstore) {
-            kvStore->DestroyDB();
-            DELETE_EX(kvStore);
-        }
-        return ecode;
-    }
-
-    /* Dest kvstore is already in RUN state; skip state transitions. */
-    if (!opt.isDestKvstore) {
-        kvStore->m_fsm.Transit(KvState::RECOVERY);
-        kvStore->m_fsm.Transit(KvState::RUN);
-    }
-
-    InsertKVStore(opt.vgroup_cf_start, tblSpcOid, kvStore);
-
-    return ErrorCode::OK;
-}
-
-bool CheckDBInfosExist(KVStore* kvStore)
-{
-    bool exist = true;
-    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
-    for (int i = 0; i < (int)g_kvstore_dn_bucket_info[1].node_bucket_count; ++i) {
-        vector_mc<KVDBInfo *> dbInfos;
-        uint16 bucketId = (uint16)g_kvstore_dn_bucket_info[1].node_bucket_map[i];
-        kvStore->GetDBInfos(bucketId, dbInfos);
-        if (dbInfos.empty()) {
-            exist = false;
-            break;
-        }
-        dbInfos.clear();
-    }
-    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-    return exist;
-}
-
-/**
- * Get kvstore status.
- */
-KvstoreWorkStatus KVStoreManager::GetKvStoreStatus(const uint64 vgroupId, const Oid tblSpcOid)
-{
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-
-    if (kvStore == nullptr) {
-        return KVSTORE_BUILD;
-    }
-    
-    if (kvStore->m_fsm.GetState() == KvState::RUN) {
-        LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
-        /* To enable the KVStore of src group and dest group during lsm rapid scaling operations */
-        if (IS_KVSTORE_DN_BUCKET_REDIS() && g_lsmOfflineElastic == DURING_LSM_OFFLINE_ELASTIC) {
-            if (!CheckDBInfosExist(kvStore)) {
-                LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-                KVSTORE_LOG(LOG, "KVSTORE_DEST_BUILD start");
-                return KVSTORE_DEST_BUILD;
-            }
-        }
-        LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-
-        ereport("GS_190205078", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore already exists and is RUN state,"
-            "vgroupId:%lu tblSpcOid:%u", vgroupId, tblSpcOid)));
-        return KVSTORE_SUCCESS;
-    }
-
-    if (!kvStore->m_fsm.CheckCurrentStateAndTransit(KvState::NOT_START, KvState::INIT)) {
-        ereport("GS_190205079", WARNING, (errmodule(MOD_KV_STORE), errmsg("kvstore already exists but state is incorrect,"
-            "vgroupId:%lu tblSpcOid:%u", vgroupId, tblSpcOid)));
-        return KVSTORE_FAIL;
-    }
-
-    return KVSTORE_BUILD;
-}
-
-/**
- * Try to lock kvstore.
- *      retryTimes == 0 means infinite loop.
- */
-KvstoreWorkStatus KVStoreManager::TryLockKVStore(const uint64 vgroupId, const Oid tblSpcOid, const unsigned int retryTimes)
-{
-    const long lockWaitInterval = 1000000; /* 1s */
-    unsigned int retries = 0;
-    while (retryTimes == 0 || retries <= retryTimes) {
-        CHECK_FOR_INTERRUPTS();
-        if (LockKVStoreId(vgroupId, tblSpcOid)) {
-            return KVSTORE_SUCCESS;
-        } else {
-            pg_usleep(lockWaitInterval);
-            retries++;
-        }
-    }
-
-    ereport("GS_190200089", WARNING, (errmodule(MOD_KV_STORE), errmsg("kvstore unable to obtain the lock %u times,"
-        "vgroupId:%lu tblSpcOid:%u", retries, vgroupId, tblSpcOid)));
-    return KVSTORE_FAIL;
-}
-
-bool KVStoreManager::StartSingleKVStore(KVStartOption &startOption) {
-    vector_mc<KVStartOption> opts;
-    opts.emplace_back(startOption);
-
-    return StartMultipleKVStore(opts);
-}
-
-bool KVStoreManager::StartMultipleKVStore(vector_mc<KVStartOption> &startOptions) {
-    std::lock_guard<std::mutex> startLock(m_startMutex);
-    if (m_parallelState == CAN_PARALLEL) {
-        /* set total number of workers */
-        uint16 threadnum = 0;
-        for (const auto &opt : startOptions) {
-            threadnum += opt.bktids_len;
-        }
-        InitKVStoreWorkers(threadnum);
-    }
-
-    for (auto &opt : startOptions) {
-        bool ret = InternalStartKVStore(opt);
-        if (!ret) {
-            ereport("GS_190205213", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("start up kvstore failed, group name:%s, group id:%lu, node count:%u, node bucket count:%u, first bucket:%u", 
-                    opt.cluster_name, opt.vgroup_cf_start, opt.vgroup_cf_count, opt.bktids_len, opt.bktids[0])));
-            return false;
-        }
-
-        KVSTORE_LOG(LOG, "start up kvstore success, group name:%s, group id:%lu, node count:%u, node bucket count:%u, first bucket:%u",
-            opt.cluster_name, opt.vgroup_cf_start, opt.vgroup_cf_count, opt.bktids_len, opt.bktids[0]);
-    }
-
-    if (m_parallelState == PARALLEL_STARTED) {
-        /* wait until all workers are finished */
-        WaitAllRedoWorkersFinish();
-    }
-
-    SetParallelState(NOT_PARALLEL);
-
-    return true;
-}
-
-bool KVStoreManager::InternalStartKVStore(KVStartOption &startOption)
-{
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    uint64 vgroupId = startOption.vgroup_cf_start;
-
-    /* check status is normal (init or run) firstly. */
-    KvstoreWorkStatus status = GetKvStoreStatus(vgroupId, tblSpcOid);
-    if (status == KVSTORE_SUCCESS) {
-        return true;
-    } else if (status == KVSTORE_FAIL) {
-        return false;
-    }
-
-    /* lock to make initkvstore serially. */
-    status = TryLockKVStore(vgroupId, tblSpcOid, 0);
-    if (status == KVSTORE_FAIL) {
-        return false;
-    }
-    Assert(status == KVSTORE_SUCCESS);
-
-    auto lockGuard = GS::MakeScopeGuard([=]() { UnLocKVStoreId(vgroupId, tblSpcOid); });
-
-    /* got lock, recheck kvstore status. */
-    status = GetKvStoreStatus(vgroupId, tblSpcOid);
-    if (status != KVSTORE_BUILD && status != KVSTORE_DEST_BUILD) {
-        return (status == KVSTORE_SUCCESS);
-    }
-    Assert(status == KVSTORE_BUILD || status == KVSTORE_DEST_BUILD);
-
-    if (status == KVSTORE_DEST_BUILD) {
-        startOption.isDestKvstore = true;
-    }
-
-    auto cleanupGuard = GS::MakeScopeGuard([=]() { this->CleanForStartup(vgroupId, tblSpcOid); });
-    ErrorCode ecode = ErrorCode::OK;
-    ecode = InitKVStore(startOption);
-
-    if (ecode != ErrorCode::OK) {
-        if (m_parallelState != NOT_PARALLEL) {
-            ResetAllKVStoreWorkers();
-        }
-        return false;
-    }
-
-    cleanupGuard.Dismiss();
-    return true;
-}
-
-rocksdb::XlogApplyer *KVStoreManager::StartupKVStore4XlogApply(rocksdb::XlogDBId xlog_db_id, uint64_t vgroupId, uint16_t bucketId)
-{
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-
-    if (kvStore == nullptr) {
-        KVStartOption startOption;
-
-        ObsOptions *obs_options = GetKVStoreObsOption();
-
-        if (obs_options) {
-            MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-            startOption.obs_options = copyObsOptions(obs_options);
-            MemoryContextSwitchTo(oldcontext);
-        } else {
-            ereport("GS_190200031", WARNING, (errmodule(MOD_KV_STORE), errmsg("No obs option, will use local file system instead.")));
-        }
-
-        startOption.vgroup_cf_start = vgroupId;
-        startOption.node_name = PGXCNodeName;
-        startOption.path = DataDir;
-        /* this value is equal to the bucket num in unorder_map_mc, considering the maximum bucket num in all dn is 1024 */
-        startOption.bktids_len = 10;
-
-        MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
-        char *path = GetKvPath();
-        startOption.path = path;
-        char *infoLogPrefix = GetKvInfoLogPrefix();
-        startOption.info_log_prefix = infoLogPrefix;
-        kvStore = New(g_KVStoreContext) KVStore();
-        MemoryContextSwitchTo(oldContext);
-        if (!kvStore) {
-            ereport("GS_190200049", LOG, (errmodule(MOD_KV_STORE),
-                errmsg("ERROR: Alloc KVStore failed, size=%lu", sizeof(KVStore))));
-            return nullptr;
-        }
-        kvStore->SetContext(g_KVStoreContext);
-        kvStore->Init(startOption, bucketId);
-        kvStore->m_fsm.Transit(KvState::RECOVERY);
-        kvStore->m_fsm.Transit(KvState::RUN);
-        InsertKVStore(vgroupId, tblSpcOid, kvStore);
-    } else {
-        bool kvEnableXlog = kvStore->GetKVEnableXlog();
-        if (!kvEnableXlog) {
-            return nullptr;
-        }
-        kvStore->OpenXlogApplyer(kvStore->GetStartOption(), bucketId);
-    }
-
-    return kvStore->GetXlogApplyer(xlog_db_id);
-}
-
-bool KVStoreManager::ShutDownKVStore(const uint64 vgroupId)
-{
-    if (!g_enableLSMEngine) {
-        return true;
-    }
-
-    if (g_dn_kvstore_obs_tbs_meta == nullptr) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-
-    if (kvStore == nullptr) {
-        return true;
-    }
-
-    if (!kvStore->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
-        return false;
-    }
-
-    if (kvStore != nullptr) {
-        ErrorCode ecode = kvStore->Shutdown();
-        if (ecode != ErrorCode::OK) {
-            return false;
-        }
-        kvStore->m_fsm.DeInit();
-        kvStore = nullptr;
-    }
-
-    DeleteKVStore(vgroupId, tblSpcOid);
-    return true;
-}
-
-bool KVStoreManager::ShutDownBucketKVStore(const uint64 vgroupId, const int bucket)
-{
-    if (!g_enableLSMEngine) {
-        return true;
-    }
-
-    if (g_dn_kvstore_obs_tbs_meta == nullptr) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-
-    if (kvStore == nullptr) {
-        return true;
-    }
-
-    ErrorCode ecode = kvStore->ShutdownBucket(bucket);
-    if (ecode != ErrorCode::OK) {
-        return false;
-    }
-
-    return true;
-}
-
-bool KVStoreManager::DestroyDB()
-{
-    {
-        std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-        for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-            if (!iter->second->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
-                return false;
-            }
-            
-            ErrorCode ecode = iter->second->Shutdown();
-            if (ecode != ErrorCode::OK) {
-                return false;
-            }
-            /* destroydb and remove local data */
-            iter->second->DestroyDB();
-
-            DELETE_EX(iter->second);
-            iter->second = nullptr;
-        }
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
-        m_kvStoreMap->clear();
-    }
-
-    if (g_dn_kvstore_obs_tbs_meta) {
-        TableSpaceMetaDestroy(g_dn_kvstore_obs_tbs_meta);
-        g_dn_kvstore_obs_tbs_meta = nullptr;
-    }
-    InitKVStoreGlobalMeta();
-
-    ereport("GS_190205153", LOG, (errmodule(MOD_KV_STORE), errmsg("KVStoreManager destroydb success")));
-    return true;
-}
-
-bool KVStoreManager::DestroyDB(const uint64 vgroupId)
-{
-    if (!g_enableLSMEngine) {
-        return true;
-    }
- 
-    if (g_dn_kvstore_obs_tbs_meta == nullptr) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (kvStore == nullptr) {
-        ereport("GS_190200147", LOG, (errmodule(MOD_KV_STORE), 
-                errmsg("WARNING: Cannot find the target kvstore of vgroupId=%lu, kvStoreMap has %d kvstore.", 
-                        vgroupId, GetKVStoreNum())));
-        return true;
-    }
-    DeleteKVStore(vgroupId, tblSpcOid);
-    if (!kvStore->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
-        return false;
-    }
-    ErrorCode ecode = kvStore->Shutdown();
-    if (ecode != ErrorCode::OK) {
-        return false;
-    }
-    ecode = kvStore->DestroyDB();
-    DELETE_EX(kvStore);
-    kvStore = nullptr;
-
-    if (ecode != ErrorCode::OK) {
-        return false;
-    }
-
-    InitKVStoreGlobalMeta();
-    GetKvstoreMetaData();
-    return true;
-}
-
-void KVStoreManager::InitKVStoreGlobalMeta()
-{
-    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_EXCLUSIVE);
-    pg_atomic_write_u32(&g_kvstore_dn_bucket_info_num, 0);
-    errno_t rc = memset_s(g_kvstore_dn_bucket_info, sizeof(g_kvstore_dn_bucket_info), 0, sizeof(g_kvstore_dn_bucket_info));
-    securec_check(rc, "\0", "\0");
-    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-}
-
-bool KVStoreManager::IsRunning(const uint64 vgroupId)
-{
-    if (GET_KVSTORE_DN_BUCKET_NUM() == 0) {
-        return false;
-    }
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (!kvStore) {
-        return false;
-    }
-    return kvStore->IsRunning();
-}
-
-bool KVStoreManager::IsRunning()
-{
-    if (GetKVStoreNum() == 0){
-        return false;
-    }
-    bool ret = true;
-
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        ret = ret && iter->second->IsRunning();
-    }
-
-    return ret;
-}
-
-bool KVStoreManager::ShutDownInvalidKVStore()
-{
-    bool hasInvalid = false;
-
-    /* find invalid KVStore and shutdown it */ 
-    KVStoreMap::iterator iter;
-    {
-        std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-        for (iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-            if (CheckInvalidKVStore(iter->first)) {
-                ErrorCode ecode = iter->second->Shutdown();
-                if (ecode != ErrorCode::OK) {
-                    return false;
-                }
-                DELETE_EX(iter->second);
-                hasInvalid = true;
-                break;
-            }
-        }
-    }
-
-    if (hasInvalid) {
-        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
-        m_kvStoreMap->erase(iter->first);
-    }
-
-    return true;
-}
-
-bool KVStoreManager::CheckInvalidKVStore(const KVStoreID kvstoreId)
-{
-    /*
-    * the kvstore is invalid whose obs_tbs_meta_info is not consistent with the global one
-    * and vgroupid is not in g_kvstore_dn_bucket_info
-    */
-    if (kvstoreId.tblSpcOid != g_dn_kvstore_obs_tbs_meta->spcid) {
-        return false;
-    }
-
-    bool flag = true;
-    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
-    for (int i = 0; i < GET_KVSTORE_DN_BUCKET_NUM(); i++) {
-        if (g_kvstore_dn_bucket_info[i].vgroup_cf_start == kvstoreId.vgroup_cf_start) {
-            flag = false;
-            break;
-        }
-    }
-    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-    return flag;
-}
-
-bool KVStoreManager::ShutDownAll()
-{
-    {
-        std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-        for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-            if (!iter->second->m_fsm.CheckCurrentStateAndTransit(KvState::RUN, KvState::SHUTDOWN)) {
-                return false;
-            }
-            ErrorCode ecode = iter->second->Shutdown();
-            if (ecode != ErrorCode::OK) {
-                return false;
-            }
-        }
-    }
-
-    {
-        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
-        m_kvStoreMap->clear();
-    }
-
-    return true;
-}
-
-bool KVStoreManager::ShutDownForFirstPassRecovery()
-{
-    return ShutDownAll();
-}
-
-bool KVStoreManager::SetBkgWork(bool pause)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-
-        if (iter->second->SetBkgWork(pause) != ErrorCode::OK) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool KVStoreManager::SetBkgWork(const uint64 vgroupId, bool pause)
-{
-    if (!IsRunning(vgroupId)) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (!kvStore) {
-        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
-    }
-    if (kvStore->SetBkgWork(pause) != ErrorCode::OK) {
-        return false;
-    }
-    return true;
-}
-
-bool KVStoreManager::SetAutoCompaction(bool enable)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            return false;
-        }
-
-        if (iter->second->SetAutoCompaction(enable) != ErrorCode::OK) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool KVStoreManager::SetAutoCompaction(const uint64 vgroupId, bool enable)
-{
-    if (!IsRunning(vgroupId)) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (!kvStore) {
-        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
-    }
-    if (kvStore->SetAutoCompaction(enable) != ErrorCode::OK) {
-        return false;
-    }
-    return true;
-}
-
-KVStore* KVStoreManager::GetKVStore(const uint64 vgroupId, const Oid tblSpcOid) const
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    const KVStoreID kvStoreId(vgroupId, tblSpcOid);
-    auto iter = m_kvStoreMap->find(kvStoreId);
-    if (iter != m_kvStoreMap->end()) {
-        return iter->second;
-    }
-    return nullptr;
-}
-
-int KVStoreManager::GetKVStoreNum()
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    return m_kvStoreMap->size();
-}
-
-ErrorCode KVStoreManager::ApplyXlog(XLogReaderState *record)
-{
-    uint64_t vgroupId = 0;
-    /* parse the xlog record and find the XlogApplyer which the xlog belongs to */
-    rocksdb::LogDataType log_data_type = static_cast<rocksdb::LogDataType>(XLogRecGetInfo(record) & ~XLR_INFO_MASK);
-
-    if (log_data_type == rocksdb::LogDataType::kWal) {
-        g_lsm_recovery_need_redo_data_xlog = true;
-    }
-
-    char *data = XLogRecGetData(record);
-    rocksdb::XlogDBId xlog_db_id = *((rocksdb::XlogDBId *)data);
-    char *maindata = data + sizeof(rocksdb::XlogDBId);
-    uint16 bucket_id = *((uint16 *)maindata);
-    maindata = maindata + sizeof(uint16);
-    uint32 maindata_len = XLogRecGetDataLen(record) - sizeof(xlog_db_id) - sizeof(bucket_id);
-    XLogRecPtr lsn = record->ReadRecPtr;
-
-    /* Search xlogApplyer among all kvstores according xlog_db_id */
-    vgroupId = xlog_db_id - static_cast<uint64>(bucket_id);
-    rocksdb::XlogApplyer *xlogApplyer = nullptr;
-
-    KVStore *kvstore = GetKVStore(vgroupId, g_dn_kvstore_obs_tbs_meta->spcid);
-    if (kvstore!= nullptr && kvstore->IsRunning()) {
-        xlogApplyer = kvstore->GetXlogApplyer(xlog_db_id);
-    }
-
-    if (xlogApplyer == nullptr) {
-        /*
-        *   This is used for xlog applyer for standby dn. Since xlog applying in standby dn is slower than master dn, 
-        * there exists xlog_db_id info in xlog may not consitent with the meta data in master dn, which causes xlogApplyer
-        * can not be found and xlog redo failed in standby dn.
-        *   Thus, here if xlogApplyer is not found, it need to startup a new one for standby dn to apply xlog.
-        */
-        ereport("GS_190200173", LOG,
-            (errmodule(MOD_KV_STORE), errmsg("try to start kvstore for rocksdb xlog applyer, dbid=%ld, bucketid = %u", xlog_db_id, bucket_id)));
-        xlogApplyer = StartupKVStore4XlogApply(xlog_db_id, vgroupId, bucket_id);
-    }
-
-    if (xlogApplyer == nullptr) {
-        ereport("GS_190200114", ERROR,
-            (errmodule(MOD_KV_STORE), errmsg("rocksdb xlog applyer not exists, dbid=%ld", xlog_db_id)));
-        return ErrorCode::XLOG_APPLYER_NOT_EXISTS;
-    }
-
-    rocksdb::Status s = xlogApplyer->ApplyXlog(xlog_db_id, log_data_type, maindata, maindata_len, lsn);
-    if (!s.ok()) {
-        ereport("GS_190200115", ERROR,
-                (errmodule(MOD_KV_STORE), errmsg("rocksdb apply xlog failed, dbid=%ld, lsn=%lu, error msg=%s",
-                                                 xlog_db_id, lsn, s.ToString().c_str())));
-        return ErrorCode::APPLY_XLOG_FAILED;
-    }
-    return ErrorCode::OK;
-}
-
-KVDBTxnInfo *KVStoreManager::GetReadTxnInfo(KVDBTxnInfo *baseTxnInfo)
-{
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    /* Compute the vgroupID of kvstore by baseTxnInfo */
-    uint64 vgroudId = baseTxnInfo->dbID - static_cast<uint64>(baseTxnInfo->bucketID);
-
-    /* find the kvStore which baseTxnInfo belong to */
-    KVStore *kvStore = GetKVStore(vgroudId, tblSpcOid);
-
-    if (unlikely(!kvStore->CheckReady(OperatorSpace::Operator::READ))) {
-        return nullptr;
-    }
-
-    return kvStore->GetReadTxn(baseTxnInfo);
-}
-
-bool KVStoreManager::DoCatchUp4Secondary(const uint64 vgroupId)
-{
-    if (!IsRunning(vgroupId)) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (!kvStore) {
-        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
-    }
-
-    pgstat_report_waitevent(WAIT_EVENT_LSM_DOCATCHUP);
-    ErrorCode ret = kvStore->DoCatchUp4Secondary();
-    pgstat_report_waitevent(WAIT_EVENT_LSM_DOCATCHUP);
-    
-    return ret == ErrorCode::OK;
-}
-
-bool KVStoreManager::Checkpoint(const uint64 vgroupId, XLogRecPtr checkPointRedo)
-{
-    if (!IsRunning(vgroupId)) {
-        return false;
-    }
-
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (!kvStore) {
-        ereport("GS_190200134", ERROR, (errmodule(MOD_KV_STORE), errmsg("kvstore of %lu does not exist.", vgroupId)));
-    }
-
-    pgstat_report_waitevent(WAIT_EVENT_LSM_CHECKPOINT);
-    ErrorCode ret = kvStore->Checkpoint(checkPointRedo);
-    pgstat_report_waitevent(WAIT_EVENT_END);
-
-    if (ret != ErrorCode::OK) {
-        return false;
-    }
-
-    return true;
-}
-
-bool KVStoreManager::Checkpoint(XLogRecPtr checkPointRedo)
-{
-    if (!IsRunning()) {
-        return false;
-    }
-
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        if (iter->second->Checkpoint(checkPointRedo) != ErrorCode::OK) {
-            return false;
-        }
-    }
-    return true;
-}
-
-template ErrorCode KVStoreManager::TxnDeleteRange<KVType::KV_DELTA>(const char *start, size_t startLen, const char *end, size_t endLen);
-template ErrorCode KVStoreManager::TxnDeleteRange<KVType::KV_CUDESC>(const char *start, size_t startLen, const char *end, size_t endLen);
-template ErrorCode KVStoreManager::TxnDeleteRange<KVType::KV_INDEX>(const char *start, size_t startLen, const char *end, size_t endLen);
-
-template <KVType T>
-ErrorCode KVStoreManager::TxnDeleteRange(const char *start, size_t startLen, const char *end, size_t endLen)
-{
-    if (!start || !startLen || !end || !endLen) {
-        ereport("GS_190200071", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Delete range invalid key, start=%p, startLen=%lu end=%p, endLen=%lu",
-            start, startLen, end, endLen)));
-        return ErrorCode::PARAM_INVALID;
-    }
-
-    rocksdb::Status s;
-    /* search all kvstores in the map to delete the target */
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        KVStore *kvStore = iter->second;
-        if (!kvStore->IsRunning() || kvStore->IsCvwKVStore()) {
-            continue;
-        }
-
-        pgstat_report_waitevent(WAIT_EVENT_LSM_DELETE_RANGE);
-        ErrorCode ret = kvStore->TxnDeleteRange<T>(start, startLen, end, endLen);
-        pgstat_report_waitevent(WAIT_EVENT_END);
-        if (ret != ErrorCode::OK) {
-            return ret;
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-template ErrorCode KVStoreManager::TxnCompactionRange<KVType::KV_DELTA>(
-    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel);
-template ErrorCode KVStoreManager::TxnCompactionRange<KVType::KV_CUDESC>(
-    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel);
-template ErrorCode KVStoreManager::TxnCompactionRange<KVType::KV_INDEX>(
-    const char *start, size_t startLen, char *end, size_t endLen, bool runParallel);
-
-template <KVType T>
-ErrorCode KVStoreManager::TxnCompactionRange(const char *start, size_t startLen, char *end, size_t endLen, bool runParallel)
-{
-    /* serach all kvstores in the map to compact the target */
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        KVStore *kvStore = iter->second;
-        if (!kvStore->IsRunning()) {
-            continue;
-        }
-
-        pgstat_report_waitevent(WAIT_EVENT_LSM_COMPACTION_RANGE);
-        ErrorCode ret = kvStore->TxnCompactionRange<T>(start, startLen, end, endLen, runParallel);
-        pgstat_report_waitevent(WAIT_EVENT_END);
-
-        if (ret != ErrorCode::OK) {
-            return ret;
-        }
-    }
-
-    return ErrorCode::OK;
-}
-
-template bool KVStoreManager::GetDBSize<KVType::KV_DELTA>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template bool KVStoreManager::GetDBSize<KVType::KV_CUDESC>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template bool KVStoreManager::GetDBSize<KVType::KV_INDEX>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-
-template <KVType T>
-bool KVStoreManager::GetDBSize(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize)
-{
-    if (!IsRunning()) {
-        ereport("GS_190200346",
-            ERROR,
-            (errmodule(MOD_KV_STORE), errmsg("GetDBSize() failed. KVStoreManager is not ready.")));
-        return false;
-    }
-
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        KVStore *kvStore = iter->second;
-        if (!kvStore->IsRunning()) {
-            continue;
-        }
-
-        ErrorCode ecode = kvStore->GetDBSize<T>(start, startLen, end, endLen, dbSize);
-        if (ecode != ErrorCode::OK) {
-            ereport("GS_190200347", ERROR, (errmodule(MOD_KV_STORE), errmsg("GetDBSize() failed. kvstore get db size failed.")));
-        }
-    }
-    
-    return true;
-}
-
-template bool KVStoreManager::GetTableSize<KVType::KV_DELTA>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template bool KVStoreManager::GetTableSize<KVType::KV_CUDESC>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template bool KVStoreManager::GetTableSize<KVType::KV_INDEX>(const char *start, size_t startLen, char *end, size_t endLen, uint64 *dbSize);
-template <KVType T>
-bool KVStoreManager::GetTableSize(const char *start, size_t startLen, char *end, size_t endLen, uint64 *tableSize)
-{
-    if (!IsRunning()) {
-        ereport("GS_190200348", ERROR, (errmodule(MOD_KV_STORE), errmsg("GetTableSize() failed. KVStoreManager is not ready.")));
-        return false;
-    }
-
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        KVStore *kvStore = iter->second;
-        if (!kvStore->IsRunning()) {
-            continue;
-        }
-
-        ErrorCode ecode = kvStore->GetTableSize<T>(start, startLen, end, endLen, tableSize);
-        if (ecode != ErrorCode::OK) {
-            ereport("GS_190200349", ERROR, (errmodule(MOD_KV_STORE), errmsg("GetTableSize() failed. kvstore get table size failed.")));
-        }
-    }
-    
-    return true;
-}
-
-BucketTransaction *KVStoreManager::GetAllRecoveredPreparedTransactions(int *total)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-
-    int count = 0;
-    /* All PreparedTransactions in all kvstores needs to recovered 
-    * First, serach all kvstores and count the number of these prepared transactions
-    */
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        count += iter->second->GetNumAllRecoveredPreparedTransactions();
-    }
-    /* Allocate space and get all prepared transactions */
-    BucketTransaction *trxs = (BucketTransaction *) palloc0(count * sizeof(BucketTransaction));
-    int realCount = 0;
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        realCount += iter->second->GetAllRecoveredPreparedTransactions(trxs);
-    }
-    Assert(realCount == count);
-    *total = count;
-    return trxs;
-}
-
-void KVStoreManager::DoBeginSubTransaction(TransactionState top, TransactionState current)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-
-    vector_mc<KVDBInfo *> dbInfos;
-    for (KVStoreMap::iterator curKVStoreIter = m_kvStoreMap->begin(); curKVStoreIter != m_kvStoreMap->end(); curKVStoreIter++) {
-        KVStore *kvStore = curKVStoreIter->second;
-        if (!kvStore->IsRunning()) {
-            continue;
-        }
-
-        dbInfos.clear();
-        kvStore->GetDBInfos(-1, dbInfos);
-        for (const auto &dbInfo : dbInfos) {
-            auto iter = top->kvDBTxnInfoMap->find(dbInfo->dbID);
-            KVDBTxnInfo *dbTxnInfo = nullptr;
-            if (iter == top->kvDBTxnInfoMap->end()) {
-                /* Init new transaction */
-                dbTxnInfo = PallocNew<KVDBTxnInfo>();
-                dbTxnInfo->dbTxnReadOnly = true;
-                dbTxnInfo->dbID = dbInfo->dbID;
-                dbTxnInfo->bucketID = dbInfo->bucketID;
-
-                rocksdb::Transaction *txn = kvStore->BeginTransaction(dbInfo->dbID);
-                if (txn == nullptr) {
-                    ereport("GS_190200044", ERROR, (errmodule(MOD_KV_STORE), errmsg("db %lu begin transaction fail", dbInfo->dbID)));
-                }
-
-                /*
-                 * Avoid being the first to acquire snapshot in subtransaction,
-                 * otherwise GetTransactionSnapshot() would fetch a local DN snapshot
-                 * with inflated CSN, polluting visibility for subsequent queries.
-                 */
-                if (IsolationUsesXactSnapshot() && FirstSnapshotSet) {
-                    Snapshot currentSnapshot = GetTransactionSnapshot();
-                    txn->SetCsnForValidation(currentSnapshot->snapshotcsn);
-                }
-
-                dbTxnInfo->dbTxn = txn;
-                top->kvDBTxnInfoMap->insert(dbInfo->dbID, dbTxnInfo);
-            } else {
-                dbTxnInfo = iter->second;
-            }
-
-            /* Start sub transaction for each db */
-            dbTxnInfo->dbTxn->SetSavePoint();
-            current->kvDBTxnInfoMap->insert(dbInfo->dbID, nullptr);
-        }
-    }
-}
-
-void KVStoreManager::BeginSubTransaction()
-{
-    if (!IsRunning()) {
-        return;
-    }
-
-    TransactionState top = &TopTransactionStateData;
-    TransactionState current = CurrentTransactionState;
-    MemoryContext oldContext = MemoryContextSwitchTo(g_KVStoreContext);
-
-    Assert(current->kvTxnState == KV_TXN_START);
-    if (top->kvDBTxnInfoMap == nullptr) {
-        top->kvDBTxnInfoMap = PallocNew<map_mc<uint64, KVDBTxnInfo *>>();
-    }
-
-    if (current->kvDBTxnInfoMap == nullptr) {
-        current->kvDBTxnInfoMap = PallocNew<map_mc<uint64, KVDBTxnInfo *>>();
-    }
-
-    DoBeginSubTransaction(top, current);
-
-    (void)MemoryContextSwitchTo(oldContext);
-    top->kvTxnState = KV_TXN_INIT;
-    current->kvTxnState = KV_TXN_INIT;
-}
-
-void KVStoreManager::CleanRecoveredPreparedTransactions(StringInfo str)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (KVStoreMap::iterator iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        iter->second->CleanRecoveredPreparedTransactions(str);
-    }
-}
-
-
-void KVStoreManager::CleanForStartup(const uint64 vgroupId, const Oid tblSpcOid)
-{
-    KVStore *kvStore = GetKVStore(vgroupId, tblSpcOid);
-    if (kvStore) {
-        kvStore->m_fsm.Transit(KvState::NOT_START);
-        ErrorCode ecode = kvStore->Shutdown();
-        if (ecode != ErrorCode::OK) {
-             ereport("GS_190200050", ERROR, (errmodule(MOD_KV_STORE), errmsg("Shutdown kvindex error.")));
-        }
-        DeleteKVStore(vgroupId, tblSpcOid);
-    }
-}
-
-void KVStoreManager::InsertKVStore(const uint64 vgroupId, const Oid tblSpcOid, KVStore *kvStore)
-{
-    AutoContextSwitch contextSwitcher(g_KVStoreContext);
-    KVStoreID kvStoreId(vgroupId, tblSpcOid);
-
-    {
-        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
-        m_kvStoreMap->insert({kvStoreId, kvStore});
-    }
-
-    ereport("GS_190205071", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore insert success vgroupId:%lu tblSpcOid:%u",
-        vgroupId, tblSpcOid)));
-}
-
-void KVStoreManager::DeleteKVStore(const uint64 vgroupId, const Oid tblSpcOid)
-{
-    KVStoreID kvStoreId(vgroupId, tblSpcOid);
-
-    {
-        std::unique_lock<std::shared_mutex> lock(m_sharedMutex);
-        m_kvStoreMap->erase(kvStoreId);
-    }
-
-    ereport("GS_190205072", LOG, (errmodule(MOD_KV_STORE), errmsg("kvstore delete success vgroupId:%lu tblSpcOid:%u",
-        vgroupId, tblSpcOid)));
-}
-
-KVStore *KVStoreManager::GetDefaultKVStore() const
-{
-    LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
-    Assert(GET_KVSTORE_DN_BUCKET_NUM() == 1 || GET_KVSTORE_DN_BUCKET_NUM() == 2);
-    uint64 vgroup_id = g_kvstore_dn_bucket_info[0].vgroup_cf_start;
-    LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-    Oid tblSpcOid = g_dn_kvstore_obs_tbs_meta->spcid;
-    KVStore *kvstore = GetKVStore(vgroup_id, tblSpcOid);
-    if (kvstore == nullptr) {
-        ereport("GS_190205209", ERROR, (errmodule(MOD_KV_STORE), errmsg("default kvstore get failed for vgroupId %lu", vgroup_id)));
-    }
-    return kvstore;
-}
-
-const rocksdb::Options KVStoreManager::GetDefaultOptions() const
-{
-    return GetDefaultKVStore()->GetDefaultOptions();
-}
-
-const std::string_view KVStoreManager::GetLocalRootAbsolutePath() const
-{
-    return GetDefaultKVStore()->GetLocalRootAbsolutePath();
-}
-
-const std::string_view KVStoreManager::GetObsRootAbsolutePath() const
-{
-    return GetDefaultKVStore()->GetObsRootAbsolutePath();
-}
-
-rocksdb::Env& KVStoreManager::GetEnv() const
-{
-    return GetDefaultKVStore()->GetEnv();
-}
-
-void KVStoreManager::GetStats(vec_all_stats &all_stats)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        iter->second->GetStats(all_stats);
-    }
-}
-
-void KVStoreManager::GetCompDBStats(vec_stats& comp_stats)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        iter->second->GetKVStoreCompStats(comp_stats);
-    }
-}
-
-void KVStoreManager::GetGeneralDBStatsDetail(vec_general_stats_detail& stall_stats)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        iter->second->GetKVStoreGeneralStatsDetail(stall_stats);
-    }
-}
-
-void KVStoreManager::GetKvLockStatus(vec_kvLock_status &kvlockstatus)
-{
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        iter->second->GetKVLocks(kvlockstatus);
-    }
-}
-
-uint64_t KVStoreManager::GetMaxXlogLSNForAdvance() const
-{
-    uint64_t maxLogNumber = 0;
-    std::shared_lock<std::shared_mutex> lock(m_sharedMutex);
-    for (auto iter = m_kvStoreMap->begin(); iter != m_kvStoreMap->end(); iter++) {
-        if (!iter->second->IsRunning()) {
-            continue;
-        }
-        uint64_t logNumber = iter->second->GetMaxXlogLSNForAdvance();
-        maxLogNumber = std::max(maxLogNumber, logNumber);
-    }
-    return maxLogNumber;
-}
+QUERYID:0 LOG:  00000: [Alarm Module]can not read GAUSS_WARNING_TYPE env.
+	
+QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
+QUERYID:0 LOG:  00000: [Alarm Module]Host Name: rhel_10_90_45_56 
+	
+QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
+QUERYID:0 LOG:  00000: [Alarm Module]Host IP: 10.90.45.56 
+	
+QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
+QUERYID:0 LOG:  00000: [Alarm Module]Get ENV GS_CLUSTER_NAME failed!
+	
+QUERYID:0 LOCATION:  AlarmLogImplementation, alarmchecker.cpp:277
+QUERYID:0 WARNING:  01000: failed to open feature control file, please check whether it exists: FileName=gaussdb.version, Errno=2, ErrMessage=No such file or directory.
+QUERYID:0 LOCATION:  parse_gaussdb_version_file, gaussdb_version.cpp:702
+QUERYID:0 WARNING:  01000: failed to parse feature control file: gaussdb.version.
+QUERYID:0 LOCATION:  loadConrtolData, gaussdb_version.cpp:621
+QUERYID:0 WARNING:  01000: Failed to load the product control file, so gaussdb cannot distinguish product version.
+QUERYID:0 LOCATION:  initialize_feature_flags, gaussdb_version.cpp:840
+QUERYID:0 WARNING:  01000: failed to open feature control file, please check whether it exists: FileName=gaussdb.license, Errno=2, ErrMessage=No such file or directory.
+QUERYID:0 LOCATION:  parse_gaussdb_version_file, gaussdb_version.cpp:702
+QUERYID:0 WARNING:  01000: failed to parse feature control file: gaussdb.license.
+QUERYID:0 LOCATION:  loadConrtolData, gaussdb_version.cpp:621
+QUERYID:0 WARNING:  01000: Failed to load the license control file, so gaussdb cannot distinguish license version.
+QUERYID:0 LOCATION:  initialize_feature_flags, gaussdb_version.cpp:845
+QUERYID:0 LOG:  00000: Report a resume alarm that the feature "Hstore" has been authorized to use on the Standard Edition License now.
+QUERYID:0 LOCATION:  reportResumeAlarm, gaussdb_version.cpp:530
+QUERYID:0 LOG:  00000: Report a resume alarm that the feature "Timing Table" has been authorized to use on the Standard Edition License now.
+QUERYID:0 LOCATION:  reportResumeAlarm, gaussdb_version.cpp:530
+QUERYID:0 LOG:  00000: Report a resume alarm that the feature "Gtm lite" has been authorized to use on the Standard Edition License now.
+QUERYID:0 LOCATION:  reportResumeAlarm, gaussdb_version.cpp:530
+QUERYID:0 WARNING:  22023: bbox_dump_path is set to /data3/core/
+	
+QUERYID:0 LOCATION:  check_bbox_corepath, bbox.cpp:101
+QUERYID:0 [KVSTORE] LOG:  Rocksdb memory configuration: totalAvailMemory = 3865470566 bytes, totalMemtableMemory = 2705829396 bytes, totalBlockCacheMemory = 1159641170 bytes
+QUERYID:0 [BACKEND] LOG:  Parameter oscache_clean_policy is set successfully. minReservedCache is 5, watermaskLow is 15, watermaskHigh is 25, relCleanInterval is 300.
+QUERYID:0 [BACKEND] LOG:  Parameter palloc_backtrace_policy is set successfully. depth is 0,fileName is null, line is 0
+QUERYID:0 [BACKEND] LOG:  Parameter syscache_clean_policy is set successfully. totalMemUseRatio is 0.80,sysCacheMemUseRatio is 0.30, sysCacheCleanSize is 64
+QUERYID:0 [BACKEND] LOG:  Parameter syscache_memory_policy is set successfully. gscThreshold is 163840, lscThreshold is 65536
+2026-11-02 17:31:37.672334 +000000 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  bbox_dump_path /tmp/invalidpath is an invalid directory!
+	
+2026-11-02 17:31:37.672389 +000055 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  bbox_dump_path is set to /data3/core/
+	
+2026-11-02 17:31:37.672883 +000494 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  01000: numa bind node is (null), not support numa bind
+2026-11-02 17:31:37.672892 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  ProcessBindNuma, gs_numa.cpp:130
+2026-11-02 17:31:37.673856 +000964 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: shared memory 702 Mbytes, memory context 7386 Mbytes, max process memory 12288 Mbytes
+2026-11-02 17:31:37.673864 +000008 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  gs_memprot_init, memprot.cpp:1226
+2026-11-02 17:31:37.673877 +000013 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Initialize the memory protect with Process Chunks number 7386, change bits 20
+2026-11-02 17:31:37.673881 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  gs_memprot_init, memprot.cpp:1232
+2026-11-02 17:31:37.715321 +041440 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name WAL_INSERT_LWLOCK, LWLockid 8373
+2026-11-02 17:31:37.715337 +000016 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.722780 +007443 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name CLOG Ctl, LWLockid 8381
+2026-11-02 17:31:37.722789 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.722811 +000022 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name Restore CLOG Ctl, LWLockid 8445
+2026-11-02 17:31:37.722815 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.722829 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name CSNLOG Ctl0, LWLockid 8509
+2026-11-02 17:31:37.722832 +000003 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.723804 +000972 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name MultiXactOffset Ctl, LWLockid 24893
+2026-11-02 17:31:37.723808 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.723819 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name MultiXactMember Ctl, LWLockid 24901
+2026-11-02 17:31:37.723822 +000003 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.723846 +000024 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name BUFFER_POOL_LWLOCK, LWLockid 24917
+2026-11-02 17:31:37.723850 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.732865 +009015 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name DATA_CACHE_LWLOCK, LWLockid 90453
+2026-11-02 17:31:37.732874 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.736572 +003698 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOG:  00000: set data cache  size(402653184)
+2026-11-02 17:31:37.736580 +000008 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOCATION:  NewSingletonInstance, cucache_mgr.cpp:115
+2026-11-02 17:31:37.745813 +009233 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name META_CACHE_LWLOCK, LWLockid 188757
+2026-11-02 17:31:37.745822 +000009 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.755548 +009726 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOG:  00000: set metadata cache size(134217728)
+2026-11-02 17:31:37.755562 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [CACHE] LOCATION:  NewSingletonInstance, dfscache_mgr.cpp:248
+2026-11-02 17:31:37.797410 +041848 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name OldSerXid SLRU Ctl, LWLockid 450901
+2026-11-02 17:31:37.797425 +000015 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.797455 +000030 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: set isRoachStandbyCluster to "false" when init proc global.
+2026-11-02 17:31:37.797459 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  InitProcGlobal, proc.cpp:300
+2026-11-02 17:31:37.799861 +002402 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name PGPROC_LWLOCK, LWLockid 450917
+2026-11-02 17:31:37.799866 +000005 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.823310 +023444 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name REPLICATION_SLOT_LWLOCK, LWLockid 456173
+2026-11-02 17:31:37.823324 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.837918 +014594 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOG:  00000: Current mode changed from Unknown to Normal
+2026-11-02 17:31:37.837933 +000015 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOCATION:  HASetInstanceMode, gs_ha_status_mgr.cpp:212
+2026-11-02 17:31:37.870086 +032153 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: LWLock name CU_STATE_LWLOCK, LWLockid 456181
+2026-11-02 17:31:37.870097 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LWLockAssignWithName, lwlock.cpp:817
+2026-11-02 17:31:37.901771 +031674 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOG:  00000: Current mode changed from Normal to Normal
+2026-11-02 17:31:37.901785 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HA_REPLICATION] LOCATION:  HASetInstanceMode, gs_ha_status_mgr.cpp:212
+2026-11-02 17:31:37.901814 +000029 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Failed to stat "/ssd2/wx1485003/projects1/gaussdb_install/mppdb_temp_install/bin/double_cluster.state" with errno 2.
+	
+2026-11-02 17:31:37.901818 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  LoadDoubleClusterState, postmaster.cpp:9483
+2026-11-02 17:31:37.902454 +000636 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: gaussdb: fsync file "/ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1/gaussdb.state.temp" success
+2026-11-02 17:31:37.902465 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  HASetDBStateFile, gs_ha_status_mgr.cpp:293
+2026-11-02 17:31:38.085371 +182906 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: max_safe_fds = 973, usable_fds = 1000, already_open = 17
+2026-11-02 17:31:38.085384 +000013 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  set_max_safe_fds, fd.cpp:747
+2026-11-02 17:31:38.086374 +000990 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: file name or file path is incorrect. errno is No such file or directory 
+	
+	
+2026-11-02 17:31:38.086384 +000010 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  GsHotpatchLogCallback, postmaster.cpp:1562
+2026-11-02 17:31:38.086411 +000027 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Postmaster begins to remove temporary files and cached error files
+2026-11-02 17:31:38.086415 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  SubModulesInit, postmaster.cpp:1646
+gaussdb: could not mkdir "/ssd2/wx1485003/projects1/build/regress/tmp_check/datanode1/pg_location/pg_unlogged_local/PG_9.2_201611171_datanode1": File exists
+2026-11-02 17:31:38.086858 +000443 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Temporary files and cached error files have been removed.
+2026-11-02 17:31:38.086864 +000006 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  SubModulesInit, postmaster.cpp:1649
+2026-11-02 17:31:38.086935 +000071 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HDFS] LOG:  00000: SASL_PATH=SASL_PATH=/ssd2/wx1485003/projects1/gaussdb_install/mppdb_temp_install/lib/sasl2
+2026-11-02 17:31:38.086939 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [HDFS] LOCATION:  initHdfsUserList, hdfs_authentication.cpp:104
+2026-11-02 17:31:38.087658 +000719 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Transparent encryption disabled.
+	
+2026-11-02 17:31:38.087665 +000007 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  getAndCheckTranEncryptDEK, cipherfn.cpp:2475
+2026-11-02 17:31:38.088339 +000674 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: pgstat lock free queue initialize succeeded.
+2026-11-02 17:31:38.088346 +000007 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  PgStatInitQueue, pgstat_object.cpp:347
+2026-11-02 17:31:38.146677 +058331 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: the configure file /ssd2/wx1485003/projects1/gaussdb_install/mppdb_temp_install/etc/gscgroup_wx1485003.cfg doesn't exist or the size of configure file has changed. Please create it by root user!
+2026-11-02 17:31:38.146690 +000013 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  GsCgroupParseConfigFile, cgroup_mmap.cpp:85
+2026-11-02 17:31:38.146714 +000024 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: Failed to parse cgroup config file.
+2026-11-02 17:31:38.146718 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  GsCgroupInit, gscgroup.cpp:229
+2026-11-02 17:31:38.153073 +006355 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  22023: Error: environment variable "$libdir/../libsimsearch/libKNNSearcher.so" contain invaild symbol "$".
+	 (ERROR downgrade to LOG happens in dimsearch.cpp:2108) 
+2026-11-02 17:31:38.153085 +000012 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  check_backend_env, postmaster.cpp:9280
+2026-11-02 17:31:38.153205 +000120 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] WARNING:  D0014: Initial load dynamic library failed, error info: Error: environment variable "$libdir/../libsimsearch/libKNNSearcher.so" contain invaild symbol "$".
+	.
+2026-11-02 17:31:38.153210 +000005 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  load_searchserver_library, dimsearch.cpp:2174
+2026-11-02 17:31:38.199961 +046751 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOG:  00000: IO Scheduler is initialized.
+2026-11-02 17:31:38.199975 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [BACKEND] LOCATION:  IoSchedulerInit, aioscheduler.cpp:117
+2026-11-02 17:31:38.238478 +038503 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: Tde will use the default engine, because KAE engine is not found.
+2026-11-02 17:31:38.238488 +000010 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEEncModInit, security_tde_crypt.cpp:42
+2026-11-02 17:31:38.238562 +000074 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: [keytype] - [testkm].
+2026-11-02 17:31:38.238566 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEKVParse, security_tde_mgr.cpp:384
+2026-11-02 17:31:38.238580 +000014 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: [mkid] - [0].
+2026-11-02 17:31:38.238583 +000003 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEKVParse, security_tde_mgr.cpp:384
+2026-11-02 17:31:38.238594 +000011 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOG:  DB001: [test] - [0].
+2026-11-02 17:31:38.238598 +000004 [unknown] [unknown] localhost TID:139838997579008/139839023145152 LWP:8766 QUERYID:0 [TDE] LOCATION:  TDEKVParse, security_tde_mgr.cpp:384
+Load kae engine failed.
+C0E04CCF2E7F0000:error:12800067:DSO support routines:dlfcn_load:could not load the shared library:crypto/dso/dso_dlfcn.c:118:filename(/gs_3rd/local/release/pic/lib/engines-3/kae.so): /gs_3rd/local/release/pic/lib/engines-3/kae.so: cannot open shared object file: No such file or directory
+C0E04CCF2E7F0000:error:12800067:DSO support routines:DSO_load:could not load the shared library:crypto/dso/dso_lib.c:152:
+C0E04CCF2E7F0000:error:13000084:engine routines:dynamic_load:dso not found:crypto/engine/eng_dyn.c:442:
+C0E04CCF2E7F0000:error:13000074:engine routines:ENGINE_by_id:no such engine:crypto/engine/eng_list.c:430:id=kae
+C0E04CCF2E7F0000:error:12800067:DSO support routines:dlfcn_load:could not load the shared library:crypto/dso/dso_dlfcn.c:118:filename(/gs_3rd/local/release/pic/lib/engines-3/kae.so): /gs_3rd/local/release/pic/lib/engines-3/kae.so: cannot open shared object file: No such file or directory
+C0E04CCF2E7F0000:error:12800067:DSO support routines:DSO_load:could not load the shared library:crypto/dso/dso_lib.c:152:
+C0E04CCF2E7F0000:error:13000084:engine routines:dynamic_load:dso not found:crypto/engine/eng_dyn.c:442:
+C0E04CCF2E7F0000:error:13000074:engine routines:ENGINE_by_id:no such engine:crypto/engine/eng_list.c:430:id=kae
