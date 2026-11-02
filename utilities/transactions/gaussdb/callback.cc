@@ -7,7 +7,8 @@ namespace ROCKSDB_NAMESPACE {
 GaussdbTxnReadCallback::GaussdbTxnReadCallback(
     GaussdbTxnDB* db, SequenceNumber snapshot, CommitSequenceNumber csn,
     SequenceNumber oldest_lsn,
-    const std::map<SequenceNumber, size_t>& unprep_seqs)
+    const std::map<SequenceNumber, size_t>& unprep_seqs,
+    bool cache_terminal_states)
     // Pass our last uncommitted seq as the snapshot to the parent class to
     // ensure that the parent will not prematurely filter out own writes. We
     // will do the exact comparison against snapshots in IsVisibleFullCheck
@@ -17,7 +18,9 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
       unprep_seqs_(unprep_seqs),
       snapshot_(snapshot),
       csn_(csn),
-      oldest_lsn_(oldest_lsn) {}
+      oldest_lsn_(oldest_lsn),
+      terminal_csn_cache_(cache_terminal_states ? new TerminalCSNCache
+                                                : nullptr) {}
 
 bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
@@ -28,7 +31,7 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
     return true;
   }
 
-  return gaussdb_->IsInSnapshot(seq, csn_);
+  return gaussdb_->IsInSnapshot(seq, csn_, terminal_csn_cache_.get());
 }
 
 void GaussdbTxnReadCallback::Refresh(SequenceNumber seq) {

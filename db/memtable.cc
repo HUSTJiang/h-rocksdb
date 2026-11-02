@@ -632,35 +632,44 @@ class GDCTLiveMemTableIterator final : public InternalIterator {
  public:
   GDCTLiveMemTableIterator(InternalIterator* merged,
                            const GDCTDeleteMemTable* deletes,
-                           const ReadOptions& options)
+                           const ReadOptions& options,
+                           const SliceTransform* prefix_extractor)
       : merged_(merged),
         deletes_(deletes),
         lower_bound_(options.iterate_lower_bound),
-        upper_bound_(options.iterate_upper_bound) {}
+        upper_bound_(options.iterate_upper_bound),
+        prefix_extractor_(options.prefix_same_as_start &&
+                                  !options.total_order_seek
+                              ? prefix_extractor
+                              : nullptr) {}
 
   ~GDCTLiveMemTableIterator() override { merged_->~InternalIterator(); }
 
   bool Valid() const override { return merged_->Valid(); }
 
   void SeekToFirst() override {
+    prefix_bounded_ = false;
     CaptureGeneration();
     reverse_ = false;
     merged_->SeekToFirst();
   }
 
   void SeekToLast() override {
+    prefix_bounded_ = false;
     CaptureGeneration();
     reverse_ = true;
     merged_->SeekToLast();
   }
 
   void Seek(const Slice& target) override {
+    CapturePrefix(target);
     CaptureGeneration();
     reverse_ = false;
     merged_->Seek(target);
   }
 
   void SeekForPrev(const Slice& target) override {
+    CapturePrefix(target);
     CaptureGeneration();
     reverse_ = true;
     merged_->SeekForPrev(target);
@@ -700,6 +709,28 @@ class GDCTLiveMemTableIterator final : public InternalIterator {
   }
 
  private:
+  void CapturePrefix(const Slice& target) {
+    prefix_bounded_ = false;
+    if (!prefix_extractor_) return;
+    const Slice key = ExtractUserKey(target);
+    if (!prefix_extractor_->InDomain(key)) return;
+    const Slice prefix = prefix_extractor_->Transform(key);
+    if (prefix.empty() || !key.starts_with(prefix) ||
+        !prefix_extractor_->SameResultWhenAppended(prefix))
+      return;
+    prefix_lower_storage_ = prefix.ToString();
+    prefix_upper_storage_ = prefix_lower_storage_;
+    size_t n = prefix_upper_storage_.size();
+    while (n && static_cast<unsigned char>(prefix_upper_storage_[n - 1]) == 255)
+      --n;
+    if (!n) return;
+    prefix_upper_storage_.resize(n);
+    ++prefix_upper_storage_.back();
+    prefix_lower_ = Slice(prefix_lower_storage_);
+    prefix_upper_ = Slice(prefix_upper_storage_);
+    prefix_bounded_ = true;
+  }
+
   void CaptureGeneration() {
     // Capture before Seek so a concurrent insertion after the compressed
     // snapshot cannot be mistaken for an insertion already reflected in it.
@@ -708,9 +739,17 @@ class GDCTLiveMemTableIterator final : public InternalIterator {
 
   bool RefreshPosition(bool reverse) {
     if (reverse == reverse_) {
-      if (generation_ == deletes_->Generation() ||
-          deletes_->CanSkipRefresh(generation_, merged_->key(), reverse,
-                                   &generation_, lower_bound_, upper_bound_)) {
+      if (generation_ == deletes_->Generation()) return true;
+      // Upper-layer single-CU cursors supply a prefix contract, often without
+      // an explicit upper bound. Only inspect bounds when deletes changed.
+      const Slice* lower = lower_bound_;
+      const Slice* upper = upper_bound_;
+      if (prefix_bounded_) {
+        if (!lower || lower->compare(prefix_lower_) < 0) lower = &prefix_lower_;
+        if (!upper || prefix_upper_.compare(*upper) < 0) upper = &prefix_upper_;
+      }
+      if (deletes_->CanSkipRefresh(generation_, merged_->key(), reverse,
+                                   &generation_, lower, upper)) {
         return true;
       }
     }
@@ -731,6 +770,10 @@ class GDCTLiveMemTableIterator final : public InternalIterator {
   const GDCTDeleteMemTable* deletes_;
   const Slice* lower_bound_;
   const Slice* upper_bound_;
+  const SliceTransform* prefix_extractor_;
+  std::string prefix_lower_storage_, prefix_upper_storage_;
+  Slice prefix_lower_, prefix_upper_;
+  bool prefix_bounded_ = false;
   uint64_t generation_ = 0;
   bool reverse_ = false;
 };
@@ -754,8 +797,8 @@ InternalIterator* MemTable::NewIterator(const ReadOptions& read_options,
       &comparator_.comparator, children, 2, arena,
       prefix_extractor_ != nullptr && !read_options.total_order_seek);
   void* wrapper = arena->AllocateAligned(sizeof(GDCTLiveMemTableIterator));
-  return new (wrapper)
-      GDCTLiveMemTableIterator(merged, gdct_deletes_.get(), read_options);
+  return new (wrapper) GDCTLiveMemTableIterator(
+      merged, gdct_deletes_.get(), read_options, prefix_extractor_);
 }
 
 FragmentedRangeTombstoneIterator* MemTable::NewRangeTombstoneIterator(
@@ -1197,24 +1240,52 @@ Status MemTable::AddGDCTDeleteBatch(SequenceNumber seq, const Slice& encoded,
                                                         logical_count);
   if (!status.ok()) return status;
   AccountGDCTMemory();
-  // Bloom filters need exact inserted keys, but all other bookkeeping and
-  // index installation happens once per compressed batch.
+  // Whole-key Bloom filters need every key. Prefix-only filters (the upper
+  // Delta configuration) need each prefix once, not once per deleted row.
   if (bloom_filter_) {
     GDCTDeleteMemTable keys(comparator_.comparator);
     status = keys.ApplyEncoded(encoded);
     if (!status.ok()) return status;
     Arena arena;
     InternalIterator* iter = keys.NewIterator(&arena);
-    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    std::string last_prefix;
+    bool have_prefix = false;
+    for (iter->SeekToFirst(); iter->Valid();) {
       Slice key = ExtractUserKey(iter->key());
+      std::string next_prefix;
+      bool skip_prefix = false;
       if (prefix_extractor_ && prefix_extractor_->InDomain(key)) {
         Slice prefix = prefix_extractor_->Transform(key);
-        if (allow_concurrent) bloom_filter_->AddConcurrently(prefix);
-        else bloom_filter_->Add(prefix);
+        if (!have_prefix || prefix != Slice(last_prefix)) {
+          if (allow_concurrent)
+            bloom_filter_->AddConcurrently(prefix);
+          else
+            bloom_filter_->Add(prefix);
+          last_prefix = prefix.ToString();
+          have_prefix = true;
+        }
+        if (!moptions_.memtable_whole_key_filtering && !prefix.empty() &&
+            key.starts_with(prefix) &&
+            prefix_extractor_->SameResultWhenAppended(prefix)) {
+          next_prefix = prefix.ToString();
+          size_t n = next_prefix.size();
+          while (n && static_cast<unsigned char>(next_prefix[n - 1]) == 255)
+            --n;
+          if (!n) break;  // Every remaining key has the final prefix.
+          next_prefix.resize(n);
+          ++next_prefix.back();
+          skip_prefix = true;
+        }
       }
       if (moptions_.memtable_whole_key_filtering) {
         if (allow_concurrent) bloom_filter_->AddConcurrently(key);
         else bloom_filter_->Add(key);
+      }
+      if (skip_prefix) {
+        InternalKey target(next_prefix, kMaxSequenceNumber, kValueTypeForSeek);
+        iter->Seek(target.Encode());
+      } else {
+        iter->Next();
       }
     }
     status = iter->status();

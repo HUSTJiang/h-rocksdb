@@ -218,6 +218,58 @@ TEST_F(WriteBatchTest, GDCTBatchRejectsInvalidCountAndSequence) {
   ASSERT_EQ(WriteBatchInternal::kHeader, batch.GetDataSize());
 }
 
+TEST_F(WriteBatchTest, GDCTProtectionPermutationRetainsOriginalEvidence) {
+  WriteBatch source;
+  for (uint32_t i = 64; i-- > 0;) {
+    ASSERT_OK(source.Delete(GDCTBatchTestKey(i)));
+  }
+  ASSERT_OK(WriteBatchInternal::UpdateProtectionInfo(&source, 8));
+  GDCTDeleteMemTable deletes{InternalKeyComparator(BytewiseComparator())};
+  std::vector<size_t> order;
+  for (uint32_t i = 0; i < 64; ++i) {
+    ASSERT_TRUE(deletes.Add(GDCTBatchTestKey(i), 0));
+    order.push_back(63 - i);
+  }
+  std::string encoded;
+  deletes.EncodeTo(&encoded);
+  WriteBatch marker, output;
+  ASSERT_OK(WriteBatchInternal::PutGDCTDeleteBatch(&marker, 0, encoded, 64));
+  ASSERT_OK(WriteBatchInternal::SetContentsWithProtection(
+      &output, WriteBatchInternal::Contents(&marker), source, order));
+  ASSERT_EQ(output.GetProtectionBytesPerKey(), 8U);
+  ASSERT_OK(output.VerifyChecksum());
+
+  std::swap(order[0], order[1]);
+  ASSERT_OK(WriteBatchInternal::SetContentsWithProtection(
+      &output, WriteBatchInternal::Contents(&marker), source, order));
+  ASSERT_TRUE(output.VerifyChecksum().IsCorruption());
+  std::swap(order[0], order[1]);
+  // Change original bytes without changing their checksums. Compression must
+  // not bless damaged input by deriving new checksums from the changed keys.
+  WriteBatch damaged(source);
+  const_cast<char*>(WriteBatchInternal::Contents(&damaged)
+                        .data())[damaged.GetDataSize() - 1] ^= 1;
+  ASSERT_TRUE(damaged.VerifyChecksum().IsCorruption());
+  WriteBatch changed_marker;
+  GDCTDeleteMemTable changed{InternalKeyComparator(BytewiseComparator())};
+  for (uint32_t i = 0; i < 64; ++i) {
+    auto key = GDCTBatchTestKey(i);
+    if (i == 0) key.back() ^= 1;
+    ASSERT_TRUE(changed.Add(key, 0));
+  }
+  encoded.clear();
+  changed.EncodeTo(&encoded);
+  ASSERT_OK(
+      WriteBatchInternal::PutGDCTDeleteBatch(&changed_marker, 0, encoded, 64));
+  ASSERT_OK(WriteBatchInternal::SetContentsWithProtection(
+      &output, WriteBatchInternal::Contents(&changed_marker), damaged, order));
+  ASSERT_TRUE(output.VerifyChecksum().IsCorruption());
+  order[0] = order[1];
+  ASSERT_TRUE(WriteBatchInternal::SetContentsWithProtection(
+                  &output, WriteBatchInternal::Contents(&marker), source, order)
+                  .IsCorruption());
+}
+
 TEST_F(WriteBatchTest, GDCTBatchRecoveryWithProtectionAndInterceptionDisabled) {
   GDCTDeleteMemTable deletes{InternalKeyComparator(BytewiseComparator())};
   for (uint32_t i = 0; i < 600; ++i) {

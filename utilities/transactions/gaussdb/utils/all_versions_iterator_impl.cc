@@ -1,6 +1,7 @@
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
 
 #include "db/dbformat.h"
+#include "delta/delta_key.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -113,7 +114,10 @@ void AllVersionsIteratorImplBase::StripTimestampFromUserKey() {
 AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options)
-    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, true) {}
+    : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, true),
+      terminal_csn_cache_(IsDeltaColumnFamilyName(cfh->GetName())
+                              ? new TerminalCSNCache
+                              : nullptr) {}
 
 AllVersionsIteratorForDelta::~AllVersionsIteratorForDelta() {}
 
@@ -136,7 +140,12 @@ void AllVersionsIteratorForDelta::FindValid() {
     }
 
     CommitSequenceNumber csn = kInvalidCsn;
-    status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
+    if (!terminal_csn_cache_ ||
+        !terminal_csn_cache_->Lookup(ikey.sequence, &csn)) {
+      status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
+      if (status_.ok() && terminal_csn_cache_)
+        terminal_csn_cache_->Insert(ikey.sequence, csn);
+    }
     if (!status_.ok()) {
       return;
     }

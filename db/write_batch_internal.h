@@ -174,6 +174,12 @@ class WriteBatchInternal {
   static size_t ByteSize(const WriteBatch* batch) { return batch->rep_.size(); }
 
   static Status SetContents(WriteBatch* batch, const Slice& contents);
+  // Preserve the original integrity evidence across a record reordering.
+  // order is a permutation of source logical-record indices, in output order.
+  static Status SetContentsWithProtection(WriteBatch* batch,
+                                          const Slice& contents,
+                                          const WriteBatch& source,
+                                          const std::vector<size_t>& order);
 
   static Status CheckSlicePartsLength(const SliceParts& key,
                                       const SliceParts& value);

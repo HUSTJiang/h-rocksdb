@@ -10,6 +10,7 @@
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.h"
 #include "utilities/transactions/gaussdb/lsn_csn_log.h"
+#include "utilities/transactions/gaussdb/terminal_csn_cache.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
 #include "utilities/transactions/gaussdb/xid_oldest_lsn_mapping.h"
 #include "utilities/transactions/pessimistic_transaction_db.h"
@@ -93,10 +94,15 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   void UpdateCFComparatorMap(ColumnFamilyHandle* handle) override;
 
   inline bool IsInSnapshot(SequenceNumber unprepare_seq,
-                           CommitSequenceNumber snap_csn) const {
+                           CommitSequenceNumber snap_csn,
+                           TerminalCSNCache* cache = nullptr) const {
     CommitSequenceNumber csn;
-    Status s = const_cast<CSNLOGCtlData*>(&db_impl_->lsn_csn_log_)
-                   ->CSNLogGetCommitSeqNo(unprepare_seq, csn);
+    Status s;
+    if (cache == nullptr || !cache->Lookup(unprepare_seq, &csn)) {
+      s = const_cast<CSNLOGCtlData*>(&db_impl_->lsn_csn_log_)
+              ->CSNLogGetCommitSeqNo(unprepare_seq, csn);
+      if (s.ok() && cache != nullptr) cache->Insert(unprepare_seq, csn);
+    }
     assert(s.ok());
 
     assert(CSNIsValid(csn));

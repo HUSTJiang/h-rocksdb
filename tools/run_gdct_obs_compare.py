@@ -30,9 +30,11 @@ def main():
     parser.add_argument("--cu-count", type=int, default=3600)
     parser.add_argument("--rows", type=int, default=4096)
     parser.add_argument("--update-rows", type=int, default=512)
+    parser.add_argument("--write-buffer-mib", type=int, default=256)
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
     args = parser.parse_args()
-    if min(args.repeats, args.cu_count, args.rows, args.update_rows) <= 0:
+    if min(args.repeats, args.cu_count, args.rows, args.update_rows,
+           args.write_buffer_mib) <= 0:
         parser.error("counts must be positive")
     if args.update_rows > args.rows:
         parser.error("update rows exceed initial rows")
@@ -86,7 +88,7 @@ def main():
                     command = [
                         str(binary), "--mode=" + ("vanilla" if case == "native" else "gdct_only"),
                         "--vanilla_workload_cf=delta", "--workload_model=table_active",
-                        "--enable_partition=0", "--write_buffer_size=67108864",
+                        "--enable_partition=0", f"--write_buffer_size={args.write_buffer_mib << 20}",
                         "--enable_gdct=" + ("0" if case == "native" else "1"),
                         "--enable_gdct_flush_interception=false", "--enable_gdct_delete_fast_path=1",
                         "--enable_gdct_batch_markers=1", "--enable_background_gc=true",
@@ -115,7 +117,7 @@ def main():
                         "update_rows": args.cu_count * 2 * args.update_rows,
                         "merge_delete_rows": args.cu_count * (args.rows + 2 * args.update_rows),
                         "workload_cf": "delta", "enable_partition": False,
-                        "enable_gdct": case == "gdct", "write_buffer_size": 64 << 20,
+                        "enable_gdct": case == "gdct", "write_buffer_size": args.write_buffer_mib << 20,
                         "enable_gdct_flush_interception": False,
                         "sst_read_latency_us": read_us, "sst_upload_latency_us": upload_us,
                         "sst_bandwidth_mib_per_sec": bandwidth,
@@ -154,8 +156,9 @@ def main():
     for profile, cases in summary.items():
         native = cases["native"]["writer_seconds"]["median"]
         gdct = cases["gdct"]["writer_seconds"]["median"]
+        change = f"{(gdct/native-1)*100:+.1f}%" if native > 0 else "N/A (native time rounded to zero)"
         print(f"{profile}: native {native:.1f}s; GDCT {gdct:.1f}s; "
-              f"GDCT time change {(gdct/native-1)*100:+.1f}%", flush=True)
+              f"GDCT time change {change}", flush=True)
 
 
 if __name__ == "__main__":

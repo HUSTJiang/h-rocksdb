@@ -98,6 +98,7 @@ class AllVersionsIteratorForDelta : public AllVersionsIteratorImplBase {
   std::string last_valid_user_key_;
   SequenceNumber max_visible_lsn_ = 0;
   uint64_t max_visible_csn_ = 0;
+  std::unique_ptr<TerminalCSNCache> terminal_csn_cache_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

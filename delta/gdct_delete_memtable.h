@@ -7,6 +7,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <shared_mutex>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class Arena;
 class GDCTDeleteMemTableIterator;
+class GDCTDeleteSequenceCursor;
 struct ReadOptions;
 
 // A lossless GDCT representation of delta point deletions. The same compressed
@@ -37,6 +39,7 @@ class GDCTDeleteMemTable {
   bool Contains(const Slice& user_key, SequenceNumber seq) const;
   using Sequences = autovector<SequenceNumber, 1>;
   Sequences GetSequences(const Slice& user_key, SequenceNumber max_seq) const;
+  std::unique_ptr<GDCTDeleteSequenceCursor> NewSequenceCursor() const;
 
   // The caller owns the arena-allocated iterator and must run its destructor.
   // Each Seek pins a fresh view; compressed buckets are loaded on demand.
@@ -210,6 +213,20 @@ class GDCTDeleteBuilder {
  private:
   GDCTDeleteMemTable::Groups groups_;
   uint64_t count_ = 0;
+};
+
+// Forward, ordered compaction lookups reuse the existing bucket reader and
+// its epoch/CSNLOG pins. No global lock or map lookup per matching data key.
+class GDCTDeleteSequenceCursor {
+ public:
+  explicit GDCTDeleteSequenceCursor(const GDCTDeleteMemTable* table);
+  ~GDCTDeleteSequenceCursor();
+  const GDCTDeleteMemTable::Sequences& GetSequences(const Slice& user_key,
+                                                    SequenceNumber max_seq);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
