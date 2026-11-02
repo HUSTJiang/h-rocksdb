@@ -1,858 +1,179 @@
-#include "access/cstore/cstore_am_lsm.h"
-#include "access/cstore/cstore_vacuum.h"
-#include "access/rocksdb/clsm.h"
-#include "access/rocksdb/kvstore/kv_dbmgr.h"
-#include "access/rocksdb/kvstore/kv_delta.h"
-#include "access/transam.h"
-#include "access/twophase.h"
-#include "postgres.h"
-#include "access/cstore/cstore_htap_am_access.h"
-#include "access/cstore/cstore_htap_am.h"
-#include "access/cstore/cstore_htap_delta_toast.h"
-#include "access/cstore/cstore_htap_buffer.h"
-#include "access/rocksdb/kvpack/delta_kvpack.h"
-#include "access/rocksdb/kvstore/kv_index.h"
-#include "access/rocksdb/clsmcommon.h"
-#include "access/rocksdb/clsmdelta.h"
-#include "commands/vacuum.h"
-#include "pgxc/pgxc_bucket_dispatcher.h"
-#include "storage/lmgr.h"
-#include "storage/procarray.h"
-#include "storage/procarray_internal.h"
-#include "storage/lwlock.h"
-#include "rocksdb/file_system.h"
-#include "utils/atomic.h"
-#include "rocksdb/rocksdb_namespace.h"
-#include "rocksdb/slice.h"
-#include "utils/gs_bitmap.h"
-#include "utils/snapmgr.h"
-
-static DeltaScanResultTuple* DeltaAllVersionScanGetNext(DeltaScanDesc scanDesc);
-static DeltaScanResultTuple* DeltaKVScanGetNext(DeltaScanDesc scanDesc);
-static DeltaScanResultTuple* DeltaKVDirtyScanGetNext(DeltaScanDesc scanDesc);
-static DeltaScanResultTuple* DeltaHeapScanGetNext(DeltaScanDesc scanDesc);
-static DeltaScanResultTuple* DeltaIndexScanGetNext(DeltaScanDesc scanDesc);
-static DeltaScanResultTuple* DeltaIndexDirtyScanGetNext(DeltaScanDesc scanDesc);
-
-/* delta insert */
-void BuildHstoreTuple4LSM(Datum *values, bool  *nulls, UDTupleInfo tupleInfo, HtapDeltaToast *htapDeltaToastPtr)
-{
-    uint64 UDSeq = tupleInfo->UDSeq;
-    uint32 cuid = tupleInfo->cuid;
-    char oprType = tupleInfo->oprType;
-    uint32 offset = tupleInfo->offset;
-    Datum UDValue = tupleInfo->UDValue;
-    int64 deltaToastCuOffset = -1;
-    bytea *deltaToastCuPtr = NULL;
-
-    values[CUUpdateOpTypeAttr - 1] = CharGetDatum(oprType);
-    nulls[CUUpdateOpTypeAttr - 1] = false;
-
-    values[CUUpdateCUIDAttr - 1] = UInt64GetDatum(cuid);
-    nulls[CUUpdateCUIDAttr - 1] = false;
-
-    values[CUUpdateOffsetAttr - 1] = UInt32GetDatum(offset);
-    nulls[CUUpdateOffsetAttr - 1] = false;
-
-    values[CUUpdateEventSeqAttr - 1] = UInt64GetDatum(UDSeq);
-    nulls[CUUpdateEventSeqAttr - 1] = false;
-
-    if (offset != HSTOREOPT_COMPACT_RECORD_OFFSET && UDValue != (Datum)0 && htapDeltaToastPtr != NULL) {
-        values[CUUpdateToastAttr - 1] = DELTA_TOAST_CU_FLAG;
-        nulls[CUUpdateToastAttr - 1] = false;
-        deltaToastCuOffset = htapDeltaToastPtr->SaveOneValue(cuid, UDValue);
-    } else {
-        nulls[CUUpdateToastAttr - 1] = true;
-    }
-
-    if (deltaToastCuOffset >= 0) {
-        int deltaToastCuSize = VARSIZE_ANY(UDValue);
-        Assert(deltaToastCuSize > 0);
-        deltaToastCuPtr = (bytea *)palloc0(sizeof(uint64) + sizeof(uint32) + sizeof(uint64) +VARHDRSZ);
-        SET_VARSIZE(deltaToastCuPtr, sizeof(uint64) + sizeof(uint32) + sizeof(uint64) + VARHDRSZ);
-        GS_MEMCPY_S(VARDATA(deltaToastCuPtr), sizeof(uint64), (const char *)&deltaToastCuOffset, sizeof(uint64));
-        GS_MEMCPY_S(VARDATA(deltaToastCuPtr) + sizeof(uint64), sizeof(uint32), (const char *)&deltaToastCuSize, sizeof(uint32));
-        TransactionId xid = GetCurrentTransactionId();
-        GS_MEMCPY_S(VARDATA(deltaToastCuPtr) + sizeof(uint64) + sizeof(uint32), sizeof(uint64), (const char *)&xid, sizeof(uint64));
-        values[CUUpdateValueAttr - 1] = PointerGetDatum(deltaToastCuPtr);
-        nulls[CUUpdateValueAttr - 1] = false;
-    } else {
-        values[CUUpdateValueAttr - 1] = UDValue;
-        nulls[CUUpdateValueAttr - 1] = (UDValue == (Datum)0 ? true : false);
-    }
-
-    nulls[CUUpdateColumnsAttr - 1] = true;
-}
-
-void InsertOprToHstoreOpt4LSM(Relation colRel, Relation deltaRel, UDTupleInfo tupleInfo, ClsmCommon *deltaTuple, HtapDeltaToast *htapDeltaToastPtr)
-{
-    Datum values[CUUpdateDeltaAttNum] = {0};
-    bool  nulls[CUUpdateDeltaAttNum] = {0};
-    BuildHstoreTuple4LSM(values, nulls, tupleInfo, htapDeltaToastPtr);
-
-    /* Serializing delta value. the key consists of dbid, relfilenodeid, cuid, offset, eventseq. */
-    KVPack::DeltaBinpacker deltaPack{ deltaRel };
-    auto deltaKeys = deltaPack.Pack(values + 1, nulls + 1, CLSM_DELTA_INDEX_KEY_LEN);
-    uint32 bucketId = GlobalCUId2BucketId((uint32)DatumGetUInt64(values[CUUpdateCUIDAttr - 1]));
-    KVDelta kvDelta = KVDelta(colRel->rd_locator_info->vgroupId, bucketId, true);
-
-    uint32 deltaValuesSize = 0;
-    Datum deltaValues = deltaTuple->SerializeSingleRow(values, nulls, &deltaValuesSize);
-    bool result = kvDelta.TxnPut(deltaKeys.data(), deltaKeys.size(), DatumGetPointer(deltaValues), deltaValuesSize);
-
-    if (!result) {
-        ereport("GS_190200309", ERROR,
-            (errmodule(MOD_KV_STORE),
-                errmsg("InsertLSMDeltaValues() failed. rocksdb insert delta tuples failed, relation name : %s, bucket : %d",
-                    RelationGetRelationName(colRel), bucketId)));
-    }
-    new_ereport("GS_103203031", DEBUG1, (errmodule(MOD_HSTORE), errcode(ERRCODE_SUCCESSFUL_COMPLETION), errmsg
-                    ("For inconsistency issues(InsertOprToHstoreOpt4LSM):relation name is %s,relfilenode is %u,record type is %c,ctid:(%d,%d).",
-                     colRel->rd_rel->relname.data, colRel->rd_node.relNode, tupleInfo->oprType, tupleInfo->cuid, tupleInfo->offset + 1)));
-
-    if (tupleInfo->oprType >= UpdateType) {
-        DeltaCUKey cuKey = { colRel->rd_node, tupleInfo->cuid };
-        HtapInsertSpcMgr::AddDeleteDeltaCU(&cuKey, colRel, 1, RelationIsColumnVersion3HstoreOpt(colRel));
-    } else {
-        HtapInsertSpcMgr::AddRecentInsertCU(colRel, tupleInfo->cuid, InvalidTransactionId);
-    }
-}
-
-void InsertMultiOprToHstoreOpt4LSM(Relation colRel, Relation deltaRel, int32 bucketId, int tupleCount, UDTupleInfo tupleInfos,
-    ClsmCommon *deltaTuple, HtapDeltaToast *htapDeltaToastPtr)
-{
-    Datum values[CUUpdateDeltaAttNum] = {0};
-    bool  nulls[CUUpdateDeltaAttNum] = {0};
-
-    /* build each tuple */
-    uint32 deltaValuesSize = 0;
-    KVDelta kvDelta = KVDelta(GetValidVgroupId(colRel), bucketId, true);
-
-    for (int i = 0; i < tupleCount; i++) {
-        BuildHstoreTuple4LSM(values, nulls, tupleInfos + i, htapDeltaToastPtr);
-
-        KVPack::DeltaBinpacker deltaPack{ deltaRel };
-        auto deltaKeys = deltaPack.Pack(values + 1, nulls + 1, CLSM_DELTA_INDEX_KEY_LEN);
-        Datum deltaValues = deltaTuple->SerializeSingleRow(values, nulls, &deltaValuesSize);
-
-        bool result = kvDelta.TxnPut(deltaKeys.data(), deltaKeys.size(), DatumGetPointer(deltaValues), deltaValuesSize, (i == tupleCount - 1));
-        if (!result) {
-            ereport("GS_190205170", ERROR,
-                (errmodule(MOD_KV_STORE),
-                    errmsg("rocksdb insert multi tuples failed, relation name : %s, bucket : %d",
-                        RelationGetRelationName(colRel), bucketId)));
-        }
-        new_ereport("GS_103203032", DEBUG1, (errmodule(MOD_HSTORE), errcode(ERRCODE_SUCCESSFUL_COMPLETION), errmsg
-                    ("For inconsistency issues(InsertMultiOprToHstoreOpt4LSM):relation name is %s,relfilenode is %u,record type is %c,ctid:(%d,%d).",
-                     colRel->rd_rel->relname.data, colRel->rd_node.relNode, tupleInfos[i].oprType, tupleInfos[i].cuid, tupleInfos[i].offset + 1)));
-    }
-
-    for (int i = 0; i < tupleCount; i++) {
-        if (tupleInfos[i].oprType >= UpdateType) {
-            DeltaCUKey cuKey = { colRel->rd_node, tupleInfos[i].cuid };
-            HtapInsertSpcMgr::AddDeleteDeltaCU(&cuKey, colRel, 1, RelationIsColumnVersion3HstoreOpt(colRel));
-        } else {
-            HtapInsertSpcMgr::AddRecentInsertCU(colRel, tupleInfos[i].cuid, InvalidTransactionId);
-        }
-    }
-}
-
-static std::pair<KVPack::IndexBinpacking, KVPack::IndexBinpacking> GetRangeKey4DeltaScan(Relation deltaRel, uint32 startCuid, uint32 endCuid, ScanDirection direction)
-{
-    if (direction == BackwardScanDirection) {
-        KVPack::DeltaBinpacker lowerKeyPacker{ deltaRel };
-        Datum lowerKeys[1] = {0};
-        lowerKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(startCuid);
-        bool isNull1[1] = {0};
-        auto lowerDeltaKeys = lowerKeyPacker.Pack(lowerKeys, isNull1, 1);
-
-        KVPack::DeltaBinpacker upperKeyPacker{ deltaRel };
-        Datum upperKeys[1] = {0};
-        bool isNull2[1] = {0};
-        upperKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(endCuid);
-        auto upperDeltaKeys = upperKeyPacker.Pack(upperKeys, isNull2, 1);
-        KVPack::Successor(upperDeltaKeys.data(), upperDeltaKeys.size());
-        return {std::move(lowerDeltaKeys), std::move(upperDeltaKeys)};
-
-    } else {
-        KVPack::DeltaBinpacker lowerKeyPacker{ deltaRel };
-        Datum lowerKeys[1] = {0};
-        lowerKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(endCuid);
-        bool isNull1[1] = {0};
-        auto lowerDeltaKeys = lowerKeyPacker.Pack(lowerKeys, isNull1, 1);
-
-        KVPack::DeltaBinpacker upperKeyPacker{ deltaRel };
-        Datum upperKeys[1] = {0};
-        bool isNull2[1] = {0};
-        upperKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(startCuid);
-        auto upperDeltaKeys = upperKeyPacker.Pack(upperKeys, isNull2, 1);
-        KVPack::Successor(upperDeltaKeys.data(), upperDeltaKeys.size());
-        return {std::move(lowerDeltaKeys), std::move(upperDeltaKeys)};
-    } 
-}
-
-static rocksdb::AllVersionsIterator* GetAllVersionBucketDeltaScanIter(Relation rel, Relation deltaRel,
-    int bucketId, DeltaScanDesc scanDesc)
-{
-    RelFileNode relfilenode = deltaRel->rd_node;
-    std::pair<KVPack::IndexBinpacking, KVPack::IndexBinpacking> deltaPackRange = KVPack::IndexMetaBinpacker::PackRange(relfilenode);
-    scanDesc->lowerKeyStr = (char *)palloc(sizeof(char) * (deltaPackRange.first.size() + 1));
-    scanDesc->upperKeyStr = (char *)palloc(sizeof(char) * (deltaPackRange.second.size() + 1));
-    MemCpy_S(scanDesc->lowerKeyStr, (deltaPackRange.first.size() + 1), deltaPackRange.first.data(), (deltaPackRange.first.size() + 1));
-    MemCpy_S(scanDesc->upperKeyStr, (deltaPackRange.second.size() + 1), deltaPackRange.second.data(), (deltaPackRange.second.size() + 1));
-    scanDesc->lowerKey = rocksdb::Slice(scanDesc->lowerKeyStr, deltaPackRange.first.size());
-    scanDesc->upperKey = rocksdb::Slice(scanDesc->upperKeyStr, deltaPackRange.second.size());
-    scanDesc->rOpt.xmin = GetOldestXmin(NULL);
-    scanDesc->rOpt.iterate_lower_bound = &scanDesc->lowerKey;
-    scanDesc->rOpt.iterate_upper_bound = &scanDesc->upperKey;
-    scanDesc->rOpt.readahead_size = 0;
-    scanDesc->rOpt.prefix_same_as_start = true;
-    scanDesc->rOpt.auto_prefix_mode = true;
-    scanDesc->rOpt.disk_cache_priority = rocksdb::Env::DISK_CACHE_QUICKEVICT;
-    uint64_t vgroupId = GetValidVgroupId(rel);
-    KVDelta kvDelta = KVDelta(vgroupId, bucketId, false);
-    rocksdb::AllVersionsIterator *iter = kvDelta.GetAllVersionDeltaData(bucketId, scanDesc->rOpt);
-    iter->SeekToFirst();
-
-    return iter;
-}
-
-static rocksdb::AllVersionsIterator* GetAllVersionCUDeltaScanIter(Relation colRel, Relation deltaRel,
-    uint32 cuid, DeltaScanDesc scanDesc)
-{
-    int bucketId = GlobalCUId2BucketId(cuid);
-    KVPack::DeltaBinpacker lowerKeyPacker{deltaRel};
-    Datum lowerKeys[1];
-    bool  isnull1[1] = {0};
-    lowerKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(cuid);
-    auto lowerDeltaKeys = lowerKeyPacker.Pack(lowerKeys, isnull1, 1);
-
-    KVPack::DeltaBinpacker upperKeyPacker{deltaRel};
-    Datum upperKeys[1];
-    bool  isnull2[1] = {0};
-    upperKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(cuid);
-    auto upperDeltaKeys = upperKeyPacker.Pack(upperKeys, isnull2, 1);
-    KVPack::Successor(upperDeltaKeys.data(), upperDeltaKeys.size());
-
-    scanDesc->lowerKeyStr = (char *)palloc(sizeof(char) * (lowerDeltaKeys.size() + 1));
-    scanDesc->upperKeyStr = (char *)palloc(sizeof(char) * (upperDeltaKeys.size() + 1));
-    MemCpy_S(scanDesc->lowerKeyStr, (lowerDeltaKeys.size() + 1), lowerDeltaKeys.data(), (lowerDeltaKeys.size() + 1));
-    MemCpy_S(scanDesc->upperKeyStr, (upperDeltaKeys.size() + 1), upperDeltaKeys.data(), (upperDeltaKeys.size() + 1));
-    scanDesc->lowerKey = rocksdb::Slice(scanDesc->lowerKeyStr, lowerDeltaKeys.size());
-    scanDesc->upperKey = rocksdb::Slice(scanDesc->upperKeyStr, upperDeltaKeys.size());
-    scanDesc->rOpt.xmin = g_oldestXmin;
-    scanDesc->rOpt.iterate_lower_bound = &scanDesc->lowerKey;
-    scanDesc->rOpt.iterate_upper_bound = &scanDesc->upperKey;
-    scanDesc->rOpt.prefix_same_as_start = true;
-    scanDesc->rOpt.auto_prefix_mode = true;
-    scanDesc->rOpt.disk_cache_priority = rocksdb::Env::DISK_CACHE_QUICKEVICT;
-    uint64_t vgroupId = GetValidVgroupId(colRel);
-    KVDelta kvDelta = KVDelta(vgroupId, bucketId, false);
-    rocksdb::AllVersionsIterator *iter = kvDelta.GetAllVersionDeltaData(bucketId, scanDesc->rOpt);
-    iter->SeekToFirst();
-
-    return iter;
-}
-
-static rocksdb::AllVersionsIterator* GetAllVersionPointDeltaScanIter(Relation colRel, Relation deltaRel,
-    uint32 cuid, uint32 offset, DeltaScanDesc scanDesc)
-{
-    int bucketId = GlobalCUId2BucketId(cuid);
-    KVPack::DeltaBinpacker lowerKeyPacker{deltaRel};
-    Datum lowerKeys[CLSM_DELTA_INDEX_KEY_LEN - 1];
-    bool  isnull1[CLSM_DELTA_INDEX_KEY_LEN - 1] = {0};
-    lowerKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(cuid);
-    lowerKeys[CUUpdateOffsetKeyIdx] = UInt32GetDatum(offset);
-    auto lowerDeltaKeys = lowerKeyPacker.Pack(lowerKeys, isnull1, CLSM_DELTA_INDEX_KEY_LEN - 1);
-
-    KVPack::DeltaBinpacker upperKeyPacker{deltaRel};
-    Datum upperKeys[CLSM_DELTA_INDEX_KEY_LEN - 1];
-    bool  isnull2[CLSM_DELTA_INDEX_KEY_LEN - 1] = {0};
-    upperKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(cuid);
-    upperKeys[CUUpdateOffsetKeyIdx] = UInt32GetDatum(offset);
-    auto upperDeltaKeys = upperKeyPacker.Pack(upperKeys, isnull2, CLSM_DELTA_INDEX_KEY_LEN - 1);
-    KVPack::Successor(upperDeltaKeys.data(), upperDeltaKeys.size());
-
-    scanDesc->lowerKeyStr = (char *)palloc(sizeof(char) * (lowerDeltaKeys.size() + 1));
-    scanDesc->upperKeyStr = (char *)palloc(sizeof(char) * (upperDeltaKeys.size() + 1));
-    MemCpy_S(scanDesc->lowerKeyStr, (lowerDeltaKeys.size() + 1), lowerDeltaKeys.data(), (lowerDeltaKeys.size() + 1));
-    MemCpy_S(scanDesc->upperKeyStr, (upperDeltaKeys.size() + 1), upperDeltaKeys.data(), (upperDeltaKeys.size() + 1));
-    scanDesc->lowerKey = rocksdb::Slice(scanDesc->lowerKeyStr, lowerDeltaKeys.size());
-    scanDesc->upperKey = rocksdb::Slice(scanDesc->upperKeyStr, upperDeltaKeys.size());
-    scanDesc->rOpt.xmin = g_oldestXmin;
-    scanDesc->rOpt.iterate_lower_bound = &scanDesc->lowerKey;
-    scanDesc->rOpt.iterate_upper_bound = &scanDesc->upperKey;
-    scanDesc->rOpt.prefix_same_as_start = true;
-    scanDesc->rOpt.auto_prefix_mode = true;
-    scanDesc->rOpt.disk_cache_priority = rocksdb::Env::DISK_CACHE_QUICKEVICT;
-    uint64_t vgroupId = GetValidVgroupId(colRel);
-    KVDelta kvDelta = KVDelta(vgroupId, bucketId, false);
-    rocksdb::AllVersionsIterator *iter = kvDelta.GetAllVersionDeltaData(bucketId, scanDesc->rOpt);
-    iter->SeekToFirst();
-
-    return iter;
-}
-
-static void LSMGetNodeBucketInfo(_in_ Relation rel, _out_ int &nodeBucketCount, uint2 *&nodeBucketMap)
-{
-    if (rel->rd_locator_info != NULL) {
-        BucketInfoCheck(rel);
-        nodeBucketCount = rel->rd_locator_info->node_bucket_count;
-        nodeBucketMap = (uint2*)palloc0(nodeBucketCount * (sizeof(uint2)));
-        MemCpy_S(nodeBucketMap, sizeof(uint2) * nodeBucketCount, rel->rd_locator_info->node_bucket_map, sizeof(uint2) * nodeBucketCount);
-    } else {
-        uint64_t vgroupId = GetValidVgroupId(rel);
-        int curPos = 0;
-        LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
-        if (IS_KVSTORE_DN_BUCKET_REDIS()) {
-            /*
-             * This case should be only in creating new table after lsm dilation, where there are MAX_KVSTORE_NUM (i.e., 2) node groups
-             * and rel->rd_locator_info is nullptr. And we assert that the latter one is what we want.
-             */
-            curPos = 1;
-            AssertEreport((g_kvstore_dn_bucket_info[1].vgroup_cf_start == vgroupId), MOD_KV_STORE,
-                          "dn bucket info not matched with group id %lu: vgroup_cf_start are %lu and %lu",
-                          vgroupId, g_kvstore_dn_bucket_info[0].vgroup_cf_start, g_kvstore_dn_bucket_info[1].vgroup_cf_start);
-        } else {
-            for (; curPos < GET_KVSTORE_DN_BUCKET_NUM(); curPos++) {
-                if (g_kvstore_dn_bucket_info[curPos].vgroup_cf_start == vgroupId) {
-                    break;
-                }
-            }
-        }
-
-        if (g_kvstore_dn_bucket_info[curPos].node_bucket_count == 0) {
-            LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-            ereport("GS_190205169", ERROR, (errmodule(MOD_KV_STORE),
-                    errmsg("LSM failed to get kv bucket map, relation name : %s", RelationGetRelationName(rel))));
-        }
-
-        nodeBucketCount = g_kvstore_dn_bucket_info[curPos].node_bucket_count;
-        nodeBucketMap = (uint2*)palloc0(nodeBucketCount * (sizeof(uint2)));
-        MemCpy_S(nodeBucketMap, sizeof(uint2) * nodeBucketCount, g_kvstore_dn_bucket_info[curPos].node_bucket_map, sizeof(uint2) * nodeBucketCount);
-        LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
-    }
-}
-
-static DeltaScanDesc DeltaRelAllVersionScanBegin(uint32 cuid, uint32 offset, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    if (RelationIsClsmEnabled(rel)) {
-        LSMGetNodeBucketInfo(rel, scanDesc->nodeBucketCount, scanDesc->nodeBucketMap);
-        scanDesc->currentBucketIdx = 0;
-        scanDesc->scanDesc.deltaAllVersionKVScanDesc = GetAllVersionBucketDeltaScanIter(rel, deltaRel,
-            scanDesc->nodeBucketMap[scanDesc->currentBucketIdx], scanDesc);
-        scanDesc->deltaScanGetNextFunc = DeltaAllVersionScanGetNext;
-    } else {
-        HeapScanDesc deltaScanDesc = heap_beginscan(deltaRel, SnapshotAny, 0, NULL);
-        scanDesc->scanDesc.deltaHeapScanDesc = deltaScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaHeapScanGetNext;
-    }
-    Assert(scanDesc->scanDirect == ForwardScanDirection);
-    return scanDesc;
-}
-
-static DeltaScanDesc DeltaBucketAllVersionScanBegin(uint32 cuid, uint32 offset, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    scanDesc->nodeBucketCount = 1;
-    scanDesc->currentBucketIdx = 0;
-    scanDesc->scanDesc.deltaAllVersionKVScanDesc = GetAllVersionBucketDeltaScanIter(rel, deltaRel, GlobalCUId2BucketId(cuid), scanDesc);
-    scanDesc->deltaScanGetNextFunc = DeltaAllVersionScanGetNext;
-    Assert(scanDesc->scanDirect == ForwardScanDirection);
-    return scanDesc;
-}
-
-static DeltaScanDesc DeltaCUAllVersionScanBegin(uint32 cuid, uint32 offset, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    Relation deltaIndex = scanDesc->deltaIndex;
-    if (RelationIsClsmEnabled(rel)) {
-        scanDesc->nodeBucketCount = 1;
-        scanDesc->currentBucketIdx = 0;
-        scanDesc->scanDesc.deltaAllVersionKVScanDesc = GetAllVersionCUDeltaScanIter(rel, deltaRel, cuid, scanDesc);
-        scanDesc->deltaScanGetNextFunc = DeltaKVDirtyScanGetNext;
-        Assert(scanDesc->scanDirect == ForwardScanDirection);
-    } else {
-        ScanKeyData key;
-        ScanKeyInit(&key, (AttrNumber)CUUpdateCUIDAttr, BTEqualStrategyNumber, F_OIDEQ, UInt32GetDatum(cuid));
-        SysScanDesc deltaScanDesc = systable_beginscan_ordered(deltaRel, deltaIndex, snapshot, 1, &key);
-        scanDesc->scanDesc.deltaIndexScanDesc = deltaScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaIndexDirtyScanGetNext;
-        Assert(scanDesc->scanDirect == BackwardScanDirection || RelationIsLightUpdate(rel));
-    }
-    return scanDesc;
-}
-
-static DeltaScanDesc DeltaPointAllVersionScanBegin(uint32 cuid, uint32 offset, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    Relation deltaIndex = scanDesc->deltaIndex;
-    if (RelationIsClsmEnabled(rel)) {
-        scanDesc->nodeBucketCount = 1;
-        scanDesc->currentBucketIdx = 0;
-        scanDesc->scanDesc.deltaAllVersionKVScanDesc = GetAllVersionPointDeltaScanIter(rel, deltaRel, cuid, offset, scanDesc);
-        scanDesc->deltaScanGetNextFunc = DeltaAllVersionScanGetNext;
-    } else {
-        ScanKeyData key[2];
-        ScanKeyInit(&key[0], (AttrNumber)CUUpdateCUIDAttr, BTEqualStrategyNumber, F_OIDEQ, UInt32GetDatum(cuid));
-        ScanKeyInit(&key[1], (AttrNumber)CUUpdateOffsetAttr, BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum((int)offset));
-        SysScanDesc deltaScanDesc = systable_beginscan_ordered(deltaRel, deltaIndex, SnapshotAny, 2, key);
-        scanDesc->scanDesc.deltaIndexScanDesc = deltaScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaIndexScanGetNext;
-    }
-    Assert(scanDesc->scanDirect == ForwardScanDirection);
-    return scanDesc;
-}
-
-static DeltaScanDesc DeltaRelMvccScanBegin(uint32 cuid, uint32 offset, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    if (RelationIsClsmEnabled(rel)) {
-        std::pair<KVPack::IndexBinpacking, KVPack::IndexBinpacking> packRange = KVPack::IndexMetaBinpacker::PackRange(deltaRel->rd_node);
-        KVStoreScanDesc deltaKvScanDesc = New(CurrentMemoryContext)KVStoreScan(GetValidVgroupId(rel),
-            KVType::KV_DELTA, CudescKvCacheConst::ALL_BUCKETS, GetKvStoreType(rel));
-        deltaKvScanDesc->InitTxnScan(packRange.first.data(), packRange.first.size(), packRange.second.data(),
-            packRange.second.size(), scanDesc->scanDirect, false, 0, snapshot);
-        scanDesc->scanDesc.deltaKVScanDesc = deltaKvScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaKVScanGetNext;
-    } else {
-        HeapScanDesc deltaScanDesc = heap_beginscan(deltaRel, snapshot, 0, NULL);
-        scanDesc->scanDesc.deltaHeapScanDesc = deltaScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaHeapScanGetNext;
-    }
-    return scanDesc;
-}
-
-static DeltaScanDesc DeltaCUMvccScanBegin(uint32 startCuid, uint32 endCuid, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    Relation deltaIndex = scanDesc->deltaIndex;
-    if (RelationIsClsmEnabled(rel)) {
-        uint64 vgroupId = GetValidVgroupId(rel);
-        int bucketId = scanDesc->scanType != SEARCH_RANGE_CU ? GlobalCUId2BucketId(startCuid) : CudescKvCacheConst::ALL_BUCKETS;
-        KVStoreScanDesc deltaKvScanDesc = New(CurrentMemoryContext)KVStoreScan(vgroupId, KVType::KV_DELTA, bucketId);
-        std::pair<KVPack::IndexBinpacking, KVPack::IndexBinpacking> deltaRangeScanKey = GetRangeKey4DeltaScan(deltaRel, startCuid, endCuid, scanDesc->scanDirect);
-        if (endCuid != startCuid) {
-            deltaKvScanDesc->InitTxnScan(deltaRangeScanKey.first.data(), deltaRangeScanKey.first.size(),
-                deltaRangeScanKey.second.data(), deltaRangeScanKey.second.size(), scanDesc->scanDirect, false, 0, snapshot);
-        } else {
-            deltaKvScanDesc->InitTxnScan(deltaRangeScanKey.first.data(), deltaRangeScanKey.first.size(), scanDesc->scanDirect, false, 0, snapshot);
-        }
-        scanDesc->scanDesc.deltaKVScanDesc = deltaKvScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaKVScanGetNext;
-    } else {
-        ScanKeyData key;
-        ScanKeyInit(&key, (AttrNumber)CUUpdateCUIDAttr, BTEqualStrategyNumber, F_OIDEQ, UInt32GetDatum(startCuid));
-        SysScanDesc deltaScanDesc = systable_beginscan_ordered(deltaRel, deltaIndex, snapshot, 1, &key);
-        scanDesc->scanDesc.deltaIndexScanDesc = deltaScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaIndexScanGetNext;
-    }
-    Assert(scanDesc->scanDirect == ForwardScanDirection);
-    return scanDesc;
-}
-
-static DeltaScanDesc DeltaPointMvccScanBegin(uint32 cuid, uint32 offset, Snapshot snapshot, DeltaScanDesc scanDesc)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    Relation deltaIndex = scanDesc->deltaIndex;
-    if (RelationIsClsmEnabled(rel)) {
-        KVPack::DeltaBinpacker lowerKeyPacker{ deltaRel };
-        Datum lowerKeys[CLSM_DELTA_INDEX_KEY_LEN - 1] = {0};
-        lowerKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(cuid);
-        lowerKeys[CUUpdateOffsetKeyIdx] = UInt32GetDatum(offset);
-        bool isNull1[CLSM_DELTA_INDEX_KEY_LEN - 1] = {0};
-        auto lowerDeltaKeys = lowerKeyPacker.Pack(lowerKeys, isNull1, CLSM_DELTA_INDEX_KEY_LEN - 1);
-
-        KVPack::DeltaBinpacker upperKeyPacker{ deltaRel };
-        Datum upperKeys[CLSM_DELTA_INDEX_KEY_LEN - 1] = {0};
-        upperKeys[CUUpdateCUIDKeyIdx] = UInt64GetDatum(cuid);
-        upperKeys[CUUpdateOffsetKeyIdx] = UInt32GetDatum(offset);
-        bool isNull2[CLSM_DELTA_INDEX_KEY_LEN - 1] = {0};
-        auto upperDeltaKeys = upperKeyPacker.Pack(upperKeys, isNull2, CLSM_DELTA_INDEX_KEY_LEN - 1);
-        KVPack::Successor(upperDeltaKeys.data(), upperDeltaKeys.size());
-
-        uint64 bucketId = GlobalCUId2BucketId(cuid);
-        KVStoreScan *deltaKVTidDesc = New(CurrentMemoryContext)KVStoreScan(GetValidVgroupId(rel), KVType::KV_DELTA, bucketId);
-        deltaKVTidDesc->InitTxnScan(lowerDeltaKeys.data(), lowerDeltaKeys.size(), scanDesc->scanDirect, false, 0, snapshot);
-        scanDesc->scanDesc.deltaKVScanDesc = deltaKVTidDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaKVScanGetNext;
-    } else {
-        ScanKeyData key[2];
-        ScanKeyInit(&key[0], (AttrNumber)CUUpdateCUIDAttr, BTEqualStrategyNumber, F_OIDEQ, UInt32GetDatum(cuid));
-        ScanKeyInit(&key[1], (AttrNumber)CUUpdateOffsetAttr, BTEqualStrategyNumber, F_INT4EQ, Int32GetDatum((int)offset));
-        SysScanDesc deltaScanDesc = systable_beginscan_ordered(deltaRel, deltaIndex, snapshot, 2, key);
-        scanDesc->scanDesc.deltaIndexScanDesc = deltaScanDesc;
-        scanDesc->deltaScanGetNextFunc = DeltaIndexScanGetNext;
-    }
-    Assert(scanDesc->scanDirect == ForwardScanDirection);
-    return scanDesc;
-}
-
-static DeltaScanResultTuple* DeltaAllVersionScanGetNext(DeltaScanDesc scanDesc)
-{
-    do {
-        rocksdb::AllVersionsIterator *iter = scanDesc->scanDesc.deltaAllVersionKVScanDesc;
-        Assert(iter != NULL);
-        if (!iter->status().ok()) {
-            ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("Cursor scan failed, error msg=%s", iter->status().ToString().c_str())));
-        }
-        if (!iter->Valid()) {
-            if ((scanDesc->currentBucketIdx + 1) < scanDesc->nodeBucketCount) {
-                delete iter;
-                scanDesc->currentBucketIdx = scanDesc->currentBucketIdx + 1;
-                MemoryContext oldContext = MemoryContextSwitchTo(scanDesc->memContext);
-                scanDesc->scanDesc.deltaAllVersionKVScanDesc = GetAllVersionBucketDeltaScanIter(scanDesc->colRel,
-                    scanDesc->deltaRel, scanDesc->nodeBucketMap[scanDesc->currentBucketIdx], scanDesc);
-                (void)MemoryContextSwitchTo(oldContext);
-                continue;
-            } else {
-                return NULL;
-            }
-        }
-        MemoryContextReset(scanDesc->iteratorContext);
-        AutoContextSwitch context(scanDesc->iteratorContext);
-        DeltaScanResultTuple *resultData = scanDesc->resultData;
-        rocksdb::VersionEntry entry = iter->Entry();
-        if (entry.value.size() == 0) {
-            iter->Next();
-            continue;
-        }
-        const char *tupleData = entry.value.data();
-        char *msgCursor = VARDATA_ANY(tupleData);
-        (void)scanDesc->deltaDeserializer->DeformMultiColumns(msgCursor, resultData->deltaValues, resultData->deltaNulls);
-        resultData->xmin = scanDesc->deltaDeserializer->GetTupleXmin();
-        resultData->xmax = InvalidTransactionId; // TODO xmax is not valid
-        iter->Next();
-        break;
-    } while (true);
-
-    return scanDesc->resultData;
-}
-
-static DeltaScanResultTuple* DeltaKVScanGetNext(DeltaScanDesc scanDesc)
-{
-    char *keyBuf = nullptr;
-    char *valueBuf = nullptr;
-    Size keySize = 0;
-    Size valueSize = 0;
-    MemoryContextReset(scanDesc->iteratorContext);
-    AutoContextSwitch context(scanDesc->iteratorContext);
-    scanDesc->scanDesc.deltaKVScanDesc->GetNext(keyBuf, keySize, valueBuf, valueSize);
-    if (valueSize == 0) {
-        return NULL;
-    }
-    DeltaScanResultTuple *resultData = scanDesc->resultData;
-    char *msgCursor = VARDATA_ANY(valueBuf);
-    (void)scanDesc->deltaDeserializer->DeformMultiColumns(msgCursor, resultData->deltaValues, resultData->deltaNulls);
-    resultData->xmin = scanDesc->deltaDeserializer->GetTupleXmin();
-    resultData->xmax = InvalidTransactionId; // xmax is not used here
-    return resultData;
-}
-
-static bool KVDirtyScanCheckXmaxVisibility(DeltaScanResultTuple *resultData, rocksdb::VersionEntry &entry, CommitSeqNo xminCsn) {
-    if (resultData->xwait == InvalidTransactionId) {
-        if (entry.xmax_type == rocksdb::SequenceType::XID) {
-            if (TransactionIdIsCurrentTransactionId(entry.xmax)) {
-                return false;
-            } else if (TransactionIdIsInProgress(entry.xmax) || TransactionIdDidCommit(entry.xmax)) {
-                resultData->xwait = entry.xmax;
-            } else {
-                if (!LatestFetchTransactionIdDidAbort(entry.xmax)) {
-                    LatestTransactionStatusError(entry.xmax, NULL, "DeltaKVDirtyScanGetNext set HEAP_XMAX_INVALID xid don't abort");
-                }
-            }
-        } else if (entry.xmax_type == rocksdb::SequenceType::CSN) {
-            if (entry.xmax == xminCsn) {
-                return false;
-            } else {
-                resultData->xwait = FrozenTransactionId;
-            }
-        } else {
-            resultData->xwait = InvalidTransactionId;
-        }
-    }
-    return true;
-}
-
-static bool KVDirtyScanCheckVisibility(DeltaScanResultTuple *resultData, rocksdb::VersionEntry &entry)
-{
-    CommitSeqNo xminCsn = InvalidCommitSeqNo;
-    if (!TransactionIdIsCurrentTransactionId(resultData->xmin)) {
-        if (TransactionIdPrecedes(resultData->xmin, ShmemVariableCache->startupMaxXid) && TransactionIdIsInProgress(resultData->xmin)) {
-            resultData->xwait = resultData->xmin;
-        } else {
-            xminCsn = TransactionIdGetCommitSeqNo(resultData->xmin, false, false, false, true);
-            if (COMMITSEQNO_IS_COMMITTED(xminCsn)) {
-                // do nothing
-            } else if (COMMITSEQNO_IS_COMMITTING(xminCsn) || COMMITSEQNO_IS_SUBTRANS(xminCsn) ||
-                      (COMMITSEQNO_IS_INPROGRESS(xminCsn) && !TransactionIdPrecedes(resultData->xmin, ShmemVariableCache->startupMaxXid))) {
-                resultData->xwait = resultData->xmin;
-            } else {
-                if (!LatestFetchTransactionIdDidAbort(resultData->xmin)) {
-                    LatestTransactionStatusError(resultData->xmin, NULL, "DeltaKVDirtyScanGetNext set HEAP_XMIN_INVALID xid don't abort");
-                }
-                return false;
-            }
-        }
-    }
-
-    return KVDirtyScanCheckXmaxVisibility(resultData, entry, xminCsn);
-}
-
-static DeltaScanResultTuple* DeltaKVDirtyScanGetNext(DeltaScanDesc scanDesc)
-{
-    MemoryContextReset(scanDesc->iteratorContext);
-    AutoContextSwitch context(scanDesc->iteratorContext);
-loop:
-    rocksdb::AllVersionsIterator *iter = scanDesc->scanDesc.deltaAllVersionKVScanDesc;
-    Assert(iter != NULL);
-    if (!iter->status().ok()) {
-        ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
-            errmsg("Cursor scan failed, error msg=%s", iter->status().ToString().c_str())));
-    }
-    if (!iter->Valid()) {
-        return NULL;
-    }
-    DeltaScanResultTuple *resultData = scanDesc->resultData;
-    resultData->xwait = InvalidTransactionId;
-    rocksdb::VersionEntry entry = iter->Entry();
-    if (entry.value.size() == 0) {
-        iter->Next();
-        goto loop;
-    }
-    const char *tupleData = entry.value.data();
-    char *msgCursor = VARDATA_ANY(tupleData);
-    (void)scanDesc->deltaDeserializer->DeformMultiColumns(msgCursor, resultData->deltaValues, resultData->deltaNulls);
-    resultData->xmin = scanDesc->deltaDeserializer->GetTupleXmin();
-    resultData->xmax = InvalidTransactionId;
-    if (!KVDirtyScanCheckVisibility(resultData, entry)) {
-        iter->Next();
-        goto loop;
-    }
-
-    iter->Next();
-    return resultData;
-}
-
-static DeltaScanResultTuple* DeltaHeapScanGetNext(DeltaScanDesc scanDesc)
-{
-    TupleDesc tupDesc = RelationGetDescr(scanDesc->scanDesc.deltaIndexScanDesc->heap_rel);
-    HeapTuple tuple = heap_getnext(scanDesc->scanDesc.deltaHeapScanDesc, scanDesc->scanDirect);
-    if (tuple != NULL) {
-        heap_deform_tuple(tuple, tupDesc, scanDesc->resultData->deltaValues, scanDesc->resultData->deltaNulls);
-        scanDesc->resultData->xmin = HeapTupleGetRawXmin(tuple);
-        scanDesc->resultData->xmax = HeapTupleGetRawXmax(tuple);
-        scanDesc->resultData->tid = tuple->t_self;
-        return scanDesc->resultData;
-    }
-    return NULL;
-}
-
-static DeltaScanResultTuple* DeltaIndexScanGetNext(DeltaScanDesc scanDesc)
-{
-    TupleDesc tupDesc = RelationGetDescr(scanDesc->scanDesc.deltaIndexScanDesc->heap_rel);
-    HeapTuple tuple = systable_getnext_ordered(scanDesc->scanDesc.deltaIndexScanDesc, scanDesc->scanDirect);
-    if (tuple != NULL) {
-        heap_deform_tuple(tuple, tupDesc, scanDesc->resultData->deltaValues, scanDesc->resultData->deltaNulls);
-        scanDesc->resultData->xmin = HeapTupleGetRawXmin(tuple);
-        scanDesc->resultData->xmax = HeapTupleGetRawXmax(tuple);
-        scanDesc->resultData->tid = tuple->t_self;
-        return scanDesc->resultData;
-    }
-    return NULL;
-}
-
-static DeltaScanResultTuple* DeltaIndexDirtyScanGetNext(DeltaScanDesc scanDesc)
-{
-    TupleDesc tupDesc = RelationGetDescr(scanDesc->scanDesc.deltaIndexScanDesc->heap_rel);
-    HeapTuple tuple = systable_getnext_ordered(scanDesc->scanDesc.deltaIndexScanDesc, scanDesc->scanDirect);
-    if (tuple != NULL) {
-        Snapshot dirtySnapshot = scanDesc->scanDesc.deltaIndexScanDesc->iscan->xs_snapshot;
-        TransactionId xwait = (TransactionIdIsValid(dirtySnapshot->xmin)) ? dirtySnapshot->xmin : dirtySnapshot->xmax;
-        heap_deform_tuple(tuple, tupDesc, scanDesc->resultData->deltaValues, scanDesc->resultData->deltaNulls);
-        scanDesc->resultData->xmin = HeapTupleGetRawXmin(tuple);
-        scanDesc->resultData->xmax = HeapTupleGetRawXmax(tuple);
-        scanDesc->resultData->xwait = xwait;
-        scanDesc->resultData->tid = tuple->t_self;
-        return scanDesc->resultData;
-    }
-    return NULL;
-}
-
-DeltaScanDesc DeltaScanBegin(Relation rel, Relation deltaRel, Relation deltaIndex,
-    DeltaScanType scanType, uint32 cuid, uint32 offset, Snapshot snapshot, ScanDirection direct)
-{
-    DeltaScanDesc ret = NULL;
-    DeltaScanDesc scanDesc = (DeltaScanDesc)palloc0(sizeof(DeltaScanDescData));
-    scanDesc->memContext = AllocSetContextCreate(CurrentMemoryContext, "Delta scan general Context",
-                            ALLOCSET_DEFAULT_MINSIZE, ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE);
-    scanDesc->iteratorContext = AllocSetContextCreate(scanDesc->memContext, "Delta scan iterator Context",
-                            ALLOCSET_DEFAULT_MINSIZE, ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE);
-    MemoryContext oldContext = MemoryContextSwitchTo(scanDesc->memContext);
-    scanDesc->colRel = rel;
-    scanDesc->deltaRel = deltaRel;
-    scanDesc->deltaIndex = deltaIndex;
-    scanDesc->resultData = (DeltaScanResultTuple*)palloc0(sizeof(DeltaScanResultTuple));
-    scanDesc->scanDirect = direct;
-    scanDesc->scanType = scanType;
-    scanDesc->deltaToastPtr = GetHstoreDeltaToastPtrFromProc(rel, deltaRel, CurrentMemoryContext);
-    if (RelationIsClsmEnabled(rel)) {
-        scanDesc->deltaDeserializer = New(CurrentMemoryContext)ClsmCommon();
-        scanDesc->deltaDeserializer->DeformInit(deltaRel, KVType::KV_DELTA);
-    }
-    if (IsMVCCSnapshot(snapshot)) {
-        if (scanType == SEARCH_REL) {
-            ret = DeltaRelMvccScanBegin(InValidCUID, 0, snapshot, scanDesc);
-        } else if (scanType == SEARCH_INSERT_CU || scanType == SEARCH_DEAD_CU) {
-            ret = DeltaCUMvccScanBegin(cuid, cuid, snapshot, scanDesc);
-        } else if (scanType == SEARCH_RANGE_CU) {
-            ret = DeltaCUMvccScanBegin(cuid, offset, snapshot, scanDesc);
-        } else {
-            Assert(scanType == SEARCH_POINT);
-            ret = DeltaPointMvccScanBegin(cuid, offset, snapshot, scanDesc);
-        }
-    } else if (IsAnySnapshot(snapshot)) {
-        if (scanType == SEARCH_REL) {
-            ret = DeltaRelAllVersionScanBegin(InValidCUID, 0, snapshot, scanDesc);
-        } else if (scanType == SEARCH_BUCKET) {
-            if (RelationIsClsmEnabled(rel)) {
-                ret = DeltaBucketAllVersionScanBegin(cuid, 0, snapshot, scanDesc);
-            } else {
-                ret = DeltaRelAllVersionScanBegin(InValidCUID, 0, snapshot, scanDesc);
-            }
-        } else {
-            Assert(scanType == SEARCH_POINT);
-            ret = DeltaPointAllVersionScanBegin(cuid, offset, snapshot, scanDesc);
-        }
-    } else if (IsDirtySnapshot(snapshot)){
-        Assert(scanType == SEARCH_INSERT_CU);
-        ret = DeltaCUAllVersionScanBegin(cuid, 0, snapshot, scanDesc);
-    }
-    MemoryContextSwitchTo(oldContext);
-    return ret;
-}
-
-DeltaScanResultTuple* DeltaScanGetNext(DeltaScanDesc scanDesc)
-{
-    scanDesc->resultData->xmin = InvalidTransactionId;
-    scanDesc->resultData->xwait = InvalidTransactionId;
-    ItemPointerSetInvalid(&scanDesc->resultData->tid);
-    return scanDesc->deltaScanGetNextFunc(scanDesc);
-}
-
-DeltaScanDesc DeltaRescan(DeltaScanDesc scanDesc, uint32 cuid, uint32 offset, Snapshot snapshot)
-{
-    Relation rel = scanDesc->colRel;
-    Relation deltaRel = scanDesc->deltaRel;
-    Relation deltaIndex = scanDesc->deltaIndex;
-    ScanDirection scanDirect = scanDesc->scanDirect;
-    DeltaScanType scanType = scanDesc->scanType;
-    DeltaScanEnd(scanDesc);
-    return DeltaScanBegin(rel, deltaRel, deltaIndex, scanType, cuid, offset, snapshot, scanDirect);
-}
-
-void DeltaScanEnd(DeltaScanDesc scanDesc)
-{
-    if (scanDesc == NULL) {
-        return;
-    }
-    if (scanDesc->deltaToastPtr != NULL && StreamThreadAmI()) {
-        DELETE_EX(scanDesc->deltaToastPtr);
-    }
-    pfree_ext(scanDesc->resultData);
-    DELETE_EX(scanDesc->deltaDeserializer);
-    if (scanDesc->deltaScanGetNextFunc == DeltaIndexScanGetNext ||
-        scanDesc->deltaScanGetNextFunc == DeltaIndexDirtyScanGetNext) {
-        systable_endscan_ordered(scanDesc->scanDesc.deltaIndexScanDesc);
-        scanDesc->scanDesc.deltaIndexScanDesc = NULL;
-    } else if (scanDesc->deltaScanGetNextFunc == DeltaHeapScanGetNext) {
-        heap_endscan(scanDesc->scanDesc.deltaHeapScanDesc);
-        scanDesc->scanDesc.deltaHeapScanDesc = NULL;
-    } else if (scanDesc->deltaScanGetNextFunc == DeltaKVScanGetNext) {
-        scanDesc->scanDesc.deltaKVScanDesc->EndScan();
-        delete (scanDesc->scanDesc.deltaKVScanDesc);
-        scanDesc->scanDesc.deltaKVScanDesc = NULL;
-    } else {
-        Assert(scanDesc->deltaScanGetNextFunc == DeltaAllVersionScanGetNext ||
-               scanDesc->deltaScanGetNextFunc == DeltaKVDirtyScanGetNext);
-        if (!scanDesc->scanDesc.deltaAllVersionKVScanDesc->status().ok()) {
-            ereport("GS_190200079", ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("Cursor scan failed, error msg=%s", scanDesc->scanDesc.deltaAllVersionKVScanDesc->status().ToString().c_str())));
-        }
-        delete (scanDesc->scanDesc.deltaAllVersionKVScanDesc);
-        scanDesc->scanDesc.deltaAllVersionKVScanDesc = NULL;
-    }
-    CheckKvStoreTrxSyncTimeout();
-    pfree_ext(scanDesc->nodeBucketMap);
-    MemoryContextDelete(scanDesc->memContext);
-    pfree_ext(scanDesc);
-}
-
-void DeltaLSMDeleteOneKey(Relation rel, Relation deltaRel, Datum *values, bool *nulls)
-{
-    uint32 cuid = DatumGetUInt32(values[CUUpdateCUIDAttr - 1]);
-    uint32 offset = DatumGetUInt32(values[CUUpdateOffsetAttr - 1]);
-    Datum keyValues[CLSM_DELTA_INDEX_KEY_LEN] = {0};
-    bool  keyNulls[CLSM_DELTA_INDEX_KEY_LEN] = {0};
-    KVPack::DeltaBinpacker deltaPack{ deltaRel };
-    KVDelta kvDelta = KVDelta(rel->rd_locator_info->vgroupId, GlobalCUId2BucketId(cuid), true);
-    keyValues[0] = UInt64GetDatum(cuid);
-    keyValues[1] = UInt32GetDatum(offset);
-    keyValues[2] = values[CUUpdateEventSeqAttr - 1];
-    auto deltaKeys = deltaPack.Pack(keyValues, keyNulls, CLSM_DELTA_INDEX_KEY_LEN);
-    bool result = kvDelta.TxnDelete(deltaKeys.data(), deltaKeys.size());
-
-    if (!result) {
-        ereport("GS_190205172",
-            ERROR, (errmodule(MOD_KV_STORE),
-                errmsg("LSM remove one key failed, relation name : %s, cuid : %d, offset : %d.",
-                    RelationGetRelationName(rel), cuid, offset)));
-    }
-}
-
-uint32 DeltaLSMGetMaxCUID(Relation colRel, Snapshot snapshot, _out_ HTAB *bucketMap)
-{
-    if (IS_PGXC_COORDINATOR) {
-        return FirstCUID;
-    }
-
-    Assert(bucketMap != NULL);
-    BucketInfoCheck(colRel);
-    uint32 maxCuid = 0;
-    uint32 minCuid = MaxGlobalCUID;
-    int32 bucketId = -1;
-    DeltaScanResultTuple *tup = NULL;
-    // Open the delta relation and its index
-    Relation deltaRel = heap_open(RelationGetHtapRelId(colRel), AccessShareLock);
-    List *indexOids = RelationGetIndexList(deltaRel);
-    Relation deltaIndex = relation_open(linitial_oid(indexOids), AccessShareLock);
-
-    DeltaScanDesc scanDesc = DeltaScanBegin(colRel, deltaRel, deltaIndex, SEARCH_REL, InValidCUID, 0, snapshot, ForwardScanDirection);
-    while ((tup = DeltaScanGetNext(scanDesc)) != NULL) {
-        uint32 cuid = DatumGetUInt32(tup->deltaValues[CUUpdateCUIDAttr - 1]);
-        /* check bucket id */
-        CheckBucketID(colRel, GlobalCUId2BucketId(cuid));
-        /* check local cuid */
-        CheckLocalCuid(cuid);
-        GetMinMaxCuidForBucketInner(bucketMap, cuid, maxCuid, minCuid, bucketId);
-    }
-
-    UpdateLastBucketMinMaxCuid(bucketMap, bucketId, maxCuid, minCuid);
-    DeltaScanEnd(scanDesc);
-
-    list_free(indexOids);
-    index_close(deltaIndex, AccessShareLock);
-    heap_close(deltaRel, AccessShareLock);
-
-    return maxCuid;
-}
-
+--alter clsm_mode from off to all
+CREATE TABLE test1(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test1 VALUES(1, 1);
+ERROR:  relation "test1" does not exist
+LINE 1: INSERT INTO test1 VALUES(1, 1);
+                    ^
+SELECT * FROM test1;
+ERROR:  relation "test1" does not exist
+LINE 1: SELECT * FROM test1;
+                      ^
+ALTER TABLE test1 SET(CLSM_MODE="ALL");
+ERROR:  relation "test1" does not exist
+SELECT * FROM test1;
+ERROR:  relation "test1" does not exist
+LINE 1: SELECT * FROM test1;
+                      ^
+DROP TABLE test1;
+ERROR:  table "test1" does not exist
+--alter clsm_mode from none to all
+CREATE TABLE test2(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test2 VALUES(1, 1);
+ERROR:  relation "test2" does not exist
+LINE 1: INSERT INTO test2 VALUES(1, 1);
+                    ^
+SELECT * FROM test2;
+ERROR:  relation "test2" does not exist
+LINE 1: SELECT * FROM test2;
+                      ^
+ALTER TABLE test2 SET(CLSM_MODE="ALL");
+ERROR:  relation "test2" does not exist
+SELECT * FROM test2;
+ERROR:  relation "test2" does not exist
+LINE 1: SELECT * FROM test2;
+                      ^
+DROP TABLE test2;
+ERROR:  table "test2" does not exist
+-- Replicate to all
+CREATE TABLE test2(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, colversion=3.0)
+DISTRIBUTE BY replication TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test2 VALUES(1, 1);
+ERROR:  relation "test2" does not exist
+LINE 1: INSERT INTO test2 VALUES(1, 1);
+                    ^
+SELECT * FROM test2;
+ERROR:  relation "test2" does not exist
+LINE 1: SELECT * FROM test2;
+                      ^
+ALTER TABLE test2 SET(CLSM_MODE="ALL");
+ERROR:  relation "test2" does not exist
+SELECT * FROM test2;
+ERROR:  relation "test2" does not exist
+LINE 1: SELECT * FROM test2;
+                      ^
+DROP TABLE test2;
+ERROR:  table "test2" does not exist
+--ALL to OFF
+CREATE TABLE test3(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=ALL, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test3 VALUES(1, 1);
+ERROR:  relation "test3" does not exist
+LINE 1: INSERT INTO test3 VALUES(1, 1);
+                    ^
+SELECT * FROM test3;
+ERROR:  relation "test3" does not exist
+LINE 1: SELECT * FROM test3;
+                      ^
+ALTER TABLE test3 SET(CLSM_MODE="OFF");
+ERROR:  relation "test3" does not exist
+SELECT * FROM test3;
+ERROR:  relation "test3" does not exist
+LINE 1: SELECT * FROM test3;
+                      ^
+DROP TABLE test3;
+ERROR:  table "test3" does not exist
+--OFF to OFF
+CREATE TABLE test4(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test4 VALUES(1, 1);
+ERROR:  relation "test4" does not exist
+LINE 1: INSERT INTO test4 VALUES(1, 1);
+                    ^
+SELECT * FROM test4;
+ERROR:  relation "test4" does not exist
+LINE 1: SELECT * FROM test4;
+                      ^
+ALTER TABLE test4 SET(CLSM_MODE="OFF");
+ERROR:  relation "test4" does not exist
+SELECT * FROM test4;
+ERROR:  relation "test4" does not exist
+LINE 1: SELECT * FROM test4;
+                      ^
+DROP TABLE test4;
+ERROR:  table "test4" does not exist
+--invalid test
+CREATE TABLE test5(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test5 VALUES(1, 1);
+ERROR:  relation "test5" does not exist
+LINE 1: INSERT INTO test5 VALUES(1, 1);
+                    ^
+SELECT * FROM test5;
+ERROR:  relation "test5" does not exist
+LINE 1: SELECT * FROM test5;
+                      ^
+ALTER TABLE test5 SET(CLSM_MODE="sdas");
+ERROR:  relation "test5" does not exist
+ALTER TABLE test5 SET(CLSM_MODE="PK");
+ERROR:  relation "test5" does not exist
+DROP TABLE test5;
+ERROR:  table "test5" does not exist
+--alter without primary key
+CREATE TABLE test6(a int, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+INSERT INTO test6 VALUES(1, 1);
+ERROR:  relation "test6" does not exist
+LINE 1: INSERT INTO test6 VALUES(1, 1);
+                    ^
+SELECT * FROM test6;
+ERROR:  relation "test6" does not exist
+LINE 1: SELECT * FROM test6;
+                      ^
+ALTER TABLE test6 SET(CLSM_MODE="ALL");
+ERROR:  relation "test6" does not exist
+alter table test6 add constraint pkey_test6 primary key(a);
+ERROR:  relation "test6" does not exist
+select c.relname, t.spcname from pg_class c, pg_tablespace t where c.relname like '%pkey_test6%' and c.reltablespace = t.oid;
+ relname | spcname 
+---------+---------
+(0 rows)
+
+INSERT INTO test6 VALUES(2, 2);
+ERROR:  relation "test6" does not exist
+LINE 1: INSERT INTO test6 VALUES(2, 2);
+                    ^
+alter table test6 drop constraint pkey_test6;
+ERROR:  relation "test6" does not exist
+DROP TABLE test6;
+ERROR:  table "test6" does not exist
+-- BUG2026080602317: ALTER TABLE SET (clsm_mode=all) should update pgxc_class.options
+CREATE TABLE test7(a int primary key, b int)
+WITH (ORIENTATION=COLUMN, ENABLE_DELTA=FALSE, CLSM_MODE=OFF, colversion=3.0)
+DISTRIBUTE BY HASH(a) TO GROUP write_group;
+ERROR:  tablespace "cu_obs_tbs" does not exist
+-- before alter: options should be NULL
+SELECT c.relname, x.options FROM pg_class c
+JOIN pgxc_class x ON x.pcrelid = c.oid
+WHERE c.relname = 'test7';
+ relname | options 
+---------+---------
+(0 rows)
+
+ALTER TABLE test7 SET(CLSM_MODE="ALL");
+ERROR:  relation "test7" does not exist
+-- after alter: options should be 'L', not NULL
+SELECT c.relname, x.options FROM pg_class c
+JOIN pgxc_class x ON x.pcrelid = c.oid
+WHERE c.relname = 'test7';
+ relname | options 
+---------+---------
+(0 rows)
+
+DROP TABLE test7;
+ERROR:  table "test7" does not exist
