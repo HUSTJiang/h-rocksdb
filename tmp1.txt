@@ -1,35 +1,18 @@
- 139862676889320 | 27132 | rocksdb::GDCTDeleteMemTableIterator::Refresh() + 0x3a3                                                                                                                                          
-                                                                                                                                                                                                           +
-                 |       | rocksdb::GDCTDeleteMemTableIterator::Seek(rocksdb::Slice const&) + 0x33                                                                                                                         
-                                                                                                                                                                                                           +
-                 |       | rocksdb::MergingIterator::SeekImpl(rocksdb::Slice const&, unsigned long, bool) + 0x492                                                                                                          
-                                                                                                                                                                                                           +
-                 |       | rocksdb::MergingIterator::Seek(rocksdb::Slice const&) + 0x19                                                                                                                                    
-                                                                                                                                                                                                           +
-                 |       | rocksdb::DBIter::Seek(rocksdb::Slice const&) + 0x3e7                                                                                                                                            
-                                                                                                                                                                                                           +
-                 |       | rocksdb::BaseDeltaIterator::Seek(rocksdb::Slice const&) + 0x38                                                                                                                                  
-                                                                                                                                                                                                           +
-                 |       | MultiDBCursor::MultiDBCursor(rtl::map<KVDBTxnInfo*, rocksdb::ColumnFamilyHandle*, std::less<KVDBTxnInfo*>, AllocatorOnMemoryContext<void*, (rtl::ExceptionPolicy)1>, rtl::max_size_holder<false>
-, (rtl::ExceptionPolicy)1> const&, SnapshotData*, KVType, char const*, unsigned long, CursorDirection, int) + 0x208                                                                                        +
-                 |       | KVStore::OpenTxnCursor(rtl::vector<rocksdb::ColumnFamilyHandle*, AllocatorOnMemoryContext<rocksdb::ColumnFamilyHandle*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1> const&, rtl::v
-ector<KVDBTxnInfo*, AllocatorOnMemoryContext<KVDBTxnInfo*, (rtl::ExceptionPolicy)0>, false, (rtl::ExceptionPolicy)1> const&, char const*, unsigned long, CursorDirection, bool, int, SnapshotData*) + 0x294+
-                 |       | KVHandle::OpenTxnCursor(KvStoreKey*, ScanDirection, bool, int, SnapshotData*) + 0xd5                                                                                                            
-                                                                                                                                                                                                           +
-                 |       | KVStoreScan::InitTxnScan(char*, unsigned long, ScanDirection, bool, int, SnapshotData*) + 0x4d                                                                                                  
-                                                                                                                                                                                                           +
-                 |       | DeltaCUMvccScanBegin(unsigned int, unsigned int, SnapshotData*, DeltaScanDescData*) + 0x5ab                                                                                                     
-                                                                                                                                                                                                           +
-                 |       | DeltaScanBegin(RelationData*, RelationData*, RelationData*, DeltaScanType, unsigned int, unsigned int, SnapshotData*, ScanDirection) + 0x475                                                    
-                                                                                                                                                                                                           +
-                 |       | HtapScanDeltaOpt::ReScan(HstoreOptFindType, unsigned int, unsigned int, ScanDirection) + 0xb1                                                                                                   
-                                                                                                                                                                                                           +
-                 |       | HtapScanDeltaOpt::GetDeletemap(unsigned int, char*) + 0x83                                                                                                                                      
-                                                                                                                                                                                                           +
-                 |       | CStore::CStoreScanGetModifiesFromDelta(int*, int) + 0x89                                                                                                                                        
-                                                                                                                                                                                                           +
-                 |       | CStore::CStoreScanPreCheck4Opt(int, CStoreScanState*) + 0xca                                                                                                                                    
-                                                                                                                                                                                                           +
-                 |       | CStore::CStoreScan4Opt(ScanState*, VectorBatch*) + 0xad                                                                                                                                         
-                                                                                                                                                                                                           +
-                 |       | ExecCStoreScan(CStoreScanState*) + 0x794  
+\! $TO_3RD/bin/obsutil_linux_amd64_5.2.12/obsutil config -i=HPUADKWKSINZIUBST7HE -k=ZHaNKtMSORxX1fbACpW8H4WLR5DdgaB7wEjYeJ9H -e=obs.cn-north-6.myhuaweicloud.com:5443
+Config file url:
+  /ssd2/wx1485003/.obsutilconfig
+
+Update config file successfully!
+\! $TO_3RD/bin/obsutil_linux_amd64_5.2.12/obsutil rm obs://serverless-llt/obsview/lsm_check/wx1485003/rhel_10_90_45_56/ -f -r 1>/dev/null 2>&1
+set client_min_messages = 'ERROR';
+CREATE TABLESPACE cu_obs_tbs relative location 'cu_obs_tbs'
+    with(filesystem="obs",
+    address= 'obs.cn-north-6.myhuaweicloud.com:5443',
+    access_key = 'HPUADKWKSINZIUBST7HE',
+    encrypt = 'on',
+    secret_access_key = 'ZHaNKtMSORxX1fbACpW8H4WLR5DdgaB7wEjYeJ9H',
+    storepath='/serverless-llt/obsview/lsm_check/wx1485003/rhel_10_90_45_56/cu_obs_tbs/'
+);
+ERROR:  Fail to head OBS object in node:coordinator1 with error code: HttpErrorForbidden . Error details: 
+update pgxc_node set nodeis_central = true where node_name = 'coordinator1';
+CREATE NODE GROUP write_group WITH(datanode1, datanode2) vcgroup;
