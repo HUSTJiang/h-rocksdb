@@ -90,12 +90,7 @@ bool TwoPhaseTxnHandle::IsFinished() const {
 }
 
 bool TwoPhaseTxnHandle::DelayCheckpoint(XlogLsn checkpoint_redo) const {
-  // log_lsn in rocksdb is the end position of this record
-  // only delay and checkpoint log_lsn < checkpoint lsn(start position)
-  return (state == TwoPhaseTxnState::Preparing &&
-          prepare_log_lsn < checkpoint_redo) ||
-         (state == TwoPhaseTxnState::Committing &&
-          commit_log_lsn < checkpoint_redo);
+  return state == TwoPhaseTxnState::Preparing || state == TwoPhaseTxnState::Committing;
 }
 
 bool TwoPhaseTxnHandle::NeedTransferToDisk(XlogLsn checkpoint_redo) const {
@@ -131,12 +126,14 @@ TwoPhaseTxnManager::~TwoPhaseTxnManager() {
 }
 
 void TwoPhaseTxnManager::Init(const std::string &db_dir, const DBOptions &db_options,
-                         CSNLOGCtlData *lsn_csn_log) {
+                         CSNLOGCtlData *lsn_csn_log,
+                         const TransactionDBOptions &txn_db_options) {
   two_phase_dir_ = TwoPhaseDir(db_dir);
   logger_ = db_options.info_log;
   fs_ = db_options.env->GetFileSystem();
   clock_ = db_options.env->GetSystemClock();
   lsn_csn_log_ = lsn_csn_log;
+  get_dws_csn_callback_ = txn_db_options.get_dws_csn_callback;
 }
 
 TwoPhaseTxnHandle *TwoPhaseTxnManager::CreateTwoPhaseTxnHandle(Xid xid) {
@@ -291,6 +288,32 @@ Status TwoPhaseTxnManager::RecoverOneTwoPhaseFile(const std::string &filename) {
   if (!s.ok()) {
     return s;
   }
+
+  // RocksDB csnlog may be inconsistent with DWS csnlog.
+  // Use DWS csnlog to correct RocksDB csnlog and re-derive the state.
+  if (state == TwoPhaseTxnState::Preparing && get_dws_csn_callback_) {
+    CommitSequenceNumber dws_csn = get_dws_csn_callback_(xid);
+    ROCKS_LOG_INFO(logger_.get(),
+                   "Correcting RocksDB csnlog with DWS csnlog: xid=%lu, csn=%lu",
+                   xid, dws_csn);
+
+    // Correct RocksDB csnlog for all unprepare_seqs of this txn
+    std::vector<SequenceNumber> unprepare_seqs;
+    for (const auto &seq_pair : handle->unprepare_seqs) {
+      for (size_t i = 0; i < seq_pair.second; i++) {
+        unprepare_seqs.emplace_back(seq_pair.first + i);
+      }
+    }
+    lsn_csn_log_->CSNLogSetCommitSeqNo(unprepare_seqs.data(),
+                                       unprepare_seqs.size(), dws_csn);
+
+    // Re-derive state from the corrected csn
+    s = GetTwoPhaseTxnState(handle.get(), state);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
   assert(state != TwoPhaseTxnState::Init &&
          state != TwoPhaseTxnState::Preparing);
 

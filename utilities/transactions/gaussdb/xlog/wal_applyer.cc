@@ -223,7 +223,8 @@ WalApplyer::WalApplyer() {}
 WalApplyer::~WalApplyer() {}
 
 Status WalApplyer::Open(const std::string& dbname,
-                        const DBOptions& db_options) {
+                        const DBOptions& db_options,
+                        const TransactionDBOptions& txn_db_options) {
   Status s = OpenCsnlog(dbname, db_options);
   if (!s.ok()) {
     return s;
@@ -232,7 +233,7 @@ Status WalApplyer::Open(const std::string& dbname,
   need_two_phase_txn_mgr_ = db_options.txndb_keep_min_log_policy ==
                             TxnDBKeepMinLogPolicy::kDoNotKeepLog;
   if (need_two_phase_txn_mgr_) {
-    two_phase_txn_mgr_.Init(dbname, db_options, &lsn_csn_log_);
+    two_phase_txn_mgr_.Init(dbname, db_options, &lsn_csn_log_, txn_db_options);
     return two_phase_txn_mgr_.Recover();
   }
 

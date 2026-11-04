@@ -4239,6 +4239,13 @@ void UnsafeRemoveSstFileCommand::DoCommand() {
     FileMetaData* metadata = nullptr;
     s = w.Versions().GetMetadataForFile(sst_file_number_, &level, &metadata,
                                         &cfd);
+    if (s.ok() && !metadata->db_rel_metas.empty()) {
+      fprintf(stderr, "Following data will be lost:\n");
+      for (const auto& entry : metadata->db_rel_metas) {
+        fprintf(stderr, "  DbOid: %u, RelFileNode: %u\n", entry.db_oid,
+                entry.rel_node);
+      }
+    }
   }
 
   if (s.ok()) {

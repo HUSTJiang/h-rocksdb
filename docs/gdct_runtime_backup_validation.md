@@ -1,5 +1,9 @@
 # default 表级备份恢复：运行期验证
 
+> 第 1—5 节保留 default-only 阶段的历史说明与测试结果。当前
+> `feature/table-backup` 还包含 CUDesc/Delta 全列族备份和 visitor 事务回写恢复；
+> 2026-11-05 的上游迁移分析、有效构建命令及验证结果见第 6 节。
+
 范围：只导出和恢复 default/CUDesc。delta 仍可作为模拟业务负载运行，但 delta/index 不属于备份目标。方案见 [总体介绍](table_backup_restore_overview.md)。
 
 ## 1. 构建与自动测试
@@ -84,3 +88,65 @@ build-debug/gdct_simulation_bench \
 7 项 `SimpleBackup` 用例另连续重复 5 轮，35 次执行均通过，包含备份中并发提交/flush 及三种 I/O 失败场景。
 
 本次单测日志保存在 `/tmp/table-backup-adapter.UEagn8/`，冒烟产物在 `/tmp/gdct-backup-smoke.ksTnyh`；均为本机临时诊断文件，不随代码分发。未执行真实 GaussDB/Roach 的端到端恢复验证。
+
+## 6. 2026-11-05：迁移 main 上游同步提交
+
+将 `main` 的 `cc9ccf62f7aa8070a1073ec1ced4947273875894` 迁移到
+`feature/table-backup` 的 `3d1bdb8` 基线。分支已经包含部分早期修复，
+此次保留这些修复，并补入 secondary、CSNLog、两阶段恢复及 Manifest 关系元数据更新。
+
+### 合并处理与影响
+
+- **读回调存在实质冲突。** 上游新增的 `is_secondary` 与本分支的
+  `reject_unresolved` 原本占用同一参数位置。合并后将它们保留为两个独立参数，
+  显式传递 secondary 状态及备份检查模式。`CheckedBackupIterator` 和错误传播保留，
+  本地保守备份遇到未提交/已 prepare 的未决版本仍返回 Busy，不能静默漏导。
+- **备份快照保持原语义。** 普通事务读取使用最新物理 sequence 加 command sequence；
+  `NewBackupIterator` 继续使用本次事务固定的 RocksDB snapshot S 和传入的 CSN C。
+  全列族备份的 CUDesc/Delta 共用同一个 read view，未切换到 secondary 的普通迭代器。
+  上层仍须保证取得 S 前 C 内事务已完整发布，并保留历史与对象身份。
+- **CSNLog 保留机制未被覆盖。** `PinForTableBackup`、`TruncateCSNLOG` 的 pin 检查、
+  本地事务发布门控和失败清理均保留。新增 truncate LSN 恢复用于启动阶段；
+  secondary 缓存重置 API 不在当前备份恢复调用链中，不替代历史保留协议。
+- **备份包与恢复接口保持兼容。** `table_backup.cc`、公开备份头文件及
+  `material/` 中的集成代码未被此次迁移修改。当前 CUDesc/Delta 包仍逐条校验并通过
+  visitor 交给目标事务写回；旧 default-only 路径仍检查空目标并导入 sequence-zero SST。
+  两阶段恢复更新作用于数据库恢复，不会将逻辑备份包变成 XLOG/CSNLog 的物理恢复基线。
+- **新增 Manifest 元数据有边界。** `user_key_has_db_rel_meta` 默认关闭；启用后在
+  flush/compaction 中记录键前 8 字节的 dbOid/relfileNode。它不改变导出的 KV 或
+  `BACKUP_META` 格式。旧的外部 SST 导入路径不主动生成 `db_rel_metas`，因此不能据此
+  假定刚恢复的文件已有完整的有损恢复关系索引；这不影响正常 KV 读取。
+- CMake 的 `-Wno-error=overloaded-virtual` 随提交迁移；同时在 `src.mk` 补入
+  `gaussdb_db_rel_meta.cc`，使 Make 源文件列表包含新增的链接依赖。
+
+### 本次验证
+
+先显式配置当前分支，避免复用切换分支前的测试二进制：
+
+```bash
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DWITH_TESTS=ON -DWITH_ALL_TESTS=ON
+CCACHE_DISABLE=1 cmake --build build-debug --target table_backup_test table_backup_fault_test table_backup_crash_test gaussdb_table_backup_test table_backup_simulation_coordinator_test version_edit_test --parallel 16
+bash tools/table_backup_smoke_test.sh build-debug
+build-debug/version_edit_test
+
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+CCACHE_DISABLE=1 cmake --build build --target rocksdb-shared ldb --parallel 16
+```
+
+| 验证项 | 结果 |
+| --- | --- |
+| Debug 动态库及上述测试目标 | 编译通过，`FAIL_ON_WARNINGS=ON` |
+| `table_backup_test` | 43/43 |
+| `table_backup_fault_test` | 8/8 |
+| `table_backup_crash_test` | 8/8，无跳过 |
+| `gaussdb_table_backup_test` | 54/54 |
+| `table_backup_simulation_coordinator_test` | 6/6 |
+| `version_edit_test` | 21/21 |
+| 简化 API、固定快照、command sequence 重点回归 | 9 项 × 5 轮全部通过 |
+| Release 动态库及 `ldb` | 编译通过，`FAIL_ON_WARNINGS=ON` |
+
+合计 140 项单测通过，另有 45 次重复执行通过。测试覆盖 CUDesc/Delta 共同读视图、
+可见性、范围筛选、事务 visitor 回写、空目标导入、故障清理及进程中断重开。
+据此未发现此次迁移导致现有备份恢复行为回退。此次验证使用 CMake，未完整验证 Make
+构建，也未执行生产 GaussDB/Roach 集成、真实 GTM 两阶段恢复或 secondary 下载刷新链路；
+测试通过不代表这些外部链路已完成端到端验证。

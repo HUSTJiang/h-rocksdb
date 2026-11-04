@@ -748,6 +748,10 @@ Status DB::OpenAsSecondary(
       sv_context.NewSuperVersion();
       cfd->InstallSuperVersion(&sv_context, &impl->mutex_);
     }
+    // Allow SchedulePurge() during SuperVersion cleanup. Secondary instances
+    // do not actually delete files because file deletion is gated by
+    // OwnTablesAndLogs(), consistent with DBImpl::Open.
+    impl->opened_successfully_ = true;
   }
   impl->mutex_.Unlock();
   sv_context.Clean();

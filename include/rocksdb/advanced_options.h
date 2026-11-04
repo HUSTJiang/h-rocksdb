@@ -1086,6 +1086,14 @@ struct AdvancedColumnFamilyOptions {
   // Supported values: 0, 1, 2, 4, 8.
   uint32_t memtable_protection_bytes_per_key = 0;
 
+  // If true, indicates that user keys in this column family start with
+  // an 8-byte prefix: dbOid (4 bytes, big-endian) + relfileNode (4 bytes,
+  // big-endian). This metadata is extracted during flush/compaction and
+  // stored in MANIFEST for lossy recovery support (GaussDB specific).
+  //
+  // Default: false
+  bool user_key_has_db_rel_meta = false;
+
   // Create ColumnFamilyOptions with default values for all fields
   AdvancedColumnFamilyOptions();
   // Create ColumnFamilyOptions from Options

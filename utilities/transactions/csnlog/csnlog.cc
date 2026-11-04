@@ -290,6 +290,33 @@ Status CSNLOGCtlData::RecoverMaxWrittenLsn(uint64_t &lsn)
         return Status::OK();
     }
 
+    // Recover truncateLsn from the oldest remaining segment file.
+    // TruncateCSNLOG deletes old segment files, so the oldest remaining
+    // segment's starting LSN is a safe lower bound for truncateLsn:
+    // any seq below it has been truncated from csnlog, meaning the
+    // transaction was definitely committed.
+    //
+    // This benefits both secondary and primary DB:
+    // - Secondary: never runs checkpoint, so truncateLsn would stay at 1
+    //   without this recovery. The fast path (seq < truncateLsn) would be
+    //   permanently disabled, forcing every visibility check to query csnlog.
+    // - Primary: at startup before the first checkpoint, truncateLsn is 1.
+    //   This recovery enables the fast path during that window. After the
+    //   first checkpoint, TruncateCSNLOG updates truncateLsn to the precise
+    //   value (oldestXmin), making this recovery irrelevant.
+    //
+    // The recovered value is conservative (lower by ~1 segment due to
+    // TruncateCSNLOG's cutoffPage reservation), so it cannot cause incorrect
+    // visibility decisions. The guard condition (truncateLsn < oldest_seg_lsn)
+    // ensures we never lower an already-set value.
+    uint64_t oldest_segno = strtoull(csn_seg_filenames.front().c_str(), NULL, 16);
+    SequenceNumber oldest_seg_lsn = oldest_segno * SLRU_PAGES_PER_SEGMENT * CSNLOG_PER_PAGE;
+    if (oldest_seg_lsn > kMinUnCommittedSeq && truncateLsn < oldest_seg_lsn) {
+        truncateLsn.store(oldest_seg_lsn);
+        ROCKS_LOG_INFO(log, "recover truncateLsn to %lu from oldest csnlog segment %lu",
+                       oldest_seg_lsn, oldest_segno);
+    }
+
     std::string max_seg_filename = csn_seg_filenames.back();
     uint64_t max_segno = strtoull(max_seg_filename.c_str(), NULL, 16);
 
@@ -388,6 +415,24 @@ void CSNLOGCtlData::ShutdownCSNLOG(void)
      */
     for (int i = 0; i < NUM_CSNLOG_PARTITIONS; i++) {
         CsnlogCtl(i)->SimpleLruFlush(false);
+    }
+}
+
+void CSNLOGCtlData::ResetCSNLOG(void)
+{
+    for (int i = 0; i < NUM_CSNLOG_PARTITIONS; i++) {
+        SlruSharedData *shared = CsnlogCtl(i)->shared;
+        if (shared == nullptr) {
+            continue;
+        }
+        shared->controlLock.WriteLock();
+        for (int slotno = 0; slotno < shared->num_slots; slotno++) {
+            if (shared->page_status[slotno] == SLRU_PAGE_VALID) {
+                shared->page_status[slotno] = SLRU_PAGE_EMPTY;
+                shared->page_dirty[slotno] = false;
+            }
+        }
+        shared->controlLock.UnLock();
     }
 }
 
