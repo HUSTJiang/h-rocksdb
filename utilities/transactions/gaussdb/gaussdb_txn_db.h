@@ -262,7 +262,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   Status GetForSecondary(const ReadOptions& options,
                          ColumnFamilyHandle* column_family,
                          const Slice& key, PinnableSlice* value);
-                         
+
   Status ResetCsnlogCacheForSecondary();
 
   // This callback is to get oldest xid from application, then query

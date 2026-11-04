@@ -980,10 +980,28 @@ TEST_F(GDCTTxnTest, IndexLatestPointHistoriesSnapshotsAndPublishedFallback) {
   compare(writer.get(), GetReadOptions());
   ASSERT_OK(writer->Rollback());
   writer.reset(BeginNamedTxn(43002, 0));
+  writer->SetSnapshot();
   for (auto* cf : {index, control})
     ASSERT_OK(writer->PutUnlock(cf, a, "published"));
   ASSERT_OK(writer->FlushWriteBufferToDB());
   for (auto* cf : {index, control}) ASSERT_OK(db->Flush(FlushOptions(), cf));
+  // The index fast path must honor the upstream command boundary just like
+  // the control CF, including when our writes have already reached an SST.
+  for (const auto* expected : {"base", "published"}) {
+    compare(writer.get(), GetReadOptions());
+    for (auto* cf : {index, control}) {
+      std::string own_value;
+      ASSERT_OK(writer->Get(GetReadOptions(), cf, a, &own_value));
+      EXPECT_EQ(own_value, expected);
+      std::unique_ptr<Iterator> it(writer->GetIterator(GetReadOptions(), cf));
+      it->Seek(a);
+      ASSERT_TRUE(it->Valid()) << it->status().ToString();
+      EXPECT_EQ(it->key().ToString(), a);
+      EXPECT_EQ(it->value().ToString(), expected);
+      ASSERT_OK(it->status());
+    }
+    writer->SetSnapshot();
+  }
   for (auto* cf : {index, control}) {
     ASSERT_OK(writer->PutUnlock(cf, low, "low"));
     ASSERT_OK(writer->PutUnlock(cf, high, "high"));
@@ -1562,6 +1580,137 @@ TEST(GlobalDeleteCountTableTest, RollbackClearsPendingButKeepsFileRefs) {
 
 TEST_F(GDCTTxnTest, NewDatabaseInitializesDeltaRuntimeWithoutReopen) {
   VerifyFreshDeltaWorkload();
+}
+
+TEST_F(GDCTTxnTest, PublishedDeletesRespectCommandSnapshotLikeNative) {
+  for (bool gdct : {false, true}) {
+    SCOPED_TRACE(gdct);
+    options.delta_options.enable_gdct = gdct;
+    ReopenWithDeltaColumnFamily();
+    std::vector<std::pair<std::string, std::string>> entries;
+    for (uint32_t row = 0; row < 32; ++row)
+      entries.emplace_back(MakeDeltaKey(1, 2, 9500, row, 1), "old");
+    CommitDeltaBatch(entries, 1500);
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(1501, 0, 8));
+    txn->SetSnapshot();
+    txn->DisableIndexing();
+    const ReadOptions ro = GetReadOptions();
+    for (const auto& entry : entries)
+      ASSERT_OK(txn->Delete(delta_cf_, entry.first));
+    ASSERT_OK(txn->FlushWriteBufferToDB());
+    ASSERT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(),
+              gdct ? entries.size() : 0U);
+
+    const auto verify = [&](bool deleted) {
+      std::string value;
+      Status s = txn->Get(ro, delta_cf_, entries.front().first, &value);
+      if (deleted) {
+        EXPECT_TRUE(s.IsNotFound()) << s.ToString();
+      } else {
+        ASSERT_OK(s);
+        EXPECT_EQ(value, "old");
+      }
+      Slice keys[] = {entries.front().first, entries.back().first};
+      PinnableSlice values[2];
+      Status statuses[2];
+      txn->MultiGet(ro, delta_cf_, 2, keys, values, statuses, true);
+      for (size_t i = 0; i < 2; ++i) {
+        if (deleted) EXPECT_TRUE(statuses[i].IsNotFound());
+        else {
+          ASSERT_OK(statuses[i]);
+          EXPECT_EQ(values[i].ToString(), "old");
+        }
+      }
+      std::unique_ptr<Iterator> it(txn->GetIterator(ro, delta_cf_));
+      size_t count = 0;
+      for (it->SeekToFirst(); it->Valid(); it->Next()) ++count;
+      ASSERT_OK(it->status());
+      EXPECT_EQ(count, deleted ? 0U : entries.size());
+    };
+    // Own writes published after SetSnapshot belong to the next command.
+    verify(false);
+    FlushDeltaCF();
+    verify(false);
+    txn->SetSnapshot();
+    verify(true);
+    ASSERT_OK(txn->Rollback());
+    txn.reset();
+    oldest_xid_getter_.RefreshOldestXid(1502);
+    ExpectReadValueAt(GetCurrentCsn(), entries.front().first, "old");
+  }
+}
+
+TEST_F(GDCTTxnTest, SecondaryCsnReadsAndCatchUpRespectPersistentExactDeletes) {
+  options.user_key_has_db_rel_meta = true;
+  ReopenWithDeltaColumnFamily();
+  const auto removed = MakeDeltaKey(1, 2, 9501, 0, 1);
+  const auto retained = MakeDeltaKey(1, 2, 9501, 1, 1);
+  CommitDeltaBatch({{removed, "old"}, {retained, "keep"}}, 1600);
+  FlushDeltaCF();
+  CheckpointColumnFamilies();
+
+  const std::string secondary_path = dbname + "_secondary_gdct";
+  DestroyDir(options.env, secondary_path).PermitUncheckedError();
+  DBOptions secondary_options(options);
+  secondary_options.max_open_files = -1;
+  std::vector<ColumnFamilyDescriptor> cfs = {
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options)},
+      {"delta", ColumnFamilyOptions(options)}};
+  std::vector<size_t> compaction_indices;
+  TransactionDB::PrepareWrap(&secondary_options, &cfs, &compaction_indices);
+  std::vector<ColumnFamilyHandle*> secondary_handles;
+  DB* raw = nullptr;
+  TransactionDB* secondary = nullptr;
+  auto cleanup = MakeScopeGuard([&] {
+    for (auto* handle : secondary_handles) delete handle;
+    delete secondary;
+    delete raw;
+    DestroyDir(options.env, secondary_path).PermitUncheckedError();
+  });
+  ASSERT_OK(DB::OpenAsSecondary(secondary_options, dbname, secondary_path, cfs,
+                                &secondary_handles, &raw));
+  ASSERT_OK(GaussdbTxnDB::InitCsnlogForSecondary(raw));
+  DB* to_wrap = raw;
+  raw = nullptr;
+  Status wrap_status = TransactionDB::WrapDB(
+      to_wrap, txn_db_options, compaction_indices, secondary_handles, &secondary);
+  // WrapDB destroys the input DB and handles if initialization fails.
+  if (!wrap_status.ok()) secondary_handles.clear();
+  ASSERT_OK(wrap_status);
+  auto* gauss_secondary = static_cast<GaussdbTxnDB*>(secondary);
+  ASSERT_TRUE(gauss_secondary->IsSecondary());
+  const auto& files = static_cast<ColumnFamilyHandleImpl*>(secondary_handles[1])
+                          ->cfd()->current()->storage_info()->LevelFiles(0);
+  ASSERT_EQ(files.size(), 1U);
+  EXPECT_EQ(files.front()->db_rel_metas,
+            (std::vector<DBRelMetaEntry>{{1, 2}}));
+  PinnableSlice value;
+  ASSERT_OK(gauss_secondary->GetForSecondary(
+      GetReadOptions(), secondary_handles[1], removed, &value));
+  EXPECT_EQ(value.ToString(), "old");
+  value.Reset();
+
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(1601, 0, 8));
+  ASSERT_OK(txn->Delete(delta_cf_, removed));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(txn.get(), 1601), kInvalidCsn);
+  txn.reset();
+  FlushDeltaCF();
+  CheckpointColumnFamilies();
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  ASSERT_OK(gauss_secondary->ResetCsnlogCacheForSecondary());
+  EXPECT_TRUE(gauss_secondary->GetForSecondary(
+      GetReadOptions(), secondary_handles[1], removed, &value).IsNotFound());
+  value.Reset();
+  std::unique_ptr<Iterator> it(
+      secondary->NewIterator(GetReadOptions(), secondary_handles[1]));
+  ASSERT_NE(it, nullptr);
+  it->SeekToFirst();
+  ASSERT_TRUE(it->Valid()) << it->status().ToString();
+  EXPECT_EQ(it->key().ToString(), retained);
+  EXPECT_EQ(it->value().ToString(), "keep");
+  it->Next();
+  EXPECT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
 }
 
 TEST_F(GDCTTxnTest, DefaultDeltaOptimizationsAreScopedToExactDeltaColumnFamily) {
@@ -2520,6 +2669,9 @@ TEST_F(GDCTTxnTest, ExactPendingDeleteSelfReadOtherReaderAndAllVersions) {
   ExpectTxnNotFoundAt(txn.get(), GetCurrentCsn(), key);
   ASSERT_OK(txn->FlushWriteBufferToDB());
   EXPECT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(), 1U);
+  // The upstream command snapshot excludes subsequently published own writes.
+  // Advance to the next command before checking the pending deletion.
+  ASSERT_OK(TxnSetSnapshot(txn.get()));
   ExpectTxnNotFoundAt(txn.get(), GetCurrentCsn(), key);
   ExpectReadValueAt(GetCurrentCsn(), key, "old");
   ExpectPointReadValueAt(GetCurrentCsn(), key, "old");

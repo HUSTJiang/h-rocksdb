@@ -2326,10 +2326,15 @@ class MemTableInserter : public WriteBatch::Handler {
       } else if (ret_status.ok()) {
         MaybeAdvanceSeq(false /* batch_boundary */);
       }
-      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
-        "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
-        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
-        cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(), recovering_log_number_);
+      if (db_ != nullptr) {
+        // Seek can fail because the CF was dropped; no current memtable is
+        // guaranteed on this path. Standalone batch insertion has no DB.
+        ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+                      "PutCFImpl: skip cf=%u seq=%" PRIu64
+                      " type=%d recovering_log=%" PRIu64,
+                      column_family_id, sequence_, static_cast<int>(value_type),
+                      recovering_log_number_);
+      }
       return ret_status;
     }
     assert(ret_status.ok());
@@ -2337,7 +2342,7 @@ class MemTableInserter : public WriteBatch::Handler {
     MemTable* mem = cf_mems_->GetMemTable();
     auto* moptions = mem->GetImmutableMemTableOptions();
 
-    if (recovering_log_number_ != 0) {
+    if (recovering_log_number_ != 0 && db_ != nullptr) {
       ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
         "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
         column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), mem->GetID(),

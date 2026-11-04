@@ -122,7 +122,8 @@ AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     // Delta's lower bound is a prefix. Keep index's mutable bounds unchanged.
     : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, index_path,
                                   !index_path),
-      terminal_csn_cache_(!index_path && IsDeltaColumnFamilyName(cfh->GetName())
+      terminal_csn_cache_(!index_path && !gaussdb->IsSecondary() &&
+                                 IsDeltaColumnFamilyName(cfh->GetName())
                               ? new TerminalCSNCache
                               : nullptr) {}
 

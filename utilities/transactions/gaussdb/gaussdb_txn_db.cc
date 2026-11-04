@@ -620,10 +620,9 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   snapshot_seq = db_->GetLatestSequenceNumber();
   SequenceNumber command_seq = snapshot_seq;
-  if (txn->GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
+  if (txn->GetSnapshot() != nullptr && options.snapshot_csn != COMMITSEQNO_INVALID) {
     command_seq = txn->GetSnapshot()->GetSequenceNumber();
   }
-
   auto* state = new IteratorState(this, snapshot_seq, command_seq, snapshot_csn,
                                   oldest_lsn, txn, cfd->IsDeltaColumnFamily());
   auto* db_iter = db_impl_->NewIteratorImpl(
