@@ -1,18 +1,1228 @@
-\! $TO_3RD/bin/obsutil_linux_amd64_5.2.12/obsutil config -i=HPUADKWKSINZIUBST7HE -k=ZHaNKtMSORxX1fbACpW8H4WLR5DdgaB7wEjYeJ9H -e=obs.cn-north-6.myhuaweicloud.com:5443
-Config file url:
-  /ssd2/wx1485003/.obsutilconfig
+diff --git a/options/cf_options.h b/options/cf_options.h
+index e038fee3dc..54a5f4bf44 100644
+--- a/options/cf_options.h
++++ b/options/cf_options.h
+@@ -86,6 +86,8 @@ struct ImmutableCFOptions {
+   std::shared_ptr<SstPartitionerFactory> sst_partitioner_factory;
+ 
+   std::shared_ptr<Cache> blob_cache;
++
++  bool user_key_has_db_rel_meta;
+ };
+ 
+ struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {
+diff --git a/options/options_helper.cc b/options/options_helper.cc
+index fa1312d83a..c2f94edafc 100644
+--- a/options/options_helper.cc
++++ b/options/options_helper.cc
+@@ -323,6 +323,7 @@ void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
+       ioptions.preclude_last_level_data_seconds;
+   cf_opts->preserve_internal_time_seconds =
+       ioptions.preserve_internal_time_seconds;
++  cf_opts->user_key_has_db_rel_meta = ioptions.user_key_has_db_rel_meta;
+ 
+   // TODO(yhchiang): find some way to handle the following derived options
+   // * max_file_size
+diff --git a/tools/ldb_cmd.cc b/tools/ldb_cmd.cc
+index d84cc67d1b..73b955f2ef 100644
+--- a/tools/ldb_cmd.cc
++++ b/tools/ldb_cmd.cc
+@@ -4239,6 +4239,13 @@ void UnsafeRemoveSstFileCommand::DoCommand() {
+     FileMetaData* metadata = nullptr;
+     s = w.Versions().GetMetadataForFile(sst_file_number_, &level, &metadata,
+                                         &cfd);
++    if (s.ok() && !metadata->db_rel_metas.empty()) {
++      fprintf(stderr, "Following data will be lost:\n");
++      for (const auto& entry : metadata->db_rel_metas) {
++        fprintf(stderr, "  DbOid: %u, RelFileNode: %u\n", entry.db_oid,
++                entry.rel_node);
++      }
++    }
+   }
+ 
+   if (s.ok()) {
+diff --git a/utilities/transactions/gaussdb/gaussdb_db_rel_meta.cc b/utilities/transactions/gaussdb/gaussdb_db_rel_meta.cc
+new file mode 100644
+index 0000000000..1be9813f5d
+--- /dev/null
++++ b/utilities/transactions/gaussdb/gaussdb_db_rel_meta.cc
+@@ -0,0 +1,43 @@
++#include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
++
++namespace ROCKSDB_NAMESPACE {
++
++void DBRelMetaEntry::EncodeList(std::string* dst,
++                                const std::vector<DBRelMetaEntry>& entries) {
++  auto groups = GroupByDbOid(entries);
++  PutVarint32(dst, static_cast<uint32_t>(groups.size()));
++  for (const auto& [db, rels] : groups) {
++    PutVarint32(dst, db);
++    PutVarint32(dst, static_cast<uint32_t>(rels.size()));
++    for (uint32_t rel : rels) {
++      PutVarint32(dst, rel);
++    }
++  }
++}
++
++bool DBRelMetaEntry::DecodeList(const Slice& src,
++                                std::vector<DBRelMetaEntry>* out) {
++  uint32_t group_count = 0;
++  Slice input = src;
++  if (!GetVarint32(&input, &group_count)) return false;
++  if (group_count > input.size()) return false;
++
++  out->clear();
++  for (uint32_t g = 0; g < group_count; g++) {
++    uint32_t db = 0, rel_count = 0;
++    if (!GetVarint32(&input, &db) || !GetVarint32(&input, &rel_count)) {
++      return false;
++    }
++    if (rel_count > input.size()) return false;
++    for (uint32_t r = 0; r < rel_count; r++) {
++      uint32_t rel = 0;
++      if (!GetVarint32(&input, &rel)) {
++        return false;
++      }
++      out->emplace_back(db, rel);
++    }
++  }
++  return true;
++}
++
++}  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/gaussdb/gaussdb_db_rel_meta.h b/utilities/transactions/gaussdb/gaussdb_db_rel_meta.h
+new file mode 100644
+index 0000000000..93b694bef7
+--- /dev/null
++++ b/utilities/transactions/gaussdb/gaussdb_db_rel_meta.h
+@@ -0,0 +1,85 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <map>
++#include <vector>
++
++#include "rocksdb/rocksdb_namespace.h"
++#include "rocksdb/slice.h"
++#include "util/coding.h"
++
++namespace ROCKSDB_NAMESPACE {
++
++// dbOid + relfileNode pair extracted from user keys in SST files.
++// Used by lossy recovery to identify which DWS tables are affected when
++// an SST file is removed.
++class DBRelMetaEntry {
++ public:
++  // dbOid(4B) + relfileNode(4B) = 8 bytes
++  static constexpr size_t kEncodedSize = 8;
++
++  uint32_t db_oid;
++  uint32_t rel_node;
++
++  DBRelMetaEntry() : db_oid(0), rel_node(0) {}
++  DBRelMetaEntry(uint32_t db_oid, uint32_t rel_node)
++      : db_oid(db_oid), rel_node(rel_node) {}
++
++  bool operator==(const DBRelMetaEntry& other) const {
++    return db_oid == other.db_oid && rel_node == other.rel_node;
++  }
++
++  // Decode dbOid + relfileNode from user key META prefix.
++  // Oid is encoded as big-endian via BinpackUint.
++  static bool TryDecode(const Slice& user_key, DBRelMetaEntry* out) {
++    if (user_key.size() < kEncodedSize) return false;
++    const auto* p = reinterpret_cast<const uint8_t*>(user_key.data());
++    out->db_oid = (static_cast<uint32_t>(p[0]) << 24) |
++                  (static_cast<uint32_t>(p[1]) << 16) |
++                  (static_cast<uint32_t>(p[2]) << 8) |
++                  static_cast<uint32_t>(p[3]);
++    out->rel_node = (static_cast<uint32_t>(p[4]) << 24) |
++                    (static_cast<uint32_t>(p[5]) << 16) |
++                    (static_cast<uint32_t>(p[6]) << 8) |
++                    static_cast<uint32_t>(p[7]);
++    return true;
++  }
++
++  // TryDecode from user key and append to metas if new.
++  // Keys are sorted in a sst file, so identical dbOid+relfileNode pairs are contiguous;
++  // comparing with back() is sufficient for dedup.
++  static void AppendIfNew(std::vector<DBRelMetaEntry>& metas,
++                          const Slice& user_key) {
++    DBRelMetaEntry entry;
++    if (TryDecode(user_key, &entry)) {
++      if (metas.empty() || !(metas.back() == entry)) {
++        metas.push_back(entry);
++      }
++    }
++  }
++
++  // Group entries by dbOid into a map.
++  static std::map<uint32_t, std::vector<uint32_t>> GroupByDbOid(
++      const std::vector<DBRelMetaEntry>& entries) {
++    std::map<uint32_t, std::vector<uint32_t>> groups;
++    for (const auto& e : entries) {
++      groups[e.db_oid].push_back(e.rel_node);
++    }
++    for (auto& [db, rels] : groups) {
++      std::sort(rels.begin(), rels.end());
++      rels.erase(std::unique(rels.begin(), rels.end()), rels.end());
++    }
++    return groups;
++  }
++
++  // Encode a list of entries for Manifest serialization.
++  // Format: group_count(varint32) + [dbOid(varint32), rel_count(varint32), rel1(varint32), ...] * group_count
++  static void EncodeList(std::string* dst,
++                         const std::vector<DBRelMetaEntry>& entries);
++
++  // Decode a list of entries from Manifest serialization.
++  static bool DecodeList(const Slice& src, std::vector<DBRelMetaEntry>* out);
++};
++
++}  // namespace ROCKSDB_NAMESPACE
+-- 
+2.38.1
 
-Update config file successfully!
-\! $TO_3RD/bin/obsutil_linux_amd64_5.2.12/obsutil rm obs://serverless-llt/obsview/lsm_check/wx1485003/rhel_10_90_45_56/ -f -r 1>/dev/null 2>&1
-set client_min_messages = 'ERROR';
-CREATE TABLESPACE cu_obs_tbs relative location 'cu_obs_tbs'
-    with(filesystem="obs",
-    address= 'obs.cn-north-6.myhuaweicloud.com:5443',
-    access_key = 'HPUADKWKSINZIUBST7HE',
-    encrypt = 'on',
-    secret_access_key = 'ZHaNKtMSORxX1fbACpW8H4WLR5DdgaB7wEjYeJ9H',
-    storepath='/serverless-llt/obsview/lsm_check/wx1485003/rhel_10_90_45_56/cu_obs_tbs/'
-);
-ERROR:  Fail to head OBS object in node:coordinator1 with error code: HttpErrorForbidden . Error details: 
-update pgxc_node set nodeis_central = true where node_name = 'coordinator1';
-CREATE NODE GROUP write_group WITH(datanode1, datanode2) vcgroup;
+
+From 6d343116dfa14154c775aa707ec988166d72219f Mon Sep 17 00:00:00 2001
+From: jiaoruntao 00893337 <jiaoruntao1@huawei.com>
+Date: Wed, 2 Sep 2026 15:41:15 +0800
+Subject: [PATCH 15/22] =?UTF-8?q?[NO]US2026072900300#=20lsm=E6=95=B0?=
+ =?UTF-8?q?=E6=8D=AE=E5=85=B1=E4=BA=AB=E4=B8=80=E8=87=B4=E6=80=A7rocksdb?=
+ =?UTF-8?q?=E4=BE=A7=E4=BF=AE=E6=94=B9?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ include/rocksdb/gaussdb/secondary_utils.h     |  29 +++++
+ utilities/transactions/csnlog/csnlog.cc       |  27 +++++
+ utilities/transactions/gaussdb/callback.cc    |  23 ++--
+ utilities/transactions/gaussdb/callback.h     |   4 +-
+ utilities/transactions/gaussdb/gaussdb_txn.cc |   6 +-
+ .../transactions/gaussdb/gaussdb_txn_db.cc    | 103 ++++++++++++++++--
+ .../transactions/gaussdb/gaussdb_txn_db.h     |  23 +++-
+ 7 files changed, 190 insertions(+), 25 deletions(-)
+ create mode 100644 include/rocksdb/gaussdb/secondary_utils.h
+
+diff --git a/include/rocksdb/gaussdb/secondary_utils.h b/include/rocksdb/gaussdb/secondary_utils.h
+new file mode 100644
+index 0000000000..3bf78f7116
+--- /dev/null
++++ b/include/rocksdb/gaussdb/secondary_utils.h
+@@ -0,0 +1,29 @@
++//  Copyright (c) 2011-present, Facebook, Inc.  All rights reserved.
++//  This source code is licensed under both the GPLv2 (found in the
++//  COPYING file in the root directory) and Apache 2.0 License
++//  (found in the LICENSE.Apache file in the root directory).
++
++#pragma once
++
++#include "rocksdb/options.h"
++#include "rocksdb/slice.h"
++#include "rocksdb/status.h"
++
++namespace ROCKSDB_NAMESPACE {
++
++class ColumnFamilyHandle;
++class DB;
++class PinnableSlice;
++
++// Initialize csnlog on an already-opened secondary DB (read VW).
++// Must be called before WrapDB. Forwards to GaussdbTxnDB::InitCsnlogForSecondary.
++Status InitCsnlogForSecondary(DB* db);
++
++// Secondary point query with CSNLog visibility callback.
++// snapshot_csn and xmin must be set in read_options.
++// Forwards to GaussdbTxnDB::GetForSecondary.
++Status GetForSecondary(DB* db, const ReadOptions& options,
++                       ColumnFamilyHandle* column_family, const Slice& key,
++                       PinnableSlice* value);
++
++}  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/csnlog/csnlog.cc b/utilities/transactions/csnlog/csnlog.cc
+index 69ffe61bcb..33cf800ff6 100644
+--- a/utilities/transactions/csnlog/csnlog.cc
++++ b/utilities/transactions/csnlog/csnlog.cc
+@@ -290,6 +290,33 @@ Status CSNLOGCtlData::RecoverMaxWrittenLsn(uint64_t &lsn)
+         return Status::OK();
+     }
+ 
++    // Recover truncateLsn from the oldest remaining segment file.
++    // TruncateCSNLOG deletes old segment files, so the oldest remaining
++    // segment's starting LSN is a safe lower bound for truncateLsn:
++    // any seq below it has been truncated from csnlog, meaning the
++    // transaction was definitely committed.
++    //
++    // This benefits both secondary and primary DB:
++    // - Secondary: never runs checkpoint, so truncateLsn would stay at 1
++    //   without this recovery. The fast path (seq < truncateLsn) would be
++    //   permanently disabled, forcing every visibility check to query csnlog.
++    // - Primary: at startup before the first checkpoint, truncateLsn is 1.
++    //   This recovery enables the fast path during that window. After the
++    //   first checkpoint, TruncateCSNLOG updates truncateLsn to the precise
++    //   value (oldestXmin), making this recovery irrelevant.
++    //
++    // The recovered value is conservative (lower by ~1 segment due to
++    // TruncateCSNLOG's cutoffPage reservation), so it cannot cause incorrect
++    // visibility decisions. The guard condition (truncateLsn < oldest_seg_lsn)
++    // ensures we never lower an already-set value.
++    uint64_t oldest_segno = strtoull(csn_seg_filenames.front().c_str(), NULL, 16);
++    SequenceNumber oldest_seg_lsn = oldest_segno * SLRU_PAGES_PER_SEGMENT * CSNLOG_PER_PAGE;
++    if (oldest_seg_lsn > kMinUnCommittedSeq && truncateLsn < oldest_seg_lsn) {
++        truncateLsn.store(oldest_seg_lsn);
++        ROCKS_LOG_INFO(log, "recover truncateLsn to %lu from oldest csnlog segment %lu",
++                       oldest_seg_lsn, oldest_segno);
++    }
++
+     std::string max_seg_filename = csn_seg_filenames.back();
+     uint64_t max_segno = strtoull(max_seg_filename.c_str(), NULL, 16);
+ 
+diff --git a/utilities/transactions/gaussdb/callback.cc b/utilities/transactions/gaussdb/callback.cc
+index f1b960caa3..e94a9e5960 100644
+--- a/utilities/transactions/gaussdb/callback.cc
++++ b/utilities/transactions/gaussdb/callback.cc
+@@ -7,7 +7,7 @@ namespace ROCKSDB_NAMESPACE {
+ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
+     GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
+     SequenceNumber oldest_lsn,
+-    const std::map<SequenceNumber, size_t>& unprep_seqs)
++    const std::map<SequenceNumber, size_t>& unprep_seqs, bool is_secondary)
+     // Pass our last uncommitted seq as the snapshot to the parent class to
+     // ensure that the parent will not prematurely filter out own writes. We
+     // will do the exact comparison against snapshots in IsVisibleFullCheck
+@@ -18,18 +18,21 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
+       snapshot_(snapshot),
+       command_seq_(command_seq),
+       csn_(csn),
+-      oldest_lsn_(oldest_lsn) {}
++      oldest_lsn_(oldest_lsn),
++      is_secondary_(is_secondary) {}
+ 
+ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
+-  // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
+-  // in unprep_seqs, we have to check if seq is equal to prep_seq or any of
+-  // the prepare_batch_cnt seq nums after it.
+-  //
+-  if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
+-    if (command_seq_ < seq) {
+-      return false;
++  // Secondary has no transaction writes, skip unprep_seqs check.
++  if (!is_secondary_) {
++    // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
++    // in unprep_seqs, we have to check if seq is equal to prep_seq or any of
++    // the prepare_batch_cnt seq nums after it.
++    if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
++      if (command_seq_ < seq) {
++        return false;
++      }
++      return true;
+     }
+-    return true;
+   }
+ 
+   return gaussdb_->IsInSnapshot(seq, csn_);
+diff --git a/utilities/transactions/gaussdb/callback.h b/utilities/transactions/gaussdb/callback.h
+index 8e7ad71f8c..6d94e8a3e4 100644
+--- a/utilities/transactions/gaussdb/callback.h
++++ b/utilities/transactions/gaussdb/callback.h
+@@ -75,7 +75,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
+  public:
+   GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
+                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
+-                         const std::map<SequenceNumber, size_t>& unprep_seqs);
++                         const std::map<SequenceNumber, size_t>& unprep_seqs,
++                         bool is_secondary = false);
+ 
+   virtual ~GaussdbTxnReadCallback() {}
+ 
+@@ -93,6 +94,7 @@ class GaussdbTxnReadCallback : public ReadCallback {
+   CommitSequenceNumber csn_;
+   SequenceNumber oldest_lsn_;
+   bool snap_released_ = false;
++  bool is_secondary_ = false;
+   // Safety check to ensure that the caller has checked invalid statuses
+   bool valid_checked_ = false;
+ };
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn.cc b/utilities/transactions/gaussdb/gaussdb_txn.cc
+index 223076c9ce..934e8d5c21 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn.cc
++++ b/utilities/transactions/gaussdb/gaussdb_txn.cc
+@@ -978,7 +978,8 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
+   }
+ 
+   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
+-                                  oldest_lsn, GetUnpreparedSequenceNumbers());
++                                  oldest_lsn, GetUnpreparedSequenceNumbers(),
++                                  /*is_secondary=*/false);
+   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
+                                       keys, values, statuses, sorted_input,
+                                       &callback);
+@@ -1013,7 +1014,8 @@ Status GaussdbTxn::Get(const ReadOptions& options,
+   }
+ 
+   GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
+-                                  oldest_lsn, GetUnpreparedSequenceNumbers());
++                                  oldest_lsn, GetUnpreparedSequenceNumbers(),
++                                  /*is_secondary=*/false);
+   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
+                                             value, &callback);
+   if (LIKELY(callback.valid())) {
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.cc b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+index 5c2b1ede87..57dc0b97f4 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn_db.cc
++++ b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+@@ -6,6 +6,7 @@
+ #include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
+ 
+ #include "db/arena_wrapped_db_iter.h"
++#include "db/db_impl/db_impl_secondary.h"
+ #include "logging/logging.h"
+ #include "rocksdb/utilities/transaction_db.h"
+ #include "util/cast_util.h"
+@@ -263,6 +264,17 @@ Status GaussdbTxnDB::Initialize(
+   assert(dbimpl != nullptr);
+ 
+   db_impl_->SetSnapshotChecker(new GaussdbTxnSnapshotChecker(this));
++
++  // Secondary DB shares manifest/csnlog via OBS with the primary
++  // and must not run txn recovery, WAL replay, or auto compaction enabling logic.
++  // is_secondary_ is detected in the constructor via dynamic_cast.
++  if (is_secondary_) {
++    for (auto cf_ptr : handles) {
++      AddColumnFamily(cf_ptr);
++    }
++    return Status::OK();
++  }
++
+   // A callback to commit a single sub-batch
+   class CommitSubBatchPreReleaseCallback : public PreReleaseCallback {
+    public:
+@@ -449,12 +461,16 @@ struct GaussdbTxnDB::IteratorState {
+                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
+                 GaussdbTxn* txn)
+       : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
+-                 txn->GetUnpreparedSequenceNumbers()) {}
++                 txn ? txn->GetUnpreparedSequenceNumbers() : kEmptyUnprepSeqs,
++                 txn_db->IsSecondary()) {}
+   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
+ 
+   GaussdbTxnReadCallback callback;
++  static const std::map<SequenceNumber, size_t> kEmptyUnprepSeqs;
+ };
+ 
++const std::map<SequenceNumber, size_t> GaussdbTxnDB::IteratorState::kEmptyUnprepSeqs;
++
+ namespace {
+ static void CleanupGaussdbTxnDBIterator(void* arg1, void* /*arg2*/) {
+   delete reinterpret_cast<GaussdbTxnDB::IteratorState*>(arg1);
+@@ -504,15 +520,38 @@ void GaussdbTxnDB::AddAborted(
+       unprepare_seqs.data(), unprepare_seqs.size(), COMMITSEQNO_ABORTED);
+ }
+ 
+-Iterator* GaussdbTxnDB::NewIterator([[maybe_unused]]const ReadOptions& options) {
+-  ROCKS_LOG_ERROR(info_log_, "DB::NewIterator not supported in gaussdb txn db");
+-  return nullptr;
+-}
++Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
++                                    ColumnFamilyHandle* column_family) {
++  if (!is_secondary_) {
++    ROCKS_LOG_ERROR(info_log_,
++                    "DB::NewIterator not supported in gaussdb txn db");
++    return nullptr;
++  }
+ 
+-Iterator* GaussdbTxnDB::NewIterator([[maybe_unused]]const ReadOptions& options,
+-                                    [[maybe_unused]]ColumnFamilyHandle* column_family) {
+-  ROCKS_LOG_ERROR(info_log_, "DB::NewIterator not supported in gaussdb txn db");
+-  return nullptr;
++  if (options.snapshot_csn == kInvalidCsn) {
++    ROCKS_LOG_ERROR(
++        info_log_,
++        "GaussdbTxn secondary iterator creation must have a valid snapshot csn");
++    return nullptr;
++  }
++
++  ReadOptions options_cpy = options;
++  options_cpy.iterate_prev_using_seek = true;
++
++  SequenceNumber snapshot_seq = kMaxSequenceNumber;
++  CommitSequenceNumber snapshot_csn = options.snapshot_csn;
++  SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
++
++  auto* cfd =
++      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
++  auto* state = new IteratorState(this, snapshot_seq, /*command_seq=*/0,
++                                  snapshot_csn, oldest_lsn,
++                                  nullptr /*txn*/);
++  auto* db_iter = db_impl_->NewIteratorImpl(
++      options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
++      false /*expose_blob_index*/, false /*allow_refresh*/);
++  db_iter->RegisterCleanup(CleanupGaussdbTxnDBIterator, state, nullptr);
++  return db_iter;
+ }
+ 
+ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
+@@ -972,4 +1011,50 @@ void GaussdbTxnDB::DeleteTwoPhaseHandle(TwoPhaseTxnHandle* handle) {
+   return two_phase_txn_mgr_.DeleteTwoPhaseHandle(handle);
+ }
+ 
++Status GaussdbTxnDB::InitCsnlogForSecondary(DB* db) {
++  DBImpl* db_impl = static_cast_with_check<DBImpl>(db);
++  return db_impl->InitCsnlog();
++}
++
++Status GaussdbTxnDB::GetForSecondary(const ReadOptions& options,
++                                     ColumnFamilyHandle* column_family,
++                                     const Slice& key,
++                                     PinnableSlice* value) {
++  if (options.snapshot_csn == kInvalidCsn) {
++    return Status::TxnSnapshotNotSet(
++        "GaussdbTxnDB GetForSecondary must set snapshot_csn");
++  }
++
++  SequenceNumber snapshot_seq = db_->GetLatestSequenceNumber();
++  CommitSequenceNumber snapshot_csn = options.snapshot_csn;
++  SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
++
++  GaussdbTxnReadCallback callback(this, snapshot_seq, /*command_seq=*/0,
++                                  snapshot_csn, oldest_lsn,
++                                  GaussdbTxnDB::IteratorState::kEmptyUnprepSeqs,
++                                  /*is_secondary=*/true);
++
++  DBImpl::GetImplOptions get_impl_options;
++  get_impl_options.column_family = column_family;
++  get_impl_options.value = value;
++  get_impl_options.callback = &callback;
++  // Call base DBImpl::GetImpl (db_impl_ is DBImpl*, so non-virtual resolution
++  // lands on the base version that accepts GetImplOptions.callback).
++  return db_impl_->GetImpl(options, key, get_impl_options);
++}
++
++Status InitCsnlogForSecondary(DB* db) {
++  return GaussdbTxnDB::InitCsnlogForSecondary(db);
++}
++
++Status GetForSecondary(DB* db, const ReadOptions& options,
++                       ColumnFamilyHandle* column_family, const Slice& key,
++                       PinnableSlice* value) {
++  GaussdbTxnDB* txn_db = dynamic_cast<GaussdbTxnDB*>(db);
++  if (txn_db == nullptr) {
++    return Status::InvalidArgument("db is not GaussdbTxnDB");
++  }
++  return txn_db->GetForSecondary(options, column_family, key, value);
++}
++
+ }  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.h b/utilities/transactions/gaussdb/gaussdb_txn_db.h
+index b258c2dde2..ac60db4987 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn_db.h
++++ b/utilities/transactions/gaussdb/gaussdb_txn_db.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include "db/db_impl/db_impl_secondary.h"
+ #include "logging/logging.h"
+ #include "utilities/transactions/csnlog/csnlog.h"
+ #include "utilities/transactions/gaussdb/gaussdb_txn.h"
+@@ -24,18 +25,20 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+ 
+   explicit GaussdbTxnDB(DB* db, const TransactionDBOptions& txn_db_options)
+       : PessimisticTransactionDB(db, txn_db_options),
++        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback),
+         rollback_deletion_type_callback_(
+             txn_db_options.rollback_deletion_type_callback),
+         xid_oldest_lsn_mapping_(txn_db_options, info_log_),
+-        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback) {}
++        is_secondary_(dynamic_cast<DBImplSecondary*>(db_impl_) != nullptr) {}
+ 
+   explicit GaussdbTxnDB(StackableDB* db,
+                         const TransactionDBOptions& txn_db_options)
+       : PessimisticTransactionDB(db, txn_db_options),
++        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback),
+         rollback_deletion_type_callback_(
+             txn_db_options.rollback_deletion_type_callback),
+         xid_oldest_lsn_mapping_(txn_db_options, info_log_),
+-        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback) {}
++        is_secondary_(dynamic_cast<DBImplSecondary*>(db_impl_) != nullptr) {}
+ 
+   virtual ~GaussdbTxnDB();
+ 
+@@ -57,7 +60,6 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+   // Struct to hold ownership of snapshot and read callback for cleanup.
+   struct IteratorState;
+ 
+-  virtual Iterator* NewIterator(const ReadOptions& options) override;
+   virtual Iterator* NewIterator(const ReadOptions& options,
+                                 ColumnFamilyHandle* column_family) override;
+   Iterator* NewIterator(const ReadOptions& options,
+@@ -92,6 +94,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+       const std::vector<ColumnFamilyHandle*>& handles) override;
+   void UpdateCFComparatorMap(ColumnFamilyHandle* handle) override;
+ 
++  bool IsSecondary() const { return is_secondary_; }
++
+   inline bool IsInSnapshot(SequenceNumber unprepare_seq,
+                            CommitSequenceNumber snap_csn) const {
+     CommitSequenceNumber csn;
+@@ -109,6 +113,11 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+     }
+ 
+     if (CSNIsCommitting(csn)) {
++      if (is_secondary_) {
++        // Secondary cannot resolve COMMIT_INPROGRESS via GTM callbacks;
++        // treat as not visible.
++        return false;
++      }
+       bool looped = false;
+       TransactionID xid = UnpackXidCommitInProgress(csn);
+       while (true) {
+@@ -240,6 +249,12 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+   TwoPhaseTxnHandle *CreateTwoPhaseTxnHandle(Xid xid);
+   void DeleteTwoPhaseHandle(TwoPhaseTxnHandle *handle);
+ 
++  static Status InitCsnlogForSecondary(DB* db);
++
++  Status GetForSecondary(const ReadOptions& options,
++                         ColumnFamilyHandle* column_family,
++                         const Slice& key, PinnableSlice* value);
++
+   // This callback is to get oldest xid from application, then query
+   // xid_oldest_lsn_mapping_ to get oldset lsn for compact old data
+   std::function<Xid()> get_oldest_xid_callback_;
+@@ -298,6 +313,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+ 
+   // manage all two phase(2PC) transactions
+   TwoPhaseTxnManager two_phase_txn_mgr_;
++
++  bool is_secondary_ = false;
+ };
+ 
+ }  // namespace ROCKSDB_NAMESPACE
+-- 
+2.38.1
+
+
+From bffa10c671ddfe7ad109afa6171cd46f864074f9 Mon Sep 17 00:00:00 2001
+From: jiaoruntao 00893337 <jiaoruntao1@huawei.com>
+Date: Sat, 5 Sep 2026 16:27:46 +0800
+Subject: [PATCH 16/22] =?UTF-8?q?[NO]US2026072900300#=20lsm=20secondary=20?=
+ =?UTF-8?q?db=E5=A2=9E=E5=8A=A0csnlog=E7=BC=93=E5=AD=98=E5=A4=B1=E6=95=88?=
+ =?UTF-8?q?=E6=8E=A5=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ db/db_impl/db_impl.h                           |  6 ++++++
+ include/rocksdb/gaussdb/secondary_utils.h      |  6 ++++++
+ utilities/transactions/csnlog/csnlog.cc        | 18 ++++++++++++++++++
+ utilities/transactions/csnlog/csnlog.h         |  3 +++
+ .../transactions/gaussdb/db_impl_gaussdb.cc    |  8 ++++++++
+ .../transactions/gaussdb/gaussdb_txn_db.cc     | 12 ++++++++++++
+ .../transactions/gaussdb/gaussdb_txn_db.h      |  2 ++
+ 7 files changed, 55 insertions(+)
+
+diff --git a/db/db_impl/db_impl.h b/db/db_impl/db_impl.h
+index 3db31c3863..ddf29a2b47 100644
+--- a/db/db_impl/db_impl.h
++++ b/db/db_impl/db_impl.h
+@@ -2953,6 +2953,12 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
+   // writebatch from wal
+   Status InitCsnlog();
+ 
++  // Discard all cached csnlog slru pages so subsequent CSNLogGetCommitSeqNo
++  // reads re-load them from the csnlog files.  Needed on a secondary DB after
++  // new csnlog files are downloaded, otherwise stale cached pages hide the
++  // newly committed seq->csn mappings.
++  Status ResetCsnlogCache();
++
+   bool init_csn_log_ = false;
+   CSNLOGCtlData lsn_csn_log_;
+ 
+diff --git a/include/rocksdb/gaussdb/secondary_utils.h b/include/rocksdb/gaussdb/secondary_utils.h
+index 3bf78f7116..a7283a59ff 100644
+--- a/include/rocksdb/gaussdb/secondary_utils.h
++++ b/include/rocksdb/gaussdb/secondary_utils.h
+@@ -26,4 +26,10 @@ Status GetForSecondary(DB* db, const ReadOptions& options,
+                        ColumnFamilyHandle* column_family, const Slice& key,
+                        PinnableSlice* value);
+ 
++// Discard all cached csnlog slru pages on a secondary DB.  Call after new
++// csnlog files have been downloaded over the existing ones so that subsequent
++// visibility checks re-read the mappings from the updated files.
++// Forwards to GaussdbTxnDB::ResetCsnlogCacheForSecondary.
++Status ResetCsnlogCacheForSecondary(DB* db);
++
+ }  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/csnlog/csnlog.cc b/utilities/transactions/csnlog/csnlog.cc
+index 33cf800ff6..ca78cd9760 100644
+--- a/utilities/transactions/csnlog/csnlog.cc
++++ b/utilities/transactions/csnlog/csnlog.cc
+@@ -418,6 +418,24 @@ void CSNLOGCtlData::ShutdownCSNLOG(void)
+     }
+ }
+ 
++void CSNLOGCtlData::ResetCSNLOG(void)
++{
++    for (int i = 0; i < NUM_CSNLOG_PARTITIONS; i++) {
++        SlruSharedData *shared = CsnlogCtl(i)->shared;
++        if (shared == nullptr) {
++            continue;
++        }
++        shared->controlLock.WriteLock();
++        for (int slotno = 0; slotno < shared->num_slots; slotno++) {
++            if (shared->page_status[slotno] == SLRU_PAGE_VALID) {
++                shared->page_status[slotno] = SLRU_PAGE_EMPTY;
++                shared->page_dirty[slotno] = false;
++            }
++        }
++        shared->controlLock.UnLock();
++    }
++}
++
+ /**
+  * @Description: Perform a checkpoint --- either during shutdown, or on-the-fly
+  * @return -  no return
+diff --git a/utilities/transactions/csnlog/csnlog.h b/utilities/transactions/csnlog/csnlog.h
+index 03fd28cfe1..1dfb185919 100644
+--- a/utilities/transactions/csnlog/csnlog.h
++++ b/utilities/transactions/csnlog/csnlog.h
+@@ -53,6 +53,9 @@ public:
+     void Init(const char *dir, const DBOptions *db_options);
+     void CSNLOGShmemInit(const char *dir);
+     void BootStrapCSNLOG(void);
++    /* Discard all cached slru pages so subsequent reads re-load from files.
++     * Used on secondary DB after new csnlog files are downloaded */
++    void ResetCSNLOG(void);
+     void StartupCSNLOG(uint64_t lsn);
+     void ShutdownCSNLOG(void);
+     void CheckPointCSNLOG(void);
+diff --git a/utilities/transactions/gaussdb/db_impl_gaussdb.cc b/utilities/transactions/gaussdb/db_impl_gaussdb.cc
+index 7d4fd8277d..d49e30cbc8 100644
+--- a/utilities/transactions/gaussdb/db_impl_gaussdb.cc
++++ b/utilities/transactions/gaussdb/db_impl_gaussdb.cc
+@@ -43,6 +43,14 @@ Status DBImpl::InitCsnlog() {
+   return Status::OK();
+ }
+ 
++Status DBImpl::ResetCsnlogCache() {
++  if (!init_csn_log_) {
++    return Status::OK();
++  }
++  lsn_csn_log_.ResetCSNLOG();
++  return Status::OK();
++}
++
+ // Note: because the sequence number of data is generated when writing wal,
+ // and the data is push down from memtable to immutable memtable then to sst,
+ // order of sequence number is VersionSet.last_sequence_number >=
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.cc b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+index 57dc0b97f4..c8cfad16fe 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn_db.cc
++++ b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+@@ -1016,6 +1016,10 @@ Status GaussdbTxnDB::InitCsnlogForSecondary(DB* db) {
+   return db_impl->InitCsnlog();
+ }
+ 
++Status GaussdbTxnDB::ResetCsnlogCacheForSecondary() {
++  return db_impl_->ResetCsnlogCache();
++}
++
+ Status GaussdbTxnDB::GetForSecondary(const ReadOptions& options,
+                                      ColumnFamilyHandle* column_family,
+                                      const Slice& key,
+@@ -1057,4 +1061,12 @@ Status GetForSecondary(DB* db, const ReadOptions& options,
+   return txn_db->GetForSecondary(options, column_family, key, value);
+ }
+ 
++Status ResetCsnlogCacheForSecondary(DB* db) {
++  GaussdbTxnDB* txn_db = dynamic_cast<GaussdbTxnDB*>(db);
++  if (txn_db == nullptr) {
++    return Status::InvalidArgument("db is not GaussdbTxnDB");
++  }
++  return txn_db->ResetCsnlogCacheForSecondary();
++}
++
+ }  // namespace ROCKSDB_NAMESPACE
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.h b/utilities/transactions/gaussdb/gaussdb_txn_db.h
+index ac60db4987..d9e7cc0b8d 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn_db.h
++++ b/utilities/transactions/gaussdb/gaussdb_txn_db.h
+@@ -254,6 +254,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
+   Status GetForSecondary(const ReadOptions& options,
+                          ColumnFamilyHandle* column_family,
+                          const Slice& key, PinnableSlice* value);
++                         
++  Status ResetCsnlogCacheForSecondary();
+ 
+   // This callback is to get oldest xid from application, then query
+   // xid_oldest_lsn_mapping_ to get oldset lsn for compact old data
+-- 
+2.38.1
+
+
+From aae106a04a0bb9361d1de60620c648e01e7176cc Mon Sep 17 00:00:00 2001
+From: zhangdu 00876851 <zhangdu3@huawei.com>
+Date: Tue, 15 Sep 2026 19:49:50 +0800
+Subject: [PATCH 17/22] =?UTF-8?q?[NO]BUG2026091401312#=20=E5=9B=A0?=
+ =?UTF-8?q?=E7=A3=81=E7=9B=98=E5=86=99=E6=BB=A1=E5=AF=BC=E8=87=B4=E7=9A=84?=
+ =?UTF-8?q?=E5=86=99=E5=85=A5=E5=A4=B1=E8=B4=A5=E4=B8=8Dcore?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ file/writable_file_writer.h | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/file/writable_file_writer.h b/file/writable_file_writer.h
+index aac0f59491..498d42646a 100644
+--- a/file/writable_file_writer.h
++++ b/file/writable_file_writer.h
+@@ -294,9 +294,7 @@ class WritableFileWriter {
+   void set_seen_error() { seen_error_.store(true, std::memory_order_relaxed); }
+ 
+   IOStatus AssertFalseAndGetStatusForPrevError() {
+-    // This should only happen if SyncWithoutFlush() was called.
+-    assert(sync_without_flush_called_);
+-    return IOStatus::IOError("Writer has previous error.");
++    return IOStatus::IOError("Writer has previous error, file: " + file_name_);
+   }
+ 
+  private:
+-- 
+2.38.1
+
+
+From f67ed5b30a6f77a2e5ee214b50db6b5c55e72c18 Mon Sep 17 00:00:00 2001
+From: zhangdu 00876851 <zhangdu3@huawei.com>
+Date: Mon, 21 Sep 2026 20:46:32 +0800
+Subject: [PATCH 18/22] =?UTF-8?q?[NO]BUG2026092003870#=20=E8=A7=A3?=
+ =?UTF-8?q?=E5=86=B3Secondary=20DB=E5=9C=BA=E6=99=AF=E4=B8=8BDBImpl::Sched?=
+ =?UTF-8?q?ulePurge=E7=9A=84=E6=96=AD=E8=A8=80core?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ db/db_impl/db_impl_secondary.cc | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/db/db_impl/db_impl_secondary.cc b/db/db_impl/db_impl_secondary.cc
+index f4ee4afbc1..1d9396f39a 100644
+--- a/db/db_impl/db_impl_secondary.cc
++++ b/db/db_impl/db_impl_secondary.cc
+@@ -748,6 +748,10 @@ Status DB::OpenAsSecondary(
+       sv_context.NewSuperVersion();
+       cfd->InstallSuperVersion(&sv_context, &impl->mutex_);
+     }
++    // Allow SchedulePurge() during SuperVersion cleanup. Secondary instances
++    // do not actually delete files because file deletion is gated by
++    // OwnTablesAndLogs(), consistent with DBImpl::Open.
++    impl->opened_successfully_ = true;
+   }
+   impl->mutex_.Unlock();
+   sv_context.Clean();
+-- 
+2.38.1
+
+
+From 3788bd5da6fc75ac189a9c97550eb922acac2339 Mon Sep 17 00:00:00 2001
+From: zhangdu 00876851 <zhangdu3@huawei.com>
+Date: Fri, 9 Oct 2026 11:05:31 +0800
+Subject: [PATCH 19/22] =?UTF-8?q?[NO]BUG2026093001391#=20=E4=BF=AE?=
+ =?UTF-8?q?=E5=A4=8D=E6=81=A2=E5=A4=8D=E6=97=B6=E9=81=87=E5=88=B0preparing?=
+ =?UTF-8?q?=E4=BA=8B=E5=8A=A1=E5=B4=A9=E6=BA=83=E7=9A=84=E9=97=AE=E9=A2=98?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../gaussdb/two_phase/two_phase_txn_manager.cc             | 7 +------
+ 1 file changed, 1 insertion(+), 6 deletions(-)
+
+diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+index 1fd45ddba1..ded0a8efd8 100644
+--- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
++++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+@@ -90,12 +90,7 @@ bool TwoPhaseTxnHandle::IsFinished() const {
+ }
+ 
+ bool TwoPhaseTxnHandle::DelayCheckpoint(XlogLsn checkpoint_redo) const {
+-  // log_lsn in rocksdb is the end position of this record
+-  // only delay and checkpoint log_lsn < checkpoint lsn(start position)
+-  return (state == TwoPhaseTxnState::Preparing &&
+-          prepare_log_lsn < checkpoint_redo) ||
+-         (state == TwoPhaseTxnState::Committing &&
+-          commit_log_lsn < checkpoint_redo);
++  return state == TwoPhaseTxnState::Preparing || state == TwoPhaseTxnState::Committing;
+ }
+ 
+ bool TwoPhaseTxnHandle::NeedTransferToDisk(XlogLsn checkpoint_redo) const {
+-- 
+2.38.1
+
+
+From 539de029b1fcc58cde02e780383d646fe77a80f3 Mon Sep 17 00:00:00 2001
+From: liuhailong 00801816 <liuhailong2@huawei.com>
+Date: Mon, 12 Oct 2026 10:40:48 +0800
+Subject: [PATCH 20/22] =?UTF-8?q?[NO]BUG2026101201257#=E4=BF=AE=E5=A4=8Din?=
+ =?UTF-8?q?dex=20allversion=20scan=E5=86=85=E5=AD=98=E8=B6=8A=E7=95=8C?=
+ =?UTF-8?q?=E7=9A=84=E9=97=AE=E9=A2=98?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../utils/all_versions_iterator_impl.cc       | 20 +++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc b/utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
+index ac1ed55f29..78c6f5d3ca 100644
+--- a/utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
++++ b/utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
+@@ -103,10 +103,22 @@ void AllVersionsIteratorForDelta::FindValid() {
+       return;
+     }
+ 
+-    if (iterate_lower_bound_ &&
+-        memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), iterate_lower_bound_->size()) != 0) {
+-      is_out_of_bound_ = true;
+-      return;
++    if (iterate_lower_bound_) {
++      // Compare up to the shorter length to avoid buffer over-read
++      size_t min_len = std::min(ikey.user_key.size(), iterate_lower_bound_->size());
++      int cmp = memcmp(ikey.user_key.data(), iterate_lower_bound_->data(), min_len);
++      if (cmp != 0) {
++        // Prefix differs, definitely out of bound
++        is_out_of_bound_ = true;
++        return;
++      }
++      // Prefix matches up to min_len
++      if (ikey.user_key.size() < iterate_lower_bound_->size()) {
++        // Current key is shorter with matching prefix, e.g. "ab" < "abc"
++        // This should not happen after Seek, but handle it safely
++        is_out_of_bound_ = true;
++        return;
++      }
+     }
+ 
+     CommitSequenceNumber csn = kInvalidCsn;
+-- 
+2.38.1
+
+
+From 03b96ac5691d6fb68aa85230530e4da4d10b853a Mon Sep 17 00:00:00 2001
+From: zhangdu 00876851 <zhangdu3@huawei.com>
+Date: Thu, 15 Oct 2026 21:46:15 +0800
+Subject: [PATCH 21/22] =?UTF-8?q?[NO]BUG2026101503115#=20=E6=81=A2?=
+ =?UTF-8?q?=E5=A4=8D=E6=97=B6=E9=81=87=E5=88=B0PREPARING=E4=BA=8B=E5=8A=A1?=
+ =?UTF-8?q?=E7=94=A8DWS=E4=BE=A7=E7=9A=84csn=E5=8F=B7=E6=9B=B4=E6=96=B0roc?=
+ =?UTF-8?q?ksdb=E7=9A=84csnlog=E4=BF=AE=E5=A4=8D?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ include/rocksdb/gaussdb/xlog_applyer.h        |  8 +++++
+ .../transactions/gaussdb/gaussdb_txn_db.cc    |  2 +-
+ .../two_phase/two_phase_txn_manager.cc        | 30 ++++++++++++++++++-
+ .../gaussdb/two_phase/two_phase_txn_manager.h |  7 ++++-
+ .../transactions/gaussdb/xlog/wal_applyer.cc  |  5 ++--
+ .../transactions/gaussdb/xlog/wal_applyer.h   |  4 ++-
+ .../gaussdb/xlog/xlog_applyer_impl.cc         | 26 ++++++++++++++--
+ .../gaussdb/xlog/xlog_applyer_impl.h          |  6 ++++
+ 8 files changed, 80 insertions(+), 8 deletions(-)
+
+diff --git a/include/rocksdb/gaussdb/xlog_applyer.h b/include/rocksdb/gaussdb/xlog_applyer.h
+index b0b2efff14..daea2140c6 100644
+--- a/include/rocksdb/gaussdb/xlog_applyer.h
++++ b/include/rocksdb/gaussdb/xlog_applyer.h
+@@ -2,6 +2,7 @@
+ 
+ #include "rocksdb/options.h"
+ #include "rocksdb/rocksdb_namespace.h"
++#include "rocksdb/utilities/transaction_db.h"
+ 
+ namespace ROCKSDB_NAMESPACE {
+ 
+@@ -16,6 +17,13 @@ class XlogApplyer {
+   static Status Open(const DBOptions& db_options, const std::string& dbname,
+                      XlogApplyer** ptr);
+ 
++  // Overload that accepts TransactionDBOptions so that get_dws_csn_callback
++  // can be propagated to TwoPhaseTxnManager for csnlog correction during
++  // recovery.
++  static Status Open(const DBOptions& db_options,
++                     const TransactionDBOptions& txn_db_options,
++                     const std::string& dbname, XlogApplyer** ptr);
++
+   XlogApplyer() {}
+ 
+   XlogApplyer(const XlogApplyer&) = delete;
+diff --git a/utilities/transactions/gaussdb/gaussdb_txn_db.cc b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+index c8cfad16fe..df9510ae5b 100644
+--- a/utilities/transactions/gaussdb/gaussdb_txn_db.cc
++++ b/utilities/transactions/gaussdb/gaussdb_txn_db.cc
+@@ -233,7 +233,7 @@ Status GaussdbTxnDB::RecreatePreparedTxn(const TwoPhaseTxnHandle *handle, Sequen
+ Status GaussdbTxnDB::RecoverTxnsFromTwoPhaseFiles(
+     SequenceNumber& min_prepared_seq) {
+   two_phase_txn_mgr_.Init(db_impl_->dbname_, db_impl_->initial_db_options_,
+-                          &db_impl_->lsn_csn_log_);
++                          &db_impl_->lsn_csn_log_, txn_db_options_);
+   Status s = two_phase_txn_mgr_.Recover();
+   if (!s.ok()) {
+     ROCKS_LOG_ERROR(
+diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+index ded0a8efd8..bfc9d9b938 100644
+--- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
++++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+@@ -126,12 +126,14 @@ TwoPhaseTxnManager::~TwoPhaseTxnManager() {
+ }
+ 
+ void TwoPhaseTxnManager::Init(const std::string &db_dir, const DBOptions &db_options,
+-                         CSNLOGCtlData *lsn_csn_log) {
++                         CSNLOGCtlData *lsn_csn_log,
++                         const TransactionDBOptions &txn_db_options) {
+   two_phase_dir_ = TwoPhaseDir(db_dir);
+   logger_ = db_options.info_log;
+   fs_ = db_options.env->GetFileSystem();
+   clock_ = db_options.env->GetSystemClock();
+   lsn_csn_log_ = lsn_csn_log;
++  get_dws_csn_callback_ = txn_db_options.get_dws_csn_callback;
+ }
+ 
+ TwoPhaseTxnHandle *TwoPhaseTxnManager::CreateTwoPhaseTxnHandle(Xid xid) {
+@@ -286,6 +288,32 @@ Status TwoPhaseTxnManager::RecoverOneTwoPhaseFile(const std::string &filename) {
+   if (!s.ok()) {
+     return s;
+   }
++
++  // RocksDB csnlog may be inconsistent with DWS csnlog.
++  // Use DWS csnlog to correct RocksDB csnlog and re-derive the state.
++  if (state == TwoPhaseTxnState::Preparing && get_dws_csn_callback_) {
++    CommitSequenceNumber dws_csn = get_dws_csn_callback_(xid);
++    ROCKS_LOG_INFO(logger_.get(),
++                   "Correcting RocksDB csnlog with DWS csnlog: xid=%lu, csn=%lu",
++                   xid, dws_csn);
++
++    // Correct RocksDB csnlog for all unprepare_seqs of this txn
++    std::vector<SequenceNumber> unprepare_seqs;
++    for (const auto &seq_pair : handle->unprepare_seqs) {
++      for (size_t i = 0; i < seq_pair.second; i++) {
++        unprepare_seqs.emplace_back(seq_pair.first + i);
++      }
++    }
++    lsn_csn_log_->CSNLogSetCommitSeqNo(unprepare_seqs.data(),
++                                       unprepare_seqs.size(), dws_csn);
++
++    // Re-derive state from the corrected csn
++    s = GetTwoPhaseTxnState(handle.get(), state);
++    if (!s.ok()) {
++      return s;
++    }
++  }
++
+   assert(state != TwoPhaseTxnState::Init &&
+          state != TwoPhaseTxnState::Preparing);
+ 
+diff --git a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
+index fadbd8c94b..0150ece37c 100644
+--- a/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
++++ b/utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h
+@@ -6,6 +6,7 @@
+ #include "rocksdb/rocksdb_namespace.h"
+ #include "rocksdb/system_clock.h"
+ #include "rocksdb/types.h"
++#include "rocksdb/utilities/transaction_db.h"
+ #include "util/mutexlock.h"
+ #include "utilities/transactions/csnlog/csnlog.h"
+ 
+@@ -72,7 +73,8 @@ class TwoPhaseTxnManager {
+   ~TwoPhaseTxnManager();
+ 
+   void Init(const std::string &db_dir, const DBOptions &db_options,
+-            CSNLOGCtlData *lsn_csn_log);
++            CSNLOGCtlData *lsn_csn_log,
++            const TransactionDBOptions &txn_db_options);
+ 
+   // Disallow copy/move
+   TwoPhaseTxnManager(const TwoPhaseTxnManager &) = delete;
+@@ -152,6 +154,9 @@ class TwoPhaseTxnManager {
+   std::shared_ptr<SystemClock> clock_;
+   CSNLOGCtlData *lsn_csn_log_;
+ 
++  // Callback to query DWS csnlog when RocksDB csn is incorrect
++  std::function<uint64_t(uint64_t)> get_dws_csn_callback_;
++
+   FileOptions default_file_opts_;
+   IOOptions default_io_opts_;
+ 
+diff --git a/utilities/transactions/gaussdb/xlog/wal_applyer.cc b/utilities/transactions/gaussdb/xlog/wal_applyer.cc
+index bc661c8566..3425bf8a20 100644
+--- a/utilities/transactions/gaussdb/xlog/wal_applyer.cc
++++ b/utilities/transactions/gaussdb/xlog/wal_applyer.cc
+@@ -223,7 +223,8 @@ WalApplyer::WalApplyer() {}
+ WalApplyer::~WalApplyer() {}
+ 
+ Status WalApplyer::Open(const std::string& dbname,
+-                        const DBOptions& db_options) {
++                        const DBOptions& db_options,
++                        const TransactionDBOptions& txn_db_options) {
+   Status s = OpenCsnlog(dbname, db_options);
+   if (!s.ok()) {
+     return s;
+@@ -232,7 +233,7 @@ Status WalApplyer::Open(const std::string& dbname,
+   need_two_phase_txn_mgr_ = db_options.txndb_keep_min_log_policy ==
+                             TxnDBKeepMinLogPolicy::kDoNotKeepLog;
+   if (need_two_phase_txn_mgr_) {
+-    two_phase_txn_mgr_.Init(dbname, db_options, &lsn_csn_log_);
++    two_phase_txn_mgr_.Init(dbname, db_options, &lsn_csn_log_, txn_db_options);
+     return two_phase_txn_mgr_.Recover();
+   }
+ 
+diff --git a/utilities/transactions/gaussdb/xlog/wal_applyer.h b/utilities/transactions/gaussdb/xlog/wal_applyer.h
+index a4e75e65f7..3f36de0679 100644
+--- a/utilities/transactions/gaussdb/xlog/wal_applyer.h
++++ b/utilities/transactions/gaussdb/xlog/wal_applyer.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "rocksdb/options.h"
++#include "rocksdb/utilities/transaction_db.h"
+ #include "rocksdb/write_batch.h"
+ #include "utilities/transactions/csnlog/csnlog.h"
+ #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
+@@ -100,7 +101,8 @@ class WalApplyer {
+   WalApplyer(const WalApplyer&) = delete;
+   void operator=(const WalApplyer&) = delete;
+ 
+-  Status Open(const std::string& dbname, const DBOptions& db_options);
++  Status Open(const std::string& dbname, const DBOptions& db_options,
++              const TransactionDBOptions& txn_db_options);
+   Status Close();
+ 
+   Status ApplyWal(const Slice& record, XlogLsn log_number);
+diff --git a/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc b/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc
+index 81c449aa2a..dba1e68208 100644
+--- a/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc
++++ b/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.cc
+@@ -10,6 +10,21 @@ XlogApplyerImpl::XlogApplyerImpl(const DBOptions& db_options,
+                                  const std::string& dbname, bool own_info_log)
+     : dbname_(dbname),
+       db_options_(db_options),
++      txn_db_options_(),
++      immutable_db_options_(db_options_),
++      file_options_(db_options),
++      own_info_log_(own_info_log),
++      env_(db_options.env),
++      fs_(env_->GetFileSystem()),
++      manifest_applyer_(&immutable_db_options_, file_options_, dbname),
++      closed_(false) {}
++
++XlogApplyerImpl::XlogApplyerImpl(const DBOptions& db_options,
++                                 const TransactionDBOptions& txn_db_options,
++                                 const std::string& dbname, bool own_info_log)
++    : dbname_(dbname),
++      db_options_(db_options),
++      txn_db_options_(txn_db_options),
+       immutable_db_options_(db_options_),
+       file_options_(db_options),
+       own_info_log_(own_info_log),
+@@ -51,12 +66,18 @@ Status XlogApplyerImpl::Open() {
+     return s;
+   }
+ 
+-  s = wal_applyer_.Open(dbname_, db_options_);
++  s = wal_applyer_.Open(dbname_, db_options_, txn_db_options_);
+   return s;
+ }
+ 
+ Status XlogApplyer::Open(const DBOptions& db_options, const std::string& dbname,
+                          XlogApplyer** ptr) {
++  return Open(db_options, TransactionDBOptions(), dbname, ptr);
++}
++
++Status XlogApplyer::Open(const DBOptions& db_options,
++                         const TransactionDBOptions& txn_db_options,
++                         const std::string& dbname, XlogApplyer** ptr) {
+   assert(ptr);
+   *ptr = nullptr;
+ 
+@@ -77,7 +98,8 @@ Status XlogApplyer::Open(const DBOptions& db_options, const std::string& dbname,
+     own_info_log = true;
+   }
+ 
+-  XlogApplyerImpl* impl = new XlogApplyerImpl(result, dbname, own_info_log);
++  XlogApplyerImpl* impl = new XlogApplyerImpl(result, txn_db_options, dbname,
++                                              own_info_log);
+ 
+   Status s = impl->Open();
+   if (!s.ok()) {
+diff --git a/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.h b/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.h
+index bbd4bb6b24..438aff83fb 100644
+--- a/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.h
++++ b/utilities/transactions/gaussdb/xlog/xlog_applyer_impl.h
+@@ -7,6 +7,7 @@
+ #include "rocksdb/gaussdb/xlog_applyer.h"
+ #include "rocksdb/options.h"
+ #include "rocksdb/status.h"
++#include "rocksdb/utilities/transaction_db.h"
+ #include "utilities/transactions/gaussdb/xlog/manifest_applyer.h"
+ #include "utilities/transactions/gaussdb/xlog/wal_applyer.h"
+ 
+@@ -17,6 +18,10 @@ class XlogApplyerImpl : public XlogApplyer {
+   XlogApplyerImpl(const DBOptions& db_options, const std::string& dbname,
+                   bool own_info_log);
+ 
++  XlogApplyerImpl(const DBOptions& db_options,
++                  const TransactionDBOptions& txn_db_options,
++                  const std::string& dbname, bool own_info_log);
++
+   XlogApplyerImpl(const XlogApplyerImpl&) = delete;
+   void operator=(const XlogApplyerImpl&) = delete;
+ 
+@@ -56,6 +61,7 @@ class XlogApplyerImpl : public XlogApplyer {
+  private:
+   const std::string dbname_;
+   const DBOptions db_options_;
++  const TransactionDBOptions txn_db_options_;
+   const ImmutableDBOptions immutable_db_options_;
+   const FileOptions file_options_;
+   // Flag to check whether we allocated and own the info log file
+-- 
+2.38.1
+
+
+From 801d6f4560d5a76d1709779c07c47f14ca2dd5a1 Mon Sep 17 00:00:00 2001
+From: jiaoruntao 00893337 <jiaoruntao1@huawei.com>
+Date: Fri, 30 Oct 2026 09:58:48 +0800
+Subject: [PATCH 22/22] =?UTF-8?q?[NO]BUG2026102802327#=20manifesttailer=20?=
+ =?UTF-8?q?status=E9=94=99=E8=AF=AF=E7=8A=B6=E6=80=81=E6=AE=8B=E7=95=99?=
+ =?UTF-8?q?=E5=A4=8D=E7=94=A8=E9=97=AE=E9=A2=98=E4=BF=AE=E5=A4=8D?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ db/version_edit_handler.cc | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/db/version_edit_handler.cc b/db/version_edit_handler.cc
+index 4e8c217b05..e72b09d17c 100644
+--- a/db/version_edit_handler.cc
++++ b/db/version_edit_handler.cc
+@@ -26,6 +26,7 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
+   std::string scratch;
+   assert(log_read_status);
+   assert(log_read_status->ok());
++  status_ = Status::OK();
+ 
+   [[maybe_unused]] size_t recovered_edits = 0;
+   Status s = Initialize();
+-- 
+2.38.1
+
