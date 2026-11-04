@@ -325,6 +325,7 @@ void UpdateColumnFamilyOptions(const ImmutableCFOptions& ioptions,
       ioptions.preclude_last_level_data_seconds;
   cf_opts->preserve_internal_time_seconds =
       ioptions.preserve_internal_time_seconds;
+  cf_opts->user_key_has_db_rel_meta = ioptions.user_key_has_db_rel_meta;
 
   // TODO(yhchiang): find some way to handle the following derived options
   // * max_file_size

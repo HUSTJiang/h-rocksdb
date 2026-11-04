@@ -33,6 +33,40 @@ static void TestEncodeDecode(const VersionEdit& edit) {
 
 class VersionEditTest : public testing::Test {};
 
+TEST_F(VersionEditTest, RelationMetadataCoexistsWithDeltaAndExactDeletes) {
+  FileMetaData file;
+  file.fd = FileDescriptor(100, 0, 1024, 10, 20);
+  file.fd.non_zero_smallest_seqno = 10;
+  file.epoch_number = 1;
+  file.smallest = InternalKey("a", 10, kTypeValue);
+  file.largest = InternalKey("z", 20, kTypeValue);
+  file.delta_l0_meta.valid = true;
+  file.delta_l0_meta.partition_id = 3;
+  file.delta_l0_meta.partition_generation = 2;
+  file.delta_l0_meta.tableid_min = 4;
+  file.delta_l0_meta.tableid_max = 9;
+  file.db_rel_metas = {{1, 4}, {1, 9}, {2, 4}};
+  GDCTDeleteMemTable deletes{InternalKeyComparator(BytewiseComparator())};
+  ASSERT_TRUE(deletes.Add(std::string(kDeltaBinaryKeySize, '\0'), 21));
+  std::string payload;
+  deletes.EncodeTo(&payload);
+  VersionEdit edit;
+  edit.AddFile(0, file);
+  edit.AddGDCTExactDeletes(payload);
+  TestEncodeDecode(edit);
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  ASSERT_EQ(decoded.GetNewFiles().size(), 1U);
+  const auto& restored = decoded.GetNewFiles().front().second;
+  EXPECT_EQ(restored.db_rel_metas, file.db_rel_metas);
+  EXPECT_TRUE(restored.delta_l0_meta.valid);
+  EXPECT_EQ(restored.delta_l0_meta.partition_id, 3U);
+  EXPECT_EQ(restored.delta_l0_meta.tableid_max, 9U);
+  EXPECT_EQ(decoded.GetGDCTExactDeletes(), (std::vector<std::string>{payload}));
+}
+
 TEST_F(VersionEditTest, ExactGDCTPayloadRoundTripAndMandatoryTag) {
   static_assert((kGDCTExactDeletes & kTagSafeIgnoreMask) == 0,
                 "old readers must reject unknown deletion semantics");

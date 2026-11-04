@@ -6,6 +6,7 @@
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/types.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "util/mutexlock.h"
 #include "utilities/transactions/csnlog/csnlog.h"
 
@@ -72,7 +73,8 @@ class TwoPhaseTxnManager {
   ~TwoPhaseTxnManager();
 
   void Init(const std::string &db_dir, const DBOptions &db_options,
-            CSNLOGCtlData *lsn_csn_log);
+            CSNLOGCtlData *lsn_csn_log,
+            const TransactionDBOptions &txn_db_options);
 
   // Disallow copy/move
   TwoPhaseTxnManager(const TwoPhaseTxnManager &) = delete;
@@ -93,6 +95,8 @@ class TwoPhaseTxnManager {
   Status Recover();
 
   static std::string TwoPhaseFileName(Xid xid);
+  static std::string TempTwoPhaseFileName(Xid xid);
+  static bool IsTempTwoPhaseFileName(const std::string &filename);
   static std::string TwoPhaseDir(const std::string &db_dir);
   static std::string TwoPhaseFilePath(const std::string &db_dir,
                                       const std::string &filename);
@@ -121,6 +125,9 @@ class TwoPhaseTxnManager {
 
   bool HasDelayCkptTxn(XlogLsn checkpoint_redo);
 
+  // Delete leftover .tmp files from interrupted checkpoints.
+  Status CleanupTmpFiles();
+
   static Xid ParseTwoPhaseFileName(const std::string &filename);
 
   using TwoPhaseFileHandleFunc = std::function<Status(
@@ -146,6 +153,9 @@ class TwoPhaseTxnManager {
   std::shared_ptr<FileSystem> fs_;
   std::shared_ptr<SystemClock> clock_;
   CSNLOGCtlData *lsn_csn_log_;
+
+  // Callback to query DWS csnlog when RocksDB csn is incorrect
+  std::function<uint64_t(uint64_t)> get_dws_csn_callback_;
 
   FileOptions default_file_opts_;
   IOOptions default_io_opts_;

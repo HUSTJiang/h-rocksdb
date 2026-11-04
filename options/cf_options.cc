@@ -867,6 +867,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
              "delta_options", &delta_options_type_info,
              offsetof(struct ImmutableCFOptions, delta_options),
              OptionVerificationType::kNormal, OptionTypeFlags::kNone)},
+        {"user_key_has_db_rel_meta",
+         {offsetof(struct ImmutableCFOptions, user_key_has_db_rel_meta),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
 };
 
 const std::string OptionsHelper::kCFOptionsName = "ColumnFamilyOptions";
@@ -1011,7 +1015,8 @@ ImmutableCFOptions::ImmutableCFOptions(const ColumnFamilyOptions& cf_options)
       compaction_thread_limiter(cf_options.compaction_thread_limiter),
       sst_partitioner_factory(cf_options.sst_partitioner_factory),
       blob_cache(cf_options.blob_cache),
-      delta_options(cf_options.delta_options) {}
+      delta_options(cf_options.delta_options),
+      user_key_has_db_rel_meta(cf_options.user_key_has_db_rel_meta) {}
 
 ImmutableOptions::ImmutableOptions() : ImmutableOptions(Options()) {}
 

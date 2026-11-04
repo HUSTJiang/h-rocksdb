@@ -2278,14 +2278,13 @@ class MemTableInserter : public WriteBatch::Handler {
       return false;
     }
     if (recovering_log_number_ != 0 &&
-        recovering_log_number_ < cf_mems_->GetLogNumber()) {
-      // This is true only in recovery environment (recovering_log_number_ is
-      // always 0 in
-      // non-recovery, regular write code-path)
-      // * If recovering_log_number_ < cf_mems_->GetLogNumber(), this means that
-      // column family already contains updates from this log. We can't apply
-      // updates twice because of update-in-place or merge workloads -- ignore
-      // the update
+        (recovering_log_number_ < cf_mems_->GetLogNumber() ||
+         (recovering_log_number_ == cf_mems_->GetLogNumber() &&
+          db_ != nullptr &&
+          db_->immutable_db_options().write_wal_to_xlog))) {
+      // XLOG stores the last applied LSN (inclusive). Native WAL stores the
+      // first log still needing replay, so equality must remain replayable.
+      // The same boundary applies to Puts and exact GDCT delete markers.
       *s = Status::OK();
       return false;
     }
@@ -2327,12 +2326,29 @@ class MemTableInserter : public WriteBatch::Handler {
       } else if (ret_status.ok()) {
         MaybeAdvanceSeq(false /* batch_boundary */);
       }
+      if (db_ != nullptr) {
+        // Seek can fail because the CF was dropped; no current memtable is
+        // guaranteed on this path. Standalone batch insertion has no DB.
+        ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+                      "PutCFImpl: skip cf=%u seq=%" PRIu64
+                      " type=%d recovering_log=%" PRIu64,
+                      column_family_id, sequence_, static_cast<int>(value_type),
+                      recovering_log_number_);
+      }
       return ret_status;
     }
     assert(ret_status.ok());
 
     MemTable* mem = cf_mems_->GetMemTable();
     auto* moptions = mem->GetImmutableMemTableOptions();
+
+    if (recovering_log_number_ != 0 && db_ != nullptr) {
+      ROCKS_LOG_INFO(db_->immutable_db_options().info_log,
+        "PutCFImpl: redo cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64 " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64 " recovering_log=%" PRIu64,
+        column_family_id, sequence_, static_cast<int>(value_type), key.ToString(true).c_str(), mem->GetID(),
+        cf_mems_->GetLogNumber(), mem->GetNextLogNumber(), recovering_log_number_);
+    }
+
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);

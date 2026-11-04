@@ -115,7 +115,8 @@ AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options)
     : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, true),
-      terminal_csn_cache_(IsDeltaColumnFamilyName(cfh->GetName())
+      terminal_csn_cache_(!gaussdb->IsSecondary() &&
+                                 IsDeltaColumnFamilyName(cfh->GetName())
                               ? new TerminalCSNCache
                               : nullptr) {}
 

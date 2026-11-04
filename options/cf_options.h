@@ -88,6 +88,7 @@ struct ImmutableCFOptions {
   std::shared_ptr<Cache> blob_cache;
 
   DeltaOptions delta_options;
+  bool user_key_has_db_rel_meta;
 };
 
 struct ImmutableOptions : public ImmutableDBOptions, public ImmutableCFOptions {

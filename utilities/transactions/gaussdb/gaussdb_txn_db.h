@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "db/db_impl/db_impl_secondary.h"
 #include "logging/logging.h"
 #include "utilities/transactions/csnlog/csnlog.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
@@ -25,18 +26,20 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   explicit GaussdbTxnDB(DB* db, const TransactionDBOptions& txn_db_options)
       : PessimisticTransactionDB(db, txn_db_options),
+        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback),
         rollback_deletion_type_callback_(
             txn_db_options.rollback_deletion_type_callback),
         xid_oldest_lsn_mapping_(txn_db_options, info_log_),
-        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback) {}
+        is_secondary_(dynamic_cast<DBImplSecondary*>(db_impl_) != nullptr) {}
 
   explicit GaussdbTxnDB(StackableDB* db,
                         const TransactionDBOptions& txn_db_options)
       : PessimisticTransactionDB(db, txn_db_options),
+        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback),
         rollback_deletion_type_callback_(
             txn_db_options.rollback_deletion_type_callback),
         xid_oldest_lsn_mapping_(txn_db_options, info_log_),
-        get_oldest_xid_callback_(txn_db_options.get_oldest_xid_callback) {}
+        is_secondary_(dynamic_cast<DBImplSecondary*>(db_impl_) != nullptr) {}
 
   virtual ~GaussdbTxnDB();
 
@@ -58,7 +61,6 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   // Struct to hold ownership of snapshot and read callback for cleanup.
   struct IteratorState;
 
-  virtual Iterator* NewIterator(const ReadOptions& options) override;
   virtual Iterator* NewIterator(const ReadOptions& options,
                                 ColumnFamilyHandle* column_family) override;
   Iterator* NewIterator(const ReadOptions& options,
@@ -93,6 +95,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
       const std::vector<ColumnFamilyHandle*>& handles) override;
   void UpdateCFComparatorMap(ColumnFamilyHandle* handle) override;
 
+  bool IsSecondary() const { return is_secondary_; }
+
   inline bool IsInSnapshot(SequenceNumber unprepare_seq,
                            CommitSequenceNumber snap_csn,
                            TerminalCSNCache* cache = nullptr) const {
@@ -115,6 +119,11 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
     }
 
     if (CSNIsCommitting(csn)) {
+      if (is_secondary_) {
+        // Secondary cannot resolve COMMIT_INPROGRESS via GTM callbacks;
+        // treat as not visible.
+        return false;
+      }
       bool looped = false;
       TransactionID xid = UnpackXidCommitInProgress(csn);
       while (true) {
@@ -246,6 +255,14 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
   TwoPhaseTxnHandle *CreateTwoPhaseTxnHandle(Xid xid);
   void DeleteTwoPhaseHandle(TwoPhaseTxnHandle *handle);
 
+  static Status InitCsnlogForSecondary(DB* db);
+
+  Status GetForSecondary(const ReadOptions& options,
+                         ColumnFamilyHandle* column_family,
+                         const Slice& key, PinnableSlice* value);
+
+  Status ResetCsnlogCacheForSecondary();
+
   // This callback is to get oldest xid from application, then query
   // xid_oldest_lsn_mapping_ to get oldset lsn for compact old data
   std::function<Xid()> get_oldest_xid_callback_;
@@ -306,6 +323,8 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
 
   // manage all two phase(2PC) transactions
   TwoPhaseTxnManager two_phase_txn_mgr_;
+
+  bool is_secondary_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

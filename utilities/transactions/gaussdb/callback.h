@@ -76,9 +76,10 @@ inline bool IsInUnprepareSeqs(
 
 class GaussdbTxnReadCallback : public ReadCallback {
  public:
-  GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot,
+  GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                          const std::map<SequenceNumber, size_t>& unprep_seqs,
+                         bool is_secondary = false,
                          bool cache_terminal_states = false);
 
   virtual ~GaussdbTxnReadCallback() {}
@@ -93,9 +94,11 @@ class GaussdbTxnReadCallback : public ReadCallback {
   GaussdbTxnDB* gaussdb_;
   const std::map<SequenceNumber, size_t>& unprep_seqs_;
   SequenceNumber snapshot_;
+  SequenceNumber command_seq_;
   CommitSequenceNumber csn_;
   SequenceNumber oldest_lsn_;
   bool snap_released_ = false;
+  bool is_secondary_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
   std::unique_ptr<TerminalCSNCache> terminal_csn_cache_;

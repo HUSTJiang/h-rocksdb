@@ -1744,6 +1744,7 @@ Status DBImpl::ReFitLevel(ColumnFamilyData* cfd, int level, int target_level) {
           f->file_creation_time, f->epoch_number, f->file_checksum,
           f->file_checksum_func_name, f->unique_id,
           f->compensated_range_deletion_size);
+      edit.SetLastNewFileDbRelMetas(f->db_rel_metas);
     }
     ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                     "[%s] Apply version edit:\n%s", cfd->GetName().c_str(),

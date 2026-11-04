@@ -191,7 +191,7 @@ if(MSVC)
 else()
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -W -Wextra -Wall -pthread")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wsign-compare -Wshadow -Wno-unused-parameter -Wno-unused-variable -Woverloaded-virtual -Wnon-virtual-dtor -Wno-missing-field-initializers -Wno-strict-aliasing -Wno-invalid-offsetof")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-redundant-move -Wno-error=redundant-move -Wno-error=format -Wno-error=shadow -Wno-sign-compare -Wno-unused-but-set-variable -Wno-error=maybe-uninitialized -Wno-error=reorder -Wno-error=attributes")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-redundant-move -Wno-error=redundant-move -Wno-error=format -Wno-error=shadow -Wno-sign-compare -Wno-unused-but-set-variable -Wno-error=maybe-uninitialized -Wno-error=reorder -Wno-error=attributes -Wno-error=overloaded-virtual")
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wstrict-prototypes")
   endif()
@@ -978,6 +978,7 @@ set(SOURCES
         utilities/transactions/gaussdb/gaussdb_txn_db.cc
         utilities/transactions/gaussdb/gaussdb_txn.cc
         utilities/transactions/gaussdb/gaussdb_utils.cc
+        utilities/transactions/gaussdb/gaussdb_db_rel_meta.cc
         utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc
         utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc
         utilities/transactions/gaussdb/callback.cc
@@ -991,7 +992,8 @@ set(SOURCES
         utilities/transactions/gaussdb/utils/all_versions_iterator_impl.cc
         utilities/transactions/gaussdb/backup/backup_manifest_applyer.cc
         utilities/transactions/gaussdb/backup/backup_manifest_handler.cc
-        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc)
+        utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.cc
+        utilities/transactions/gaussdb/gaussdb_ldb_helper.cc)
 
 list(APPEND SOURCES
   utilities/transactions/lock/range/range_tree/lib/locktree/concurrent_tree.cc

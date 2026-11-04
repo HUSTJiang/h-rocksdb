@@ -7,6 +7,7 @@
 
 #include "db/arena_wrapped_db_iter.h"
 #include "delta/hotspot_manager.h"
+#include "db/db_impl/db_impl_secondary.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
@@ -233,7 +234,7 @@ Status GaussdbTxnDB::RecreatePreparedTxn(const TwoPhaseTxnHandle *handle, Sequen
 Status GaussdbTxnDB::RecoverTxnsFromTwoPhaseFiles(
     SequenceNumber& min_prepared_seq) {
   two_phase_txn_mgr_.Init(db_impl_->dbname_, db_impl_->initial_db_options_,
-                          &db_impl_->lsn_csn_log_);
+                          &db_impl_->lsn_csn_log_, txn_db_options_);
   Status s = two_phase_txn_mgr_.Recover();
   if (!s.ok()) {
     ROCKS_LOG_ERROR(
@@ -276,6 +277,17 @@ Status GaussdbTxnDB::Initialize(
   if (auto* hotspot_manager = dbimpl->GetHotspotManager()) {
     hotspot_manager->SetGaussdbTxnDB(this);
   }
+
+  // Secondary DB shares manifest/csnlog via OBS with the primary
+  // and must not run txn recovery, WAL replay, or auto compaction enabling logic.
+  // is_secondary_ is detected in the constructor via dynamic_cast.
+  if (is_secondary_) {
+    for (auto cf_ptr : handles) {
+      AddColumnFamily(cf_ptr);
+    }
+    return Status::OK();
+  }
+
   // A callback to commit a single sub-batch
   class CommitSubBatchPreReleaseCallback : public PreReleaseCallback {
    public:
@@ -458,15 +470,19 @@ bool GaussdbTxnDB::DestructTransactionInvariantCheck(bool derived_txn,
 
 // Struct to hold ownership of snapshot and read callback for iterator cleanup.
 struct GaussdbTxnDB::IteratorState {
-  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence,
+  IteratorState(GaussdbTxnDB* txn_db, SequenceNumber sequence, SequenceNumber command_seq,
                 CommitSequenceNumber csn, SequenceNumber oldest_lsn,
-                GaussdbTxn* txn, bool cache_terminal_states)
-      : callback(txn_db, sequence, csn, oldest_lsn,
-                 txn->GetUnpreparedSequenceNumbers(), cache_terminal_states) {}
+                GaussdbTxn* txn, bool cache_terminal_states = false)
+      : callback(txn_db, sequence, command_seq, csn, oldest_lsn,
+                 txn ? txn->GetUnpreparedSequenceNumbers() : kEmptyUnprepSeqs,
+                 txn_db->IsSecondary(), cache_terminal_states) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
   GaussdbTxnReadCallback callback;
+  static const std::map<SequenceNumber, size_t> kEmptyUnprepSeqs;
 };
+
+const std::map<SequenceNumber, size_t> GaussdbTxnDB::IteratorState::kEmptyUnprepSeqs;
 
 namespace {
 static void CleanupGaussdbTxnDBIterator(void* arg1, void* /*arg2*/) {
@@ -517,15 +533,38 @@ void GaussdbTxnDB::AddAborted(
       unprepare_seqs.data(), unprepare_seqs.size(), COMMITSEQNO_ABORTED);
 }
 
-Iterator* GaussdbTxnDB::NewIterator([[maybe_unused]]const ReadOptions& options) {
-  ROCKS_LOG_ERROR(info_log_, "DB::NewIterator not supported in gaussdb txn db");
-  return nullptr;
-}
+Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
+                                    ColumnFamilyHandle* column_family) {
+  if (!is_secondary_) {
+    ROCKS_LOG_ERROR(info_log_,
+                    "DB::NewIterator not supported in gaussdb txn db");
+    return nullptr;
+  }
 
-Iterator* GaussdbTxnDB::NewIterator([[maybe_unused]]const ReadOptions& options,
-                                    [[maybe_unused]]ColumnFamilyHandle* column_family) {
-  ROCKS_LOG_ERROR(info_log_, "DB::NewIterator not supported in gaussdb txn db");
-  return nullptr;
+  if (options.snapshot_csn == kInvalidCsn) {
+    ROCKS_LOG_ERROR(
+        info_log_,
+        "GaussdbTxn secondary iterator creation must have a valid snapshot csn");
+    return nullptr;
+  }
+
+  ReadOptions options_cpy = options;
+  options_cpy.iterate_prev_using_seek = true;
+
+  SequenceNumber snapshot_seq = kMaxSequenceNumber;
+  CommitSequenceNumber snapshot_csn = options.snapshot_csn;
+  SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
+
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  auto* state = new IteratorState(this, snapshot_seq, /*command_seq=*/0,
+                                  snapshot_csn, oldest_lsn,
+                                  nullptr /*txn*/);
+  auto* db_iter = db_impl_->NewIteratorImpl(
+      options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
+      false /*expose_blob_index*/, false /*allow_refresh*/);
+  db_iter->RegisterCleanup(CleanupGaussdbTxnDBIterator, state, nullptr);
+  return db_iter;
 }
 
 Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
@@ -580,13 +619,12 @@ Iterator* GaussdbTxnDB::NewIterator(const ReadOptions& options,
   auto* cfd =
       static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   snapshot_seq = db_->GetLatestSequenceNumber();
-  if (!cfd->IsDeltaColumnFamily() && txn->GetSnapshot() != NULL &&
-      options.snapshot_csn != COMMITSEQNO_INVALID) {
-    snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
+  SequenceNumber command_seq = snapshot_seq;
+  if (txn->GetSnapshot() != nullptr && options.snapshot_csn != COMMITSEQNO_INVALID) {
+    command_seq = txn->GetSnapshot()->GetSequenceNumber();
   }
-
-  auto* state = new IteratorState(this, snapshot_seq, snapshot_csn, oldest_lsn,
-                                  txn, cfd->IsDeltaColumnFamily());
+  auto* state = new IteratorState(this, snapshot_seq, command_seq, snapshot_csn,
+                                  oldest_lsn, txn, cfd->IsDeltaColumnFamily());
   auto* db_iter = db_impl_->NewIteratorImpl(
       options_cpy, cfd, state->MaxVisibleSeq(), &state->callback,
       expose_blob_index, allow_refresh);
@@ -903,7 +941,10 @@ Status GaussdbTxnDB::GetSortedCsnLogFiles(
 }
 
 SequenceNumber GaussdbTxnDB::GetOldestSequenceNumber(bool calc) {
-  SequenceNumber lastSeq = db_impl_->versions_->LastSequence();
+  SequenceNumber lastSeq = 0;
+  if (db_impl_->versions_ != NULL) {
+    lastSeq = db_impl_->versions_->LastSequence();
+  }
   if (lastSeq == 0) {
     return kMinUnCommittedSeq;
   } else {
@@ -983,6 +1024,64 @@ void GaussdbTxnDB::DeleteTwoPhaseHandle(TwoPhaseTxnHandle* handle) {
   assert(handle);
 
   return two_phase_txn_mgr_.DeleteTwoPhaseHandle(handle);
+}
+
+Status GaussdbTxnDB::InitCsnlogForSecondary(DB* db) {
+  DBImpl* db_impl = static_cast_with_check<DBImpl>(db);
+  return db_impl->InitCsnlog();
+}
+
+Status GaussdbTxnDB::ResetCsnlogCacheForSecondary() {
+  return db_impl_->ResetCsnlogCache();
+}
+
+Status GaussdbTxnDB::GetForSecondary(const ReadOptions& options,
+                                     ColumnFamilyHandle* column_family,
+                                     const Slice& key,
+                                     PinnableSlice* value) {
+  if (options.snapshot_csn == kInvalidCsn) {
+    return Status::TxnSnapshotNotSet(
+        "GaussdbTxnDB GetForSecondary must set snapshot_csn");
+  }
+
+  SequenceNumber snapshot_seq = db_->GetLatestSequenceNumber();
+  CommitSequenceNumber snapshot_csn = options.snapshot_csn;
+  SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
+
+  GaussdbTxnReadCallback callback(this, snapshot_seq, /*command_seq=*/0,
+                                  snapshot_csn, oldest_lsn,
+                                  GaussdbTxnDB::IteratorState::kEmptyUnprepSeqs,
+                                  /*is_secondary=*/true);
+
+  DBImpl::GetImplOptions get_impl_options;
+  get_impl_options.column_family = column_family;
+  get_impl_options.value = value;
+  get_impl_options.callback = &callback;
+  // Call base DBImpl::GetImpl (db_impl_ is DBImpl*, so non-virtual resolution
+  // lands on the base version that accepts GetImplOptions.callback).
+  return db_impl_->GetImpl(options, key, get_impl_options);
+}
+
+Status InitCsnlogForSecondary(DB* db) {
+  return GaussdbTxnDB::InitCsnlogForSecondary(db);
+}
+
+Status GetForSecondary(DB* db, const ReadOptions& options,
+                       ColumnFamilyHandle* column_family, const Slice& key,
+                       PinnableSlice* value) {
+  GaussdbTxnDB* txn_db = dynamic_cast<GaussdbTxnDB*>(db);
+  if (txn_db == nullptr) {
+    return Status::InvalidArgument("db is not GaussdbTxnDB");
+  }
+  return txn_db->GetForSecondary(options, column_family, key, value);
+}
+
+Status ResetCsnlogCacheForSecondary(DB* db) {
+  GaussdbTxnDB* txn_db = dynamic_cast<GaussdbTxnDB*>(db);
+  if (txn_db == nullptr) {
+    return Status::InvalidArgument("db is not GaussdbTxnDB");
+  }
+  return txn_db->ResetCsnlogCacheForSecondary();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -15,6 +15,7 @@
 
 #include "db/blob/blob_file_builder.h"
 #include "db/compaction/compaction_iterator.h"
+#include "db/dbformat.h"
 #include "db/event_helpers.h"
 #include "db/internal_stats.h"
 #include "db/merge_helper.h"
@@ -41,6 +42,7 @@
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
 #include "util/stop_watch.h"
+#include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -215,6 +217,9 @@ Status BuildTable(
         /*compaction=*/nullptr, compaction_filter.get(),
         /*shutting_down=*/nullptr, db_options.info_log, full_history_ts_low);
 
+    // Used by Gaussdb: collect dbOid + relfileNode from user key META prefix.
+    std::vector<DBRelMetaEntry> collected_db_rel_metas;
+
     c_iter.SeekToFirst();
     for (; c_iter.Valid(); c_iter.Next()) {
       const Slice& key = c_iter.key();
@@ -246,6 +251,11 @@ Status BuildTable(
         break;
       }
 
+      if (ioptions.user_key_has_db_rel_meta) {
+        DBRelMetaEntry::AppendIfNew(collected_db_rel_metas,
+                                    ExtractUserKey(key));
+      }
+
       // TODO(noetzli): Update stats after flush, too.
       if (io_priority == Env::IO_HIGH &&
           IOSTATS(bytes_written) >= kReportFlushIOStatsEvery) {
@@ -258,6 +268,8 @@ Status BuildTable(
     } else if (!c_iter.status().ok()) {
       s = c_iter.status();
     }
+
+    meta->db_rel_metas = std::move(collected_db_rel_metas);
 
     if (s.ok()) {
       auto range_del_it = range_del_agg->NewIterator();
@@ -274,6 +286,11 @@ Status BuildTable(
         InternalKey tombstone_end = tombstone.SerializeEndKey();
         meta->UpdateBoundariesForRange(kv.first, tombstone_end, tombstone.seq_,
                                        tboptions.internal_comparator);
+
+        if (ioptions.user_key_has_db_rel_meta) {
+          DBRelMetaEntry::AppendIfNew(
+              meta->db_rel_metas, ExtractUserKey(kv.first.Encode()));
+        }
         if (version) {
           if (last_tombstone_start_user_key.empty() ||
               ucmp->CompareWithoutTimestamp(last_tombstone_start_user_key,

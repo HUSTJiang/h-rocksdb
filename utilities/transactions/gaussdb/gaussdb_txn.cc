@@ -630,6 +630,10 @@ Status GaussdbTxn::FlushWriteBatchToDBInternal(bool prepared) {
       assert(two_phase_handle_);
       DeleteTwoPhaseTxn(false);
     }
+    if (!prepared) {
+      const bool kClear = true;
+      TransactionBaseImpl::InitWriteBatch(kClear);
+    }
     return s;
   }
   // if ok, no need to set handle committed, because already done in commit
@@ -1170,12 +1174,14 @@ void GaussdbTxn::MultiGet(const ReadOptions& options,
 
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
+  SequenceNumber command_seq = snap_seq;
   if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
-    snap_seq = snapshot_->GetSequenceNumber();
+    command_seq = snapshot_->GetSequenceNumber();
   }
 
-  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
-                                  oldest_lsn, GetUnpreparedSequenceNumbers());
+  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
+                                  oldest_lsn, GetUnpreparedSequenceNumbers(),
+                                  /*is_secondary=*/false);
   write_batch_.MultiGetFromBatchAndDB(db_, options, column_family, num_keys,
                                       keys, values, statuses, sorted_input,
                                       &callback);
@@ -1204,12 +1210,14 @@ Status GaussdbTxn::Get(const ReadOptions& options,
 
   SequenceNumber oldest_lsn = gaussdb_->GetTruncateSequenceNumber();
   SequenceNumber snap_seq = db_impl_->GetLatestSequenceNumber();
+  SequenceNumber command_seq = snap_seq;
   if (GetSnapshot() != NULL && options.snapshot_csn != COMMITSEQNO_INVALID) {
-    snap_seq = snapshot_->GetSequenceNumber();
+    command_seq = snapshot_->GetSequenceNumber();
   }
 
-  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, options.snapshot_csn,
-                                  oldest_lsn, GetUnpreparedSequenceNumbers());
+  GaussdbTxnReadCallback callback(gaussdb_, snap_seq, command_seq, options.snapshot_csn,
+                                  oldest_lsn, GetUnpreparedSequenceNumbers(),
+                                  /*is_secondary=*/false);
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
                                             value, &callback);
   if (LIKELY(callback.valid())) {

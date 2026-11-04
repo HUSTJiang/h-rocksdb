@@ -9,6 +9,7 @@
 
 #pragma once
 #include <algorithm>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -26,6 +27,7 @@
 #include "table/unique_id_impl.h"
 #include "util/autovector.h"
 #include "rocksdb/metadata.h"
+#include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -133,6 +135,10 @@ enum NewFileCustomTag : uint32_t {
   kDeltaL0PartitionGeneration = 17,
   kDeltaL0TableIdMin = 18,
   kDeltaL0TableIdMax = 19,
+  // Reserved for RocksDB upgrade compatibility. This value (63) is the maximum
+  // value below kCustomTagNonSafeIgnoreMask, chosen to avoid conflicts with
+  // future RocksDB upstream tags.
+  kDbRelMetas = 63,
 
   // If this bit for the custom tag is set, opening DB should fail if
   // we don't know this field.
@@ -316,6 +322,11 @@ struct FileMetaData {
 
   // Meaningful only for L0 files in the Delta column family.
   DeltaL0FileMeta delta_l0_meta;
+  // Used by Gaussdb: dbOid + relfileNode pairs extracted from user keys in this SST file.
+  // Used by lossy recovery to identify which DWS tables are affected when
+  // an SST file is removed. Empty means unknown (legacy files or not yet
+  // collected).
+  std::vector<DBRelMetaEntry> db_rel_metas;
 
   FileMetaData() = default;
 
@@ -623,6 +634,15 @@ class VersionEdit {
     new_files_.emplace_back(level, std::move(meta));
     if (!HasLastSequence() || f.fd.largest_seqno > GetLastSequence()) {
       SetLastSequence(f.fd.largest_seqno);
+    }
+  }
+
+  // Used by Gaussdb: Attach db_rel_metas to the most recently added new file.
+  // Call immediately after field-wise AddFile() to carry over db_rel_metas.
+  void SetLastNewFileDbRelMetas(
+      const std::vector<DBRelMetaEntry>& db_rel_metas) {
+    if (!new_files_.empty() && !db_rel_metas.empty()) {
+      new_files_.back().second.db_rel_metas = db_rel_metas;
     }
   }
 

@@ -328,6 +328,8 @@ LIB_SOURCES =                                                   \
   delta/gdct_delete_memtable.cc \
   utilities/transactions/gaussdb/gaussdb_txn_db.cc              \
   utilities/transactions/gaussdb/gaussdb_txn.cc                 \
+  utilities/transactions/gaussdb/gaussdb_db_rel_meta.cc         \
+  utilities/transactions/gaussdb/gaussdb_ldb_helper.cc          \
   utilities/transactions/gaussdb/gaussdb_utils.cc               \
   utilities/transactions/gaussdb/gaussdb_txn_snapshot_checker.cc\
   utilities/transactions/gaussdb/xid_oldest_lsn_mapping.cc      \
