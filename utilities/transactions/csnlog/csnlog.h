@@ -53,6 +53,9 @@ public:
     void Init(const char *dir, const DBOptions *db_options);
     void CSNLOGShmemInit(const char *dir);
     void BootStrapCSNLOG(void);
+    /* Discard all cached slru pages so subsequent reads re-load from files.
+     * Used on secondary DB after new csnlog files are downloaded */
+    void ResetCSNLOG(void);
     void StartupCSNLOG(uint64_t lsn);
     void ShutdownCSNLOG(void);
     void CheckPointCSNLOG(void);

@@ -10,6 +10,21 @@ XlogApplyerImpl::XlogApplyerImpl(const DBOptions& db_options,
                                  const std::string& dbname, bool own_info_log)
     : dbname_(dbname),
       db_options_(db_options),
+      txn_db_options_(),
+      immutable_db_options_(db_options_),
+      file_options_(db_options),
+      own_info_log_(own_info_log),
+      env_(db_options.env),
+      fs_(env_->GetFileSystem()),
+      manifest_applyer_(&immutable_db_options_, file_options_, dbname),
+      closed_(false) {}
+
+XlogApplyerImpl::XlogApplyerImpl(const DBOptions& db_options,
+                                 const TransactionDBOptions& txn_db_options,
+                                 const std::string& dbname, bool own_info_log)
+    : dbname_(dbname),
+      db_options_(db_options),
+      txn_db_options_(txn_db_options),
       immutable_db_options_(db_options_),
       file_options_(db_options),
       own_info_log_(own_info_log),
@@ -51,12 +66,18 @@ Status XlogApplyerImpl::Open() {
     return s;
   }
 
-  s = wal_applyer_.Open(dbname_, db_options_);
+  s = wal_applyer_.Open(dbname_, db_options_, txn_db_options_);
   return s;
 }
 
 Status XlogApplyer::Open(const DBOptions& db_options, const std::string& dbname,
                          XlogApplyer** ptr) {
+  return Open(db_options, TransactionDBOptions(), dbname, ptr);
+}
+
+Status XlogApplyer::Open(const DBOptions& db_options,
+                         const TransactionDBOptions& txn_db_options,
+                         const std::string& dbname, XlogApplyer** ptr) {
   assert(ptr);
   *ptr = nullptr;
 
@@ -77,7 +98,8 @@ Status XlogApplyer::Open(const DBOptions& db_options, const std::string& dbname,
     own_info_log = true;
   }
 
-  XlogApplyerImpl* impl = new XlogApplyerImpl(result, dbname, own_info_log);
+  XlogApplyerImpl* impl = new XlogApplyerImpl(result, txn_db_options, dbname,
+                                              own_info_log);
 
   Status s = impl->Open();
   if (!s.ok()) {

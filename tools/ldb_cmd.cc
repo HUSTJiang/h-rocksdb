@@ -46,6 +46,7 @@
 #include "util/string_util.h"
 #include "utilities/blob_db/blob_dump_tool.h"
 #include "utilities/merge_operators.h"
+#include "utilities/transactions/gaussdb/gaussdb_ldb_helper.h"
 #include "utilities/transactions/gaussdb/gaussdb_utils.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
 #include "utilities/ttl/db_ttl_impl.h"
@@ -4221,7 +4222,10 @@ UnsafeRemoveSstFileCommand::UnsafeRemoveSstFileCommand(
 }
 
 void UnsafeRemoveSstFileCommand::DoCommand() {
+  RegisterKVPackComparator();
+  try_load_options_ = true;
   PrepareOptions();
+  PrepareLDBOptionsForGaussdb(options_);
 
   OfflineManifestWriter w(options_, db_path_);
   if (column_families_.empty()) {
@@ -4235,6 +4239,13 @@ void UnsafeRemoveSstFileCommand::DoCommand() {
     FileMetaData* metadata = nullptr;
     s = w.Versions().GetMetadataForFile(sst_file_number_, &level, &metadata,
                                         &cfd);
+    if (s.ok() && !metadata->db_rel_metas.empty()) {
+      fprintf(stderr, "Following data will be lost:\n");
+      for (const auto& entry : metadata->db_rel_metas) {
+        fprintf(stderr, "  DbOid: %u, RelFileNode: %u\n", entry.db_oid,
+                entry.rel_node);
+      }
+    }
   }
 
   if (s.ok()) {

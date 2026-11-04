@@ -9,6 +9,8 @@
 
 #include "db/version_edit.h"
 
+#include <map>
+
 #include "db/blob/blob_index.h"
 #include "db/version_set.h"
 #include "logging/event_logger.h"
@@ -243,6 +245,12 @@ bool VersionEdit::EncodeTo(std::string* dst) const {
       PutVarint64(&compensated_range_deletion_size,
                   f.compensated_range_deletion_size);
       PutLengthPrefixedSlice(dst, Slice(compensated_range_deletion_size));
+    }
+    if (!f.db_rel_metas.empty()) {
+      PutVarint32(dst, NewFileCustomTag::kDbRelMetas);
+      std::string encoded;
+      DBRelMetaEntry::EncodeList(&encoded, f.db_rel_metas);
+      PutLengthPrefixedSlice(dst, Slice(encoded));
     }
     TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:NewFile4:CustomizeFields",
                              dst);
@@ -551,6 +559,12 @@ const char* VersionEdit::DecodeNewFile5From(Slice* input)
         case kCompensatedRangeDeletionSize:
           if (!GetVarint64(&field, &f.compensated_range_deletion_size)) {
             return "Invalid compensated range deletion size";
+          }
+          break;
+        case kDbRelMetas:
+          if (!DBRelMetaEntry::DecodeList(
+                  field, &f.db_rel_metas)) {
+            return "invalid db_rel_metas";
           }
           break;
         default:
@@ -1011,6 +1025,25 @@ std::string VersionEdit::DebugString(bool hex_key) const {
       InternalUniqueIdToExternal(&id);
       r.append(UniqueIdToHumanString(EncodeUniqueIdBytes(&id)));
     }
+    if (!f.db_rel_metas.empty()) {
+      auto groups = DBRelMetaEntry::GroupByDbOid(f.db_rel_metas);
+      r.append(" db_rel_metas:");
+      AppendNumberTo(&r, static_cast<uint64_t>(groups.size()));
+      r.append(" {");
+      bool first_group = true;
+      for (const auto& [db, rels] : groups) {
+        if (!first_group) r.append(", ");
+        AppendNumberTo(&r, db);
+        r.append(": [");
+        for (size_t i = 0; i < rels.size(); i++) {
+          if (i > 0) r.append(", ");
+          AppendNumberTo(&r, rels[i]);
+        }
+        r.append("]");
+        first_group = false;
+      }
+      r.append("}");
+    }
   }
 
   for (const auto& blob_file_addition : blob_file_additions_) {
@@ -1128,6 +1161,22 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
         // Maybe change to human readable format whenthe feature becomes
         // permanent
         jw << "Temperature" << static_cast<int>(f.temperature);
+      }
+      if (!f.db_rel_metas.empty()) {
+        auto groups = DBRelMetaEntry::GroupByDbOid(f.db_rel_metas);
+        std::string metas_str;
+        bool first_group = true;
+        for (const auto& [db, rels] : groups) {
+          if (!first_group) metas_str += ", ";
+          metas_str += std::to_string(db) + ": [";
+          for (size_t i = 0; i < rels.size(); i++) {
+            if (i > 0) metas_str += ", ";
+            metas_str += std::to_string(rels[i]);
+          }
+          metas_str += "]";
+          first_group = false;
+        }
+        jw << "DbRelMetas" << metas_str;
       }
       jw.EndArrayedObject();
     }

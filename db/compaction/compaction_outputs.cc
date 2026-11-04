@@ -11,6 +11,7 @@
 #include "db/compaction/compaction_outputs.h"
 
 #include "db/builder.h"
+#include "utilities/transactions/gaussdb/gaussdb_db_rel_meta.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -409,6 +410,12 @@ Status CompactionOutputs::AddToOutput(
   }
   builder_->Add(key, value);
 
+  // Used by Gaussdb: collect dbOid + relfileNode from user key META prefix.
+  if (compaction_->immutable_options()->user_key_has_db_rel_meta) {
+    DBRelMetaEntry::AppendIfNew(current_output().meta.db_rel_metas,
+                                ExtractUserKey(key));
+  }
+
   stats_.num_output_records++;
   current_output_file_size_ = builder_->EstimatedFileSize();
 
@@ -686,6 +693,13 @@ Status CompactionOutputs::AddRangeDels(
 
     // Range tombstone is not supported by output validator yet.
     builder_->Add(kv.first.Encode(), kv.second);
+
+    // Used by Gaussdb: collect dbOid + relfileNode from range tombstone start key
+    if (compaction_->immutable_options()->user_key_has_db_rel_meta) {
+      DBRelMetaEntry::AppendIfNew(meta.db_rel_metas,
+                                  kv.first.user_key());
+    }
+
     if (lower_bound &&
         icmp.Compare(tombstone_start.Encode(), *lower_bound) < 0) {
       tombstone_start.DecodeFrom(*lower_bound);

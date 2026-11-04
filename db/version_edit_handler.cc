@@ -26,6 +26,7 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
   std::string scratch;
   assert(log_read_status);
   assert(log_read_status->ok());
+  status_ = Status::OK();
 
   [[maybe_unused]] size_t recovered_edits = 0;
   Status s = Initialize();

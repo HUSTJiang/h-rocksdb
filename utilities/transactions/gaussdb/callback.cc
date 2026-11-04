@@ -5,9 +5,9 @@
 namespace ROCKSDB_NAMESPACE {
 
 GaussdbTxnReadCallback::GaussdbTxnReadCallback(
-    GaussdbTxnDB* db, SequenceNumber snapshot, CommitSequenceNumber csn,
+    GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
     SequenceNumber oldest_lsn,
-    const std::map<SequenceNumber, size_t>& unprep_seqs)
+    const std::map<SequenceNumber, size_t>& unprep_seqs, bool is_secondary)
     // Pass our last uncommitted seq as the snapshot to the parent class to
     // ensure that the parent will not prematurely filter out own writes. We
     // will do the exact comparison against snapshots in IsVisibleFullCheck
@@ -16,16 +16,23 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
       gaussdb_(db),
       unprep_seqs_(unprep_seqs),
       snapshot_(snapshot),
+      command_seq_(command_seq),
       csn_(csn),
-      oldest_lsn_(oldest_lsn) {}
+      oldest_lsn_(oldest_lsn),
+      is_secondary_(is_secondary) {}
 
 bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
-  // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
-  // in unprep_seqs, we have to check if seq is equal to prep_seq or any of
-  // the prepare_batch_cnt seq nums after it.
-  //
-  if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
-    return true;
+  // Secondary has no transaction writes, skip unprep_seqs check.
+  if (!is_secondary_) {
+    // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
+    // in unprep_seqs, we have to check if seq is equal to prep_seq or any of
+    // the prepare_batch_cnt seq nums after it.
+    if (IsInUnprepareSeqs(unprep_seqs_, seq)) {
+      if (command_seq_ < seq) {
+        return false;
+      }
+      return true;
+    }
   }
 
   return gaussdb_->IsInSnapshot(seq, csn_);

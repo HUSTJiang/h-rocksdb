@@ -769,6 +769,14 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     } else {
       bool res = table->InsertKey(handle);
       if (UNLIKELY(!res)) {
+        ParsedInternalKey parsed;
+        InternalKey ikey(key, s, type);
+        ParseInternalKey(ikey.Encode(), &parsed, false);
+        std::string key_str = parsed.DebugString(false, true);
+        ROCKS_LOG_FATAL(moptions_.info_log,
+          "MemTable::Add DUPLICATE! mem_id=%" PRIu64 " seq=%" PRIu64
+          " type=%d key=%s",
+          GetID(), s, static_cast<int>(type), key_str.c_str());
         return Status::TryAgain("key+seq exists");
       }
     }

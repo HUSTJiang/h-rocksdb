@@ -2953,6 +2953,12 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // writebatch from wal
   Status InitCsnlog();
 
+  // Discard all cached csnlog slru pages so subsequent CSNLogGetCommitSeqNo
+  // reads re-load them from the csnlog files.  Needed on a secondary DB after
+  // new csnlog files are downloaded, otherwise stale cached pages hide the
+  // newly committed seq->csn mappings.
+  Status ResetCsnlogCache();
+
   bool init_csn_log_ = false;
   CSNLOGCtlData lsn_csn_log_;
 
