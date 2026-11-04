@@ -149,11 +149,25 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
   // unchanged for reads, savepoints and rollback, and only transform the batch
   // submitted to WriteImpl. WAL termination points are not remapped here.
   if (batch_count != 1 || source.Count() < 2 || !source.HasDelete() ||
-      source.HasDeleteRange() || source.GetProtectionBytesPerKey() != 0 ||
-      write_options_.protection_bytes_per_key != 0 ||
-      source.GetWalTerminationPoint().size != 0) {
+      source.HasDeleteRange() || source.GetWalTerminationPoint().size != 0) {
     return Status::OK();
   }
+  std::unique_ptr<WriteBatch> protected_source;
+  const WriteBatch* integrity_source = &source;
+  if (source.GetProtectionBytesPerKey() == 0 &&
+      write_options_.protection_bytes_per_key != 0) {
+    protected_source.reset(new WriteBatch(source));
+    Status s = WriteBatchInternal::UpdateProtectionInfo(
+        protected_source.get(), write_options_.protection_bytes_per_key);
+    if (!s.ok()) return s;
+    integrity_source = protected_source.get();
+  }
+  const bool protected_batch =
+      integrity_source->GetProtectionBytesPerKey() != 0;
+  std::vector<size_t> protection_order;
+  if (protected_batch) protection_order.reserve(source.Count());
+  size_t source_index = 0;
+  size_t pending_first_index = 0;
 
   std::map<uint32_t, bool> eligible;
   auto can_compress = [&](uint32_t cf) {
@@ -193,6 +207,7 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
     }
     if (pending.size() == 1) {
       rewritten.append(original_start, original_size);
+      if (protected_batch) protection_order.push_back(pending_first_index);
       pending.clear();
       original_size = 0;
       return Status::OK();
@@ -216,8 +231,26 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
     if (record.size() < original_size) {
       rewritten.append(record.data(), record.size());
       *changed = true;
+      if (protected_batch) {
+        const size_t begin = protection_order.size();
+        for (size_t i = 0; i < pending.size(); ++i)
+          protection_order.push_back(pending_first_index + i);
+        // Marker expansion is in user-key order, independent of input order.
+        auto less = [&](size_t a, size_t b) {
+          return pending[a - pending_first_index].compare(
+                     pending[b - pending_first_index]) < 0;
+        };
+        if (!std::is_sorted(protection_order.begin() + begin,
+                            protection_order.end(), less)) {
+          std::sort(protection_order.begin() + begin, protection_order.end(),
+                    less);
+        }
+      }
     } else {
       rewritten.append(original_start, original_size);
+      if (protected_batch)
+        for (size_t i = 0; i < pending.size(); ++i)
+          protection_order.push_back(pending_first_index + i);
     }
     pending.clear();
     original_size = 0;
@@ -237,6 +270,28 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
       return s;
     }
     const size_t record_size = static_cast<size_t>(input.data() - start);
+    bool data_record = false;
+    switch (tag) {
+      case kTypeValue:
+      case kTypeColumnFamilyValue:
+      case kTypeDeletion:
+      case kTypeColumnFamilyDeletion:
+      case kTypeSingleDeletion:
+      case kTypeColumnFamilySingleDeletion:
+      case kTypeMerge:
+      case kTypeColumnFamilyMerge:
+      case kTypeBlobIndex:
+      case kTypeColumnFamilyBlobIndex:
+      case kTypeWideColumnEntity:
+      case kTypeColumnFamilyWideColumnEntity:
+        data_record = true;
+        break;
+      case kTypeGDCTExactDeleteBatch:
+        *changed = false;
+        return Status::OK();
+      default:
+        break;
+    }
     const bool compress =
         (tag == kTypeDeletion || tag == kTypeColumnFamilyDeletion) &&
         key.size() == kDeltaBinaryKeySize && can_compress(cf);
@@ -250,18 +305,26 @@ Status GaussdbTxn::BuildGDCTWriteBatch(const WriteBatch& source,
       if (pending.empty()) {
         pending_cf = cf;
         original_start = start;
+        pending_first_index = source_index;
       }
       pending.push_back(key);
       original_size += record_size;
     } else {
       rewritten.append(start, record_size);
+      if (protected_batch && data_record)
+        protection_order.push_back(source_index);
     }
+    if (data_record) ++source_index;
   }
   Status s = finish_run();
   if (!s.ok() || duplicate || !*changed) {
     return s;
   }
   // Retain the original logical count and transaction markers verbatim.
+  if (protected_batch) {
+    return WriteBatchInternal::SetContentsWithProtection(
+        output, rewritten, *integrity_source, protection_order);
+  }
   return WriteBatchInternal::SetContents(output, rewritten);
 }
 

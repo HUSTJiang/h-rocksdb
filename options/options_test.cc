@@ -14,6 +14,7 @@
 
 #include "cache/lru_cache.h"
 #include "cache/sharded_cache.h"
+#include "db/column_family.h"
 #include "options/options_helper.h"
 #include "options/options_parser.h"
 #include "port/port.h"
@@ -628,6 +629,8 @@ TEST_F(OptionsTest, DeltaOptionsCanBeParsedAndCopied) {
   ASSERT_OK(
       GetColumnFamilyOptionsFromString(config_options, base_options,
                                        "delta_options={enable_gdct=false;"
+                                       "default_write_buffer_size=0;"
+                                       "enable_l0_partition=true;"
                                        "enable_gdct_delete_fast_path=false;"
                                        "enable_gdct_batch_markers=false;"
                                        "enable_gdct_flush_interception=true;"
@@ -637,6 +640,8 @@ TEST_F(OptionsTest, DeltaOptionsCanBeParsedAndCopied) {
                                        &parsed_options));
 
   EXPECT_FALSE(parsed_options.delta_options.enable_gdct);
+  EXPECT_EQ(parsed_options.delta_options.default_write_buffer_size, 0U);
+  EXPECT_TRUE(parsed_options.delta_options.enable_l0_partition);
   EXPECT_FALSE(parsed_options.delta_options.enable_gdct_delete_fast_path);
   EXPECT_FALSE(parsed_options.delta_options.enable_gdct_batch_markers);
   EXPECT_TRUE(parsed_options.delta_options.enable_gdct_flush_interception);
@@ -648,6 +653,28 @@ TEST_F(OptionsTest, DeltaOptionsCanBeParsedAndCopied) {
 
   ImmutableCFOptions immutable_options(parsed_options);
   EXPECT_EQ(immutable_options.delta_options, parsed_options.delta_options);
+}
+
+TEST_F(OptionsTest, DeltaMemtableDefaultIsScopedAndOverridable) {
+  const ImmutableDBOptions db_options{DBOptions()};
+  ColumnFamilyOptions options;
+  EXPECT_EQ(SanitizeOptions(db_options, options, "delta").write_buffer_size,
+            256U << 20);
+  for (const auto* name : {"", "default", "index", "cudesc"}) {
+    EXPECT_EQ(SanitizeOptions(db_options, options, name).write_buffer_size,
+              64U << 20);
+  }
+  options.delta_options.enable_gdct = false;
+  options.delta_options.enable_l0_partition = false;
+  EXPECT_EQ(SanitizeOptions(db_options, options, "delta").write_buffer_size,
+            256U << 20);
+  options.write_buffer_size = 8U << 20;
+  EXPECT_EQ(SanitizeOptions(db_options, options, "delta").write_buffer_size,
+            8U << 20);
+  options.write_buffer_size = 64U << 20;
+  options.delta_options.default_write_buffer_size = 0;
+  EXPECT_EQ(SanitizeOptions(db_options, options, "delta").write_buffer_size,
+            64U << 20);
 }
 
 TEST_F(OptionsTest, CompressionOptionsFromString) {

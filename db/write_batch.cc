@@ -3581,6 +3581,34 @@ Status WriteBatchInternal::SetContents(WriteBatch* b, const Slice& contents) {
   return Status::OK();
 }
 
+Status WriteBatchInternal::SetContentsWithProtection(
+    WriteBatch* batch, const Slice& contents, const WriteBatch& source,
+    const std::vector<size_t>& order) {
+  if (source.prot_info_ == nullptr || order.size() != source.Count() ||
+      source.prot_info_->entries_.size() != order.size() ||
+      contents.size() < kHeader ||
+      DecodeFixed32(contents.data() + 8) != order.size()) {
+    return Status::Corruption("invalid GDCT protection permutation size");
+  }
+  std::vector<bool> seen(order.size(), false);
+  auto protection = std::make_unique<WriteBatch::ProtectionInfo>();
+  protection->entries_.reserve(order.size());
+  for (size_t index : order) {
+    if (index >= order.size() || seen[index]) {
+      return Status::Corruption("invalid GDCT protection permutation");
+    }
+    seen[index] = true;
+    protection->entries_.push_back(source.prot_info_->entries_[index]);
+  }
+  batch->rep_.assign(contents.data(), contents.size());
+  batch->content_flags_.store(ContentFlags::DEFERRED,
+                              std::memory_order_relaxed);
+  batch->prot_info_ = std::move(protection);
+  // WriteImpl verifies these original checksums before WAL publication, and
+  // the memtable inserter verifies them again. Never regenerate from output.
+  return Status::OK();
+}
+
 Status WriteBatchInternal::Append(WriteBatch* dst, const WriteBatch* src,
                                   const bool wal_only) {
   assert(dst->Count() == 0 ||

@@ -7,7 +7,8 @@ namespace ROCKSDB_NAMESPACE {
 GaussdbTxnReadCallback::GaussdbTxnReadCallback(
     GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq, CommitSequenceNumber csn,
     SequenceNumber oldest_lsn,
-    const std::map<SequenceNumber, size_t>& unprep_seqs, bool is_secondary)
+    const std::map<SequenceNumber, size_t>& unprep_seqs,
+    bool is_secondary, bool cache_terminal_states)
     // Pass our last uncommitted seq as the snapshot to the parent class to
     // ensure that the parent will not prematurely filter out own writes. We
     // will do the exact comparison against snapshots in IsVisibleFullCheck
@@ -19,7 +20,10 @@ GaussdbTxnReadCallback::GaussdbTxnReadCallback(
       command_seq_(command_seq),
       csn_(csn),
       oldest_lsn_(oldest_lsn),
-      is_secondary_(is_secondary) {}
+      is_secondary_(is_secondary),
+      terminal_csn_cache_(cache_terminal_states && !is_secondary
+                              ? new TerminalCSNCache
+                              : nullptr) {}
 
 bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   // Secondary has no transaction writes, skip unprep_seqs check.
@@ -35,7 +39,7 @@ bool GaussdbTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
     }
   }
 
-  return gaussdb_->IsInSnapshot(seq, csn_);
+  return gaussdb_->IsInSnapshot(seq, csn_, terminal_csn_cache_.get());
 }
 
 void GaussdbTxnReadCallback::Refresh(SequenceNumber seq) {

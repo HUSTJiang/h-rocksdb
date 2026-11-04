@@ -1246,4 +1246,62 @@ InternalIterator* GDCTDeleteMemTable::NewIterator(
   return new (storage) GDCTDeleteMemTableIterator(this, read_options);
 }
 
+struct GDCTDeleteSequenceCursor::Impl {
+  explicit Impl(const GDCTDeleteMemTable* table)
+      : iter(table->NewIterator(&arena)) {}
+  ~Impl() { iter->~InternalIterator(); }
+  Arena arena;
+  InternalIterator* iter;
+  std::array<char, kDeltaBinaryKeySize> previous{};
+  bool started = false;
+  SequenceNumber maximum = 0;
+  GDCTDeleteMemTable::Sequences sequences;
+};
+
+GDCTDeleteSequenceCursor::GDCTDeleteSequenceCursor(
+    const GDCTDeleteMemTable* table)
+    : impl_(new Impl(table)) {}
+GDCTDeleteSequenceCursor::~GDCTDeleteSequenceCursor() = default;
+
+const GDCTDeleteMemTable::Sequences& GDCTDeleteSequenceCursor::GetSequences(
+    const Slice& user_key, SequenceNumber max_seq) {
+  assert(user_key.size() == kDeltaBinaryKeySize);
+  auto& s = *impl_;
+  const Slice previous(s.previous.data(), s.previous.size());
+  if (s.started && previous == user_key && s.maximum == max_seq)
+    return s.sequences;
+  s.sequences.clear();
+  bool seek =
+      !s.started || user_key.compare(previous) < 0 || s.maximum != max_seq;
+  if (!seek && s.iter->Valid()) {
+    const Slice at = ExtractUserKey(s.iter->key());
+    // Sparse compaction input should skip distant buckets, not enumerate them.
+    seek = at.compare(user_key) < 0 &&
+           (std::memcmp(at.data(), user_key.data(), 16) != 0 ||
+            (DecodeDeltaBigEndian32(at.data() + 16) >> 8) !=
+                (DecodeDeltaBigEndian32(user_key.data() + 16) >> 8));
+  }
+  if (seek) {
+    InternalKey target(user_key, max_seq, kValueTypeForSeek);
+    s.iter->Seek(target.Encode());
+  }
+  while (s.iter->Valid()) {
+    const Slice key = s.iter->key();
+    const int compare = ExtractUserKey(key).compare(user_key);
+    if (compare > 0) break;
+    if (compare == 0 && GetInternalKeySeqno(key) <= max_seq)
+      s.sequences.push_back(GetInternalKeySeqno(key));
+    s.iter->Next();
+  }
+  std::memcpy(s.previous.data(), user_key.data(), s.previous.size());
+  s.started = true;
+  s.maximum = max_seq;
+  return s.sequences;
+}
+
+std::unique_ptr<GDCTDeleteSequenceCursor>
+GDCTDeleteMemTable::NewSequenceCursor() const {
+  return std::make_unique<GDCTDeleteSequenceCursor>(this);
+}
+
 }  // namespace ROCKSDB_NAMESPACE

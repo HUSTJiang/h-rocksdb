@@ -164,6 +164,35 @@ TEST_F(GDCTRecoveryTest, WalOnlyReopenReconstructsExactDeletes) {
   EXPECT_EQ(Get(1, other_event), "old");
 }
 
+TEST_F(GDCTRecoveryTest, CompactionMatchesNativeSnapshotStripes) {
+  for (bool snapshot_between : {false, true}) {
+    SCOPED_TRACE(snapshot_between);
+    OpenDelta(RecoveryOptions());
+    ASSERT_OK(Put(0, "snapshot-anchor", "anchor"));
+    const auto key = RecoveryDeltaKey(1);
+    const Snapshot* snapshot = snapshot_between ? nullptr : db_->GetSnapshot();
+    ASSERT_OK(Put(1, key, "old"));
+    ASSERT_OK(Flush(1));
+    if (snapshot_between) snapshot = db_->GetSnapshot();
+    ASSERT_OK(Delete(1, key));
+    ASSERT_OK(Put(1, RecoveryDeltaKey(2), "survivor"));
+    ASSERT_OK(Flush(1));
+    CompactRangeOptions compact;
+    compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(compact, handles_[1], nullptr, nullptr));
+    EXPECT_EQ(Get(1, key), "NOT_FOUND");
+    EXPECT_EQ(Get(1, key, snapshot), snapshot_between ? "old" : "NOT_FOUND");
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[1], &properties));
+    uint64_t entries = 0;
+    for (const auto& item : properties) entries += item.second->num_entries;
+    EXPECT_EQ(entries, snapshot_between ? 2U : 1U);
+    db_->ReleaseSnapshot(snapshot);
+    ASSERT_OK(db_->CompactRange(compact, handles_[1], nullptr, nullptr));
+    EXPECT_EQ(Get(1, key), "NOT_FOUND");
+  }
+}
+
 TEST_F(GDCTRecoveryTest, ConcurrentDeletesKeepSnapshotsThroughFlushCompaction) {
   const Options options = RecoveryOptions();
   OpenDelta(options);
@@ -694,6 +723,45 @@ TEST_F(GDCTRecoveryTest, CompressedOnlyMemtablePopulatesBloomFilters) {
     iter.reset();
     db_->ReleaseSnapshot(before);
   }
+}
+
+TEST_F(GDCTRecoveryTest, PrefixCursorIgnoresDeletesInOtherCuids) {
+  Options options = RecoveryOptions();
+  options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+  OpenDelta(options);
+  for (uint32_t offset : {1U, 2U, 3U, 4U}) {
+    ASSERT_OK(Put(1, RecoveryDeltaKey(offset), "old"));
+  }
+  auto other_cu = RecoveryDeltaKey(1);
+  ++other_cu[15];
+  ASSERT_OK(Put(1, other_cu, "other"));
+  ReadOptions read;
+  read.tailing = true;
+  read.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read, handles_[1]));
+  iter->Seek(RecoveryDeltaKey(1).substr(0, 16));
+  ASSERT_TRUE(iter->Valid());
+  int reseeks = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "GDCTLiveMemTableIterator::RefreshPosition:Reseek",
+      [&](void*) { ++reseeks; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  EXPECT_OK(Delete(1, other_cu));
+  iter->Next();
+  EXPECT_EQ(reseeks, 0);
+  EXPECT_TRUE(iter->Valid());
+  if (iter->Valid()) {
+    EXPECT_EQ(iter->key().ToString(), RecoveryDeltaKey(2));
+  }
+  EXPECT_OK(Delete(1, RecoveryDeltaKey(3)));
+  if (iter->Valid()) iter->Next();
+  EXPECT_GT(reseeks, 0);
+  EXPECT_TRUE(iter->Valid());
+  if (iter->Valid()) {
+    EXPECT_EQ(iter->key().ToString(), RecoveryDeltaKey(4));
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 TEST_F(GDCTRecoveryTest, CompressedDeleteMemoryIsChargedAndReleasedByWbm) {

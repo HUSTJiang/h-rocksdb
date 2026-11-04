@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <deque>
 #include <string>
@@ -17,6 +18,7 @@
 #include "db/pinned_iterators_manager.h"
 #include "db/range_del_aggregator.h"
 #include "db/snapshot_checker.h"
+#include "delta/gdct_delete_memtable.h"
 #include "options/cf_options.h"
 #include "rocksdb/compaction_filter.h"
 
@@ -323,7 +325,19 @@ class CompactionIterator {
     if (!snapshot_checker_) {
       return KeyState::kUnknown;
     }
-    return snapshot_checker_->GetKeyState(sequence, job_snapshot_);
+    auto& entry = key_state_cache_[sequence % key_state_cache_.size()];
+    if (cache_delta_key_states_ && entry.sequence == sequence &&
+        entry.state != KeyState::kUnknown)
+      return entry.state;
+    const auto state = snapshot_checker_->GetKeyState(sequence, job_snapshot_);
+    // Aborted may be an age heuristic in a custom checker. Cache only terminal
+    // committed classifications at this iterator's fixed job boundary.
+    if (cache_delta_key_states_ &&
+        (state == KeyState::kCommitted ||
+         state == KeyState::kCommittedAndInJobSnapshot)) {
+      entry = {sequence, state};
+    }
+    return state;
   }
 
   // Process aborted key
@@ -367,6 +381,14 @@ class CompactionIterator {
   const SequenceNumber earliest_write_conflict_snapshot_;
   const SequenceNumber job_snapshot_;
   const SnapshotChecker* const snapshot_checker_;
+  struct CachedKeyState {
+    SequenceNumber sequence = kMaxSequenceNumber;
+    KeyState state = KeyState::kUnknown;
+  };
+  std::array<CachedKeyState, 128> key_state_cache_{};
+  bool cache_delta_key_states_ = false;
+  std::unique_ptr<GDCTDeleteSequenceCursor> gdct_sequence_cursor_;
+  bool gdct_sequence_cursor_initialized_ = false;
   Env* env_;
   SystemClock* clock_;
   const bool report_detailed_time_;
@@ -528,7 +550,7 @@ class CompactionIterator {
   }
 
   bool IsGDCTCompactionDropEnabledForCF() const;
-  bool ShouldDropForGDCTCompaction() const;
+  bool ShouldDropForGDCTCompaction();
   bool MustPreserveGDCTSequences() const;
 
   // Stores whether the current compaction iterator output

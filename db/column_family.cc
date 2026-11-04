@@ -227,8 +227,14 @@ const uint64_t kDefaultPeriodicCompSecs = 0xfffffffffffffffe;
 }  // anonymous namespace
 
 ColumnFamilyOptions SanitizeOptions(const ImmutableDBOptions& db_options,
-                                    const ColumnFamilyOptions& src) {
+                                    const ColumnFamilyOptions& src,
+                                    const std::string& cf_name) {
   ColumnFamilyOptions result = src;
+  if (IsDeltaColumnFamilyName(cf_name) &&
+      result.write_buffer_size == (size_t{64} << 20) &&
+      result.delta_options.default_write_buffer_size != 0) {
+    result.write_buffer_size = result.delta_options.default_write_buffer_size;
+  }
   size_t clamp_max = std::conditional<
       sizeof(size_t) == 4, std::integral_constant<size_t, 0xffffffff>,
       std::integral_constant<uint64_t, 64ull << 30>>::type::value;
@@ -468,7 +474,7 @@ namespace {
 ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     const ImmutableDBOptions& db_options, const ColumnFamilyOptions& src,
     const std::string& name) {
-  ColumnFamilyOptions result = SanitizeOptions(db_options, src);
+  ColumnFamilyOptions result = SanitizeOptions(db_options, src, name);
   const auto* configured =
       result.table_factory->GetOptions<BlockBasedTableOptions>();
   if (!configured) return result;
@@ -634,11 +640,11 @@ ColumnFamilyData::ColumnFamilyData(
                     BuildDeltaL0PartitionDirectoryOptions(
                         cf_options.delta_options))
               : nullptr),
-      gdct_manifest_table_(
-          IsDeltaColumnFamilyName(name) && cf_options.delta_options.enable_gdct
-              ? new GlobalDeleteCountTable(
-                    cf_options.delta_options.sharding_count)
-              : nullptr),
+      gdct_manifest_table_(IsDeltaColumnFamilyName(name) &&
+                                   cf_options.delta_options.enable_gdct
+                               ? new GlobalDeleteCountTable(
+                                     cf_options.delta_options.sharding_count)
+                               : nullptr),
       persistent_gdct_deletes_(
           std::make_shared<GDCTDeleteMemTable>(internal_comparator_)) {
   if (id_ != kDummyColumnFamilyDataId) {

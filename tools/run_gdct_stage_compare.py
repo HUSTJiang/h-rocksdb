@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare foreground/flush GDCT with unpartitioned 64 MiB/partitioned 256 MiB."""
+"""Compare foreground/flush GDCT and L0 partitioning with 256 MiB memtables."""
 
 import argparse
 import datetime
@@ -13,8 +13,8 @@ import time
 
 
 CASES = [
-    ("foreground-64", False, False, 64 << 20),
-    ("flush-64", True, False, 64 << 20),
+    ("foreground-256", False, False, 256 << 20),
+    ("flush-256", True, False, 256 << 20),
     ("foreground-partition-256", False, True, 256 << 20),
     ("flush-partition-256", True, True, 256 << 20),
 ]
@@ -54,7 +54,7 @@ def main():
         "limitations": [
             "Local filesystem; no OBS request latency or bandwidth simulation.",
             "Simulation uses transaction calls; it does not execute SQL or write CU values.",
-            "Partition comparisons also change MemTable size, as requested.",
+            "Partition comparisons use the same 256 MiB MemTable size.",
             "Test target is explicit: default production target 32 would not split nine tables.",
             "Final manual CompactRange standardizes drain work; it is extra test work.",
             "Merge/flush/compaction sums overlap and are not wall times.",

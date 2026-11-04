@@ -1,6 +1,7 @@
 #include "utilities/transactions/gaussdb/utils/all_versions_iterator_impl.h"
 
 #include "db/dbformat.h"
+#include "delta/delta_key.h"
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -120,7 +121,10 @@ AllVersionsIteratorForDelta::AllVersionsIteratorForDelta(
     const ReadOptions* read_options, bool index_path)
     // Delta's lower bound is a prefix. Keep index's mutable bounds unchanged.
     : AllVersionsIteratorImplBase(gaussdb, cfh, read_options, index_path,
-                                  !index_path) {}
+                                  !index_path),
+      terminal_csn_cache_(!index_path && IsDeltaColumnFamilyName(cfh->GetName())
+                              ? new TerminalCSNCache
+                              : nullptr) {}
 
 AllVersionsIteratorForDelta::~AllVersionsIteratorForDelta() {}
 
@@ -151,7 +155,16 @@ void AllVersionsIteratorForDelta::FindValidImpl() {
     }
 
     CommitSequenceNumber csn = kInvalidCsn;
-    status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
+    if constexpr (IndexPath) {
+      status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
+    } else {
+      if (!terminal_csn_cache_ ||
+          !terminal_csn_cache_->Lookup(ikey.sequence, &csn)) {
+        status_ = gaussdb_->GetCommitSeqeunceNumber(ikey.sequence, csn);
+        if (status_.ok() && terminal_csn_cache_)
+          terminal_csn_cache_->Insert(ikey.sequence, csn);
+      }
+    }
     if (!status_.ok()) {
       return;
     }

@@ -26,6 +26,7 @@
 #include "port/port.h"
 #include "rocksdb/env.h"
 #include "rocksdb/gaussdb/xlog_applyer.h"
+#include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
@@ -43,6 +44,24 @@
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
+
+TEST(TerminalCSNCacheTest, OnlyFinalStatesSurviveAndCollisionsEvict) {
+  TerminalCSNCache cache;
+  CommitSequenceNumber csn = COMMITSEQNO_INVALID;
+  for (CommitSequenceNumber state :
+       {COMMITSEQNO_INVALID, COMMITSEQNO_INPROGRESS, PackXidInProgress(12),
+        PackXidAndCommitInProgress(12), COMMITSEQNO_SUBTRANS_BIT | 12}) {
+    cache.Insert(7, state);
+    EXPECT_FALSE(cache.Lookup(7, &csn));
+  }
+  cache.Insert(7, 123);
+  ASSERT_TRUE(cache.Lookup(7, &csn));
+  EXPECT_EQ(csn, 123U);
+  cache.Insert(7 + 128, COMMITSEQNO_ABORTED);
+  EXPECT_FALSE(cache.Lookup(7, &csn));
+  ASSERT_TRUE(cache.Lookup(7 + 128, &csn));
+  EXPECT_EQ(csn, COMMITSEQNO_ABORTED);
+}
 
 void AppendBigEndian32(std::string* dst, uint32_t value) {
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -177,7 +196,8 @@ class GDCTTxnTest : public TransactionTestBase {
   void VerifyFreshDeltaWorkload() {
     auto* manager = GetHotspotManager();
     ASSERT_NE(manager, nullptr);
-    ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+    ASSERT_EQ(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled(),
+              options.delta_options.enable_l0_partition);
     const std::string row1 = MakeDeltaKey(1, 1, 900, 1, 1);
     const std::string row2 = MakeDeltaKey(1, 1, 900, 2, 1);
     ASSERT_NE(CommitBaselineValue(row1, "row1", 100), kInvalidCsn);
@@ -300,10 +320,13 @@ class GDCTTxnTest : public TransactionTestBase {
     return read_options;
   }
 
-  Transaction* BeginNamedTxn(Xid xid, int64_t flush_threshold = -1) {
+  Transaction* BeginNamedTxn(Xid xid, int64_t flush_threshold = -1,
+                             size_t protection_bytes = 0) {
     TransactionOptions txn_options;
     txn_options.write_batch_flush_threshold = flush_threshold;
-    Transaction* txn = db->BeginTransaction(WriteOptions(), txn_options);
+    WriteOptions write_options;
+    write_options.protection_bytes_per_key = protection_bytes;
+    Transaction* txn = db->BeginTransaction(write_options, txn_options);
     EXPECT_NE(txn, nullptr);
     if (txn != nullptr) {
       EXPECT_OK(txn->SetName(std::to_string(xid)));
@@ -727,6 +750,8 @@ TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
       options.index_cf_cache_index_and_filter_blocks = cached;
       options.index_cf_block_cache_size = 16U << 20;
       options.disable_auto_compactions = true;
+      // Exercise the generic default through the combined CF sanitizer.
+      options.write_buffer_size = 64U << 20;
       BlockBasedTableOptions table;
       table.block_size = 512;
       table.data_block_index_type =
@@ -748,8 +773,10 @@ TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
       handles_.push_back(index_cf);
       auto* manager = GetHotspotManager();
       ASSERT_NE(manager, nullptr);
-      ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+      ASSERT_FALSE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
       for (auto* cf : handles_) {
+        ASSERT_EQ(db->GetOptions(cf).write_buffer_size,
+                  cf == delta_cf_ ? 256U << 20 : 64U << 20);
         const auto* configured =
             db->GetOptions(cf)
                 .table_factory->GetOptions<BlockBasedTableOptions>();
@@ -809,7 +836,7 @@ TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
 
       // The same transaction uses exact GDCT deletion only for delta. Both
       // index and default keep their ordinary tombstone/version behavior.
-      std::unique_ptr<Transaction> change(BeginNamedTxn(seed_xid + 1, 0));
+      std::unique_ptr<Transaction> change(BeginNamedTxn(seed_xid + 1, 0, 8));
       ASSERT_OK(change->Put(index_cf, index_key(7), "updated"));
       ASSERT_OK(change->Delete(index_cf, index_key(8)));
       ASSERT_OK(change->Delete(delta_cf_, a));
@@ -875,7 +902,7 @@ TEST_F(GDCTTxnTest, IndexAccelerationAndExactDeltaDeletesStayIsolated) {
       delta_cf_ = handles_[1];
       index_cf = handles_[2];
       ASSERT_NE(GetHotspotManager(), nullptr);
-      ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+      ASSERT_FALSE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
       verify_current();
       SyncPoint::GetInstance()->DisableProcessing();
       SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -1542,13 +1569,14 @@ TEST_F(GDCTTxnTest, DefaultDeltaOptimizationsAreScopedToExactDeltaColumnFamily) 
   ASSERT_TRUE(defaults.enable_gdct);
   ASSERT_TRUE(defaults.enable_gdct_delete_fast_path);
   ASSERT_TRUE(defaults.enable_gdct_batch_markers);
-  ASSERT_TRUE(defaults.enable_l0_partition);
+  ASSERT_FALSE(defaults.enable_l0_partition);
   ASSERT_EQ(options.delta_options, defaults);
   ASSERT_NE(GetHotspotManager(), nullptr);
-  ASSERT_TRUE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+  ASSERT_FALSE(GetDeltaColumnFamilyData()->IsDeltaL0PartitionEnabled());
+  ASSERT_EQ(GetDeltaColumnFamilyData()->delta_l0_partition_directory(), nullptr);
 
   std::vector<ColumnFamilyHandle*> ordinary_cfs = {handles_[0]};
-  for (const auto* name : {"other", "delta_like"}) {
+  for (const auto* name : {"other", "delta_like", "index", "cudesc"}) {
     ColumnFamilyHandle* handle = nullptr;
     ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), name, &handle));
     handles_.push_back(handle);
@@ -1566,7 +1594,7 @@ TEST_F(GDCTTxnTest, DefaultDeltaOptimizationsAreScopedToExactDeltaColumnFamily) 
   // than their shape or a name containing "delta", must select the fast path.
   constexpr uint32_t count = 8;
   std::vector<std::string> keys;
-  std::unique_ptr<Transaction> seed(BeginNamedTxn(1040, 0));
+  std::unique_ptr<Transaction> seed(BeginNamedTxn(1040, 0, 8));
   for (uint32_t row = 0; row < count; ++row) {
     keys.push_back(MakeDeltaKey(1, 1, 7910, row, 1));
     ASSERT_EQ(keys.back().size(), 28U);
@@ -1579,7 +1607,7 @@ TEST_F(GDCTTxnTest, DefaultDeltaOptimizationsAreScopedToExactDeltaColumnFamily) 
   seed.reset();
   ASSERT_OK(db->Flush(FlushOptions(), handles_));
 
-  std::unique_ptr<Transaction> merge(BeginNamedTxn(1041, 0));
+  std::unique_ptr<Transaction> merge(BeginNamedTxn(1041, 0, 8));
   for (const auto& key : keys) {
     ASSERT_OK(merge->Delete(delta_cf_, key));
   }
@@ -1601,7 +1629,7 @@ TEST_F(GDCTTxnTest, DefaultDeltaOptimizationsAreScopedToExactDeltaColumnFamily) 
     }
   }
 
-  std::unique_ptr<Transaction> ordinary_delete(BeginNamedTxn(1043, 0));
+  std::unique_ptr<Transaction> ordinary_delete(BeginNamedTxn(1043, 0, 8));
   for (auto* handle : ordinary_cfs) {
     for (const auto& key : keys) {
       ASSERT_OK(ordinary_delete->Delete(handle, key));
@@ -1646,6 +1674,7 @@ TEST_F(GDCTTxnTest, CreateDeltaColumnFamilyInitializesRuntimeWithoutReopen) {
 
 TEST_F(GDCTTxnTest, NewDatabaseRespectsDisabledGDCT) {
   options.delta_options.enable_gdct = false;
+  options.delta_options.enable_l0_partition = true;
   ReopenWithDeltaColumnFamily();
   ASSERT_EQ(GetHotspotManager(), nullptr);
   ASSERT_EQ(GetDeltaColumnFamilyData()->gdct_manifest_table(), nullptr);
@@ -2104,6 +2133,8 @@ TEST_F(GDCTTxnTest, GetAllVersionsForDeltaCuidPrefixReturnsWholeCuid) {
 }
 
 TEST_F(GDCTTxnTest, DeltaL0StatsReflectsPartitionPruning) {
+  options.delta_options.enable_l0_partition = true;
+  ReopenWithDeltaColumnFamily();
   SetDeltaAutoCompactionEnabled(false);
   SetDeltaL0CompactionTrigger(4);
 
@@ -2205,6 +2236,8 @@ TEST_F(GDCTTxnTest, DeltaL0StatsReflectsPartitionPruning) {
 }
 
 TEST_F(GDCTTxnTest, DeltaL0ReopenRestoresDirectoryState) {
+  options.delta_options.enable_l0_partition = true;
+  ReopenWithDeltaColumnFamily();
   SetDeltaAutoCompactionEnabled(false);
   SetDeltaL0CompactionTrigger(8);
 
@@ -2823,8 +2856,10 @@ TEST_F(GDCTTxnTest, BatchMarkersReduceWalBeforeMemtableInsertion) {
   // Compare the same full-key delete set in native, exact-only, and batch
   // marker modes. No scan barrier or caller-provided version bound is used.
   constexpr uint32_t rows_per_table = 1024;
-  uint64_t wal_bytes[3] = {};
-  for (int mode = 0; mode < 3; ++mode) {
+  uint64_t wal_bytes[2][3] = {};
+  for (int sample = 0; sample < 6; ++sample) {
+    const int mode = sample % 3;
+    const size_t protection_bytes = sample < 3 ? 0 : 8;
     SCOPED_TRACE(mode);
     const Xid xid = 900 + mode * 10;
     options.statistics = CreateDBStatistics();
@@ -2842,7 +2877,8 @@ TEST_F(GDCTTxnTest, BatchMarkersReduceWalBeforeMemtableInsertion) {
     entries.emplace_back(retained, "other-table");
     CommitDeltaBatch(entries, xid);
     FlushDeltaCF();
-    std::unique_ptr<Transaction> txn(BeginNamedTxn(xid + 1, 0));
+    std::unique_ptr<Transaction> txn(
+        BeginNamedTxn(xid + 1, 0, protection_bytes));
     ASSERT_OK(txn->Put(handles_[0], "merged-cu", "cu-payload"));
     for (size_t i = 0; i + 1 < entries.size(); ++i) {
       ASSERT_OK(txn->Delete(delta_cf_, entries[i].first));
@@ -2856,10 +2892,10 @@ TEST_F(GDCTTxnTest, BatchMarkersReduceWalBeforeMemtableInsertion) {
     EXPECT_EQ(value, "other-table");
     const auto before = options.statistics->getTickerCount(WAL_FILE_BYTES);
     ASSERT_NE(CommitTxnAndRefreshOldestXid(txn.get(), xid + 1), kInvalidCsn);
-    wal_bytes[mode] =
+    wal_bytes[sample / 3][mode] =
         options.statistics->getTickerCount(WAL_FILE_BYTES) - before;
     txn.reset();
-    EXPECT_GT(wal_bytes[mode], 0U);
+    EXPECT_GT(wal_bytes[sample / 3][mode], 0U);
     EXPECT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(),
               mode == 0 ? 0U : 2U * rows_per_table);
     ExpectNotFoundAt(GetCurrentCsn(), entries.front().first);
@@ -2875,8 +2911,10 @@ TEST_F(GDCTTxnTest, BatchMarkersReduceWalBeforeMemtableInsertion) {
     ExpectNotFoundAt(GetCurrentCsn(), entries[2 * rows_per_table - 1].first);
     ExpectReadValueAt(GetCurrentCsn(), retained, "other-table");
   }
-  EXPECT_EQ(wal_bytes[0], wal_bytes[1]);
-  EXPECT_LT(wal_bytes[2] * 4, wal_bytes[1]);
+  for (int protection = 0; protection < 2; ++protection) {
+    EXPECT_EQ(wal_bytes[protection][0], wal_bytes[protection][1]);
+    EXPECT_LT(wal_bytes[protection][2] * 4, wal_bytes[protection][1]);
+  }
 }
 
 TEST_F(GDCTTxnTest, BatchMarkersKeepPendingPrepareRollbackAndMissingKeysExact) {
@@ -2894,8 +2932,8 @@ TEST_F(GDCTTxnTest, BatchMarkersKeepPendingPrepareRollbackAndMissingKeysExact) {
     entries.emplace_back(retained, "retained");
     CommitDeltaBatch(entries, xid);
     FlushDeltaCF();
-    std::unique_ptr<Transaction> txn(BeginNamedTxn(xid + 1, 0));
-    for (uint32_t row = 0; row < count; ++row) {
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(xid + 1, 0, 8));
+    for (uint32_t row = count; row-- > 0;) {
       ASSERT_OK(txn->Delete(delta_cf_, entries[row].first));
     }
     const auto missing = MakeDeltaKey(1, 1, 7901, count, 1);
@@ -2944,6 +2982,43 @@ TEST_F(GDCTTxnTest, BatchMarkersKeepPendingPrepareRollbackAndMissingKeysExact) {
   }
 }
 
+TEST_F(GDCTTxnTest, ProtectedBatchPopulatesPrefixAndWholeKeyBloom) {
+  for (bool whole_key : {false, true}) {
+    options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+    options.memtable_prefix_bloom_size_ratio = 0.02;
+    options.memtable_whole_key_filtering = whole_key;
+    ReopenWithDeltaColumnFamily();
+    std::vector<std::pair<std::string, std::string>> entries;
+    for (uint32_t table : {1U, 2U}) {
+      for (uint32_t row = 0; row < 512; ++row) {
+        entries.emplace_back(MakeDeltaKey(1, table, 7901, row, 1), "old");
+      }
+    }
+    CommitDeltaBatch(entries, 950);
+    FlushDeltaCF();
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(951, 0, 8));
+    txn->SetSnapshot();
+    txn->DisableIndexing();
+    for (const auto& entry : entries)
+      ASSERT_OK(txn->Delete(delta_cf_, entry.first));
+    ASSERT_OK(txn->Prepare());
+    ASSERT_NE(CommitTxnAndRefreshOldestXid(txn.get(), 951), kInvalidCsn);
+    ASSERT_EQ(GetDeltaColumnFamilyData()->mem()->GetGDCTDeleteCount(),
+              entries.size());
+    for (size_t index : {0U, 255U, 511U, 512U, 1023U}) {
+      ExpectNotFoundAt(GetCurrentCsn(), entries[index].first);
+    }
+    txn.reset(BeginNamedTxn(952, 0, 8));
+    txn->DisableIndexing();
+    ReadOptions ro = GetReadOptions();
+    ro.prefix_same_as_start = true;
+    std::unique_ptr<Iterator> iter(txn->GetIterator(ro, delta_cf_));
+    iter->Seek(entries.front().first.substr(0, 16));
+    EXPECT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
+}
+
 TEST_F(GDCTTxnTest, BatchMarkerWalOnlyRecoveryRetainsCommitAndRollback) {
   constexpr uint32_t count = 512;
   options.avoid_flush_during_shutdown = true;
@@ -2960,8 +3035,8 @@ TEST_F(GDCTTxnTest, BatchMarkerWalOnlyRecoveryRetainsCommitAndRollback) {
   FlushDeltaCF();
   const auto seeded_files = GetLiveDeltaFileNumbers();
   for (int phase = 0; phase < 2; ++phase) {
-    std::unique_ptr<Transaction> txn(BeginNamedTxn(1001 + phase, 0));
-    for (uint32_t row = 0; row < count; ++row) {
+    std::unique_ptr<Transaction> txn(BeginNamedTxn(1001 + phase, 0, 8));
+    for (uint32_t row = count; row-- > 0;) {
       ASSERT_OK(txn->Delete(delta_cf_, MakeDeltaKey(1, phase + 1, 7902, row, 1)));
     }
     ASSERT_OK(txn->FlushWriteBufferToDB());
@@ -3464,6 +3539,66 @@ TEST_F(GDCTTxnTest, ExactAllVersionsObservesDeleteAheadAfterScanStarts) {
   scan->Next();
   EXPECT_FALSE(scan->Valid());
   ASSERT_OK(scan->status());
+}
+
+TEST_F(GDCTTxnTest, DirtyIteratorRereadsPendingStateAfterTransactionFinishes) {
+  for (bool rollback : {false, true}) {
+    ReopenWithDeltaColumnFamily();
+    const auto key = MakeDeltaKey(1, 1, 7110, 0, 1);
+    std::unique_ptr<Transaction> writer(BeginNamedTxn(390, 0, 8));
+    ASSERT_OK(writer->PutUnlock(delta_cf_, key, "value"));
+    ASSERT_OK(writer->FlushWriteBufferToDB());
+    std::unique_ptr<AllVersionsIterator> scan(
+        db->GetAllVersionsForDelta(GetReadOptions(), delta_cf_));
+    scan->SeekToFirst();
+    ASSERT_TRUE(scan->Valid()) << scan->status().ToString();
+    EXPECT_EQ(scan->Entry().xmin_type, SequenceType::XID);
+    CommitSequenceNumber csn = kInvalidCsn;
+    if (rollback) {
+      ASSERT_OK(writer->Rollback());
+    } else {
+      ASSERT_OK(writer->Prepare());
+      ASSERT_OK(TxnCommit(writer.get(), &csn));
+    }
+    scan->SeekToFirst();
+    ASSERT_OK(scan->status());
+    EXPECT_EQ(scan->Valid(), !rollback);
+    if (scan->Valid()) {
+      EXPECT_EQ(scan->Entry().xmin_type, SequenceType::CSN);
+      EXPECT_EQ(scan->Entry().xmin, csn);
+    }
+  }
+}
+
+TEST_F(GDCTTxnTest, DisablingIndexingKeepsPreviouslyIndexedOwnWrites) {
+  const auto key = MakeDeltaKey(1, 1, 7111, 1, 1);
+  const auto base = MakeDeltaKey(1, 1, 7111, 2, 1);
+  ASSERT_NE(CommitBaselineValue(base, "base", 395), kInvalidCsn);
+  std::unique_ptr<Transaction> txn(BeginNamedTxn(396, 0, 8));
+  ASSERT_OK(txn->Put(delta_cf_, key, "own"));
+  txn->DisableIndexing();
+  std::unique_ptr<Iterator> iter(txn->GetIterator(GetReadOptions(), delta_cf_));
+  iter->Seek(key);
+  ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+  EXPECT_EQ(iter->key(), Slice(key));
+  EXPECT_EQ(iter->value(), Slice("own"));
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key(), Slice(base));
+  iter.reset();
+  txn.reset(BeginNamedTxn(397, 0, 8));
+  txn->DisableIndexing();
+  iter.reset(txn->GetIterator(GetReadOptions(), delta_cf_));
+  iter->Seek(key);
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key(), Slice(base));
+  // Existing iterators must also observe writes after indexing is reenabled.
+  txn->EnableIndexing();
+  ASSERT_OK(txn->Put(delta_cf_, key, "indexed-later"));
+  iter->Seek(key);
+  ASSERT_TRUE(iter->Valid());
+  EXPECT_EQ(iter->key(), Slice(key));
+  EXPECT_EQ(iter->value(), Slice("indexed-later"));
 }
 
 TEST_F(GDCTTxnTest, ExactLiveIteratorRefreshesAfterChangingDirection) {

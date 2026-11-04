@@ -1,8 +1,11 @@
 #pragma once
 
+#include <memory>
+
 #include "db/pre_release_callback.h"
 #include "db/read_callback.h"
 #include "utilities/transactions/gaussdb/get_oldest_snapshot_callback.h"
+#include "utilities/transactions/gaussdb/terminal_csn_cache.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -76,7 +79,8 @@ class GaussdbTxnReadCallback : public ReadCallback {
   GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                          const std::map<SequenceNumber, size_t>& unprep_seqs,
-                         bool is_secondary = false);
+                         bool is_secondary = false,
+                         bool cache_terminal_states = false);
 
   virtual ~GaussdbTxnReadCallback() {}
 
@@ -97,6 +101,7 @@ class GaussdbTxnReadCallback : public ReadCallback {
   bool is_secondary_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
+  std::unique_ptr<TerminalCSNCache> terminal_csn_cache_;
 };
 
 class GaussdbTxnCommitPreReleaseCallback : public PreReleaseCallback {

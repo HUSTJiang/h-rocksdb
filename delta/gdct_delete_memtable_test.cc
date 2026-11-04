@@ -1289,6 +1289,45 @@ TEST(GDCTDeleteMemTableTest, PinnedViewsMatchReferenceDuringRandomMutations) {
   }
 }
 
+TEST(GDCTDeleteMemTableTest, OrderedSequenceCursorMatchesPointQueries) {
+  GDCTDeleteMemTable table{InternalKeyComparator(BytewiseComparator())};
+  std::vector<std::string> keys;
+  for (uint32_t relid : {1U, 2U}) {
+    for (uint32_t offset = 0; offset < 2048; ++offset) {
+      for (uint64_t event : {1U, 3U}) {
+        const auto key = DeltaKey(offset, event, 1, relid);
+        keys.push_back(key);
+        if (offset % 3 == 0) {
+          ASSERT_TRUE(table.Add(key, 50));
+        }
+        if (offset % 7 == 0) {
+          ASSERT_TRUE(table.Add(key, 100));
+        }
+      }
+    }
+  }
+  auto cursor = table.NewSequenceCursor();
+  for (SequenceNumber maximum : {75, 150}) {
+    for (size_t step : {1U, 513U}) {
+      for (size_t i = 0; i < keys.size(); i += step) {
+        const auto expected = ReadSequences(table, keys[i], maximum);
+        const auto& actual = cursor->GetSequences(keys[i], maximum);
+        ASSERT_EQ(expected,
+                  std::vector<SequenceNumber>(actual.begin(), actual.end()));
+        const auto& repeated = cursor->GetSequences(keys[i], maximum);
+        ASSERT_EQ(expected, std::vector<SequenceNumber>(repeated.begin(),
+                                                        repeated.end()));
+      }
+    }
+    for (size_t i = keys.size(); i-- > 0;) {
+      const auto expected = ReadSequences(table, keys[i], maximum);
+      const auto& actual = cursor->GetSequences(keys[i], maximum);
+      ASSERT_EQ(expected,
+                std::vector<SequenceNumber>(actual.begin(), actual.end()));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace ROCKSDB_NAMESPACE
 

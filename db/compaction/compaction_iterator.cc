@@ -124,6 +124,9 @@ CompactionIterator::CompactionIterator(
 
   if (compaction_ != nullptr) {
     level_ptrs_ = std::vector<size_t>(compaction_->number_levels(), 0);
+    const auto* real = compaction_->real_compaction();
+    cache_delta_key_states_ =
+        real != nullptr && real->column_family_data()->IsDeltaColumnFamily();
   }
 #ifndef NDEBUG
   // findEarliestVisibleSnapshot assumes this ordering.
@@ -480,7 +483,7 @@ bool CompactionIterator::IsGDCTCompactionDropEnabledForCF() const {
          compaction->column_family_data()->IsGDCTEnabled();
 }
 
-bool CompactionIterator::ShouldDropForGDCTCompaction() const {
+bool CompactionIterator::ShouldDropForGDCTCompaction() {
   if (ikey_.type != kTypeValue && ikey_.type != kTypeBlobIndex &&
       ikey_.type != kTypeWideColumnEntity) {
     return false;
@@ -488,28 +491,42 @@ bool CompactionIterator::ShouldDropForGDCTCompaction() const {
   const Compaction* compaction =
       compaction_ == nullptr ? nullptr : compaction_->real_compaction();
   if (compaction != nullptr &&
+      compaction->column_family_data()->IsDeltaColumnFamily() &&
       ikey_.user_key.size() == kDeltaBinaryKeySize) {
     const auto& deletes =
         compaction->column_family_data()->GetPersistentGDCTDeletes();
-    if (deletes->NumEntries() != 0) {
+    if (!gdct_sequence_cursor_initialized_) {
+      gdct_sequence_cursor_initialized_ = true;
+      if (deletes->NumEntries() != 0)
+        gdct_sequence_cursor_ = deletes->NewSequenceCursor();
+      // Deletes flushed later may conservatively wait for the next job.
+      // An empty index must not add a shared-lock lookup to every input key.
+    }
+    if (gdct_sequence_cursor_) {
       for (SequenceNumber sequence :
-           deletes->GetSequences(ikey_.user_key, job_snapshot_)) {
+           gdct_sequence_cursor_->GetSequences(ikey_.user_key, job_snapshot_)) {
         if (sequence <= ikey_.sequence) {
           break;
         }
         const bool committed =
             snapshot_checker_ == nullptr ||
-            snapshot_checker_->GetKeyState(sequence, job_snapshot_) ==
-                KeyState::kCommittedAndInJobSnapshot;
+            GetKeyState(sequence) == KeyState::kCommittedAndInJobSnapshot;
         const bool visible_to_oldest =
             sequence <= earliest_snapshot_ &&
             (snapshot_checker_ == nullptr ||
              snapshot_checker_->CheckInSnapshot(sequence, earliest_snapshot_) ==
                  SnapshotCheckerResult::kInSnapshot);
-        if (committed && visible_to_oldest) {
-          // The exact deletion remains durably in GDCT. Retain older data
-          // until the deletion is committed and visible to every live reader.
-          return true;
+        if (committed) {
+          if (visible_to_oldest) return true;
+          if (!visible_at_tip_) {
+            SequenceNumber previous = 0;
+            // Same native snapshot stripe: no live snapshot can observe this
+            // Put without also seeing the committed Delete. The logical
+            // deletion itself stays in GDCT until its independent GC proof.
+            if (findEarliestVisibleSnapshot(sequence, &previous) ==
+                current_user_key_snapshot_)
+              return true;
+          }
         }
       }
     }

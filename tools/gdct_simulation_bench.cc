@@ -38,6 +38,7 @@
 #include "rocksdb/gaussdb/xlog_applyer.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/types.h"
 #include "rocksdb/utilities/transaction.h"
@@ -85,9 +86,10 @@ struct SimConfig {
   bool destroy_after = false;
   bool compact_after_write = false;
   bool enable_background_gc = true;
+  bool upper_transaction_style = true;
   bool enable_gdct_flush_interception = false;
   sst_delay::Config sst_delay;
-  uint64_t write_buffer_size = 64ULL << 20;
+  uint64_t write_buffer_size = 256ULL << 20;
   uint64_t target_file_size_base = 64ULL << 20;
   uint64_t l0_target_tables_per_partition = 32;
   uint64_t l0_split_factor = 2;
@@ -566,6 +568,7 @@ struct CuidScanProgress {
 };
 
 struct SimContext {
+  bool upper_transaction_style = true;
   TransactionDB* db = nullptr;
   ColumnFamilyHandle* workload_cf = nullptr;
   std::string workload_cf_name;
@@ -845,7 +848,12 @@ void RequireOk(const Status& s, const char* step) {
 Transaction* BeginTxn(SimContext* ctx, Xid* xid_out) {
   WriteOptions wo;
   wo.sync = false;  // no WAL fsync per commit
+  wo.protection_bytes_per_key = ctx->upper_transaction_style ? 8 : 0;
   Transaction* txn = ctx->db->BeginTransaction(wo, TransactionOptions());
+  if (ctx->upper_transaction_style) {
+    txn->SetSnapshot();
+    txn->DisableIndexing();
+  }
   Xid xid = ctx->next_xid.fetch_add(1, std::memory_order_relaxed);
   RequireOk(txn->SetName(std::to_string(xid)), "SetName");
   ctx->oldest_xid_getter.RegisterWriter(xid);
@@ -859,6 +867,9 @@ Transaction* BeginTxn(SimContext* ctx, Xid* xid_out) {
 Transaction* BeginTxn(SimContext* ctx) { return BeginTxn(ctx, nullptr); }
 
 void CommitTxn(SimContext* ctx, Transaction* txn) {
+  if (ctx->upper_transaction_style) {
+    RequireOk(txn->Prepare(), "Prepare");
+  }
   const Xid xid = static_cast<Xid>(std::stoull(txn->GetName()));
   const CommitSequenceNumber csn =
       ctx->next_csn.fetch_add(1, std::memory_order_relaxed);
@@ -959,6 +970,8 @@ MergeScanResult ScanVisibleRowsForCuid(SimContext* ctx, uint32_t table_id,
   Slice upper_slice(upper_prefix);
   ro.iterate_lower_bound = &lower_slice;
   ro.iterate_upper_bound = &upper_slice;
+  ro.prefix_same_as_start = true;
+  ro.auto_prefix_mode = true;
 
   AllVersionsIterator* raw_iter =
       ctx->db->GetAllVersionsForDelta(ro, ctx->workload_cf);
@@ -1013,6 +1026,31 @@ MergeScanResult ScanVisibleRowsForCuid(SimContext* ctx, uint32_t table_id,
   return result;
 }
 
+// Update merge uses the ordinary prefix transaction iterator and enqueues
+// cleanup Deletes while scanning. No upper-layer CSN barrier is supplied.
+MergeScanResult ScanAndDeleteUpdatedRows(SimContext* ctx, Transaction* txn,
+                                         uint32_t table_id, uint64_t cuid,
+                                         CommitSequenceNumber csn, Xid xid,
+                                         double* delete_us) {
+  ScopedRegisteredReader registered_reader(ctx, xid, csn);
+  ReadOptions ro = MakeReadOptions(ctx, csn, registered_reader.GetXmin());
+  ro.prefix_same_as_start = true;
+  ro.auto_prefix_mode = true;
+  const std::string prefix = MakeDeltaCuidPrefix(1, table_id, cuid);
+  std::unique_ptr<Iterator> iter(txn->GetIterator(ro, ctx->workload_cf));
+  MergeScanResult result;
+  for (iter->Seek(prefix); iter->Valid() && iter->key().starts_with(prefix);
+       iter->Next()) {
+    result.keys_to_delete.push_back(iter->key().ToString());
+    const auto start = std::chrono::steady_clock::now();
+    RequireOk(txn->Delete(ctx->workload_cf, result.keys_to_delete.back()),
+              "update merge scan cleanup");
+    *delete_us += MicrosSince(start);
+  }
+  RequireOk(iter->status(), "update merge scan");
+  return result;
+}
+
 void ApplyMergeDeletes(SimContext* ctx, Transaction* txn,
                        const MergeScanResult& scan,
                        CommitSequenceNumber snapshot_csn,
@@ -1051,7 +1089,7 @@ void PutRowRange(Transaction* txn, ColumnFamilyHandle* delta_cf,
     const uint32_t row = start_row + offset;
     const std::string key = MakeDeltaKey(1, table_id, cuid, row, udseq);
     const auto put_start = std::chrono::steady_clock::now();
-    RequireOk(txn->Put(delta_cf, key, value), step_name);
+    RequireOk(txn->PutUnlock(delta_cf, key, value), step_name);
     if (latency_us != nullptr && sample_interval != 0 &&
         (offset % sample_interval) == 0) {
       latency_us->push_back(MicrosSince(put_start));
@@ -1490,7 +1528,7 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
           result->get_samples.fetch_add(1, std::memory_order_relaxed);
         }
         auto put_t0 = std::chrono::steady_clock::now();
-        RequireOk(txn->Put(ctx->workload_cf, key, val), "update put");
+        RequireOk(txn->PutUnlock(ctx->workload_cf, key, val), "update put");
         if (index % config.get_sample_interval == 0) {
           local->update_put_us.push_back(MicrosSince(put_t0));
         }
@@ -1515,10 +1553,12 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
       txn->SetSnapshot();
       RequireOk(txn->SetCsnForValidation(scan_start_csn), "SetCsn");
       const auto prescan_start = std::chrono::steady_clock::now();
-      MergeScanResult scan =
-          ScanVisibleRowsForCuid(ctx, table_id, cuid, scan_start_csn,
-                                 merge_xid);
-      local->merge_prescan_us.push_back(MicrosSince(prescan_start));
+      double scan_delete_us = 0;
+      MergeScanResult scan = ctx->upper_transaction_style
+          ? ScanAndDeleteUpdatedRows(ctx, txn, table_id, cuid, scan_start_csn,
+                                     merge_xid, &scan_delete_us)
+          : ScanVisibleRowsForCuid(ctx, table_id, cuid, scan_start_csn, merge_xid);
+      local->merge_prescan_us.push_back(MicrosSince(prescan_start) - scan_delete_us);
       Transaction* late_txn = nullptr;
       if (active_cuid && concurrent_rows > 0) {
         late_txn = BeginTxn(ctx);
@@ -1533,9 +1573,12 @@ void ProcessCuidLifecycle(SimContext* ctx, const SimConfig& config,
         RequireOk(late_txn->FlushWriteBufferToDB(), "concurrent writer flush");
       }
       const auto delete_start = std::chrono::steady_clock::now();
-      ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
-                        "upd merge del");
-      local->merge_delete_apply_us.push_back(MicrosSince(delete_start));
+      if (!ctx->upper_transaction_style) {
+        ApplyMergeDeletes(ctx, txn, scan, scan_start_csn, table_id, cuid,
+                          "upd merge del");
+      }
+      local->merge_delete_apply_us.push_back(
+          scan_delete_us + MicrosSince(delete_start));
       result->merge_delete_rows.fetch_add(scan.keys_to_delete.size(),
                                           std::memory_order_relaxed);
       const auto commit_start = std::chrono::steady_clock::now();
@@ -1705,6 +1748,13 @@ void RunTableActiveWriters(SimContext* ctx, const SimConfig& config,
 ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
     const Options& options, const SimConfig& config, const std::string& mode) {
   ColumnFamilyOptions cf_options(options);
+  // The benchmark's explicit size, including 64 MiB for reproducing old runs,
+  // takes precedence over the Delta CF default.
+  cf_options.delta_options.default_write_buffer_size = 0;
+  if (config.upper_transaction_style) {
+    cf_options.prefix_extractor.reset(NewCappedPrefixTransform(16));
+    cf_options.memtable_prefix_bloom_size_ratio = 0.02;
+  }
   const ModeFeatures features = FeaturesForMode(config, mode);
   cf_options.delta_options.enable_l0_partition = features.enable_partition;
   cf_options.delta_options.enable_gdct = features.enable_gdct;
@@ -1743,6 +1793,7 @@ ColumnFamilyOptions DeltaColumnFamilyOptionsForMode(
 
 void OpenDB(const SimConfig& config, const std::string& mode,
             const std::string& db_path, SimContext* ctx) {
+  ctx->upper_transaction_style = config.upper_transaction_style;
   const std::string cf_name = "delta";
   const bool use_default_cf = UseDefaultColumnFamilyForWorkload(config, mode);
   Env* base_env = ctx->options.env != nullptr ? ctx->options.env : Env::Default();
@@ -1761,6 +1812,9 @@ void OpenDB(const SimConfig& config, const std::string& mode,
       std::bind(&MockXlog::WriteToXlog, &ctx->xlog, _1, _2, _3, _4, _5, _6,
                 _7);
   ctx->txn_db_options.write_policy = TxnDBWritePolicy::GAUSSDB;
+  if (config.upper_transaction_style) {
+    ctx->txn_db_options.default_write_batch_flush_threshold = 0;
+  }
   ctx->txn_db_options.get_oldest_xid_callback =
       std::bind(&MockOldestXidGetter::GetOldestXid, &ctx->oldest_xid_getter);
   ctx->txn_db_options.rollback_deletion_type_callback =
@@ -2235,6 +2289,8 @@ void PrintResult(const SimConfig& config, SimResult& r) {
       << "  \"enable_background_gc\": "
       << (config.enable_background_gc ? "true" : "false") << ",\n"
       << "  \"write_buffer_size\": " << config.write_buffer_size << ",\n"
+      << "  \"upper_transaction_style\": "
+      << (config.upper_transaction_style ? "true" : "false") << ",\n"
       << "  \"enable_gdct_flush_interception\": "
       << (config.enable_gdct_flush_interception ? "true" : "false") << ",\n"
       << "  \"write_stall_micros\": " << r.write_stall_micros << ",\n"
@@ -2510,6 +2566,8 @@ SimConfig ParseArgs(int argc, char** argv) {
       c.write_buffer_size = std::stoull(val);
     } else if (key == "enable_background_gc") {
       c.enable_background_gc = ParseBool(val);
+    } else if (key == "upper_transaction_style") {
+      c.upper_transaction_style = ParseBool(val);
     } else if (key == "enable_gdct_flush_interception") {
       c.enable_gdct_flush_interception = ParseBool(val);
     } else if (key == "sst_read_latency_us") {

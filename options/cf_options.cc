@@ -173,6 +173,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
 
 static std::unordered_map<std::string, OptionTypeInfo> delta_options_type_info =
     {
+        {"default_write_buffer_size",
+         {offsetof(struct DeltaOptions, default_write_buffer_size),
+          OptionType::kSizeT, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"enable_l0_partition",
          {offsetof(struct DeltaOptions, enable_l0_partition),
           OptionType::kBoolean, OptionVerificationType::kNormal,

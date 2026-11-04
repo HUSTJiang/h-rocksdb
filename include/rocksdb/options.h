@@ -61,7 +61,14 @@ class FileSystem;
 // Options used exclusively by the delta column family. They are inert for
 // every other column family.
 struct DeltaOptions {
-  bool enable_l0_partition = true;
+  // For the delta CF, replace the generic 64 MiB write_buffer_size default
+  // with this value. Other write_buffer_size values are kept unchanged.
+  // Set to zero to use write_buffer_size verbatim, including an explicit
+  // 64 MiB setting; the public size field cannot distinguish that setting
+  // from an untouched generic default. Inert for all other column families.
+  size_t default_write_buffer_size = 256ULL << 20;
+  // Opt in to L0 partitioning independently of GDCT deletion storage.
+  bool enable_l0_partition = false;
   // Enable exact delta-key deletion storage. No upper-layer merge scan CSN
   // is required. Transactions retain native WAL/sequence visibility, while
   // intercepted deletes persist in GDCT instead of ordinary data SSTs.
@@ -100,7 +107,8 @@ struct DeltaOptions {
   uint64_t l0_observed_table_ids_per_partition_snapshot = 128;
 
   bool operator==(const DeltaOptions& other) const {
-    return enable_l0_partition == other.enable_l0_partition &&
+    return default_write_buffer_size == other.default_write_buffer_size &&
+           enable_l0_partition == other.enable_l0_partition &&
            enable_gdct == other.enable_gdct &&
            enable_gdct_delete_fast_path == other.enable_gdct_delete_fast_path &&
            enable_gdct_batch_markers == other.enable_gdct_batch_markers &&
