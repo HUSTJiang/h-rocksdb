@@ -1,6 +1,6 @@
 # GaussDB 接入调用模拟与正确性验收
 
-日期：2026-11-02。实现：`tools/gaussdb_bulk_load_simulator.cc`。
+日期：2026-11-02；2026-11-03 增加全过程入库测量模式（见末节）。实现：`tools/gaussdb_bulk_load_simulator.cc`。
 
 该工具将 GaussDB 上层的一组明确的事务和数据操作穿透到真实 RocksDB API，运行整个引擎、三个业务 CF、flush/compaction、CSN/2PC 状态文件和 XLOG 恢复。入库行数可调，本次只做全开的小规模正确性测试，不做性能比较。
 
@@ -183,3 +183,35 @@ python3 tools/gaussdb_bulk_load_simulator_test.py \
 `--ingest-only` 的 `foreground_seconds` 包含入库写入、事务 Prepare/Commit 和发布时的日志同步；`total_seconds` 还包括建库与关闭，`foreground_rows_per_second` 只按前者计算。纯入库不调用 DB::Flush，关闭时也不强制 flush；SST 大小在写入结束后采样，不等待所有后台工作完成，不表示所有数据已生成 SST。每百万行输出的 `rows_staged` 是已写入但尚未完成整次事务提交的进度。
 
 2026-11-02 对比的固定二进制、配置、源码摘要、执行脚本、预跑和正式逐轮日志位于 `bench_logs/gaussdb-bulk-simulator-20261102/native-lru1g-current-perf/`。旧的 `native-current-perf/` 是缓存匹配口径，已按用户新定义中止，不作为新口径结果。正式负载为 2000 万行，单 worker、单 bucket、单事务、batch/CU 上限 60000，Delta value 128B、一个递增唯一索引；纯入库不写列 cudesc，所以这不是 cudesc 吞吐测试。最终成绩见该目录的报告。
+
+## 全过程入库测量模式（2026-11-03）
+
+性能负载使用 `--full-ingest`，替代只测前台的 `--ingest-only`：
+
+```sh
+build-stage4-lifecycle-release/gaussdb_bulk_load_simulator \
+  --full-ingest --rows=20000000 --threads=1 --buckets=1 \
+  --batch_rows=60000 --cu_rows=60000
+```
+
+默认不带模式参数仍运行包含事务探针、prepared recovery、独立 XLOG redo 等能力检查的正确性流程；它只 merge 第一个 CU，不能拿它的总耗时充当大负载全过程测量。`--ingest-only` 保留作前台诊断，不能与 `--full-ingest` 同时指定。
+
+全过程模式按以下顺序执行全部 CU，不注入能力探针或额外业务行：
+
+1. 按 access 批量写 Delta、逐行检查并写唯一索引，完成前台事务提交。
+2. 对每个 CU，以 CU 前缀上下界调用 `GetAllVersionsForDelta`，注册到该 CU 的 merge 事务；检查提交可见性、key/offset/sequence 和条数，读取实际 Delta value。
+3. 将 opaque 行值拆分成 byte-column，计算各列位置、长度和 CRC。按 `CStoreInsert::SaveAll` / `CStore::SaveCUDesc` 写物理列 descriptor，唯一检查后 PutUnlock 并应用批次。
+4. 将模型列数据写入 `column-cu.bin` 并 fsync，再按 `SaveVCCUDesc` 写虚拟列 descriptor（行数和全零删除位图）。每个 CU 为物理列数＋1 条 descriptor，全部使用 `ClsmCudescInsert(checkUnique=true)` 对应的调用。
+5. 同一事务通过 `Delete` 缓冲全部消费过的精确 Delta key，命令结束应用删除批次并提交。`KVStore::TxnDelete` 没有逐行 flush，模拟器也不添加；merge 不重写 index TID。
+6. 三个 CF flush，显式 CompactRange 清理 Delta，等待当前后台任务结束并冻结，写入 checkpoint，形成可验收的持久化终点。不强制全量重写 index/cudesc 树。显式收尾维护的时间单独报告，并计入本模式总流程时间。
+7. 在计时终点之后全量扫描 index/cudesc、检查 Delta 为空、校验 SST，再对模型 CU 文件与独立源行 oracle 逐字节比较；关闭并重开 primary 后重复检查。保留正常 SST 文件删除，不沿用独立 redo 能力测试为了共享历史 SST 而关闭删除的设置。
+
+`pipeline_seconds` 从打开数据库开始，到完整写入、全部 merge 和持久化收尾完成；校验及重开耗时为 `verification_seconds`，不混入入库吞吐，全部执行耗时另报 `total_seconds`。本轮形态是一个前台大事务完成后，由一个 merge worker 逐 CU 消费；不模拟 SQL 调度和异步 merge 与其他事务的重叠。
+
+`cf_timing` 统计粗粒度、互不嵌套的前台操作组，不给每行加时钟：index 唯一检查/写入，Delta 写入/扫描/删除，以及 cudesc descriptor 唯一检查/写入，并包含各 CF 的显式 flush/Delta 清理。包含调用参数构造和调用内等待；不把后台压缩 CPU 或公共 prepare/commit 硬分摊给某个 CF。输出同时给出三个 CF 操作组内部的占比（合计 100%）及相对 `pipeline_seconds` 的比例。多入库 worker 时操作组时间是线程时间之和，不能当作互斥的墙钟分解；本轮性能命令为一个 worker。公共 commit、CU 模型和 drain 的耗时另行报告，drain 与 CF 操作组存在包含关系，不能相加。
+
+列文件、descriptor value 和虚拟列 ID 使用显式模型：实际 PG tuple/collation 编解码、CU 压缩格式及 OBS 网络不在本仓库，不能宣称该模型等于 GaussDB SQL 的完整 CPU/I/O 成本。模型保留真实扫描出的所有字节，按列持久化；虚拟列占用保留 ID `UINT32_MAX`，并不冒充 access 的完整 KVPack 编码。模型列文件未使用 GaussDB CU 压缩，因此其字节数与压缩 SST 分开报告，不能当作 SST 空间膨胀。
+
+小规模回归矩阵扩展至 26 个场景：原有完整生命周期和前台模式、全部 CU 的全过程模式、多 bucket、多 writer、CU 短尾/留空、非整除列宽/空字节列，以及非法模式/descriptor 尺寸参数。Python 根据独立的逐 batch 容量预留 oracle 验证 CU 数、descriptor 数、删除数及实际列文件内容。
+
+本次 2,000 万行 current 全过程成绩、CF 操作组占比、空间和验收证据见 [全过程测量报告](gaussdb_full_ingest_20261103.md)。

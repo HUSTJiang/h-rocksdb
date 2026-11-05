@@ -25,6 +25,20 @@ bool EndsWith(const std::string& f, const std::string& suffix) {
   return f.size() >= suffix.size() &&
          f.compare(f.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
+// Collapse redundant separators without resolving symlinks or parent paths.
+// Preserve URI schemes for filesystem implementations that accept them.
+std::string PathKey(const std::string& path) {
+  std::string key;
+  key.reserve(path.size());
+  const auto scheme = path.find("://");
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (path[i] == '/' && !key.empty() && key.back() == '/' &&
+        !(scheme != std::string::npos && i == scheme + 2))
+      continue;
+    key.push_back(path[i]);
+  }
+  return key;
+}
 std::string Basename(const std::string& f) {
   auto p = f.find_last_of("/\\");
   return f.substr(p == std::string::npos ? 0 : p + 1);
@@ -36,11 +50,17 @@ std::string Parent(const std::string& f) {
 // DB paths may include a trailing separator. Keep journal and MANIFEST
 // registrations in the same routing entry without resolving symlinks or URIs.
 std::string DirectoryKey(std::string dir) {
+  dir = PathKey(dir);
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
   return dir;
 }
 std::string ChildPath(const std::string& dir, const std::string& name) {
   return dir + (!dir.empty() && dir.back() == '/' ? "" : "/") + name;
+}
+// POSIX unlink/rmdir report ENOENT as IOError/PathNotFound, whereas
+// other backends use NotFound. Both mean there is no copy left to clean.
+bool Missing(const IOStatus& s) {
+  return s.IsNotFound() || s.IsPathNotFound();
 }
 bool IsSst(const std::string& f) {
   auto n = Basename(f);
@@ -79,6 +99,8 @@ struct Entry {
   bool valid = false, override_metadata = false, stage_ready = false;
   uint64_t size = 0;
   uint64_t accounted_bytes = 0, accounted_unknown = 0;
+  std::string budget_scope;
+  std::shared_ptr<std::atomic<uint64_t>> scope_bytes;
   bool size_known = false;
   std::atomic<bool> cancelled{false};
 };
@@ -91,6 +113,8 @@ struct Journal {
 struct RoutingState {
   std::atomic<uint64_t> local_bytes{0}, local_unknown{0};
   std::atomic<uint64_t> local_peak{0};
+  std::mutex scope_mutex;
+  std::unordered_map<std::string, std::shared_ptr<std::atomic<uint64_t>>> scopes;
   std::shared_mutex mutex;
   std::unordered_map<std::string, std::shared_ptr<Entry>> files;
   std::map<std::string, std::shared_ptr<Journal>> journals;
@@ -130,6 +154,7 @@ class SstOperationLocks {
  public:
   explicit SstOperationLocks(std::initializer_list<std::string> files)
       : names_(files) {
+    for (auto& name : names_) name = PathKey(name);
     std::sort(names_.begin(), names_.end());
     names_.erase(std::unique(names_.begin(), names_.end()), names_.end());
     {
@@ -211,9 +236,10 @@ class TieredSstFileSystem final
   const char* Name() const override { return "TieredSstFileSystem"; }
 
   IOStatus Register(const std::string& f, SstFilePlacement placement,
-                    uint64_t size) {
+                    uint64_t size, const std::string& scope) {
     auto e = Ensure(f);
     std::lock_guard<std::mutex> lock(e->mutex);
+    BindScopeLocked(e, scope);
     if (!e->valid && !e->override_metadata) {
       e->current = placement == SstFilePlacement::kLocal ? Local : Remote;
       e->copies[e->current]->ready = e->copies[e->current]->present = true;
@@ -279,6 +305,11 @@ class TieredSstFileSystem final
     if (!IsSst(f)) return target()->NewWritableFile(f, fo, out, dbg);
     SstOperationLocks operation({f});
     if (auto old = Find(f)) {
+      // A replayed tombstone can still list retired copies already unlinked
+      // before shutdown. Reconcile them before RocksDB reuses an abandoned
+      // output number during WAL recovery; live reader leases still block it.
+      auto cleanup = Clean(old, fo.io_options, dbg);
+      if (!cleanup.ok()) return cleanup;
       std::lock_guard<std::mutex> lock(old->mutex);
       bool occupied = old->valid;
       for (const auto& copy : old->copies) occupied |= copy->present;
@@ -287,26 +318,39 @@ class TieredSstFileSystem final
             "immutable SST identity already exists", f);
     }
     auto e = Ensure(f);
+    {
+      std::lock_guard<std::mutex> lock(e->mutex);
+      BindScopeLocked(e, fo.sst_local_storage_scope);
+      e->size = 0;
+      e->size_known = false;
+      ReaccountLocked(e);
+    }
     auto kind =
         fo.sst_file_placement == SstFilePlacement::kLocal ? Local : Remote;
     if (kind == Local && fo.sst_local_storage_budget != 0) {
-      LocalSstSpace used;
-      auto s = LocalSpace("", &used);
-      if (!s.ok()) return s;
+      uint64_t used;
+      {
+        std::lock_guard<std::mutex> lock(e->mutex);
+        used = e->scope_bytes
+                   ? e->scope_bytes->load(std::memory_order_relaxed)
+                   : state_->local_bytes.load(std::memory_order_relaxed);
+      }
       // Admission uses only actual registered file bytes. No prediction,
       // reservation, whole-output buffering or waiting for other writers.
-      if (used.bytes >= fo.sst_local_storage_budget) kind = Remote;
+      if (used >= fo.sst_local_storage_budget) kind = Remote;
     }
     auto copy = e->copies[kind];
     auto s = copy->fs->NewWritableFile(copy->path, fo, out, dbg);
     if (!s.ok()) return s;
-    if (kind == Local) {
-      s = Persist(e, Local, 0, false, true, fo.io_options, dbg);
+    // Replacing a deleted identity must supersede its durable tombstone even
+    // for a remote output, or the next open would hide the new SST.
+    if (kind == Local || e->override_metadata) {
+      s = Persist(e, kind, 0, false, true, fo.io_options, dbg);
       if (!s.ok()) {
         auto cs = (*out)->Close(fo.io_options, dbg);
         cs.PermitUncheckedError();
         out->reset();
-        cs = local_->DeleteFile(f, fo.io_options, dbg);
+        cs = copy->fs->DeleteFile(copy->path, fo.io_options, dbg);
         cs.PermitUncheckedError();
         return s;
       }
@@ -366,16 +410,25 @@ class TieredSstFileSystem final
   IOStatus GetFileSize(const std::string& f, const IOOptions& io,
                        uint64_t* size, IODebugContext* dbg) override {
     if (!IsSst(f)) return target()->GetFileSize(f, io, size, dbg);
+    SstOperationLocks operation({f});
     auto e = Find(f);
-    if (!e) return Unknown(f);
-    {
+    if (!e) {
+      // External SST writers may use the original Env. Ingestion starts by
+      // querying their physical size; discover only on that explicit query,
+      // without probing the original backend on normal routed reader opens.
+      auto s = target()->GetFileSize(f, io, size, dbg);
+      if (!s.ok()) return s;
+      RegisterIfAbsent(f, Remote);
+      e = Find(f);
       std::lock_guard<std::mutex> lock(e->mutex);
-      if (!e->valid) return Unknown(f);
-      if (e->size_known) {
-        *size = e->size;
-        return IOStatus::OK();
-      }
+      e->size = *size;
+      e->size_known = true;
+      ReaccountLocked(e);
+      return IOStatus::OK();
     }
+    // FileSystem callers use this to validate physical SST sizes against the
+    // MANIFEST. Returning the registered size would conceal truncation or
+    // corruption. Transfer admission still uses its separate cached Size().
     std::shared_ptr<StorageCopy> copy;
     std::shared_ptr<void> pin;
     auto s = Pin(f, &copy, &pin);
@@ -448,7 +501,19 @@ class TieredSstFileSystem final
         return IOStatus::InvalidArgument("SST link destination exists", b);
     }
     auto source = Find(a);
-    if (!source) return Unknown(a);
+    if (!source) {
+      // Export/import can supply an original-backend SST through metadata,
+      // without first querying its size through the routed filesystem.
+      uint64_t size = 0;
+      auto discovered = target()->GetFileSize(a, io, &size, dbg);
+      if (!discovered.ok()) return discovered;
+      RegisterIfAbsent(a, Remote);
+      source = Find(a);
+      std::lock_guard<std::mutex> lock(source->mutex);
+      source->size = size;
+      source->size_known = true;
+      ReaccountLocked(source);
+    }
     std::shared_ptr<StorageCopy> copy;
     std::shared_ptr<void> pin;
     auto s = Pin(a, &copy, &pin);
@@ -465,6 +530,7 @@ class TieredSstFileSystem final
     }
     {
       std::scoped_lock lock(source->mutex, dest->mutex);
+      BindScopeLocked(dest, source->budget_scope);
       dest->size = source->size;
       dest->size_known = source->size_known;
       ReaccountLocked(dest);
@@ -512,24 +578,41 @@ class TieredSstFileSystem final
       if (!s.ok()) return s;
       {
         std::unique_lock<std::shared_mutex> lock(state_->mutex);
-        state_->files.erase(a);
-        state_->files[b] = e;
+        state_->files.erase(PathKey(a));
+        state_->files[PathKey(b)] = e;
       }
       {
         std::lock_guard<std::mutex> lock(e->mutex);
-        e->name = b;
+        e->name = PathKey(b);
       }
       return Persist(e, kind, Retired(e), false, true, io, dbg);
     }
     // Metadata and directory renames retain the original backend behavior.
+    if (local_.get() == target()) {
+      auto s = target()->RenameFile(a, b, io, dbg);
+      if (s.ok()) Relocate(a, b);
+      return s;
+    }
     bool local_dir = false;
-    auto ls = local_->IsDirectory(a, io, &local_dir, dbg);
-    if (!ls.ok() && !ls.IsNotFound()) return ls;
+    auto ls = local_->FileExists(a, io, dbg);
+    if (!ls.ok() && !Missing(ls)) return ls;
+    if (ls.ok()) {
+      ls = local_->IsDirectory(a, io, &local_dir, dbg);
+      if (!ls.ok()) return ls;
+    }
     auto s = target()->RenameFile(a, b, io, dbg);
     if (!s.ok()) return s;
     if (local_dir) {
-      ls = local_->RenameFile(a, b, io, dbg);
-      if (!ls.ok() && !ls.IsNotFound()) return ls;
+      // The original backend may share its metadata namespace with local_
+      // (as OBS does). Its rename then already moved the local directory.
+      // Probe the source before attempting a second rename: POSIX rename's
+      // ENOENT is an IOError, not necessarily a typed NotFound status.
+      ls = local_->FileExists(a, io, dbg);
+      if (!ls.ok() && !Missing(ls)) return ls;
+      if (ls.ok()) {
+        ls = local_->RenameFile(a, b, io, dbg);
+        if (!ls.ok()) return ls;
+      }
       Relocate(a, b);
     }
     return s;
@@ -542,28 +625,33 @@ class TieredSstFileSystem final
     if (!s.ok()) return s;
     std::vector<std::string> remote, local;
     auto rs = target()->GetChildren(dir, io, &remote, dbg);
-    if (!rs.ok() && !rs.IsNotFound()) return rs;
+    if (!rs.ok() && !Missing(rs)) return rs;
     auto ls = local_->GetChildren(dir, io, &local, dbg);
-    if (!ls.ok() && !ls.IsNotFound()) return ls;
+    if (!ls.ok() && !Missing(ls)) return ls;
     if (!rs.ok() && !ls.ok()) return rs;
     std::set<std::string> names;
-    for (const auto& name : remote)
-      if (!Internal(name)) {
+    for (const auto& name : remote) {
+      if (Internal(name)) continue;
+      if (!IsSst(name)) {
         names.insert(name);
-        if (IsSst(name)) RegisterIfAbsent(ChildPath(dir, name), Remote);
+        continue;
       }
-    for (const auto& name : local)
-      if (!Internal(name)) {
-        if (!IsSst(name))
-          names.insert(name);
-        else {
-          auto e = Find(ChildPath(dir, name));
-          if (e) {
-            std::lock_guard<std::mutex> lock(e->mutex);
-            if (e->valid && e->current == Local) names.insert(name);
-          }
-        }
+      RegisterIfAbsent(ChildPath(dir, name), Remote);
+      auto e = Find(ChildPath(dir, name));
+      std::lock_guard<std::mutex> lock(e->mutex);
+      if (e->valid) names.insert(name);
+    }
+    // Only SST payloads belong to the optional local backend. WAL, MANIFEST,
+    // log files and other metadata always come from the original namespace.
+    // Merging local metadata would undo original-Env filters and fault hooks.
+    for (const auto& name : local) {
+      if (Internal(name) || !IsSst(name)) continue;
+      auto e = Find(ChildPath(dir, name));
+      if (e) {
+        std::lock_guard<std::mutex> lock(e->mutex);
+        if (e->valid && e->current == Local) names.insert(name);
       }
+    }
     {
       std::shared_lock<std::shared_mutex> lock(state_->mutex);
       for (const auto& pair : state_->files)
@@ -601,6 +689,9 @@ class TieredSstFileSystem final
     }
     return target()->RegisterDbPaths(paths);
   }
+  Status UnregisterDbPaths(const std::vector<std::string>& paths) override {
+    return target()->UnregisterDbPaths(paths);
+  }
   IOStatus DeleteDir(const std::string& directory, const IOOptions& io,
                      IODebugContext* dbg) override {
     const auto d = DirectoryKey(directory);
@@ -614,6 +705,8 @@ class TieredSstFileSystem final
       SstOperationLocks operation({pair.first});
       pair.second->cancelled.store(true);
       std::lock_guard<std::mutex> lock(pair.second->mutex);
+      if (pair.second->scope_bytes)
+        pair.second->scope_bytes->fetch_sub(pair.second->accounted_bytes);
       state_->local_bytes.fetch_sub(pair.second->accounted_bytes);
       state_->local_unknown.fetch_sub(pair.second->accounted_unknown);
       pair.second->accounted_bytes = pair.second->accounted_unknown = 0;
@@ -625,11 +718,11 @@ class TieredSstFileSystem final
       state_->loaded.erase(d);
     }
     auto clean = local_->DeleteFile(d + "/" + kJournal, io, dbg);
-    if (!clean.ok() && !clean.IsNotFound()) return clean;
+    if (!clean.ok() && !Missing(clean)) return clean;
     auto s = target()->DeleteDir(d, io, dbg);
     auto ls = local_->DeleteDir(d, io, dbg);
-    if (!s.ok() && !s.IsNotFound()) return s;
-    return ls.IsNotFound() ? IOStatus::OK() : ls;
+    if (!s.ok() && !Missing(s)) return s;
+    return Missing(ls) ? IOStatus::OK() : ls;
   }
   IOStatus NewDirectory(const std::string& d, const IOOptions& io,
                         std::unique_ptr<FSDirectory>* out,
@@ -712,6 +805,13 @@ class TieredSstFileSystem final
     // has already acknowledged Sync/Close; no target listing, HEAD or readback.
     s = Persist(e, destination->kind, retired, false, true, io, dbg);
     if (!s.ok()) {
+      // Sync/Close errors do not prove that the publication record is absent
+      // on disk. Recovery may select this fully acknowledged target. Keep it
+      // protected from cleanup while the in-memory route still uses source.
+      {
+        std::lock_guard<std::mutex> lock(e->mutex);
+        destination->retired.store(false, std::memory_order_release);
+      }
       Fill(e, result);
       return s;
     }
@@ -779,6 +879,24 @@ class TieredSstFileSystem final
   }
 
  private:
+  // Scope binding also accounts recovered journal entries before the first
+  // new output. The independent mutex avoids entry/routing-map lock inversion.
+  void BindScopeLocked(const std::shared_ptr<Entry>& e,
+                       const std::string& scope) {
+    if (scope.empty() || e->budget_scope == scope) return;
+    std::shared_ptr<std::atomic<uint64_t>> counter;
+    {
+      std::lock_guard<std::mutex> lock(state_->scope_mutex);
+      auto& slot = state_->scopes[scope];
+      if (!slot) slot = std::make_shared<std::atomic<uint64_t>>(0);
+      counter = slot;
+    }
+    if (e->scope_bytes)
+      e->scope_bytes->fetch_sub(e->accounted_bytes, std::memory_order_relaxed);
+    counter->fetch_add(e->accounted_bytes, std::memory_order_relaxed);
+    e->budget_scope = scope;
+    e->scope_bytes = std::move(counter);
+  }
   // Called with this entry locked. Each identity owns its accounting delta,
   // so repeated recovery/cache registration cannot double-count a file.
   void ReaccountLocked(const std::shared_ptr<Entry>& e) {
@@ -796,6 +914,14 @@ class TieredSstFileSystem final
         bytes += e->size;
       else
         ++unknown;
+    }
+    if (e->scope_bytes) {
+      if (bytes > e->accounted_bytes)
+        e->scope_bytes->fetch_add(bytes - e->accounted_bytes,
+                                  std::memory_order_relaxed);
+      else if (bytes < e->accounted_bytes)
+        e->scope_bytes->fetch_sub(e->accounted_bytes - bytes,
+                                  std::memory_order_relaxed);
     }
     if (bytes > e->accounted_bytes) {
       const auto delta = bytes - e->accounted_bytes;
@@ -821,25 +947,28 @@ class TieredSstFileSystem final
   static std::string Physical(const std::string& f, CopyKind kind) {
     return kind == Alias ? f + kAlias : f;
   }
-  static IOStatus Unknown(const std::string& f) {
-    return IOStatus::NotFound("SST placement is not registered", f);
+  static IOStatus Unknown(const std::string&) {
+    // Preserve both the logical NotFound contract and RocksDB's missing-path
+    // recovery handling (legacy .ldb fallback and corruption reporting).
+    return IOStatus::NotFound(IOStatus::kPathNotFound);
   }
   std::shared_ptr<Entry> Find(const std::string& f) {
     std::shared_lock<std::shared_mutex> lock(state_->mutex);
-    auto i = state_->files.find(f);
+    auto i = state_->files.find(PathKey(f));
     return i == state_->files.end() ? nullptr : i->second;
   }
   std::shared_ptr<Entry> Ensure(const std::string& f) {
     std::unique_lock<std::shared_mutex> lock(state_->mutex);
-    auto& e = state_->files[f];
+    const auto key = PathKey(f);
+    auto& e = state_->files[key];
     if (!e) {
       e = std::make_shared<Entry>();
-      e->name = f;
+      e->name = key;
       for (auto kind : {Remote, Local, Alias}) {
         auto c = std::make_shared<StorageCopy>();
         c->kind = kind;
         c->fs = kind == Remote ? target_ : local_;
-        c->path = Physical(f, kind);
+        c->path = Physical(key, kind);
         e->copies[kind] = c;
       }
     }
@@ -958,7 +1087,7 @@ class TieredSstFileSystem final
       }
       if (!remove) continue;
       auto s = c->fs->DeleteFile(c->path, io, dbg);
-      if (!s.ok() && !s.IsNotFound()) return s;
+      if (!s.ok() && !Missing(s)) return s;
       {
         std::lock_guard<std::mutex> lock(e->mutex);
         c->ready = c->present = false;
@@ -969,7 +1098,7 @@ class TieredSstFileSystem final
     if (!e->valid) {
       if (e->stage_ready) {
         auto s = local_->DeleteFile(e->name + kStage, io, dbg);
-        if (!s.ok() && !s.IsNotFound()) return s;
+        if (!s.ok() && !Missing(s)) return s;
         std::lock_guard<std::mutex> lock(e->mutex);
         e->stage_ready = false;
         ReaccountLocked(e);
@@ -1061,6 +1190,8 @@ class TieredSstFileSystem final
       payload.push_back(e->size_known ? 1 : 0);
       PutFixed64(&payload, e->size);
       payload.push_back(e->stage_ready ? 1 : 0);
+      if (!e->budget_scope.empty())
+        PutLengthPrefixedSlice(&payload, e->budget_scope);
     }
     std::string frame;
     PutFixed32(&frame, static_cast<uint32_t>(payload.size()));
@@ -1116,7 +1247,7 @@ class TieredSstFileSystem final
     }
     std::vector<std::string> names;
     auto s = local_->GetChildren(dir, IOOptions(), &names, nullptr);
-    if (s.IsNotFound()) return IOStatus::OK();
+    if (Missing(s)) return IOStatus::OK();
     if (!s.ok()) return s;
     if (std::find(names.begin(), names.end(), kJournal) != names.end()) {
       std::unique_ptr<FSSequentialFile> input;
@@ -1144,7 +1275,7 @@ class TieredSstFileSystem final
         if (crc32c::Value(payload.data(), payload.size()) != expected)
           return IOStatus::Corruption("SST placement metadata checksum");
         Slice name;
-        if (!GetLengthPrefixedSlice(&payload, &name) || payload.size() != 13)
+        if (!GetLengthPrefixedSlice(&payload, &name) || payload.size() < 13)
           return IOStatus::Corruption("SST placement metadata record");
         auto kind = static_cast<CopyKind>(payload[0]);
         auto retired = static_cast<unsigned char>(payload[1]);
@@ -1159,6 +1290,13 @@ class TieredSstFileSystem final
         e->size_known = payload[3] != 0;
         e->size = DecodeFixed64(payload.data() + 4);
         e->stage_ready = payload[12] != 0;
+        payload.remove_prefix(13);
+        if (!payload.empty()) {
+          Slice scope;
+          if (!GetLengthPrefixedSlice(&payload, &scope) || !payload.empty())
+            return IOStatus::Corruption("SST placement budget scope");
+          BindScopeLocked(e, scope.ToString());
+        }
         for (auto& c : e->copies) {
           c->ready = e->valid && c->kind == kind;
           c->present = c->ready || (retired & (1U << c->kind));
@@ -1185,10 +1323,19 @@ class TieredSstFileSystem final
         if (Parent(pair.first) == dir && Retired(pair.second))
           cleanup.push_back(pair.second);
     }
-    for (const auto& entry : cleanup) Schedule(entry);
+    // Finish replay cleanup while the caller's backend Env is still alive.
+    // A background job retaining only this filesystem would not own legacy
+    // Env adapters' raw target pointer after DB shutdown.
+    for (const auto& entry : cleanup) {
+      SstOperationLocks file_operation({entry->name});
+      auto clean = Clean(entry, IOOptions(), nullptr);
+      clean.PermitUncheckedError();  // Durable debt can be retried explicitly.
+    }
     return IOStatus::OK();
   }
-  void Relocate(const std::string& a, const std::string& b) {
+  void Relocate(const std::string& source, const std::string& destination) {
+    const auto a = DirectoryKey(source);
+    const auto b = DirectoryKey(destination);
     std::unique_lock<std::shared_mutex> lock(state_->mutex);
     std::vector<std::pair<std::string, std::shared_ptr<Entry>>> moved;
     for (auto i = state_->files.begin(); i != state_->files.end();)
@@ -1210,8 +1357,7 @@ class TieredSstFileSystem final
       state_->journals[b] = j->second;
       state_->journals.erase(j);
     }
-    state_->loaded.erase(a);
-    state_->loaded.insert(b);
+    if (state_->loaded.erase(a)) state_->loaded.insert(b);
   }
   std::shared_ptr<FileSystem> local_;
   std::shared_ptr<RoutingState> state_;
@@ -1267,12 +1413,13 @@ IOStatus RetrySstTransferCleanup(FileSystem* fs, const std::string& f,
   return routed ? routed->Retry(f, out) : Unsupported();
 }
 IOStatus RegisterSstFilePlacement(FileSystem* fs, const std::string& f,
-                                  SstFilePlacement placement, uint64_t size) {
+                                  SstFilePlacement placement, uint64_t size,
+                                  const std::string& scope) {
   auto* routed = Routed(fs);
   if (!routed)
     return placement == SstFilePlacement::kLocal ? Unsupported()
                                                  : IOStatus::OK();
-  return routed->Register(f, placement, size);
+  return routed->Register(f, placement, size, scope);
 }
 IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& f,
                              SstFilePlacement* placement) {

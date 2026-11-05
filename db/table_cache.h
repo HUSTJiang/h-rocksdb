@@ -54,9 +54,13 @@ class TableCache {
              const FileOptions* storage_options, Cache* cache,
              BlockCacheTracer* const block_cache_tracer,
              const std::shared_ptr<IOTracer>& io_tracer,
-             const std::string& db_session_id);
+             const std::string& db_session_id,
+             const std::string& sst_local_storage_scope = "");
   ~TableCache();
   Status RegisterFilePlacement(const FileMetaData& file_meta);
+  const std::string& SstLocalStorageScope() const {
+    return sst_local_storage_scope_;
+  }
 
   // Cache interface for table cache
   using CacheInterface =
@@ -269,6 +273,7 @@ class TableCache {
   Striped<port::Mutex, Slice> loader_mutex_;
   std::shared_ptr<IOTracer> io_tracer_;
   std::string db_session_id_;
+  const std::string sst_local_storage_scope_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

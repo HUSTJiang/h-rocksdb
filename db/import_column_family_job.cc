@@ -216,15 +216,15 @@ Status ImportColumnFamilyJob::GetIngestedFileInfo(
     IngestedFileInfo* file_to_import) {
   file_to_import->external_file_path = external_file;
   Status status;
-  if (file_meta.size > 0) {
-    file_to_import->file_size = file_meta.size;
-  } else {
-    // Get external file size
-    status = fs_->GetFileSize(external_file, IOOptions(),
-                              &file_to_import->file_size, nullptr);
-    if (!status.ok()) {
-      return status;
-    }
+  // Validate the physical source even when export metadata supplies its size.
+  // This also discovers original-backend files in the routed namespace before
+  // constructing a reader; ordinary SST reader opens do not probe backends.
+  status = fs_->GetFileSize(external_file, IOOptions(),
+                            &file_to_import->file_size, nullptr);
+  if (!status.ok()) return status;
+  if (file_meta.size > 0 && file_meta.size != file_to_import->file_size) {
+    return Status::Corruption("Imported SST size differs from export metadata",
+                              external_file);
   }
   // Assign FD with number
   file_to_import->fd =

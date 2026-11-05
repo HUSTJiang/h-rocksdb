@@ -3228,8 +3228,6 @@ Status DBImpl::CreateColumnFamilyImpl(const ColumnFamilyOptions& cf_options,
   ColumnFamilyOptions effective_options = cf_options;
   if (column_family_name == "delta" &&
       !db_options.enable_delta_cf_acceleration) {
-    effective_options.sst_local_storage = false;
-    effective_options.sst_local_storage_budget = 0;
     effective_options.enable_delta_local_lifecycle = false;
     effective_options.memtable_factory = std::make_shared<SkipListFactory>();
   }

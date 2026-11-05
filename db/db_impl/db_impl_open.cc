@@ -49,12 +49,27 @@ DBOptions SanitizeOptions(const std::string& dbname, const DBOptions& src,
     result.env = Env::Default();
   }
 
+  // Only wrap the caller's filesystem when SST routing is explicitly enabled.
   if (result.enable_sst_tiering &&
       std::string(result.env->GetFileSystem()->Name()) != "TieredSstFileSystem") {
-    auto fs = NewTieredSstFileSystem(
-        result.env->GetFileSystem(), result.sst_local_file_system
-                                         ? result.sst_local_file_system
-                                         : FileSystem::Default());
+    const auto& original_fs = result.env->GetFileSystem();
+    // In-memory and remapped filesystems own isolated namespaces. Preserve
+    // those namespaces unless the caller explicitly supplies a second backend;
+    // never mix host disk files into them through the default local backend.
+    auto local_fs = result.sst_local_file_system;
+    if (!local_fs) {
+      bool isolated = false;
+      for (const Customizable* backend = original_fs.get(); backend;
+           backend = backend->Inner()) {
+        isolated |= backend->IsInstanceOf("MemoryFileSystem") ||
+                    backend->IsInstanceOf("RemapFileSystem");
+      }
+      for (const Customizable* env = result.env; env; env = env->Inner()) {
+        isolated |= env->IsInstanceOf("MockEnv");
+      }
+      local_fs = isolated ? original_fs : FileSystem::Default();
+    }
+    auto fs = NewTieredSstFileSystem(original_fs, local_fs);
     result.sst_tiering_env_guard =
         std::make_shared<CompositeEnvWrapper>(result.env, fs);
     result.env = result.sst_tiering_env_guard.get();
@@ -235,8 +250,6 @@ Status ValidateOptionsByTable(
   for (const auto& cf : column_families) {
     ColumnFamilyOptions options = cf.options;
     if (cf.name == "delta" && !db_opts.enable_delta_cf_acceleration) {
-      options.sst_local_storage = false;
-      options.sst_local_storage_budget = 0;
       options.enable_delta_local_lifecycle = false;
       options.memtable_factory = std::make_shared<SkipListFactory>();
     }
@@ -295,8 +308,6 @@ Status DBImpl::ValidateOptions(
     }
     ColumnFamilyOptions effective_options = cfd.options;
     if (cfd.name == "delta" && !db_options.enable_delta_cf_acceleration) {
-      effective_options.sst_local_storage = false;
-      effective_options.sst_local_storage_budget = 0;
       effective_options.enable_delta_local_lifecycle = false;
       effective_options.memtable_factory = std::make_shared<SkipListFactory>();
     }

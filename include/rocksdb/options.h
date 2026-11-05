@@ -1497,7 +1497,8 @@ struct DBOptions {
   // Keep enabled when reopening a database containing local SSTs, even
   // after sst_local_storage is disabled for subsequent outputs.
   bool enable_sst_tiering = false;
-  // nullptr selects FileSystem::Default(); injectable for local testing.
+  // nullptr selects FileSystem::Default(), or the same in-memory filesystem
+  // for an in-memory/remapped namespace. An explicit backend takes precedence.
   std::shared_ptr<FileSystem> sst_local_file_system;
   // Internal ownership of the DB-private Env; not a serialized option.
   std::shared_ptr<Env> sst_tiering_env_guard;

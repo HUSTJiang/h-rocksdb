@@ -86,9 +86,11 @@ void AutoRollLogger::RollLogFile() {
   // This function is called when log is rotating. Two rotations
   // can happen quickly (NowMicro returns same value). To not overwrite
   // previous log file we increment by one micro second and try again.
+  uint64_t now = clock_->NowMicros();
+  std::string old_fname;
   do {
-    log_fname_ = InfoLogFileName(dbname_, db_absolute_path_, db_log_dir_);
-  } while (fs_->FileExists(log_fname_, io_options_, &io_context_).ok());
+    old_fname = OldInfoLogFileName(dbname_, now++, db_absolute_path_, db_log_dir_);
+  } while (fs_->FileExists(old_fname, io_options_, &io_context_).ok());
   // Wait for logger_ reference count to turn to 1 as it might be pinned by
   // Flush. Pinned Logger can't be closed till Flush is completed on that
   // Logger.
@@ -101,6 +103,8 @@ void AutoRollLogger::RollLogFile() {
   if (logger_) {
     logger_->Close().PermitUncheckedError();
   }
+  const auto s = fs_->RenameFile(log_fname_, old_fname, io_options_, &io_context_);
+  if (s.ok()) old_log_files_.push(old_fname);
 }
 
 void AutoRollLogger::GetExistingFiles() {
@@ -194,11 +198,6 @@ void AutoRollLogger::Logv(const char* format, va_list ap) {
     if ((kLogFileTimeToRoll > 0 && LogExpired()) ||
         (kMaxLogFileSize > 0 && logger_->GetLogFileSize() >= kMaxLogFileSize)) {
       RollLogFile();
-      status_ = fs_->CreateDirIfMissing(db_log_dir_, IOOptions(), &io_context_);
-      if (!status_.ok()) {
-        return;
-      }
-
       Status s = ResetLogger();
       Status s2 = TrimOldLogFiles();
 

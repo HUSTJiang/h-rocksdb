@@ -1820,9 +1820,13 @@ Status CompactionJob::OpenCompactionOutputFile(SubcompactionState* sub_compact,
             ? SstFilePlacement::kLocal
             : SstFilePlacement::kRemote;
     fo_copy.sst_local_storage_budget =
-        sub_compact->compaction->mutable_cf_options()->sst_local_storage_budget;
+        sub_compact->compaction->mutable_cf_options()->sst_local_storage
+            ? sub_compact->compaction->mutable_cf_options()
+                  ->sst_local_storage_budget
+            : 0;
   }
 
+  fo_copy.sst_local_storage_scope = cfd->table_cache()->SstLocalStorageScope();
   Status s;
   IOStatus io_s = NewWritableFile(fs_.get(), fname, &writable_file, fo_copy);
   if (io_s.ok() && fo_copy.sst_local_storage_budget != 0) {

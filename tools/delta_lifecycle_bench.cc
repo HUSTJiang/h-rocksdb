@@ -138,6 +138,7 @@ class Simulation {
     options.target_file_size_base = 1U << 20;
     ColumnFamilyOptions ordinary(options), delta(options);
     delta.enable_delta_local_lifecycle = profile;
+    delta.sst_local_storage = profile;
     delta.sst_local_storage_budget = budget;
     delta.cf_paths = {{path_ + "/delta", 0}};
     TransactionDBOptions txn;

@@ -202,13 +202,11 @@ InfoLogPrefix::InfoLogPrefix(bool has_log_dir,
 std::string InfoLogFileName(const std::string& dbname,
                             const std::string& db_path,
                             const std::string& log_dir) {
-  std::string result = TimeToInfoLogFormat(time(nullptr));         
   if (log_dir.empty()) {
-    return dbname + "/rocksdb-" + result + ".log";
+    return dbname + "/LOG";
   }
-
   InfoLogPrefix info_log_prefix(true, db_path);
-  return log_dir + "/rocksdb-" + result + ".log";
+  return log_dir + "/" + info_log_prefix.buf;
 }
 
 // Return the name of the old info log file for "dbname".

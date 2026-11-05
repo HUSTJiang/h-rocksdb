@@ -102,7 +102,9 @@ void DBSecondaryTestBase::CheckFileTypeCounts(const std::string& dir,
                                               int expected_sst,
                                               int expected_manifest) const {
   std::vector<std::string> filenames;
-  ASSERT_OK(env_->GetChildren(dir, &filenames));
+  // Count published SST identities; the routing layer may retain an obsolete
+  // physical copy while a secondary reader still pins it.
+  ASSERT_OK(db_secondary_->GetEnv()->GetChildren(dir, &filenames));
 
   int log_cnt = 0, sst_cnt = 0, manifest_cnt = 0;
   for (auto file : filenames) {

@@ -1591,13 +1591,14 @@ class VersionSet {
   // Protected by DB mutex.
   WalSet wals_;
 
+  // ColumnFamilySet holds a reference to this ID, including during recovery.
+  std::string db_id_;
   std::unique_ptr<ColumnFamilySet> column_family_set_;
   Cache* table_cache_;
   Env* const env_;
   FileSystemPtr const fs_;
   SystemClock* const clock_;
   const std::string dbname_;
-  std::string db_id_;
   const ImmutableDBOptions* const db_options_;
   std::atomic<uint64_t> next_file_number_;
   // Any WAL number smaller than this should be ignored during recovery,

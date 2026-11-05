@@ -271,9 +271,10 @@ TEST_F(DeleteFileTest, BackgroundPurgeIteratorTest) {
 TEST_F(DeleteFileTest, PurgeDuringOpen) {
   Options options = CurrentOptions();
   CheckFileTypeCounts(dbname_, -1, 0, -1);
+  auto routed_options = db_->GetOptions();
   Close();
   std::unique_ptr<WritableFile> file;
-  ASSERT_OK(options.env->NewWritableFile(dbname_ + "/000002.sst", &file,
+  ASSERT_OK(routed_options.env->NewWritableFile(dbname_ + "/000002.sst", &file,
                                          EnvOptions()));
   ASSERT_OK(file->Close());
   CheckFileTypeCounts(dbname_, -1, 1, -1);
@@ -286,7 +287,7 @@ TEST_F(DeleteFileTest, PurgeDuringOpen) {
   // test background purge
   options.avoid_unnecessary_blocking_io = true;
   options.create_if_missing = false;
-  ASSERT_OK(options.env->NewWritableFile(dbname_ + "/000002.sst", &file,
+  ASSERT_OK(routed_options.env->NewWritableFile(dbname_ + "/000002.sst", &file,
                                          EnvOptions()));
   ASSERT_OK(file->Close());
   CheckFileTypeCounts(dbname_, -1, 1, -1);

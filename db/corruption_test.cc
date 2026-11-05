@@ -533,10 +533,11 @@ TEST_F(CorruptionTest, TableFileFooterMagic) {
   // Corrupt the whole footer
   Corrupt(kTableFile, -100, 100);
   Status s = TryReopen();
-  ASSERT_TRUE(s.IsCorruption());
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
   // Contains useful message, and magic number should be the first thing
   // reported as corrupt.
-  ASSERT_TRUE(s.ToString().find("magic number") != std::string::npos);
+  ASSERT_TRUE(s.ToString().find("magic number") != std::string::npos)
+      << s.ToString();
   // with file name
   ASSERT_TRUE(s.ToString().find(".sst") != std::string::npos);
 }
@@ -549,7 +550,7 @@ TEST_F(CorruptionTest, TableFileFooterNotMagic) {
   // Corrupt footer except magic number
   Corrupt(kTableFile, -100, 92);
   Status s = TryReopen();
-  ASSERT_TRUE(s.IsCorruption());
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
   // The next thing checked after magic number is format_version
   ASSERT_TRUE(s.ToString().find("format_version") != std::string::npos);
   // with file name
@@ -586,7 +587,7 @@ TEST_F(CorruptionTest, TableFileWrongSize) {
   // But reports the issue with paranoid checks
   options_.paranoid_checks = true;
   Status s = TryReopen();
-  ASSERT_TRUE(s.IsCorruption());
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
   ASSERT_TRUE(s.ToString().find("file size mismatch") != std::string::npos);
 
   // ********************************************
@@ -599,7 +600,7 @@ TEST_F(CorruptionTest, TableFileWrongSize) {
     // Reported well with paranoid checks
     options_.paranoid_checks = true;
     s = TryReopen();
-    ASSERT_TRUE(s.IsCorruption());
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
     ASSERT_TRUE(s.ToString().find("file size mismatch") != std::string::npos);
 
     // Without paranoid checks, not reported until read
@@ -796,11 +797,11 @@ TEST_F(CorruptionTest, FileSystemStateCorrupted) {
       ASSERT_OK(file->Append(Slice("corrupted sst")));
       file.reset();
       Status x = TryReopen(&options);
-      ASSERT_TRUE(x.IsCorruption());
+      ASSERT_TRUE(x.IsCorruption()) << x.ToString();
     } else {  // delete the file
       ASSERT_OK(env_->DeleteFile(filename));
       Status x = TryReopen(&options);
-      ASSERT_TRUE(x.IsCorruption());
+      ASSERT_TRUE(x.IsCorruption()) << x.ToString();
     }
 
     ASSERT_OK(DestroyDB(dbname_, options_));
@@ -1010,7 +1011,7 @@ TEST_F(CorruptionTest, LogCorruptionErrorsInCompactionIterator) {
   Status s =
       dbi->CompactRange(cro, dbi->DefaultColumnFamily(), nullptr, nullptr);
   ASSERT_NOK(s);
-  ASSERT_TRUE(s.IsCorruption());
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
 }
 
 TEST_F(CorruptionTest, CompactionKeyOrderCheck) {

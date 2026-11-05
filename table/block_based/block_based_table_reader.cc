@@ -1409,6 +1409,15 @@ Status BlockBasedTable::Open(
                            prefetch_buffer.get(), file_size, &footer,
                            0 /* select reader by actual magic */);
   }
+  // Decode records the magic before decoding the format version. Diagnose
+  // an unknown magic first even when corruption also damaged that version.
+  const auto decoded_magic = footer.table_magic_number();
+  if (decoded_magic != Footer::kNullTableMagicNumber &&
+      decoded_magic != kBlockBasedTableMagicNumber &&
+      decoded_magic != kDeltaCuConsumeTableMagicNumber) {
+    return Status::Corruption("Bad block-based table magic number in " +
+                              file->file_name());
+  }
   if (!s.ok()) {
     return s;
   }

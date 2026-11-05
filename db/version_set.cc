@@ -4921,10 +4921,11 @@ VersionSet::VersionSet(const std::string& dbname,
                        const std::shared_ptr<IOTracer>& io_tracer,
                        const std::string& db_id,
                        const std::string& db_session_id)
-    : column_family_set_(new ColumnFamilySet(
+    : db_id_(db_id),
+      column_family_set_(new ColumnFamilySet(
           dbname, _db_options, storage_options, table_cache,
           write_buffer_manager, write_controller, block_cache_tracer, io_tracer,
-          db_id, db_session_id)),
+          db_id_, db_session_id)),
       table_cache_(table_cache),
       env_(_db_options->env),
       fs_(_db_options->fs, io_tracer),

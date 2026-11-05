@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "rocksdb/cache.h"
@@ -248,24 +249,30 @@ enum class PrepopulateBlobCache : uint8_t {
   kFlushOnly = 0x1,  // Prepopulate blobs during flush only
 };
 
+// Suggested capacities for configuring the ingestion CFs. These constants
+// do not select a policy by name; assign them to the corresponding CF options.
+constexpr uint64_t kDefaultDeltaSstLocalStorageBudget = uint64_t{20} << 30;
+constexpr uint64_t kDefaultIndexSstLocalStorageBudget = uint64_t{20} << 30;
+constexpr uint64_t kDefaultCudescSstLocalStorageBudget = uint64_t{10} << 30;
+
 struct AdvancedColumnFamilyOptions {
-  // Placement for newly built SSTs when enable_sst_tiering is enabled.
+  // Placement for newly built SSTs of this column family.
   // false preserves the original (e.g. OBS) backend. Does not move existing
-  // SSTs. Dynamically changeable through SetOptions.
+  // SSTs. Requires enable_sst_tiering or an explicitly routed Env.
+  // Dynamically changeable through SetOptions.
   bool sst_local_storage = false;
+  // Admission threshold for this CF, across all its SST paths. Zero is
+  // unlimited; every other value is a literal byte limit, independent of name.
+  // New SSTs go local while actual local bytes are below the threshold, and
+  // otherwise use the original backend. In-flight outputs may exceed it.
+  // Reader-pinned obsolete copies count until physical deletion succeeds.
+  // Mutable through SetOptions; does not migrate existing SSTs.
+  uint64_t sst_local_storage_budget = 0;
   // For the CF named "delta", DBOptions::enable_delta_cf_acceleration
-  // selects lifecycle optimizations, overriding this field. Local SST
-  // placement also requires an explicitly configured tiered filesystem.
+  // selects lifecycle optimizations independently of SST placement and
+  // sst_local_storage_budget. SST routing must be explicitly enabled.
   // Does not change transaction/snapshot/flush contracts.
   bool enable_delta_local_lifecycle = false;
-  // Local SST admission threshold across registered paths of this routing
-  // domain. Zero is unlimited. If actual known local SST bytes are below it,
-  // a new output may go local; otherwise it goes to the original backend.
-  // No output-size estimate or reservation. In-flight outputs may exceed the
-  // threshold (one SST for serial output, several with concurrent jobs).
-  // Counts obsolete reader-pinned copies until physical deletion succeeds.
-  // Dynamically changeable; no automatic copying of existing files.
-  uint64_t sst_local_storage_budget = 0;
   // The maximum number of write buffers that are built up in memory.
   // The default and the minimum number is 2, so that when 1 write buffer
   // is being flushed to storage, new writes can continue to the other

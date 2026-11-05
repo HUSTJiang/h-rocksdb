@@ -517,6 +517,26 @@ TEST_F(DeltaCuRepTest, InlineCuEntriesMergeWithPagesAcrossSeeks) {
   ASSERT_EQ(0, cmp_(entries[1], i->key()));
 }
 
+TEST_F(DeltaCuRepTest, InlineOrderingKeepsDuplicateAndVersionChecks) {
+  std::vector<const char*> entries;
+  // Tail must follow sorted order, not insertion order.
+  for (uint32_t offset : {30U, 10U, 40U, 20U})
+    entries.push_back(Add(25, offset, 1, 7));
+  entries.push_back(Add(25, 80, 1, 8));
+  for (uint32_t offset : {10U, 20U, 30U, 40U, 80U})
+    Add(25, offset, 1, offset == 80 ? 8 : 7, kTypeValue, 200, false);
+  // Different sequences/events remain distinct. The memtable comparator
+  // deliberately ignores type for an otherwise identical key/sequence.
+  entries.push_back(Add(25, 40, 1, 9));
+  entries.push_back(Add(25, 40, 2, 9));
+  Add(25, 40, 1, 7, kTypeDeletion, 0, false);
+  entries.push_back(Add(25, 40, 1, 11, kTypeDeletion));
+  Add(25, 40, 1, 11, kTypeDeletion, 0, false);
+  entries.push_back(Add(25, 100, 1, 10, kTypeDeletion));
+  entries.push_back(Add(25, 100, 1, 9));
+  CheckOrder(entries);
+}
+
 TEST_F(DeltaCuRepTest, SixteenthBitSlabBoundaryPromotesBeforeReferenceWrap) {
   std::vector<const char*> entries;
   for (uint32_t row = 0; row < 128; ++row)
@@ -2426,12 +2446,13 @@ TEST_F(DeltaCuRepTest, ConsumePendingBytesParticipateInFileSizeEstimate) {
   auto table = *options.table_factory->GetOptions<BlockBasedTableOptions>();
   IntTblPropCollectorFactories collectors;
   const std::string cf_name = "delta";
+  const CompressionOptions compression_options;
   for (bool fragmented : {false, true}) {
     auto sink = std::make_unique<test::StringSink>();
     WritableFileWriter writer(std::move(sink), "", FileOptions());
     TableBuilderOptions build_options(
         immutable, mutable_options, cmp_.comparator, &collectors,
-        kNoCompression, CompressionOptions(), 0, cf_name, 0);
+        kNoCompression, compression_options, 0, cf_name, 0);
     std::unique_ptr<TableBuilder> builder(
         NewDeltaCuTableBuilder(table, build_options, &writer));
     DeltaCuConsume reference;

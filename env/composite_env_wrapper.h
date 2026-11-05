@@ -318,27 +318,33 @@ class CompositeEnvWrapper : public CompositeEnv {
   // Initialize a CompositeEnvWrapper that delegates all thread/time related
   // calls to env, and all file operations to fs
   explicit CompositeEnvWrapper(Env* env)
-      : CompositeEnvWrapper(env, env->GetFileSystem(), env->GetSystemClock(),
-                            env->GetThreadSystem()) {}
+      : CompositeEnvWrapper(env, (env ? env : Env::Default())->GetFileSystem(),
+                            (env ? env : Env::Default())->GetSystemClock(),
+                            (env ? env : Env::Default())->GetThreadSystem()) {}
   explicit CompositeEnvWrapper(Env* env, const std::shared_ptr<FileSystem>& fs)
-      : CompositeEnvWrapper(env, fs, env->GetSystemClock(),
-                            env->GetThreadSystem()) {}
+      : CompositeEnvWrapper(env, fs,
+                            (env ? env : Env::Default())->GetSystemClock(),
+                            (env ? env : Env::Default())->GetThreadSystem()) {}
 
   explicit CompositeEnvWrapper(Env* env, const std::shared_ptr<SystemClock>& sc)
-      : CompositeEnvWrapper(env, env->GetFileSystem(), sc,
-                            env->GetThreadSystem()) {}
+      : CompositeEnvWrapper(env, (env ? env : Env::Default())->GetFileSystem(),
+                            sc,
+                            (env ? env : Env::Default())->GetThreadSystem()) {}
 
   explicit CompositeEnvWrapper(Env* env, const std::shared_ptr<FileSystem>& fs,
                                const std::shared_ptr<SystemClock>& sc)
-      : CompositeEnvWrapper(env, fs, sc, env->GetThreadSystem()) {}
+      : CompositeEnvWrapper(env, fs, sc,
+                            (env ? env : Env::Default())->GetThreadSystem()) {}
 
   explicit CompositeEnvWrapper(Env* env, const std::shared_ptr<FileSystem>& fs,
                                const std::shared_ptr<ThreadSystem>& ts)
-      : CompositeEnvWrapper(env, fs, env->GetSystemClock(), ts) {}
+      : CompositeEnvWrapper(
+            env, fs, (env ? env : Env::Default())->GetSystemClock(), ts) {}
 
   explicit CompositeEnvWrapper(Env* env,
                                const std::shared_ptr<ThreadSystem>& ts)
-      : CompositeEnvWrapper(env, env->GetFileSystem(), env->GetSystemClock(),
+      : CompositeEnvWrapper(env, (env ? env : Env::Default())->GetFileSystem(),
+                            (env ? env : Env::Default())->GetSystemClock(),
                             ts) {}
 
   explicit CompositeEnvWrapper(Env* env, const std::shared_ptr<FileSystem>& fs,
@@ -347,26 +353,33 @@ class CompositeEnvWrapper : public CompositeEnv {
 
   explicit CompositeEnvWrapper(const std::shared_ptr<Env>& env,
                                const std::shared_ptr<FileSystem>& fs)
-      : CompositeEnvWrapper(env, fs, env->GetSystemClock()) {}
+      : CompositeEnvWrapper(
+            env, fs, (env ? env.get() : Env::Default())->GetSystemClock()) {}
 
   explicit CompositeEnvWrapper(const std::shared_ptr<Env>& env,
                                const std::shared_ptr<SystemClock>& sc)
-      : CompositeEnvWrapper(env, env->GetFileSystem(), sc) {}
+      : CompositeEnvWrapper(
+            env, (env ? env.get() : Env::Default())->GetFileSystem(), sc) {}
 
   explicit CompositeEnvWrapper(const std::shared_ptr<Env>& env,
                                const std::shared_ptr<FileSystem>& fs,
                                const std::shared_ptr<ThreadSystem>& ts)
-      : CompositeEnvWrapper(env, fs, env->GetSystemClock(), ts) {}
+      : CompositeEnvWrapper(
+            env, fs, (env ? env.get() : Env::Default())->GetSystemClock(), ts) {
+  }
 
   explicit CompositeEnvWrapper(const std::shared_ptr<Env>& env,
                                const std::shared_ptr<ThreadSystem>& ts)
-      : CompositeEnvWrapper(env, env->GetFileSystem(), env->GetSystemClock(),
-                            ts) {}
+      : CompositeEnvWrapper(
+            env, (env ? env.get() : Env::Default())->GetFileSystem(),
+            (env ? env.get() : Env::Default())->GetSystemClock(), ts) {}
 
   explicit CompositeEnvWrapper(const std::shared_ptr<Env>& env,
                                const std::shared_ptr<FileSystem>& fs,
                                const std::shared_ptr<SystemClock>& sc)
-      : CompositeEnvWrapper(env, fs, sc, env->GetThreadSystem()) {}
+      : CompositeEnvWrapper(
+            env, fs, sc,
+            (env ? env.get() : Env::Default())->GetThreadSystem()) {}
 
   explicit CompositeEnvWrapper(const std::shared_ptr<Env>& env,
                                const std::shared_ptr<FileSystem>& fs,

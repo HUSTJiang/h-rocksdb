@@ -2495,15 +2495,6 @@ class MemTableInserter : public WriteBatch::Handler {
       } else if (ret_status.ok()) {
         AdvanceSkippedSequence(column_family_id, key);
       }
-      ROCKS_LOG_INFO(
-          db_->immutable_db_options().info_log,
-          "PutCFImpl: skip cf=%u seq=%" PRIu64 " type=%d key=%s mem_id=%" PRIu64
-          " mem_log_number=%" PRIu64 " mem_next_log=%" PRIu64
-          " recovering_log=%" PRIu64,
-          column_family_id, sequence_, static_cast<int>(value_type),
-          key.ToString(true).c_str(), cf_mems_->GetMemTable()->GetID(),
-          cf_mems_->GetLogNumber(), cf_mems_->GetMemTable()->GetNextLogNumber(),
-          recovering_log_number_);
       return ret_status;
     }
     assert(ret_status.ok());

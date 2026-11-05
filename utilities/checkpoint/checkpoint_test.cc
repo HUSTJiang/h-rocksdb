@@ -373,7 +373,8 @@ TEST_F(CheckpointTest, ExportColumnFamilyWithLinks) {
                                    int num_files_expected) {
     ASSERT_EQ(metadata.files.size(), num_files_expected);
     std::vector<std::string> subchildren;
-    ASSERT_OK(env_->GetChildren(export_path_, &subchildren));
+    // Placement metadata is private to the routed filesystem namespace.
+    ASSERT_OK(db_->GetEnv()->GetChildren(export_path_, &subchildren));
     ASSERT_EQ(subchildren.size(), num_files_expected);
   };
 

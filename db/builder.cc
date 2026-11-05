@@ -397,7 +397,13 @@ Status BuildTable(
                                                 ? SstFilePlacement::kLocal
                                                 : SstFilePlacement::kRemote;
         output_options.sst_local_storage_budget =
-            tboptions.moptions.sst_local_storage_budget;
+            tboptions.moptions.sst_local_storage
+                ? tboptions.moptions.sst_local_storage_budget
+                : 0;
+      }
+      if (table_cache) {
+        output_options.sst_local_storage_scope =
+            table_cache->SstLocalStorageScope();
       }
       IOStatus io_s = NewWritableFile(fs, fname, &file, output_options);
       meta->sst_file_placement = output_options.sst_file_placement;

@@ -2,6 +2,9 @@
 #include "rocksdb/utilities/tiered_sst_file_system.h"
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <cerrno>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -17,6 +20,7 @@
 
 #ifndef OS_WIN
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -145,6 +149,12 @@ class TestBackend : public FileSystemWrapper {
         return IOStatus::IOError("injected close acknowledgement failure");
       return s;
     }
+    IOStatus Sync(const IOOptions& io, IODebugContext* dbg) override {
+      auto s = target()->Sync(io, dbg);
+      if (s.ok() && journal_ && owner_->fail_next_journal_sync.exchange(false))
+        return IOStatus::IOError("injected journal sync acknowledgement failure");
+      return s;
+    }
 
    private:
     TestBackend* owner_;
@@ -211,6 +221,7 @@ class TestBackend : public FileSystemWrapper {
   }
   IOStatus DeleteFile(const std::string& f, const IOOptions& opts,
                       IODebugContext* dbg) override {
+    if (IsTable(f) && on_before_payload_delete) on_before_payload_delete();
     if (fail_delete) return IOStatus::IOError("injected source delete failure");
     if (IsTable(f)) ++deletes;
     auto s = target()->DeleteFile(f, opts, dbg);
@@ -243,13 +254,15 @@ class TestBackend : public FileSystemWrapper {
   std::atomic<unsigned> exists_queries{0}, size_queries{0}, list_queries{0};
   std::atomic<unsigned> state_directory_opens{0};
   std::atomic<bool> fail_next_state_directory_sync{false};
+  std::atomic<bool> fail_next_journal_sync{false};
   std::atomic<unsigned> state_directory_sync_failures{0},
       state_directory_sync_attempts{0};
   bool fail_marker = false, fail_read = false, fail_marker_lookup = false;
   bool fail_append = false, fail_publish = false, fail_close = false,
        fail_delete = false;
   std::shared_ptr<FileSystem> delete_local_copy;
-  std::function<void()> on_sst_read, on_payload_close, on_payload_delete;
+  std::function<void()> on_sst_read, on_payload_close, on_payload_delete,
+      on_before_payload_delete;
 };
 }  // namespace
 
@@ -278,6 +291,7 @@ class TieredSstTest : public testing::Test {
     ASSERT_OK(fs_->CreateDirIfMissing("/db/delta", IOOptions(), nullptr));
     remote_env_ = NewCompositeEnv(remote_);
     options_.env = remote_env_.get();
+
     options_.enable_sst_tiering = true;
     options_.sst_local_file_system = local_;
     options_.create_if_missing = true;
@@ -295,10 +309,11 @@ class TieredSstTest : public testing::Test {
     remote_->fail_append = remote_->fail_publish = false;
     remote_->on_sst_read = remote_->on_payload_close = nullptr;
     remote_->on_payload_delete = local_->on_payload_delete = nullptr;
+    remote_->on_before_payload_delete = local_->on_before_payload_delete = nullptr;
     remote_->fail_delete = local_->fail_delete = false;
     remote_->fail_close = local_->fail_close = false;
     remote_->delete_local_copy.reset();
-    db_.reset();
+    CloseBudgetDb();
     // Only directories created by this fixture; never use a remote backend.
     auto env = NewCompositeEnv(fs_);
     Options cleanup;
@@ -325,6 +340,34 @@ class TieredSstTest : public testing::Test {
     DB* raw = nullptr;
     ASSERT_OK(DB::Open(options_, "/db", &raw));
     db_.reset(raw);
+  }
+  void ColdReloadRoutes() {
+    fs_.reset();
+    local_ = std::make_shared<TestBackend>(local_->backend());
+    remote_ = std::make_shared<TestBackend>(remote_->backend());
+    remote_env_ = NewCompositeEnv(remote_);
+    options_.env = remote_env_.get();
+    options_.sst_local_file_system = local_;
+    fs_ = NewTieredSstFileSystem(remote_, local_);
+    ASSERT_OK(fs_->CreateDirIfMissing("/db", IOOptions(), nullptr));
+    ASSERT_OK(fs_->CreateDirIfMissing("/db/delta", IOOptions(), nullptr));
+  }
+  void CloseBudgetDb() {
+    for (auto* handle : budget_handles_) delete handle;
+    budget_handles_.clear();
+    budget_cf_ = nullptr;
+    db_.reset();
+  }
+  void OpenBudgetDb() {
+    CloseBudgetDb();
+    options_.create_missing_column_families = true;
+    const std::vector<ColumnFamilyDescriptor> cfs{
+        {kDefaultColumnFamilyName, ColumnFamilyOptions(options_)},
+        {"index", ColumnFamilyOptions(options_)}};
+    DB* raw = nullptr;
+    ASSERT_OK(DB::Open(options_, "/db", cfs, &budget_handles_, &raw));
+    db_.reset(raw);
+    budget_cf_ = budget_handles_[1];
   }
   void PutFile(const std::string& name, SstFilePlacement placement,
                const std::string& value) {
@@ -371,6 +414,8 @@ class TieredSstTest : public testing::Test {
   std::unique_ptr<Env> remote_env_;
   Options options_;
   std::unique_ptr<DB> db_;
+  std::vector<ColumnFamilyHandle*> budget_handles_;
+  ColumnFamilyHandle* budget_cf_ = nullptr;
 };
 
 TEST_F(TieredSstTest, ExplicitFilesReadWithoutLocationParameterAndReopen) {
@@ -504,6 +549,135 @@ TEST_F(TieredSstTest, ExistingImmutableIdentityCannotBeOverwritten) {
       fs_->NewWritableFile(f, options, &out, nullptr).IsInvalidArgument());
   ASSERT_EQ(ReadFile(f), "existing-data");
   ASSERT_EQ(local_->writes, 0U);
+}
+
+TEST_F(TieredSstTest, EveryCfDefaultsToOriginalBackendWithAccelerationOnOrOff) {
+  ASSERT_FALSE(ColumnFamilyOptions().sst_local_storage);
+  for (bool accelerated : {false, true}) {
+    options_.enable_delta_cf_acceleration = accelerated;
+    options_.enable_index_cf_acceleration = accelerated;
+    options_.enable_cudesc_cf_acceleration = accelerated;
+    ASSERT_NO_FATAL_FAILURE(Open());
+    std::vector<ColumnFamilyHandle*> handles{db_->DefaultColumnFamily()};
+    for (const auto* name : {"delta", "index", "cudesc", "custom"}) {
+      ColumnFamilyHandle* handle = nullptr;
+      ASSERT_OK(db_->CreateColumnFamily(ColumnFamilyOptions(options_), name,
+                                       &handle));
+      handles.push_back(handle);
+    }
+    std::string key(28, '\0');
+    key[15] = key[27] = 1;
+    for (auto* handle : handles) {
+      ASSERT_FALSE(db_->GetOptions(handle).sst_local_storage);
+      ASSERT_OK(db_->Put(WriteOptions(), handle, key, "value"));
+      ASSERT_OK(db_->Flush(FlushOptions(), handle));
+    }
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(files.size(), handles.size());
+    for (const auto& file : files) {
+      SstFilePlacement placement;
+      ASSERT_OK(GetSstFilePlacement(db_->GetFileSystem(),
+                                   file.db_path + "/" + file.relative_filename,
+                                   &placement));
+      ASSERT_EQ(placement, SstFilePlacement::kRemote);
+    }
+    ASSERT_EQ(local_->writes, 0U);
+    for (size_t i = 1; i < handles.size(); ++i)
+      ASSERT_OK(db_->DestroyColumnFamilyHandle(handles[i]));
+    db_.reset();
+    ASSERT_OK(DestroyDB("/db", options_));
+  }
+}
+
+TEST_F(TieredSstTest, PhysicalFileSizeQueryDetectsExternalTruncation) {
+  const std::string f = "/db/delta/000101.sst";
+  for (auto kind : {SstFilePlacement::kRemote, SstFilePlacement::kLocal}) {
+    PutFile(f, kind, "original-long-payload");
+    auto backend = kind == SstFilePlacement::kLocal ? local_ : remote_;
+    // Fault injection bypasses immutable publication, as a damaged disk does.
+    std::unique_ptr<FSWritableFile> damaged;
+    ASSERT_OK(backend->NewWritableFile(f, FileOptions(), &damaged, nullptr));
+    ASSERT_OK(damaged->Append("bad", IOOptions(), nullptr));
+    ASSERT_OK(damaged->Close(IOOptions(), nullptr));
+    uint64_t physical_size = 0;
+    ASSERT_OK(fs_->GetFileSize(f, IOOptions(), &physical_size, nullptr));
+    ASSERT_EQ(physical_size, 3U);
+    ASSERT_OK(fs_->DeleteFile(f, IOOptions(), nullptr));
+  }
+}
+
+TEST_F(TieredSstTest, ColdDeletedIdentityCanBeReusedOnEitherBackend) {
+  const std::string f = "/db/delta/000101.sst";
+  for (auto old_kind : {SstFilePlacement::kRemote, SstFilePlacement::kLocal}) {
+    for (auto new_kind : {SstFilePlacement::kRemote, SstFilePlacement::kLocal}) {
+      ASSERT_NO_FATAL_FAILURE(PutFile(f, old_kind, "old-long-payload"));
+      ASSERT_OK(fs_->DeleteFile(f, IOOptions(), nullptr));
+      ASSERT_NO_FATAL_FAILURE(ColdReloadRoutes());
+      ASSERT_NO_FATAL_FAILURE(PutFile(f, new_kind, "new"));
+      ASSERT_NO_FATAL_FAILURE(ColdReloadRoutes());
+      ASSERT_EQ(ReadFile(f), "new");
+      uint64_t size = 0;
+      ASSERT_OK(fs_->GetFileSize(f, IOOptions(), &size, nullptr));
+      ASSERT_EQ(size, 3U);
+      ASSERT_OK(fs_->DeleteFile(f, IOOptions(), nullptr));
+    }
+  }
+}
+
+TEST_F(TieredSstTest, DeletedIdentityCannotBeReusedWhileReaderPinsOldCopy) {
+  const std::string f = "/db/delta/000101.sst";
+  PutFile(f, SstFilePlacement::kRemote, "old-payload");
+  std::unique_ptr<FSRandomAccessFile> reader;
+  ASSERT_OK(fs_->NewRandomAccessFile(f, FileOptions(), &reader, nullptr));
+  ASSERT_OK(fs_->DeleteFile(f, IOOptions(), nullptr));
+  std::unique_ptr<FSWritableFile> writer;
+  ASSERT_TRUE(fs_->NewWritableFile(f, FileOptions(), &writer, nullptr)
+                  .IsInvalidArgument());
+  char buffer[32];
+  Slice got;
+  ASSERT_OK(reader->Read(0, sizeof(buffer), IOOptions(), &got, buffer, nullptr));
+  ASSERT_EQ(got.ToString(), "old-payload");
+  reader.reset();
+  // Wait for release cleanup without depending on background scheduling.
+  SstTransferResult cleanup;
+  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), f, &cleanup));
+  ASSERT_NO_FATAL_FAILURE(PutFile(f, SstFilePlacement::kRemote, "new"));
+  ASSERT_NO_FATAL_FAILURE(ColdReloadRoutes());
+  ASSERT_EQ(ReadFile(f), "new");
+}
+
+TEST_F(TieredSstTest, PosixMissingJournalDoesNotPreventDirectoryRemoval) {
+  auto raw = FileSystem::Default();
+  auto routed = NewTieredSstFileSystem(raw, raw);
+  const auto dir = root_ + "/empty-no-journal";
+  ASSERT_OK(routed->CreateDir(dir, IOOptions(), nullptr));
+  ASSERT_OK(routed->DeleteDir(dir, IOOptions(), nullptr));
+  ASSERT_TRUE(raw->FileExists(dir, IOOptions(), nullptr).IsNotFound());
+}
+
+TEST_F(TieredSstTest, JournalSyncErrorCannotLosePulledPayloadAfterCleanupAndRecovery) {
+  const std::string f = "/db/delta/000701.sst";
+  PutFile(f, SstFilePlacement::kRemote, "sync-error-payload");
+  local_->fail_next_journal_sync = true;
+  SstTransferResult result;
+  ASSERT_TRUE(PullSstFileToLocal(fs_.get(), f, &result).IsIOError());
+  ASSERT_EQ(ReadFile(f), "sync-error-payload");
+  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), f, &result));
+  ASSERT_NO_FATAL_FAILURE(ColdReloadRoutes());
+  ASSERT_EQ(ReadFile(f), "sync-error-payload");
+}
+
+TEST_F(TieredSstTest, JournalSyncErrorCannotLosePushedPayloadAfterCleanupAndRecovery) {
+  const std::string f = "/db/delta/000702.sst";
+  PutFile(f, SstFilePlacement::kLocal, "sync-error-payload");
+  local_->fail_next_journal_sync = true;
+  SstTransferResult result;
+  ASSERT_TRUE(PushSstFileToRemote(fs_.get(), f, &result).IsIOError());
+  ASSERT_EQ(ReadFile(f), "sync-error-payload");
+  ASSERT_OK(RetrySstTransferCleanup(fs_.get(), f, &result));
+  ASSERT_NO_FATAL_FAILURE(ColdReloadRoutes());
+  ASSERT_EQ(ReadFile(f), "sync-error-payload");
 }
 
 TEST_F(TieredSstTest, ReadsContinueLocallyUntilPushPublication) {
@@ -1138,17 +1312,21 @@ TEST_F(TieredSstTest, PromoteL0PreservesMandatoryLocalManifestField) {
   ASSERT_OK(db_->DropColumnFamily(empty));
   ASSERT_OK(db_->DestroyColumnFamilyHandle(empty));
   db_.reset();
-  // Opening without the router must reject the persisted Local field before
-  // any attempt to fetch the nonexistent OBS payload. This catches metadata
-  // loss that the still-present local placement journal would otherwise hide.
+  // Turning off new local outputs must still recover the existing local SST.
   Options unconfigured = options_;
-  unconfigured.enable_sst_tiering = false;
   unconfigured.sst_local_storage = false;
-  DB* bad = nullptr;
-  auto s = DB::Open(unconfigured, "/db", &bad);
-  std::unique_ptr<DB> cleanup(bad);
-  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  DB* raw = nullptr;
+  ASSERT_OK(DB::Open(unconfigured, "/db", &raw));
+  db_.reset(raw);
+  ASSERT_NO_FATAL_FAILURE(Verify());
+  const auto& recovered = static_cast<DBImpl*>(db_.get())
+                              ->GetVersionSet()->GetColumnFamilySet()
+                              ->GetDefault()->current()->storage_info()
+                              ->LevelFiles(2);
+  ASSERT_EQ(recovered.size(), 1U);
+  ASSERT_EQ(recovered[0]->sst_file_placement, SstFilePlacement::kLocal);
   ASSERT_EQ(remote_->reads, 0U);
+  db_.reset();
   ASSERT_NO_FATAL_FAILURE(Open());
   ASSERT_NO_FATAL_FAILURE(Verify());
 }
@@ -1433,6 +1611,13 @@ TEST_F(TieredSstTest, ExplicitSstWriterAndIngestionPreserveDestination) {
 }
 
 TEST_F(TieredSstTest, ExplicitCfPathsAndConcurrentReads) {
+  const auto key = [](int row) {
+    std::string result(28, '\0');
+    result[15] = 1;
+    result[19] = static_cast<char>(row);
+    result[27] = 1;
+    return result;
+  };
   ASSERT_NO_FATAL_FAILURE(Open());
   ColumnFamilyOptions cf(options_);
   cf.cf_paths = {DbPath("/db/delta", uint64_t{1} << 40)};
@@ -1440,13 +1625,13 @@ TEST_F(TieredSstTest, ExplicitCfPathsAndConcurrentReads) {
   ColumnFamilyHandle* handle = nullptr;
   ASSERT_OK(db_->CreateColumnFamily(cf, "delta", &handle));
   for (int i = 0; i < 100; ++i) {
-    ASSERT_OK(db_->Put(WriteOptions(), handle, "k" + std::to_string(i), "v"));
+    ASSERT_OK(db_->Put(WriteOptions(), handle, key(i), "v"));
   }
   ASSERT_OK(db_->Flush(FlushOptions(), handle));
   cf.sst_local_storage = false;
   ASSERT_OK(db_->SetOptions(handle, {{"sst_local_storage", "false"}}));
   for (int i = 100; i < 200; ++i) {
-    ASSERT_OK(db_->Put(WriteOptions(), handle, "k" + std::to_string(i), "v"));
+    ASSERT_OK(db_->Put(WriteOptions(), handle, key(i), "v"));
   }
   ASSERT_OK(db_->Flush(FlushOptions(), handle));
   std::atomic<unsigned> errors{0};
@@ -1455,7 +1640,7 @@ TEST_F(TieredSstTest, ExplicitCfPathsAndConcurrentReads) {
     readers.emplace_back([&] {
       for (int i = 0; i < 1000; ++i) {
         std::string v;
-        if (!db_->Get(ReadOptions(), handle, "k" + std::to_string(i % 200), &v)
+        if (!db_->Get(ReadOptions(), handle, key(i % 200), &v)
                  .ok() ||
             v != "v")
           ++errors;
@@ -1471,35 +1656,43 @@ TEST_F(TieredSstTest, ExplicitCfPathsAndConcurrentReads) {
 }
 
 TEST_F(TieredSstTest, OptionsRoundTripAndInvalidConfiguration) {
-  DBOptions db;
   ColumnFamilyOptions cf;
-  ASSERT_OK(GetDBOptionsFromString(ConfigOptions(), DBOptions(),
-                                   "enable_sst_tiering=true", &db));
-  ASSERT_TRUE(db.enable_sst_tiering);
+  ASSERT_EQ(cf.sst_local_storage_budget, 0U);
   ASSERT_OK(GetColumnFamilyOptionsFromString(
-      ConfigOptions(), ColumnFamilyOptions(),
-      "sst_local_storage=true;enable_delta_local_lifecycle=true;"
-      "sst_local_storage_budget=1048576",
-      &cf));
+      ConfigOptions(), cf,
+      "sst_local_storage=true;sst_local_storage_budget=1048576", &cf));
   ASSERT_TRUE(cf.sst_local_storage);
-  ASSERT_TRUE(cf.enable_delta_local_lifecycle);
   ASSERT_EQ(cf.sst_local_storage_budget, 1048576U);
   std::string serialized;
   ASSERT_OK(GetStringFromColumnFamilyOptions(ConfigOptions(), cf, &serialized));
   ColumnFamilyOptions parsed;
   ASSERT_OK(GetColumnFamilyOptionsFromString(
       ConfigOptions(), ColumnFamilyOptions(), serialized, &parsed));
-  ASSERT_TRUE(parsed.enable_delta_local_lifecycle);
-  ASSERT_EQ(parsed.sst_local_storage_budget, cf.sst_local_storage_budget);
-  options_.enable_sst_tiering = false;
-  options_.sst_local_storage = true;
-  DB* raw = nullptr;
-  ASSERT_TRUE(DB::Open(options_, "/db", &raw).IsInvalidArgument());
-  ASSERT_EQ(raw, nullptr);
+  ASSERT_TRUE(parsed.sst_local_storage);
+  ASSERT_EQ(parsed.sst_local_storage_budget, 1048576U);
+  ASSERT_OK(GetColumnFamilyOptionsFromString(
+      ConfigOptions(), parsed, "sst_local_storage_budget=0", &parsed));
+  ASSERT_EQ(parsed.sst_local_storage_budget, 0U);
+  DBOptions db;
+  ASSERT_FALSE(db.enable_sst_tiering);
+  ASSERT_OK(GetDBOptionsFromString(
+      ConfigOptions(), db, "enable_sst_tiering=true", &db));
+  ASSERT_TRUE(db.enable_sst_tiering);
+  std::string db_serialized;
+  ASSERT_OK(GetStringFromDBOptions(ConfigOptions(), db, &db_serialized));
+  DBOptions db_parsed;
+  ASSERT_OK(GetDBOptionsFromString(
+      ConfigOptions(), db_parsed, db_serialized, &db_parsed));
+  ASSERT_TRUE(db_parsed.enable_sst_tiering);
+  for (const auto* removed : {"delta_cf_sst_local_storage_budget=0",
+       "index_cf_sst_local_storage_budget=0",
+       "cudesc_cf_sst_local_storage_budget=0"}) {
+    ASSERT_NOK(GetDBOptionsFromString(ConfigOptions(), db, removed, &db));
+  }
 }
 
 TEST_F(TieredSstTest, LegacyRemoteDatabaseCanAddLocalSsts) {
-  options_.enable_sst_tiering = false;
+
   ASSERT_NO_FATAL_FAILURE(Open());
   for (int i = 0; i < 100; ++i) {
     ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i),
@@ -1507,7 +1700,7 @@ TEST_F(TieredSstTest, LegacyRemoteDatabaseCanAddLocalSsts) {
   }
   ASSERT_OK(db_->Flush(FlushOptions()));
   db_.reset();
-  options_.enable_sst_tiering = true;
+
   options_.sst_local_storage = true;
   ASSERT_NO_FATAL_FAILURE(Open());
   for (int i = 100; i < 200; ++i) {
@@ -1601,6 +1794,8 @@ TEST_F(TieredSstTest,
 TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
   PutFile("/db/delta/000220.sst", SstFilePlacement::kLocal,
           std::string(64, 'x'));
+  ASSERT_OK(RegisterSstFilePlacement(fs_.get(), "/db/delta/000220.sst",
+                                    SstFilePlacement::kLocal, 64, "delta"));
   std::unique_ptr<FSRandomAccessFile> old;
   ASSERT_OK(fs_->NewRandomAccessFile("/db/delta/000220.sst", FileOptions(),
                                      &old, nullptr));
@@ -1611,6 +1806,7 @@ TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
     FileOptions fo;
     fo.sst_file_placement = SstFilePlacement::kLocal;
     fo.sst_local_storage_budget = 64;
+    fo.sst_local_storage_scope = "delta";
     std::unique_ptr<FSWritableFile> f;
     ASSERT_OK(fs_->NewWritableFile(name, fo, &f, nullptr));
     ASSERT_OK(f->Append(std::string(64, 'y'), IOOptions(), nullptr));
@@ -1618,7 +1814,7 @@ TEST_F(TieredSstTest, BudgetIncludesRetiredCopiesAndReusesFreedCapacity) {
     SstFilePlacement where;
     ASSERT_OK(GetSstFilePlacement(fs_.get(), name, &where));
     ASSERT_EQ(where, expected);
-    ASSERT_OK(RegisterSstFilePlacement(fs_.get(), name, where, 64));
+    ASSERT_OK(RegisterSstFilePlacement(fs_.get(), name, where, 64, "delta"));
   };
   ASSERT_NO_FATAL_FAILURE(
       create("/db/delta/000221.sst", SstFilePlacement::kRemote));
@@ -1668,10 +1864,10 @@ TEST_F(TieredSstTest, ColdOpenAccountsManifestLocalBytesBeforeAnyNewOutput) {
   options_.sst_local_storage = true;
   options_.sst_local_storage_budget = 1;
   options_.max_open_files = 5000;
-  ASSERT_NO_FATAL_FAILURE(Open());
-  ASSERT_OK(db_->Put(WriteOptions(), "first", std::string(8192, 'a')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
-  db_.reset();
+  ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "first", std::string(8192, 'a')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  CloseBudgetDb();
   auto local = std::make_shared<TestBackend>(local_->backend());
   auto remote = std::make_shared<TestBackend>(remote_->backend());
   fs_ = NewTieredSstFileSystem(remote, local);
@@ -1680,13 +1876,13 @@ TEST_F(TieredSstTest, ColdOpenAccountsManifestLocalBytesBeforeAnyNewOutput) {
   remote_ = remote;
   options_.env = remote_env_.get();
   options_.sst_local_file_system = local;
-  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
   LocalSstSpace space;
   ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
   ASSERT_GT(space.bytes, 8192U);
   ASSERT_EQ(space.unknown_size_files, 0U);
-  ASSERT_OK(db_->Put(WriteOptions(), "second", "remote after cold recovery"));
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "second", "remote after cold recovery"));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(local_->writes, 0U);
   ASSERT_EQ(remote_->writes, 1U);
 }
@@ -1694,14 +1890,14 @@ TEST_F(TieredSstTest, ColdOpenAccountsManifestLocalBytesBeforeAnyNewOutput) {
 TEST_F(TieredSstTest, CompactionFallbackAndReclaimedInputRestoreLocalCapacity) {
   options_.sst_local_storage = true;
   options_.sst_local_storage_budget = 1;
-  ASSERT_NO_FATAL_FAILURE(Open());
-  ASSERT_OK(db_->Put(WriteOptions(), "a", std::string(8192, 'a')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
-  ASSERT_OK(db_->Put(WriteOptions(), "b", std::string(8192, 'b')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "a", std::string(8192, 'a')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "b", std::string(8192, 'b')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   CompactRangeOptions compact;
   compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
-  ASSERT_OK(db_->CompactRange(compact, nullptr, nullptr));
+  ASSERT_OK(db_->CompactRange(compact, budget_cf_, nullptr, nullptr));
   ASSERT_OK(static_cast<DBImpl*>(db_.get())->TEST_WaitForBackgroundWork());
   LocalSstSpace space;
   ASSERT_OK(GetLocalSstSpace(db_->GetFileSystem(), "", &space));
@@ -1713,8 +1909,8 @@ TEST_F(TieredSstTest, CompactionFallbackAndReclaimedInputRestoreLocalCapacity) {
     ASSERT_EQ(where, SstFilePlacement::kRemote);
   }
   const auto local_before = local_->writes.load();
-  ASSERT_OK(db_->Put(WriteOptions(), "c", std::string(8192, 'c')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "c", std::string(8192, 'c')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(local_->writes, local_before + 1);
 }
 
@@ -1722,31 +1918,202 @@ TEST_F(TieredSstTest,
        NativeBudgetFallbackPersistsActualRouteAndCanReturnLocal) {
   options_.sst_local_storage = true;
   options_.sst_local_storage_budget = 1;
-  ASSERT_NO_FATAL_FAILURE(Open());
-  ASSERT_OK(db_->Put(WriteOptions(), "a", std::string(8192, 'a')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "a", std::string(8192, 'a')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(local_->writes, 1U);
   ASSERT_EQ(remote_->writes, 0U);
-  ASSERT_OK(db_->Put(WriteOptions(), "c", std::string(8192, 'c')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "c", std::string(8192, 'c')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(remote_->writes, 1U);
-  ASSERT_OK(db_->SetOptions({{"sst_local_storage_budget", "1048576"}}));
-  ASSERT_OK(db_->Put(WriteOptions(), "b", std::string(8192, 'b')));
-  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(db_->SetOptions(
+      budget_cf_, {{"sst_local_storage_budget", "1048576"}}));
+  ASSERT_OK(db_->Put(WriteOptions(), budget_cf_, "b", std::string(8192, 'b')));
+  ASSERT_OK(db_->Flush(FlushOptions(), budget_cf_));
   ASSERT_EQ(local_->writes, 2U);
-  db_.reset();
-  ASSERT_NO_FATAL_FAILURE(Open());
+  CloseBudgetDb();
+  ASSERT_NO_FATAL_FAILURE(OpenBudgetDb());
   for (const auto* key : {"a", "b", "c"}) {
     std::string value;
-    ASSERT_OK(db_->Get(ReadOptions(), key, &value));
+    ASSERT_OK(db_->Get(ReadOptions(), budget_cf_, key, &value));
     ASSERT_EQ(value, std::string(8192, key[0]));
   }
+}
+
+TEST_F(TieredSstTest, SstPlacementIsIndependentOfDeltaAcceleration) {
+  for (bool accelerated : {false, true}) {
+    for (bool local : {false, true}) {
+      SCOPED_TRACE(accelerated);
+      SCOPED_TRACE(local);
+      options_.enable_delta_cf_acceleration = accelerated;
+      const std::string path = "/db/policy-" + std::to_string(accelerated) +
+                               "-" + std::to_string(local);
+      options_.sst_local_storage_budget = 0;
+      DB* raw = nullptr;
+      ASSERT_OK(DB::Open(options_, path, &raw));
+      db_.reset(raw);
+      ColumnFamilyOptions cf(options_);
+      cf.sst_local_storage = local;
+      std::vector<ColumnFamilyDescriptor> descriptors{
+          {kDefaultColumnFamilyName, ColumnFamilyOptions(options_)}};
+      std::vector<ColumnFamilyHandle*> handles;
+      auto close = [&] {
+        for (auto* handle : handles) delete handle;
+        handles.clear();
+        db_.reset();
+      };
+      auto guard = MakeScopeGuard(close);
+      for (const auto* name : {"index", "delta", "cudesc"}) {
+        ColumnFamilyHandle* handle = nullptr;
+        ASSERT_OK(db_->CreateColumnFamily(cf, name, &handle));
+        handles.push_back(handle);
+        descriptors.emplace_back(name, cf);
+      }
+      for (int phase = 0; phase < 3; ++phase) {
+        for (auto* handle : handles) {
+          if (handle->GetName() == kDefaultColumnFamilyName) continue;
+          if (phase == 2) {
+            ASSERT_OK(db_->SetOptions(
+                handle, {{"sst_local_storage", local ? "false" : "true"}}));
+          }
+          const bool expected_local = phase == 2 ? !local : local;
+          const auto effective = db_->GetOptions(handle);
+          ASSERT_EQ(effective.sst_local_storage, expected_local);
+          if (handle->GetName() == "delta") {
+            ASSERT_EQ(effective.enable_delta_local_lifecycle, accelerated);
+          }
+          const auto local_before = local_->writes.load();
+          const auto remote_before = remote_->writes.load();
+          std::string key(28, '\0');
+          key[19] = static_cast<char>(phase + 1);
+          key[27] = 1;
+          ASSERT_OK(db_->Put(WriteOptions(), handle, key, "payload"));
+          ASSERT_OK(db_->Flush(FlushOptions(), handle));
+          ASSERT_EQ(local_->writes.load() - local_before,
+                    expected_local ? 1U : 0U);
+          ASSERT_EQ(remote_->writes.load() - remote_before,
+                    expected_local ? 0U : 1U);
+          std::string value;
+          key[19] = 1;
+          ASSERT_OK(db_->Get(ReadOptions(), handle, key, &value));
+          ASSERT_EQ(value, "payload");
+        }
+        if (phase == 0) {
+          close();
+          ASSERT_OK(DB::Open(options_, path, descriptors, &handles, &raw));
+          db_.reset(raw);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(TieredSstTest, PerCfBudgetsAreIndependentOfNames) {
+  ASSERT_EQ(kDefaultDeltaSstLocalStorageBudget, uint64_t{20} << 30);
+  ASSERT_EQ(kDefaultIndexSstLocalStorageBudget, uint64_t{20} << 30);
+  ASSERT_EQ(kDefaultCudescSstLocalStorageBudget, uint64_t{10} << 30);
+  ASSERT_NO_FATAL_FAILURE(Open());
+  std::vector<ColumnFamilyHandle*> handles;
+  std::vector<ColumnFamilyDescriptor> descriptors{
+      {kDefaultColumnFamilyName, ColumnFamilyOptions(options_)}};
+  auto close = [&] {
+    for (auto* handle : handles) delete handle;
+    handles.clear();
+    db_.reset();
+  };
+  auto guard = MakeScopeGuard(close);
+  for (const auto* name : {"alpha", "beta", "gamma"}) {
+    ColumnFamilyOptions cf(options_);
+    cf.sst_local_storage = true;
+    cf.sst_local_storage_budget = 1;
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(cf, name, &handle));
+    handles.push_back(handle);
+    descriptors.emplace_back(name, cf);
+  }
+  for (int phase = 0; phase < 4; ++phase) {
+    for (auto* handle : handles) {
+      if (handle->GetName() == kDefaultColumnFamilyName) continue;
+      ASSERT_EQ(db_->GetOptions(handle).sst_local_storage_budget,
+                phase == 3 ? 0U : 1U);
+      const auto local_before = local_->writes.load();
+      const auto remote_before = remote_->writes.load();
+      std::string key(28, '\0');
+      key[19] = static_cast<char>(phase + 1);
+      key[27] = 1;
+      ASSERT_OK(db_->Put(WriteOptions(), handle, key, "payload"));
+      ASSERT_OK(db_->Flush(FlushOptions(), handle));
+      ASSERT_EQ(local_->writes.load() - local_before,
+                phase == 0 || phase == 3 ? 1U : 0U);
+      ASSERT_EQ(remote_->writes.load() - remote_before,
+                phase == 0 || phase == 3 ? 0U : 1U);
+      std::string value;
+      key[19] = 1;
+      ASSERT_OK(db_->Get(ReadOptions(), handle, key, &value));
+      ASSERT_EQ(value, "payload");
+    }
+    if (phase == 1 || phase == 2) {
+      close();
+      fs_.reset();
+      fs_ = NewTieredSstFileSystem(remote_, local_);
+      if (phase == 2) {
+        for (auto& descriptor : descriptors) {
+          descriptor.options.sst_local_storage_budget = 0;
+        }
+      }
+      DB* raw = nullptr;
+      ASSERT_OK(DB::Open(options_, "/db", descriptors, &handles, &raw));
+      db_.reset(raw);
+    }
+  }
+}
+
+TEST_F(TieredSstTest, RoutingIsDisabledByDefault) {
+  options_.enable_sst_tiering = DBOptions().enable_sst_tiering;
+  ASSERT_FALSE(options_.enable_sst_tiering);
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ASSERT_EQ(db_->GetEnv(), remote_env_.get());
+  ASSERT_TRUE(db_->SetOptions({{"sst_local_storage", "true"}})
+                  .IsInvalidArgument());
+  ASSERT_FALSE(db_->GetOptions().sst_local_storage);
+  ASSERT_OK(db_->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(local_->writes, 0U);
+  ASSERT_EQ(remote_->writes, 1U);
+  ColumnFamilyOptions cf(options_);
+  cf.sst_local_storage = true;
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_TRUE(db_->CreateColumnFamily(cf, "local", &handle).IsInvalidArgument());
+  ASSERT_EQ(handle, nullptr);
+  db_.reset();
+  options_.sst_local_storage = true;
+  DB* raw = nullptr;
+  ASSERT_TRUE(DB::Open(options_, "/db", &raw).IsInvalidArgument());
+  ASSERT_EQ(raw, nullptr);
+}
+
+TEST_F(TieredSstTest, ExplicitTieredEnvSupportsLocalPlacement) {
+  auto env = NewCompositeEnv(fs_);
+  options_.env = env.get();
+  options_.enable_sst_tiering = false;
+  options_.enable_delta_cf_acceleration = false;
+  ASSERT_NO_FATAL_FAILURE(Open());
+  ColumnFamilyOptions cf(options_);
+  cf.sst_local_storage = true;
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(cf, "delta", &handle));
+  auto guard = MakeScopeGuard([&] { delete handle; db_.reset(); });
+  ASSERT_OK(db_->Put(WriteOptions(), handle, std::string(28, '\0'), "value"));
+  ASSERT_OK(db_->Flush(FlushOptions(), handle));
+  ASSERT_EQ(local_->writes, 1U);
+  ASSERT_EQ(remote_->writes, 0U);
 }
 
 TEST_F(TieredSstTest, DeltaLifecycleProfileIsOptInAndKeepsCheckpointContract) {
   ASSERT_NO_FATAL_FAILURE(Open());
   ColumnFamilyOptions delta(options_);
   delta.enable_delta_local_lifecycle = true;
+  delta.sst_local_storage = true;
   delta.sst_local_storage_budget = 1U << 20;
   ColumnFamilyHandle* handle = nullptr;
   ASSERT_OK(db_->CreateColumnFamily(delta, "delta", &handle));
@@ -1757,11 +2124,12 @@ TEST_F(TieredSstTest, DeltaLifecycleProfileIsOptInAndKeepsCheckpointContract) {
   ASSERT_GE(effective.min_write_buffer_number_to_merge, 2);
   ASSERT_EQ(effective.experimental_mempurge_threshold, 0.5);
   ASSERT_FALSE(db_->GetOptions().sst_local_storage);
-  ASSERT_OK(db_->Put(WriteOptions(), handle, "cu1/1", "payload"));
+  const std::string key(28, '\0');
+  ASSERT_OK(db_->Put(WriteOptions(), handle, key, "payload"));
   ASSERT_OK(db_->Flush(FlushOptions(), handle));
   ASSERT_EQ(local_->writes, 1U);
   std::string value;
-  ASSERT_OK(db_->Get(ReadOptions(), handle, "cu1/1", &value));
+  ASSERT_OK(db_->Get(ReadOptions(), handle, key, &value));
   ASSERT_EQ(value, "payload");
 }
 
@@ -2500,8 +2868,9 @@ TEST_F(DeltaFlushProjectionTest,
   };
   ASSERT_NO_FATAL_FAILURE(OpenProjection());
   ColumnFamilyHandle* delta = nullptr;
-  ASSERT_OK(db_->CreateColumnFamily(ColumnFamilyOptions(options_), "delta",
-                                    &delta));
+  ColumnFamilyOptions delta_options(options_);
+  delta_options.sst_local_storage = true;
+  ASSERT_OK(db_->CreateColumnFamily(delta_options, "delta", &delta));
   auto close_delta = MakeScopeGuard([&] { delete delta; });
   auto* impl = static_cast<DBImpl*>(db_->GetRootDB());
   auto* checker = new Checker;
@@ -2728,8 +3097,9 @@ TEST_F(DeltaFlushProjectionTest,
   options_.max_write_buffer_number = 4;
   ASSERT_NO_FATAL_FAILURE(OpenProjection());
   ColumnFamilyHandle* delta = nullptr;
-  ASSERT_OK(db_->CreateColumnFamily(ColumnFamilyOptions(options_), "delta",
-                                    &delta));
+  ColumnFamilyOptions delta_options(options_);
+  delta_options.sst_local_storage = true;
+  ASSERT_OK(db_->CreateColumnFamily(delta_options, "delta", &delta));
   auto close_delta = MakeScopeGuard([&] { delete delta; });
   auto* impl = static_cast<DBImpl*>(db_->GetRootDB());
   std::mutex mutex;
@@ -2819,6 +3189,7 @@ class DeltaLifecycleTest : public TieredSstTest {
     ColumnFamilyOptions ordinary(engine_options_), delta(engine_options_);
     if (cu_index_) delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
     delta.enable_delta_local_lifecycle = local_profile;
+    delta.sst_local_storage = local_profile;
     delta.sst_local_storage_budget = budget;
     delta.cf_paths = {{path_ + "/delta", 0}};
     descriptors_ = {{kDefaultColumnFamilyName, ordinary},
@@ -2887,6 +3258,7 @@ class DeltaLifecycleTest : public TieredSstTest {
     auto recovered = engine_->GetAllRecoveredPreparedTransactions();
     ASSERT_EQ(1U, recovered.size());
     ASSERT_OK(recovered[0]->CommitWithCsn(next_csn_++));
+    delete recovered[0];
     recovered.clear();
     auto reader = NewTxn();
     ReadOptions read;
@@ -3436,6 +3808,7 @@ TEST_F(DeltaLifecycleTest,
   auto recovered = engine_->GetAllRecoveredPreparedTransactions();
   ASSERT_EQ(1U, recovered.size());
   ASSERT_OK(recovered[0]->CommitWithCsn(next_csn_++));
+  delete recovered[0];
   recovered.clear();
   versions();
 }
@@ -5795,6 +6168,71 @@ TEST_F(DeltaLifecycleTest,
   ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
 }
 
+TEST_F(DeltaLifecycleTest, SmallDeleteTailWaitsForNormalCompaction) {
+  cu_index_ = true;
+  ASSERT_NO_FATAL_FAILURE(OpenEngine());
+  ASSERT_NO_FATAL_FAILURE(WriteRows(1));
+  oldest_.store(next_xid_);
+  static_cast<GaussdbTxnDB*>(engine_.get())->GetOldestSequenceNumber(true);
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  CompactRangeOptions compact;
+  compact.change_level = true;
+  compact.target_level = 1;
+  compact.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  std::vector<LiveFileMetaData> files;
+  engine_->GetLiveFilesMetaData(&files);
+  unsigned payload_files = 0;
+  for (const auto& file : files) {
+    if (file.column_family_name != "delta") continue;
+    ASSERT_EQ(file.level, 1);
+    ASSERT_EQ(file.largest_seqno, 0U);
+    ++payload_files;
+  }
+  ASSERT_EQ(payload_files, 1U);
+  const Snapshot* snapshot = engine_->GetSnapshot();
+  ASSERT_NE(snapshot, nullptr);
+  auto release = MakeScopeGuard([&] {
+    if (snapshot) engine_->ReleaseSnapshot(snapshot);
+  });
+  auto cleanup = NewTxn();
+  ASSERT_OK(cleanup->Delete(handles_[2], RowKey(0)));
+  ASSERT_NO_FATAL_FAILURE(Commit(cleanup.get()));
+  cleanup.reset();
+  ASSERT_OK(engine_->Flush(FlushOptions(), handles_[2]));
+  oldest_.store(next_xid_);
+  ASSERT_OK(engine_->SetOptions(handles_[2],
+                                {{"disable_auto_compactions", "false"},
+                                 {"level0_file_num_compaction_trigger", "2"}}));
+  ASSERT_OK(static_cast<DBImpl*>(engine_->GetRootDB())
+                ->TEST_WaitForBackgroundWork());
+  ReadOptions read;
+  read.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(engine_->GetRootDB()->Get(read, handles_[2], RowKey(0), &value));
+  ASSERT_EQ(value, std::string(512, 'v'));
+  engine_->ReleaseSnapshot(snapshot);
+  snapshot = nullptr;
+  // Advance the cleanup frontier synchronously. A single small L0 delete
+  // file must not be specially marked just because its snapshot was released.
+  static_cast<GaussdbTxnDB*>(engine_.get())->GetOldestSequenceNumber(true);
+  ASSERT_OK(static_cast<DBImpl*>(engine_->GetRootDB())
+                ->TEST_WaitForBackgroundWork());
+  files.clear();
+  engine_->GetLiveFilesMetaData(&files);
+  unsigned remaining = 0;
+  for (const auto& file : files)
+    if (file.column_family_name == "delta") ++remaining;
+  ASSERT_EQ(remaining, 2U);
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+  ASSERT_OK(engine_->CompactRange(compact, handles_[2], nullptr, nullptr));
+  files.clear();
+  engine_->GetLiveFilesMetaData(&files);
+  for (const auto& file : files)
+    ASSERT_NE(file.column_family_name, "delta");
+  ASSERT_NO_FATAL_FAILURE(ReadRow(0, false));
+}
+
 void DeltaLifecycleTest::ExerciseConcurrentCopyMergeCheckpoint(bool binary) {
   ASSERT_NO_FATAL_FAILURE(OpenEngine(true, 32U << 10));
   ASSERT_OK(engine_->SetOptions(handles_[2],
@@ -6032,6 +6470,7 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   auto env = NewCompositeEnv(remote);
   Options opts;
   opts.env = env.get();
+
   opts.enable_sst_tiering = true;
   opts.sst_local_file_system = local;
   opts.create_if_missing = opts.create_missing_column_families = true;
@@ -6051,12 +6490,13 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   txopts.rollback_deletion_type_callback =
       [](TransactionDB*, ColumnFamilyHandle*, const Slice&) { return false; };
   test::NativeKVPackComparator cmp(false);
-  ColumnFamilyOptions index(opts), ordinary(opts), cudesc(opts);
+  ColumnFamilyOptions index(opts), ordinary(opts), delta(opts), cudesc(opts);
   index.comparator = &cmp;
-  index.sst_local_storage = cudesc.sst_local_storage = true;
+  index.sst_local_storage = delta.sst_local_storage =
+      cudesc.sst_local_storage = true;
   std::vector<ColumnFamilyDescriptor> cfs{{kDefaultColumnFamilyName, ordinary},
                                           {"index", index},
-                                          {"delta", ordinary},
+                                          {"delta", delta},
                                           {"cudesc", cudesc}};
   std::vector<ColumnFamilyHandle*> handles;
   std::unique_ptr<TransactionDB> engine;
@@ -6125,6 +6565,7 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
   }
   ASSERT_OK(reader->Rollback());
 }
+#include "env/tiered_sst_route_strict_test.inc"
 #include "tools/delta_lifecycle_crash_harness.inc"
 #endif  // OS_WIN
 }  // namespace ROCKSDB_NAMESPACE
@@ -6132,6 +6573,9 @@ TEST_F(TieredSstTest, GaussdbTransactionsThreeCfsCheckpointAndReopen) {
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
 #ifndef OS_WIN
+  if (argc == 4 && std::string(argv[1]) == "--sst-route-crash") {
+    return ROCKSDB_NAMESPACE::RunSstRouteCrashChild(argv[2], argv[3]);
+  }
   if (const char* action = std::getenv("DELTA_LIFECYCLE_CRASH_ACTION")) {
     return ROCKSDB_NAMESPACE::RunDeltaLifecycleCrashChild(action);
   }

@@ -3,6 +3,7 @@
 // SQL execution, tuple serialization and XLOG storage are represented locally;
 // transaction, visibility, SST, CSN and recovery code is the actual engine.
 #include <unistd.h>
+#include <fcntl.h>
 
 #include <algorithm>
 #include <array>
@@ -46,6 +47,8 @@ namespace gaussdb_sim {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 constexpr unsigned kIndex = 1, kDelta = 2, kCudesc = 3;
+// Reserved virtual-column ID in the bytewise key model, not a PG codec constant.
+constexpr unsigned kModelVirtualColumn = UINT32_MAX;
 constexpr uint64_t kDatabase = 1, kRelation = 100, kIndexRelation = 101;
 constexpr std::array<const char*, 4> kNames{
     {"default", "index", "delta", "cudesc"}};
@@ -72,11 +75,35 @@ double Seconds(Clock::time_point start) {
   return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
+// Time coarse, non-overlapping foreground operation groups, not each row.
+// Background flush/compaction CPU is not attributed by these wall clocks.
+class TimedGroup {
+ public:
+  explicit TimedGroup(std::atomic<uint64_t>* total) : total_(total) {
+    if (total_) start_ = Clock::now();
+  }
+  ~TimedGroup() {
+    if (total_)
+      total_->fetch_add(static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
+                                                               start_)
+              .count()));
+  }
+
+ private:
+  std::atomic<uint64_t>* total_;
+  Clock::time_point start_;
+};
+
+struct FileCloser {
+  void operator()(FILE* file) const { std::fclose(file); }
+};
+
 struct Config {
   uint64_t rows = 1024, batch_rows = 0, cu_rows = 60000;
   unsigned threads = 1, buckets = 1, columns = 4;
   size_t delta_bytes = 128, cudesc_bytes = 4096;
-  bool ingest_only = false, native = false;
+  bool ingest_only = false, full_ingest = false, native = false;
   std::string root;
 };
 Config Parse(int argc, char** argv) {
@@ -85,6 +112,10 @@ Config Parse(int argc, char** argv) {
     std::string a(argv[i]);
     if (a == "--ingest-only") {
       c.ingest_only = true;
+      continue;
+    }
+    if (a == "--full-ingest") {
+      c.full_ingest = true;
       continue;
     }
     if (a == "--native") {
@@ -96,7 +127,10 @@ Config Parse(int argc, char** argv) {
           "gaussdb_bulk_load_simulator [--rows=N] [--batch_rows=N] "
           "[--threads=N] [--buckets=N] [--cu_rows=N] [--columns=N] "
           "[--delta_bytes=N] [--cudesc_bytes=N] [--root=NEW_DIRECTORY] "
-          "[--ingest-only] [--native]\n"
+          "[--full-ingest | --ingest-only] [--native]\n"
+          "--full-ingest measures all CUs: insert, scan/materialize, "
+          "descriptors, "
+          "Delta cleanup and durable drain; verifies all data and reopens.\n"
           "Default: all CF accelerations and Delta CU memtable ON.\n"
           "--native disables CF accelerations, using native SkipList Delta; "
           "all three CFs use 1 GiB LRU with index/filter metadata cached.\n"
@@ -142,9 +176,14 @@ Config Parse(int argc, char** argv) {
           "rows must be <= 2^40 and cu_rows <= 60000");
   if (c.batch_rows == 0) c.batch_rows = c.cu_rows;
   Require(c.batch_rows <= c.cu_rows,
-          "batch_rows must not exceed the modeled RelationGetMaxBatchRows (cu_rows)");
+          "batch_rows must not exceed the modeled RelationGetMaxBatchRows "
+          "(cu_rows)");
   Require(c.delta_bytes >= 32 && c.cudesc_bytes >= 32,
           "values must hold the 32-byte workload identity");
+  Require(!(c.ingest_only && c.full_ingest),
+          "ingest-only and full-ingest are mutually exclusive");
+  Require(!c.full_ingest || c.cudesc_bytes >= 40,
+          "full-ingest descriptor model requires cudesc_bytes >= 40");
   return c;
 }
 
@@ -304,6 +343,19 @@ class Simulation {
   Config cfg;
   std::vector<Bucket> buckets;
   std::array<Calls, 4> calls;
+  std::array<std::atomic<uint64_t>, 4> cf_ns{};
+  std::atomic<uint64_t> commit_ns{0}, cu_ns{0};
+  struct ColumnRef {
+    uint64_t offset, bytes;
+    uint32_t crc;
+  };
+  struct FullCu {
+    uint64_t first, rows;
+    std::vector<ColumnRef> columns;
+  };
+  std::vector<FullCu> full_cus;
+  uint64_t full_scanned_rows = 0;
+
   std::shared_ptr<Jobs> jobs;
   std::unique_ptr<Journal> journal;
   // Existing reference-semantic KVPack model: no PostgreSQL/ICU dependency.
@@ -382,6 +434,7 @@ class Simulation {
   }
   DBOptions Options(unsigned bucket) {
     DBOptions o;
+    o.enable_sst_tiering = true;
     o.enable_index_cf_acceleration = !cfg.native;
     o.enable_delta_cf_acceleration = !cfg.native;
     o.delta_cf_use_cu_memtable = !cfg.native;
@@ -445,6 +498,11 @@ class Simulation {
       std::vector<ColumnFamilyDescriptor> desc;
       for (unsigned cf = 0; cf < kNames.size(); ++cf) {
         ColumnFamilyOptions o;
+        const std::array<uint64_t, 4> local_budgets{
+            0, kDefaultIndexSstLocalStorageBudget,
+            kDefaultDeltaSstLocalStorageBudget,
+            kDefaultCudescSstLocalStorageBudget};
+        o.sst_local_storage_budget = local_budgets[cf];
         o.write_buffer_size = cf == kDelta ? 256U << 20 : 64U << 20;
         o.max_write_buffer_number = 2;
         o.min_write_buffer_number_to_merge = 1;
@@ -518,7 +576,7 @@ class Simulation {
       buckets[b].db.reset(raw);
       // Preserve referenced SSTs until the independent XLOG replay has copied
       // the local stand-in for GaussDB shared SST storage.
-      Check(raw->DisableFileDeletions());
+      if (!cfg.full_ingest) Check(raw->DisableFileDeletions());
       for (unsigned cf = 1; cf <= 3; ++cf) {
         const auto actual = raw->GetOptions(buckets[b].handles[cf]);
         const auto* table =
@@ -612,7 +670,8 @@ class Simulation {
               ->PutUnlock(buckets[Route(row)].handles[cf], key, value));
   }
   bool PutIfUnique(SqlTxn& tx, uint64_t row, bool insert, unsigned cf = kIndex,
-                   unsigned col = 0, bool merged = false) {
+                   unsigned col = 0, bool merged = false,
+                   const std::string* descriptor = nullptr) {
     // KVHandle::TxnPutIfUnique, used by clsminsert(UNIQUE_CHECK_YES), is
     // distinct from the auxiliary TxnGetForUpdate -> Get path.
     const auto lower = cf == kIndex ? IndexKey(row) : CudescKey(Cu(row), col);
@@ -669,7 +728,7 @@ class Simulation {
         continue;
       }
       if (!conflict && insert) {
-        Put(tx, cf, row, lower, Value(cf, row, merged));
+        Put(tx, cf, row, lower, descriptor ? *descriptor : Value(cf, row, merged));
         // TxnPutIfUnique passes needFlush=true to KVStore::TxnPut.
         Check(participant->FlushWriteBufferToDB());
         ++calls[cf].write_batch_applies;
@@ -707,20 +766,26 @@ class Simulation {
             if (!tx) tx.reset(new SqlTxn(this));
             const auto end = std::min(first + cfg.batch_rows, cfg.rows);
             Require(Cu(first) == Cu(end - 1), "bulk batch split across CUs");
-            for (auto row = first; row < end; ++row) {
-              Put(*tx, kDelta, row, DeltaKey(row), Value(kDelta, row));
+            {
+              TimedGroup timer(cfg.full_ingest ? &cf_ns[kDelta] : nullptr);
+              for (auto row = first; row < end; ++row) {
+                Put(*tx, kDelta, row, DeltaKey(row), Value(kDelta, row));
+              }
+              // InsertMultiOprToHstoreOpt4LSM sets needFlush only on the last
+              // row. This applies the write batch; it does not create an SST.
+              Check(tx->Get(Route(first))->FlushWriteBufferToDB());
+              ++calls[kDelta].write_batch_applies;
+              ++delta_batches;
             }
-            // InsertMultiOprToHstoreOpt4LSM sets needFlush only on the last
-            // row. This applies the write batch; it does not create an SST.
-            Check(tx->Get(Route(first))->FlushWriteBufferToDB());
-            ++calls[kDelta].write_batch_applies;
-            ++delta_batches;
-            // CLSM MarkMaxCuidIfNeed returns without writing cudesc. Column
-            // descriptors are produced by column materialization/merge, not
-            // by this Delta insertion loop.
-            for (auto row = first; row < end; ++row) {
-              Require(PutIfUnique(*tx, row, true),
-                      "unexpected unique conflict during batch insert");
+            {
+              TimedGroup timer(cfg.full_ingest ? &cf_ns[kIndex] : nullptr);
+              // CLSM MarkMaxCuidIfNeed returns without writing cudesc. Column
+              // descriptors are produced by column materialization/merge, not
+              // by this Delta insertion loop.
+              for (auto row = first; row < end; ++row) {
+                Require(PutIfUnique(*tx, row, true),
+                        "unexpected unique conflict during batch insert");
+              }
             }
             const auto before = staged_rows.fetch_add(end - first);
             const auto after = before + end - first;
@@ -851,6 +916,10 @@ class Simulation {
                 (unsigned long long)jobs->flushes.load(),
                 (unsigned long long)jobs->compactions.load());
   }
+  std::string FullDescriptor(uint64_t cu, unsigned col) const;
+  void MergeAllCus();
+  void DrainFull();
+  void VerifyFull(const char* phase);
   void AccessCapabilities();
   void SecondaryCapabilities();
   void Verify(const char* phase);
@@ -902,6 +971,7 @@ void SqlTxn::Prepare() {
       Check(entry.second->Prepare());
 }
 void SqlTxn::Commit(const char* kind) {
+  TimedGroup timer(owner_->cfg.full_ingest ? &owner_->commit_ns : nullptr);
   Prepare();
   // Global CSN assignment/publication stands in for GaussDB transaction
   // manager. All bucket participants prepare before any participant commits.
@@ -1640,17 +1710,339 @@ void Simulation::Replay() {
               (unsigned long long)count, Seconds(start));
 }
 
+std::string Simulation::FullDescriptor(uint64_t cu, unsigned col) const {
+  const auto& meta = full_cus.at(cu - 1);
+  const bool virtual_column = col == kModelVirtualColumn;
+  const std::string bitmap((meta.rows + 7) / 8, '\0');
+  const auto ref =
+      virtual_column
+          ? ColumnRef{meta.columns.front().offset, meta.rows * cfg.delta_bytes,
+                      crc32c::Value(bitmap.data(), bitmap.size())}
+          : meta.columns.at(col - 1);
+  std::string value = virtual_column ? "MVU1" : "MCU1";
+  Big(&value, cu, 8);
+  Big(&value, col, 4);
+  Big(&value, meta.rows, 4);
+  Big(&value, ref.offset, 8);
+  Big(&value, ref.bytes, 8);
+  Big(&value, ref.crc, 4);
+  if (virtual_column) value += bitmap;
+  value.resize(std::max(cfg.cudesc_bytes, value.size()), char('a' + col % 23));
+  return value;
+}
+
+void Simulation::MergeAllCus() {
+  const auto start = Clock::now();
+  const auto path = cfg.root + "/column-cu.bin";
+  std::unique_ptr<FILE, FileCloser> file(std::fopen(path.c_str(), "wb"));
+  Require(file != nullptr, "create model column CU file");
+  // Make the model payload's name durable before any descriptor can commit.
+  const int dir = ::open(cfg.root.c_str(), O_RDONLY | O_DIRECTORY);
+  Require(dir >= 0, "open model CU parent directory");
+  const int synced = ::fsync(dir);
+  ::close(dir);
+  Require(synced == 0, "sync model CU parent directory");
+  const auto cus = Cu(cfg.rows - 1);
+  for (uint64_t cu = 1; cu <= cus; ++cu) {
+    const auto first = (cu - 1) * RowsPerCu();
+    const auto end = cu == cus ? cfg.rows : cu * RowsPerCu();
+    const auto b = Route(first);
+    SqlTxn tx(this);
+    std::vector<std::pair<std::string, std::string>> rows;
+    rows.reserve(end - first);
+    {
+      TimedGroup timer(&cf_ns[kDelta]);
+      std::string lower = Meta(kRelation), upper = lower;
+      Big(&lower, cu, 8);
+      Big(&upper, cu + 1, 8);
+      const Slice lo(lower), hi(upper);
+      auto read = Read(tx.snapshot, kDelta);
+      read.iterate_lower_bound = &lo;
+      read.iterate_upper_bound = &hi;
+      read.prefix_same_as_start = true;
+      read.auto_prefix_mode = true;
+      std::unique_ptr<AllVersionsIterator> it(
+          buckets[b].db->GetAllVersionsForDelta(read,
+                                                buckets[b].handles[kDelta]));
+      Require(it != nullptr, "merge all-version iterator missing");
+      tx.Get(b)->RegisterAllversionIterator(it.get());
+      ++calls[kDelta].all_versions;
+      ++calls[kDelta].scan;
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        const auto entry = it->Entry();
+        Require(entry.key.size() == 28 &&
+                    Number(entry.key.data() + 8, 8) == cu &&
+                    Number(entry.key.data() + 16, 4) == rows.size() &&
+                    Number(entry.key.data() + 20, 8) == 1 &&
+                    entry.value.size() == cfg.delta_bytes &&
+                    entry.xmin_type == SequenceType::CSN &&
+                    entry.xmin < tx.snapshot &&
+                    entry.xmax_type == SequenceType::UNKNOWN,
+                "merge source identity/visibility mismatch");
+        rows.emplace_back(entry.key.ToString(), entry.value.ToString());
+      }
+      Check(it->status());
+      Require(rows.size() == end - first, "merge source row count mismatch");
+      full_scanned_rows += rows.size();
+    }
+    std::vector<std::string> payloads;
+    {
+      TimedGroup timer(&cu_ns);
+      FullCu meta{first, uint64_t(rows.size()), {}};
+      // Explicit byte-column model, not PG tuple encoding or its CU codec.
+      const auto position = ::ftello(file.get());
+      Require(position >= 0, "model CU offset unavailable");
+      uint64_t offset = uint64_t(position);
+      for (unsigned col = 1; col <= cfg.columns; ++col) {
+        const auto begin = cfg.delta_bytes * (col - 1) / cfg.columns;
+        const auto end_byte = cfg.delta_bytes * col / cfg.columns;
+        std::string payload;
+        payload.reserve(rows.size() * (end_byte - begin));
+        for (const auto& row : rows)
+          payload.append(row.second, begin, end_byte - begin);
+        meta.columns.push_back({offset, uint64_t(payload.size()),
+                                crc32c::Value(payload.data(), payload.size())});
+        offset += payload.size();
+        payloads.push_back(std::move(payload));
+      }
+      full_cus.push_back(std::move(meta));
+    }
+    {
+      TimedGroup timer(&cf_ns[kCudesc]);
+      // CStoreInsert::SaveAll steps 2/4/5: physical descriptors are buffered
+      // before payload I/O; the virtual descriptor follows payload durability.
+      for (unsigned col = 1; col <= cfg.columns; ++col) {
+        const auto descriptor = FullDescriptor(cu, col);
+        Require(PutIfUnique(tx, first, true, kCudesc, col, true, &descriptor),
+                "new CU descriptor already exists");
+      }
+    }
+    {
+      TimedGroup timer(&cu_ns);
+      for (const auto& payload : payloads)
+        Require(std::fwrite(payload.data(), 1, payload.size(), file.get()) ==
+                    payload.size(),
+                "write model column CU");
+      Require(
+          std::fflush(file.get()) == 0 && ::fsync(::fileno(file.get())) == 0,
+          "persist model CU before publishing descriptors");
+    }
+    {
+      TimedGroup timer(&cf_ns[kCudesc]);
+      const auto descriptor = FullDescriptor(cu, kModelVirtualColumn);
+      Require(PutIfUnique(tx, first, true, kCudesc, kModelVirtualColumn, true,
+                          &descriptor),
+              "new virtual CU descriptor already exists");
+    }
+    {
+      TimedGroup timer(&cf_ns[kDelta]);
+      // KVStore::TxnDelete buffers exact keys; command end applies the batch.
+      // No invented per-row FlushWriteBufferToDB or index rewrite.
+      for (const auto& row : rows) {
+        Check(tx.Get(b)->Delete(buckets[b].handles[kDelta], row.first));
+        ++calls[kDelta].del;
+      }
+      tx.FlushCommand();
+      ++calls[kDelta].write_batch_applies;
+    }
+    tx.Commit("merge-cu");
+    if (cu % 16 == 0 || cu == cus)
+      std::printf("progress=merge cus=%llu rows=%llu seconds=%.6f\n",
+                  (unsigned long long)cu, (unsigned long long)full_scanned_rows,
+                  Seconds(start));
+  }
+  Require(full_scanned_rows == cfg.rows && calls[kDelta].del == cfg.rows &&
+              calls[kCudesc].put == cus * (cfg.columns + 1) &&
+              calls[kCudesc].all_versions == cus * (cfg.columns + 1) &&
+              calls[kCudesc].write_batch_applies == cus * (cfg.columns + 1) &&
+              calls[kIndex].put == cfg.rows,
+          "full merge call contract mismatch");
+  std::printf(
+      "phase=full_merge_call_contract scanned_rows=%llu delta_deletes=%llu "
+      "cudesc_puts=%llu cudesc_unique_checks=%llu cus=%llu PASS\n",
+      (unsigned long long)full_scanned_rows,
+      (unsigned long long)calls[kDelta].del.load(),
+      (unsigned long long)calls[kCudesc].put.load(),
+      (unsigned long long)calls[kCudesc].all_versions.load(),
+      (unsigned long long)cus);
+  std::printf("phase=full_merge seconds=%.6f\n", Seconds(start));
+}
+
+void Simulation::DrainFull() {
+  const auto start = Clock::now();
+  for (auto& b : buckets) {
+    for (unsigned cf = 1; cf <= 3; ++cf) {
+      TimedGroup timer(&cf_ns[cf]);
+      Check(b.db->Flush(FlushOptions(), b.handles[cf]));
+      // Deterministic end-of-load Delta reclamation. Time this explicit
+      // maintenance separately; do not force-rewrite the index/cudesc trees.
+      if (cf == kDelta)
+        Check(b.db->CompactRange(CompactRangeOptions(), b.handles[cf], nullptr,
+                                 nullptr));
+    }
+    // Freeze completed background work before checkpointing the durable end
+    // state. Do not publish another XLOG-only manifest edit and unlink an old
+    // SST between this checkpoint and the standalone close/reopen check.
+    Check(b.db->PauseBackgroundWork());
+    uint64_t redo = journal->EndLsn();
+    Check(b.db->Checkpoint(&redo, b.handles, false));
+  }
+  journal->Sync();
+  std::printf(
+      "phase=durable_drain seconds=%.6f flush_jobs=%llu compaction_jobs=%llu\n",
+      Seconds(start), (unsigned long long)jobs->flushes.load(),
+      (unsigned long long)jobs->compactions.load());
+}
+
+void Simulation::VerifyFull(const char* phase) {
+  SqlTxn reader(this);
+  std::array<uint64_t, 4> count{};
+  for (unsigned b = 0; b < cfg.buckets; ++b) {
+    for (unsigned cf = 1; cf <= 3; ++cf) {
+      auto read = Read(reader.snapshot, cf);
+      std::unique_ptr<Iterator> it(
+          reader.Get(b)->GetIterator(read, buckets[b].handles[cf]));
+      it->SeekToFirst();
+      if (cf == kIndex) {
+        for (uint64_t cu = b + 1; cu <= full_cus.size(); cu += cfg.buckets) {
+          const auto& meta = full_cus[cu - 1];
+          for (auto row = meta.first; row < meta.first + meta.rows; ++row) {
+            Require(it->Valid() && it->key() == Slice(IndexKey(row)) &&
+                        it->value() == Slice(Value(kIndex, row)),
+                    "full-load index mismatch");
+            ++count[cf];
+            it->Next();
+          }
+        }
+      } else if (cf == kCudesc) {
+        for (unsigned descriptor = 1; descriptor <= cfg.columns + 1;
+             ++descriptor) {
+          const unsigned col =
+              descriptor <= cfg.columns ? descriptor : kModelVirtualColumn;
+          for (uint64_t cu = b + 1; cu <= full_cus.size(); cu += cfg.buckets) {
+            Require(it->Valid() && it->key() == Slice(CudescKey(cu, col)) &&
+                        it->value() == Slice(FullDescriptor(cu, col)),
+                    "full-load CU descriptor mismatch");
+            ++count[cf];
+            it->Next();
+          }
+        }
+      }
+      Check(it->status());
+      Require(!it->Valid(),
+              std::string("unexpected full-load rows: ") + kNames[cf]);
+    }
+    Check(buckets[b].db->VerifyChecksum());
+  }
+  reader.Rollback();
+  // Independent source-value oracle, not just the checksums computed at write.
+  std::unique_ptr<FILE, FileCloser> file(
+      std::fopen((cfg.root + "/column-cu.bin").c_str(), "rb"));
+  Require(file != nullptr, "open model CU file for validation");
+  uint64_t bytes = 0;
+  for (const auto& meta : full_cus)
+    for (unsigned col = 1; col <= cfg.columns; ++col) {
+      const auto begin = cfg.delta_bytes * (col - 1) / cfg.columns;
+      const auto end = cfg.delta_bytes * col / cfg.columns;
+      std::string expected;
+      expected.reserve(meta.rows * (end - begin));
+      for (auto row = meta.first; row < meta.first + meta.rows; ++row)
+        expected.append(Value(kDelta, row), begin, end - begin);
+      const auto& ref = meta.columns[col - 1];
+      Require(ref.offset == bytes && ref.bytes == expected.size() &&
+                  ref.crc == crc32c::Value(expected.data(), expected.size()),
+              "independent model CU metadata mismatch");
+      std::string actual(expected.size(), '\0');
+      Require(std::fread(actual.data(), 1, actual.size(), file.get()) ==
+                      actual.size() &&
+                  actual == expected,
+              "model CU payload mismatch");
+      bytes += actual.size();
+    }
+  Require(std::fgetc(file.get()) == EOF && !std::ferror(file.get()) &&
+              bytes == cfg.rows * cfg.delta_bytes &&
+              count[kIndex] == cfg.rows &&
+              count[kCudesc] == full_cus.size() * (cfg.columns + 1),
+          "full-load final counts/file length mismatch");
+  std::printf(
+      "verify_full=%s index_rows=%llu delta_rows=0 cudesc_rows=%llu "
+      "cu_payload_bytes=%llu PASS\n",
+      phase, (unsigned long long)count[kIndex],
+      (unsigned long long)count[kCudesc], (unsigned long long)bytes);
+}
+
+int RunFullIngest(Simulation& sim, Clock::time_point start,
+                  double foreground_seconds) {
+  const auto merge_start = Clock::now();
+  sim.MergeAllCus();
+  const double merge_seconds = Seconds(merge_start);
+  const auto drain_start = Clock::now();
+  sim.DrainFull();
+  const double drain_seconds = Seconds(drain_start);
+  const double pipeline_seconds = Seconds(start);
+  double cf_sum = 0;
+  for (unsigned cf = 1; cf <= 3; ++cf) cf_sum += sim.cf_ns[cf].load() * 1e-9;
+  uint64_t sst_bytes = 0;
+  for (unsigned cf = 1; cf <= 3; ++cf) {
+    uint64_t bytes = 0;
+    for (const auto& b : sim.buckets) {
+      uint64_t size = 0;
+      Require(b.db->GetIntProperty(b.handles[cf],
+                                   "rocksdb.total-sst-files-size", &size),
+              "full-load SST size unavailable");
+      bytes += size;
+    }
+    sst_bytes += bytes;
+    const double seconds = sim.cf_ns[cf].load() * 1e-9;
+    std::printf(
+        "cf_timing cf=%s operation_seconds=%.6f percent_of_cf_groups=%.4f "
+        "percent_of_pipeline_wall=%.4f live_sst_bytes=%llu\n",
+        kNames[cf], seconds, 100 * seconds / cf_sum,
+        100 * seconds / pipeline_seconds, (unsigned long long)bytes);
+  }
+  const auto verification_start = Clock::now();
+  sim.VerifyFull("after-drain");
+  sim.Close();
+  sim.Open("primary");
+  sim.VerifyFull("reopen");
+  for (auto& b : sim.buckets) {
+    Check(b.db->PauseBackgroundWork());
+    uint64_t redo = sim.journal->EndLsn();
+    Check(b.db->Checkpoint(&redo, b.handles, false));
+  }
+  const double verification_seconds = Seconds(verification_start);
+  const auto close_start = Clock::now();
+  sim.Close();
+  const double close_seconds = Seconds(close_start);
+  std::printf(
+      "RESULT PASS mode=full-ingest rows=%llu cus=%llu columns=%u "
+      "foreground_seconds=%.6f merge_seconds=%.6f drain_seconds=%.6f "
+      "pipeline_seconds=%.6f pipeline_rows_per_second=%.2f "
+      "cf_operation_seconds=%.6f commit_seconds=%.6f cu_model_seconds=%.6f "
+      "verification_seconds=%.6f close_seconds=%.6f total_seconds=%.6f "
+      "sst_bytes=%llu cu_payload_bytes=%llu xlog_bytes=%llu artifacts=%s\n",
+      (unsigned long long)sim.cfg.rows, (unsigned long long)sim.full_cus.size(),
+      sim.cfg.columns, foreground_seconds, merge_seconds, drain_seconds,
+      pipeline_seconds, sim.cfg.rows / pipeline_seconds, cf_sum,
+      sim.commit_ns.load() * 1e-9, sim.cu_ns.load() * 1e-9,
+      verification_seconds, close_seconds, Seconds(start),
+      (unsigned long long)sst_bytes,
+      (unsigned long long)fs::file_size(sim.cfg.root + "/column-cu.bin"),
+      (unsigned long long)sim.journal->EndLsn(), sim.cfg.root.c_str());
+  return 0;
+}
+
 int Run(int argc, char** argv) {
   auto c = Parse(argc, argv);
   Simulation sim(c);
   std::printf(
       "config rows=%llu batch_rows=%llu threads=%u buckets=%u cu_rows=%llu "
       "columns=%u delta_bytes=%zu cudesc_bytes=%zu acceleration=%s "
-      "delta_memtable=%s ingest_only=%d\n",
+      "delta_memtable=%s ingest_only=%d full_ingest=%d\n",
       (unsigned long long)c.rows, (unsigned long long)c.batch_rows, c.threads,
       c.buckets, (unsigned long long)c.cu_rows, c.columns, c.delta_bytes,
-      c.cudesc_bytes, c.native ? "off" : "all",
-      c.native ? "skiplist" : "cu", int(c.ingest_only));
+      c.cudesc_bytes, c.native ? "off" : "all", c.native ? "skiplist" : "cu",
+      int(c.ingest_only), int(c.full_ingest));
 #ifdef NDEBUG
   std::puts("build assertions=disabled");
 #else
@@ -1659,6 +2051,7 @@ int Run(int argc, char** argv) {
   const auto start = Clock::now();
   sim.Open("primary");
   const auto foreground_seconds = sim.Ingest();
+  if (c.full_ingest) return RunFullIngest(sim, start, foreground_seconds);
   if (c.ingest_only) {
     uint64_t sst_bytes = 0;
     uint64_t transaction_count = 0;
@@ -1685,13 +2078,13 @@ int Run(int argc, char** argv) {
         "foreground_seconds=%.6f "
         "close_seconds=%.6f total_seconds=%.6f rows_per_second=%.2f "
         "foreground_rows_per_second=%.2f "
-        "sst_bytes=%llu xlog_bytes=%llu auto_flush_jobs=%llu compaction_jobs=%llu "
+        "sst_bytes=%llu xlog_bytes=%llu auto_flush_jobs=%llu "
+        "compaction_jobs=%llu "
         "artifacts=%s\n",
         (unsigned long long)c.rows, (unsigned long long)transaction_count,
         foreground_seconds, close_seconds, total_seconds,
         c.rows / total_seconds, c.rows / foreground_seconds,
-        (unsigned long long)sst_bytes,
-        (unsigned long long)xlog_bytes,
+        (unsigned long long)sst_bytes, (unsigned long long)xlog_bytes,
         (unsigned long long)sim.jobs->flushes.load(),
         (unsigned long long)sim.jobs->compactions.load(), sim.cfg.root.c_str());
     return 0;

@@ -163,7 +163,8 @@ class LogTest
     std::unique_ptr<WritableFileWriter> file_writer(new WritableFileWriter(
         std::move(sink_holder), "" /* don't care */, FileOptions()));
     Writer* writer =
-        new Writer(std::move(file_writer), 123, std::get<0>(GetParam()), false,
+        new Writer(std::move(file_writer), 123, std::get<0>(GetParam()),
+                   0 /* file_offset */, false /* manual_flush */,
                    compression_type_);
     writer_.reset(writer);
     std::unique_ptr<FSSequentialFile> source_holder(source_);

@@ -252,6 +252,7 @@ class Simulation {
 #if defined(DELTA_TPCC_STAGE4)
     delta.memtable_factory = std::make_shared<DeltaCuMemTableFactory>();
     delta.enable_delta_local_lifecycle = true;
+    delta.sst_local_storage = true;
     delta.sst_local_storage_budget = budget;
 #endif
     printf("delta_engine memtable=%s variant=%s\n", delta.memtable_factory->Name(), DELTA_TPCC_VARIANT);

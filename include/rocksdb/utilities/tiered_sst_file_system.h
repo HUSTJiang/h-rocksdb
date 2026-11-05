@@ -44,6 +44,8 @@ struct SstTransferResult {
 // SST names are exclusively owned by this DB: no out-of-band same-name data.
 // Low-level callers register immutable file size to avoid a source size query.
 // An error may follow publication; inspect active_placement/cleanup_pending.
+// A journal Sync error can leave publication durable despite an old in-memory
+// route. Both complete copies are retained; recovery may select the target.
 IOStatus PushSstFileToRemote(FileSystem* fs, const std::string& file_name,
                              SstTransferResult* result = nullptr,
                              const IOOptions& options = IOOptions(),
@@ -77,8 +79,10 @@ Status TransferSstFile(DB* db, ColumnFamilyHandle* cf, uint64_t file_number,
 // Engine hooks: register location from MANIFEST/file metadata without any
 // storage probe. Recover/register before opening a reader. Existing explicit
 // push overrides take precedence; immutable contents/size never change.
+// DB callers supply a stable DB/CF scope shared with SST creation hints.
 IOStatus RegisterSstFilePlacement(FileSystem* fs, const std::string& file_name,
-                                  SstFilePlacement placement, uint64_t size);
+                                  SstFilePlacement placement, uint64_t size,
+                                  const std::string& budget_scope = "");
 IOStatus GetSstFilePlacement(FileSystem* fs, const std::string& file_name,
                              SstFilePlacement* placement);
 

@@ -297,6 +297,7 @@ class Simulation {
     printf("delta_engine memtable=%s lifecycle=%u\n",
            delta.memtable_factory->Name(), unsigned(profile));
     delta.enable_delta_local_lifecycle = profile;
+    delta.sst_local_storage = profile;
     delta.sst_local_storage_budget = budget;
     delta.cf_paths = {{path_ + "/delta", 0}};
     TransactionDBOptions txn;

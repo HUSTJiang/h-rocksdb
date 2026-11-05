@@ -361,6 +361,56 @@ TEST_F(DBMemTableTest, ConcurrentMergeWrite) {
   delete mem;
 }
 
+TEST_F(DBMemTableTest, InsertHintPrefixSurvivesCallerBufferReuse) {
+  Options options;
+  auto factory = std::make_shared<MockMemTableRepFactory>();
+  options.memtable_factory = factory;
+  options.memtable_insert_with_hint_prefix_extractor.reset(
+      new TestPrefixExtractor());
+  InternalKeyComparator cmp(BytewiseComparator());
+  ImmutableOptions immutable(options);
+  WriteBufferManager manager(0);
+  std::unique_ptr<MemTable> mem(new MemTable(
+      cmp, immutable, MutableCFOptions(options), &manager,
+      kMaxSequenceNumber, 0));
+  MockMemTableRep* rep = factory->rep();
+  std::string key = "foo_k1";
+  ASSERT_OK(mem->Add(1, kTypeValue, key, "v", nullptr));
+  void* foo_hint = rep->last_hint_out();
+  ASSERT_NE(foo_hint, nullptr);
+  key.replace(0, key.size(), "bar_k2");
+  ASSERT_OK(mem->Add(2, kTypeValue, key, "v", nullptr));
+  ASSERT_EQ(rep->last_hint_in(), nullptr);
+  ASSERT_NE(rep->last_hint_out(), foo_hint);
+  key.replace(0, key.size(), "foo_k3");
+  ASSERT_OK(mem->Add(3, kTypeValue, key, "v", nullptr));
+  ASSERT_EQ(rep->last_hint_in(), foo_hint);
+}
+
+TEST_F(DBMemTableTest, InsertHintAcceptsEmptyPrefix) {
+  Options options;
+  auto factory = std::make_shared<MockMemTableRepFactory>();
+  options.memtable_factory = factory;
+  options.memtable_insert_with_hint_prefix_extractor.reset(
+      NewFixedPrefixTransform(0));
+  InternalKeyComparator cmp(BytewiseComparator());
+  ImmutableOptions immutable(options);
+  WriteBufferManager manager(0);
+  std::unique_ptr<MemTable> mem(new MemTable(
+      cmp, immutable, MutableCFOptions(options), &manager,
+      kMaxSequenceNumber, 0));
+  auto* rep = factory->rep();
+  ASSERT_OK(mem->Add(1, kTypeValue, "first", "v1", nullptr));
+  void* hint = rep->last_hint_out();
+  ASSERT_NE(hint, nullptr);
+  ASSERT_OK(mem->Add(2, kTypeValue, "second", "v2", nullptr));
+  ASSERT_EQ(rep->last_hint_in(), hint);
+  ASSERT_EQ(rep->last_hint_out(), hint);
+  ASSERT_OK(mem->Add(3, kTypeValue, "", "v3", nullptr));
+  ASSERT_EQ(rep->last_hint_in(), hint);
+  ASSERT_EQ(rep->num_insert_with_hint(), 3);
+}
+
 TEST_F(DBMemTableTest, InsertWithHint) {
   Options options;
   options.allow_concurrent_memtable_write = false;

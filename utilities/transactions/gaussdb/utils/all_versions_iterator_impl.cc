@@ -15,8 +15,9 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
     GaussdbTxnDB* gaussdb, ColumnFamilyHandle* cfh,
     const ReadOptions* read_options, bool index_path)
     : gaussdb_(gaussdb),
-      iterate_lower_bound_(read_options->iterate_lower_bound),
-      iterate_upper_bound_(read_options->iterate_upper_bound) {
+      read_options_(*read_options),
+      iterate_lower_bound_(read_options_.iterate_lower_bound),
+      iterate_upper_bound_(read_options_.iterate_upper_bound) {
   DBImpl* db_impl_ = static_cast_with_check<DBImpl>(gaussdb->GetRootDB());
   if (index_path) {
     ucmp_ = cfh->GetComparator();
@@ -32,7 +33,7 @@ AllVersionsIteratorImplBase::AllVersionsIteratorImplBase(
   const bool cf_cleanup = index_path && ts_size_ == 0 &&
       ((cfh->GetName() == "index" && options.enable_index_cf_acceleration) ||
        (cfh->GetName() == "cudesc" && options.enable_cudesc_cf_acceleration));
-  iter_ = db_impl_->NewInternalIterator(*read_options, &arena_,
+  iter_ = db_impl_->NewInternalIterator(read_options_, &arena_,
                                         kMaxSequenceNumber, cfh, false,
                                         cf_cleanup);
 }

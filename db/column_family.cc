@@ -458,17 +458,8 @@ ColumnFamilyOptions SanitizeOptionsForColumnFamily(
     } else {
       selected.memtable_factory = std::make_shared<SkipListFactory>();
     }
-    if (!db_options.enable_delta_cf_acceleration) {
-      selected.sst_local_storage = false;
-      selected.sst_local_storage_budget = 0;
-    }
   }
   if (name == "delta" && selected.enable_delta_local_lifecycle) {
-    if (db_options.enable_sst_tiering ||
-        std::string(db_options.env->GetFileSystem()->Name()) ==
-            "TieredSstFileSystem") {
-      selected.sst_local_storage = true;
-    }
     // Permit puts and the subsequent merge deletes to meet in RAM. Explicit
     // flush/checkpoint still covers all selected buffers using the native path.
     selected.max_write_buffer_number = std::max(3, src.max_write_buffer_number);
@@ -694,7 +685,12 @@ ColumnFamilyData::ColumnFamilyData(
         new InternalStats(ioptions_.num_levels, ioptions_.clock, this));
     table_cache_.reset(new TableCache(ioptions_, file_options, _table_cache,
                                       block_cache_tracer, io_tracer,
-                                      db_session_id));
+                                      db_session_id,
+                                      db_id + ":" +
+                                          (db_options.db_paths.empty()
+                                               ? std::string()
+                                               : db_options.db_paths[0].path) +
+                                          ":" + std::to_string(id)));
     blob_file_cache_.reset(
         new BlobFileCache(_table_cache, ioptions(), soptions(), id_,
                           internal_stats_->GetBlobFileReadHist(), io_tracer));

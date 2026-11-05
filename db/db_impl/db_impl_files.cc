@@ -983,13 +983,15 @@ void DBImpl::SetDBId(std::string&& id, bool read_only,
   assert(db_id_.empty());
   assert(!id.empty());
   db_id_ = std::move(id);
+  // CF readers reference VersionSet's owned ID even when it is not written
+  // to MANIFEST. Keep blob-cache population and lookup namespaces identical.
+  versions_->db_id_ = db_id_;
   if (!read_only && immutable_db_options_.write_dbid_to_manifest &&
       !AvoidManifestUpdateDuringRecovery()) {
     assert(recovery_ctx != nullptr);
     assert(versions_->GetColumnFamilySet() != nullptr);
     VersionEdit edit;
     edit.SetDBId(db_id_);
-    versions_->db_id_ = db_id_;
     recovery_ctx->UpdateVersionEdits(
         versions_->GetColumnFamilySet()->GetDefault(), edit);
   }

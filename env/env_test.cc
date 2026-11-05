@@ -2899,6 +2899,40 @@ TEST_F(CreateEnvTest, CreateChrootFileSystem) {
   ASSERT_OK(FileSystem::CreateFromString(config_options_, opts_str, &copy));
   ASSERT_TRUE(fs->AreEquivalent(config_options_, copy.get(), &mismatch));
 }
+
+TEST_F(CreateEnvTest, ChrootReopenAndReuseWritableFileMapBothPaths) {
+  const auto root = test::PerThreadDBPath(Env::Default(), "remap_append");
+  auto base = FileSystem::Default();
+  ASSERT_OK(base->CreateDirIfMissing(root, IOOptions(), nullptr));
+  ChrootFileSystem fs(base, root);
+  ASSERT_OK(fs.PrepareOptions(config_options_));
+  std::unique_ptr<FSWritableFile> file;
+  ASSERT_OK(fs.NewWritableFile("/old", FileOptions(), &file, nullptr));
+  ASSERT_OK(file->Append("first", IOOptions(), nullptr));
+  ASSERT_OK(file->Close(IOOptions(), nullptr));
+  file.reset();
+  ASSERT_OK(fs.ReopenWritableFile("/old", FileOptions(), &file, nullptr));
+  ASSERT_OK(file->Append("second", IOOptions(), nullptr));
+  ASSERT_OK(file->Close(IOOptions(), nullptr));
+  file.reset();
+  std::unique_ptr<FSSequentialFile> reader;
+  ASSERT_OK(fs.NewSequentialFile("/old", FileOptions(), &reader, nullptr));
+  char scratch[32];
+  Slice contents;
+  ASSERT_OK(
+      reader->Read(sizeof(scratch), IOOptions(), &contents, scratch, nullptr));
+  ASSERT_EQ(contents.ToString(), "firstsecond");
+  reader.reset();
+  ASSERT_OK(
+      fs.ReuseWritableFile("/new", "/old", FileOptions(), &file, nullptr));
+  ASSERT_OK(file->Close(IOOptions(), nullptr));
+  file.reset();
+  ASSERT_TRUE(fs.FileExists("/old", IOOptions(), nullptr).IsNotFound());
+  ASSERT_OK(base->FileExists(root + "/new", IOOptions(), nullptr));
+  ASSERT_OK(fs.DeleteFile("/new", IOOptions(), nullptr));
+  ASSERT_OK(base->DeleteDir(root, IOOptions(), nullptr));
+}
+
 #endif  // OS_WIN
 
 TEST_F(CreateEnvTest, CreateEncryptedFileSystem) {
@@ -2931,7 +2965,6 @@ TEST_F(CreateEnvTest, CreateEncryptedFileSystem) {
   ASSERT_OK(FileSystem::CreateFromString(config_options_, opts_str, &copy));
   ASSERT_TRUE(fs->AreEquivalent(config_options_, copy.get(), &mismatch));
 }
-
 
 namespace {
 

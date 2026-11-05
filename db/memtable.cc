@@ -824,8 +824,17 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     // Extract prefix for insert with hint.
     if (insert_with_hint_prefix_extractor_ != nullptr &&
         insert_with_hint_prefix_extractor_->InDomain(key)) {
+      // The hint map outlives both the caller's key and transient rep entries.
+      // Own one prefix per map entry in the memtable's arena.
       Slice prefix = insert_with_hint_prefix_extractor_->Transform(key);
-      bool res = table->InsertKeyWithHint(handle, &insert_hints_[prefix]);
+      auto hint = insert_hints_.find(prefix);
+      if (hint == insert_hints_.end()) {
+        char* prefix_buf = arena_.Allocate(std::max(size_t{1}, prefix.size()));
+        if (!prefix.empty()) memcpy(prefix_buf, prefix.data(), prefix.size());
+        hint = insert_hints_.emplace(Slice(prefix_buf, prefix.size()), nullptr)
+                   .first;
+      }
+      bool res = table->InsertKeyWithHint(handle, &hint->second);
       if (UNLIKELY(!res)) {
         return Status::TryAgain("key+seq exists");
       }

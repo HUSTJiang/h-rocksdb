@@ -373,6 +373,213 @@ TEST_F(DBBasicTest, IndexCudescAllVersionsDifferential) {
   }
 }
 
+TEST_F(DBBasicTest, IndexCudescBoundedReadViewAndReseek) {
+  for (bool accelerated : {false, true}) {
+    auto options = NativePointOptions(BytewiseComparator());
+    options.enable_index_cf_acceleration = accelerated;
+    options.enable_cudesc_cf_acceleration = accelerated;
+    options.create_missing_column_families = true;
+    options.disable_auto_compactions = true;
+    options.write_wal_to_xlog = false;
+    options.write_manifest_to_xlog = false;
+    TransactionDBOptions txoptions;
+    txoptions.write_policy = GAUSSDB;
+    txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+    const auto path = dbname_ + "-captured-view-" + std::to_string(accelerated);
+    TransactionDB* db = nullptr;
+    std::vector<ColumnFamilyHandle*> cf;
+    ASSERT_OK(TransactionDB::Open(options, txoptions, path,
+                                  {{"default", ColumnFamilyOptions(options)},
+                                   {"index", ColumnFamilyOptions(options)},
+                                   {"cudesc", ColumnFamilyOptions(options)}},
+                                  &cf, &db));
+    auto cleanup = MakeScopeGuard([&] {
+      for (auto* h : cf) delete h;
+      delete db;
+      EXPECT_OK(DestroyDB(path, options));
+    });
+    uint64_t xid = 100, csn = 100;
+    for (unsigned which : {1U, 2U}) {
+      SCOPED_TRACE(which);
+      auto put = [&](const std::string& key) {
+        std::unique_ptr<Transaction> tx(db->BeginTransaction(WriteOptions()));
+        ASSERT_OK(tx->SetName(std::to_string(++xid)));
+        ASSERT_OK(tx->PutUnlock(cf[which], key, key));
+        ASSERT_OK(tx->FlushWriteBufferToDB());
+        ASSERT_OK(tx->Prepare());
+        ASSERT_OK(tx->CommitWithCsn(++csn));
+      };
+      put("a");
+      std::string low_string = "z", high_string = "zzz";
+      Slice low(low_string), high(high_string);
+      ReadOptions ro;
+      ro.xmin = 3;
+      ro.snapshot_csn = 10000;
+      ro.iterate_lower_bound = &low;
+      ro.iterate_upper_bound = &high;
+      auto probe = [&] {
+        return std::unique_ptr<AllVersionsIterator>(
+            db->GetAllVersionsForDelta(ro, cf[which]));
+      };
+      auto compare = [&](AllVersionsIterator* actual,
+                          AllVersionsIterator* reference) {
+        actual->SeekToFirst();
+        reference->SeekToFirst();
+        ASSERT_EQ(actual->Valid(), reference->Valid());
+        if (actual->Valid()) {
+          ASSERT_EQ(actual->Entry().key, reference->Entry().key);
+          ASSERT_EQ(actual->Entry().value, reference->Entry().value);
+          ASSERT_EQ(actual->Entry().xmin, reference->Entry().xmin);
+        }
+        ASSERT_OK(actual->status());
+        ASSERT_OK(reference->status());
+      };
+      {
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        compare(actual.get(), &reference);
+        ASSERT_FALSE(actual->Valid());
+        // Bounds refer to mutable Slice objects, not constructor-time keys.
+        low_string = "a";
+        low = Slice(low_string);
+        compare(actual.get(), &reference);
+        ASSERT_TRUE(actual->Valid());
+        ASSERT_EQ(actual->Entry().key, Slice("a"));
+      }
+      low_string = "y";
+      low = Slice(low_string);
+      {
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        compare(actual.get(), &reference);
+        ASSERT_FALSE(actual->Valid());
+        // A reseek observes later insertions into the same mutable table.
+        put("y");
+        compare(actual.get(), &reference);
+        ASSERT_TRUE(actual->Valid());
+        ASSERT_EQ(actual->Entry().key, Slice("y"));
+      }
+      low_string = "z";
+      low = Slice(low_string);
+      {
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        compare(actual.get(), &reference);
+        ASSERT_FALSE(actual->Valid());
+        ASSERT_OK(db->Flush(FlushOptions(), cf[which]));
+        put("z");
+        // Keep the old read view; do not substitute the new mutable table.
+        compare(actual.get(), &reference);
+        ASSERT_FALSE(actual->Valid());
+        auto fresh = probe();
+        fresh->SeekToFirst();
+        ASSERT_TRUE(fresh->Valid());
+        ASSERT_EQ(fresh->Entry().key, Slice("z"));
+        ASSERT_OK(fresh->status());
+      }
+      ASSERT_OK(db->Flush(FlushOptions(), cf[which]));
+      put("m");
+      low_string = "y";
+      low = Slice(low_string);
+      {
+        auto actual = probe();
+        AllVersionsIteratorForDelta reference(
+            static_cast<GaussdbTxnDB*>(db), cf[which], &ro);
+        compare(actual.get(), &reference);
+        // The mutable tail alone cannot exclude a row in an older SST.
+        ASSERT_TRUE(actual->Valid());
+        ASSERT_EQ(actual->Entry().key, Slice("y"));
+      }
+      low_string = "zz";
+      low = Slice(low_string);
+      auto dropped_view = probe();
+      ASSERT_OK(db->DropColumnFamily(cf[which]));
+      dropped_view->SeekToFirst();
+      ASSERT_FALSE(dropped_view->Valid());
+      ASSERT_OK(dropped_view->status());
+    }
+  }
+}
+
+TEST_F(DBBasicTest, IndexCudescIteratorOwnsReadOptions) {
+  auto options = NativePointOptions(BytewiseComparator());
+  options.create_missing_column_families = true;
+  options.disable_auto_compactions = true;
+  options.write_wal_to_xlog = false;
+  options.write_manifest_to_xlog = false;
+  TransactionDBOptions txoptions;
+  txoptions.write_policy = GAUSSDB;
+  txoptions.get_oldest_xid_callback = [] { return Xid{3}; };
+  const auto path = dbname_ + "-owned-iterator-options";
+  TransactionDB* db = nullptr;
+  std::vector<ColumnFamilyHandle*> cf;
+  ASSERT_OK(TransactionDB::Open(options, txoptions, path,
+                                {{"default", ColumnFamilyOptions(options)},
+                                 {"index", ColumnFamilyOptions(options)},
+                                 {"cudesc", ColumnFamilyOptions(options)}},
+                                &cf, &db));
+  auto cleanup = MakeScopeGuard([&] {
+    for (auto* h : cf) delete h;
+    delete db;
+    EXPECT_OK(DestroyDB(path, options));
+  });
+  {
+    std::unique_ptr<Transaction> tx(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(tx->SetName("100"));
+    for (unsigned which : {1U, 2U})
+      ASSERT_OK(tx->PutUnlock(cf[which], "key", "value"));
+    ASSERT_OK(tx->FlushWriteBufferToDB());
+    ASSERT_OK(tx->Prepare());
+    ASSERT_OK(tx->CommitWithCsn(100));
+  }
+  const Slice lower("key");
+  for (unsigned which : {1U, 2U}) {
+    SCOPED_TRACE(which);
+    ASSERT_OK(db->Flush(FlushOptions(), cf[which]));
+    const auto verify = [&](AllVersionsIterator* iter) {
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(lower, iter->Entry().key);
+      ASSERT_EQ(Slice("value"), iter->Entry().value);
+      ASSERT_OK(iter->status());
+    };
+    ReadOptions ro;
+    ro.xmin = 3;
+    ro.iterate_lower_bound = &lower;
+    std::unique_ptr<AllVersionsIterator> iter(
+        db->GetAllVersionsForDelta(ro, cf[which]));
+    // Options are captured at construction, including the read tier. Changing
+    // the original must not silently hide the row that is now only in an SST.
+    ro.read_tier = kMemtableTier;
+    verify(iter.get());
+    const auto open = [&] {
+      ReadOptions local;
+      local.xmin = 3;
+      local.iterate_lower_bound = &lower;
+      return std::unique_ptr<AllVersionsIterator>(
+          db->GetAllVersionsForDelta(local, cf[which]));
+    };
+    auto from_local = open();
+    verify(from_local.get());
+
+    // Construction must also preserve an explicitly restricted tier:
+    // changing the caller's options must not admit records from SSTs later.
+    ReadOptions memtable_only;
+    memtable_only.xmin = 3;
+    memtable_only.iterate_lower_bound = &lower;
+    memtable_only.read_tier = kMemtableTier;
+    std::unique_ptr<AllVersionsIterator> restricted(
+        db->GetAllVersionsForDelta(memtable_only, cf[which]));
+    memtable_only.read_tier = kReadAllTier;
+    restricted->SeekToFirst();
+    ASSERT_FALSE(restricted->Valid());
+    ASSERT_OK(restricted->status());
+  }
+}
+
 TEST_F(DBBasicTest, IndexCudescWBWIDifferential) {
   test::NativeKVPackComparator alias_comparator(true);
   for (bool aliases : {false, true}) {
@@ -744,11 +951,15 @@ TEST_F(DBBasicTest, NativePointIndependentCachePolicy) {
                       table->block_cache->GetTableAddressCount());
           }
         } else if (cf == 2) {
-          const auto* original =
-              options.table_factory->GetOptions<BlockBasedTableOptions>();
-          ASSERT_EQ(original->block_cache, table->block_cache);
-          ASSERT_EQ(original->cache_index_and_filter_blocks,
+          ASSERT_EQ(options.cudesc_cf_block_cache_size,
+                    table->block_cache->GetCapacity());
+          ASSERT_EQ(options.cudesc_cf_cache_index_and_filter_blocks,
                     table->cache_index_and_filter_blocks);
+          ASSERT_EQ(options.cudesc_cf_block_cache_type ==
+                            DBOptions::IndexCFBlockCacheType::kLRU
+                        ? "LRUCache"
+                        : "HyperClockCache",
+                    std::string(table->block_cache->Name()));
         } else {
           ASSERT_FALSE(table->cache_index_and_filter_blocks);
           ASSERT_EQ(options.table_factory.get(),

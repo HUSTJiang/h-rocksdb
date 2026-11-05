@@ -163,6 +163,8 @@ struct FileOptions : EnvOptions {
   // Optional local admission threshold, using actual registered local bytes.
   // No output estimate or reservation. Zero preserves explicit placement.
   uint64_t sst_local_storage_budget = 0;
+  // DB/CF accounting identity. Empty retains routing-domain accounting.
+  std::string sst_local_storage_scope;
   // Embedded IOOptions to control the parameters for any IOs that need
   // to be issued for the file open/creation
   IOOptions io_options;

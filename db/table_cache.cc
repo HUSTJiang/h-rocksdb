@@ -69,7 +69,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
                        const FileOptions* file_options, Cache* const cache,
                        BlockCacheTracer* const block_cache_tracer,
                        const std::shared_ptr<IOTracer>& io_tracer,
-                       const std::string& db_session_id)
+                       const std::string& db_session_id,
+                       const std::string& sst_local_storage_scope)
     : ioptions_(ioptions),
       file_options_(*file_options),
       cache_(cache),
@@ -77,7 +78,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
       block_cache_tracer_(block_cache_tracer),
       loader_mutex_(kLoadConcurency, kGetSliceNPHash64UnseededFnPtr),
       io_tracer_(io_tracer),
-      db_session_id_(db_session_id) {
+      db_session_id_(db_session_id),
+      sst_local_storage_scope_(sst_local_storage_scope) {
   if (ioptions_.row_cache) {
     // If the same cache is shared by multiple instances, we need to
     // disambiguate its entries.
@@ -90,7 +92,7 @@ TableCache::~TableCache() {}
 Status TableCache::RegisterFilePlacement(const FileMetaData& meta) {
   return RegisterSstFilePlacement(ioptions_.fs.get(),
       TableFileName(ioptions_.cf_paths, meta.fd.GetNumber(), meta.fd.GetPathId()),
-      meta.sst_file_placement, meta.fd.GetFileSize());
+      meta.sst_file_placement, meta.fd.GetFileSize(), sst_local_storage_scope_);
 }
 
 Status TableCache::GetTableReader(

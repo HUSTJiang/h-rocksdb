@@ -61,6 +61,9 @@ class AllVersionsIteratorImplBase : public AllVersionsIterator {
   InternalIterator* iter_{nullptr};
   uint64_t ts_size_{0};
   const Comparator* ucmp_{nullptr};
+  // SST child iterators retain a reference to these options. Keep the value
+  // alive through their destruction; bound Slice objects remain caller-owned.
+  const ReadOptions read_options_;
   const Slice* iterate_lower_bound_{nullptr};
   const Slice* iterate_upper_bound_{nullptr};
   Arena arena_;
