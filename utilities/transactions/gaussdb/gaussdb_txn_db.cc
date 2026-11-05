@@ -267,7 +267,7 @@ Status GaussdbTxnDB::Initialize(
 
   // Secondary DB shares manifest/csnlog via OBS with the primary
   // and must not run txn recovery, WAL replay, or auto compaction enabling logic.
-  // is_secondary_ is detected in the constructor via dynamic_cast.
+  // is_secondary_ is detected through the underlying DBImpl in the constructor.
   if (is_secondary_) {
     for (auto cf_ptr : handles) {
       AddColumnFamily(cf_ptr);
@@ -1054,7 +1054,7 @@ Status InitCsnlogForSecondary(DB* db) {
 Status GetForSecondary(DB* db, const ReadOptions& options,
                        ColumnFamilyHandle* column_family, const Slice& key,
                        PinnableSlice* value) {
-  GaussdbTxnDB* txn_db = dynamic_cast<GaussdbTxnDB*>(db);
+  GaussdbTxnDB* txn_db = db == nullptr ? nullptr : db->GetGaussdbTxnDB();
   if (txn_db == nullptr) {
     return Status::InvalidArgument("db is not GaussdbTxnDB");
   }
@@ -1062,7 +1062,7 @@ Status GetForSecondary(DB* db, const ReadOptions& options,
 }
 
 Status ResetCsnlogCacheForSecondary(DB* db) {
-  GaussdbTxnDB* txn_db = dynamic_cast<GaussdbTxnDB*>(db);
+  GaussdbTxnDB* txn_db = db == nullptr ? nullptr : db->GetGaussdbTxnDB();
   if (txn_db == nullptr) {
     return Status::InvalidArgument("db is not GaussdbTxnDB");
   }
