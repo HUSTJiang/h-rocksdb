@@ -34,10 +34,10 @@ class PosixThreadSystem : public ThreadSystem {
   const char* Name() const override { return kClassName(); }
   const char* NickName() const override { return kDefaultName(); }
 
-  ~PosixThreadSystem() override {
-    for (const auto tid : threads_to_join_) {
-      pthread_join(tid, nullptr);
-    }
+  ~PosixThreadSystem() override { Shutdown(); }
+
+  void Shutdown() {
+    WaitForJoin();
     for (int pool_id = 0; pool_id < Env::Priority::TOTAL; ++pool_id) {
       thread_pools_[pool_id].JoinAllThreads();
     }
@@ -216,6 +216,12 @@ std::shared_ptr<ThreadSystem> ThreadSystem::Default() {
   STATIC_AVOID_DESTRUCTION(std::shared_ptr<ThreadSystem>, instance)
   (std::make_shared<PosixThreadSystem>());
   return instance;
+}
+
+// The default singleton outlives Env::Default(), so its destructor cannot
+// provide the shutdown barrier needed by worker thread status registration.
+void ShutdownDefaultPosixThreadSystem() {
+  static_cast<PosixThreadSystem*>(ThreadSystem::Default().get())->Shutdown();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

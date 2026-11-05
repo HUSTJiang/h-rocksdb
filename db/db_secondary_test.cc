@@ -126,6 +126,38 @@ class DBSecondaryTest : public DBSecondaryTestBase {
   explicit DBSecondaryTest() : DBSecondaryTestBase("db_secondary_test") {}
 };
 
+TEST_F(DBSecondaryTest, ClosingSecondaryPreservesNewPrimaryFiles) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.max_open_files = -1;
+  for (bool explicit_close : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "explicit_close=" << explicit_close);
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("old", "old_value"));
+    ASSERT_OK(Flush());
+    OpenSecondary(options);
+
+    // The secondary must not delete files absent from its recovered Version.
+    ASSERT_OK(Put("new", "new_value"));
+    ASSERT_OK(Flush());
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    ASSERT_EQ(2U, live_files.size());
+
+    if (explicit_close) {
+      ASSERT_OK(db_secondary_->Close());
+      ASSERT_OK(db_secondary_->Close());
+    }
+    CloseSecondary();
+    for (const auto& file : live_files) {
+      ASSERT_OK(env_->FileExists(file.db_path + file.name));
+    }
+    Reopen(options);
+    ASSERT_EQ("old_value", Get("old"));
+    ASSERT_EQ("new_value", Get("new"));
+  }
+}
+
 TEST_F(DBSecondaryTest, GaussdbSecondaryHelpersRejectOtherDBs) {
   const Status expected = Status::InvalidArgument("db is not GaussdbTxnDB");
   auto check = [&](DB* db) {

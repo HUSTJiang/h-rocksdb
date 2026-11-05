@@ -82,6 +82,8 @@
 #endif
 
 namespace ROCKSDB_NAMESPACE {
+
+void ShutdownDefaultPosixThreadSystem();
 #if defined(OS_WIN)
 static const std::string kSharedLibExt = ".dll";
 static const char kPathSeparator = ';';
@@ -215,6 +217,9 @@ class PosixEnv : public CompositeEnv {
 
   ~PosixEnv() override {
     if (this == Env::Default()) {
+      // Workers register thread status through this Env, including at startup.
+      // Join them before destroying its virtual interface and shared state.
+      ShutdownDefaultPosixThreadSystem();
       // Do not delete the thread_status_updater_ in order to avoid the
       // free after use when Env::Default() is destructed while some other
       // child threads are still trying to update thread status. All
