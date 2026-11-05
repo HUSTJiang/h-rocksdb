@@ -345,6 +345,316 @@ TEST_F(TableBackupTest, CUDescOwnershipHelperRequiresExact16ByteKey) {
   ASSERT_FALSE(TablePrefixKeyBelongsToTable("short", table));
 }
 
+TEST_F(TableBackupTest, WholeColumnFamilyBackupUsesOneSnapshotAndVisitsBoth) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ASSERT_OK(Open(root_ + "/target", false, &target_));
+  ColumnFamilyHandle* source_cudesc = nullptr;
+  ColumnFamilyHandle* target_cudesc = nullptr;
+  ASSERT_OK(source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc",
+                                           &source_cudesc));
+  source_.handles.push_back(source_cudesc);
+  ASSERT_OK(target_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc",
+                                           &target_cudesc));
+  target_.handles.push_back(target_cudesc);
+  GaussdbBackupColumnFamilies source_cfs{source_cudesc, source_.handles[1]};
+  GaussdbBackupColumnFamilies target_cfs{target_cudesc, target_.handles[1]};
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_cfs.cudesc, "c1", "old-c"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_cfs.delta, "d1", "old-d"));
+  ASSERT_OK(target_.db->Put(WriteOptions(), target_cfs.delta, "keep", "value"));
+
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_cfs.cudesc, "c1", "new-c"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_cfs.delta, "d2", "new-d"));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "both";
+  options.target_sst_size = 1;
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateColumnFamilyBackup(
+      source_.db, source_cfs, view.get(), options, &backup));
+  ASSERT_EQ(backup.column_family_count, 2U);
+  ASSERT_EQ(backup.entry_count, 2U);
+  ASSERT_EQ(backup.file_count, 2U);
+  std::map<std::string, std::string> values;
+  TableRestoreResult restored;
+  ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+      target_.db, target_cfs, backup.backup_dir,
+      [&values](GaussdbBackupColumnFamily cf, const Slice& key,
+                const Slice& value) {
+        values[(cf == GaussdbBackupColumnFamily::kCUDesc ? "c/" : "d/") +
+               key.ToString()] = value.ToString();
+        return Status::OK();
+      },
+      &restored));
+  ASSERT_EQ(restored.entry_count, 2U);
+  ASSERT_EQ(values.size(), 2U);
+  ASSERT_EQ(values["c/c1"], "old-c");
+  ASSERT_EQ(values["d/d1"], "old-d");
+  std::string value;
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_cfs.delta, "keep", &value));
+  ASSERT_EQ(value, "value");
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupDetectsCorruptionBeforeVisit) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(
+      source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc", &cudesc));
+  source_.handles.push_back(cudesc);
+  GaussdbBackupColumnFamilies cfs{cudesc, source_.handles[1]};
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, "c", "value"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.delta, "d", "value"));
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "corrupt";
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateColumnFamilyBackup(
+      source_.db, cfs, view.get(), options, &backup));
+  ASSERT_OK(WriteStringToFile(
+      env_, "corrupt", backup.backup_dir + "/data/delta/part-00000000.sst",
+      true));
+  unsigned calls = 0;
+  Status s = TableBackupEngine::RestoreColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir,
+      [&calls](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+        ++calls;
+        return Status::OK();
+      },
+      nullptr);
+  ASSERT_TRUE(s.IsCorruption());
+  ASSERT_EQ(calls, 0U);
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupSelectsOnlySourceRelation) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(
+      source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc", &cudesc));
+  source_.handles.push_back(cudesc);
+  GaussdbBackupColumnFamilies cfs{cudesc, source_.handles[1]};
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, CUDescKey(7, 11, 1),
+                            "selected-c"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, CUDescKey(7, 12, 1),
+                            "other-rel"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, CUDescKey(8, 11, 1),
+                            "other-db"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.delta, DeltaKey(7, 11, 1, 1, 1),
+                            "selected-d"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.delta, DeltaKey(7, 12, 1, 1, 1),
+                            "other-d"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, "short", "ignored"));
+  std::unique_ptr<TableBackupReadView> view;
+  ReadOptions read_options;
+  read_options.snapshot_csn = 100;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, read_options, &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "relations";
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateColumnFamilyBackup(
+      source_.db, cfs, view.get(), options, &backup));
+
+  for (const auto cf : {GaussdbBackupColumnFamily::kCUDesc,
+                        GaussdbBackupColumnFamily::kDelta}) {
+    std::vector<std::string> values;
+    TableRestoreResult result;
+    GaussdbBackupRelation relation{cf, 7, 11, 100};
+    ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+        source_.db, cfs, backup.backup_dir, relation,
+        [&values, cf](GaussdbBackupColumnFamily actual, const Slice&,
+                      const Slice& value) {
+          if (actual != cf) return Status::Corruption("wrong column family");
+          values.push_back(value.ToString());
+          return Status::OK();
+        },
+        &result));
+    ASSERT_EQ(result.entry_count, 1U);
+    ASSERT_EQ(values.size(), 1U);
+    ASSERT_EQ(values[0], cf == GaussdbBackupColumnFamily::kCUDesc
+                             ? "selected-c"
+                             : "selected-d");
+  }
+  GaussdbBackupRelation absent{GaussdbBackupColumnFamily::kDelta, 7, 99, 100};
+  TableRestoreResult result;
+  unsigned calls = 0;
+  ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir, absent,
+      [&calls](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+        ++calls;
+        return Status::OK();
+      },
+      &result));
+  ASSERT_EQ(result.entry_count, 0U);
+  ASSERT_EQ(calls, 0U);
+  GaussdbBackupRelation invalid{static_cast<GaussdbBackupColumnFamily>(42), 7,
+                                11, 100};
+  ASSERT_TRUE(TableBackupEngine::RestoreColumnFamilyBackup(
+                  source_.db, cfs, backup.backup_dir, invalid,
+                  [](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+                    return Status::OK();
+                  },
+                  nullptr)
+                  .IsInvalidArgument());
+  GaussdbBackupRelation selected{GaussdbBackupColumnFamily::kDelta, 7, 11, 100};
+  ASSERT_TRUE(TableBackupEngine::RestoreColumnFamilyBackup(
+                  source_.db, cfs, backup.backup_dir, selected,
+                  [](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+                    return Status::Aborted("target write failed");
+                  },
+                  nullptr)
+                  .IsAborted());
+  selected.expected_snapshot_csn = 101;
+  ASSERT_TRUE(
+      TableBackupEngine::RestoreColumnFamilyBackup(
+          source_.db, cfs, backup.backup_dir, selected,
+          [&calls](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+            ++calls;
+            return Status::OK();
+          },
+          nullptr)
+          .IsInvalidArgument());
+  ASSERT_EQ(calls, 0U);
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupAcceptsEmptyColumnFamilies) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(
+      source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc", &cudesc));
+  source_.handles.push_back(cudesc);
+  GaussdbBackupColumnFamilies cfs{cudesc, source_.handles[1]};
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "empty";
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateColumnFamilyBackup(
+      source_.db, cfs, view.get(), options, &backup));
+  ASSERT_EQ(backup.file_count, 0U);
+  unsigned calls = 0;
+  TableRestoreResult result;
+  ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir,
+      [&calls](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+        ++calls;
+        return Status::OK();
+      },
+      &result));
+  ASSERT_EQ(calls, 0U);
+  ASSERT_EQ(result.column_family_count, 2U);
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupUsesIndependentPackageEnv) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc", &cudesc));
+  source_.handles.push_back(cudesc);
+  GaussdbBackupColumnFamilies cfs{cudesc, source_.handles[1]};
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, CUDescKey(7, 11, 1), "value"));
+  ReadOptions read;
+  read.snapshot_csn = 100;
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, read, &view));
+  std::unique_ptr<Env> package_env(NewMemEnv(env_));
+  TableBackupOptions options;
+  options.backup_root = "/independent-package";
+  options.backup_id = "one";
+  options.backup_env = package_env.get();
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateColumnFamilyBackup(source_.db, cfs, view.get(), options, &backup));
+  ASSERT_TRUE(env_->FileExists(backup.backup_dir).IsNotFound());
+  ASSERT_OK(package_env->FileExists(backup.backup_dir + "/BACKUP_META"));
+  GaussdbBackupRelation relation{GaussdbBackupColumnFamily::kCUDesc, 7, 11, 100};
+  uint64_t calls = 0;
+  ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir, relation,
+      [&calls](GaussdbBackupColumnFamily, const Slice&, const Slice& value) {
+        ++calls;
+        return value == Slice("value") ? Status::OK() : Status::Corruption("wrong value");
+      }, nullptr, package_env.get()));
+  ASSERT_EQ(calls, 1U);
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupRejectsForeignHandles) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ASSERT_OK(Open(root_ + "/target", false, &target_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(
+      source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc", &cudesc));
+  source_.handles.push_back(cudesc);
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "foreign";
+  GaussdbBackupColumnFamilies cfs{cudesc, target_.handles[1]};
+  ASSERT_TRUE(TableBackupEngine::CreateColumnFamilyBackup(
+                  source_.db, cfs, view.get(), options, nullptr)
+                  .IsInvalidArgument());
+  ASSERT_TRUE(env_->FileExists(options.backup_root).IsNotFound());
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupDoesNotPublishInvalidView) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc",
+                                           &cudesc));
+  source_.handles.push_back(cudesc);
+  GaussdbBackupColumnFamilies cfs{cudesc, source_.handles[1]};
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, "c", "value"));
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  RuntimeContextState state;
+  state.fail_revalidate_call = 2;
+  RuntimeTestContext context(std::move(view), {}, {}, &state);
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "invalid-view";
+  ASSERT_TRUE(TableBackupEngine::CreateColumnFamilyBackup(
+                  source_.db, cfs, &context, options, nullptr)
+                  .IsAborted());
+  ASSERT_TRUE(env_->FileExists(options.backup_root + "/" + options.backup_id)
+                  .IsNotFound());
+  ASSERT_TRUE(env_->FileExists(options.backup_root + "/" + options.backup_id +
+                               ".inprogress").IsNotFound());
+}
+
+TEST_F(TableBackupTest, WholeColumnFamilyBackupReuseRequiresMatchingContext) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ColumnFamilyHandle* cudesc = nullptr;
+  ASSERT_OK(source_.db->CreateColumnFamily(ColumnFamilyOptions(), "cudesc", &cudesc));
+  source_.handles.push_back(cudesc);
+  GaussdbBackupColumnFamilies cfs{cudesc, source_.handles[1]};
+  ASSERT_OK(source_.db->Put(WriteOptions(), cfs.cudesc, "c", "value"));
+  ReadOptions read;
+  read.snapshot_csn = 100;
+  read.xmin = 200;
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, read, &view));
+  TableBackupOptions options;
+  options.backup_root = root_ + "/whole";
+  options.backup_id = "reusable";
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateColumnFamilyBackup(
+      source_.db, cfs, view.get(), options, &backup));
+  GaussdbTableBackupContext context{100, 200};
+  ASSERT_OK(TableBackupEngine::VerifyColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir, options.backup_id, context));
+  ASSERT_TRUE(TableBackupEngine::VerifyColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir, "other", context).IsInvalidArgument());
+  context.xmin = 201;
+  ASSERT_TRUE(TableBackupEngine::VerifyColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir, options.backup_id, context).IsInvalidArgument());
+  context.xmin = 200;
+  ASSERT_OK(WriteStringToFile(env_, "corrupt", backup.backup_dir + "/data/cudesc/part-00000000.sst", true));
+  ASSERT_TRUE(TableBackupEngine::VerifyColumnFamilyBackup(
+      source_.db, cfs, backup.backup_dir, options.backup_id, context).IsCorruption());
+}
+
 TEST_F(TableBackupTest, DefaultTablesIncludeMemtableSstAndEmptyTables) {
   ASSERT_OK(Open(root_ + "/source", false, &source_));
   const std::string a = CUDescKey(7, 11, 1);
@@ -907,6 +1217,165 @@ TEST_F(TableBackupTest, BackupAndRestoreSelectedDefaultTable) {
   ASSERT_TRUE(
       target_.db->Get(ReadOptions(), target_.handles[0], "a/post", &value)
           .IsNotFound());
+}
+
+TEST_F(TableBackupTest, VisitSelectedBackupRecordsWithNonEmptyTarget) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "a/one", "a"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "b/one", "b"));
+  TableBackupResult backup;
+  ASSERT_OK(CreateBackup("visit-selected", &backup));
+  ASSERT_OK(Open(root_ + "/target", true, &target_));
+  ASSERT_OK(target_.db->Put(WriteOptions(), target_.handles[0], "unrelated",
+                            "keep"));
+
+  TableRestoreOptions options;
+  options.backup_dir = backup.backup_dir;
+  options.tables = {{7, 11}};
+  std::vector<TableBackupTargetIdentity> identities;
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity& identity, const Slice& key,
+          const Slice& value) {
+        identities.push_back(identity);
+        return target_.db->Put(WriteOptions(), target_.handles[0],
+                               "restored/" + key.ToString(), value);
+      };
+  TableRestoreResult restored;
+  ASSERT_OK(TableBackupEngine::Restore(target_.db, options, visitor, &restored));
+  ASSERT_EQ(restored.table_count, 1U);
+  ASSERT_EQ(restored.target_count, 1U);
+  ASSERT_EQ(restored.entry_count, 1U);
+  ASSERT_EQ(identities.size(), 1U);
+  ASSERT_EQ(identities[0].table.db_id, 7U);
+  ASSERT_EQ(identities[0].table.table_id, 11U);
+  ASSERT_EQ(identities[0].column_family, TableBackupColumnFamily::kDefault);
+  std::string value;
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[0],
+                            "restored/a/one", &value));
+  ASSERT_EQ(value, "a");
+  ASSERT_OK(target_.db->Get(ReadOptions(), target_.handles[0], "unrelated",
+                            &value));
+  ASSERT_EQ(value, "keep");
+  ASSERT_TRUE(target_.db->Get(ReadOptions(), target_.handles[0],
+                              "restored/b/one", &value)
+                  .IsNotFound());
+}
+
+TEST_F(TableBackupTest, VisitChecksAllSelectedFilesBeforeCallingVisitor) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "a/one", "a"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "b/one", "b"));
+  TableBackupResult backup;
+  ASSERT_OK(CreateBackup("visit-corrupt", &backup));
+  ASSERT_GE(backup.files.size(), 3U);
+  ASSERT_OK(test::CorruptFile(env_, backup.backup_dir + "/" + backup.files.back(),
+                              -1, 1, false));
+
+  TableRestoreOptions options;
+  options.backup_dir = backup.backup_dir;
+  uint64_t calls = 0;
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity&, const Slice&, const Slice&) {
+        ++calls;
+        return Status::OK();
+      };
+  TableRestoreResult restored;
+  restored.entry_count = 99;
+  ASSERT_TRUE(TableBackupEngine::Restore(source_.db, options, visitor, &restored)
+                  .IsCorruption());
+  ASSERT_EQ(calls, 0U);
+  ASSERT_EQ(restored.entry_count, 0U);
+}
+
+TEST_F(TableBackupTest, VisitPropagatesVisitorFailureAndRejectsInvalidInput) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "a/one", "a"));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "b/one", "b"));
+  TableBackupResult backup;
+  ASSERT_OK(CreateBackup("visit-failure", &backup));
+  TableRestoreOptions options;
+  options.backup_dir = backup.backup_dir;
+  uint64_t calls = 0;
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity&, const Slice&, const Slice&) {
+        ++calls;
+        return Status::IOError("injected visitor failure");
+      };
+  TableRestoreResult restored;
+  ASSERT_TRUE(TableBackupEngine::Restore(source_.db, options, visitor, &restored)
+                  .IsIOError());
+  ASSERT_EQ(calls, 1U);
+  ASSERT_EQ(restored.entry_count, 0U);
+  ASSERT_TRUE(TableBackupEngine::Restore(source_.db, options,
+                                        TableBackupRecordVisitor(), &restored)
+                  .IsInvalidArgument());
+  options.tables = {{7, 99}};
+  ASSERT_TRUE(TableBackupEngine::Restore(source_.db, options, visitor, &restored)
+                  .IsNotFound());
+  ASSERT_EQ(calls, 1U);
+}
+
+TEST_F(TableBackupTest, VisitEmptyTableDoesNotCallVisitor) {
+  ASSERT_OK(Open(root_ + "/source", false, &source_));
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  TableBackupOptions backup_options;
+  backup_options.backup_root = root_ + "/empty-backups";
+  backup_options.backup_id = "visit-empty";
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::CreateForDefaultTables(
+      source_.db, source_.handles[0], view.get(), {{{7, 11}, ""}},
+      backup_options, &backup));
+  ASSERT_EQ(backup.entry_count, 0U);
+
+  TableRestoreOptions options;
+  options.backup_dir = backup.backup_dir;
+  options.tables = {{7, 11}};
+  uint64_t calls = 0;
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity&, const Slice&, const Slice&) {
+        ++calls;
+        return Status::OK();
+      };
+  TableRestoreResult result;
+  ASSERT_OK(TableBackupEngine::Restore(source_.db, options, visitor, &result));
+  ASSERT_EQ(calls, 0U);
+  ASSERT_EQ(result.table_count, 1U);
+  ASSERT_EQ(result.entry_count, 0U);
+  ASSERT_EQ(result.file_count, 0U);
+}
+
+TEST_F(TableBackupTest, VisitUsesAndChecksSourceComparator) {
+  ASSERT_OK(Open(root_ + "/reverse-source", false, &source_,
+                 ReverseBytewiseComparator()));
+  ASSERT_OK(source_.db->Put(WriteOptions(), source_.handles[0], "m", "value"));
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewDBSnapshotTableBackupReadView(source_.db, ReadOptions(), &view));
+  ResolvedTableBackupSpec spec;
+  spec.table = {7, 11};
+  spec.key_codec_id = "custom-reverse-v1";
+  spec.default_ranges.push_back({"z", "a", false});
+  TableBackupOptions backup_options;
+  backup_options.backup_root = root_ + "/reverse-backups";
+  backup_options.backup_id = "visit-reverse";
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::Create(source_.db, source_.handles[0], view.get(),
+                                      {spec}, backup_options, &backup));
+
+  TableRestoreOptions options;
+  options.backup_dir = backup.backup_dir;
+  uint64_t calls = 0;
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity&, const Slice&, const Slice&) {
+        ++calls;
+        return Status::OK();
+      };
+  ASSERT_OK(TableBackupEngine::Restore(source_.db, options, visitor, nullptr));
+  ASSERT_EQ(calls, 1U);
+  ASSERT_OK(Open(root_ + "/bytewise-target", false, &target_));
+  ASSERT_TRUE(TableBackupEngine::Restore(target_.db, options, visitor, nullptr)
+                  .IsInvalidArgument());
+  ASSERT_EQ(calls, 1U);
 }
 
 TEST_F(TableBackupTest, EmptySelectionRestoresAllRecordedTables) {

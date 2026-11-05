@@ -22,6 +22,7 @@
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "file/file_util.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -904,6 +905,15 @@ Status FsyncDirectory(DB* db, const std::string& path) {
   if (directory == nullptr) {
     return Status::IOError("filesystem returned a null directory for " + path);
   }
+  return directory->Fsync(IOOptions(), nullptr);
+}
+
+Status FsyncBackupDirectory(Env* env, const std::string& path) {
+  std::unique_ptr<FSDirectory> directory;
+  IOStatus s = env->GetFileSystem()->NewDirectory(path, IOOptions(), &directory,
+                                                  nullptr);
+  if (!s.ok()) return s;
+  if (!directory) return Status::IOError("cannot open backup directory: " + path);
   return directory->Fsync(IOOptions(), nullptr);
 }
 
@@ -2194,6 +2204,209 @@ Status RequireSupportedComparators(DB* db, ColumnFamilyHandle* default_cf) {
   return Status::OK();
 }
 
+constexpr char kWholeCfMagic[] = "TRBKGCF1";
+
+struct WholeCfFile {
+  uint32_t cf = 0;
+  uint32_t part = 0;
+  uint64_t size = 0;
+  uint32_t crc = 0;
+  LogicalStats stats;
+};
+
+struct WholeCfManifest {
+  std::string backup_id;
+  SequenceNumber sequence = 0;
+  CommitSequenceNumber csn = kInvalidCsn;
+  Xid xmin = kInvalidXid;
+  std::array<ColumnFamilyEntry, 2> families;
+  std::vector<WholeCfFile> files;
+};
+
+class WholeCfStagingCleanup {
+ public:
+  WholeCfStagingCleanup(Env* env, std::string path)
+      : env_(env), path_(std::move(path)) {}
+  ~WholeCfStagingCleanup() {
+    if (active_) DestroyDir(env_, path_).PermitUncheckedError();
+  }
+  void Published() { active_ = false; }
+
+ private:
+  Env* env_;
+  std::string path_;
+  bool active_ = true;
+};
+
+const char* WholeCfName(uint32_t cf) { return cf == 0 ? "cudesc" : "delta"; }
+
+std::string WholeCfPath(uint32_t cf, uint32_t part) {
+  char file[48];
+  std::snprintf(file, sizeof(file), "part-%08" PRIu32 ".sst", part);
+  return JoinPath(JoinPath("data", WholeCfName(cf)), file);
+}
+
+Status ValidateWholeCfHandles(DB* db, const GaussdbBackupColumnFamilies& cfs) {
+  if (db == nullptr || cfs.cudesc == nullptr || cfs.delta == nullptr ||
+      cfs.cudesc->GetName() != "cudesc" || cfs.delta->GetName() != "delta") {
+    return Status::InvalidArgument("cudesc and delta CF handles are required");
+  }
+  auto* root = static_cast_with_check<DBImpl>(db->GetRootDB());
+  for (auto* cf : {cfs.cudesc, cfs.delta}) {
+    auto owned = root->GetColumnFamilyHandleUnlocked(cf->GetID());
+    if (!owned ||
+        static_cast_with_check<ColumnFamilyHandleImpl>(owned.get())->cfd() !=
+            static_cast_with_check<ColumnFamilyHandleImpl>(cf)->cfd()) {
+      return Status::InvalidArgument("backup CF belongs to another DB");
+    }
+    Status s = RequireSupportedComparators(db, cf);
+    if (!s.ok()) return s;
+  }
+  return Status::OK();
+}
+
+Status EncodeWholeCfManifest(const WholeCfManifest& manifest,
+                             std::string* out) {
+  out->assign(kWholeCfMagic, sizeof(kWholeCfMagic) - 1);
+  Status s = PutString(out, manifest.backup_id);
+  if (!s.ok()) return s;
+  PutFixed64(out, manifest.sequence);
+  PutFixed64(out, manifest.csn);
+  PutFixed64(out, manifest.xmin);
+  for (const auto& cf : manifest.families) {
+    s = PutString(out, cf.name);
+    if (s.ok()) s = PutString(out, cf.comparator);
+    if (s.ok()) s = PutString(out, cf.merge_operator);
+    if (s.ok()) s = PutString(out, cf.table_factory);
+    if (!s.ok()) return s;
+    PutFixed64(out, cf.timestamp_size);
+  }
+  if (manifest.files.size() > kMaxFiles) {
+    return Status::InvalidArgument("too many backup SSTs");
+  }
+  PutFixed32(out, static_cast<uint32_t>(manifest.files.size()));
+  for (const auto& file : manifest.files) {
+    PutFixed32(out, file.cf);
+    PutFixed32(out, file.part);
+    PutFixed64(out, file.size);
+    PutFixed32(out, file.crc);
+    PutStats(out, file.stats);
+    if (out->size() > kMaxMetadataSize - sizeof(uint32_t)) {
+      return Status::InvalidArgument("backup metadata exceeds size limit");
+    }
+  }
+  PutFixed32(out, crc32c::Value(out->data(), out->size()));
+  return Status::OK();
+}
+
+Status ReadWholeCfManifest(Env* env, const std::string& dir,
+                           WholeCfManifest* manifest) {
+  const std::string path = JoinPath(dir, kBackupMetaFileName);
+  uint64_t size = 0;
+  Status s = env->GetFileSize(path, &size);
+  if (!s.ok()) return s;
+  if (size < sizeof(kWholeCfMagic) - 1 + sizeof(uint32_t) ||
+      size > kMaxMetadataSize) {
+    return Status::Corruption("invalid whole-CF metadata size");
+  }
+  std::unique_ptr<SequentialFile> file;
+  s = env->NewSequentialFile(path, &file, EnvOptions());
+  if (!s.ok()) return s;
+  std::string bytes;
+  std::array<char, 65536> buffer;
+  while (bytes.size() < size) {
+    Slice chunk;
+    s = file->Read(std::min<size_t>(buffer.size(), size - bytes.size()), &chunk,
+                   buffer.data());
+    if (!s.ok()) return s;
+    if (chunk.empty()) return Status::Corruption("truncated backup metadata");
+    bytes.append(chunk.data(), chunk.size());
+  }
+  if (memcmp(bytes.data(), kWholeCfMagic, sizeof(kWholeCfMagic) - 1) != 0 ||
+      DecodeFixed32(bytes.data() + bytes.size() - sizeof(uint32_t)) !=
+          crc32c::Value(bytes.data(), bytes.size() - sizeof(uint32_t))) {
+    return Status::Corruption("whole-CF metadata magic or checksum mismatch");
+  }
+  Slice input(bytes.data() + sizeof(kWholeCfMagic) - 1,
+              bytes.size() - (sizeof(kWholeCfMagic) - 1) - sizeof(uint32_t));
+  s = GetString(&input, &manifest->backup_id);
+  if (!s.ok()) return s;
+  if (!IsSafeBackupId(manifest->backup_id) ||
+      !GetFixed64(&input, &manifest->sequence) ||
+      !GetFixed64(&input, &manifest->csn) ||
+      !GetFixed64(&input, &manifest->xmin)) {
+    return Status::Corruption("invalid whole-CF backup context");
+  }
+  for (uint32_t i = 0; i < 2; ++i) {
+    auto& cf = manifest->families[i];
+    s = GetString(&input, &cf.name);
+    if (s.ok()) s = GetString(&input, &cf.comparator);
+    if (s.ok()) s = GetString(&input, &cf.merge_operator);
+    if (s.ok()) s = GetString(&input, &cf.table_factory);
+    if (!s.ok()) return s;
+    if (!GetFixed64(&input, &cf.timestamp_size) || cf.name != WholeCfName(i)) {
+      return Status::Corruption("invalid whole-CF descriptor");
+    }
+  }
+  uint32_t count = 0;
+  constexpr size_t kFileRecordSize = 4 + 4 + 8 + 4 + 3 * 8 + 4;
+  if (!GetFixed32(&input, &count) || count > kMaxFiles ||
+      count > input.size() / kFileRecordSize) {
+    return Status::Corruption("invalid whole-CF file count");
+  }
+  std::array<uint32_t, 2> next_part = {{0, 0}};
+  for (uint32_t i = 0; i < count; ++i) {
+    WholeCfFile f;
+    if (!GetFixed32(&input, &f.cf) || !GetFixed32(&input, &f.part) ||
+        !GetFixed64(&input, &f.size) || !GetFixed32(&input, &f.crc) ||
+        f.cf >= 2 || f.part != next_part[f.cf]++) {
+      return Status::Corruption("invalid whole-CF file identity");
+    }
+    s = GetStats(&input, &f.stats);
+    if (!s.ok()) return s;
+    if (f.stats.entries == 0) return Status::Corruption("empty backup SST");
+    manifest->files.push_back(f);
+  }
+  return input.empty() ? Status::OK()
+                       : Status::Corruption("trailing whole-CF metadata");
+}
+
+Status VerifyWholeCfFile(DB* db, ColumnFamilyHandle* cf, Env* env,
+                         const std::string& dir, const WholeCfFile& file) {
+  const std::string path = JoinPath(dir, WholeCfPath(file.cf, file.part));
+  uint64_t size = 0;
+  uint32_t crc = 0;
+  Status s = ComputeFileCRC32C(env, path, &size, &crc);
+  if (!s.ok()) return s;
+  if (size != file.size || crc != file.crc) {
+    return Status::Corruption("whole-CF SST size or checksum mismatch");
+  }
+  Options options = db->GetOptions(cf);
+  options.env = env;
+  SstFileReader reader(options);
+  s = reader.Open(path);
+  if (s.ok()) s = reader.VerifyChecksum();
+  if (!s.ok()) return s;
+  auto properties = reader.GetTableProperties();
+  if (!properties || properties->num_deletions != 0 ||
+      properties->num_merge_operands != 0 ||
+      properties->num_range_deletions != 0 ||
+      properties->num_entries != file.stats.entries) {
+    return Status::Corruption("invalid whole-CF SST properties");
+  }
+  std::unique_ptr<Iterator> it(reader.NewIterator(ReadOptions()));
+  if (!it) return Status::Corruption("cannot read whole-CF SST");
+  LogicalStats stats;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    stats.Add(it->key(), it->value());
+  }
+  s = it->status();
+  if (!s.ok()) return s;
+  return StatsEqual(stats, file.stats)
+             ? Status::OK()
+             : Status::Corruption("whole-CF SST logical checksum mismatch");
+}
+
 }  // namespace
 
 const std::vector<DefaultTableBackupTarget>&
@@ -2206,6 +2419,328 @@ const std::vector<DefaultTableBackupSpec>&
 TableBackupRuntimeContext::resolved_tables() const {
   static const std::vector<DefaultTableBackupSpec> kEmpty;
   return kEmpty;
+}
+
+Status TableBackupEngine::Backup(
+    TransactionDB* db, const GaussdbBackupColumnFamilies& column_families,
+    const TableBackupOptions& options, const GaussdbTableBackupContext& context,
+    TableBackupResult* result) {
+  if (result) *result = TableBackupResult();
+  if (!db) return Status::InvalidArgument("source transaction DB is required");
+  Status s = ValidateWholeCfHandles(db, column_families);
+  if (!s.ok()) return s;
+  GaussdbTableBackupProviderOptions provider_options;
+  provider_options.protection = GaussdbTableBackupProtection::kUpstreamManaged;
+  provider_options.acquire_source =
+      [context](const DefaultTableBackupRuntimeRequest&,
+                std::unique_ptr<GaussdbTableBackupSourceLease>* source) {
+        auto lease = std::make_unique<GaussdbTableBackupSourceLease>();
+        lease->read_options.snapshot_csn = context.snapshot_csn;
+        lease->read_options.xmin = context.xmin;
+        *source = std::move(lease);
+        return Status::OK();
+      };
+  std::unique_ptr<TableBackupContextProvider> provider;
+  s = NewGaussdbTableBackupContextProvider(db, provider_options, &provider);
+  if (!s.ok()) return s;
+  DefaultTableBackupRuntimeRequest request;
+  request.options = options;
+  std::unique_ptr<TableBackupRuntimeContext> view;
+  s = provider->Acquire(request, &view);
+  if (!s.ok()) return s;
+  if (!view) return Status::Corruption("backup provider returned no read view");
+  return CreateColumnFamilyBackup(db, column_families, view.get(), options,
+                                  result);
+}
+
+Status TableBackupEngine::CreateColumnFamilyBackup(
+    DB* db, const GaussdbBackupColumnFamilies& column_families,
+    TableBackupReadView* view, const TableBackupOptions& options,
+    TableBackupResult* result) {
+  if (result) *result = TableBackupResult();
+  Status s = ValidateWholeCfHandles(db, column_families);
+  if (!s.ok()) return s;
+  if (!view || options.backup_root.empty() ||
+      !IsSafeBackupId(options.backup_id) ||
+      options.backup_id.size() > kMaxStringSize ||
+      options.target_sst_size == 0) {
+    return Status::InvalidArgument("invalid whole-CF backup options or view");
+  }
+  if (options.validate_key) {
+    return Status::InvalidArgument(
+        "table-specific key validation is not supported for whole CFs");
+  }
+  s = view->Revalidate();
+  if (!s.ok()) return s;
+  WholeCfManifest manifest;
+  manifest.backup_id = options.backup_id;
+  manifest.sequence = view->snapshot_sequence();
+  manifest.csn = view->snapshot_csn();
+  manifest.xmin = view->xmin();
+  std::array<ColumnFamilyHandle*, 2> handles = {
+      {column_families.cudesc, column_families.delta}};
+  for (uint32_t i = 0; i < 2; ++i) {
+    manifest.families[i] = MakeColumnFamilyEntry(
+        db, handles[i], TableBackupColumnFamily::kDefault);
+  }
+  const std::string root = TrimTrailingSlashes(options.backup_root);
+  const std::string final_dir = JoinPath(root, options.backup_id);
+  const std::string staging = final_dir + ".inprogress";
+  Env* env = options.backup_env == nullptr ? db->GetEnv() : options.backup_env;
+  s = env->FileExists(root);
+  if (s.IsNotFound()) {
+    s = env->CreateDirIfMissing(root);
+    if (s.ok()) s = FsyncBackupDirectory(env, ParentDirectory(root));
+  }
+  if (!s.ok()) return s;
+  s = env->FileExists(final_dir);
+  if (s.ok()) return Status::InvalidArgument("committed backup already exists");
+  if (!s.IsNotFound()) return s;
+  s = CreateDirectory(env, staging);
+  if (!s.ok()) return s;
+  WholeCfStagingCleanup staging_cleanup(env, staging);
+  if (s.ok()) s = CreateDirectory(env, JoinPath(staging, "data"));
+  for (uint32_t i = 0; s.ok() && i < 2; ++i) {
+    s = CreateDirectory(env,
+                        JoinPath(JoinPath(staging, "data"), WholeCfName(i)));
+  }
+  if (!s.ok()) return s;
+
+  for (uint32_t i = 0; i < 2; ++i) {
+    ReadOptions ro;
+    ro.fill_cache = false;
+    ro.verify_checksums = true;
+    ro.total_order_seek = true;
+    ro.readahead_size = options.readahead_size;
+    std::unique_ptr<Iterator> it;
+    s = view->NewIterator(handles[i], ro, &it);
+    if (!s.ok()) return s;
+    if (!it) return Status::Corruption("backup view returned no iterator");
+    Options writer_options = db->GetOptions(handles[i]);
+    writer_options.env = env;
+    writer_options.table_properties_collector_factories.clear();
+    std::unique_ptr<SstFileWriter> writer;
+    WholeCfFile current;
+    uint32_t part = 0;
+    auto finish = [&]() -> Status {
+      if (!writer) return Status::OK();
+      ExternalSstFileInfo info;
+      Status fs = writer->Finish(&info);
+      if (!fs.ok()) return fs;
+      if (info.num_entries != current.stats.entries ||
+          info.num_range_del_entries != 0 || info.sequence_number != 0) {
+        return Status::Corruption("inconsistent whole-CF SST");
+      }
+      fs = ComputeFileCRC32C(env,
+                             JoinPath(staging, WholeCfPath(i, current.part)),
+                             &current.size, &current.crc);
+      if (!fs.ok()) return fs;
+      if (current.size != info.file_size ||
+          manifest.files.size() >= kMaxFiles) {
+        return Status::Corruption("invalid whole-CF SST size or count");
+      }
+      manifest.files.push_back(current);
+      writer.reset();
+      return Status::OK();
+    };
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      Slice value;
+      s = view->GetPlainValue(*it, &value);
+      if (!s.ok()) return s;
+      if (!writer) {
+        if (part == std::numeric_limits<uint32_t>::max()) {
+          return Status::InvalidArgument("too many SST parts");
+        }
+        current = WholeCfFile();
+        current.cf = i;
+        current.part = part++;
+        EnvOptions env_options = options.backup_env == nullptr
+                                     ? EnvOptions(db->GetDBOptions())
+                                     : EnvOptions();
+        writer = std::make_unique<SstFileWriter>(env_options, writer_options);
+        s = writer->Open(JoinPath(staging, WholeCfPath(i, current.part)));
+        if (!s.ok()) return s;
+      }
+      s = writer->Put(it->key(), value);
+      if (!s.ok()) return s;
+      current.stats.Add(it->key(), value);
+      if (writer->FileSize() >= options.target_sst_size) {
+        s = finish();
+        if (!s.ok()) return s;
+      }
+    }
+    s = it->status();
+    if (s.ok()) s = finish();
+    if (!s.ok()) return s;
+    s = FsyncBackupDirectory(env, JoinPath(JoinPath(staging, "data"), WholeCfName(i)));
+    if (!s.ok()) return s;
+  }
+  s = view->Revalidate();
+  if (s.ok()) s = FsyncBackupDirectory(env, JoinPath(staging, "data"));
+  if (!s.ok()) return s;
+  std::string metadata;
+  s = EncodeWholeCfManifest(manifest, &metadata);
+  if (s.ok())
+    s = WriteStringToFile(env, Slice(metadata),
+                          JoinPath(staging, kBackupMetaTempFileName),
+                          true /* should_sync */);
+  if (s.ok())
+    s = env->RenameFile(JoinPath(staging, kBackupMetaTempFileName),
+                        JoinPath(staging, kBackupMetaFileName));
+  if (s.ok()) s = FsyncBackupDirectory(env, staging);
+  if (s.ok()) s = view->Revalidate();
+  if (s.ok()) {
+    s = env->RenameFile(staging, final_dir);
+    if (s.ok()) staging_cleanup.Published();
+  }
+  if (s.ok()) s = FsyncBackupDirectory(env, root);
+  if (!s.ok()) return s;
+  if (result) {
+    result->backup_dir = final_dir;
+    result->snapshot_sequence = manifest.sequence;
+    result->snapshot_csn = manifest.csn;
+    result->xmin = manifest.xmin;
+    result->column_family_count = 2;
+    result->file_count = manifest.files.size();
+    result->files.push_back(kBackupMetaFileName);
+    for (const auto& file : manifest.files) {
+      result->files.push_back(WholeCfPath(file.cf, file.part));
+      result->entry_count += file.stats.entries;
+      result->logical_bytes += file.stats.key_bytes + file.stats.value_bytes;
+    }
+  }
+  return Status::OK();
+}
+
+Status TableBackupEngine::RestoreColumnFamilyBackup(
+    DB* db, const GaussdbBackupColumnFamilies& column_families,
+    const std::string& backup_dir, const GaussdbBackupRecordVisitor& visitor,
+    TableRestoreResult* result, Env* backup_env) {
+  if (result) *result = TableRestoreResult();
+  Status s = ValidateWholeCfHandles(db, column_families);
+  if (!s.ok()) return s;
+  const std::string dir = TrimTrailingSlashes(backup_dir);
+  if (dir.empty() || !visitor ||
+      (dir.size() >= 11 &&
+       dir.compare(dir.size() - 11, 11, ".inprogress") == 0)) {
+    return Status::InvalidArgument("invalid backup directory or visitor");
+  }
+  Env* env = backup_env == nullptr ? db->GetEnv() : backup_env;
+  WholeCfManifest manifest;
+  s = ReadWholeCfManifest(env, dir, &manifest);
+  if (!s.ok()) return s;
+  std::array<ColumnFamilyHandle*, 2> handles = {
+      {column_families.cudesc, column_families.delta}};
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto actual = MakeColumnFamilyEntry(
+        db, handles[i], TableBackupColumnFamily::kDefault);
+    const auto& expected = manifest.families[i];
+    if (expected.name != actual.name ||
+        expected.comparator != actual.comparator ||
+        expected.merge_operator != actual.merge_operator ||
+        expected.table_factory != actual.table_factory ||
+        expected.timestamp_size != actual.timestamp_size) {
+      return Status::InvalidArgument("incompatible backup CF options");
+    }
+  }
+  for (const auto& file : manifest.files) {
+    s = VerifyWholeCfFile(db, handles[file.cf], env, dir, file);
+    if (!s.ok()) return s;
+  }
+  uint64_t entries = 0;
+  for (const auto& file : manifest.files) {
+    Options reader_options = db->GetOptions(handles[file.cf]);
+    reader_options.env = env;
+    SstFileReader reader(reader_options);
+    s = reader.Open(JoinPath(dir, WholeCfPath(file.cf, file.part)));
+    if (!s.ok()) return s;
+    std::unique_ptr<Iterator> it(reader.NewIterator(ReadOptions()));
+    if (!it) return Status::Corruption("cannot read whole-CF SST");
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      s = visitor(static_cast<GaussdbBackupColumnFamily>(file.cf), it->key(),
+                  it->value());
+      if (!s.ok()) return s;
+      ++entries;
+    }
+    s = it->status();
+    if (!s.ok()) return s;
+  }
+  if (result) {
+    result->column_family_count = 2;
+    result->file_count = manifest.files.size();
+    result->entry_count = entries;
+  }
+  return Status::OK();
+}
+
+Status TableBackupEngine::VerifyColumnFamilyBackup(
+    DB* db, const GaussdbBackupColumnFamilies& column_families,
+    const std::string& backup_dir, const std::string& expected_backup_id,
+    const GaussdbTableBackupContext& context, Env* backup_env) {
+  if (!db || backup_dir.empty() || !IsSafeBackupId(expected_backup_id) ||
+      context.snapshot_csn == kInvalidCsn || context.xmin == kInvalidXid) {
+    return Status::InvalidArgument("invalid whole-CF backup verification request");
+  }
+  Env* env = backup_env == nullptr ? db->GetEnv() : backup_env;
+  WholeCfManifest manifest;
+  Status s = ReadWholeCfManifest(env, TrimTrailingSlashes(backup_dir), &manifest);
+  if (!s.ok()) return s;
+  if (manifest.backup_id != expected_backup_id ||
+      manifest.csn != context.snapshot_csn || manifest.xmin != context.xmin) {
+    return Status::InvalidArgument("existing backup has a different identity or snapshot");
+  }
+  return RestoreColumnFamilyBackup(
+      db, column_families, backup_dir,
+      [](GaussdbBackupColumnFamily, const Slice&, const Slice&) {
+        return Status::OK();
+      }, nullptr, env);
+}
+
+Status TableBackupEngine::RestoreColumnFamilyBackup(
+    DB* db, const GaussdbBackupColumnFamilies& column_families,
+    const std::string& backup_dir, const GaussdbBackupRelation& relation,
+    const GaussdbBackupRecordVisitor& visitor, TableRestoreResult* result,
+    Env* backup_env) {
+  if (result) *result = TableRestoreResult();
+  if (!db || backup_dir.empty() || !visitor ||
+      relation.expected_snapshot_csn == kInvalidCsn ||
+      (relation.column_family != GaussdbBackupColumnFamily::kCUDesc &&
+       relation.column_family != GaussdbBackupColumnFamily::kDelta)) {
+    return Status::InvalidArgument("invalid source relation or visitor");
+  }
+
+  WholeCfManifest manifest;
+  Env* env = backup_env == nullptr ? db->GetEnv() : backup_env;
+  Status s = ReadWholeCfManifest(env, TrimTrailingSlashes(backup_dir),
+                                 &manifest);
+  if (!s.ok()) return s;
+  if (manifest.csn != relation.expected_snapshot_csn) {
+    return Status::InvalidArgument("backup and restore snapshot CSNs differ");
+  }
+
+  uint64_t selected_entries = 0;
+  TableRestoreResult scanned;
+  const TableBackupTableIdentity prefix{relation.database_id,
+                                        relation.relfilenode};
+  s = RestoreColumnFamilyBackup(
+      db, column_families, backup_dir,
+      [&](GaussdbBackupColumnFamily cf, const Slice& key, const Slice& value) {
+        if (cf != relation.column_family ||
+            !TablePrefixKeyBelongsToTable(key, prefix)) {
+          return Status::OK();
+        }
+        Status visit = visitor(cf, key, value);
+        if (visit.ok()) ++selected_entries;
+        return visit;
+      },
+      &scanned, env);
+  if (!s.ok()) return s;
+  if (result) {
+    result->column_family_count = 1;
+    result->file_count = scanned.file_count;
+    result->entry_count = selected_entries;
+  }
+  return Status::OK();
 }
 
 Status TableBackupEngine::Backup(TransactionDB* db,
@@ -2264,6 +2799,13 @@ Status TableBackupEngine::Restore(DB* db, const TableRestoreOptions& options,
                                   TableRestoreResult* result) {
   return Restore(db, db == nullptr ? nullptr : db->DefaultColumnFamily(),
                  options, result);
+}
+
+Status TableBackupEngine::Restore(DB* db, const TableRestoreOptions& options,
+                                  const TableBackupRecordVisitor& visitor,
+                                  TableRestoreResult* result) {
+  return Restore(db, db == nullptr ? nullptr : db->DefaultColumnFamily(),
+                 options, visitor, result);
 }
 
 Status TableBackupEngine::CreateForDefaultTablesAtRuntime(
@@ -2751,6 +3293,91 @@ Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
     result->column_family_count = selected_cfs.size();
     result->file_count = selected_file_count;
     result->entry_count = selected_entries;
+  }
+  return Status::OK();
+}
+
+Status TableBackupEngine::Restore(DB* db, ColumnFamilyHandle* default_cf,
+                                  const TableRestoreOptions& options,
+                                  const TableBackupRecordVisitor& visitor,
+                                  TableRestoreResult* result) {
+  if (result != nullptr) *result = TableRestoreResult();
+  if (db == nullptr || options.backup_dir.empty() || !visitor) {
+    return Status::InvalidArgument(
+        "DB, backup directory, and record visitor are required");
+  }
+
+  const std::string backup_dir = TrimTrailingSlashes(options.backup_dir);
+  if (backup_dir.size() >= std::string(".inprogress").size() &&
+      backup_dir.compare(backup_dir.size() - std::string(".inprogress").size(),
+                         std::string(".inprogress").size(),
+                         ".inprogress") == 0) {
+    return Status::InvalidArgument("cannot restore an in-progress backup");
+  }
+
+  BackupManifest manifest;
+  Status s = ReadManifestFile(db->GetEnv(), backup_dir, &manifest);
+  if (!s.ok()) return s;
+  std::set<TableBackupTargetIdentity> selected;
+  s = BuildSelection(manifest, options, &selected);
+  if (!s.ok()) return s;
+  s = ValidateColumnFamilyHandles(default_cf);
+  if (!s.ok()) return s;
+  s = RequireSupportedComparators(db, default_cf);
+  if (!s.ok()) return s;
+  s = CheckColumnFamilyCompatibility(
+      db, default_cf, TableBackupColumnFamily::kDefault, manifest);
+  if (!s.ok()) return s;
+  s = ValidateManifestTableSpecs(db, default_cf, manifest, &selected);
+  if (!s.ok()) return s;
+
+  // Verify every selected file before exposing any data to the caller.
+  std::vector<const FileEntry*> files;
+  std::map<TableCfKey, LogicalStats> actual_summaries;
+  for (const auto& file : manifest.files) {
+    if (selected.count({file.column_family, file.table}) == 0) continue;
+    s = ValidateFileRangeReference(manifest, file);
+    if (!s.ok()) return s;
+    s = VerifyBackupSst(db, default_cf, backup_dir, manifest, file);
+    if (!s.ok()) return s;
+    CombineStats(file.stats,
+                 &actual_summaries[{file.table, file.column_family}]);
+    files.push_back(&file);
+  }
+  s = ValidateSelectedFileSummaries(manifest, selected, actual_summaries);
+  if (!s.ok()) return s;
+
+  uint64_t entries = 0;
+  for (const FileEntry* file : files) {
+    SstFileReader reader(db->GetOptions(default_cf));
+    s = reader.Open(JoinPath(backup_dir, file->relative_path));
+    if (!s.ok()) return s;
+    std::unique_ptr<Iterator> iterator(reader.NewIterator(ReadOptions()));
+    if (iterator == nullptr) {
+      return Status::Corruption("cannot create backup SST iterator");
+    }
+    const TableBackupTargetIdentity identity{file->column_family, file->table};
+    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+      s = visitor(identity, iterator->key(), iterator->value());
+      if (!s.ok()) return s;
+      ++entries;
+    }
+    s = iterator->status();
+    if (!s.ok()) return s;
+  }
+
+  if (result != nullptr) {
+    std::set<TableBackupTableIdentity> tables;
+    std::set<TableBackupColumnFamily> column_families;
+    for (const auto& target : selected) {
+      tables.insert(target.table);
+      column_families.insert(target.column_family);
+    }
+    result->table_count = tables.size();
+    result->target_count = selected.size();
+    result->column_family_count = column_families.size();
+    result->file_count = files.size();
+    result->entry_count = entries;
   }
   return Status::OK();
 }

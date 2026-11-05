@@ -489,10 +489,15 @@ TEST_P(DefaultBackupRuntimeTest, SelectionAndReopenWithoutOptimizations) {
 INSTANTIATE_TEST_CASE_P(Baseline, DefaultBackupRuntimeTest,
                         ::testing::Range(0, 24));
 
-TEST_F(GaussdbTableBackupTest, BackupReadViewPinsDefaultSnapshotAndRejectsDelta) {
+TEST_F(GaussdbTableBackupTest, BackupReadViewPinsDefaultAndDeltaSnapshot) {
   const std::string key = MakeDefaultKey(1, 1, 890);
+  const std::string delta_key = "backup-delta-key";
   ASSERT_NE(CommitBackupDefaultValue(key, "baseline", 890), kInvalidCsn);
-  std::unique_ptr<Transaction> backup_txn(BeginNamedTxn(891));
+  std::unique_ptr<Transaction> initial_delta(BeginNamedTxn(891));
+  ASSERT_OK(initial_delta->Put(delta_cf_, delta_key, "delta-baseline"));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(initial_delta.get(), 891), kInvalidCsn);
+  initial_delta.reset();
+  std::unique_ptr<Transaction> backup_txn(BeginNamedTxn(892));
   ASSERT_OK(TxnSetSnapshot(backup_txn.get()));
   const ReadOptions read = GetReadOptions();
   ReadOptions bad = read;
@@ -501,8 +506,9 @@ TEST_F(GaussdbTableBackupTest, BackupReadViewPinsDefaultSnapshotAndRejectsDelta)
   ASSERT_TRUE(NewGaussdbTableBackupReadView(db, backup_txn.get(), bad, &view)
                   .IsInvalidArgument());
   ASSERT_OK(NewGaussdbTableBackupReadView(db, backup_txn.get(), read, &view));
-  std::unique_ptr<Transaction> writer(BeginNamedTxn(892));
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(893));
   ASSERT_OK(writer->Put(handles_[0], key, "later"));
+  ASSERT_OK(writer->Put(delta_cf_, delta_key, "delta-later"));
   ASSERT_OK(writer->CommitWithCsn(GetNextCsn()));
   std::unique_ptr<Iterator> iter;
   ASSERT_OK(view->NewIterator(handles_[0], read, &iter));
@@ -513,14 +519,185 @@ TEST_F(GaussdbTableBackupTest, BackupReadViewPinsDefaultSnapshotAndRejectsDelta)
   iter->Next();
   ASSERT_FALSE(iter->Valid());
   ASSERT_OK(iter->status());
-  std::unique_ptr<Iterator> rejected;
-  const Status status = view->NewIterator(delta_cf_, read, &rejected);
-  ASSERT_TRUE(
-      status.IsInvalidArgument() ||
-      (status.ok() && rejected && rejected->status().IsInvalidArgument()));
+  std::unique_ptr<Iterator> delta_iter;
+  ASSERT_OK(view->NewIterator(delta_cf_, read, &delta_iter));
+  delta_iter->Seek(delta_key);
+  ASSERT_TRUE(delta_iter->Valid());
+  ASSERT_EQ(delta_iter->key().ToString(), delta_key);
+  ASSERT_EQ(delta_iter->value().ToString(), "delta-baseline");
+  delta_iter->Next();
+  ASSERT_FALSE(delta_iter->Valid());
+  ASSERT_OK(delta_iter->status());
   ASSERT_OK(view->Revalidate());
   ASSERT_OK(backup_txn->SetCsnForValidation(read.snapshot_csn + 1));
   ASSERT_TRUE(view->Revalidate().IsInvalidArgument());
+}
+
+TEST_F(GaussdbTableBackupTest, BackupReadViewAcceptsCudescAndRejectsIndex) {
+  ColumnFamilyHandle* raw_cudesc = nullptr;
+  ColumnFamilyHandle* raw_index = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "cudesc",
+                                   &raw_cudesc));
+  std::unique_ptr<ColumnFamilyHandle> cudesc(raw_cudesc);
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "index",
+                                   &raw_index));
+  std::unique_ptr<ColumnFamilyHandle> index(raw_index);
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(894));
+  ASSERT_OK(writer->Put(cudesc.get(), "cudesc-key", "cudesc-value"));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(writer.get(), 894), kInvalidCsn);
+  writer.reset();
+  std::unique_ptr<Transaction> backup_txn(BeginNamedTxn(895));
+  ASSERT_OK(TxnSetSnapshot(backup_txn.get()));
+  const ReadOptions read = GetReadOptions();
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewGaussdbTableBackupReadView(db, backup_txn.get(), read, &view));
+
+  std::unique_ptr<Iterator> iter;
+  ASSERT_OK(view->NewIterator(cudesc.get(), read, &iter));
+  iter->Seek("cudesc-key");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->value().ToString(), "cudesc-value");
+  iter.reset();
+  ASSERT_OK(view->NewIterator(index.get(), read, &iter));
+  ASSERT_TRUE(iter->status().IsInvalidArgument());
+  iter.reset();
+  view.reset();
+  backup_txn.reset();
+}
+
+TEST_F(GaussdbTableBackupTest, WholeColumnFamilyBackupUsesGaussdbVisibility) {
+  ColumnFamilyHandle* raw_cudesc = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "cudesc",
+                                   &raw_cudesc));
+  std::unique_ptr<ColumnFamilyHandle> cudesc(raw_cudesc);
+  std::unique_ptr<Transaction> initial(BeginNamedTxn(1890));
+  ASSERT_OK(initial->Put(cudesc.get(), "c1", "old-c"));
+  ASSERT_OK(initial->Put(delta_cf_, "d1", "old-d"));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(initial.get(), 1890), kInvalidCsn);
+  initial.reset();
+  const GaussdbTableBackupContext context = SimpleBackupContext();
+  std::unique_ptr<Transaction> later(BeginNamedTxn(1891));
+  ASSERT_OK(later->Put(cudesc.get(), "c1", "new-c"));
+  ASSERT_OK(later->Put(delta_cf_, "d2", "new-d"));
+  ASSERT_OK(later->CommitWithCsn(GetNextCsn()));
+  later.reset();
+
+  GaussdbBackupColumnFamilies cfs{cudesc.get(), delta_cf_};
+  TableBackupOptions backup_options;
+  backup_options.backup_root = dbname + "/table-backups";
+  backup_options.backup_id = "whole-cf-gauss";
+  TableBackupResult backup;
+  ASSERT_OK(
+      TableBackupEngine::Backup(db, cfs, backup_options, context, &backup));
+  ASSERT_EQ(backup.snapshot_csn, context.snapshot_csn);
+  ASSERT_EQ(backup.xmin, context.xmin);
+  ASSERT_EQ(backup.entry_count, 2U);
+  std::map<std::string, std::string> values;
+  ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+      db, cfs, backup.backup_dir,
+      [&values](GaussdbBackupColumnFamily cf, const Slice& key,
+                const Slice& value) {
+        values[(cf == GaussdbBackupColumnFamily::kCUDesc ? "c/" : "d/") +
+               key.ToString()] = value.ToString();
+        return Status::OK();
+      },
+      nullptr));
+  ASSERT_EQ(values.size(), 2U);
+  ASSERT_EQ(values["c/c1"], "old-c");
+  ASSERT_EQ(values["d/d1"], "old-d");
+}
+
+TEST_F(GaussdbTableBackupTest,
+       WholeColumnFamilyRelationFeedsTargetTransaction) {
+  ColumnFamilyHandle* raw_cudesc = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "cudesc",
+                                   &raw_cudesc));
+  std::unique_ptr<ColumnFamilyHandle> cudesc(raw_cudesc);
+  const std::string source_c = MakeDefaultKey(1, 11, 1);
+  const std::string source_d = MakeDefaultKey(1, 11, 2) + std::string(12, 'd');
+  const std::string other_c = MakeDefaultKey(1, 12, 1);
+  std::unique_ptr<Transaction> initial(BeginNamedTxn(1892));
+  ASSERT_OK(initial->Put(cudesc.get(), source_c, "cudesc"));
+  ASSERT_OK(initial->Put(delta_cf_, source_d, "delta"));
+  ASSERT_OK(initial->Put(cudesc.get(), other_c, "other"));
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(initial.get(), 1892), kInvalidCsn);
+  initial.reset();
+
+  const auto context = SimpleBackupContext();
+  GaussdbBackupColumnFamilies cfs{cudesc.get(), delta_cf_};
+  TableBackupOptions backup_options;
+  backup_options.backup_root = dbname + "/table-backups";
+  backup_options.backup_id = "whole-cf-relation";
+  TableBackupResult backup;
+  ASSERT_OK(
+      TableBackupEngine::Backup(db, cfs, backup_options, context, &backup));
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(1893));
+  const auto visitor = [&](GaussdbBackupColumnFamily cf, const Slice& key,
+                           const Slice& value) {
+    std::string rewritten = key.ToString();
+    rewritten.replace(4, 4, MakeDefaultKey(1, 22, 0).substr(4, 4));
+    return writer->Put(
+        cf == GaussdbBackupColumnFamily::kCUDesc ? cudesc.get() : delta_cf_,
+        rewritten, value);
+  };
+  for (const auto cf : {GaussdbBackupColumnFamily::kCUDesc,
+                        GaussdbBackupColumnFamily::kDelta}) {
+    const GaussdbBackupRelation relation{cf, 1, 11, context.snapshot_csn};
+    TableRestoreResult result;
+    ASSERT_OK(TableBackupEngine::RestoreColumnFamilyBackup(
+        db, cfs, backup.backup_dir, relation, visitor, &result));
+    ASSERT_EQ(result.entry_count, 1U);
+  }
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(writer.get(), 1893), kInvalidCsn);
+  writer.reset();
+  std::unique_ptr<Transaction> reader(
+      db->BeginTransaction(WriteOptions(), TransactionOptions()));
+  ASSERT_NE(reader, nullptr);
+  std::string value;
+  ASSERT_OK(reader->Get(GetReadOptions(), cudesc.get(),
+                        MakeDefaultKey(1, 22, 1), &value));
+  ASSERT_EQ(value, "cudesc");
+  ASSERT_OK(reader->Get(GetReadOptions(), delta_cf_,
+                        MakeDefaultKey(1, 22, 2) + std::string(12, 'd'),
+                        &value));
+  ASSERT_EQ(value, "delta");
+  ASSERT_OK(reader->Get(GetReadOptions(), cudesc.get(), other_c, &value));
+  ASSERT_EQ(value, "other");
+  ASSERT_TRUE(reader
+                  ->Get(GetReadOptions(), cudesc.get(),
+                        MakeDefaultKey(1, 22, 3), &value)
+                  .IsNotFound());
+}
+
+TEST_F(GaussdbTableBackupTest, BackupReadViewRejectsForeignColumnFamily) {
+  Options foreign_options;
+  foreign_options.env = env;
+  foreign_options.create_if_missing = true;
+  const std::string foreign_path = dbname + "-foreign-backup-cf";
+  ASSERT_OK(DestroyDB(foreign_path, foreign_options));
+  DB* raw_foreign_db = nullptr;
+  ASSERT_OK(DB::Open(foreign_options, foreign_path, &raw_foreign_db));
+  std::unique_ptr<DB> foreign_db(raw_foreign_db);
+  ColumnFamilyHandle* raw_foreign_cf = nullptr;
+  ASSERT_OK(foreign_db->CreateColumnFamily(ColumnFamilyOptions(), "delta",
+                                           &raw_foreign_cf));
+  std::unique_ptr<ColumnFamilyHandle> foreign_cf(raw_foreign_cf);
+  ASSERT_EQ(foreign_cf->GetID(), delta_cf_->GetID());
+
+  std::unique_ptr<Transaction> backup_txn(BeginNamedTxn(896));
+  ASSERT_OK(TxnSetSnapshot(backup_txn.get()));
+  const ReadOptions read = GetReadOptions();
+  std::unique_ptr<TableBackupReadView> view;
+  ASSERT_OK(NewGaussdbTableBackupReadView(db, backup_txn.get(), read, &view));
+  std::unique_ptr<Iterator> iter;
+  ASSERT_OK(view->NewIterator(foreign_cf.get(), read, &iter));
+  ASSERT_TRUE(iter->status().IsInvalidArgument());
+  iter.reset();
+  view.reset();
+  backup_txn.reset();
+  foreign_cf.reset();
+  foreign_db.reset();
+  ASSERT_OK(DestroyDB(foreign_path, foreign_options));
 }
 
 TEST_F(GaussdbTableBackupTest, LocalBackupProviderBlocksPublicationThroughFinalDirectory) {
@@ -694,6 +871,72 @@ TEST_F(GaussdbTableBackupTest, SimpleBackupPreservesSuppliedCsnAcrossLaterCommit
   ASSERT_EQ(value, "next-request-view");
   ASSERT_OK(target->Get(ReadOptions(), late_key, &value));
   ASSERT_EQ(value, "not-visible-at-C");
+}
+
+TEST_F(GaussdbTableBackupTest, VisitBackupCanFeedExistingGaussdbTransaction) {
+  const std::string source_key = MakeDefaultKey(1, 1, 960);
+  const std::string target_key = MakeDefaultKey(1, 2, 960);
+  const std::string other_key = MakeDefaultKey(1, 3, 961);
+  ASSERT_NE(CommitBackupDefaultValue(source_key, "source", 960), kInvalidCsn);
+  ASSERT_NE(CommitBackupDefaultValue(other_key, "other", 961), kInvalidCsn);
+
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::Backup(
+      db, SimpleBackupRequest("visit-transaction"), SimpleBackupContext(),
+      &backup));
+  TableRestoreOptions restore;
+  restore.backup_dir = backup.backup_dir;
+  restore.tables = {{1, 1}};
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(962));
+  ASSERT_NE(writer, nullptr);
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity& identity, const Slice& key,
+          const Slice& value) {
+        if (identity.table.db_id != 1 || identity.table.table_id != 1 ||
+            key != Slice(source_key)) {
+          return Status::Corruption("unexpected source record");
+        }
+        return writer->Put(handles_[0], target_key, value);
+      };
+  TableRestoreResult result;
+  ASSERT_OK(TableBackupEngine::Restore(db, handles_[0], restore, visitor,
+                                       &result));
+  ASSERT_EQ(result.entry_count, 1U);
+  ASSERT_NE(CommitTxnAndRefreshOldestXid(writer.get(), 962), kInvalidCsn);
+  writer.reset();
+  ExpectBackupDefaultValue(source_key, "source");
+  ExpectBackupDefaultValue(target_key, "source");
+  ExpectBackupDefaultValue(other_key, "other");
+}
+
+TEST_F(GaussdbTableBackupTest, FailedVisitLeavesRollbackToGaussdbTransaction) {
+  const std::string source_key = MakeDefaultKey(1, 1, 963);
+  const std::string target_key = MakeDefaultKey(1, 2, 963);
+  ASSERT_NE(CommitBackupDefaultValue(source_key, "source", 963), kInvalidCsn);
+  TableBackupResult backup;
+  ASSERT_OK(TableBackupEngine::Backup(
+      db, SimpleBackupRequest("visit-rollback"), SimpleBackupContext(),
+      &backup));
+  TableRestoreOptions restore;
+  restore.backup_dir = backup.backup_dir;
+  std::unique_ptr<Transaction> writer(BeginNamedTxn(964));
+  ASSERT_NE(writer, nullptr);
+  const TableBackupRecordVisitor visitor =
+      [&](const TableBackupTargetIdentity&, const Slice&, const Slice& value) {
+        Status s = writer->Put(handles_[0], target_key, value);
+        return s.ok() ? Status::IOError("injected migration failure") : s;
+      };
+  ASSERT_TRUE(TableBackupEngine::Restore(db, restore, visitor, nullptr)
+                  .IsIOError());
+  ASSERT_OK(writer->Rollback());
+  writer.reset();
+  std::unique_ptr<Transaction> reader(
+      db->BeginTransaction(WriteOptions(), TransactionOptions()));
+  ASSERT_NE(reader, nullptr);
+  std::string value;
+  ASSERT_TRUE(reader->Get(GetReadOptions(), handles_[0], target_key, &value)
+                  .IsNotFound());
+  ExpectBackupDefaultValue(source_key, "source");
 }
 
 TEST_F(GaussdbTableBackupTest, SimpleBackupAllowsPublicationAndBackgroundFlush) {

@@ -24,8 +24,9 @@ class Iterator;
 class Transaction;
 class TransactionDB;
 
-// Only default/CUDesc is supported; historical delta/index requests are
-// rejected.
+// Only the default column family is currently supported; historical
+// non-default requests are rejected. Its role in a GaussDB deployment must
+// be established by the integration rather than inferred from its name.
 enum class TableBackupColumnFamily : uint8_t {
   kDefault = 0,
 };
@@ -140,6 +141,11 @@ struct TableBackupOptions {
   uint64_t target_sst_size = 128ULL << 20;
   size_t readahead_size = 2ULL << 20;
 
+  // Whole-CF backup package filesystem. Null uses the source DB's Env.
+  // The Env must remain alive throughout the synchronous operation. This is
+  // not used by the older per-table backup APIs.
+  Env* backup_env = nullptr;
+
   // Audit metadata only. Setting this does not enumerate a table catalog;
   // the caller must still supply every table, including empty tables.
   bool all_tables = false;
@@ -203,6 +209,29 @@ struct GaussdbTableBackupContext {
   CommitSequenceNumber snapshot_csn = kInvalidCsn;
   Xid xmin = kInvalidXid;
 };
+
+// Whole-CF backup for the existing GaussDB CUDesc and Delta relations.
+// The caller supplies handles from the source/target DB; table selection and
+// physical identity conversion are performed by the GaussDB restore caller.
+enum class GaussdbBackupColumnFamily : uint8_t { kCUDesc = 0, kDelta = 1 };
+
+struct GaussdbBackupColumnFamilies {
+  ColumnFamilyHandle* cudesc = nullptr;
+  ColumnFamilyHandle* delta = nullptr;
+};
+
+// Source relation identity used by the GaussDB restore path. The source key
+// prefix is BE32(database_id) followed by BE32(relfilenode).
+struct GaussdbBackupRelation {
+  GaussdbBackupColumnFamily column_family = GaussdbBackupColumnFamily::kCUDesc;
+  uint32_t database_id = 0;
+  uint32_t relfilenode = 0;
+  // The restore point from the existing snapshot.info, not an XLOG LSN.
+  CommitSequenceNumber expected_snapshot_csn = kInvalidCsn;
+};
+
+using GaussdbBackupRecordVisitor =
+    std::function<Status(GaussdbBackupColumnFamily, const Slice&, const Slice&)>;
 
 // Per-request state: one fixed read view plus the resolved physical targets.
 // Publication completeness, history retention and stable identities must hold
@@ -335,8 +364,58 @@ struct TableRestoreResult {
   uint64_t entry_count = 0;
 };
 
+// Receives one selected record from a table backup. The key and value slices
+// are valid only until the callback returns. The visitor owns any target
+// identity conversion, writes, transaction boundaries, and rollback. Records
+// from different files or tables are not guaranteed to be globally ordered.
+using TableBackupRecordVisitor =
+    std::function<Status(const TableBackupTargetIdentity&, const Slice&,
+                         const Slice&)>;
+
 class TableBackupEngine {
  public:
+  // Export both complete CFs using one GaussDB read view. The physical
+  // snapshot is captured during this call, not reconstructed at a historical
+  // LSN. The upper layer maintains publication, history and DDL guarantees
+  // through this call; context supplies its logical CSN and xmin boundaries.
+  static Status Backup(TransactionDB* db,
+                       const GaussdbBackupColumnFamilies& column_families,
+                       const TableBackupOptions& options,
+                       const GaussdbTableBackupContext& context,
+                       TableBackupResult* result);
+
+  // Low-level equivalent for tests and callers that already hold a view
+  // belonging to db. options.validate_key is not applicable to whole CFs.
+  static Status CreateColumnFamilyBackup(
+      DB* db, const GaussdbBackupColumnFamilies& column_families,
+      TableBackupReadView* view, const TableBackupOptions& options,
+      TableBackupResult* result);
+
+  // Verify a previously published whole-CF package before reusing it after a
+  // repeated SQL request. The published package must remain immutable.
+  static Status VerifyColumnFamilyBackup(
+      DB* db, const GaussdbBackupColumnFamilies& column_families,
+      const std::string& backup_dir, const std::string& expected_backup_id,
+      const GaussdbTableBackupContext& context, Env* backup_env = nullptr);
+
+  // Validates the complete package before visiting any records. The caller
+  // must keep the package immutable and owns filtering, mapping and rollback.
+  static Status RestoreColumnFamilyBackup(
+      DB* db, const GaussdbBackupColumnFamilies& column_families,
+      const std::string& backup_dir, const GaussdbBackupRecordVisitor& visitor,
+      TableRestoreResult* result, Env* backup_env = nullptr);
+
+  // Visit only the requested source relation. The caller performs the old/new
+  // relfilenode rewrite and target transaction writes. A successful empty
+  // result does not prove whether the source relation existed in the catalog.
+  // The required expected_snapshot_csn must match the backup metadata. This
+  // overload currently verifies and scans the complete backup package.
+  static Status RestoreColumnFamilyBackup(
+      DB* db, const GaussdbBackupColumnFamilies& column_families,
+      const std::string& backup_dir, const GaussdbBackupRelation& relation,
+      const GaussdbBackupRecordVisitor& visitor, TableRestoreResult* result,
+      Env* backup_env = nullptr);
+
   // Recommended kernel-side entry point. Hides the default CF and provider,
   // always uses kUpstreamManaged, and never falls back to pausing transaction
   // publication or background work. Captures a new RocksDB snapshot for this
@@ -354,6 +433,17 @@ class TableBackupEngine {
   // retains all of the low-level Restore prerequisites. It does not open the
   // backup package as a DB, rewrite physical IDs/CU references, or replay logs.
   static Status Restore(DB* db, const TableRestoreOptions& options,
+                        TableRestoreResult* result);
+
+  // Visit selected records without ingesting SSTs or modifying db. The DB
+  // supplies the filesystem and compatible default-CF options; it need not
+  // be empty or offline. All selected files are checked before the first
+  // callback. The caller must keep the published backup immutable throughout
+  // the call and must handle rollback if a callback or subsequent read fails.
+  // require_pristine_column_families applies only to the ingestion overload.
+  // Only the currently supported default-CF backup format is accepted.
+  static Status Restore(DB* db, const TableRestoreOptions& options,
+                        const TableBackupRecordVisitor& visitor,
                         TableRestoreResult* result);
 
   // Runtime request entry point for the fixed binary layout. It acquires one
@@ -398,6 +488,11 @@ class TableBackupEngine {
   // IngestExternalFiles() call. Historical multi-CF/v1 packages are rejected.
   static Status Restore(DB* db, ColumnFamilyHandle* default_cf,
                         const TableRestoreOptions& options,
+                        TableRestoreResult* result);
+
+  static Status Restore(DB* db, ColumnFamilyHandle* default_cf,
+                        const TableRestoreOptions& options,
+                        const TableBackupRecordVisitor& visitor,
                         TableRestoreResult* result);
 };
 

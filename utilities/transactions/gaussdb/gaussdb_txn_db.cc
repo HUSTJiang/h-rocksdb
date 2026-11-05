@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/column_family.h"
 #include "logging/logging.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
@@ -771,9 +772,23 @@ Iterator* GaussdbTxnDB::NewBackupIterator(const ReadOptions& options,
     return NewErrorIterator(s);
   }
   if (column_family == nullptr ||
-      column_family->GetName() != kDefaultColumnFamilyName) {
+      (column_family->GetName() != kDefaultColumnFamilyName &&
+       column_family->GetName() != "cudesc" &&
+       column_family->GetName() != "delta")) {
     return NewErrorIterator(Status::InvalidArgument(
-        "table backup supports only the default column family"));
+        "table backup supports only default, cudesc, and delta column "
+        "families"));
+  }
+
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  std::unique_ptr<ColumnFamilyHandle> owned_handle =
+      db_impl_->GetColumnFamilyHandleUnlocked(column_family->GetID());
+  if (!owned_handle ||
+      static_cast_with_check<ColumnFamilyHandleImpl>(owned_handle.get())->cfd() !=
+          cfd) {
+    return NewErrorIterator(
+        Status::InvalidArgument("backup column family belongs to another DB"));
   }
 
   ReadOptions options_cpy = options;
@@ -782,9 +797,6 @@ Iterator* GaussdbTxnDB::NewBackupIterator(const ReadOptions& options,
   constexpr bool allow_refresh = false;
   const SequenceNumber snapshot_seq = txn->GetSnapshot()->GetSequenceNumber();
   const SequenceNumber oldest_lsn = GetTruncateSequenceNumber();
-  auto* cfd =
-      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
-
   auto* state = new IteratorState(this, snapshot_seq, options_cpy.snapshot_csn,
                                   oldest_lsn, reject_unresolved);
   auto* db_iter = db_impl_->NewIteratorImpl(
