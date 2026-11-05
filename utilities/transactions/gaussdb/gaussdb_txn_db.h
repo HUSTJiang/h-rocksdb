@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "db/db_impl/db_impl_secondary.h"
+#include "db/db_impl/db_impl.h"
 #include "logging/logging.h"
 #include "utilities/transactions/csnlog/csnlog.h"
 #include "utilities/transactions/gaussdb/gaussdb_txn.h"
@@ -30,7 +30,7 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
         rollback_deletion_type_callback_(
             txn_db_options.rollback_deletion_type_callback),
         xid_oldest_lsn_mapping_(txn_db_options, info_log_),
-        is_secondary_(dynamic_cast<DBImplSecondary*>(db_impl_) != nullptr) {}
+        is_secondary_(db_impl_->IsSecondary()) {}
 
   explicit GaussdbTxnDB(StackableDB* db,
                         const TransactionDBOptions& txn_db_options)
@@ -39,9 +39,11 @@ class GaussdbTxnDB : public PessimisticTransactionDB {
         rollback_deletion_type_callback_(
             txn_db_options.rollback_deletion_type_callback),
         xid_oldest_lsn_mapping_(txn_db_options, info_log_),
-        is_secondary_(dynamic_cast<DBImplSecondary*>(db_impl_) != nullptr) {}
+        is_secondary_(db_impl_->IsSecondary()) {}
 
   virtual ~GaussdbTxnDB();
+
+  GaussdbTxnDB* GetGaussdbTxnDB() override { return this; }
 
   virtual Status Close() override;
 

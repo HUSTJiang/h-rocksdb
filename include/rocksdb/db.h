@@ -57,6 +57,7 @@ struct WriteOptions;
 class Env;
 class EventListener;
 class FileSystem;
+class GaussdbTxnDB;
 class Replayer;
 class StatsHistoryIterator;
 class TraceReader;
@@ -1912,6 +1913,11 @@ class DB {
   virtual Status TryCatchUpWithPrimary() {
     return Status::NotSupported("Supported only by secondary instance");
   }
+
+  // Return this object as a GaussDB transaction DB, or nullptr for other DBs.
+  // Wrappers must not forward this query to their underlying DB: the secondary
+  // helpers accept only an actual GaussdbTxnDB (including its subclasses).
+  virtual GaussdbTxnDB* GetGaussdbTxnDB() { return nullptr; }
 };
 
 struct WriteStallStatsMapKeys {
