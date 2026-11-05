@@ -76,6 +76,7 @@ class GaussdbTxnReadCallback : public ReadCallback {
   GaussdbTxnReadCallback(GaussdbTxnDB* db, SequenceNumber snapshot, SequenceNumber command_seq,
                          CommitSequenceNumber csn, SequenceNumber oldest_lsn,
                          const std::map<SequenceNumber, size_t>& unprep_seqs,
+                         bool is_secondary = false,
                          bool reject_unresolved = false);
 
   virtual ~GaussdbTxnReadCallback() {}
@@ -96,6 +97,7 @@ class GaussdbTxnReadCallback : public ReadCallback {
   CommitSequenceNumber csn_;
   SequenceNumber oldest_lsn_;
   bool snap_released_ = false;
+  bool is_secondary_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
   bool reject_unresolved_ = false;

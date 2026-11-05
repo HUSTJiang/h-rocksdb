@@ -1768,6 +1768,7 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
                   meta.epoch_number, meta.file_checksum,
                   meta.file_checksum_func_name, meta.unique_id,
                   meta.compensated_range_deletion_size);
+    edit->SetLastNewFileDbRelMetas(meta.db_rel_metas);
 
     for (const auto& blob : blob_file_additions) {
       edit->AddBlobFile(blob);

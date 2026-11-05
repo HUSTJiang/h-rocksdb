@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rocksdb/options.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/write_batch.h"
 #include "utilities/transactions/csnlog/csnlog.h"
 #include "utilities/transactions/gaussdb/two_phase/two_phase_txn_manager.h"
@@ -100,7 +101,8 @@ class WalApplyer {
   WalApplyer(const WalApplyer&) = delete;
   void operator=(const WalApplyer&) = delete;
 
-  Status Open(const std::string& dbname, const DBOptions& db_options);
+  Status Open(const std::string& dbname, const DBOptions& db_options,
+              const TransactionDBOptions& txn_db_options);
   Status Close();
 
   Status ApplyWal(const Slice& record, XlogLsn log_number);

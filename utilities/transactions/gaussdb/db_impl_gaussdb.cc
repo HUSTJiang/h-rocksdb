@@ -43,6 +43,14 @@ Status DBImpl::InitCsnlog() {
   return Status::OK();
 }
 
+Status DBImpl::ResetCsnlogCache() {
+  if (!init_csn_log_) {
+    return Status::OK();
+  }
+  lsn_csn_log_.ResetCSNLOG();
+  return Status::OK();
+}
+
 // Note: because the sequence number of data is generated when writing wal,
 // and the data is push down from memtable to immutable memtable then to sst,
 // order of sequence number is VersionSet.last_sequence_number >=

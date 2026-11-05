@@ -11,10 +11,12 @@
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
 #include "port/stack_trace.h"
+#include "rocksdb/gaussdb/secondary_utils.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/transactions/gaussdb/gaussdb_txn_db.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -121,6 +123,148 @@ class DBSecondaryTest : public DBSecondaryTestBase {
  public:
   explicit DBSecondaryTest() : DBSecondaryTestBase("db_secondary_test") {}
 };
+
+TEST_F(DBSecondaryTest, GaussdbSecondaryHelpersRejectOtherDBs) {
+  const Status expected = Status::InvalidArgument("db is not GaussdbTxnDB");
+  auto check = [&](DB* db) {
+    PinnableSlice value;
+    EXPECT_EQ(expected, GetForSecondary(db, ReadOptions(), nullptr, "key",
+                                       &value));
+    EXPECT_EQ(expected, ResetCsnlogCacheForSecondary(db));
+    if (db != nullptr) {
+      EXPECT_EQ(nullptr, db->GetGaussdbTxnDB());
+    }
+  };
+
+  check(nullptr);
+  check(db_);
+  Options options = CurrentOptions();
+  options.max_open_files = -1;
+  OpenSecondary(options);
+  check(db_secondary_);
+  EXPECT_FALSE(dbfull()->IsSecondary());
+  EXPECT_TRUE(db_secondary_full()->IsSecondary());
+
+  DB* read_only = nullptr;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &read_only));
+  std::unique_ptr<DB> read_only_guard(read_only);
+  check(read_only);
+  EXPECT_FALSE(static_cast<DBImpl*>(read_only)->IsSecondary());
+
+  // A transaction wrapper with another write policy is also rejected.
+  auto* txn_db = new WriteCommittedTxnDB(db_, TransactionDBOptions());
+  db_ = nullptr;
+  std::unique_ptr<DB> txn_guard(txn_db);
+  check(txn_db);
+}
+
+TEST_F(DBSecondaryTest, GaussdbSecondaryTypeDetectionWithoutRtti) {
+  class DerivedGaussdbTxnDB : public GaussdbTxnDB {
+   public:
+    using GaussdbTxnDB::GaussdbTxnDB;
+  };
+
+  Options options = CurrentOptions();
+  options.max_open_files = -1;
+  for (bool secondary : {false, true}) {
+    for (bool wrapped : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "secondary=" << secondary
+                                       << " wrapped=" << wrapped);
+      if (db_ == nullptr) {
+        Reopen(options);
+      }
+      DB* root;
+      if (secondary) {
+        OpenSecondary(options);
+        root = db_secondary_;
+        db_secondary_ = nullptr;
+      } else {
+        root = db_;
+        db_ = nullptr;
+      }
+      std::unique_ptr<GaussdbTxnDB> txn_db;
+      if (wrapped) {
+        txn_db.reset(new DerivedGaussdbTxnDB(new StackableDB(root),
+                                            TransactionDBOptions()));
+      } else {
+        txn_db.reset(new GaussdbTxnDB(root, TransactionDBOptions()));
+      }
+      EXPECT_EQ(secondary, txn_db->IsSecondary());
+      DB* db = txn_db.get();
+      EXPECT_EQ(txn_db.get(), db->GetGaussdbTxnDB());
+#ifdef ROCKSDB_USE_RTTI
+      EXPECT_EQ(dynamic_cast<DBImplSecondary*>(root) != nullptr,
+                txn_db->IsSecondary());
+      EXPECT_EQ(dynamic_cast<GaussdbTxnDB*>(db), db->GetGaussdbTxnDB());
+#endif
+      PinnableSlice value;
+      EXPECT_EQ(
+          Status::TxnSnapshotNotSet(
+              "GaussdbTxnDB GetForSecondary must set snapshot_csn"),
+          GetForSecondary(db, ReadOptions(), root->DefaultColumnFamily(), "key",
+                          &value));
+      EXPECT_OK(ResetCsnlogCacheForSecondary(db));
+
+      // Do not unwrap a generic outer wrapper, even if its root is a valid DB.
+      StackableDB outer(std::shared_ptr<DB>(db, [](DB*) {}));
+      EXPECT_EQ(nullptr, outer.GetGaussdbTxnDB());
+      const Status expected = Status::InvalidArgument("db is not GaussdbTxnDB");
+      EXPECT_EQ(expected, GetForSecondary(&outer, ReadOptions(), nullptr, "key",
+                                         &value));
+      EXPECT_EQ(expected, ResetCsnlogCacheForSecondary(&outer));
+    }
+  }
+}
+
+TEST_F(DBSecondaryTest, GaussdbSecondaryReadVisibilityWithoutRtti) {
+  ASSERT_OK(InitCsnlogForSecondary(db_));
+  auto* primary = dbfull();
+  auto put = [&](const Slice& key, CommitSequenceNumber csn) {
+    ASSERT_OK(Put(key, "value"));
+    uint64_t seq = db_->GetLatestSequenceNumber();
+    ASSERT_OK(primary->lsn_csn_log_.CSNLogSetCommitSeqNo(&seq, 1, csn));
+  };
+  put("committed", 10);
+  put("future", 30);
+  put("pending", COMMITSEQNO_INPROGRESS);
+  const uint64_t pending_seq = db_->GetLatestSequenceNumber();
+  put("aborted", COMMITSEQNO_ABORTED);
+  primary->lsn_csn_log_.CheckPointCSNLOG();
+
+  Options options = CurrentOptions();
+  options.max_open_files = -1;
+  OpenSecondary(options);
+  ASSERT_OK(InitCsnlogForSecondary(db_secondary_));
+  auto txn_db = std::make_unique<GaussdbTxnDB>(db_secondary_,
+                                            TransactionDBOptions());
+  db_secondary_ = nullptr;
+  ASSERT_TRUE(txn_db->IsSecondary());
+  DB* db = txn_db.get();
+  ReadOptions read_options;
+  read_options.snapshot_csn = 20;
+  read_options.xmin = 3;
+  PinnableSlice value;
+  ASSERT_OK(GetForSecondary(db, read_options, db->DefaultColumnFamily(),
+                           "committed", &value));
+  ASSERT_EQ("value", value.ToString());
+  value.Reset();
+  ASSERT_TRUE(GetForSecondary(db, read_options, db->DefaultColumnFamily(),
+                             "future", &value).IsNotFound());
+  ASSERT_TRUE(GetForSecondary(db, read_options, db->DefaultColumnFamily(),
+                             "pending", &value).IsNotFound());
+  ASSERT_TRUE(GetForSecondary(db, read_options, db->DefaultColumnFamily(),
+                             "aborted", &value).IsNotFound());
+
+  // A new CSN mapping becomes visible only after the secondary cache is reset.
+  ASSERT_OK(primary->lsn_csn_log_.CSNLogSetCommitSeqNo(&pending_seq, 1, 15));
+  primary->lsn_csn_log_.CheckPointCSNLOG();
+  ASSERT_TRUE(GetForSecondary(db, read_options, db->DefaultColumnFamily(),
+                             "pending", &value).IsNotFound());
+  ASSERT_OK(ResetCsnlogCacheForSecondary(db));
+  ASSERT_OK(GetForSecondary(db, read_options, db->DefaultColumnFamily(),
+                           "pending", &value));
+  ASSERT_EQ("value", value.ToString());
+}
 
 TEST_F(DBSecondaryTest, FailOpenIfLoggerCreationFail) {
   Options options = GetDefaultOptions();

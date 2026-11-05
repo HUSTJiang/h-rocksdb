@@ -7,6 +7,7 @@
 #include "rocksdb/gaussdb/xlog_applyer.h"
 #include "rocksdb/options.h"
 #include "rocksdb/status.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "utilities/transactions/gaussdb/xlog/manifest_applyer.h"
 #include "utilities/transactions/gaussdb/xlog/wal_applyer.h"
 
@@ -16,6 +17,10 @@ class XlogApplyerImpl : public XlogApplyer {
  public:
   XlogApplyerImpl(const DBOptions& db_options, const std::string& dbname,
                   bool own_info_log);
+
+  XlogApplyerImpl(const DBOptions& db_options,
+                  const TransactionDBOptions& txn_db_options,
+                  const std::string& dbname, bool own_info_log);
 
   XlogApplyerImpl(const XlogApplyerImpl&) = delete;
   void operator=(const XlogApplyerImpl&) = delete;
@@ -56,6 +61,7 @@ class XlogApplyerImpl : public XlogApplyer {
  private:
   const std::string dbname_;
   const DBOptions db_options_;
+  const TransactionDBOptions txn_db_options_;
   const ImmutableDBOptions immutable_db_options_;
   const FileOptions file_options_;
   // Flag to check whether we allocated and own the info log file

@@ -186,6 +186,8 @@ class DBImpl : public DB {
 
   virtual ~DBImpl();
 
+  virtual bool IsSecondary() const { return false; }
+
   // ---- Implementations of the DB interface ----
 
   using DB::Resume;
@@ -1783,6 +1785,7 @@ class DBImpl : public DB {
   friend class StatsHistoryTest_PersistentStatsCreateColumnFamilies_Test;
 #ifndef NDEBUG
   friend class DBTest2_ReadCallbackTest_Test;
+  friend class DBSecondaryTest_GaussdbSecondaryReadVisibilityWithoutRtti_Test;
   friend class WriteCallbackPTest_WriteWithCallbackTest_Test;
   friend class XFTransactionWriteHandler;
   friend class DBBlobIndexTest;
@@ -2952,6 +2955,12 @@ Status ReplayRecord(const Slice &record, LSN_TYPE lsn,  SequenceNumber *next_seq
   // reuse the recover wal files procedure for recovering csn log when reading
   // writebatch from wal
   Status InitCsnlog();
+
+  // Discard all cached csnlog slru pages so subsequent CSNLogGetCommitSeqNo
+  // reads re-load them from the csnlog files.  Needed on a secondary DB after
+  // new csnlog files are downloaded, otherwise stale cached pages hide the
+  // newly committed seq->csn mappings.
+  Status ResetCsnlogCache();
 
   bool init_csn_log_ = false;
   CSNLOGCtlData lsn_csn_log_;

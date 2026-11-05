@@ -2,6 +2,7 @@
 
 #include "rocksdb/options.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/utilities/transaction_db.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -15,6 +16,13 @@ class XlogApplyer {
   // Caller must delete *ptr when it is no longer needed.
   static Status Open(const DBOptions& db_options, const std::string& dbname,
                      XlogApplyer** ptr);
+
+  // Overload that accepts TransactionDBOptions so that get_dws_csn_callback
+  // can be propagated to TwoPhaseTxnManager for csnlog correction during
+  // recovery.
+  static Status Open(const DBOptions& db_options,
+                     const TransactionDBOptions& txn_db_options,
+                     const std::string& dbname, XlogApplyer** ptr);
 
   XlogApplyer() {}
 
