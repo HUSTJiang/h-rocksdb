@@ -186,6 +186,8 @@ class DBImpl : public DB {
 
   virtual ~DBImpl();
 
+  virtual bool IsSecondary() const { return false; }
+
   // ---- Implementations of the DB interface ----
 
   using DB::Resume;
@@ -1783,6 +1785,7 @@ class DBImpl : public DB {
   friend class StatsHistoryTest_PersistentStatsCreateColumnFamilies_Test;
 #ifndef NDEBUG
   friend class DBTest2_ReadCallbackTest_Test;
+  friend class DBSecondaryTest_GaussdbSecondaryReadVisibilityWithoutRtti_Test;
   friend class WriteCallbackPTest_WriteWithCallbackTest_Test;
   friend class XFTransactionWriteHandler;
   friend class DBBlobIndexTest;
