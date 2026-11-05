@@ -1439,7 +1439,8 @@ static rocksdb::Status BackupTableSstsOnDN(const char *backupKey,
     LWLockAcquire(KVSTORE_BUCKET_INFO_LOCK, LW_SHARED);
     int groupCount = GET_KVSTORE_DN_BUCKET_NUM();
     for (int i = 0; i < groupCount; ++i) {
-        vgroups.push_back(g_kvstore_dn_bucket_info[i].vgroup_cf_start);
+        uint64 vgroup = g_kvstore_dn_bucket_info[i].vgroup_cf_start;
+        vgroups.push_back(vgroup);
     }
     LWLockRelease(KVSTORE_BUCKET_INFO_LOCK);
     if (vgroups.empty()) return rocksdb::Status::OK();
